@@ -5,9 +5,10 @@ use std::{collections::hash_map::RandomState, hash::BuildHasher, io, path::Path,
 
 use crate::{
     corpus::{guard, minimise, read},
-    execution::{check_seeds, run_other},
+    execution::{check_seeds, replay_input},
     run::{End, Progress, Report, fuzz},
     target::{Target, check_targets},
+    watchdog,
 };
 
 /// Longest CLI run per target, in seconds.
@@ -50,13 +51,51 @@ fn verdict(name: &str, report: &Report) -> String {
 }
 
 // One bounded record for the runner. Human diagnostics can change independently of the tag.
-fn terminal(name: &str, seed: u64, tag: &str, detail: &str) {
+pub(crate) fn terminal(name: &str, seed: u64, tag: &str, detail: &str) {
     let detail: String = detail
         .chars()
         .take(4096)
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     println!("@fuzz-v1\t{name}\t{seed}\t{tag}\t{detail}");
+}
+
+fn inventory(targets: &[Target]) {
+    println!("max-seconds:{MAX_SECONDS}");
+    for target in targets {
+        println!("target:{}", target.name);
+    }
+}
+
+fn finish(name: &str, random: u64, report: io::Result<Report>) -> io::Result<()> {
+    let report = match report {
+        Ok(report) => report,
+        Err(error) => {
+            terminal(
+                name,
+                random,
+                if error.kind() == io::ErrorKind::InvalidData {
+                    "seeds"
+                } else {
+                    "error"
+                },
+                &error.to_string(),
+            );
+            return Err(error);
+        }
+    };
+    let description = verdict(name, &report);
+    println!("{description}");
+    let tag = match report.end {
+        End::Passed => "passed",
+        End::Expired { .. } => "expired",
+        End::Failed { .. } => "failed",
+    };
+    terminal(name, random, tag, &description);
+    if !matches!(report.end, End::Passed) {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 /// Runs from the package root supplied by the caller for corpus and artifact paths.
@@ -81,26 +120,28 @@ pub fn main(targets: &[Target], root: &Path) -> io::Result<()> {
     let number = |s: &str| s.parse::<u64>().map_err(io::Error::other);
     match args[..] {
         ["--list"] => {
-            println!("max-seconds:{MAX_SECONDS}");
-            for target in targets {
-                println!("target:{}", target.name);
-            }
+            inventory(targets);
             Ok(())
         }
         ["minimise", name] => {
             let target = find(name)?;
-            let _guard = guard(root)?;
-            let pass = minimise(root, target)?;
-            println!("{name}: removed {} of {} inputs", pass.removed, pass.of);
-            Ok(())
+            watchdog::supervise(root, &args, None, |watch| {
+                let _guard = guard(root)?;
+                let pass = minimise(watch, root, target)?;
+                println!("{name}: removed {} of {} inputs", pass.removed, pass.of);
+                Ok(())
+            })
         }
         ["replay", name, file] => {
             let target = find(name)?;
-            let stated = check_seeds(target, &(target.seeds)())?;
-            let ran = run_other(target, &stated, &read(Path::new(file))?)
-                .map_err(|failed| io::Error::other(format!("{name}: {file} {failed}")))?;
-            println!("{name}: passed, reached {:?}", ran.marks);
-            Ok(())
+            watchdog::supervise(root, &args, None, |watch| {
+                let stated = check_seeds(watch, target, &(target.seeds)())?;
+                let input = read(Path::new(file))?;
+                let ran = replay_input(watch, target, &stated, &input)?
+                    .map_err(|failed| io::Error::other(format!("{name}: {file} {failed}")))?;
+                println!("{name}: passed, reached {:?}", ran.marks);
+                Ok(())
+            })
         }
         [name, seconds] | [name, seconds, _] => {
             let target = find(name)?;
@@ -115,45 +156,33 @@ pub fn main(targets: &[Target], root: &Path) -> io::Result<()> {
                 Some(value) => number(value)?,
                 None => RandomState::new().hash_one(name),
             };
-            eprintln!("{name}: seed={random}");
-            let report = guard(root).and_then(|_guard| {
-                fuzz(root, target, time, random, |progress| {
-                    let Progress {
-                        runs,
-                        inputs,
-                        reached,
-                    } = progress;
-                    println!("{name}: {runs} runs, {inputs} inputs, {reached} edges");
-                })
-            });
-            let report = match report {
-                Ok(report) => report,
-                Err(error) => {
-                    terminal(
-                        name,
-                        random,
-                        if error.kind() == io::ErrorKind::InvalidData {
-                            "seeds"
-                        } else {
-                            "error"
-                        },
-                        &error.to_string(),
-                    );
-                    return Err(error);
-                }
-            };
-            let description = verdict(name, &report);
-            println!("{description}");
-            let tag = match report.end {
-                End::Passed => "passed",
-                End::Expired { .. } => "expired",
-                End::Failed { .. } => "failed",
-            };
-            terminal(name, random, tag, &description);
-            if !matches!(report.end, End::Passed) {
-                std::process::exit(1);
-            }
-            Ok(())
+            watchdog::supervise(
+                root,
+                &[name, &seconds.to_string(), &random.to_string()],
+                Some((name, random)),
+                |watch| {
+                    eprintln!("{name}: seed={random}");
+                    let report = guard(root).and_then(|_guard| {
+                        fuzz(
+                            watch,
+                            root,
+                            target,
+                            time,
+                            random,
+                            crate::coverage::Counters::new()?,
+                            |progress| {
+                                let Progress {
+                                    runs,
+                                    inputs,
+                                    reached,
+                                } = progress;
+                                println!("{name}: {runs} runs, {inputs} inputs, {reached} edges");
+                            },
+                        )
+                    });
+                    finish(name, random, report)
+                },
+            )
         }
         _ => {
             println!("targets:");
@@ -173,6 +202,92 @@ mod tests {
 
     use super::*;
     use crate::execution::{Failed, Failure};
+
+    // Exercise both sides of the protocol on the host that runs coverage.
+    // Python re-enters this one test with a case and reads real stdout and exit status.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn runner_protocol() {
+        use std::{
+            env,
+            process::{self, Command},
+        };
+        let Ok(case) = env::var("STRAUMR_REPORT_CASE") else {
+            let status = Command::new("python3")
+                .args(["-IB", "../fuzz-runner/test_protocol.py"])
+                .arg(env::current_exe().unwrap())
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        };
+        println!();
+        let name = "example_1";
+        let seed = u64::MAX;
+        let end = match case.as_str() {
+            "inventory" => {
+                inventory(&[Target {
+                    name,
+                    run: |_, _| {},
+                    seeds: Vec::new,
+                    words: &[],
+                    mutate: None,
+                }]);
+                return;
+            }
+            "truncated" => {
+                print!("@fuzz-v1\t{name}\t{seed}\tpassed\tpartial");
+                process::exit(0);
+            }
+            "duplicate" => {
+                terminal(name, seed, "passed", "first");
+                End::Passed
+            }
+            "disagree" => {
+                terminal(name, seed, "passed", "stopped");
+                process::exit(1);
+            }
+            "seeds" | "error" => {
+                let kind = if case == "seeds" {
+                    io::ErrorKind::InvalidData
+                } else {
+                    io::ErrorKind::Other
+                };
+                assert!(finish(name, seed, Err(io::Error::new(kind, "a\nb\tc"))).is_err());
+                process::exit(1);
+            }
+            "failed" => End::Failed {
+                failed: Failed {
+                    why: Failure::Panicked,
+                    took: Duration::ZERO,
+                },
+                saved: Ok("file".into()),
+            },
+            "expired" => End::Expired {
+                left: 1,
+                initial: 3,
+            },
+            "passed" => End::Passed,
+            _ => panic!("unexpected case"),
+        };
+        finish(
+            name,
+            seed,
+            Ok(Report {
+                end,
+                progress: Progress {
+                    runs: 2,
+                    inputs: 1,
+                    reached: 1,
+                },
+                edges: 3,
+                took: Duration::from_secs(1),
+                made: BTreeMap::new(),
+            }),
+        )
+        .unwrap();
+    }
 
     /// The human description is retained in the log.
     #[test]

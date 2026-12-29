@@ -1,27 +1,9 @@
-"""Runs the fuzz targets of the package that it is started from, one process at a time: run_all.py [--again] [SECONDS] [SEED] [TARGET...]
+#!/usr/bin/env python3
+"""Run one package from the repository root. See devtools/fuzz-runner/README.md."""
 
-SECONDS is 1 through 120 per target, 10 by default. Every target is a
-`brokkr run` of its own, so it waits for the brokkr lock, holds it while it
-fuzzes, and lets others in before the next.
-
-Without SEED, or with "-" for it, each target draws a fresh one and prints it as
-`NAME: seed=N`. Use --again and that number with the same corpus to repeat a run.
-
-A later failure or indeterminate result blocks reuse of earlier passes.
-Every run gets a line in reference/fuzzes.md, which says when to fuzz at all. A
-target is skipped if it has passed there for at least SECONDS and nothing it is
-built from has changed since. That goes by the whole package, the workspace
-crates it depends on and Cargo.lock, by the rules of this script, and only by runs of
-committed code. --again runs it all the same, to repeat a run or with another compiler.
-
-Fuzzing takes a whole core. Do not run it beside other work on the machine, and
-do not start the binary itself to get around the lock. Corpora are kept in
-corpus/ under the package, so short runs add up. Corpus and artifacts are
-local generated data. Save them separately before cleaning untracked files.
-
-Exit status 1 for a failed or incomplete run. Saved failures are in artifacts/TARGET.
-"""
-
+import argparse
+from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import os
 import re
@@ -37,7 +19,7 @@ LOG = "reference/fuzzes.md"
 # that a pass from before is none any more takes the next number, here and in the file. No
 # number is ever used twice. The file is among the sources of every target, so all runs
 # before are then of other sources. Any other change of this script leaves them as good as they were.
-RULES = 2
+RULES = 3
 RULES_FILE = "devtools/fuzz-runner/rules"
 # Of every target, beside the packages.
 SHARED = (RULES_FILE, "Cargo.toml", "Cargo.lock", ".cargo", "rust-toolchain", "rust-toolchain.toml")
@@ -104,7 +86,7 @@ def look(directory):
 def same(old, new, paths):
     # 128: this clone does not have the commit.
     diff = git("diff", "--quiet", old, new, "--", *paths, ok=(0, 1, 128), stderr=subprocess.DEVNULL)
-    return diff.returncode == 0
+    return None if diff.returncode == 128 else diff.returncode == 0
 
 
 def entries():
@@ -131,25 +113,31 @@ def record(*cells):
         file.write(f"| {' | '.join(cells)} |\n")
 
 
-def passed_before(package, name, seconds, paths, now, history):
-    """The last run that makes another one of `seconds` needless, with the sources as they are `now`."""
+def describe(row):
+    return (f"{row['result']} {row['seconds']} s at {row['commit']}, ended "
+            f"{row['ended']} UTC, uncommitted={row['uncommitted']}")
+
+
+def reuse(seconds, paths, now, history):
+    """Newest first, already filtered by package and target."""
     commit, dirty = now
     if dirty:
-        return None
-    for entry in history:
-        if (entry["package"], entry["target"]) != (package, name):
-            continue
-        # Uncertain provenance cannot rule out a failure on these sources.
-        if entry["uncommitted"] != "no":
-            if entry["result"] != "passed":
-                return None
-            continue
-        if same(entry["commit"], commit, paths):
-            if entry["result"] != "passed":
-                return None
-            if int(entry["seconds"]) >= seconds:
-                return entry
-    return None
+        return False, "uncommitted sources"
+    reason = None
+    for row in history:
+        equivalent = same(row["commit"], commit, paths) if row["uncommitted"] == "no" else None
+        if equivalent is False:
+            reason = reason or "sources changed"
+        elif row["result"] != "passed":
+            which = "uncertain" if equivalent is None else "equivalent"
+            return False, f"{which} sources, blocking result: {describe(row)}"
+        elif equivalent is None:
+            reason = reason or "pass with uncertain sources"
+        elif int(row["seconds"]) >= seconds:
+            return True, f"equivalent sources, reusable pass: {describe(row)}"
+        else:
+            reason = f"pass too short for {seconds} s: {describe(row)}"
+    return False, reason or "no previous run"
 
 
 def fuzz(command, name, directory):
@@ -162,6 +150,7 @@ def fuzz(command, name, directory):
             terminal = line.rstrip("\n") if terminal is None and len(line) <= 8192 and line.endswith("\n") else ""
         else:
             print(line, end="", flush=True)
+    child.stdout.close()
     status = child.wait()
     reason = "missing record" if terminal is None else "invalid or repeated record"
     match (terminal or "").split("\t"):
@@ -201,23 +190,30 @@ def logged(command, package, name, seconds, directory, paths, before):
             if original is None:
                 raise
             original.add_note(f"could not log run: {error}")
-    return result[0]
+    return result
 
 
 def targets(package, directory):
     run = subprocess.run(
-        ["brokkr", "run", package, "--", "--list"],
+        ["brokkr", "run", "--debug", package, "--", "--list"],
         cwd=directory, stdout=subprocess.PIPE, text=True, check=True,
     )
+    return inventory(package, run.stdout)
+
+
+def valid_name(name):
+    return re.fullmatch("[A-Za-z0-9_]+", name) and name not in ("minimise", "replay")
+
+
+def inventory(package, output):
     names = [
         line.removeprefix("target:")
-        for line in run.stdout.splitlines()
+        for line in output.splitlines()
         if line.startswith("target:")
     ]
-    if run.stdout.splitlines().count(f"max-seconds:{MAX_SECONDS}") != 1:
+    if [line for line in output.splitlines() if line.startswith("max-seconds:")] != [f"max-seconds:{MAX_SECONDS}"]:
         raise SystemExit("unexpected engine time limit")
-    if not names or len(set(names)) != len(names) or any(
-            not re.fullmatch("[A-Za-z0-9_]+", name) or name in ("minimise", "replay") for name in names):
+    if not names or len(set(names)) != len(names) or not all(map(valid_name, names)):
         raise SystemExit(f"{package} --list returned an invalid inventory")
     return names
 
@@ -234,45 +230,135 @@ def number(value, low, high):
     return n
 
 
-def main(argv, package, directory):
-    """Run from `directory`, whose .cargo/config.toml turns the coverage on."""
-    if argv[1:] in (["-h"], ["--help"]):
-        print(__doc__)
-        return 0
-    if argv.count("--again") > 1:
-        raise SystemExit("--again given twice")
-    again = "--again" in argv
-    args = [arg for arg in argv[1:] if arg != "--again"]
-    seconds = number(args[0], 1, MAX_SECONDS) if args else 10
-    seed = [str(number(args[1], 0, 2**64 - 1))] if len(args) > 1 and args[1] != "-" else []
-    inventory = targets(package, directory)
-    requested = args[2:] or inventory
-    for name in requested:
-        if name not in inventory:
-            raise SystemExit(f"unknown target {name!r}")
-    failed = []
-    # Timed coverage runs require Linux. Serialize admission through append,
-    # releasing between targets just like the build lock.
+PACKAGES = {"general": "fuzz", "ws": "fuzz-ws"}
+
+
+def parse(args):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("package", choices=PACKAGES)
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("list", help="list targets")
+    for action, help_text in [
+        ("history", "show all logged runs, newest first"),
+        ("replay", "check seeds and replay FILE"),
+        ("minimise", "delete redundant local corpus files"),
+        ("short", "one unlogged debug run, capped at 20 seconds"),
+        ("status", "explain reuse without running targets"),
+        ("run", "run and log TARGET ... or --all, skipping reusable passes"),
+    ]:
+        cmd = commands.add_parser(action, help=help_text, allow_abbrev=False)
+        batch = action in ("run", "status")
+        if batch:
+            cmd.add_argument("--all", action="store_true", help="select the whole package")
+        cmd.add_argument("names", metavar="TARGET", nargs="*" if batch else 1)
+        if action == "replay":
+            cmd.add_argument("file", metavar="FILE", type=Path)
+        if batch or action == "short":
+            cmd.add_argument("--seconds", default="10", help="per target, 1-120 (default 10)")
+        if action in ("short", "run"):
+            cmd.add_argument("--seed", help="unsigned 64-bit integer (default random, ignored for reuse)")
+        if action == "run":
+            cmd.add_argument("--again", action="store_true", help="force even a reusable run")
+    opts = parser.parse_args(args)
+    if hasattr(opts, "all") and bool(opts.names) == opts.all:
+        parser.error("give targets or --all")
+    if hasattr(opts, "seconds"):
+        opts.seconds = number(opts.seconds, 1, MAX_SECONDS)
+    if hasattr(opts, "seed"):
+        opts.seed = [] if opts.seed is None else [str(number(opts.seed, 0, 2**64 - 1))]
+    return opts
+
+
+@contextmanager
+def locked_log(*, exclusive=False):
+    """Hold admission through append for one run, or take a read-only snapshot."""
     import fcntl
-    for name in requested:
-        with (ROOT / LOG).open("r", encoding="utf-8") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            history = list(entries())  # Validate even for forced runs.
-            if not run_target(package, directory, name, seconds, seed, again, history):
-                failed.append(name)
-    if failed:
-        print("FAILED:", *failed)
-    return 1 if failed else 0
+    with (ROOT / LOG).open("r", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        yield list(entries())  # Validate the whole table even for forced runs.
 
 
-def run_target(package, directory, name, seconds, seed, again, history):
-    # For each anew: with the lock given back in between, all of them can take hours.
-    paths, now = look(directory)
-    before = None if again else passed_before(package, name, seconds, paths, now, history)
-    if before:
-        print(f"{name}: skipped. It passed {before['seconds']} s at {before['commit']}, ended "
-              f"{before['ended']} UTC, and nothing it is built from has changed since. "
-              "--again runs it all the same.", flush=True)
-        return True
-    command = ["brokkr", "run", package, "--", name, str(seconds), *seed]
-    return logged(command, package, name, seconds, directory, paths, now) == "passed"
+def history(rows, package, name):
+    return [row for row in rows if (row["package"], row["target"]) == (package, name)]
+
+
+def main(args):
+    opts = parse(args)
+    directory = ROOT / "devtools" / PACKAGES[opts.package]
+    package = manifest(directory)["package"]["name"]
+    if opts.action == "history":
+        with locked_log() as table:
+            rows = history(table, package, opts.names[0])
+        for row in rows:
+            print(describe(row), row["notes"])
+        if not rows:
+            print("no previous run")
+        return 0
+    if opts.action in ("short", "replay", "minimise"):
+        name, = opts.names
+        if not valid_name(name):
+            raise SystemExit(f"invalid target {name!r}")
+        command = ["brokkr", "run"]
+        if opts.action != "minimise":
+            command.append("--debug")
+        command.extend([package, "--"])
+        if opts.action == "short":
+            command.extend([name, str(min(20, opts.seconds)), *opts.seed])
+            result, detail = fuzz(command, name, directory)
+            if result == "no result":
+                print(f"{name}: {result}, {detail}")
+            return int(result != "passed")
+        command.extend([opts.action, name])
+        if opts.action == "replay":
+            command.append(str(opts.file.resolve()))
+        return subprocess.run(command, cwd=directory).returncode
+
+    names = targets(package, directory)
+    if opts.action == "list":
+        print(*names, sep="\n")
+        return 0
+    for name in opts.names:
+        if name not in names:
+            raise SystemExit(f"unknown target {name!r}")
+    requested = names if opts.all else opts.names
+    if opts.action == "status":
+        with locked_log() as table:
+            paths, now = look(directory)
+        for name in requested:
+            rows = history(table, package, name)
+            print(f"{name}: latest: {describe(rows[0]) if rows else 'none'}")
+            decision(name, opts.seconds, paths, now, rows)
+        return 0
+    return batch(opts, package, directory, requested)
+
+
+def decision(name, seconds, paths, now, rows, again=False):
+    skip, reason = (False, "--again") if again else reuse(seconds, paths, now, rows)
+    print(f"{name}: {'skip' if skip else 'run'} ({reason})", flush=True)
+    return skip
+
+
+def batch(opts, package, directory, names):
+    counts = Counter()
+    for name in names:
+        # Another run or a change of sources may intervene between targets.
+        with locked_log(exclusive=True) as table:
+            rows = history(table, package, name)
+            paths, now = look(directory)
+            if decision(name, opts.seconds, paths, now, rows, opts.again):
+                counts["skipped"] += 1
+                continue
+            command = ["brokkr", "run", package, "--", name, str(opts.seconds), *opts.seed]
+            result, detail = logged(command, package, name, opts.seconds, directory, paths, now)
+            if result == "no result":
+                print(f"{name}: {result}, {detail}", flush=True)
+            counts[result] += 1
+    print(", ".join(f"{counts[key]} {key}" for key in ("passed", "skipped", "failed", "no result")))
+    return int(bool(counts["failed"] or counts["no result"]))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))

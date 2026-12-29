@@ -7,7 +7,7 @@ oldest first. Each run adds a line and none is taken out or overwritten.
 user asks for a run. Agents start none on their own. Between releases the gate replays the seeds
 and the saved inputs of every target.
 
-**Who writes it.** `run_all.py` of the package does, when a run ends, and it reads the lines back. It skips a target that
+**Who writes it.** The [shared runner](../devtools/fuzz-runner/README.md) does, when a run ends, and it reads the lines back. It skips a target that
 has passed for at least the seconds asked for if nothing the target is built from has changed
 since: its package, the workspace crates that this depends on, the manifest and the lockfile of the
 workspace. The rules by which the script calls a run passed have a number, in `devtools/fuzz-runner/rules`,

@@ -314,9 +314,6 @@ or public API. Not checked against the code.
 - [ ] **TCP keepalive on OpenBSD, Haiku and Vita**: the default of 60 s now fails
   there with `Unsupported`, where it was silently not set before. Turn it off by
   default on those three?
-- [ ] **KIT-032** (`tooling.md`): a fuzz target that never returns needs a watchdog
-  from outside. The agent recommends a separate supervisor process, since a thread
-  would disturb the coverage counters.
 
 ### Policy choices the agents made: agree?
 

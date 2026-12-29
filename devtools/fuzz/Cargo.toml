@@ -4,7 +4,7 @@
 # directory's .cargo/config.toml, which cargo reads when a fuzz run starts
 # here. No part of any published crate.
 #
-#     python3 run_all.py [SECONDS] [SEED] [TARGET...]   (from this directory)
+#     devtools/fuzz-runner/fuzz_runner.py general list   (from the repository root)
 [package]
 name = "straumr-fuzz"
 version = "0.0.0"

@@ -1,18 +1,14 @@
 //! Inputs one after the other: the timed run, and the replay in the tests.
 
-use std::{
-    collections::BTreeMap,
-    io,
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, io, path::Path, time::Duration};
 
 use crate::{
     corpus::{BYTE_LIMIT, charge, inputs, read, save},
     coverage::{Counters, hits},
-    execution::{Failed, check_seeds, run_other},
+    execution::{Failed, check_seeds, measured, replay_input},
     mutation::{Rng, mutated, pick},
     target::{Target, check_targets},
+    watchdog::{self, Watch},
 };
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(60);
@@ -54,17 +50,19 @@ pub(crate) struct Report {
 /// `corpus/NAME`; an input that fails goes to `artifacts/NAME`. The run passes if it had time
 /// for at least one mutation and nothing failed.
 pub(crate) fn fuzz(
+    watch: &mut Watch,
     root: &Path,
     target: &Target,
     time: Duration,
     seed: u64,
+    mut counters: Counters,
     mut progress: impl FnMut(Progress),
 ) -> io::Result<Report> {
-    let mut counters = Counters::new()?;
+    let now = watch.now;
     let edges = counters.edges();
     let seeds = (target.seeds)();
-    let stated =
-        check_seeds(target, &seeds).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let stated = check_seeds(watch, target, &seeds)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let corpus_dir = root.join("corpus").join(target.name);
     // Preserve the original stack order without loading every file up front.
     let mut disk = inputs(&corpus_dir)?.into_iter().rev();
@@ -81,11 +79,11 @@ pub(crate) fn fuzz(
     let mut seen = vec![0u8; edges];
     let mut made: BTreeMap<_, u64> = stated.iter().map(|&mark| (mark, 0)).collect();
     let reached = |seen: &[u8]| seen.iter().filter(|&&bits| bits != 0).count();
-    let start = Instant::now();
+    let start = now();
     let mut report = start;
     let mut runs = 0u64;
     let mut failure = None;
-    while failure.is_none() && start.elapsed() < time {
+    while failure.is_none() && now().duration_since(start) < time {
         let fresh = if let Some(entry) = disk.next() {
             let path = entry.path();
             let input = read(&path)?;
@@ -106,7 +104,7 @@ pub(crate) fn fuzz(
             let other = pick(&corpus, &mut rng);
             mutated(target, input, other, &mut rng)
         });
-        let result = counters.around(|| run_other(target, &stated, &input));
+        let result = measured(watch, &mut counters, target, &stated, &input)?;
         runs += 1;
         let (ran, counts) = match result {
             Ok(ran) => ran,
@@ -136,8 +134,8 @@ pub(crate) fn fuzz(
         } else if corpus.is_empty() {
             corpus.push(input);
         }
-        if report.elapsed() > REPORT_INTERVAL {
-            report = Instant::now();
+        if now().duration_since(report) > REPORT_INTERVAL {
+            report = now();
             progress(Progress {
                 runs,
                 inputs: corpus.len(),
@@ -153,7 +151,7 @@ pub(crate) fn fuzz(
             reached: reached(&seen),
         },
         edges,
-        took: start.elapsed(),
+        took: now().duration_since(start),
         made,
     })
 }
@@ -173,29 +171,46 @@ fn end(initial: usize, left: usize, runs: u64) -> End {
 /// no marks: what an object has to give is for a test of the crate that reads it.
 /// `milestones` lists each target followed by its required marks, sorted and
 /// separated by ` | `. Change the list only when the coverage goal changes.
-pub fn smoke(targets: &[Target], root: &Path, milestones: &str) -> io::Result<()> {
+/// The caller supplies the exact libtest name so the worker runs this test alone.
+pub fn smoke(test: &str, targets: &[Target], root: &Path, milestones: &str) -> io::Result<()> {
+    watchdog::supervise(root, &["--exact", test, "--nocapture"], None, |watch| {
+        // Libtest uses Debug for a returned error, escaping the diff's newlines.
+        replay(watch, targets, root, milestones).inspect_err(|error| eprintln!("{error}"))
+    })
+}
+
+fn replay(watch: &mut Watch, targets: &[Target], root: &Path, milestones: &str) -> io::Result<()> {
     check_targets(targets)?;
     let mut stated = BTreeMap::new();
     for target in targets {
-        let _other = stated.insert(target.name, check_seeds(target, &(target.seeds)())?);
+        let _other = stated.insert(target.name, check_seeds(watch, target, &(target.seeds)())?);
     }
     // Keep the declared vocabulary independent of both the run and the
     // seed expectations. Deleting a witness and its mark together must fail.
-    let mut declarations = milestones.lines();
-    for (name, marks) in &stated {
-        let actual = format!(
-            "{name} | {}",
-            marks.iter().copied().collect::<Vec<_>>().join(" | ")
-        );
-        let expected = declarations.next();
-        if expected != Some(&actual) {
-            return Err(io::Error::other(format!(
-                "milestones.txt declared {expected:?}, seeds witnessed {actual:?}"
-            )));
+    let witnessed = stated
+        .iter()
+        .map(|(name, marks)| {
+            format!(
+                "{name} | {}",
+                marks.iter().copied().collect::<Vec<_>>().join(" | ")
+            )
+        })
+        .collect::<Vec<_>>();
+    if !milestones.lines().eq(witnessed.iter().map(String::as_str)) {
+        let mut diff = String::from("milestones.txt (- declared, + witnessed)");
+        let mut actual = witnessed.iter().map(String::as_str).peekable();
+        for line in milestones.lines() {
+            while let Some(added) = actual.next_if(|next| *next < line) {
+                diff.push_str(&format!("\n+ {added}"));
+            }
+            if actual.next_if_eq(&line).is_none() {
+                diff.push_str(&format!("\n- {line}"));
+            }
         }
-    }
-    if let Some(extra) = declarations.next() {
-        return Err(io::Error::other(format!("missing target for {extra:?}")));
+        for line in actual {
+            diff.push_str(&format!("\n+ {line}"));
+        }
+        return Err(io::Error::other(diff));
     }
     for directory in inputs(&root.join("regressions"))? {
         if !directory.file_type()?.is_dir() {
@@ -214,7 +229,7 @@ pub fn smoke(targets: &[Target], root: &Path, milestones: &str) -> io::Result<()
             eprintln!("replaying {}", path.display());
             let input = read(&path)?;
             charge(&mut remaining, input.len(), &path)?;
-            let _ran = run_other(target, &stated[target.name], &input)
+            let _ran = replay_input(watch, target, &stated[target.name], &input)?
                 .map_err(|failed| io::Error::other(format!("{} {failed}", path.display())))?;
         }
     }
@@ -227,6 +242,55 @@ mod tests {
     use crate::target::Seed;
 
     #[test]
+    fn slow_seed_and_deadline_during_disk_replay() {
+        use std::{cell::Cell, time::Instant};
+        thread_local! { static NOW: Cell<Instant> = Cell::new(Instant::now()); }
+        let mut watch = Watch::default();
+        watch.now = || NOW.get();
+        let scratch = straumr_test_support::Scratch::new("timed-replay");
+        let root = scratch.path();
+        let target = Target {
+            name: "timed",
+            run: |bytes, marks| {
+                NOW.set(NOW.get() + Duration::from_secs(u64::from(bytes[0])));
+                marks.reached("read");
+            },
+            words: &[],
+            seeds: || vec![Seed::new("slow", [6], &["read"])],
+            mutate: None,
+        };
+        let run = |watch: &mut Watch, target: &Target| {
+            fuzz(
+                watch,
+                root,
+                target,
+                Duration::from_secs(1),
+                1,
+                Counters::empty(),
+                |_| {},
+            )
+        };
+        let error = run(&mut watch, &target).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("seed slow was too slow"));
+        let target = Target {
+            seeds: || vec![Seed::new("valid", [2], &["read"])],
+            ..target
+        };
+        save(&root.join("corpus/timed"), &[1]).unwrap();
+        let report = run(&mut watch, &target).unwrap();
+        assert_eq!(report.progress.runs, 1);
+        assert_eq!(report.took, Duration::from_secs(1));
+        assert!(matches!(
+            report.end,
+            End::Expired {
+                left: 2,
+                initial: 3
+            }
+        ));
+    }
+
+    #[test]
     fn expiry_during_replay_or_on_its_last_input() {
         for (left, runs) in [(3, 1), (0, 4)] {
             let end = end(4, left, runs);
@@ -237,6 +301,9 @@ mod tests {
 
     #[test]
     fn smoke_requires_a_target_and_unambiguous_names() {
+        let smoke = |targets: &[Target], root: &Path, milestones: &str| {
+            replay(&mut Watch::default(), targets, root, milestones)
+        };
         let target = Target {
             name: "one",
             run: |_, marks| marks.reached("read"),
@@ -248,6 +315,27 @@ mod tests {
         assert!(smoke(&[], root, "one | read").is_err());
         assert!(smoke(&[target], root, "one | read").is_ok());
         assert!(smoke(&[target], root, "one | read | gone").is_err());
+        let diff = smoke(
+            &[
+                target,
+                Target {
+                    name: "two",
+                    ..target
+                },
+            ],
+            root,
+            "old | mark\none | missed",
+        )
+        .unwrap_err()
+        .to_string();
+        for change in [
+            "- old | mark",
+            "- one | missed",
+            "+ one | read",
+            "+ two | read",
+        ] {
+            assert!(diff.lines().any(|line| line == change), "{diff}");
+        }
         for name in ["", ".", "../a", "a/b", "minimise", "replay", "--list"] {
             assert!(smoke(&[Target { name, ..target }], root, "one | read").is_err());
         }

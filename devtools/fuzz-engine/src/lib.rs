@@ -22,7 +22,7 @@
 //!
 //! `target` has what a package writes, `execution` runs one input and judges it, `coverage` counts,
 //! `mutation` makes new inputs, `corpus` keeps and prunes them, `run` puts these together, and `cli`
-//! talks. [`wire`] is a stream for targets that need one.
+//! talks. `watchdog` supervises each worker from a separate process. [`wire`] is a stream for targets that need one.
 
 mod cli;
 mod corpus;
@@ -31,6 +31,7 @@ mod execution;
 mod mutation;
 mod run;
 mod target;
+mod watchdog;
 pub mod wire;
 
 pub use cli::{MAX_SECONDS, main};

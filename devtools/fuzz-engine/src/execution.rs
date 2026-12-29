@@ -12,11 +12,12 @@ use std::{
 
 use straumr_base::panics::discard;
 
+use crate::coverage::Counters;
 use crate::target::{Marks, Seed, Target};
+use crate::watchdog::Watch;
 
 /// A target taking longer than this fails the run when it returns. This
-/// measures the call itself. It cannot interrupt a stalled target. A watchdog
-/// in this process would also race the compiler's coverage counters.
+/// measures the call itself. The supervisor also stops a stalled worker.
 pub const INPUT_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq)]
@@ -52,11 +53,11 @@ pub(crate) struct Ran {
 }
 
 /// The time is that of the target alone.
-fn execute(target: &Target, input: &[u8]) -> Result<Ran, Failed> {
+fn execute(target: &Target, input: &[u8], now: fn() -> Instant) -> Result<Ran, Failed> {
     let mut marks = Marks::default();
-    let start = Instant::now();
+    let start = now();
     let result = catch_unwind(AssertUnwindSafe(|| (target.run)(input, &mut marks)));
-    let took = start.elapsed();
+    let took = now().duration_since(start);
     let why = match result {
         Err(panic) => {
             discard(panic);
@@ -74,12 +75,13 @@ fn execute(target: &Target, input: &[u8]) -> Result<Ran, Failed> {
 }
 
 /// Runs an input that is not a seed. Every mark of the target is one that a seed states.
-pub(crate) fn run_other(
+fn run_other(
+    now: fn() -> Instant,
     target: &Target,
     stated: &BTreeSet<&'static str>,
     input: &[u8],
 ) -> Result<Ran, Failed> {
-    let ran = execute(target, input)?;
+    let ran = execute(target, input, now)?;
     match ran.marks.difference(stated).next() {
         Some(mark) => Err(Failed {
             why: Failure::Unstated(mark),
@@ -89,14 +91,49 @@ pub(crate) fn run_other(
     }
 }
 
+/// Keep the checkpoint outside the coverage window in both the timed run
+/// and minimisation. A checkpoint I/O error is distinct from a target failure.
+pub(crate) fn measured<'a>(
+    watch: &mut Watch,
+    counters: &'a mut Counters,
+    target: &Target,
+    stated: &BTreeSet<&'static str>,
+    input: &[u8],
+) -> io::Result<Result<(Ran, &'a [u8]), Failed>> {
+    let now = watch.now;
+    watch.input(target, false, input, || {
+        counters.around(|| run_other(now, target, stated, input))
+    })
+}
+
+pub(crate) fn replay_input(
+    watch: &mut Watch,
+    target: &Target,
+    stated: &BTreeSet<&'static str>,
+    input: &[u8],
+) -> io::Result<Result<Ran, Failed>> {
+    let now = watch.now;
+    watch.input(target, false, input, || {
+        run_other(now, target, stated, input)
+    })
+}
+
 /// Runs every seed of `target`, which has to reach what it states, and returns all the marks
 /// that they state together. Each is named before it runs, for one that ends the process.
-pub(crate) fn check_seeds(target: &Target, seeds: &[Seed]) -> io::Result<BTreeSet<&'static str>> {
+pub(crate) fn check_seeds(
+    watch: &mut Watch,
+    target: &Target,
+    seeds: &[Seed],
+) -> io::Result<BTreeSet<&'static str>> {
+    let now = watch.now;
     let mut stated = BTreeSet::new();
     for seed in seeds {
         eprintln!("{}: seed {}", target.name, seed.name);
         let expected: BTreeSet<_> = seed.reaches.iter().copied().collect();
-        let reached = execute(target, &seed.input)
+        let reached = watch
+            .input(target, true, &seed.input, || {
+                execute(target, &seed.input, now)
+            })?
             .map_err(|failed| {
                 io::Error::other(format!("{}: seed {} {failed}", target.name, seed.name))
             })?
@@ -152,13 +189,17 @@ mod tests {
     #[test]
     fn whatever_becomes_of_an_input_is_a_failure_with_a_name() {
         let stated = BTreeSet::from(["read"]);
-        let why = |input| run_other(&TARGET, &stated, &[input]).map_err(|failed| failed.why);
+        let why = |input| {
+            run_other(Instant::now, &TARGET, &stated, &[input]).map_err(|failed| failed.why)
+        };
         assert_eq!(why(0).unwrap_err(), Failure::Panicked);
         assert_eq!(why(1).unwrap_err(), Failure::Panicked);
         assert_eq!(why(2).unwrap_err(), Failure::Unstated("other"));
         assert_eq!(why(3).unwrap().marks, stated);
         let seeds = [Seed::new("bad", [0], &["read"])];
-        let error = check_seeds(&TARGET, &seeds).unwrap_err().to_string();
+        let error = check_seeds(&mut Watch::default(), &TARGET, &seeds)
+            .unwrap_err()
+            .to_string();
         assert!(error.starts_with("t: seed bad panicked ("), "{error}");
     }
 
@@ -184,7 +225,7 @@ mod tests {
         }
         let check = |seeds| {
             let target = target(seeds);
-            check_seeds(&target, &seeds()).map_err(|error| error.to_string())
+            check_seeds(&mut Watch::default(), &target, &seeds()).map_err(|error| error.to_string())
         };
         let good = check(|| {
             vec![

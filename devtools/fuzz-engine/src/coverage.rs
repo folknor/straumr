@@ -96,6 +96,14 @@ pub(crate) struct Counters {
 }
 
 impl Counters {
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        Self {
+            modules: vec![],
+            copy: vec![],
+        }
+    }
+
     pub(crate) fn new() -> std::io::Result<Self> {
         let modules = MODULES
             .lock()

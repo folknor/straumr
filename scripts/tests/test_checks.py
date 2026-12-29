@@ -1,10 +1,9 @@
 """Exercise script rejection paths without invoking Cargo or killing real processes."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 from pathlib import Path
 import re
-import runpy
 import subprocess
 import sys
 import tempfile
@@ -556,26 +555,45 @@ class Checks(unittest.TestCase):
             child.wait.assert_called_with(timeout=runner.CLEANUP)
 
     def test_fuzz_short_validates_before_launch(self):
-        short = runpy.run_path(str(fuzz.ROOT / "devtools/fuzz/short.py"))["main"]
-        with patch.object(subprocess, "run", return_value=Mock(returncode=0)) as launch:
+        with patch.object(subprocess, "run") as launch, patch.object(fuzz, "fuzz", return_value=("passed", "ok")) as timed, \
+                redirect_stderr(StringIO()), redirect_stdout(StringIO()):
             for args in [["replay"], ["replay", "x"], ["replay", "x", "file", "extra"],
-                         ["x", "0"], ["x", "1", "-1"], ["x", "10", "7", "extra"]]:
+                         ["short", "x", "--seconds", "0"], ["short", "x", "--seed", "-1"],
+                         ["short", "x", "extra"], ["run"], ["status"], ["run", "--all", "x"], ["short", "--all"]]:
                 with self.assertRaises(SystemExit):
-                    short(args)
+                    fuzz.main(["ws", *args])
             launch.assert_not_called()
-            self.assertEqual(short(["x", "120", "0"]), 0)
-            self.assertEqual(launch.call_args.args[0][-3:], ["x", "20", "0"])
+            timed.assert_not_called()
+            self.assertEqual(fuzz.main(["ws", "short", "x", "--seconds", "120", "--seed", "0"]), 0)
+            folder = fuzz.ROOT / "devtools/fuzz-ws"
+            timed.assert_called_once_with(["brokkr", "run", "--debug", "straumr-ws-fuzz", "--", "x", "20", "0"], "x", folder)
+            fuzz.main(["general", "replay", "x", "file"])
+            launch.assert_called_once_with(["brokkr", "run", "--debug", "straumr-fuzz", "--", "replay", "x", str(Path("file").resolve())],
+                                           cwd=fuzz.ROOT / "devtools/fuzz")
+            fuzz.main(["ws", "minimise", "x"])
+            self.assertEqual(launch.call_args.args[0], ["brokkr", "run", "straumr-ws-fuzz", "--", "minimise", "x"])
 
     def test_fuzz_uncertain_failure_blocks_reuse(self):
-        passed = dict(package="p", target="x", seconds="60", commit="a", uncommitted="no", result="passed")
+        passed = dict(ended="now", package="p", target="x", seconds="60", commit="a", uncommitted="no", result="passed")
         for result in ("failed", "no result"):
             failed = dict(passed, uncommitted="unknown", result=result, seconds="1")
             with patch.object(fuzz, "same", return_value=True):
                 def eligible(history):
-                    return fuzz.passed_before("p", "x", 10, [], ("a", False), history)
-                self.assertIsNone(eligible([failed, passed]))
-                self.assertEqual(eligible([passed, failed, passed]), passed)
-                self.assertIsNone(eligible([dict(passed, seconds="1"), failed, passed]))
+                    return fuzz.reuse(10, [], ("a", False), history)[0]
+                self.assertFalse(eligible([failed, passed]))
+                self.assertTrue(eligible([passed, failed, passed]))
+                self.assertFalse(eligible([dict(passed, seconds="1"), failed, passed]))
+
+            with patch.object(fuzz, "same", side_effect=[None, True]):
+                skip, reason = fuzz.reuse(10, [], ("a", False), [dict(failed, uncommitted="no"), passed])
+                self.assertFalse(skip)
+                self.assertIn("uncertain sources", reason)
+
+    def test_fuzz_inventory_rejects_drift(self):
+        for output in ["target:x", "max-seconds:119\ntarget:x", "max-seconds:120\nmax-seconds:119\ntarget:x",
+                       "max-seconds:120\ntarget:x\ntarget:x", "max-seconds:120\ntarget:../x", "max-seconds:120"]:
+            with self.assertRaises(SystemExit):
+                fuzz.inventory("app", output)
 
     def test_fuzz_sources(self):
         for directory, inside, outside in [
@@ -642,10 +660,10 @@ class Checks(unittest.TestCase):
             root = Path(name)
             files = {
                 "Cargo.toml": '[workspace.dependencies]\nparser = { package = "original", path = "parser" }\nlate = { path = "late" }\n',
-                "target/Cargo.toml": "[dependencies]\nparser.workspace = true\n",
+                "devtools/fuzz/Cargo.toml": "[package]\nname = 'app'\n[dependencies]\nparser.workspace = true\n",
                 "parser/Cargo.toml": "", "parser/lib.rs": "one", "other.rs": "one",
                 "late/Cargo.toml": "", "late/lib.rs": "one", fuzz.RULES_FILE: f"{fuzz.RULES}\n",
-                fuzz.LOG: "| Ended | Package | Target | Seconds | Commit | Uncommitted | Result | Notes |\n|---|---|---|---|---|---|---|---|\n", ".gitignore": "/target/corpus\n",
+                fuzz.LOG: "| Ended | Package | Target | Seconds | Commit | Uncommitted | Result | Notes |\n|---|---|---|---|---|---|---|---|\n", ".gitignore": "/devtools/fuzz/corpus\n",
             }
             for path, content in files.items():
                 (root / path).parent.mkdir(parents=True, exist_ok=True)
@@ -663,12 +681,12 @@ class Checks(unittest.TestCase):
                 def spawn(command, **_):
                     self.assertEqual(command[:5], ["brokkr", "run", "app", "--", "x"])
                     meanwhile()
-                    return Mock(stdout=[says + "\n"], wait=Mock(return_value=status))
+                    return Mock(stdout=StringIO(says + "\n"), wait=Mock(return_value=status))
                 popen = subprocess.Popen
                 # git is started by the same class.
                 with patch.object(fuzz, "targets", return_value=["x"]), patch.object(subprocess, "Popen", side_effect=lambda command, **options:
                                   (spawn if command[0] == "brokkr" else popen)(command, **options)):
-                    code = fuzz.main(["run_all.py", *args], "app", root / "target")
+                    code = fuzz.main(["general", "run", *args])
                 new = list(fuzz.entries())
                 if len(new) == before:
                     self.assertEqual(code, 0)
@@ -679,77 +697,87 @@ class Checks(unittest.TestCase):
             fuzz.git("init", "--quiet")
             commit()
             crash = f"@fuzz-v1\tx\t7\tfailed\tafter 3 runs, the last a | b, input in {root}{fuzz.os.sep}artifacts"
-            self.assertEqual(run("10", "-", "x", says=crash, status=1),
+            self.assertEqual(run("x", "--seconds", "10", says=crash, status=1),
                              ("no", "failed", "seed=7 failed after 3 runs, the last a / b, input in artifacts"))
-            self.assertEqual(run("10", "-", "x", says="error", status=101), ("no", "no result", "missing record, exit status 101"))
+            self.assertEqual(run("x", "--seconds", "10", says="error", status=101), ("no", "no result", "missing record, exit status 101"))
             # A pass that nothing says is none either.
-            self.assertEqual(run("10", "-", "x", says="x: passed", status=0), ("no", "no result", "missing record, exit status 0"))
-            self.assertEqual(run("10", "-", "x", says="@fuzz-v1\tx\t7\tpassed\t5 runs", status=1),
+            self.assertEqual(run("x", "--seconds", "10", says="x: passed", status=0), ("no", "no result", "missing record, exit status 0"))
+            self.assertEqual(run("x", "--seconds", "10", says="@fuzz-v1\tx\t7\tpassed\t5 runs", status=1),
                              ("no", "no result", "inconsistent passed record, exit status 1"))
-            self.assertEqual(run("10", "-", "x"), ("no", "passed", "seed=7 passed 5 runs"))
-            self.assertIsNone(run("10", "-", "x"))
-            self.assertIsNone(run("9", "4", "x"))
-            for args in [("0",), ("-1",), ("121",), ("10", "bad"), ("10", str(2**64)),
-                         ("10", "-", "x", "unknown")]:
+            self.assertEqual(run("x", "--seconds", "10"), ("no", "passed", "seed=7 passed 5 runs"))
+            self.assertIsNone(run("x", "--seconds", "10"))
+            self.assertIsNone(run("x", "--seconds", "9", "--seed", "4"))
+            with patch.object(fuzz, "targets", return_value=["x"]), patch.object(fuzz, "logged") as logged:
+                self.assertEqual(fuzz.main(["general", "status", "--all"]), 0)
+                self.assertEqual(fuzz.main(["general", "history", "x"]), 0)
+                logged.assert_not_called()
+                self.assertIn("latest: passed", printed.getvalue())
+                self.assertIn("seed=7 failed", printed.getvalue())
+            with patch.object(fuzz, "targets", return_value=["x", "y", "z", "w"]), \
+                    patch.object(fuzz, "logged", side_effect=[("passed", ""), ("failed", ""), ("no result", "")]):
+                self.assertEqual(fuzz.main(["general", "run", "--all"]), 1)
+                self.assertIn("1 passed, 1 skipped, 1 failed, 1 no result", printed.getvalue())
+            for args in [("x", "--seconds", n) for n in ("0", "-1", "121")] + [
+                    ("x", "--seed", "bad"), ("x", "--seed", str(2**64)), ("x", "unknown")]:
                 with self.assertRaises(SystemExit):
                     run(*args)
             for record, reason in [(crash, "failed"), ("", "missing record"),
                                    ("@fuzz-v1\tx\t7\texpired\t0 left", "expired"),
                                    (crash + "\n" + crash, "repeated record")]:
-                self.assertIn(reason, run("--again", "1", "-", "x", says=record, status=1)[2])
-                self.assertEqual(run("10", "-", "x")[1], "passed")
-                self.assertIsNone(run("10", "-", "x"))
-            self.assertIn("x: skipped. It passed 10 s at ", printed.getvalue())
-            self.assertEqual(run("--again", "10", "-", "x")[1], "passed")
-            self.assertEqual(run("11", "-", "x")[1], "passed")
+                self.assertIn(reason, run("x", "--seconds", "1", "--again", says=record, status=1)[2])
+                self.assertEqual(run("x", "--seconds", "10")[1], "passed")
+                self.assertIsNone(run("x", "--seconds", "10"))
+            self.assertIn("x: skip (equivalent sources, reusable pass: passed 10 s at ", printed.getvalue())
+            self.assertEqual(run("x", "--seconds", "10", "--again")[1], "passed")
+            self.assertEqual(run("x", "--seconds", "11")[1], "passed")
 
             # Neither the log, nor what is ignored, nor what the target does without.
-            (root / "target/corpus").write_text("input", encoding="utf-8")
+            (root / "devtools/fuzz/corpus").write_text("input", encoding="utf-8")
             (root / "other.rs").write_text("two", encoding="utf-8")
             commit()
-            self.assertIsNone(run("11", "-", "x"))
+            self.assertIsNone(run("x", "--seconds", "11"))
 
             # A run of uncommitted code is logged, and no reason to skip before or after the commit.
             for path in ("parser/lib.rs", "parser/new.rs", "Cargo.lock"):
                 (root / path).write_text("two", encoding="utf-8")
                 with self.subTest(path=path):
-                    self.assertEqual(run("10", "-", "x")[0], "yes")
-                    self.assertEqual(run("10", "-", "x")[0], "yes")
+                    self.assertEqual(run("x", "--seconds", "10")[0], "yes")
+                    self.assertEqual(run("x", "--seconds", "10")[0], "yes")
                     commit()
-                    self.assertEqual(run("10", "-", "x")[0], "no")
-                    self.assertIsNone(run("10", "-", "x"))
+                    self.assertEqual(run("x", "--seconds", "10")[0], "no")
+                    self.assertIsNone(run("x", "--seconds", "10"))
 
             # What changes while a run waits for the lock may be in the build or not.
             def change():
                 (root / "parser/lib.rs").write_text("three", encoding="utf-8")
-            self.assertEqual(run("20", "-", "x", meanwhile=change)[0], "unknown")
-            self.assertEqual(run("20", "-", "x", meanwhile=commit)[0], "unknown")
+            self.assertEqual(run("x", "--seconds", "20", meanwhile=change)[0], "unknown")
+            self.assertEqual(run("x", "--seconds", "20", meanwhile=commit)[0], "unknown")
 
             def change_and_commit():
                 (root / "parser/lib.rs").write_text("six", encoding="utf-8")
                 commit()
-            self.assertEqual(run("20", "-", "x", meanwhile=change_and_commit)[0], "unknown")
-            self.assertEqual(run("20", "-", "x")[0], "no")
-            self.assertIsNone(run("20", "-", "x"))
+            self.assertEqual(run("x", "--seconds", "20", meanwhile=change_and_commit)[0], "unknown")
+            self.assertEqual(run("x", "--seconds", "20")[0], "no")
+            self.assertIsNone(run("x", "--seconds", "20"))
 
             # A commit that this clone does not have proves nothing.
             log = root / fuzz.LOG
             last = fuzz.git("rev-parse", "--short=12", "HEAD").stdout.strip()
             log.write_text(log.read_text(encoding="utf-8").replace(last, "0123456789ab"), encoding="utf-8")
-            self.assertEqual(run("20", "-", "x")[1], "passed")
+            self.assertEqual(run("x", "--seconds", "20")[1], "passed")
 
             # The number of the rules is a source like any other, committed or not.
             rules = root / fuzz.RULES_FILE
             before = len(list(fuzz.entries()))
             rules.write_text(f"{fuzz.RULES + 1}\n", encoding="utf-8")
             with patch.object(fuzz, "RULES", fuzz.RULES + 1):
-                self.assertEqual(run("20", "-", "x")[0], "yes")
+                self.assertEqual(run("x", "--seconds", "20")[0], "yes")
                 commit()
-                self.assertEqual(run("20", "-", "x")[0], "no")
-                self.assertIsNone(run("20", "-", "x"))
+                self.assertEqual(run("x", "--seconds", "20")[0], "no")
+                self.assertIsNone(run("x", "--seconds", "20"))
             # A runner that was loaded before neither skips by the pass of the new one nor adds one.
             with self.assertRaisesRegex(SystemExit, "start it again"):
-                run("20", "-", "x")
+                run("x", "--seconds", "20")
             self.assertEqual(len(list(fuzz.entries())), before + 2)
             rules.write_text(f"{fuzz.RULES}\n", encoding="utf-8")
             commit()
@@ -757,29 +785,29 @@ class Checks(unittest.TestCase):
             def raise_rules():
                 rules.write_text(f"{fuzz.RULES + 1}\n", encoding="utf-8")
                 commit()
-            self.assertEqual(run("--again", "20", "-", "x", meanwhile=raise_rules)[0], "unknown")
+            self.assertEqual(run("x", "--seconds", "20", "--again", meanwhile=raise_rules)[0], "unknown")
             rules.write_text(f"{fuzz.RULES}\n", encoding="utf-8")
             commit()
 
             # A commit that brings a dependency while the sources are being listed.
             def sources(directory, list_them=fuzz.sources):
                 found = list_them(directory)
-                with (root / "target/Cargo.toml").open("a", encoding="utf-8") as file:
+                with (root / "devtools/fuzz/Cargo.toml").open("a", encoding="utf-8") as file:
                     file.write("late.workspace = true\n")
                 commit()
                 (root / "late/lib.rs").write_text("two", encoding="utf-8")
                 patched.side_effect = list_them
                 return found
             with patch.object(fuzz, "sources", side_effect=sources) as patched:
-                self.assertEqual(run("30", "-", "x")[0], "yes")
+                self.assertEqual(run("x", "--seconds", "30")[0], "yes")
 
             with self.assertRaises(KeyboardInterrupt):
-                run("--again", "20", "-", "x", meanwhile=Mock(side_effect=KeyboardInterrupt))
+                run("x", "--seconds", "20", "--again", meanwhile=Mock(side_effect=KeyboardInterrupt))
             self.assertEqual(next(fuzz.entries())["notes"], "stopped")
             with log.open("a", encoding="utf-8") as file:
                 file.write("| incomplete |\n")
             with self.assertRaisesRegex(SystemExit, "malformed row"):
-                run("--again", "10", "-", "x")
+                run("x", "--seconds", "10", "--again")
 
 
 if __name__ == "__main__":

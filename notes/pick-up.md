@@ -45,8 +45,8 @@ The earlier handoff listed c276dd9 (documentation of straumr-http-core), c6ab1ad
   - `ws-messages --transport memory --driver tokio,tokio-split --keepalive off,armed` and `ws-messages --content ping
     --size 8 --driver tokio,tokio-split`, around fe10543.
   - `tls-connect --side client --verifier blocking --abandoned 64 --concurrent 16 --count 2000`, around 344a6fb.
-- Before release run `python3 run_all.py 10` once in `devtools/fuzz` and once in `devtools/fuzz-ws`. The runner rules
-  changed from 1 to 2, so every target needs a new pass. Both packages now carry a `milestones.txt`. Gate replay is
+- Before release follow `reference/releasing.md` for both fuzz packages. The runner rules
+  changed to 3, so every target needs a new pass. Both packages now carry a `milestones.txt`. Gate replay is
   separate from timed fuzzing. See `reference/fuzzes.md` for the record and `AGENTS.md` for when to start a run.
 - Keep `ws-idle` version 3 results separate from older ones. The idle sample and broadcast timing changed.
 - Nothing has run against OpenSSH 10.7. What a6c69218 says of it is from its source, and it was tested with 10.6p2. On the first
@@ -62,11 +62,11 @@ The earlier handoff listed c276dd9 (documentation of straumr-http-core), c6ab1ad
 ## The queue
 
 - Look at both 29 December sections of `todo.md` for owner decisions, including the TCP keepalive default on OpenBSD,
-  Haiku and Vita and whether to supervise fuzz inputs from another process.
+  Haiku and Vita.
 - `bz ls` includes the sweep review (#212), a per-reply server write timeout (#213) and pre-test script locking (#211).
   The platform and release tickets are still there too.
-- The remaining findings are in `performance.md`, `structural.md`, `hygiene-shared.md`, `hygiene-tooling.md` and
-  `tooling.md`. Compare them with the code before starting. In particular, check the fuzz coverage reports against
+- The remaining findings are in `performance.md`, `structural.md`, `hygiene-shared.md` and `hygiene-tooling.md`.
+  Compare them with the code before starting. In particular, check the fuzz coverage reports against
   the new milestones and replay checks.
 
 ## How the loop runs

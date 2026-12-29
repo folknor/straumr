@@ -63,7 +63,7 @@ So do not be timid:
 | `crates/straumr-test-tls` | Unpublished certificates of loopback servers, for the tests of the crates above straumr-tls |
 | `crates/straumr-test-wait` | Unpublished: how a test waits, with the one patience, guards against hanging, wakes and Tokio time that stands still. It depends on no other crate here, so the tests of all of them can use it |
 | `crates/straumr-time` | What a timeout means: `Duration::MAX` is off, and how far ahead a driver arms. Also the TCP keepalive of dialled and accepted sockets |
-| `devtools/` | Unpublished workspace members for working on the crates: the fuzzers `fuzz` and `fuzz-ws`, each run from its own directory with `run_all.py`, their engine and their runner beside them, and `bench`, the instruments behind the script benches (`brokkr bench`; `brokkr.d/benches.toml` says how they measure) |
+| `devtools/` | Unpublished workspace members for working on the crates: the fuzzers `fuzz` and `fuzz-ws`, run from the root with `devtools/fuzz-runner/fuzz_runner.py`, their engine and their runner beside them, and `bench`, the instruments behind the script benches (`brokkr bench`; `brokkr.d/benches.toml` says how they measure) |
 | `docs/`, `reference/`, `notes/` | see Document folders below |
 | `research/` | upstream sources to read and copy from, and research notes; gitignored, never edit the sources. Written from reading, not running: leads, not facts |
 
@@ -134,7 +134,7 @@ line, what was changed. Upstream license texts go in the crate's `LICENSES/`.
 - Agents do not start timed fuzz runs on their own. Those are done before a release,
   as `reference/releasing.md` asks, or when the user asks for one. If you change a
   parser or a fuzz target, rely on the gate, which replays the seeds and the saved
-  inputs, and leave the `run_all.py` command in your report. Many short runs in a
+  inputs, and leave the `devtools/fuzz-runner/fuzz_runner.py` command in your report. Many short runs in a
   row count as one long one. `reference/fuzzes.md` is the log of all runs.
 - Commit only your own paths, named explicitly. Include `Cargo.lock` when it
   changed. End commit messages with `Coded by an LLM.`

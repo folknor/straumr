@@ -9,8 +9,9 @@ use std::{
 
 use crate::{
     coverage::{Counters, hits},
-    execution::{check_seeds, run_other},
+    execution::{check_seeds, measured},
     target::Target,
+    watchdog::Watch,
 };
 
 // Stored regressions may deliberately exceed the mutation limit. Bound the
@@ -149,9 +150,9 @@ pub(crate) struct Minimised {
 }
 
 /// Prunes the corpus of `target`. All files are run before the first is removed.
-pub(crate) fn minimise(root: &Path, target: &Target) -> io::Result<Minimised> {
+pub(crate) fn minimise(watch: &mut Watch, root: &Path, target: &Target) -> io::Result<Minimised> {
     let mut counters = Counters::new()?;
-    let stated = check_seeds(target, &(target.seeds)())?;
+    let stated = check_seeds(watch, target, &(target.seeds)())?;
     let files = inputs(&root.join("corpus").join(target.name))?;
     let mut features = Vec::new();
     let mut remaining = BYTE_LIMIT;
@@ -159,8 +160,7 @@ pub(crate) fn minimise(root: &Path, target: &Target) -> io::Result<Minimised> {
         let path = file.path();
         let input = read(&path)?;
         charge(&mut remaining, input.len(), &path)?;
-        let (_, counts) = counters
-            .around(|| run_other(target, &stated, &input))
+        let (_, counts) = measured(watch, &mut counters, target, &stated, &input)?
             .map_err(|failed| io::Error::other(format!("{path:?} {failed}")))?;
         let mut seen = Vec::new();
         let capacity = remaining / size_of::<(usize, u8)>();

@@ -81,6 +81,7 @@ fn main() -> std::io::Result<()> {
 #[test]
 fn seeds_and_regressions() -> std::io::Result<()> {
     straumr_fuzz_engine::smoke(
+        "seeds_and_regressions",
         &targets(),
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
         include_str!("../milestones.txt"),
