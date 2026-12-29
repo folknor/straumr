@@ -244,6 +244,7 @@ struct Arrivals<P> {
     new: Vec<Waiting<P>>,
     /// Whether the thread is there that takes them. It stays.
     attended: bool,
+    starting: bool,
 }
 
 #[derive(Default)]
@@ -273,6 +274,7 @@ impl<P> Desk<P> {
             arrivals: ArrivalsLock::new(Arrivals {
                 new: Vec::new(),
                 attended: false,
+                starting: false,
             }),
             arrival: Signal::new(),
             mail: MailLock::new(Mail {
@@ -285,19 +287,36 @@ impl<P> Desk<P> {
 }
 
 impl<P: Process + Send + 'static> Desk<P> {
-    /// `spawn` runs under the lock, so that of many who come at once only one starts a thread.
+    /// Only the caller that claimed startup spawns, with no locks held.
     /// It must not tell anybody of a refusal.
     fn start(
         &'static self,
         spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut arrivals = self.arrivals.lock();
-        if !arrivals.attended {
-            spawn(Box::new(|| {
-                self.attend();
-            }))?;
-            arrivals.attended = true;
+        while arrivals.starting {
+            arrivals = self.arrival.wait(arrivals);
         }
+        if arrivals.attended {
+            return Ok(());
+        }
+        arrivals.starting = true;
+        drop(arrivals);
+        struct Starting<P>(&'static Desk<P>, bool)
+        where
+            P: 'static;
+        impl<P> Drop for Starting<P> {
+            fn drop(&mut self) {
+                let mut arrivals = self.0.arrivals.lock();
+                arrivals.starting = false;
+                arrivals.attended = self.1;
+                drop(arrivals);
+                self.0.arrival.notify_all();
+            }
+        }
+        let mut claim = Starting(self, false);
+        spawn(Box::new(|| self.attend()))?;
+        claim.1 = true;
         Ok(())
     }
 
@@ -364,7 +383,17 @@ impl<P: Process + Send + 'static> Desk<P> {
     /// Wait for all that come, for good.
     fn attend(&'static self) -> ! {
         let mut waiting = Vec::new();
-        let mut next: Option<Instant> = None;
+        loop {
+            // Keep ownership outside the supervised loop. A panic leaves the
+            // current child in the vector and the next pass looks immediately.
+            contain(|| self.serve(&mut waiting));
+            // Avoid spinning on a persistent system failure.
+            std::thread::sleep(self.policy.ceiling);
+        }
+    }
+
+    fn serve(&'static self, waiting: &mut Vec<Waiting<P>>) {
+        let mut next = (!waiting.is_empty()).then(|| (self.now)());
         loop {
             let mut arrivals = self.arrivals.lock();
             // Under the lock from the look to the wait: no arrival falls between the two.
@@ -384,7 +413,7 @@ impl<P: Process + Send + 'static> Desk<P> {
             waiting.append(&mut arrivals.new);
             drop(arrivals);
             // real-time: the process knows no other.
-            next = self.turn(&mut waiting, self.now, |run| {
+            next = self.turn(waiting, self.now, |run| {
                 REPORTER.spawn_untold(run).map(drop)
             });
         }
@@ -419,17 +448,22 @@ impl<P: Process + Send + 'static> Desk<P> {
         }
         let due = mail.again.is_none_or(|again| again <= now);
         if due && !mail.telling && !mail.untold.is_empty() {
-            match spawn(Box::new(|| self.tell())) {
-                Ok(()) => {
-                    mail.telling = true;
-                    mail.again = None;
-                }
-                Err(error) => {
-                    // The reaper must never call the observer, even for this refusal.
-                    mail.push(REPORTER.refusal(&error), self.policy.capacity);
-                    mail.again = Some(now + self.policy.reporter_retry);
-                }
-            }
+            // Reserve before unlocking. The reporter may already have drained
+            // the queue and released this reservation when spawn returns.
+            mail.telling = true;
+            mail.again = None;
+            drop(mail);
+            let mut result = None;
+            contain(|| result = Some(spawn(Box::new(|| self.tell()))));
+            let error = match result {
+                Some(Ok(())) => return None,
+                Some(Err(e)) => e,
+                None => io::ErrorKind::Other.into(),
+            };
+            mail = self.mail.lock();
+            mail.telling = false;
+            mail.push(REPORTER.refusal(&error), self.policy.capacity);
+            mail.again = Some(now + self.policy.reporter_retry);
         }
         mail.again
     }
@@ -693,12 +727,17 @@ mod tests {
     #[test]
     fn of_all_who_ask_one_starts_the_thread_and_a_refusal_is_for_now() {
         static DESK: Desk<Stuck> = Desk::new(PRODUCTION);
-        let error = DESK.start(|_| Err(refused())).unwrap_err();
+        let error = DESK
+            .start(|_| {
+                assert!(DESK.arrivals.try_lock().is_some());
+                Err(refused())
+            })
+            .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         const ALL: usize = 8;
         let [come, started] = [const { AtomicUsize::new(0) }; 2];
         let go_on = AtomicBool::new(false);
-        let locked = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             for _ in 0..ALL {
                 scope.spawn(|| {
                     come.fetch_add(1, SeqCst);
@@ -713,13 +752,39 @@ mod tests {
             eventually("all of them, and one that starts", || {
                 come.load(SeqCst) == ALL && started.load(SeqCst) > 0
             });
-            // So nobody else can be past the question while that one is at it.
-            let locked = DESK.arrivals.try_lock().is_none();
+            assert!(DESK.arrivals.lock().starting);
             go_on.store(true, SeqCst);
-            locked
         });
-        assert!(locked);
         assert_eq!(started.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn a_failed_turn_keeps_ownership_for_the_next_pass() {
+        static DESK: Desk<Script> = Desk::new(PRODUCTION);
+        let now = Instant::now();
+        let mut all = vec![waiting(&[ENDED], HELPER, now)];
+        contain(|| {
+            DESK.turn(&mut all, || panic!("turn"), |_| unreachable!());
+        });
+        assert_eq!(all.len(), 1);
+        assert_eq!(DESK.turn(&mut all, || now, |_| unreachable!()), None);
+        assert!(all.is_empty());
+    }
+
+    #[test]
+    fn a_reporter_can_finish_before_spawn_returns() {
+        static DESK: Desk<Script> = Desk::new(PRODUCTION);
+        let event = Event::EntropyUnavailable;
+        let (next, events) = crate::gather(|| {
+            DESK.post(vec![event], Instant::now(), |run| {
+                assert!(DESK.mail.try_lock().is_some());
+                run();
+                Ok(())
+            })
+        });
+        assert_eq!(next, None);
+        assert_eq!(events, [event]);
+        assert!(!DESK.mail.lock().telling);
     }
 
     #[test]

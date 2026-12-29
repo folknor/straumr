@@ -220,18 +220,6 @@ Bundle state and signal in a waitable object with a mutation API that releases t
 
 # Threads and processes
 
-## WAIT-044 - The reaper's threads are started with a lock held
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Thread creation runs under two independent ranked locks.** `Desk::start` holds arrivals across spawn, delaying concurrent handovers. `post` holds mail across spawn on the reaper thread. The lock checker permits these calls because they bypass reporting. Use an explicit starting state, release before spawn and publish success or retry under the lock. Preserve the guarantee that callers have a reaper before launching children. Test with a gated spawn callback that checks lock availability, including refusal and a worker that finishes before spawn returns.
-
-## WAIT-045 - A worker of the reaper that has ended counts as running
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Started is treated as alive forever.** `attended` is set once, and `telling` is cleared only on normal empty-queue exit. Both handles are detached. D/thread.rs catches unwinds into a result that nobody joins. An unexpected worker exit can leave future arrivals or mail unserved. The module separately documents fork without exec as unsupported. Keep pending work recoverable by a supervisor and make exit clear a generation-specific registration or signal permanent failure. Test injected worker exits and restart with pending work. A panic hook alone does not repair state.
-
 ## WAIT-046 - What an error of a wait means depends on when it comes
 
 *Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
