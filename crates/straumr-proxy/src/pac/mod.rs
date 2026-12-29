@@ -39,53 +39,122 @@ pub(crate) enum Pac {
 /// is left or when passing over them would make it start with a direct route.
 /// Only the first 32 usable routes share the connection budget.
 pub fn parse_pac_result(text: &str) -> Result<Vec<Route>> {
-    if text.trim().is_empty() {
-        return Ok(vec![Route::Direct]);
-    }
-    let entries = text.split(';').map(str::trim).filter(|e| !e.is_empty());
-    collect(entries.map(parse_entry))
+    decode_pac_result(text).map(PacAnswer::into_routes)
 }
-/// None stands for an entry that cannot be used.
-pub(crate) fn collect(entries: impl IntoIterator<Item = Option<Route>>) -> Result<Vec<Route>> {
+
+/// A rejected entry without the script's text or endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacRejection {
+    Unsupported,
+    Endpoint,
+    Port,
+}
+
+/// A successful answer always has routes. Counts and zero-based positions
+/// cover the inspected prefix only. One lookahead determines truncation.
+#[derive(Debug)]
+pub struct PacAnswer {
+    routes: Vec<Route>,
+    pub skipped: usize,
+    pub first_rejected: Option<(usize, PacRejection)>,
+    pub truncated: bool,
+}
+impl PacAnswer {
+    pub fn routes(&self) -> &[Route] {
+        &self.routes
+    }
+    pub fn into_routes(self) -> Vec<Route> {
+        self.routes
+    }
+}
+
+pub fn decode_pac_result(text: &str) -> Result<PacAnswer> {
+    if text.trim().is_empty() {
+        return collect([Ok(Route::Direct)]);
+    }
+    collect(
+        text.split(';')
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(parse_entry),
+    )
+}
+
+pub(crate) type Entry = std::result::Result<Route, PacRejection>;
+pub(crate) fn collect(entries: impl IntoIterator<Item = Entry>) -> Result<PacAnswer> {
     const UNUSABLE: Error = Error::Script(crate::ScriptFailure::UnusableAnswer);
-    let mut skipped = false;
-    let mut routes = Vec::new();
-    for entry in entries {
+    let mut answer = PacAnswer {
+        routes: Vec::new(),
+        skipped: 0,
+        first_rejected: None,
+        truncated: false,
+    };
+    let mut entries = entries.into_iter().enumerate();
+    while let Some((index, entry)) = entries.next() {
         match entry {
-            None => skipped = true,
-            Some(Route::Direct) if skipped && routes.is_empty() => return Err(UNUSABLE),
-            Some(route) => {
-                routes.push(route);
-                if routes.len() == crate::tuning::PAC_ROUTES {
+            Err(why) => {
+                answer.skipped += 1;
+                answer.first_rejected.get_or_insert((index, why));
+            }
+            Ok(Route::Direct) if answer.skipped != 0 && answer.routes.is_empty() => {
+                return Err(UNUSABLE);
+            }
+            Ok(route) => {
+                answer.routes.push(route);
+                if answer.routes.len() == crate::tuning::PAC_ROUTES {
+                    answer.truncated = entries.next().is_some();
                     break;
                 }
             }
         }
     }
-    if routes.is_empty() {
+    if answer.routes.is_empty() {
         return Err(UNUSABLE);
     }
-    Ok(routes)
+    Ok(answer)
 }
-fn parse_entry(entry: &str) -> Option<Route> {
+
+pub(crate) fn endpoint(scheme: Scheme, host: &str, port: Option<u16>) -> Entry {
+    Proxy::new(scheme, host, port.unwrap_or_else(|| scheme.default_port()))
+        .map(Route::Proxy)
+        .map_err(|_| PacRejection::Endpoint)
+}
+fn parse_entry(entry: &str) -> Entry {
     let (word, place) = entry
         .split_once(char::is_whitespace)
         .map_or((entry, ""), |(w, p)| (w, p.trim()));
     if word.eq_ignore_ascii_case("direct") {
-        return place.is_empty().then_some(Route::Direct);
+        return place
+            .is_empty()
+            .then_some(Route::Direct)
+            .ok_or(PacRejection::Endpoint);
     }
-    let scheme = Scheme::from_vocabulary(word, Vocabulary::Pac)?;
-    // A host, an address literal and a port, nothing else: a second address,
-    // a login, a path, a query or a fragment would make `Proxy::parse` read
-    // something the script did not plainly name. The length only spares the
-    // parser what cannot be a host: whether DNS can have the name it decides.
+    let scheme = Scheme::from_vocabulary(word, Vocabulary::Pac).ok_or(PacRejection::Unsupported)?;
     let allowed = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']');
     if place.len() > crate::tuning::PAC_PLACE_BYTES || !place.chars().all(allowed) {
-        return None;
+        return Err(PacRejection::Endpoint);
     }
-    Proxy::parse(&format!("{}://{place}", scheme.as_str()))
-        .ok()
-        .map(Route::Proxy)
+    let (host, port) = crate::host::split_port(place).ok_or(PacRejection::Port)?;
+    endpoint(scheme, host, port)
+}
+
+#[test]
+fn skipped_answers_preserve_order_and_stop_at_capacity() {
+    let answer = decode_pac_result(&format!(
+        "PROXY a;PROXY b:0;bad;{}",
+        "DIRECT;".repeat(crate::tuning::PAC_ROUTES)
+    ))
+    .unwrap();
+    assert_eq!(answer.skipped, 2);
+    assert_eq!(answer.first_rejected, Some((1, PacRejection::Port)));
+    assert!(answer.truncated);
+    assert_eq!(
+        answer.routes()[0],
+        Route::Proxy(Proxy::new(Scheme::Http, "a", 80).unwrap())
+    );
+    assert!(decode_pac_result(" ; ").is_err());
+    assert!(decode_pac_result("PROXY b:0; DIRECT").is_err());
+    assert!(endpoint(Scheme::Http, "a", Some(0)).is_err());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

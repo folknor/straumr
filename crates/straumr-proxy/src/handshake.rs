@@ -3,7 +3,7 @@ mod connect;
 mod socks;
 
 use crate::{
-    Error, Proxy, Result, Scheme, Target,
+    Error, Proxy, Result, Target,
     auth::{LoginProvider, LoginVerdict, Nonces},
     secret::SecretBuf,
     tuning::{HANDSHAKE_BYTES, HEAD_BYTES, LOGIN_REQUESTS},
@@ -201,17 +201,17 @@ impl Handshake {
         nonces: Arc<Nonces>,
     ) -> Result<Self> {
         let left = limits.total_bytes();
-        let (protocol, phase) = match proxy.scheme() {
-            Scheme::Http | Scheme::Https => {
+        let (protocol, phase) = match proxy.scheme().protocol() {
+            crate::proxy::Protocol::Http(_) => {
                 let (connect, phase) =
                     connect::Connect::new(proxy, target, limits, provider, entropy, nonces)?;
                 (Protocol::Connect(Box::new(connect)), phase)
             }
-            Scheme::Socks4 | Scheme::Socks4a => {
+            crate::proxy::Protocol::Socks4(_) => {
                 let (socks, phase) = socks::Socks4::new(proxy, target)?;
                 (Protocol::Socks4(socks), phase)
             }
-            Scheme::Socks5 | Scheme::Socks5h => {
+            crate::proxy::Protocol::Socks5(_) => {
                 let (socks, phase) = socks::Socks5::new(proxy, target)?;
                 (Protocol::Socks5(socks), phase)
             }

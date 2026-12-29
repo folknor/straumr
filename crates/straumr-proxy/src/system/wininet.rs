@@ -67,14 +67,18 @@ pub(crate) fn settings(options: &InternetOptions) -> SystemSettings {
     for (key, server) in entries(options.proxy.as_deref().unwrap_or_default()) {
         // WinINet uses bare servers for protocols with no specific entry.
         // They share the fallback list with SOCKS but speak HTTP by default.
-        let (slot, default) = match key {
-            "" => (&mut s.proxies.fallback, Scheme::Http),
-            "http" => (&mut s.proxies.http, Scheme::Http),
-            "https" => (&mut s.proxies.https, Scheme::Http),
-            "ftp" => (&mut s.proxies.ftp, Scheme::Http),
-            "socks" => (&mut s.proxies.fallback, Scheme::Socks4),
+        let slot = match key {
+            "" | "socks" => &mut s.proxies.fallback,
+            "http" => &mut s.proxies.http,
+            "https" => &mut s.proxies.https,
+            "ftp" => &mut s.proxies.ftp,
             _ => continue,
         };
+        let default = Scheme::from_vocabulary(
+            if key.is_empty() { "http" } else { key },
+            Vocabulary::WinInet,
+        )
+        .expect("a recognized Internet Options slot");
         if server.is_empty() {
             continue;
         }

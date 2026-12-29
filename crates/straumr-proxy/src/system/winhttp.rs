@@ -7,7 +7,7 @@ use super::{
 };
 use crate::locks::WinHttpLock;
 use crate::{
-    Error, Proxy, Result, Route, Scheme, Target,
+    Error, Result, Route, Scheme, Target,
     pac::{Pac, Source},
     secret::SecretText,
 };
@@ -315,7 +315,7 @@ impl Session {
         let entries = (0..result.cEntries as usize)
             // SAFETY: the array holds that many entries until it is freed.
             .map(|i| unsafe { route(&*result.pEntries.add(i)) });
-        let routes = crate::pac::collect(entries);
+        let routes = crate::pac::collect(entries).map(crate::PacAnswer::into_routes);
         // SAFETY: the result came from WinHttpGetProxyResult and is freed once.
         unsafe { WinHttpFreeProxyResult(&mut result) };
         routes.map(Pac::Routes)
@@ -323,18 +323,19 @@ impl Session {
 }
 /// # Safety
 /// The entry belongs to a result that has not been freed.
-unsafe fn route(entry: &WINHTTP_PROXY_RESULT_ENTRY) -> Option<Route> {
+unsafe fn route(entry: &WINHTTP_PROXY_RESULT_ENTRY) -> crate::pac::Entry {
+    use crate::PacRejection;
     if entry.fProxy == 0 {
-        return Some(Route::Direct);
+        return Ok(Route::Direct);
     }
-    let scheme = Scheme::from_winhttp(entry.ProxyScheme)?;
+    let scheme = Scheme::from_winhttp(entry.ProxyScheme).ok_or(PacRejection::Unsupported)?;
     // SAFETY: the string belongs to the result.
-    let host = unsafe { copy(entry.pwszProxy) }.ok()??;
-    let port = match entry.ProxyPort {
-        0 => scheme.default_port(),
-        port => port,
-    };
-    Proxy::new(scheme, &host, port).ok().map(Route::Proxy)
+    let host = unsafe { copy(entry.pwszProxy) }
+        .ok()
+        .flatten()
+        .ok_or(PacRejection::Endpoint)?;
+    let port = entry.ProxyPort;
+    crate::pac::endpoint(scheme, &host, (port != 0).then_some(port))
 }
 
 #[cfg(test)]

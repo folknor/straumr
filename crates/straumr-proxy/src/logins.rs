@@ -1,6 +1,6 @@
 //! Keeps a rejected password from being sent again until the account locks.
 use crate::{
-    Credentials, Error, Proxy, Result, Scheme,
+    Credentials, Error, Proxy, Result,
     auth::{LoginVerdict, Nonces},
     board::Board,
     locks::LoginsLock,
@@ -147,7 +147,7 @@ impl Entry {
 /// Attempts with one would take turns for ever.
 fn remembered(proxy: &Proxy) -> Option<&Credentials> {
     if proxy.has_custom_authorization()
-        || matches!(proxy.scheme(), Scheme::Socks4 | Scheme::Socks4a)
+        || matches!(proxy.scheme().protocol(), crate::proxy::Protocol::Socks4(_))
     {
         return None;
     }

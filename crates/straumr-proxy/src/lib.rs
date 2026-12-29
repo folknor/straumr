@@ -60,7 +60,7 @@ pub use crate::network::{
 };
 #[cfg(feature = "pac")]
 pub use crate::pac::PacScript;
-pub use crate::pac::parse_pac_result;
+pub use crate::pac::{PacAnswer, PacRejection, decode_pac_result, parse_pac_result};
 pub use crate::proxy::{ManualProxies, Proxy, ProxyAddress, ProxySlot, Route, Scheme};
 pub use crate::resolver::{
     ConfigError, ConfigIssue, DiscoveryTimes, PacFailure, ProxyConfig, ProxyVariable, Resolver,

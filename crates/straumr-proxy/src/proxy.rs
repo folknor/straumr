@@ -34,38 +34,44 @@ pub(crate) enum Vocabulary {
     Kde,
 }
 
-type SchemeRow = (&'static [Vocabulary], &'static str, Option<i32>, Scheme);
+/// What the wire protocol permits, independently of the vocabulary
+/// that selected it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Protocol {
+    Http(straumr_http_core::Transport),
+    Socks4(Resolution),
+    Socks5(Resolution),
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Resolution {
+    Local,
+    Remote,
+}
 
-const SCHEME_VOCABULARIES: &[SchemeRow] = {
-    use Scheme::*;
-    use Vocabulary::*;
-    // Numeric entries are WINHTTP_INTERNET_SCHEME values.
-    &[
-        (
-            &[ProxyUrl, Pac, WinInet, CfNetwork, MacOs, GSettings, Kde],
-            "http",
-            Some(1),
-            Http,
-        ),
-        // For system slots, HTTPS names the destination protocol. Explicit
-        // proxy URLs are parsed separately and can request TLS to the proxy.
-        (
-            &[WinInet, CfNetwork, MacOs, GSettings, Kde],
-            "https",
-            None,
-            Http,
-        ),
-        (&[ProxyUrl, Pac], "https", Some(2), Https),
-        (&[Pac], "proxy", None, Http),
-        (&[ProxyUrl, Pac, WinInet], "socks", Some(4), Socks4),
-        (&[CfNetwork, MacOs, GSettings, Kde], "socks", None, Socks5h),
-        (&[ProxyUrl, Pac], "socks4", None, Socks4),
-        (&[ProxyUrl], "socks4a", None, Socks4a),
-        (&[ProxyUrl], "socks5", None, Socks5),
-        (&[Pac], "socks5", None, Socks5h),
-        (&[ProxyUrl], "socks5h", None, Socks5h),
-    ]
-};
+macro_rules! schemes {
+    ($($name:ident => $word:literal, $wire:expr;)*) => {
+        impl Scheme {
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$name => $word,)* }
+            }
+            pub(crate) fn protocol(self) -> Protocol {
+                match self { $(Self::$name => $wire,)* }
+            }
+            fn canonical(word: &str) -> Option<Self> {
+                $(if word.eq_ignore_ascii_case($word) { return Some(Self::$name); })*
+                None
+            }
+        }
+    };
+}
+schemes! {
+    Http => "http", Protocol::Http(straumr_http_core::Transport::Plain);
+    Https => "https", Protocol::Http(straumr_http_core::Transport::Tls);
+    Socks4 => "socks4", Protocol::Socks4(Resolution::Local);
+    Socks4a => "socks4a", Protocol::Socks4(Resolution::Remote);
+    Socks5 => "socks5", Protocol::Socks5(Resolution::Local);
+    Socks5h => "socks5h", Protocol::Socks5(Resolution::Remote);
+}
 
 impl From<Scheme> for straumr_diagnostics::ProxyScheme {
     fn from(scheme: Scheme) -> Self {
@@ -81,44 +87,56 @@ impl From<Scheme> for straumr_diagnostics::ProxyScheme {
 }
 
 impl Scheme {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Http => "http",
-            Self::Https => "https",
-            Self::Socks4 => "socks4",
-            Self::Socks4a => "socks4a",
-            Self::Socks5 => "socks5",
-            Self::Socks5h => "socks5h",
-        }
-    }
     pub fn default_port(self) -> u16 {
-        match self {
-            Self::Http => straumr_http_core::Transport::Plain.default_port(),
-            Self::Https => straumr_http_core::Transport::Tls.default_port(),
-            _ => 1080,
+        match self.protocol() {
+            Protocol::Http(t) => t.default_port(),
+            Protocol::Socks4(_) | Protocol::Socks5(_) => 1080,
         }
     }
     pub fn is_socks(self) -> bool {
-        !matches!(self, Self::Http | Self::Https)
+        matches!(self.protocol(), Protocol::Socks4(_) | Protocol::Socks5(_))
     }
-    /// Whether the origin is resolved on this machine, as curl reads the URL.
+    pub(crate) fn secure(self) -> bool {
+        matches!(
+            self.protocol(),
+            Protocol::Http(straumr_http_core::Transport::Tls)
+        )
+    }
     pub fn resolves_locally(self) -> bool {
-        matches!(self, Self::Socks4 | Self::Socks5)
+        matches!(
+            self.protocol(),
+            Protocol::Socks4(Resolution::Local) | Protocol::Socks5(Resolution::Local)
+        )
     }
     pub(crate) fn from_vocabulary(word: &str, vocabulary: Vocabulary) -> Option<Self> {
-        SCHEME_VOCABULARIES
-            .iter()
-            .find_map(|(sources, token, _, scheme)| {
-                (sources.contains(&vocabulary) && token.eq_ignore_ascii_case(word))
-                    .then_some(*scheme)
-            })
+        use Vocabulary::*;
+        if vocabulary == ProxyUrl {
+            return if word.eq_ignore_ascii_case("socks") {
+                Some(Self::Socks4)
+            } else {
+                Self::canonical(word)
+            };
+        }
+        match (vocabulary, word.to_ascii_lowercase().as_str()) {
+            (Pac, "proxy" | "http") => Some(Self::Http),
+            (Pac, "https") => Some(Self::Https),
+            (Pac, "socks" | "socks4") | (WinInet, "socks") => Some(Self::Socks4),
+            (Pac, "socks5") | (CfNetwork | MacOs | GSettings | Kde, "socks") => Some(Self::Socks5h),
+            // Destination keys. HTTPS here does not select TLS to the proxy.
+            (CfNetwork | WinInet | MacOs | GSettings | Kde, "http" | "https") => Some(Self::Http),
+            (WinInet, "ftp") => Some(Self::Http),
+            _ => None,
+        }
     }
 
     #[cfg(any(windows, test))]
     pub(crate) fn from_winhttp(code: i32) -> Option<Self> {
-        SCHEME_VOCABULARIES
-            .iter()
-            .find_map(|(_, _, number, scheme)| (*number == Some(code)).then_some(*scheme))
+        match code {
+            1 => Some(Self::Http),
+            2 => Some(Self::Https),
+            4 => Some(Self::Socks4),
+            _ => None,
+        }
     }
 }
 
@@ -548,6 +566,17 @@ mod tests {
 
     #[test]
     fn vendor_proxy_schemes() {
+        for scheme in [
+            Scheme::Http,
+            Scheme::Https,
+            Scheme::Socks4,
+            Scheme::Socks4a,
+            Scheme::Socks5,
+            Scheme::Socks5h,
+        ] {
+            let proxy = Proxy::new(scheme, "p.test", scheme.default_port()).unwrap();
+            assert_eq!(Proxy::parse(&proxy.to_string()).unwrap(), proxy);
+        }
         use Scheme::*;
         use Vocabulary::*;
         for (vocabulary, https, socks) in [

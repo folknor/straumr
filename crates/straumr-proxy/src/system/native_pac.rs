@@ -211,14 +211,24 @@ mod tests {
 
     #[test]
     fn an_answer_without_a_usable_route_is_an_error() {
-        for routes in [vec![], vec![None], vec![None, Some(Route::Direct)]] {
+        let bad = Err(crate::PacRejection::Endpoint);
+        for routes in [
+            vec![],
+            vec![bad.clone()],
+            vec![bad.clone(), Ok(Route::Direct)],
+        ] {
             assert!(matches!(
-                judge(Outcome::Answered(crate::pac::collect(routes)), &named()),
+                judge(
+                    Outcome::Answered(
+                        crate::pac::collect(routes).map(crate::PacAnswer::into_routes)
+                    ),
+                    &named()
+                ),
                 Err(Error::Script(ScriptFailure::UnusableAnswer))
             ));
         }
         assert!(matches!(
-            judge(Outcome::Answered(crate::pac::collect([Some(Route::Direct), None])), &named()),
+            judge(Outcome::Answered(crate::pac::collect([Ok(Route::Direct), bad]).map(crate::PacAnswer::into_routes)), &named()),
             Ok(Pac::Routes(routes)) if routes == [Route::Direct]
         ));
     }

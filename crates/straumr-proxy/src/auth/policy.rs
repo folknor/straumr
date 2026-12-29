@@ -74,7 +74,7 @@ impl LoginPolicy {
             .any(|entry| entry.matches(&proxy.address.host));
         listed
             && (self.plain
-                || proxy.scheme() == crate::Scheme::Https
+                || proxy.scheme().secure()
                 // Password disclosure requires a literal loopback address.
                 || matches!(loopback(&proxy.address.host), Some(Loopback::Literal(_))))
     }

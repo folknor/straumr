@@ -29,21 +29,22 @@ impl Credentials {
     /// Windows scheme, each with its own limits, so an HTTP login is checked
     /// by the scheme that is chosen, when it is chosen.
     pub(crate) fn check(&self, scheme: Scheme) -> Result<()> {
-        match scheme {
-            Scheme::Http | Scheme::Https => Ok(()),
+        use crate::proxy::Protocol;
+        match scheme.protocol() {
+            Protocol::Http(_) => Ok(()),
             // SOCKS 4 carries a NUL-terminated user and no password, so a
             // configured password would never be sent.
-            Scheme::Socks4 | Scheme::Socks4a if self.user.contains(&0) => {
+            Protocol::Socks4(_) if self.user.contains(&0) => {
                 Err(Error::Invalid(crate::InvalidInput::SocksCredentials))
             }
-            Scheme::Socks4 | Scheme::Socks4a if !self.password.is_empty() => Err(
-                Error::Unsupported(crate::UnsupportedFeature::Socks4Password),
-            ),
-            Scheme::Socks4 | Scheme::Socks4a => Ok(()),
+            Protocol::Socks4(_) if !self.password.is_empty() => Err(Error::Unsupported(
+                crate::UnsupportedFeature::Socks4Password,
+            )),
+            Protocol::Socks4(_) => Ok(()),
             // RFC 1929 gives each field one length octet. It asks for a
             // password of at least one byte, but curl sends an empty one for
             // `socks5h://user@host` and servers take it, so that is allowed.
-            Scheme::Socks5 | Scheme::Socks5h => self.socks_lengths().map(drop),
+            Protocol::Socks5(_) => self.socks_lengths().map(drop),
         }
     }
 

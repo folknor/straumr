@@ -734,16 +734,17 @@ impl ProxyConnector {
                 .split();
             addresses = rest;
             attempt.start(ConnectStep::Login)?;
-            let address =
-                if proxy.scheme() == crate::Scheme::Socks4 && family(first.ip()) != Family::V4 {
-                    addresses
-                        .find(|address| family(address.ip()) == Family::V4)
-                        .ok_or(Error::Unsupported(
-                            crate::UnsupportedFeature::Ipv6ThroughSocks4,
-                        ))?
-                } else {
-                    first
-                };
+            let address = if matches!(proxy.scheme().protocol(), crate::proxy::Protocol::Socks4(_))
+                && family(first.ip()) != Family::V4
+            {
+                addresses
+                    .find(|address| family(address.ip()) == Family::V4)
+                    .ok_or(Error::Unsupported(
+                        crate::UnsupportedFeature::Ipv6ThroughSocks4,
+                    ))?
+            } else {
+                first
+            };
             target.at_address(address)?
         } else {
             target.clone()
@@ -830,7 +831,7 @@ impl ProxyConnector {
         // used (roots that fail to load, a failing factory) reaches nobody
         // and is final.
         let attempt = Arc::clone(&seen.attempt);
-        let session = if proxy.scheme() == crate::Scheme::Https {
+        let session = if proxy.scheme().secure() {
             attempt.start(ConnectStep::ProxyTls)?;
             let session = self.proxy_tls.client(&host, offer).await;
             Some(session.map_err(Error::ProxyTlsSetup)?)
@@ -854,10 +855,7 @@ impl ProxyConnector {
             // The greeting of SOCKS 5 names no target, so who is silent on that is silent
             // to everybody. With the others there is nothing to tell a proxy by between
             // its connection and its answer for a target.
-            if !matches!(
-                proxy.scheme(),
-                crate::Scheme::Socks5 | crate::Scheme::Socks5h
-            ) {
+            if !matches!(proxy.scheme().protocol(), crate::proxy::Protocol::Socks5(_)) {
                 seen.reach.advance(Reach::ProxyReady);
                 seen.no_longer_down();
             }

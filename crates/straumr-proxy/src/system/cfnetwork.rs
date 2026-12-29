@@ -6,7 +6,7 @@ use super::{
     native_pac::{self, Outcome},
 };
 use crate::{
-    Error, NativePacFailure, NativeSettingsFailure, Proxy, Result, Route, Scheme, Target,
+    Error, NativePacFailure, NativeSettingsFailure, Result, Route, Scheme, Target,
     aside::{Unanswered, aside},
     pac::{Pac, Source},
     proxy::Vocabulary,
@@ -199,6 +199,7 @@ unsafe fn text(value: Ref) -> Option<SecretText> {
 /// # Safety
 /// `list` is a live CFArray of proxy dictionaries.
 unsafe fn routes(list: Ref) -> Result<Vec<Route>> {
+    use crate::pac::PacRejection;
     // SAFETY: values are borrowed from `list` and used while it lives. The
     // keys and types are constants of CFNetwork.
     unsafe {
@@ -207,7 +208,7 @@ unsafe fn routes(list: Ref) -> Result<Vec<Route>> {
             let kind = CFDictionaryGetValue(entry, kCFProxyTypeKey);
             let is = |other| !kind.is_null() && CFEqual(kind, other) != 0;
             if is(kCFProxyTypeNone) {
-                return Some(Route::Direct);
+                return Ok(Route::Direct);
             }
             let word = if is(kCFProxyTypeHTTP) {
                 "http"
@@ -216,24 +217,23 @@ unsafe fn routes(list: Ref) -> Result<Vec<Route>> {
             } else if is(kCFProxyTypeSOCKS) {
                 "socks"
             } else {
-                return None;
+                return Err(PacRejection::Unsupported);
             };
-            let scheme = Scheme::from_vocabulary(word, Vocabulary::CfNetwork)?;
+            let scheme = Scheme::from_vocabulary(word, Vocabulary::CfNetwork)
+                .ok_or(PacRejection::Unsupported)?;
             let mut port = 0i32;
             let number = CFDictionaryGetValue(entry, kCFProxyPortNumberKey);
             if !number.is_null()
                 && CFNumberGetValue(number, SINT32, ptr::from_mut(&mut port).cast()) == 0
             {
-                return None;
+                return Err(PacRejection::Port);
             }
-            let port = match u16::try_from(port).ok()? {
-                0 => scheme.default_port(),
-                port => port,
-            };
-            let host = text(CFDictionaryGetValue(entry, kCFProxyHostNameKey))?;
-            Proxy::new(scheme, &host, port).ok().map(Route::Proxy)
+            let port = u16::try_from(port).map_err(|_| PacRejection::Port)?;
+            let host = text(CFDictionaryGetValue(entry, kCFProxyHostNameKey))
+                .ok_or(PacRejection::Endpoint)?;
+            crate::pac::endpoint(scheme, &host, (port != 0).then_some(port))
         });
-        crate::pac::collect(entries)
+        crate::pac::collect(entries).map(crate::PacAnswer::into_routes)
     }
 }
 
@@ -476,6 +476,7 @@ fn execute(source: &Source, target: &Target, budget: &straumr_http::Cutoff) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Proxy;
     use crate::{PacFailureCause, testing::serve};
     use std::{
         io::{BufRead, BufReader, Write},

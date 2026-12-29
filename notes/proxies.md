@@ -59,32 +59,6 @@ Replace `Table.explicit`, `Table.invalid` and the parallel `ProxySlot::Unreadabl
 
 `ConfigError.field`, `ConfigIssue::{Unreadable,Ignored,ZeroTimeout,SkippedBypass}` and `skipped_bypass_source` expose strings for closed choices. Use typed fields, options and the existing diagnostic bypass source or an equivalent domain enum. `InvalidSystemSettings(Origin)` loses the selected slot or script. `validate_with_settings` drops a typed read failure to SettingsReadFailed. Offer safe structured summaries from the same classification used for News. Keep raw inputs and arbitrary application errors out of Debug.
 
-## PXY-011 - What a scheme means is spread over tables and matches
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Scheme vocabulary includes test-only claims.** `vendor_proxy_schemes` checks WinInet HTTP and HTTPS in the common table. Production WinInet selects defaults by hand in `wininet::settings` and passes WinInet to `parse_endpoint`, which consults that vocabulary only for an explicit socks prefix. Other prefixes use ProxyUrl. The WinInet HTTP and HTTPS memberships are therefore unused in production. Preserve the distinction between HTTPS as destination and HTTPS as proxy transport. Derive native defaults and canonical URL spellings from one scheme description, test through actual readers and require a reachable consumer per mapping. The gopher token still distinguishes a recognized assignment with a login from a generic authority and should not be deleted on the evidence of the ignored slot alone.
-
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-`proxy.rs::SCHEME_VOCABULARIES` is a good start. Its rows are tuples, first match wins, and the reverse direction lives in `Scheme::as_str`. `pac::parse_entry` looks up a scheme, prints it, then asks `Proxy::parse` to interpret it as a URL again. `SystemSettings::set_endpoint` maps slots to words and expects the vocabulary to cover them. `system/wininet.rs::{PROTOCOLS,entries,settings}` independently recognize keys and hard-code defaults already represented for HTTP, HTTPS and SOCKS. `system/cfnetwork.rs::routes` translates constants to words, while WinHTTP uses the numeric column. `Proxy::parse_endpoint` switches to URL vocabulary for explicit prefixes except bare socks. These answers agree for the shared cases in `proxy.rs::tests::vendor_proxy_schemes`. The test exercises the table, not every consumer.
-
-Keep three distinct inputs. A desktop HTTPS destination key can mean an ordinary HTTP proxy, an explicit https URL means TLS to the proxy, and PAC SOCKS5 means remote resolution where URL socks5 means local. An unqualified WinInet fallback defaults to HTTP while its socks key defaults to SOCKS4. A table keyed only by destination slot would lose that distinction.
-
-Use the approach of 80782dea. Define each canonical scheme once with its spelling and a closed protocol description such as HTTP over a Transport, SOCKS4 with a name mode, or SOCKS5 with a name mode. Generate the reverse canonical mapping and require uniqueness of each vocabulary/token pair and native number. Translate vendor keys directly to typed defaults. Parse a PAC authority with the scheme already chosen. Remove the stringify/parse round trip.
-
-The same description should drive `Scheme::{default_port,is_socks,resolves_locally}`, the HTTPS checks in `Resolver::names_https_proxy` and `connector.rs`, protocol dispatch in `handshake.rs`, address requirements in `connector.rs::via_proxy` and `handshake/socks.rs`, and the family matches in `auth/credentials.rs` and `logins.rs`. They agree now. The wildcard port and negative SOCKS test silently classify a new scheme. Preserve the handshake's independent check that the supplied target satisfies the chosen mode. Credential rules belong to the protocol consumer.
-
-*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-The scheme vocabulary in `proxy.rs` already separates spellings by source. The operational description is scattered.
-
-* `Scheme::is_socks`, `resolves_locally`, `default_port`, `Handshake::selected`, `Credentials::check` and `logins::remembered` classify the same six variants by family, name resolution and login semantics.
-* `ProxyConnector::via_proxy` selects local lookup and special-cases v4. `Socks4::new` derives whether names are possible from Socks4a, and `Socks5::new` rejects unresolved names for Socks5. `via_proxy` classifies candidate addresses with `to_canonical().is_ipv4()` while the encoders and the rejected-family logic go through `Target::ip` and `host::ip`. These agree, including mapped IPv4, as exercised by `tests/tunnel/socks.rs`.
-* `ProxyConnector::reach` identifies TLS by Https and identifies a target-independent greeting by excluding both SOCKS 5 variants from ProxyReady. `Socks5::new` actually emits that greeting. `LoginPolicy::allows` independently recognizes Https for its transport requirement. `Mode::tunnels` and `provider_for` already consume the family predicate.
-
-Use an exhaustive `Scheme::protocol()` with HTTP carrying its transport, SOCKS 4 carrying its name encoding, and SOCKS 5 carrying its resolver choice. Derive the first message's scope, usable login kind and target preparation from those variants. Make a prepared SOCKS destination give both the encoded address and the family used for retry. Keep validation at the standalone handshake boundary. A wildcard treating any future scheme as SOCKS, plaintext, remote resolution or ready after TCP currently makes those answers too easy to inherit. The registry commit's useful property here is compiler-enforced coverage. The source-specific spelling table need not become a second protocol registry.
-
 # What the desktop and the system say
 
 ## PXY-021 - An unknown desktop or an unusable root is passed over silently
@@ -100,12 +74,6 @@ Use an exhaustive `Scheme::protocol()` with HTTP carrying its transport, SOCKS 4
 `system/macos.rs::settings` and `system/native_pac.rs::discovered` interpret both auto flags and URL presence. The former deliberately suppresses a URL under detection, the latter recovers it or chooses the well-known location. `cfnetwork::execute` reads the store again to do so. The branches complement one another for a stable store, but the settings cached and compared by News omit the detected URL, and evaluation can see a different generation. A change of that URL alone can change routing without Changed. Decode one typed Apple script selection per snapshot. Distinguish detection requested independently by the application from detection tied to an Apple snapshot. If fresh discovery per call is required, model it and report changes separately from settings refresh.
 
 # Scripts and search
-
-## PXY-026 - Routes from native engines are converted in two places
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Native PAC endpoint conversion is repeated.** WinHTTP and CFNetwork separately map zero to scheme default, construct a proxy and erase failure to None. Portable `parse_entry` converts the scheme back to URL text and reparses, disallowing explicit zero. `Scheme::as_str` repeats tokens from the vocabulary. Keep platform sentinel handling at the boundary, pass a typed scheme and optional port to one route constructor, and test canonical round trips, absent versus zero and all vendor SOCKS meanings. The shared `collect` already enforces the usable-route bound and initial direct rule. It gives no indication of skipped entries or truncation on successful results. Return a bounded summary to engine callers and test positions and counts without logging raw answers.
 
 ## PXY-027 - A script cannot be given all that it depends on
 
@@ -135,7 +103,7 @@ In `pac/wpad.rs`, Candidate pairs a public diagnostic index with an arbitrary St
 
 *Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
 
-`pac::collect` is already a single owner of skip ordering and route count for textual, WinHTTP and CFNetwork results. Keep it. Replace Option<Route> input with a decoded entry or a redacted rejection category and position. The empty textual answer explicitly means direct, a separator-only string fails, and an empty native collection fails. These cases need distinct inputs. Return a nonempty ordered route list from selection. Validate fixed routes at construction instead of keeping an empty Vec that inspection and lookup each rediscover. A missing manual slot is a separate state from a successfully selected direct route.
+PAC selection now preserves redacted rejection reasons, positions and truncation and enforces a nonempty result. Validate fixed route plans on construction so lookup and inspection share that decision.
 
 ## PXY-033 - Whether a result is kept is decided by a flag
 

@@ -1,6 +1,6 @@
 //! SOCKS 4/4a and SOCKS 5 handshakes.
 use crate::{
-    Credentials, Error, Proxy, Result, Scheme, Target,
+    Credentials, Error, Proxy, Result, Target,
     auth::{LoginVerdict, News},
     handshake::Phase,
     host::bare,
@@ -23,7 +23,7 @@ impl Socks4 {
             // In 4a the marker is never a literal destination. Send even
             // a numeric host in that range in the trailing name field.
             (Some(IpAddr::V4(v4)), _)
-                if proxy.scheme() == Scheme::Socks4a
+                if !proxy.scheme().resolves_locally()
                     && matches!(v4.octets(), [0, 0, 0, 1..=255]) =>
             {
                 out.push(&[0, 0, 0, 1]);
@@ -33,7 +33,7 @@ impl Socks4 {
                 out.push(&v4.octets());
                 None
             }
-            (None, Host::Domain(name)) if proxy.scheme() == Scheme::Socks4a => {
+            (None, Host::Domain(name)) if !proxy.scheme().resolves_locally() => {
                 // 0.0.0.x with x set announces a name after the user.
                 out.push(&[0, 0, 0, 1]);
                 Some(name.clone())
@@ -104,7 +104,7 @@ enum State {
 
 impl Socks5 {
     pub fn new(proxy: &Proxy, target: &Target) -> Result<(Self, Phase)> {
-        if proxy.scheme() == Scheme::Socks5 && target.ip().is_none() {
+        if proxy.scheme().resolves_locally() && target.ip().is_none() {
             return Err(Error::Invalid(crate::InvalidInput::UnresolvedSocks5Target));
         }
         let methods = if proxy.has_credentials() {
