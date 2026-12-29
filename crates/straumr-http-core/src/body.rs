@@ -113,6 +113,26 @@ pub(crate) struct Decoder {
     ext_bytes: usize,
 }
 
+impl BodyFraming {
+    /// Whether the decoder is done immediately after the head. A chunked
+    /// body still needs its final chunk even if it contains no data.
+    #[must_use]
+    pub fn ends_at_head(self) -> bool {
+        let mut decoder = Decoder::new();
+        decoder.start(self);
+        decoder.is_done()
+    }
+}
+
+#[test]
+fn immediate_completion_requires_no_more_framing() {
+    assert!(BodyFraming::None.ends_at_head());
+    assert!(BodyFraming::Length(0).ends_at_head());
+    assert!(!BodyFraming::Length(1).ends_at_head());
+    assert!(!BodyFraming::Chunked.ends_at_head());
+    assert!(!BodyFraming::UntilClose.ends_at_head());
+}
+
 impl Decoder {
     pub(crate) const fn new() -> Self {
         Self {

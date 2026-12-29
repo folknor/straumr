@@ -392,6 +392,9 @@ trait Engine: Send + 'static {
         request: &Request,
         authority: &crate::OriginHost,
     ) -> Result<(Self::Key, Option<Self::Upload>)>;
+    /// Notification of a successful start before input can be processed.
+    /// The capacity owns the count, so rejected requests do not consume it.
+    fn committed(&mut self, _reused: bool) {}
     // `last`: the upload ends with these bytes, once all of them are taken.
     fn send(&mut self, upload: Self::Upload, bytes: &[u8], last: bool) -> Result<usize>;
     fn reset(&mut self, key: Self::Key);
@@ -639,6 +642,7 @@ impl<E: Engine> Session<E> {
             }
         };
         let reused = self.cap.begun();
+        self.wire.committed(reused);
         job.pipe().progress.begun(E::stream(key), reused);
         let head = ahead..self.wire.output().len();
         self.active

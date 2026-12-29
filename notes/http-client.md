@@ -160,18 +160,6 @@ A `Slot` can be queued, granted, or serving. `wait` returns a detached future wi
 
 `decode::Decoded` has to downcast an I/O payload to the client error and then its source to `DecodeError` to decide whether to report a rejection. Anything foreign becomes corrupt or early EOF by I/O kind. Express codec failure, input failure and local decoder failure separately at the adapter boundary. Map once to public error and optional diagnostic. Keep text conversion outside the content decoder. A wrapped transport failure and an incomplete coded representation have different owners.
 
-## CLI-046 - Whether a connection was used before is counted twice
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`H1Engine::begin` advances `served` and captures `reused` for `feed`. `Session::admit` separately calls `Capacity::begun` on success to derive reuse for `Progress::begun`. `Capacity::served` reads the same capacity count for refusal and settling policy. The two histories agree for successful starts today. Have admission supply first or reused from one committed count, with a failed begin consuming no ordinal. Keep checking input against the head's own dispatch in H1. The proxy needs the write position at the start of the particular answer, which whole-request dispatch cannot supply.
-
-## CLI-047 - That a response is over at its head is worked out twice
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`straumr-http-core/src/parse/interpret.rs` normalizes zero length to no framing. Core `body.rs::Decoder::start` and `H1Engine::poll` independently classify None and Length(0) as immediately done. The adapter sets `bare` and `response_end` polls again to prove the predicted end. The predictions agree. That last poll is a useful check. Expose immediate completion from the initialized core decoder, or make the core head event carry it. Keep the excess-input and reuse checks before publication. H2 has its own wire fact, END_STREAM, and can legitimately keep a bodyless head open.
-
 ## CLI-048 - What releases a wait for 100 Continue is decided in many places
 
 *Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*

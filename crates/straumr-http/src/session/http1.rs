@@ -59,7 +59,6 @@ pub(super) struct H1Engine {
     read_at: Dispatch,
     began_at: Option<Dispatch>,
     /// A request has begun here, and one had before the last.
-    served: bool,
     reused: bool,
     /// The response before was an interim one, and ended.
     interim: bool,
@@ -86,7 +85,6 @@ impl H1Engine {
             head: Dispatch::NotSent,
             read_at: Dispatch::NotSent,
             began_at: None,
-            served: false,
             reused: false,
             interim: false,
             read_ahead: cfg.limits.h1_read_ahead,
@@ -299,6 +297,10 @@ impl Engine for H1Engine {
         self.head_left = 0;
     }
 
+    fn committed(&mut self, reused: bool) {
+        self.reused = reused;
+    }
+
     fn begin(
         &mut self,
         r: &Request,
@@ -355,7 +357,6 @@ impl Engine for H1Engine {
 
         self.head_left = self.output().len();
         self.head = Dispatch::NotSent;
-        self.reused = std::mem::replace(&mut self.served, true);
         self.began_at = None;
         Ok(((), token))
     }
@@ -432,10 +433,7 @@ impl Engine for H1Engine {
                         .map_err(Error::connected)?;
                 }
 
-                self.bare = matches!(
-                    r.framing(),
-                    h1::BodyFraming::None | h1::BodyFraming::Length(0)
-                );
+                self.bare = r.framing().ends_at_head();
                 ExchangeEvent::Head {
                     status: r.status(),
                     headers: HeaderMap::try_from(r.headers()).map_err(header_error)?,
@@ -738,6 +736,7 @@ mod tests {
             assert!(wire.response_end(false).unwrap().is_none());
 
             wire.begin(&request, &host).unwrap();
+            wire.committed(true);
             wire.consume(sent, now);
             let fed = wire.feed(ANSWER, false, now);
             if sent == 0 {
