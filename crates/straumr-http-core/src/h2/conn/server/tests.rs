@@ -201,7 +201,7 @@ fn own(e: Event<'_>) -> Ev {
             ..
         } => Ev::Request {
             stream: stream.value(),
-            path: request.head.view().target().to_string(),
+            path: request.projection().view().target().to_string(),
             end: end_stream,
         },
         Event::Request {
@@ -746,7 +746,12 @@ fn trailers_that_may_not_be_sent_are_dropped() {
         panic!("no request");
     };
     assert_eq!(
-        request.unwrap().head.view().header_str("vary").unwrap(),
+        request
+            .unwrap()
+            .projection()
+            .view()
+            .header_str("vary")
+            .unwrap(),
         Some("accept")
     );
     assert!(
@@ -1453,7 +1458,9 @@ fn test_request_event_lends_the_received_section() {
     let Ok(Some(Event::Request { request, .. })) = conn.poll() else {
         panic!("no request")
     };
-    let ReceivedRequest { head, fields, .. } = request.unwrap();
+    let received = request.unwrap();
+    let fields = received.fields;
+    let head = received.into_projection();
     assert_eq!(fields.iter().collect::<Vec<_>>(), sent);
     let rendered: Vec<(&str, &[u8])> = head.view().headers().collect();
     assert_eq!(

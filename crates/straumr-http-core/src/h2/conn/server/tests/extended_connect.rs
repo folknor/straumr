@@ -109,7 +109,16 @@ fn test_extended_connect_opens_a_tunnel() {
     while let Some(e) = conn.poll().unwrap() {
         if let Event::Request {
             stream,
-            request: Ok(ReceivedRequest { head, scheme, .. }),
+            request:
+                Ok(ReceivedRequest {
+                    form:
+                        RequestForm::ExtendedConnect {
+                            projection: head,
+                            scheme,
+                            protocol,
+                        },
+                    ..
+                }),
             end_stream,
             ..
         } = &e
@@ -120,7 +129,8 @@ fn test_extended_connect_opens_a_tunnel() {
             assert_eq!(h.framing(), crate::BodyFraming::None);
             assert_eq!(h.query(), Some("room=1"));
             assert_eq!(h.host(), Some("example.com"));
-            assert_eq!(*scheme, Some(Scheme::Https));
+            assert_eq!(*scheme, Scheme::Https);
+            assert_eq!(protocol.bytes(), b"websocket");
             assert!(!end_stream);
             assert_eq!(stream.value(), 1);
         }

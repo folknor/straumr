@@ -280,7 +280,7 @@ mod tests {
         let mut method = None;
         while let Some(event) = conn.poll().unwrap() {
             if let Event::Request { request, .. } = event {
-                method = Some(request.unwrap().head.view().method());
+                method = Some(request.unwrap().projection().view().method());
             }
         }
         let method = method.unwrap();

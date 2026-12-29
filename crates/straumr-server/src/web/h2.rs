@@ -986,7 +986,7 @@ impl<'a> Conn<'a> {
                         end_stream,
                     } => {
                         let on = (&mut *link, &mut *cx);
-                        match request.map(|request| request.head) {
+                        match request.map(|request| request.into_projection()) {
                             Ok(head) => self.request(on, stream, head, priority, end_stream),
                             Err(head) => self.oversized(on, stream, &head, priority, end_stream),
                         }

@@ -147,10 +147,12 @@ fn h2_server(data: &[u8], marks: &mut Marks) {
                     }
                     Ok(Some(Event::Request {
                         stream,
-                        request: Ok(conn::ReceivedRequest { head, fields, .. }),
+                        request: Ok(received),
                         ..
                     })) => {
                         stream_to_reset = stream;
+                        let fields = received.fields;
+                        let head = received.into_projection();
                         // The section lent is the one the head was made from:
                         // pseudo-fields first, then the head's fields, besides
                         // those the rendering makes itself.

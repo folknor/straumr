@@ -65,7 +65,7 @@
 //!                 continue;
 //!             }
 //!         };
-//!         assert_eq!(request.head.view().path(), "/hello");
+//!         assert_eq!(request.projection().view().path(), "/hello");
 //!         let fields = [HeaderField::new(b"content-type", b"text/plain")];
 //!         if conn.send_headers(stream, straumr_http_core::status::OK, &fields, false)? == ResponsePlan::Body {
 //!             conn.send_data(stream, b"hi", true)?;
@@ -85,7 +85,7 @@ mod client;
 mod server;
 pub use client::{RequestMarks, RequestParts};
 use sealed::Step;
-pub use server::{OversizedHead, ReceivedRequest, ResponsePlan};
+pub use server::{OversizedHead, Protocol, ReceivedRequest, RequestForm, ResponsePlan};
 mod error;
 mod event;
 mod fields;
@@ -1824,11 +1824,8 @@ impl<R: Role> Connection<R> {
                     priority,
                     end_stream,
                 } => {
-                    let request = request.map(|(head, scheme)| ReceivedRequest {
-                        head,
-                        fields: &self.list,
-                        scheme,
-                    });
+                    let request = request
+                        .map(|(head, scheme)| ReceivedRequest::new(head, scheme, &self.list));
                     return Ok(Some(Event::Request {
                         stream,
                         request,

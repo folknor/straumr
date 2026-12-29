@@ -22,16 +22,9 @@ pub enum ResponsePlan {
 /// A request that [`Event::Request`] reports.
 #[derive(Debug)]
 pub struct ReceivedRequest<'a> {
-    /// The head, as an HTTP/1.1 one. Its framing says whether a body
-    /// follows: none, a `content-length`, or chunked (a body of unknown
-    /// length; HTTP/2 itself has no chunked encoding). Both forms of
-    /// CONNECT have no request body. Their open streams carry tunnel data.
-    ///
-    /// An extended `CONNECT` reads as the `GET` it replaces here. With
-    /// [`Config::connect_protocol`] on, look for `:protocol` in `fields`
-    /// before allowing a request by its method.
-    pub head: OwnedRequestHead,
-    /// The section as received and checked, pseudo-fields first. `head`
+    /// The request as sent, including extended CONNECT identity.
+    pub form: RequestForm<'a>,
+    /// The section as received and checked, pseudo-fields first. The projection
     /// is a rendering of it as HTTP/1.1, which joins the `cookie` fields
     /// and puts them after the other fields received, has one `host`
     /// (from `:authority` when there is one), has a `transfer-encoding`
@@ -47,9 +40,121 @@ pub struct ReceivedRequest<'a> {
     ///
     /// Borrowed until the next call; clone the list to keep it.
     pub fields: &'a HeaderList,
-    /// `:scheme`, or `None` for `CONNECT` (an extended `CONNECT` has
-    /// one; see [`Config::connect_protocol`]).
-    pub scheme: Option<Scheme>,
+}
+
+/// Wire identity, separate from the application projection. An extended
+/// CONNECT projects to GET, but still needs authorization as CONNECT.
+#[derive(Debug)]
+pub enum RequestForm<'a> {
+    Ordinary {
+        head: OwnedRequestHead,
+        scheme: Scheme,
+    },
+    Connect {
+        head: OwnedRequestHead,
+    },
+    ExtendedConnect {
+        projection: OwnedRequestHead,
+        scheme: Scheme,
+        protocol: Protocol<'a>,
+    },
+}
+/// A validated extended CONNECT protocol token.
+#[derive(Clone, Copy)]
+pub struct Protocol<'a>(&'a [u8]);
+impl std::fmt::Debug for Protocol<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Hidden(self.0).fmt(f)
+    }
+}
+impl<'a> Protocol<'a> {
+    #[must_use]
+    pub fn bytes(self) -> &'a [u8] {
+        self.0
+    }
+}
+impl<'a> ReceivedRequest<'a> {
+    pub(super) fn new(
+        head: OwnedRequestHead,
+        scheme: Option<Scheme>,
+        fields: &'a HeaderList,
+    ) -> Self {
+        let form = match (scheme, fields.get(":protocol")) {
+            (Some(scheme), Some(protocol)) => RequestForm::ExtendedConnect {
+                projection: head,
+                scheme,
+                protocol: Protocol(protocol),
+            },
+            (Some(scheme), None) => RequestForm::Ordinary { head, scheme },
+            (None, _) => RequestForm::Connect { head },
+        };
+        Self { form, fields }
+    }
+    /// HTTP/1 projection, with joined cookies and synthesized framing.
+    #[must_use]
+    pub fn projection(&self) -> &OwnedRequestHead {
+        match &self.form {
+            RequestForm::Ordinary { head, .. }
+            | RequestForm::Connect { head }
+            | RequestForm::ExtendedConnect {
+                projection: head, ..
+            } => head,
+        }
+    }
+    /// Take the HTTP/1 projection after deciding how to handle the wire form.
+    #[must_use]
+    pub fn into_projection(self) -> OwnedRequestHead {
+        match self.form {
+            RequestForm::Ordinary { head, .. }
+            | RequestForm::Connect { head }
+            | RequestForm::ExtendedConnect {
+                projection: head, ..
+            } => head,
+        }
+    }
+    /// Prepare an onward request with original never-indexed marks, in
+    /// order. The authority subsumes host. TE applies only to the current hop.
+    ///
+    /// # Errors
+    ///
+    /// Extended CONNECT cannot be sent by this client. The authority must
+    /// also name a concrete endpoint.
+    pub fn forward<'b>(
+        &'b self,
+        regular: &'b mut Vec<HeaderField<'a>>,
+    ) -> Result<RequestParts<'b>, SendError> {
+        let view = self.projection().view();
+        let (scheme, path) = match self.form {
+            RequestForm::ExtendedConnect { .. } => {
+                return Err(SendError::Field(Malformed::Protocol));
+            }
+            RequestForm::Connect { .. } => (Scheme::Https, None),
+            RequestForm::Ordinary { scheme, .. } => (
+                scheme,
+                Some(
+                    crate::OriginForm::parse(view.target())
+                        .ok_or(SendError::Field(Malformed::Path))?,
+                ),
+            ),
+        };
+        let authority = view
+            .authority()
+            .ok_or(SendError::Field(Malformed::Authority))?;
+        regular.clear();
+        regular.extend(
+            self.fields
+                .iter()
+                .filter(|f| !f.name.starts_with(b":") && !matches!(f.name, b"host" | b"te")),
+        );
+        Ok(RequestParts {
+            method: view.method(),
+            authority,
+            scheme,
+            path,
+            fields: regular,
+            marks: RequestMarks::received(self.fields),
+        })
+    }
 }
 
 /// A request whose head is over a limit, in place of the request in

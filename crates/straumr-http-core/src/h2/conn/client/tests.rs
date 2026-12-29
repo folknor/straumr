@@ -151,7 +151,7 @@ fn drain_server(s: &mut ServerConn) -> Vec<S> {
                 ..
             } => S::Request {
                 stream: stream.value(),
-                target: request.unwrap().head.view().target().to_string(),
+                target: request.unwrap().projection().view().target().to_string(),
                 end: end_stream,
             },
             Event::Data {

@@ -20,19 +20,10 @@ fn never_indexed_marks_survive_forwarding() {
     let Ok(Some(Event::Request { request, .. })) = proxy.poll() else {
         panic!("no request")
     };
-    let ReceivedRequest { head, fields, .. } = request.unwrap();
-    let regular: Vec<HeaderField<'_>> = fields
-        .iter()
-        .filter(|f| !f.name.starts_with(b":") && f.name != b"host")
-        .collect();
-    assert_eq!(regular, private);
-    let view = head.view();
-    let forwarded = RequestParts {
-        authority: crate::Authority::parse(view.host().unwrap()).unwrap(),
-        path: crate::OriginForm::parse(view.target()),
-        fields: &regular,
-        ..get("/")
-    };
+    let received = request.unwrap();
+    let mut regular = Vec::new();
+    let forwarded = received.forward(&mut regular).unwrap();
+    assert_eq!(forwarded.fields, private);
     onward.send_request(&forwarded, true).unwrap();
     assert_eq!(origin.feed(onward.output()), onward.output().len());
     let Ok(Some(Event::Request { request, .. })) = origin.poll() else {
@@ -49,7 +40,9 @@ fn received(server: &mut ServerConn, wire: &[u8]) -> (crate::OwnedRequestHead, R
     let Ok(Some(Event::Request { request, .. })) = server.poll() else {
         panic!("no request")
     };
-    let ReceivedRequest { head, fields, .. } = request.unwrap();
+    let received = request.unwrap();
+    let fields = received.fields;
+    let head = received.into_projection();
     let marks = RequestMarks::received(fields);
     (head, marks)
 }
@@ -141,17 +134,19 @@ fn a_mark_on_host_goes_on_with_the_authority() {
         (Some(false), None),
     ] {
         let mut block = vec![];
-        initial_encoder().encode(
-            [
-                HeaderField::new(b":method", b"GET"),
-                HeaderField::new(b":scheme", b"https"),
-                HeaderField::new(b":path", b"/"),
-            ]
-            .into_iter()
-            .chain(authority.map(|mark| field(b":authority", mark)))
-            .chain(host.map(|mark| field(b"host", mark))),
-            &mut block,
-        ).unwrap();
+        initial_encoder()
+            .encode(
+                [
+                    HeaderField::new(b":method", b"GET"),
+                    HeaderField::new(b":scheme", b"https"),
+                    HeaderField::new(b":path", b"/"),
+                ]
+                .into_iter()
+                .chain(authority.map(|mark| field(b":authority", mark)))
+                .chain(host.map(|mark| field(b"host", mark))),
+                &mut block,
+            )
+            .unwrap();
         let mut wire = vec![];
         frame::encode(
             &Frame::Headers {
