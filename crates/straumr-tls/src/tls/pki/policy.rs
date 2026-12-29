@@ -18,6 +18,7 @@ use super::error::CertificateReason;
 use crate::x509::{
     PolicyOid,
     cert::{Policies, PolicyLimits},
+    extension::PolicyMapping,
 };
 use alloc::{collections::BTreeSet, vec::Vec};
 
@@ -80,15 +81,17 @@ impl<'a> Row<'a> {
     /// Section 6.1.4 (b), after [`advance`](Self::advance) for the same certificate, so each
     /// policy still stands for itself. The mappings of one certificate hold at the same time:
     /// what one of them leads to is not mapped by another. Neither side can be `anyPolicy`.
-    fn map(&mut self, mappings: &'a [(PolicyOid, PolicyOid)], allowed: bool) {
+    fn map(&mut self, mappings: &'a [PolicyMapping], allowed: bool) {
         let Self::Concrete(row) = self else { return };
         let mut subjects = Vec::new();
         if allowed {
-            let mapped = mappings.iter().filter(|(issuer, _)| row.contains(issuer));
-            subjects.extend(mapped.map(|(_, subject)| subject));
+            let mapped = mappings
+                .iter()
+                .filter(|mapping| row.contains(mapping.issuer()));
+            subjects.extend(mapped.map(PolicyMapping::subject));
         }
-        for (issuer, _) in mappings {
-            row.remove(issuer);
+        for mapping in mappings {
+            row.remove(mapping.issuer());
         }
         row.extend(subjects);
     }
@@ -98,27 +101,70 @@ fn has_any(policies: &Policies) -> bool {
     policies.oids.contains(&PolicyOid::ANY)
 }
 
+/// RFC 5937 section 2 uses only the presence of each anchor constraint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AnchorPolicyFlags {
+    explicit: bool,
+    mapping: bool,
+    any: bool,
+}
+impl From<PolicyLimits> for AnchorPolicyFlags {
+    fn from(l: PolicyLimits) -> Self {
+        Self {
+            explicit: l.explicit.is_some(),
+            mapping: l.mapping.is_some(),
+            any: l.any.is_some(),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Counter {
+    Unbounded,
+    Finite(u32),
+}
+impl Counter {
+    fn initial(required: bool) -> Self {
+        if required {
+            Self::Finite(0)
+        } else {
+            Self::Unbounded
+        }
+    }
+    fn due(self) -> bool {
+        self == Self::Finite(0)
+    }
+    fn advance(&mut self) {
+        if let Self::Finite(n) = self {
+            *n = n.saturating_sub(1)
+        }
+    }
+    fn tighten(&mut self, limit: Option<u32>) {
+        if let Some(n) = limit {
+            *self = Self::Finite(match *self {
+                Self::Unbounded => n,
+                Self::Finite(old) => old.min(n),
+            })
+        }
+    }
+}
+
 /// What a path has come to with its last certificate.
 #[derive(Clone, Debug)]
 pub(super) struct PolicyState<'a> {
     row: Row<'a>,
     /// How many more certificates that are not self-issued may come before the path has to be
     /// valid for a policy, before no mapping is allowed, and before `anyPolicy` does not count.
-    explicit: u32,
-    mapping: u32,
-    any: u32,
+    explicit: Counter,
+    mapping: Counter,
+    any: Counter,
 }
-
 impl<'a> PolicyState<'a> {
-    pub fn new(anchor: PolicyLimits) -> Self {
-        // RFC 5937 section 2 makes a flag of a field that the anchor has, whatever number is in
-        // it. A counter without a limit only has to exceed the length of every path.
-        let initial = |limit: Option<u32>| if limit.is_some() { 0 } else { u32::MAX };
+    pub fn new(anchor: AnchorPolicyFlags) -> Self {
         Self {
             row: Row::Any,
-            explicit: initial(anchor.explicit),
-            mapping: initial(anchor.mapping),
-            any: initial(anchor.any),
+            explicit: Counter::initial(anchor.explicit),
+            mapping: Counter::initial(anchor.mapping),
+            any: Counter::initial(anchor.any),
         }
     }
 
@@ -127,25 +173,25 @@ impl<'a> PolicyState<'a> {
         policies: &'a Policies,
         self_issued: bool,
     ) -> Result<(), CertificateReason> {
-        self.row.advance(policies, self.any > 0 || self_issued);
+        self.row.advance(policies, !self.any.due() || self_issued);
         self.check_explicit()?;
-        self.row.map(&policies.mappings, self.mapping > 0);
+        self.row.map(&policies.mappings, !self.mapping.due());
         // Section 6.1.4 (h) to (j). Rollover CAs still impose their own limits.
         if !self_issued {
-            self.explicit = self.explicit.saturating_sub(1);
-            self.mapping = self.mapping.saturating_sub(1);
-            self.any = self.any.saturating_sub(1);
+            self.explicit.advance();
+            self.mapping.advance();
+            self.any.advance();
         }
         let limits = policies.limits;
-        self.explicit = self.explicit.min(limits.explicit.unwrap_or(u32::MAX));
-        self.mapping = self.mapping.min(limits.mapping.unwrap_or(u32::MAX));
-        self.any = self.any.min(limits.any.unwrap_or(u32::MAX));
+        self.explicit.tighten(limits.explicit);
+        self.mapping.tighten(limits.mapping);
+        self.any.tighten(limits.any);
         // An empty row stays empty, so no certificate below can put this right.
         self.check_explicit()
     }
 
     fn check_explicit(&self) -> Result<(), CertificateReason> {
-        if self.explicit == 0 && self.row.is_empty() {
+        if self.explicit.due() && self.row.is_empty() {
             return Err(CertificateReason::Policy);
         }
         Ok(())
@@ -154,8 +200,9 @@ impl<'a> PolicyState<'a> {
     /// The last certificate, sections 6.1.3 (f) and 6.1.5. It is never excepted for being
     /// self-issued, neither from a limit on `anyPolicy` nor from the last step of `explicit`.
     pub fn finish(&self, policies: &'a Policies) -> Result<(), CertificateReason> {
-        let demanded = self.explicit <= 1 || policies.limits.explicit == Some(0);
-        if demanded && !self.row.survives(policies, self.any > 0) {
+        let demanded =
+            matches!(self.explicit, Counter::Finite(0 | 1)) || policies.limits.explicit == Some(0);
+        if demanded && !self.row.survives(policies, !self.any.due()) {
             return Err(CertificateReason::Policy);
         }
         Ok(())

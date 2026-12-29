@@ -204,8 +204,16 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
         })
         .unwrap(),
         certificate_policies(&[&own, &other]).unwrap(),
-        policy_mappings(&[(&own, &other)]).unwrap(),
-        policy_constraints(Some(0), Some(2)).unwrap(),
+        policy_mappings(&[straumr_tls::x509::extension::Mapping {
+            issuer: &own,
+            subject: &other,
+        }])
+        .unwrap(),
+        policy_constraints(straumr_tls::x509::extension::PolicyCounters {
+            require_explicit: Some(0),
+            inhibit_mapping: Some(2),
+        })
+        .unwrap(),
         inhibit_any_policy(1),
     ];
     let authority = issue(&name("Fuzz authority"), &keys.leaf, 3, &limits);

@@ -3,7 +3,7 @@
 use super::error::{CertificateReason, StoreError};
 use super::search::IssuerKey;
 use crate::tls::pki::profile::CaRole;
-use crate::x509::cert::{CaConstraints, ParsedCert, PolicyLimits};
+use crate::x509::cert::{CaConstraints, ParsedCert};
 use crate::x509::{Certificate, KeyUsage, NameConstraints};
 use crate::{CertSha256, SpkiSha256};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -41,7 +41,7 @@ pub(crate) struct TrustAnchor {
     /// Private, so that [`TrustAnchor::new`] is the only way to an anchor.
     key_usage: KeyUsage,
     pub(super) constraints: CaConstraints,
-    pub(super) policy_limits: PolicyLimits,
+    pub(super) policy_limits: super::policy::AnchorPolicyFlags,
     /// What whoever published the root allows it, which the certificate does not say.
     /// It holds beside the constraints of the certificate, not in their place: a
     /// name has to be within both.
@@ -166,7 +166,7 @@ impl TrustAnchor {
             cert_sha256,
             key_usage: cert.usage,
             constraints: cert.constraints,
-            policy_limits: cert.policies.limits,
+            policy_limits: cert.policies.limits.into(),
             imposed,
         })
     }

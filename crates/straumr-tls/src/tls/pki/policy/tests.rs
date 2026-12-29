@@ -45,12 +45,22 @@ fn asserts(policies: &[&PolicyOid]) -> Extension {
 }
 
 fn maps(pairs: &[(&PolicyOid, &PolicyOid)]) -> Extension {
-    extension::policy_mappings(pairs).unwrap()
+    extension::policy_mappings(
+        &pairs
+            .iter()
+            .map(|&(issuer, subject)| crate::x509::extension::Mapping { issuer, subject })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap()
 }
 
 /// `requireExplicitPolicy` and `inhibitPolicyMapping`.
 fn limits(explicit: Option<u32>, mapping: Option<u32>) -> Extension {
-    extension::policy_constraints(explicit, mapping).unwrap()
+    extension::policy_constraints(crate::x509::extension::PolicyCounters {
+        require_explicit: explicit,
+        inhibit_mapping: mapping,
+    })
+    .unwrap()
 }
 
 fn anchor_with(extra: &[Extension]) -> Vec<u8> {
@@ -144,20 +154,20 @@ fn rollover_preserves_counters_and_applies_its_own_limits() {
         mappings: vec![],
         limits: PolicyLimits::default(),
     };
-    let mut prefix = PolicyState::new(PolicyLimits::default());
+    let mut prefix = PolicyState::new(PolicyLimits::default().into());
     prefix.intermediate(&upper, false).unwrap();
     let mut rollover = prefix.clone();
     rollover.intermediate(&rekey, true).unwrap();
     assert_eq!(
         (rollover.explicit, rollover.mapping, rollover.any),
-        (2, 1, 1)
+        (Counter::Finite(2), Counter::Finite(1), Counter::Finite(1))
     );
     rollover.finish(&absent).unwrap();
     let mut ordinary = prefix.clone();
     ordinary.intermediate(&rekey, false).unwrap();
     assert_eq!(
         (ordinary.explicit, ordinary.mapping, ordinary.any),
-        (1, 0, 0)
+        (Counter::Finite(1), Counter::Finite(0), Counter::Finite(0))
     );
     assert_eq!(ordinary.finish(&absent), Err(CertificateReason::Policy));
 
@@ -167,7 +177,10 @@ fn rollover_preserves_counters_and_applies_its_own_limits() {
         any: Some(0),
     };
     prefix.intermediate(&rekey, true).unwrap();
-    assert_eq!((prefix.explicit, prefix.mapping, prefix.any), (0, 0, 0));
+    assert_eq!(
+        (prefix.explicit, prefix.mapping, prefix.any),
+        (Counter::Finite(0), Counter::Finite(0), Counter::Finite(0))
+    );
     // Even inhibited anyPolicy expands on a self-issued CA, never on the target.
     prefix.intermediate(&rekey, true).unwrap();
     assert_eq!(prefix.finish(&rekey), Err(CertificateReason::Policy));
@@ -500,7 +513,7 @@ fn policies_that_are_all_mapped_to_each_other_do_not_multiply() {
     assert_eq!(why(verify(&roots, &stranger)), Fault::from(Reason::Policy));
 
     let issuer = Certificate::decode_checked(&chain[1]).unwrap().fields;
-    let mut state = PolicyState::new(PolicyLimits::default());
+    let mut state = PolicyState::new(PolicyLimits::default().into());
     for _ in 0..deepest {
         state.intermediate(&issuer.policies, false).unwrap();
         assert_eq!(state.row, Row::Concrete(policies.iter().collect()));
@@ -508,3 +521,13 @@ fn policies_that_are_all_mapped_to_each_other_do_not_multiply() {
 }
 
 mod decoding;
+
+#[test]
+fn a_saturated_limit_is_still_finite() {
+    let mut count = Counter::Unbounded;
+    count.advance();
+    assert_eq!(count, Counter::Unbounded);
+    count.tighten(Some(u32::MAX));
+    count.advance();
+    assert_eq!(count, Counter::Finite(u32::MAX - 1));
+}

@@ -45,20 +45,6 @@ Current representation: Public `Extension { oid, critical, value }` serves both 
 
 Proposed contract: Typed extension values with explicit criticality and a visibly raw extension route. Pass key purposes through both directions and require nonempty present values. Preserve caller-controlled opaque issuance covered by `cert/build/tests.rs::an_unreadable_extension_hides_nothing`.
 
-## CERT-014 - Policy mappings and counters are pairs that can be swapped
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-Current representation: `policy_mappings` takes same-type pairs, inspection returns tuples, strict `Policies` retains tuples. `policy_constraints` and its accessor use adjacent optional integers.
-
-Proposed contract: `PolicyMapping { issuer, subject }` with checked construction, plus named explicit-policy and mapping counters in a nonempty value. Convert to the path's existing `PolicyLimits` once. Distinguish a saturating interpreted count from the original wire integer.
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-`x509/cert/parse/checked.rs` uses `Vec<(PolicyOid, PolicyOid)>` for directional mappings. `Row::map` removes issuers and adds subjects simultaneously. Give each mapping named issuer and subject fields at decode time, with construction excluding anyPolicy on either side. Maintain simultaneous application even when the subject of one mapping names another issuer.
-
-The same `PolicyLimits` means presence flags at a trust anchor and numeric skip counts in a certificate. Convert to `AnchorPolicyFlags` at admission. In `PolicyState` use an unbounded or finite counter with operations for advancing and tightening, with distinct fields for explicit policy, mapping and anyPolicy. The final explicit-policy step, the self-issued intermediate exception and an intermediate's own limits should remain visible. Keep path length separate since exhausting it rejects a descent, while a policy counter reaching zero changes a rule. The current `u32::MAX` sentinels work with the depth bound. The design issue is that all these values can be interchanged.
-
 ## CERT-021 - The two directions of an extension live apart
 
 *Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*

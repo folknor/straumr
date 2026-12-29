@@ -7,8 +7,8 @@ use core::net::IpAddr;
 use super::{CaStatus, Certificate, Version};
 use crate::ident::{has_empty_dns_label, looks_like_ip_literal};
 use crate::x509::extension::{
-    ExtendedKeyUsage, Extension, Extensions, KeyUsage, admit_policy, certificate_count,
-    check_mapping, checked_constraints, parse_ca_status, parse_key_usage,
+    ExtendedKeyUsage, Extension, Extensions, KeyUsage, PolicyConstraints, PolicyCounters,
+    PolicyMapping, admit_policy, certificate_count, parse_ca_status, parse_key_usage,
 };
 use crate::x509::fault::{ExtensionsField, NameField, NameRule, PartyNameField, TextName};
 use crate::x509::name_constraints::{ia5_name, parse_name_constraints};
@@ -661,19 +661,17 @@ impl Certificate {
     ///
     /// A list of more pairs than [`crate::x509::ParseLimit::PolicyMappings`] allows is
     /// [`Error::LimitExceeded`] (it bounds RFC 5280 §6.1 policy-tree fan-out).
-    #[allow(clippy::type_complexity)]
-    pub fn policy_mappings(&self) -> Result<Option<Vec<(PolicyOid, PolicyOid)>>, Error> {
+    pub fn policy_mappings(&self) -> Result<Option<Vec<PolicyMapping>>, Error> {
         self.read_extension(oid::POLICY_MAPPINGS, parse_policy_mappings)
     }
 
     /// Returns the `policyConstraints` extension (RFC 5280 §4.2.1.11) as
     /// `(requireExplicitPolicy, inhibitPolicyMapping)` skip-counts, each
-    /// `Option<u32>` (`None` when that field is absent). Returns `None` for the whole tuple if the
+    /// `Option<u32>` (`None` when that field is absent). Returns `None` for the whole extension if the
     /// certificate carries no `policyConstraints` extension.
     /// Counts above [`u32::MAX`] are reported as [`u32::MAX`].
     /// Use [`Self::extensions`] for the original encoding.
-    #[allow(clippy::type_complexity)]
-    pub fn policy_constraints(&self) -> Result<Option<(Option<u32>, Option<u32>)>, Error> {
+    pub fn policy_constraints(&self) -> Result<Option<PolicyConstraints>, Error> {
         self.read_extension(oid::POLICY_CONSTRAINTS, parse_policy_constraints)
     }
 
@@ -892,7 +890,7 @@ fn parse_certificate_policies(value: &[u8]) -> Result<(Vec<PolicyOid>, Processin
     Ok((oids, processing))
 }
 
-fn parse_policy_mappings(value: &[u8]) -> Result<Vec<(PolicyOid, PolicyOid)>, Error> {
+fn parse_policy_mappings(value: &[u8]) -> Result<Vec<PolicyMapping>, Error> {
     let mut pairs = Vec::new();
     let mut seq = Reader::only_sequence(value)?;
     if seq.is_empty() {
@@ -904,14 +902,13 @@ fn parse_policy_mappings(value: &[u8]) -> Result<Vec<(PolicyOid, PolicyOid)>, Er
         let issuer = m.read_oid()?;
         let subject = m.read_oid()?;
         m.finish()?;
-        check_mapping(pairs.len(), issuer, subject)?;
-        pairs.push((OidBuf::from(issuer).into(), OidBuf::from(subject).into()));
+        pairs.push(PolicyMapping::decode(pairs.len(), issuer, subject)?);
     }
 
     Ok(pairs)
 }
 
-fn parse_policy_constraints(value: &[u8]) -> Result<(Option<u32>, Option<u32>), Error> {
+fn parse_policy_constraints(value: &[u8]) -> Result<PolicyConstraints, Error> {
     let mut seq = Reader::only_sequence(value)?;
     // PolicyConstraints ::= SEQUENCE {
     //   requireExplicitPolicy [0] SkipCerts OPTIONAL,
@@ -935,7 +932,11 @@ fn parse_policy_constraints(value: &[u8]) -> Result<(Option<u32>, Option<u32>), 
     seq.finish()?;
     // RFC 5280 §4.2.1.11: the extension MUST carry at least one
     // of the two fields - an empty SEQUENCE is malformed.
-    checked_constraints(require, inhibit)
+    PolicyCounters {
+        require_explicit: require,
+        inhibit_mapping: inhibit,
+    }
+    .try_into()
 }
 
 fn parse_inhibit_any_policy(value: &[u8]) -> Result<u32, Error> {

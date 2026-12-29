@@ -732,15 +732,26 @@ fn policy_and_name_builders_round_trip() {
         parse_certificate_policies(&policies.value).unwrap(),
         (vec![a.clone(), b.clone()], Processing::Understood)
     );
-    let mappings = policy_mappings(&[(&a, &b)]).unwrap();
-    assert_eq!(parse_policy_mappings(&mappings.value).unwrap(), [(a, b)]);
+    let mappings = policy_mappings(&[crate::x509::extension::Mapping {
+        issuer: &a,
+        subject: &b,
+    }])
+    .unwrap();
+    let decoded = parse_policy_mappings(&mappings.value).unwrap();
+    assert_eq!(decoded.len(), 1);
+    assert_eq!((decoded[0].issuer(), decoded[0].subject()), (&a, &b));
     for fields in [
         (Some(0), None),
         (None, Some(128)),
         (Some(u32::MAX), Some(1)),
     ] {
-        let limits = policy_constraints(fields.0, fields.1).unwrap();
-        assert_eq!(parse_policy_constraints(&limits.value).unwrap(), fields);
+        let limits = policy_constraints(crate::x509::extension::PolicyCounters {
+            require_explicit: fields.0,
+            inhibit_mapping: fields.1,
+        })
+        .unwrap();
+        let read = parse_policy_constraints(&limits.value).unwrap().counters();
+        assert_eq!((read.require_explicit, read.inhibit_mapping), fields);
     }
 
     let names = name_constraints(crate::x509::ConstraintSet {

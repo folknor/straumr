@@ -199,10 +199,10 @@ fn platform_and_builtin_leaf_profiles_agree() {
             false,
         ),
         (
-            policy_mappings(&[(
-                &PolicyOid::from_static(straumr_crypto::oid!(1, 2, 3)),
-                &PolicyOid::from_static(straumr_crypto::oid!(1, 2, 4)),
-            )])
+            policy_mappings(&[crate::x509::extension::Mapping {
+                issuer: &PolicyOid::from_static(straumr_crypto::oid!(1, 2, 3)),
+                subject: &PolicyOid::from_static(straumr_crypto::oid!(1, 2, 4)),
+            }])
             .unwrap(),
             false,
         ),

@@ -284,11 +284,17 @@ fn some_extension(rng: &mut Rng) -> Option<Extension> {
         }
         3 | 4 => {
             let pairs: Vec<_> = (0..1 + rng.below(4))
-                .map(|_| (&policies[rng.below(3)], &policies[rng.below(3)]))
+                .map(|_| straumr_tls::x509::extension::Mapping {
+                    issuer: &policies[rng.below(3)],
+                    subject: &policies[rng.below(3)],
+                })
                 .collect();
             policy_mappings(&pairs)
         }
-        5 | 6 => policy_constraints(first, second),
+        5 | 6 => policy_constraints(straumr_tls::x509::extension::PolicyCounters {
+            require_explicit: first,
+            inhibit_mapping: second,
+        }),
         7 => Ok(inhibit_any_policy(first.unwrap_or(3))),
         8 => Ok(basic_constraints(if first.is_some() || second.is_some() {
             straumr_tls::x509::DeclaredRole::Ca { path_len: first }
@@ -440,8 +446,22 @@ fn three(rungs: u8, above: &[Extension], between: &[Extension], leaf: &[Extensio
 fn seeds() -> Vec<Seed> {
     let [one, two, three_, any] = &policies();
     let asserts = |policies: &[&PolicyOid]| certificate_policies(policies).unwrap();
-    let maps = |pairs: &[(&PolicyOid, &PolicyOid)]| policy_mappings(pairs).unwrap();
-    let demand = || policy_constraints(Some(0), None).unwrap();
+    let maps = |pairs: &[(&PolicyOid, &PolicyOid)]| {
+        policy_mappings(
+            &pairs
+                .iter()
+                .map(|&(issuer, subject)| straumr_tls::x509::extension::Mapping { issuer, subject })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    let demand = || {
+        policy_constraints(straumr_tls::x509::extension::PolicyCounters {
+            require_explicit: Some(0),
+            inhibit_mapping: None,
+        })
+        .unwrap()
+    };
     let limits = name_constraints(straumr_tls::x509::ConstraintSet {
         permitted: &straumr_tls::x509::Subtree::from_names(&[
             GeneralName::Dns("fuzz.example".into()),
@@ -540,7 +560,13 @@ fn seeds() -> Vec<Seed> {
             "no mapping",
             three(
                 0,
-                &[policy_constraints(Some(0), Some(0)).unwrap()],
+                &[
+                    policy_constraints(straumr_tls::x509::extension::PolicyCounters {
+                        require_explicit: Some(0),
+                        inhibit_mapping: Some(0),
+                    })
+                    .unwrap(),
+                ],
                 &[asserts(&[one]), maps(&[(one, two)])],
                 &[host(), asserts(&[two])],
             ),

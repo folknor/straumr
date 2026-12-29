@@ -647,6 +647,45 @@ pub fn certificate_policies(policy_oids: &[&PolicyOid]) -> Result<Extension, Err
     })
 }
 
+/// The direction of a mapping to encode.
+#[derive(Clone, Copy, Debug)]
+pub struct Mapping<'a> {
+    pub issuer: &'a PolicyOid,
+    pub subject: &'a PolicyOid,
+}
+
+/// A checked mapping. Neither endpoint can be anyPolicy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PolicyMapping {
+    issuer: PolicyOid,
+    subject: PolicyOid,
+}
+impl TryFrom<Mapping<'_>> for PolicyMapping {
+    type Error = Error;
+    fn try_from(pair: Mapping<'_>) -> Result<Self, Error> {
+        Self::decode(0, pair.issuer.oid(), pair.subject.oid())
+    }
+}
+impl PolicyMapping {
+    pub fn issuer(&self) -> &PolicyOid {
+        &self.issuer
+    }
+    pub fn subject(&self) -> &PolicyOid {
+        &self.subject
+    }
+    pub(super) fn decode(
+        previous: usize,
+        issuer: Oid<'_>,
+        subject: Oid<'_>,
+    ) -> Result<Self, Error> {
+        check_mapping(previous, issuer, subject)?;
+        Ok(Self {
+            issuer: OidBuf::from(issuer).into(),
+            subject: OidBuf::from(subject).into(),
+        })
+    }
+}
+
 /// `policyMappings` (RFC 5280 §4.2.1.5). Each pair is
 /// `(issuerDomainPolicy, subjectDomainPolicy)`. The RFC marks this
 /// SHOULD-critical; emitted critical here.
@@ -654,12 +693,12 @@ pub fn certificate_policies(policy_oids: &[&PolicyOid]) -> Result<Extension, Err
 /// # Errors
 ///
 /// Refuses an empty list, anyPolicy on either side or more pairs than the reader accepts.
-pub fn policy_mappings(pairs: &[(&PolicyOid, &PolicyOid)]) -> Result<Extension, Error> {
+pub fn policy_mappings(pairs: &[Mapping<'_>]) -> Result<Extension, Error> {
     if pairs.is_empty() {
         return Err(Error::Malformed(Fault::EmptyPolicyMappings));
     }
     let mut body = Vec::new();
-    for (i, &(issuer, subject)) in pairs.iter().enumerate() {
+    for (i, &Mapping { issuer, subject }) in pairs.iter().enumerate() {
         check_mapping(i, issuer.oid(), subject.oid())?;
         // PolicyMapping ::= SEQUENCE { issuerDomainPolicy OID,
         //                              subjectDomainPolicy OID }
@@ -695,14 +734,30 @@ pub(super) fn check_mapping(
     ParseLimit::PolicyMappings.check(previous + 1)
 }
 
-pub(super) fn checked_constraints(
-    require: Option<u32>,
-    inhibit: Option<u32>,
-) -> Result<(Option<u32>, Option<u32>), Error> {
-    if require.is_none() && inhibit.is_none() {
-        return Err(Error::Malformed(Fault::EmptyPolicyConstraints));
+/// Skip counts for policyConstraints. Omit a counter to leave it unconstrained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicyCounters {
+    pub require_explicit: Option<u32>,
+    pub inhibit_mapping: Option<u32>,
+}
+
+/// At least one counter is present. Counts above u32::MAX saturate on
+/// inspection. Use the original extension bytes to preserve larger integers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicyConstraints(PolicyCounters);
+impl PolicyConstraints {
+    pub fn counters(self) -> PolicyCounters {
+        self.0
     }
-    Ok((require, inhibit))
+}
+impl TryFrom<PolicyCounters> for PolicyConstraints {
+    type Error = Error;
+    fn try_from(counters: PolicyCounters) -> Result<Self, Error> {
+        if counters.require_explicit.is_none() && counters.inhibit_mapping.is_none() {
+            return Err(Error::Malformed(Fault::EmptyPolicyConstraints));
+        }
+        Ok(Self(counters))
+    }
 }
 
 /// `policyConstraints` (RFC 5280 §4.2.1.11). `require_explicit` and
@@ -712,12 +767,11 @@ pub(super) fn checked_constraints(
 /// # Errors
 ///
 /// At least one of the two fields must be present.
-pub fn policy_constraints(
-    require_explicit: Option<u32>,
-    inhibit_mapping: Option<u32>,
-) -> Result<Extension, Error> {
-    let (require_explicit, inhibit_mapping) =
-        checked_constraints(require_explicit, inhibit_mapping)?;
+pub fn policy_constraints(counters: PolicyCounters) -> Result<Extension, Error> {
+    let PolicyConstraints(PolicyCounters {
+        require_explicit,
+        inhibit_mapping,
+    }) = counters.try_into()?;
     let mut body = Vec::new();
     // requireExplicitPolicy [0] IMPLICIT SkipCerts - IMPLICIT INTEGER, so the
     // INTEGER body is carried under the primitive context tag 0x80.

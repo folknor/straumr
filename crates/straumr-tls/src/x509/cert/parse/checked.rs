@@ -218,7 +218,7 @@ pub(crate) struct PolicyLimits {
 #[derive(Debug, Default)]
 pub(crate) struct Policies {
     pub oids: Vec<PolicyOid>,
-    pub mappings: Vec<(PolicyOid, PolicyOid)>,
+    pub mappings: Vec<PolicyMapping>,
     pub limits: PolicyLimits,
 }
 
@@ -327,8 +327,9 @@ impl<'a> Contents<'a> {
                 Processing::Understood
             }
             oid::POLICY_CONSTRAINTS => {
-                (self.policies.limits.explicit, self.policies.limits.mapping) =
-                    parse_policy_constraints(value)?;
+                let counters = parse_policy_constraints(value)?.counters();
+                self.policies.limits.explicit = counters.require_explicit;
+                self.policies.limits.mapping = counters.inhibit_mapping;
                 Processing::Understood
             }
             oid::INHIBIT_ANY_POLICY => {

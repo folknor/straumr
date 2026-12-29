@@ -840,7 +840,13 @@ fn limits() -> Vec<Limit> {
         ),
         (
             None,
-            Some(policy_constraints(Some(0), None).unwrap()),
+            Some(
+                policy_constraints(crate::x509::extension::PolicyCounters {
+                    require_explicit: Some(0),
+                    inhibit_mapping: None,
+                })
+                .unwrap(),
+            ),
             Some(Reason::Policy),
         ),
     ]

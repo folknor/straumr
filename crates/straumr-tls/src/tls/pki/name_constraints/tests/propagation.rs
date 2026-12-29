@@ -682,7 +682,11 @@ fn rollover_and_alternate_issuers_keep_independent_path_state() {
         2,
         &[
             basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
-            policy_constraints(Some(2), None).unwrap(),
+            policy_constraints(crate::x509::extension::PolicyCounters {
+                require_explicit: Some(2),
+                inhibit_mapping: None,
+            })
+            .unwrap(),
         ],
     )
     .unwrap();
@@ -702,7 +706,15 @@ fn rollover_and_alternate_issuers_keep_independent_path_state() {
         )
         .unwrap()
     };
-    let strict = issue(3, &ca, &[policy_constraints(Some(0), None).unwrap()]);
+    let strict = issue(
+        3,
+        &ca,
+        &[policy_constraints(crate::x509::extension::PolicyCounters {
+            require_explicit: Some(0),
+            inhibit_mapping: None,
+        })
+        .unwrap()],
+    );
     let rollover = issue(4, &ca, &[]);
     assert!(rollover.is_self_issued().unwrap());
     assert!(!is_self_signed(

@@ -56,14 +56,32 @@ fn builders_refuse_missing_or_conflicting_fields() {
             Fault::DuplicatePolicy,
         ),
         (policy_mappings(&[]), Fault::EmptyPolicyMappings),
-        (policy_mappings(&[(&policy, any)]), Fault::MappedToAnyPolicy),
         (
-            policy_mappings(&[(any, &policy)]),
+            policy_mappings(&[crate::x509::extension::Mapping {
+                issuer: &policy,
+                subject: any,
+            }]),
+            Fault::MappedToAnyPolicy,
+        ),
+        (
+            policy_mappings(&[crate::x509::extension::Mapping {
+                issuer: any,
+                subject: &policy,
+            }]),
             Fault::MappedFromAnyPolicy,
         ),
-        (policy_mappings(&[(any, any)]), Fault::MappedFromAnyPolicy),
         (
-            policy_constraints(None, None),
+            policy_mappings(&[crate::x509::extension::Mapping {
+                issuer: any,
+                subject: any,
+            }]),
+            Fault::MappedFromAnyPolicy,
+        ),
+        (
+            policy_constraints(crate::x509::extension::PolicyCounters {
+                require_explicit: None,
+                inhibit_mapping: None,
+            }),
             Fault::EmptyPolicyConstraints,
         ),
         (crl_distribution_points(&[]), Fault::EmptyDistributionPoints),

@@ -24,7 +24,12 @@ fn policy_extension_entry_caps() {
     let refs: Vec<&PolicyOid> = policies.iter().collect();
     let pairs: Vec<_> = refs
         .iter()
-        .flat_map(|a| refs.iter().map(move |b| (*a, *b)))
+        .flat_map(|a| {
+            refs.iter().map(move |b| extension::Mapping {
+                issuer: *a,
+                subject: *b,
+            })
+        })
         .take(cap + 1)
         .collect();
     assert_eq!(pairs.len(), cap + 1);
@@ -75,8 +80,13 @@ fn policy_extension_entry_caps() {
         Some(Error::LimitExceeded(ParseLimit::CertificatePolicies))
     );
 
-    let map_pairs: Vec<(&PolicyOid, &PolicyOid)> =
-        many_refs.iter().map(|p| (*p, many_refs[0])).collect();
+    let map_pairs: Vec<_> = many_refs
+        .iter()
+        .map(|p| extension::Mapping {
+            issuer: *p,
+            subject: many_refs[0],
+        })
+        .collect();
     let ok = build(&[extension::policy_mappings(&map_pairs[..cap]).unwrap()]);
     assert_eq!(ok.policy_mappings().unwrap().unwrap().len(), cap);
     assert_eq!(
@@ -100,7 +110,7 @@ fn policy_extension_entry_caps() {
 
     let forbidden = Error::Malformed(crate::x509::Fault::MappedFromAnyPolicy);
     let mut invalid = map_pairs.clone();
-    invalid[0].0 = &ANY;
+    invalid[0].issuer = &ANY;
     assert_eq!(extension::policy_mappings(&invalid), Err(forbidden));
     let mut first = extension::policy_mappings(&map_pairs[..1]).unwrap();
     first.value = vec![0x30, 12, 0x30, 10, 6, 4, 0x55, 0x1d, 0x20, 0, 6, 2, 42, 3];

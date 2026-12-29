@@ -114,7 +114,11 @@ impl<'a> Tree<'a> {
     /// 6.1.4 (b) and (h) to (j).
     fn prepare(&mut self, policies: &'a Policies, self_issued: bool) {
         let row = self.at(self.depth);
-        let issuers: BTreeSet<_> = policies.mappings.iter().map(|(issuer, _)| issuer).collect();
+        let issuers: BTreeSet<_> = policies
+            .mappings
+            .iter()
+            .map(PolicyMapping::issuer)
+            .collect();
         for issuer in issuers {
             let same: Vec<_> = row
                 .iter()
@@ -127,8 +131,8 @@ impl<'a> Tree<'a> {
                 }
                 continue;
             }
-            let of_issuer = policies.mappings.iter().filter(|(i, _)| i == issuer);
-            let subjects: Vec<_> = of_issuer.map(|(_, subject)| subject).collect();
+            let of_issuer = policies.mappings.iter().filter(|m| m.issuer() == issuer);
+            let subjects: Vec<_> = of_issuer.map(PolicyMapping::subject).collect();
             if same.is_empty() {
                 if let Some(&any) = row.iter().find(|&&i| *self.nodes[i].valid == ANY) {
                     let parent = self.nodes[any].parent.unwrap();
@@ -184,16 +188,18 @@ struct Both<'a> {
     state: PolicyState<'a>,
     /// The RFC has refused the path already. The state can only have done so before.
     refused: bool,
+    advances: u32,
 }
 
 impl<'a> Both<'a> {
     fn new(anchor: PolicyLimits) -> Self {
-        let (tree, state) = (Tree::new(anchor), PolicyState::new(anchor));
+        let (tree, state) = (Tree::new(anchor), PolicyState::new(anchor.into()));
         assert_eq!(tree.row(), state.row);
         Self {
             tree,
             state,
             refused: false,
+            advances: 0,
         }
     }
 
@@ -203,14 +209,19 @@ impl<'a> Both<'a> {
         let tree = &mut self.tree;
         self.refused |= !tree.certificate(policies, tree.any > 0 || self_issued);
         tree.prepare(policies, self_issued);
+        self.advances += u32::from(!self_issued);
         let holds = self.state.intermediate(policies, self_issued).is_ok();
         if holds {
             let state = &self.state;
             assert!(!self.refused, "{policies:?}");
             assert_eq!(tree.row(), state.row, "{policies:?}");
             assert_eq!(
-                (tree.explicit, tree.mapping, tree.any),
-                (state.explicit, state.mapping, state.any)
+                [tree.explicit, tree.mapping, tree.any].map(|n| if n == u32::MAX - self.advances {
+                    Counter::Unbounded
+                } else {
+                    Counter::Finite(n)
+                }),
+                [state.explicit, state.mapping, state.any]
             );
         }
         holds
@@ -250,7 +261,9 @@ fn policies(count: usize, oids: u64, mappings: u64) -> Policies {
             .collect(),
         mappings: (pairs.enumerate())
             .filter(|(bit, _)| has(mappings, *bit))
-            .map(|(_, (issuer, subject))| (issuer.clone(), subject.clone()))
+            .map(|(_, (issuer, subject))| {
+                PolicyMapping::try_from(extension::Mapping { issuer, subject }).unwrap()
+            })
             .collect(),
         limits: PolicyLimits::default(),
     }
@@ -366,8 +379,8 @@ fn a_demand_can_become_due_with_the_leaf() {
     for missing in [false, true] {
         for explicit in 0..3 {
             for limit in [None, Some(0), Some(1)] {
-                let mut state = PolicyState::new(PolicyLimits::default());
-                state.explicit = explicit;
+                let mut state = PolicyState::new(PolicyLimits::default().into());
+                state.explicit = Counter::Finite(explicit);
                 let mut leaf = policies(1, u64::from(!missing), 0);
                 leaf.limits.explicit = limit;
                 let refused = missing && (explicit < 2 || limit == Some(0));
