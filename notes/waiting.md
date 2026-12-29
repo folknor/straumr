@@ -420,14 +420,6 @@ Desk::post checks the compile-time REPORTING flag after look_at_all has collecte
 
 **One keeper thread per active timed limit and a hidden clock.** `Concurrency::with_queue` picks `Threads::shared`. Each distinct limit with a timed queue can reserve a keeper, outside the app worker limit. `Line::expire`, `Turn::poll` and `Shared::watch` use system time and a condition variable. The reason for independence from any one server clock is sound. It does not require a private timer thread and an unselectable clock per limit. Give the limit its own timer service, shared by default, with an explicit clock and scheduler for tests. Keep time ordering under the line lock without invoking application clocks there, for example by having the timer owner serialize joins and expiry. Check thread count across many active limits, FIFO ties, failed timer admission and expiry with no repoll. Today unit tests edit waiter deadlines under the lock or wait out SHORT, and `tests/concurrency.rs::a_wait_that_takes_too_long_is_a_503` waits 150 ms. The existing real-clock lint permits these annotated reads.
 
-## WAIT-052 - The worker for a lookup starts it also after the request has gone
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`DnsPool::lookup` takes a place and starts offload. The worker calls the observer then unconditionally calls `ask_system`. Once spawned, a worker scheduled only after cancellation still starts an OS lookup. `offload::run` explicitly promises completion after spawn. This differs from an already running OS call that cannot be interrupted. A custom resolver executes its synchronous prefix directly on the executor, with no warning like the one on `TlsPolicy::custom`.
-
-Pass a cancellation or expiry token to the DNS job and check it immediately before starting the OS call. Keep the permit until return for a call already started. Document the nonblocking requirement for resolver construction and polling. Test with an injected worker start barrier and counting lookup. A type cannot ensure that arbitrary callback code returns promptly.
-
 # Queues without a bound
 
 ## WAIT-053 - A race of addresses can open a connection to every one of them

@@ -27,6 +27,9 @@ pub type Resolve = Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, DialError
 /// whether a proxy whose name was asked for counts as down. [`Local`](DialError::Local) does
 /// neither. It is for a failure on this side, such as a queue that is full, and for a name
 /// that nobody may connect to. `Silent` is for a question that got no answer.
+///
+/// Both constructing and polling the returned future run on the caller's
+/// executor. Neither may block. Offload synchronous name service calls.
 pub trait Resolver: Send + Sync {
     fn resolve(&self, host: &str, port: u16) -> Resolve;
 }

@@ -124,15 +124,31 @@ impl DnsPool {
                 self.0.take().await
             }
         };
-        let (host, observer) = (host.to_owned(), observer.clone());
+        let host = host.to_owned();
+        Self::ask(place, observer.clone(), move || ask_system(&host, port)).await
+    }
+
+    async fn ask(
+        place: crate::offload::Place,
+        observer: DialWaitObserver,
+        lookup: impl FnOnce() -> io::Result<Vec<SocketAddr>> + Send + 'static,
+    ) -> Result<Vec<SocketAddr>, DialError> {
+        use std::sync::Arc;
+        let waiting = Arc::new(());
+        let waiter = Arc::downgrade(&waiting);
         let ask = move || {
+            if waiter.strong_count() == 0 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             observer.on(DialWait::Resolver);
-            ask_system(&host, port)
+            // The callback may have blocked through cancellation. Upgrading
+            // commits to the OS call, which keeps its place until it returns.
+            let _started = waiter.upgrade().ok_or(io::ErrorKind::Interrupted)?;
+            lookup()
         };
-        crate::offload::run(place, ask, |_| ())
-            .await
-            .map_err(DialError::Local)?
-            .map_err(DialError::lookup)
+        let result = crate::offload::run(place, ask, |_| ()).await;
+        drop(waiting);
+        result.map_err(DialError::Local)?.map_err(DialError::lookup)
     }
 }
 /// What the system says of a name, or what it was short of.
@@ -687,6 +703,39 @@ mod tests {
         errno::set_errno(errno::Errno(Errno::MFILE.raw_os_error()));
         let error = ask_system("a\0b", 80).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn lookup_cancelled_during_notification_skips_the_system_call() {
+        use futures_lite::future::{block_on, poll_once};
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicBool, Ordering},
+        };
+        let pool = DnsPool::new(std::num::NonZeroUsize::MIN);
+        let gate = Arc::new(Barrier::new(2));
+        let worker = gate.clone();
+        let observer = DialWaitObserver::new(move |_| {
+            worker.wait();
+            worker.wait();
+        });
+        let called = Arc::new(AtomicBool::new(false));
+        let record = called.clone();
+        let mut request = Box::pin(DnsPool::ask(
+            pool.0.try_take().unwrap(),
+            observer,
+            move || {
+                record.store(true, Ordering::Relaxed);
+                Ok(Vec::new())
+            },
+        ));
+        assert!(block_on(poll_once(&mut request)).is_none());
+        gate.wait();
+        drop(request);
+        assert!(pool.0.try_take().is_none());
+        gate.wait();
+        let _place = block_on(pool.0.take());
+        assert!(!called.load(Ordering::Relaxed));
     }
 
     #[test]
