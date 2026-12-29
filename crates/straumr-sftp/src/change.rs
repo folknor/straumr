@@ -14,13 +14,13 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
+use crate::InterruptedUpload;
 use crate::error::{Op, Result};
 use crate::limits::MOST_KEPT;
 use crate::model::{AttrPatch, Handle, Mode, OpenOptions};
 use crate::proto::{Status, StatusCode};
 use crate::session::{Answer, Ticket};
 use crate::text::ForeignText;
-use crate::types::InterruptedUpload;
 use crate::{RemotePath, SymlinkTarget};
 
 /// Where a positional write places its bytes.
@@ -785,7 +785,7 @@ impl Changes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Leftover, Publication};
+    use crate::{Leftover, Publication};
 
     fn path(name: &str) -> RemotePath {
         RemotePath::new(name).unwrap()

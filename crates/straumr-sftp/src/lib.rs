@@ -28,6 +28,10 @@ mod types;
 mod windows_pipe;
 
 pub use change::{DroppedChange, DroppedChanges, Mutation, Outcome, Placement, WriteProgress};
+pub use client::transfer::{
+    ChangePolicy, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
+    Publication, UploadCheckpoint, UploadMode, UploadOptions,
+};
 pub use client::{FileEvidence, RemoteFile};
 pub use driver::blocking::Sftp;
 pub use error::{
@@ -52,7 +56,6 @@ pub use straumr_crypto;
 pub use straumr_time::{Clock, Sleep};
 pub use text::ForeignText;
 pub use types::{
-    ChangePolicy, ChunkSize, DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload,
-    Leftover, Length, LimitNegotiation, Publication, SessionOptions, SessionTimeout,
-    TransferLimits, TransferWindow, UploadCheckpoint, UploadMode, UploadOptions,
+    ChunkSize, DirEntry, LimitNegotiation, SessionOptions, SessionTimeout, TransferLimits,
+    TransferWindow,
 };

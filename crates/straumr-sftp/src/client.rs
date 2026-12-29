@@ -21,7 +21,7 @@ mod atomic;
 mod paths;
 mod prepared;
 use prepared::Prepared;
-mod transfer;
+pub(crate) mod transfer;
 use atomic::Atomic;
 use std::future::poll_fn;
 use std::sync::Arc;
@@ -44,7 +44,7 @@ use crate::model::{AttrPatch, Attrs, Handle, Limits, Mode, OpenOptions, StatVfs}
 use crate::proto::{Extension, Extensions, MAX_PACKET, Status, StatusCode};
 use crate::session::{Answer, Call, Session, Ticket, calls};
 use crate::transport::{Sink, Source, StepError, Transport, TransportEnd};
-use crate::types::{
+use crate::{
     DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
     Publication, SessionOptions, UploadCheckpoint, UploadOptions,
 };

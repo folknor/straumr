@@ -1,6 +1,6 @@
 //! Write window and in-order checkpoint accounting.
 use super::super::*;
-use crate::types::StartUpload;
+use super::StartUpload;
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy)]

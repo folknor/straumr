@@ -42,9 +42,7 @@ use crate::process::ProcessFailure;
 use crate::session::{Session, next_id};
 use crate::ssh::{SshConfig, ValidatedSshConfig};
 use crate::transport::{Sink, Source, StepError, Transport, TransportEnd};
-use crate::types::{
-    DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions,
-};
+use crate::{DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions};
 
 /// A clock, and the one wait on it that is going on.
 struct Timer(Alarm);

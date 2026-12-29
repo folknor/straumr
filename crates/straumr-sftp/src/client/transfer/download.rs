@@ -1,6 +1,6 @@
 //! Read window and in-order delivery.
 use super::super::*;
-use crate::types::Snapshot;
+use super::Snapshot;
 use std::collections::VecDeque;
 
 impl Snapshot {

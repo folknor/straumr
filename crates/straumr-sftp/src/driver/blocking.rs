@@ -45,9 +45,7 @@ use crate::process::ProcessFailure;
 use crate::session::{Session, next_id};
 use crate::ssh::{SshConfig, ValidatedSshConfig};
 use crate::transport::{Blocking, StepError, Transport, TransportEnd, checked_read, checked_write};
-use crate::types::{
-    DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions,
-};
+use crate::{DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions};
 
 use straumr_diagnostics::ThreadRole;
 // Names of a `NamedThread`. The sftp-idle bench counts the threads for stderr.
