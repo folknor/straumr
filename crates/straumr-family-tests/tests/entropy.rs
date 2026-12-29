@@ -35,7 +35,7 @@ impl Read for Server {
 }
 
 /// The version is asked for with the one session, and nothing of the upload.
-fn upload(source: &Arc<dyn EntropySource>) -> straumr_sftp::Error {
+fn upload(source: &Arc<dyn EntropySource>) -> (u64, straumr_sftp::Error) {
     let (stop, stopped) = channel();
     let server = Server(
         Cursor::new(*straumr_family_tests::sftp_contract::VERSION),
@@ -52,7 +52,10 @@ fn upload(source: &Arc<dyn EntropySource>) -> straumr_sftp::Error {
         ..UploadOptions::default()
     };
     let path = RemotePath::new("/d/f").unwrap();
-    sftp.upload_atomic(&path, &b"x"[..], &options).unwrap_err()
+    (
+        sftp.session(),
+        sftp.upload_atomic(&path, &b"x"[..], &options).unwrap_err(),
+    )
 }
 
 fn hello(source: &Arc<dyn EntropySource>) -> Result<Connection, straumr_tls::tls::Error> {
@@ -139,8 +142,8 @@ fn exercise() {
     let masks = straumr_ws::Connection::try_client_with_entropy(Arc::clone(&source)).unwrap_err();
     assert_eq!(told(), [Event::EntropyUnavailable]);
     assert_eq!(masks, WsError::RandomUnavailable(RngError::Os(5)));
-    let name = upload(&source);
-    assert_eq!(told(), [Event::EntropyUnavailable]);
+    let (session, name) = upload(&source);
+    assert_eq!(told(), [Event::SftpUploadEntropyUnavailable { session }]);
     let error: [&(dyn StdError + 'static); 4] = [&http, &nonce, &masks, &name];
     for error in error {
         let mut next = Some(error);
