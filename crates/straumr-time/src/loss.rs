@@ -13,7 +13,7 @@ use straumr_base::panics::discard;
 /// by then, and a caller that has turned all its times off is to hear of it too.
 ///
 /// Whoever waits decides what the time runs from and whether anything starts it over.
-pub const LAST_ANSWER_TIME: Duration = Duration::from_secs(1);
+pub const LAST_ANSWER_TIME: Duration = crate::tuning::LAST_ANSWER_TIME;
 
 /// What is known in the call of [`read_past_loss`] that runs in this thread.
 #[derive(Default)]

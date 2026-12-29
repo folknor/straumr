@@ -2,7 +2,7 @@
 use socket2::{Socket, TcpKeepalive};
 use std::{io, time::Duration};
 
-pub const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(60);
+pub const DEFAULT_TCP_KEEPALIVE: Duration = crate::tuning::DEFAULT_TCP_KEEPALIVE;
 
 /// Idle time for a fresh socket. The maximum leaves the setting of the system as it is.
 #[derive(Clone, Copy, Debug)]
@@ -14,7 +14,7 @@ impl Keepalive {
         Self(crate::limit(idle).map(|time| {
             // socket2 truncates. Round up to at least one tick and respect
             // Linux's maximum even on systems that accept longer timers.
-            let time = time.min(Duration::from_secs(32_767));
+            let time = time.min(crate::tuning::KEEPALIVE_MAX);
             if cfg!(windows) {
                 let millis =
                     time.as_secs() * 1000 + u64::from(time.subsec_nanos().div_ceil(1_000_000));
@@ -34,7 +34,7 @@ impl Keepalive {
         // Windows takes both fields together. Leaving the interval at zero
         // can exhaust the probes before the first reply arrives.
         #[cfg(windows)]
-        let options = options.with_interval(Duration::from_secs(1));
+        let options = options.with_interval(crate::tuning::PROBE_INTERVAL);
         #[expect(
             clippy::disallowed_methods,
             reason = "the caller handles local option failures"

@@ -68,9 +68,9 @@ static TIMERS: Timers = Timers::new(|run| {
 });
 
 /// How long to wait after the system has refused the thread.
-const RETRY: Duration = Duration::from_millis(100);
+const RETRY: Duration = crate::tuning::THREAD_RETRY;
 /// How long a poll waits by itself while there is no thread to do it.
-const STEP: Duration = Duration::from_millis(1);
+const STEP: Duration = crate::tuning::FALLBACK_POLL;
 
 thread_local! {
     /// This thread is the one that keeps the time, and cannot wait for itself.

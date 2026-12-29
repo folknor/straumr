@@ -50,23 +50,6 @@ Give independent tuning choices a crate-private home with units, architecture, r
 
 **RSA work budgets.** A reader of `rsa/mod.rs` finds the accepted and generated key sizes in `RsaPolicy`. The rest of the work limits take a search through `rsa/keygen.rs` (64 rounds, a window of 32,768, eight windows and 512 pairs), `bignum/prime.rs` (sieve bound and 128 draws, also used by EC through `ec/values.rs`), and `rsa/private_op.rs` (refresh every 64 uses and an unrelated literal 64 in `find_blinder`). The last two can change independently. Give each budget a name under its operation, with one internal index of limits and their rationale. Keep the common sampler under bignum. Put its draw budget there with it. Keep algorithm requirements fixed. No application setting is needed. A scoped brokkr owner rule like the ones introduced in 75be4664 can catch new limit declarations and literal retry ranges outside the owners. Use the existing rejection callbacks to test the final permitted attempt and exhaustion separately. Keep the ML-DSA 821-attempt expectation in `mldsa/sign.rs::last_attempt` independent of `ATTEMPTS` as a check on the chosen specification revision.
 
-## SET-003 - The time crate's numbers are spread over six files
-
-*Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-| Owner today | Choice |
-|---|---|
-| `lib.rs` | One day per arm, 100 ms sampling |
-| `loss.rs` | One second for a last answer |
-| `system.rs` | 100 ms between thread attempts, 1 ms blocking fallback per poll |
-| `waits.rs` | 10 ms readiness threshold and pause, pause on the second consecutive miss |
-| `sockets.rs` | 64 interrupted calls, Windows send slice of 65,536 bytes, platform wait step |
-| `tcp.rs` | 60 s idle default, 32,767 s ceiling, Windows probe interval of one second |
-
-Some of these already have one well-used definition. The missing piece is an inventory and a rule that keeps additions in it. The send cap, miss threshold, keepalive cap and probe interval are embedded in functions. `socket.rs::readiness_that_leads_nowhere_does_not_spin` restates the 10 ms pause in the script and its arithmetic. The Unix stream docs here, in HTTP and in the guide restate the tenth of a second. The family settings tests pin the day and check several consumers' defaults, but do not cover the whole inventory.
-
-Use a time tuning module with named choices, separate OS constraints and derived platform steps. Keep independent policy decisions independent. For instance thread retry and socket sampling happen to agree, and the server's 1 ms `PAUSE` deliberately differs from `PACE` for partial records. Use the existing HTTP named-time and limits-owner lint pattern, with exceptions for unit conversions and arithmetic identities. Extend the family settings checks to generated or checked prose and test independent OS boundary expectations. Give the scripted tests a supplied pace or express the trace in units of it.
-
 ## SET-006 - The process service's settings share values that have nothing to do with each other
 
 *Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*

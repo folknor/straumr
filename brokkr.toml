@@ -1812,3 +1812,13 @@ exclude = ["crates/straumr-base/src/panics.rs"]
 region = "code"
 test_code = "skip"
 message = "Leave panic payload disposal to panics::contain"
+
+[[textlint]]
+name = "time-tuning-owner"
+pattern = '\bDuration::from_(?:secs|millis|micros)\(\d|\bconst \w+: (?:u8|usize) = (?:\d|if cfg!)'
+require_live_paths = true
+paths = ["crates/straumr-time/src/**/*.rs"]
+exclude = ["crates/straumr-time/src/tuning.rs"]
+region = "code"
+test_code = "skip"
+message = "name wait choices and OS bounds in tuning.rs"

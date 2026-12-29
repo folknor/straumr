@@ -4,7 +4,7 @@
 //! when the Unix sockets that are polled look again.
 //! It is hidden since it is for the sibling crates alone. They require exactly their own version of
 //! this crate, so it can change with every release.
-use crate::{MAX_WAIT, Socket, system::SystemSleep};
+use crate::{Socket, system::SystemSleep};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fd::AsFd,
@@ -25,15 +25,16 @@ pub use crate::{SAMPLE, waits::Vain};
 
 /// The longest wait at a time. Shutting a socket down ends no wait for it on
 /// Windows, so whoever waits there has to look up now and then.
-pub(crate) const STEP: Duration = if cfg!(windows) { SAMPLE } else { MAX_WAIT };
+pub(crate) const STEP: Duration = crate::tuning::WAIT_STEP;
 
 /// As much of `data` as goes into one write. Winsock can take a send whole, of whatever
 /// size, although there is little room. What it has taken is beyond every timeout: none
 /// sees that the peer takes nothing of it, and it is the system's memory.
 #[must_use]
 pub fn first(data: &[u8]) -> &[u8] {
-    const MOST: usize = if cfg!(windows) { 1 << 16 } else { usize::MAX };
-    data.chunks(MOST).next().unwrap_or(data)
+    data.chunks(crate::tuning::SEND_SLICE)
+        .next()
+        .unwrap_or(data)
 }
 
 /// The error of a write to a socket, with the kind that it has elsewhere. If the output of the
@@ -76,7 +77,7 @@ fn a_write_behind_the_end_of_the_output_is_a_broken_pipe() {
 }
 
 /// How often an attempt that was cut short is made again where only the caller sees to the time.
-pub(crate) const ATTEMPTS: usize = 64;
+pub(crate) const ATTEMPTS: usize = crate::tuning::ATTEMPTS;
 
 /// A call of a non-blocking socket, for whoever waits and keeps the time around it. One that a
 /// signal has cut short says nothing, so it is made again. But not even signals without end may hold

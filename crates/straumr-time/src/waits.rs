@@ -13,7 +13,7 @@ use std::{
 
 /// How long to leave a transport alone that says it is ready and is not. A wait that
 /// took at least this long is one that waited.
-pub const PACE: Duration = Duration::from_millis(10);
+pub const PACE: Duration = crate::tuning::PACE;
 
 /// Tells a transport that says it is ready and is not. One wait proves nothing, since another
 /// reader can be faster. But the second in a row that ended at once and led nowhere has whoever
@@ -59,7 +59,7 @@ impl Vain {
             return false;
         }
         self.in_a_row = self.in_a_row.saturating_add(1);
-        self.in_a_row > 1
+        self.in_a_row >= crate::tuning::MISSES
     }
 
     /// Something went through.

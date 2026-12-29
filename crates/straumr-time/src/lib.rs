@@ -20,6 +20,7 @@ mod system;
 #[doc(hidden)]
 pub mod tcp;
 mod timer;
+mod tuning;
 #[cfg(all(unix, feature = "socket", feature = "tokio"))]
 mod unix;
 mod waits;
@@ -53,11 +54,11 @@ pub use waits::{
 
 /// The longest step in waiting for a deadline. Some timers refuse or overflow
 /// on a distant instant, though the clock can represent it.
-pub const MAX_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+pub const MAX_WAIT: Duration = crate::tuning::MAX_WAIT;
 
 /// How often a wait that nothing may wake looks for a reason to end. Sibling crates depend on it.
 #[doc(hidden)]
-pub const SAMPLE: Duration = Duration::from_millis(100);
+pub const SAMPLE: Duration = crate::tuning::SAMPLE;
 
 /// The timeout, or None for [`Duration::MAX`], which turns it off.
 ///

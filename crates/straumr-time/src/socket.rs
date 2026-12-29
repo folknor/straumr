@@ -688,6 +688,9 @@ mod tests {
 
     #[test]
     fn readiness_that_leads_nowhere_does_not_spin() {
+        let p = u32::try_from(PACE.as_millis()).unwrap();
+        let full = 10 * p;
+        let last = 6 * p - 1;
         let lie = Wait(0, Ok(true));
         let steps = [
             NOT_NOW,
@@ -695,26 +698,31 @@ mod tests {
             NOT_NOW,
             lie,
             NOT_NOW,
-            Pause(10, 10),
+            Pause(p, p),
             lie,
             NOT_NOW,
             // A signal ends a pause too.
-            Pause(10, 1),
+            Pause(p, 1),
             // The system is short of memory.
             Wait(0, Err(WouldBlock)),
             NOT_NOW,
-            Pause(10, 10),
+            Pause(p, p),
             // Now it did wait.
-            Wait(20, Ok(true)),
+            Wait(2 * p, Ok(true)),
             NOT_NOW,
             lie,
             NOT_NOW,
-            Wait(59, Ok(false)),
+            Wait(last, Ok(false)),
             NOT_NOW,
         ];
         assert_eq!(
-            run(100, true, &steps),
-            (Err(WouldBlock), vec![100, 100, 90, 89, 79, 59, 59])
+            run(full, true, &steps),
+            (
+                Err(WouldBlock),
+                [full, full, 9 * p, 9 * p - 1, 8 * p - 1, last, last]
+                    .map(u128::from)
+                    .to_vec()
+            )
         );
     }
 
