@@ -149,12 +149,6 @@ Family no_descriptors restores the process file limit only on normal return. Ent
 
 `crates/straumr-proxy/tests/support/mod.rs`, `crates/straumr-ws/tests/common/mod.rs`, `crates/straumr-ws/tests/support/test_env.rs`, the module `support` in `crates/straumr-tls/tests/abandoned_checks.rs` and `crates/straumr-server/tests/support/mod.rs`, the only one with a reason, allow `dead_code` for a whole module, so a helper whose last user goes away stays unnoticed. The rule `no-allow-dead-code` covers `src` and the SFTP tests only. One test binary with its modules, as `crates/straumr-sftp/tests/suite/main.rs`, lets the compiler report an unused helper. That shape works for trees whose binaries share no global allocator, observer or other state of the process.
 
-## TST-132 - Two hex decoders are left beside the shared one
-
-*Found while test fixtures moved to the shared decoder, 2026-12-29.*
-
-`challenge()` in `crates/straumr-proxy/tests/logins.rs` slices the NTLM challenge string two bytes at a time, so an odd digit count or a space added to the fixture panics at the slice or the radix conversion. `straumr_test_support::from_hex_vec` handles whitespace and reports odd lengths. `from_hex` in `crates/straumr-crypto/src/wycheproof/common.rs` only calls that function, so an odd-length field is reported against the wrapper instead of the vector reader. Use the shared function directly in both.
-
 # Cryptography
 
 ## TST-015 - A bench that never asks for the CPU does not check its mask
@@ -554,12 +548,6 @@ Outside the suites covered by `server-web-test-sockets`, direct TCP binds and co
 *Found while the HTTP/2 head timeout stopped racing an eviction, 2026-12-29.*
 
 `head_timeout` in `crates/straumr-server/src/web/h2.rs` asks `Link::evicted` whether the place of a late connection is wanted. `h2_a_head_is_not_late_once_the_server_does_not_wait_for_it` exercises that decision through a scripted link only. The Tokio driver's `evicted` in `web/runtime.rs`, which reads the registry because the notification may not have arrived, has no test that puts an eviction between the clock and the notification.
-
-## TST-136 - A test of a stop token's wait does not show that the second wait waited
-
-*Found while the guards of tests got one owner, 2026-12-29.*
-
-`a_wait_ends_by_the_clock_it_is_given` in `crates/straumr-server/src/stop.rs` arms the hand clock once and waits twice, on a default token and on that of a live source, and asserts only that each wait returns false. `run_out` proves the first wait. If the wait on the live source alone returned false at once, the test would still pass. Assert `clock.time()` after each wait.
 
 # WebSocket
 

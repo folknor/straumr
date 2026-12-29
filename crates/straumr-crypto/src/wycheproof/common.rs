@@ -83,7 +83,7 @@ impl Fields {
 
     /// Hex-decoded value of `key`; panics when absent or not hex.
     pub fn hex(&self, key: &str) -> Vec<u8> {
-        from_hex(self.str(key))
+        straumr_test_support::from_hex_vec(self.str(key))
     }
 
     /// Hex value of `key` decoded into a fixed-size array; `None` when the
@@ -344,11 +344,6 @@ where
     at_every_level(name, || {
         run_with(&file, &strict, &f);
     })
-}
-
-/// Hex decoding (upper or lower case, even length).
-pub fn from_hex(s: &str) -> Vec<u8> {
-    straumr_test_support::from_hex_vec(s)
 }
 
 fn percent_decode(s: &str) -> String {

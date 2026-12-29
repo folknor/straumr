@@ -289,11 +289,7 @@ fn challenge() -> String {
                00000000000000002400240044000000060070170000000f53006500720076\
                006500720002000c0044006f006d00610069006e0001000c00530065007200\
                76006500720000000000";
-    let bytes: Vec<u8> = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-        .collect();
-    STANDARD.encode(bytes)
+    STANDARD.encode(straumr_test_support::from_hex_vec(hex))
 }
 
 #[test]

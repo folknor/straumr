@@ -468,8 +468,11 @@ mod tests {
             };
             assert!(!StopToken::default().wait(Duration::ZERO, &clocks));
             clock.run_out(BEYOND, || true);
-            for token in [StopToken::default(), StopSource::new().token()] {
+            let source = StopSource::new();
+            for token in [StopToken::default(), source.token()] {
+                let start = clock.time();
                 assert!(!token.wait(BEYOND, &clocks));
+                assert_eq!(clock.time(), start + BEYOND);
             }
         });
     }
