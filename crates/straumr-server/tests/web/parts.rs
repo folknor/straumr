@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "multipart")]
+use straumr_server::MultipartLimit as Bound;
 
 #[cfg(feature = "multipart")]
 fn form(data: &str, limits: multipart::Limits) -> multipart::Multipart {
@@ -67,8 +69,20 @@ fn a_part_is_read_whole_or_piece_by_piece_or_not_at_all() {
     let mut reader = form(&bytes, limits);
     let title = reader.next_blocking().unwrap().unwrap();
     let error = title.collect_blocking(BodyLimit(7)).unwrap_err();
-    assert!(matches!(error, BodyError::TooLarge));
-    assert!(matches!(reader.next_blocking(), Err(BodyError::TooLarge)));
+    assert!(matches!(
+        error,
+        BodyError::MultipartLimit {
+            part: 1,
+            limit: Bound::Collection
+        }
+    ));
+    assert!(matches!(
+        reader.next_blocking(),
+        Err(BodyError::MultipartLimit {
+            part: 1,
+            limit: Bound::Collection
+        })
+    ));
     let kind = "Content-Type: multipart/form-data; boundary=abc\r\n";
     let mut data = bytes.into_bytes();
     let at = data.iter().position(|b| *b == 0xc3).unwrap();
@@ -80,12 +94,20 @@ fn a_part_is_read_whole_or_piece_by_piece_or_not_at_all() {
         title.text_blocking(BodyLimit(8)).unwrap_err(),
         reader.next_blocking().unwrap_err(),
     ] {
-        assert!(matches!(error, BodyError::Content(of) if of.format() == Format::Multipart));
+        assert!(
+            matches!(error, BodyError::Content(of @ straumr_server::ContentError::Multipart{part:1, problem:straumr_server::MultipartProblem::Text}) if of.format() == Format::Multipart)
+        );
     }
     let small = multipart::Limits { part: 9, ..limits };
     let mut reader = form(&(part("a", &"x".repeat(10)) + "--abc--"), small);
     drop(reader.next_blocking().unwrap().unwrap());
-    assert!(matches!(reader.next_blocking(), Err(BodyError::TooLarge)));
+    assert!(matches!(
+        reader.next_blocking(),
+        Err(BodyError::MultipartLimit {
+            part: 1,
+            limit: Bound::Part
+        })
+    ));
 }
 /// On the server whose thread waits for the client itself if it may, and has another
 /// one do that if not. The two ways take turns, and the client is late every time.
@@ -244,20 +266,32 @@ fn multipart_limits() {
     let limits = Limits::default();
     let sample = "--abc\r\nContent-Disposition: form-data; name=\"n\"; filename=\"../file;a\"\r\n\r\nfirst\r\n--abcXY\r\n--abc\r\nContent-Disposition: form-data; name=b\r\n\r\nlast\r\n--abc--\r\n";
     assert_eq!(parse(sample, limits).unwrap(), b"first\r\n--abcXYlast");
-    for l in [
-        Limits { parts: 1, ..limits },
-        Limits { part: 3, ..limits },
-        Limits {
-            header: 10,
-            ..limits
-        },
-        Limits {
-            total: 10,
-            ..limits
-        },
+    for (l, expected, ordinal) in [
+        (Limits { parts: 1, ..limits }, Bound::Parts, 2),
+        (Limits { part: 3, ..limits }, Bound::Part, 1),
+        (
+            Limits {
+                header: 10,
+                ..limits
+            },
+            Bound::Header,
+            1,
+        ),
+        (
+            Limits {
+                total: 10,
+                ..limits
+            },
+            Bound::Total,
+            1,
+        ),
     ] {
         let error = parse(sample, l).unwrap_err();
-        assert!(matches!(error, straumr_server::BodyError::TooLarge));
+        assert_eq!(error.status(), 413);
+        assert!(
+            matches!(error, straumr_server::BodyError::MultipartLimit {part,limit} if part == ordinal && limit == expected),
+            "{error:?}"
+        );
     }
     // What is within the limit is looked at first, however much comes in one read.
     let within = |data: &str, total| parse(data, Limits { total, ..limits });
@@ -266,7 +300,13 @@ fn multipart_limits() {
     assert_eq!(within("--abc--\r\n", 9).unwrap(), b"");
     for total in [0, 8] {
         let error = within("--abc--\r\n", total).unwrap_err();
-        assert!(matches!(error, straumr_server::BodyError::TooLarge));
+        assert!(matches!(
+            error,
+            straumr_server::BodyError::MultipartLimit {
+                limit: Bound::Total,
+                ..
+            }
+        ));
     }
     for data in [
         // Behind a later boundary white space is no more content than behind

@@ -44,13 +44,16 @@
 //! part that has it alone has no file name here.
 //!
 //! A form that is none is a [`BodyError::Content`], and one that is over a
-//! limit [`BodyError::TooLarge`]. A reader that has failed says so again, whether that
+//! limit [`BodyError::MultipartLimit`]. A reader that has failed says so again, whether that
 //! was in a part or between two, and has let go of the body.
 use super::{Body, Request, media};
 use crate::tuning::web::{
     DEFAULT_FORM, DEFAULT_PART, DEFAULT_PART_HEADER, DEFAULT_PARTS, FORM_READ, SEARCHED,
 };
-use crate::{BodyError, BodyFormat, BodyLimit, ContentError};
+use crate::{
+    BodyError, BodyFormat, BodyLimit, ContentError, MultipartLimit as Limit,
+    MultipartProblem as Problem,
+};
 use futures_lite::future::block_on;
 use std::ops::Range;
 use straumr_http_core::grammar::is_token;
@@ -115,7 +118,7 @@ impl Part<'_> {
         Ok(piece.map(|piece| &self.form.buf[piece]))
     }
     /// All that is still to come of the part, up to this cap and
-    /// [`Limits::part`]. More is a [`BodyError::TooLarge`], and the end of the form.
+    /// [`Limits::part`]. More is a [`BodyError::MultipartLimit`], and the end of the form.
     pub async fn collect(self, cap: BodyLimit) -> Result<Vec<u8>, BodyError> {
         self.form.collect(cap).await
     }
@@ -144,8 +147,8 @@ struct Head {
 }
 enum State {
     First,
-    Headers,
-    Data,
+    Headers { seen: usize },
+    Data { left: u64 },
     Tail,
     Done,
     Failed(BodyError),
@@ -156,16 +159,15 @@ pub struct Multipart {
     /// All of it is initialized, and what was read and not used yet is at `held`.
     buf: Vec<u8>,
     held: Range<usize>,
-    /// Bytes of `held` in which there is no end of the open part's headers.
-    seen: usize,
     marker: Vec<u8>,
     state: State,
     limits: Limits,
-    left: u64,
+    parts: usize,
+    remaining: u64,
     eof: bool,
 }
-fn invalid() -> BodyError {
-    ContentError::Multipart.into()
+fn invalid(part: usize, problem: Problem) -> BodyError {
+    ContentError::Multipart { part, problem }.into()
 }
 /// A part can be streamed past the size of one Vec on a narrow target.
 /// Only the headers and a part collected in memory need to fit in one.
@@ -178,7 +180,38 @@ enum Found {
     /// So many bytes of content, and all of them if there is none.
     Content(usize),
     /// A boundary is right at the start, and this is behind it.
-    Boundary([u8; 2]),
+    Boundary(Delimiter),
+}
+#[derive(Debug, PartialEq, Eq)]
+enum Delimiter {
+    Next,
+    Last,
+    Padding,
+}
+impl Delimiter {
+    fn state(self, part: usize) -> Result<State, BodyError> {
+        match self {
+            Self::Next => Ok(State::Headers { seen: 0 }),
+            Self::Last => Ok(State::Tail),
+            Self::Padding => Err(invalid(part, Problem::Delimiter)),
+        }
+    }
+}
+
+enum Suffix {
+    Incomplete,
+    Ordinary,
+    Boundary(Delimiter),
+}
+fn suffix(bytes: &[u8]) -> Suffix {
+    match bytes {
+        [b'\r', b'\n', ..] => Suffix::Boundary(Delimiter::Next),
+        [b'-', b'-', ..] => Suffix::Boundary(Delimiter::Last),
+        // Refuse padding even in data, lest another reader see a hidden part.
+        [b' ' | b'\t', _, ..] => Suffix::Boundary(Delimiter::Padding),
+        [] | [b'-' | b'\r' | b' ' | b'\t'] => Suffix::Incomplete,
+        _ => Suffix::Ordinary,
+    }
 }
 /// Look for the boundary in what there is of a part. The marker is the one before a boundary, with
 /// its CR LF.
@@ -194,23 +227,10 @@ fn find(data: &[u8], marker: &[u8]) -> Found {
             from = at + 1;
             continue;
         }
-        let behind = match rest[n..] {
-            [first, second, ..] => [first, second],
-            // More of it has yet to come, and until then this may be one.
-            [] | [b'-' | b'\r' | b' ' | b'\t'] => return Found::Content(at),
-            [_] => [0; 2],
-        };
-        // White space may follow a boundary (RFC 2046 section
-        // 5.1.1). Nobody sends it, and it is refused here as
-        // behind the first one. Taken for content, it would hide
-        // the next part, which others see, in this one.
-        if !matches!(&behind, b"--" | b"\r\n" | [b' ' | b'\t', _]) {
-            // The two bytes may begin the next one.
-            from = at + n;
-        } else if at > 0 {
-            return Found::Content(at);
-        } else {
-            return Found::Boundary(behind);
+        match suffix(&rest[n..]) {
+            Suffix::Ordinary => from = at + n,
+            Suffix::Boundary(delimiter) if at == 0 => return Found::Boundary(delimiter),
+            Suffix::Incomplete | Suffix::Boundary(_) => return Found::Content(at),
         }
     }
     Found::Content(data.len())
@@ -225,40 +245,42 @@ fn find_cr(data: &[u8]) -> Option<usize> {
     let at = data[from..].iter().position(|b| *b == b'\r')?;
     Some(from + at)
 }
-fn headers(data: &[u8]) -> Result<Head, BodyError> {
+fn headers(data: &[u8], part: usize) -> Result<Head, BodyError> {
+    let bad_header = || invalid(part, Problem::Headers);
+    let bad_disposition = || invalid(part, Problem::Disposition);
     let mut name = None;
     let mut filename = None;
     let mut raw_content_type = None;
     for line in std::str::from_utf8(data)
-        .map_err(|_| invalid())?
+        .map_err(|_| bad_header())?
         .split("\r\n")
     {
-        let (k, v) = line.split_once(':').ok_or_else(invalid)?;
+        let (k, v) = line.split_once(':').ok_or_else(bad_header)?;
         if !is_token(k.as_bytes()) || v.chars().any(|c| c.is_control() && c != '\t') {
-            return Err(invalid());
+            return Err(bad_header());
         }
         if k.eq_ignore_ascii_case("content-disposition") {
             if name.is_some() {
-                return Err(invalid());
+                return Err(bad_disposition());
             }
             let (kind, rest) = v.split_at(v.find(';').unwrap_or(v.len()));
             if !kind.trim_ascii().eq_ignore_ascii_case("form-data") {
-                return Err(invalid());
+                return Err(bad_disposition());
             }
-            for (k, v) in media::params(rest).ok_or_else(invalid)? {
+            for (k, v) in media::params(rest).ok_or_else(bad_disposition)? {
                 if k.eq_ignore_ascii_case("name") {
                     if v.is_empty() || name.replace(v).is_some() {
-                        return Err(invalid());
+                        return Err(bad_disposition());
                     }
                 } else if k.eq_ignore_ascii_case("filename") && filename.replace(v).is_some() {
-                    return Err(invalid());
+                    return Err(bad_disposition());
                 }
                 // RFC 7578 section 4.2 forbids `filename*`, which some clients send beside
                 // the other. It is passed over as any parameter that is not known, and
                 // never read, since other readers of the form may go by the other name.
             }
             if name.is_none() {
-                return Err(invalid());
+                return Err(bad_disposition());
             }
         } else if k.eq_ignore_ascii_case("content-type") && raw_content_type.is_none() {
             let ty = v.trim_ascii();
@@ -266,7 +288,7 @@ fn headers(data: &[u8]) -> Result<Head, BodyError> {
                 .get(..10)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"multipart/"))
             {
-                return Err(invalid());
+                return Err(bad_header());
             }
             raw_content_type = Some(ty.to_string());
         } else if k.eq_ignore_ascii_case("content-type")
@@ -276,11 +298,11 @@ fn headers(data: &[u8]) -> Result<Head, BodyError> {
                     "binary" | "7bit" | "8bit"
                 ))
         {
-            return Err(invalid());
+            return Err(bad_header());
         }
     }
     Ok(Head {
-        name: name.ok_or_else(invalid)?,
+        name: name.ok_or_else(bad_disposition)?,
         filename,
         raw_content_type,
     })
@@ -304,7 +326,7 @@ impl Request {
                 .iter()
                 .filter(|(key, _)| key.eq_ignore_ascii_case("boundary"));
             let (Some((_, boundary)), None) = (boundaries.next(), boundaries.next()) else {
-                return Err(invalid());
+                return Err(invalid(0, Problem::Boundary));
             };
             if !(1..=70).contains(&boundary.len())
                 || boundary.ends_with(' ')
@@ -312,7 +334,7 @@ impl Request {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"'()+_,-./:=? ".contains(&b))
             {
-                return Err(invalid());
+                return Err(invalid(0, Problem::Boundary));
             }
             format!("\r\n--{boundary}").into_bytes()
         };
@@ -321,10 +343,10 @@ impl Request {
             marker,
             buf: vec![],
             held: 0..0,
-            seen: 0,
             state: State::First,
             limits,
-            left: 0,
+            parts: 0,
+            remaining: limits.total,
             eof: false,
         })
     }
@@ -393,14 +415,17 @@ impl Multipart {
         let mut data = Vec::new();
         while let Some(piece) = self.piece().await? {
             if piece.len() > room(data.len(), cap.0) {
-                return self.settle(Err(BodyError::TooLarge));
+                return self.settle(Err(BodyError::MultipartLimit {
+                    part: self.parts,
+                    limit: Limit::Collection,
+                }));
             }
             data.extend_from_slice(&self.buf[piece]);
         }
         Ok(data)
     }
     fn text(&mut self, data: Vec<u8>) -> Result<String, BodyError> {
-        self.settle(String::from_utf8(data).map_err(|_| invalid()))
+        self.settle(String::from_utf8(data).map_err(|_| invalid(self.parts, Problem::Text)))
     }
     /// Where in the buffer the next bytes of the open part are, until more is read. They
     /// are not held any more. `None` if no part is open.
@@ -420,26 +445,26 @@ impl Multipart {
     }
     async fn scan(&mut self) -> Result<Option<Range<usize>>, BodyError> {
         loop {
-            match &self.state {
-                State::Data => {}
+            let left = match &self.state {
+                State::Data { left } => *left,
                 State::Failed(error) => return Err(error.clone()),
                 _ => return Ok(None),
-            }
+            };
             match find(self.rest(), &self.marker) {
                 Found::Boundary(behind) => {
-                    self.state = match &behind {
-                        b"--" => State::Tail,
-                        b"\r\n" => State::Headers,
-                        _ => return Err(invalid()),
-                    };
-                    self.seen = 0;
+                    self.state = behind.state(self.parts)?;
                     self.pass(self.marker.len() + 2);
                     return Ok(None);
                 }
                 Found::Content(0) => {}
                 Found::Content(n) => {
-                    let left = self.left.checked_sub(n as u64);
-                    self.left = left.ok_or(BodyError::TooLarge)?;
+                    let left = left
+                        .checked_sub(n as u64)
+                        .ok_or(BodyError::MultipartLimit {
+                            part: self.parts,
+                            limit: Limit::Part,
+                        })?;
+                    self.state = State::Data { left };
                     return Ok(Some(self.pass(n)));
                 }
             }
@@ -455,41 +480,54 @@ impl Multipart {
                     let end = self.marker.len();
                     let (first, behind) = self.rest()[..end].split_at(end - 2);
                     if first != &self.marker[2..] {
-                        return Err(invalid());
+                        return Err(invalid(0, Problem::Boundary));
                     }
-                    self.state = match behind {
-                        b"\r\n" => State::Headers,
-                        b"--" => State::Tail,
-                        _ => return Err(invalid()),
+                    let Suffix::Boundary(delimiter) = suffix(behind) else {
+                        return Err(invalid(0, Problem::Delimiter));
                     };
+                    self.state = delimiter.state(0)?;
                     self.pass(end);
                     continue;
                 }
-                State::Headers => {
+                State::Headers { seen } => {
+                    let part = self.parts.saturating_add(1);
                     // The end may have begun with the last three.
-                    let from = self.seen.saturating_sub(3);
+                    let from = seen.saturating_sub(3);
                     let end = self.rest()[from..]
                         .windows(4)
                         .position(|s| s == b"\r\n\r\n");
                     if let Some(n) = end.map(|n| from + n) {
-                        if n > self.limits.header || self.limits.parts == 0 {
-                            return Err(BodyError::TooLarge);
+                        if n > self.limits.header {
+                            return Err(BodyError::MultipartLimit {
+                                part,
+                                limit: Limit::Header,
+                            });
                         }
-                        let head = headers(&self.rest()[..n])?;
+                        if self.parts == self.limits.parts {
+                            return Err(BodyError::MultipartLimit {
+                                part,
+                                limit: Limit::Parts,
+                            });
+                        }
+                        let head = headers(&self.rest()[..n], part)?;
                         self.pass(n + 4);
-                        self.limits.parts -= 1;
-                        self.left = self.limits.part;
-                        self.state = State::Data;
+                        self.parts = part;
+                        self.state = State::Data {
+                            left: self.limits.part,
+                        };
                         return Ok(Some(head));
                     }
                     if size > self.limits.header.saturating_add(3) {
-                        return Err(BodyError::TooLarge);
+                        return Err(BodyError::MultipartLimit {
+                            part,
+                            limit: Limit::Header,
+                        });
                     }
-                    self.seen = size;
+                    self.state = State::Headers { seen: size };
                 }
                 State::Tail => {
                     if size > 2 {
-                        return Err(invalid());
+                        return Err(invalid(self.parts, Problem::Tail));
                     }
                     if self.eof && matches!(self.rest(), b"" | b"\r\n") {
                         self.state = State::Done;
@@ -498,14 +536,25 @@ impl Multipart {
                 }
                 State::Done => return Ok(None),
                 State::Failed(error) => return Err(error.clone()),
-                State::First | State::Data => {}
+                State::First | State::Data { .. } => {}
             }
             self.fill().await?;
         }
     }
     async fn fill(&mut self) -> Result<(), BodyError> {
+        let part = if matches!(self.state, State::Headers { .. }) {
+            self.parts.saturating_add(1)
+        } else {
+            self.parts
+        };
         if self.eof {
-            return Err(invalid());
+            let problem = match self.state {
+                State::Tail => Problem::Tail,
+                State::First => Problem::Boundary,
+                State::Headers { .. } => Problem::Headers,
+                _ => Problem::Incomplete,
+            };
+            return Err(invalid(part, problem));
         }
         // What is held is little of a part, which is all a boundary may be, or its headers.
         if self.held.start > 0 {
@@ -516,18 +565,24 @@ impl Multipart {
         // is more. Otherwise the way the body is cut would decide what is wrong with it. Then one
         // more byte tells more from the end. Reading on would make it a matter of luck how much of
         // the body is left.
-        let most = self.limits.total.clamp(1, FORM_READ as u64);
+        let most = self.remaining.clamp(1, FORM_READ as u64);
         let space = room(self.held.end, u64::MAX);
         if space == 0 {
-            return Err(BodyError::TooLarge);
+            return Err(BodyError::MultipartLimit {
+                part,
+                limit: Limit::Collection,
+            });
         }
         let end = self.held.end + space.min(usize::try_from(most).unwrap_or(FORM_READ));
         if self.buf.len() < end {
             self.buf.resize(end, 0);
         }
         let n = self.body.read(&mut self.buf[self.held.end..end]).await?;
-        let total = self.limits.total.checked_sub(n as u64);
-        self.limits.total = total.ok_or(BodyError::TooLarge)?;
+        let total = self.remaining.checked_sub(n as u64);
+        self.remaining = total.ok_or(BodyError::MultipartLimit {
+            part,
+            limit: Limit::Total,
+        })?;
         self.held.end += n;
         self.eof = n == 0;
         Ok(())

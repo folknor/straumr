@@ -136,7 +136,7 @@ impl End {
     fn of(error: &BodyError) -> Self {
         let own = |error: &ContentError| error.format() == Format::Multipart;
         match error {
-            BodyError::TooLarge => Self::TooLarge,
+            BodyError::TooLarge | BodyError::MultipartLimit { .. } => Self::TooLarge,
             BodyError::Content(error) if own(error) && error.is_malformed() => Self::Malformed,
             BodyError::Malformed(_) => Self::Upload,
             other => panic!("{other:?}"),

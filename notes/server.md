@@ -366,22 +366,6 @@ Move Reader, Streamed, Home, Work, filter adapters and the shared length checks 
 
 # Extractors, forms and events
 
-## SRV-062 - A broken multipart form does not say where or by which limit
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Multipart failures discard the stage.** `multipart.rs::invalid` covers boundary, disposition, headers, text conversion and incomplete framing. TooLarge covers count, header, part, total and the independent collection cap. `settle` correctly preserves the first failure, but there is little left to act on. Carry a reason, part ordinal and limit kind with the existing status mapping. Check the first and repeated errors in `tests/web/parts.rs` and retain its lengths-only Debug test. Do not include names, filenames, parser messages or contents.
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`multipart::Limits` doubles as configuration and a mutable countdown. `parts` and `total` shrink, `header` and `part` stay fixed, and `left` and `seen` are meaningful in different states. Put the scan offset on Headers and remaining part bytes on Data. Give the reader an immutable policy and a separate remaining budget. Distinguish number of parts, header bytes, part bytes, encoded form bytes and collection bytes in the reason for a limit failure. All currently become `BodyError::TooLarge`. Likewise `invalid()` collapses missing boundary, part head, delimiter, tail and text errors into malformed multipart. Add a safe reason and part ordinal while retaining 400/413 and sticky first failure. A completion value available only after validating the tail would make the publication point explicit.
-
-## SRV-063 - Two functions recognise the end of a part
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`multipart::find` recognizes CRLF, double dash and refused padding as boundary candidates, including partial lookahead. `scan` classifies the pair again. `advance` independently maps the first pair to Headers or Tail. They agree on accepted suffixes. Return a typed delimiter from one recognizer that can also say incomplete, ordinary content or refused padding. The first boundary requires a delimiter, while a near miss in data can be content. Preserve that context and the independent slow oracle in the cut tests.
-
 # Compression and files
 
 ## SRV-070 - The first encoder that comes back sets the budget of the process

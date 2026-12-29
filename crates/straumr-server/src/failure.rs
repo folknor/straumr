@@ -23,8 +23,10 @@ pub enum BodyError {
     /// More than the application takes: the route's limit, that of
     /// `web::Body::collect` or
     /// [`Config::collection_limit`](crate::blocking::Config::collection_limit),
-    /// or one of a multipart reader's.
+    /// or a cap passed to an individual reader.
     TooLarge,
+    /// The one-based part being read, or zero before the first delimiter.
+    MultipartLimit { part: usize, limit: MultipartLimit },
     /// The client broke HTTP, or left before the end.
     Malformed(PeerError),
     /// The client sent more than the [`Limits`](crate::Limits) of the server allow, such as
@@ -109,6 +111,25 @@ pub struct JsonPosition {
     pub column: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MultipartLimit {
+    Parts,
+    Header,
+    Part,
+    Total,
+    Collection,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MultipartProblem {
+    Boundary,
+    Disposition,
+    Headers,
+    Delimiter,
+    Tail,
+    Incomplete,
+    Text,
+}
+
 /// Content, or the query of a request, that is not what it should be. It never
 /// holds any of it, and neither does it say what a parser said, which may quote
 /// it.
@@ -124,7 +145,10 @@ pub enum ContentError {
     Path {
         malformed: bool,
     },
-    Multipart,
+    Multipart {
+        part: usize,
+        problem: MultipartProblem,
+    },
 }
 
 /// What a body was read as, or which other part of the request it was.
@@ -149,7 +173,7 @@ impl ContentError {
             Self::Form => Format::Form,
             Self::Query => Format::Query,
             Self::Path { .. } => Format::Path,
-            Self::Multipart => Format::Multipart,
+            Self::Multipart { .. } => Format::Multipart,
         }
     }
     pub fn position(&self) -> Option<JsonPosition> {
@@ -174,7 +198,7 @@ impl ContentError {
                 malformed: true,
                 ..
             } | Self::Path { malformed: true }
-                | Self::Multipart
+                | Self::Multipart { .. }
         )
     }
     /// Where the JSON is [malformed](Self::is_malformed), or else where it was refused,
@@ -237,7 +261,7 @@ impl BodyError {
     pub fn status(&self) -> FinalStatus {
         match self {
             Self::Timeout(_) => FinalStatus::REQUEST_TIMEOUT,
-            Self::TooLarge => FinalStatus::CONTENT_TOO_LARGE,
+            Self::TooLarge | Self::MultipartLimit { .. } => FinalStatus::CONTENT_TOO_LARGE,
             Self::Malformed(error) => error.status().into(),
             Self::OverLimit(over) => over.status().into(),
             Self::UnsupportedType(_) | Self::UnsupportedCoding => {
@@ -255,6 +279,7 @@ impl BodyError {
         match self {
             Self::Timeout(_) => io::ErrorKind::TimedOut,
             Self::TooLarge
+            | Self::MultipartLimit { .. }
             | Self::Malformed(_)
             | Self::OverLimit(_)
             | Self::UnsupportedType(_)
@@ -269,7 +294,7 @@ impl BodyError {
     pub(crate) fn cause(&self) -> FailureCause {
         match self {
             Self::Timeout(_) => FailureCause::Timeout,
-            Self::TooLarge => FailureCause::Limit,
+            Self::TooLarge | Self::MultipartLimit { .. } => FailureCause::Limit,
             Self::Malformed(error) => FailureCause::Malformed(*error),
             Self::OverLimit(over) => FailureCause::OverLimit(*over),
             Self::UnsupportedType(_) | Self::UnsupportedCoding | Self::Content(_) => {
@@ -295,6 +320,11 @@ impl fmt::Debug for BodyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Timeout(limit) => f.debug_tuple("Timeout").field(limit).finish(),
+            Self::MultipartLimit { part, limit } => f
+                .debug_struct("MultipartLimit")
+                .field("part", part)
+                .field("limit", limit)
+                .finish(),
             Self::TooLarge => f.write_str("TooLarge"),
             Self::Malformed(error) => f.debug_tuple("Malformed").field(error).finish(),
             Self::OverLimit(over) => f.debug_tuple("OverLimit").field(over).finish(),
@@ -315,6 +345,9 @@ impl fmt::Display for BodyError {
         f.write_str(match self {
             Self::Timeout(UploadLimit::Total) => "the request body took too long",
             Self::Timeout(UploadLimit::Progress) => "the request body stalled",
+            Self::MultipartLimit { part, limit } => {
+                return write!(f, "multipart limit {limit:?} exceeded at part {part}");
+            }
             Self::TooLarge => "the request body is larger than the application takes",
             Self::Malformed(_) => "the request body breaks HTTP",
             Self::OverLimit(_) => "the request body is over a limit of this server",
@@ -344,6 +377,7 @@ where
             Self::Io(error) | Self::NoThread(error) => Some(&**error),
             Self::Timeout(_)
             | Self::TooLarge
+            | Self::MultipartLimit { .. }
             | Self::UnsupportedType(_)
             | Self::UnsupportedCoding
             | Self::Unavailable
