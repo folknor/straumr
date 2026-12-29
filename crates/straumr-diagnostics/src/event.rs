@@ -451,6 +451,11 @@ events! {
         connection: ServerConnection,
         kind: std::io::ErrorKind,
     },
+    /// The operating system failed to remove a socket watch.
+    ServerPollRemovalFailed {
+        connection: ServerConnection,
+        kind: std::io::ErrorKind,
+    },
     /// A Unix socket bind or cleanup could not lock the path. Without the lock
     /// only a free name can be bound and cleanup skips removal. `WouldBlock` means that somebody
     /// has held it for too long, anything else that it cannot be had in this

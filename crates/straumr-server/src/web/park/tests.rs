@@ -50,7 +50,7 @@ fn a_change_takes_no_event_along() {
     }
     for _ in 0..3 {
         sys.add(&other, 8, Interest::Input).unwrap();
-        sys.delete(&other, 8, Interest::Input);
+        sys.delete(&other, 8, Interest::Input).unwrap();
     }
     let mut keys = Vec::new();
     while keys.is_empty() && Instant::now() < end {
@@ -821,7 +821,7 @@ fn a_connection_taken_from_the_fallback_can_be_closed() {
             assert!(!waiting.is_finished(), "nothing ended it");
             thread::yield_now();
         }
-        sys.delete(&socket, 7, Interest::Input);
+        sys.delete(&socket, 7, Interest::Input).unwrap();
         drop(socket);
         assert_eq!(std::io::Read::read(&mut peer, &mut [0]).unwrap(), 0);
         waiting.join().unwrap().unwrap();

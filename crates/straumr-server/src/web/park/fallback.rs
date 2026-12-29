@@ -33,6 +33,8 @@ struct Set {
     /// open.
     waiting: bool,
 }
+#[allow(dead_code)]
+pub(super) const NAME: &str = "poll";
 pub(super) struct Sys {
     set: WatchedLock<Set>,
     bell: Bell,
@@ -41,7 +43,7 @@ impl Sys {
     pub fn new() -> io::Result<Self> {
         Ok(Self {
             set: WatchedLock::default(),
-            bell: Bell::new()?,
+            bell: Bell::new().map_err(|e| super::watch_error("open bell", e))?,
         })
     }
     fn set(&self) -> straumr_base::RankedGuard<'_, Set> {
@@ -57,7 +59,7 @@ impl Sys {
         self.bell.ring();
         Ok(())
     }
-    pub fn delete(&self, _socket: &Endpoint, key: u64, _: Interest) {
+    pub fn delete(&self, _socket: &Endpoint, key: u64, _: Interest) -> io::Result<()> {
         let mut set = self.set();
         let removed = set.sockets.remove(&key).is_some();
         // Whoever takes the connection may close it, and the peer is to
@@ -65,6 +67,7 @@ impl Sys {
         if removed && set.waiting {
             self.bell.ring();
         }
+        Ok(())
     }
     pub fn ring(&self) {
         self.bell.ring();

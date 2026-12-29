@@ -214,7 +214,29 @@ enum Due {
     Deferred(Debt),
 }
 
+/// Local watch generations fit both pointer-sized kqueue data and epoll.
+/// The largest value is reserved for the bell. Only live watches need space.
+#[derive(Default)]
+struct Watches {
+    next: u64,
+    live: HashMap<u64, u64>,
+}
+impl Watches {
+    fn reserve(&mut self, key: u64, bell: u64) -> io::Result<u64> {
+        for _ in 0..=self.live.len() {
+            let token = self.next;
+            self.next = if token + 1 == bell { 0 } else { token + 1 };
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.live.entry(token) {
+                slot.insert(key);
+                return Ok(token);
+            }
+        }
+        Err(io::ErrorKind::ResourceBusy.into())
+    }
+}
 struct Parked {
+    token: Option<u64>,
+    listener: usize,
     socket: Endpoint,
     interest: Interest,
     serial: Generation,
@@ -244,6 +266,7 @@ struct Deferred {
 
 #[derive(Default)]
 struct Table {
+    watches: Watches,
     parked: HashMap<u64, Parked>,
     /// The next time of each of the parked and the deferred by the server's clock, and no
     /// others: a session parks again for every message, always with the same one.
@@ -274,6 +297,9 @@ struct Table {
 impl Table {
     fn claim(&mut self, key: u64) -> Option<Parked> {
         let parked = self.parked.remove(&key)?;
+        if let Some(token) = parked.token {
+            self.watches.live.remove(&token);
+        }
         self.unlist(Due::Parked(key), parked.times);
         Some(parked)
     }
@@ -452,10 +478,22 @@ impl Poller {
         }
         let later = interest.signals().deferred;
         let mut recovered = None;
+        let mut token = None;
         let refused = if later || !interest.watches() {
             None
         } else {
-            let refused = self.sys.add(&socket, key, interest).err();
+            let refused = table
+                .watches
+                .reserve(key, usize::MAX as u64)
+                .and_then(|id| {
+                    if let Err(error) = self.sys.add(&socket, id, interest) {
+                        table.watches.live.remove(&id);
+                        return Err(error);
+                    }
+                    token = Some(id);
+                    Ok(())
+                })
+                .err();
             match refused {
                 Some(error) => {
                     let (streak, total) = table
@@ -496,6 +534,8 @@ impl Poller {
         table.serial += 1;
         let serial = Generation(table.serial);
         let parked = Parked {
+            token,
+            listener,
             socket,
             interest,
             serial,
@@ -541,8 +581,15 @@ impl Poller {
 
     /// Before the task runs, which can park the socket again.
     fn unwatch(&self, key: u64, parked: &Parked) {
-        if parked.watched() {
-            self.sys.delete(&parked.socket, key, parked.interest);
+        if parked.watched()
+            && let Some(token) = parked.token
+            && let Err(error) = self.sys.delete(&parked.socket, token, parked.interest)
+        {
+            self.events().emit(ListenerEvent::PollRemovalFailed {
+                id: key,
+                listener: parked.listener,
+                error: watch_error("remove watch", error),
+            });
         }
     }
 
@@ -795,6 +842,7 @@ impl Poller {
             table.timers.clear();
             table.looks.clear();
             table.roused.clear();
+            table.watches.live.clear();
             (
                 std::mem::take(&mut table.parked),
                 std::mem::take(&mut table.backlog),
@@ -912,10 +960,22 @@ impl Poller {
     /// A notification may have claimed the registration since the system
     /// returned this key. A new socket watch tolerates spurious readiness,
     /// but an old event must never bypass a retry delay or an application wait.
-    fn ready(&self, key: u64, now: Now) {
-        if let Some(parked) = self.take_if(key, Parked::watched) {
-            self.dispatch(parked, Reason::Ready, now);
-        }
+    fn ready(&self, token: u64, now: Now) {
+        let (key, parked) = {
+            let mut table = self.table();
+            let Some(&key) = table.watches.live.get(&token) else {
+                return;
+            };
+            if !table.parked.get(&key).is_some_and(Parked::watched) {
+                return;
+            }
+            let Some(parked) = table.claim(key) else {
+                return;
+            };
+            (key, parked)
+        };
+        self.unwatch(key, &parked);
+        self.dispatch(parked, Reason::Ready, now);
     }
 
     /// Run what is due at `now`, and try again what found no thread.
@@ -997,6 +1057,42 @@ impl Drop for Watcher {
     fn drop(&mut self) {
         self.poller.finish();
         let _closed = self.closing.recv();
+    }
+}
+
+#[derive(Debug)]
+struct WatchError {
+    operation: &'static str,
+    source: io::Error,
+}
+impl std::fmt::Display for WatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} failed to {}", sys::NAME, self.operation)
+    }
+}
+impl std::error::Error for WatchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+fn watch_error(operation: &'static str, source: io::Error) -> io::Error {
+    io::Error::new(source.kind(), WatchError { operation, source })
+}
+#[cfg(any(
+    test,
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+fn removed(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
     }
 }
 

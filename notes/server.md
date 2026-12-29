@@ -360,24 +360,6 @@ Move Reader, Streamed, Home, Work, filter adapters and the shared length checks 
 
 Pass the full execution context through the handler path and make Offload the only owner of reservation. Keep an explicit choice of capture time for the runtime, and use `Leave::holds` for permission to run a handler inline. Preserve `perform`'s permit lifetime, panic transfer and accounting after cancellation. The worker tests for a replaced request, a reused worker and a body supplied with its own workers belong at that boundary.
 
-## SRV-090 - Removing a watch can fail without a word
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Readiness backends discard removal errors.** `park/epoll.rs` and `park/kqueue.rs` bind deletion results to unused locals. Kqueue also uses this path to roll back a partial two-filter add. A fired one-shot filter may legitimately be gone. Other errors, including a failed rollback, are indistinguishable, and a later registration can be where the problem first appears. Classify expected absence in the backend, return unexpected failures to the poller and report them outside its lock. Test partial add, fired filter and unexpected delete failure with a scripted backend. Keep the existing real backend tests.
-
-## SRV-091 - The key for the kernel is a number of the process
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**The kernel key is also a process connection number.** Kqueue narrows to usize and reserves usize::MAX. On a 32-bit kqueue host, once the process-wide counter reaches that value every subsequent fresh connection that needs a watch falls back to timed retries until counter wrap. The counter is shared beyond this server. Epoll reserves u64::MAX without excluding it from connection keys. The latter is theoretical. `straumr-diagnostics/src/client.rs::next_number` uses saturating addition on a wrapping fetch_add, so its last two results coincide before reuse. A local bounded registration slab with generations and a reserved bell token would separate both OS widths from diagnostic IDs. Test narrow boundaries and stale tokens with synthetic IDs. Make the diagnostics allocator's exhaustion policy explicit and test it with a small counter.
-
-## SRV-092 - The way to poll is chosen by system and not by what works
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Backend selection assumes availability from target OS.** `park.rs` chooses epoll, kqueue or poll at compile time. Failure creating the selected queue or registering its bell propagates through `Poller::start` and prevents startup. The fallback implementation is not a runtime fallback for an unavailable facility. Distinguish an unsupported backend from resource exhaustion and choose the existing poll implementation for the former where supported, or attach backend and operation to the startup error. Exercise both choices with injected constructor errors. No version or CPU probe is needed.
-
 ## SRV-093 - A Tokio task is described in two containers
 
 *Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*

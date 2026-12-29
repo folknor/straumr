@@ -9,15 +9,18 @@ use rustix::{
 /// The key of the bell, which wakes the poller's thread.
 const BELL: u64 = u64::MAX;
 
+pub(super) const NAME: &str = "epoll";
 pub(super) struct Sys {
     epoll: OwnedFd,
     bell: Bell,
 }
 impl Sys {
     pub fn new() -> io::Result<Self> {
-        let epoll = epoll::create(CreateFlags::CLOEXEC)?;
-        let bell = Bell::new()?;
-        epoll::add(&epoll, &bell.0, EventData::new_u64(BELL), EventFlags::IN)?;
+        let epoll = epoll::create(CreateFlags::CLOEXEC)
+            .map_err(|e| super::watch_error("create queue", e.into()))?;
+        let bell = Bell::new().map_err(|e| super::watch_error("open bell", e))?;
+        epoll::add(&epoll, &bell.0, EventData::new_u64(BELL), EventFlags::IN)
+            .map_err(|e| super::watch_error("register bell", e.into()))?;
         Ok(Self { epoll, bell })
     }
     /// Watch until the next event, which removes the watch but for
@@ -37,8 +40,8 @@ impl Sys {
             flags,
         )?)
     }
-    pub fn delete(&self, socket: &Endpoint, _key: u64, _: Interest) {
-        let _delete_result = epoll::delete(&self.epoll, socket.fd());
+    pub fn delete(&self, socket: &Endpoint, _key: u64, _: Interest) -> io::Result<()> {
+        super::removed(epoll::delete(&self.epoll, socket.fd()).map_err(Into::into))
     }
     pub fn ring(&self) {
         self.bell.ring();

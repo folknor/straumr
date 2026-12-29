@@ -58,9 +58,10 @@ fn each_wait_accepts_only_its_signals() {
             );
             poller.recall(serial.unwrap().stale());
             assert_eq!(poller.parked(), 1);
+            let token = poller.table().parked[&1].token.unwrap_or(u64::MAX);
             match signal {
                 0 => {
-                    poller.ready(1, Now::by(&*system()));
+                    poller.ready(token, Now::by(&*system()));
                     assert_eq!(poller.parked() == 0, ready, "{interest:?}");
                 }
                 1 => assert_eq!(poller.notify(1), notify, "{interest:?}"),
@@ -71,7 +72,7 @@ fn each_wait_accepts_only_its_signals() {
                     poller.unwatch(1, parked);
                     parked.unwatched = true;
                     drop(table);
-                    poller.ready(1, Now::by(&*system()));
+                    poller.ready(token, Now::by(&*system()));
                     assert_eq!(poller.parked(), 1);
                 }
                 _ => {

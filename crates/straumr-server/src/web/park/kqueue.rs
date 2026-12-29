@@ -16,6 +16,7 @@ fn narrow(key: u64) -> io::Result<usize> {
         .ok_or_else(|| io::ErrorKind::InvalidInput.into())
 }
 
+pub(super) const NAME: &str = "kqueue";
 pub(super) struct Sys {
     kqueue: OwnedFd,
     bell: Bell,
@@ -23,11 +24,12 @@ pub(super) struct Sys {
 impl Sys {
     pub fn new() -> io::Result<Self> {
         let sys = Self {
-            kqueue: kqueue::kqueue()?,
-            bell: Bell::new()?,
+            kqueue: kqueue::kqueue().map_err(|e| super::watch_error("create queue", e.into()))?,
+            bell: Bell::new().map_err(|e| super::watch_error("open bell", e))?,
         };
         let bell = sys.bell.0.as_raw_fd();
-        sys.change(EventFilter::Read(bell), EventFlags::ADD, RUNG)?;
+        sys.change(EventFilter::Read(bell), EventFlags::ADD, RUNG)
+            .map_err(|e| super::watch_error("register bell", e))?;
         Ok(sys)
     }
     fn change(&self, filter: EventFilter, flags: EventFlags, key: usize) -> io::Result<()> {
@@ -63,17 +65,20 @@ impl Sys {
         for filter in Self::filters(socket, interest) {
             if let Err(error) = self.change(filter, flags, narrowed) {
                 // Nothing is watched then, and nobody deletes it.
-                self.delete(socket, key, interest);
+                self.delete(socket, key, interest)
+                    .map_err(|e| super::watch_error("roll back watch", e))?;
                 return Err(error);
             }
         }
         Ok(())
     }
-    pub fn delete(&self, socket: &Endpoint, _key: u64, interest: Interest) {
+    pub fn delete(&self, socket: &Endpoint, _key: u64, interest: Interest) -> io::Result<()> {
+        let mut result = Ok(());
         // Found by its descriptor and filter, and gone already if it fired.
         for filter in Self::filters(socket, interest) {
-            let _delete_result = self.change(filter, EventFlags::DELETE, 0);
+            result = result.and(super::removed(self.change(filter, EventFlags::DELETE, 0)));
         }
+        result
     }
     pub fn ring(&self) {
         self.bell.ring();

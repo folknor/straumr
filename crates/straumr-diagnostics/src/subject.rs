@@ -294,7 +294,8 @@ impl Event {
             Self::ServerPanicked { connection, .. } | Self::ServerTaskPanicked { connection } => {
                 parts(Some(Other(Connection(connection.id))), (Error, None))
             }
-            Self::ServerPollRegistrationFailed { connection, .. } => {
+            Self::ServerPollRegistrationFailed { connection, .. }
+            | Self::ServerPollRemovalFailed { connection, .. } => {
                 parts(Some(Other(Connection(connection.id))), (Warn, None))
             }
             Self::ServerPollPanicked { server }

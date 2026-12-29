@@ -154,6 +154,13 @@ pub enum ListenerEvent {
         listener: usize,
         error: io::Error,
     },
+    /// A socket watch could not be removed.
+    #[cfg(feature = "web")]
+    PollRemovalFailed {
+        id: u64,
+        listener: usize,
+        error: io::Error,
+    },
     /// These connections, which had nothing to do or were slow with a request, have to
     /// close, since other peers wait for a place. That is no failure of theirs.
     Evicted { ids: Vec<u64> },
@@ -339,6 +346,17 @@ impl fmt::Debug for ListenerEvent {
                 .field("listener", listener)
                 .field("error", &shown(error))
                 .finish(),
+            #[cfg(feature = "web")]
+            Self::PollRemovalFailed {
+                id,
+                listener,
+                error,
+            } => f
+                .debug_struct("PollRemovalFailed")
+                .field("id", id)
+                .field("listener", listener)
+                .field("error", &shown(error))
+                .finish(),
             Self::Evicted { ids } => f.debug_struct("Evicted").field("ids", ids).finish(),
             Self::Stopping { forced } => {
                 f.debug_struct("Stopping").field("forced", forced).finish()
@@ -479,6 +497,15 @@ impl ListenerEvent {
                 listener,
                 error,
             } => Event::ServerPollRegistrationFailed {
+                connection: connection(id, listener),
+                kind: error.kind(),
+            },
+            #[cfg(feature = "web")]
+            Self::PollRemovalFailed {
+                id,
+                listener,
+                error,
+            } => Event::ServerPollRemovalFailed {
                 connection: connection(id, listener),
                 kind: error.kind(),
             },
