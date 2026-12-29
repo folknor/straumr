@@ -193,8 +193,10 @@ fn each_event_level_can_enable_diagnostics() {
         }
     })
     .unwrap();
+    log::set_max_level(log::LevelFilter::Warn);
     assert!(std::panic::catch_unwind(|| emit(Event::EntropyUnavailable)).is_err());
     assert_eq!(LOGGER.0.lock().unwrap().take(), Some(log::Level::Warn));
+    log::set_max_level(log::LevelFilter::Debug);
     let before = ASKED.load(std::sync::atomic::Ordering::SeqCst);
     assert!(enabled_for(Level::Warn));
     assert_eq!(ASKED.load(std::sync::atomic::Ordering::SeqCst), before);
