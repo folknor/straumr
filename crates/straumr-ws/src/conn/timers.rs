@@ -687,6 +687,16 @@ impl Clock {
     }
 }
 
+#[test]
+fn guide_write_timer_starts_off() {
+    assert!(matches!(Clock::default().write, Timeout::Off));
+    assert!(
+        super::settings::ConnectionSettings::new()
+            .write_timeout
+            .is_none()
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

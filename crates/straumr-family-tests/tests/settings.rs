@@ -174,7 +174,7 @@ fn guide_http() {
         ),
     );
     let dns = include_str!("../../straumr-http/src/socket/tuning.rs");
-    contains_once(dns, "const DEFAULT_LOOKUPS: usize = 16;");
+    assert_eq!(straumr_http::socket::DnsPool::default().capacity(), 16);
     contains_once(dns, "standalone socket lookups share 16 permits.");
     // The socket delay now lives on DialOptions, not in dial's prose.
     let dial = straumr_http::socket::DialOptions::default();
@@ -547,12 +547,6 @@ fn guide_server() {
             (name!($owner, $field), $field.to_string())
         };
     }
-    // What no getter gives, by the source.
-    let tuning = include_str!("../../straumr-server/src/tuning.rs");
-    contains_once(
-        tuning,
-        "const DEFAULT_TAKEN_OVER_TIMEOUT: Duration = MAX_WAIT;",
-    );
     assert_eq!(straumr_time::MAX_WAIT, Duration::from_secs(24 * 60 * 60));
     let day = || "1 day".to_owned();
     let _ = (
@@ -575,25 +569,7 @@ fn guide_server() {
         assert_eq!(flat.matches(binding).count(), times, "{binding}");
     }
     let workers = 256;
-    contains_once(
-        tuning,
-        &format!("const DEFAULT_MAX_WORKERS: usize = {workers};"),
-    );
-    contains_once(tuning, &format!("const SHARED_WORKERS: usize = {workers};"));
     let _: fn(usize, usize, Duration) -> web::Concurrency = web::Concurrency::with_queue;
-    // Threads of one's own have the default of those of a server.
-    let threads = include_str!("../../straumr-server/src/threads.rs");
-    contains_once(
-        threads,
-        "Self::new(crate::tuning::DEFAULT_WORKER_IDLE_TIMEOUT)",
-    );
-    let sync = include_str!("../../straumr-server/src/web/sync.rs");
-    contains_once(sync, "Self::new(crate::tuning::web::DEFAULT_MAX_WORKERS)");
-    contains_once(
-        sync,
-        "Workers::new(crate::tuning::web::SHARED_WORKERS, Threads::shared())",
-    );
-    contains_once(threads, "LazyLock::new(Threads::default)");
     tables(
         "server",
         &[
@@ -817,14 +793,6 @@ fn guide_websocket() {
         AcceptPolicy::new(),
         AcceptPolicy::new().with_write_timeout(Duration::MAX)
     );
-    contains_once(
-        include_str!("../../straumr-ws/src/conn/settings.rs"),
-        "write_timeout: None,",
-    );
-    contains_once(
-        include_str!("../../straumr-ws/src/conn/timers.rs"),
-        "write: Timeout::Off,",
-    );
     let (policy, client) = (AcceptPolicy::new(), ClientHandshake::template());
     assert_eq!(policy.max_request_head(), client.max_request_head());
     contains_once(
@@ -934,20 +902,9 @@ fn guide_websocket() {
     );
 }
 
-const TUNING: &str = include_str!("../../straumr-proxy/src/tuning.rs");
 const CONNECTOR: &str = include_str!("../../straumr-proxy/src/connector.rs");
 const RESOLVER: &str = include_str!("../../straumr-proxy/src/resolver.rs");
 const DISCOVERY: &str = include_str!("../../../docs/proxy-discovery.md");
-
-// Private tuning values. Make a change to the definition or to the
-// constructor that selects it fail here, even if the old number survives elsewhere.
-fn seconds(name: &str, n: u64) -> Duration {
-    contains_once(
-        TUNING,
-        &format!("const {name}: Duration = Duration::from_secs({n});"),
-    );
-    Duration::from_secs(n)
-}
 
 #[test]
 fn guide_proxy() {
@@ -957,7 +914,7 @@ fn guide_proxy() {
     let builder = straumr_proxy::Resolver::builder();
     let times = builder.times();
     let config = ProxyConnector::new(builder.build()).settings();
-    let margin = seconds("CONNECT_MARGIN", 1);
+    let margin = Duration::from_secs(1);
     let timeout = config.timeout;
     assert_eq!(timeout, DEFAULT_CONNECT_TIMEOUT.saturating_sub(margin));
     assert_eq!(config.keepalive, DEFAULT_TCP_KEEPALIVE);
@@ -1081,27 +1038,6 @@ fn guide_proxy() {
 
 #[test]
 fn guide_proxy_limits() {
-    for definition in [
-        "const BYTES: usize = 1 << 20;",
-        "const SCRIPT_BYTES: usize = 1 << 20;",
-        "const LOOP_ITERATIONS: u64 = 20_000_000;",
-        "const RECURSION: usize = 400;",
-        "const LOOKUPS_PER_CALL: u32 = 32;",
-        "const DOWN_CAPACITY: usize = 1024;",
-        "const FAIR_WAIT: Duration = Duration::from_millis(1500);",
-        "const SOCKS_ADDRESSES: usize = 4;",
-        "const LOOKUP_CAPACITY: usize = 16;",
-        "const LOOKUP_PLACES: usize = 4;",
-        "const BLOCKING_READERS: usize = 64;",
-        "const CF_EVALUATIONS: usize = 256;",
-        "const SCRIPT_WORKERS: usize = 64;",
-        "const DNS_WORKERS: usize = 16;",
-        "const SCRIPT_STACK: usize = 16 << 20;",
-        "const LOGIN_CAPACITY: usize = 1024;",
-        "const LOGIN_SWEEP: usize = 64;",
-    ] {
-        contains_once(TUNING, definition);
-    }
     contains_once(
         include_str!("../../straumr-proxy/src/error.rs"),
         "It has more than 1 MiB, or the settings files have together.",

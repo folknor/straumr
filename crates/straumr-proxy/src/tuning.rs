@@ -255,6 +255,33 @@ impl Default for PacTuning {
     }
 }
 
+#[test]
+fn guide_proxy_resource_limits() {
+    assert_eq!(CONNECT_MARGIN, Duration::from_secs(1));
+    assert_eq!(DOWN_CAPACITY, 1024);
+    assert_eq!(FAIR_WAIT, Duration::from_millis(1500));
+    assert_eq!(SOCKS_ADDRESSES, 4);
+    assert_eq!(LOOKUP_CAPACITY, 16);
+    assert_eq!(LOOKUP_PLACES, 4);
+    assert_eq!(BLOCKING_READERS, 64);
+    assert_eq!(LOGIN_CAPACITY, 1024);
+    assert_eq!(LOGIN_SWEEP, 64);
+    #[cfg(target_os = "macos")]
+    assert_eq!(CF_EVALUATIONS, 256);
+    #[cfg(any(feature = "pac", all(unix, not(target_os = "macos"))))]
+    assert_eq!(files::BYTES, 1 << 20);
+    #[cfg(feature = "pac")]
+    {
+        assert_eq!(pac::SCRIPT_BYTES, 1 << 20);
+        assert_eq!(pac::LOOP_ITERATIONS, 20_000_000);
+        assert_eq!(pac::RECURSION, 400);
+        assert_eq!(pac::LOOKUPS_PER_CALL, 32);
+        assert_eq!(pac::SCRIPT_WORKERS, 64);
+        assert_eq!(pac::DNS_WORKERS, 16);
+        assert_eq!(pac::SCRIPT_STACK, 16 << 20);
+    }
+}
+
 #[cfg(all(test, feature = "pac"))]
 #[test]
 fn settings_discovery_budgets() {

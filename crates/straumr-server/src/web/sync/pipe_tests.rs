@@ -4,6 +4,14 @@ use futures_lite::AsyncReadExt;
 use std::{sync::mpsc, time::Duration};
 use straumr_test_support::watched;
 
+#[test]
+fn guide_worker_limits() {
+    assert_eq!(Permits::default().limit.load(Ordering::Relaxed), 256);
+    let shared = Workers::shared();
+    assert_eq!(shared.permits.limit.load(Ordering::Relaxed), 256);
+    assert!(Arc::ptr_eq(&shared.permits, &Workers::shared().permits));
+}
+
 /// The ends of a pipe that nobody runs a job for.
 fn bare(joins: Option<Owed>) -> (PipeWriter, Piped) {
     let (_, end) = async_channel::bounded(1);

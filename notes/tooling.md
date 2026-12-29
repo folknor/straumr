@@ -59,8 +59,6 @@ The peer choice parsers and renderers share a declaration and round-trip tests. 
 
 The command reader, measurement library, shared manifest, fixture author and measured binary now have separate entry points. The library's common module still mixes reporting, phases, proc inspection and filesystem utilities. Move host discovery into a leaf without diagnostics, preserving check_observer. The benchmark still aliases the unobserved test support dependency. Pass the TLS root fixture into machine.rs or move that helper into test TLS so generic support no longer reaches into a sibling's testdata.
 
-# Files and scratch space
-
 # Fuzzers
 
 ## KIT-029 - Which sources a pass covers is approximated
@@ -145,28 +143,14 @@ One provably redundant branch is the empty-seed guard in `devtools/fuzz-engine/s
 
 ## KIT-054 - Private defaults are checked by searching the source
 
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-`settings.rs` is strong where it compares guide rows to public defaults and resolves method tokens. For private settings it searches flattened source including comments and checks literal initializers, as for WS goodbye and proxy tuning. Dead text can satisfy a search and harmless expression changes can fail one. Put private-value assertions in crate-local tests or generate an inventory from the actual definitions. Retain strict table shape and independent behavior checks. Mutation fixtures for the checker should move a former value into a comment and change a live initializer.
-
-*Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
-
-Move private-default checks beside their crate's constructors. `tests/settings.rs` reads source text, flattens whitespace, checks bindings and builds display strings, including the proxy tuning, connector and resolver checks. Code spelling can change without behavior changing, while a later override can leave the expected initializer intact. Export a test-only typed projection of effective defaults or check them inside the owning crate. Let the family layer compare typed settings and units to the guide tables. Keep the existing public field and method bindings and the live two-reader comparison in `proxy_variables.rs`. Those exercise externally visible behavior.
+DNS capacity, proxy limits, WebSocket write timers and server worker defaults now have compiled assertions. The guide test still checks source fragments for the server takeover stream bindings, the two WebSocket handshake deadline updates and the proxy login delay call. Replace these with behavioral assertions on actual initialized streams, deadlines and backoff transitions before removing the source checks. Keep checks for the words of the published guide and method documentation.
 
 # Gate, lints and CI
 
 ## KIT-068 - The full gate runs over its runtime budget
 
-*Found when the tree was brought to green, 2026-12-29.*
-
-The full `brokkr check` passes and warns that it is over the runtime budget that brokkr takes from a baseline run. The test phase is what grew, with more expected executions than the baseline counts. The slowest newly timed tests were in straumr-server: the shutdown tests of `tests/http2` and two heartbeat tests of `tests/streams`. Find what they wait for and whether they have to, or have the owner accept a new baseline.
+The previous full gate exceeded its runtime baseline while running more tests. The HTTP/2 shutdown tests now advance a HandClock for deadline cases. The remaining wall waits include observing real shutdown and quiet periods, and suite/streams.rs deliberately waits for live 100 ms heartbeats with no other wake source. The shared full pass must remeasure this changed suite. If it still exceeds the budget, the owner needs to decide whether to accept a new baseline.
 
 ## KIT-066 - What a redesign of the tools should show
 
-*Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
-
-1. Exercise the scheduler with a pass followed by a failure, invalid requests against a warm history, unknown provenance, expired replay, missing terminal record and a later resolving pass. Assert both the decision and the recorded reason.
-2. Round-trip every command and peer record. Inject duplicate and missing scalar fields, a sparse histogram, counter regression and mismatched epochs. Confirm malformed fixture requests have no side effects.
-3. Pin percentile ranks and missing-value behavior across all families. Supply a synthetic non-100 tick rate and verify CPU duration. Check phase ordering including early error and marker loss.
-4. Generate lane fixtures with one omitted mask, a repeated mask, the wrong binary, a missing report, missing success output and a required test that skipped. Each should fail for its own reason.
-5. Exercise child selection with zero matches, wrong case, child panic and confirmed completion. Exercise exact-count peer teardown independently of queue draining. Keep independent wire observations, fixture contents and execution checks as the final evidence.
+Remaining evidence gaps include the scheduler history cases, exhaustive command and peer record round trips beyond the WS plan, consistent percentile ranks across every family, early errors during phase transitions, and child selection with zero matches and wrong case. Keep independent observations of wire results, fixtures and execution. The registry, lanes, fresh JUnit reports, required skips, malformed records, marker transport and exact-count peer teardown now have focused checks.

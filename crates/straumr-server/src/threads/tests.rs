@@ -1,6 +1,22 @@
 use super::*;
 use std::cell::Cell;
 
+#[test]
+fn guide_default_thread_pools() {
+    let shared = Threads::shared();
+    assert!(Arc::ptr_eq(&shared.0, &Threads::shared().0));
+    for threads in [Threads::default(), shared] {
+        assert_eq!(
+            threads.0.idle_timeout,
+            crate::tuning::DEFAULT_WORKER_IDLE_TIMEOUT
+        );
+    }
+    assert_eq!(
+        crate::tuning::DEFAULT_TAKEN_OVER_TIMEOUT,
+        straumr_time::MAX_WAIT
+    );
+}
+
 /// A job that has its thread report, now and when the thread ends.
 fn witness() -> (Job, mpsc::Receiver<&'static str>) {
     struct Last(mpsc::Sender<&'static str>);
