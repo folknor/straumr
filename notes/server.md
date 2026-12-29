@@ -352,12 +352,6 @@ Give the reader one timed poll operation with explicit outcomes for data, own er
 
 `reply::run_empty`'s Nothing/check and final result, `filter::FilterWriter::guard` with `Work::run`, and `drive::Sink::{open,latch,send,end}` implement first failure over producer return, with a special answer for an unwound operation. They agree on precedence. The first and last retain FailureCause, the filter retains Kept alone. Share a producer outcome state with open, in-call/unwound and failed variants, and one finalization rule. Preserve the cause where known and drop a returned copy before reclaiming the original. Keep sink-specific length and liveness checks. The `Chain`'s suppression of partial filter output is a different responsibility.
 
-## SRV-055 - Chunks relies on a view that does not change
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Chunks assumes stable views.** `chunks.rs::poll_read` asks an application-provided AsRef for a fresh byte view after each partial read. A shorter view can make the saved offset invalid, and get(...).unwrap_or_default() silently treats that as exhaustion. A same-length changed view can splice data too. Require stable owned bytes or freeze a piece once when acquired. At minimum return InvalidData on an impossible offset. A test piece that changes its view between reads can enforce the selected contract.
-
 ## SRV-059 - Reply, filters and driver parts import each other
 
 *Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*

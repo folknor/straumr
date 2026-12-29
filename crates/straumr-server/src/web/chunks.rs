@@ -12,27 +12,23 @@ use crate::tuning::web::EMPTY_PIECES;
 /// Reads the pieces one after the other, and asks for the next only once it has
 /// given out the one before. Whoever sends them joins those that are ready, see
 /// [`Blocks`](super::blocks::Blocks), and has room for them.
-pub(super) struct Chunks<S, B> {
+pub(super) struct Chunks<S> {
     /// Gone once it has ended, failed or panicked.
     stream: Option<Pin<Box<S>>>,
     ended: bool,
-    chunk: Option<B>,
-    /// How much of `chunk` was given out.
-    at: usize,
+    /// Only the unread suffix of a piece that did not fit in the first read.
+    rest: io::Cursor<Box<[u8]>>,
 }
-// The stream has a box of its own, and nothing pins a piece.
-impl<S, B> Unpin for Chunks<S, B> {}
-impl<S, B> Chunks<S, B> {
+impl<S> Chunks<S> {
     pub fn new(stream: S) -> Self {
         Self {
             stream: Some(Box::pin(stream)),
             ended: false,
-            chunk: None,
-            at: 0,
+            rest: io::Cursor::default(),
         }
     }
 }
-impl<S, B> AsyncRead for Chunks<S, B>
+impl<S, B> AsyncRead for Chunks<S>
 where
     S: Stream<Item = io::Result<B>>,
     B: AsRef<[u8]>,
@@ -46,22 +42,15 @@ where
         if out.is_empty() || this.ended {
             return Poll::Ready(Ok(0));
         }
+        let n = io::Read::read(&mut this.rest, out)?;
+        if n > 0 {
+            if this.rest.position() == this.rest.get_ref().len() as u64 {
+                this.rest = io::Cursor::default();
+            }
+            return Poll::Ready(Ok(n));
+        }
         let mut passed = 0;
         while passed < EMPTY_PIECES {
-            if let Some(chunk) = &this.chunk {
-                let rest = chunk.as_ref().get(this.at..).unwrap_or_default();
-                let n = rest.len().min(out.len());
-                out[..n].copy_from_slice(&rest[..n]);
-                this.at += n;
-                if n == rest.len() {
-                    this.chunk = None;
-                }
-                if n > 0 {
-                    return Poll::Ready(Ok(n));
-                }
-                passed += 1;
-                continue;
-            }
             // It comes back only if there may be more, so a panic lets go of it
             // too.
             let Some(mut stream) = this.stream.take() else {
@@ -73,9 +62,18 @@ where
             };
             match next {
                 Some(Ok(chunk)) => {
+                    // AsRef does not promise the same view on a later call.
+                    let bytes = chunk.as_ref();
+                    let n = out.len().min(bytes.len());
+                    out[..n].copy_from_slice(&bytes[..n]);
+                    if n < bytes.len() {
+                        this.rest = io::Cursor::new(Box::from(&bytes[n..]));
+                    }
                     this.stream = Some(stream);
-                    this.chunk = Some(chunk);
-                    this.at = 0;
+                    if n > 0 {
+                        return Poll::Ready(Ok(n));
+                    }
+                    passed += 1;
                 }
                 Some(Err(error)) => return Poll::Ready(Err(terminal(error))),
                 None => {
@@ -98,7 +96,7 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    fn poll<S, B>(chunks: &mut Chunks<S, B>, out: &mut [u8]) -> Poll<io::Result<usize>>
+    fn poll<S, B>(chunks: &mut Chunks<S>, out: &mut [u8]) -> Poll<io::Result<usize>>
     where
         S: Stream<Item = io::Result<B>>,
         B: AsRef<[u8]>,
@@ -127,6 +125,30 @@ mod tests {
             assert_eq!(block_on(chunks.read(&mut out)).unwrap(), 0);
         }
         assert!(chunks.stream.is_none());
+    }
+
+    #[test]
+    fn a_partial_piece_uses_its_first_view_only() {
+        struct Changing(std::cell::Cell<bool>);
+        impl AsRef<[u8]> for Changing {
+            fn as_ref(&self) -> &[u8] {
+                if self.0.replace(true) {
+                    b"x"
+                } else {
+                    b"initial"
+                }
+            }
+        }
+        let mut chunks = Chunks::new(stream::iter([Ok(Changing(false.into()))]));
+        let mut out = [0; 7];
+        for byte in &mut out {
+            assert_eq!(
+                block_on(chunks.read(std::slice::from_mut(byte))).unwrap(),
+                1
+            );
+        }
+        assert_eq!(&out, b"initial");
+        assert_eq!(block_on(chunks.read(&mut out)).unwrap(), 0);
     }
 
     #[test]
