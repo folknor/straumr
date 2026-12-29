@@ -166,7 +166,7 @@ impl ProxyConnector {
     /// hands out clones of it.
     pub fn shared() -> Self {
         static SHARED: OnceLock<ProxyConnector> = OnceLock::new();
-        let mut events = Vec::new();
+        let mut events = straumr_diagnostics::PendingEvents::default();
         let shared = SHARED.get_or_init(|| {
             let make = || ProxyConnector::new(Resolver::default());
             let (made, told) = straumr_diagnostics::gather(make);
@@ -174,7 +174,7 @@ impl ProxyConnector {
             made
         });
         // Not in there: a logger can want this one for its lookup.
-        crate::work::tell(events);
+        events.deliver();
         shared.clone()
     }
 

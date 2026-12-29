@@ -46,7 +46,7 @@ impl News {
     /// this resolver. The number is for [`Self::deliver`], once the result is there.
     pub(super) fn read(
         &self,
-        events: Vec<Event>,
+        events: straumr_diagnostics::PendingEvents,
         result: Result<Option<&SystemSettings>, &Error>,
     ) -> u64 {
         let mut known = self.known.lock();
@@ -54,9 +54,12 @@ impl News {
         known.reads += 1;
         let read = known.reads;
         // A helper can fail on every read even when the settings never change.
-        known
-            .queue
-            .extend(events.into_iter().map(|event| (read, Told::Event(event))));
+        known.queue.extend(
+            events
+                .iter()
+                .copied()
+                .map(|event| (read, Told::Event(event))),
+        );
         let settings = match result {
             Ok(settings) => settings,
             Err(error) => {

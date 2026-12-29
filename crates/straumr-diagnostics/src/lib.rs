@@ -51,7 +51,7 @@ pub use client::{ClientConnection, ClientPurpose};
 #[doc(hidden)]
 pub use client::{allocate, next_connection_id};
 #[doc(hidden)]
-pub use gather::{carry, gather, pass_on};
+pub use gather::{PendingEvents, carry, gather};
 pub use http::{
     HttpCoding, HttpConnectionEnd, HttpDecodeRejection, HttpDialStage, HttpFailure, HttpLimit,
     HttpProtocol, HttpRetirement,

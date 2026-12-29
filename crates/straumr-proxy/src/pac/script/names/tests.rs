@@ -65,7 +65,7 @@ fn arm_long(loading: bool) {
 }
 struct Answered {
     answer: Result<String>,
-    events: Vec<Event>,
+    events: straumr_diagnostics::PendingEvents,
 }
 fn ask(script: &PacScript) -> Answered {
     let target = Target::parse("http://a.x/").unwrap();
@@ -226,7 +226,13 @@ fn a_reply_that_is_too_late_is_drained() {
         loading: false,
         cause: Shortage::NameTimeout,
     };
-    let ((), events) = gather(|| deliver(&to, Ok(()), vec![event]));
+    let ((), events) = gather(|| {
+        deliver(
+            &to,
+            Ok(()),
+            gather(|| straumr_diagnostics::report!(event)).1,
+        )
+    });
     assert_eq!(events, [event]);
 }
 

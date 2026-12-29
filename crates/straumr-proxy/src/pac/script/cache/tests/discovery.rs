@@ -278,8 +278,9 @@ fn the_first_candidate_that_is_not_absent_decides() {
         (vec![lease(&at("script").replace("http", "HTTP"))], "script"),
     ] {
         let (budget, runtime) = within(SCRIPT_TIME);
-        let (judged, mut events) = gather(|| search(candidates, &budget, &runtime));
+        let (judged, events) = gather(|| search(candidates, &budget, &runtime));
         // The HTTP client has its own to tell of the same.
+        let mut events = events.to_vec();
         events.retain(|event| matches!(event, Event::ProxyWpadCandidateFailed));
         assert_eq!(verdict(&judged.loaded), expected);
         if matches!(expected, "absent" | "script") {

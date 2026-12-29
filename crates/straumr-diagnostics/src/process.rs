@@ -502,7 +502,8 @@ mod tests {
         let kills = Arc::clone(&script.kills);
         let (stopped, events) = crate::gather(|| desk.stop(script, None, HELPER));
         let ops: Vec<_> = events
-            .into_iter()
+            .iter()
+            .copied()
             .map(|event| match event {
                 Event::ProcessStopFailed {
                     owner: HELPER,

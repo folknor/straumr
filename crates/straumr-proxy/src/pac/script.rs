@@ -11,7 +11,7 @@ use crate::work::{Allowance, Runner};
 use crate::{
     Error, Result, Target,
     bypass::{Meter, Prefix, glob_within},
-    work::{Turn, tell, told_after},
+    work::{Turn, told_after},
 };
 use boa_engine::{
     Context, JsArgs, JsError, JsObject, JsResult, JsString, JsValue, NativeFunction,
@@ -133,12 +133,16 @@ struct Reply<T> {
     answer: Result<T>,
     /// What happened on that thread, for whoever gets the reply to report. Until then that
     /// one is waited for by others, and a logger that asks the script would be too.
-    events: Vec<Event>,
+    events: straumr_diagnostics::PendingEvents,
 }
 /// If nobody takes it any more the thread reports by itself: nobody waits for it either.
-fn deliver<T>(to: &async_channel::Sender<Reply<T>>, answer: Result<T>, events: Vec<Event>) {
+fn deliver<T>(
+    to: &async_channel::Sender<Reply<T>>,
+    answer: Result<T>,
+    events: straumr_diagnostics::PendingEvents,
+) {
     if let Err(unsent) = to.try_send(Reply { answer, events }) {
-        tell(unsent.into_inner().events);
+        unsent.into_inner().events.deliver();
     }
 }
 /// A reply that comes when the time is up is no answer, but its events are reported.
@@ -148,14 +152,14 @@ fn receive<T>(
 ) -> std::result::Result<Result<T>, NoAnswer> {
     match answer(budget, from) {
         Ok(reply) => {
-            tell(reply.events);
+            reply.events.deliver();
             Ok(reply.answer)
         }
         Err(why) => {
             // From here on the thread keeps what it has.
             from.close();
             if let Ok(late) = from.try_recv() {
-                tell(late.events);
+                late.events.deliver();
             }
             Err(why)
         }

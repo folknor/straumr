@@ -362,19 +362,3 @@ A place for blocking work of a lookup in `crates/straumr-proxy/src/work.rs` is o
 
 **Settings reports can grow behind an observer.** `resolver/news.rs::News::read` appends gathered events even on unchanged results. While an observer stalls, other reads publish and leave entries in an uncapped VecDeque. A skipped notice clones the entire Bypass. With zero refresh a logger doing a lookup on each helper event can keep delivery going indefinitely, as the guide warns. The failures vector also remembers every distinct raw system or exit code until success. Store compact skipped indices, bound the queue and distinct causes, coalesce repeated observations and count omissions. Test with the reporting gate held, many reads, then release and verify order, recovery and bounded storage. Preserve the try-only gate and publication-before-delivery rule. A blocking producer here could wait on its own observer.
 
-## WAIT-059 - A gathered batch of events has no limit
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Gathering has no budget.** D/gather.rs `Scope` holds a growing vector and `hold` pushes every event, even with the observer feature compiled in and no callback installed. `carry` can keep a chain of closed outer scopes alive. Proxy resolver.rs gathers around a supplied reader and HTTP session/home.rs carries the scope through a connection task. Neither the callback contract nor the vector imposes a count. Add a bounded batch with explicit omitted counts and reserved room for terminal failures. Make nested forwarding preserve the bound and skip closed ancestors where possible. Test sustained reporting, nested batches, late workers and unwind. Do not flush to external callbacks inside the protected work.
-
-## WAIT-060 - Gathered events are a plain list, and three owners replay them
-
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-**Make pending reports explicit.** diagnostics/src/gather.rs returns Vec<Event> and pass_on returns another indistinguishable vector. proxy/src/work.rs tell and http/src/offload.rs tell consume them manually. The equivalent loops are harmless. The important distinction is that offload must forward into an outer gather before publishing its outcome and deliver leftovers after giving back capacity. Give gather a must-use PendingEvents with consuming forward and deliver operations. Keep carry's exact scope capture and fallback to an open ancestor. held::hold and held::is_open walk the same chain under separate locks. Share the traversal, but keep insertion atomic with the open check. An earlier enabled query cannot establish that a scope remains open. The current tests for late workers, nested unwinding and thread-local destruction belong with this mechanism.
-
-*Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`offload::tell` and `straumr-proxy/src/work.rs::tell` are the same loop over gathered events. Both depend on diagnostics already. Move replay into `straumr-diagnostics` alongside `gather` and `pass_on`. Keep the decision when to replay with each resource owner. A dedicated gathered batch type can enforce this and a nested-gather test can check order and single delivery. Also reconcile `home::spawn` carrying a blocking pump's whole lifetime with `gather::carry` explicitly excluding threads serving other work. The pump comments acknowledge other requests' events can wait for the opener. Test attribution with overlapping requests and a still-open collecting scope.
-

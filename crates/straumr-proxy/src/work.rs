@@ -18,22 +18,15 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_base::{RankedGuard, panics::Contained};
-use straumr_diagnostics::{Event, NamedThread};
+use straumr_diagnostics::NamedThread;
 use straumr_http::{Clock, Cutoff};
 
 /// Runs `work` and lets go of all that it has, and only then reports what happened. A logger
 /// can ask for the very thing that `work` holds, and would wait for itself.
 pub(crate) fn told_after<T>(work: impl FnOnce() -> T) -> T {
     let (result, events) = straumr_diagnostics::gather(work);
-    tell(events);
+    events.deliver();
     result
-}
-
-/// Reports what was gathered. If somebody gathers on this thread too, it goes there.
-pub(crate) fn tell(events: Vec<Event>) {
-    for event in events {
-        straumr_diagnostics::report!(event);
-    }
 }
 
 /// What all blocking work of this process is admitted by. A caller gets all that its work
@@ -754,7 +747,7 @@ mod tests {
             let (refused, events) = straumr_diagnostics::gather(|| block_on(first));
             let error = refused.unwrap_err();
             assert!(error.raw_os_error().is_some(), "{error:?}");
-            let refusal = Event::ThreadStartFailed {
+            let refusal = straumr_diagnostics::Event::ThreadStartFailed {
                 name: "lookup",
                 kind: error.kind(),
             };

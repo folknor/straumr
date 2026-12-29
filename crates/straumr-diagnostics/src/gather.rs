@@ -2,7 +2,6 @@
 //! resolver that is about to have a result. Told in the middle of that, it would wait for
 //! itself. So whoever has something that others wait for gathers the events of its work, and
 //! tells them once it has let go.
-#[cfg(not(feature = "observer"))]
 use crate::Event;
 
 #[cfg(feature = "observer")]
@@ -10,12 +9,12 @@ pub(crate) use held::hold;
 #[cfg(all(feature = "observer", any(test, feature = "log")))]
 pub(crate) use held::is_open;
 #[cfg(feature = "observer")]
-pub use held::{carry, gather, pass_on};
+pub use held::{carry, gather};
 
 /// Without dispatch there is nothing to gather.
 #[cfg(not(feature = "observer"))]
-pub fn gather<T>(work: impl FnOnce() -> T) -> (T, Vec<Event>) {
-    (work(), Vec::new())
+pub fn gather<T>(work: impl FnOnce() -> T) -> (T, PendingEvents) {
+    (work(), PendingEvents::default())
 }
 
 /// Without dispatch there is nothing to gather.
@@ -24,20 +23,82 @@ pub fn carry<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
     work
 }
 
-/// Without dispatch there is nothing to pass on.
-#[cfg(not(feature = "observer"))]
-pub fn pass_on(events: Vec<Event>) -> Vec<Event> {
-    events
+/// Up to 256 reports, the most recent additional warning or error, and an omission count.
+/// Forward before publishing a result and deliver any remainder after releasing resources.
+#[must_use]
+#[derive(Default, Debug)]
+pub struct PendingEvents(Vec<Event>);
+
+impl std::ops::Deref for PendingEvents {
+    type Target = [Event];
+    fn deref(&self) -> &[Event] {
+        &self.0
+    }
+}
+
+impl<const N: usize> PartialEq<[Event; N]> for PendingEvents {
+    fn eq(&self, other: &[Event; N]) -> bool {
+        self.0 == other
+    }
+}
+
+impl PendingEvents {
+    #[cfg(feature = "observer")]
+    fn push(&mut self, event: Event) {
+        const LIMIT: usize = 256;
+        let mut omitted = match self.0.last() {
+            Some(Event::ReportsOmitted { count }) => *count,
+            _ => 0,
+        };
+        if omitted != 0 {
+            self.0.pop();
+        }
+        if let Event::ReportsOmitted { count } = event {
+            omitted = omitted.saturating_add(count);
+        } else if self.0.len() < LIMIT {
+            self.0.push(event);
+        } else if event.level() == crate::Level::Debug {
+            omitted = omitted.saturating_add(1);
+        } else {
+            if self.0.len() > LIMIT {
+                self.0.pop();
+                omitted = omitted.saturating_add(1);
+            }
+            self.0.push(event);
+        }
+        if omitted != 0 {
+            self.0.push(Event::ReportsOmitted { count: omitted });
+        }
+    }
+
+    /// Transfer the whole batch under one open-scope check.
+    pub fn forward(self) -> Self {
+        #[cfg(feature = "observer")]
+        if held::visit(|events| {
+            for event in &self.0 {
+                events.push(*event);
+            }
+        }) {
+            return Self::default();
+        }
+        self
+    }
+
+    /// Replay in order, including when nested inside another gathering scope.
+    pub fn deliver(self) {
+        straumr_base::panics::to_each(self.0, crate::emit);
+    }
 }
 
 #[cfg(feature = "observer")]
 mod held {
+    use super::PendingEvents;
     use crate::{Event, locks::GatheredLock};
     use std::{cell::RefCell, mem::ManuallyDrop, sync::Arc};
 
     struct Scope {
         /// `None` once the work is over.
-        events: GatheredLock<Option<Vec<Event>>>,
+        events: GatheredLock<Option<PendingEvents>>,
         /// The one that this began in. It gets what comes after the end of this.
         outer: Option<Arc<Self>>,
     }
@@ -51,7 +112,14 @@ mod held {
     }
 
     fn current() -> Option<Arc<Scope>> {
-        CURRENT.with(|scope| scope.borrow().clone())
+        let mut next = CURRENT.with(|scope| scope.borrow().clone());
+        while let Some(scope) = next.as_ref() {
+            if scope.events.lock().is_some() {
+                break;
+            }
+            next = scope.outer.clone();
+        }
+        next
     }
 
     fn replace(scope: Option<Arc<Scope>>) -> Option<Arc<Scope>> {
@@ -74,7 +142,7 @@ mod held {
     /// Ends a scope also if the work panics. A thread that goes on would fill it for nobody.
     struct Open(Arc<Scope>);
     impl Open {
-        fn close(&self) -> Vec<Event> {
+        fn close(&self) -> PendingEvents {
             self.0.events.lock().take().unwrap_or_default()
         }
     }
@@ -91,9 +159,9 @@ mod held {
     /// What is dropped inside of `work` is let go before that, and has its events here too.
     /// If `work` panics, they are lost. To tell them while that goes on would run code of
     /// others that can panic as well, which ends the process.
-    pub fn gather<T>(work: impl FnOnce() -> T) -> (T, Vec<Event>) {
+    pub fn gather<T>(work: impl FnOnce() -> T) -> (T, PendingEvents) {
         let open = Open(Arc::new(Scope {
-            events: GatheredLock::new(Some(Vec::new())),
+            events: GatheredLock::new(Some(PendingEvents::default())),
             outer: current(),
         }));
         let result = {
@@ -107,7 +175,10 @@ mod held {
     /// For work that another thread does for this one, which may wait for it. Its events go
     /// where those of this thread go now.
     ///
-    /// Not for a thread that serves others as well. That carries each piece of work.
+    /// A reusable worker carries each job separately. A shared HTTP connection is a
+    /// single task whose opener can wait for its first answer. All events of that
+    /// connection (including concurrent requests) wait for the opener to finish
+    /// gathering. Their own request and connection identities are unchanged.
     pub fn carry<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
         let scope = current();
         move || {
@@ -116,33 +187,20 @@ mod held {
         }
     }
 
-    /// Gives events to whoever gathers around here, and returns them if nobody does. Work that
-    /// others wait for does this before it lets go, so that a caller who gathers has the events
-    /// together with the result. What comes back is to be reported after that.
-    pub fn pass_on(mut events: Vec<Event>) -> Vec<Event> {
-        events.retain(|event| !hold(*event));
-        events
+    pub(crate) fn hold(event: Event) -> bool {
+        visit(|events| events.push(event))
     }
 
-    /// Whether the event is kept for later.
-    pub(crate) fn hold(event: Event) -> bool {
+    #[cfg(any(test, feature = "log"))]
+    pub(crate) fn is_open() -> bool {
+        visit(|_| {})
+    }
+
+    pub(super) fn visit(action: impl FnOnce(&mut PendingEvents)) -> bool {
         let mut next = current();
         while let Some(scope) = next {
             if let Some(events) = scope.events.lock().as_mut() {
-                events.push(event);
-                return true;
-            }
-            next = scope.outer.clone();
-        }
-        false
-    }
-
-    /// Whether an event would be kept now.
-    #[cfg(any(test, feature = "log"))]
-    pub(crate) fn is_open() -> bool {
-        let mut next = current();
-        while let Some(scope) = next {
-            if scope.events.lock().is_some() {
+                action(events);
                 return true;
             }
             next = scope.outer.clone();
@@ -164,7 +222,7 @@ mod tests {
     };
 
     /// The outer one stands for the observer, which is one for the whole process.
-    fn outer(work: impl FnOnce()) -> Vec<Event> {
+    fn outer(work: impl FnOnce()) -> PendingEvents {
         gather(work).1
     }
 
@@ -237,10 +295,28 @@ mod tests {
     }
 
     #[test]
+    fn nested_overflow_keeps_the_last_failure() {
+        let events = outer(|| {
+            for _ in 0..1000 {
+                crate::report!(Two);
+            }
+            let inner = outer(|| {
+                for _ in 0..1000 {
+                    crate::report!(Two);
+                }
+                crate::report!(One);
+            });
+            assert!(inner.forward().is_empty());
+        });
+        assert_eq!(events.len(), 258);
+        assert_eq!(events[256..], [One, Event::ReportsOmitted { count: 1744 }]);
+    }
+
+    #[test]
     fn what_nobody_gathers_comes_back() {
-        let told = outer(|| assert_eq!(pass_on(vec![Two, Three]), []));
+        let told = outer(|| assert_eq!(PendingEvents(vec![Two, Three]).forward(), []));
         assert_eq!(told, [Two, Three]);
-        assert_eq!(pass_on(vec![One]), [One]);
+        assert_eq!(PendingEvents(vec![One]).forward(), [One]);
     }
 
     /// A thread that serves others is back where it was, also after a panic.

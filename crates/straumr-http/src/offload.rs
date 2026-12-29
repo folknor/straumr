@@ -24,7 +24,7 @@ use straumr_base::{
     panics::{Contained, discard},
     wakers::{CallerWaker, Together, handoff},
 };
-use straumr_diagnostics::{Event, NamedThread, gather, pass_on};
+use straumr_diagnostics::{NamedThread, gather};
 
 /// Runs `work` on a thread of its own, and a panic of it goes on here. An error is that of the
 /// thread, which did not start.
@@ -47,13 +47,13 @@ pub(crate) async fn run<T: Send + 'static>(
         // panic: goes to whoever waits. If nobody does, `Contained` drops it.
         let (outcome, events) = gather(|| catch_unwind(AssertUnwindSafe(work)));
         // Whoever gathers has them by the time that it has the outcome.
-        let events = pass_on(events);
+        let events = events.forward();
         let all = Together::begin();
         settle(outcome.as_ref().ok());
         promise.put(Contained::new(Some(outcome)));
         drop(place);
         drop(all);
-        tell(events);
+        events.deliver();
     };
     // Somebody waits for it, so its events go where that one's go.
     let body = straumr_diagnostics::carry(body);
@@ -61,19 +61,13 @@ pub(crate) async fn run<T: Send + 'static>(
     let all = Together::begin();
     let (started, refusal) = gather(|| NamedThread::new("offload").spawn(body));
     drop(all);
-    tell(refusal);
+    refusal.deliver();
     started?;
     let outcome: thread::Result<T> = done
         .wait(|outcome: &mut Contained<Option<_>>| outcome.take().expect("taken only here"))
         .await;
     // panic: goes on in the task that asked.
     Ok(outcome.unwrap_or_else(|panic| resume_unwind(panic)))
-}
-
-fn tell(events: Vec<Event>) {
-    for event in events {
-        straumr_diagnostics::report!(event);
-    }
 }
 
 /// A value that is not there yet, for any number of tasks.
