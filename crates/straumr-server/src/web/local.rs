@@ -17,18 +17,12 @@ use std::{
 /// The socket is replaced, so it cannot be the lock. Its directory is no good
 /// either: whoever can read that can lock it and keep every server waiting,
 /// and it need not be readable for us. So this is a file of its own, which
-/// only we can open in a directory that only we can write to. It is there for
-/// as long as somebody has it. One left behind by a crash is not locked, and
-/// the next to come takes it.
+/// cooperating binders leave in place. Unlinking a locked file could let
+/// the next binder lock another inode under the same name.
 struct PathLock {
-    name: PathBuf,
-    /// Closed, and with that unlocked, once the name is gone.
-    file: File,
+    _file: File,
 }
 impl PathLock {
-    /// Go on without one if there is none to be had. All it guards against are
-    /// two servers that start or stop at the same moment, which is no reason not
-    /// to serve.
     fn take_or_report(socket: &Path) -> Option<Self> {
         Self::take(socket, PATH_LOCK_PATIENCE)
             .inspect_err(|error| {
@@ -62,20 +56,20 @@ impl PathLock {
                 return Err(io::ErrorKind::AlreadyExists.into());
             }
             match file.try_lock() {
-                // Whoever had it before has removed the name, and somebody
-                // else may have a new file under it by now.
-                Ok(()) if is_named(&file, &name) => return Ok(Self { name, file }),
-                Ok(()) => {}
+                Ok(()) => {
+                    let named = std::fs::symlink_metadata(&name)?;
+                    if named.len() != 0
+                        || named.nlink() != 1
+                        || FileId::of(&meta) != FileId::of(&named)
+                    {
+                        return Err(io::ErrorKind::AlreadyExists.into());
+                    }
+                    return Ok(Self { _file: file });
+                }
                 // real-time: as above.
                 Err(TryLockError::WouldBlock) => thread::sleep(PATH_LOCK_PAUSE),
                 Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(TryLockError::Error(error)) => {
-                    // A filesystem without locks still gets its temporary file cleaned up.
-                    if is_named(&file, &name) {
-                        drop(std::fs::remove_file(&name));
-                    }
-                    return Err(error);
-                }
+                Err(TryLockError::Error(error)) => return Err(error),
             }
             // real-time: as above.
             if start.elapsed() >= patience {
@@ -84,26 +78,17 @@ impl PathLock {
         }
     }
 }
-impl Drop for PathLock {
-    fn drop(&mut self) {
-        // Not reported: a file left here is not locked, the next to come takes
-        // it, and nobody has to do anything about it.
-        if is_named(&self.file, &self.name) {
-            drop(std::fs::remove_file(&self.name));
-        }
-    }
-}
-fn is_named(file: &File, name: &Path) -> bool {
-    let id = |meta: std::fs::Metadata| (meta.dev(), meta.ino());
-    match (file.metadata(), std::fs::symlink_metadata(name)) {
-        (Ok(file), Ok(named)) => named.len() == 0 && named.nlink() == 1 && id(file) == id(named),
-        _ => false,
+#[derive(Debug, Eq, PartialEq)]
+struct FileId(u64, u64);
+impl FileId {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        Self(meta.dev(), meta.ino())
     }
 }
 
 pub(super) struct SocketFile {
     path: PathBuf,
-    id: (u64, u64),
+    id: FileId,
 }
 impl SocketFile {
     /// `path` is absolute and just bound.
@@ -136,14 +121,16 @@ fn check_parent(path: &Path) -> io::Result<()> {
 pub(super) fn bind(path: PathBuf) -> io::Result<(std::os::unix::net::UnixListener, SocketFile)> {
     let path = std::path::absolute(path)?;
     check_parent(&path)?;
-    let _lock = PathLock::take_or_report(&path);
-    prepare(&path)?;
+    let lock = PathLock::take_or_report(&path);
+    if let Some(guard) = &lock {
+        prepare(&path, guard)?;
+    }
     let listener = std::os::unix::net::UnixListener::bind(&path)?;
     let file = SocketFile::new(path)?;
     Ok((listener, file))
 }
 
-fn identity(path: &Path) -> io::Result<(u64, u64)> {
+fn identity(path: &Path) -> io::Result<FileId> {
     let meta = std::fs::symlink_metadata(path)?;
     if !meta.file_type().is_socket() {
         return Err(io::Error::new(
@@ -151,22 +138,34 @@ fn identity(path: &Path) -> io::Result<(u64, u64)> {
             "the bound path is not a Unix socket",
         ));
     }
-    Ok((meta.dev(), meta.ino()))
+    Ok(FileId::of(&meta))
+}
+impl SocketFile {
+    fn ours(&self) -> io::Result<bool> {
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) => Ok(meta.file_type().is_socket() && FileId::of(&meta) == self.id),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn cleanup(&self) -> io::Result<()> {
+        if self.ours()?
+            && let Some(lock) = PathLock::take_or_report(&self.path)
+            && self.ours()?
+        {
+            // Even the same inode can now belong to a live listener.
+            match prepare(&self.path, &lock) {
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
+                result => return result,
+            }
+        }
+        Ok(())
+    }
 }
 impl Drop for SocketFile {
     fn drop(&mut self) {
-        let ours = || identity(&self.path).ok() == Some(self.id);
-        // A path that is somebody else's by now needs no lock.
-        if !ours() {
-            return;
-        }
-        let _lock = PathLock::take_or_report(&self.path);
-        // The listener is closed first. A later bind can even reuse
-        // its inode, so check for a live socket under the lock too.
-        if ours()
-            && let Err(error) = prepare(&self.path)
-            && error.kind() != io::ErrorKind::AddrInUse
-        {
+        if let Err(error) = self.cleanup() {
             cleanup_failed(&error);
         }
     }
@@ -184,7 +183,7 @@ pub(super) fn cleanup_failed(error: &io::Error) {
 /// that is not a socket, a symlink included, is `AlreadyExists` and is never
 /// removed; a live listener is `AddrInUse`. A socket we may not connect to is
 /// left alone with the system's `PermissionDenied`.
-fn prepare(path: &Path) -> io::Result<()> {
+fn prepare(path: &Path, _guard: &PathLock) -> io::Result<()> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -201,27 +200,29 @@ fn prepare(path: &Path) -> io::Result<()> {
     // bound to the path, so a working server's socket is never deleted.
     let probe = std::os::unix::net::UnixDatagram::unbound()?;
     probe.set_nonblocking(true)?;
-    match probe.connect(path) {
-        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-            match std::fs::remove_file(path) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            }
-        }
-        // Another user's, perhaps from a run as root. Whether anybody serves
-        // it cannot be told, and AddrInUse would have the operator look for a
-        // process that need not exist.
-        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::ACCESS.raw_os_error()) => Err(e),
-        _ => Err(io::Error::new(
-            io::ErrorKind::AddrInUse,
-            "unix socket path is served by a live listener",
-        )),
+    stale(probe.connect(path))?;
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
+}
+
+fn stale(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => return Ok(()),
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::PROTOTYPE.raw_os_error()) => {}
+        Err(e) => return Err(e),
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "Unix socket path is in use",
+    ))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PATH_LOCK_PATIENCE, PathLock, bind, identity, prepare};
+    use super::{PATH_LOCK_PATIENCE, PathLock, bind, identity};
     use std::{
         fs, io,
         os::unix::{
@@ -235,8 +236,45 @@ mod tests {
     };
     use straumr_test_support::Scratch;
 
-    fn is_empty(directory: &Path) -> bool {
-        fs::read_dir(directory).unwrap().next().is_none()
+    fn prepare(path: &Path) -> io::Result<()> {
+        let lock = PathLock::take(path, PATH_LOCK_PATIENCE)?;
+        super::prepare(path, &lock)
+    }
+
+    fn only_lock(directory: &Path) -> bool {
+        let entries: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        entries == [".s.sock.straumr-lock"]
+    }
+
+    #[test]
+    fn an_inconclusive_probe_preserves_the_system_error() {
+        let code = rustix::io::Errno::IO.raw_os_error();
+        assert_eq!(
+            super::stale(io::Error::from_raw_os_error(code))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(code)
+        );
+    }
+
+    #[test]
+    fn cleanup_distinguishes_a_failed_lookup_from_a_replacement() {
+        let scratch = Scratch::new("lookup");
+        let parent = scratch.path().join("parent");
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("s.sock");
+        let (listener, file) = bind(path.clone()).unwrap();
+        drop(listener);
+        fs::rename(&parent, scratch.path().join("old")).unwrap();
+        assert!(!file.ours().unwrap());
+        fs::write(&parent, "").unwrap();
+        assert_eq!(
+            file.cleanup().unwrap_err().kind(),
+            io::ErrorKind::NotADirectory
+        );
     }
 
     #[test]
@@ -327,7 +365,8 @@ mod tests {
         drop(UnixListener::bind(&stale).unwrap());
         let link = dir.join("link.sock");
         std::os::unix::fs::symlink(&stale, &link).unwrap();
-        for p in [file.as_path(), link.as_path(), dir] {
+        fs::create_dir(dir.join("folder")).unwrap();
+        for p in [file.as_path(), link.as_path(), &dir.join("folder")] {
             assert_eq!(prepare(p).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         }
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "data");
@@ -359,7 +398,7 @@ mod tests {
         // real-time: nothing tells that it waits for the lock.
         let waited = rx.recv_timeout(Duration::from_millis(100));
         assert_eq!(waited, Err(mpsc::RecvTimeoutError::Timeout));
-        prepare(&path).unwrap();
+        super::prepare(&path, &restart).unwrap();
         let replacement = UnixListener::bind(&path).unwrap();
         drop(restart);
         cleanup.join().unwrap();
@@ -396,7 +435,7 @@ mod tests {
             UnixStream::connect(&path).unwrap();
             listener.accept().unwrap();
             drop(bound);
-            assert!(is_empty(scratch.path()));
+            assert!(only_lock(scratch.path()));
         }
     }
 
@@ -412,7 +451,7 @@ mod tests {
         rx.recv_timeout(straumr_test_support::patience())
             .unwrap()
             .unwrap();
-        assert!(is_empty(scratch.path()));
+        assert!(only_lock(scratch.path()));
     }
 
     #[test]
@@ -427,7 +466,7 @@ mod tests {
         mode(0o700).unwrap();
         bound.unwrap();
         connected.unwrap();
-        assert!(is_empty(scratch.path()));
+        assert!(only_lock(scratch.path()));
     }
 
     #[test]
@@ -469,9 +508,9 @@ mod tests {
         assert!(name.exists());
     }
 
-    /// The lock is no condition for a server to start or to clean up.
+    /// Only a free name can be bound without the lock.
     #[test]
-    fn a_path_without_a_lock_is_bound_and_removed() {
+    fn a_path_without_a_lock_is_never_removed() {
         let scratch = Scratch::new("no-lock");
         let path = scratch.path().join("s.sock");
         let name = scratch.path().join(".s.sock.straumr-lock");
@@ -479,8 +518,15 @@ mod tests {
         fs::create_dir(&name).unwrap();
         assert!(PathLock::take(&path, PATH_LOCK_PATIENCE).is_err());
         drop(UnixListener::bind(&path).unwrap());
+        assert_eq!(
+            bind(path.clone()).err().unwrap().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        assert!(path.exists());
+        fs::remove_file(&path).unwrap();
         drop(bind(path.clone()).unwrap());
-        assert!(!path.exists());
+        assert!(path.exists());
+        fs::remove_file(&path).unwrap();
         fs::remove_dir(&name).unwrap();
 
         // Nor is it waited for without end.
@@ -489,11 +535,11 @@ mod tests {
         assert_eq!(late.unwrap().kind(), io::ErrorKind::WouldBlock);
         assert!(name.exists());
         drop(held);
-        assert!(is_empty(scratch.path()));
+        assert!(only_lock(scratch.path()));
 
-        // One that a crash has left behind is anybody's.
+        // Preserve even an empty file supplied by the operator.
         fs::write(&name, "").unwrap();
         drop(PathLock::take(&path, PATH_LOCK_PATIENCE).unwrap());
-        assert!(is_empty(scratch.path()));
+        assert!(only_lock(scratch.path()));
     }
 }

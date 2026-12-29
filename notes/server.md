@@ -840,34 +840,6 @@ Move the choice between caller-polled work and spawned Tokio work behind a job r
 
 # Unix sockets
 
-## SRV-103 - The lock file claims a second name that may be somebody else's
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**The lock file has an implicit claim on a second name.** In `local.rs`, `PathLock::take` opens or creates a sibling named `.NAME.straumr-lock`. An existing empty, single-link regular file that the process can open and lock passes the checks. Drop removes it. The final case in `a_path_without_a_lock_is_bound_and_removed` actually writes an empty file and expects its removal. The implementation cannot tell a crash remnant from another owner's empty file. The parent permission check establishes who can write the directory, not whose file that was. Make the reservation explicit in the binding API and both drivers' docs. Prefer a persistent, named lock in a private runtime directory owned by the application serving the socket, agreed upon by all binders, with no unlink of pre-existing files. Never infer a scratch directory from a checkout or build directory. Exercise pre-existing empty, nonempty, linked and replaced entries in Scratch. A test can enforce preservation. Only the deployer can establish exclusive ownership of a directory.
-
-## SRV-104 - Without its lock, a socket path is still taken over
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Lock failure changes the restart contract.** `take_or_report` turns every error, including contention past one second, into permission to proceed. Both `bind` and `SocketFile::drop` then still call `prepare`, which probes and removes in separate operations. Even the second identity check in Drop precedes those operations. This is documented degraded operation and explicitly tested, but the unconditional replacement guarantee in `blocking::Server::bind_unix` needs that serialization. A slow filesystem, unsupported locks and an occupied lock name all select the same policy. Require a guard to remove a stale socket. Without one, permit a direct bind to a free name and leave ambiguous cleanup to the owner with a diagnostic. Test contention, unsupported locking and a replacement between steps using a controlled filesystem adapter. The guard can enforce the rule among cooperating binders only.
-
-## SRV-105 - A failed lookup counts as a changed owner
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Lookup errors masquerade as changed ownership.** `SocketFile::drop` compares `identity(...).ok()` with the saved identity twice. Missing and replaced paths are benign. Losing directory search permission or getting an I/O error also returns silently, bypassing `cleanup_failed`. `is_named` similarly collapses both metadata failures to false, potentially turning a lookup failure into a retry and ultimately WouldBlock. Both lock-file removal sites discard all errors. Return a typed ownership result with a separate error channel. Report unexpected lookup and removal failures once with the operation, retain the original kind, and keep benign absence quiet. Fault-inject each lookup and removal, including at the second check. The existing observer test calls `cleanup_failed` directly and cannot catch omissions in Drop.
-
-## SRV-106 - A probe that says nothing is told as a live listener
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**The probe overstates its evidence.** `prepare` preserves raw ACCESS, removes on ConnectionRefused and maps everything else from datagram connect, including unexpected errors, to a synthetic AddrInUse claiming a live listener. An inconclusive probe should leave the path alone and preserve the actual error. Separate known live/type-mismatch results from unexpected OS failures in a tested classifier. Keep the existing real stream and datagram cases on each Unix platform. A synthetic result table cannot establish kernel semantics.
-
-*Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-`local::check_parent`, `identity` and `prepare` use strings for path policy. The last maps every probe outcome except refusal and access denial to a live listener. Keeping the path is prudent even for an inconclusive probe. Distinguish confirmed use from an inconclusive probe and retain its system cause without exposing the pathname. Name the device/inode pair once for socket and lock identity. Preserve the second identity and liveness checks under the lock.
-
 ## SRV-107 - A socket path rests on the working directory and on who owns its folders
 
 *Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*

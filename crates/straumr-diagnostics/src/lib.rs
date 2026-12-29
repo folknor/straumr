@@ -467,8 +467,8 @@ pub enum Event {
         connection: ServerConnection,
         kind: std::io::ErrorKind,
     },
-    /// A Unix socket was bound or is about to be removed without the lock that keeps
-    /// two servers from doing so at the same time. `WouldBlock` means that somebody
+    /// A Unix socket bind or cleanup could not lock the path. Without the lock
+    /// only a free name can be bound and cleanup skips removal. `WouldBlock` means that somebody
     /// has held it for too long, anything else that it cannot be had in this
     /// directory.
     ServerPathLockUnavailable {

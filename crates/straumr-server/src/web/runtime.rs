@@ -1546,7 +1546,8 @@ pub fn sse() -> (tokio::io::DuplexStream, super::Reply) {
     (tx, super::Reply::sse(rx.compat()))
 }
 
-/// A Unix socket removed at shutdown.
+/// A Unix socket with cleanup at shutdown. Reserve the persistent sibling
+/// `.NAME.straumr-lock`. Cleanup requires this lock.
 /// See [`blocking::Server::bind_unix`](super::blocking::Server::bind_unix) for directory
 /// permissions, locking, stale socket replacement and binding errors.
 #[cfg(unix)]
@@ -1556,6 +1557,8 @@ pub struct Local {
 }
 #[cfg(unix)]
 impl Local {
+    /// Requires a Tokio runtime with I/O enabled. Binding performs
+    /// synchronous filesystem operations and can wait for the path lock.
     pub fn bind(path: impl Into<std::path::PathBuf>) -> io::Result<Self> {
         let (listener, file) = super::local::bind(path.into())?;
         if let Err(error) = listener.set_nonblocking(true) {

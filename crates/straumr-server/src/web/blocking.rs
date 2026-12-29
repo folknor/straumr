@@ -190,16 +190,19 @@ impl Server {
         self
     }
 
-    /// Bind a Unix socket and remove it at shutdown.
-    /// Use an operator-controlled path. Its parent must be owned by the server
-    /// user or root and writable only by its owner. It need not be readable.
-    /// Servers that start and stop at the same moment take turns with a lock
-    /// file beside the socket, `.NAME.straumr-lock`, which is there only
-    /// meanwhile. One that gets no lock within a second goes on without.
-    /// Binding replaces a stale socket file left by a crash. A live listener
-    /// gives `AddrInUse`, any other file `AlreadyExists`, and a socket this
-    /// user may not connect to `PermissionDenied`. Shutdown leaves a
-    /// replacement alone.
+    /// Bind a Unix socket. Relative paths resolve once at bind time. Keep
+    /// all ancestors stable and operator-controlled through shutdown. The
+    /// parent must be owned by the server user or root and writable only by
+    /// its owner. It need not be readable.
+    ///
+    /// Reserve the persistent empty file `.NAME.straumr-lock` beside the
+    /// socket for all binders. Never replace or remove it while in use.
+    /// Under this lock, binding replaces a stale socket and shutdown removes
+    /// our socket, leaving a replacement alone. A live socket gives
+    /// `AddrInUse`, other files `AlreadyExists`. Inconclusive probes return
+    /// the system error. If locking fails or takes over a second, only a
+    /// free name can be bound. Cleanup without the lock leaves the socket
+    /// for the operator and emits a diagnostic.
     #[cfg(unix)]
     pub fn bind_unix(mut self, path: impl Into<std::path::PathBuf>) -> io::Result<Self> {
         let (listener, file) = super::local::bind(path.into())?;
