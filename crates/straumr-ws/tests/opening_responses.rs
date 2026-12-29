@@ -93,7 +93,7 @@ fn protocol_contract_opening_retries_flush_without_replaying_request() {
     };
     let (mut ws, _) = connect(false).unwrap();
     let mut request = Vec::new();
-    client
+    ClientHandshake::with_nonce(*b"the sample nonce")
         .write_request("example.com", "/", &mut request)
         .unwrap();
     assert_eq!(ws.get_mut().flushes, 2);
