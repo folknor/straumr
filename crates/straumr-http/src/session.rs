@@ -37,7 +37,7 @@ mod waiting;
 
 pub(crate) use home::{Home, HomeId};
 
-use pipe::{Bin, Capacity, Ending, Expiry, Job, Line, Next, Queued, Ready};
+use pipe::{Bin, Capacity, Ending, Expiry, Job, JobId, Line, Next, Queued, Ready};
 pub(crate) use pipe::{Entry, Head, Loss, Progress, Reservation};
 pub(crate) use slots::{Slot, Slots};
 use waiting::Calls;
@@ -411,14 +411,18 @@ trait Engine: Send + 'static {
     fn stream(_key: Self::Key) -> Option<StreamId> {
         None
     }
-    fn begin_prepared(&mut self, request: &Prepared) -> Result<(Self::Key, Option<Self::Upload>)>;
+    fn begin_prepared(
+        &mut self,
+        job: JobId,
+        request: &Prepared,
+    ) -> Result<(Self::Key, Option<Self::Upload>)>;
     #[cfg(test)]
     fn begin(
         &mut self,
         request: &Request,
         host: &OriginHost,
     ) -> Result<(Self::Key, Option<Self::Upload>)> {
-        self.begin_prepared(&Prepared::for_engine(request, host))
+        self.begin_prepared(JobId::FIRST, &Prepared::for_engine(request, host))
     }
     /// Notification of a successful start before input can be processed.
     /// The capacity owns the count, so rejected requests do not consume it.
@@ -441,7 +445,7 @@ trait Engine: Send + 'static {
     }
     /// The number of the request that something was made ready for, or is being. No other can
     /// begin with that.
-    fn prepared(&self) -> Option<u64> {
+    fn prepared(&self) -> Option<JobId> {
         None
     }
     /// That request does not begin here. What others may wait for is let go of. This is not about
@@ -655,7 +659,7 @@ impl<E: Engine> Session<E> {
     }
     fn admit(&mut self, job: Job, now: Instant) {
         let ahead = self.wire.output().len();
-        let begun = self.wire.begin_prepared(&job.req.head);
+        let begun = self.wire.begin_prepared(job.number, &job.req.head);
         // Also after a success, which can be the last one.
         if !self.wire.can_begin() {
             self.cap.drain(Retirement::StreamsExhausted);

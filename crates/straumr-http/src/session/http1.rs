@@ -40,7 +40,7 @@ struct Through {
     proxy: Box<dyn ForwardProxy>,
     /// For the request with this number, which is still in the queue. It can hold the turn with
     /// a password, so it does not stay without that request.
-    next: Option<(u64, Box<dyn ForwardRequest>)>,
+    next: Option<(JobId, Box<dyn ForwardRequest>)>,
     /// From when a request has its head, of which any part can have gone out, to when its final
     /// response has begun. The body of that can still be on the way.
     exchange: Option<Box<dyn ForwardExchange>>,
@@ -101,9 +101,11 @@ impl H1Engine {
 
 impl Through {
     /// The header of the request that was made ready, and the exchange that it begins.
-    fn authorize(&mut self, method: &Method, target: &str) -> Result<PreparedForward> {
+    fn authorize(&mut self, job: JobId, method: &Method, target: &str) -> Result<PreparedForward> {
         let next = self.next.take();
-        let Some((_, request)) = next.filter(|_| self.exchange.is_none()) else {
+        let Some((_, request)) =
+            next.filter(|(number, _)| *number == job && self.exchange.is_none())
+        else {
             return Err(Error::invariant());
         };
         request.authorize(method, target).map_err(Error::connected)
@@ -275,7 +277,7 @@ impl Engine for H1Engine {
         });
         request.poll_ready(cx)
     }
-    fn prepared(&self) -> Option<u64> {
+    fn prepared(&self) -> Option<JobId> {
         match &self.forward {
             Forward::To(Through {
                 next: Some((number, _)),
@@ -301,7 +303,7 @@ impl Engine for H1Engine {
         self.reused = reused;
     }
 
-    fn begin_prepared(&mut self, r: &Prepared) -> Result<((), Option<h1::BodyToken>)> {
+    fn begin_prepared(&mut self, job: JobId, r: &Prepared) -> Result<((), Option<h1::BodyToken>)> {
         let host = &r.host;
         let forward = !matches!(self.forward, Forward::Direct);
         if forward && host.scheme() != straumr_http_core::h2::conn::Scheme::Http {
@@ -316,7 +318,7 @@ impl Engine for H1Engine {
         // connection is there for the next.
         let prepared = match &mut self.forward {
             Forward::Direct => None,
-            Forward::To(through) => Some(through.authorize(&r.method, target)?),
+            Forward::To(through) => Some(through.authorize(job, &r.method, target)?),
             Forward::Over => return Err(Error::invariant()),
         };
         // The builder checks each field and keeps the lines, which are then
@@ -472,7 +474,7 @@ mod tests {
     /// With what the proxy has to make ready first.
     fn begin(wire: &mut H1Engine, request: &Request, host: &OriginHost) -> Result<()> {
         let next = Queued {
-            number: 1,
+            number: JobId::FIRST,
             host: host.clone(),
             connect_end: Deadline::NEVER,
             end: Deadline::NEVER,

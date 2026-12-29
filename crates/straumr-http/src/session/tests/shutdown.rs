@@ -349,7 +349,7 @@ fn a_request_that_comes_between_two_looks_waits_for_the_proxy_too() {
     assert!(!s.begin_next(now, ready));
     assert_eq!(s.poll_next(&mut cx, &clock), (Ready::Nobody, end));
     asked.ready.store(true, SeqCst);
-    let ready = Ready::Only(1);
+    let ready = Ready::Only(JobId::FIRST);
     assert_eq!(s.poll_next(&mut cx, &clock), (ready, Deadline::NEVER));
     assert!(s.begin_next(now, ready));
     assert_eq!(s.active.len(), 1);
@@ -366,7 +366,7 @@ fn what_is_ready_for_one_request_is_never_used_for_another() {
     let mut cx = Context::from_waker(Waker::noop());
     let gone = w.queue(first, Deadline::NEVER, Body::empty());
     let (ready, _) = w.work.session.poll_next(&mut cx, &clock);
-    assert_eq!((ready, asked.held()), (Ready::Only(1), 1));
+    assert_eq!((ready, asked.held()), (Ready::Only(JobId::FIRST), 1));
     drop(gone);
     let next = w.entry.reserve().unwrap();
     let _call = w.queue(next, Deadline::NEVER, Body::empty());
@@ -376,7 +376,7 @@ fn what_is_ready_for_one_request_is_never_used_for_another() {
     s.tidy();
     assert_eq!(asked.held(), 0);
     let (ready, _) = s.poll_next(&mut cx, &clock);
-    assert_eq!((ready, asked.held()), (Ready::Only(2), 1));
+    assert_eq!((ready, asked.held()), (Ready::Only(JobId::SECOND), 1));
     assert!(s.begin_next(w.now, ready));
     assert_eq!(
         (s.active.len(), asked.held()),

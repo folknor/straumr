@@ -42,17 +42,20 @@ impl Default for Waiting {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) struct WaiterId(u64);
+
 #[derive(Default)]
 struct Table {
     last: u64,
     /// In the order in which they came.
-    waiters: BTreeMap<u64, Seat>,
+    waiters: BTreeMap<WaiterId, Seat>,
     /// At most one for each of them, and for each connection no more than it has
     /// places free.
     offers: Vec<Offer>,
     /// The last to have the turn to dial. It can be waiting because of an offer to another. It
     /// is woken when anybody leaves, since that can be what it waits for.
-    first: Option<u64>,
+    first: Option<WaiterId>,
 }
 
 #[derive(Default)]
@@ -66,7 +69,7 @@ struct Seat {
 }
 
 struct Offer {
-    waiter: u64,
+    waiter: WaiterId,
     cap: Weak<dyn Room>,
     /// Set by the pump when it first sees the offer.
     end: Option<Deadline>,
@@ -115,7 +118,7 @@ impl Table {
         calls
     }
 
-    fn offer_to(&self, waiter: u64) -> Option<&Offer> {
+    fn offer_to(&self, waiter: WaiterId) -> Option<&Offer> {
         self.offers.iter().find(|offer| offer.waiter == waiter)
     }
 }
@@ -125,7 +128,7 @@ impl Table {
 /// caller is gone a moment later. Drop it without the lock of the pool.
 pub(crate) struct Waiter {
     waiting: Arc<Waiting>,
-    id: u64,
+    id: WaiterId,
 }
 
 /// Who asks for a place, and so which of the free ones are there for it.
@@ -173,8 +176,11 @@ impl Waiting {
     /// The caller can use connections that came into the pool after `after`. None admits any age.
     pub(crate) fn join(self: Arc<Self>, after: Option<Stamp>) -> Waiter {
         let mut table = self.lock();
-        table.last += 1;
-        let id = table.last;
+        table.last = table
+            .last
+            .checked_add(1)
+            .expect("waiter identities exhausted");
+        let id = WaiterId(table.last);
         let seat = Seat {
             after,
             ..Seat::default()
@@ -206,7 +212,8 @@ impl Waiting {
                 return true;
             }
             Claim::Newcomer => None,
-            Claim::Waiter(waiter) => Some(waiter.id),
+            Claim::Waiter(waiter) if std::ptr::eq(self, waiter.waiting.as_ref()) => Some(waiter.id),
+            Claim::Waiter(_) => return false,
         };
         let here = |offer: &Offer| offer.cap.ptr_eq(cap);
         let others = table
@@ -234,7 +241,7 @@ impl Waiting {
         cap: &Weak<dyn Room>,
         opened: Stamp,
         free: usize,
-        waiter: u64,
+        waiter: WaiterId,
     ) -> Calls {
         let mut table = self.lock();
         table
@@ -429,13 +436,26 @@ mod tests {
     }
 
     impl Route {
-        fn offers(&self) -> Vec<u64> {
+        fn offers(&self) -> Vec<WaiterId> {
             let table = self.waiting.lock();
             table.offers.iter().map(|offer| offer.waiter).collect()
         }
     }
     fn look(entry: &Entry, waiter: &Waiter) -> Option<Reservation> {
         entry.reserve_at(Instant::now(), Claim::Waiter(waiter))
+    }
+
+    #[test]
+    fn equal_waiter_numbers_from_different_routes_cannot_take_an_offer() {
+        let route = Route::new(1);
+        let other = Route::new(1);
+        let (entry, held, _line) = route.open();
+        let ours = route.join();
+        let theirs = other.join();
+        assert_eq!(ours.id, theirs.id);
+        drop(held);
+        assert!(look(&entry, &theirs).is_none());
+        assert!(look(&entry, &ours).is_some());
     }
 
     #[test]

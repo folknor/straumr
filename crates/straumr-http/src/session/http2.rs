@@ -103,7 +103,7 @@ impl Engine for H2Engine {
         Some(key)
     }
 
-    fn begin_prepared(&mut self, r: &Prepared) -> Result<(StreamId, Option<StreamId>)> {
+    fn begin_prepared(&mut self, _: JobId, r: &Prepared) -> Result<(StreamId, Option<StreamId>)> {
         let host = &r.host;
         let path = request_path(host.url());
         let empty = r.upload.is_none();

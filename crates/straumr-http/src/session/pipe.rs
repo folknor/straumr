@@ -160,7 +160,7 @@ impl Shared {
     }
     /// Settled here and not when the pump gets to answer it, so that a
     /// caller giving up in between cannot cost the connection.
-    fn refuse(&mut self, job: &Job) {
+    fn refuse<N>(&mut self, job: &Job<N>) {
         job.place().pipe.progress.finish(Dispatch::NotSent);
         self.settle(job.place(), Stage::Free);
     }
@@ -284,7 +284,7 @@ pub(super) trait Room: Send + Sync {
     /// Wakes the pump.
     fn call(&self);
     /// See [`Capacity::withdraw`].
-    fn withdraw(&self, waiter: u64) -> Calls;
+    fn withdraw(&self, waiter: waiting::WaiterId) -> Calls;
 }
 impl Room for Capacity {
     fn leaving(&self) -> bool {
@@ -293,7 +293,7 @@ impl Room for Capacity {
     fn call(&self) {
         self.wake.wake();
     }
-    fn withdraw(&self, waiter: u64) -> Calls {
+    fn withdraw(&self, waiter: waiting::WaiterId) -> Calls {
         Self::withdraw(self, waiter)
     }
 }
@@ -342,7 +342,7 @@ impl Capacity {
         (excess || shared.leaving() || calls.offered, calls)
     }
     /// A caller does not take the place that it was offered.
-    pub(super) fn withdraw(&self, waiter: u64) -> Calls {
+    pub(super) fn withdraw(&self, waiter: waiting::WaiterId) -> Calls {
         let shared = self.lock();
         let calls = match &shared.site {
             Some(site) => {
@@ -433,15 +433,31 @@ impl Capacity {
         std::mem::take(&mut self.lock().reap)
     }
     /// Gives the request back if it can no longer go out.
-    fn push(&self, mut job: Job) -> Option<Job> {
+    fn push(&self, job: Job<()>) -> Option<Job<()>> {
         let mut shared = self.lock();
         if !shared.state.admits() && !shared.settling {
             shared.refuse(&job);
             return Some(job);
         }
-        shared.jobs += 1;
-        job.number = shared.jobs;
-        shared.queue.push_back(job);
+        shared.jobs = shared
+            .jobs
+            .checked_add(1)
+            .expect("job identities exhausted");
+        let number = JobId(shared.jobs);
+        let Job {
+            delivery,
+            req,
+            connect_end,
+            end,
+            ..
+        } = job;
+        shared.queue.push_back(Job {
+            number,
+            delivery,
+            req,
+            connect_end,
+            end,
+        });
         drop(shared);
         self.wake.wake();
         None
@@ -965,7 +981,7 @@ impl Reservation {
                 reply: Reply(Arc::clone(&place.pipe)),
                 lease: Lease(place),
             },
-            number: 0,
+            number: (),
             req,
             connect_end,
             end,
@@ -986,11 +1002,11 @@ pub(super) enum Ready {
     /// Whichever is the next.
     Anybody,
     /// The one with this number, for which something was made ready.
-    Only(u64),
+    Only(JobId),
 }
 /// What the wire has to know of a request to make itself ready for it.
 pub(super) struct Queued {
-    pub(super) number: u64,
+    pub(super) number: JobId,
     pub(super) host: OriginHost,
     pub(super) connect_end: Deadline,
     pub(super) end: Deadline,
@@ -1006,17 +1022,25 @@ pub(super) enum Next {
     Refused(Job, Error),
     Admitted(Job),
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct JobId(u64);
+#[cfg(test)]
+impl JobId {
+    pub(super) const FIRST: Self = Self(1);
+    pub(super) const SECOND: Self = Self(2);
+}
+
 /// The caller is answered before the request, with any reader in it, drops.
-pub(super) struct Job {
+pub(super) struct Job<N = JobId> {
     pub(super) delivery: Delivery,
     /// Its own on this connection. A place can be given up and taken again between two looks at
     /// the queue. Set as it is queued.
-    pub(super) number: u64,
+    pub(super) number: N,
     pub(super) req: Submission,
     pub(super) connect_end: Deadline,
     pub(super) end: Deadline,
 }
-impl Job {
+impl<N> Job<N> {
     fn place(&self) -> &Arc<Place> {
         &self.delivery.lease.0
     }

@@ -471,7 +471,7 @@ impl Engine for Last {
     fn limit(&self) -> usize {
         2
     }
-    fn begin_prepared(&mut self, _: &Prepared) -> Result<((), Option<()>)> {
+    fn begin_prepared(&mut self, _: JobId, _: &Prepared) -> Result<((), Option<()>)> {
         self.0 = true;
         Ok(((), None))
     }

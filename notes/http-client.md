@@ -93,14 +93,6 @@ Use a monotone observation enum (nothing, partial, head evidence) for the record
 
 Separately, `WriteSpan.end == None` covers both an end that has yet to be queued and one already reached. `tail` can be positive after `upload` disappears. `stopped`, `cut` and `success` decide whether the caller sees a successful status followed by an upload error. Use an upload state with producing, final bytes queued, stopped with reason, and transport-complete cases. Give the write tracker explicit first-byte and final-byte markers in the shared output, including a distinct no-body case. Keep the tracker alive after removal from `active` when it can still learn something. The preface, control frames and another stream's bytes must never count as the first byte of this request. A bodyless request is upload-complete before its head is dispatched.
 
-## CLI-041 - Jobs, waiters and claims are plain numbers
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`pipe::Job.number` starts at zero, is assigned at push, becomes `Queued.number`, crosses `Engine::prepared` and `Ready::Only`, and selects `Through.next`. Introduce a connection-local job ID assigned by enqueue, with an unnumbered submission type. A prepared forward request should carry that ID through authorization. Today `Through::authorize` discards the number and relies on the earlier queue selection.
-
-`waiting.rs` uses `u64` for waiter identity, opening order and loss order. `Claim::Waiter` carries a reference but `Waiting::take` compares only its numeric ID, which starts afresh per table. The pool supplies the route association today. Bind the claim to its table and verify that association at consumption. Use distinct waiter and pool order types. `slots.rs` can also retain the original type of `ClientConnection.id` instead of extracting integers for both tables.
-
 ## CLI-045 - Decoding finds its cause by downcasts
 
 *Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
