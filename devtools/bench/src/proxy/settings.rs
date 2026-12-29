@@ -52,6 +52,8 @@ fn script_url(n: u64) -> String {
 
 /// The helpers' text for one arrangement.
 struct Fakes<'a> {
+    shell: String,
+    sleep: String,
     answer: &'a str,
     /// Active profiles.
     profiles: u64,
@@ -66,11 +68,9 @@ impl Fakes<'_> {
             String::new()
         } else {
             // `PATH` has nothing but these scripts.
-            let places = ["/usr/bin/sleep", "/bin/sleep"];
-            let sleep = places.iter().find(|path| Path::new(path).exists());
             format!(
-                "exec >&- 2>&-\nexec {} {:.3}\n",
-                sleep.ok_or("there is no sleep(1)")?,
+                "exec >&- 2>&-\nexec '{}' {:.3}\n",
+                self.sleep,
                 self.linger.as_secs_f64()
             )
         };
@@ -78,8 +78,8 @@ impl Fakes<'_> {
             return Err("the scratch directory has a quote in its name".to_owned());
         }
         Ok(format!(
-            "#!/bin/sh\nnote() {{ printf '%s\\n' \"$1\" >>'{}'; }}\nother() {{ note other; exit 2; }}\n{body}{end}",
-            self.starts
+            "#!{}\nnote() {{ printf '%s\\n' \"$1\" >>'{}'; }}\nother() {{ note other; exit 2; }}\n{body}{end}",
+            self.shell, self.starts
         ))
     }
 
@@ -221,6 +221,8 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         .ok_or("non-Unicode helper log path")?
         .to_owned();
     let fakes = Fakes {
+        shell: args.string("helper-shell")?,
+        sleep: args.string("helper-sleep")?,
         answer: &answer,
         profiles: if answer == "idle" { 0 } else { profiles },
         linger: Duration::from_millis(linger),

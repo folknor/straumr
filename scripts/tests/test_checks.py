@@ -242,7 +242,7 @@ class Checks(unittest.TestCase):
                 scratch()
 
     def test_instrument_guards(self):
-        for text in ("const PATIENCE: Duration = duration();", "command.spawn()"):
+        for text in ("const PATIENCE: Duration = duration();", "command.spawn()", "#!/bin/sh", "ip link set lo up"):
             self.assertTrue(list(workspace.instrument_errors(Path("peer.rs"), text)))
         self.assertFalse(list(workspace.instrument_errors(Path("process.rs"), "command.spawn()")))
 

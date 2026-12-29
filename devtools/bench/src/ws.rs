@@ -28,9 +28,13 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
         "ws-peer" => peer::run(args),
         "ws-handshake" => handshake::run(args, report, markers),
         "ws-opening-peer" => handshake::peer(args),
-        "ws-blocking-idle" => crate::network::own().and_then(|()| rest::run(args, report, markers)),
+        "ws-blocking-idle" => {
+            crate::network::own(report).and_then(|()| rest::run(args, report, markers))
+        }
         "ws-blocking-peer" => rest::peer(args),
-        "ws-idle" => crate::network::own().and_then(|()| idle::run(name, args, report, markers)),
+        "ws-idle" => {
+            crate::network::own(report).and_then(|()| idle::run(name, args, report, markers))
+        }
         "ws-client" => idle::run(name, args, report, markers),
         _ => return None,
     })

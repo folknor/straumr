@@ -330,7 +330,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let driver = args.choice("driver", &["blocking", "tokio"])?;
     let transport = args.choice("transport", &["tcp", "memory"])?;
     if transport == "tcp" {
-        crate::network::own()?;
+        crate::network::own(report)?;
     }
 
     if plan.side == Side::Server && driver == "blocking" && transport == "memory" {

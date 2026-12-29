@@ -252,6 +252,8 @@ def instrument_errors(path, source):
     # to the SFTP drivers and namespace execs don't spawn a child here.
     if re.search(r"\b(?:const|static|let)\s+(?:mut\s+)?PATIENCE\b", source):
         yield f"{path}: use shared patience for hang guards"
+    if re.search(r'#!/bin/sh|/(?:usr/)?bin/sleep|\bip link set|\[\"sh\",\s*\"-c\"', source):
+        yield f"{path}: resolve isolation helpers before building the command or script"
     if path.name != "process.rs" and re.search(r"\.spawn\(\s*\)", source):
         yield f"{path}: spawn instrument peers with SpawnPeer"
 

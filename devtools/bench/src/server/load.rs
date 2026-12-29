@@ -56,7 +56,7 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
         "server-client" => return Some(client::run(args)),
         _ => return None,
     };
-    Some(network::own().and_then(|()| bench(args, report, markers)))
+    Some(network::own(report).and_then(|()| bench(args, report, markers)))
 }
 
 /// The most synchronous work an application has at once by default, less what

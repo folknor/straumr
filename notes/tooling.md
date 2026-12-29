@@ -61,12 +61,6 @@ The final report has a bounded counted frame and typed Lua decoding, and old rev
 
 Errors lose causes through `common::Failure = String`, SFTP `open::say`, WS idle's conversion and many bare I/O conversions. Proxy settings already uses WithCauses. HTTP peer logs errors from detached workers, while HTTP client peer has a fatal give_up path. A line saying error does not reliably invalidate a sample. Preserve typed causes until a single rendering boundary with the operation and safe subject. Classify expected disconnects explicitly and return peer failures to the measured parent. Test nested errors and the exit result, and lint direct diagnostic writes outside the boundary. Whether an individual message is helpful still needs review.
 
-## KIT-019 - Isolation depends on tools of Linux, and elsewhere it is none
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-`network::own` depends on Linux user/network namespaces, procfs, unshare, sh and ip. Elsewhere it returns success on the host network despite the blanket bench description. Proxy isolation additionally needs mount privileges inside the namespace, the resolver and NSS files, /run layout and executable scratch. `proxy/settings.rs` guesses /usr/bin/sleep or /bin/sleep by existence, uses /bin/sh and fractional sleep. Missing or incompatible helpers cause late setup or workload failures. Resolve executable capabilities before measurement and report isolation mode, refuse unsupported comparisons. Extend test-peer-resolution beyond literal Command::new to the launcher inventory and generated scripts. Test hosts with missing tools and denied namespaces.
-
 ## KIT-020 - The WebSocket bench takes ports and addresses for granted
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*

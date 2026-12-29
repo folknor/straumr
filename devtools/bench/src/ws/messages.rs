@@ -199,7 +199,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let keepalive = args.choice("keepalive", &["off", "armed"])?;
     let transport = args.choice("transport", &["tcp", "memory"])?;
     if transport == "tcp" {
-        crate::network::own()?;
+        crate::network::own(report)?;
     }
     if empty > 0 && (plan.flow != Flow::Echo || plan.content == Content::Ping) {
         return Err("--empty is for an echo of messages".to_owned());

@@ -41,7 +41,7 @@ use crate::common::{Args, Markers, Outcome, Report};
 /// This family's subcommands.
 #[cfg(target_os = "linux")]
 pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
-    Some(match name {
+    let result = match name {
         "proxy-http" => http::run(args, report, markers),
         "proxy-down" => down::run(args, report, markers),
         "proxy-settings" => settings::run(args, report, markers),
@@ -53,7 +53,11 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
         "proxy-open" => open::run(args, report, markers),
         "proxy-peer" => peer::run(args),
         _ => return None,
-    })
+    };
+    if result.is_ok() && name != "proxy-peer" {
+        report.put("isolation", "linux_net_mount");
+    }
+    Some(result)
 }
 
 /// This family's subcommands.

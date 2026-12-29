@@ -28,16 +28,16 @@ const NSSWITCH: &str = "hosts: dns\n";
 /// directory of the later `PATH` or nothing, `$4` this binary.
 const SETUP: &str = r#"
 set -eu
-scratch=$1 target=$2 path=$3 exe=$4
-shift 4
-mount -t tmpfs tmpfs /run
-if [ -d /var/run ] && ! [ /var/run -ef /run ]; then mount -t tmpfs tmpfs /var/run; fi
+scratch=$1 target=$2 path=$3 exe=$4 mount=$5 mkdir=$6 cp=$7 ip=$8
+shift 8
+"$mount" -t tmpfs tmpfs /run
+if [ -d /var/run ] && ! [ /var/run -ef /run ]; then "$mount" -t tmpfs tmpfs /var/run; fi
 case $target in
-/run/* | /var/run/*) mkdir -p "${target%/*}"; cp "$scratch/resolv.conf" "$target" ;;
-*) mount --bind "$scratch/resolv.conf" "$target" ;;
+/run/* | /var/run/*) "$mkdir" -p "${target%/*}"; "$cp" "$scratch/resolv.conf" "$target" ;;
+*) "$mount" --bind "$scratch/resolv.conf" "$target" ;;
 esac
-mount --bind "$scratch/nsswitch.conf" /etc/nsswitch.conf
-ip link set lo up
+"$mount" --bind "$scratch/nsswitch.conf" /etc/nsswitch.conf
+"$ip" link set lo up
 export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/home" XDG_CONFIG_DIRS="$scratch/home"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$scratch/no-bus"
 unset XDG_RUNTIME_DIR
@@ -112,15 +112,45 @@ fn leave(scratch: &Path, helpers: Option<&str>) -> Result<Failure, Failure> {
     let target =
         std::fs::canonicalize("/etc/resolv.conf").map_err(|e| format!("/etc/resolv.conf: {e}"))?;
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
+    let shell = require_path("sh");
+    let mut options = Vec::new();
+    if helpers.is_some() {
+        let sleep = require_path("sleep");
+        for path in [&shell, &sleep] {
+            let text = path.to_str().ok_or("non-Unicode helper path")?;
+            if text.contains(char::is_whitespace) || text.contains('\'') {
+                return Err(format!("unsupported helper path {path:?}"));
+            }
+        }
+        let probe = scratch.join("check-exec");
+        write(
+            "check-exec",
+            &format!("#!{}\nexec '{}' 0.001\n", shell.display(), sleep.display()),
+        )?;
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+        let child = crate::process::SpawnPeer::spawn_peer(&mut std::process::Command::new(probe))
+            .map_err(|e| format!("testing executable scratch: {e}"))?;
+        child.finish()?;
+        options.extend([
+            PathBuf::from("--helper-shell"),
+            shell.clone(),
+            PathBuf::from("--helper-sleep"),
+            sleep,
+        ]);
+    }
     let error = require_peer("unshare")
         .args(["--user", "--map-root-user", "--net", "--mount"])
-        .arg(require_path("sh"))
+        .arg(shell)
         .args(["-c", SETUP, "sh"])
         .arg(scratch)
         .arg(target)
         .arg(helpers.map(|name| scratch.join(name)).unwrap_or_default())
         .arg(exe)
+        .args(["mount", "mkdir", "cp", "ip"].map(require_path))
         .args(std::env::args_os().skip(1))
+        .args(options)
         .arg("--inside")
         .arg(namespaces()?)
         .exec();

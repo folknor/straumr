@@ -208,7 +208,7 @@ impl Plan {
 /// This bench's subcommands.
 pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) -> Option<Outcome> {
     Some(match name {
-        "server-idle" => crate::network::own().and_then(|()| observe(args, report, markers)),
+        "server-idle" => crate::network::own(report).and_then(|()| observe(args, report, markers)),
         "server-idle-peer" => peer(args),
         _ => return None,
     })

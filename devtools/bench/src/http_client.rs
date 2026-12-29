@@ -72,7 +72,7 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
         "http-client-peer" => return Some(peer::run(args)),
         _ => return None,
     };
-    Some(network::own().and_then(|()| bench(args, report, markers)))
+    Some(network::own(report).and_then(|()| bench(args, report, markers)))
 }
 
 /// Longer than any run.

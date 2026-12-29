@@ -22,7 +22,7 @@ use crate::common::Outcome;
 /// the same process, the one that is measured. Before anything else, since nothing
 /// of this start is left.
 #[cfg(target_os = "linux")]
-pub fn own() -> Outcome {
+pub fn own(report: &mut crate::common::Report) -> Outcome {
     use std::os::unix::process::CommandExt as _;
 
     /// Set for the second start, with the network that the first one was in.
@@ -33,24 +33,28 @@ pub fn own() -> Outcome {
         if left == *here {
             return Err("still in the network that was to be left".to_owned());
         }
-        return only_loopback();
+        only_loopback()?;
+        report.put("isolation", "linux_net");
+        return Ok(());
     }
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
     let error = std::process::Command::new(straumr_test_support::require_path("unshare"))
         .args(["--user", "--map-current-user", "--keep-caps", "--net", "--"])
-        .args(["sh", "-c", "ip link set lo up && exec \"$0\" \"$@\""])
+        .arg(straumr_test_support::require_path("sh"))
+        .args(["-c", r#""$1" link set lo up && shift && exec "$0" "$@""#])
         .arg(exe)
+        .arg(straumr_test_support::require_path("ip"))
         .args(std::env::args_os().skip(1))
         .env(LEFT, here)
         .exec();
     Err(format!("starting in a network of its own: {error}"))
 }
 
-/// Elsewhere the run has the host's loopback.
+/// A run on the host network cannot be compared with an isolated run.
 #[cfg(not(target_os = "linux"))]
 #[expect(clippy::unnecessary_wraps, reason = "on Linux it can fail")]
-pub fn own() -> Outcome {
-    Ok(())
+pub fn own(_: &mut crate::common::Report) -> Outcome {
+    Err("network isolation requires Linux namespaces".into())
 }
 
 /// What the system calls the network that this process is in.
@@ -67,6 +71,11 @@ pub fn id() -> Result<String, crate::common::Failure> {
 pub fn only_loopback() -> Outcome {
     let path = "/proc/self/net/dev";
     let devices = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    check_devices(&devices)
+}
+
+#[cfg(target_os = "linux")]
+fn check_devices(devices: &str) -> Outcome {
     let names: Vec<_> = devices
         .lines()
         .skip(2)
@@ -78,4 +87,12 @@ pub fn only_loopback() -> Outcome {
     } else {
         Err(format!("there is more network than loopback: {names:?}"))
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn peer_isolation_needs_only_loopback() {
+    assert!(check_devices("header\nheader\n lo: 0\n").is_ok());
+    assert!(check_devices("header\nheader\n lo: 0\n eth0: 0\n").is_err());
+    assert!(check_devices("").is_err());
 }
