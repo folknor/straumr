@@ -129,12 +129,6 @@ proxy/src/system/posix.rs read_with singles out nmcli 10, active_proxy recognise
 
 **Desktop and root selection degrades silently.** `DesktopEnvironment::from_snapshot` treats non-UTF-8 desktop as unnamed, any named non-KDE desktop as GNOME-compatible, and drops relative XDG roots. A nonempty all-relative XDG_CONFIG_DIRS yields no shared roots, unlike empty which selects /etc/xdg. Missing absolute HOME and XDG_CONFIG_HOME means no user file. Missing files are skipped, permission failures stop the read, but `KdeSettings` loses which root failed. Represent the chosen search plan and report ignored roots and read failures by root kind and ordinal without home paths. Extend the directory table in `system/posix/tests.rs` with all-relative, mixed and invalid desktop cases and failures at each position, retaining lock short-circuiting.
 
-## PXY-022 - A host file is opened by the text that an error shows
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**WPAD opens the display text of an error subject.** `pac/wpad.rs::read_name` calls File::open on `HostFile::to_string()`. The actual paths live in the reasons macro in `error.rs`. A wording change redirects I/O. Give HostFile a typed path in the host adapter and derive its label from that. Inject the opener into the production path and forbid opening formatted display text. Test the exact kernel, hostname and resolver paths, missing versus denied files and the BSD call. Outside the BSD list, lack of both Linux-style hostname sources yields no guesses. A short name also needs resolv.conf, ignores LOCALDOMAIN and selects only one domain. Distinguish missing host data from a completed empty search in diagnostics. The source comment promising never to reach a public suffix overstates the no-list length heuristic, as the guide acknowledges. Test the feature matrix and qualify that claim.
-
 ## PXY-025 - The script of a Mac is worked out twice, from two readings
 
 *Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*

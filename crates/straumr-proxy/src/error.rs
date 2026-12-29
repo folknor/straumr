@@ -771,12 +771,27 @@ impl fmt::Display for WpadFailure {
     }
 }
 
-reasons! {
-    /// Where discovery reads the name and the domain of this host.
-    HostFile {
-        KernelHostname => "/proc/sys/kernel/hostname",
-        EtcHostname => "/etc/hostname",
-        ResolvConf => "/etc/resolv.conf",
+/// Where discovery reads the name and the domain of this host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HostFile {
+    KernelHostname,
+    EtcHostname,
+    ResolvConf,
+}
+
+impl HostFile {
+    pub(crate) fn path(self) -> &'static std::path::Path {
+        std::path::Path::new(match self {
+            Self::KernelHostname => "/proc/sys/kernel/hostname",
+            Self::EtcHostname => "/etc/hostname",
+            Self::ResolvConf => "/etc/resolv.conf",
+        })
+    }
+}
+impl fmt::Display for HostFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.path().display().fmt(f)
     }
 }
 

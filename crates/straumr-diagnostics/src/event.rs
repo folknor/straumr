@@ -329,6 +329,8 @@ events! {
         handshake: TlsHandshake,
     },
     ProxyWpadCandidateFailed,
+    /// No qualified host name was available for a domain search.
+    ProxyWpadHostUnknown,
     /// Another thread was at work with the same RSA key, so this operation made a blinding
     /// pair of its own. That is slower and as safe.
     RsaBlindingCacheBusy,
@@ -613,7 +615,10 @@ events! {
         role: TlsRole,
     },
     TlsKeyLogFailed {
-        kind: std::io::ErrorKind,
+        sink: usize,
+        write: Option<std::io::ErrorKind>,
+        flush: Option<std::io::ErrorKind>,
+        exhausted: bool,
     },
     /// A candidate path was given up at the certificate at `child_index` in the peer's
     /// chain, which would have come below a trust anchor (`anchor`) or below another

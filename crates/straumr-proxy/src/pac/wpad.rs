@@ -15,15 +15,14 @@ use straumr_diagnostics::ProxyHelperQuery;
 
 static HOST_READS: async_lock::Semaphore = async_lock::Semaphore::new(files::READERS);
 
-/// Parent domains, nearest first, up to the first public suffix. In ASCII, as
+/// Parent domains, nearest first, within the configured boundary. In ASCII, as
 /// they are asked for and as the list has them. None if there cannot be a host
 /// `wpad` in them, which has to fit in a DNS name with them.
 ///
 /// Anyone could register `wpad.co.uk` and serve every machine under it a PAC
-/// script, so the search never reaches a public suffix. With the `public-suffix`
-/// feature that is straumr-tls's ICANN Public Suffix List; without it no
-/// multi-label suffix is known, so only names of three labels or more are
-/// searched.
+/// script. With `public-suffix`, stop before the suffix in straumr-tls's
+/// ICANN list. Without it the three-label minimum is only a heuristic and
+/// can still reach a public suffix with three or more labels.
 fn domains(fqdn: &str) -> Vec<String> {
     let Some((_, domain)) = fqdn.trim_matches('.').split_once('.') else {
         return Vec::new();
@@ -173,6 +172,33 @@ fn qualify(
         .map_err(|_| failed(HostFile::ResolvConf)(FileFailure::InvalidUtf8))?;
     Ok(domain.map(|domain| format!("{name}.{domain}")))
 }
+fn open_host<T>(
+    file: HostFile,
+    open: impl FnOnce(&std::path::Path) -> io::Result<T>,
+) -> Result<Option<T>, FileFailure> {
+    opened(open(file.path()))
+}
+
+#[test]
+fn system_paths_are_independent_of_error_wording() {
+    for (file, expected) in [
+        (HostFile::KernelHostname, "/proc/sys/kernel/hostname"),
+        (HostFile::EtcHostname, "/etc/hostname"),
+        (HostFile::ResolvConf, "/etc/resolv.conf"),
+    ] {
+        let read = |kind: io::ErrorKind| {
+            open_host::<()>(file, |path| {
+                assert_eq!(path, std::path::Path::new(expected));
+                Err(kind.into())
+            })
+        };
+        assert!(read(io::ErrorKind::NotFound).unwrap().is_none());
+        assert!(matches!(
+            read(io::ErrorKind::PermissionDenied),
+            Err(FileFailure::Open(_))
+        ));
+    }
+}
 fn opened<T>(file: io::Result<T>) -> Result<Option<T>, FileFailure> {
     match file {
         Ok(file) => Ok(Some(file)),
@@ -264,8 +290,7 @@ fn read_name(
             if until.expired() {
                 return Err(FileFailure::Deadline);
             }
-            // What the file is called in messages is its path.
-            let Some(file) = opened(std::fs::File::open(file.to_string()))? else {
+            let Some(file) = open_host(file, |path| std::fs::File::open(path))? else {
                 return Ok(None);
             };
             let mut bytes = read_within(file, files::BYTES, &until)?;
@@ -304,7 +329,14 @@ pub(super) fn discover(
     end: &straumr_http::Cutoff,
     helpers: &HelperEnvironment,
 ) -> impl Iterator<Item = Found> {
-    let domain = || host_name(end).map(|name| guesses(name.as_deref()));
+    let domain = || {
+        host_name(end).map(|name| {
+            if name.is_none() {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyWpadHostUnknown);
+            }
+            guesses(name.as_deref())
+        })
+    };
     in_order(|| leases(end, helpers), domain)
 }
 fn in_order(

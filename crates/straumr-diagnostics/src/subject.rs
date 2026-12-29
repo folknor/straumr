@@ -343,6 +343,7 @@ impl Event {
             | Self::ProxyLookupFailed { .. }
             | Self::ProxyPasswordBackoff { .. }
             | Self::ProxySettingsRead { .. }
+            | Self::ProxyWpadHostUnknown
             | Self::ProxyWpadCandidateFailed
             | Self::RsaBlindingCacheBusy => parts(None, (Debug, None)),
             Self::ServerIdentityAges { .. } => parts(None, (IDENTITY, None)),
