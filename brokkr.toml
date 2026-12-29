@@ -144,6 +144,13 @@ features = [
 rustflags = ["-Ctarget-cpu=native"]
 env = { STRAUMR_NATIVE_BUILD = "1" }
 
+# Exercise reaper ownership and scheduling with event delivery compiled out.
+[[check]]
+name = "process-without-observer"
+packages = ["straumr-diagnostics"]
+lib_tests = true
+only = ["process::tests::"]
+
 # Where there is no engine for proxy scripts, which "all" cannot show.
 [[check]]
 name = "proxy-without-pac"
@@ -1011,7 +1018,7 @@ name = "process-kill-owner"
 pattern = '\bChild::kill\b|\.kill\(\)'
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
-exclude = ["crates/straumr-diagnostics/src/process.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**", "crates/straumr-test-wait/src/**"]
+exclude = ["crates/straumr-diagnostics/src/process/observation.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**", "crates/straumr-test-wait/src/**"]
 region = "code"
 test_code = "skip"
 message = "end it with straumr_diagnostics::process::Reaper::stop"

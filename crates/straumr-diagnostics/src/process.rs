@@ -184,30 +184,12 @@ trait Process {
     fn kill(&mut self) -> io::Result<()>;
 }
 
-impl Process for Child {
-    fn id(&self) -> u32 {
-        self.id()
-    }
-    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.try_wait()
-    }
-    fn kill(&mut self) -> io::Result<()> {
-        self.kill()
-    }
-}
+mod mail;
+mod observation;
+use mail::Mail;
+use observation::observe_all;
 
-/// An interruption says nothing about the process, and least of all that it may be killed.
-fn look(process: &mut impl Process) -> io::Result<Option<ExitStatus>> {
-    for _ in 0..2 {
-        match process.try_wait() {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            answer => return answer,
-        }
-    }
-    Err(io::ErrorKind::Interrupted.into())
-}
-
-/// A process that was killed and is not known to have ended.
+/// A child retained until exit or loss of ownership.
 struct Waiting<P> {
     process: P,
     _kept: Option<Kept>,
@@ -220,85 +202,6 @@ struct Waiting<P> {
     reported: Option<io::ErrorKind>,
     pause: Duration,
     next: Instant,
-}
-
-/// Look at those whose turn it is, and let go of the ones that are over. Returns what is to be
-/// told.
-fn observe_all<const REPORT: bool, P: Process>(
-    policy: Policy,
-    waiting: &mut Vec<Waiting<P>>,
-    mut now: impl FnMut() -> Instant,
-) -> Vec<Event> {
-    let mut events = Vec::new();
-    let mut late = Vec::new();
-    waiting.retain_mut(|one| {
-        // From before the look, so that nobody is late who had ended in time.
-        let at = now();
-        if at < one.next {
-            return true;
-        }
-        match one.process.try_wait() {
-            Ok(Some(_)) => return false,
-            Ok(None) => {
-                if one.pending_kill {
-                    one.pending_kill = false;
-                    one.refused = one.process.kill().err().map(|e| e.kind());
-                    one.mark = at + policy.warn;
-                    if REPORT && let Some(kind) = one.refused {
-                        events.push(Event::ProcessStopFailed {
-                            owner: one.owner,
-                            pid: one.process.id(),
-                            op: ProcessStopOp::Kill,
-                            kind,
-                        });
-                    }
-                }
-                one.reported = None;
-                if REPORT && !one.outlives && at >= one.mark {
-                    one.outlives = true;
-                    late.push((one.owner, one.process.id(), one.refused));
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            // Only loss of ownership ends the obligation to wait. An
-            // interruption is silent and every other failure backs off.
-            Err(error) => {
-                if REPORT && one.reported != Some(error.kind()) {
-                    one.reported = Some(error.kind());
-                    events.push(Event::ProcessStopFailed {
-                        owner: one.owner,
-                        pid: one.process.id(),
-                        op: ProcessStopOp::Reap,
-                        kind: error.kind(),
-                    });
-                }
-                if is_gone(&error) {
-                    return false;
-                }
-            }
-        }
-        one.next = at + one.pause;
-        if one.mark > at {
-            one.next = one.next.min(one.mark);
-        }
-        one.pause = (one.pause * policy.growth).min(policy.ceiling);
-        true
-    });
-    if !REPORT {
-        return events;
-    }
-    // Whoever was looked at later can have ended, so they are counted now.
-    let count = waiting.iter().filter(|one| one.outlives).count();
-    events.extend(
-        late.into_iter()
-            .map(|(owner, pid, refused)| Event::ProcessOutlivesKill {
-                owner,
-                pid,
-                count,
-                refused,
-            }),
-    );
-    events
 }
 
 struct Desk<P> {
@@ -314,24 +217,6 @@ struct Arrivals<P> {
     /// Whether the thread is there that takes them. It stays.
     attended: bool,
     starting: bool,
-}
-
-#[derive(Default)]
-struct Mail {
-    untold: VecDeque<Event>,
-    /// Whether a thread is there that tells them.
-    telling: bool,
-    /// The system had no thread for that, and is not asked again before this.
-    again: Option<Instant>,
-}
-
-impl Mail {
-    fn push(&mut self, event: Event, capacity: usize) {
-        if self.untold.len() == capacity {
-            self.untold.pop_front();
-        }
-        self.untold.push_back(event);
-    }
 }
 
 impl<P> Desk<P> {
@@ -389,84 +274,6 @@ impl<P: Process + Send + 'static> Desk<P> {
         Ok(())
     }
 
-    fn stop(&self, mut process: P, kept: Option<Kept>, owner: ProcessOwner) -> Stopped {
-        let pid = process.id();
-        let mut kept = kept;
-        let mut transfer = |process, pending_kill, refused| {
-            let asked = (self.now)();
-            self.arrivals.lock().new.push(Waiting {
-                process,
-                _kept: kept.take(),
-                owner,
-                mark: asked + self.policy.warn,
-                outlives: false,
-                pending_kill,
-                refused,
-                reported: None,
-                pause: self.policy.first,
-                next: asked + self.policy.first,
-            });
-            self.arrival.notify_one();
-        };
-        let stopped = match look(&mut process) {
-            Ok(Some(_)) => Stopped::AlreadyExited,
-            Err(e) if is_gone(&e) => Stopped::OwnershipLost(e),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                transfer(process, true, None);
-                Stopped::Deferred
-            }
-            before => {
-                let kill = process.kill();
-                let disposition = match look(&mut process) {
-                    Ok(Some(_)) => Disposition::Reaped,
-                    Err(e) if is_gone(&e) => Disposition::Gone(e),
-                    other => {
-                        transfer(process, false, kill.as_ref().err().map(|e| e.kind()));
-                        Disposition::HandedOff(
-                            other
-                                .err()
-                                .filter(|e| e.kind() != io::ErrorKind::Interrupted),
-                        )
-                    }
-                };
-                Stopped::Attempted {
-                    before: before.err(),
-                    kill,
-                    disposition,
-                }
-            }
-        };
-        drop(kept);
-        let mut errors = [None; 3];
-        match &stopped {
-            Stopped::AlreadyExited | Stopped::Deferred => {}
-            Stopped::OwnershipLost(e) => errors[0] = Some(e.kind()),
-            Stopped::Attempted {
-                before,
-                kill,
-                disposition,
-            } => {
-                errors[0] = before.as_ref().map(io::Error::kind);
-                errors[1] = kill.as_ref().err().map(|e| e.kind());
-                if let Disposition::Gone(e) | Disposition::HandedOff(Some(e)) = disposition {
-                    errors[2] = Some(e.kind());
-                }
-            }
-        }
-        use ProcessStopOp::{Kill, Reap};
-        straumr_base::panics::to_each([Reap, Kill, Reap].into_iter().zip(errors), |(op, kind)| {
-            if let Some(kind) = kind {
-                crate::report!(Event::ProcessStopFailed {
-                    owner,
-                    pid,
-                    op,
-                    kind
-                });
-            }
-        });
-        stopped
-    }
-
     /// Wait for all that come, for good.
     fn attend(&'static self) -> ! {
         let mut waiting = Vec::new();
@@ -516,56 +323,6 @@ impl<P: Process + Send + 'static> Desk<P> {
         let events = observe_all::<{ crate::REPORTING }, _>(self.policy, waiting, &mut now);
         let again = self.post(events, now(), spawn);
         waiting.iter().map(|one| one.next).chain(again).min()
-    }
-
-    /// Have the events told. If there is no thread for it now, they stay, and this returns when
-    /// to come again.
-    fn post(
-        &'static self,
-        events: Vec<Event>,
-        now: Instant,
-        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
-    ) -> Option<Instant> {
-        if !crate::REPORTING {
-            return None;
-        }
-        let mut mail = self.mail.lock();
-        for event in events {
-            mail.push(event, self.policy.capacity);
-        }
-        let due = mail.again.is_none_or(|again| again <= now);
-        if due && !mail.telling && !mail.untold.is_empty() {
-            // Reserve before unlocking. The reporter may already have drained
-            // the queue and released this reservation when spawn returns.
-            mail.telling = true;
-            mail.again = None;
-            drop(mail);
-            let mut result = None;
-            contain(|| result = Some(spawn(Box::new(|| self.tell()))));
-            let error = match result {
-                Some(Ok(())) => return None,
-                Some(Err(e)) => e,
-                None => io::ErrorKind::Other.into(),
-            };
-            mail = self.mail.lock();
-            mail.telling = false;
-            mail.push(REPORTER.refusal(&error), self.policy.capacity);
-            mail.again = Some(now + self.policy.reporter_retry);
-        }
-        mail.again
-    }
-
-    fn tell(&self) {
-        loop {
-            let mut mail = self.mail.lock();
-            let Some(event) = mail.untold.pop_front() else {
-                // Under the same lock: what comes later gets a new thread.
-                mail.telling = false;
-                return;
-            };
-            drop(mail);
-            contain(|| crate::emit(event));
-        }
     }
 }
 
@@ -643,8 +400,33 @@ mod tests {
     const INTERRUPTED: Answer = || Err(io::ErrorKind::Interrupted.into());
     const UNKNOWN: Answer = || Err(refused());
 
+    #[cfg(unix)]
+    #[test]
+    fn loss_of_ownership_precludes_kill_and_ends_observation() {
+        let desk = Desk::new(PRODUCTION);
+        let script = Script::new(&[GONE]);
+        let kills = script.kills.clone();
+        assert!(matches!(
+            desk.stop(script, None, SESSION),
+            Stopped::OwnershipLost(_)
+        ));
+        assert_eq!(kills.load(SeqCst), 0);
+        assert!(desk.arrivals.lock().new.is_empty());
+
+        // real-time: only a place to count from.
+        let start = Instant::now();
+        let mut all = vec![waiting(&[UNKNOWN, GONE], HELPER, start)];
+        assert!(observe_all::<false, _>(PRODUCTION, &mut all, || start).is_empty());
+        assert_eq!(all.len(), 1);
+        let next = all[0].next;
+        assert!(observe_all::<false, _>(PRODUCTION, &mut all, || next).is_empty());
+        assert!(all.is_empty());
+    }
+
+    #[cfg(feature = "observer")]
     /// Ends when it is told to.
     struct Stuck(Arc<AtomicBool>);
+    #[cfg(feature = "observer")]
     impl Process for Stuck {
         fn id(&self) -> u32 {
             PID
@@ -857,7 +639,7 @@ mod tests {
 
     #[test]
     fn of_all_who_ask_one_starts_the_thread_and_a_refusal_is_for_now() {
-        static DESK: Desk<Stuck> = Desk::new(PRODUCTION);
+        static DESK: Desk<Script> = Desk::new(PRODUCTION);
         let error = DESK
             .start(|_| {
                 assert!(DESK.arrivals.try_lock().is_some());
