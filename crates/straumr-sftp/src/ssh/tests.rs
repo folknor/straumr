@@ -61,7 +61,7 @@ fn the_host_in_the_question_for_a_password_is_that_of_ssh() {
             .iter()
             .map(|&(name, value)| (name.to_owned(), value.to_owned()))
             .collect();
-        asked_host(host, &options)
+        asked_host(check_host(host).unwrap(), &options)
     };
     for (host, name) in [
         ("Example.COM", "example.com"),
@@ -90,6 +90,14 @@ fn the_host_in_the_question_for_a_password_is_that_of_ssh() {
         let open = RequiredBy::UnforeseenPrompt(Setting::Host);
         assert_eq!(asked(host, &[]).unwrap_err(), open, "{host}");
     }
+    assert!(asked("::1", &[("AddressFamily", "inet")]).is_err());
+    assert!(
+        asked(
+            "::1",
+            &[("AddressFamily", "inet6"), ("AddressFamily", "inet")]
+        )
+        .is_ok()
+    );
     // The first counts, and an alias before all others.
     for (options, name) in [
         (
@@ -672,4 +680,26 @@ fn path_search_skips_a_program_only_others_can_execute() {
         if e.setting() == Setting::Program && e.fault() == SettingFault::NotExecutable));
     let found = config.program(name).validate().unwrap();
     assert_eq!(found.0.program.0, own);
+}
+
+#[test]
+fn accepting_new_keys_checks_the_destination_without_creating_it() {
+    let scratch = straumr_test_support::Scratch::new("sftp-store");
+    let dir = scratch.path();
+    let config = SshConfig::new("h")
+        .program(std::env::current_exe().unwrap())
+        .host_key_policy(HostKeyPolicy::AcceptNew);
+    assert!(config.clone().known_hosts(dir).validate().is_err());
+    assert!(
+        config
+            .clone()
+            .known_hosts(dir.join("absent/keys"))
+            .validate()
+            .is_err()
+    );
+    let file = dir.join("keys");
+    config.clone().known_hosts(&file).validate().unwrap();
+    assert!(!file.exists());
+    std::fs::write(&file, []).unwrap();
+    config.known_hosts(file).validate().unwrap();
 }

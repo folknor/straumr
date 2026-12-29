@@ -197,12 +197,6 @@ The Tokio connection path does synchronous path metadata, file opening, environm
 
 **Executable lookup loses the reason for absence.** `Paths::resolve_program` discards every relative resolution and executable error in PATH, including failure to obtain the current directory. An unusable default /usr/bin/ssh also silently switches to PATH. `printenv_program` tries only /usr/bin/printenv and /bin/printenv, merging missing, inaccessible and unusable into NoBuiltInAskpass. The explicit program and askpass settings are useful escape hatches. On Unix `executable` rejects only ACCESS from accessat, accepting all other errors after the mode-bit check. Several targets skip the effective access check entirely. Windows checks regular files and appends .exe only on bare searches. A candidate can therefore fail later at spawn or helper invocation. Give lookup a platform policy with injectable candidate roots and access results. Keep a redacted candidate index, stage and cause on exhaustion, distinguish unsupported checks from actual errors, and test fallback, unsupported, permission and unexpected errors separately. Do not dump PATH or candidate names.
 
-## SFT-050 - The file for host keys is checked in one mode only
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Known-hosts preparation changes with the recording policy.** Strict opens and checks an explicit file. AcceptNew only resolves and quotes it, even for an existing directory or a missing parent. Such a setting can pass validation without a usable recording destination. With no explicit file the caller delegates writes to SSH's user configuration, normally the account's ~/.ssh/known_hosts. `UpdateHostKeys=no` does not remove the first-use recording requested by AcceptNew. Have a separate recording destination type with an explicit choice of caller-owned path or SSH-managed store, check existing files and parent type at preparation, and distinguish observed recording from permission to record. Test directories, absent files and failed persistence using scratch-owned paths. No precheck guarantees a later write. I found no production scratch writes into the checkout, build output or caches.
-
 ## SFT-052 - Names of ssh's options are spelled in several places
 
 *Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
@@ -214,12 +208,6 @@ The Tokio connection path does synchronous path metadata, file opening, environm
 `SshConfig::template` emits PermitRemoteOpen always and StdinNull when reading configuration. `SshCommand::launch/render` emits LogVerbose for a managed launch, including the value none when marks are disabled. `Login::read_line` independently spells these three names and reconstructs the StdinNull condition from `reads_config`. `RejectedOption::required_version` maps the same identities to version strings. They agree for managed launches. The tests in `src/login.rs` repeat the three name/version pairs. The two late-bound names ConnectTimeout and LogVerbose are also manually reserved in `template` and spelled again at emission. The ordinary `set` closure already derives reservations from emission, which is a good property to extend.
 
 Give the known options one typed identity with spelling, multiplicity, and optional version hint. Build an ordered plan of actual emissions, including slots filled at launch. Derive the reserved set and recognized hints from it. Keep unknown caller options open, ordered and indexed. Preserve the difference between a raw `into_command` and a managed launch. A hint remains a hint even if its spelling matches. It never proves a login refusal.
-
-## SFT-053 - Hosts and prompts are parsed twice
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Host and prompt prediction duplicate parsing at a real boundary.** `check_host` and `asked_host` split IPv6 scopes and parse addresses separately. The latter also approximates SSH's first option, case, alias, canonicalization and numeric-address rules. Its own comment identifies an AddressFamily case it cannot predict. An unexpected prompt makes an otherwise valid built-in login fail. Parse the supplied host into a typed value once, distinguish literal aliases and uncertain substitutions, and require a helper for uncertainty. The external prompt rules must still be mirrored. Extend the installed-SSH prompt tests to cover address families, scoped addresses and option precedence across supported releases. No Rust lint proves agreement with a different executable.
 
 ## SFT-054 - The built-in helper answers more questions than it says
 

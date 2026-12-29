@@ -35,6 +35,7 @@ impl PromptPlan {
 impl SshConfig {
     pub(super) fn authentication(
         &self,
+        host: Host<'_>,
         paths: &mut Paths<'_>,
         isolated: bool,
         set: &mut impl FnMut(&'static str, &str),
@@ -85,7 +86,7 @@ impl SshConfig {
                 .user
                 .as_ref()
                 .ok_or_else(|| required(Setting::User, RequiredBy::Password))?;
-            let host = asked_host(&self.host, &self.options).map_err(needed)?;
+            let host = asked_host(host, &self.options).map_err(needed)?;
             vec![format!("{user}@{host}'s password: ")]
         };
         if prompts.iter().any(|prompt| prompt.contains('=')) {
@@ -114,7 +115,7 @@ impl SshConfig {
 /// refused, since the login could fail with a password that is right. It does not foresee an IPv6
 /// address that `ssh` leaves as it was written, since `AddressFamily` excludes it.
 pub(super) fn asked_host(
-    host: &str,
+    host: Host<'_>,
     options: &[(String, String)],
 ) -> std::result::Result<String, RequiredBy> {
     // `ssh` keeps the first of several.
@@ -149,10 +150,14 @@ pub(super) fn asked_host(
     let (setting, host) = match option("HostName") {
         // A `%` is expanded there.
         Some((setting, value)) if !literal(value, b"._-:") => return unforeseen(setting),
-        Some(replaced) => replaced,
+        Some((setting, value)) => (
+            setting,
+            check_host(value).map_err(|_| RequiredBy::UnforeseenPrompt(setting))?,
+        ),
         None => (Setting::Host, host),
     };
-    if !host.contains(':') {
+    let Some((address, scope)) = host.v6 else {
+        let host = host.raw;
         // `ssh` also takes the short, octal and hexadecimal forms for addresses.
         let number = |part: &str| {
             let hex = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X"));
@@ -168,14 +173,14 @@ pub(super) fn asked_host(
             return unforeseen(setting);
         }
         return Ok(host.to_ascii_lowercase());
-    }
-    let (address, scope) = match host.split_once('%') {
-        Some((address, scope)) => (address, Some(scope)),
-        None => (host, None),
     };
-    let Ok(address) = address.parse::<Ipv6Addr>() else {
+    if let Some((setting, family)) = option("AddressFamily")
+        && !["any", "inet6"]
+            .iter()
+            .any(|v| family.eq_ignore_ascii_case(v))
+    {
         return unforeseen(setting);
-    };
+    }
     // Systems print an address with an IPv4 one at its end differently, and give the name
     // of an interface for its number.
     let segments = address.segments();

@@ -431,6 +431,9 @@ impl SshConfig {
     /// `.option("HostKeyAlias", "[host]:port")`. That name then takes the place of the
     /// host where keys are looked up and certificates are checked, so revoke a key under it
     /// too. Checks of the server's address, if an option turns them on, are apart from this.
+    ///
+    /// With AcceptNew an absent file needs an existing parent. Preparation
+    /// creates nothing and cannot guarantee that ssh will persist a key.
     pub fn known_hosts(mut self, path: impl Into<PathBuf>) -> Self {
         self.known_hosts = Some(path.into());
         self
@@ -530,7 +533,7 @@ impl SshConfig {
     }
 
     fn template(&self) -> Result<CommandTemplate> {
-        check_host(&self.host)?;
+        let host = check_host(&self.host)?;
         for (index, name) in self.extra_env.iter().enumerate() {
             if name.is_empty()
                 || name.as_bytes()[0].is_ascii_digit()
@@ -614,12 +617,35 @@ impl SshConfig {
                 HostKeyPolicy::Strict => paths.readable(path, Setting::KnownHosts)?,
                 HostKeyPolicy::AcceptNew => paths.absolute(path, Setting::KnownHosts)?,
             };
-            set("UserKnownHostsFile", &quote(&path, Setting::KnownHosts)?);
+            let word = quote(&path, Setting::KnownHosts)?;
+            if self.host_key_policy == HostKeyPolicy::AcceptNew {
+                let setting = Setting::KnownHosts;
+                match path.symlink_metadata() {
+                    Ok(_) => {
+                        paths.readable(&path, setting)?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let parent = path
+                            .parent()
+                            .filter(|_| path.file_name().is_some())
+                            .ok_or_else(|| Error::config(setting, SettingFault::NotAFile))?;
+                        if !parent
+                            .metadata()
+                            .map_err(|e| Error::unreadable(setting, e))?
+                            .is_dir()
+                        {
+                            return Err(Error::config(setting, SettingFault::NotAFile));
+                        }
+                    }
+                    Err(e) => return Err(Error::unreadable(setting, e)),
+                }
+            }
+            set("UserKnownHostsFile", &word);
             set("GlobalKnownHostsFile", null_device());
             set("KnownHostsCommand", "none");
         }
 
-        let askpass = self.authentication(&mut paths, isolated, &mut set)?;
+        let askpass = self.authentication(host, &mut paths, isolated, &mut set)?;
         set(
             "BatchMode",
             if matches!(askpass, PromptPlan::Off) {
@@ -846,27 +872,43 @@ fn null_device() -> &'static str {
 }
 
 /// `ssh` also takes `user@host` and `ssh://` here. Neither gets through.
-fn check_host(host: &str) -> Result<()> {
+struct Host<'a> {
+    raw: &'a str,
+    v6: Option<(Ipv6Addr, Option<&'a str>)>,
+}
+fn check_host(host: &str) -> Result<Host<'_>> {
     if host.is_empty() {
         return Err(Error::config(Setting::Host, SettingFault::Empty));
     }
-    let valid = if host.contains(':') {
-        let (address, scope) = host.split_once('%').unwrap_or((host, "0"));
-        address.parse::<Ipv6Addr>().is_ok()
-            && !scope.is_empty()
-            && scope
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    } else {
-        host.len() <= crate::limits::HOST_BYTES
-            && host.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            && !host.contains("..")
-    };
+    let bad = || Error::config(Setting::Host, SettingFault::NotAHost);
+    if host.contains(':') {
+        let (address, scope) = host
+            .split_once('%')
+            .map_or((host, None), |(a, s)| (a, Some(s)));
+        if scope.is_some_and(|s| {
+            s.is_empty()
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        }) {
+            return Err(bad());
+        }
+        return Ok(Host {
+            raw: host,
+            v6: Some((address.parse().map_err(|_| bad())?, scope)),
+        });
+    }
+    let valid = host.len() <= crate::limits::HOST_BYTES
+        && host.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        && !host.contains("..");
     if valid {
-        Ok(())
+        Ok(Host {
+            raw: host,
+            v6: None,
+        })
     } else {
         Err(Error::config(Setting::Host, SettingFault::NotAHost))
     }
