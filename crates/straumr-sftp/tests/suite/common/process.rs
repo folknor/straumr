@@ -11,30 +11,15 @@ pub fn sftp_server() -> Command {
     straumr_test_support::require_peer("sftp-server")
 }
 
-const VERSION: &str = "printf '\\0\\0\\0\\5\\2\\0\\0\\0\\3'";
+use super::shell::VERSION;
+use super::shell::shell;
 
-pub const TAKE: &str = "take() { dd bs=1 count=\"$1\" 2>/dev/null || exit 1; }";
-
-/// Runs `script`, with `$1` as `arg`. There, `take N` passes on the next N bytes
-/// of the input and leaves what follows. `head -c` may take more than that.
-pub fn shell(script: &str, arg: &Path) -> Command {
-    let mut command = straumr_test_support::require_peer("sh");
-    command
-        .arg("-c")
-        .arg(format!("{TAKE}; {script}"))
-        .arg("sh")
-        .arg(arg);
-    command
+#[test]
+fn shell_opening_agrees_with_the_protocol() {
+    let output = shell(VERSION, Path::new(".")).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, super::version(&[]));
 }
-
-/// As [`shell`]: speaks SFTP and then does `rest`.
-///
-/// It takes the opening message first, as a server does. One that ended without
-/// that could be gone before the client had said anything.
-pub fn process(rest: &str, arg: &Path) -> Command {
-    shell(&format!("take 9 >/dev/null; {VERSION}; {rest}"), arg)
-}
-
 /// A command that closes its standard error and speaks SFTP once the scratch
 /// directory holds `closed`, and the two ends of a pipe for that standard error.
 pub fn closes_stderr() -> (Scratch, io::PipeReader, Command, std::fs::File) {
@@ -68,6 +53,45 @@ pub const HANGS_UP: &str = "take 1 >/dev/null; exec sleep 30 >&-";
 /// stays.
 pub const NEVER_SPEAKS: &str = "take 9 >/dev/null; exec sleep 30 >&-";
 
+pub fn failure_command() -> Command {
+    shell("echo went wrong >&2; exit 7", Path::new("."))
+}
+
+pub fn check_failure(error: straumr_sftp::Error) {
+    let straumr_sftp::Error::Connect(failure) = error else {
+        panic!("{error}")
+    };
+    assert_eq!(failure.message, "went wrong");
+    assert_eq!(failure.exit_code(), Some(7));
+}
+
+pub fn probe(marker: &Path) {
+    let mut release = marker.as_os_str().to_owned();
+    release.push(".release");
+    std::fs::write(release, "").unwrap();
+    let status = || std::fs::read_to_string(marker).unwrap_or_default();
+    straumr_test_support::eventually("the pipe probe", || !status().is_empty());
+    assert_eq!(status(), "closed");
+}
+
+pub fn inherited_stderr(
+    start: impl FnOnce(Command, straumr_sftp::SessionOptions) -> straumr_sftp::Error,
+) {
+    let scratch = Scratch::new();
+    let marker = scratch.path("stderr-probe");
+    let command = inherited_pipe_command(&marker, 2);
+    let mut options = super::quick();
+    options.last_words_timeout =
+        straumr_sftp::SessionTimeout::new(std::time::Duration::from_millis(100)).unwrap();
+    let started = std::time::Instant::now();
+    let error = start(command, options);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert!(
+        matches!(error, straumr_sftp::Error::Connect(failure) if failure.message == "final" && failure.exit_code() == Some(7))
+    );
+    probe(&marker);
+}
+
 /// A short-lived descendant probes the pipe on descriptor `fd` after the session
 /// closes, and says in the file `marker` whether anybody still reads from it.
 /// The probe is a shell of its own: where `sh` is bash 3.2, as on macOS, what a
@@ -81,7 +105,12 @@ pub fn inherited_pipe_command(marker: &Path, fd: u8) -> Command {
         exec 3>&"$2"
         (
             trap '' PIPE
-            sleep 0.5
+            # Wait for the test to return from the driver. Bound an abandoned probe.
+            n=0
+            until [ -f "$1.release" ]; do
+                n=$((n+1)); [ "$n" -lt 1000 ] || exit 1
+                sleep 0.02
+            done
             if (printf late) >&3 2>/dev/null; then printf open; else printf closed; fi
         ) </dev/null > "$1" &
         printf 'final\n' >&2

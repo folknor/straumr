@@ -3,7 +3,7 @@ use super::*;
 /// The reader has run ahead to the end, and left bytes that answer nothing.
 #[test]
 fn what_came_before_a_known_end_is_looked_at() {
-    const VERSION: &[u8] = &[0, 0, 0, 5, 2, 0, 0, 0, 3];
+    use crate::driver::VERSION;
     for (rest, broken, mute) in [
         (VERSION, true, false),
         (VERSION, true, true),
@@ -91,7 +91,7 @@ fn ends() -> Ends {
     Ends {
         read: Stuck {
             // The server's opening message.
-            first: &[0, 0, 0, 5, 2, 0, 0, 0, 3],
+            first: crate::driver::VERSION,
             blocked: blocks.clone(),
             free: first,
         },
@@ -106,13 +106,6 @@ fn ends() -> Ends {
     }
 }
 
-fn short() -> SessionOptions {
-    SessionOptions {
-        connect_timeout: crate::SessionTimeout::new(Duration::from_millis(50)).unwrap(),
-        ..SessionOptions::default()
-    }
-}
-
 #[test]
 fn the_interrupt_is_called_however_few_threads_there_are_left() {
     for refused in [READ_THREAD, WRITE_THREAD] {
@@ -120,7 +113,12 @@ fn the_interrupt_is_called_however_few_threads_there_are_left() {
             faults::refuse(refused);
             let ends = ends();
             let (result, events) = straumr_test_support::observed(|| {
-                Sftp::from_io(ends.read, ends.write, Some(ends.interrupt), short())
+                Sftp::from_io(
+                    ends.read,
+                    ends.write,
+                    Some(ends.interrupt),
+                    SessionOptions::default(),
+                )
             });
             let id = result.as_ref().unwrap_err().session().unwrap();
             let ended: Vec<_> = events
@@ -168,7 +166,12 @@ fn nothing_is_used_if_the_interrupt_has_no_thread() {
         faults::refuse(INTERRUPT_THREAD);
         let (sender, called) = mpsc::channel::<()>();
         let interrupt = Box::new(move || sender.send(()).unwrap());
-        let result = Sftp::from_io(io::empty(), io::sink(), Some(interrupt), short());
+        let result = Sftp::from_io(
+            io::empty(),
+            io::sink(),
+            Some(interrupt),
+            SessionOptions::default(),
+        );
         assert!(
             matches!(&result, Err(Error::WorkerSpawn { name, .. }) if *name == INTERRUPT_THREAD),
             "{result:?}"
@@ -189,7 +192,13 @@ fn nobody_waits_for_the_interrupt() {
             assert!(never.recv().is_err());
         });
         let (read, _far) = io::pipe().unwrap();
-        let result = Sftp::from_io(read, io::sink(), Some(interrupt), short());
+        let clock = straumr_test_support::HandClock::new();
+        let options = SessionOptions {
+            clock: Some(clock.handle()),
+            ..SessionOptions::default()
+        };
+        clock.run_out(options.connect_timeout.get(), || true);
+        let result = Sftp::from_io(read, io::sink(), Some(interrupt), options);
         assert!(matches!(result, Err(Error::TimedOut { .. })), "{result:?}");
         called.recv().unwrap();
     });

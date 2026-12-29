@@ -594,13 +594,7 @@ fn processes_that_hang_fail_or_talk_are_handled() {
         ),
         Error::TimedOut { .. }
     ));
-    match start("echo went wrong >&2; exit 7", 5000) {
-        Error::Connect(failure) => {
-            assert_eq!(failure.message, "went wrong");
-            assert!(failure.exit_code() == Some(7));
-        }
-        error => panic!("{error}"),
-    }
+    common::check_failure(Sftp::from_command(common::failure_command(), quick()).unwrap_err());
     // Far more than is kept, and more than a pipe holds.
     match start(
         "head -c 500000 /dev/zero | tr '\\0' x >&2; echo >&2; echo end >&2",
@@ -628,31 +622,9 @@ fn the_file_for_stderr_is_not_kept() {
     sftp.close().unwrap();
 }
 
-/// What the descendant in [`common::inherited_pipe_command`] found.
-fn probe(marker: &std::path::Path) -> String {
-    let status = || fs::read_to_string(marker).unwrap_or_default();
-    straumr_test_support::eventually("the probe", || !status().is_empty());
-    status()
-}
-
 #[test]
 fn inherited_stderr_does_not_delay_process_failure() {
-    let scratch = Scratch::new();
-    let marker = scratch.path("stderr-probe");
-    let command = common::inherited_pipe_command(&marker, 2);
-    let started = Instant::now();
-    let error = Sftp::from_command(
-        command,
-        SessionOptions {
-            last_words_timeout: straumr_sftp::SessionTimeout::new(Duration::from_millis(100))
-                .unwrap(),
-            ..quick()
-        },
-    )
-    .unwrap_err();
-    assert!(started.elapsed() < Duration::from_secs(1));
-    assert!(matches!(error, Error::Connect(failure) if failure.message == "final"));
-    assert_eq!(probe(&marker), "closed");
+    common::inherited_stderr(|command, options| Sftp::from_command(command, options).unwrap_err());
 }
 
 /// The thread that reads it must not stay for as long as the descendant does.
@@ -668,7 +640,7 @@ fn inherited_stdout_is_let_go_when_the_session_ends() {
     // The process is gone at once. Whether the opening message still went out
     // decides which error this is.
     drop(Sftp::from_command(command, options).unwrap_err());
-    assert_eq!(probe(&marker), "closed");
+    common::probe(&marker);
 }
 
 #[test]

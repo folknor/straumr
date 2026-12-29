@@ -3,15 +3,11 @@ use super::*;
 #[test]
 fn a_process_that_fails_says_why() {
     run(async {
-        let mut command = straumr_test_support::require_peer("sh");
-        command.args(["-c", "echo went wrong >&2; exit 7"]);
-        match Sftp::from_command(command, quick()).await.unwrap_err() {
-            Error::Connect(failure) => {
-                assert_eq!(failure.message, "went wrong");
-                assert!(failure.exit_code() == Some(7));
-            }
-            error => panic!("{error}"),
-        }
+        common::check_failure(
+            Sftp::from_command(common::failure_command(), quick())
+                .await
+                .unwrap_err(),
+        );
     });
 }
 
@@ -47,16 +43,18 @@ fn only_the_process_started_here_says_how_the_login_went() {
 fn the_process_is_killed_even_if_its_last_words_are_not_awaited() {
     run(async {
         let dir = Scratch::new();
-        let mut command = straumr_test_support::require_peer("sh");
-        // Speaks SFTP, then closes its output and stays.
-        command
-            .args([
-                "-c",
-                "echo $$ > \"$1\"; printf '\\0\\0\\0\\5\\2\\0\\0\\0\\3'; exec sleep 30 >&-",
-                "sh",
-            ])
-            .arg(dir.path("pid"));
-        let mut sftp = Sftp::from_command(command, quick()).await.unwrap();
+        let command = common::process(
+            "echo $$ > \"$1\"; take 1 >/dev/null; exec sleep 30 >&-",
+            &dir.path("pid"),
+        );
+        let clock = HandClock::new();
+        let options = on(&clock);
+        let last = options.last_words_timeout.get();
+        let mut sftp = Sftp::from_command(command, options).await.unwrap();
+        eventually_async("the child PID", async || {
+            fs::read_to_string(dir.path("pid")).is_ok_and(|s| s.ends_with('\n'))
+        })
+        .await;
         let pid = fs::read_to_string(dir.path("pid")).unwrap();
         let pid = rustix::process::Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
         // A process that has ended can still be asked for until it is reaped.
@@ -66,9 +64,10 @@ fn the_process_is_killed_even_if_its_last_words_are_not_awaited() {
             Err(error) => panic!("{error}"),
         };
         assert!(alive());
-        // real-time: the end of its output gets here, and its last words are waited for.
-        let stat = tokio::time::timeout(Duration::from_millis(200), sftp.stat(common::remote("/")));
-        assert!(stat.await.is_err(), "still waiting for the process to end");
+        tokio::select! {
+            result = straumr_test_support::when_woken(sftp.stat(common::remote("/"))) => panic!("{result:?}"),
+            () = eventually_async("the last words wait", async || clock.waits(last)) => {}
+        }
         eventually_async("the process to be killed and reaped", async || !alive()).await;
         // Nobody has been told yet that the session has ended.
         assert!(matches!(
@@ -84,26 +83,8 @@ fn the_process_is_killed_even_if_its_last_words_are_not_awaited() {
 
 #[test]
 fn inherited_stderr_does_not_delay_process_failure() {
-    run(async {
-        let scratch = Scratch::new();
-        let marker = scratch.path("stderr-probe");
-        let command = common::inherited_pipe_command(&marker, 2);
-        let started = Instant::now();
-        let error = Sftp::from_command(
-            command,
-            SessionOptions {
-                last_words_timeout: straumr_sftp::SessionTimeout::new(Duration::from_millis(100))
-                    .unwrap(),
-                ..quick()
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(1));
-        assert!(matches!(error, Error::Connect(failure) if failure.message == "final"));
-        let status = || fs::read_to_string(&marker).unwrap_or_default();
-        eventually_async("the probe of stderr", async || !status().is_empty()).await;
-        assert_eq!(status(), "closed");
+    common::inherited_stderr(|command, options| {
+        run(async { Sftp::from_command(command, options).await.unwrap_err() })
     });
 }
 

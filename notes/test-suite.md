@@ -256,12 +256,6 @@ Outside the suites covered by `server-web-test-sockets`, direct TCP binds and co
 * Exercise the journal and publication machine directly over admission, drop, reply, shutdown and report collection. Use the existing `changes/publication.rs`, `changes/closes.rs` and `changes/transfers.rs` as integration checks for polling order. Include repeated temporary names, late creation evidence and a reply immediately followed by a terminal error.
 * Keep independent interop coverage. Add boundary tables for a negotiated packet too small for a write, a maximum handle, unknown size at the last offset, bad name content versus cardinality, and zero versus excessive sink counts. These distinguish the decisions above without requiring a particular file layout.
 
-## TST-123 - Process tests repeat one conversation
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Several process tests repeat one conversation.** tests/suite/interop.rs and tests/suite/on_tokio/process.rs repeat "went wrong", exit 7, the inherited stderr probe and timeout assertions. The family peer has FAILURE, EXIT, FINAL, VERSION and HEIR_PAUSE in its own contract. tests/diagnostics.rs and the Tokio process test embed shell VERSION bytes already in common, and driver unit tests embed the packet separately. The published crate cannot rely on an unpublished peer binary. Keep independent wire vectors as oracles, share the shell builders within the crate and run common process assertions over both drivers. Compare the shared scripted opening with the protocol encoder in one test. The family harness already exercises both platforms.
-
 ## TST-124 - Time is the synchronization of some process tests
 
 *Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*

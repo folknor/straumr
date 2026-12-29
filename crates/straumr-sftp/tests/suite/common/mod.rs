@@ -4,6 +4,10 @@
 mod peer;
 #[cfg(unix)]
 mod process;
+#[cfg(unix)]
+mod shell;
+#[cfg(unix)]
+pub use shell::{TAKE, process, shell};
 
 use std::path::PathBuf;
 use std::sync::Arc;

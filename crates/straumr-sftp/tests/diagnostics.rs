@@ -1,5 +1,9 @@
 #![cfg(feature = "tokio")]
 
+#[cfg(unix)]
+#[path = "suite/common/shell.rs"]
+mod shell;
+
 use std::io::{self, ErrorKind};
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -261,14 +265,7 @@ fn both_drivers_report_session_and_pipe_events() {
             ..SessionOptions::default()
         };
         // Takes the opening message, answers it, and outlives its input.
-        let stays = || {
-            let mut command = straumr_test_support::require_peer("sh");
-            command.args([
-                "-c",
-                "dd bs=1 count=9 >/dev/null 2>&1; printf '\\0\\0\\0\\5\\2\\0\\0\\0\\3'; exec sleep 20",
-            ]);
-            command
-        };
+        let stays = || shell::process("exec sleep 20", std::path::Path::new("."));
         // The process was killed for it, and all that is told has the number of the session.
         let check = |session| {
             let events = events();
@@ -293,11 +290,14 @@ fn both_drivers_report_session_and_pipe_events() {
         // Given up while the process is waited for. That its input was closed is no end
         // of the connection by itself.
         runtime.block_on(async {
-            let sftp = straumr_sftp::tokio::Sftp::from_command(stays(), SessionOptions::default());
-            let close = sftp.await.unwrap().close();
-            // real-time: the process is waited for, and stays far longer than that.
-            let given_up = tokio::time::timeout(std::time::Duration::from_millis(300), close);
-            assert!(given_up.await.is_err());
+            let clock = straumr_test_support::HandClock::new();
+            let options = SessionOptions {clock: Some(clock.handle()), ..SessionOptions::default()};
+            let limit = options.shutdown_timeout.get();
+            let sftp = straumr_sftp::tokio::Sftp::from_command(stays(), options).await.unwrap();
+            tokio::select! {
+                result = straumr_test_support::when_woken(sftp.close()) => panic!("{result:?}"),
+                () = straumr_test_support::eventually_async("shutdown wait", async || clock.waits(limit)) => {}
+            }
         });
         let mut ends = events();
         ends.retain(|event| matches!(event, Event::SftpEnded { .. }));

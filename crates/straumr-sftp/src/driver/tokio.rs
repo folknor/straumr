@@ -900,10 +900,7 @@ mod tests {
             writes: Arc::clone(&writes),
         };
         let (reader, mut server) = ::tokio::io::duplex(32);
-        server
-            .write_all(&[0, 0, 0, 5, 2, 0, 0, 0, 3])
-            .await
-            .unwrap();
+        server.write_all(crate::driver::VERSION).await.unwrap();
         let mut sftp = Sftp::from_io(reader, writer, options).await.unwrap();
         sftp.set_deadline(Duration::from_secs(1));
         let result = sftp.remove_file(RemotePath::new("/file").unwrap()).await;
