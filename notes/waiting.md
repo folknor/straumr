@@ -302,14 +302,6 @@ Desk::post checks the compile-time REPORTING flag after look_at_all has collecte
 
 # Queues without a bound
 
-## WAIT-053 - A race of addresses can open a connection to every one of them
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`ask_system` collects every result. Resolver and public dial also accept arbitrary vectors. `interleave` partitions them into two vectors and creates a third output, preserving duplicates. `race` retains one future and potentially one descriptor per pending address. Every stagger can add another without a concurrency ceiling. A zero delay allows the whole list to start in one poll. A succession of immediate failures also loops in one poll irrespective of delay. Every subsequent start can emit an event. Each wake scans the running set. `ClientLimits::connections` counts a logical connection from its dial, and DnsPool limits system lookups. Neither bounds this fan-out. This is growth with input size, bounded only by the supplied list, time and host resources.
-
-Give dial policy explicit limits for answers, outstanding attempts and starts per poll. Bound collection at the first boundary that owns it, reject excess explicitly, deduplicate exact endpoints stably and preserve family order. An external resolver can still allocate before returning. Offer it a bounded sink if that needs controlling too. Define how a saturated race rotates stalled attempts so a viable later address gets a chance. Enforce with the existing injected connect function, a hand clock, counters for live and dropped attempts, many duplicate and distinct addresses, zero delay, immediate failures, cancellation and a later success. Check that untried addresses never count as tried.
-
 ## WAIT-055 - Any number of callers can wait for a place on a route
 
 *Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*

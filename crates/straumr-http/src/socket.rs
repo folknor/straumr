@@ -167,7 +167,14 @@ fn ask_system(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     let found = (host, port).to_socket_addrs();
     #[cfg(unix)]
     let found = found.map_err(|said| short_of(said, io::Error::last_os_error()));
-    found.map(Iterator::collect)
+    found.and_then(|answers| {
+        let list: Vec<_> = answers.take(ANSWERS + 1).collect();
+        if list.len() > ANSWERS {
+            Err(excess().into())
+        } else {
+            Ok(list)
+        }
+    })
 }
 
 /// Evidence of local resource exhaustion alongside a resolver failure.
@@ -216,12 +223,24 @@ fn short_of(said: io::Error, left: io::Error) -> io::Error {
     }
 }
 
+const ANSWERS: usize = 256;
+const LIVE: usize = 8;
+const STARTS: usize = 8;
+fn excess() -> DialError {
+    DialError::Local(io::ErrorKind::QuotaExceeded.into())
+}
+
 /// A nonempty DNS answer or list supplied to an address-only dial.
 #[derive(Clone, Debug)]
 pub struct Addresses(Vec<SocketAddr>);
 impl TryFrom<Vec<SocketAddr>> for Addresses {
     type Error = DialError;
-    fn try_from(list: Vec<SocketAddr>) -> Result<Self, DialError> {
+    fn try_from(mut list: Vec<SocketAddr>) -> Result<Self, DialError> {
+        if list.len() > ANSWERS {
+            return Err(excess());
+        }
+        let mut unique = std::collections::BTreeSet::new();
+        list.retain(|addr| unique.insert(*addr));
         if list.is_empty() {
             Err(DialError::Unreachable(io::ErrorKind::NotFound.into()))
         } else {
@@ -290,10 +309,12 @@ async fn race<T>(
     let mut started = 0usize;
     let mut failed = Failures::default();
     let (Window::Start(cutoff) | Window::Complete(cutoff)) = window;
+    let mut deferred = 1;
     let work = std::future::poll_fn(|cx| {
         // Each failure admits a replacement, including when several
         // attempts complete in the same poll. Poll each live attempt once.
-        let mut starts = usize::from(started == 0);
+        let mut starts = std::mem::take(&mut deferred);
+        let mut budget = STARTS;
         let mut i = 0;
         while i < running.len() {
             match running[i].poll(cx) {
@@ -301,12 +322,17 @@ async fn race<T>(
                 Poll::Ready(Err(e)) => {
                     failed.add(e, observer);
                     starts += 1;
-                    drop(running.swap_remove(i));
+                    drop(running.remove(i));
                 }
                 Poll::Pending => i += 1,
             }
         }
         loop {
+            if budget == 0 && waiting.len() > 0 {
+                deferred = starts;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
             let staggered = starts == 0;
             if staggered {
                 if stagger.as_mut().is_none_or(|s| s.poll(cx).is_pending()) {
@@ -321,6 +347,13 @@ async fn race<T>(
                 failed.add(DialError::Expired, observer);
             }
             if let Some(addr) = waiting.next() {
+                budget -= 1;
+                if running.len() == LIVE {
+                    // The oldest still had no answer at this stagger. Preserve the
+                    // uncertainty even if every subsequent address refuses.
+                    drop(running.remove(0));
+                    failed.add(DialError::Silent(io::ErrorKind::TimedOut.into()), observer);
+                }
                 // The first poll is what dials, so nothing comes in between,
                 // the caller's own code least of all.
                 let mut attempt = connect(addr);
@@ -701,6 +734,60 @@ mod tests {
                     assert!(matches!(done, Some(Err(DialError::Expired))));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn bounded_races_reach_a_late_winner_and_yield_between_batches() {
+        use futures_lite::future::{block_on, pending, poll_once, ready};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        assert!(matches!(
+            Addresses::try_from(vec![addr(1); ANSWERS + 1]),
+            Err(DialError::Local(_))
+        ));
+        for stalled in [true, false] {
+            let live = Arc::new(AtomicUsize::new(0));
+            struct Held(Arc<AtomicUsize>);
+            impl Drop for Held {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            let count = std::cell::Cell::new(0);
+            let start = |at: SocketAddr| -> Attempt<()> {
+                count.set(count.get() + 1);
+                if at.port() == 40 {
+                    return Box::pin(ready(Ok(())));
+                }
+                if !stalled {
+                    return Box::pin(ready(Err(DialError::Unreachable(
+                        io::ErrorKind::ConnectionRefused.into(),
+                    ))));
+                }
+                assert!(live.fetch_add(1, Ordering::Relaxed) < LIVE);
+                let hold = Held(live.clone());
+                Box::pin(async move {
+                    let _held = hold;
+                    pending().await
+                })
+            };
+            let list = (1..=40).flat_map(|p| [addr(p); 2]).collect::<Vec<_>>();
+            let end = long();
+            let observer = DialWaitObserver::default();
+            let mut future = Box::pin(race(
+                connection(),
+                list.try_into().unwrap(),
+                Duration::ZERO,
+                Window::Complete(&end),
+                &observer,
+                start,
+            ));
+            assert!(block_on(poll_once(&mut future)).is_none());
+            assert_eq!(count.get(), STARTS);
+            block_on(future).unwrap();
+            assert_eq!(count.get(), 40);
+            assert_eq!(live.load(Ordering::Relaxed), 0);
         }
     }
 

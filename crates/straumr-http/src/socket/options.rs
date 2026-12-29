@@ -170,6 +170,11 @@ impl DialContext {
         super::Addresses::try_from(list).map(super::Addresses::into_vec)
     }
 
+    /// At most 256 input addresses, including duplicates. Excess is a local quota error.
+    /// Exact duplicates are skipped. Up to eight attempts start per poll and eight
+    /// stay live. At saturation the next stagger retires the oldest unanswered
+    /// attempt as silent so later addresses still get a turn.
+    ///
     /// The first address to accept wins. Another attempt joins whenever one fails or
     /// [`DialOptions::attempt_delay`] passes, as in RFC 8305. If none does, a
     /// [`DialError::Local`] among the failures is the result, then a
