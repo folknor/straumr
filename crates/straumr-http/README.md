@@ -119,9 +119,14 @@ check settings at construction. Invalid settings return an error.
   nothing can interrupt it, and if all 16 loads hang, no other policy can load. Tokio's
   paused test clock does not stand still for these calls. Set `Config::dial.resolver` in such a test.
 - `Body::reader`, with the `blocking` feature, reads on the thread pool of the `blocking` crate
-  under either driver. A read that blocks keeps its thread. The route lookups of
+  under either driver. By default all clients share 64 active pipes and 1,024 waiting
+  registrations. Excess reads fail with `QuotaExceeded`. Use `Body::reader_on` with a
+  shared `ReaderService` to set both limits. A read that blocks keeps its thread and
+  its place even after cancellation. The route lookups of
   `straumr-proxy` do not use that pool. The environment variable
-  `BLOCKING_MAX_THREADS` sets its size, from 1 to 10000. It is 500 without that.
+  `BLOCKING_MAX_THREADS` sets the executor size on first growth, clamped to 1 through
+  10,000. Missing or invalid values select 500. A programmatic setting can override
+  this separately from the reader limits.
 - Each blocking connection runs on a system thread with the default stack,
   including idle pooled connections, and those that stay for a second beyond
   `IdlePool::max_per_host`. With reuse disabled each new connection

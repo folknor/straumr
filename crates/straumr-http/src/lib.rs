@@ -121,6 +121,8 @@ driver_items! {
 #[cfg(feature = "high-level-client")]
 driver_items! {
     pub use body::{Body, Multipart};
+    #[cfg(feature = "blocking")]
+    pub use body::ReaderService;
     pub use builder::RequestBuilder;
     pub use bytes::Bytes;
     #[cfg(feature = "blocking")]

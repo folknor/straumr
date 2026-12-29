@@ -17,6 +17,32 @@ use straumr_crypto::rng::{EntropySource, OsRng};
 
 pub(crate) type Reader = Box<dyn AsyncRead + Unpin + Send>;
 
+/// Bounded admission to the process blocking executor. Clones share both limits.
+#[cfg(feature = "blocking")]
+#[derive(Clone)]
+pub struct ReaderService(Arc<crate::offload::Places>);
+
+#[cfg(feature = "blocking")]
+impl ReaderService {
+    /// A running reader owns a pipe. A waiting reader owns only a registration.
+    pub fn new(running: std::num::NonZeroUsize, waiting: std::num::NonZeroUsize) -> Self {
+        Self(crate::offload::Places::bounded(
+            running.get(),
+            waiting.get(),
+        ))
+    }
+}
+
+#[cfg(feature = "blocking")]
+impl Default for ReaderService {
+    fn default() -> Self {
+        static SHARED: std::sync::OnceLock<ReaderService> = std::sync::OnceLock::new();
+        SHARED
+            .get_or_init(|| Self::new(64.try_into().unwrap(), 1024.try_into().unwrap()))
+            .clone()
+    }
+}
+
 /// A replayable byte string or a one-shot reader. A declared length is checked
 /// against EOF including a final read for excess bytes.
 pub struct Body {
@@ -137,14 +163,37 @@ impl Body {
     #[cfg(feature = "blocking")]
     /// Isolate potentially blocking reads from every socket pump.
     pub fn reader(reader: impl io::Read + Send + 'static, length: Option<u64>) -> Self {
-        let reader = Apart {
-            reader: Contained::new(reader),
-            ended: false,
-        };
-        let source =
-            blocking::Unblock::with_capacity(crate::limits::BLOCKING_READER_BUFFER, reader);
-        let waker = QuietWaker::new();
-        Self::stream(Blocking { source, waker }, length)
+        Self::reader_on(ReaderService::default(), reader, length)
+    }
+
+    #[cfg(feature = "blocking")]
+    /// Charge the service on first read, including a zero-length probe. A full
+    /// queue refuses the read with [`io::ErrorKind::QuotaExceeded`].
+    pub fn reader_on(
+        service: ReaderService,
+        reader: impl io::Read + Send + 'static,
+        length: Option<u64>,
+    ) -> Self {
+        let reader = Contained::new(reader);
+        let start = Box::pin(async move {
+            let place = service.0.take_reporting(|| {}).await?;
+            let reader = Apart {
+                reader,
+                ended: false,
+                _place: Some(place),
+            };
+            Ok(blocking::Unblock::with_capacity(
+                crate::limits::BLOCKING_READER_BUFFER,
+                reader,
+            ))
+        });
+        Self::stream(
+            Blocking {
+                source: Pipe::Waiting(start),
+                waker: QuietWaker::new(),
+            },
+            length,
+        )
     }
     #[cfg(feature = "tokio")]
     pub fn tokio(
@@ -220,6 +269,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Guarded<R> {
 /// error, or what it panicked with. A panic there would end the process.
 #[cfg(feature = "blocking")]
 struct Apart<R> {
+    _place: Option<crate::offload::Place>,
     reader: Contained<R>,
     ended: bool,
 }
@@ -269,8 +319,14 @@ impl std::error::Error for ReadFailed where Self: Send + Sync + 'static {}
 
 /// The other end of an [`Apart`].
 #[cfg(feature = "blocking")]
+enum Pipe<R> {
+    Waiting(Pin<Box<dyn Future<Output = io::Result<blocking::Unblock<Apart<R>>>> + Send>>),
+    Running(blocking::Unblock<Apart<R>>),
+    Refused,
+}
+#[cfg(feature = "blocking")]
 struct Blocking<R> {
-    source: blocking::Unblock<Apart<R>>,
+    source: Pipe<R>,
     /// The thread wakes the task where a panic would end the process.
     waker: QuietWaker,
 }
@@ -283,6 +339,18 @@ impl<R: io::Read + Send + 'static> AsyncRead for Blocking<R> {
     ) -> Poll<io::Result<usize>> {
         let Self { source, waker } = self.get_mut();
         let mut cx = Context::from_waker(waker.of(cx.waker()));
+        if let Pipe::Waiting(start) = source {
+            match std::task::ready!(start.as_mut().poll(&mut cx)) {
+                Ok(pipe) => *source = Pipe::Running(pipe),
+                Err(error) => {
+                    *source = Pipe::Refused;
+                    return Poll::Ready(Err(error));
+                }
+            }
+        }
+        let Pipe::Running(source) = source else {
+            return Poll::Ready(Err(io::ErrorKind::QuotaExceeded.into()));
+        };
         let read = Pin::new(source).poll_read(&mut cx, buf);
         let read = read.map_err(|error| match error.downcast::<ReadFailed>() {
             Ok(failed) => {
@@ -674,6 +742,7 @@ mod tests {
         }
         let mut reader = Apart {
             reader: Contained::new(TooMany),
+            _place: None,
             ended: false,
         };
         assert_eq!(io::Read::read(&mut reader, &mut []).unwrap(), 0);
@@ -725,6 +794,31 @@ mod tests {
                 Ends::Panics => std::panic::panic_any(self.carries.take().unwrap()),
             }
         }
+    }
+
+    #[test]
+    fn a_reader_keeps_its_place_until_the_worker_returns() {
+        let one = std::num::NonZeroUsize::MIN;
+        let service = ReaderService::new(one, one);
+        let (held, reading, release, _) = Held::new(Ends::Reads);
+        let mut first = Body::reader_on(service.clone(), held, None).open();
+        assert!(block_on(poll_once(first.read(&mut [0]))).is_none());
+        reading
+            .recv_timeout(straumr_test_support::patience())
+            .unwrap();
+        drop(first);
+        let another = || Body::reader_on(service.clone(), io::empty(), Some(0)).open();
+        let mut queued = another();
+        assert!(block_on(poll_once(queued.read(&mut [0]))).is_none());
+        assert_eq!(
+            block_on(another().read(&mut [0])).unwrap_err().kind(),
+            io::ErrorKind::QuotaExceeded
+        );
+        drop(queued);
+        let mut next = another();
+        assert!(block_on(poll_once(next.read(&mut [0]))).is_none());
+        release.send(()).unwrap();
+        assert_eq!(block_on(next.read(&mut [0])).unwrap(), 0);
     }
 
     /// The request is given up while a thread reads for it, and that drops the reader and what

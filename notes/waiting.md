@@ -94,11 +94,3 @@ Lifecycle tests now run without observer support and the disabled sink avoids co
 
 # Queues without a bound
 
-## WAIT-056 - Reads of bodies queue without a limit in an executor of the process
-
-*Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`BLOCKING_READER_BUFFER` limits one pipe. The dependency's runnable queue is an uncapped `VecDeque`. A blocked read can outlive its request. Saturated workers leave subsequent work queued, including work for other clients. In particular, many simultaneous zero length probes in `Client::follow` have no pool slot limit at all. The README describes sharing the workers. It gives no bound for the queue. This depends on application concurrency and readers, not just response traffic.
-
-The executor resolves `BLOCKING_MAX_THREADS` lazily, on first growth unless already set. Missing, non-Unicode, empty, malformed and overflowing values fall back to 500. Parsed values clamp to 1 through 10,000. The programmatic setter can preempt or replace this decision and does not apply the same clamp. The README's range describes the variable only. The child test in `body.rs` needs a separate process to set one worker. Avoid a second environment parser. Hand in the reader service with explicit nonzero running and waiting limits, charge before allocating a pipe, release running capacity on actual return, and refuse excess work locally. Test saturation, queued cancellation and recovery with one held reader and a second client. Check the documented limits against the settings as in commit `75be4664`.
-

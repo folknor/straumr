@@ -224,11 +224,15 @@ pub(crate) struct Place(Option<Arc<Places>>);
 
 impl Places {
     pub(crate) fn new(count: usize) -> Arc<Self> {
+        Self::bounded(count, WAITERS)
+    }
+
+    pub(crate) fn bounded(count: usize, limit: usize) -> Arc<Self> {
         Arc::new(Self(
             PlacesLock::new(Queue {
                 free: count,
                 waiting: BTreeMap::new(),
-                limit: WAITERS,
+                limit,
                 next: 0,
             }),
             count,
