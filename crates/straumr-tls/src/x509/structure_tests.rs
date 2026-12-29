@@ -165,14 +165,16 @@ impl Object {
             Kind::Crl => CertificateRevocationList::from_der(der)
                 .map(drop)
                 .map_err(|error| match error {
-                    CrlError::Invalid(error) | CrlError::Issuer(error) => error,
+                    CrlError::Entry(0, error)
+                    | CrlError::Invalid(error)
+                    | CrlError::Issuer(error) => error,
                     CrlError::AlgorithmMismatch => Error::Malformed(Fault::SignatureAlgorithms),
                     error => panic!("{error:?}"),
                 }),
             Kind::Response => OcspResponse::from_der(der)
                 .map(drop)
                 .map_err(|error| match error {
-                    OcspError::Invalid(error) => error,
+                    OcspError::Row(0, error) | OcspError::Invalid(error) => error,
                     error => panic!("{error:?}"),
                 }),
         }
@@ -347,7 +349,10 @@ fn a_list_of_extensions_is_the_same_everywhere() {
                     let fault = Fault::Extensions(place.field(), rule);
                     Err(Error::Malformed(fault))
                 }
-                TooMany => Err(Error::LimitExceeded(ParseLimit::Extensions)),
+                TooMany => Err(Error::ExtensionLimit(
+                    place.field(),
+                    ParseLimit::Extensions.max(),
+                )),
                 NoDer => {
                     assert!(matches!(answer, Err(Error::Der(_))), "{what} in {place:?}");
                     answers[0]

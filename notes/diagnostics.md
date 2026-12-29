@@ -60,12 +60,6 @@ and rejected self-connections inside one address attempt are not counted.
 
 # What an error keeps
 
-## DIAG-041 - Errors in lists of X.509 have no position
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Errors lose the list position.** `crl::Frame::read` propagates Entry::read errors without an entry index. `ocsp::Basic::read` does the same for rows and embedded certificate framing. `OcspResponse::named` enumerates candidates but retains only the first error when none can be used. `Extensions::read_others` knows the field and count, yet LimitExceeded(Extensions) retains neither the enclosing field nor the position. The same failure can concern a whole list or one row's extensions. Preserve a bounded location with the cause, using indices and field enums. Keep the current rule for when a failed candidate matters. A shared indexed reader and tests failing the second of several entries can enforce this without printing names, serials or raw OIDs.
-
 ## DIAG-045 - A failed dial does not say at which step
 
 *Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*

@@ -362,8 +362,9 @@ impl<'a> Basic<'a> {
         if fields.peek_tag() == Some(tag::context(0)) {
             let mut list = Reader::only_sequence(fields.read_tlv(tag::context(0))?)?;
             while !list.is_empty() {
-                let cert = list.read_element()?;
-                Reader::only_sequence(cert)?;
+                let at = |e: straumr_crypto::der::Error| OcspError::Embedded(certs.len(), e.into());
+                let cert = list.read_element().map_err(at)?;
+                Reader::only_sequence(cert).map_err(at)?;
                 certs.push(cert);
             }
         }
@@ -387,7 +388,11 @@ impl<'a> Basic<'a> {
         let mut list = data.read_sequence()?;
         let mut rows = Vec::new();
         while !list.is_empty() {
-            rows.push(read_single_response(&mut list)?);
+            let index = rows.len();
+            rows.push(read_single_response(&mut list, index).map_err(|e| match e {
+                OcspError::Invalid(cause) => OcspError::Row(index, cause),
+                other => other,
+            })?);
         }
         let extensions = Extensions::read_last_field(ExtensionsField::OcspResponse, data, 1)?;
         let mut nonce = Ok(None);
@@ -469,7 +474,11 @@ pub enum OcspError {
     UnsupportedExtension(UnsupportedExtension),
     /// One of its rows has a critical extension. Any would qualify the status there, and this
     /// crate acts on none. That goes for a nonce as well, which belongs to the response.
-    UnsupportedSingleExtension(UnsupportedExtension),
+    UnsupportedSingleExtension(usize, UnsupportedExtension),
+    /// Zero-based position of a malformed SingleResponse.
+    Row(usize, Error),
+    /// Zero-based position of a malformed embedded certificate.
+    Embedded(usize, Error),
 }
 
 impl From<Error> for OcspError {
@@ -503,9 +512,11 @@ impl core::fmt::Display for OcspError {
             },
             Self::UnsupportedType(_) => "unsupported type of OCSP response",
             Self::UnsupportedExtension(_) => "unsupported critical extension in the OCSP response",
-            Self::UnsupportedSingleExtension(_) => {
-                "unsupported critical extension beside a status in the OCSP response"
+            Self::UnsupportedSingleExtension(index, _) => {
+                return write!(f, "unsupported critical extension in OCSP row {index}");
             }
+            Self::Row(index, _) => return write!(f, "cannot read OCSP row {index}"),
+            Self::Embedded(index, _) => return write!(f, "cannot read OCSP certificate {index}"),
         })
     }
 }
@@ -516,7 +527,7 @@ where
 {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::Invalid(error) => Some(error),
+            Self::Invalid(error) | Self::Row(_, error) | Self::Embedded(_, error) => Some(error),
             _ => None,
         }
     }
@@ -527,6 +538,8 @@ where
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OcspCheckError {
+    /// Position among all embedded certificates, counting from zero.
+    Embedded(usize, Error),
     /// A certificate, a key or a signature algorithm that the check needs cannot be read or
     /// is not supported.
     X509(Error),
@@ -585,6 +598,9 @@ impl From<Unverified> for OcspCheckError {
 impl core::fmt::Display for OcspCheckError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
+            Self::Embedded(index, _) => {
+                return write!(f, "cannot read OCSP signer certificate {index}");
+            }
             Self::X509(_) => "a certificate, key or algorithm for the OCSP check cannot be used",
             Self::KeyPolicy => "OCSP key outside policy",
             Self::SignaturePolicy => "OCSP signature outside policy",
@@ -619,6 +635,7 @@ where
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::X509(error)
+            | Self::Embedded(_, error)
             | Self::InvalidSignature(error)
             | Self::ResponderSignature(error)
             | Self::InvalidNonce(error) => Some(error),
@@ -868,10 +885,13 @@ impl OcspResponse {
     /// signer. Nothing about it is checked here, not even that it signed: see
     /// [`VerifiedStaple::signer`] for that. It fails if none is named and one cannot be
     /// read, since that may be the one.
-    pub fn delegated_responder_cert(&self) -> Result<Option<Certificate>, Error> {
+    pub fn delegated_responder_cert(&self) -> Result<Option<Certificate>, OcspCheckError> {
         self.named(false)?
             .first()
-            .map(|cert| Certificate::from_der(cert.der.to_vec()))
+            .map(|cert| {
+                Certificate::from_der(cert.der.to_vec())
+                    .map_err(|e| OcspCheckError::Embedded(cert.index, e))
+            })
             .transpose()
     }
 
@@ -921,7 +941,10 @@ fn read_generalized_time(field: TimeField, r: &mut Reader<'_>) -> Result<Time, E
 }
 
 /// Reads one `SingleResponse` row.
-fn read_single_response(reader: &mut Reader<'_>) -> Result<OcspSingleResponse, OcspError> {
+fn read_single_response(
+    reader: &mut Reader<'_>,
+    index: usize,
+) -> Result<OcspSingleResponse, OcspError> {
     let mut s = reader.read_sequence()?;
 
     // CertID ::= SEQUENCE { hashAlgorithm, issuerNameHash, issuerKeyHash, serialNumber }
@@ -1000,7 +1023,10 @@ fn read_single_response(reader: &mut Reader<'_>) -> Result<OcspSingleResponse, O
     // it belongs to the response (§4.4.1), and nobody compares one that is here.
     let extensions = Extensions::read_last_field(ExtensionsField::OcspSingleResponse, s, 1)?;
     if let Some(extension) = extensions.iter().find(|extension| extension.critical) {
-        return Err(OcspError::UnsupportedSingleExtension(extension.id.into()));
+        return Err(OcspError::UnsupportedSingleExtension(
+            index,
+            extension.id.into(),
+        ));
     }
 
     Ok(OcspSingleResponse {

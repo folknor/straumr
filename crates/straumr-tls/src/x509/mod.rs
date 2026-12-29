@@ -116,6 +116,8 @@ pub enum Error {
     /// It has more entries of a kind than this crate reads, which says nothing
     /// about whether it is sound.
     LimitExceeded(ParseLimit),
+    /// The first excess extension, by enclosing field and zero-based index.
+    ExtensionLimit(fault::ExtensionsField, usize),
     /// There is a name that this crate does not read: one with an attribute whose
     /// value is of another type than it knows, or an `otherName`, `x400Address`,
     /// `ediPartyName` or `registeredID` in a list of names that is to be returned
@@ -227,6 +229,11 @@ impl core::fmt::Display for Error {
             }
             Error::DisallowedKey => f.write_str("the signature policy does not permit the key"),
             Error::Malformed(fault) => core::fmt::Display::fmt(fault, f),
+            Error::ExtensionLimit(field, index) => write!(
+                f,
+                "extension {index} in {field:?} exceeds the limit of {}",
+                ParseLimit::Extensions.max()
+            ),
             Error::LimitExceeded(limit) => {
                 let entries = match limit {
                     ParseLimit::Extensions => "X.509 extensions",

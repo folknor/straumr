@@ -599,7 +599,6 @@ mod tests {
     /// The bound is ours, a duplicate is a defect, wherever it stands.
     #[test]
     fn csr_requested_extensions_are_capped() {
-        use crate::x509::ParseLimit;
         let key = ec_signer_key();
         let request = |ids: &[u128]| {
             let exts: Vec<Extension> = ids
@@ -632,7 +631,7 @@ mod tests {
         assert_eq!(request(&ids[..cap]), Ok(cap));
         assert_eq!(
             request(&ids),
-            Err(Error::LimitExceeded(ParseLimit::Extensions))
+            Err(Error::ExtensionLimit(ExtensionsField::Request, cap))
         );
         let repeated = [&ids[..cap], &[0]].concat();
         assert_eq!(

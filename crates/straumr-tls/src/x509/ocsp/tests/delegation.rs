@@ -77,7 +77,10 @@ fn delegated_responder_cert_extraction() {
     prepared.certs = vec![bad];
     let signature = signer.sign(prepared.tbs()).unwrap();
     let resp = prepared.finish(&signature).unwrap();
-    assert_eq!(resp.delegated_responder_cert().err(), Some(expected));
+    assert_eq!(
+        resp.delegated_responder_cert().err(),
+        Some(OcspCheckError::Embedded(0, expected))
+    );
 
     let resp = OcspResponseBuilder::good(&leaf, &issuer, Time::utc(2026, 1, 1, 0, 0, 0), None)
         .unwrap()

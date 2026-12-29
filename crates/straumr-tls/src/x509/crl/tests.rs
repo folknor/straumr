@@ -725,7 +725,10 @@ fn rejects_unknown_revocation_reason() {
     // Refused when the CRL is made: the entries are checked there.
     assert!(matches!(
         CertificateRevocationList::from_der(der),
-        Err(CrlError::Invalid(Error::Malformed(Fault::RevocationReason)))
+        Err(CrlError::Entry(
+            0,
+            Error::Malformed(Fault::RevocationReason)
+        ))
     ));
 }
 
@@ -754,8 +757,9 @@ fn rejects_duplicate_crl_entry_extension() {
             .to_der_choice(TimeField::Time)
             .unwrap(),
     );
+    let first = encode_sequence(&entry);
     entry.extend_from_slice(&exts);
-    let revoked_seq = encode_sequence(&encode_sequence(&entry));
+    let revoked_seq = encode_sequence(&[first, encode_sequence(&entry)].concat());
 
     let mut tbs_body = encode_integer(&[1]);
     tbs_body.extend_from_slice(&algid);
@@ -773,10 +777,13 @@ fn rejects_duplicate_crl_entry_extension() {
     // Refused when the CRL is made: the entries are checked there.
     assert!(matches!(
         CertificateRevocationList::from_der(der),
-        Err(CrlError::Invalid(Error::Malformed(Fault::Extensions(
-            ExtensionsField::CrlEntry,
-            ExtensionsRule::Duplicate
-        ))))
+        Err(CrlError::Entry(
+            1,
+            Error::Malformed(Fault::Extensions(
+                ExtensionsField::CrlEntry,
+                ExtensionsRule::Duplicate
+            ))
+        ))
     ));
 }
 
@@ -1014,7 +1021,11 @@ fn a_broken_field_of_a_crl_is_named() {
         let month = field.breaks(TimeRule::Month);
         assert_eq!(
             read(&issuer_dn(), Some(field)),
-            Err(CrlError::Invalid(month))
+            Err(if field == RevocationDate {
+                CrlError::Entry(0, month)
+            } else {
+                CrlError::Invalid(month)
+            })
         );
         assert_eq!(written, Some(field.breaks(TimeRule::Year)));
     }
@@ -1025,7 +1036,7 @@ fn removal_belongs_only_in_a_delta_crl() {
     let removal = CrlReason::RemoveFromCRL;
     assert_eq!(
         with_entry_extension(&crl_reason_extension(removal).to_der()),
-        Err(CrlError::Invalid(Error::Malformed(Fault::RemoveFromCrl)))
+        Err(CrlError::Entry(0, Error::Malformed(Fault::RemoveFromCrl)))
     );
     let hold = CrlReason::CertificateHold;
     let crl = with_entry_extension(&crl_reason_extension(hold).to_der()).unwrap();
@@ -1053,7 +1064,7 @@ fn unsupported_entry_extensions_say_where_and_which() {
         (oid::CERTIFICATE_ISSUER, false),
     ] {
         let error = with_entry_extension(&ext(id, critical, &[0x05, 0x00])).unwrap_err();
-        let CrlError::UnsupportedEntryExtension(extension) = &error else {
+        let CrlError::UnsupportedEntryExtension(0, extension) = &error else {
             panic!("{error:?}");
         };
         assert_eq!(extension.oid(), id);
@@ -1079,7 +1090,7 @@ fn what_is_known_and_never_critical_is_refused_as_critical() {
         with_entry_extension(&ext(id, false, &value)).unwrap();
         assert_eq!(
             with_entry_extension(&ext(id, true, &value)),
-            Err(CrlError::Invalid(Error::Malformed(fault)))
+            Err(CrlError::Entry(0, Error::Malformed(fault)))
         );
     }
     let key = encode_sequence(&[]);
@@ -1109,7 +1120,7 @@ fn extensions_with_identifiers_of_any_size() {
         );
         assert_eq!(
             with_entry_extension(&of(true)),
-            Err(CrlError::UnsupportedEntryExtension(refused))
+            Err(CrlError::UnsupportedEntryExtension(0, refused))
         );
         let twice = [of(false), of(false)].concat();
         assert!(CertificateRevocationList::from_der(crl_der_with_extensions(&twice)).is_err());

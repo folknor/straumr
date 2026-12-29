@@ -454,7 +454,7 @@ impl OcspResponse {
     /// signer. There can be more than one: a renewed one keeps its name, or its key. They
     /// come in any order, with others among them. Report the first unreadable candidate
     /// only when neither the issuer nor any readable certificate matches.
-    pub(super) fn named(&self, issuer_matches: bool) -> Result<Vec<Embedded<'_>>, Error> {
+    pub(super) fn named(&self, issuer_matches: bool) -> Result<Vec<Embedded<'_>>, OcspCheckError> {
         let mut found = Vec::new();
         let mut first_error = None;
         for (index, cert) in self.certs.iter().enumerate() {
@@ -465,7 +465,7 @@ impl OcspResponse {
                 Ok(true) => found.push(Embedded { index, der }),
                 Ok(false) => {}
                 Err(error) => {
-                    first_error.get_or_insert(error);
+                    first_error.get_or_insert(OcspCheckError::Embedded(index, error));
                 }
             }
         }

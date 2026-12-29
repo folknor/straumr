@@ -133,7 +133,9 @@ pub enum CrlError {
     UnsupportedExtension(UnsupportedExtension),
     /// One of its entries has such an extension: a critical one this crate
     /// does not know, or a `certificateIssuer`, critical or not.
-    UnsupportedEntryExtension(UnsupportedExtension),
+    UnsupportedEntryExtension(usize, UnsupportedExtension),
+    /// Zero-based entry and the original decoding failure.
+    Entry(usize, Error),
 }
 
 impl From<Error> for CrlError {
@@ -161,7 +163,10 @@ impl core::fmt::Display for CrlError {
             }
             Self::Issuer(_) => f.write_str("the CRL has no issuer that can be read"),
             Self::UnsupportedExtension(_) => f.write_str("unsupported CRL extension"),
-            Self::UnsupportedEntryExtension(_) => f.write_str("unsupported CRL entry extension"),
+            Self::UnsupportedEntryExtension(index, _) => {
+                write!(f, "unsupported extension in CRL entry {index}")
+            }
+            Self::Entry(index, _) => write!(f, "cannot read CRL entry {index}"),
         }
     }
 }
@@ -179,7 +184,8 @@ where
             Self::MissingNumber => None,
             Self::AlgorithmMismatch
             | Self::UnsupportedExtension(_)
-            | Self::UnsupportedEntryExtension(_) => None,
+            | Self::UnsupportedEntryExtension(..) => None,
+            Self::Entry(_, cause) => Some(cause),
         }
     }
 }
@@ -360,7 +366,11 @@ impl<'a> Frame<'a> {
         let mut has_extensions = false;
         let mut rest = Reader::new(entries);
         while !rest.is_empty() {
-            let entry = Entry::read(&mut rest)?;
+            let index = serials.len();
+            let entry = Entry::read(&mut rest, index).map_err(|e| match e {
+                CrlError::Invalid(cause) => CrlError::Entry(index, cause),
+                other => other,
+            })?;
             has_extensions |= entry.has_extensions;
             serials.push(SortedSerial::new(entry.magnitude));
         }
@@ -393,7 +403,7 @@ struct Entry<'a> {
 }
 
 impl<'a> Entry<'a> {
-    fn read(list: &mut Reader<'a>) -> Result<Self, CrlError> {
+    fn read(list: &mut Reader<'a>, index: usize) -> Result<Self, CrlError> {
         let mut entry = list.read_sequence()?;
         // Minimal DER, so one sign pad at most, as SerialNumber::read.
         let body = entry.read_unsigned_integer_bytes()?;
@@ -415,7 +425,7 @@ impl<'a> Entry<'a> {
                 if id == oid::CERTIFICATE_ISSUER {
                     // Indirect CRLs are not supported; refuse the entry
                     // rather than mis-attribute it to the CRL issuer.
-                    return Err(CrlError::UnsupportedEntryExtension(id.into()));
+                    return Err(CrlError::UnsupportedEntryExtension(index, id.into()));
                 } else if id == oid::CRL_REASON_CODE || id == oid::INVALIDITY_DATE {
                     // RFC 5280 §§5.3.1, 5.3.2: these are non-critical. The date is a hint.
                     if critical {
@@ -435,7 +445,7 @@ impl<'a> Entry<'a> {
                 } else if critical {
                     // RFC 5280 §5.3: an unrecognized *critical* entry
                     // extension MUST cause rejection. Fail closed.
-                    return Err(CrlError::UnsupportedEntryExtension(id.into()));
+                    return Err(CrlError::UnsupportedEntryExtension(index, id.into()));
                 }
                 // Unrecognized non-critical entry extensions: ignored.
             }
@@ -449,7 +459,7 @@ impl<'a> Entry<'a> {
     }
 
     fn read_again(list: &mut Reader<'a>) -> Self {
-        Self::read(list).expect("every entry is read when the CRL is made")
+        Self::read(list, 0).expect("every entry is read when the CRL is made")
     }
 }
 

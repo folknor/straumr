@@ -777,6 +777,7 @@ fn critical_unknown_single_extension_rejected() {
     assert_eq!(
         handmade_response(&[ext(OID_ARCHIVE_CUTOFF, true)], &[]),
         Err(OcspError::UnsupportedSingleExtension(
+            0,
             OID_ARCHIVE_CUTOFF.into()
         ))
     );
@@ -850,7 +851,7 @@ fn a_nonce_is_read_where_it_counts() {
             let beside = handmade_response(&[nonce(critical, &value)], &[]);
             if critical {
                 let nonce = oid::ID_PKIX_OCSP_NONCE.into();
-                let refused = OcspError::UnsupportedSingleExtension(nonce);
+                let refused = OcspError::UnsupportedSingleExtension(0, nonce);
                 assert_eq!(beside, Err(refused));
             } else {
                 assert_eq!(beside.unwrap().nonce(), Ok(None));
@@ -870,7 +871,7 @@ fn identifiers_can_be_of_any_size() {
         assert_eq!(response.responses()[0].id.hash_alg_oid, id);
         assert_eq!(
             handmade_response(&of(true), &[]),
-            Err(OcspError::UnsupportedSingleExtension(id.as_oid().into()))
+            Err(OcspError::UnsupportedSingleExtension(0, id.as_oid().into()))
         );
         assert_eq!(
             handmade_response(&[], &of(true)),
@@ -962,7 +963,7 @@ fn a_broken_row_says_what_is_wrong_with_it() {
     let id = encode_sequence(&id.concat());
     let read = |parts: &[&[u8]]| {
         let row = encode_sequence(&[&id[..], &parts.concat()].concat());
-        match read_single_response(&mut Reader::new(&row)) {
+        match read_single_response(&mut Reader::new(&row), 0) {
             Ok(_) => None,
             Err(OcspError::Invalid(error)) => Some(error),
             Err(error) => panic!("{error:?}"),

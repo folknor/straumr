@@ -85,7 +85,9 @@ fn of_response(error: &OcspError) -> StapleRejection {
         OcspError::Invalid(_)
         | OcspError::UnsupportedType(_)
         | OcspError::UnsupportedExtension(_)
-        | OcspError::UnsupportedSingleExtension(_) => StapleRejection::Unreadable,
+        | OcspError::Row(..)
+        | OcspError::Embedded(..)
+        | OcspError::UnsupportedSingleExtension(..) => StapleRejection::Unreadable,
     }
 }
 
@@ -99,7 +101,8 @@ fn of_check(error: &OcspCheckError) -> Result<StapleRejection, Fault> {
         | OcspCheckError::X509(Error::UnsupportedAlgorithm) => StapleRejection::Algorithm,
         OcspCheckError::InvalidSignature(_) => StapleRejection::Signature,
         // What is left to read once there is a pair are the certificates in the response.
-        OcspCheckError::X509(_)
+        OcspCheckError::Embedded(..)
+        | OcspCheckError::X509(_)
         | OcspCheckError::ResponderId
         | OcspCheckError::ResponderIssuer
         | OcspCheckError::ResponderKeyUsage

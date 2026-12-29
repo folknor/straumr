@@ -868,7 +868,12 @@ impl<'a> Extensions<'a> {
         while !rest.is_empty() {
             let next = ExtensionRef::read(field, &mut rest)?;
             let seen = core::iter::once(first).chain(others.iter().map(|other| other.id));
-            admit_extension(field, seen, next.id)?;
+            admit_extension(field, seen, next.id).map_err(|error| match error {
+                Error::LimitExceeded(ParseLimit::Extensions) => {
+                    Error::ExtensionLimit(field, 1 + others.len())
+                }
+                other => other,
+            })?;
             others.push(next);
         }
         Ok(others)

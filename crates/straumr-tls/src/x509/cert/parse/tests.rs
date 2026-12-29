@@ -10,7 +10,7 @@ use crate::x509::cert::build_tbs_raw;
 use crate::x509::fault::ExtensionsRule;
 use crate::x509::name_constraints;
 use crate::x509::{DistinguishedName, DnsSubtree, IpSubtree};
-use crate::x509::{KeyUsageBits, ParseLimit, Time};
+use crate::x509::{KeyUsageBits, Time};
 use crate::x509::{cert::CaRole, extension};
 use alloc::vec;
 use straumr_crypto::algorithm_oid;
@@ -540,7 +540,10 @@ fn well_formed_covers_every_field_for_unknown_algorithms() {
     );
     assert_eq!(
         check(&|f| f.extensions = distinct_private_extensions(65)),
-        Err(Error::LimitExceeded(ParseLimit::Extensions))
+        Err(Error::ExtensionLimit(
+            ExtensionsField::Certificate,
+            extension::MAX_EXTENSIONS
+        ))
     );
 }
 
@@ -1337,7 +1340,8 @@ fn distinct_private_extensions(n: usize) -> Vec<Extension> {
 #[test]
 fn extension_count_is_capped() {
     use extension::MAX_EXTENSIONS;
-    const TOO_MANY: Error = Error::LimitExceeded(ParseLimit::Extensions);
+    const TOO_MANY: Error =
+        Error::ExtensionLimit(ExtensionsField::Certificate, extension::MAX_EXTENSIONS);
     let at_cap = forge_cert_with_version_and_exts(2, &distinct_private_extensions(MAX_EXTENSIONS));
     assert_eq!(at_cap.extensions().unwrap().len(), MAX_EXTENSIONS);
     at_cap.check_well_formed().unwrap();
