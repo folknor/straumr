@@ -170,7 +170,13 @@ impl Bypass {
         )
     }
     pub fn from_entries<'a>(entries: impl IntoIterator<Item = &'a str>, dialect: Dialect) -> Self {
-        Self::native(entries.into_iter().map(Some), dialect)
+        Self::native(
+            entries
+                .into_iter()
+                .filter(|s| !s.trim().is_empty())
+                .map(Some),
+            dialect,
+        )
     }
     pub(crate) fn native<'a>(
         entries: impl IntoIterator<Item = Option<&'a str>>,
