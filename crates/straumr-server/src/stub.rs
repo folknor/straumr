@@ -65,10 +65,9 @@ impl Call {
 /// successful matcher reserves that use only if it is still available.
 /// Reservation order can differ from capture order. Only the winner
 /// runs the reply. Keep side effects in the reply.
-
 pub struct Rule {
     pub matches: Box<dyn Fn(&Call) -> bool + Send + Sync>,
-    pub reply: Box<dyn Fn(&Call) -> Reply + Send + Sync>,
+    pub reply: Box<dyn Fn(&Call) -> Script + Send + Sync>,
     pub times: usize,
 }
 impl Rule {
@@ -81,50 +80,75 @@ impl Rule {
     }
 
     /// Match a request and choose a reply with optional transport faults.
-    pub fn scripted(
+    pub fn scripted<R: Into<Script>>(
         times: usize,
         matches: impl Fn(&Call) -> bool + Send + Sync + 'static,
-        reply: impl Fn(&Call) -> Reply + Send + Sync + 'static,
+        reply: impl Fn(&Call) -> R + Send + Sync + 'static,
     ) -> Self {
         Self {
             times,
             matches: Box::new(matches),
-            reply: Box::new(reply),
+            reply: Box::new(move |call| reply(call).into()),
         }
     }
 }
+/// The reply callback may send a response or close without one.
+#[must_use]
+pub enum Script {
+    Send(Reply),
+    Disconnect { delay: Duration, reset: bool },
+}
+impl From<Reply> for Script {
+    fn from(reply: Reply) -> Self {
+        Self::Send(reply)
+    }
+}
+impl Script {
+    pub fn head_delay(self, delay: Duration) -> Self {
+        match self {
+            Self::Send(reply) => Self::Send(reply.head_delay(delay)),
+            Self::Disconnect { reset, .. } => Self::Disconnect { delay, reset },
+        }
+    }
+    pub fn reset(self) -> Self {
+        match self {
+            Self::Send(reply) => Self::Send(reply.reset()),
+            Self::Disconnect { delay, .. } => Self::Disconnect { delay, reset: true },
+        }
+    }
+}
+
 /// A final reply and the timing or transport behavior to apply to it.
 #[must_use]
 pub struct Reply {
-    response: Option<Response>,
+    response: Response,
     chunks: Vec<Vec<u8>>,
     head_delay: Duration,
     chunk_delay: Duration,
     cut_off: Option<usize>,
     reset: bool,
     hand_off: bool,
-    delivery: Option<Delivery>,
 }
 
 impl Reply {
     pub fn new(response: Response) -> Self {
         Self {
-            response: Some(response),
+            response,
             chunks: Vec::new(),
             head_delay: Duration::ZERO,
             chunk_delay: Duration::ZERO,
             cut_off: None,
             reset: false,
             hand_off: false,
-            delivery: None,
         }
     }
 
     /// Close without sending a final response.
-    pub fn disconnect() -> Self {
-        let mut reply = Self::new(Response::new(crate::FinalStatus::OK));
-        reply.response = None;
-        reply
+    pub fn disconnect() -> Script {
+        Script::Disconnect {
+            delay: Duration::ZERO,
+            reset: false,
+        }
     }
 
     /// Wait before writing the response head or disconnecting.
@@ -140,18 +164,24 @@ impl Reply {
         self
     }
 
-    /// Replace the body with these chunks. Set the declared length to their
-    /// total size for a complete fixed-length reply, or use `None` for
-    /// chunked HTTP/1.1 (close-delimited on HTTP/1.0).
+    /// Compute Content-Length from all supplied chunks.
+    pub fn complete_stream(self, chunks: impl IntoIterator<Item = Vec<u8>>) -> Self {
+        let chunks: Vec<_> = chunks.into_iter().collect();
+        let length = chunks.iter().map(|chunk| chunk.len() as u64).sum();
+        self.stream(Some(length), chunks)
+    }
+
+    /// Assert a length, including a deliberately incorrect one. Use
+    /// `None` for chunked HTTP/1.1 (close-delimited on HTTP/1.0).
     pub fn stream(
         mut self,
         length: Option<u64>,
         chunks: impl IntoIterator<Item = Vec<u8>>,
     ) -> Self {
-        self.response = self.response.map(|response| match length {
-            Some(length) => response.content_length(length),
-            None => response.chunked(),
-        });
+        self.response = match length {
+            Some(length) => self.response.content_length(length),
+            None => self.response.chunked(),
+        };
         self.chunks = chunks.into_iter().collect();
         self
     }
@@ -194,9 +224,7 @@ impl Reply {
         let deadline = driver.io.write_deadline();
         let pause = |delay| driver.io.pause(delay, deadline).map_err(Failed::wire);
         pause(self.head_delay)?;
-        let Some(response) = self.response else {
-            return Ok(ControlFlow::Break(()));
-        };
+        let response = self.response;
         let candidate = if self.hand_off == conn.would_hand_off(response.status()) {
             Ok(response)
         } else {
@@ -250,9 +278,16 @@ impl Reply {
     }
 }
 
-impl From<Response> for Reply {
+struct PendingReply {
+    script: Script,
+    delivery: Option<Delivery>,
+}
+impl From<Response> for PendingReply {
     fn from(response: Response) -> Self {
-        Self::new(response)
+        Self {
+            script: Script::Send(Reply::new(response)),
+            delivery: None,
+        }
     }
 }
 
@@ -312,7 +347,7 @@ impl Drop for Delivery {
     }
 }
 
-impl Final<&Endpoint> for Reply {
+impl Final<&Endpoint> for PendingReply {
     fn send(
         mut self,
         driver: &Driver,
@@ -320,15 +355,30 @@ impl Final<&Endpoint> for Reply {
         conn: &mut ServerConn,
     ) -> Result<ControlFlow<()>, Failed> {
         let delivery = self.delivery.take();
-        let reset = self.reset;
         let mut failure = None;
-        let result = self.reply(driver, stream, conn, |failed| {
-            failure = Some(DeliveryFailure::report(
-                driver.io.connection(),
-                crate::Phase::Response,
-                &failed,
-            ));
-        });
+        let (reset, result) = match self.script {
+            Script::Disconnect { delay, reset } => {
+                let deadline = driver.io.write_deadline();
+                (
+                    reset,
+                    driver
+                        .io
+                        .pause(delay, deadline)
+                        .map(|()| ControlFlow::Break(()))
+                        .map_err(Failed::wire),
+                )
+            }
+            Script::Send(reply) => (
+                reply.reset,
+                reply.reply(driver, stream, conn, |failed| {
+                    failure = Some(DeliveryFailure::report(
+                        driver.io.connection(),
+                        crate::Phase::Response,
+                        &failed,
+                    ));
+                }),
+            ),
+        };
         let result = if reset {
             // A normal half-close would turn the intended reset into a FIN.
             stream
@@ -667,13 +717,13 @@ impl<'a> Incomplete<'a> {
         body: Result<Vec<u8>, BodyError>,
         rules: &[Rule],
         log: &CallLog,
-    ) -> Reply {
+    ) -> PendingReply {
         let counts = self.counts;
         let body = match body {
             Ok(body) => body,
             Err(error) => {
                 self.cause = error.io_kind();
-                return Reply::new(Response::new(error.status()));
+                return Response::new(error.status()).into();
             }
         };
         let (call, retained) = {
@@ -705,18 +755,14 @@ impl<'a> Incomplete<'a> {
         });
         call.selection
             .get_or_init(|| chosen.map_or(Selection::Unmatched, |(i, _)| Selection::Rule(i + 1)));
-        let mut reply = chosen.map_or_else(
-            || Reply::new(Response::new(crate::FinalStatus::NOT_FOUND)),
+        let script = chosen.map_or_else(
+            || Script::Send(Reply::new(Response::new(crate::FinalStatus::NOT_FOUND))),
             |(_, rule)| (rule.reply)(&call),
         );
         {
             let mut counts = counts.lock();
             counts.incomplete -= 1;
             counts.deliveries.pending += 1;
-            reply.delivery = Some(Delivery {
-                counts: Arc::clone(self.counts),
-                settled: false,
-            });
             self.active = false;
             if chosen.is_none() {
                 counts.unmatched += 1;
@@ -732,6 +778,12 @@ impl<'a> Incomplete<'a> {
                 connection
             });
         }
-        reply
+        PendingReply {
+            script,
+            delivery: Some(Delivery {
+                counts: Arc::clone(self.counts),
+                settled: false,
+            }),
+        }
     }
 }

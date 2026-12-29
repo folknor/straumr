@@ -820,12 +820,6 @@ Move the choice between caller-polled work and spawned Tokio work behind a job r
 
 **The one late warning bypasses diagnostics.** The same drop path uses `eprintln!` from a shipped feature. It lacks the stub or server number, and a stderr failure can itself panic during teardown. The event-owner rule exempts `stub.rs`, although it already uses structured stub events elsewhere. Add a typed waiting event with server number, phase and active count. If tests need an unconditional message without an observer, use a single fallible fixture reporter and ignore only its write failure. Enforce the exception narrowly with the print lint or a text rule and test a failing sink during unwind.
 
-## SRV-115 - A disconnect of the stub is a made-up 200
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`stub.rs::Reply` represents disconnect by manufacturing then discarding a 200. It accepts chunks and handoff on a disconnect and silently ignores them. Use Disconnect or Send with a buffered or scripted body and explicit handoff intent. Keep delay and FIN/reset common. Preserve intentional short streams, zero-byte cutoff and missing final chunk. Give script writers a distinction between a computed complete length and a deliberately asserted length.
-
 ## SRV-116 - The outcome of a stub is one bit
 
 *Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*

@@ -163,7 +163,8 @@ fn reset_instead_of_a_fin() {
                 Some(n) => Reply::new(Response::new(straumr_server::FinalStatus::OK))
                     .stream(Some(6), [b"abcdef".to_vec()])
                     .cut_off(n)
-                    .reset(),
+                    .reset()
+                    .into(),
             },
         )])
         .unwrap();
@@ -213,7 +214,7 @@ fn delays_head_and_each_chunk() {
         |_| true,
         move |_| {
             Reply::new(Response::new(straumr_server::FinalStatus::OK))
-                .stream(Some(2), [vec![b'a'], vec![b'b']])
+                .complete_stream([vec![b'a'], vec![b'b']])
                 .head_delay(head)
                 .chunk_delay(chunk)
         },
