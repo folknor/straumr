@@ -18,7 +18,13 @@ fn panics(listener: usize) -> Vec<(u64, straumr_diagnostics::ServerPhase)> {
                 connection, phase, ..
             } = event
             {
-                let seen = (connection.listener, connection.id.unwrap().get(), phase);
+                let seen = (
+                    connection.listener,
+                    connection
+                        .id
+                        .map_or(0, straumr_diagnostics::ConnectionId::get),
+                    phase,
+                );
                 SEEN.lock().unwrap().push(seen);
             }
             if let Event::ServerTaskPanicked { connection } = event {

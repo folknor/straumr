@@ -103,7 +103,7 @@ impl From<DialError> for Fault {
 /// can be the very one that is dialled on this host: see [`to_itself`].
 async fn with_a_port<S, F: Future<Output = Result<S, Fault>>>(
     cutoff: &Cutoff,
-    context: Option<super::AddressAttempt>,
+    at: super::AddressAttempt,
     mut connect: impl FnMut() -> F,
 ) -> Result<S, DialError> {
     let mut left = super::tuning::PORT_TRIES.get();
@@ -113,7 +113,7 @@ async fn with_a_port<S, F: Future<Output = Result<S, Fault>>>(
             Ok(socket) => return Ok(socket),
             Err(Fault::Port(e)) => {
                 let retry = left > 0 && !cutoff.expired();
-                if let Some(at) = context {
+                {
                     let failure = step(&e).map(Step::summary).unwrap_or(SocketFailure {
                         operation: Op::Connect,
                         kind: e.kind(),
@@ -128,7 +128,8 @@ async fn with_a_port<S, F: Future<Output = Result<S, Fault>>>(
                         retry
                     });
                 }
-                if !retry {
+                // An observer can take the rest of the time.
+                if !retry || cutoff.expired() {
                     return Err(DialError::Local(e));
                 }
             }
@@ -218,7 +219,7 @@ pub(super) async fn connect(
     keepalive: Duration,
     cutoff: Cutoff,
 ) -> Result<Socket, DialError> {
-    with_a_port(&cutoff, Some(attempt), || async move {
+    with_a_port(&cutoff, attempt, || async move {
         let socket = prepare(addr, Keepalive::new(keepalive))?;
         begin(socket.connect(&addr.into()))?;
         let stream = std::net::TcpStream::from(socket);
@@ -432,11 +433,39 @@ mod tests {
             (&over, &[taken, None], 1, "local"),
         ] {
             let mut made = 0;
-            let result = futures_lite::future::block_on(with_a_port(cutoff, None, || {
-                made += 1;
-                let step = steps[made - 1];
-                async move { begin(step.map_or(Ok(()), |kind| Err(kind.into()))) }
-            }));
+            let at = crate::socket::AddressAttempt {
+                connection: straumr_diagnostics::ClientConnection::next(
+                    crate::ClientPurpose::Application,
+                ),
+                race: std::num::NonZeroU64::MIN,
+                attempt: 2,
+            };
+            let (result, events) = straumr_diagnostics::gather(|| {
+                futures_lite::future::block_on(with_a_port(cutoff, at, || {
+                    made += 1;
+                    let step = steps[made - 1];
+                    async move { begin(step.map_or(Ok(()), |kind| Err(kind.into()))) }
+                }))
+            });
+            let rejected = steps[..made].iter().filter(|&&s| s == taken).count();
+            assert_eq!(events.len(), rejected);
+            for (index, event) in events.iter().enumerate() {
+                assert_eq!(
+                    *event,
+                    straumr_diagnostics::Event::HttpPortRejected {
+                        connection: at.connection,
+                        race: at.race,
+                        attempt: 2,
+                        port_attempt: index + 1,
+                        failure: SocketFailure {
+                            operation: Op::Connect,
+                            kind: AddrInUse,
+                            cleanup: None
+                        },
+                        retry: index + 1 < made,
+                    }
+                );
+            }
             let got = match result {
                 Ok(()) => "ok",
                 Err(DialError::Local(_)) => "local",
