@@ -515,7 +515,7 @@ mod tests {
     #[test]
     fn connections_from_before_a_loss_are_offered_to_others_only() {
         let route = Route::new(0);
-        let (_old, busy, _line) = route.open();
+        let (old, busy, _line) = route.open();
         let (lost, held, _lost_line) = route.open();
         lost.capacity().drain(Retirement::GoAway);
         drop(held);
@@ -528,7 +528,17 @@ mod tests {
         drop(busy);
         assert_eq!(route.offers(), [any.id]);
         drop(other);
-        assert_eq!(route.offers(), [any.id, again.id]);
+        // Indexed by waiter, independent of the order of the two releases.
+        assert_eq!(route.offers(), [again.id, any.id]);
+        {
+            let table = route.waiting.lock();
+            for (id, entry) in [(again.id, &new), (any.id, &old)] {
+                assert!(std::ptr::addr_eq(
+                    table.offers[&id].cap.as_ptr(),
+                    Arc::as_ptr(&entry.capacity()),
+                ));
+            }
+        }
         assert!(look(&new, &again).is_some());
         drop(any);
         assert_eq!(route.offers(), [again.id]);
