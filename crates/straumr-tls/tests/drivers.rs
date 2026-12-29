@@ -458,7 +458,7 @@ fn drivers_excluded_configuration() {
     assert_eq!(
         config.build().err(),
         Some(straumr_tls::tls::ConfigError::NotInProfile(
-            straumr_tls::tls::PolicySetting::Versions
+            straumr_tls::tls::PolicySetting::Versions(TLSv1_1)
         ))
     );
 }

@@ -1029,7 +1029,17 @@ impl core::fmt::Display for ConfigError {
             ConfigError::InvalidServerName => "invalid TLS server name",
             ConfigError::NoUsableGroups => "no usable key-exchange group",
             ConfigError::NoUsableVersions => "no TLS version is left",
-            ConfigError::NotInProfile(setting) => setting.why_not(),
+            ConfigError::NotInProfile(setting) => {
+                let why = setting.why_not();
+                match setting {
+                    PolicySetting::Versions(version) => return write!(f, "{why} ({version:?})"),
+                    PolicySetting::KeyExchangeGroups(group) | PolicySetting::FirstShares(group) => {
+                        return write!(f, "{why} ({group:?})");
+                    }
+                    PolicySetting::CipherSuites(suite) => return write!(f, "{why} ({suite:?})"),
+                    _ => why,
+                }
+            }
             ConfigError::NoUsableSignatureSchemes => {
                 "the policy permits no handshake signature in a usable TLS version"
             }

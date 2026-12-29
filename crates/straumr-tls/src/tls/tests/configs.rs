@@ -202,7 +202,7 @@ fn a_server_serves_what_its_identity_can_sign() {
         (
             public().key_exchange_groups(&[Secp256r1]),
             &p384,
-            Err(beyond(PolicySetting::KeyExchangeGroups)),
+            Err(beyond(PolicySetting::KeyExchangeGroups(Secp256r1))),
         ),
     ] {
         let what = format!("{policy:?}");

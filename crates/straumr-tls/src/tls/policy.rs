@@ -109,15 +109,15 @@ impl Profile {
 #[non_exhaustive]
 pub enum PolicySetting {
     /// [`ClientPolicy::versions`] names a version that the profile does not have.
-    Versions,
+    Versions(ProtocolVersion),
     /// [`ClientPolicy::key_exchange_groups`] names a group that the profile does not
     /// have.
-    KeyExchangeGroups,
+    KeyExchangeGroups(NamedGroup),
     /// [`ClientPolicy::cipher_suites`] names a suite that the profile does not have.
-    CipherSuites,
+    CipherSuites(SupportedCipherSuite),
     /// [`ClientPolicy::first_shares`] names a group that a client with this policy
     /// would not share a key for by itself.
-    FirstShares,
+    FirstShares(NamedGroup),
     /// [`ClientPolicy::issuers`] accepts issuers with P-256 keys, which this policy
     /// refuses.
     Issuers,
@@ -133,10 +133,12 @@ pub enum PolicySetting {
 impl PolicySetting {
     pub(crate) const fn why_not(self) -> &'static str {
         match self {
-            Self::Versions => "a TLS version is not in the profile of the policy",
-            Self::KeyExchangeGroups => "a key-exchange group is not in the profile of the policy",
-            Self::CipherSuites => "a cipher suite is not in the profile of the policy",
-            Self::FirstShares => "a first key share is for a group not shared by default",
+            Self::Versions(_) => "a TLS version is not in the profile of the policy",
+            Self::KeyExchangeGroups(_) => {
+                "a key-exchange group is not in the profile of the policy"
+            }
+            Self::CipherSuites(_) => "a cipher suite is not in the profile of the policy",
+            Self::FirstShares(_) => "a first key share is for a group not shared by default",
             Self::Issuers => "the policy refuses every P-256 issuer, and its issuer rule does not",
             Self::ExtendedMasterSecret => {
                 "the private profile requires Extended Master Secret, and it is switched off"
@@ -195,8 +197,8 @@ impl Requested {
 
     fn versions(&mut self, only: &[ProtocolVersion]) {
         let has = self.profile.versions().each();
-        if only.iter().any(|version| !has.contains(version)) {
-            self.beyond(PolicySetting::Versions);
+        if let Some(&bad) = only.iter().find(|&version| !has.contains(version)) {
+            self.beyond(PolicySetting::Versions(bad));
         }
         match self.versions.filter(|version| only.contains(&version)) {
             Some(left) => self.versions = left,
@@ -207,8 +209,8 @@ impl Requested {
     /// For what is named, which has to be in the profile.
     fn groups(&mut self, only: &[NamedGroup]) {
         let has = self.profile.groups();
-        if only.iter().any(|group| !has.contains(group)) {
-            self.beyond(PolicySetting::KeyExchangeGroups);
+        if let Some(&bad) = only.iter().find(|&group| !has.contains(group)) {
+            self.beyond(PolicySetting::KeyExchangeGroups(bad));
         }
         self.keep_groups(|group| only.contains(&group));
     }
@@ -222,8 +224,8 @@ impl Requested {
     }
 
     fn suites(&mut self, only: &[SupportedCipherSuite]) {
-        if only.iter().any(|&suite| !self.profile.has_suite(suite)) {
-            self.beyond(PolicySetting::CipherSuites);
+        if let Some(&bad) = only.iter().find(|&suite| !self.profile.has_suite(*suite)) {
+            self.beyond(PolicySetting::CipherSuites(bad));
         }
         let mut left = Vec::with_capacity(only.len().min(SupportedCipherSuite::ALL.len()));
         for suite in only {
@@ -253,8 +255,8 @@ impl Requested {
 
     fn first_shares(&mut self, only: &[NamedGroup]) {
         let has = self.profile.groups();
-        if only.iter().any(|group| !has.contains(group)) {
-            self.beyond(PolicySetting::FirstShares);
+        if let Some(&bad) = only.iter().find(|&group| !has.contains(group)) {
+            self.beyond(PolicySetting::FirstShares(bad));
         }
         let before = self.first_shares.as_deref().unwrap_or(has);
         let left = before.iter().filter(|group| only.contains(group));
@@ -280,11 +282,10 @@ impl Requested {
             return Ok(None);
         };
         let by_default = groups::first_shares(&self.groups);
-        if chosen.iter().all(|group| by_default.contains(group)) {
-            Ok(Some(chosen))
-        } else {
-            Err(ConfigError::NotInProfile(PolicySetting::FirstShares))
+        if let Some(&bad) = chosen.iter().find(|group| !by_default.contains(group)) {
+            return Err(ConfigError::NotInProfile(PolicySetting::FirstShares(bad)));
         }
+        Ok(Some(chosen))
     }
 
     /// Works out what this comes to with `identity`. `plan` is the role's part.

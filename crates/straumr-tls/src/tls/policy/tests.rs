@@ -518,16 +518,19 @@ fn the_first_fault_is_told() {
         // Not by its number: that is not a version this crate has.
         (
             public().versions(&[TLSv1_3, ProtocolVersion::Unknown(0x0304)]),
-            beyond(Versions),
+            beyond(Versions(ProtocolVersion::Unknown(0x0304))),
         ),
         (
             public().versions(&[ProtocolVersion::TLSv1_1]),
-            beyond(Versions),
+            beyond(Versions(ProtocolVersion::TLSv1_1)),
         ),
-        (private().versions(&[TLSv1_3, TLSv1_2]), beyond(Versions)),
         (
-            private().key_exchange_groups(&[Secp384r1MlKem1024, Secp384r1]),
-            beyond(KeyExchangeGroups),
+            private().versions(&[TLSv1_3, TLSv1_2]),
+            beyond(Versions(TLSv1_2)),
+        ),
+        (
+            private().key_exchange_groups(&[Secp384r1MlKem1024, Secp384r1, X25519]),
+            beyond(KeyExchangeGroups(Secp384r1)),
         ),
         (
             public()
@@ -539,7 +542,7 @@ fn the_first_fault_is_told() {
             public().versions(&[TLSv1_2]).hybrid_only(),
             ConfigError::NoUsableGroups,
         ),
-        (private().cipher_suites(old), beyond(CipherSuites)),
+        (private().cipher_suites(old), beyond(CipherSuites(old[0]))),
         (
             public().tls13_only().cipher_suites(old),
             ConfigError::NoUsableCipherSuites,
@@ -551,11 +554,11 @@ fn the_first_fault_is_told() {
         // The profile never shares it, whatever is taken away after.
         (
             private().first_shares(&[Secp384r1]).first_shares(&[]),
-            beyond(FirstShares),
+            beyond(FirstShares(Secp384r1)),
         ),
         (
             private().cipher_suites(old).versions(&[]),
-            beyond(CipherSuites),
+            beyond(CipherSuites(old[0])),
         ),
         (
             private().versions(&[]).cipher_suites(old),
@@ -569,7 +572,7 @@ fn the_first_fault_is_told() {
 /// The shares are judged once, by the groups that are left in the end.
 #[test]
 fn first_shares_are_some_of_those_by_default() {
-    let refused = || Err(beyond(PolicySetting::FirstShares));
+    let refused = || Err(beyond(PolicySetting::FirstShares(X25519)));
     let public = || ClientPolicy::public().tls13_only();
     for (policy, expected) in [
         (
@@ -598,7 +601,10 @@ fn first_shares_are_some_of_those_by_default() {
                 .first_shares(&[X25519]),
             refused(),
         ),
-        (public().first_shares(&[Secp384r1]).hybrid_only(), refused()),
+        (
+            public().first_shares(&[Secp384r1]).hybrid_only(),
+            Err(beyond(PolicySetting::FirstShares(Secp384r1))),
+        ),
         (
             public()
                 .first_shares(&[Secp384r1])

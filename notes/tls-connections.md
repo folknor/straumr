@@ -41,12 +41,6 @@ Compile one engine trust enum with roots in the built-in case, a mandatory deleg
 
 Carry a compiled server verification plan with three variants through `opts.rs` into `conn/peer.rs::server_verdict`. Built-in owns an anchored store and name rule, delegated owns a mandatory verifier and name rule, explicitly unchecked permits an absent name. Keep an additional check only on variants allowing one. Derive the public built-in policy, OCSP request rule, required name, callback blocking hint and evidence of built-in checks from that plan. Preserve the distinction between explicitly exempt names and dangerous trust with no exemption. A subsequent `verify_server_with` cares about it.
 
-## HND-006 - A refused list of versions, groups or suites does not say which entry failed
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`Requested::versions`, `groups`, `suites` and `first_shares` discard which entry failed via `any`. `NotInProfile` names the setting alone. Retain the first offending code or index, keeping the existing first-fault rule. Test with a valid prefix and two different bad entries. For `AlgorithmId::from_str` and `SignaturePolicy::try_permit` the only answer to a misspelling is the X.509 error `UnsupportedAlgorithm`. Give configuration parsing its own error with the expected vocabulary from `AlgorithmId::ALL`, leaving the caller to identify the input field. Test that every registered name parses and that an unknown name is never echoed.
-
 ## HND-007 - Why an identity fits no version is not told
 
 *Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*

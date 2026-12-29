@@ -65,6 +65,25 @@ impl Kind {
     }
 }
 
+/// A configuration spelling outside [`AlgorithmId::ALL`]. No input is retained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownAlgorithm;
+
+impl core::fmt::Display for UnknownAlgorithm {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("unknown signature algorithm, expected one of ")?;
+        for (index, id) in AlgorithmId::ALL.iter().enumerate() {
+            if index != 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str(id.as_str())?;
+        }
+        Ok(())
+    }
+}
+
+impl core::error::Error for UnknownAlgorithm {}
+
 macro_rules! registry {
     ($($entry:ident = $name:literal, $kind:ident($($what:tt)+);)+) => {
         /// Closed identity of a supported signature algorithm.
@@ -99,9 +118,9 @@ macro_rules! registry {
 
         #[deny(unreachable_patterns)]
         impl core::str::FromStr for AlgorithmId {
-            type Err = Error;
+            type Err = UnknownAlgorithm;
             fn from_str(name: &str) -> Result<Self, Self::Err> {
-                match name { $($name => Ok(Self::$entry),)+ _ => Err(Error::UnsupportedAlgorithm) }
+                match name { $($name => Ok(Self::$entry),)+ _ => Err(UnknownAlgorithm) }
             }
         }
     }

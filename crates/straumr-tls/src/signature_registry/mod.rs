@@ -43,7 +43,7 @@ mod mldsa;
 mod resolve;
 mod rsa;
 mod scheme;
-pub use algorithm::AlgorithmId;
+pub use algorithm::{AlgorithmId, UnknownAlgorithm};
 pub(crate) use algorithm::{Kind, Operation, RsaForm, ecdsa_oid, operation, operations, pkcs1_oid};
 pub use resolve::{resolve, verify};
 pub use scheme::find_by_tls_scheme;
@@ -349,7 +349,7 @@ mod policy {
         }
 
         /// Parse a configuration name, rejecting unknown algorithms.
-        pub fn try_permit(self, id: &str) -> Result<Self, Error> {
+        pub fn try_permit(self, id: &str) -> Result<Self, super::UnknownAlgorithm> {
             Ok(self.permit(id.parse()?))
         }
 
@@ -768,20 +768,26 @@ mod tests {
 
     #[test]
     fn try_permit_rejects_unknown_id() {
+        let message = alloc::format!("{}", "marker-invalid".parse::<AlgorithmId>().unwrap_err());
+        assert!(!message.contains("marker-invalid"));
+        for &id in AlgorithmId::ALL {
+            assert_eq!(id.as_str().parse(), Ok(id));
+            assert!(message.contains(id.as_str()));
+        }
         let algo = AlgorithmId::EcdsaP384Sha384;
         assert!("ecdsa-secp384r1-typo".parse::<AlgorithmId>().is_err());
         assert!(matches!(
             SignaturePolicy::empty().try_permit("ecdsa-secp384r1-typo"),
-            Err(Error::UnsupportedAlgorithm)
+            Err(UnknownAlgorithm)
         ));
         assert!(matches!(
             SignaturePolicy::empty().try_permit(""),
-            Err(Error::UnsupportedAlgorithm)
+            Err(UnknownAlgorithm)
         ));
         // No algorithm here is Ed25519.
         assert!(matches!(
             SignaturePolicy::empty().try_permit("ed25519"),
-            Err(Error::UnsupportedAlgorithm)
+            Err(UnknownAlgorithm)
         ));
         assert!(find_by_oid(straumr_crypto::algorithm_oid::ID_ED25519).is_none());
         let policy = SignaturePolicy::empty()

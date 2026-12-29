@@ -1117,7 +1117,7 @@ fn the_exact_terms_of_each_server_profile() {
             );
             assert_eq!(
                 policy.versions(&[TLSv1_2]).offer().unwrap_err(),
-                ConfigError::NotInProfile(PolicySetting::Versions)
+                ConfigError::NotInProfile(PolicySetting::Versions(TLSv1_2))
             );
         }
     }
@@ -1147,32 +1147,32 @@ fn an_impossible_narrowing_builds_nothing() {
                 (
                     $policy::private_with(Exchange::X25519MlKem768, Auth::P384)
                         .versions(&[TLSv1_2]),
-                    beyond(PolicySetting::Versions),
+                    beyond(PolicySetting::Versions(TLSv1_2)),
                 ),
                 (
                     $policy::private_with(Exchange::X25519MlKem768, Auth::P384)
                         .key_exchange_groups(&[Secp384r1MlKem1024]),
-                    beyond(PolicySetting::KeyExchangeGroups),
+                    beyond(PolicySetting::KeyExchangeGroups(Secp384r1MlKem1024)),
                 ),
                 (
                     private().key_exchange_groups(&[X25519MlKem768]),
-                    beyond(PolicySetting::KeyExchangeGroups),
+                    beyond(PolicySetting::KeyExchangeGroups(X25519MlKem768)),
                 ),
                 (
                     public().key_exchange_groups(&[Secp384r1MlKem1024]),
-                    beyond(PolicySetting::KeyExchangeGroups),
+                    beyond(PolicySetting::KeyExchangeGroups(Secp384r1MlKem1024)),
                 ),
                 (
                     private().versions(&[TLSv1_3, TLSv1_2]),
-                    beyond(PolicySetting::Versions),
+                    beyond(PolicySetting::Versions(TLSv1_2)),
                 ),
                 (
                     private().key_exchange_groups(&[Secp384r1MlKem1024, Secp384r1]),
-                    beyond(PolicySetting::KeyExchangeGroups),
+                    beyond(PolicySetting::KeyExchangeGroups(Secp384r1)),
                 ),
                 (
                     private().cipher_suites(&[Suite::Aes128GcmSha256, old]),
-                    beyond(PolicySetting::CipherSuites),
+                    beyond(PolicySetting::CipherSuites(old)),
                 ),
                 (
                     private().issuers(IssuerPolicy::accept_p256()),
@@ -1235,7 +1235,7 @@ fn an_impossible_narrowing_builds_nothing() {
     // to offer, unless its groups say that there is none on P-256.
     let with_p256 = ServerPolicy::public().key_exchange_groups(&[Secp384r1, Secp256r1]);
     let refused = ServerConfig::builder(with_p256, own()).build().err();
-    assert_eq!(refused, beyond(PolicySetting::KeyExchangeGroups));
+    assert_eq!(refused, beyond(PolicySetting::KeyExchangeGroups(Secp256r1)));
     let stuck = ClientPolicy::public()
         .versions(&[TLSv1_2])
         .no_256_bit_authentication()
@@ -1260,7 +1260,7 @@ fn an_impossible_narrowing_builds_nothing() {
     ] {
         assert_eq!(build(policy.clone().first_shares(&[permitted])), None);
         let refused = build(policy.first_shares(&[permitted, group]));
-        assert_eq!(refused, beyond(PolicySetting::FirstShares));
+        assert_eq!(refused, beyond(PolicySetting::FirstShares(group)));
     }
 
     for (exchange, group) in EXCHANGES {
@@ -1290,18 +1290,18 @@ fn an_impossible_narrowing_builds_nothing() {
             };
             assert_eq!(
                 build(private.key_exchange_groups(&[other])),
-                beyond(PolicySetting::KeyExchangeGroups)
+                beyond(PolicySetting::KeyExchangeGroups(other))
             );
             let key = Party::new("own", kind);
             let s = ServerPolicy::private_with(exchange, auth);
             let check = |policy| ServerConfig::builder(policy, key.under(&key)).build().err();
             assert_eq!(
                 check(s.clone().key_exchange_groups(&[other])),
-                beyond(PolicySetting::KeyExchangeGroups)
+                beyond(PolicySetting::KeyExchangeGroups(other))
             );
             assert_eq!(
                 check(s.clone().versions(&[TLSv1_2])),
-                beyond(PolicySetting::Versions)
+                beyond(PolicySetting::Versions(TLSv1_2))
             );
             assert_eq!(
                 check(s.issuers(IssuerPolicy::accept_p256())),
