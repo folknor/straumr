@@ -90,6 +90,36 @@ mod error;
 mod event;
 mod fields;
 mod ordered;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Identity {
+    Excluded,
+    Idle,
+    Open,
+    Reset,
+    Forgotten,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct ClientId(u32);
+impl ClientId {
+    fn checked(stream: StreamId) -> Self {
+        assert!(stream.is_client_initiated());
+        Self(stream.value())
+    }
+    fn wire(self) -> StreamId {
+        StreamId::new(self.0).expect("client stream")
+    }
+    fn next(self) -> Option<Self> {
+        StreamId::new(self.0 + 2).map(Self::checked)
+    }
+}
+impl std::borrow::Borrow<u32> for ClientId {
+    fn borrow(&self) -> &u32 {
+        &self.0
+    }
+}
 mod outgoing;
 mod priority;
 mod response;
@@ -1376,7 +1406,7 @@ pub struct Connection<R: Role> {
     outbound: Vec<u8>,
     collecting: Option<Block>,
     limits: Limits,
-    streams: BTreeMap<u32, Stream<R::StreamState>>,
+    streams: BTreeMap<ClientId, Stream<R::StreamState>>,
     recent_resets: Ordered<Late, ResetOrder>,
     /// Each stream can be reset here only once, so even the last stream ID
     /// cannot exhaust this sequence.
@@ -1384,7 +1414,7 @@ pub struct Connection<R: Role> {
     /// Maximum number of recent resets to remember.
     late_cap: usize,
     /// The highest stream that had to make room for another one there.
-    forgotten: u32,
+    forgotten: Option<ClientId>,
     /// Server: the `DATA` that can still be on its way for streams beyond the
     /// final `GOAWAY`: what the connection window was when that went out.
     excluded_window: i64,
@@ -1392,7 +1422,7 @@ pub struct Connection<R: Role> {
     field_blocks: BlockId,
     /// Server: these streams still count towards the cap.
     closing: Ordered<(), OutputEnd>,
-    last_peer_stream: u32,
+    last_peer_stream: Option<ClientId>,
     peer: SettingValues,
     settings_unacked: u32,
     recv_window: i64,
@@ -1409,13 +1439,13 @@ pub struct Connection<R: Role> {
     check_writable: bool,
     /// The last stream reported for that. The check starts after it, so that
     /// one that fills the space each time cannot keep the others waiting.
-    last_writable: u32,
+    last_writable: Option<ClientId>,
     error: Option<ConnError>,
     /// `PRIORITY_UPDATE`s for streams not yet opened (at most the stream
     /// cap of them).
     pending_priority: BTreeMap<u32, PriorityParams>,
     /// The client's next stream identifier (odd, from 1).
-    next_stream: u32,
+    next_stream: Option<ClientId>,
     /// The estimate behind the adaptive window, from the first `DATA` whose time
     /// is known.
     bdp: Option<bdp::Bdp>,
@@ -1543,11 +1573,11 @@ impl<R: Role> Connection<R> {
             late_cap: (config.max_concurrent_streams as usize)
                 .saturating_mul(tuning::LATE_PER_STREAM)
                 .max(tuning::LEAST_LATE),
-            forgotten: 0,
+            forgotten: None,
             excluded_window: 0,
             field_blocks: BlockId(0),
             closing: Ordered::new(),
-            last_peer_stream: 0,
+            last_peer_stream: None,
             peer: SettingValues::default(),
             settings_unacked: 0,
             recv_window: i64::from(frame::INITIAL_WINDOW_SIZE),
@@ -1558,10 +1588,10 @@ impl<R: Role> Connection<R> {
             probes: Probes::default(),
             events: VecDeque::new(),
             check_writable: false,
-            last_writable: 0,
+            last_writable: None,
             error: None,
             pending_priority: BTreeMap::new(),
-            next_stream: 1,
+            next_stream: Some(ClientId(1)),
             bdp: None,
             windows: Windows {
                 stream_window: config.stream_window,
@@ -1760,8 +1790,9 @@ impl<R: Role> Connection<R> {
         if !self.check_writable {
             return None;
         }
-        let ready = |(&id, s): (&u32, &mut Stream<R::StreamState>)| s.take_writable().then_some(id);
-        let last = self.last_writable;
+        let ready =
+            |(&id, s): (&ClientId, &mut Stream<R::StreamState>)| s.take_writable().then_some(id);
+        let last = self.last_writable.map_or(0, |id| id.0);
         let mut next = None;
         if self.can_write_data() {
             next = self
@@ -1774,8 +1805,8 @@ impl<R: Role> Connection<R> {
         }
         // Each stream reported stops waiting, so the check comes to an end.
         self.check_writable = next.is_some();
-        self.last_writable = next.unwrap_or(last);
-        next.map(StreamId::masked)
+        self.last_writable = next.or(self.last_writable);
+        next.map(ClientId::wire)
     }
 
     /// Lets go of every buffer that holds nothing and has room for more than
@@ -2048,10 +2079,10 @@ impl<R: Role> Connection<R> {
             // later one takes them back (RFC 9113 section 6.8).
             let last = match self.state {
                 State::Draining { last: Some(last) } => last,
-                _ => self.last_peer_stream,
+                _ => self.last_peer_stream.map_or(0, |id| id.0),
             };
             self.write_frame(&Frame::GoAway {
-                last_stream: StreamId::masked(last),
+                last_stream: StreamId::new(last).expect("valid stream ID"),
                 code: error.code(),
                 debug: debug
                     .as_bytes()
@@ -2113,11 +2144,15 @@ impl<R: Role> Connection<R> {
     /// Takes no stream after those there are, for good, and tells the peer which
     /// was the last. Only once.
     fn cut_off(&mut self, debug: &str) {
-        let last = if R::CLIENT { 0 } else { self.last_peer_stream };
+        let last = if R::CLIENT {
+            0
+        } else {
+            self.last_peer_stream.map_or(0, |id| id.0)
+        };
         self.excluded_window = self.recv_window;
         self.state = State::Draining { last: Some(last) };
         self.write_frame(&Frame::GoAway {
-            last_stream: StreamId::masked(last),
+            last_stream: StreamId::new(last).expect("valid stream ID"),
             code: ErrorCode::NO_ERROR,
             debug: debug.as_bytes(),
         });
@@ -2151,16 +2186,27 @@ impl<R: Role> Connection<R> {
             && matches!(self.state, State::Draining { last: Some(last) } if stream.value() > last)
     }
 
-    /// Whether `id` names a stream that was never opened. Only a server could
-    /// open an even one, by a push, and here none does: the client refuses
-    /// it, and this server never pushes.
-    fn is_idle(&self, id: u32) -> bool {
-        id.is_multiple_of(2)
+    fn identity(&self, stream: StreamId) -> Identity {
+        let id = stream.value();
+        if self.excluded(stream) {
+            Identity::Excluded
+        } else if !stream.is_client_initiated()
             || if R::CLIENT {
-                id >= self.next_stream
+                self.next_stream.is_some_and(|next| id >= next.0)
             } else {
-                id > self.last_peer_stream
+                self.last_peer_stream.is_none_or(|last| id > last.0)
             }
+        {
+            Identity::Idle
+        } else if self.streams.contains_key(&id) {
+            Identity::Open
+        } else if self.recently_reset(id) {
+            Identity::Reset
+        } else if R::CLIENT && self.forgotten.is_some_and(|last| id <= last.0) {
+            Identity::Forgotten
+        } else {
+            Identity::Closed
+        }
     }
 
     fn write_frame(&mut self, f: &Frame<'_>) {
@@ -2232,17 +2278,12 @@ impl<R: Role> Connection<R> {
         if self.recent_resets.len() >= self.late_cap
             && let Some(id) = self.recent_resets.pop_through(ResetOrder(u64::MAX))
         {
-            self.forgotten = self.forgotten.max(id);
+            self.forgotten = self.forgotten.max(Some(ClientId::checked(
+                StreamId::new(id).expect("reset stream"),
+            )));
         }
         self.reset_order.0 += 1;
         self.recent_resets.insert(late.id, self.reset_order, late);
-    }
-
-    /// Client: whether this side may have reset stream `id`, which is closed,
-    /// and forgotten that. It can open and give up any number of streams while
-    /// the server's frames for them are on their way.
-    fn maybe_forgotten(&self, id: u32) -> bool {
-        R::CLIENT && id <= self.forgotten
     }
 
     fn recently_reset(&self, id: u32) -> bool {
@@ -2253,7 +2294,8 @@ impl<R: Role> Connection<R> {
     /// that this side gave the stream up is not its fault, and a large window
     /// can hold more frames of it than there is credit for.
     fn late_data(&mut self, stream: StreamId, flow: i64, end: bool) -> Result<Paid, Fail> {
-        if self.excluded(stream) {
+        let identity = self.identity(stream);
+        if identity == Identity::Excluded {
             if flow > 0 && flow <= self.excluded_window {
                 self.excluded_window -= flow;
                 return Ok(Paid::by(Bound::Window));
@@ -2274,13 +2316,13 @@ impl<R: Role> Connection<R> {
             };
             return Ok(Paid::by(bound));
         }
-        if self.is_idle(id) {
+        if identity == Identity::Idle {
             return Err(ConnErrorKind::Protocol(Violation::IdleStream {
                 kind: frame::FrameType::DATA,
                 stream,
             }));
         }
-        if self.maybe_forgotten(id) {
+        if identity == Identity::Forgotten {
             return self.ledger.control();
         }
         Err(ConnErrorKind::StreamClosed { stream })
@@ -2439,8 +2481,9 @@ impl<R: Role> Connection<R> {
         stream: StreamId,
         error: FrameError,
     ) -> Handled {
-        if !self.excluded(stream) {
-            if self.is_idle(stream.value()) {
+        let identity = self.identity(stream);
+        if identity != Identity::Excluded {
+            if identity == Identity::Idle {
                 // PRIORITY can name an idle stream, but RST_STREAM must
                 // not (RFC 9113 section 6.4), so a bad one cannot be
                 // answered on its stream.
@@ -2450,7 +2493,7 @@ impl<R: Role> Connection<R> {
                     ConnErrorKind::Frame(error)
                 });
             }
-            if self.streams.contains_key(&stream.value()) {
+            if identity == Identity::Open {
                 return self.reset_for_peer(stream, StreamError::Frame(error), false);
             }
         }
@@ -2605,10 +2648,11 @@ impl<R: Role> Connection<R> {
                 Ok((Step::Nothing, self.ledger.control()?))
             }
             Frame::RstStream { stream, code } => {
-                if self.excluded(stream) {
+                let identity = self.identity(stream);
+                if identity == Identity::Excluded {
                     return Ok((Step::Nothing, self.ledger.control()?));
                 }
-                if self.is_idle(stream.value()) {
+                if identity == Identity::Idle {
                     return Err(ConnErrorKind::Protocol(Violation::IdleStream {
                         kind: frame::FrameType::RST_STREAM,
                         stream,
@@ -2754,7 +2798,7 @@ impl<R: Role> Connection<R> {
                 };
                 self.peer_goaway = Some(PeerGoAway { code, last_stream });
                 if R::CLIENT {
-                    let left_out: Vec<u32> = self
+                    let left_out: Vec<ClientId> = self
                         .streams
                         .range(last_stream.value().saturating_add(1)..)
                         .map(|(id, _)| *id)
@@ -2762,10 +2806,10 @@ impl<R: Role> Connection<R> {
                     for id in left_out {
                         if let Some(s) = self.streams.remove(&id) {
                             // A server that had begun to answer it may go on.
-                            self.remember(StreamId::masked(id), &s);
+                            self.remember(id.wire(), &s);
                             self.release_connection(s.credit.retire());
                             self.events.push_back(Queued::Reset {
-                                stream: StreamId::masked(id),
+                                stream: id.wire(),
                                 outcome: Self::peer_outcome(
                                     &s,
                                     ResetCause::GoAway { code, last_stream },
@@ -2787,11 +2831,12 @@ impl<R: Role> Connection<R> {
                     self.check_writable = true;
                     return Ok((Step::Nothing, paid));
                 }
-                if self.excluded(stream) {
+                let identity = self.identity(stream);
+                if identity == Identity::Excluded {
                     // This side never sent anything there.
                     return Ok((Step::Nothing, self.ledger.control()?));
                 }
-                if self.is_idle(stream.value()) {
+                if identity == Identity::Idle {
                     return Err(ConnErrorKind::Protocol(Violation::IdleStream {
                         kind: frame::FrameType::WINDOW_UPDATE,
                         stream,
@@ -2833,7 +2878,8 @@ impl<R: Role> Connection<R> {
         self.decoder
             .decode(&self.block, &mut self.list)
             .map_err(ConnErrorKind::Hpack)?;
-        if self.excluded(stream) {
+        let identity = self.identity(stream);
+        if identity == Identity::Excluded {
             return Ok((Step::Nothing, self.ledger.control()?));
         }
         // RFC 9113 section 8.5 forbids HEADERS on a connected stream.

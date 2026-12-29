@@ -702,7 +702,7 @@ impl Drop for Conn<'_> {
 }
 
 fn id(stream: u32) -> StreamId {
-    StreamId::masked(stream)
+    StreamId::new(stream).expect("valid stream ID")
 }
 
 impl<'a> Conn<'a> {

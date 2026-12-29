@@ -16,7 +16,7 @@ fn passes(conn: &mut ServerConn, wire: &[u8]) -> (u32, ConnErrorKind) {
 }
 
 fn update(stream: u32, increment: u32) -> Vec<u8> {
-    let stream = StreamId::masked(stream);
+    let stream = StreamId::new(stream).expect("valid stream ID");
     Client::bare()
         .frame(&Frame::WindowUpdate { stream, increment })
         .take()
@@ -700,7 +700,7 @@ fn a_refused_goaway_is_not_the_latest() {
     let goaway = |last, code| {
         Client::bare()
             .frame(&Frame::GoAway {
-                last_stream: StreamId::masked(last),
+                last_stream: StreamId::new(last).expect("valid stream ID"),
                 code,
                 debug: b"",
             })

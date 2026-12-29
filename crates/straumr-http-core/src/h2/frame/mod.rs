@@ -180,7 +180,7 @@ impl StreamId {
     /// The low 31 bits of `value`, the reserved bit dropped as RFC 9113
     /// says a receiver must.
     #[must_use]
-    pub const fn masked(value: u32) -> Self {
+    const fn masked(value: u32) -> Self {
         Self(value & Self::MAX.0)
     }
 

@@ -268,7 +268,8 @@ impl Connection<Server> {
             }));
         }
         let paid = self.ledger.control()?;
-        if self.excluded(prioritized) {
+        let identity = self.identity(prioritized);
+        if identity == Identity::Excluded {
             return Ok((Step::Nothing, paid));
         }
         let Some(priority) = PriorityParams::try_parse(field) else {
@@ -279,7 +280,7 @@ impl Connection<Server> {
             s.role.priority = priority;
             self.events
                 .push_back(Queued::Priority(prioritized, priority));
-        } else if id > self.last_peer_stream
+        } else if identity == Identity::Idle
             && (self.pending_priority.len() < self.config.max_concurrent_streams as usize
                 || self.pending_priority.contains_key(&id))
         {
@@ -315,13 +316,14 @@ impl Connection<Server> {
         if !stream.is_client_initiated() {
             return Err(ConnErrorKind::Protocol(Violation::BadStreamId { stream }));
         }
-        if id <= self.last_peer_stream {
-            if self.recently_reset(id) {
+        let identity = self.identity(stream);
+        if identity != Identity::Idle {
+            if identity == Identity::Reset {
                 return Ok((Step::Nothing, self.late_section(stream, end_stream)?));
             }
             return Err(ConnErrorKind::StreamClosed { stream });
         }
-        self.last_peer_stream = id;
+        self.last_peer_stream = Some(ClientId::checked(stream));
         let pending = self.pending_priority.remove(&id);
         if self
             .pending_priority
@@ -381,7 +383,7 @@ impl Connection<Server> {
         };
         s.role.priority = pending.unwrap_or_else(|| self.field_priority());
         let priority = s.role.priority;
-        let _ = self.streams.insert(id, s);
+        let _ = self.streams.insert(ClientId::checked(stream), s);
         let step = Step::Request {
             stream,
             request,

@@ -40,13 +40,14 @@ impl Connection<Client> {
     fn response_block(&mut self, stream: StreamId, end_stream: bool) -> Handled {
         let id = stream.value();
         let Some(s) = self.streams.get_mut(&id) else {
-            if self.is_idle(id) {
+            let identity = self.identity(stream);
+            if identity == Identity::Idle {
                 return Err(ConnErrorKind::Protocol(Violation::IdleStream {
                     kind: frame::FrameType::HEADERS,
                     stream,
                 }));
             }
-            if self.recently_reset(id) || self.maybe_forgotten(id) {
+            if matches!(identity, Identity::Reset | Identity::Forgotten) {
                 return Ok((Step::Nothing, self.late_section(stream, end_stream)?));
             }
             return Err(ConnErrorKind::StreamClosed { stream });
@@ -143,7 +144,10 @@ impl Connection<Client> {
             State::Closed => Err(SendError::Closed),
             State::Draining { .. } => Err(SendError::GoingAway),
             _ if self.peer_goaway.is_some() => Err(SendError::GoingAway),
-            _ => StreamId::new(self.next_stream).ok_or(SendError::GoingAway),
+            _ => self
+                .next_stream
+                .map(ClientId::wire)
+                .ok_or(SendError::GoingAway),
         }
     }
 
@@ -176,13 +180,13 @@ impl Connection<Client> {
         }
         let (section, request_length) = Section::request(request, end_stream)?;
         let end_stream = self.write_section(stream, section)?;
-        self.next_stream = self.next_stream.saturating_add(2);
+        self.next_stream = ClientId::checked(stream).next();
         let mut s = self.opening_stream(ClientStream::default(), end_stream);
         s.method = Kind::from(&request.method);
         if !end_stream {
             s.send = Half::request(s.method, request_length);
         }
-        let _ = self.streams.insert(stream.value(), s);
+        let _ = self.streams.insert(ClientId::checked(stream), s);
         // It pays for the control frames that come of it, even if it is given up
         // before the server answers.
         let _paid = self.ledger.work();

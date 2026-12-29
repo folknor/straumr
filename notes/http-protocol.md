@@ -101,12 +101,6 @@ Return a complete section or an oversized summary. Today HeaderList::iter and ge
 
 # Streams and connections of HTTP/2
 
-## MSG-064 - What a frame may do on a stream is worked out in different orders
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-`Connection::is_idle` does its own parity test, `StreamId::is_client_initiated` supplies parity to request_block and update_priority, and those two compare against last_peer_stream independently. response_block, request_block, late_data, stream_error and the RstStream and WindowUpdate arms combine idle, excluded, recently reset, possibly forgotten, closed and open in different orders. They generally agree on identity. Their actions legitimately vary by frame and role, including client-only forgotten IDs. Put identity classification in a stream index and give each frame an exhaustive match on that result. Preserve decoding of complete field blocks before exclusion so the HPACK table stays synchronized.
-
 ## MSG-066 - Stream numbers use zero and out-of-range values as marks
 
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*

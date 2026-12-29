@@ -966,7 +966,7 @@ fn test_stream_identifier_rules() {
                 let _ = c.get(2, "/");
             },
             ConnErrorKind::Protocol(Violation::BadStreamId {
-                stream: StreamId::masked(2),
+                stream: StreamId::new(2).expect("valid stream ID"),
             }),
         ),
         (
@@ -974,7 +974,7 @@ fn test_stream_identifier_rules() {
                 let _ = c.get(5, "/").get(3, "/");
             },
             ConnErrorKind::StreamClosed {
-                stream: StreamId::masked(3),
+                stream: StreamId::new(3).expect("valid stream ID"),
             },
         ),
         (
@@ -983,7 +983,7 @@ fn test_stream_identifier_rules() {
             },
             ConnErrorKind::Protocol(Violation::IdleStream {
                 kind: frame::FrameType::DATA,
-                stream: StreamId::masked(1),
+                stream: StreamId::new(1).expect("valid stream ID"),
             }),
         ),
         (
@@ -995,7 +995,7 @@ fn test_stream_identifier_rules() {
             },
             ConnErrorKind::Protocol(Violation::IdleStream {
                 kind: frame::FrameType::RST_STREAM,
-                stream: StreamId::masked(9),
+                stream: StreamId::new(9).expect("valid stream ID"),
             }),
         ),
     ];

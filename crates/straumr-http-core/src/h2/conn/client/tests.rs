@@ -707,7 +707,7 @@ fn test_goaway_refuses_unprocessed_streams() {
 fn goaway(last: u32, code: ErrorCode) -> Vec<u8> {
     let mut wire = vec![];
     let frame = Frame::GoAway {
-        last_stream: StreamId::masked(last),
+        last_stream: StreamId::new(last).expect("valid stream ID"),
         code,
         debug: b"",
     };
@@ -851,7 +851,7 @@ fn test_client_shutdown() {
 fn test_the_last_stream_identifier_is_used_and_then_no_other() {
     let mut c = ClientConn::new(Config::new());
     assert!(c.can_open(), "before the peer's settings");
-    c.next_stream = StreamId::MAX.value();
+    c.next_stream = Some(ClientId::checked(StreamId::MAX));
     assert!(c.can_open());
     assert_eq!(c.send_request(&get("/last"), true), Ok(StreamId::MAX));
     assert!(!c.can_open());

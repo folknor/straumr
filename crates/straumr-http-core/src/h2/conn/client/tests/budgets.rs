@@ -264,7 +264,7 @@ fn eviction_follows_reset_order_and_keeps_the_highest_forgotten_id() {
         c.reset(stream, ErrorCode::CANCEL);
     }
     assert_eq!(c.recent_resets.len(), 600);
-    assert_eq!(c.forgotten, 599);
+    assert_eq!(c.forgotten, Some(ClientId(599)));
     assert!(!c.recently_reset(599));
     assert!(!c.recently_reset(597));
     assert!(c.recently_reset(595));
