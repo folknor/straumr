@@ -19,7 +19,7 @@ pub struct Time {
 impl Time {
     /// Unix timestamp of 9999-12-31 23:59:59 UTC.
     #[cfg(any(test, feature = "system-trust"))]
-    pub(crate) const LAST_UTC_SECOND: u64 = 253_402_300_799;
+    pub(crate) const LAST_UTC_SECOND: u64 = calendar::LAST_FOUR_DIGIT_SECOND;
 
     /// A known UTC calendar date.
     ///
@@ -58,7 +58,7 @@ impl Time {
         if hour > 23 || minute > 59 || second > 59 {
             return Err(TimeRule::TimeOfDay);
         }
-        let seconds = i128::from(days) * 86400
+        let seconds = i128::from(days) * i128::from(calendar::SECONDS_PER_DAY)
             + i128::from(hour) * 3600
             + i128::from(minute) * 60
             + i128::from(second);
@@ -74,10 +74,19 @@ impl Time {
     }
 
     fn calendar(self) -> (i64, u8, u8, i128) {
-        let days =
-            i64::try_from(self.seconds.div_euclid(86400)).expect("days of a clock reading fit i64");
+        let days = i64::try_from(
+            self.seconds
+                .div_euclid(i128::from(calendar::SECONDS_PER_DAY)),
+        )
+        .expect("days of a clock reading fit i64");
         let (year, month, day) = calendar::date(days);
-        (year, month, day, self.seconds.rem_euclid(86400))
+        (
+            year,
+            month,
+            day,
+            self.seconds
+                .rem_euclid(i128::from(calendar::SECONDS_PER_DAY)),
+        )
     }
 
     /// Unsigned Unix seconds, or None for a date before 1970.

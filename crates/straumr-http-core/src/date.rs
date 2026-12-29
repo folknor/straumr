@@ -53,11 +53,14 @@ fn decimal(value: &[u8]) -> Option<i64> {
 
 impl HttpDate {
     /// The last second IMF-fixdate can show, 9999-12-31T23:59:59Z.
-    pub const MAX_SECONDS: u64 = 253_402_300_799;
+    pub const MAX_SECONDS: u64 = calendar::LAST_FOUR_DIGIT_SECOND;
 
     /// Parses IMF-fixdate, RFC 850 or asctime into seconds after the Unix epoch.
     /// RFC 850 years resolve to the latest matching year in which the date is at most
     /// 50 years ahead of `now` (Unix seconds), to the second, per RFC 9110 section 5.6.7.
+    /// Parsing returns Unix time, which may exceed [Self::MAX_SECONDS] when a
+    /// leap second rolls into the next year or a two-digit year resolves past
+    /// 9999. Formatting clamps both cases to the last printable second.
     /// Without the time now, such a year says no century, and the value is no date.
     #[must_use]
     pub fn parse_unix_seconds(value: &str, now: impl Into<Option<u64>>) -> Option<u64> {
@@ -176,11 +179,15 @@ impl HttpDate {
         let month = u8::try_from(month_index + 1).ok()?;
         let second_of_day = hour * 3600 + minute * 60 + second;
         if let Some(now) = clock {
-            let (this_year, this_month, today) = calendar::date(now / 86400);
+            let (this_year, this_month, today) =
+                calendar::date(now / (calendar::SECONDS_PER_DAY as i64));
             let latest = this_year + 50;
             year = latest - (latest - year).rem_euclid(100);
             // Later in that very year than it is now is more than 50 years ahead.
-            if year == latest && (month, day, second_of_day) > (this_month, today, now % 86400) {
+            if year == latest
+                && (month, day, second_of_day)
+                    > (this_month, today, now % (calendar::SECONDS_PER_DAY as i64))
+            {
                 year -= 100;
             }
         }
@@ -194,7 +201,7 @@ impl HttpDate {
         if WEEKDAYS[usize::from(weekday_from_days(days) - 1)] != weekday {
             return None;
         }
-        u64::try_from(days * 86400 + second_of_day).ok()
+        u64::try_from(days * (calendar::SECONDS_PER_DAY as i64) + second_of_day).ok()
     }
 
     /// Formats `secs` seconds after the Unix epoch. Times after the year
@@ -217,8 +224,8 @@ impl HttpDate {
         };
         // At most 2,932,896 days after the clamp, so the cast is exact.
         #[expect(clippy::cast_possible_wrap, reason = "at most 2,932,896 days")]
-        let days = (secs / 86_400) as i64;
-        let rem = secs % 86_400;
+        let days = (secs / calendar::SECONDS_PER_DAY) as i64;
+        let rem = secs % calendar::SECONDS_PER_DAY;
         let (year, month, day) = calendar::date(days);
         let weekday = weekday_from_days(days);
         let mut out = *b"Thu, 01 Jan 1970 00:00:00 GMT";
@@ -383,6 +390,19 @@ mod tests {
     const MAX_SECONDS: u64 = HttpDate::MAX_SECONDS;
 
     #[test]
+    fn parsed_time_can_exceed_the_printable_year() {
+        for date in [
+            "Fri, 31 Dec 9999 23:59:60 GMT",
+            "Saturday, 01-Jan-00 00:00:00 GMT",
+        ] {
+            assert_eq!(
+                HttpDate::parse_unix_seconds(date, MAX_SECONDS),
+                Some(MAX_SECONDS + 1)
+            );
+        }
+    }
+
+    #[test]
     fn rolling_century() {
         let date = "Thursday, 01-Jan-70 00:00:00 GMT";
         assert_eq!(HttpDate::parse_unix_seconds(date, 1_577_836_799), Some(0));
@@ -493,6 +513,7 @@ mod tests {
             (951_782_400, "Tue, 29 Feb 2000 00:00:00 GMT"),
             (1_791_072_000, "Sun, 04 Oct 2026 00:00:00 GMT"),
             (4_107_542_400, "Mon, 01 Mar 2100 00:00:00 GMT"),
+            (MAX_SECONDS - 1, "Fri, 31 Dec 9999 23:59:58 GMT"),
             (MAX_SECONDS, "Fri, 31 Dec 9999 23:59:59 GMT"),
             (MAX_SECONDS + 1, "Fri, 31 Dec 9999 23:59:59 GMT"),
         ] {

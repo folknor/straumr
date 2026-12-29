@@ -2,6 +2,11 @@
 //! 1970-01-01. The arithmetic is Howard Hinnant's: a year begins in March, so that a leap day is
 //! the last day of one, and 400 years are always as long.
 
+/// Unix seconds in one calendar day.
+pub const SECONDS_PER_DAY: u64 = 86_400;
+/// Last Unix second with a four-digit Gregorian year.
+pub const LAST_FOUR_DIGIT_SECOND: u64 = 253_402_300_799;
+
 /// Days in 400 years.
 const ERA: i64 = 146_097;
 /// From the first of March of the year 0 to 1970-01-01.

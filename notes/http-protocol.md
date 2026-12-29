@@ -133,14 +133,6 @@ FrameHeader.len is a 24-bit length, max_frame_size is a negotiated ceiling with 
 
 `OriginHost::from_url` and `straumr-ws/src/url.rs` each reject a lone dot and a double final dot. The latter explicitly wants the same decision even without dialing. `OriginHost::tls_name` then strips a dot, while TLS `ident.rs::ReferenceName::parse` has its own root normalization. Put the web-host shape rule on HTTP core's parsed host view. Keep TLS identity normalization with ReferenceName. Preserve URL canonicalization, the `from_parts` host comparison, and the loopback policy's separate check of a physical pin. Those checks establish different facts.
 
-## MSG-013 - The last second that HTTP can write is written twice, and a leap second can go past it
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`date.rs::HttpDate::MAX_SECONDS` and `straumr-tls/src/x509/time.rs::Time::LAST_UTC_SECOND` both say 253402300799. Both crates use straumr-base's calendar. HTTP clamps formatting there and TLS has tests for the next year. Move the calendar endpoint or a const calculation to the shared calendar and keep each format's policy local. Test the preceding, last and following seconds against independent date strings. The day length also appears as 86400 and 86_400 in the two directions in date.rs. Share a calendar conversion constant where doing those calculations.
-
-There is a related asymmetry in HTTP alone. The parser maps a leap second at the end of a day to the next midnight. At the end of 9999 that is MAX_SECONDS + 1. The rolling two-digit year calculation also permits a year after 9999 when supplied a clock near the ceiling. Formatting clamps either value. Document the distinction between a parsed Unix time and a printable HTTP date, and test these boundaries with the already injected clock. Avoid silently changing the accepted date language.
-
 # Heads of HTTP/1.1
 
 ## MSG-014 - A response is parsed without knowing its request
