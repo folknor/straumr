@@ -70,6 +70,7 @@ pub use sftp::{SftpEnd, SftpPipeOp, SftpTimeout};
 #[doc(hidden)]
 pub use straumr_base::nothing_locked;
 pub use subject::EventSubject;
+pub use thread::ThreadRole;
 #[doc(hidden)]
 pub use thread::{NamedThread, ThreadHandle};
 pub use tls::{

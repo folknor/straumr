@@ -436,7 +436,7 @@ async fn on_a_thread<A: Send + 'static>(
         let outcome = catch_unwind(AssertUnwindSafe(work));
         promise.change(|slot| **slot = Some(outcome));
     });
-    NamedThread::new("lookup").spawn(body)?;
+    NamedThread::new(straumr_diagnostics::ThreadRole::Lookup).spawn(body)?;
     let mut watch = done.watch();
     let outcome = std::future::poll_fn(|cx| {
         match watch.look(cx, |slot| slot.take().map_or(Continue(()), Break)) {
@@ -833,7 +833,7 @@ mod tests {
             let error = refused.unwrap_err();
             assert!(error.raw_os_error().is_some(), "{error:?}");
             let refusal = straumr_diagnostics::Event::ThreadStartFailed {
-                name: "lookup",
+                role: straumr_diagnostics::ThreadRole::Lookup,
                 kind: error.kind(),
             };
             assert_eq!(events, [refusal]);

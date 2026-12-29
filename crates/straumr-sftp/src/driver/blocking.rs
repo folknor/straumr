@@ -48,11 +48,16 @@ use crate::types::{
     DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions,
 };
 
+use straumr_diagnostics::ThreadRole;
 // Names of a `NamedThread`. The sftp-idle bench counts the threads for stderr.
-const READ_THREAD: &str = "read";
-const WRITE_THREAD: &str = "write";
-const STDERR_THREAD: &str = "stderr";
-const INTERRUPT_THREAD: &str = "intr";
+#[cfg(test)]
+const READ_THREAD: &str = ThreadRole::Read.name();
+#[cfg(test)]
+const WRITE_THREAD: &str = ThreadRole::Write.name();
+#[cfg(test)]
+const STDERR_THREAD: &str = ThreadRole::Stderr.name();
+#[cfg(test)]
+const INTERRUPT_THREAD: &str = ThreadRole::Intr.name();
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Admission {
@@ -445,10 +450,10 @@ impl Pipes {
     ) -> Result<IoThreads<R, W>> {
         let (reader, writer) = (Arc::clone(&self.shared), Arc::clone(&self.shared));
         Ok((
-            worker(READ_THREAD, move |read: R| {
+            worker(ThreadRole::Read, move |read: R| {
                 reader.guarded(PipeOp::ReadOutput, || reader.read_loop(read))
             })?,
-            worker(WRITE_THREAD, move |(write, end): (W, _)| {
+            worker(ThreadRole::Write, move |(write, end): (W, _)| {
                 writer.guarded(PipeOp::WriteInput, || writer.write_loop(write, end));
             })?,
         ))
@@ -457,7 +462,9 @@ impl Pipes {
     /// Start the thread that collects standard error, and return where it expects that.
     fn start_collector(&self, tail: &Arc<KnownLock<ProcessFailure>>) -> Result<SyncSender<Stderr>> {
         let (shared, tail) = (Arc::clone(&self.shared), Arc::clone(tail));
-        worker(STDERR_THREAD, move |stderr| shared.collect(stderr, &tail))
+        worker(ThreadRole::Stderr, move |stderr| {
+            shared.collect(stderr, &tail)
+        })
     }
 
     /// Whether nothing more can come that anybody waits for.
@@ -743,11 +750,11 @@ fn begin(options: &SessionOptions) -> (Arc<dyn Clock>, Deadline) {
 /// Start a thread that waits for what it works on. It ends without calling `body`
 /// if that never comes. A `body` that could not be started is dropped here.
 fn worker<T: Send + 'static>(
-    name: &'static str,
+    role: ThreadRole,
     body: impl FnOnce(T) + Send + 'static,
 ) -> Result<SyncSender<T>> {
     let (sender, receiver) = mpsc::sync_channel(1);
-    spawn(name, move || {
+    spawn(role, move || {
         if let Ok(given) = receiver.recv() {
             body(given);
         }
@@ -767,7 +774,8 @@ fn give<T>(worker: &SyncSender<T>, given: T) -> Result<()> {
     })
 }
 
-fn spawn(name: &'static str, body: impl FnOnce() + Send + 'static) -> Result<()> {
+fn spawn(role: ThreadRole, body: impl FnOnce() + Send + 'static) -> Result<()> {
+    let name = role.name();
     #[cfg(test)]
     let refused = faults::refuses(name);
     #[cfg(not(test))]
@@ -781,7 +789,7 @@ fn spawn(name: &'static str, body: impl FnOnce() + Send + 'static) -> Result<()>
         static WORKERS: straumr_diagnostics::process::Capacity =
             straumr_diagnostics::process::Capacity::new(1024);
         WORKERS.reserve().and_then(|place| {
-            straumr_diagnostics::NamedThread::new(name).spawn(move || {
+            straumr_diagnostics::NamedThread::new(role).spawn(move || {
                 let _place = place;
                 body()
             })
@@ -995,7 +1003,7 @@ impl Sftp {
         let (clock, deadline) = begin(&options);
         let mut pipes = Pipes::new(clock, next_id());
         if let Some(interrupt) = interrupt {
-            pipes.interrupt = Some(worker(INTERRUPT_THREAD, move |()| interrupt())?);
+            pipes.interrupt = Some(worker(ThreadRole::Intr, move |()| interrupt())?);
         }
         let (reader, writer) = pipes.start_io().inspect_err(|_| {
             // Before `read` and `write` go: dropping them can wait for the

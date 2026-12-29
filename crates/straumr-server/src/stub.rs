@@ -584,7 +584,8 @@ impl Stub {
             first_unmatched: None,
         }));
         let tracker = std::sync::Arc::<_>::clone(&counts);
-        let worker = straumr_diagnostics::NamedThread::new("stub").spawn(move || {
+        let worker = straumr_diagnostics::NamedThread::new(straumr_diagnostics::ThreadRole::Stub)
+            .spawn(move || {
             listener
                 .serve(move |slot, origin| {
                     let driver =
@@ -783,14 +784,16 @@ impl Stub {
         // changes and the final result fit even if nobody waits yet.
         let (give, take) = mpsc::sync_channel::<Shutdown>(1);
         let (send, receive) = mpsc::sync_channel(3);
-        match straumr_diagnostics::NamedThread::new("verify").spawn(move || {
-            if let Ok(job) = take.recv() {
-                let done = job.run(|phase| {
-                    drop(send.send(Progress::Waiting(phase)));
-                });
-                drop(send.send(Progress::Done(done)));
-            }
-        }) {
+        match straumr_diagnostics::NamedThread::new(straumr_diagnostics::ThreadRole::Verify).spawn(
+            move || {
+                if let Ok(job) = take.recv() {
+                    let done = job.run(|phase| {
+                        drop(send.send(Progress::Waiting(phase)));
+                    });
+                    drop(send.send(Progress::Done(done)));
+                }
+            },
+        ) {
             Ok(_) => {
                 give.send(job).unwrap();
                 owner.progress = Some(receive);

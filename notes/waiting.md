@@ -220,18 +220,6 @@ Bundle state and signal in a waitable object with a mutation API that releases t
 
 # Threads and processes
 
-## WAIT-048 - Threads are named by any text
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Thread refusal discards available identity.** D/thread.rs appends the ID for the OS builder but `refusal` passes only the short name and kind. HTTP session/home.rs supplies the ID. Make thread roles a closed set with typed optional subject and use the same descriptor for the OS name and failure. Test a numbered refusal, including `subject()`. A bare ID should not imply a connection for every role.
-
-**Thread names are conventions.** D/thread.rs checks the seven-byte role budget only with debug assertions and accepts arbitrary static strings, including interior NUL, which can panic at spawn. Linux visibility is the chosen budget and numbered suffixes may be truncated. The thread-start-owner lint controls the builder, not uniqueness of role names. Use a closed role registry with compile-time checks for distinct visible names, prefix length and NUL. Keep full IDs in events. Test refusal through an injected builder as well as the existing Linux 64-bit oversized-stack test, which assumes the host refuses that size.
-
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-NamedThread accepts any static string, checks its length only in debug, and drops its optional ID from ThreadStartFailed. Use a closed ThreadRole with a const-checked short spelling, unique within the family, and a typed instance when relevant. http/src/session/home.rs already supplies the connection number. Carry the role in a start error with its io::Error so the caller and event can use the same identity. Keep reporting deferred for starts under the process locks.
-
 ## WAIT-049 - Packaging the process and thread services
 
 Lifecycle tests now run without observer support and the disabled sink avoids collecting events. The remaining decision is whether to publish another crate for thread and process supervision or keep one diagnostics package with an optional process feature. The family currently publishes diagnostics as the owner of both.

@@ -574,8 +574,7 @@ events! {
     /// The system refused a thread. What needed it fails or goes on without, which its
     /// own error or event says.
     ThreadStartFailed {
-        /// The name of the thread, without the `straumr-` that all of them begin with.
-        name: &'static str,
+        role: ThreadRole,
         kind: std::io::ErrorKind,
     },
     /// So many of the compiled-in roots cannot be used and are not trusted.

@@ -249,9 +249,11 @@ impl Threads {
         // One idle notice and one guaranteed slot for the unique reservation.
         let (tx, rx) = mpsc::sync_channel(2);
         let pool = Arc::downgrade(&self.0);
-        straumr_diagnostics::NamedThread::new("worker").spawn(move || {
-            Self::work(&pool, id, &rx);
-        })?;
+        straumr_diagnostics::NamedThread::new(straumr_diagnostics::ThreadRole::Worker).spawn(
+            move || {
+                Self::work(&pool, id, &rx);
+            },
+        )?;
         Ok(Worker {
             id,
             tx,

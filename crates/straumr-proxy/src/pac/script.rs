@@ -389,7 +389,7 @@ fn start(text: Arc<str>, budget: &Cutoff, runtime: Runtime) -> Result<Sender<Que
     let (tx, rx) = mpsc::channel();
     let (ready_tx, ready) = async_channel::bounded(1);
     let worker_budget = budget.clone();
-    let started = straumr_diagnostics::NamedThread::new("pac")
+    let started = straumr_diagnostics::NamedThread::new(straumr_diagnostics::ThreadRole::Pac)
         .with_stack_size(limits::SCRIPT_STACK)
         .spawn(move || {
             let _slot = slot;

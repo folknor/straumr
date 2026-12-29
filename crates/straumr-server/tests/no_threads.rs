@@ -28,7 +28,10 @@ static ASKED: Mutex<Option<ServerStats>> = Mutex::new(None);
 
 fn observe(event: Event) {
     let what = match event {
-        Event::ThreadStartFailed { name: "worker", .. } => "thread",
+        Event::ThreadStartFailed {
+            role: straumr_diagnostics::ThreadRole::Worker,
+            ..
+        } => "thread",
         Event::ServerFailed {
             phase: ServerPhase::Spawn,
             ..

@@ -40,7 +40,10 @@ mod reentry {
                 | Event::ProxyHelperFailed { .. }
                 | Event::ProxyPacShortage { loading: true, .. }
                 | Event::HttpRedirect { .. }
-                | Event::ThreadStartFailed { name: "aside", .. }
+                | Event::ThreadStartFailed {
+                    role: straumr_diagnostics::ThreadRole::Aside,
+                    ..
+                }
         ) {
             let resolver = NEXT.lock().unwrap().take();
             if let Some(resolver) = resolver {
@@ -806,7 +809,7 @@ fn a_logger_can_ask_for_what_was_refused_a_thread() {
     }
     set_observer(|event| {
         // The one that keeps the time is refused as well, now and then.
-        if !matches!(event, Event::ThreadStartFailed { name, .. } if name != "aside") {
+        if !matches!(event, Event::ThreadStartFailed { role, .. } if role != straumr_diagnostics::ThreadRole::Aside) {
             EVENTS.lock().unwrap().push(event);
         }
         reentry::observe(event);

@@ -80,10 +80,11 @@ impl Crew {
         }
         let live = Live(self);
         let (jobs, queue) = mpsc::channel();
-        let thread = straumr_diagnostics::NamedThread::new("tls-job").spawn(move || {
-            let _live = live;
-            self.serve(&queue);
-        })?;
+        let thread = straumr_diagnostics::NamedThread::new(straumr_diagnostics::ThreadRole::TlsJob)
+            .spawn(move || {
+                let _live = live;
+                self.serve(&queue);
+            })?;
         Ok(Hand {
             thread: thread.thread().id(),
             jobs,

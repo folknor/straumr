@@ -60,7 +60,8 @@ pub(crate) async fn run<T: Send + 'static>(
     let body = straumr_diagnostics::carry(body);
     // Without a thread the place and what `settle` has are given back here.
     let all = Together::begin();
-    let (started, refusal) = gather(|| NamedThread::new("offload").spawn(body));
+    let (started, refusal) =
+        gather(|| NamedThread::new(straumr_diagnostics::ThreadRole::Offload).spawn(body));
     drop(all);
     refusal.deliver();
     started?;

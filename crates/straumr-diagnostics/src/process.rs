@@ -44,9 +44,9 @@ const PRODUCTION: Policy = Policy {
 const _: () = assert!(PRODUCTION.capacity > 0);
 
 /// Role reported on failure to start the process reaper.
-pub const REAPER_ROLE: &str = "reaper";
-const REAPER: NamedThread = NamedThread::new(REAPER_ROLE);
-const REPORTER: NamedThread = NamedThread::new("report");
+pub const REAPER_ROLE: &str = crate::ThreadRole::Reaper.name();
+const REAPER: NamedThread = NamedThread::new(crate::ThreadRole::Reaper);
+const REPORTER: NamedThread = NamedThread::new(crate::ThreadRole::Report);
 
 static DESK: Desk<Child> = Desk::new(PRODUCTION);
 
@@ -940,7 +940,7 @@ mod tests {
         assert_eq!(next, None);
         let ((), told) = crate::gather(run.unwrap());
         let failure = Event::ThreadStartFailed {
-            name: "report",
+            role: crate::ThreadRole::Report,
             kind: io::ErrorKind::PermissionDenied,
         };
         assert_eq!(told, [event, failure, failure]);
@@ -963,10 +963,14 @@ mod tests {
             count,
         };
         assert_eq!(DESK.post(Vec::new(), start, |_| unreachable!()), None);
-        // Nobody is left to wait for, and the thread comes back for the report all the same.
+        // The failed probe is retried before the reporter is due.
         let mut all = vec![waiting(&[UNKNOWN, ENDED], SESSION, start)];
         let again = start + DESK.policy.reporter_retry;
         let turn = DESK.turn(&mut all, || start, |_| Err(refused()));
+        let retry = start + PRODUCTION.first;
+        assert_eq!(turn, Some(retry));
+        assert_eq!(all.len(), 1);
+        let turn = DESK.turn(&mut all, || retry, |_| unreachable!());
         assert!(all.is_empty());
         assert_eq!(turn, Some(again));
         // Whoever comes meanwhile makes no new try.

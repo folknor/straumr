@@ -85,8 +85,7 @@ impl Home {
                 // Whoever opens it waits for its first answer. Until that one gathers events
                 // no more, those of other requests on it wait as well.
                 let run = straumr_diagnostics::carry(|| futures_lite::future::block_on(task));
-                straumr_diagnostics::NamedThread::new("http")
-                    .with_id(id)
+                straumr_diagnostics::NamedThread::new(straumr_diagnostics::ThreadRole::Http(id))
                     .spawn(run)
                     .map_err(|e| Error::with_source(ErrorKind::Local(LocalKind::Thread), e))?;
             }

@@ -124,7 +124,7 @@ fn spawn<T: Send + 'static>(
         let result = (!until.expired()).then(work);
         drop(tx.try_send(result));
     });
-    straumr_diagnostics::NamedThread::new("aside")
+    straumr_diagnostics::NamedThread::new(straumr_diagnostics::ThreadRole::Aside)
         .spawn(run)
         .map_err(|error| Unanswered::Worker(WorkerFailure::Start(error)))?;
     Ok(Underway(rx))

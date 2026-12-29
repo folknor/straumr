@@ -112,6 +112,10 @@ impl Event {
         use EventSubject::{Connection, Judgement, Server, SftpSession};
         use Level::{Debug, Error, Warn};
         match self {
+            Self::ThreadStartFailed {
+                role: crate::ThreadRole::Http(id),
+                ..
+            } => parts(Some(Other(Connection(id))), (Warn, None)),
             Self::HttpTlsEstablished {
                 connection,
                 handshake,

@@ -63,7 +63,7 @@ impl WallClock for SystemClock {
 }
 
 static TIMERS: Timers = Timers::new(|run| {
-    straumr_diagnostics::NamedThread::new("timer")
+    straumr_diagnostics::NamedThread::new(straumr_diagnostics::ThreadRole::Timer)
         .spawn(run)
         .map(drop)
 });

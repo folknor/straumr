@@ -14,32 +14,49 @@ const PREFIX: &str = "straumr-";
 /// Linux keeps this many bytes of a name, and `ps`, `top` and debuggers show no more.
 const SHOWN: usize = 15;
 
+macro_rules! roles {
+    ($($role:ident => $name:literal),+) => {
+        /// A process-wide thread role. Only HTTP pumps carry a connection number.
+        #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+        pub enum ThreadRole { Http(u64), $($role),+ }
+        impl ThreadRole {
+            pub const fn name(self)->&'static str {
+                match self { Self::Http(_)=>"http", $(Self::$role=>$name),+ }
+            }
+        }
+        const _: () = {
+            let names=["http",$($name),+];
+            let mut i=0;
+            while i<names.len() {
+                let name=names[i].as_bytes();
+                assert!(name.len()+PREFIX.len()<=SHOWN);
+                let mut k=0;
+                while k<name.len(){assert!(name[k]!=0);k+=1;}
+                let mut j=0;
+                while j<i {
+                    let other=names[j].as_bytes();
+                    let mut n=0;
+                    while n<name.len() && n<other.len() && name[n]==other[n]{n+=1;}
+                    assert!(n!=name.len() || n!=other.len());
+                    j+=1;
+                }
+                i+=1;
+            }
+        };
+    }
+}
+roles!(Read=>"read",Write=>"write",Stderr=>"stderr",Intr=>"intr",Timer=>"timer",Reaper=>"reaper",Report=>"report",Stub=>"stub",Verify=>"verify",Worker=>"worker",Aside=>"aside",Lookup=>"lookup",Poll=>"poll",Pac=>"pac",Offload=>"offload",TlsJob=>"tls-job");
+
 /// A thread of the family, to be started under the name `straumr-<name>`.
 #[derive(Clone, Copy, Debug)]
 #[must_use]
 pub struct NamedThread {
-    name: &'static str,
-    id: Option<u64>,
+    role: ThreadRole,
     stack: Option<usize>,
 }
-
 impl NamedThread {
-    /// The name is without the prefix, and no other thread of the family has it. With
-    /// more than seven bytes, two threads could look the same to the system.
-    pub const fn new(name: &'static str) -> Self {
-        debug_assert!(PREFIX.len() + name.len() <= SHOWN);
-        Self {
-            name,
-            id: None,
-            stack: None,
-        }
-    }
-
-    /// Tells threads of one kind apart. It follows the name, so a panic and
-    /// [`thread::current`] show all of it, and the system perhaps only its start.
-    pub const fn with_id(mut self, id: u64) -> Self {
-        self.id = Some(id);
-        self
+    pub const fn new(role: ThreadRole) -> Self {
+        Self { role, stack: None }
     }
 
     pub const fn with_stack_size(mut self, bytes: usize) -> Self {
@@ -68,7 +85,7 @@ impl NamedThread {
 
     pub(crate) fn refusal(self, error: &io::Error) -> crate::Event {
         crate::Event::ThreadStartFailed {
-            name: self.name,
+            role: self.role,
             kind: error.kind(),
         }
     }
@@ -78,8 +95,8 @@ impl NamedThread {
         self,
         run: impl FnOnce() -> T + Send + 'static,
     ) -> io::Result<ThreadHandle<T>> {
-        let mut name = format!("{PREFIX}{}", self.name);
-        if let Some(id) = self.id {
+        let mut name = format!("{PREFIX}{}", self.role.name());
+        if let ThreadRole::Http(id) = self.role {
             let _infallible = write!(name, "-{id}");
         }
         let mut builder = thread::Builder::new().name(name);
@@ -126,11 +143,31 @@ mod tests {
     use straumr_test_wait::patience;
 
     #[test]
+    fn a_refused_pump_keeps_its_full_identity() {
+        let error = io::ErrorKind::PermissionDenied.into();
+        let event = NamedThread::new(ThreadRole::Http(u64::MAX)).refusal(&error);
+        assert_eq!(
+            event.subject(),
+            Some(crate::EventSubject::Connection(u64::MAX))
+        );
+        assert_eq!(
+            NamedThread::new(ThreadRole::Timer)
+                .refusal(&error)
+                .subject(),
+            None
+        );
+    }
+
+    #[test]
     fn a_thread_has_its_whole_name() {
         let name = || thread::current().name().map(str::to_owned);
-        let plain = NamedThread::new("read").spawn(name).unwrap();
+        let plain = NamedThread::new(crate::ThreadRole::Read)
+            .spawn(name)
+            .unwrap();
         assert_eq!(plain.join().unwrap().as_deref(), Some("straumr-read"));
-        let numbered = NamedThread::new("http").with_id(1234).spawn(name).unwrap();
+        let numbered = NamedThread::new(crate::ThreadRole::Http(1234))
+            .spawn(name)
+            .unwrap();
         assert_eq!(
             numbered.join().unwrap().as_deref(),
             Some("straumr-http-1234")
@@ -186,7 +223,11 @@ mod tests {
                     }
                     bomb
                 };
-                let mut handle = Some(NamedThread::new("read").spawn(run).unwrap());
+                let mut handle = Some(
+                    NamedThread::new(crate::ThreadRole::Read)
+                        .spawn(run)
+                        .unwrap(),
+                );
                 if handle_first {
                     handle = None;
                 }
@@ -207,7 +248,7 @@ mod tests {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     fn the_system_refuses_a_thread() {
-        let greedy = NamedThread::new("read").with_stack_size(1 << 60);
+        let greedy = NamedThread::new(crate::ThreadRole::Read).with_stack_size(1 << 60);
         let (dropped, drops) = mpsc::channel();
         let bomb = Bomb(dropped, 1);
         let (started, events) = crate::gather(|| greedy.spawn(move || drop(bomb)));
@@ -218,7 +259,7 @@ mod tests {
             assert_eq!(
                 events,
                 [crate::Event::ThreadStartFailed {
-                    name: "read",
+                    role: crate::ThreadRole::Read,
                     kind: error.kind(),
                 }]
             );
@@ -238,7 +279,9 @@ mod tests {
                 }
                 bomb
             };
-            let handle = NamedThread::new("read").spawn(run).unwrap();
+            let handle = NamedThread::new(crate::ThreadRole::Read)
+                .spawn(run)
+                .unwrap();
             assert_eq!(handle.thread().name(), Some("straumr-read"));
             let own = match handle.join() {
                 Ok(bomb) => {
