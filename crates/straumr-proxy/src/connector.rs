@@ -721,7 +721,7 @@ impl ProxyConnector {
                 let io = tunnel.get_mut();
                 match negotiate(io, &mut handshake, seen, &mut permit, admit).await {
                     Ok(Progress::Open) => break Ok(tunnel),
-                    Ok(Progress::Reconnect) => handshake.reconnected(),
+                    Ok(Progress::Reconnect) => handshake.reconnected()?,
                     Err(e) => break Err(e),
                 }
             };

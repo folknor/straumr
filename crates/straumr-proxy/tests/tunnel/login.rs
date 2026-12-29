@@ -134,7 +134,12 @@ fn a_refusal_counts_whatever_limit_it_meets() {
             seen.fetch_add(1, SeqCst);
             drop(s.write_all(reply.as_bytes()));
         });
-        let limits = straumr_proxy::Limits::new(1024, total, requests).unwrap();
+        let limits = straumr_proxy::Limits::new(straumr_proxy::HandshakeBudget {
+            head_bytes: 1024,
+            total_bytes: total,
+            login_requests: requests,
+        })
+        .unwrap();
         let c = through(&[&format!("http://u:p@{addr}")]).with_limits(limits);
         for remembered in [false, true] {
             let e = why(c.connect_blocking(&Target::new("x", "o.x", 1).unwrap()));
@@ -314,7 +319,12 @@ fn a_challenge_is_kept_when_the_login_ends_behind_it() {
         drop(s.write_all(CHALLENGE));
     });
     // The last byte of the head is the last that is read.
-    let limits = straumr_proxy::Limits::new(1024, CHALLENGE.len(), 6).unwrap();
+    let limits = straumr_proxy::Limits::new(straumr_proxy::HandshakeBudget {
+        head_bytes: 1024,
+        total_bytes: CHALLENGE.len(),
+        login_requests: 6,
+    })
+    .unwrap();
     let c = through(&[&format!("http://u:p@{addr}")]).with_limits(limits);
     let target = Target::new("x", "o.x", 1).unwrap();
     assert!(matches!(
@@ -376,7 +386,12 @@ fn a_provider_does_not_make_the_nonces_forgotten() {
             }
         });
         // One request without a login and one with.
-        let limits = straumr_proxy::Limits::new(1024, 1 << 17, 2).unwrap();
+        let limits = straumr_proxy::Limits::new(straumr_proxy::HandshakeBudget {
+            head_bytes: 1024,
+            total_bytes: 1 << 17,
+            login_requests: 2,
+        })
+        .unwrap();
         let c = through(&[&format!("http://u:p@{addr}")])
             .with_limits(limits)
             .with_login_backoff(Duration::ZERO)
@@ -418,7 +433,12 @@ fn a_provider_does_not_make_the_nonces_forgotten() {
         log.lock().unwrap().push(head_so_far(&mut s));
         drop(s.write_all(b"HTTP/1.1 407 No\r\nProxy-Authenticate: Digest realm=r, nonce=n, qop=auth\r\nContent-Length: 0\r\n\r\n"));
     });
-    let limits = straumr_proxy::Limits::new(1024, 1 << 17, 1).unwrap();
+    let limits = straumr_proxy::Limits::new(straumr_proxy::HandshakeBudget {
+        head_bytes: 1024,
+        total_bytes: 1 << 17,
+        login_requests: 1,
+    })
+    .unwrap();
     let plain = through(&[&format!("http://u:p@{addr}")]).with_limits(limits);
     let provided = plain.clone().with_login(Arc::new(Idle { own: false }));
     let target = Target::new("x", "o.x", 1).unwrap();

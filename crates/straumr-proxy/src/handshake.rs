@@ -59,6 +59,14 @@ pub struct Limits {
     legs: NonZeroUsize,
 }
 
+/// Inputs checked together when constructing handshake limits.
+#[derive(Clone, Copy, Debug)]
+pub struct HandshakeBudget {
+    pub head_bytes: usize,
+    pub total_bytes: usize,
+    pub login_requests: usize,
+}
+
 impl Limits {
     /// Configures the byte budget for one response head, the total bytes read
     /// across the handshake (including reconnections), and the request budget
@@ -68,7 +76,12 @@ impl Limits {
     /// defaults of the core for the trailers and the chunk framing of a reply it
     /// lowers those as well, and above them it leaves them as they are.
     /// The total and request budgets must both be nonzero.
-    pub fn new(head_bytes: usize, total_bytes: usize, login_requests: usize) -> Result<Self> {
+    pub fn new(budget: HandshakeBudget) -> Result<Self> {
+        let HandshakeBudget {
+            head_bytes,
+            total_bytes,
+            login_requests,
+        } = budget;
         let total = NonZeroUsize::new(total_bytes)
             .ok_or(Error::Invalid(crate::InvalidInput::TotalLimit))?;
         let legs = NonZeroUsize::new(login_requests)
@@ -103,7 +116,12 @@ impl Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self::new(HEAD_BYTES, HANDSHAKE_BYTES, LOGIN_REQUESTS).expect("valid default proxy limits")
+        Self::new(HandshakeBudget {
+            head_bytes: HEAD_BYTES,
+            total_bytes: HANDSHAKE_BYTES,
+            login_requests: LOGIN_REQUESTS,
+        })
+        .expect("valid default proxy limits")
     }
 }
 
@@ -224,19 +242,32 @@ impl Handshake {
         }
     }
 
-    pub fn sent(&mut self, n: usize) {
-        if let Phase::Send { bytes, offset } = &mut self.phase {
-            *offset = offset.saturating_add(n);
-            if *offset >= bytes.len() {
-                self.phase = Phase::Flush;
-            }
-        }
+    fn misuse(&mut self) -> Result<()> {
+        self.fail();
+        Err(Error::Misuse(crate::Misuse::OutOfOrder))
     }
 
-    pub fn flushed(&mut self) {
-        if matches!(self.phase, Phase::Flush) {
-            self.phase = Phase::Read;
+    /// Acknowledge a nonempty prefix of the outstanding write. Misuse is terminal.
+    pub fn sent(&mut self, n: usize) -> Result<()> {
+        let Phase::Send { bytes, offset } = &mut self.phase else {
+            return self.misuse();
+        };
+        if n == 0 || n > bytes.len() - *offset {
+            return self.misuse();
         }
+        *offset += n;
+        if *offset == bytes.len() {
+            self.phase = Phase::Flush;
+        }
+        Ok(())
+    }
+
+    pub fn flushed(&mut self) -> Result<()> {
+        if !matches!(self.phase, Phase::Flush) {
+            return self.misuse();
+        }
+        self.phase = Phase::Read;
+        Ok(())
     }
 
     /// Prepare the answer to the proxy's challenge. An error is final.
@@ -309,9 +340,12 @@ impl Handshake {
         Error::Closed
     }
 
-    pub fn reconnected(&mut self) {
+    pub fn reconnected(&mut self) -> Result<()> {
         if let Phase::Reconnect(bytes) = &mut self.phase {
             self.phase = Phase::send(std::mem::take(bytes));
+            Ok(())
+        } else {
+            self.misuse()
         }
     }
 

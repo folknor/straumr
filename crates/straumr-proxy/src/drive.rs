@@ -80,12 +80,12 @@ fn advance(handshake: &mut Handshake, line: &mut impl Line) -> Poll<Result<Progr
                 Ok(0) => {
                     return Poll::Ready(Err(Error::Io(io::ErrorKind::WriteZero.into())));
                 }
-                Ok(n) => handshake.sent(n),
+                Ok(n) => handshake.sent(n)?,
                 result if interrupted(&result) => {}
                 Err(e) => return Poll::Ready(Err(e)),
             },
             Step::Flush => match ready!(line.flush()) {
-                Ok(()) => handshake.flushed(),
+                Ok(()) => handshake.flushed()?,
                 result if interrupted(&result) => {}
                 Err(e) => return Poll::Ready(Err(e)),
             },

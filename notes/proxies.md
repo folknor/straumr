@@ -494,12 +494,6 @@ In `connector/search.rs`, `Running.index` is resolver position and `Running.orde
 
 `Reach` derives Ord and `ProgressMark::advance` takes max, though TlsAnswered and ProxyReady are mutually exclusive branches. ProxyReady sorts higher and permits failover where TlsAnswered forbids it. Model admissible transitions explicitly with a sticky peer-replied fact. Keep the per-connection notification reset on reconnect separate from attempt-wide progress. `Leg::read` marks the first byte before callbacks and `AttemptProgress::answered` also updates memory. Removing the early mark would lose evidence while another thread is judging the attempt.
 
-## PXY-060 - Limits can be swapped, and misuse of the output side is ignored
-
-*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-`Limits::new` accepts three interchangeable usize arguments. Use named head bytes, aggregate input bytes and request count with nonzero constructors. `Handshake::sent` silently saturates and advances to Flush for an oversized count, and out-of-phase `sent`, `flushed` and `reconnected` silently do nothing. In contrast `received` and `log_in` fail terminally on misuse. Let the offered write cursor validate the count and make each acknowledgement consume a matching step or return typed Misuse. Extend `tests/handshake.rs::misuse_is_an_error` to cover the output side.
-
 ## PXY-062 - Whether a forwarded request was complete is decided twice
 
 *Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*

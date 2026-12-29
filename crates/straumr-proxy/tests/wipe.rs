@@ -154,17 +154,17 @@ fn shake(
                 // In two parts, as a stream can take it.
                 let half = bytes.len() / 2;
                 let rest = bytes.len() - half;
-                handshake.sent(half);
-                handshake.sent(rest);
+                handshake.sent(half).unwrap();
+                handshake.sent(rest).unwrap();
             }
-            Step::Flush => handshake.flushed(),
+            Step::Flush => handshake.flushed().unwrap(),
             Step::Receive(max) => {
                 let (now, later) = replies.split_at(max.min(replies.len()));
                 replies = later;
                 handshake.received(now).unwrap();
             }
             Step::Login => handshake.log_in().unwrap(),
-            Step::Reconnect => handshake.reconnected(),
+            Step::Reconnect => handshake.reconnected().unwrap(),
             Step::Open => return step,
             Step::Failed => panic!("the handshake failed"),
         }

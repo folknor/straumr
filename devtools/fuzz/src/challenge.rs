@@ -228,13 +228,13 @@ fn observed(settings: Settings, replies: &[Vec<&[u8]>]) -> Vec<Event> {
             Step::Send(bytes) => {
                 request.extend_from_slice(bytes);
                 let n = bytes.len();
-                handshake.sent(n);
+                handshake.sent(n).unwrap();
                 Ok(())
             }
             Step::Flush => {
                 note(&log, Event::Request(authorization(&request)));
                 request.clear();
-                handshake.flushed();
+                handshake.flushed().unwrap();
                 Ok(())
             }
             Step::Receive(max) => {

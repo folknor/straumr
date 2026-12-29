@@ -51,7 +51,7 @@ pub use crate::error::{
     Result, ScriptFailure, ScriptPosition, SettingsHelper, SettingsProgramFailure, SocksViolation,
     TimeLimit, UnsupportedFeature, WorkerFailure, WpadCandidate, WpadFailure,
 };
-pub use crate::handshake::{Handshake, Limits, Step};
+pub use crate::handshake::{Handshake, HandshakeBudget, Limits, Step};
 #[cfg(feature = "http-connector")]
 pub use crate::http::HttpConnector;
 pub use crate::network::{

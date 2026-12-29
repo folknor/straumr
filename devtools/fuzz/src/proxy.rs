@@ -29,9 +29,9 @@ fn proxy_reply(data: &[u8], marks: &mut Marks) {
         match h.step() {
             Step::Send(bytes) => {
                 let n = bytes.len();
-                h.sent(n);
+                h.sent(n).unwrap();
             }
-            Step::Flush => h.flushed(),
+            Step::Flush => h.flushed().unwrap(),
             Step::Login => {
                 if h.log_in().is_err() {
                     return;
@@ -49,7 +49,7 @@ fn proxy_reply(data: &[u8], marks: &mut Marks) {
                 }
                 reply = &reply[n..];
             }
-            Step::Reconnect => h.reconnected(),
+            Step::Reconnect => h.reconnected().unwrap(),
             Step::Open => {
                 marks.reached("open");
                 return;

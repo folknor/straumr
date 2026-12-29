@@ -520,7 +520,7 @@ fn a_first_challenge_may_close_the_connection() {
         let (mut handshake, _) = ntlm("http://p");
         let result = drive(&mut Script::new(head), &mut handshake).unwrap();
         assert_eq!(result, Progress::Reconnect);
-        handshake.reconnected();
+        handshake.reconnected().unwrap();
         let mut io = Script::new(format!("{CHALLENGE}HTTP/1.1 200 OK\r\n\r\n"));
         assert_eq!(drive(&mut io, &mut handshake).unwrap(), Progress::Open);
 
@@ -587,15 +587,33 @@ fn logins_that_fail() {
 }
 #[test]
 fn misuse_is_an_error() {
+    for action in 0..5 {
+        let mut h = shake("http://p", "https://o.x/");
+        let result = match action {
+            0 => h.sent(usize::MAX),
+            1 => h.sent(0),
+            2 => h.flushed(),
+            3 => h.reconnected(),
+            _ => {
+                let Step::Send(bytes) = h.step() else {
+                    panic!()
+                };
+                h.sent(bytes.len()).unwrap();
+                h.sent(1)
+            }
+        };
+        assert!(matches!(result, Err(Error::Misuse(_))));
+        assert_eq!(h.step(), Step::Failed);
+    }
     let mut handshake = shake("http://p", "https://o.x/");
     assert!(handshake.received(b"H").is_err());
     let mut handshake = shake("http://p", "https://o.x/");
     while let Step::Send(bytes) = handshake.step() {
         let n = bytes.len();
-        handshake.sent(n);
+        handshake.sent(n).unwrap();
     }
     assert_eq!(handshake.step(), Step::Flush);
-    handshake.flushed();
+    handshake.flushed().unwrap();
     assert_eq!(handshake.step(), Step::Receive(4));
     assert!(handshake.received(b"HTTP/").is_err());
     assert!(handshake.received(b"H").is_err(), "an error is final");
@@ -679,20 +697,37 @@ fn proxy_limits_validate_at_construction() {
         (15, Setting::HeadBytes),
         ((16 << 20) + 1, Setting::HeaderBytes),
     ] {
-        let Err(Error::InvalidLimit(error)) = Limits::new(head, 32, 1) else {
+        let Err(Error::InvalidLimit(error)) = Limits::new(straumr_proxy::HandshakeBudget {
+            head_bytes: head,
+            total_bytes: 32,
+            login_requests: 1,
+        }) else {
             panic!("{head} bytes are no usable budget");
         };
         assert_eq!((error.setting, error.supplied), (wanted, head as u64));
     }
     assert!(matches!(
-        Limits::new(16, 0, 1),
+        Limits::new(straumr_proxy::HandshakeBudget {
+            head_bytes: 16,
+            total_bytes: 0,
+            login_requests: 1
+        }),
         Err(Error::Invalid(straumr_proxy::InvalidInput::TotalLimit))
     ));
     assert!(matches!(
-        Limits::new(16, 32, 0),
+        Limits::new(straumr_proxy::HandshakeBudget {
+            head_bytes: 16,
+            total_bytes: 32,
+            login_requests: 0
+        }),
         Err(Error::Invalid(straumr_proxy::InvalidInput::LoginLimit))
     ));
-    let limits = Limits::new(16 << 20, 32, 1).unwrap();
+    let limits = Limits::new(straumr_proxy::HandshakeBudget {
+        head_bytes: 16 << 20,
+        total_bytes: 32,
+        login_requests: 1,
+    })
+    .unwrap();
     assert_eq!(limits.head_bytes(), 16 << 20);
     assert_eq!(limits.total_bytes(), 32);
     assert_eq!(limits.login_requests(), 1);
@@ -706,7 +741,12 @@ fn no_new_leg_after_the_last_byte_of_the_budget() {
         let mut handshake = Handshake::with(
             &Proxy::parse("socks5h://u:p@p").unwrap(),
             &target,
-            Limits::new(1024, bound, 1).unwrap(),
+            Limits::new(straumr_proxy::HandshakeBudget {
+                head_bytes: 1024,
+                total_bytes: bound,
+                login_requests: 1,
+            })
+            .unwrap(),
             None,
         )
         .unwrap();
@@ -724,7 +764,12 @@ fn no_new_leg_after_the_last_byte_of_the_budget() {
     let mut handshake = Handshake::with(
         &Proxy::parse("http://p").unwrap(),
         &target,
-        Limits::new(1024, challenge.len(), 2).unwrap(),
+        Limits::new(straumr_proxy::HandshakeBudget {
+            head_bytes: 1024,
+            total_bytes: challenge.len(),
+            login_requests: 2,
+        })
+        .unwrap(),
         Some(Arc::new(Tokens)),
     )
     .unwrap();
@@ -738,7 +783,12 @@ fn no_new_leg_after_the_last_byte_of_the_budget() {
     let mut handshake = Handshake::with(
         &Proxy::parse("http://p").unwrap(),
         &target,
-        Limits::new(1024, ok.len(), 1).unwrap(),
+        Limits::new(straumr_proxy::HandshakeBudget {
+            head_bytes: 1024,
+            total_bytes: ok.len(),
+            login_requests: 1,
+        })
+        .unwrap(),
         None,
     )
     .unwrap();
@@ -824,7 +874,7 @@ fn socks_never_consults_the_http_provider_and_only_the_login_is_secret() {
             panic!("the request comes first")
         };
         let len = bytes.len();
-        handshake.sent(len);
+        handshake.sent(len).unwrap();
         assert!(!handshake.holds_secret());
     }
     for url in ["socks4a://p", "socks5h://u:p@p"] {
@@ -837,15 +887,15 @@ fn socks_never_consults_the_http_provider_and_only_the_login_is_secret() {
         .unwrap();
         assert!(!handshake.holds_secret());
         if url.starts_with("socks5") {
-            handshake.sent(4);
-            handshake.flushed();
+            handshake.sent(4).unwrap();
+            handshake.flushed().unwrap();
             handshake.received(&[5, 2]).unwrap();
             assert!(handshake.holds_secret());
-            handshake.sent(1);
+            handshake.sent(1).unwrap();
             assert!(handshake.holds_secret());
-            handshake.sent(4);
+            handshake.sent(4).unwrap();
             assert!(!handshake.holds_secret());
-            handshake.flushed();
+            handshake.flushed().unwrap();
             handshake.received(&[1, 0]).unwrap();
             assert!(handshake.accepted());
             assert!(!handshake.holds_secret());
@@ -881,8 +931,18 @@ fn connect_limits_apply_to_whole_heads_and_interim_sequences() {
         ),
     ] {
         let mut io = Script::new(reply + "tunnel");
-        let mut handshake =
-            Handshake::with(&proxy, &target, Limits::new(limit, 2048, 1).unwrap(), None).unwrap();
+        let mut handshake = Handshake::with(
+            &proxy,
+            &target,
+            Limits::new(straumr_proxy::HandshakeBudget {
+                head_bytes: limit,
+                total_bytes: 2048,
+                login_requests: 1,
+            })
+            .unwrap(),
+            None,
+        )
+        .unwrap();
         let result = drive(&mut io, &mut handshake);
         if let Some((kind, max)) = expected {
             let error = result.unwrap_err();
@@ -1077,7 +1137,7 @@ fn no_step_shows_what_it_sends() {
         format!("{:?}", handshake.step()),
         format!("Send({n} bytes)")
     );
-    handshake.sent(n);
+    handshake.sent(n).unwrap();
     assert_eq!(format!("{:?}", handshake.step()), "Flush");
 }
 
@@ -1128,12 +1188,12 @@ fn socks4a_marker_addresses_include_the_name_after_the_user() {
 fn socks4_user_is_secret_until_the_request_is_sent() {
     let mut login = shake("socks4a://alice@p", "https://o.x/");
     assert!(login.holds_secret());
-    login.sent(8);
+    login.sent(8).unwrap();
     assert!(login.holds_secret());
     let Step::Send(rest) = login.step() else {
         panic!()
     };
-    login.sent(rest.len());
+    login.sent(rest.len()).unwrap();
     assert!(!login.holds_secret());
 }
 

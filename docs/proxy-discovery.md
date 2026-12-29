@@ -762,7 +762,7 @@ discovery in the machine's settings or set `SystemSettings::auto_detect` to
 `ProxyConnector::connect`, `connect_tokio`, and `connect_blocking` open a
 tunnel (`CONNECT` or SOCKS) and never speak TLS to the origin.
 
-`ProxyConnector::with_limits` takes `Limits::new(head_bytes, total_bytes, login_requests)`.
+`ProxyConnector::with_limits` takes `Limits::new(HandshakeBudget { head_bytes, total_bytes, login_requests })`.
 Each tunnel handshake can read 128 KiB by default, including reconnections.
 A new handshake for another SOCKS address gets a fresh budget. For CONNECT,
 each response head gets 16 KiB by default and the initial request counts

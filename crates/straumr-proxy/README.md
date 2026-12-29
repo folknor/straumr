@@ -85,7 +85,7 @@ stream.close()?;
 # }
 ```
 
-`ProxyConnector::with_limits` takes `Limits::new(head_bytes, total_bytes, login_requests)`.
+`ProxyConnector::with_limits` takes `Limits::new(HandshakeBudget { head_bytes, total_bytes, login_requests })`.
 The defaults allow 16 KiB per CONNECT response head, 128 KiB read across one
 tunnel handshake including reconnections, and six CONNECT requests including
 the first. Use `with_socks_addresses` to change how many origin addresses a
