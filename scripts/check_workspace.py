@@ -10,6 +10,7 @@ import sys
 
 # Brokkr runs Python isolated. Import only from this script directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bench_inventory import errors as registry_errors
 from test_inputs import owner_errors
 from workspace import DEPENDENCY_TABLES, LICENSES, ROOT, published, read, report, workspace
 
@@ -262,6 +263,7 @@ def instrument_errors(path, source):
 
 
 def bench_errors(config):
+    yield from registry_errors(config)
     for path in (ROOT / "devtools/bench/src").rglob("*.rs"):
         yield from instrument_errors(path, path.read_text(encoding="utf-8"))
     common = read(ROOT / "brokkr.d/benches.toml")

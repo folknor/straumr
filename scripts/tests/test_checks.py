@@ -261,6 +261,19 @@ class Checks(unittest.TestCase):
             self.assertTrue(list(workspace.instrument_errors(Path("peer.rs"), text)))
         self.assertFalse(list(workspace.instrument_errors(Path("process.rs"), "command.spawn()")))
 
+    def test_registry(self):
+        config = workspace.read(release.ROOT / "brokkr.toml")
+
+        def rename(path):
+            source = path.read_text(encoding="utf-8")
+            return source.replace("sftp-transfer", "oops") if path.stem == "sftp-files" else source
+
+        self.assertEqual(list(workspace.registry_errors(config, text=rename)),
+                         ["sftp-files: script does not invoke sftp-transfer"])
+        config["include"].pop()
+        self.assertEqual(list(workspace.registry_errors(config)),
+                         ["bench include list differs from family tables"])
+
     def test_bench_recipes(self):
         config = workspace.read(release.ROOT / "brokkr.toml")
         self.assertEqual(list(workspace.bench_errors(config)), [])

@@ -37,12 +37,6 @@ The bench argument reader now classifies missing, non-Unicode text, malformed nu
 
 The same SFTP driver, transport, clock, server override, RTT and chunk/window descriptions recur across tables. Defaults live variously in help prose and Lua, with conversion from MiB, GiB or KiB before Rust sees bytes. The child and brokkr need independent validation because a child can run directly and an older revision can be measured. Define the units, choices, conditional defaults and ranges in one machine-readable inventory. Generate the shared parameter groups and Rust readers or compare normalized plans in a pre-test script. Keep tests for historical argument omission, such as the optional idle driver, and bump the bench version on a change of measured work.
 
-## KIT-003 - The list of benches is spread over four places
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-The registry is split between the root include list, family TOMLs, Lua paths and `FAMILIES` with first-match wins. `ws-idle` lives with HTTP in TOML and Lua and with WS in Rust. `sftp-files` uses the transfer instrument. A directory-name comparison alone would be wrong. Record the mapping including aliases, internal peers and feature requirements. Check uniqueness, referenced scripts, orphan tables, recipe coverage and an explicit exception for helpers against a dispatch inventory. Keep the Lua checks of negotiated results independent.
-
 ## KIT-006 - The times of the benches have no plan
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
