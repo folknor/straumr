@@ -104,6 +104,55 @@ pub enum ProxyHelperQuery {
     NetworkManagerLease,
 }
 
+/// How a helper terminated, before any partial output is interpreted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProxyHelperExit {
+    Success,
+    Inactive,
+    WarnedAbsence,
+    Vanished,
+    Failed,
+}
+impl ProxyHelperQuery {
+    pub fn exit(self, code: Option<i32>) -> ProxyHelperExit {
+        use ProxyHelperExit::*;
+        match (self, code) {
+            (_, Some(0)) => Success,
+            (Self::NetworkManagerLease | Self::NetworkManagerSettings, Some(8)) => Inactive,
+            (Self::NetworkManagerSettings, Some(10)) => Vanished,
+            // Missing schema or message bus. Neither program has a
+            // dedicated exit code for this case.
+            (_, Some(1)) => WarnedAbsence,
+            _ => Failed,
+        }
+    }
+}
+
+#[test]
+fn proxy_helper_exits_depend_on_the_query() {
+    use ProxyHelperExit::*;
+    use ProxyHelperQuery::*;
+    for (query, expected) in [
+        (
+            GnomeSettings,
+            [Success, WarnedAbsence, Failed, Failed, Failed, Failed],
+        ),
+        (
+            NetworkManagerSettings,
+            [Success, WarnedAbsence, Failed, Inactive, Vanished, Failed],
+        ),
+        (
+            NetworkManagerLease,
+            [Success, WarnedAbsence, Failed, Inactive, Failed, Failed],
+        ),
+    ] {
+        assert_eq!(
+            [Some(0), Some(1), Some(2), Some(8), Some(10), None].map(|c| query.exit(c)),
+            expected
+        );
+    }
+}
+
 /// What a PAC script had to do without.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -135,6 +184,7 @@ pub enum ProxyPacShortage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProxyLookupFailure {
+    Capacity,
     InvalidEnvironment,
     InvalidSettings,
     SettingsRead,

@@ -983,12 +983,18 @@ pub enum SettingsHelper {
     Gsettings,
     Nmcli,
 }
-impl fmt::Display for SettingsHelper {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+impl SettingsHelper {
+    pub(crate) fn command(self) -> &'static str {
+        match self {
             Self::Gsettings => "gsettings",
             Self::Nmcli => "nmcli",
-        })
+        }
+    }
+}
+
+impl fmt::Display for SettingsHelper {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.command())
     }
 }
 

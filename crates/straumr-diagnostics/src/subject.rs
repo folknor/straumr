@@ -1,6 +1,6 @@
 //! What an event is about, so that those about the same thing can be put together.
 use crate::{
-    ClientConnection, Event, HttpConnectionEnd, Level, ProcessOwner, ProxyHelperQuery,
+    ClientConnection, Event, HttpConnectionEnd, Level, ProcessOwner, ProxyHelperExit,
     ProxyLookupFailure, ProxyOriginTlsFailure, ProxyPacShortage, ProxyRouteFailure, ServerCause,
     TlsHandshake, WsFailure,
 };
@@ -202,12 +202,12 @@ impl Event {
                 cause: WsFailure::AllocationFailed,
                 ..
             } => parts(Some(Other(Connection(connection))), (Warn, None)),
-            Self::ProxyHelperFailed {
-                query:
-                    ProxyHelperQuery::NetworkManagerSettings | ProxyHelperQuery::NetworkManagerLease,
-                code: 8,
+            Self::ProxyHelperFailed { query, code }
+                if query.exit(Some(code)) == ProxyHelperExit::Inactive =>
+            {
+                parts(None, (Debug, None))
             }
-            | Self::ProxyPacShortage {
+            Self::ProxyPacShortage {
                 cause: ProxyPacShortage::NamePending,
                 ..
             } => parts(None, (Debug, None)),

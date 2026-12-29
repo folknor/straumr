@@ -25,16 +25,6 @@ use straumr_http::Cutoff;
 
 static READERS: async_lock::Semaphore = async_lock::Semaphore::new(helper::READERS);
 
-#[cfg(any(feature = "pac", not(target_os = "macos")))]
-impl SettingsHelper {
-    fn command(self) -> &'static str {
-        match self {
-            Self::Gsettings => "gsettings",
-            Self::Nmcli => "nmcli",
-        }
-    }
-}
-
 /// A program that is ended with its owner, if it is not over by then. Nobody waits for that
 /// here: the place that it takes stays taken until it has been reaped, or cannot be asked
 /// after any more. Empty if the program is not ours any more.
@@ -111,19 +101,21 @@ fn command(environment: &HelperEnvironment, name: &str, args: &[&str], end: &Cut
 pub(crate) fn classify(
     query: ProxyHelperQuery,
     done: Output,
-    nothing: impl FnOnce(i32) -> bool,
 ) -> Result<Option<Zeroizing<String>>, Failure> {
     let Some((out, status)) = done? else {
         report!(Event::ProxyHelperMissing { query });
         return Ok(None);
     };
-    match status.code() {
-        Some(0) => {}
-        Some(code) if nothing(code) => {
+    use straumr_diagnostics::ProxyHelperExit::*;
+    let code = status.code();
+    match query.exit(code) {
+        Success => {}
+        Inactive | WarnedAbsence => {
+            let code = code.expect("numbered absence");
             report!(Event::ProxyHelperFailed { query, code });
             return Ok(None);
         }
-        code => return Err(Failure::Exit(code)),
+        Vanished | Failed => return Err(Failure::Exit(code)),
     }
     std::str::from_utf8(&out)
         .map(|text| Some(Zeroizing::new(text.to_owned())))
@@ -290,7 +282,7 @@ mod tests {
     fn run_at(name: &str, args: &[&str], end: &Cutoff) -> Ran {
         let environment = HelperEnvironment::process();
         let done = command(&environment, name, args, end);
-        classify(ProxyHelperQuery::GnomeSettings, done, |_| true)
+        classify(ProxyHelperQuery::GnomeSettings, done)
     }
 
     /// Nothing of this process reaches a helper then, the program is found by the
@@ -332,7 +324,7 @@ mod tests {
             )
             .unwrap();
             let done = command(&environment, "straumr-helper", &[], &end);
-            classify(ProxyHelperQuery::GnomeSettings, done, |_| false)
+            classify(ProxyHelperQuery::GnomeSettings, done)
                 .unwrap()
                 .map(|said| said.trim_end().to_owned())
         };
@@ -379,7 +371,7 @@ mod tests {
             let end = Cutoff::after(Arc::new(SystemClock), long);
             let environment = HelperEnvironment::process();
             let done = command(&environment, "sh", &["-c", script], &end);
-            let result = classify(ProxyHelperQuery::GnomeSettings, done, |code| code == 1);
+            let result = classify(ProxyHelperQuery::GnomeSettings, done);
             assert!(matches!(result, Err(Failure::Exit(c)) if c == code));
         }
         assert!(run("sh", &["-c", "kill -9 $$"], long).is_err());

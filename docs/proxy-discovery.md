@@ -310,7 +310,7 @@ its place after the caller gives up.
   a thread for each. A thread that the system refuses fails that lookup alone and is not
   remembered: with `Error::SettingsThread` for a read of settings, and for a script with
   `ScriptFailure::WorkerStart` or `NativePacFailure::Worker`.
-- Helper programs, KDE settings, WPAD host files, local PAC files and macOS
+- Helper programs, KDE settings, WPAD host files, local PAC files and native OS
   settings have separate pools of 64 readers each where supported. A full
   pool fails that operation with `Worker(WorkerFailure::Capacity)`, which `FileFailure`,
   `SettingsProgramFailure` and `NativeSettingsFailure` have alike, as they have a thread that the system
@@ -346,8 +346,8 @@ Without an absolute directory in `PATH`, inspection reports `MissingHelperPath` 
 Two independent settings control the environment.
 
 - `ResolverBuilder::environment` controls proxy variables and desktop selection
-  (`XDG_CURRENT_DESKTOP`, `XDG_CONFIG_DIRS`, `XDG_CONFIG_HOME`, `HOME`), and never
-  reaches a helper.
+  (`XDG_CURRENT_DESKTOP`, `XDG_CONFIG_DIRS`, `XDG_CONFIG_HOME`, `HOME`) and supplies
+  the default session variables for helpers.
 - `ResolverBuilder::helper_environment` replaces what helpers inherit, for settings reads
   and for the DHCP lease of [WPAD](#wpad). A resolver that outlives a desktop session
   then keeps asking the one it was made in. They get the given variables, with
@@ -361,8 +361,9 @@ Two independent settings control the environment.
 Use `settings(SettingsSource::reader(read))` to replace settings reads. A search with
 WPAD still asks `nmcli` for the lease. `SystemSettings::read` captures a fresh session on each call.
 
-A missing helper or non-zero exit counts as nothing to read, with exceptions
-for missing NetworkManager profiles and for [WPAD](#wpad) lease discovery. A
+A missing helper, inactive NetworkManager (8) or exit 1 (which can mean
+a missing schema or message bus) counts as nothing to read. Other failures
+stop the read, with one retry for vanished NetworkManager profiles. A
 `gsettings` that fails can thus lead to a direct connection. The events
 `ProxyHelperMissing` and `ProxyHelperFailed` of `straumr-diagnostics` say so each time,
 with what was asked for, and the second with the exit code.
@@ -501,7 +502,7 @@ for every target: settings of two sources are never combined.
   checked):
   - If a profile disappears between calls (exit code 10), discovery retries
     once from a fresh active list within the same deadline. A second such
-    failure counts as no settings.
+    failure fails the read.
   - The first active profile with automatic settings counts. If it has lost
     them by the time that they are read, the next one that had some does.
   - Supplies automatic proxy settings when `proxy.method` is `auto` (`none`,

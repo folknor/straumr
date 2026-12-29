@@ -516,25 +516,24 @@ fn read_with(
     env: &DesktopEnvironment,
     execute: impl Fn(crate::SettingsHelper, &[&str], &straumr_http::Cutoff) -> super::process::Output,
 ) -> Result<Option<SystemSettings>> {
-    let run = |program, args: &[&str], nothing: fn(i32) -> bool| {
+    let run = |program, args: &[&str]| {
         let query = match program {
             crate::SettingsHelper::Gsettings => ProxyHelperQuery::GnomeSettings,
             crate::SettingsHelper::Nmcli => ProxyHelperQuery::NetworkManagerSettings,
         };
-        super::process::classify(query, execute(program, args, end), nothing)
+        super::process::classify(query, execute(program, args, end))
             .map_err(|cause| crate::Error::SettingsProgram { program, cause })
     };
     let gnome = || {
         let args = ["list-recursively", SCHEMA];
-        let output = run(crate::SettingsHelper::Gsettings, &args, |_| true)?;
+        let output = run(crate::SettingsHelper::Gsettings, &args)?;
         Ok(output.and_then(|out| gsettings(&parse_gsettings(&out))))
     };
     let kioslaverc = || {
         let values = read_kde(&env.config_dirs, end).map_err(crate::Error::KdeSettings)?;
         Ok(values.and_then(|values| kde(&values, &env.variables)))
     };
-    let network =
-        || active_proxy(|args| run(crate::SettingsHelper::Nmcli, args, |code| code != 10));
+    let network = || active_proxy(|args| run(crate::SettingsHelper::Nmcli, args));
     choose(&env.desktop, &gnome, &kioslaverc, &network)
 }
 
@@ -587,21 +586,25 @@ fn active_proxy(
         }
         Ok(None)
     };
-    for _ in 0..crate::tuning::NM_ATTEMPTS {
+    let query = ProxyHelperQuery::NetworkManagerSettings;
+    let mut attempts = 1;
+    loop {
         match lookup() {
-            Err(crate::Error::SettingsProgram {
-                program: crate::SettingsHelper::Nmcli,
-                cause: crate::SettingsProgramFailure::Exit(Some(10)),
-            }) => {}
+            Err(
+                error @ crate::Error::SettingsProgram {
+                    program: crate::SettingsHelper::Nmcli,
+                    cause: crate::SettingsProgramFailure::Exit(Some(code)),
+                },
+            ) if query.exit(Some(code)) == straumr_diagnostics::ProxyHelperExit::Vanished => {
+                if attempts >= crate::tuning::NM_ATTEMPTS {
+                    report!(Event::ProxyHelperFailed { query, code });
+                    return Err(error);
+                }
+                attempts += 1;
+            }
             result => return result,
         }
     }
-    // The first time it was asked again. Now it counts as having nothing to read.
-    report!(Event::ProxyHelperFailed {
-        query: ProxyHelperQuery::NetworkManagerSettings,
-        code: 10,
-    });
-    Ok(None)
 }
 
 fn names_kde(desktop: &str) -> bool {

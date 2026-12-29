@@ -138,8 +138,8 @@ impl SystemSettings {
     }
     /// Read this machine's settings. None when there are none, and an error
     /// when there may be some that cannot be read. A helper program that is
-    /// missing or reports failure counts as having nothing to read, since that
-    /// is how it looks where its desktop or service is not in use.
+    /// missing, exits with 1 or reports inactive NetworkManager counts as
+    /// having nothing to read. Unexpected exits fail the read.
     ///
     /// Windows gives the Internet Options of the user and macOS the proxies of
     /// System Configuration. Other Unix systems give those of the running desktop

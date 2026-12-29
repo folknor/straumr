@@ -80,6 +80,21 @@ fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
         .unwrap()
         .is_none()
     );
+    for failed in [
+        vec![(Gsettings, &gnome[..], exit(2, b"partial"))],
+        vec![
+            (Gsettings, &gnome[..], None),
+            (Nmcli, &active[..], exit(2, b"partial")),
+        ],
+    ] {
+        assert!(matches!(
+            query(failed),
+            Err(crate::Error::SettingsProgram {
+                cause: crate::SettingsProgramFailure::Exit(Some(2)),
+                ..
+            })
+        ));
+    }
     let signal = Some((Zeroizing::new(Vec::new()), ExitStatus::from_raw(9)));
     assert!(matches!(
         query(vec![(Gsettings, &gnome, signal)]),
@@ -224,7 +239,7 @@ fn missing_profiles_retry_once_and_other_exits_are_final() {
             })
         });
         if code == 10 {
-            assert!(result.unwrap().is_none());
+            assert!(result.is_err());
             assert_eq!(calls, 4);
         } else {
             assert!(result.is_err());

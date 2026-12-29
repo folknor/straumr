@@ -105,24 +105,6 @@ Embed `ProxyAddress` in Proxy. Its derived equality and hash drive down tracking
 
 # What the desktop and the system say
 
-## PXY-019 - What the exit code of a helper means is decided in several crates
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Program identity and exit policy are scattered.** `SettingsHelper::command` and its Display in `error.rs` both spell gsettings and nmcli. `posix::read_with` treats every numbered gsettings failure and every nmcli settings failure except 10 as absence. `active_proxy` matches 10 again, tries twice and synthesizes a final event with 10. `wpad::leases` accepts only 1 and 8 as absence. Diagnostics independently recognizes 8 for both queries as Debug. Thus the same nmcli failure such as 2 can yield direct routing in settings and an error for leases. Even two disappearing profiles become successful absence cached for the refresh interval. Make a query own executable, classification, retry allowance and event reason. Distinguish known absence from ambiguous failure and let a strict caller refuse the latter. Pass the classification across the diagnostics dependency boundary so it need not decode raw codes. Table-test missing, signal, 1, 2, 8, repeated 10 and partial output, including cache lifetime and level. Preserve the shared cutoff.
-
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-`read_with` knows nmcli exit 10 is exceptional, `active_proxy` recognizes the same code to restart once and reports it itself after exhaustion. `process::classify` handles other absences and events. `pac/wpad.rs::leases` deliberately uses a different nmcli exit policy. Put program, diagnostic query and exit interpretation on a typed helper query with an explicit vanished-profile outcome. Keep retry count in active profile enumeration. The program-to-origin mapping in `resolver/news.rs::failure` and program-to-query mapping in read_with should follow the query identity.
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Exit status policy is split.** Proxy system/process.rs `classify` delegates which exits mean absence to each caller. System/posix.rs treats nmcli codes other than 10 as absence after success is handled. D/lib.rs separately knows that 8 is routine for both NetworkManager queries. These are different decisions about the same outcome. Keep the query-specific interpretation together, returning success, routine absence, warned absence or failure. Carry that disposition into the event with the numeric code. The log test covers 8 and 1 but bypasses classification. Exercise 0, 1, 8, 10 and no exit code through the classifier for each query. No disagreement found for 8 today.
-
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-proxy/src/system/posix.rs read_with singles out nmcli 10, active_proxy recognises Exit(Some(10)) to retry and emits literal 10 after the second attempt. proxy/src/pac/wpad.rs leases treats 1 and 8 as absence. diagnostics/src/lib.rs Event::level separately recognises both NetworkManager queries with 8 as service inactive. These agree about 8. The settings path accepts more codes as absence, and lease code 1 still warns. Fallback and severity are different questions. Give ProxyHelperQuery one exit decoder retaining the raw code and naming service inactive, vanished profile and other outcomes. The retry, fallback and reporting policies should consume that classification. Keep the existing log tests distinguishing GNOME 8, lease 1 and NetworkManager 8 and proxy/tests/diagnostics.rs coverage of 10.
-
 ## PXY-021 - An unknown desktop or an unusable root is passed over silently
 
 *Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*

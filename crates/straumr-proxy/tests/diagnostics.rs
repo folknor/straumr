@@ -764,7 +764,13 @@ fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
         "nmcli",
         "case \"$*\" in *--active) echo gone ;; *) exit 10 ;; esac",
     );
-    assert_eq!(read(), [failed(NetworkManagerSettings, 10)]);
+    assert!(resolver.settings().is_err());
+    let told = events();
+    assert!(told.contains(&failed(NetworkManagerSettings, 10)));
+    assert!(matches!(
+        told.last(),
+        Some(Event::ProxySettingsReadFailed { .. })
+    ));
 }
 
 /// Runs the test again in a process of its own with these variables. True in that one.
