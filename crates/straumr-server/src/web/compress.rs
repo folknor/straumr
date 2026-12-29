@@ -387,7 +387,10 @@ mod tests {
         reply.write_to(&mut bytes).unwrap();
         assert_eq!(bytes, b"abc");
         let fields = block_on(trailers).unwrap();
-        assert_eq!(fields.checked().unwrap(), [("etag", &b"\"plain\""[..])]);
+        assert_eq!(
+            fields.checked().unwrap().fields().collect::<Vec<_>>(),
+            [("etag", &b"\"plain\""[..])]
+        );
     }
 
     #[test]
