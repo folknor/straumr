@@ -101,10 +101,4 @@ Error::Io and DialError::Io still omit the transport operation (read, write, flu
 
 **Separate Tokio checkout from the protocol turn.** Access::poll currently checks out the box, registers a waker, consumes a deferred error, runs user code, encodes another task's reservation, handles panic, applies settings, publishes observations, retires timers, releases wakers and delivers diagnostics. Shared::clock_failed repeats part of abort and publication. Core and Parked each hold an Admission, although only a completed refusal should cross reunite and split. Use a checkout object with one publication path for normal return, interruption and unwind. Store only an optional completed refusal on the whole socket. Keep Vacant, Waiting, Encoding and Failed in the shared reservation owner, retaining allocation reuse for a failed encoding. Replace the side plus Option<Message> plus arbitrary closure convention with explicit receive, send and reserve operations. Preserve the Parked then Slots lock order, and run clocks, sleeps, entropy, drops, wakes and reports outside locks. Preserve the distinction between contention, a transport wake during a read, and a keepalive rearm in tokio/wakers.
 
-## WSK-055 - The driver has no module for what it still owes
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**Replace ending.rs with a driver module organized around obligations.** Keep the shared sans-IO pump. Give it separate owners for accepted output through flush, delivery of the last message and first owed error, post-loss listening, and transport completion. Ending itself currently only counts late-search bytes. Keep that allowance with receive search. Put the timer epoch and conversion beside conn/timers and keepalive. Make the output state distinguish queued, accepted but unflushed, flushed and abandoned while permitting a dirty prefix and queued suffix together. Keep the parser phase in conn/lifecycle. Its role-sensitive transport_end is already a useful single decision. Feed it actual drain evidence from the driver.
-
 # Dialing

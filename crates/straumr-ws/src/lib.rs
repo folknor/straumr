@@ -108,7 +108,7 @@ mod close;
 mod conn;
 #[cfg(feature = "dial")]
 mod dial;
-mod ending;
+mod driver;
 mod error;
 mod fields;
 pub mod frame;

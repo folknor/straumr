@@ -8,7 +8,7 @@ pub(super) struct Shared<S> {
     parked: ParkedLock<Parked<S>>,
     pub(super) wakers: Arc<Wakers>,
     clock: Arc<dyn Clock>,
-    start: crate::ending::Epoch,
+    start: crate::keepalive::Epoch,
     role: Role,
     limits: Limits,
 }

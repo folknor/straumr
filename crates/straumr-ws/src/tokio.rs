@@ -146,7 +146,7 @@ use crate::{
     AcceptPolicy, ClientHandshake, Limits, Role, State, Stats,
     close::CloseCode,
     conn::{Connection, Polled},
-    ending::{Attempts, Driver, OutputOp, ReadFeedback, ReadPlan, Request, Step, Suspension},
+    driver::{Attempts, Driver, OutputOp, ReadFeedback, ReadPlan, Request, Step, Suspension},
     error::{Error, WsError},
     keepalive::{Keepalive, Millis},
     message::{Message, Received},
@@ -282,7 +282,7 @@ struct Core<S> {
     /// A poll did. The driver is at its end, and the clock may be what panicked.
     panicked: Option<crate::DriverAborted>,
     clock: Arc<dyn Clock>,
-    start: crate::ending::Epoch,
+    start: crate::keepalive::Epoch,
     timer: Option<Timer>,
     /// Both halves share the timer for the earlier deadline.
     wanted: [Option<Instant>; 2],
@@ -473,7 +473,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
             self.apply_change(turn.wakers);
         }
         if !self.driver.no_room(now, attempts) {
-            attempts.latest = crate::ending::LatestWrite::Pending;
+            attempts.latest = crate::driver::LatestWrite::Pending;
         }
     }
 
@@ -781,7 +781,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
             // budget: fixed: the connection, inline in its box
             core: Box::new(Core {
                 stream,
-                start: crate::ending::Epoch::new(&connection, straumr_time::now(clock.as_ref())),
+                start: crate::keepalive::Epoch::new(&connection, straumr_time::now(clock.as_ref())),
                 driver: Driver::new(connection, leftover),
                 admission: split::Admission::Vacant,
                 shut_already: false,

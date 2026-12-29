@@ -282,3 +282,34 @@ pub enum Tick {
     /// The attempt failed locally. The connection remains usable.
     PingFailed(crate::WsError),
 }
+
+/// Map an adopted engine's last sample onto the driver's monotonic clock.
+/// Keeping an offset also works when the host clock cannot represent a
+/// synthetic start far enough in the past.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Epoch {
+    start: std::time::Instant,
+    offset: Duration,
+}
+
+impl Epoch {
+    pub(crate) fn new(conn: &crate::Connection, start: std::time::Instant) -> Self {
+        Self {
+            start,
+            offset: conn.last_sample(),
+        }
+    }
+    pub(crate) fn elapsed(self, now: std::time::Instant) -> Duration {
+        // Use Deadline's own saturation search, with a whole clock second
+        // so sub-tick rounding cannot be confused with the end of time.
+        if straumr_time::Deadline::after(now, Duration::from_secs(1)).instant() == Some(now) {
+            Duration::MAX
+        } else {
+            self.offset
+                .saturating_add(now.saturating_duration_since(self.start))
+        }
+    }
+    pub(crate) fn deadline(self, at: Duration) -> straumr_time::Deadline {
+        straumr_time::Deadline::after(self.start, at.saturating_sub(self.offset))
+    }
+}

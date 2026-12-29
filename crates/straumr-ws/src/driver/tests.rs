@@ -4,7 +4,7 @@ use crate::Message;
 #[test]
 fn test_ending_search_is_bounded_in_bytes_and_reads() {
     for (n, reads) in [(0, 1024), (1, 1024), (64 * 1024, 16)] {
-        let mut e = Ending::new(1024 * 1024);
+        let mut e = Search::new(1024 * 1024);
         for _ in 0..reads {
             assert!(!e.exhausted());
             e.searched(n);
@@ -1473,7 +1473,7 @@ fn test_driver_adopts_time_and_requires_flush_evidence() {
     let start = std::time::Instant::now();
     let epoch = Epoch::new(&conn, start);
     let driver = Driver::new(conn, &[]);
-    assert!(driver.dirty);
+    assert!(driver.output.dirty);
     let due = driver.conn.next_deadline().unwrap();
     assert_eq!(
         epoch

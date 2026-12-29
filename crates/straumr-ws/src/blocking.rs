@@ -161,7 +161,7 @@ use crate::{
     AcceptPolicy, ClientHandshake,
     close::CloseCode,
     conn::{Connection, Polled},
-    ending::{Attempts, Driver, OutputOp, ReadFeedback, ReadPlan, Request, Step, Suspension},
+    driver::{Attempts, Driver, OutputOp, ReadFeedback, ReadPlan, Request, Step, Suspension},
     error::{Error, WsError},
     keepalive::{Keepalive, Millis},
     message::{Message, Received},
@@ -245,7 +245,7 @@ impl<S: Punctual> Punctual for straumr_tls::TlsStream<S> {}
 pub struct WebSocket<S> {
     stream: S,
     driver: Driver,
-    start: crate::ending::Epoch,
+    start: crate::keepalive::Epoch,
     clock: Arc<dyn Clock>,
     /// Asks the stream whether a read of it ends in time. Without this it is taken to wait for
     /// ever.
@@ -307,7 +307,7 @@ impl<S: Read + Write> WebSocket<S> {
     ) -> Self {
         Self {
             stream,
-            start: crate::ending::Epoch::new(&connection, straumr_time::now(clock.as_ref())),
+            start: crate::keepalive::Epoch::new(&connection, straumr_time::now(clock.as_ref())),
             driver: Driver::new(connection, leftover),
 
             clock,
@@ -580,7 +580,7 @@ impl<S: Read + Write> WebSocket<S> {
             Exchanged::NotNow(silence) => self.unless_due(calls, ReadFeedback::Timeout(silence)),
             Exchanged::Failed(error) => ReadFeedback::Failed(error),
             Exchanged::Unable => {
-                turn.latest = crate::ending::LatestWrite::Timeout(no_room);
+                turn.latest = crate::driver::LatestWrite::Timeout(no_room);
                 let bound = self.bound(calls, turn, now, straumr_time::Way::Read);
                 let read = calls
                     .read
@@ -589,7 +589,7 @@ impl<S: Read + Write> WebSocket<S> {
                 let read = self.unless_due(calls, read);
                 if matches!(read, ReadFeedback::Due(_)) {
                     // The output has its next turn, whose time may be what is over.
-                    turn.latest = crate::ending::LatestWrite::Ready;
+                    turn.latest = crate::driver::LatestWrite::Ready;
                 }
                 return self.heard(turn, ReadPlan::Frame, read);
             }
