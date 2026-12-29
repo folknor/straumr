@@ -718,8 +718,15 @@ fn openssl_staples_for_the_whole_chain() {
     let leaf_name = DistinguishedName::common_name("localhost");
     let validity = support::dates::validity();
     let until = validity.not_after;
-    let root = Certificate::self_signed_general(&root_signer, &root_name, &validity, 1, true, &[])
-        .unwrap();
+    let root = Certificate::self_signed_general(
+        &root_signer,
+        &root_name,
+        &validity,
+        1,
+        straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+        &[],
+    )
+    .unwrap();
     let issue = |signer: &CertSigner<'_>,
                  issuer: &DistinguishedName,
                  name: &DistinguishedName,
@@ -737,7 +744,9 @@ fn openssl_staples_for_the_whole_chain() {
         &middle_name,
         &middle_signer.public_key(),
         2,
-        &[extension::basic_constraints(true, None).unwrap()],
+        &[extension::basic_constraints(
+            straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+        )],
     );
     let leaf = issue(
         &middle_signer,
@@ -746,7 +755,7 @@ fn openssl_staples_for_the_whole_chain() {
         &leaf_signer.public_key(),
         3,
         &[
-            extension::basic_constraints(false, None).unwrap(),
+            extension::basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
             extension::subject_alt_name(&[GeneralName::Dns("localhost".into())]).unwrap(),
         ],
     );
@@ -805,7 +814,13 @@ fn openssl_staples_for_the_whole_chain() {
                 &straumr_tls::tls::CertificateReason::Revoked
             );
             let at = Some(usize::from(middle_revoked));
-            assert_eq!((refusal.position(), refusal.ocsp_position()), (at, at));
+            assert_eq!(
+                (
+                    refusal.position().map(|i| i.0),
+                    refusal.ocsp_position().map(|i| i.0)
+                ),
+                (at, at)
+            );
         } else {
             let tls = handshake.unwrap();
             for (index, staple) in staples.iter().enumerate() {

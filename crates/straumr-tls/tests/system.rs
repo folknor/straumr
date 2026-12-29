@@ -114,7 +114,7 @@ fn system_handshakes() {
                             CertificateReason::SelfSigned
                         };
                         assert_eq!(refused.reason(), &expected);
-                        assert_eq!(refused.position(), Some(0));
+                        assert_eq!(refused.position().map(|i| i.0), Some(0));
                     }
                 }
                 peer.join().unwrap();

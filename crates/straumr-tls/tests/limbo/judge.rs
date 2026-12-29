@@ -107,7 +107,7 @@ pub fn compare(entries: &[Entry<'_>], clock: &Time, ledger: &Ledger<'_>) -> Repo
                 if error.ocsp_position().is_some() {
                     found("a refusal for an OCSP response, and there is none".into());
                 }
-                let refusal = (error.reason().clone(), error.position());
+                let refusal = (error.reason().clone(), error.position().map(|i| i.0));
                 match census.iter_mut().find(|(_, seen, _)| *seen == refusal) {
                     Some((count, ..)) => *count += 1,
                     None => census.push((1, refusal.clone(), id)),

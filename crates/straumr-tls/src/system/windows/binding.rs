@@ -98,9 +98,9 @@ fn check<'a>(server: &Server<'_>, extras: &'a [Extra]) -> Result<PlatformPath<'a
     };
     let mut name = decide::wide(&server.name().to_string())?;
     let store = Store::new()?;
-    let leaf = store
-        .add(&chain[0])?
-        .ok_or_else(|| CertificateError::new(CertificateReason::Malformed(None)).at(0))?;
+    let leaf = store.add(&chain[0])?.ok_or_else(|| {
+        CertificateError::new(CertificateReason::Malformed(None)).at(crate::tls::ChainIndex(0))
+    })?;
     if let Some(response) = server.ocsp_response(0) {
         leaf.staple(response)?;
     }
@@ -134,7 +134,7 @@ fn check<'a>(server: &Server<'_>, extras: &'a [Extra]) -> Result<PlatformPath<'a
             });
             let refusal = decide::refusal(answer.code.get());
             return Err(match path.position(answer, &server.sent) {
-                Some(position) => refusal.at(position),
+                Some(position) => refusal.at(crate::tls::ChainIndex(position)),
                 None => refusal,
             }
             .into());

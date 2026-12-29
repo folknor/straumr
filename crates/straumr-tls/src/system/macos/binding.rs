@@ -370,10 +370,9 @@ impl PathVerifier for Verifier {
         let leaf = server.chain().leaf();
         let time = server.time();
         let mut certs = Vec::with_capacity(sent.len());
-        certs.push(
-            certificate(leaf)?
-                .ok_or_else(|| CertificateError::new(CertificateReason::Malformed(None)).at(0))?,
-        );
+        certs.push(certificate(leaf)?.ok_or_else(|| {
+            CertificateError::new(CertificateReason::Malformed(None)).at(crate::tls::ChainIndex(0))
+        })?);
         // Servers send all sorts. What macOS cannot read cannot help.
         for index in 1..sent.len() {
             certs.extend(server.import(index, true, certificate)?);

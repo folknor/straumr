@@ -25,14 +25,6 @@ place is said in the hygiene accounts.
 
 ---
 
-# What reaches a verifier
-
-## HND-029 - Positions, entries and judgements are plain integers of one type
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-In `refusal.rs`, certificate position, OCSP entry and judgement are interchangeable integers within their respective widths. Use distinct certificate and entry indices, and an opaque judgement ID shared with diagnostics. The two indices can genuinely differ for a repeated certificate. Preserve equality independent of judgement. Keep the chosen alert distinct from the normalized outbound fatal alert. A chosen internal error and a closure code rewritten to internal error have different verifier outcomes.
-
 # Key logs
 
 ## HND-089 - Windows codes of the key log are plain numbers, and a test can pass without its subject

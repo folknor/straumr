@@ -81,7 +81,7 @@ fn a_supplied_root_vouches_for_the_whole_path() {
             &validity(),
             serial,
             &[
-                basic_constraints(true, None).unwrap(),
+                basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
                 key_usage(Ku::KEY_CERT_SIGN).unwrap(),
                 more,
             ],
@@ -236,7 +236,10 @@ fn a_supplied_root_asks_for_good_staples() {
         let stale = crate::tls::OcspRefusal::Check(crate::x509::ocsp::OcspCheckError::Stale);
         assert_eq!(*cause == stale, is_stale);
         assert_eq!(
-            (refusal.position(), refusal.ocsp_position()),
+            (
+                refusal.position().map(|i| i.0),
+                refusal.ocsp_position().map(|i| i.0)
+            ),
             (Some(0), Some(0))
         );
     }
@@ -250,7 +253,10 @@ fn a_supplied_root_asks_for_good_staples() {
         };
         assert_eq!(refusal.reason(), &Reason::Revoked);
         assert_eq!(
-            (refusal.position(), refusal.ocsp_position()),
+            (
+                refusal.position().map(|i| i.0),
+                refusal.ocsp_position().map(|i| i.0)
+            ),
             (Some(1), Some(2))
         );
     }
@@ -298,7 +304,7 @@ fn a_supplied_root_that_did_not_sign_itself() {
     let by_another_key = |more: &[Extension]| {
         let usage = Ku::KEY_CERT_SIGN | Ku::DIGITAL_SIGNATURE;
         let mut extensions = vec![
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(usage).unwrap(),
         ];
         extensions.extend_from_slice(more);

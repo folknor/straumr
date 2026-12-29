@@ -198,8 +198,15 @@ fn drivers_tell_certificate_failures_apart() {
     let ca_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let ca_name = DistinguishedName::common_name("test CA");
     let ca_signer = CertSigner::Ecdsa(&ca_key);
-    let ca =
-        Certificate::self_signed_general(&ca_signer, &ca_name, &validity, 1, true, &[]).unwrap();
+    let ca = Certificate::self_signed_general(
+        &ca_signer,
+        &ca_name,
+        &validity,
+        1,
+        straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+        &[],
+    )
+    .unwrap();
     let mut ca_roots = RootCertStore::new();
     ca_roots.add_der(ca.to_der().to_vec()).unwrap();
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
@@ -207,18 +214,26 @@ fn drivers_tell_certificate_failures_apart() {
     let localhost = DistinguishedName::common_name("localhost");
     let issued = Certificate::issue_general(
         &ca_signer,
-        &ca_name,
+        straumr_tls::x509::Issue {
+            issuer: &ca_name,
+            subject: &localhost,
+            subject_key: &signer.public_key(),
+            validity: &validity,
+            serial: 2,
+            role: straumr_tls::x509::DeclaredRole::EndEntity,
+            dns_names: &["localhost"],
+        },
+    )
+    .unwrap();
+    let own = Certificate::self_signed_general(
+        &signer,
         &localhost,
-        &signer.public_key(),
         &validity,
-        2,
-        false,
+        3,
+        straumr_tls::x509::DeclaredRole::EndEntity,
         &["localhost"],
     )
     .unwrap();
-    let own =
-        Certificate::self_signed_general(&signer, &localhost, &validity, 3, false, &["localhost"])
-            .unwrap();
     // Trusts another certificate of the same name.
     let (_, _, _, namesake) = support::identity("p256");
     let stranger = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
@@ -227,7 +242,7 @@ fn drivers_tell_certificate_failures_apart() {
         &DistinguishedName::common_name("another CA"),
         &validity,
         1,
-        true,
+        straumr_tls::x509::DeclaredRole::Ca { path_len: None },
         &[],
     )
     .unwrap();
@@ -307,7 +322,7 @@ fn drivers_tell_certificate_failures_apart() {
             assert_eq!(got, alone);
             let refusal = got.certificate().unwrap();
             assert_eq!(refusal.reason(), &reason);
-            assert_eq!(refusal.position(), Some(0));
+            assert_eq!(refusal.position().map(|i| i.0), Some(0));
             assert_eq!(refusal.alert(), alert);
             assert_eq!(
                 server.feed(&client.pop()).unwrap_err(),
@@ -350,7 +365,10 @@ fn drivers_tell_platform_failures_apart() {
             server.feed(&client.pop()).unwrap();
             let error = client.feed(&server.pop()).unwrap_err();
             let refusal = error.certificate().unwrap();
-            assert_eq!((refusal.reason(), refusal.position()), (&reason, Some(0)));
+            assert_eq!(
+                (refusal.reason(), refusal.position().map(|i| i.0)),
+                (&reason, Some(0))
+            );
         }
     }
 }

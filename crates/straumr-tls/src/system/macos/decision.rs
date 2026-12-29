@@ -77,10 +77,9 @@ pub(in crate::system) fn anchors<'a, T>(
             continue;
         }
         if exact {
-            extra
-                .validity
-                .check(time)
-                .map_err(|e| CertificateError::new(CertificateReason::from(e)).at(0))?;
+            extra.validity.check(time).map_err(|e| {
+                CertificateError::new(CertificateReason::from(e)).at(crate::tls::ChainIndex(0))
+            })?;
         }
         anchors.push((extra, anchor));
     }
@@ -353,7 +352,9 @@ fn refusal(code: Option<isize>) -> CertificateError {
             return CertificateError::new(raw).with_alert(AlertDescription::UnknownCa);
         }
         Some(CREATE_CHAIN_FAILED) => Reason::UnknownIssuer,
-        Some(HOST_NAME_MISMATCH) => return CertificateError::new(Reason::NameMismatch).at(0),
+        Some(HOST_NAME_MISMATCH) => {
+            return CertificateError::new(Reason::NameMismatch).at(crate::tls::ChainIndex(0));
+        }
         _ => raw,
     };
     CertificateError::new(reason)
@@ -473,7 +474,7 @@ mod tests {
             (21, CertificateReason::Expired),
         ] {
             for leaf in [0, 1] {
-                let expired = CertificateError::new(reason.clone()).at(0);
+                let expired = CertificateError::new(reason.clone()).at(crate::tls::ChainIndex(0));
                 assert_eq!(select(leaf, now, ITEM_NOT_FOUND), Err(expired.into()));
                 assert!(select(leaf, now, 0).unwrap().is_empty());
             }

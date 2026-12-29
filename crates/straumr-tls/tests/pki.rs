@@ -126,7 +126,15 @@ fn pki_ps256_and_thumbprints() {
     let signer = Ps256Signer::new(rsa).unwrap();
     let certify = |key: &CertSigner<'_>| {
         let name = Name::common_name("client");
-        Certificate::self_signed_general(key, &name, &validity(), 1, false, &[]).unwrap()
+        Certificate::self_signed_general(
+            key,
+            &name,
+            &validity(),
+            1,
+            straumr_tls::x509::DeclaredRole::EndEntity,
+            &[],
+        )
+        .unwrap()
     };
     let public = AnyPublicKey::Rsa(signer.public_key());
     let (own, own_pss) = (
@@ -201,7 +209,7 @@ impl Graph {
             &validity(),
             1,
             &[
-                basic_constraints(true, Some(1)).unwrap(),
+                basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: Some(1) }),
                 key_usage(Ku::KEY_CERT_SIGN | Ku::CRL_SIGN).unwrap(),
                 subject_key_identifier_raw(&[1; 20]),
             ],
@@ -215,7 +223,7 @@ impl Graph {
             &validity(),
             3,
             &[
-                basic_constraints(false, None).unwrap(),
+                basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
                 key_usage(Ku::DIGITAL_SIGNATURE).unwrap(),
                 extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
                 subject_alt_name(&[San::Dns("*.svc.example".into())]).unwrap(),
@@ -232,7 +240,11 @@ impl Graph {
     }
     fn intermediate(&self, ca: bool, usage: Option<Ku>, extra: Vec<Extension>) -> Certificate {
         let mut extensions = vec![
-            basic_constraints(ca, None).unwrap(),
+            basic_constraints(if ca {
+                straumr_tls::x509::DeclaredRole::Ca { path_len: None }
+            } else {
+                straumr_tls::x509::DeclaredRole::EndEntity
+            }),
             subject_key_identifier_raw(&[2; 20]),
             authority_key_identifier(&[1; 20]),
         ];
@@ -405,8 +417,12 @@ fn pki_openssl_differential() {
                     .certificate()
                     .unwrap_or_else(|| panic!("{what}: {ours:?}"));
                 assert_eq!(ours.reason(), &refusal.reason, "{what}");
-                assert_eq!(ours.position(), Some(refusal.position), "{what}");
-                assert_eq!(ours.ocsp_position(), None, "{what}");
+                assert_eq!(
+                    ours.position().map(|i| i.0),
+                    Some(refusal.position),
+                    "{what}"
+                );
+                assert_eq!(ours.ocsp_position().map(|i| i.0), None, "{what}");
             }
         }
         let Some(openssl) = &openssl else {
@@ -472,7 +488,7 @@ fn pki_alternate_paths_and_mutations() {
         &Name::common_name("Issuer"),
         &validity(),
         5,
-        true,
+        straumr_tls::x509::DeclaredRole::Ca { path_len: None },
         &[],
     )
     .unwrap()

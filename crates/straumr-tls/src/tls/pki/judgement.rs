@@ -50,8 +50,8 @@ impl Finalizer {
                 role,
                 cause: refusal.reason().diagnostic(),
                 alert: straumr_diagnostics::TlsAlertCode(refusal.alert().as_u8()),
-                index: refusal.position().map(straumr_diagnostics::ChainIndex),
-                ocsp_index: refusal.ocsp_position().map(straumr_diagnostics::OcspIndex),
+                index: refusal.position(),
+                ocsp_index: refusal.ocsp_position(),
             });
         }
         result

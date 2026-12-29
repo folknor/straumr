@@ -195,7 +195,7 @@ fn refused_signature(
 fn about(server: &Server<'_>, reason: CertificateReason, cert: &[u8]) -> CertificateError {
     let refusal = CertificateError::new(reason);
     match server.sent.first_sent(cert) {
-        Some(position) => refusal.at(position),
+        Some(position) => refusal.at(crate::tls::ChainIndex(position)),
         None => refusal,
     }
 }
@@ -210,7 +210,14 @@ mod tests {
     fn cert(signer: &CertSigner<'_>) -> Vec<u8> {
         let name = DistinguishedName::common_name("path");
         let validity = Validity::new(Time::from_unix(0), Time::from_unix(9));
-        let cert = Certificate::self_signed_general(signer, &name, &validity, 1, true, &[]);
+        let cert = Certificate::self_signed_general(
+            signer,
+            &name,
+            &validity,
+            1,
+            crate::x509::DeclaredRole::Ca { path_len: None },
+            &[],
+        );
         cert.unwrap().to_der().to_vec()
     }
 

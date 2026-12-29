@@ -30,7 +30,7 @@ fn system_judges_the_issuers_of_the_path() {
     let refused = |position: Option<usize>| {
         let refusal = CertificateError::new(Reason::P256Issuer);
         Err(VerifierError::Refused(match position {
-            Some(position) => refusal.at(position),
+            Some(position) => refusal.at(crate::tls::ChainIndex(position)),
             None => refusal,
         }))
     };
@@ -204,7 +204,7 @@ fn system_applies_the_issuer_policy() {
     let refusal = ask(&IssuerPolicy::refuse_p256(), &[&pki.root]).unwrap_err();
     let refusal = refusal.unwrap();
     assert_eq!(refusal.reason(), &Reason::P256Issuer);
-    assert_eq!(refusal.position(), Some(1));
+    assert_eq!(refusal.position(), Some(crate::tls::ChainIndex(1)));
     let private =
         IssuerPolicy::only_private_p256([crate::CertSha256(pki.root.sha256_thumbprint())]);
     assert_eq!(ask(&private, &[&pki.root]), Ok(()));

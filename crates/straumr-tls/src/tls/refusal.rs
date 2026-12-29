@@ -1,6 +1,7 @@
 //! A refused certificate, and what a verifier can answer besides accepting.
 use super::error::{AlertDescription, Error};
 use super::pki::{CertificateReason, Fault};
+use super::{ChainIndex, OcspIndex};
 use alloc::{boxed::Box, sync::Arc};
 use straumr_base::Shown;
 
@@ -28,8 +29,8 @@ impl Eq for CertificateError {}
 struct Detail {
     reason: CertificateReason,
     skips: Option<Arc<super::CrlSkips>>,
-    position: Option<usize>,
-    ocsp_position: Option<usize>,
+    position: Option<ChainIndex>,
+    ocsp_position: Option<OcspIndex>,
     /// As chosen. What goes out is [`CertificateError::alert`].
     alert: AlertDescription,
 }
@@ -51,7 +52,7 @@ impl CertificateError {
     }
 
     /// The same refusal about the certificate at `position`.
-    pub fn at(mut self, position: usize) -> Self {
+    pub fn at(mut self, position: ChainIndex) -> Self {
         Arc::make_mut(&mut self.detail).position = Some(position);
         self
     }
@@ -64,7 +65,7 @@ impl CertificateError {
 
     /// The same refusal over the OCSP response that came with `entry` of the
     /// chain.
-    pub fn with_ocsp_position(mut self, entry: usize) -> Self {
+    pub fn with_ocsp_position(mut self, entry: OcspIndex) -> Self {
         Arc::make_mut(&mut self.detail).ocsp_position = Some(entry);
         self
     }
@@ -89,7 +90,7 @@ impl CertificateError {
     /// the issuer that was tried, of another certificate above it, or of a local
     /// trust anchor, and other certificates may be at fault too. `None` if the
     /// failure cannot be laid to a single certificate that the peer sent.
-    pub fn position(&self) -> Option<usize> {
+    pub fn position(&self) -> Option<ChainIndex> {
         self.detail.position
     }
 
@@ -97,7 +98,7 @@ impl CertificateError {
     /// [`PeerCertificates::ocsp_response`](super::PeerCertificates::ocsp_response).
     /// It differs from [`position`](Self::position) if a certificate was sent
     /// twice and the response came with the second one.
-    pub fn ocsp_position(&self) -> Option<usize> {
+    pub fn ocsp_position(&self) -> Option<OcspIndex> {
         self.detail.ocsp_position
     }
 
@@ -180,8 +181,8 @@ impl From<Fault> for CertificateError {
             detail: Arc::new(Detail {
                 reason: fault.reason,
                 skips: fault.skips,
-                position: fault.position,
-                ocsp_position: fault.ocsp_position,
+                position: fault.position.map(ChainIndex),
+                ocsp_position: fault.ocsp_position.map(OcspIndex),
                 alert,
             }),
             judgement: None,
@@ -206,10 +207,10 @@ impl core::fmt::Debug for CertificateError {
 impl core::fmt::Display for CertificateError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("the peer was not authenticated")?;
-        if let Some(index) = self.position() {
+        if let Some(ChainIndex(index)) = self.position() {
             write!(f, " (attempted path, peer certificate index {index})")?;
         }
-        if let Some(index) = self.ocsp_position() {
+        if let Some(OcspIndex(index)) = self.ocsp_position() {
             write!(f, " (OCSP entry index {index})")?;
         }
         write!(f, ": {}", self.detail.reason)
@@ -441,7 +442,7 @@ mod tests {
     #[test]
     fn only_a_refusal_converts_into_one() {
         let refusal = CertificateError::new(CertificateReason::Purpose)
-            .at(1)
+            .at(ChainIndex(1))
             .with_alert(AlertDescription::UnsupportedCertificate);
         assert_eq!(
             VerifierError::from(Error::Certificate(refusal.clone())),
@@ -494,8 +495,8 @@ mod tests {
         for (index, entry) in [(0, 0), (1, 3)] {
             let error = Error::Certificate(
                 CertificateError::new(CertificateReason::Expired)
-                    .at(index)
-                    .with_ocsp_position(entry),
+                    .at(ChainIndex(index))
+                    .with_ocsp_position(OcspIndex(entry)),
             );
             let text = format!("{error}");
             assert!(text.contains(&format!("certificate index {index}")));
@@ -609,8 +610,8 @@ pub(crate) mod expect {
         Fault {
             reason: refusal.reason().clone(),
             skips: refusal.crl_skips().cloned().map(Into::into),
-            position: refusal.position(),
-            ocsp_position: refusal.ocsp_position(),
+            position: refusal.position().map(|i| i.0),
+            ocsp_position: refusal.ocsp_position().map(|i| i.0),
         }
     }
 }

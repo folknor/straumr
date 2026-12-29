@@ -467,13 +467,15 @@ fn an_unknown_issuer_of_a_platform_is_made_out_as_self_signed() {
         let name = DistinguishedName::common_name(HOST);
         let der = Certificate::issue_general(
             &CertSigner::Ecdsa(&ends.ca.ca_key),
-            &name,
-            &name,
-            &AnyPublicKey::Ecdsa(key.public_key()),
-            &validity(),
-            6,
-            false,
-            &[HOST],
+            crate::x509::Issue {
+                issuer: &name,
+                subject: &name,
+                subject_key: &AnyPublicKey::Ecdsa(key.public_key()),
+                validity: &validity(),
+                serial: 6,
+                role: crate::x509::DeclaredRole::EndEntity,
+                dns_names: &[HOST],
+            },
         )
         .unwrap()
         .to_der()
@@ -486,8 +488,18 @@ fn an_unknown_issuer_of_a_platform_is_made_out_as_self_signed() {
         (VerifierError::from(A::UnknownCa), true),
         (A::from_u8(48).into(), true),
         (Reason::UnknownIssuer.into(), true),
-        (with(Reason::UnknownIssuer).at(0).into(), true),
-        (with(Reason::UnknownIssuer).at(1).into(), false),
+        (
+            with(Reason::UnknownIssuer)
+                .at(crate::tls::ChainIndex(0))
+                .into(),
+            true,
+        ),
+        (
+            with(Reason::UnknownIssuer)
+                .at(crate::tls::ChainIndex(1))
+                .into(),
+            false,
+        ),
         (
             with(Reason::UnknownIssuer)
                 .with_alert(A::AccessDenied)
@@ -591,13 +603,15 @@ fn an_expired_intermediate_is_named() {
     let middle = |validity: &Validity| {
         Certificate::issue_general(
             &CertSigner::Ecdsa(&root.ca_key),
-            &root.ca_name,
-            &name,
-            &AnyPublicKey::Ecdsa(key.public_key()),
-            validity,
-            2,
-            true,
-            &[],
+            crate::x509::Issue {
+                issuer: &root.ca_name,
+                subject: &name,
+                subject_key: &AnyPublicKey::Ecdsa(key.public_key()),
+                validity: validity,
+                serial: 2,
+                role: crate::x509::DeclaredRole::Ca { path_len: None },
+                dns_names: &[],
+            },
         )
         .unwrap()
         .to_der()
@@ -610,13 +624,15 @@ fn an_expired_intermediate_is_named() {
     let leaf_key = ecdsa_key(b"refusal-below");
     let leaf = Certificate::issue_general(
         &CertSigner::Ecdsa(&key),
-        &name,
-        &DistinguishedName::common_name(HOST),
-        &AnyPublicKey::Ecdsa(leaf_key.public_key()),
-        &validity(),
-        3,
-        false,
-        &[HOST],
+        crate::x509::Issue {
+            issuer: &name,
+            subject: &DistinguishedName::common_name(HOST),
+            subject_key: &AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            validity: &validity(),
+            serial: 3,
+            role: crate::x509::DeclaredRole::EndEntity,
+            dns_names: &[HOST],
+        },
     )
     .unwrap()
     .to_der()

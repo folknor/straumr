@@ -23,8 +23,8 @@ fn system_staples_veto_a_revoked_path() {
         let refusal = super::super::staples::refusal(&server, path, &policy)?;
         assert_eq!(refusal.reason(), &Reason::Revoked);
         Some((
-            refusal.position().unwrap(),
-            refusal.ocsp_position().unwrap(),
+            refusal.position().map(|i| i.0).unwrap(),
+            refusal.ocsp_position().map(|i| i.0).unwrap(),
         ))
     };
     let sent = &path[..2];
@@ -158,7 +158,7 @@ fn responder(pki: &Pki, key: &EcdsaPrivateKey, valid: &Validity) -> Vec<u8> {
         valid,
         9,
         &[
-            basic_constraints(false, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::EndEntity),
             extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]).unwrap(),
         ],
     )
@@ -295,7 +295,7 @@ fn a_revocation_counts_below_an_issuer_that_only_the_platform_reads() {
     let vet_below = |usage: Ku, change: &dyn Fn(&Certificate) -> Vec<u8>| {
         let valid = validity();
         let extensions = [
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(usage).unwrap(),
         ];
         let ca = Certificate::self_signed_with_extensions(&signer, &name, &valid, 1, &extensions)

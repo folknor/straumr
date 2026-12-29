@@ -29,8 +29,8 @@ fn refused_once<'a>(events: &'a [Event], role: TlsRole, error: &Error) -> &'a [E
         role,
         cause: refusal.reason().diagnostic(),
         alert: straumr_diagnostics::TlsAlertCode(refusal.alert().as_u8()),
-        index: refusal.position().map(straumr_diagnostics::ChainIndex),
-        ocsp_index: refusal.ocsp_position().map(straumr_diagnostics::OcspIndex),
+        index: refusal.position(),
+        ocsp_index: refusal.ocsp_position(),
     };
     assert_eq!(*last, expected, "{error:?}");
     for detail in details {
@@ -292,7 +292,9 @@ fn a_refusal_that_is_used_again_has_the_number_of_its_last_judgement() {
         refused_once(&events, TlsRole::Client, &error);
         error.certificate().unwrap().clone()
     };
-    let first = connect_to(says(CertificateError::new(Reason::Distrusted).at(0)));
+    let first = connect_to(says(
+        CertificateError::new(Reason::Distrusted).at(crate::tls::ChainIndex(0)),
+    ));
     let second = connect_to(says(first.clone()));
     assert_eq!(first, second);
     assert!(first.judgement() < second.judgement());

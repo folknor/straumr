@@ -109,7 +109,11 @@ impl Platform {
                     && crate::x509::StrictCertificate::read(leaf)
                         .is_ok_and(|c| super::pki::is_self_signed(&c, &self.policy)) =>
             {
-                VerifierError::Refused(refusal.with_reason(CertificateReason::SelfSigned).at(0))
+                VerifierError::Refused(
+                    refusal
+                        .with_reason(CertificateReason::SelfSigned)
+                        .at(crate::tls::ChainIndex(0)),
+                )
             }
             answer => answer,
         }
@@ -147,7 +151,9 @@ impl CertificateVerifier for Platform {
 fn issuer_unknown(refusal: &CertificateError) -> bool {
     refusal.alert() == AlertDescription::UnknownCa
         && match refusal.reason() {
-            CertificateReason::UnknownIssuer => matches!(refusal.position(), None | Some(0)),
+            CertificateReason::UnknownIssuer => {
+                matches!(refusal.position(), None | Some(crate::tls::ChainIndex(0)))
+            }
             CertificateReason::Verifier { code: None } => refusal.position().is_none(),
             _ => false,
         }
@@ -406,7 +412,15 @@ pub(crate) fn a_strangers_root() -> RootCertStore {
         CertSigner::Ecdsa(&key),
         DistinguishedName::common_name("a stranger"),
     );
-    let root = Certificate::self_signed_general(&signer, &name, &validity, 1, true, &[]).unwrap();
+    let root = Certificate::self_signed_general(
+        &signer,
+        &name,
+        &validity,
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
+    )
+    .unwrap();
     let mut roots = RootCertStore::new();
     roots.add_der(root.to_der().to_vec()).unwrap();
     roots
