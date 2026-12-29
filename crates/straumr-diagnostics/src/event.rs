@@ -764,6 +764,11 @@ events! {
         issuer: Option<usize>,
         cause: StapleRejection,
     },
+    /// What the platform adapter could supply or recover.
+    TlsSystemDetail {
+        judgement: JudgementId,
+        detail: TlsSystemDetail,
+    },
     /// What Windows or macOS had decided about a peer that is refused. If it had accepted,
     /// a rule of this stack refuses.
     TlsSystemVerdict {

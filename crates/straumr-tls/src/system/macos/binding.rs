@@ -16,6 +16,7 @@ const NULL: Ref = ptr::null();
 const CF_EPOCH_UNIX_SECONDS: f64 = 978_307_200.0;
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    static kCFErrorDomainOSStatus: Ref;
     static kCFTypeArrayCallBacks: ArrayCallbacks;
     fn CFArrayCreate(
         allocator: Ref,
@@ -247,7 +248,19 @@ fn evaluate(trust: &Owned<Trust>) -> Evaluation {
     }
     // Security.framework reports the primary failure as an OSStatus.
     // SAFETY: error is a live CFError.
-    Evaluation::Not(error.map(|error| unsafe { CFErrorGetCode(error.get()) }))
+    match error {
+        None => Evaluation::Not(None),
+        // SAFETY: the domain is borrowed while its error is alive.
+        Some(error) => unsafe {
+            let domain = CFErrorGetDomain(error.get());
+            let code = CFErrorGetCode(error.get());
+            if !domain.is_null() && CFEqual(domain, kCFErrorDomainOSStatus) != 0 {
+                Evaluation::Not(Some(code))
+            } else {
+                Evaluation::OtherDomain(code)
+            }
+        },
+    }
 }
 
 /// The exceptions that would let `trust`, just refused, pass: one for every fault
@@ -271,24 +284,40 @@ fn exceptions(trust: &Owned<Trust>) -> Option<Owned<Data>> {
 /// every fault found, and only a list with the name alone is given back.
 fn without_the_name(
     trust: &Owned<Trust>,
-    leaf: &[u8],
+    server: &Server<'_>,
 ) -> Result<Option<Evaluation>, VerifierError> {
+    use straumr_diagnostics::TlsSystemDetail;
     let names = Names::new()?;
-    let Some(exceptions) = exceptions(trust) else {
-        return Ok(None);
+    let skipped = |detail| {
+        server.judgement().detail(detail);
+        Ok(None)
     };
-    if !faults(&exceptions, &names).is_some_and(|f| macos_decide::only_the_name(&f, leaf)) {
-        return Ok(None);
+    let Some(exceptions) = exceptions(trust) else {
+        return skipped(TlsSystemDetail::ExceptionsMissing);
+    };
+    let proof = match macos_decide::name_only(&exceptions, server.chain().leaf(), |blob| {
+        faults(blob, &names)
+    }) {
+        Ok(proof) => proof,
+        Err(detail) => return skipped(detail),
+    };
+    // SAFETY: a live SecTrust and the original data checked for its leaf.
+    if !unsafe { SecTrustSetExceptions(trust.get(), proof.blob().get()) } {
+        return skipped(TlsSystemDetail::ExceptionRejected);
     }
-    // SAFETY: a live SecTrust, and the CFData it gave.
-    let excepted = unsafe { SecTrustSetExceptions(trust.get(), exceptions.get()) };
-    Ok(excepted.then(|| evaluate(trust)))
+    Ok(Some(evaluate(trust)))
 }
 
 /// What macOS recorded about the path of `trust`. Asked only to make a refusal
 /// more precise, so whatever fails here is no more than not knowing.
-fn recorded(trust: &Owned<Trust>) -> Option<macos_decide::Faults> {
-    faults(&exceptions(trust)?, &Names::new().ok()?)
+fn recorded(trust: &Owned<Trust>, server: &Server<'_>) -> Option<macos_decide::Faults> {
+    let evidence = exceptions(trust).and_then(|blob| faults(&blob, &Names::new().ok()?));
+    if evidence.is_none() {
+        server
+            .judgement()
+            .detail(straumr_diagnostics::TlsSystemDetail::RefinementUnavailable);
+    }
+    evidence
 }
 
 /// The certificates of the path of an evaluated `trust`, from the leaf up. The
@@ -346,9 +375,8 @@ impl PathVerifier for Verifier {
                 .ok_or_else(|| CertificateError::new(CertificateReason::Malformed(None)).at(0))?,
         );
         // Servers send all sorts. What macOS cannot read cannot help.
-        let intermediates = sent.iter().skip(1);
-        for der in intermediates {
-            certs.extend(certificate(der)?);
+        for index in 1..sent.len() {
+            certs.extend(server.import(index, true, certificate)?);
         }
         let certs = Owned::array(&certs)?;
         let (given, anchors): (Vec<_>, Vec<_>) = macos_decide::anchors(
@@ -357,6 +385,7 @@ impl PathVerifier for Verifier {
             time.instant(),
             extra_certificate,
             settings_status,
+            server.judgement(),
         )?
         .into_iter()
         .unzip();
@@ -407,8 +436,8 @@ impl PathVerifier for Verifier {
                 server.judgement(),
                 evaluate(&trust),
                 server.name_exempt(),
-                || without_the_name(&trust, leaf),
-                || recorded(&trust),
+                || without_the_name(&trust, server),
+                || recorded(&trust, server),
             )?;
             Ok(macos_decide::accepted(evaluated(&trust, server)?, &given))
         }

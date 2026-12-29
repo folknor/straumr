@@ -557,8 +557,10 @@ The following OS checks apply to `SystemTrust` on Windows and macOS.
   asked with the hostname first, and exceptions from `SecTrustCopyExceptions`
   are re-applied only if the undocumented plist structure records a hostname
   mismatch on the leaf and no other fault; any other layout is refused.
-- **Post-verdict checks (Windows and macOS):** both receive all stapled OCSP
-  responses. After the OS accepts a path under its own trust, `straumr-tls`
+- **Post-verdict checks (Windows and macOS):** macOS receives the responses
+  separately. Windows receives each response with its certificate. If an
+  intermediate cannot be imported, Windows also skips its response. A
+  `TlsSystemDetail` event identifies the skipped entry and response handling. After the OS accepts a path under its own trust, `straumr-tls`
   independently checks any stapled OCSP response along that path, refusing if it
   verifies as `revoked`. One that cannot be verified, is out of date or says
   `unknown` is left to the OS, and the event `TlsStapleSkipped` tells why it was passed

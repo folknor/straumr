@@ -5,7 +5,7 @@ use crate::tls::pki::Judgement;
 use crate::tls::{AlertDescription, CertificateError, CertificateReason, VerifierError};
 use crate::x509::Time;
 use alloc::vec::Vec;
-use straumr_diagnostics::TlsSystemVerdict;
+use straumr_diagnostics::{TlsSystemDetail as Detail, TlsSystemVerdict};
 
 const ITEM_NOT_FOUND: i32 = -25300;
 const NO_TRUST_SETTINGS: i32 = -25263;
@@ -16,10 +16,22 @@ const SYSTEM: u32 = 2;
 
 // Application anchors take precedence over keychain policy. Leave the
 // decision to macOS on any trust setting or query failure in any domain.
-fn may_supply_anchor(mut settings: impl FnMut(u32) -> i32) -> bool {
-    [USER, ADMIN, SYSTEM]
-        .into_iter()
-        .all(|domain| matches!(settings(domain), ITEM_NOT_FOUND | NO_TRUST_SETTINGS))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settings {
+    Absent,
+    Present(u32),
+    Failed(u32, i32),
+}
+
+fn settings_for(mut settings: impl FnMut(u32) -> i32) -> Settings {
+    for domain in [USER, ADMIN, SYSTEM] {
+        match settings(domain) {
+            ITEM_NOT_FOUND | NO_TRUST_SETTINGS => (),
+            0 => return Settings::Present(domain),
+            code => return Settings::Failed(domain, code),
+        }
+    }
+    Settings::Absent
 }
 
 /// The extra roots that macOS is to take as anchors, each with what it is given for it.
@@ -32,15 +44,36 @@ pub(in crate::system) fn anchors<'a, T>(
     time: &Time,
     mut certificate: impl FnMut(&[u8]) -> Result<T, VerifierError>,
     mut settings: impl FnMut(&T, u32) -> i32,
+    judgement: Judgement,
 ) -> Result<Vec<(&'a Extra, T)>, VerifierError> {
     let mut anchors = Vec::new();
-    for extra in extras {
+    let mut present = false;
+    let mut failed = false;
+    for (index, extra) in extras.iter().enumerate() {
         let exact = extra.der == leaf;
         if !extra.anchor.allows_extra(exact) {
             continue;
         }
         let anchor = certificate(&extra.der)?;
-        if !may_supply_anchor(|domain| settings(&anchor, domain)) {
+        let detail = match settings_for(|domain| settings(&anchor, domain)) {
+            Settings::Absent => None,
+            Settings::Present(domain) => Some(Detail::SettingsPresent { domain, index }),
+            Settings::Failed(domain, status) => Some(Detail::SettingsFailed {
+                domain,
+                index,
+                status,
+            }),
+        };
+        if let Some(detail) = detail {
+            let reported = if matches!(detail, Detail::SettingsPresent { .. }) {
+                &mut present
+            } else {
+                &mut failed
+            };
+            if !*reported {
+                judgement.detail(detail);
+                *reported = true;
+            }
             continue;
         }
         if exact {
@@ -159,6 +192,7 @@ pub(in crate::system) fn names_another_host(code: Option<isize>) -> bool {
 /// What `SecTrustCopyExceptions` recorded: every fault of the path macOS
 /// chose, one dictionary per certificate from the leaf up, without trailing
 /// empty ones.
+#[derive(Clone)]
 pub(in crate::system) struct Faults {
     /// Dictionaries in the array.
     pub certificates: usize,
@@ -176,13 +210,39 @@ pub(in crate::system) struct Faults {
     pub anchor_untrusted: bool,
 }
 
-/// The name comparison is the one thing wrong with the path. The layout is
-/// Apple's own and not documented, so anything unexpected is a no.
-pub(in crate::system) fn only_the_name(faults: &Faults, leaf: &[u8]) -> bool {
-    faults.certificates == 1
-        && faults.digest.as_deref() == Some(straumr_crypto::hash::sha1(leaf).as_slice())
-        && faults.hostname == Some(false)
-        && faults.entries == 2 + usize::from(faults.reset_count)
+/// An exception can be installed only from the original bytes for the evaluated leaf.
+pub(in crate::system) struct NameOnly<'a, T> {
+    blob: &'a T,
+    _leaf: &'a [u8],
+}
+impl<'a, T> NameOnly<'a, T> {
+    pub(in crate::system) fn blob(&self) -> &'a T {
+        self.blob
+    }
+}
+
+pub(in crate::system) fn name_only<'a, T>(
+    blob: &'a T,
+    leaf: &'a [u8],
+    decode: impl FnOnce(&T) -> Option<Faults>,
+) -> Result<NameOnly<'a, T>, Detail> {
+    let faults = decode(blob).ok_or(Detail::ExceptionsUnreadable)?;
+    if faults.certificates > 1 || faults.anchor_untrusted {
+        return Err(Detail::AdditionalFault);
+    }
+    // Count only keys with their required types. Any remaining entry
+    // (including a wrongly typed optional reset counter) vetoes the retry.
+    let known = usize::from(faults.digest.is_some())
+        + usize::from(faults.hostname.is_some())
+        + usize::from(faults.reset_count);
+    if faults.certificates != 1
+        || faults.entries != known
+        || faults.digest.as_deref() != Some(straumr_crypto::hash::sha1(leaf).as_slice())
+        || faults.hostname != Some(false)
+    {
+        return Err(Detail::ExceptionsUnreadable);
+    }
+    Ok(NameOnly { blob, _leaf: leaf })
 }
 
 /// Codes with which the evaluation itself failed. None is a finding on a
@@ -211,6 +271,7 @@ pub(in crate::system) enum Evaluation {
     Trusted,
     /// Not, with the code of the error if it gave one.
     Not(Option<isize>),
+    OtherDomain(isize),
 }
 
 /// The verdict on a server whose path macOS evaluated as `first`.
@@ -239,15 +300,32 @@ pub(in crate::system) fn verdict(
     {
         last = second;
     }
-    let Evaluation::Not(code) = last else {
-        return Ok(());
+    let unavailable =
+        |code| PlatformError::failed(PlatformOperation::SecTrustEvaluateWithError, code);
+    let code = match last {
+        Evaluation::Trusted => return Ok(()),
+        Evaluation::OtherDomain(code) => {
+            return Err(unavailable(Some(crate::PlatformCode::OtherDomain(code))));
+        }
+        Evaluation::Not(None) => return Err(unavailable(None)),
+        Evaluation::Not(Some(code)) => {
+            if OPERATIONAL.iter().any(|(_, value)| *value == code)
+                || !matches!(
+                    code,
+                    CERTIFICATE_EXPIRED
+                        | CERTIFICATE_NOT_VALID_YET
+                        | CERTIFICATE_REVOKED
+                        | NOT_TRUSTED
+                        | CREATE_CHAIN_FAILED
+                        | HOST_NAME_MISMATCH
+                        | -67671
+                )
+            {
+                return Err(unavailable(Some(crate::PlatformCode::MacEvaluation(code))));
+            }
+            Some(code)
+        }
     };
-    if let Some(code) = code.filter(|code| OPERATIONAL.iter().any(|(_, value)| value == code)) {
-        return Err(PlatformError::failed(
-            PlatformOperation::SecTrustEvaluateWithError,
-            Some(crate::PlatformCode::MacEvaluation(code)),
-        ));
-    }
     let raw = code.and_then(|code| i64::try_from(code).ok());
     judgement.system(TlsSystemVerdict::MacOsRefused { code: raw });
     let refusal = refusal(code);
@@ -289,16 +367,60 @@ mod tests {
 
     #[test]
     fn all_domains_must_report_absence() {
-        assert!(may_supply_anchor(|d| if d == 1 { -25300 } else { -25263 }));
+        assert_eq!(
+            settings_for(|d| if d == 1 { -25300 } else { -25263 }),
+            Settings::Absent
+        );
         for domain in 0..3 {
             for status in [0, -1] {
-                assert!(!may_supply_anchor(|d| if d == domain {
-                    status
-                } else {
-                    -25300
-                }));
+                assert_eq!(
+                    settings_for(|d| if d == domain { status } else { -25300 }),
+                    if status == 0 {
+                        Settings::Present(domain)
+                    } else {
+                        Settings::Failed(domain, status)
+                    }
+                );
             }
         }
+    }
+
+    #[test]
+    fn skipped_settings_distinguish_denial_from_query_failure() {
+        let extras = [stand_in(1, true), stand_in(2, true), stand_in(3, true)];
+        let (_, events) = straumr_test_support::observed(|| {
+            let given = anchors(
+                &extras,
+                &[4],
+                &Time::from_unix(10),
+                |der| Ok(der[0]),
+                |cert, _| if *cert == 1 { 0 } else { -1 },
+                Judgement::begin(),
+            )
+            .unwrap();
+            assert!(given.is_empty());
+        });
+        use straumr_diagnostics::Event::TlsSystemDetail;
+        assert!(matches!(
+            events.as_slice(),
+            [
+                TlsSystemDetail {
+                    detail: Detail::SettingsPresent {
+                        index: 0,
+                        domain: USER
+                    },
+                    ..
+                },
+                TlsSystemDetail {
+                    detail: Detail::SettingsFailed {
+                        index: 1,
+                        domain: USER,
+                        status: -1
+                    },
+                    ..
+                }
+            ]
+        ));
     }
 
     #[test]
@@ -310,6 +432,7 @@ mod tests {
             &Time::from_unix(10),
             |_| Err::<(), _>(PlatformError::failed(PlatformOperation::Length, None)),
             |_, _| panic!("query without a certificate"),
+            Judgement::begin(),
         );
         assert!(matches!(result, Err(VerifierError::Unavailable(_))));
     }
@@ -328,6 +451,7 @@ mod tests {
                 &Time::from_unix(now),
                 |der| Ok(der[0]),
                 |_, _| status,
+                Judgement::begin(),
             )?;
             // Each beside what it was made into.
             Ok::<Vec<u8>, VerifierError>(
@@ -394,6 +518,10 @@ mod tests {
     #[test]
     fn only_a_lone_name_mismatch_of_this_leaf_is_excused() {
         let leaf = b"leaf";
+        let only_the_name = |faults: &Faults, leaf: &[u8]| {
+            name_only(faults, leaf, |f| Some(f.clone()))
+                .is_ok_and(|proof| core::ptr::eq(proof.blob(), faults))
+        };
         let good = || Faults {
             certificates: 1,
             entries: 2,
@@ -403,6 +531,13 @@ mod tests {
             anchor_untrusted: false,
         };
         assert!(only_the_name(&good(), leaf));
+        assert!(!only_the_name(
+            &Faults {
+                anchor_untrusted: true,
+                ..good()
+            },
+            leaf
+        ));
         let counted = Faults {
             entries: 3,
             reset_count: true,
@@ -495,14 +630,23 @@ mod tests {
             (Some(-67843), other(Some(-67843)), 48),
             (Some(-25318), Reason::UnknownIssuer, 48),
             (Some(-67602), Reason::NameMismatch, 42),
-            (Some(0), other(Some(0)), 42),
-            (Some(-67821), other(Some(-67821)), 42),
-            (None, other(None), 42),
         ] {
             let refusal = refusal(code);
             assert_eq!(refusal.reason(), &reason);
             assert_eq!(refusal.alert().as_u8(), alert, "{code:?}");
             assert_eq!(last_word(Evaluation::Not(code), false), Err(refusal.into()));
+        }
+        for unknown in [
+            Evaluation::Not(None),
+            Evaluation::Not(Some(0)),
+            Evaluation::Not(Some(-67821)),
+            Evaluation::OtherDomain(CERTIFICATE_EXPIRED),
+            Evaluation::OtherDomain(HOST_NAME_MISMATCH),
+        ] {
+            assert!(matches!(
+                last_word(unknown, false),
+                Err(VerifierError::Unavailable(_))
+            ));
         }
         // Not taken from the list above, which could lack one.
         for code in [
@@ -543,7 +687,7 @@ mod tests {
         let name = Not(Some(-67602));
         for (first, second, told) in [
             (Not(Some(-67818)), None, Some(Some(-67818))),
-            (Not(None), None, Some(None)),
+            (Not(None), None, None),
             (name, None, Some(Some(-67602))),
             (name, Some(Not(Some(-67820))), Some(Some(-67820))),
             (name, Some(Trusted), None),
@@ -633,7 +777,11 @@ mod tests {
                 || panic!("asked again"),
                 || None,
             );
-            assert_eq!(said, Err(refusal(code).into()));
+            if code.is_none() {
+                assert!(matches!(said, Err(VerifierError::Unavailable(_))));
+            } else {
+                assert_eq!(said, Err(refusal(code).into()));
+            }
         }
     }
 }

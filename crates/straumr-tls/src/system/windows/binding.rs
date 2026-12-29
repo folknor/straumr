@@ -104,9 +104,9 @@ fn check<'a>(server: &Server<'_>, extras: &'a [Extra]) -> Result<PlatformPath<'a
     if let Some(response) = server.ocsp_response(0) {
         leaf.staple(response)?;
     }
-    for (index, der) in chain.iter().enumerate().skip(1) {
+    for index in 1..chain.len() {
         // Servers send all sorts. What Windows cannot read cannot help.
-        if let Some(cert) = store.add(der)?
+        if let Some(cert) = server.import(index, false, |der| store.add(der))?
             && let Some(response) = server.ocsp_response(index)
         {
             cert.staple(response)?;

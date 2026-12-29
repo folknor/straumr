@@ -158,34 +158,4 @@ The cache keys should state the evidence each verdict depends on. A certificate 
 
 # Verifiers of Windows and macOS
 
-## CERT-082 - macOS does not say why a decision was left to it
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`macos_decide::may_supply_anchor` makes a successful settings lookup and every unexpected query failure the same false value. `anchors` silently skips both. A service or permission failure can thus emerge as a refusal with no evidence that a caller-supplied anchor could not be considered. `macos::without_the_name` similarly folds an absent exception blob, unfamiliar plist, additional fault and failed `SecTrustSetExceptions` into `None`. The caller receives the original name mismatch. A change to the undocumented layout can make a configured exemption stop working with no indication why. `recorded` even discards `Names::new` errors when refining an unknown issuer.
-
-Keep the conservative decisions. Return distinct typed outcomes for settings present, absent and query failure, with domain and status. Record a bounded judgement detail for skipped extras and unavailable exception evidence. Distinguish failed evaluation from optional refinement. Extend the existing injected domain and verdict tests to check the details and preserve refusals on unfamiliar data. Only native CI can establish whether a new OS still supplies the expected layout.
-
-## CERT-083 - An error of macOS loses its domain
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`macos::evaluate` retains only `CFErrorGetCode` and assumes the domain in `macos_decide::verdict`. Operational codes outside the fixed list and a missing error follow the generic certificate refusal path. The missing-error behavior has a test. The proxy Core Foundation adapter already declares `CFErrorGetDomain`. Keep domain and code together and distinguish an unknown platform failure from a recognized refusal. Test identical numbers from different domains and missing evidence. Whether a new status belongs to the operational set needs review.
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-macOS `Owned` represents strings, data, policies, dates, certificates, arrays and trust objects identically. Use typed owning and borrowed handles, including a borrow tied to the object containing it. Restrict raw conversions to the binding module. `evaluate` retains only `CFErrorGetCode`, so the subsequent classifier has no domain evidence. Preserve an error domain alongside the number before interpreting it as a Security status. This is a representation issue. I did not establish that a different domain occurs at runtime.
-
-## CERT-084 - An intermediate that cannot be read is left out without a word, and its response too
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`windows::check` silently skips a malformed non-leaf and consequently never attaches its response. macOS skips an unreadable intermediate but passes responses for all sent positions. The statement in `docs/tls-trust.md` that both receive all responses is too broad for Windows. A null macOS certificate also carries no independent cause. Give the shared judgement a bounded detail for omitted positions and whether a response was handed over. Test the adapter decisions with a fake importer and update the guide. Keep the ability to use another issuer. Built-in searches already have `TlsCertificateRejected` with a search number, which these imports lack.
-
-## CERT-093 - The exceptions of macOS are read as counts and optional flags
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-`macos::faults` reduces the exception list to counts, optional bytes, an optional boolean and two flags. `only_the_name` knows the entry count implied by keys read elsewhere. Decode recognized entries and account explicitly for unknown or wrongly typed ones in one place. Produce a checked name-only exception tied to the original blob and leaf for the retry. Keep evidence of an untrusted anchor available independently for diagnosis. The existing malformed-shape tests in `macos_decide.rs` should exercise the conversion as well as the verdict.
-
 # The public suffix list

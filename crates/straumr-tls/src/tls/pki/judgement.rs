@@ -58,6 +58,13 @@ impl Finalizer {
     }
 }
 impl Judgement {
+    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+    pub(crate) fn detail(self, detail: straumr_diagnostics::TlsSystemDetail) {
+        if let Some(judgement) = self.0 {
+            report!(Event::TlsSystemDetail { judgement, detail });
+        }
+    }
+
     /// What the system had said about a peer that is refused.
     #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
     pub(crate) fn system(self, verdict: straumr_diagnostics::TlsSystemVerdict) {

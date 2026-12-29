@@ -1059,3 +1059,28 @@ fn extra_roots_charge_duplicates_before_deduplication() {
     let error = failure(collect_extras([vec![0; ROOT_BUNDLE_BYTES as usize + 1]]));
     assert_eq!(error.fault(), &ExtraRootFault::Bytes);
 }
+
+#[test]
+fn omitted_intermediates_record_the_response_route() {
+    let chain = crate::tls::CertChain::new(vec![vec![1], vec![2], vec![3]]).unwrap();
+    let name = crate::tls::ReferenceName::parse("server.example").unwrap();
+    let time = wall();
+    for separate in [false, true] {
+        let (_, events) = observed(|| {
+            let responses = [None, Some(vec![4])];
+            let peer = peer(&chain, &name, false, &responses, Some(&time));
+            let server = server(&peer);
+            assert_eq!(
+                server.import(1, separate, |_| Ok(None::<u8>)).unwrap(),
+                None
+            );
+            assert_eq!(
+                server.import(2, separate, |der| Ok(Some(der[0]))).unwrap(),
+                Some(3)
+            );
+        });
+        assert!(
+            matches!(events.as_slice(),[Event::TlsSystemDetail{detail:straumr_diagnostics::TlsSystemDetail::IntermediateOmitted{index:1,response_forwarded:Some(route)},..}] if *route==separate)
+        );
+    }
+}

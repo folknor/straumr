@@ -59,13 +59,24 @@ impl<'a> Server<'a> {
         self.time
     }
 
-    #[cfg_attr(
-        not(any(windows, target_os = "macos")),
-        expect(
-            dead_code,
-            reason = "Only a native verifier hands them over one by one"
-        )
-    )]
+    /// One detail at most per entry of the already bounded presentation.
+    pub(super) fn import<T>(
+        &self,
+        index: usize,
+        separate_responses: bool,
+        importer: impl FnOnce(&[u8]) -> Result<Option<T>, VerifierError>,
+    ) -> Result<Option<T>, VerifierError> {
+        let result = importer(&self.chain.as_slice()[index])?;
+        if result.is_none() {
+            self.judgement
+                .detail(straumr_diagnostics::TlsSystemDetail::IntermediateOmitted {
+                    index,
+                    response_forwarded: self.ocsp_response(index).map(|_| separate_responses),
+                });
+        }
+        Ok(result)
+    }
+
     pub(crate) fn ocsp_response(&self, index: usize) -> Option<&'a [u8]> {
         self.stapled.ocsp(index)
     }

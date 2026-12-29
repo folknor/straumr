@@ -155,3 +155,28 @@ pub struct TlsRootLoad {
     pub refused: usize,
     pub aborted: bool,
 }
+
+/// Bounded context for a platform decision, including successful evaluations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TlsSystemDetail {
+    /// The response is absent, omitted with this entry, or supplied separately.
+    IntermediateOmitted {
+        index: usize,
+        response_forwarded: Option<bool>,
+    },
+    SettingsPresent {
+        index: usize,
+        domain: u32,
+    },
+    SettingsFailed {
+        index: usize,
+        domain: u32,
+        status: i32,
+    },
+    ExceptionsMissing,
+    ExceptionsUnreadable,
+    AdditionalFault,
+    ExceptionRejected,
+    RefinementUnavailable,
+}

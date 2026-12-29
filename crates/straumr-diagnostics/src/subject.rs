@@ -347,6 +347,7 @@ impl Event {
             | Self::TlsPathRejected { judgement, .. }
             | Self::TlsPeerRefused { judgement, .. }
             | Self::TlsStapleSkipped { judgement, .. }
+            | Self::TlsSystemDetail { judgement, .. }
             | Self::TlsSystemVerdict { judgement, .. } => parts(
                 Some(Other(Judgement(judgement))),
                 (JUDGEMENT, Some(judgement)),

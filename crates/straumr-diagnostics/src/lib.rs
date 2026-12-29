@@ -96,7 +96,7 @@ pub use tls::{
 };
 pub use tls_events::{
     CertificateRejection, CrlRejection, StapleRejection, TlsCrl, TlsRole, TlsRootLoad,
-    TlsSystemVerdict, TlsVerifierLimit,
+    TlsSystemDetail, TlsSystemVerdict, TlsVerifierLimit,
 };
 pub use ws::{WsCleanup, WsFailure, WsRefusal, WsRole};
 
