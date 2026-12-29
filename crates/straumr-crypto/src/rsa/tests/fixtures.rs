@@ -12,7 +12,7 @@ use core::sync::atomic::Ordering;
 use straumr_diagnostics::Event;
 use straumr_test_support::observed;
 
-/// Smallest modulus [`try_generate`] produces and [`RsaPrivateKey::from_crt_components`] accepts under the legacy policy:
+/// Smallest modulus [`generate_fixture`] produces and [`RsaPrivateKey::from_crt_components`] accepts under the legacy policy:
 /// [`RsaPolicy::LEGACY`]'s floor, so every generated key reads back under it.
 /// Both primes have 128 bits or more, far above the trial-division table.
 pub(super) const MIN_RSA_KEYGEN_BITS: usize = RsaPolicy::LEGACY.min_bits;
@@ -204,7 +204,7 @@ pub(super) fn from_pkcs8_pem_encrypted(pem: &str, password: &[u8]) -> Result<Rsa
     clippy::needless_pass_by_value,
     reason = "the callers make the exponent on the spot"
 )]
-pub(crate) fn try_generate<R: RngCore + CryptoRng>(
+pub(crate) fn generate_fixture<R: RngCore + CryptoRng>(
     bits: usize,
     e: BoxedUint,
     rng: &mut R,

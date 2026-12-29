@@ -29,14 +29,6 @@ place is said in the hygiene accounts.
 
 # Cryptography
 
-## TST-032 - Tests of public keys do not follow the contracts
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-Reshape tests by the contract they exercise. In RSA, `tests/fixtures.rs::try_generate` is a configurable test generator with a legacy floor and arbitrary exponent. `tests/key_construction.rs` has tests named for generation that exercise this helper. Production `keygen.rs::RsaPrivateKey::try_generate` fixes the exponent and uses `GENERATION`, and has its own tests. Name the fixture operation explicitly and separate its input tests from the public generator suite. Keep small and odd fixture coverage. Pair the DER and component import expectations in one contract suite so their intentional difference is visible.
-
-For EC, move backend comparisons from `key/tests.rs` to engine tests, retain RFC answers at the public signing boundary and keep the small synthetic retry case with signing. For ML-DSA and ML-KEM, separate independent vectors and installed-peer interop from packed-format and container tests. Keep the independent oracles independent. Generating expected encodings from the new layout would make round trips easier to pass while removing the evidence that the layout matches an external implementation.
-
 ## TST-037 - A new kind of key can lack tests without a failure
 
 *Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*

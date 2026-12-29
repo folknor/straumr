@@ -192,7 +192,7 @@ fn unverifiable_private_op_fails_closed() {
 /// debug and exercises the same encoding path.
 fn gen_small_key(seed: &[u8]) -> RsaPrivateKey {
     let mut rng = crate::test_util::drbg(seed, b"n");
-    crate::rsa::fixtures::try_generate(1024, BoxedUint::from_u64(65537), &mut rng).unwrap()
+    crate::rsa::fixtures::generate_fixture(1024, BoxedUint::from_u64(65537), &mut rng).unwrap()
 }
 
 // ---- raw private / public primitive ----
@@ -295,7 +295,8 @@ fn raw_round_trips_across_sizes() {
     for bits in [512usize, 768, 1024, 1031, 1536, 2048, 2049] {
         let mut rng = crate::test_util::drbg(b"sizes", &bits.to_be_bytes());
         let key =
-            crate::rsa::fixtures::try_generate(bits, BoxedUint::from_u64(65537), &mut rng).unwrap();
+            crate::rsa::fixtures::generate_fixture(bits, BoxedUint::from_u64(65537), &mut rng)
+                .unwrap();
         let pk = key.public_key();
         let k = key.public.k;
         for j in 0..3u8 {
@@ -378,7 +379,7 @@ fn a_composite_factor_signs_nothing() {
 fn pss_refuses_a_value_above_the_encoded_message() {
     let mut rng = crate::test_util::drbg(b"pss-1025", b"nonce");
     let key =
-        crate::rsa::fixtures::try_generate(1025, BoxedUint::from_u64(65537), &mut rng).unwrap();
+        crate::rsa::fixtures::generate_fixture(1025, BoxedUint::from_u64(65537), &mut rng).unwrap();
     let pk = key.public_key();
     let spec = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest);
     // At least one encoding in eight stays below the modulus with the bit added.

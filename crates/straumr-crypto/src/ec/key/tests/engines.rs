@@ -1,0 +1,163 @@
+use super::*;
+use straumr_test_support::random::splitmix64;
+
+fn rand_bytes(state: &mut u64, len: usize) -> Vec<u8> {
+    (0..len).map(|_| splitmix64(state) as u8).collect()
+}
+
+/// The P-256 fixed backend behind the runtime-curve API must be
+/// indistinguishable from the generic arithmetic they replace: the same
+/// public keys, signatures, verification verdicts and shared secrets.
+#[test]
+fn fixed_backends_match_generic() {
+    let curve = CurveId::P256;
+    let one = BoxedUint::from_u64(1);
+    let n = hex(curve.params().n);
+    let mut st = 0x5eed_0000 ^ curve as u64;
+    let mut scalars = vec![
+        one.clone(),
+        BoxedUint::from_u64(2),
+        n.sub(&one),
+        n.sub(&BoxedUint::from_u64(2)),
+        n.shr_bits(1),
+    ];
+    while scalars.len() < 8 {
+        let v = BoxedUint::from_be_bytes(&rand_bytes(&mut st, 32)).reduce(&n);
+        if !v.is_zero() {
+            scalars.push(v);
+        }
+    }
+    let peer = EcdhPrivateKey::from_bytes(curve, &rand_bytes(&mut st, 32))
+        .unwrap()
+        .public_key();
+    let PointOn::P256(peer_point) = &peer.0 else {
+        unreachable!()
+    };
+    let bytes = |v: &BoxedUint| v.to_be_bytes(33).unwrap();
+    // Number by number, and not with the `==` of signatures.
+    let limbs = |sig: &Signature<P256Params, 4>| [sig.r(), sig.s()].map(|v| *v.value().as_limbs());
+    let halves = |sig: &EcdsaSignature| {
+        let SignatureOn::P256(raw) = &sig.0 else {
+            unreachable!()
+        };
+        limbs(raw)
+    };
+    for d in &scalars {
+        let sk = EcdsaPrivateKey::from_bytes(curve, &d.to_be_bytes(32).unwrap()).unwrap();
+        let scalar =
+            SecretScalar::<P256Params, 4>::from_be_bytes(&d.to_be_bytes(32).unwrap()).unwrap();
+        let pk = sk.public_key();
+        let point = scalar.public_point(&P256_ENGINE);
+        assert_eq!(pk.to_sec1(), point.to_sec1(), "public key");
+
+        let dh = EcdhPrivateKey::from(sk.clone());
+        assert_eq!(
+            dh.diffie_hellman(&peer).unwrap()[..],
+            ecdsa::ecdh(&P256_ENGINE, &scalar, peer_point)[..],
+            "ECDH"
+        );
+
+        for len in [0usize, 20, 33, 64] {
+            let h = rand_bytes(&mut st, len);
+            // Raw signature, two nonce hashes.
+            let sig = sk.sign_prehash::<Sha256>(&h).unwrap();
+            let raw = ecdsa::sign::<Sha256, _, _>(&P256_ENGINE, &scalar, &h).unwrap();
+            assert_eq!(halves(&sig), limbs(&raw), "sign len {len}");
+            let sig512 = sk.sign_prehash::<Sha512>(&h).unwrap();
+            let raw = ecdsa::sign::<Sha512, _, _>(&P256_ENGINE, &scalar, &h).unwrap();
+            assert_eq!(halves(&sig512), limbs(&raw), "sign/SHA-512 len {len}");
+            // Verification verdicts.
+            let r = BoxedUint::from_be_bytes(&sig.r_bytes());
+            let s = BoxedUint::from_be_bytes(&sig.s_bytes());
+            let made = |r: &BoxedUint, s: &BoxedUint| {
+                EcdsaSignature::from_components(curve, &bytes(r), &bytes(s))
+            };
+            let neg_s = made(&r, &n.sub(&s)).unwrap();
+            let mut cases = vec![
+                (sig.clone(), h.clone()),
+                (neg_s.clone(), h.clone()),
+                (sig.clone(), Sha256::digest(&h).to_vec()),
+            ];
+            let zero = BoxedUint::zero(4);
+            for (r, s) in [
+                (&r.add(&one), &s),
+                (&r, &s.add(&one)),
+                (&zero, &s),
+                (&r, &zero),
+                (&n, &s),
+                (&r, &n),
+                (&n.sub(&one), &s),
+                (&r.add(&n), &s),
+            ] {
+                let in_range = [r, s].iter().all(|v| !v.is_zero() && v.lt(&n));
+                match made(r, s) {
+                    Ok(candidate) => {
+                        assert!(in_range);
+                        cases.push((candidate, h.clone()));
+                    }
+                    Err(error) => {
+                        assert!(!in_range);
+                        assert_eq!(error, Error::Verification);
+                    }
+                }
+            }
+            for (i, (cand, msg)) in cases.iter().enumerate() {
+                let SignatureOn::P256(raw) = &cand.0 else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    pk.verify_prehash(msg, cand),
+                    ecdsa::verify(&P256_ENGINE, &point, msg, raw),
+                    "verify case {i} len {len}"
+                );
+            }
+            assert!(pk.verify_prehash(&h, &sig).is_ok());
+            assert!(pk.verify_prehash(&h, &neg_s).is_ok());
+        }
+    }
+}
+
+/// `ct_lt` against `lt`, and `reduce_once` against the long division of
+/// `reduce`, for every curve's order and field prime, on the edges of the
+/// `[0, 2n)` domain and a random sweep (including operands stored wider
+/// than the modulus, as a 64-byte digest is).
+#[test]
+fn reduce_once_matches_long_division() {
+    let mut st = 0xd1ff_u64;
+    for_each_engine!(check, &mut st);
+
+    fn check<C: CurveParams<L>, const L: usize>(curve: CurveId, _: &Engine<C, L>, st: &mut u64) {
+        let (p, n) = (widen(&C::P), widen(&C::N));
+        // Both ECDSA x-coordinate reductions rely on this bound.
+        assert!(p.lt(&n.add(&n)), "{curve:?}");
+        for m in [n, p] {
+            let one = BoxedUint::from_u64(1);
+            let two_m = m.add(&m);
+            let mut vals = vec![
+                BoxedUint::zero(1),
+                one.clone(),
+                m.sub(&one),
+                m.clone(),
+                m.add(&one),
+                two_m.sub(&one),
+                BoxedUint::from_limbs(vec![0; m.limbs() + 3]),
+            ];
+            for _ in 0..64 {
+                let bytes = rand_bytes(st, 8 * m.limbs() + 8);
+                vals.push(BoxedUint::from_be_bytes(&bytes).reduce(&two_m));
+            }
+            for v in &vals {
+                assert_eq!(bool::from(v.ct_lt(&m)), v.lt(&m), "{curve:?}");
+                assert_eq!(bool::from(m.ct_lt(v)), m.lt(v), "{curve:?}");
+                let r = v.reduce_once(&m);
+                assert_eq!(r, v.reduce(&m), "{curve:?}");
+                assert_eq!(r.limbs(), m.limbs());
+                // The stack arithmetic only gets values that fit its width.
+                if v.bit_len() <= 64 * L {
+                    let reduced = narrow::<L>(v).reduce_once(&narrow(&m));
+                    assert_eq!(widen(&reduced), r, "{curve:?}");
+                }
+            }
+        }
+    }
+}

@@ -146,7 +146,8 @@ fn legacy_floor_is_256_bits() {
     use crate::keys::AnyPublicKey;
     let legacy = &RsaPolicy::LEGACY;
     let mut rng = crate::test_util::drbg(b"insecure-floor", b"nonce");
-    let sk = crate::rsa::fixtures::try_generate(256, BoxedUint::from_u64(65537), &mut rng).unwrap();
+    let sk =
+        crate::rsa::fixtures::generate_fixture(256, BoxedUint::from_u64(65537), &mut rng).unwrap();
     let back = RsaPrivateKey::from_pkcs1_der_with_policy(&sk.to_pkcs1_der(), legacy).unwrap();
     assert!(bool::from(back.modulus().ct_eq(sk.modulus())));
     let spki = AnyPublicKey::Rsa(sk.public_key().clone()).to_spki_der();

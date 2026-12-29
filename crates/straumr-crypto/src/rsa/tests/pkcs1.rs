@@ -136,7 +136,7 @@ mod tests {
 
         let mut rng = crate::test_util::drbg(b"pkcs1-room", b"nonce");
         let e = crate::bignum::BoxedUint::from_u64(65537);
-        let key = crate::rsa::fixtures::try_generate(512, e, &mut rng).unwrap();
+        let key = crate::rsa::fixtures::generate_fixture(512, e, &mut rng).unwrap();
         let mut source = Fails(Vec::new());
         let signed = key.sign_pkcs1v15_with_rng::<Sha512, _>(b"m", &mut source);
         assert_eq!(
