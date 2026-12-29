@@ -46,11 +46,38 @@ struct Login {
     /// The number of the last turn.
     turns: u64,
 }
+#[derive(Clone)]
 struct Holder {
     turn: u64,
     /// Not for a forwarded request, which the task of its connection sees to.
     attempt: Option<Weak<dyn Helped>>,
 }
+enum Admission {
+    Proven,
+    Held(Holder),
+}
+enum Acquisition<'a> {
+    Forward,
+    Helpable(&'a Weak<dyn Helped>),
+}
+impl Acquisition<'_> {
+    fn take(&self, login: &mut Login) -> Admission {
+        if login.state == State::Proven {
+            return Admission::Proven;
+        }
+        login.turns += 1;
+        let holder = Holder {
+            turn: login.turns,
+            attempt: match self {
+                Self::Forward => None,
+                Self::Helpable(attempt) => Some(Weak::clone(attempt)),
+            },
+        };
+        login.holder = Some(holder.clone());
+        Admission::Held(holder)
+    }
+}
+
 /// A turn, for the attempt that has it and for those who wait for it.
 #[derive(Clone)]
 pub(crate) struct Turn {
@@ -209,12 +236,11 @@ impl Logins {
     }
     /// What is known of the proxy's nonces, for a login that has no turn to use the
     /// credentials yet, or needs none.
-    pub fn nonces(&self, proxy: &Proxy) -> Arc<Nonces> {
-        match self.entry(proxy) {
-            Ok(Some(entry)) => Arc::clone(&entry.nonces),
-            // If the table is full, the wait for a turn will say so.
-            _ => Arc::default(),
-        }
+    pub fn nonces(&self, proxy: &Proxy) -> Result<Arc<Nonces>> {
+        Ok(self
+            .entry(proxy)?
+            .map(|entry| Arc::clone(&entry.nonces))
+            .unwrap_or_default())
     }
     /// An attempt that began before this keeps its old entry, so a refusal it
     /// still receives cannot undo the clearing.
@@ -233,23 +259,29 @@ impl Logins {
             let Some(entry) = self.entry(proxy)? else {
                 return Ok(None);
             };
-            let taken = self.wait(&entry, Some(attempt.as_ref())).await;
+            let request = attempt
+                .as_ref()
+                .map_or(Acquisition::Forward, Acquisition::Helpable);
+            let taken = self.wait(&entry, |login| request.take(login)).await;
             // First, so that a turn that is of no use is over.
-            let permit = taken.map(|turn| {
-                let attempt = attempt.clone().filter(|_| turn.is_some());
-                let turn = turn.map(|number| Turn {
-                    entry: Arc::clone(&entry),
-                    number,
-                });
-                if let Some(attempt) = attempt.as_ref().and_then(Weak::upgrade) {
-                    attempt.serve(turn.clone());
-                }
+            let permit = taken.map(|admission| {
+                let holder = match admission {
+                    Admission::Proven => None,
+                    Admission::Held(holder) => {
+                        if let Some(attempt) = holder.attempt.as_ref().and_then(Weak::upgrade) {
+                            attempt.serve(Some(Turn {
+                                entry: Arc::clone(&entry),
+                                number: holder.turn,
+                            }));
+                        }
+                        Some(holder)
+                    }
+                };
                 Permit {
                     clock: Arc::clone(&self.clock),
                     max_backoff,
                     entry: Arc::clone(&entry),
-                    turn: turn.map(|turn| turn.number),
-                    attempt,
+                    holder,
                     pending: false,
                     watched: None,
                 }
@@ -266,9 +298,9 @@ impl Logins {
             let Some(entry) = self.entry(proxy)? else {
                 return Ok(());
             };
-            let free = self.wait(&entry, None).await;
+            let free = self.wait(&entry, |_| ()).await;
             if self.has(proxy, &entry)? {
-                return free.map(drop);
+                return free;
             }
         }
     }
@@ -279,18 +311,14 @@ impl Logins {
         Ok(now.is_some_and(|now| Arc::ptr_eq(&now, entry)))
     }
     /// One unproven password attempt at a time, and a pause after each that learned nothing.
-    /// With `take` this ends with the number of a turn, or without one for a login that works.
+    /// Observation returns unit. Acquisition records a holder unless the login is proven.
     ///
     /// Whoever waits here has nothing that others need, not even the next turn: that is taken
     /// by the poll that finds it free. So a caller that is not polled holds up nobody. The
     /// turn itself is another matter. Once the password is out, only the answer to it says
     /// whether the next one may send it. Then it is not taken from a caller that is not
     /// polled, but those who wait for it poll the attempt.
-    async fn wait(
-        &self,
-        entry: &Arc<Entry>,
-        take: Option<Option<&Weak<dyn Helped>>>,
-    ) -> Result<Option<u64>> {
+    async fn wait<T>(&self, entry: &Arc<Entry>, ready: impl Fn(&mut Login) -> T) -> Result<T> {
         enum Waits {
             For(u64, Option<Arc<dyn Helped>>),
             Until(Deadline),
@@ -304,7 +332,7 @@ impl Logins {
                 let over = pause.poll(cx).is_ready().then(|| pause.cutoff().end());
                 let found = watch.look(cx, |login| {
                     match entry.usable(login) {
-                        Ok(State::Proven) => return Break(Ok(None)),
+                        Ok(State::Proven) => return Break(Ok(ready(login))),
                         Ok(_) => {}
                         Err(refused) => return Break(Err(refused)),
                     }
@@ -317,14 +345,7 @@ impl Logins {
                     {
                         return Continue(Waits::Until(end));
                     }
-                    Break(Ok(take.map(|attempt| {
-                        login.turns += 1;
-                        login.holder = Some(Holder {
-                            turn: login.turns,
-                            attempt: attempt.cloned(),
-                        });
-                        login.turns
-                    })))
+                    Break(Ok(ready(login)))
                 });
                 match found {
                     Break(done) => return Poll::Ready(done),
@@ -358,9 +379,7 @@ pub(crate) struct Permit {
     max_backoff: Duration,
     entry: Arc<Entry>,
     /// The number of the turn, while nobody else may try this password.
-    turn: Option<u64>,
-    /// Whose turn it is.
-    attempt: Option<Weak<dyn Helped>>,
+    holder: Option<Holder>,
     /// The password was sent and nothing has come back yet.
     pending: bool,
     /// The same where somebody else writes it: whether the stream can have taken any of
@@ -382,14 +401,14 @@ impl Permit {
     /// The first half of that. From here on nobody polls the attempt for the turn, which
     /// ends with a change of the login.
     fn leave(&mut self) -> Option<u64> {
-        let turn = self.turn.take()?;
-        if let Some(attempt) = self.attempt.take().and_then(|attempt| attempt.upgrade()) {
+        let Holder { turn, attempt } = self.holder.take()?;
+        if let Some(attempt) = attempt.and_then(|attempt| attempt.upgrade()) {
             attempt.serve(None);
         }
         Some(turn)
     }
     pub fn has_turn(&self) -> bool {
-        self.turn.is_some()
+        self.holder.is_some()
     }
     /// Count the first byte of a message carrying the password. TLS reports
     /// accepted plaintext even when pushing the record out stalls or fails.
@@ -805,6 +824,10 @@ mod tests {
             for i in 0..LOGIN_CAPACITY {
                 logins.ask(&proxy(i)).await.unwrap().unwrap().refused();
             }
+            assert!(matches!(
+                logins.nonces(&proxy(LOGIN_CAPACITY)),
+                Err(Error::LoginCapacity)
+            ));
             for i in LOGIN_CAPACITY..2 * LOGIN_CAPACITY {
                 assert!(matches!(
                     logins.ask(&proxy(i)).await,
@@ -841,24 +864,24 @@ mod tests {
             LoginVerdict::judge(status, sent, &challenge, nonces, &nonces.look())
         };
         let (wants, spent) = (proxy(0), proxy(1));
-        challenged(&logins.nonces(&wants), Sent::Anonymous);
-        let nonces = logins.nonces(&spent);
+        challenged(&logins.nonces(&wants).unwrap(), Sent::Anonymous);
+        let nonces = logins.nonces(&spent).unwrap();
         challenged(&nonces, Sent::Anonymous);
         challenged(&nonces, Sent::Digest(&nonces.unasked().unwrap()));
         drop(nonces);
         for i in 2..4 * LOGIN_SWEEP {
-            logins.nonces(&proxy(i));
+            logins.nonces(&proxy(i)).unwrap();
         }
         assert!(logins.list.lock().len() <= LOGIN_SWEEP);
-        assert!(logins.nonces(&wants).wants_digest());
-        assert!(logins.nonces(&spent).is_spent());
+        assert!(logins.nonces(&wants).unwrap().wants_digest());
+        assert!(logins.nonces(&spent).unwrap().is_spent());
         for i in 4 * LOGIN_SWEEP..4 * LOGIN_SWEEP + LOGIN_CAPACITY {
-            challenged(&logins.nonces(&proxy(i)), Sent::Anonymous);
+            challenged(&logins.nonces(&proxy(i)).unwrap(), Sent::Anonymous);
         }
-        assert!(logins.nonces(&spent).is_spent());
-        assert!(!logins.nonces(&wants).wants_digest());
+        assert!(logins.nonces(&spent).unwrap().is_spent());
+        assert!(!logins.nonces(&wants).unwrap().wants_digest());
         assert!(!logins.clear_refusal(&spent));
-        let nonces = logins.nonces(&spent);
+        let nonces = logins.nonces(&spent).unwrap();
         challenged(&nonces, Sent::Digest(&nonces.unasked().unwrap()));
         assert!(nonces.is_exhausted());
         assert_eq!(logins.refusal_count(), 1);
@@ -872,14 +895,14 @@ mod tests {
     fn nonces_that_somebody_has_stay_those_of_their_login() {
         let logins = system();
         let proxy = |i| Proxy::parse(&format!("http://u:p{i}@p:1")).unwrap();
-        let nonces = logins.nonces(&proxy(0));
+        let nonces = logins.nonces(&proxy(0)).unwrap();
         let sweep = |from: usize| {
             for i in from..from + 4 * LOGIN_SWEEP {
-                logins.nonces(&proxy(i));
+                logins.nonces(&proxy(i)).unwrap();
             }
         };
         sweep(1);
-        assert!(Arc::ptr_eq(&nonces, &logins.nonces(&proxy(0))));
+        assert!(Arc::ptr_eq(&nonces, &logins.nonces(&proxy(0)).unwrap()));
         // A `Weak` can come back, so that is somebody too.
         let weak = Arc::downgrade(&nonces);
         drop(nonces);

@@ -344,23 +344,11 @@ Replace `Selected.configured`, the copied exchange flag and the boolean `uses_cr
 
 Give `Auth` transitions ownership of the state they consume. `Plan::Start` requires a selected anonymous attempt, Step requires an exchange, and `carry_out` has an internal LoginPlan error for mismatches. `Connect.due`, `retry`, `Phase::Login { last }` and the active attempt encode one continuation in several places. A pending final token should itself identify the operation allowed at zero remaining bytes. A retry should carry either a fresh connection requirement or a body to drain. This removes the duplicate last flag and the possibility of Login without work.
 
-## PXY-045 - Waiting for a login has nested options for three questions
-
-*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-`Logins::wait` takes `Option<Option<&Weak<dyn Helped>>>` and returns `Option<u64>`. The three requests are observe availability, acquire for a forwarded request, and acquire for a helpable attempt. A successful observation and an already proven login both produce None. Give observation and acquisition distinct results, with a held turn or proven admission for the latter. Store the turn identity and helper together in the permit. Keep entry identity in comparisons, since clearing detaches old entries and their turn numbers can recur.
-
 ## PXY-046 - A challenge can hold a token and parameters
 
 *Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
 
 `Challenges` has a useful field-atomic parser. Its product still allows a token and parameters together, and arbitrary string scheme comparisons persist in Basic, Digest and provider lookup. Use Bare, Token68 or nonempty Parameters and recognized scheme or extension. Keep extension names open. Preserve the distinction between skipping a malformed field during initial choice and requiring an unambiguous token during an active exchange. A typed reason for no usable offer would also let callers distinguish absent, malformed and unsupported challenges without disclosing field values.
-
-## PXY-047 - A full login table can pass for an ordinary one
-
-*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-`Logins::nonces` maps every entry error to a fresh table, as it does for a login with no remembered credentials. This is used when a provider may proceed without the configured password. The later credential gate still calls admission and can fail. Represent the deferred case explicitly so a capacity error cannot silently become an ordinary private nonce history as more entry failures are added.
 
 ## PXY-048 - Failed cleanup of SSPI is not reported
 

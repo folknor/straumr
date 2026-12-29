@@ -720,7 +720,15 @@ impl ProxyConnector {
         };
         let nonces = match &permit {
             Some(permit) => permit.nonces(),
-            None => self.shared.logins.nonces(proxy),
+            None => match self.shared.logins.nonces(proxy) {
+                Ok(history) => history,
+                // Only an independent provider can defer admission. A later
+                // request for the configured identity still needs a permit.
+                Err(Error::LoginCapacity) if provider.as_ref().is_some_and(|s| !s.configured) => {
+                    Arc::default()
+                }
+                Err(error) => return Err(error),
+            },
         };
         let mut tried = 1;
         let mut rejected_v4 = None;
