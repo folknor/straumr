@@ -32,7 +32,7 @@ use child::step as change_roots;
 #[cfg(all(feature = "system-trust", not(any(windows, target_os = "macos"))))]
 #[test]
 fn inherited_paths_are_untouched_by_root_changes() {
-    const TEST: &str = "inherited_paths_are_untouched_by_root_changes";
+    const TEST: &str = "shared::inherited_paths_are_untouched_by_root_changes";
     if is_application(TEST) {
         change_roots();
         change_roots();
@@ -75,7 +75,7 @@ fn remembered(error: &ConnectError) -> bool {
 
 #[test]
 fn a_refused_password_is_sent_once_by_the_whole_process() {
-    const TEST: &str = "a_refused_password_is_sent_once_by_the_whole_process";
+    const TEST: &str = "shared::a_refused_password_is_sent_once_by_the_whole_process";
     if !is_application(TEST) {
         let (addr, log) = proxy(Rules {
             login: Some("another".into()),
@@ -143,7 +143,7 @@ fn a_refused_password_is_sent_once_by_the_whole_process() {
 #[test]
 fn the_trust_of_the_machine_is_for_its_script_too() {
     use std::io::Write;
-    const TEST: &str = "the_trust_of_the_machine_is_for_its_script_too";
+    const TEST: &str = "shared::the_trust_of_the_machine_is_for_its_script_too";
     if !is_application(TEST) {
         let scratch = straumr_test_support::Scratch::new("shared-script");
         let home = scratch.path().to_str().unwrap();
@@ -206,7 +206,7 @@ fn the_trust_of_the_machine_is_for_its_script_too() {
 #[test]
 fn the_trust_of_the_machine_or_none() {
     use straumr_http::ErrorKind;
-    const TEST: &str = "the_trust_of_the_machine_or_none";
+    const TEST: &str = "shared::the_trust_of_the_machine_or_none";
     /// The proxy decides about the HTTP slot alone, so HTTPS origins are reached directly.
     const ORIGINS: &str = "SHARED_CONNECTOR_ORIGINS";
     if !is_application(TEST) {

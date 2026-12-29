@@ -16,6 +16,5 @@ mod refusals;
 mod streams;
 mod stub;
 mod threads;
-mod tls;
 mod upgraded;
 mod web;

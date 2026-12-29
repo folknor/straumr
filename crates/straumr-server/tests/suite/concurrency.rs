@@ -72,7 +72,7 @@ fn is_full(limit: &Concurrency) -> bool {
 #[test]
 fn routes_share_a_limit_and_wait_without_a_thread() {
     straumr_test_support::child::isolated(
-        "routes_share_a_limit_and_wait_without_a_thread",
+        "concurrency::routes_share_a_limit_and_wait_without_a_thread",
         shared_limit,
     );
 }

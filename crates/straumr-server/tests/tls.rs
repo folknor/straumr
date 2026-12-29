@@ -30,14 +30,18 @@ use straumr_tls::{
 };
 use straumr_ws::ServerHandshake;
 
-use crate::support;
+#[expect(
+    dead_code,
+    reason = "the TLS observer needs a process of its own, fixtures are checked in suite"
+)]
+mod support;
 use support::{AnyStop, BEYOND, PROMPT, Running};
 
-#[path = "../tls/identities.rs"]
+#[path = "tls/identities.rs"]
 mod identities;
-#[path = "../tls/interop.rs"]
+#[path = "tls/interop.rs"]
 mod interop;
-#[path = "../tls/sessions.rs"]
+#[path = "tls/sessions.rs"]
 mod sessions;
 
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
