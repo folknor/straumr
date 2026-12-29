@@ -267,6 +267,8 @@ struct Timer {
     /// Only reached through `&mut`: the wrapper keeps a [`WebSocket`] `Sync`
     /// without asking that of a clock's sleep, and adds nothing to its size,
     /// which every idle connection pays for.
+    // Arm owns the shared early-wake and rearm rules. Core chooses the
+    // earlier interest and charges the turn for each additional poll.
     sleep: SyncWrapper<straumr_time::Arm>,
 }
 
@@ -438,10 +440,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                     unreachable!("a write that is polled has no timeout")
                 }
                 Err(Request::Shutdown) => {
-                    ready!(turn.spend());
                     let mut stream = Pin::new(&mut self.stream);
                     let mut result = None;
                     if !self.shut_already {
+                        ready!(turn.spend());
                         match stream.as_mut().poll_shutdown(turn.cx) {
                             Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::NotConnected => {
                                 self.shut_already = true;
@@ -450,6 +452,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                         }
                     }
                     ready!(turn.active());
+                    if result.is_none() {
+                        ready!(turn.spend());
+                    }
                     let result = result.unwrap_or_else(|| match stream.poll_flush(turn.cx) {
                         // Nothing is left to say to the peer, which is not there any more.
                         Poll::Pending if self.driver.handshake_done() => {

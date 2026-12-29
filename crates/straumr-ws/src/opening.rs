@@ -24,6 +24,12 @@ use crate::{
 pub const OPENING_TIMEOUT: std::time::Duration = crate::tuning::OPENING_TIMEOUT;
 
 pub(crate) trait OpeningIo {
+    /// Pollable adapters keep the same allowance across all opening phases.
+    /// A blocking adapter must complete in its first poll.
+    fn allowance(&mut self) -> Option<&mut usize> {
+        None
+    }
+
     fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>>;
     fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>>;
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
@@ -92,13 +98,18 @@ impl From<io::Error> for Unopened {
 /// Return control to the enclosing cutoff race before starting another
 /// operation after expiry, and periodically even on a stream that always
 /// returns Interrupted. The race owns the timeout and its error type.
-fn permit(io: &impl OpeningIo, cx: &Context<'_>, calls: &mut usize) -> Poll<()> {
-    if let Some(end) = io.cutoff() {
-        if *calls >= crate::tuning::TURN || end.expired() {
+fn permit(io: &mut impl OpeningIo, cx: &Context<'_>) -> Poll<()> {
+    if io.cutoff().is_some_and(Cutoff::expired) {
+        cx.waker().wake_by_ref();
+        return Poll::Pending;
+    }
+    if let Some(remaining) = io.allowance() {
+        if *remaining == 0 {
+            *remaining = crate::tuning::TURN;
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
-        *calls += 1;
+        *remaining -= 1;
     }
     Poll::Ready(())
 }
@@ -134,9 +145,8 @@ async fn receive<T>(
 ) -> Result<(T, Option<io::Error>), Cut> {
     poll_fn(|cx| {
         let mut chunk = [0; crate::tuning::STACK_READ];
-        let mut calls = 0;
         loop {
-            ready!(permit(io, cx, &mut calls));
+            ready!(permit(io, cx));
             let mut read = || ask(cx, |cx| io.poll_read(cx, &mut chunk));
             let (read, loss) = match listen {
                 Listen::No => (read(), None),
@@ -257,9 +267,8 @@ pub(crate) async fn refuse(
 async fn goodbye(io: &mut impl RefusingIo, mut left: usize) {
     // Whether or not the client hears of the end, it can have the refusal.
     let _ended = poll_fn(|cx| {
-        let mut calls = 0;
         loop {
-            ready!(permit(io, cx, &mut calls));
+            ready!(permit(io, cx));
             match ready!(io.poll_end_output(cx)) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 result => return Poll::Ready(result),
@@ -269,9 +278,8 @@ async fn goodbye(io: &mut impl RefusingIo, mut left: usize) {
     .await;
     poll_fn(|cx| {
         let mut chunk = [0; crate::tuning::STACK_READ];
-        let mut calls = 0;
         while left > 0 {
-            ready!(permit(io, cx, &mut calls));
+            ready!(permit(io, cx));
             let room = left.min(chunk.len());
             match ready!(io.poll_discard(cx, &mut chunk[..room])) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -378,9 +386,8 @@ pub(crate) async fn send(io: &mut impl OpeningIo, mut bytes: &[u8]) -> io::Resul
     use io::ErrorKind;
 
     poll_fn(|cx| {
-        let mut calls = 0;
         loop {
-            ready!(permit(io, cx, &mut calls));
+            ready!(permit(io, cx));
             if bytes.is_empty() {
                 match io.poll_flush(cx) {
                     Poll::Ready(Err(e)) if e.kind() == ErrorKind::Interrupted => continue,

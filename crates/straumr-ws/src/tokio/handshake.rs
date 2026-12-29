@@ -5,9 +5,12 @@ use straumr_time::{Cutoff, over};
 
 /// A stream that is polled waits with `Pending`. What it calls a timeout itself
 /// is its end, and not that of the deadline of the opening.
-struct TokioIo<'a, S>(&'a mut S, Cutoff);
+struct TokioIo<'a, S>(&'a mut S, Cutoff, usize);
 
 impl<S: AsyncRead + AsyncWrite + Unpin> OpeningIo for TokioIo<'_, S> {
+    fn allowance(&mut self) -> Option<&mut usize> {
+        Some(&mut self.2)
+    }
     fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
         let mut buf = ReadBuf::new(chunk);
         ready!(Pin::new(&mut *self.0).poll_read(cx, &mut buf)).map_err(over)?;
@@ -146,8 +149,8 @@ where
     let connection = crate::conn::fresh_id();
     // Only this race decides what the caller hears. A refusal that came out of it stands,
     // whatever becomes of the time after that.
+    let mut io = TokioIo(&mut stream, deadline.clone(), crate::tuning::TURN);
     let opened = {
-        let mut io = TokioIo(&mut stream, deadline.clone());
         let opening = pin!(opening::accept(&mut io, policy, connection));
         deadline
             .race(opening, Unopened::Failed(io::ErrorKind::TimedOut.into()))
@@ -157,7 +160,6 @@ where
         Ok(accepted) => accepted,
         Err(Unopened::Failed(error)) => return Err(error.into()),
         Err(Unopened::Refused(refused, response)) => {
-            let mut io = TokioIo(&mut stream, deadline.clone());
             opening::refuse(
                 &mut io,
                 &response,
@@ -236,7 +238,7 @@ async fn connect_on<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut io = TokioIo(&mut stream, deadline.clone());
+    let mut io = TokioIo(&mut stream, deadline.clone(), crate::tuning::TURN);
     let (connection, protocol) = opening::connect(&mut io, host, path, handshake).await?;
     let ws =
         WebSocket::from_upgraded_with_clock(stream, &[], connection, Arc::clone(deadline.clock()));
@@ -269,4 +271,49 @@ where
 
 fn too_late() -> Error {
     io::Error::from(io::ErrorKind::TimedOut).into()
+}
+
+#[cfg(test)]
+#[::tokio::test]
+async fn test_opening_shares_one_turn_across_write_flush_and_read() {
+    use std::task::Waker;
+    struct Counts(usize);
+    impl AsyncWrite for Counts {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0 += 1;
+            Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.0 += 1;
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            unreachable!()
+        }
+    }
+    impl AsyncRead for Counts {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.0 += 1;
+            Poll::Ready(Err(io::ErrorKind::Interrupted.into()))
+        }
+    }
+    let mut stream = Counts(0);
+    {
+        let mut opening = pin!(connect(&mut stream, "a", "/"));
+        assert!(
+            opening
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+    assert_eq!(stream.0, crate::tuning::TURN);
 }

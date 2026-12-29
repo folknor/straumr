@@ -95,12 +95,6 @@ Live entropy failures now have a connection ID. The drivers still discard Tick::
 
 Have the reader publish one progress snapshot with separate message and frame generations and a buffered, waiting or idle state. Today two interchangeable saturating statistics counters double as generations. Cache lookahead by input revision and cursor, so repeated deadline queries do not rescan unchanged bytes. Have a timer plan yield deadlines and the action due at each. Preserve the first-observation rule, close before idle before message before Ping, and the driver's opportunity to parse buffered data. Keep write retry an explicit action. `write_deadline` checks flush wait or outstanding bytes, `write_overdue` checks just the stored date, and `output_stalled` ends a wait on a failed retry. A write wake and a timeout verdict are deliberately different. A projected close before the first tick also differs deliberately from an armed date. Preserve `CloseTimer::Running` across setting changes.
 
-## WSK-040 - Tokio has a second copy of the logic of an alarm
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-blocking::bound and Core::poll_sleep both convert from the driver origin to Deadline. Tokio additionally implements arming, early wake, lagging sleep and rearming alongside straumr_time::Alarm::poll. Both use Deadline::wake. Alarm accepts a ready final sleep directly, whereas Core checks now and can spend more turn budget if a sleep reports early. Core also keeps an earlier timer for two changing interests. Share the one-sleep observation primitive in straumr-time, leaving the two interests, interrupt checks, budget and wake selection in Tokio. Replacing the loop with a single opaque wait would lose those properties.
-
 # Drivers
 
 ## WSK-043 - What is requested from the transport and what came of it are loose values
@@ -116,12 +110,6 @@ Attempts currently mixes three axes.
 * The call's purpose is expressed by finishing, flush_stream, receiving and reply. Some change as the operation proceeds. Model the original operation and the current direction separately.
 * The wait mechanism is blocking plus bounded, or implicit pollable via Default. In blocking/handshake, By::new and connect_by take adjacent alone and bounded booleans. The actual choices are an ordinary punctual opening, a deadline that overrides socket waits, and a best-effort opening over arbitrary I/O. The returned socket's with_bounded_reads is selected again by the outer wrapper. Pass a policy carrying the capability and derive the opening bound and installed probe from it. Preserve BoundedIo::bounded as a per-call question for generic streams.
 * Evidence about waits is spread across write_pending, write_timeout, stuck, cut, begun, asked and shutdown: Option<Poll<io::Result<()>>>. A previously stuck exchange and the latest write result can coexist. Model the persistent exchange token separately from the latest completion. Use straumr_time::Way instead of write: bool in Driver::limit and blocking::bound. Return a named limit with an explicit last-attempt policy instead of (Millis, bool). Keep the close-wins-ties rule and shutdown's exceptional last attempt visible.
-
-## WSK-046 - The unit of the budget for a poll differs by phase
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**The units of that budget already differ.** In `tokio.rs::Core::pump` one spend can buy both a shutdown returning NotConnected and a flush. `opening.rs` resets the count in separate poll functions for sending, receiving and ending output, which can run in the same outer poll. The tuning comment says stream calls per turn. Pick the boundary explicitly. Pass a remaining allowance through the phases if the bound is per poll, and use a counting adapter across phase transitions, including the fallback flush. Pure write tests cannot establish this bound.
 
 ## WSK-047 - Failures of cleanup are dropped
 

@@ -10,6 +10,7 @@ use straumr_base::panics::{contain, discard};
 /// where the server's refusal was found behind that. What TLS itself still owes, such as the
 /// answer to a key update, may go out.
 pub(super) struct DialIo {
+    remaining: usize,
     stream: State,
     deadline: Cutoff,
 }
@@ -23,6 +24,7 @@ enum State {
 impl DialIo {
     pub(super) fn new(io: Box<dyn Duplex>, deadline: Cutoff) -> Self {
         Self {
+            remaining: crate::tuning::TURN,
             stream: State::Clean(io),
             deadline,
         }
@@ -83,6 +85,9 @@ impl Drop for DialIo {
 }
 
 impl OpeningIo for DialIo {
+    fn allowance(&mut self) -> Option<&mut usize> {
+        Some(&mut self.remaining)
+    }
     fn poll_read(&mut self, cx: &mut Context<'_>, chunk: &mut [u8]) -> Poll<io::Result<usize>> {
         self.call(|io| checked_count(io.poll_read(cx, chunk), chunk.len()))
     }
