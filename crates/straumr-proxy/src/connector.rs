@@ -164,6 +164,54 @@ pub struct ConnectorSettings {
     pub login_backoff: Duration,
 }
 
+/// Publish one success. Wait for a concurrent attempt without holding a
+/// ranked lock over filesystem work. Its caller retains the original error.
+#[cfg(feature = "system-trust")]
+struct FirstTrust<T> {
+    value: OnceLock<T>,
+    attempt: crate::locks::TrustLoadLock<Option<Arc<OnceLock<()>>>>,
+}
+
+#[cfg(feature = "system-trust")]
+impl<T> FirstTrust<T> {
+    const fn new() -> Self {
+        Self {
+            value: OnceLock::new(),
+            attempt: crate::locks::TrustLoadLock::new(None),
+        }
+    }
+
+    fn get(&self, load: impl Fn() -> std::io::Result<T>) -> std::io::Result<&T> {
+        loop {
+            if let Some(value) = self.value.get() {
+                return Ok(value);
+            }
+            let attempt = {
+                let mut slot = self.attempt.lock();
+                if slot.as_ref().is_some_and(|attempt| attempt.get().is_some()) {
+                    *slot = None;
+                }
+                Arc::clone(slot.get_or_insert_with(Default::default))
+            };
+            let mut result = Ok(());
+            let mut events = straumr_diagnostics::PendingEvents::default();
+            attempt.get_or_init(|| {
+                if self.value.get().is_some() {
+                    return;
+                }
+                let (made, told) = straumr_diagnostics::gather(&load);
+                events = told;
+                result = made.map(|value| {
+                    let _ = self.value.set(value);
+                });
+            });
+            // A logger may need this connector itself.
+            events.deliver();
+            result?;
+        }
+    }
+}
+
 impl ProxyConnector {
     /// Snapshot of the budgets used by this connector.
     pub fn settings(&self) -> ConnectorSettings {
@@ -208,7 +256,7 @@ impl ProxyConnector {
     /// itself.
     ///
     /// Where the trust is a bundle of roots, this reads it, and fails if there is none. The
-    /// first bundle that could be read is kept for the process. After a failure the next call
+    /// first bundle that could be read is kept for the process. Concurrent callers wait for that read. After a failure the next call
     /// tries again. To read it again, keeping what is known of the proxies:
     ///
     /// ```no_run
@@ -226,23 +274,18 @@ impl ProxyConnector {
     #[cfg(feature = "system-trust")]
     pub fn shared_system() -> std::io::Result<Self> {
         /// The resolver too, or every call would begin without the scripts.
-        static TRUST: OnceLock<(TlsPolicy, Resolver)> = OnceLock::new();
+        static TRUST: FirstTrust<(TlsPolicy, Resolver)> = FirstTrust::new();
         // First, so that the environment is that of the first call even if this fails.
         let shared = Self::shared();
-        let (trust, resolver) = if let Some(trust) = TRUST.get() {
-            trust
-        } else {
-            // Nobody waits for this. If several read it, all use what the first one got.
+        let (trust, resolver) = TRUST.get(|| {
             let read = straumr_tls::SystemTrust::new()?; // machine trust
-            TRUST.get_or_init(|| {
-                let trust = TlsPolicy::with_trust(straumr_tls::tls::Trust::system(&read));
-                #[cfg(feature = "pac")]
-                let resolver = shared.resolver.trusting(trust.clone());
-                #[cfg(not(feature = "pac"))]
-                let resolver = shared.resolver.clone();
-                (trust, resolver)
-            })
-        };
+            let trust = TlsPolicy::with_trust(straumr_tls::tls::Trust::system(&read));
+            #[cfg(feature = "pac")]
+            let resolver = shared.resolver.trusting(trust.clone());
+            #[cfg(not(feature = "pac"))]
+            let resolver = shared.resolver.clone();
+            Ok((trust, resolver))
+        })?;
         Ok(Self {
             resolver: resolver.clone(),
             ..shared.with_tls(trust.clone())
@@ -718,6 +761,20 @@ impl ProxyConnector {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "system-trust")]
+    #[test]
+    fn first_trust_retries_failure_and_shares_success() {
+        let shared = super::FirstTrust::new();
+        assert!(
+            shared
+                .get(|| Err(std::io::ErrorKind::NotFound.into()))
+                .is_err()
+        );
+        let first = shared.get(|| Ok(17)).unwrap();
+        let again = shared.get(|| panic!("already initialized")).unwrap();
+        assert!(std::ptr::eq(first, again));
+    }
+
     #[test]
     fn ordering_and_admission_share_a_provider_decision() {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};

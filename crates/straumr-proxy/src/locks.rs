@@ -4,6 +4,9 @@
 //! with one held that is not named here, and [`nothing_locked`](straumr_base::nothing_locked) where
 //! code of others is about to run with any held.
 straumr_base::lock_classes! {
+    /// Selection of a shared trust initialization attempt. No I/O while held.
+    #[cfg(feature = "system-trust")]
+    TrustLoad: TrustLoadLock under [];
     /// What blocking work is admitted by.
     Admission: AdmissionLock under [];
     /// What one resolver or script has for that work.

@@ -215,17 +215,9 @@ Use a shared checked path collector that charges counts and lengths before reser
 
 Give each load a bounded summary with outcome, source class, usable count and skip categories. Allow an explicit source to be required to supply a usable certificate. Keep the present aggregate rule available by name. Test a malformed explicit file with a usable directory and two readable default bundles where only the second has a usable certificate. Check event contents with `straumr_test_support::observed`.
 
-## CERT-075 - When and from where roots are read depends on who asks
-
-RootPlan now captures the selected locations, supports disabling either source class, and pins relative paths against one base. HTTP and proxy callers still choose different eager, lazy and process-wide refresh policies. Document the retry and refresh choices at those callers and coordinate concurrent first loads where process-wide sharing is intended.
-
 ## CERT-077 - The limits on root files do not bound a load
 
 Directory entries are now filtered during enumeration, with errors preserved. Individual files are bounded. The transaction still needs aggregate limits on entries examined, bytes, roots and retained failure details. Roll back on exhaustion. Count every refusal even when retaining bounded samples, and test with small injected limits.
-
-## CERT-078 - A root file can be exchanged for one that blocks
-
-Unix root opens now use nonblocking mode while following legitimate symlinks and checking the handle. A slow filesystem can still stall the synchronous caller. Bound outstanding blocking work in the driver.
 
 ## CERT-080 - Selection, decoding and granting of roots are one piece
 
