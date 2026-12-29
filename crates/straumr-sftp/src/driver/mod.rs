@@ -38,7 +38,7 @@ impl Launch {
     }
 }
 
-fn connect_expired(session: u64, timeout: SessionTimeout) -> Error {
+fn connect_expired(session: straumr_diagnostics::SessionId, timeout: SessionTimeout) -> Error {
     Error::TimedOut {
         limit: Expired::Connect(timeout),
         failure: Failure::of(session),
@@ -73,7 +73,7 @@ impl Opening {
                     }
                     _ => straumr_diagnostics::SftpEnd::Local,
                 });
-                Err(error.in_session(self.id.get()))
+                Err(error.in_session(self.id))
             }
         }
     }
@@ -82,7 +82,7 @@ impl Drop for Opening {
     fn drop(&mut self) {
         if let Some(reason) = self.reason {
             straumr_diagnostics::report!(straumr_diagnostics::Event::SftpEnded {
-                session: self.id.get(),
+                session: self.id,
                 reason
             });
         }

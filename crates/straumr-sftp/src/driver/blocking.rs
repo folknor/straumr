@@ -106,7 +106,7 @@ impl State {
 #[derive(Default)]
 struct Shared {
     /// The number of the session.
-    session: u64,
+    session: straumr_diagnostics::SessionId,
     state: PipesLock<State>,
     changed: Signal,
 }
@@ -431,7 +431,7 @@ impl Pipes {
     /// Without threads or a process yet. Dropping it stops what was started.
     fn new(clock: Arc<dyn Clock>, session: crate::session::SessionId) -> Self {
         let shared = Arc::new(Shared {
-            session: session.get(),
+            session,
             ..Shared::default()
         });
         Self {
@@ -958,17 +958,13 @@ impl Sftp {
             default_program,
             login,
         } = launch.prepare();
-        let tail = Arc::new(KnownLock::new(ProcessFailure::new(
-            session.get(),
-            collects,
-            None,
-        )));
+        let tail = Arc::new(KnownLock::new(ProcessFailure::new(session, collects, None)));
         let mut pipes = Pipes::new(clock, session);
         let reaper = crate::process::reaper()?;
         let collector = collects.then(|| pipes.start_collector(&tail)).transpose()?;
         let (reader, writer) = pipes.start_io()?;
         if deadline.passed(pipes.now()) {
-            return Err(connect_expired(session.get(), options.connect_timeout));
+            return Err(connect_expired(session, options.connect_timeout));
         }
         let child = command
             .spawn()
@@ -1063,7 +1059,7 @@ impl Sftp {
             let mut pipes = Pipes::new(clock, session);
             if let Some(interrupt) = interrupt {
                 pipes.interrupt = Some(worker(ThreadRole::Intr, move |()| {
-                    struct OnPanic(u64);
+                    struct OnPanic(straumr_diagnostics::SessionId);
                     impl Drop for OnPanic {
                         fn drop(&mut self) {
                             if std::thread::panicking() {
@@ -1079,7 +1075,7 @@ impl Sftp {
                         }
                     }
                     straumr_base::panics::contain(|| {
-                        let _guard = OnPanic(session.get());
+                        let _guard = OnPanic(session);
                         interrupt();
                     });
                 })?);

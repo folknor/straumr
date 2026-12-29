@@ -10,7 +10,7 @@ macro_rules! shared_methods {
         /// The number of this session, which no other in the process has. The diagnostic
         /// events about it have the same, and so has [`Error::session`](crate::Error::session)
         /// of the error that ends it.
-        pub fn session(&self) -> u64 {
+        pub fn session(&self) -> straumr_diagnostics::SessionId {
             self.client.id()
         }
 

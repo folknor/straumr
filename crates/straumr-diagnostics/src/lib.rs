@@ -40,7 +40,7 @@
 pub mod certificate;
 mod client;
 mod ids;
-pub use ids::{ChainIndex, CrlIndex, JudgementId, OcspIndex, SearchId};
+pub use ids::{ChainIndex, CrlIndex, JudgementId, OcspIndex, SearchId, SessionId};
 mod gather;
 mod http;
 mod locks;
@@ -118,7 +118,7 @@ impl HelperInvocation {
 #[non_exhaustive]
 pub enum ProcessOwner {
     /// The SFTP session with this number, which mostly speaks through `ssh`.
-    SftpSession(u64),
+    SftpSession(SessionId),
     /// Reading proxy settings, by a program such as `gsettings`.
     ProxyHelper(HelperInvocation),
 }

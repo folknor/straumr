@@ -195,7 +195,7 @@ impl<T: Transport> Drop for Client<T> {
 }
 
 impl<T: Transport> Client<T> {
-    pub(crate) fn id(&self) -> u64 {
+    pub(crate) fn id(&self) -> straumr_diagnostics::SessionId {
         self.connection.session.id()
     }
 
@@ -925,7 +925,7 @@ impl<T: Transport> Client<T> {
 /// The handle of a file that the server says it has opened is always there.
 const NO_HANDLE: Error = Error::Internal(crate::InternalFault::MissingHandle);
 
-fn timed_out(limit: Expired, session: u64) -> Error {
+fn timed_out(limit: Expired, session: straumr_diagnostics::SessionId) -> Error {
     Error::TimedOut {
         limit,
         failure: Failure::of(session),

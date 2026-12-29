@@ -138,7 +138,11 @@ mod tests {
 
     fn state() -> Arc<KnownLock<ProcessFailure>> {
         let login = Some(Login::new(true, true, false, 7));
-        Arc::new(KnownLock::new(ProcessFailure::new(1, true, login)))
+        Arc::new(KnownLock::new(ProcessFailure::new(
+            crate::session::next_id(),
+            true,
+            login,
+        )))
     }
 
     #[test]

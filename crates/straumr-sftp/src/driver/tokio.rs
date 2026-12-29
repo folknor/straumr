@@ -168,7 +168,7 @@ impl Pipes {
                 // of the other pipe. Closing this one lets the server get there.
                 Err(error) => {
                     self.failure.get_or_insert(PipeFailure::new(
-                        self.session.get(),
+                        self.session,
                         PipeOp::WriteInput,
                         error,
                     ));
@@ -184,7 +184,7 @@ impl Pipes {
         {
             if let Err(error) = ready!(poll_again(write.as_mut().poll_flush(cx), cx)) {
                 self.failure.get_or_insert(PipeFailure::new(
-                    self.session.get(),
+                    self.session,
                     PipeOp::FlushInput,
                     error,
                 ));
@@ -235,7 +235,7 @@ impl Transport for Pipes {
             }
             Poll::Ready(Err(error)) => {
                 self.failure.get_or_insert(PipeFailure::new(
-                    self.session.get(),
+                    self.session,
                     PipeOp::ReadOutput,
                     error,
                 ));
@@ -276,7 +276,7 @@ impl Transport for Pipes {
                 }
                 Poll::Ready(Err(error)) => {
                     self.failure.get_or_insert(PipeFailure::new(
-                        self.session.get(),
+                        self.session,
                         PipeOp::ReadOutput,
                         error,
                     ));
@@ -315,7 +315,7 @@ impl Transport for Pipes {
     }
 
     fn known_failure(&mut self) -> Failure {
-        let mut failure = Failure::of(self.session.get());
+        let mut failure = Failure::of(self.session);
         if let Some(process) = &mut self.process {
             let mut state = crate::process::observe(&process.stderr, || process.child.try_wait());
             failure = state.last_words();
@@ -353,7 +353,7 @@ impl Transport for Pipes {
         if let Writer::Closing(write) = &mut self.write {
             if let Err(error) = ready!(poll_again(write.as_mut().poll_shutdown(cx), cx)) {
                 self.failure.get_or_insert(PipeFailure::new(
-                    self.session.get(),
+                    self.session,
                     PipeOp::ShutdownInput,
                     error,
                 ));
@@ -637,9 +637,9 @@ impl Sftp {
 
                 if caller.strong_count() == 0 || deadline.passed(straumr_time::now(clock.as_ref()))
                 {
-                    return Err(connect_expired(session.get(), timeout));
+                    return Err(connect_expired(session, timeout));
                 }
-                let (child, stdio) = child::Child::spawn(reaper, command, session.get())
+                let (child, stdio) = child::Child::spawn(reaper, command, session)
                     .map_err(|source| crate::process::spawn_error(source, default_program))?;
                 #[cfg(not(windows))]
                 let stderr = ();
@@ -655,7 +655,7 @@ impl Sftp {
             }
             timer
                 .poll(cx, deadline)
-                .map(|()| Err(connect_expired(session.get(), timeout)))
+                .map(|()| Err(connect_expired(session, timeout)))
         })
         .await?;
         timer.disarm();
@@ -684,11 +684,7 @@ impl Sftp {
             return Err(PipeStage::Missing(Stream::Stderr)
                 .error(io::Error::other("the stderr pipe is missing")));
         }
-        let state = ProcessFailure::new(
-            session.get(),
-            collects,
-            login.map(|plan| plan.bind(stdio.pid)),
-        );
+        let state = ProcessFailure::new(session, collects, login.map(|plan| plan.bind(stdio.pid)));
         let tail = Arc::new(KnownLock::new(state));
         let stderr_task = stderr.map(|stderr| {
             let state = Arc::clone(&tail);

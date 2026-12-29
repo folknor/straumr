@@ -11,7 +11,6 @@ use crate::limits::{CLOSE_RESERVE, OUTPUT_COMPACT_AT};
 pub use crate::limits::{MAX_OPEN_FILES, MAX_OUTSTANDING, REPLY_BYTES};
 use crate::model::{AttrPatch, Attrs, Handle, HandleKind, Limits, StatVfs};
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
 
 use crate::error::{Capability, Error, Limit, Op, Result, Violation};
 use crate::proto::{
@@ -26,14 +25,7 @@ pub(crate) struct WriterPosition {
     pub(crate) possible: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SessionId(std::num::NonZeroU64);
-
-impl SessionId {
-    pub(crate) fn get(self) -> u64 {
-        self.0.get()
-    }
-}
+pub(crate) use straumr_diagnostics::SessionId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct RequestId(u32);
@@ -53,8 +45,8 @@ pub struct Ticket<R> {
 impl<R> Ticket<R> {
     /// Session and wire request number used for diagnostics. Numbers can
     /// recur after the wire counter wraps.
-    pub fn request_id(&self) -> (u64, u32) {
-        (self.session.get(), self.number.0)
+    pub fn request_id(&self) -> (SessionId, u32) {
+        (self.session, self.number.0)
     }
 }
 impl<R> Copy for Ticket<R> {}
@@ -292,8 +284,7 @@ impl Default for Session {
 
 /// The number for one more session. The first is one, and zero is none.
 pub(crate) fn next_id() -> SessionId {
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    SessionId(straumr_diagnostics::allocate(&LAST))
+    SessionId::next()
 }
 
 /// Only a failed receive can supply the session error of a transport.
@@ -334,8 +325,8 @@ impl Session {
 
     /// The number of this session, which no other in the process has. The diagnostic events
     /// about it have the same, and so does [`Error::session`].
-    pub fn id(&self) -> u64 {
-        self.id.get()
+    pub fn id(&self) -> SessionId {
+        self.id
     }
 
     /// Whether this session can continue exchanging messages.

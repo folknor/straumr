@@ -34,7 +34,7 @@ type Process = Arc<ChildLock<Option<std::process::Child>>>;
 pub(super) struct Child {
     process: Process,
     /// The number of the session.
-    session: u64,
+    session: straumr_diagnostics::SessionId,
     reaper: Option<Reaper>,
     runtime: Handle,
     watch: Option<JoinHandle<()>>,
@@ -57,7 +57,7 @@ impl Child {
     pub(super) fn spawn(
         reaper: Reaper,
         mut command: Command,
-        session: u64,
+        session: straumr_diagnostics::SessionId,
     ) -> io::Result<(Self, Stdio)> {
         let runtime = Handle::try_current().map_err(io::Error::other)?;
         let mut process = command.spawn()?;
@@ -360,7 +360,7 @@ mod tests {
         let _entered = runtime.enter();
         let child = |process| Child {
             process,
-            session: 1,
+            session: crate::session::next_id(),
             reaper: Some(crate::process::reaper().unwrap()),
             runtime: Handle::current(),
             watch: None,

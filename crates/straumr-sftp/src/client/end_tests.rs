@@ -104,8 +104,11 @@ fn open(mut script: Script, ssh: Option<&'static [u8]>) -> Option<Result<Client<
     if let Some(said) = ssh {
         let login = Login::new(true, true, false, 7);
 
-        let state =
-            crate::locks::KnownLock::new(crate::process::ProcessFailure::new(5, true, Some(login)));
+        let state = crate::locks::KnownLock::new(crate::process::ProcessFailure::new(
+            crate::session::next_id(),
+            true,
+            Some(login),
+        ));
         crate::process::record(&state, said, Ok(said.len()));
         script.failure = state.lock().last_words();
     }

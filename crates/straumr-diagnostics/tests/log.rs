@@ -47,8 +47,9 @@ fn each_event_level_can_enable_diagnostics() {
         loading: false,
         cause,
     };
+    let session = straumr_diagnostics::SessionId::next();
     let pipe = |op| Event::SftpPipeFailed {
-        session: 1,
+        session,
         op,
         kind: std::io::ErrorKind::BrokenPipe,
     };
@@ -103,7 +104,7 @@ fn each_event_level_can_enable_diagnostics() {
         (
             log::Level::Warn,
             Event::ProcessStopFailed {
-                owner: ProcessOwner::SftpSession(1),
+                owner: ProcessOwner::SftpSession(session),
                 pid: 7,
                 op: ProcessStopOp::Kill,
                 kind: std::io::ErrorKind::PermissionDenied,
@@ -112,14 +113,14 @@ fn each_event_level_can_enable_diagnostics() {
         (
             log::Level::Debug,
             Event::SftpShutdownTimedOut {
-                session: 1,
+                session,
                 timeout: std::time::Duration::from_secs(5),
             },
         ),
         (
             log::Level::Warn,
             Event::SftpUnsuccessfulExit {
-                session: 1,
+                session,
                 code: Some(7),
                 signal: None,
             },
@@ -127,7 +128,7 @@ fn each_event_level_can_enable_diagnostics() {
         (
             log::Level::Warn,
             Event::SftpWorkerLost {
-                session: 1,
+                session,
                 role: straumr_diagnostics::ThreadRole::Intr,
             },
         ),

@@ -21,6 +21,11 @@ macro_rules! numbers {
         )+
     }
 }
+numbers!(SESSIONS: SessionId);
+#[cfg(test)]
+impl SessionId {
+    pub(crate) const TEST: Self = Self(NonZeroU64::MIN);
+}
 numbers!(CHECKS: JudgementId, SearchId);
 
 /// Zero-based position of a certificate sent by the peer.

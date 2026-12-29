@@ -439,7 +439,7 @@ impl fmt::Display for RequiredBy {
 /// end up in any setting by mistake.
 #[derive(Clone, Debug)]
 pub struct InvalidConfig {
-    session: Option<u64>,
+    session: Option<straumr_diagnostics::SessionId>,
     candidate: Option<Box<(usize, InvalidConfig)>>,
     setting: Setting,
     fault: SettingFault,
@@ -527,8 +527,7 @@ impl Expired {
 #[non_exhaustive]
 pub struct Failure {
     pub(crate) verdict: Option<crate::login::Verdict>,
-    /// Zero for none.
-    pub(crate) session: u64,
+    pub(crate) session: Option<straumr_diagnostics::SessionId>,
     /// Evidence for recognizing SSH login messages. Absent for custom transports.
     pub login_marks: Option<crate::LoginMarks>,
     /// Lines that could not establish a verdict. Absent without SSH parsing.
@@ -605,7 +604,11 @@ impl PipeFailure {
 
     /// Tell of a failure and keep it.
     #[cfg(feature = "tokio")]
-    pub(crate) fn new(session: u64, operation: PipeOp, error: io::Error) -> Self {
+    pub(crate) fn new(
+        session: straumr_diagnostics::SessionId,
+        operation: PipeOp,
+        error: io::Error,
+    ) -> Self {
         let failure = Self::untold(operation, error);
         failure.report(session);
         failure
@@ -628,7 +631,7 @@ impl PipeFailure {
         }
     }
 
-    pub(crate) fn report(&self, session: u64) {
+    pub(crate) fn report(&self, session: straumr_diagnostics::SessionId) {
         // The event has no source to look for the original in.
         let said = straumr_time::ended_by(&self.source).unwrap_or(&self.source);
         straumr_diagnostics::report!(straumr_diagnostics::Event::SftpPipeFailed {
@@ -641,13 +644,14 @@ impl PipeFailure {
 
 #[test]
 fn metadata_omits_ssh_output() {
-    let mut failure = Failure::of(37);
+    let id = crate::session::next_id();
+    let mut failure = Failure::of(id);
     failure.message = ForeignText::new(b"user@host".to_vec());
     let error = Error::Authentication(failure);
     assert!(error.to_string().contains("user@host"));
     assert_eq!(
         error.metadata().to_string(),
-        "Authentication session=Some(37) status=None"
+        format!("Authentication session=Some({id}) status=None")
     );
 }
 
@@ -698,16 +702,16 @@ impl Failure {
     }
 
     /// Nothing is known yet but whose failure it is.
-    pub(crate) fn of(session: u64) -> Self {
+    pub(crate) fn of(session: straumr_diagnostics::SessionId) -> Self {
         Self {
-            session,
+            session: Some(session),
             ..Self::default()
         }
     }
 
     /// The number of the session that failed, as the diagnostic events about it have it.
-    pub fn session(&self) -> Option<u64> {
-        (self.session != 0).then_some(self.session)
+    pub fn session(&self) -> Option<straumr_diagnostics::SessionId> {
+        self.session
     }
 
     fn is_silent(&self) -> bool {
@@ -931,7 +935,7 @@ pub enum Error {
         violation: Violation,
         /// The number of the session, or `None` from a
         /// [`Decoder`](crate::proto::Decoder) that is in none.
-        session: Option<u64>,
+        session: Option<straumr_diagnostics::SessionId>,
     },
     /// A directory listing contained an unsafe name.
     UnsafeName(RemotePath, ForeignText, PathFault),
@@ -1200,13 +1204,18 @@ impl Error {
     /// events about it have it. `None` for one that is about a single call or its arguments,
     /// that came before a transport setup attempt, or that only repeats that
     /// the session is over.
-    pub fn session(&self) -> Option<u64> {
+    pub fn session(&self) -> Option<straumr_diagnostics::SessionId> {
         self.details().0
     }
 
     // Every wrapper chooses both projections together. Status forwarding and
     // retry semantics have independent rules.
-    fn details(&self) -> (Option<u64>, Option<&(dyn std::error::Error + 'static)>) {
+    fn details(
+        &self,
+    ) -> (
+        Option<straumr_diagnostics::SessionId>,
+        Option<&(dyn std::error::Error + 'static)>,
+    ) {
         use std::error::Error as _;
         match self {
             Self::Connect(f)
@@ -1250,7 +1259,7 @@ impl Error {
     }
 
     /// Say whose this is, if that was not known where it was made.
-    pub(crate) fn in_session(mut self, id: u64) -> Self {
+    pub(crate) fn in_session(mut self, id: straumr_diagnostics::SessionId) -> Self {
         match &mut self {
             Self::Protocol { session, .. } => {
                 session.get_or_insert(id);

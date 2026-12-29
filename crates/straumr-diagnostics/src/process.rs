@@ -589,7 +589,7 @@ mod tests {
         query: crate::ProxyHelperQuery::GnomeSettings,
         number: std::num::NonZeroU64::MIN,
     });
-    const SESSION: ProcessOwner = ProcessOwner::SftpSession(3);
+    const SESSION: ProcessOwner = ProcessOwner::SftpSession(crate::SessionId::TEST);
     const PID: u32 = 7;
 
     fn refused() -> io::Error {
