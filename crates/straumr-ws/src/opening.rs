@@ -16,7 +16,7 @@ use straumr_time::{
 use crate::{
     AcceptPolicy, Accepted, Acceptor, ClientOpening, ClientOptions, Connection, Error,
     RequestRefusal,
-    error::{explanation, is_timeout},
+    error::{is_timeout, peer_explained},
 };
 
 /// The time that `accept`, `accept_with`, `connect` and `connect_with` have for the whole
@@ -387,7 +387,11 @@ pub(crate) async fn drive_client(
     let heard = within(end, receive(io, Listen::PastLoss, &mut parse)).await;
     let explained = match heard.filter(|_| !io.expired()) {
         Some(Ok((reply, _))) => refusal(reply),
-        Some(Err(Cut::Failed(read))) => explanation(read.into()),
+        Some(Err(Cut::Failed(read))) if peer_explained(&read) => Some(AnswerError::Io(read)),
+        Some(Err(Cut::Failed(read))) => {
+            straumr_time::discard_foreign(read);
+            None
+        }
         _ => None,
     };
     if let Some(explained) = explained {
