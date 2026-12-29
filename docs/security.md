@@ -179,6 +179,7 @@ limits.
   `SshConfig::known_hosts` says how to keep the ports of a host apart.
 
 ### HTTP/2 negotiation and limits
+See the [HTTP/2 engine defaults](timeouts-and-errors.md#straumr-http-core) for the limits shared by both roles.
 
 The web listeners in `straumr-server` enable HTTP/2 by default. Set
 `web::Config::http2` to `None` to disable it. The blocking helper

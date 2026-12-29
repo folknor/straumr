@@ -132,6 +132,7 @@ use std::{
     time::Instant,
 };
 
+use crate::Scheme;
 use crate::{
     InvalidLimit, Limits, Method, OverLimit, OwnedRequestHead, PeerError, Setting,
     limits::validate, method::Kind, redact::Hidden, tuning,
@@ -143,7 +144,6 @@ pub use error::{
 };
 pub use event::{Event, ResetCause};
 use fields::ResponseFraming;
-use crate::Scheme;
 pub use fields::StatusField;
 use ordered::Ordered;
 use outgoing::Section;
@@ -735,6 +735,75 @@ const fn at_least(n: u32, least: u32) -> u32 {
 
 /// `docs/security.md` gives these numbers too, since whoever judges the limits has
 /// to see them. Change both together.
+#[cfg(test)]
+#[test]
+fn published_http2_settings_follow_the_effective_configuration() {
+    let c = Config::new();
+    let bytes = |n: u64| {
+        if n.is_multiple_of(1 << 20) {
+            format!("{} MiB", n >> 20)
+        } else if n.is_multiple_of(1024) {
+            format!("{} KiB", n >> 10)
+        } else {
+            format!("{n} B")
+        }
+    };
+    assert_eq!(c.get_request_limits(), Limits::new());
+    let expected = [
+        ("request_limits", "`Limits::new()`".to_owned()),
+        (
+            "try_max_concurrent_streams",
+            c.max_concurrent_streams.to_string(),
+        ),
+        ("try_stream_window", bytes(c.stream_window as u64)),
+        ("try_connection_window", bytes(c.connection_window as u64)),
+        ("try_max_frame_size", bytes(c.max_frame_size as u64)),
+        ("try_header_table_size", bytes(c.header_table_size as u64)),
+        ("try_encoder_table_size", bytes(c.encoder_table_size as u64)),
+        (
+            "try_max_header_list_size",
+            bytes(c.get_max_header_list_size() as u64),
+        ),
+        (
+            "try_max_header_block",
+            bytes(c.get_max_header_block() as u64),
+        ),
+        ("max_continuations", c.get_max_continuations().to_string()),
+        ("max_interim", c.max_interim.to_string()),
+        (
+            "reset_budget",
+            format!("{}, {} for each response", c.reset_burst(), c.reset_rate),
+        ),
+        (
+            "control_budget",
+            format!(
+                "{}, {} for each piece of work",
+                c.control_burst(),
+                c.control_rate
+            ),
+        ),
+        ("try_max_unread_answers", c.unread_limit().to_string()),
+        ("try_max_output", bytes(c.max_output as u64)),
+    ];
+    let manual = include_str!("../../../../../docs/timeouts-and-errors.md");
+    let mut rows = manual
+        .lines()
+        .skip_while(|line| !line.starts_with("| HTTP/2 setting |"))
+        .skip(2)
+        .take_while(|line| line.starts_with('|'));
+    for (setting, value) in expected {
+        let mut columns = rows
+            .next()
+            .expect(setting)
+            .split('|')
+            .map(str::trim)
+            .skip(1);
+        assert_eq!(columns.next().unwrap(), format!("`Config::{setting}`"));
+        assert_eq!(columns.next().unwrap(), value, "{setting}");
+    }
+    assert_eq!(rows.next(), None);
+}
+
 #[cfg(test)]
 #[test]
 fn documented_config_defaults() {

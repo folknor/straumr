@@ -378,7 +378,9 @@ mod tests {
         cfg.limits.h2_connection_window.0 = frame::MAX_WINDOW + 1;
         assert!(cfg.validate().is_err());
         cfg.limits.h2_connection_window.0 = 654_321;
-        let engine = H2Engine::new(&Settings::new(cfg).unwrap(), connection(), Instant::now());
+        let settings = Settings::new(cfg).unwrap();
+        assert_eq!(settings.h2.get_max_output(), 256 * 1024);
+        let engine = H2Engine::new(&settings, connection(), Instant::now());
         let output = &engine.output()[straumr_http_core::H2_PREFACE.len()..];
         let Decoded::Frame {
             frame: Frame::Settings(settings),

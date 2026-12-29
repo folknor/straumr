@@ -65,12 +65,6 @@ The most useful additions would be a handoff partway through quiet accounting, a
 * Extend the structural corruption cases in `raw/tests.rs` with valid-layout edits that change semantics. Verify imports recompute facts and immutable pooled copies remain allocation-reusable. Test the upgrade scanner's ownership boundary independently from its existing shorter-buffer, changing-budget and re-interpretation cases.
 * Keep `tests/pipelining_reuse.rs`, `tests/interim.rs`, `tests/trailers.rs` and `tests/adversarial/early_responses.rs` as externally observable exchange tests. Add transition cases for a last payload byte before end notification, pending trailer release, an early final response during upload and an error reply still streaming. Check events, progress, untouched output on refusal, residual input and reuse together. A shared state representation should remove impossible combinations without hiding any of those observable distinctions.
 
-## TST-077 - Some repeated values of HTTP/2 are evidence and should stay
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**Some redundant values serve as independent evidence.** `documented_config_defaults`, the setter range test, the manual tables in `docs/timeouts-and-errors.md`, prose in `docs/security.md` and public rustdoc all repeat defaults. Wire examples and the HPACK RFC vectors need an external expected answer. Keep these independent of implementation constants. The Rust tests pin numerical behavior, but `documented_config_defaults` itself never reads the manual. Check the published table against an emitted configuration inventory in the gate and link prose to that table. The web server deliberately overrides output to twice its own `OUTPUT`, while the client uses the core default. Preserve those separate owners and test the effective values at the adapter boundary.
-
 ## TST-078 - HTTP/2 tests should follow contracts
 
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
