@@ -221,18 +221,20 @@ fn a_system_is_asked_about_servers_only_that_it_can_judge() {
     };
     // Everything is wrong, and then one thing less each time.
     let mut wrong = peer(&long, &name, false, &[], None);
-    wrong.role = crate::tls::config::PeerRole::Client;
+    let mut evidence = wrong.server().unwrap();
+    wrong.role = crate::tls::config::PeerRole::Client(&now);
     says(&wrong, Error::InappropriateState);
-    wrong.role =
-        crate::tls::config::PeerRole::Server(None, crate::tls::config::NameCheck::Required);
+    evidence.name = None;
+    wrong.role = crate::tls::config::PeerRole::Server(evidence);
     says(&wrong, Error::MissingServerName);
-    wrong.role =
-        crate::tls::config::PeerRole::Server(Some(&name), crate::tls::config::NameCheck::Required);
+    evidence.name = Some(&name);
+    wrong.role = crate::tls::config::PeerRole::Server(evidence);
     says(&wrong, Error::NoVerificationTime);
     let before = Time::utc(1969, 12, 31, 23, 59, 59);
     let never = Time::from_unix(u64::MAX);
     for outside in [&before, &late, &never] {
-        wrong.verification_time = Some(outside);
+        evidence.time = Some(outside);
+        wrong.role = crate::tls::config::PeerRole::Server(evidence);
         let cause = unavailable(&wrong);
         let cause = std::error::Error::source(&cause)
             .and_then(|cause| cause.downcast_ref::<crate::PlatformError>())
@@ -242,7 +244,8 @@ fn a_system_is_asked_about_servers_only_that_it_can_judge() {
     }
     let (first, last) = (Time::from_unix(0), Time::utc(9999, 12, 31, 23, 59, 59));
     for within in [&first, &now, &last] {
-        wrong.verification_time = Some(within);
+        evidence.time = Some(within);
+        wrong.role = crate::tls::config::PeerRole::Server(evidence);
         wrong.chain = &long;
         let Err(VerifierError::Refused(refusal)) = Server::of(&wrong).map(|_| ()) else {
             panic!("65 certificates");
@@ -432,17 +435,17 @@ fn peer<'a>(
 ) -> crate::tls::PeerCertificates<'a> {
     crate::tls::PeerCertificates {
         chain,
-        role: crate::tls::config::PeerRole::Server(
-            Some(name),
-            if exempt {
+        role: crate::tls::config::PeerRole::Server(crate::tls::config::ServerEvidence {
+            name: Some(name),
+            check: if exempt {
                 crate::tls::config::NameCheck::Exempt
             } else {
                 crate::tls::config::NameCheck::Required
             },
-        ),
-        verification: crate::tls::CertificateVerification::Unchecked,
-        stapled: crate::tls::pki::Stapled { ocsp, crl: None },
-        verification_time: time,
+            verification: crate::tls::CertificateVerification::Unchecked,
+            stapled: crate::tls::pki::Stapled { ocsp, crl: None },
+            time: time,
+        }),
         judgement: crate::tls::pki::Judgement::begin(),
     }
 }

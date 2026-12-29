@@ -492,10 +492,13 @@ fn server_verdict(
         &common.peer_verifier,
         &crate::tls::PeerCertificates {
             chain,
-            role: PeerRole::Server(name, common.name_check),
-            verification: common.server_verification(),
-            stapled,
-            verification_time: now.as_ref().ok(),
+            role: PeerRole::Server(crate::tls::config::ServerEvidence {
+                name,
+                check: common.name_check,
+                verification: common.server_verification(),
+                stapled,
+                time: now.as_ref().ok(),
+            }),
             judgement,
         },
     )?;
@@ -537,10 +540,7 @@ fn client_verdict(
         &common.peer_verifier,
         &crate::tls::PeerCertificates {
             chain,
-            role: PeerRole::Client,
-            verification: crate::tls::CertificateVerification::Chain,
-            stapled: Stapled::default(),
-            verification_time: Some(&now),
+            role: PeerRole::Client(&now),
             judgement,
         },
     )?;

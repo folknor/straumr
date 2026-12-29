@@ -4,7 +4,7 @@
 //! Only a handshake hands out what the server stapled, so there is one in
 //! memory, before the window. Its certificate verifier is this instrument, and
 //! the window is inside the verifier's call: N times
-//! `PeerCertificates::verify_server_with`, which judges path, name and staple as
+//! `PeerCertificates::verify_with`, which judges path, name and staple as
 //! the built-in verification does, and remembers nothing from one call to the
 //! next. The built-in one has judged the same certificates just before.
 
@@ -142,7 +142,7 @@ impl CertificateVerifier for Window {
         };
         phases.open_window();
         for _ in 0..self.count {
-            black_box(peer).verify_server_with(&self.policy)?;
+            black_box(peer).verify_with(&self.policy)?;
         }
         phases.close_window();
         self.replace(State::Closed(phases));

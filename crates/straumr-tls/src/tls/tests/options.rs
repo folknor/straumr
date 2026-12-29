@@ -420,18 +420,7 @@ impl crate::tls::CertificateVerifier for Delegate {
         &self,
         peer: &crate::tls::PeerCertificates<'_>,
     ) -> Result<(), crate::tls::VerifierError> {
-        let (verdict, wrong_role) = if peer.peer_is_server() {
-            (
-                peer.verify_server_with(&self.policy),
-                peer.verify_client_with(&self.policy),
-            )
-        } else {
-            (
-                peer.verify_client_with(&self.policy),
-                peer.verify_server_with(&self.policy),
-            )
-        };
-        assert_eq!(wrong_role, Err(Error::InappropriateState));
+        let verdict = peer.verify_with(&self.policy);
         self.verdicts.lock().unwrap().push(verdict.clone());
         Ok(verdict?)
     }

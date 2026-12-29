@@ -229,7 +229,7 @@ where
 /// does not accept. Either ends the handshake.
 ///
 /// `?` turns the error of
-/// [`verify_server_with`](super::PeerCertificates::verify_server_with) into the
+/// [`verify_with`](super::PeerCertificates::verify_with) into the
 /// right one of the two, with its reason. An [`AlertDescription`] converts into
 /// a refusal that says no more than that alert.
 #[derive(Clone, Debug, PartialEq, Eq)]

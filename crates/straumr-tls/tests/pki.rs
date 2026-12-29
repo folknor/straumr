@@ -522,7 +522,7 @@ fn pki_public_hosts() {
     impl CertificateVerifier for Again {
         fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), VerifierError> {
             assert_eq!(peer.verification(), CertificateVerification::ChainAndName);
-            assert_eq!(peer.verify_server_with(&self.0), Ok(()));
+            assert_eq!(peer.verify_with(&self.0), Ok(()));
             // A time that is not kept fails the count below.
             if let Ok(mut times) = self.1.lock() {
                 times.push(peer.verification_time().copied());

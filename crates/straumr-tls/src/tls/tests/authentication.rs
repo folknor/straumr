@@ -199,9 +199,9 @@ fn platform_verifier_hostname_exemption() {
             &self,
             peer: &crate::tls::PeerCertificates<'_>,
         ) -> Result<(), crate::tls::VerifierError> {
-            assert!(peer.name_exempt() && peer.peer_is_server());
+            assert!(peer.name_exempt() && peer.kind() == crate::tls::PeerKind::Server);
             assert_eq!(
-                peer.verification,
+                peer.verification(),
                 crate::tls::CertificateVerification::Unchecked
             );
             assert_eq!(

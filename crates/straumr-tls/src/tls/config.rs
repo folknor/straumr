@@ -581,7 +581,7 @@ pub trait CertificateVerifier: Send + Sync {
     /// Checks `peer`. An [`AlertDescription`](super::AlertDescription) or a
     /// [`CertificateReason`](super::CertificateReason) converts into a refusal,
     /// and `?` passes on what
-    /// [`verify_server_with`](PeerCertificates::verify_server_with) found.
+    /// [`verify_with`](PeerCertificates::verify_with) found.
     ///
     /// A panic is no answer. It goes on in whoever runs the handshake, also if this
     /// [blocks](Self::blocks) and ran on another thread. The panic hook is not called again
@@ -626,30 +626,43 @@ pub enum CertificateVerification {
 ///
 /// Read-only, and made by a handshake alone. To check the peer against roots,
 /// CRLs or signature rules of your own, use
-/// [`verify_server_with`](Self::verify_server_with) or
-/// [`verify_client_with`](Self::verify_client_with): they judge the evidence
+/// [`verify_with`](Self::verify_with). It judges the evidence
 /// the built-in verification judges, at the same time, and read no clock.
 ///
 /// ```compile_fail,E0616
 /// # use straumr_tls::tls::PeerCertificates;
 /// fn unstapled(mut peer: PeerCertificates<'_>) {
-///     peer.verification_time = None;
+///     peer.role = peer.role;
 /// }
 /// ```
 #[derive(Clone, Copy, Debug)]
 pub struct PeerCertificates<'a> {
     pub(crate) chain: &'a super::CertChain,
     pub(crate) role: PeerRole<'a>,
-    pub(crate) verification: CertificateVerification,
-    pub(crate) stapled: super::pki::Stapled<'a>,
-    pub(crate) verification_time: Option<&'a Time>,
     pub(crate) judgement: super::pki::Judgement,
+}
+
+/// The role whose certificate usage is checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerKind {
+    /// A client presenting a certificate for mutual TLS.
+    Client,
+    /// The server of this connection.
+    Server,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PeerRole<'a> {
-    Client,
-    Server(Option<&'a super::ReferenceName>, NameCheck),
+    Client(&'a Time),
+    Server(ServerEvidence<'a>),
+}
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ServerEvidence<'a> {
+    pub(crate) name: Option<&'a super::ReferenceName>,
+    pub(crate) check: NameCheck,
+    pub(crate) verification: CertificateVerification,
+    pub(crate) stapled: super::pki::Stapled<'a>,
+    pub(crate) time: Option<&'a Time>,
 }
 
 impl<'a> PeerCertificates<'a> {
@@ -662,14 +675,17 @@ impl<'a> PeerCertificates<'a> {
     /// and on clients with verification disabled and no name configured.
     pub fn server_name(&self) -> Option<&'a super::ReferenceName> {
         match self.role {
-            PeerRole::Client => None,
-            PeerRole::Server(name, _) => name,
+            PeerRole::Client(_) => None,
+            PeerRole::Server(server) => server.name,
         }
     }
 
     /// What the built-in verification established before this call.
     pub fn verification(&self) -> CertificateVerification {
-        self.verification
+        match self.role {
+            PeerRole::Client(_) => CertificateVerification::Chain,
+            PeerRole::Server(server) => server.verification,
+        }
     }
 
     /// The configuration
@@ -679,13 +695,21 @@ impl<'a> PeerCertificates<'a> {
     /// about whether the name matches. Always `false` for client
     /// certificates and with verification disabled.
     pub fn name_exempt(&self) -> bool {
-        matches!(self.role, PeerRole::Server(_, NameCheck::Exempt))
+        matches!(self.role, PeerRole::Server(server) if server.check==NameCheck::Exempt)
     }
 
-    /// `true` when this is a server's chain (we are the client), `false`
-    /// for a client certificate a server checks (mTLS).
-    pub fn peer_is_server(&self) -> bool {
-        matches!(self.role, PeerRole::Server(..))
+    /// The purpose of the certificate presented by the peer.
+    pub fn kind(&self) -> PeerKind {
+        match self.role {
+            PeerRole::Client(_) => PeerKind::Client,
+            PeerRole::Server(_) => PeerKind::Server,
+        }
+    }
+    pub(crate) fn server(&self) -> Option<ServerEvidence<'a>> {
+        match self.role {
+            PeerRole::Client(_) => None,
+            PeerRole::Server(server) => Some(server),
+        }
     }
 
     /// The DER `OCSPResponse` the server stapled (RFC 6066 §8) on the
@@ -698,7 +722,7 @@ impl<'a> PeerCertificates<'a> {
     /// certificate, but does not judge one on a certificate that the path to a
     /// trust anchor did not need.
     pub fn ocsp_response(&self, index: usize) -> Option<&'a [u8]> {
-        self.stapled.ocsp(index)
+        self.server()?.stapled.ocsp(index)
     }
 
     /// The DER CRL the server stapled at this client's
@@ -708,7 +732,7 @@ impl<'a> PeerCertificates<'a> {
     /// [`verification`](Self::verification()) says. `None` when the server
     /// stapled none and on the server role.
     pub fn stapled_crl(&self) -> Option<&'a [u8]> {
-        self.stapled.crl
+        self.server()?.stapled.crl
     }
 
     /// The time the chain is to be valid at:
@@ -723,10 +747,13 @@ impl<'a> PeerCertificates<'a> {
     /// the checks here. A verifier of its own making should refuse too:
     /// another time in its place would be a second judgement.
     pub fn verification_time(&self) -> Option<&'a Time> {
-        self.verification_time
+        match self.role {
+            PeerRole::Client(time) => Some(time),
+            PeerRole::Server(server) => server.time,
+        }
     }
 
-    /// Checks a server against `policy` with the built-in checks, as if the
+    /// Checks the peer for its role against `policy`, as if the
     /// handshake had been configured with it: path, validity and usage, the
     /// service name, and what the server stapled (the OCSP responses on the
     /// certificates of the path and the CRL), all at [`verification_time`](Self::verification_time()).
@@ -742,58 +769,30 @@ impl<'a> PeerCertificates<'a> {
     /// under [`Trust::dangerously_accept_invalid_certificates`] this
     /// compares it.
     ///
-    /// Fails with [`Error::InappropriateState`](super::Error::InappropriateState)
-    /// for a client's certificates, with
-    /// [`Error::NoVerificationTime`](super::Error::NoVerificationTime) without
-    /// a time and with
-    /// [`Error::MissingServerName`](super::Error::MissingServerName) without a
-    /// name, exempt or not.
-    ///
-    /// A verifier returns the error with `?`: a refused certificate stays
-    /// refused, for the same reason, and anything else becomes
-    /// [`VerifierError::Unavailable`](super::VerifierError::Unavailable).
-    pub fn verify_server_with(
-        &self,
-        policy: &super::CertificatePolicy,
-    ) -> Result<(), super::Error> {
-        let PeerRole::Server(name, check) = self.role else {
-            return Err(super::Error::InappropriateState);
-        };
-        let name = name.ok_or(super::Error::MissingServerName)?;
-        let time = self
-            .verification_time
-            .ok_or(super::Error::NoVerificationTime)?;
-        let verdict = super::pki::verify_server(
-            &policy.trust(),
-            self.chain.as_slice(),
-            self.stapled,
-            super::pki::ServerIdentityCheck::Named(name, check),
-            time,
-            self.judgement,
-        );
-        self.judgement.mark(verdict.map(|_| ()))
-    }
-
-    /// Checks a client's certificates against `policy`, whose roots are then
-    /// the ones trusted to certify clients, at
-    /// [`verification_time`](Self::verification_time()).
-    ///
-    /// Fails with [`Error::InappropriateState`](super::Error::InappropriateState)
-    /// for a server's certificates. The other errors are those of
-    /// [`verify_server_with`](Self::verify_server_with).
-    pub fn verify_client_with(
-        &self,
-        policy: &super::CertificatePolicy,
-    ) -> Result<(), super::Error> {
-        if self.peer_is_server() {
-            return Err(super::Error::InappropriateState);
-        }
-        let time = self
-            .verification_time
-            .ok_or(super::Error::NoVerificationTime)?;
+    /// For a server the name and verification time must both be available.
+    /// A refusal retains the judgement of this handshake.
+    pub fn verify_with(&self, policy: &super::CertificatePolicy) -> Result<(), super::Error> {
         let (trust, chain) = (policy.trust(), self.chain.as_slice());
-        let verdict = super::pki::verify_client(&trust, chain, time, self.judgement);
-        self.judgement.mark(verdict.map(|_| ()))
+        match self.role {
+            PeerRole::Client(time) => self
+                .judgement
+                .mark(super::pki::verify_client(&trust, chain, time, self.judgement).map(|_| ())),
+            PeerRole::Server(server) => {
+                let name = server.name.ok_or(super::Error::MissingServerName)?;
+                let time = server.time.ok_or(super::Error::NoVerificationTime)?;
+                self.judgement.mark(
+                    super::pki::verify_server(
+                        &trust,
+                        chain,
+                        server.stapled,
+                        super::pki::ServerIdentityCheck::Named(name, server.check),
+                        time,
+                        self.judgement,
+                    )
+                    .map(|_| ()),
+                )
+            }
+        }
     }
 }
 

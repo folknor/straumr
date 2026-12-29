@@ -607,8 +607,7 @@ handshakes are refused for a limit, and at most once a minute for each of the tw
 
 To add application-specific certificate checks beside built-in verification,
 implement `CertificateVerifier` and pass it to `certificate_verifier(...)`,
-calling `PeerCertificates::verify_server_with(&policy)` or
-`verify_client_with(&policy)`. That re-evaluates the chain and its staples at
+calling `PeerCertificates::verify_with(&policy)`. That re-evaluates the chain and its staples at
 the handshake's verification time against your `CertificatePolicy`, and can only
 refuse a peer that passed the preceding checks. Propagate the result with `?`.
 The server check needs a name and a verification time. It respects the explicit

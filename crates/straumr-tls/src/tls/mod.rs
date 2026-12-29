@@ -37,7 +37,7 @@ pub use codec::ExtensionType;
 pub(crate) use config::Versions;
 pub use config::{
     CertificateMessageLimit, CertificateVerification, CertificateVerifier, ClientConfig,
-    ClientConfigBuilder, ConfigError, NoTrustYet, PeerCertificates, PlatformConflict,
+    ClientConfigBuilder, ConfigError, NoTrustYet, PeerCertificates, PeerKind, PlatformConflict,
     RecordSizeLimit, ServerConfig, ServerConfigBuilder,
 };
 pub(crate) use connection::StreamStop;

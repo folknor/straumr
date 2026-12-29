@@ -306,13 +306,7 @@ struct Either([CertificatePolicy; 2]);
 impl CertificateVerifier for Either {
     fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), VerifierError> {
         let [first, second] = &self.0;
-        let check = |policy| {
-            if peer.peer_is_server() {
-                peer.verify_server_with(policy)
-            } else {
-                peer.verify_client_with(policy)
-            }
-        };
+        let check = |policy| peer.verify_with(policy);
         let refused = check(first).expect_err("only the second accepts");
         assert!(refused.certificate().unwrap().judgement().is_some());
         Ok(check(second)?)

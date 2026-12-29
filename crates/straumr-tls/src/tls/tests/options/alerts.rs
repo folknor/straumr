@@ -214,7 +214,7 @@ fn hostname_exemption_forgives_the_name_alone() {
                 &self,
                 peer: &crate::tls::PeerCertificates<'_>,
             ) -> Result<(), crate::tls::VerifierError> {
-                assert_eq!(peer.verification, CertificateVerification::Chain);
+                assert_eq!(peer.verification(), CertificateVerification::Chain);
                 assert_eq!(
                     peer.server_name(),
                     crate::tls::ReferenceName::parse(HOST).ok().as_ref()
@@ -306,7 +306,7 @@ fn server_client_auth_failures_send_matching_alerts() {
 }
 
 /// What [`Recorder`] keeps of one call: chain, server name, `verification`,
-/// `peer_is_server`.
+/// `PeerKind`.
 type Seen = (
     Vec<Vec<u8>>,
     Option<crate::tls::ReferenceName>,
@@ -345,8 +345,8 @@ impl crate::tls::CertificateVerifier for Recorder {
         self.seen.lock().unwrap().push((
             peer.chain.as_slice().to_vec(),
             peer.server_name().cloned(),
-            peer.verification,
-            peer.peer_is_server(),
+            peer.verification(),
+            peer.kind() == crate::tls::PeerKind::Server,
         ));
         Ok(self.verdict?)
     }

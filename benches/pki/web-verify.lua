@@ -16,7 +16,7 @@
 --
 -- Only a handshake hands out a staple, so setup makes one in memory, and the
 -- window is inside its certificate verifier: --count calls of
--- PeerCertificates::verify_server_with. Each reads the certificates again and
+-- PeerCertificates::verify_with. Each reads the certificates again and
 -- remembers nothing of the last. The handshake itself, with its own signatures,
 -- is outside. So is the first verification, by the built-in verifier, and one
 -- of a handshake with a response that says revoked, which has to fail as that.

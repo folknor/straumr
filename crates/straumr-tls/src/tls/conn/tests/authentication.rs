@@ -561,7 +561,10 @@ impl crate::tls::CertificateVerifier for SeenTimes {
         &self,
         peer: &crate::tls::PeerCertificates<'_>,
     ) -> Result<(), crate::tls::VerifierError> {
-        self.0.lock().unwrap().push(peer.verification_time.copied());
+        self.0
+            .lock()
+            .unwrap()
+            .push(peer.verification_time().copied());
         Ok(())
     }
 }

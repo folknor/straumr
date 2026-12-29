@@ -323,38 +323,39 @@ fn a_policy_does_not_supply_a_missing_time_or_name() {
     for name_exempt in [false, true] {
         let peer = crate::tls::PeerCertificates {
             chain: &chain,
-            role: crate::tls::config::PeerRole::Server(
-                Some(&name),
-                if name_exempt {
+            role: crate::tls::config::PeerRole::Server(crate::tls::config::ServerEvidence {
+                name: Some(&name),
+                check: if name_exempt {
                     crate::tls::config::NameCheck::Exempt
                 } else {
                     crate::tls::config::NameCheck::Required
                 },
-            ),
-            verification: CertificateVerification::Unchecked,
-            stapled: crate::tls::pki::Stapled::default(),
-            verification_time: Some(&now),
+                verification: CertificateVerification::Unchecked,
+                stapled: crate::tls::pki::Stapled::default(),
+                time: Some(&now),
+            }),
             judgement: crate::tls::pki::Judgement::begin(),
         };
-        assert_eq!(peer.verify_server_with(&policy), Ok(()));
+        assert_eq!(peer.verify_with(&policy), Ok(()));
         let mut nameless = peer;
-        nameless.role =
-            crate::tls::config::PeerRole::Server(None, crate::tls::config::NameCheck::Required);
-        assert_eq!(
-            nameless.verify_server_with(&policy),
-            Err(Error::MissingServerName)
-        );
+        let mut evidence = peer.server().unwrap();
+        evidence.name = None;
+        nameless.role = crate::tls::config::PeerRole::Server(evidence);
+        assert_eq!(nameless.verify_with(&policy), Err(Error::MissingServerName));
         let mut timeless = peer;
-        timeless.verification_time = None;
+        let mut evidence = peer.server().unwrap();
+        evidence.time = None;
+        timeless.role = crate::tls::config::PeerRole::Server(evidence);
         assert_eq!(
-            timeless.verify_server_with(&policy),
+            timeless.verify_with(&policy),
             Err(Error::NoVerificationTime)
         );
-        timeless.role = crate::tls::config::PeerRole::Client;
-        assert_eq!(
-            timeless.verify_client_with(&policy),
-            Err(Error::NoVerificationTime)
-        );
+        let mut client = peer;
+        client.role = crate::tls::config::PeerRole::Client(&now);
+        assert_eq!(client.verification_time(), Some(&now));
+        assert_eq!(client.server_name(), None);
+        assert_eq!(client.verification(), CertificateVerification::Chain);
+        assert!(client.ocsp_response(0).is_none() && client.stapled_crl().is_none());
     }
 }
 

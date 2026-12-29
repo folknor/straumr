@@ -17,7 +17,7 @@ use alloc::{boxed::Box, vec::Vec};
 pub(crate) struct Server<'a> {
     chain: &'a CertChain,
     name: &'a ReferenceName,
-    name_exempt: bool,
+    check: crate::tls::trust::NameCheck,
     time: CheckedTime<'a>,
     stapled: Stapled<'a>,
     judgement: Judgement,
@@ -26,18 +26,16 @@ pub(crate) struct Server<'a> {
 impl<'a> Server<'a> {
     /// The faults of the configuration and the clock come first, and are none of the server.
     pub(crate) fn of(peer: &PeerCertificates<'a>) -> Result<Self, VerifierError> {
-        if !peer.peer_is_server() {
-            return Err(Error::InappropriateState.into());
-        }
-        let name = peer.server_name().ok_or(Error::MissingServerName)?;
-        let time = CheckedTime::new(peer.verification_time.ok_or(Error::NoVerificationTime)?)?;
+        let server = peer.server().ok_or(Error::InappropriateState)?;
+        let name = server.name.ok_or(Error::MissingServerName)?;
+        let time = CheckedTime::new(server.time.ok_or(Error::NoVerificationTime)?)?;
         check_chain_size(peer.chain.as_slice()).map_err(CertificateError::from)?;
         Ok(Self {
             chain: peer.chain,
             name,
-            name_exempt: peer.name_exempt(),
+            check: server.check,
             time,
-            stapled: peer.stapled,
+            stapled: server.stapled,
             judgement: peer.judgement,
         })
     }
@@ -52,7 +50,7 @@ impl<'a> Server<'a> {
     }
 
     pub(crate) fn name_exempt(&self) -> bool {
-        self.name_exempt
+        self.check == crate::tls::trust::NameCheck::Exempt
     }
 
     pub(crate) fn time(&self) -> CheckedTime<'a> {
@@ -165,13 +163,8 @@ impl Machine {
         policy: &crate::signature_registry::SignaturePolicy,
         explain: impl FnOnce(VerifierError) -> VerifierError,
     ) -> Result<(), VerifierError> {
-        use crate::tls::trust::NameCheck;
         let server = Server::of(peer)?;
-        let check = if server.name_exempt() {
-            NameCheck::Exempt
-        } else {
-            NameCheck::Required
-        };
+        let check = server.check;
         let leaf = server.chain().leaf();
         crate::tls::pki::platform_leaf(leaf, server.name(), check, self.supplied(leaf))?;
         // Only the native refusal may need a self-signed explanation.

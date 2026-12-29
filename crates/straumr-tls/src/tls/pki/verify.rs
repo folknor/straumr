@@ -346,10 +346,8 @@ pub(crate) fn decode_peer(der: &[u8]) -> Result<ParsedCert<'_>, CertificateReaso
 /// chain is to be valid, and one that is part of a handshake uses the
 /// handshake's: a [`CertificateVerifier`](crate::tls::CertificateVerifier)
 /// calls
-/// [`PeerCertificates::verify_server_with`](crate::tls::PeerCertificates::verify_server_with)
-/// or
-/// [`PeerCertificates::verify_client_with`](crate::tls::PeerCertificates::verify_client_with),
-/// which also check what the peer stapled. The checks here are for chains that
+/// [`PeerCertificates::verify_with`](crate::tls::PeerCertificates::verify_with)
+/// which also checks what the peer stapled. The checks here are for chains that
 /// come from elsewhere. They perform no network I/O and call no application
 /// verifier. A diagnostics observer may still receive details during the search.
 ///
@@ -362,7 +360,7 @@ pub(crate) fn decode_peer(der: &[u8]) -> Result<ParsedCert<'_>, CertificateReaso
 ///
 /// impl CertificateVerifier for OwnRoots {
 ///     fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), VerifierError> {
-///         Ok(peer.verify_server_with(&self.0)?)
+///         Ok(peer.verify_with(&self.0)?)
 ///     }
 /// }
 /// ```

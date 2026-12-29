@@ -12,7 +12,7 @@ use super::super::error::{AlertDescription, Error};
 use super::super::opts::{ClientCommon, EngineCommon, EngineIdentity, ServerCommon};
 use super::super::plan::{ClientPlan, ServerPlan};
 use super::super::policy::{Offer, Resolved};
-use super::super::trust::{NameCheck, PlatformVerifier, ServerAuth};
+use super::super::trust::{PlatformVerifier, ServerAuth};
 use super::super::{
     CertificateError, CertificateReason, CertificateVerifier, HandshakeSigner, RootCertStore,
     VerifierError,
@@ -55,21 +55,15 @@ impl CertificateVerifier for Platform {
     }
     fn verify(&self, peer: &super::super::PeerCertificates<'_>) -> Result<(), VerifierError> {
         let leaf = peer.chain.leaf();
-        let check = |exempt| {
-            if exempt {
-                NameCheck::Exempt
-            } else {
-                NameCheck::Required
-            }
-        };
         let explained = |answer| self.explained(leaf, answer);
         match &self.verifier {
             PlatformVerifier::Opaque(verifier) => {
                 // Not reached without one: `Connection::client` refuses a configuration that
                 // needs a name and has none. It is never the fault of the certificate.
-                let name = peer.server_name().ok_or(Error::MissingServerName)?;
+                let server = peer.server().ok_or(Error::InappropriateState)?;
+                let name = server.name.ok_or(Error::MissingServerName)?;
                 // Nobody tells what a verifier of the caller's trusts.
-                super::super::pki::platform_leaf(leaf, name, check(peer.name_exempt()), false)?;
+                super::super::pki::platform_leaf(leaf, name, server.check, false)?;
                 verifier.verify(peer).map_err(explained)
             }
             #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]

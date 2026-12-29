@@ -95,16 +95,6 @@ Own the family projection on `SigKind` from an actual public key, the certificat
 
 # What reaches a verifier
 
-## HND-028 - The evidence about a peer has fields of both roles
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-Give `config.rs::PeerCertificates` a role-specific payload. The constructions in `server_verdict` and `client_verdict` show precisely which fields each needs. A client's evidence has time, no server name or staples and chain verification. A server's evidence has the name context, staples, built-in verdict and possibly no time. This removes `peer_is_server`, the two wrong-role `InappropriateState` exits, and the bool round trip from `NameCheck` through `name_exempt` back into `verify_server_with` and `translate::Platform::verify`. Keep the judgement attached across re-verification.
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-`PeerCertificates` carries a role bit, optional name and exemption bit. `conn/peer.rs` converts `NameCheck` to a bool, `system/machine.rs::Server` stores it and `connection/translate.rs` reconstructs the enum. Carry a server role containing its name and `NameCheck` versus a client role. Retain the validated `CheckedTime` and pool bound at the machine boundary. A server with an exempt name still needs the name for OS trust settings.
-
 ## HND-029 - Positions, entries and judgements are plain integers of one type
 
 *Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
