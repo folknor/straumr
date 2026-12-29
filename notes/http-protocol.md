@@ -101,12 +101,6 @@ Return a complete section or an oversized summary. Today HeaderList::iter and ge
 
 # Streams and connections of HTTP/2
 
-## MSG-066 - Stream numbers use zero and out-of-range values as marks
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-Keep StreamId for the 31-bit wire space including zero. Add nonzero stream IDs for stream-only frames and a client-initiated ID for the live map and scheduling. Represent WINDOW_UPDATE's target as connection or stream and its increment as a checked positive 31-bit value. Leave GOAWAY's last ID and priority's dependency able to name zero. Restrict masking to wire extraction. `next_stream` uses an out-of-range u32 to mean exhausted and `last_peer_stream`, `forgotten`, `last_writable` use zero sentinels. Use an allocator with an exhausted state and typed optional cursors.
-
 ## MSG-078 - One module owns every part of a connection
 
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
@@ -120,11 +114,3 @@ Give an output queue ownership of frame boundaries, started units, capacity, con
 Retain a small conductor that runs one transition and lends its result. Today Step, Queued and Event encode overlapping vocabularies, especially Writable, with conversion in next_event and Queued::into_event. Partition borrowed payloads from owned notifications and make client and server event sets exhaustive for their drivers. Both adapters currently have catch-all branches for irrelevant events that would also swallow a new relevant one.
 
 # Frames, settings and HPACK
-
-## MSG-080 - What a frame's number means is written in several directions
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-`h2/mod.rs::codepoints!` owns names and constants only. In `frame/mod.rs`, Frame::kind and parse independently map variants to numbers in opposite directions. Frame::stream, check's on_stream set and parse's need_stream/need_connection calls know the target rules. parse and check separately decide self-dependency, zero increments and priority-update target zero. check_push is already shared. Frame::payload_len, flow_len, parse/unpad and encode separately know the fixed widths and padding overhead. Flag extraction and flag emission are separate matches with fallbacks on emission. Existing round trips and `test_encode_refuses_what_decode_refuses` cover examples. I saw no present mismatch in the shared shapes.
-
-Apply the pattern from 80782dea here. Keep open wire numbers, convert once to KnownFrame or an opaque unknown value that cannot name a known frame. Generate the forward and reverse association from the same rows with duplicate patterns denied. Give each known payload a typed target, flag codec and measured writer. Require exhaustive dispatch for known frames. Keep error scope explicit, including the deliberate difference between self-dependency inside HEADERS and standalone PRIORITY. A wildcard should be confined to classifying a genuinely unknown wire number.

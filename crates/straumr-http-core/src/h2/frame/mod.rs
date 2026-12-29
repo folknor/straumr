@@ -90,31 +90,61 @@ pub mod flags {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FrameType(u8);
 
-codepoints! {
-    FrameType {
-        /// `DATA`.
-        DATA = 0x0,
-        /// `HEADERS`.
-        HEADERS = 0x1,
-        /// `PRIORITY` (its signal is deprecated; the frame is still read).
-        PRIORITY = 0x2,
-        /// `RST_STREAM`.
-        RST_STREAM = 0x3,
-        /// `SETTINGS`.
-        SETTINGS = 0x4,
-        /// `PUSH_PROMISE`.
-        PUSH_PROMISE = 0x5,
-        /// `PING`.
-        PING = 0x6,
-        /// `GOAWAY`.
-        GOAWAY = 0x7,
-        /// `WINDOW_UPDATE`.
-        WINDOW_UPDATE = 0x8,
-        /// `CONTINUATION`.
-        CONTINUATION = 0x9,
-        /// `PRIORITY_UPDATE` (RFC 9218).
-        PRIORITY_UPDATE = 0x10,
+macro_rules! frames {
+    ($( $(#[$meta:meta])* $constant:ident = $number:literal => $variant:ident, $target:ident; )*) => {
+        codepoints! { FrameType { $( $(#[$meta])* $constant = $number, )* } }
+        #[derive(Clone,Copy)]
+        enum KnownFrame { $($variant,)* }
+        impl FrameType {
+            #[deny(unreachable_patterns)]
+            fn known(self) -> Option<KnownFrame> {
+                match self.0 { $($number => Some(KnownFrame::$variant),)* _ => None }
+            }
+        }
+        impl KnownFrame {
+            fn target(self) -> Target {
+                match self { $(Self::$variant => Target::$target,)* }
+            }
+        }
+        impl Frame<'_> {
+            /// The frame's type.
+            #[must_use]
+            pub const fn kind(&self) -> FrameType {
+                match self { $(Self::$variant {..} => FrameType::$constant,)* Self::Unknown {kind,..} => *kind }
+            }
+        }
     }
+}
+
+enum Target {
+    Connection,
+    Stream,
+    Either,
+}
+
+frames! {
+        /// `DATA`.
+        DATA = 0x0 => Data, Stream;
+        /// `HEADERS`.
+        HEADERS = 0x1 => Headers, Stream;
+        /// `PRIORITY` (its signal is deprecated; the frame is still read).
+        PRIORITY = 0x2 => Priority, Stream;
+        /// `RST_STREAM`.
+        RST_STREAM = 0x3 => RstStream, Stream;
+        /// `SETTINGS`.
+        SETTINGS = 0x4 => Settings, Connection;
+        /// `PUSH_PROMISE`.
+        PUSH_PROMISE = 0x5 => PushPromise, Stream;
+        /// `PING`.
+        PING = 0x6 => Ping, Connection;
+        /// `GOAWAY`.
+        GOAWAY = 0x7 => GoAway, Connection;
+        /// `WINDOW_UPDATE`.
+        WINDOW_UPDATE = 0x8 => WindowUpdate, Either;
+        /// `CONTINUATION`.
+        CONTINUATION = 0x9 => Continuation, Stream;
+        /// `PRIORITY_UPDATE` (RFC 9218).
+        PRIORITY_UPDATE = 0x10 => PriorityUpdate, Connection;
 }
 
 impl FrameType {
@@ -516,25 +546,6 @@ impl fmt::Debug for Frame<'_> {
 }
 
 impl Frame<'_> {
-    /// The frame's type.
-    #[must_use]
-    pub const fn kind(&self) -> FrameType {
-        match self {
-            Self::Data { .. } => FrameType::DATA,
-            Self::Headers { .. } => FrameType::HEADERS,
-            Self::Priority { .. } => FrameType::PRIORITY,
-            Self::RstStream { .. } => FrameType::RST_STREAM,
-            Self::Settings(_) => FrameType::SETTINGS,
-            Self::PushPromise { .. } => FrameType::PUSH_PROMISE,
-            Self::Ping { .. } => FrameType::PING,
-            Self::GoAway { .. } => FrameType::GOAWAY,
-            Self::WindowUpdate { .. } => FrameType::WINDOW_UPDATE,
-            Self::Continuation { .. } => FrameType::CONTINUATION,
-            Self::PriorityUpdate { .. } => FrameType::PRIORITY_UPDATE,
-            Self::Unknown { kind, .. } => *kind,
-        }
-    }
-
     /// The stream the frame is on (0 for connection frames).
     #[must_use]
     pub const fn stream(&self) -> StreamId {
@@ -740,22 +751,59 @@ fn check_push(stream: StreamId, promised: StreamId) -> Result<(), FrameError> {
     Ok(())
 }
 
-fn need_stream(h: FrameHeader) -> Result<(), FrameError> {
-    if h.stream.is_zero() {
-        Err(FrameError::NeedsStream { kind: h.kind })
+#[derive(Clone, Copy)]
+struct NonzeroStream(StreamId);
+
+enum Destination {
+    Connection,
+    Stream(NonzeroStream),
+}
+impl Destination {
+    fn check(
+        kind: FrameType,
+        stream: StreamId,
+        known: Option<KnownFrame>,
+    ) -> Result<Self, FrameError> {
+        match (known.map(KnownFrame::target), stream.is_zero()) {
+            (Some(Target::Stream), true) => Err(FrameError::NeedsStream { kind }),
+            (Some(Target::Connection), false) => Err(FrameError::NeedsConnection { kind, stream }),
+            (_, true) => Ok(Self::Connection),
+            (_, false) => Ok(Self::Stream(NonzeroStream(stream))),
+        }
+    }
+
+    fn wire(&self) -> StreamId {
+        match self {
+            Self::Connection => StreamId::ZERO,
+            Self::Stream(id) => id.0,
+        }
+    }
+}
+
+struct Increment(u32);
+impl Increment {
+    fn new(increment: u32) -> Result<Self, FrameError> {
+        match increment {
+            0 => Err(FrameError::ZeroIncrement),
+            1..=MAX_WINDOW => Ok(Self(increment)),
+            _ => Err(FrameError::IncrementTooLarge { increment }),
+        }
+    }
+}
+
+fn check_priority(stream: StreamId, priority: &Priority) -> Result<(), FrameError> {
+    if priority.depends_on == stream {
+        Err(FrameError::SelfDependency { stream })
     } else {
         Ok(())
     }
 }
 
-fn need_connection(h: FrameHeader) -> Result<(), FrameError> {
-    if h.stream.is_zero() {
-        Ok(())
+fn check_prioritized(stream: StreamId) -> Result<(), FrameError> {
+    if stream.is_zero() {
+        Err(FrameError::PriorityUpdateForZero)
     } else {
-        Err(FrameError::NeedsConnection {
-            kind: h.kind,
-            stream: h.stream,
-        })
+        Ok(())
     }
 }
 
@@ -776,9 +824,10 @@ fn be32(b: &[u8]) -> u32 {
 
 fn parse(h: FrameHeader, payload: &[u8]) -> Result<Frame<'_>, Fault> {
     let flag = |f: u8| h.flags & f != 0;
-    let frame = match h.kind {
-        FrameType::DATA => {
-            need_stream(h)?;
+    let known = h.kind.known();
+    let destination = Destination::check(h.kind, h.stream, known)?;
+    let frame = match known {
+        Some(KnownFrame::Data) => {
             let (data, padding) = unpad(h, payload, 0)?;
             Frame::Data {
                 stream: h.stream,
@@ -787,21 +836,18 @@ fn parse(h: FrameHeader, payload: &[u8]) -> Result<Frame<'_>, Fault> {
                 padding,
             }
         }
-        FrameType::HEADERS => {
-            need_stream(h)?;
+        Some(KnownFrame::Headers) => {
             let fixed = if flag(flags::PRIORITY) { 5 } else { 0 };
             let (rest, padding) = unpad(h, payload, fixed)?;
             let (priority, fragment) = if flag(flags::PRIORITY) {
                 let (p, fragment) = rest.split_first_chunk::<5>().ok_or_else(|| bad_length(h))?;
                 let p = Priority::parse(p);
-                if p.depends_on == h.stream {
+                if let Err(error) = check_priority(h.stream, &p) {
                     // A stream error by RFC 9113 section 5.3.1, but the
                     // field block must still be decoded to keep HPACK in
                     // step; refusing the connection is the simpler safe
                     // answer, and no correct peer sends this.
-                    return Err(Fault::Connection(FrameError::SelfDependency {
-                        stream: h.stream,
-                    }));
+                    return Err(Fault::Connection(error));
                 }
                 (Some(p), fragment)
             } else {
@@ -816,24 +862,18 @@ fn parse(h: FrameHeader, payload: &[u8]) -> Result<Frame<'_>, Fault> {
                 padding,
             }
         }
-        FrameType::PRIORITY => {
-            need_stream(h)?;
+        Some(KnownFrame::Priority) => {
             let p: &[u8; 5] = payload
                 .try_into()
                 .map_err(|_| Fault::Stream(bad_length(h)))?;
             let priority = Priority::parse(p);
-            if priority.depends_on == h.stream {
-                return Err(Fault::Stream(FrameError::SelfDependency {
-                    stream: h.stream,
-                }));
-            }
+            check_priority(h.stream, &priority).map_err(Fault::Stream)?;
             Frame::Priority {
                 stream: h.stream,
                 priority,
             }
         }
-        FrameType::RST_STREAM => {
-            need_stream(h)?;
+        Some(KnownFrame::RstStream) => {
             if payload.len() != 4 {
                 return Err(bad_length(h).into());
             }
@@ -842,8 +882,7 @@ fn parse(h: FrameHeader, payload: &[u8]) -> Result<Frame<'_>, Fault> {
                 code: ErrorCode::new(be32(payload)),
             }
         }
-        FrameType::SETTINGS => {
-            need_connection(h)?;
+        Some(KnownFrame::Settings) => {
             if flag(flags::ACK) {
                 if !payload.is_empty() {
                     return Err(bad_length(h).into());
@@ -853,8 +892,7 @@ fn parse(h: FrameHeader, payload: &[u8]) -> Result<Frame<'_>, Fault> {
                 Frame::Settings(Settings::from_payload(payload)?)
             }
         }
-        FrameType::PUSH_PROMISE => {
-            need_stream(h)?;
+        Some(KnownFrame::PushPromise) => {
             let (rest, padding) = unpad(h, payload, 4)?;
             let (promised, fragment) =
                 rest.split_first_chunk::<4>().ok_or_else(|| bad_length(h))?;
@@ -868,16 +906,14 @@ fn parse(h: FrameHeader, payload: &[u8]) -> Result<Frame<'_>, Fault> {
                 padding,
             }
         }
-        FrameType::PING => {
-            need_connection(h)?;
+        Some(KnownFrame::Ping) => {
             let payload: [u8; 8] = payload.try_into().map_err(|_| bad_length(h))?;
             Frame::Ping {
                 ack: flag(flags::ACK),
                 payload,
             }
         }
-        FrameType::GOAWAY => {
-            need_connection(h)?;
+        Some(KnownFrame::GoAway) => {
             let (head, debug) = payload
                 .split_first_chunk::<8>()
                 .ok_or_else(|| bad_length(h))?;
@@ -887,44 +923,35 @@ fn parse(h: FrameHeader, payload: &[u8]) -> Result<Frame<'_>, Fault> {
                 debug,
             }
         }
-        FrameType::WINDOW_UPDATE => {
+        Some(KnownFrame::WindowUpdate) => {
             if payload.len() != 4 {
                 return Err(bad_length(h).into());
             }
-            let increment = be32(payload) & MAX_WINDOW;
-            if increment == 0 {
-                return Err(if h.stream.is_zero() {
-                    Fault::Connection(FrameError::ZeroIncrement)
-                } else {
-                    Fault::Stream(FrameError::ZeroIncrement)
-                });
-            }
+            let increment =
+                Increment::new(be32(payload) & MAX_WINDOW).map_err(|error| match destination {
+                    Destination::Connection => Fault::Connection(error),
+                    Destination::Stream(_) => Fault::Stream(error),
+                })?;
             Frame::WindowUpdate {
-                stream: h.stream,
-                increment,
+                stream: destination.wire(),
+                increment: increment.0,
             }
         }
-        FrameType::CONTINUATION => {
-            need_stream(h)?;
-            Frame::Continuation {
-                stream: h.stream,
-                end_headers: flag(flags::END_HEADERS),
-                fragment: payload,
-            }
-        }
-        FrameType::PRIORITY_UPDATE => {
-            need_connection(h)?;
+        Some(KnownFrame::Continuation) => Frame::Continuation {
+            stream: h.stream,
+            end_headers: flag(flags::END_HEADERS),
+            fragment: payload,
+        },
+        Some(KnownFrame::PriorityUpdate) => {
             let (id, field) = payload
                 .split_first_chunk::<4>()
                 .ok_or_else(|| bad_length(h))?;
             let prioritized = StreamId::masked(u32::from_be_bytes(*id));
-            if prioritized.is_zero() {
-                return Err(FrameError::PriorityUpdateForZero.into());
-            }
+            check_prioritized(prioritized)?;
             Frame::PriorityUpdate { prioritized, field }
         }
-        kind => Frame::Unknown {
-            kind,
+        None => Frame::Unknown {
+            kind: h.kind,
             flags: h.flags,
             stream: h.stream,
             payload,
@@ -938,41 +965,28 @@ fn parse(h: FrameHeader, payload: &[u8]) -> Result<Frame<'_>, Fault> {
 fn check(frame: &Frame<'_>, max_frame_size: u32) -> Result<u32, FrameError> {
     let kind = frame.kind();
     let stream = frame.stream();
-    let on_stream = matches!(
-        frame,
-        Frame::Data { .. }
-            | Frame::Headers { .. }
-            | Frame::Priority { .. }
-            | Frame::RstStream { .. }
-            | Frame::PushPromise { .. }
-            | Frame::Continuation { .. }
-    );
-    if on_stream && stream.is_zero() {
-        return Err(FrameError::NeedsStream { kind });
+    if matches!(frame, Frame::Unknown { .. }) && kind.known().is_some() {
+        return Err(FrameError::DefinedType { kind });
     }
+    Destination::check(kind, stream, kind.known())?;
     match frame {
         Frame::Headers {
             priority: Some(p), ..
         }
-        | Frame::Priority { priority: p, .. }
-            if p.depends_on == stream =>
-        {
-            return Err(FrameError::SelfDependency { stream });
-        }
+        | Frame::Priority { priority: p, .. } => check_priority(stream, p)?,
         Frame::PushPromise { promised, .. } => check_push(stream, *promised)?,
-        Frame::WindowUpdate { increment: 0, .. } => return Err(FrameError::ZeroIncrement),
-        Frame::WindowUpdate { increment, .. } if *increment > MAX_WINDOW => {
-            return Err(FrameError::IncrementTooLarge {
-                increment: *increment,
-            });
+        Frame::WindowUpdate { increment, .. } => {
+            Increment::new(*increment)?;
         }
-        Frame::Unknown { kind, .. } if kind.name().is_some() => {
-            return Err(FrameError::DefinedType { kind: *kind });
-        }
-        Frame::PriorityUpdate { prioritized, .. } if prioritized.is_zero() => {
-            return Err(FrameError::PriorityUpdateForZero);
-        }
-        _ => {}
+        Frame::PriorityUpdate { prioritized, .. } => check_prioritized(*prioritized)?,
+        Frame::Headers { priority: None, .. }
+        | Frame::Data { .. }
+        | Frame::Settings(_)
+        | Frame::RstStream { .. }
+        | Frame::Ping { .. }
+        | Frame::GoAway { .. }
+        | Frame::Continuation { .. }
+        | Frame::Unknown { .. } => {}
     }
     checked_len(frame.payload_len(), max_frame_size)
 }
@@ -1056,7 +1070,11 @@ pub fn encode(frame: &Frame<'_>, max_frame_size: u32, out: &mut Vec<u8>) -> Resu
             set(&mut flags, *end_headers, flags::END_HEADERS);
         }
         Frame::Unknown { flags: f, .. } => flags = *f,
-        _ => {}
+        Frame::Priority { .. }
+        | Frame::RstStream { .. }
+        | Frame::GoAway { .. }
+        | Frame::WindowUpdate { .. }
+        | Frame::PriorityUpdate { .. } => {}
     }
     out.reserve(HEADER_LEN + len as usize);
     FrameHeader {
