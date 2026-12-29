@@ -27,16 +27,6 @@ place is said in the hygiene accounts.
 
 # Helpers with several copies
 
-## TST-007 - Tests read the thread names of the system in several ways
-
-*Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*
-
-`tests/abandoned_checks.rs::threads` assumes readable Linux `/proc/self/task`, unwraps directory and entry errors and treats every failed `comm` read like a departed thread. `straumr-server/tests/concurrency.rs::workers` repeats the walk and also drops entry errors. Both reconstruct names owned by `NamedThread`. Missing procfs panics and restricted reads undercount. Put the observation in test support, distinguish vanished tasks from denied access, and report an unavailable observation through the host-dependency convention. Keep the functional assertions unconditional. Share the name rendering or check it against the production name. A path rule can confine test procfs reads to that helper.
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Thread names determine whether tests exercise their subject.** `park/tests.rs::a_clock_that_panics_costs_a_pause_and_nobody_the_poller` checks for the literal straumr-poll, sleeps 20 ms and resets the panic count without asserting it was consumed. Renaming the thread can turn the test into an ordinary readiness check. `tests/runtime/moved_bodies.rs` recognizes straumr-worker too. `tests/concurrency.rs::workers` reads Linux /proc/self/task/*/comm and ignores entry and read errors. A missing procfs fails the initial unwrap, but unreadable names or a rename can produce a passing undercount. Production names are assembled by NamedThread from poll and worker. Use a role-aware test hook, acknowledge actual entry and count injected panics. Observe workers on the specific pool. If retaining a host smoke test, distinguish vanished tasks from unreadable procfs and assert a positive control first. A text rule can confine thread-name and procfs observation to that harness.
-
 ## TST-008 - Loopback names and identities are built again and again
 
 *Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*

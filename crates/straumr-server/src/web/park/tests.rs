@@ -649,7 +649,7 @@ fn a_clock_that_panics_costs_a_pause_and_nobody_the_poller() {
     use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
     static PANICS: AtomicU32 = AtomicU32::new(0);
     let clock = AskedClock::new(|| {
-        let watches = thread::current().name() == Some("straumr-poll");
+        let watches = straumr_test_support::ThreadRole::Poll.current();
         let panics = || PANICS.try_update(SeqCst, SeqCst, |n| n.checked_sub(1));
         assert!(!watches || panics().is_err(), "test clock panic");
     });
@@ -665,14 +665,11 @@ fn a_clock_that_panics_costs_a_pause_and_nobody_the_poller() {
         let sent = tx.clone();
         let task = Box::new(move |why| sent.send(why).unwrap());
         poller.park(1, socket.clone(), Interest::Input, Times::default(), task);
-        // The watcher waits by now, or is about to.
-        // real-time: nothing tells which, and either is right.
-        thread::sleep(Duration::from_millis(20));
         PANICS.store(panics, SeqCst);
         client.write_all(b"x").unwrap();
         assert_eq!(rx.recv_timeout(patience()), Ok(Reason::Ready));
         std::io::Read::read_exact(&mut tcp(&socket), &mut [0]).unwrap();
-        PANICS.store(0, SeqCst);
+        assert_eq!(PANICS.load(SeqCst), 0, "poller missed injected panics");
     }
     drop(watcher);
 }

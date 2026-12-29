@@ -67,20 +67,17 @@ fn is_full(limit: &Concurrency) -> bool {
     matches!(turn, Some(Err(NoPlace::Full)))
 }
 
-#[cfg(target_os = "linux")]
-fn workers() -> usize {
-    let tasks = std::fs::read_dir("/proc/self/task").unwrap();
-    let names =
-        tasks.filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("comm")).ok());
-    names
-        .filter(|name| name.trim_end() == "straumr-worker")
-        .count()
-}
-
 /// They share the places of one limit, and have no thread while they wait. No
 /// worker is there for them either: they go on where the connection is.
 #[test]
 fn routes_share_a_limit_and_wait_without_a_thread() {
+    straumr_test_support::child::isolated(
+        "routes_share_a_limit_and_wait_without_a_thread",
+        shared_limit,
+    );
+}
+
+fn shared_limit() {
     const WAITING: usize = 24;
     let limit = Concurrency::with_queue(1, WAITING, Duration::MAX);
     let (hold, seen, release) = held();
@@ -120,9 +117,15 @@ fn routes_share_a_limit_and_wait_without_a_thread() {
         .collect();
     // The queue is full once all of them are in it.
     eventually("all of them to wait", || is_full(&limit));
-    // One runs. Other tests of this process have a few of their own.
-    #[cfg(target_os = "linux")]
-    eventually("the threads to go", || workers() <= WAITING / 2);
+    // This process has only this pool, with one handler still running.
+    eventually("the threads to go", || {
+        straumr_test_support::ThreadRole::Worker
+            .count()
+            .is_none_or(|workers| {
+                assert!(workers > 0, "the held worker must be visible");
+                workers <= WAITING / 2
+            })
+    });
     status(&mut server.send(get("/one")), 503);
     // And does not ask for an upload that it has no room for.
     let head = "Expect: 100-continue\r\n";

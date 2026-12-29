@@ -204,16 +204,7 @@ fn told(result: &io::Result<()>) -> Option<AlertDescription> {
 
 /// Threads of ours, on the one system where that can be read.
 fn threads() -> Option<usize> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    let named = |task: io::Result<std::fs::DirEntry>| {
-        // It can have ended by now.
-        let name = std::fs::read_to_string(task.unwrap().path().join("comm"));
-        name.is_ok_and(|name| name.trim_end() == "straumr-tls-job")
-    };
-    let tasks = std::fs::read_dir("/proc/self/task").unwrap();
-    Some(tasks.filter_map(|task| named(task).then_some(())).count())
+    straumr_test_support::ThreadRole::TlsJob.count()
 }
 
 async fn refusing(ends: &Ends) -> bool {
@@ -255,7 +246,9 @@ async fn both_limits_hold(versions: [Ends; 2]) {
     }
     assert_eq!(gate.entered(), LIMIT);
     // Fewer if some that were idle have ended.
-    assert!(threads() <= threads_at_limit);
+    if let (Some(before), Some(after)) = (threads_at_limit, threads()) {
+        assert!((LIMIT..=before).contains(&after));
+    }
     // Whoever needs no thread is not concerned.
     for ends in &versions {
         for end in ends.both(Ends::healthy(), Ends::healthy()).await {
