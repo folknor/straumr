@@ -269,13 +269,23 @@ fn nc_invalid_constraint_excludes_all_names_of_its_form_and_permits_none() {
         ),
         (Uri("*.victim.example".into()), &uri, &dns, NameForm::Uri),
     ];
-    let none: &[crate::x509::GeneralName] = &[];
+    let none: &[Vec<u8>] = &[];
     for (base, name, other, form) in cases {
-        let one = core::slice::from_ref(&base);
+        let encoded = [base.to_der()];
+        let one = encoded.as_slice();
+        let bases = crate::x509::Subtree::from_names(core::slice::from_ref(&base));
+        assert!(
+            crate::x509::extension::name_constraints(crate::x509::ConstraintSet {
+                permitted: &bases,
+                excluded: &[]
+            })
+            .is_err(),
+            "{base:?}"
+        );
         for (permitted, excluded) in [(none, one), (one, none)] {
             assert_eq!(
                 why(leaf_under(
-                    nc_ext(permitted, excluded, true),
+                    nc_ext_raw(permitted, excluded, true),
                     &cn,
                     core::slice::from_ref(name)
                 )),
@@ -284,7 +294,7 @@ fn nc_invalid_constraint_excludes_all_names_of_its_form_and_permits_none() {
             );
             // Names of another form are none of its business.
             leaf_under(
-                nc_ext(permitted, excluded, true),
+                nc_ext_raw(permitted, excluded, true),
                 &cn,
                 core::slice::from_ref(other),
             )

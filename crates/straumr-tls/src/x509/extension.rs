@@ -583,7 +583,7 @@ fn encode_subtrees(list: ConstraintList, names: &[Subtree]) -> Result<Vec<u8>, E
                 s,
                 TextName::Dns,
                 GeneralNameForm::Dns,
-                !matches!(DnsSubtree::from(s.as_str()), DnsSubtree::Invalid),
+                s != "." && !matches!(DnsSubtree::from(s.as_str()), DnsSubtree::Invalid),
             )?,
             Subtree::Email(s) => text(
                 s,
