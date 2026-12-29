@@ -69,16 +69,6 @@ const M62: u64 = u64::MAX >> 2;
 /// fit `2⁶²`-scaled `i64`s).
 const DIVSTEPS_PER_ROUND: usize = 59;
 
-/// The widest [`SafegcdModulus`], in 64-bit limbs: the widest curve field
-/// (P-521 in nine limbs).
-const MAX_LIMBS: usize = crate::ec::MAX_FIELD_LIMBS;
-
-/// Signed-62 limbs covering `MAX_LIMBS` 64-bit limbs: `⌊64·MAX_LIMBS/62⌋ + 1`.
-/// The arrays are sized for the maximum; every loop runs to the width in use
-/// (`N62`, a constant per `LIMBS`), so the 256-bit path only pays the
-/// larger stack frame.
-const S: usize = 64 * MAX_LIMBS / 62 + 1;
-
 /// The divstep bound for inputs below `2^bits` (see the module docs): the
 /// exact, computer-verified 590 up to 256 bits (the closed form gives 591
 /// there), the closed form `⌊(45907·bits + 26313) / 19929⌋` above.
@@ -111,7 +101,9 @@ struct Trans {
 
 /// A public odd modulus `m < 2^(64·LIMBS)`, `LIMBS ≤ 9`, prepared for
 /// [`invert`](Self::invert). The default width is the 256-bit curves'.
-pub(crate) struct SafegcdModulus<const LIMBS: usize = 4> {
+/// The caller supplies the signed workspace width because stable Rust cannot
+/// use `limbs62(LIMBS)` as an array length. Construction checks the capacity.
+pub(crate) struct SafegcdModulus<const LIMBS: usize = 4, const S: usize = 5> {
     /// `m` in signed-62 form (limbs `N62..` unused).
     m: [i64; S],
     /// `m⁻¹ mod 2⁶²`.
@@ -205,7 +197,7 @@ pub(crate) fn invert_odd(a: &BoxedUint, m: &BoxedUint) -> (BoxedUint, Choice) {
     (BoxedUint { limbs: inverse }, (rest as u64).ct_eq(&0))
 }
 
-impl<const LIMBS: usize> SafegcdModulus<LIMBS> {
+impl<const LIMBS: usize, const S: usize> SafegcdModulus<LIMBS, S> {
     /// Signed-62 limbs in use.
     const N62: usize = limbs62(LIMBS);
 
@@ -215,9 +207,10 @@ impl<const LIMBS: usize> SafegcdModulus<LIMBS> {
     /// quantity of a public modulus).
     pub(crate) const fn new(m: &Uint<LIMBS>) -> Self {
         assert!(
-            LIMBS >= 1 && LIMBS <= MAX_LIMBS,
+            LIMBS >= 1 && LIMBS <= 9,
             "safegcd supports moduli of 1 to 9 limbs"
         );
+        assert!(Self::N62 <= S, "signed workspace too small");
         let l = m.as_limbs();
         assert!(l[0] & 1 == 1, "safegcd modulus must be odd");
         let mut top = LIMBS;
@@ -444,7 +437,7 @@ mod tests {
     use alloc::vec::Vec;
 
     fn round_trip<const L: usize>(a: &[u64; L]) -> [u64; L] {
-        let mut split = [0; S];
+        let mut split = [0; limbs62(9)];
         let split = &mut split[..limbs62(L)];
         split62(a, split);
         let mut out = [0; L];
@@ -645,7 +638,7 @@ mod tests {
     fn modinfo_constants() {
         for (name, h) in MODULI {
             let m = hex(h);
-            let sg = SafegcdModulus::new(&m);
+            let sg = SafegcdModulus::<4>::new(&m);
             assert_eq!(round_trip(m.as_limbs()), *m.as_limbs(), "{name}");
             assert_eq!(sg.m_inv62.wrapping_mul(m.as_limbs()[0]) & M62, 1, "{name}");
             assert_eq!(sg.rounds, 10, "{name}: 590 divsteps = 10 rounds");
@@ -678,7 +671,7 @@ mod tests {
         rng: &mut SplitMix64,
     ) {
         let m = hex_wide::<L>(h);
-        let sg = SafegcdModulus::<L>::new(&m);
+        let sg = SafegcdModulus::<L, { limbs62(9) }>::new(&m);
         assert_eq!(sg.rounds, rounds, "{name}");
         assert_eq!(round_trip(m.as_limbs()), *m.as_limbs());
         let mm = MontModulus::new(m);
@@ -756,7 +749,7 @@ mod tests {
         let mut rng = SplitMix64(0x5afe_9cd0);
         for (name, h) in MODULI {
             let m = hex(h);
-            let sg = SafegcdModulus::new(&m);
+            let sg = SafegcdModulus::<4>::new(&m);
             let mm = MontModulus::new(m);
             assert_eq!(sg.invert(&Uint::ZERO).as_limbs(), &[0; 4], "{name}: 0");
             let one = Uint::ONE;
@@ -817,7 +810,7 @@ mod tests {
         let mut rng = SplitMix64(0xd157_7e95);
         for (name, h) in MODULI {
             let m = hex(h);
-            let sg = SafegcdModulus::new(&m);
+            let sg = SafegcdModulus::<4>::new(&m);
             let mm = MontModulus::new(m);
             for _ in 0..8 {
                 let mut a = rng.below(&m);

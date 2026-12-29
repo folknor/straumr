@@ -26,9 +26,6 @@ mod x25519;
 pub(crate) use curve25519::selected_kernel as x25519_selected_kernel;
 pub use curves::CurveId;
 pub use key::{EcPublicKey, EcdhPrivateKey, EcdsaPrivateKey, EcdsaSignature};
-/// Limbs of the widest prime field any curve here uses (P-521), the bound
-/// every fixed-size curve buffer and the field inversion are sized by.
-pub(crate) use weierstrass::MAX_LIMBS as MAX_FIELD_LIMBS;
 pub use x25519::{X25519Error, X25519PrivateKey, X25519PublicKey};
 
 /// Errors from elliptic-curve operations.

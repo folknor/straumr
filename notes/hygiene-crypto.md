@@ -56,30 +56,3 @@ holds only the constant `b` and is built with `new()` for each operation; it
 could be a unit type.
 
 Bench: COVERED - `brokkr bench signature --key ecdsa-p256,ecdsa-p384 --op sign,verify,keygen` and `brokkr bench key-agreement --group p256,p384`, kv.us_per_op, for one transcription of the formulas; `brokkr bench x509-parse --case cert-leaf`, wall, for decoding a P-256 point with the generic engine.
-
-## CRY-069 - `safegcd` supports sizes that only its tests use
-
-*From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*
-
-`SafegcdModulus` is instantiated three times in production: the prime and order
-of P-256 and the prime of curve25519, all of four limbs. P-384 and P-521 invert
-with Fermat in `ec/weierstrass.rs`. In `bignum/safegcd.rs`, support for up to
-nine limbs, `MAX_FIELD_LIMBS` and
-arrays of ten limbs where five would do ("the 256-bit path only pays the larger
-stack frame") serve tests alone. The closed-form bound and its extra round do
-not: RSA inverts by them, in the same file, at a width known at run time. `MAX_FIELD_LIMBS` in `ec/mod.rs` re-exports
-`MAX_LIMBS` from `ec/weierstrass.rs`.
-
-One option is to use it on P-384. `ec/p256.rs` claims about six times over
-Fermat for its order, and P-384 is the preferred curve of the private profile.
-Another is to limit it to four limbs. This is the one place where the dead
-generality is probably worth making live; I have not measured it. ECDSA on P-384
-is in the bench `signature`, ECDH in `key-agreement`.
-
-Bench: COVERED - `brokkr bench signature --key ecdsa-p384 --op sign,keygen` and `brokkr bench key-agreement --group p384`, kv.us_per_op, for safegcd in place of Fermat; the same with `ecdsa-p256`, `--group p256` and `--group x25519` for a cut to four limbs. P-521 is in no bench.
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-`bignum/safegcd.rs` imports `crate::ec::MAX_FIELD_LIMBS` through `ec/mod.rs` from `ec/weierstrass.rs` to size signed-limb workspace and constrain `SafegcdModulus`. EC itself depends on bignum. A change to the curve family therefore changes scratch space in a lower layer. The heap-width `invert_odd` has a different allocation contract.
-
-Give fixed-width bignum its own supported workspace capacity or accept a statically sized workspace from the instantiating engine. Assert each curve fits at instantiation. EC can derive its own maximum for `values::octets`, explicit parameter parsing and recoding. This removes the reverse import and separates a storage capability from the set of offered algorithms. Keep the shared divstep implementation and independent inverse oracles.
