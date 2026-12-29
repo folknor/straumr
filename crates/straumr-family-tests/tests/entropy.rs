@@ -4,11 +4,11 @@
 
 use std::{
     error::Error as StdError,
-    io::{self, Cursor, Read},
+    io::{self, Cursor, Read, Write},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, channel},
+        mpsc::{Receiver, Sender, channel},
     },
 };
 use straumr_crypto::rng::{EntropySource, RngError, entropy_source};
@@ -20,17 +20,39 @@ use straumr_ws::{ClientHandshake, ClientOpening, WsError};
 
 static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 
-/// The version of an SFTP server, and nothing more until the session is over.
-struct Server(Cursor<[u8; 9]>, Receiver<()>);
+/// The version of an SFTP server once it is asked, and nothing more until the session is
+/// over.
+struct Server {
+    version: Cursor<[u8; 9]>,
+    asked: Receiver<()>,
+    stopped: Receiver<()>,
+}
 
 impl Read for Server {
     fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
-        let n = self.0.read(into)?;
+        if self.version.position() == 0 {
+            // A version ahead of the client's INIT is refused.
+            self.asked.recv().ok();
+        }
+        let n = self.version.read(into)?;
         if n == 0 {
             // It ends when the session drops the other side.
-            self.1.recv().ok();
+            self.stopped.recv().ok();
         }
         Ok(n)
+    }
+}
+
+/// Takes all that the client sends, the INIT in one piece, and tells the server.
+struct Requests(Sender<()>);
+
+impl Write for Requests {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.send(()).ok();
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -39,16 +61,18 @@ fn upload(
     source: &Arc<dyn EntropySource>,
 ) -> (straumr_diagnostics::SessionId, straumr_sftp::Error) {
     let (stop, stopped) = channel();
-    let server = Server(
-        Cursor::new(*straumr_family_tests::sftp_contract::VERSION),
+    let (ask, asked) = channel();
+    let server = Server {
+        version: Cursor::new(*straumr_family_tests::sftp_contract::VERSION),
+        asked,
         stopped,
-    );
+    };
     let options = SessionOptions {
         entropy: Arc::clone(source),
         ..SessionOptions::default()
     };
     let interrupt = Box::new(move || drop(stop));
-    let mut sftp = Sftp::from_io(server, io::sink(), Some(interrupt), options).unwrap();
+    let mut sftp = Sftp::from_io(server, Requests(ask), Some(interrupt), options).unwrap();
     let options = UploadOptions {
         exclusive: true,
         ..UploadOptions::default()

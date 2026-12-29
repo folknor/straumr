@@ -144,6 +144,10 @@ impl fmt::Debug for ProxyConnector {
 
 pub(crate) enum Opened {
     Target(Tunnel),
+    #[cfg_attr(
+        not(feature = "http-connector"),
+        expect(dead_code, reason = "Consumed by the HTTP integration")
+    )]
     Forward(Unclaimed<Inner>, crate::route::Way, Forward),
 }
 /// The stream comes first, so that it is dropped before the login is let go of: another

@@ -84,6 +84,9 @@ fn serve<T>(
 fn connect(addr: SocketAddr) -> Peer {
     Peer::loopback(addr)
 }
+/// For a server that reads the request, or lingers over what it leaves of it. One that hangs
+/// up on it unread resets the connection, which can come before the client is done sending:
+/// see [`hung_up_on`].
 fn ask(addr: SocketAddr, wire: &[u8], stay: bool) -> String {
     let mut peer = connect(addr);
     peer.write_all(wire).unwrap();
@@ -96,7 +99,14 @@ fn ask(addr: SocketAddr, wire: &[u8], stay: bool) -> String {
     }
     String::from_utf8(out).unwrap()
 }
-fn failures(events: Vec<ListenerEvent>) -> Vec<(Phase, FailureCause, io::Error)> {
+/// The server ends the connection without a word. The client sends nothing, so that there is
+/// nothing unread that would make a reset of it.
+fn hung_up_on(addr: SocketAddr) {
+    let mut out = Vec::new();
+    connect(addr).read_to_end(&mut out).unwrap();
+    assert!(out.is_empty(), "{out:?}");
+}
+fn failures(events: Vec<ListenerEvent>)-> Vec<(Phase, FailureCause, io::Error)> {
     let failure = |event| match event {
         ListenerEvent::Failure {
             phase,

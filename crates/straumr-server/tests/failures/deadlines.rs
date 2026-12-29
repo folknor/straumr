@@ -188,9 +188,12 @@ fn the_callbacks_of_a_tokio_server_answer_for_themselves() {
         rt.block_on(async {
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
             let client = tokio::task::spawn_blocking(move || {
+                if hook {
+                    return hung_up_on(addr);
+                }
                 let wire =
                     "GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n";
-                ask(addr, wire.as_bytes(), false)
+                ask(addr, wire.as_bytes(), false);
             });
             let accept = move |socket| async move {
                 if !hook {
@@ -199,7 +202,7 @@ fn the_callbacks_of_a_tokio_server_answer_for_themselves() {
                 // The budget of something else it does meanwhile.
                 Err(spent())
             };
-            let stop = async { drop(client.await.unwrap()) };
+            let stop = async { client.await.unwrap() };
             server.tcp_with(listener, stop, accept).await.unwrap();
         });
         let failed = failures(without_the_end(events));

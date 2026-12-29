@@ -666,6 +666,12 @@ packages = ["straumr-server"]
 features = ["stub"]
 no_default_features = true
 
+# Tunnels alone. In a sweep of the workspace other members turn `http-connector` on.
+[[lint_sweep]]
+name = "proxy-minimal"
+packages = ["straumr-proxy"]
+no_default_features = true
+
 # Everything of the WebSocket that needs no TLS. The rule below keeps TLS and the names of
 # hosts out of it, which no build of its tests would show: they bring a TLS of their own.
 [[lint_sweep]]
@@ -886,6 +892,7 @@ command = "python3 -IB scripts/check_workspace.py"
 expect = "workspace ok"
 match = "last-line"
 stage = "pre-test"
+needs_lock = false
 
 [[script_check]]
 name = "features"
@@ -893,6 +900,7 @@ command = "python3 -IB scripts/check_features.py"
 expect = "features ok"
 match = "last-line"
 stage = "pre-test"
+needs_lock = false
 
 [[script_check]]
 name = "ci-required-tests"
@@ -900,6 +908,7 @@ command = "python3 -IB scripts/ci_required_tests.py --check-sources"
 expect = "ci test names ok"
 match = "last-line"
 stage = "pre-test"
+needs_lock = false
 
 [[script_check]]
 name = "fixtures"
@@ -907,6 +916,7 @@ command = "python3 -IB scripts/check_vectors.py"
 expect = "fixtures ok"
 match = "last-line"
 stage = "pre-test"
+needs_lock = false
 
 # The script tests create private temporary directories outside the checkout.
 [[script_check]]
@@ -923,6 +933,7 @@ command = "python3 -IB scripts/check_tls_evidence.py"
 expect = "tls evidence ok"
 match = "last-line"
 stage = "pre-test"
+needs_lock = false
 
 [[script_check]]
 name = "autobahn-harness"

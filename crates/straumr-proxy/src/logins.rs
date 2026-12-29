@@ -497,10 +497,9 @@ impl Login {
 }
 impl Drop for Permit {
     fn drop(&mut self) {
-        let delivery =
-            std::mem::replace(&mut self.delivery, Delivery::Local(AtomicBool::new(false)));
-        let pending = delivery.flag().load(SeqCst);
-        drop(delivery);
+        let pending = self.delivery.flag().load(SeqCst);
+        // Ends the registration of a forwarded request before the turn is passed on.
+        self.delivery = Delivery::Local(AtomicBool::new(false));
         if !pending {
             return self.pass_turn();
         }

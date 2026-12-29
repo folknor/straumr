@@ -107,6 +107,7 @@ pub fn greeter() -> SocketAddr {
         }
     })
 }
+#[cfg(feature = "http-connector")]
 fn http(io: &mut (impl Read + Write), log: &Log) {
     loop {
         let request = head_so_far(io);
@@ -123,16 +124,19 @@ fn http(io: &mut (impl Read + Write), log: &Log) {
         }
     }
 }
-pub fn http_origin() -> (SocketAddr, Log) {
+#[cfg(feature = "http-connector")]
+pub fn http_origin()-> (SocketAddr, Log) {
     let log = Log::default();
     let seen = std::sync::Arc::<_>::clone(&log);
     (serve(move |mut s| http(&mut s, &seen)), log)
 }
-pub fn https_origin() -> (SocketAddr, Log, TlsPolicy) {
+#[cfg(feature = "http-connector")]
+pub fn https_origin()-> (SocketAddr, Log, TlsPolicy) {
     let (config, policy) = identity(&[b"http/1.1"]);
     let (addr, log) = https_origin_as(config);
     (addr, log, policy)
 }
+#[cfg(feature = "http-connector")]
 pub fn https_origin_as(config: ServerConfig) -> (SocketAddr, Log) {
     let log = Log::default();
     let seen = std::sync::Arc::<_>::clone(&log);
