@@ -741,7 +741,7 @@ impl Connection {
     /// conn.send_text("x").unwrap();
     /// assert_eq!(conn.output().len(), 3);
     /// ```
-    pub fn output(&mut self) -> &[u8] {
+    pub fn output(&self) -> &[u8] {
         let queue = &self.writer.queue;
         &queue.out[queue.out_pos..]
     }
