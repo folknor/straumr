@@ -94,14 +94,14 @@ impl std::error::Error for InvalidSetting {
 
 /// A list of reasons, each with its sentence.
 macro_rules! reasons {
-    ($(#[$meta:meta])* $name:ident { $($(#[$doc:meta])* $variant:ident $(($value:ident: $ty:ty))? => $text:literal,)* }) => {
+    ($(#[$meta:meta])* $name:ident { $($(#[$doc:meta])* $variant:ident $(($value:ident: $ty:ty))? => $text:literal $(, expected = $expected:expr)?, )* }) => {
         $(#[$meta])*
         #[non_exhaustive]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum $name { $($(#[$doc])* $variant $(($ty))?,)* }
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                match self { $(Self::$variant $(($value))? => write!(f,$text $(,$value.as_u16())?),)* }
+                match self { $(Self::$variant $(($value))? => write!(f,$text $(,$expected)? $(,$value.as_u16())?),)* }
             }
         }
         impl std::error::Error for $name
@@ -182,7 +182,7 @@ reasons! {
     /// [`ErrorKind::Resume`](crate::ErrorKind::Resume).
     ResumeError {
         /// Another status than 206, such as a 200 that starts again.
-        Status(status: straumr_http_core::Status) => "expected status 206, received {}",
+        Status(status: straumr_http_core::Status) => "expected status {}, received {}", expected = straumr_http_core::status::PARTIAL_CONTENT,
         /// `ETag` is missing or is another one: the file changed.
         EntityTag => "the entity tag is not the one asked for",
         ContentEncoding => "the response has a content coding",

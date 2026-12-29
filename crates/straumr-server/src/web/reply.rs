@@ -372,7 +372,7 @@ pub struct Reply {
 const _: () = assert!(size_of::<Reply>() < 128);
 impl From<Response> for Reply {
     fn from(response: Response) -> Self {
-        if response.body_bytes().is_none() || response.status() == 101 {
+        if response.body_bytes().is_none() || response.status().switches_protocols() {
             return Self::invalid("a stream or upgrade needs a producer or handoff");
         }
         Self::new(response, ReplyBody::Buffered)
@@ -611,7 +611,7 @@ impl Reply {
     }
     fn handoff(response: Response, upgrade: Upgrade) -> Self {
         if !matches!(response.body_bytes(), Some([]))
-            || !matches!(response.status().as_u16(), 101 | 200..=299)
+            || response.status().handoff_candidate().is_none()
         {
             return Self::invalid("a handoff needs a bodyless 101 or CONNECT success");
         }
@@ -775,7 +775,7 @@ impl Reply {
         self.replace(Response::new(crate::FinalStatus::INTERNAL_SERVER_ERROR));
     }
     pub(super) fn body(head: Response, len: Option<u64>, source: Source) -> Self {
-        if head.status() == 101 {
+        if head.status().switches_protocols() {
             return Self::invalid("a switching response cannot carry a stream");
         }
         let response = match len {
@@ -1134,7 +1134,7 @@ impl Reply {
     /// [`error`](Self::error), unless the handler has left one there.
     #[must_use]
     pub fn filter_body(mut self, filter: impl BodyFilter) -> Self {
-        if matches!(self.response.status().as_u16(), 204 | 205 | 304) {
+        if !self.response.status().as_status().allows_content() {
             return self;
         }
         let mut body = match self.body {

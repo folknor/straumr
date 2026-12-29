@@ -82,7 +82,7 @@ fn pinned(url: &str, offset: u64, etag: impl HeaderInput, total: Option<u64>) ->
     Ok(r)
 }
 impl Download {
-    pub(super) fn validate(&self, req: &Request) -> Result<()> {
+    pub(super) fn validate(&self, req: &Request) -> std::result::Result<(), InvalidRequest> {
         let range = range_field(self.offset, None).expect("an open range has no upper bound");
         let pinned = req.url == self.url
             && req.method == Method::GET
@@ -92,7 +92,7 @@ impl Download {
             && single(&req.headers, RANGE) == Some(range.as_bytes())
             && is_identity(&req.headers, ACCEPT_ENCODING);
         if !pinned {
-            return Err(Error::invalid(InvalidRequest::ResumedDownload));
+            return Err(InvalidRequest::ResumedDownload);
         }
         Ok(())
     }
@@ -104,7 +104,7 @@ impl Download {
         status: straumr_http_core::Status,
         h: &HeaderMap,
     ) -> std::result::Result<u64, ResumeError> {
-        if status != 206 {
+        if status != straumr_http_core::status::PARTIAL_CONTENT {
             return Err(ResumeError::Status(status));
         }
         if single(h, ETAG) != Some(self.etag.as_bytes()) {

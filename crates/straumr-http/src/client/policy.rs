@@ -34,11 +34,29 @@ fn well_formed(url: &Url, scheme: Option<Scheme>) -> bool {
 
 pub(super) struct RequestPolicy;
 
+/// The rule that prevented dispatch, including when a redirect was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AdmissionFailure {
+    Request(InvalidRequest),
+    Reserved(ReservedHeader),
+    Limit(LimitKind),
+}
+impl From<AdmissionFailure> for Error {
+    fn from(reason: AdmissionFailure) -> Self {
+        match reason {
+            AdmissionFailure::Request(rule) => Self::invalid(rule),
+            AdmissionFailure::Reserved(field) => Self::with_source(ErrorKind::Invalid, field),
+            AdmissionFailure::Limit(limit) => Self::limit(limit),
+        }
+    }
+}
+
 impl RequestPolicy {
-    fn route(endpoint: &OriginHost, cfg: &Config) -> Result<Route> {
+    fn route(endpoint: &OriginHost, cfg: &Config) -> std::result::Result<Route, AdmissionFailure> {
         let url = endpoint.url();
-        let refused = || Error::invalid(InvalidRequest::SchemePolicy);
-        let no_host = || Error::invalid(InvalidRequest::Host);
+        let refused = || AdmissionFailure::Request(InvalidRequest::SchemePolicy);
+        let no_host = || AdmissionFailure::Request(InvalidRequest::Host);
         let host = url.host_str().ok_or_else(no_host)?;
         let pin = cfg.addresses.get(host).copied();
         match (endpoint.scheme(), cfg.scheme_policy) {
@@ -51,7 +69,7 @@ impl RequestPolicy {
                     None => return Err(refused()),
                 };
                 if pin.is_some_and(|addr| !addr.ip().to_canonical().is_loopback()) {
-                    return Err(Error::invalid(InvalidRequest::PinnedAddress));
+                    return Err(AdmissionFailure::Request(InvalidRequest::PinnedAddress));
                 }
                 let port = endpoint.port();
                 Ok(Route::Loopback(
@@ -59,39 +77,47 @@ impl RequestPolicy {
                 ))
             }
             (Scheme::Http, SchemePolicy::HttpsOnly) => Err(refused()),
-            _ => Err(Error::invalid(InvalidRequest::Scheme)),
+            _ => Err(AdmissionFailure::Request(InvalidRequest::Scheme)),
         }
     }
 
-    pub fn admit(mut request: Request, cfg: &Config, left_origin: bool) -> Result<Admitted> {
+    pub fn admit(request: Request, cfg: &Config, left_origin: bool) -> Result<Admitted> {
+        Self::check(request, cfg, left_origin).map_err(Error::from)
+    }
+
+    fn check(
+        mut request: Request,
+        cfg: &Config,
+        left_origin: bool,
+    ) -> std::result::Result<Admitted, AdmissionFailure> {
         request.url.set_fragment(None);
         let scheme = http_scheme(&request.url);
         if !well_formed(&request.url, scheme) {
-            return Err(Error::invalid(InvalidRequest::Target));
+            return Err(AdmissionFailure::Request(InvalidRequest::Target));
         }
         if !request.url.username().is_empty() || request.url.password().is_some() {
-            return Err(Error::invalid(InvalidRequest::UrlCredentials));
+            return Err(AdmissionFailure::Request(InvalidRequest::UrlCredentials));
         }
         if request.method == Method::CONNECT {
-            return Err(Error::invalid(InvalidRequest::Method));
+            return Err(AdmissionFailure::Request(InvalidRequest::Method));
         }
         if let Some(reason) = request.headers.keys().find_map(ReservedHeader::classify) {
-            return Err(Error::with_source(ErrorKind::Invalid, reason));
+            return Err(AdmissionFailure::Reserved(reason));
         }
         // RFC 9110 section 9.3.8. The engines refuse both too, but only once
         // there is a connection, and HTTP/2 a body of unknown length only after
         // its head.
         if request.method == Method::TRACE && request.body.length != Some(0) {
-            return Err(Error::invalid(InvalidRequest::TraceBody));
+            return Err(AdmissionFailure::Request(InvalidRequest::TraceBody));
         }
         if request.url.as_str().len() > cfg.limits.url_bytes {
-            return Err(Error::limit(LimitKind::UrlBytes));
+            return Err(AdmissionFailure::Limit(LimitKind::UrlBytes));
         }
         if scheme.is_none() {
-            return Err(Error::invalid(InvalidRequest::Scheme));
+            return Err(AdmissionFailure::Request(InvalidRequest::Scheme));
         }
         let host = OriginHost::from_url(request.url.clone())
-            .ok_or_else(|| Error::invalid(InvalidRequest::Host))?;
+            .ok_or_else(|| AdmissionFailure::Request(InvalidRequest::Host))?;
         let route = Self::route(&host, cfg)?;
         let decode = decode::Plan::prepare(&mut request, cfg.decode)?;
         let headers = &mut request.headers;
@@ -101,7 +127,7 @@ impl RequestPolicy {
         {
             headers
                 .try_insert(USER_AGENT, agent.clone())
-                .map_err(|_| Error::limit(LimitKind::HeaderMap))?;
+                .map_err(|_| AdmissionFailure::Limit(LimitKind::HeaderMap))?;
         }
         // Once the client's own fields are in.
         if request.method == Method::TRACE
@@ -112,10 +138,10 @@ impl RequestPolicy {
                 )
             })
         {
-            return Err(Error::invalid(InvalidRequest::TraceCredentials));
+            return Err(AdmissionFailure::Request(InvalidRequest::TraceCredentials));
         }
         if headers.len() > cfg.limits.request_fields {
-            return Err(Error::limit(LimitKind::RequestFields));
+            return Err(AdmissionFailure::Limit(LimitKind::RequestFields));
         }
         let left = headers
             .iter()
@@ -123,7 +149,7 @@ impl RequestPolicy {
                 left.checked_sub(h2::hpack::HeaderField::from((k, v)).size())
             });
         if left.is_none() {
-            return Err(Error::limit(LimitKind::RequestFieldBytes));
+            return Err(AdmissionFailure::Limit(LimitKind::RequestFieldBytes));
         }
         Ok(Admitted {
             host,
@@ -244,10 +270,10 @@ impl RedirectPolicy {
             Redirect::Manual => return RedirectStep::Final,
             Redirect::SameOrigin(n) | Redirect::Follow(n) => n.get(),
         };
-        let status = head.status.as_u16();
-        if !head.status.is_redirect() {
+        use straumr_http_core::status::RedirectKind;
+        let Some(kind) = head.status.redirect() else {
             return RedirectStep::Final;
-        }
+        };
         let location = match singleton(&head.headers, LOCATION) {
             Singleton::Missing => return RedirectStep::Final,
             Singleton::Repeated => return RedirectStep::Refused(RedirectRefusal::InvalidLocation),
@@ -263,18 +289,25 @@ impl RedirectPolicy {
         };
         let origin = url.origin();
         let cross_origin = origin != *from;
-        let rewrite = status == 303 && sent.method != Method::HEAD
-            || matches!(status, 301 | 302) && sent.method == Method::POST;
+        let rewrite = match kind {
+            RedirectKind::MayRewritePost => sent.method == Method::POST,
+            RedirectKind::SeeOther => sent.method != Method::HEAD,
+            RedirectKind::Preserve => false,
+        };
         if cross_origin && matches!(self.mode, Redirect::SameOrigin(_)) {
             return RedirectStep::Refused(RedirectRefusal::CrossOrigin);
         }
         if cross_origin && !rewrite && !sent.retry.as_ref().is_some_and(Body::is_empty) {
             return RedirectStep::Refused(RedirectRefusal::CrossOriginBody);
         }
-        let body = if rewrite {
-            Body::empty()
+        enum Transition {
+            Get,
+            Preserve(Body),
+        }
+        let transition = if rewrite {
+            Transition::Get
         } else if let Some(body) = sent.retry.as_ref().and_then(Body::replay) {
-            body
+            Transition::Preserve(body)
         } else {
             return RedirectStep::Refused(RedirectRefusal::UnreplayableBody);
         };
@@ -291,35 +324,35 @@ impl RedirectPolicy {
             // Keep their order and apply the policy to each value.
             headers.retain(|name, value| can_forward_cross_origin(name, value));
         }
-        if rewrite {
-            // The GET has no upload. Its fields must not describe or
-            // authenticate the bytes of the original request.
-            for name in [
-                CONTENT_TYPE,
-                CONTENT_DISPOSITION,
-                CONTENT_ENCODING,
-                CONTENT_RANGE,
-                CONTENT_LANGUAGE,
-                CONTENT_LOCATION,
-                HeaderName::from_static("content-digest"),
-                HeaderName::from_static("repr-digest"),
-                HeaderName::from_static("content-md5"),
-                HeaderName::from_static("digest"),
-            ] {
-                headers.remove(name);
+        let (method, body, expect_continue) = match transition {
+            Transition::Preserve(body) => (sent.method.clone(), body, sent.expect_continue),
+            Transition::Get => {
+                // The GET has no upload. Its fields must not describe or
+                // authenticate the bytes of the original request.
+                for name in [
+                    CONTENT_TYPE,
+                    CONTENT_DISPOSITION,
+                    CONTENT_ENCODING,
+                    CONTENT_RANGE,
+                    CONTENT_LANGUAGE,
+                    CONTENT_LOCATION,
+                    HeaderName::from_static("content-digest"),
+                    HeaderName::from_static("repr-digest"),
+                    HeaderName::from_static("content-md5"),
+                    HeaderName::from_static("digest"),
+                ] {
+                    headers.remove(name);
+                }
+                (Method::GET, Body::empty(), false)
             }
-        }
+        };
         sent.decode.redirect(&mut headers);
         let request = Request {
             url,
-            method: if rewrite {
-                Method::GET
-            } else {
-                sent.method.clone()
-            },
+            method,
             headers,
             body,
-            expect_continue: !rewrite && sent.expect_continue,
+            expect_continue,
             timeout: None,
             head_timeout: sent.head_timeout,
             resume: None,
@@ -332,17 +365,9 @@ impl RedirectPolicy {
             never_index_target: sent.never_index_target || location.is_sensitive(),
         };
         let left_origin = self.left_origin || cross_origin;
-        let next = match RequestPolicy::admit(request, cfg, left_origin) {
+        let next = match RequestPolicy::check(request, cfg, left_origin) {
             Ok(next) => next,
-            Err(error) => {
-                let invalid = std::error::Error::source(&error)
-                    .and_then(|cause| cause.downcast_ref::<InvalidRequest>())
-                    .copied();
-                return RedirectStep::Refused(RedirectRefusal::Inadmissible {
-                    kind: error.kind(),
-                    invalid,
-                });
-            }
+            Err(reason) => return RedirectStep::Refused(RedirectRefusal::Inadmissible(reason)),
         };
         self.followed += 1;
         self.left_origin = left_origin;
@@ -742,52 +767,49 @@ mod tests {
 
     #[test]
     fn redirect_rewrites_only_selected_methods_and_strips_content_on_rewrite() {
-        for (code, method, rewrite) in [
-            (301, Method::POST, true),
-            (302, Method::POST, true),
-            (302, Method::PUT, false),
-            (303, Method::PUT, true),
-            (303, Method::HEAD, false),
-            (307, Method::POST, false),
-            (308, Method::POST, false),
-        ] {
-            let mut req = Request::new(method.clone(), URL)
-                .unwrap()
-                .body(Body::bytes(b"data"));
-            req.expect_continue = true;
-            req.decoded_limit = Some(DecodedBytes(7));
-            req.head_timeout = Some(Duration::from_secs(2));
-            let fields = [
-                CONTENT_TYPE,
-                CONTENT_DISPOSITION,
-                CONTENT_LANGUAGE,
-                CONTENT_ENCODING,
-                CONTENT_RANGE,
-                CONTENT_LOCATION,
-                HeaderName::from_static("content-digest"),
-                HeaderName::from_static("repr-digest"),
-                HeaderName::from_static("content-md5"),
-                HeaderName::from_static("digest"),
-            ];
-            req.headers
-                .insert("want-content-digest", HeaderValue::from_static("sha-256=1"));
-            for k in &fields {
-                req.headers.insert(k, HeaderValue::from_static("x"));
-            }
-            let RedirectStep::Follow { next, .. } = step(&mut follow(), req, code, &["b"]).unwrap()
-            else {
-                panic!()
-            };
-            let request = next.request;
-            assert_eq!(request.url.as_str(), "https://example.test/b");
-            assert_eq!(request.method, if rewrite { Method::GET } else { method });
-            assert_eq!(request.expect_continue, !rewrite);
-            assert_eq!(request.body.is_empty(), rewrite);
-            assert_eq!(request.decoded_limit, Some(DecodedBytes(7)));
-            assert_eq!(request.head_timeout, Some(Duration::from_secs(2)));
-            assert_eq!(request.headers["want-content-digest"], "sha-256=1");
-            for k in fields {
-                assert_eq!(request.headers.contains_key(k), !rewrite);
+        for code in [301, 302, 303, 307, 308] {
+            for method in [Method::POST, Method::HEAD, Method::PUT] {
+                let rewrite = (code == 303 && method != Method::HEAD)
+                    || (matches!(code, 301 | 302) && method == Method::POST);
+                let mut req = Request::new(method.clone(), URL)
+                    .unwrap()
+                    .body(Body::bytes(b"data"));
+                req.expect_continue = true;
+                req.decoded_limit = Some(DecodedBytes(7));
+                req.head_timeout = Some(Duration::from_secs(2));
+                let fields = [
+                    CONTENT_TYPE,
+                    CONTENT_DISPOSITION,
+                    CONTENT_LANGUAGE,
+                    CONTENT_ENCODING,
+                    CONTENT_RANGE,
+                    CONTENT_LOCATION,
+                    HeaderName::from_static("content-digest"),
+                    HeaderName::from_static("repr-digest"),
+                    HeaderName::from_static("content-md5"),
+                    HeaderName::from_static("digest"),
+                ];
+                req.headers
+                    .insert("want-content-digest", HeaderValue::from_static("sha-256=1"));
+                for k in &fields {
+                    req.headers.insert(k, HeaderValue::from_static("x"));
+                }
+                let RedirectStep::Follow { next, .. } =
+                    step(&mut follow(), req, code, &["b"]).unwrap()
+                else {
+                    panic!()
+                };
+                let request = next.request;
+                assert_eq!(request.url.as_str(), "https://example.test/b");
+                assert_eq!(request.method, if rewrite { Method::GET } else { method });
+                assert_eq!(request.expect_continue, !rewrite);
+                assert_eq!(request.body.is_empty(), rewrite);
+                assert_eq!(request.decoded_limit, Some(DecodedBytes(7)));
+                assert_eq!(request.head_timeout, Some(Duration::from_secs(2)));
+                assert_eq!(request.headers["want-content-digest"], "sha-256=1");
+                for k in fields {
+                    assert_eq!(request.headers.contains_key(k), !rewrite);
+                }
             }
         }
     }
@@ -960,17 +982,11 @@ mod tests {
             (&["http://localhost"], Downgrade),
             (
                 &["https://user@example.test/"],
-                Inadmissible {
-                    kind: ErrorKind::Invalid,
-                    invalid: Some(InvalidRequest::UrlCredentials),
-                },
+                Inadmissible(AdmissionFailure::Request(InvalidRequest::UrlCredentials)),
             ),
             (
                 &[&long],
-                Inadmissible {
-                    kind: ErrorKind::Limit(LimitKind::UrlBytes),
-                    invalid: None,
-                },
+                Inadmissible(AdmissionFailure::Limit(LimitKind::UrlBytes)),
             ),
         ] {
             let step = step(&mut policy, get(), 302, locations);

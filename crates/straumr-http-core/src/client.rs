@@ -1293,11 +1293,13 @@ impl ClientConn {
                     return Err(self.fail(PeerError::UnexpectedUpgrade));
                 }
                 self.state = State::Upgraded(info);
-            } else if info.status.is_informational() {
+            } else if let disposition @ (crate::status::Disposition::Continue
+            | crate::status::Disposition::Interim(_)) = info.status.disposition()
+            {
                 if let Err(e) = budget.charge(len, &self.limits) {
                     return Err(self.fail(e));
                 }
-                if info.status == 100 && current.upload.resume() {
+                if disposition == crate::status::Disposition::Continue && current.upload.resume() {
                     self.next_head();
                     return Ok(ClientEvent::Continue);
                 }

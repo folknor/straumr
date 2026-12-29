@@ -84,13 +84,15 @@ impl ClientHandshake {
             .opening
             .as_ref()
             .ok_or(ResponseRejected::MissingNonce)?;
-        if status != straumr_http_core::status::SWITCHING_PROTOCOLS {
-            if response.is_informational() {
-                return Ok(None);
+        use straumr_http_core::status::Disposition;
+        match status.disposition() {
+            Disposition::Continue | Disposition::Interim(_) => return Ok(None),
+            Disposition::Final(_) => {
+                return Ok(Some(OpeningResponse::Refused(Refusal::new(
+                    status, headers,
+                ))));
             }
-            return Ok(Some(OpeningResponse::Refused(Refusal::new(
-                status, headers,
-            ))));
+            Disposition::Switch => {}
         }
         let mut upgrade = false;
         let mut connection = Listed::default();

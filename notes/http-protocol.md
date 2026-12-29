@@ -27,18 +27,6 @@ place is said in the hygiene accounts.
 
 # Rules with several owners
 
-## MSG-003 - Which redirect a status is gets decided in the core and again in the client
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Redirect semantics are spread between the core and client.** Core `Status::is_redirect` lists 301, 302, 303, 307 and 308. `RedirectPolicy::next` independently selects 303 except HEAD and 301/302 for POST by number. A new recognized code implicitly preserves the method and body. Give the core a redirect classification and match it exhaustively in the client. Test every status against POST, HEAD and a method that normally preserves the body. Similarly use core `PARTIAL_CONTENT` in `Download::length` and derive the expected status in the explanation of `ResumeError::Status` from it.
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-Core `status.rs::Status::is_redirect` lists 301, 302, 303, 307 and 308. `RedirectPolicy::next` converts back to u16 and partitions that list into POST rewrites, non-HEAD rewrites and the implicit remainder. Today they compose correctly. A new recognized status gets preserve-method-and-body behavior without a decision by the client. These are two projections of one classification. Have core return an optional redirect kind (301/302, see-other, preserve), derive membership from it, and exhaustively match it in the client's method policy. Keep the choice to rewrite POST in the client.
-
-The rewrite bit then drives several consequences in `next` including cross-origin body checks, selection of a body, removal of representation fields, method and Expect. Make the result a transition carrying either the preserved request content or a GET with no content. Preserve today's refusal ordering, including malformed Location before the hop budget and cross-origin body before unreplayability. The repeated `well_formed` at admission checks the same parser and determines a different refusal context. It is a useful recheck.
-
 ## MSG-005 - Which codings exist, and in what order, is listed by hand
 
 *Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
@@ -56,16 +44,6 @@ Generate the core vocabulary, canonical token, aliases and enumeration together.
 `straumr-http-core/src/coding.rs` gives each coding a discriminant by declaration order and separately lists `ContentCoding::ALL`. `coding::weights` writes exact entries by discriminant but builds the final array with `ALL.map` in enumeration order. `Preferences::accept` and `ranked` read that array by discriminant. They agree today. Reordering ALL to change tie preference alone would assign some clients' weights to different codings. Equal array lengths prove neither identity nor uniqueness. `ContentCoding::parse` also searches ALL, and `straumr-http/src/decode.rs::ACCEPTED_CODINGS` reverses it for the client offer.
 
 Give core one exhaustive coding definition with token, aliases and a typed coding-indexed container. Generate enumeration from that definition. Keep tie order and absent-field order as named server preferences with compile-time permutation checks, and make client offer order explicit. `UNASKED` deliberately differs from ties. Use a bounded thousandths type for qualities and resolve exclusions once. Derive acceptance and ranking from the same effective preferences, including the unasked case.
-
-## MSG-006 - Rules on statuses and bodies are copied into the web layer
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Response status rules are copied in the web layer.** `reply.rs` checks 101 independently in conversion and stream construction, 101 or a 2xx in handoff, and 204, 205 or 304 in `filter_body`. HTTP core already owns `response_kind`, `must_be_empty` and `Status::hands_off` in `status.rs`. The early checks lack a method, so they can only judge eligibility. Expose status-only predicates there and keep final method-aware validation. Exhaustively compare filter and handoff eligibility with core for all final statuses, including HEAD and CONNECT in the final checks.
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`Reply::filter_body` excludes 204, 205 and 304 by number and upgrades by body variant. `Reply::from(Response)` and `Reply::body` each special-case 101. `Reply::handoff` spells 101 or 2xx. Core `status::response_kind` and `must_be_empty` already encode those distinctions with the method. The results agree for valid ordinary replies. Expose a method-independent content capability and a handoff candidate classification derived from core semantics. `Status::has_complete_representation` alone would also exclude 206, which the generic filter currently leaves to its caller. Keep `drive::answer` and `h2/job.rs::answer` checking the actual exchange. Driver support is a separate question.
 
 ## MSG-009 - What makes a valid target is spelled in several places
 
@@ -211,12 +189,6 @@ Both `parse/request.rs` and `parse/response.rs` implement header_str with a firs
 *Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
 
 **Agreement protected by a comparison test.** `Request::connect/new/header` then `ClientConn::send_request/write_request` and the direct `ClientConn::send_connect` share the low-level checks. They separately arrange Host, aggregate Expect, account for field size, reject a continue wait without content, reject pipelining and construct the plan. `client/tests.rs::a_connect_without_a_request_is_the_same_connect` compares bytes, first errors and subsequent state across six starting conditions. Keep the test. Introduce a request planner over a borrowed field source and the existing indexed builder. Give it a single ordered validation and admission procedure followed by infallible emission to Output. The direct path can still borrow all fields and compute a reservation without allocating a Request.
-
-## MSG-029 - Which responses are interim is decided in several ways
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`status.rs` separates FinalStatus (including 101), InterimStatus (102-199) and the dedicated 100 path. `Status::is_informational` correctly includes all three kinds of 1xx. `ClientConn::poll_head` checks hand-off first and then 100 inside informational handling. `straumr-ws/src/client/verify.rs::verify_http` separately excludes 101 before skipping informationals. Both agree. Give Status an exhaustive HTTP/1 disposition returning Continue, Interim(InterimStatus), Switch or ordinary final. Keep the numeric class for callers asking that different question. Use the same projection to derive the subsets.
 
 ## MSG-033 - A response head can say things that do not go together
 

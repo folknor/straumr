@@ -4,7 +4,42 @@ use std::num::NonZeroU16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Status(NonZeroU16);
+/// HTTP/1 handling of the response head before method-specific tunnel checks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Disposition {
+    Continue,
+    Interim(InterimStatus),
+    Switch,
+    Final(FinalStatus),
+}
+
+/// Method policy applicable when following a redirect.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RedirectKind {
+    MayRewritePost,
+    SeeOther,
+    Preserve,
+}
+
 impl Status {
+    pub const fn disposition(self) -> Disposition {
+        match self {
+            CONTINUE => Disposition::Continue,
+            SWITCHING_PROTOCOLS => Disposition::Switch,
+            _ => match InterimStatus::new(self.as_u16()) {
+                Some(status) => Disposition::Interim(status),
+                None => Disposition::Final(FinalStatus::new(self.as_u16()).unwrap()),
+            },
+        }
+    }
+    pub const fn redirect(self) -> Option<RedirectKind> {
+        match self {
+            MOVED_PERMANENTLY | FOUND => Some(RedirectKind::MayRewritePost),
+            SEE_OTHER => Some(RedirectKind::SeeOther),
+            TEMPORARY_REDIRECT | PERMANENT_REDIRECT => Some(RedirectKind::Preserve),
+            _ => None,
+        }
+    }
     pub const fn new(code: u16) -> Option<Self> {
         if code < 100 || code > 599 {
             return None;
@@ -30,11 +65,15 @@ impl Status {
         self.as_u16() < 200
     }
     pub const fn is_redirect(self) -> bool {
-        matches!(self.as_u16(), 301 | 302 | 303 | 307 | 308)
+        self.redirect().is_some()
+    }
+    /// Whether any ordinary request can have content in this response.
+    pub const fn allows_content(self) -> bool {
+        let kind = response_kind(Kind::Get, self);
+        matches!(kind, ResponseKind::Body) && !must_be_empty(kind, self)
     }
     pub const fn has_complete_representation(self) -> bool {
-        let kind = response_kind(Kind::Get, self);
-        matches!(kind, ResponseKind::Body) && !must_be_empty(kind, self) && self.as_u16() != 206
+        self.allows_content() && self.as_u16() != PARTIAL_CONTENT.as_u16()
     }
     pub fn hands_off(self, method: &crate::Method) -> bool {
         matches!(
@@ -94,6 +133,43 @@ macro_rules! subset {
 subset!(FinalStatus, 101 | 200..=599);
 subset!(InterimStatus, 102..=199);
 subset!(RefusalStatus, 400..=599);
+
+impl FinalStatus {
+    /// A candidate still needs the actual request and protocol checked.
+    pub const fn handoff_candidate(self) -> Option<HandOff> {
+        match response_kind(Kind::Connect, self.0) {
+            ResponseKind::HandOff(kind) => Some(kind),
+            _ => None,
+        }
+    }
+    pub const fn switches_protocols(self) -> bool {
+        matches!(self.handoff_candidate(), Some(HandOff::Upgrade))
+    }
+}
+
+#[test]
+fn disposition_and_content_cover_all_statuses() {
+    for code in 100..=599 {
+        let status = Status::new(code).unwrap();
+        match status.disposition() {
+            Disposition::Continue => assert_eq!(code, 100),
+            Disposition::Switch => assert_eq!(code, 101),
+            Disposition::Interim(i) => assert!((102..200).contains(&code) && i == code),
+            Disposition::Final(f) => assert!(code >= 200 && f == code),
+        }
+        if let Some(f) = FinalStatus::new(code) {
+            assert_eq!(f.switches_protocols(), code == 101);
+            assert_eq!(
+                f.handoff_candidate().is_some(),
+                matches!(code, 101 | 200..=299)
+            );
+            assert_eq!(
+                status.allows_content(),
+                !matches!(code, 101 | 204 | 205 | 304)
+            );
+        }
+    }
+}
 
 impl From<RefusalStatus> for FinalStatus {
     fn from(code: RefusalStatus) -> Self {
