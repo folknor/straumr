@@ -79,7 +79,7 @@ fn chained_blocks() {
                 cbc().decrypt(&mut data).unwrap();
                 assert!(all_hidden(&data));
                 let end = (1..=16).contains(&pad).then(|| len - usize::from(pad));
-                assert_eq!(crate::ct::pkcs7_unpad(&data), end);
+                assert_eq!(crate::cipher::pkcs7_unpad(&data), end);
             }
         })
         .expect("westmere", "aes::x86::encrypt_block")

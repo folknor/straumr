@@ -1,4 +1,4 @@
-use super::{ConstantTimeEq, ConstantTimeLess, declassify};
+use crate::ct::{ConstantTimeEq, ConstantTimeLess, declassify};
 
 /// Returns the unpadded length of PKCS#7 data with 16-byte blocks.
 ///

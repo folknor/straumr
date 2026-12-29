@@ -434,7 +434,7 @@ pub fn decrypt_with_limits(
             drop(key);
             cbc.decrypt(&mut buf).map_err(|_| Error::Decryption)?;
             // Constant-time PKCS#7 padding validation, then strip the padding.
-            let len = crate::ct::pkcs7_unpad(&buf).ok_or(Error::Decryption)?;
+            let len = crate::cipher::pkcs7_unpad(&buf).ok_or(Error::Decryption)?;
             crate::zeroize::Zeroize::zeroize(&mut buf[len..]);
             buf.truncate(len);
             Ok(SecretBytes::new(buf))

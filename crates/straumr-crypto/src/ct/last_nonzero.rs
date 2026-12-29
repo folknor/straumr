@@ -4,6 +4,15 @@ use super::barrier::{mask_from_bit, opaque};
 use super::declassify;
 use crate::zeroize::Zeroize;
 
+/// Released result of scanning for a nonzero byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LastNonzero {
+    /// The last nonzero value.
+    pub byte: u8,
+    /// Its zero-based position in the input.
+    pub offset: usize,
+}
+
 /// Finds the last non-zero byte of `buf` and returns it with its position,
 /// or `None` if every byte is zero or there is none. This strips padding of
 /// zeros behind a marker, as in a TLS 1.3 record, where the byte is the
@@ -31,7 +40,7 @@ use crate::zeroize::Zeroize;
 /// `unit` needs no mask of its own, because where the mask is zero so is the
 /// unit. What is kept is thus the last non-zero unit, or zero if all were
 /// zero, and at the end it is the byte itself.
-pub fn last_nonzero(buf: &[u8]) -> Option<(u8, usize)> {
+pub fn last_nonzero(buf: &[u8]) -> Option<LastNonzero> {
     /// The last non-zero word so far, and the position of its first byte.
     struct Last {
         word: u64,
@@ -87,7 +96,7 @@ pub fn last_nonzero(buf: &[u8]) -> Option<(u8, usize)> {
         reason = "a position in a slice fits a usize"
     )]
     let at = declassify(at) as usize;
-    Some((byte, at))
+    Some(LastNonzero { byte, offset: at })
 }
 
 /// Bytes in a block of [`last_nonzero`], a power of two: what eight
@@ -163,7 +172,7 @@ mod tests {
 
     fn same_result(buf: &[u8]) {
         assert_eq!(
-            last_nonzero(buf),
+            last_nonzero(buf).map(|found| (found.byte, found.offset)),
             last_nonzero_bytewise(buf),
             "buf = {buf:02x?}"
         );
@@ -280,7 +289,10 @@ mod tests {
     fn ct_padding_strip_no_padding() {
         // content (3 bytes) || type=Handshake(22) || no padding.
         let buf = alloc::vec![0xAA, 0xBB, 0xCC, 22u8];
-        let (ty, end) = last_nonzero(&buf).expect("nonzero present");
+        let LastNonzero {
+            byte: ty,
+            offset: end,
+        } = last_nonzero(&buf).expect("nonzero present");
         assert_eq!(ty, 22);
         assert_eq!(end, 3);
     }
@@ -290,7 +302,10 @@ mod tests {
         // content (2 bytes) || type=ApplicationData(23) || 10 zero pad.
         let mut buf = alloc::vec![0x11, 0x22, 23u8];
         buf.extend(core::iter::repeat_n(0u8, 10));
-        let (ty, end) = last_nonzero(&buf).expect("nonzero present");
+        let LastNonzero {
+            byte: ty,
+            offset: end,
+        } = last_nonzero(&buf).expect("nonzero present");
         assert_eq!(ty, 23);
         assert_eq!(end, 2);
     }
@@ -308,7 +323,10 @@ mod tests {
         // the LAST non-zero byte (the type), not the first. This is
         // the regression a forward-scan with early-exit could break.
         let buf = alloc::vec![0xAA, 0u8, 0xBB, 0u8, 23u8, 0u8, 0u8];
-        let (ty, end) = last_nonzero(&buf).expect("nonzero present");
+        let LastNonzero {
+            byte: ty,
+            offset: end,
+        } = last_nonzero(&buf).expect("nonzero present");
         assert_eq!(ty, 23);
         assert_eq!(end, 4);
     }

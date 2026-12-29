@@ -62,12 +62,10 @@ mod last_nonzero;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod memcheck;
 mod ord;
-mod pkcs7;
 mod select;
 pub use eq::ConstantTimeEq;
-pub use last_nonzero::last_nonzero;
+pub use last_nonzero::{LastNonzero, last_nonzero};
 pub use ord::{ConstantTimeGreater, ConstantTimeLess};
-pub(crate) use pkcs7::pkcs7_unpad;
 pub use select::ConditionallySelectable;
 pub(crate) use select::limb_mask;
 pub(crate) use select::{assign_limbs, select_limbs_into};

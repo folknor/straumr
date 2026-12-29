@@ -222,9 +222,9 @@ impl RecordCrypter {
         // tracking the most recent non-zero position and value in
         // constant time.
         // RFC 8446 §5.4 names the alert for a record without a type.
-        let (content_type_byte, end) =
-            straumr_crypto::ct::last_nonzero(buf).ok_or(RecordRule::NoContentType)?;
-        let content_type = ContentType::from_u8(content_type_byte);
+        let marker = straumr_crypto::ct::last_nonzero(buf).ok_or(RecordRule::NoContentType)?;
+        let content_type = ContentType::from_u8(marker.byte);
+        let end = marker.offset;
         Ok((content_type, end))
     }
 }

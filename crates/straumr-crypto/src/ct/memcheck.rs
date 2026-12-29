@@ -19,14 +19,14 @@ fn searches() {
                 }
                 hide(&mut bytes[..]);
                 let found = last_nonzero(&bytes);
-                assert_eq!(found, at.map(|at| (23, at)));
+                assert_eq!(found, at.map(|offset| LastNonzero { byte: 23, offset }));
                 assert!(all_hidden(&bytes));
             }
         }
         for (pad, end) in [(1, Some(31)), (16, Some(16)), (0, None), (17, None)] {
             let mut bytes = [pad; 32];
             hide(&mut bytes);
-            assert_eq!(pkcs7_unpad(&bytes), end);
+            assert_eq!(crate::cipher::pkcs7_unpad(&bytes), end);
             assert_eq!(hidden(&bytes), 32);
         }
     });

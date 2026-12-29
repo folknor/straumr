@@ -562,9 +562,3 @@ Separate a deterministic, reproducible state with `RngCore` from a non-clonable 
 *Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
 
 **Make secret output a destination property.** `der/writer.rs` adds inherent methods to a general wiping guard for visibility. A fixed-capacity secret writer can instead own sizing, checked append and finalization into `SecretBytes` or `SecretPem`. Reuse layout calculations with ordinary output. Preserve the immutable exported wrappers, allocation-size tests, compile-fail checks and freed-memory observations. `Zeroizing<Vec<_>>` allows growth and only wipes the final allocation. Keep the unwind guard for spare capacity and the portable-path range tests in base.
-
-## ALG-083 - Padding and the names of a scan's result are mixed into the constant-time code
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-Separate constant-time machinery from the decisions to release results.** Keep masks, comparisons and selection together. Put block padding semantics alongside CBC, using the same constant-time operations. Keep `last_nonzero` generic but return named byte and offset fields. Its TLS consumer in `tls/crypto/aead.rs` assigns the protocol meaning.

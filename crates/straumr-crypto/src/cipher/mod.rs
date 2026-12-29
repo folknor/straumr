@@ -15,7 +15,7 @@ mod wide_x86;
 #[cfg(test)]
 pub(crate) use aes::AesKey;
 pub(crate) use aes::{Aes128, Aes256};
-pub(crate) use cbc::Cbc;
+pub(crate) use cbc::{Cbc, pkcs7_unpad};
 pub(crate) use chacha20poly1305::ChaCha20Poly1305;
 #[cfg(straumr_bench)]
 pub use chacha20poly1305::ChaChaPoly1305Parts;

@@ -5,6 +5,9 @@
 //! multiple of 16. It provides confidentiality only - it is unauthenticated.
 //! A (key, IV) pair must never be reused, and the IV must be unpredictable.
 
+mod pkcs7;
+pub(crate) use pkcs7::pkcs7_unpad;
+
 use super::{InvalidLength, aes::AesKey};
 use crate::zeroize::{Zeroize, ZeroizeOnDrop};
 
