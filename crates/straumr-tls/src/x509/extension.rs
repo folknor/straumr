@@ -112,26 +112,31 @@ impl GeneralName {
     }
 }
 
-/// A named X.509 key usage, in BIT STRING order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyUsageBit {
-    /// BIT STRING bit 0.
+macro_rules! key_usage_bits {
+    ($($name:ident = $index:literal),+ $(,)?) => {
+        /// A named X.509 key usage, in BIT STRING order.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum KeyUsageBit {
+            $(#[doc = concat!("BIT STRING bit ", stringify!($index), ".")]
+            $name = $index,)+
+        }
+
+        impl KeyUsageBits {
+            const DEFINED: u16 = 0 $(| Self::from_bit(KeyUsageBit::$name).0)+;
+            const fn width() -> usize { (u16::BITS - Self::DEFINED.leading_zeros()).div_ceil(8) as usize }
+        }
+    };
+}
+
+key_usage_bits! {
     DigitalSignature = 0,
-    /// BIT STRING bit 1.
     NonRepudiation = 1,
-    /// BIT STRING bit 2.
     KeyEncipherment = 2,
-    /// BIT STRING bit 3.
     DataEncipherment = 3,
-    /// BIT STRING bit 4.
     KeyAgreement = 4,
-    /// BIT STRING bit 5.
     KeyCertSign = 5,
-    /// BIT STRING bit 6.
     CrlSign = 6,
-    /// BIT STRING bit 7.
     EncipherOnly = 7,
-    /// BIT STRING bit 8.
     DecipherOnly = 8,
 }
 
@@ -311,6 +316,46 @@ impl KeyUsageBits {
     }
 }
 
+pub(crate) fn parse_key_usage(value: &[u8]) -> Result<KeyUsage, Error> {
+    // Parse the BIT STRING manually so we accept non-zero unused-
+    // bits prefixes (the `Reader::read_bit_string` helper only
+    // handles `unused_bits == 0`, which is fine for SPKI keys but
+    // not for `keyUsage`).
+    let mut r = Reader::new(value);
+    let raw = r.read_tlv(tag::BIT_STRING)?;
+    let refuse = |fault| Err(Error::Malformed(fault));
+    if !straumr_crypto::der::is_canonical_bit_string(raw) {
+        return refuse(Fault::KeyUsageBits);
+    }
+    let unused = raw[0];
+    let bytes = &raw[1..];
+    // DER §11.2.2 (named bit list): trailing zero bits are
+    // removed, so the final content octet is never 0x00 and
+    // `KeyUsage` (nine named bits) never needs more than two
+    // octets. Anything longer either carries bits RFC 5280 does
+    // not define or pads with zero octets a strict decoder
+    // would not emit - reject both rather than silently ignore
+    // the extra octets.
+    if bytes.len() > KeyUsageBits::width() {
+        return refuse(Fault::KeyUsageLength);
+    }
+    let Some(last) = bytes.last() else {
+        return refuse(Fault::KeyUsageEmpty);
+    };
+    // Equality with the trailing-zero count also checks that all unused bits are zero.
+    if last.trailing_zeros() != u32::from(unused) {
+        return refuse(Fault::KeyUsagePadding);
+    }
+    let mask = u16::from_le_bytes([bytes[0], bytes.get(1).copied().unwrap_or_default()]);
+    if mask & !KeyUsageBits::DEFINED != 0 {
+        return refuse(Fault::KeyUsageUndefined);
+    }
+    // No trailing bytes after the BIT STRING inside extnValue.
+    r.finish()?;
+
+    Ok(KeyUsage::Present(KeyUsageBits(mask)))
+}
+
 impl core::ops::BitOr for KeyUsageBits {
     type Output = Self;
     fn bitor(self, rhs: Self) -> Self {
@@ -333,11 +378,8 @@ impl core::ops::BitOrAssign for KeyUsageBits {
 ///
 /// A path length requires a CA.
 pub fn basic_constraints(is_ca: bool, path_len: Option<u32>) -> Result<Extension, Error> {
-    if !is_ca && path_len.is_some() {
-        return Err(Error::Malformed(Fault::PathLengthWithoutCa));
-    }
     let mut body = Vec::new();
-    if is_ca {
+    if let CaStatus::Ca { path_len } = declared_status(is_ca, path_len)? {
         body.extend_from_slice(&encode_boolean(true));
         if let Some(n) = path_len {
             // pathLenConstraint is INTEGER. Encode as the minimal big-endian
@@ -545,14 +587,9 @@ pub fn certificate_policies(policy_oids: &[&PolicyOid]) -> Result<Extension, Err
     if policy_oids.is_empty() {
         return Err(Error::Malformed(Fault::EmptyPolicies));
     }
-    if policy_oids.len() > super::limits::VERIFY_LIMITS.policy_entries {
-        return Err(Error::LimitExceeded(ParseLimit::CertificatePolicies));
-    }
     let mut body = Vec::new();
     for (i, o) in policy_oids.iter().enumerate() {
-        if policy_oids[..i].contains(o) {
-            return Err(Error::Malformed(Fault::DuplicatePolicy));
-        }
+        admit_policy(&policy_oids[..i], o)?;
         // PolicyInformation ::= SEQUENCE { policyIdentifier OID, policyQualifiers? ... }
         body.extend_from_slice(&encode_sequence(&encode_oid(o.oid())));
     }
@@ -574,12 +611,9 @@ pub fn policy_mappings(pairs: &[(&PolicyOid, &PolicyOid)]) -> Result<Extension, 
     if pairs.is_empty() {
         return Err(Error::Malformed(Fault::EmptyPolicyMappings));
     }
-    if pairs.len() > super::limits::VERIFY_LIMITS.policy_entries {
-        return Err(Error::LimitExceeded(ParseLimit::PolicyMappings));
-    }
     let mut body = Vec::new();
-    for &(issuer, subject) in pairs {
-        check_mapping(issuer.oid(), subject.oid())?;
+    for (i, &(issuer, subject)) in pairs.iter().enumerate() {
+        check_mapping(i, issuer.oid(), subject.oid())?;
         // PolicyMapping ::= SEQUENCE { issuerDomainPolicy OID,
         //                              subjectDomainPolicy OID }
         let pair = [encode_oid(issuer.oid()), encode_oid(subject.oid())].concat();
@@ -592,15 +626,36 @@ pub fn policy_mappings(pairs: &[(&PolicyOid, &PolicyOid)]) -> Result<Extension, 
     })
 }
 
+pub(super) fn admit_policy<T: Eq>(seen: &[T], next: &T) -> Result<(), Error> {
+    if seen.contains(next) {
+        return Err(Error::Malformed(Fault::DuplicatePolicy));
+    }
+    ParseLimit::CertificatePolicies.check(seen.len() + 1)
+}
+
 /// RFC 5280 §4.2.1.5: neither domain policy may be anyPolicy.
-pub(super) fn check_mapping(issuer: Oid<'_>, subject: Oid<'_>) -> Result<(), Error> {
+pub(super) fn check_mapping(
+    previous: usize,
+    issuer: Oid<'_>,
+    subject: Oid<'_>,
+) -> Result<(), Error> {
     if issuer == oid::ANY_POLICY {
         return Err(Error::Malformed(Fault::MappedFromAnyPolicy));
     }
     if subject == oid::ANY_POLICY {
         return Err(Error::Malformed(Fault::MappedToAnyPolicy));
     }
-    Ok(())
+    ParseLimit::PolicyMappings.check(previous + 1)
+}
+
+pub(super) fn checked_constraints(
+    require: Option<u32>,
+    inhibit: Option<u32>,
+) -> Result<(Option<u32>, Option<u32>), Error> {
+    if require.is_none() && inhibit.is_none() {
+        return Err(Error::Malformed(Fault::EmptyPolicyConstraints));
+    }
+    Ok((require, inhibit))
 }
 
 /// `policyConstraints` (RFC 5280 §4.2.1.11). `require_explicit` and
@@ -614,9 +669,8 @@ pub fn policy_constraints(
     require_explicit: Option<u32>,
     inhibit_mapping: Option<u32>,
 ) -> Result<Extension, Error> {
-    if require_explicit.is_none() && inhibit_mapping.is_none() {
-        return Err(Error::Malformed(Fault::EmptyPolicyConstraints));
-    }
+    let (require_explicit, inhibit_mapping) =
+        checked_constraints(require_explicit, inhibit_mapping)?;
     let mut body = Vec::new();
     // requireExplicitPolicy [0] IMPLICIT SkipCerts - IMPLICIT INTEGER, so the
     // INTEGER body is carried under the primitive context tag 0x80.
@@ -809,17 +863,12 @@ impl<'a> Extensions<'a> {
         first: Oid<'a>,
         mut rest: Reader<'a>,
     ) -> Result<Vec<ExtensionRef<'a>>, Error> {
-        // Room for those of nearly every certificate.
-        let mut others: Vec<ExtensionRef<'a>> = Vec::with_capacity(16);
+        let reserve = super::limits::EXTENSION_RESERVE.min(MAX_EXTENSIONS - 1);
+        let mut others: Vec<ExtensionRef<'a>> = Vec::with_capacity(reserve);
         while !rest.is_empty() {
             let next = ExtensionRef::read(field, &mut rest)?;
-            // A duplicate is a defect and the limit is ours, so the defect is reported.
-            if is_same(next.id, first) || others.iter().any(|other| is_same(next.id, other.id)) {
-                return Err(field.breaks(ExtensionsRule::Duplicate));
-            }
-            if others.len() + 1 >= MAX_EXTENSIONS {
-                return Err(Error::LimitExceeded(ParseLimit::Extensions));
-            }
+            let seen = core::iter::once(first).chain(others.iter().map(|other| other.id));
+            admit_extension(field, seen, next.id)?;
             others.push(next);
         }
         Ok(others)
@@ -864,6 +913,23 @@ impl<'a> Extensions<'a> {
     }
 }
 
+// Check the current entry for a duplicate before charging it. Never
+// inspect later entries once this one exceeds the limit.
+pub(super) fn admit_extension<'a>(
+    field: ExtensionsField,
+    seen: impl Iterator<Item = Oid<'a>>,
+    next: Oid<'_>,
+) -> Result<(), Error> {
+    let mut count = 1;
+    for id in seen {
+        if is_same(id, next) {
+            return Err(field.breaks(ExtensionsRule::Duplicate));
+        }
+        count += 1;
+    }
+    ParseLimit::Extensions.check(count)
+}
+
 /// Whether two identifiers are equal. Most in a list are of one length and differ in the last
 /// octet, and to look at that first saves nearly every call to compare the rest.
 fn is_same(a: Oid<'_>, b: Oid<'_>) -> bool {
@@ -900,17 +966,15 @@ pub(super) fn parse_ca_status(value: &[u8]) -> Result<CaStatus, Error> {
     } else {
         None
     };
-    // RFC 5280 §4.2.1.9: pathLenConstraint is only meaningful
-    // when cA=TRUE (and keyCertSign is asserted). A cA=FALSE
-    // cert carrying one is malformed - reject it rather than
-    // let two parsers disagree on what it means.
+    let status = declared_status(is_ca, path_len)?;
+    seq.finish()?;
+    Ok(status)
+}
+
+fn declared_status(is_ca: bool, path_len: Option<u32>) -> Result<CaStatus, Error> {
     if !is_ca && path_len.is_some() {
         return Err(Error::Malformed(Fault::PathLengthWithoutCa));
     }
-    // No trailing bytes inside the BasicConstraints SEQUENCE,
-    // and nothing after it inside the extnValue.
-    seq.finish()?;
-
     Ok(if is_ca {
         CaStatus::Ca { path_len }
     } else {

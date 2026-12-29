@@ -68,3 +68,7 @@ pub(crate) const HASHED_ROOT_BYTES: u64 = 1024 * 1024;
 /// So many details one search may tell. The peer chooses what there is to tell. The search
 /// itself goes on.
 pub(crate) const DETAILS: usize = 32;
+
+/// Reserve a small batch for multi-extension certificates to avoid growing
+/// the list repeatedly. The first entry lives inline.
+pub(super) const EXTENSION_RESERVE: usize = 16;

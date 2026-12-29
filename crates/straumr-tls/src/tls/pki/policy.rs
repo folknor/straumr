@@ -1067,7 +1067,7 @@ mod tests {
         }
 
         const TOO_MANY_MAPPINGS: Error = Error::LimitExceeded(ParseLimit::PolicyMappings);
-        let cap = crate::x509::limits::VERIFY_LIMITS.policy_entries;
+        let cap = 256usize;
         // Enough distinct policies to form one more pair than the cap.
         let policies = policy_set((cap.isqrt() + 1) as u128);
         let refs: Vec<&PolicyOid> = policies.iter().collect();
@@ -1137,5 +1137,26 @@ mod tests {
             &extension::policy_mappings(&map_pairs[cap..]).unwrap(),
         )]);
         assert_eq!(over.policy_mappings().err(), Some(TOO_MANY_MAPPINGS));
+
+        let duplicate = Error::Malformed(crate::x509::Fault::DuplicatePolicy);
+        let repeated = vec![many_refs[0]; cap + 1];
+        assert_eq!(extension::certificate_policies(&repeated), Err(duplicate));
+        let both = build(&[join(
+            extension::certificate_policies(&repeated[..1]).unwrap(),
+            &extension::certificate_policies(&many_refs[..cap]).unwrap(),
+        )]);
+        assert_eq!(both.certificate_policies().err(), Some(duplicate));
+
+        let forbidden = Error::Malformed(crate::x509::Fault::MappedFromAnyPolicy);
+        let mut invalid = map_pairs.clone();
+        invalid[0].0 = &ANY;
+        assert_eq!(extension::policy_mappings(&invalid), Err(forbidden));
+        let mut first = extension::policy_mappings(&map_pairs[..1]).unwrap();
+        first.value = vec![0x30, 12, 0x30, 10, 6, 4, 0x55, 0x1d, 0x20, 0, 6, 2, 42, 3];
+        let both = build(&[join(
+            first,
+            &extension::policy_mappings(&map_pairs[..cap]).unwrap(),
+        )]);
+        assert_eq!(both.policy_mappings().err(), Some(forbidden));
     }
 }

@@ -233,9 +233,7 @@ pub fn parse_sct_list(body: &[u8]) -> Result<Vec<ListedSct>, Error> {
     }
     let mut out = Vec::new();
     while !entries.is_empty() {
-        if out.len() == MAX_SCTS {
-            return Err(Error::LimitExceeded(ParseLimit::Scts));
-        }
+        ParseLimit::Scts.check(out.len() + 1)?;
         let entry = entries.vec_u16(SctField::Entry)?;
         out.push(parse_listed_sct(entry)?);
     }
@@ -467,9 +465,7 @@ pub fn serialize_sct_list(scts: &[Sct]) -> Result<Vec<u8>, Error> {
     if scts.is_empty() {
         return Err(Error::Malformed(Fault::EmptySctList));
     }
-    if scts.len() > MAX_SCTS {
-        return Err(Error::LimitExceeded(ParseLimit::Scts));
-    }
+    ParseLimit::Scts.check(scts.len())?;
     let mut out = alloc::vec![0, 0];
     for sct in scts {
         let start = out.len();

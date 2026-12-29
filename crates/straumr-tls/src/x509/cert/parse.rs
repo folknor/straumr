@@ -7,15 +7,15 @@ use core::net::IpAddr;
 use super::{CaStatus, Certificate};
 use crate::ident::{has_empty_dns_label, looks_like_ip_literal};
 use crate::x509::extension::{
-    ExtendedKeyUsage, Extension, Extensions, KeyUsage, KeyUsageBits, certificate_count,
-    check_mapping, parse_ca_status,
+    ExtendedKeyUsage, Extension, Extensions, KeyUsage, admit_policy, certificate_count,
+    check_mapping, checked_constraints, parse_ca_status, parse_key_usage,
 };
 use crate::x509::fault::{ExtensionsField, NameField, NameRule, PartyNameField, TextName};
 use crate::x509::name_constraints::{ia5_name, parse_name_constraints};
 use crate::x509::signed::{Envelope, Signed};
 use crate::x509::{
-    EMPTY_NAME, Error, Fault, GeneralName, KeyPurpose, Name, NameConstraints, ParseLimit,
-    PolicyOid, SerialNumber, SignatureAlgorithmIdentifier, Validity, check_directory_string, oid,
+    EMPTY_NAME, Error, Fault, GeneralName, KeyPurpose, Name, NameConstraints, PolicyOid,
+    SerialNumber, SignatureAlgorithmIdentifier, Validity, check_directory_string, oid,
 };
 use crate::x509::{GeneralNameForm as Form, GeneralNameForms};
 use straumr_crypto::der::{
@@ -583,7 +583,7 @@ impl Certificate {
     /// refuses a certificate with one that RFC 5280 does not define if the extension is
     /// critical, and that is no fault here.
     ///
-    /// A list of more entries than [`ParseLimit::CertificatePolicies`] allows is
+    /// A list of more entries than [`crate::x509::ParseLimit::CertificatePolicies`] allows is
     /// [`Error::LimitExceeded`] (it bounds RFC 5280 §6.1 policy-tree fan-out).
     pub fn certificate_policies(&self) -> Result<Option<Vec<PolicyOid>>, Error> {
         self.read_extension(oid::CERTIFICATE_POLICIES, |value| {
@@ -598,7 +598,7 @@ impl Certificate {
     /// RFC 5280 §4.2.1.5: a CA MUST NOT map to or from `anyPolicy`; such a
     /// mapping is rejected as malformed.
     ///
-    /// A list of more pairs than [`ParseLimit::PolicyMappings`] allows is
+    /// A list of more pairs than [`crate::x509::ParseLimit::PolicyMappings`] allows is
     /// [`Error::LimitExceeded`] (it bounds RFC 5280 §6.1 policy-tree fan-out).
     #[allow(clippy::type_complexity)]
     pub fn policy_mappings(&self) -> Result<Option<Vec<(PolicyOid, PolicyOid)>>, Error> {
@@ -798,12 +798,7 @@ fn parse_certificate_policies(value: &[u8]) -> Result<(Vec<PolicyOid>, Processin
         // policyIdentifier. A duplicate is a parser-confusion
         // vector (two validators disagreeing on which entry wins),
         // so reject it.
-        if oids.contains(&pid) {
-            return Err(Error::Malformed(Fault::DuplicatePolicy));
-        }
-        if oids.len() >= crate::x509::limits::VERIFY_LIMITS.policy_entries {
-            return Err(Error::LimitExceeded(ParseLimit::CertificatePolicies));
-        }
+        admit_policy(&oids, &pid)?;
         oids.push(pid);
         // Validate each PolicyQualifierInfo envelope even when
         // the application does not consume the qualifier value.
@@ -843,10 +838,7 @@ fn parse_policy_mappings(value: &[u8]) -> Result<Vec<(PolicyOid, PolicyOid)>, Er
         let issuer = m.read_oid()?;
         let subject = m.read_oid()?;
         m.finish()?;
-        check_mapping(issuer, subject)?;
-        if pairs.len() >= crate::x509::limits::VERIFY_LIMITS.policy_entries {
-            return Err(Error::LimitExceeded(ParseLimit::PolicyMappings));
-        }
+        check_mapping(pairs.len(), issuer, subject)?;
         pairs.push((OidBuf::from(issuer).into(), OidBuf::from(subject).into()));
     }
 
@@ -877,11 +869,7 @@ fn parse_policy_constraints(value: &[u8]) -> Result<(Option<u32>, Option<u32>), 
     seq.finish()?;
     // RFC 5280 §4.2.1.11: the extension MUST carry at least one
     // of the two fields - an empty SEQUENCE is malformed.
-    if require.is_none() && inhibit.is_none() {
-        return Err(Error::Malformed(Fault::EmptyPolicyConstraints));
-    }
-
-    Ok((require, inhibit))
+    checked_constraints(require, inhibit)
 }
 
 fn parse_inhibit_any_policy(value: &[u8]) -> Result<u32, Error> {
@@ -891,46 +879,6 @@ fn parse_inhibit_any_policy(value: &[u8]) -> Result<u32, Error> {
     r.finish()?;
 
     Ok(n)
-}
-
-pub(crate) fn parse_key_usage(value: &[u8]) -> Result<KeyUsage, Error> {
-    // Parse the BIT STRING manually so we accept non-zero unused-
-    // bits prefixes (the `Reader::read_bit_string` helper only
-    // handles `unused_bits == 0`, which is fine for SPKI keys but
-    // not for `keyUsage`).
-    let mut r = Reader::new(value);
-    let raw = r.read_tlv(tag::BIT_STRING)?;
-    let refuse = |fault| Err(Error::Malformed(fault));
-    if !straumr_crypto::der::is_canonical_bit_string(raw) {
-        return refuse(Fault::KeyUsageBits);
-    }
-    let unused = raw[0];
-    let bytes = &raw[1..];
-    // DER §11.2.2 (named bit list): trailing zero bits are
-    // removed, so the final content octet is never 0x00 and
-    // `KeyUsage` (nine named bits) never needs more than two
-    // octets. Anything longer either carries bits RFC 5280 does
-    // not define or pads with zero octets a strict decoder
-    // would not emit - reject both rather than silently ignore
-    // the extra octets.
-    if bytes.len() > 2 {
-        return refuse(Fault::KeyUsageLength);
-    }
-    let Some(last) = bytes.last() else {
-        return refuse(Fault::KeyUsageEmpty);
-    };
-    // Equality with the trailing-zero count also checks that all unused bits are zero.
-    if last.trailing_zeros() != u32::from(unused) {
-        return refuse(Fault::KeyUsagePadding);
-    }
-    if bytes.get(1).is_some_and(|b| *b != 0x80) {
-        return refuse(Fault::KeyUsageUndefined);
-    }
-    let mask = u16::from_le_bytes([bytes[0], bytes.get(1).copied().unwrap_or_default()]);
-    // No trailing bytes after the BIT STRING inside extnValue.
-    r.finish()?;
-
-    Ok(KeyUsage::Present(KeyUsageBits(mask)))
 }
 
 fn parse_extended_key_usages(value: &[u8]) -> Result<ExtendedKeyUsage, Error> {

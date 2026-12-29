@@ -37,66 +37,6 @@ place is said in the hygiene accounts.
 
 Give certificate extensions a closed set of known kinds plus an explicit unknown carrying the original OID. Generate the mapping both ways from one declaration and check uniqueness at compile time. Associate each codec with its OID and output type. Inspection should request a codec, never supply the pair. Have strict decoding match the known kinds exhaustively, including an explicit choice for inspection-only and opaque values. Return a typed interpretation together with any incomplete processing. Let a separate exhaustive role function in PKI decide eligibility for each processable kind. A new kind should force a choice even if every role refuses it. Keep the original extension bytes for emission and CT reconstruction. A CRL entry, a CRL, a request and the two OCSP extension positions share list framing, each with its own vocabulary and handling of critical values.
 
-## CERT-002 - A list of extensions with two faults is refused for a different one when read and when built
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Extensions.** In `cert/build.rs`, `check_extensions` collects distinct identifiers into a BTreeSet up to the first duplicate, then checks the length. Both issuance and CSR creation use it. In `extension.rs`, `Extensions::read_others` finishes each entry, checks for a duplicate and then charges the entry against the limit. The answers already differ. With 65 distinct entries and a repeat of the last one, creation reports Duplicate and reading stops at entry 65 with LimitExceeded. The case called `both` in `cert/build/tests.rs` explicitly requires the former. `structure_tests.rs` and `csr_requested_extensions_are_capped` agree through the first excess entry only. The builder also allocates a set proportional to the supplied list even though it will refuse any list above 64. The reader's early stop is valuable. Put admission of the next identifier in one bounded list type shared by the two paths. Decide explicitly whether the builder owes a search beyond the first excess entry. If retaining that diagnostic, keep the difference documented and tested separately. Test both paths at the limit, at one over and with a later duplicate. Keep the checks for malformed framing before duplicate detection.
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-Question: Does a duplicate extension take precedence over the count limit?
-
-Sites and current answers: `cert/build.rs::check_extensions`, used by certificate and CSR creation, checks the whole slice for duplicates before checking length. `extension.rs::Extensions::read_others` checks duplicate then limit per entry. With 65 distinct OIDs followed by a repeat, issuance reports duplicate and reading stops at the 65th with the limit. The builder also grows a set beyond its stated limit.
-
-Owner: One incremental extension list admission operation, checking duplicate then capacity on each insertion. Keep field-specific faults and the reader's cheap first entry.
-
-## CERT-003 - A list of policies or mappings with two faults is refused for a different one when read and when built
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Policies and mappings.** The other direction occurs in `extension::{certificate_policies,policy_mappings}` and `cert/parse.rs`. The builders check total length before inspecting entries. The parsers detect a duplicate policy or a forbidden mapping before checking the count of entries already read. With 257 entries and an initial duplicate policy, the builder reports the limit and the reader reports DuplicatePolicy. An initial mapping from anyPolicy gives the equivalent split. `check_mapping` already owns the content rule. Share ordered admission of policies and mappings too, including the precedence of count and content faults. Extend `../tls/pki/policy.rs::policy_extension_entry_caps` with mixed faults, keeping its independent DER construction. Neither discrepancy above changes the fact of refusal.
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-Question: Is a policy list too long or invalid?
-
-Sites and current answers: `extension.rs::certificate_policies` checks length before duplicates. `cert/parse.rs::parse_certificate_policies` checks duplicates before capacity per item. A 257-entry list with a duplicate second item gets different errors. `policy_mappings` and `parse_policy_mappings` have the same split for an early mapping involving anyPolicy. The mapping rule itself already has one owner in `check_mapping`.
-
-Owner: Checked policy collections with incremental admission and a nonempty finish. Preserve ordering and keep qualifier decoding separate. Use `ParseLimit::max` for the applicable collection.
-
-## CERT-004 - Rules on basic constraints and policy constraints are written for each direction
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-Question: Can a path length accompany an end entity? Can both policy counters be missing?
-
-Sites and current answers: `extension.rs::{basic_constraints,parse_ca_status}` repeat the first prohibition. `extension.rs::policy_constraints` and `cert/parse.rs::parse_policy_constraints` repeat the second. They agree.
-
-Owner: Construct a declared basic constraint and a nonempty policy constraint value in both directions. Keep DER default and ordering checks in the reader.
-
-## CERT-005 - The reader of key usage knows the defined bits separately
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-Question: Which usage bits exist?
-
-Sites and current answers: `extension.rs::KeyUsageBit` assigns positions and `KeyUsageBits::from_bit` computes masks. `cert/parse.rs::parse_key_usage` separately knows two octets and exactly 0x80 in the second. They agree for the nine bits. Adding a named bit does not update the reader.
-
-Owner: Derive the defined mask and maximum width from the bit declaration. Put canonical named-bit decoding beside encoding. Preserve distinct length, padding, empty and undefined-bit faults.
-
-## CERT-006 - The limit on a list and the error for it are chosen separately
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**The cap and the error can be selected separately.** Both policy readers and both writers reach into `VERIFY_LIMITS.policy_entries` and separately name a ParseLimit. Extensions go through MAX_EXTENSIONS, SCTs through MAX_SCTS, and Display through `ParseLimit::max`. They agree today. Let the limit variant carry the comparison and produce its own error. A path rule can reserve direct reads of the underlying fields to limits and ParseLimit. Preserve independent tests for the advertised numbers.
-
-## CERT-007 - The room reserved for extensions is a number in the decoder
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**A chosen allocation size.** `Extensions::read_others` reserves 16 additional entries as soon as a second is present. The first entry has separate storage. This sizing decision lives in a literal alongside decoding, outside the inventory in `limits.rs`. Put the reserve and its workload rationale there if retaining it, cap it by the remaining list allowance, and check literal capacity hints in the trust code with a narrow text rule. An allocation-count test can hold a chosen target. The best value needs measurement. I did not measure it.
-
 ## CERT-008 - Two dispatchers choose how to read a general name
 
 *Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*

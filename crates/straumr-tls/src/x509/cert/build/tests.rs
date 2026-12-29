@@ -531,7 +531,7 @@ fn an_identity_that_no_reader_takes_is_not_signed() {
 /// certificate that no reader takes either.
 #[test]
 fn an_unreadable_extension_hides_nothing() {
-    use crate::x509::ParseLimit;
+    use crate::x509::{ParseLimit, fault::ExtensionsRule};
     use straumr_crypto::der::encode_null;
     use straumr_crypto::rsa::{Error as RsaError, RsaPolicy, RsaPublicKey};
 
@@ -663,10 +663,7 @@ fn an_unreadable_extension_hides_nothing() {
                     extensions: both,
                     ..sound.clone()
                 },
-                Error::Malformed(Fault::Extensions(
-                    ExtensionsField::Certificate,
-                    ExtensionsRule::Duplicate,
-                )),
+                Error::LimitExceeded(ParseLimit::Extensions),
             ),
             (
                 Order {

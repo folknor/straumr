@@ -6,11 +6,11 @@ mod tbs;
 use super::*;
 use crate::test_dates::validity;
 use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
-use crate::x509::Time;
 use crate::x509::cert::build_tbs_raw;
 use crate::x509::fault::ExtensionsRule;
 use crate::x509::name_constraints;
 use crate::x509::{DistinguishedName, DnsSubtree, IpSubtree};
+use crate::x509::{KeyUsageBits, ParseLimit, Time};
 use crate::x509::{cert::CaRole, extension};
 use alloc::vec;
 use straumr_crypto::algorithm_oid;
@@ -1338,6 +1338,10 @@ fn extension_count_is_capped() {
     assert_eq!(over.subject_alt_names().err(), Some(TOO_MANY));
     assert_eq!(over.ca_status().err(), Some(TOO_MANY));
     assert_eq!(over.check_well_formed().err(), Some(TOO_MANY));
+    let mut entries = distinct_private_extensions(MAX_EXTENSIONS + 1);
+    entries.push(entries[MAX_EXTENSIONS].clone());
+    let both = forge_cert_with_version_and_exts(2, &entries);
+    assert_eq!(both.extensions().err(), Some(TOO_MANY));
 }
 
 #[test]

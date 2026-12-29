@@ -1,14 +1,13 @@
 //! Certificate issuance and assembly.
 
-use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use super::parse::check_tbs_for_signing;
 use super::{Certificate, SubjectAltNames};
-use crate::x509::fault::{ExtensionsField, ExtensionsRule, NameField};
+use crate::x509::fault::{ExtensionsField, NameField};
 use crate::x509::{
-    CertSigner, Error, Extension, Fault, GeneralName, Name, ParseLimit, SerialNumber,
-    SignatureAlgId, ToName, Validity, VerifiedRequest,
+    CertSigner, Error, Extension, Fault, GeneralName, Name, SerialNumber, SignatureAlgId, ToName,
+    Validity, VerifiedRequest,
 };
 use crate::x509::{extension, oid};
 use straumr_crypto::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
@@ -154,12 +153,9 @@ pub(in crate::x509) fn check_extensions(
     field: ExtensionsField,
     extensions: &[Extension],
 ) -> Result<(), Error> {
-    let mut seen = BTreeSet::new();
-    if !extensions.iter().all(|e| seen.insert(e.oid.as_oid())) {
-        return Err(field.breaks(ExtensionsRule::Duplicate));
-    }
-    if extensions.len() > extension::MAX_EXTENSIONS {
-        return Err(Error::LimitExceeded(ParseLimit::Extensions));
+    for (i, entry) in extensions.iter().enumerate() {
+        let seen = extensions[..i].iter().map(|other| other.oid.as_oid());
+        extension::admit_extension(field, seen, entry.oid.as_oid())?;
     }
     match extensions.iter().find(|e| e.oid == oid::SUBJECT_ALT_NAME) {
         Some(names) => SubjectAltNames::check_for_signing(&names.value),

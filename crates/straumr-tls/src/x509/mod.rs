@@ -135,6 +135,13 @@ pub enum ParseLimit {
 }
 
 impl ParseLimit {
+    fn check(self, count: usize) -> Result<(), Error> {
+        if count > self.max() {
+            return Err(Error::LimitExceeded(self));
+        }
+        Ok(())
+    }
+
     /// The most entries that are read.
     ///
     /// ```
@@ -148,7 +155,7 @@ impl ParseLimit {
     #[must_use]
     pub const fn max(self) -> usize {
         match self {
-            Self::Extensions => limits::VERIFY_LIMITS.extensions,
+            Self::Extensions => extension::MAX_EXTENSIONS,
             Self::CertificatePolicies | Self::PolicyMappings => {
                 limits::VERIFY_LIMITS.policy_entries
             }

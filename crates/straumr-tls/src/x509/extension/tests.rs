@@ -383,3 +383,16 @@ fn encode_extensions_field_wraps_explicit() {
     // [3] EXPLICIT SEQUENCE { Extension }
     assert_eq!(der[0], tag::context(3));
 }
+
+#[test]
+fn key_usage_named_positions() {
+    for index in 0..16 {
+        let bits = KeyUsageBits(0x80 >> (index % 8) << (8 * (index / 8)));
+        let expected = if index < 9 {
+            Ok(KeyUsage::Present(bits))
+        } else {
+            Err(Error::Malformed(Fault::KeyUsageUndefined))
+        };
+        assert_eq!(parse_key_usage(&bits.to_der()), expected);
+    }
+}
