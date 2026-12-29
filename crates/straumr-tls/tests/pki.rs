@@ -2,6 +2,9 @@
 mod dates;
 #[path = "pki/openssl_verify.rs"]
 mod openssl_verify;
+#[cfg(feature = "webpki-roots")]
+#[path = "pki/visit.rs"]
+mod visit;
 
 use openssl_verify::{Answer, Fault};
 use std::fs;
@@ -507,17 +510,10 @@ fn pki_alternate_paths_and_mutations() {
 #[test]
 #[ignore = "requires public internet"]
 fn pki_public_hosts() {
-    use std::{
-        net::TcpStream,
-        sync::{Arc, Mutex},
-        time::Duration,
-    };
-    use straumr_tls::{
-        TlsStream,
-        tls::{
-            CertificateError, CertificateReason, CertificateVerification, CertificateVerifier,
-            Connection, Error, PeerCertificates, VerifierError,
-        },
+    use std::sync::{Arc, Mutex};
+    use straumr_tls::tls::{
+        CertificateError, CertificateReason, CertificateVerification, CertificateVerifier,
+        Connection, Error, PeerCertificates, VerifierError,
     };
 
     /// Judges again what the handshake accepted, and keeps the time it was
@@ -540,44 +536,41 @@ fn pki_public_hosts() {
     let mut strangers = RootCertStore::new();
     strangers.add_der(stranger.to_der().to_vec()).unwrap();
     let expired = Some(CertificateReason::Expired);
-    for (host, name, roots, expected) in [
-        ("example.com", "example.com", mozilla(), None),
-        ("www.rust-lang.org", "www.rust-lang.org", mozilla(), None),
+    for (index, (host, override_name, roots, expected)) in [
+        ("example.com", None, mozilla(), None),
+        ("www.rust-lang.org", None, mozilla(), None),
+        ("login.microsoftonline.com", None, mozilla(), None),
+        ("github.com", None, mozilla(), None),
         (
-            "login.microsoftonline.com",
-            "login.microsoftonline.com",
-            mozilla(),
+            "global-root-g2-expired.chain-demos.digicert.com",
             None,
-        ),
-        ("github.com", "github.com", mozilla(), None),
-        (
-            "global-root-g2-expired.chain-demos.digicert.com",
-            "global-root-g2-expired.chain-demos.digicert.com",
             mozilla(),
             expired.clone(),
         ),
         (
             "digicert-tls-ecc-p384-root-g5-expired.chain-demos.digicert.com",
-            "digicert-tls-ecc-p384-root-g5-expired.chain-demos.digicert.com",
+            None,
             mozilla(),
             expired,
         ),
         // Answers a name it does not serve with its own certificate.
         (
             "github.com",
-            "github.invalid",
+            Some("github.invalid"),
             mozilla(),
             Some(CertificateReason::NameMismatch),
         ),
         (
             "github.com",
-            "github.com",
+            None,
             strangers,
             Some(CertificateReason::UnknownIssuer),
         ),
-    ] {
-        let tcp = TcpStream::connect((host, 443)).unwrap_or_else(|e| panic!("{host}: {e}"));
-        let tcp = straumr_test_support::Peer::new(tcp, Duration::from_secs(10));
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = override_name.unwrap_or(host);
         let cfg = ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
             .server_name(name)
             .build()
@@ -588,7 +581,16 @@ fn pki_public_hosts() {
             .certificate_verifier(Arc::<Again>::clone(&again))
             .build()
             .unwrap();
-        let handshake = TlsStream::new(tcp, Connection::client(&cfg).unwrap());
+        let connection = Connection::client(&cfg).unwrap();
+        let handshake = visit::Target::https(host).handshake(connection);
+        eprintln!(
+            "{}",
+            visit::report(
+                index + 1,
+                Some(host),
+                handshake.as_ref().map(|_| "verified")
+            )
+        );
         let times = again.1.lock().unwrap();
         if let Some(expected) = expected {
             let e = handshake.expect_err(host);
@@ -598,7 +600,6 @@ fn pki_public_hosts() {
                 .map(CertificateError::reason);
             assert_eq!(reason, Some(&expected), "{host} as {name}: {e:?}");
             assert!(times.is_empty(), "{host} as {name}");
-            eprintln!("{host} as {name}: {expected:?}");
             continue;
         }
         let tls = handshake.unwrap_or_else(|e| panic!("{host}: {e:?}"));
@@ -636,7 +637,6 @@ fn pki_public_hosts() {
         // of its root for one.
         let nobody = CertificatePolicy::new(RootCertStore::new());
         assert!(check(&nobody, host, time).is_err(), "{host}");
-        eprintln!("{host} {:?}", leaf.issuer().unwrap());
     }
 }
 
@@ -650,59 +650,26 @@ fn survey(
     trust: &Trust,
     configure: impl Fn(straumr_tls::tls::ClientConfigBuilder) -> straumr_tls::tls::ClientConfigBuilder,
 ) {
-    use std::{
-        io::{self, BufRead, BufReader, Write},
-        net::{TcpStream, ToSocketAddrs},
-        time::Duration,
-    };
-    use straumr_tls::{
-        TlsStream,
-        tls::{Connection, Error},
-    };
+    use std::io;
+    use straumr_tls::tls::Connection;
 
-    /// A line of SMTP after the other, up to the last one of the reply.
-    fn reply(from: &mut impl BufRead, code: &str) -> io::Result<()> {
-        loop {
-            let mut line = String::new();
-            from.read_line(&mut line)?;
-            if !line.starts_with(code) {
-                return Err(io::Error::other("unexpected SMTP reply"));
-            }
-            if line.as_bytes().get(3) == Some(&b' ') {
-                return Ok(());
-            }
-        }
-    }
-    let ask = |entry: &str| -> io::Result<String> {
-        let limit = Duration::from_secs(10);
-        let (address, smtp) = match entry.strip_suffix("/smtp") {
-            Some(address) => (address, true),
-            None => (entry, false),
-        };
-        let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
-        let mut tcp = Err(io::ErrorKind::NotFound.into());
-        for address in address.to_socket_addrs()? {
-            tcp = TcpStream::connect_timeout(&address, limit);
-            if tcp.is_ok() {
-                break;
-            }
-        }
-        let mut tcp = straumr_test_support::Peer::new(tcp?, limit);
-        if smtp {
-            // Nothing follows the last reply before TLS, so the buffer is empty.
-            let mut lines = BufReader::new(tcp.try_clone()?);
-            reply(&mut lines, "220")?;
-            tcp.write_all(b"EHLO localhost\r\n")?;
-            reply(&mut lines, "250")?;
-            tcp.write_all(b"STARTTLS\r\n")?;
-            reply(&mut lines, "220")?;
-        }
-        let config =
-            configure(ClientConfig::builder(policy.clone(), trust.clone()).server_name(host))
-                .build()
-                .map_err(io::Error::other)?;
+    let file = fs::File::open(straumr_test_support::survey_hosts()).expect("survey file");
+    let targets = visit::list(file).expect("survey input");
+    let cases = targets
+        .into_iter()
+        .enumerate()
+        .map(|(index, target)| {
+            let config = configure(
+                ClientConfig::builder(policy.clone(), trust.clone()).server_name(&target.host),
+            )
+            .build()
+            .unwrap_or_else(|_| panic!("invalid survey configuration for case {}", index + 1));
+            (target, config)
+        })
+        .collect();
+    let ask = |target: visit::Target, config: ClientConfig| -> io::Result<String> {
         let connection = Connection::client(&config).map_err(io::Error::other)?;
-        let mut tls = TlsStream::new(tcp, connection)?;
+        let mut tls = target.handshake(connection)?;
         let info = tls.connection().handshake_info().unwrap();
         let said = format!(
             "{:?} {} {} {} {:#06x}{}",
@@ -720,22 +687,13 @@ fn survey(
         drop(tls.close());
         Ok(said)
     };
-    let list = fs::read_to_string(straumr_test_support::survey_hosts()).unwrap();
-    for entry in list.lines().filter(|line| !line.is_empty()) {
-        match ask(entry) {
-            Ok(said) => eprintln!("accepted  {entry}  {said}"),
-            Err(e) => match Error::of(&e).and_then(Error::certificate) {
-                Some(refusal) => eprintln!(
-                    "refused   {entry}  {:?} at {:?}",
-                    refusal.reason(),
-                    refusal.position()
-                ),
-                None => eprintln!("failed    {entry}  {e} ({e:?})"),
-            },
-        }
-        // real-time: these are the servers of others, asked at an easy pace.
-        std::thread::sleep(Duration::from_secs(1));
-    }
+    // real-time: pace live visits separately from their deadlines.
+    visit::paced(cases, std::thread::sleep, |id, (target, config)| {
+        eprintln!(
+            "{}",
+            visit::report(id, None, ask(target, config).as_deref())
+        );
+    });
 }
 
 /// How servers fare without P-256 issuers.
@@ -756,13 +714,9 @@ fn survey_of_p256_issuers() {
 #[test]
 #[ignore = "requires public internet and a list of servers in STRAUMR_SURVEY_HOSTS"]
 fn survey_of_key_exchange() {
-    use straumr_tls::tls::NamedGroup;
     let policy = match straumr_test_support::survey_groups() {
         Some(names) => {
-            let named = names.split(',').map(NamedGroup::from_name);
-            let groups = named
-                .collect::<Option<Vec<_>>>()
-                .expect("unknown group in STRAUMR_SURVEY_GROUPS");
+            let groups = visit::groups(&names).expect("unknown group in STRAUMR_SURVEY_GROUPS");
             ClientPolicy::public().key_exchange_groups(&groups)
         }
         None => ClientPolicy::public(),
