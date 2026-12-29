@@ -826,7 +826,7 @@ impl App {
     ///
     /// let mut app = App::default();
     /// app.sync_layer(|req, next| {
-    ///     if headers::bearer(&req.head.view()) != Some("secret") {
+    ///     if headers::bearer(&req.head.view()) != Ok(Some("secret")) {
     ///         return Response::new(straumr_server::FinalStatus::UNAUTHORIZED).into();
     ///     }
     ///     next.run(req)

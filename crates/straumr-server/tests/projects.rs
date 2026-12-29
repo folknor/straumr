@@ -18,7 +18,7 @@ async fn shared_receiver_on_two_listeners() {
     app.layer(|req, next| async move {
         assert!(matches!(req.info().peer,Peer::Tcp(addr) if addr.ip().is_loopback()));
         assert_ne!(req.info().id, 0);
-        assert_eq!(headers::bearer(&req.head.view()), Some("test"));
+        assert_eq!(headers::bearer(&req.head.view()), Ok(Some("test")));
         next.run(req).await
     });
     app.route(
@@ -74,7 +74,14 @@ async fn portal_over_unix() {
             assert_eq!(fields["name"], "Portal User");
             Response::new(straumr_server::FinalStatus::NO_CONTENT).header(
                 "set-cookie",
-                headers::session("sid", "example", true, None).unwrap(),
+                headers::SessionCookie::new(
+                    "sid",
+                    headers::CookieTransport::Secure,
+                    headers::Lifetime::Session,
+                )
+                .unwrap()
+                .encode("example")
+                .unwrap(),
             )
         },
     );
@@ -83,7 +90,10 @@ async fn portal_over_unix() {
         "/assets/*path",
         BodyLimit(0),
         |req| async move {
-            assert_eq!(headers::cookie(&req.head.view(), "sid"), Some("example"));
+            assert_eq!(
+                headers::cookie(&req.head.view(), "sid"),
+                Ok(Some("example"))
+            );
             assert_eq!(req.param("path").map(RawPath::as_str), Some("index.html"));
             files::Embedded::new(
                 "text/html",

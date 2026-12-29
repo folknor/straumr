@@ -36,8 +36,17 @@ fn token(values: &[&[u8]]) -> Option<Vec<u8>> {
 fn basic(data: &[u8], marks: &mut Marks) {
     if let Some(values) = fields::lines(data) {
         let (basic, bearer) = fields::request("Authorization", &values, |head| {
-            let bearer = headers::bearer(head).map(|token| token.as_bytes().to_vec());
-            (headers::basic(head), bearer)
+            let bearer = headers::bearer(head)
+                .ok()
+                .flatten()
+                .map(|token| token.as_bytes().to_vec());
+            (
+                headers::basic(head)
+                    .ok()
+                    .flatten()
+                    .map(|login| (login.user, login.password)),
+                bearer,
+            )
         });
         assert_eq!(basic, pair(&values));
         assert_eq!(bearer, token(&values));
@@ -55,7 +64,13 @@ fn basic(data: &[u8], marks: &mut Marks) {
     {
         let value = format!("Basic {}", STANDARD.encode(login));
         let read = fields::request("Authorization", &[value.as_bytes()], headers::basic);
-        assert_eq!(read, Some((user.to_owned(), password.to_owned())));
+        assert_eq!(
+            read.unwrap(),
+            Some(headers::Basic {
+                user: user.to_owned(),
+                password: password.to_owned()
+            })
+        );
         marks.reached("written");
     }
 }

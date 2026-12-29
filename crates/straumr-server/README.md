@@ -84,7 +84,7 @@ fn main() -> io::Result<()> {
     app.permissive_cors();
     app.sync_layer(|req, next| {
         if req.head.view().method_str() == "PUT"
-            && headers::bearer(&req.head.view()) != Some("secret")
+            && headers::bearer(&req.head.view()) != Ok(Some("secret"))
         {
             return Response::new(straumr_server::FinalStatus::UNAUTHORIZED).into();
         }
@@ -190,7 +190,7 @@ struct Tenant(String);
 fn orders() -> Routes {
     let mut routes = Routes::default();
     routes.sync_layer(|mut req, next| {
-        let tenant = headers::bearer(&req.head.view()).map(|t| Tenant(t.to_owned()));
+        let tenant = headers::bearer(&req.head.view()).ok().flatten().map(|t| Tenant(t.to_owned()));
         let Some(tenant) = tenant else {
             return Response::new(FinalStatus::UNAUTHORIZED).into();
         };

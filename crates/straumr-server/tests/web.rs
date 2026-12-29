@@ -255,31 +255,44 @@ fn forwarding_spoofs() {
 #[test]
 fn session_auth_events() {
     let h = head("Cookie: a=b; sid=123\r\nAuthorization: Bearer abc==\r\n");
-    assert_eq!(bearer(&h.view()), Some("abc=="));
-    assert_eq!(cookie(&h.view(), "sid"), Some("123"));
+    use field::FieldError;
+    assert_eq!(bearer(&h.view()), Ok(Some("abc==")));
+    assert_eq!(cookie(&h.view(), "sid"), Ok(Some("123")));
+    assert_eq!(cookie(&h.view(), "absent"), Ok(None));
+    assert_eq!(bearer(&head("").view()), Ok(None));
+    assert_eq!(basic(&h.view()), Err(FieldError::Unsupported));
     let bad = head(
         "Cookie: sid=a\r\nCookie: sid=b\r\nAuthorization: Bearer abc\r\nAuthorization: Basic Zm9vOmJhcg==\r\n",
     );
-    assert!(
-        cookie(&bad.view(), "sid").is_none()
-            && basic(&bad.view()).is_none()
-            && bearer(&bad.view()).is_none()
-    );
+    assert_eq!(cookie(&bad.view(), "sid"), Err(FieldError::Duplicate));
+    assert_eq!(basic(&bad.view()), Err(FieldError::Duplicate));
+    assert_eq!(bearer(&bad.view()), Err(FieldError::Duplicate));
+    let login = basic(&head("Authorization: Basic Zm9vOmJhcg==\r\n").view())
+        .unwrap()
+        .unwrap();
+    assert_eq!(login.user, "foo");
+    assert_eq!(login.password, "bar");
+    assert_eq!(format!("{login:?}"), "Basic { .. }");
     assert_eq!(
-        basic(&head("Authorization: Basic Zm9vOmJhcg==\r\n").view()).unwrap(),
-        ("foo".into(), "bar".into())
+        basic(&head("Authorization: Basic garbage\r\n").view()),
+        Err(FieldError::Malformed)
     );
-    assert!(basic(&head("Authorization: Basic garbage\r\n").view()).is_none());
-    assert!(
-        session("__Host-a", "1", false, None).is_err()
-            && session("__secure-a", "1", false, None).is_err()
-            && session("a", "x;bad", true, None).is_err()
-    );
-    assert!(
-        session("sid", "a", true, Some(0))
-            .unwrap()
-            .contains("Secure; Max-Age=0")
-    );
+    for name in ["__Host-a", "__secure-a"] {
+        assert!(matches!(
+            SessionCookie::new(name, CookieTransport::Plain, Lifetime::Session),
+            Err(CookieError::SecureRequired)
+        ));
+    }
+    assert!(matches!(
+        SessionCookie::new("bad name", CookieTransport::Plain, Lifetime::Session),
+        Err(CookieError::InvalidName)
+    ));
+    let policy = SessionCookie::new("sid", CookieTransport::Secure, Lifetime::Delete).unwrap();
+    let error = policy.encode("x;sentinel").unwrap_err();
+    assert_eq!(error, CookieError::InvalidValue);
+    let error = std::io::Error::from(error);
+    assert!(!format!("{error} {error:?}").contains("sentinel"));
+    assert!(policy.encode("a").unwrap().contains("Secure; Max-Age=0"));
     assert_eq!(
         sse::Event::new("a\r\nb\rc")
             .id("7")
@@ -874,4 +887,32 @@ fn web_contract_conditional_fields_are_one_list() {
         evaluate("If-Match: \"old\",,\r\nIf-Match: \"v,1\"\r\n"),
         Plan::Full
     );
+}
+
+#[test]
+fn malformed_preflight_keeps_the_field_problem() {
+    let mut app = App::default();
+    app.permissive_cors();
+    for (method, problem) in [
+        (b"X Y".as_slice(), field::FieldError::Malformed),
+        (b"\xff", field::FieldError::NonText),
+    ] {
+        let request = Request::build(straumr_server::Method::OPTIONS, "/")
+            .header("host", "a")
+            .header("origin", "https://a")
+            .header("access-control-request-method", method)
+            .body("")
+            .unwrap();
+        let reply = app.call_blocking(request);
+        assert_eq!(reply.response().status(), 400);
+        assert_eq!(
+            reply
+                .error()
+                .unwrap()
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<field::FieldError>(),
+            Some(&problem)
+        );
+    }
 }

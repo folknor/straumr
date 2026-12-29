@@ -21,7 +21,7 @@ use std::{
 ///     Ok::<_, NoValue>(Response::text(FinalStatus::OK, &user.0))
 /// })
 /// .layer(|mut req, next| async move {
-///     let user = headers::bearer(&req.head.view()).map(|token| User(token.to_owned()));
+///     let user = headers::bearer(&req.head.view()).ok().flatten().map(|token| User(token.to_owned()));
 ///     let Some(user) = user else {
 ///         return Response::new(FinalStatus::UNAUTHORIZED).into();
 ///     };

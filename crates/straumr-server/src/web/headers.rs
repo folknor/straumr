@@ -4,46 +4,61 @@ use std::io;
 use straumr_base::base64;
 use straumr_http_core::grammar::is_token;
 
-pub(super) fn invalid() -> io::Error {
-    io::ErrorKind::InvalidData.into()
-}
-pub(super) fn unique<'a>(h: &RequestHead<'a>, name: &str) -> io::Result<Option<&'a str>> {
-    let mut it = h.header_all(name);
-    let value = it
-        .next()
-        .map(std::str::from_utf8)
-        .transpose()
-        .map_err(|_| invalid())?;
-    if it.next().is_some() {
-        return Err(invalid());
+use super::field::{FieldError, unique};
+use FieldError::{Duplicate, Malformed, Unsupported};
+
+fn credential<'a>(h: &RequestHead<'a>, scheme: &str) -> Result<Option<&'a str>, FieldError> {
+    let Some(value) = unique(h, "authorization")? else {
+        return Ok(None);
+    };
+    let (s, v) = value.split_once(' ').ok_or(Malformed)?;
+    if !is_token(s.as_bytes()) {
+        return Err(Malformed);
     }
-    Ok(value)
-}
-fn credential<'a>(h: &RequestHead<'a>, scheme: &str) -> Option<&'a str> {
-    let (s, v) = unique(h, "authorization").ok()??.split_once(' ')?;
+    if !s.eq_ignore_ascii_case(scheme) {
+        return Err(Unsupported);
+    }
     let token = v.trim_start_matches(' ');
     let data = token.trim_end_matches('=');
-    (s.eq_ignore_ascii_case(scheme)
-        && !data.is_empty()
-        && data
+    if data.is_empty()
+        || !data
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b)))
-    .then_some(token)
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
+    {
+        return Err(Malformed);
+    }
+    Ok(Some(token))
 }
-pub fn bearer<'a>(h: &RequestHead<'a>) -> Option<&'a str> {
+pub fn bearer<'a>(h: &RequestHead<'a>) -> Result<Option<&'a str>, FieldError> {
     credential(h, "bearer")
 }
-pub fn basic(h: &RequestHead<'_>) -> Option<(String, String)> {
-    let token = credential(h, "basic")?;
-    // Not wiped: the head has the same login in Base64, and is not wiped either.
-    let mut decoded = Vec::with_capacity(token.len().div_ceil(4) * 3);
-    base64::decode(token.bytes(), |byte| decoded.push(byte)).ok()?;
-    let decoded = String::from_utf8(decoded).ok()?;
-    if decoded.chars().any(char::is_control) {
-        return None;
+
+#[derive(PartialEq, Eq)]
+pub struct Basic {
+    pub user: String,
+    pub password: String,
+}
+impl std::fmt::Debug for Basic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Basic").finish_non_exhaustive()
     }
-    let (u, p) = decoded.split_once(':')?;
-    Some((u.into(), p.into()))
+}
+pub fn basic(h: &RequestHead<'_>) -> Result<Option<Basic>, FieldError> {
+    let Some(token) = credential(h, "basic")? else {
+        return Ok(None);
+    };
+    // The head also retains the login in Base64.
+    let mut decoded = Vec::with_capacity(token.len().div_ceil(4) * 3);
+    base64::decode(token.bytes(), |byte| decoded.push(byte)).map_err(|_| Malformed)?;
+    let decoded = String::from_utf8(decoded).map_err(|_| Malformed)?;
+    if decoded.chars().any(char::is_control) {
+        return Err(Malformed);
+    }
+    let (user, password) = decoded.split_once(':').ok_or(Malformed)?;
+    Ok(Some(Basic {
+        user: user.into(),
+        password: password.into(),
+    }))
 }
 fn cookie_value(s: &str) -> bool {
     s.bytes()
@@ -73,34 +88,95 @@ pub fn cookies<'a>(h: &RequestHead<'a>) -> impl Iterator<Item = (&'a str, &'a st
 
 /// Return the unique valid occurrence of a cookie, failing closed if any
 /// other occurrence of that name has an equals sign, even if malformed.
-pub fn cookie<'a>(h: &RequestHead<'a>, key: &str) -> Option<&'a str> {
+pub fn cookie<'a>(h: &RequestHead<'a>, key: &str) -> Result<Option<&'a str>, FieldError> {
     let mut matches = cookie_pairs(h).filter(|&(name, _)| name == key);
-    let (_, value) = matches.next()?;
-    let value = value?;
-    matches.next().is_none().then_some(value)
-}
-/// Host-only HttpOnly session cookie. Use secure on HTTPS, including behind a proxy.
-/// Names beginning with `__Host-`, `__Secure-` or `__Http-` require secure.
-pub fn session(name: &str, value: &str, secure: bool, max_age: Option<u64>) -> io::Result<String> {
-    // Browsers know these prefixes in any case, and drop the cookie.
-    let prefixed = |prefix: &str| {
-        name.get(..prefix.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    let Some((_, value)) = matches.next() else {
+        return Ok(None);
     };
-    if !is_token(name.as_bytes())
-        || !cookie_value(value)
-        || (!secure && (prefixed("__Host-") || prefixed("__Secure-") || prefixed("__Http-")))
-    {
-        return Err(invalid());
+    if matches.next().is_some() {
+        return Err(Duplicate);
     }
-    let mut s = format!("{name}={value}; Path=/; HttpOnly; SameSite=Lax");
-    if secure {
-        s.push_str("; Secure");
+    value.map(Some).ok_or(Malformed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CookieError {
+    InvalidName,
+    InvalidValue,
+    SecureRequired,
+}
+impl std::fmt::Display for CookieError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidName => "cookie name must be a token",
+            Self::InvalidValue => "cookie value contains a forbidden byte",
+            Self::SecureRequired => "cookie prefix requires secure transport",
+        })
     }
-    if let Some(age) = max_age {
-        s.push_str(&format!("; Max-Age={age}"));
+}
+impl std::error::Error for CookieError {}
+impl From<CookieError> for io::Error {
+    fn from(error: CookieError) -> Self {
+        Self::new(io::ErrorKind::InvalidData, error)
     }
-    Ok(s)
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CookieTransport {
+    Secure,
+    Plain,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lifetime {
+    Session,
+    Delete,
+    Seconds(std::num::NonZeroU64),
+}
+
+/// Host-only HttpOnly session cookie policy. Use secure on HTTPS, including behind a proxy.
+pub struct SessionCookie<'a> {
+    name: &'a str,
+    transport: CookieTransport,
+    lifetime: Lifetime,
+}
+impl<'a> SessionCookie<'a> {
+    pub fn new(
+        name: &'a str,
+        transport: CookieTransport,
+        lifetime: Lifetime,
+    ) -> Result<Self, CookieError> {
+        if !is_token(name.as_bytes()) {
+            return Err(CookieError::InvalidName);
+        }
+        let prefixed = |prefix: &str| {
+            name.get(..prefix.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+        };
+        if transport == CookieTransport::Plain
+            && (prefixed("__Host-") || prefixed("__Secure-") || prefixed("__Http-"))
+        {
+            return Err(CookieError::SecureRequired);
+        }
+        Ok(Self {
+            name,
+            transport,
+            lifetime,
+        })
+    }
+    pub fn encode(&self, value: &str) -> Result<String, CookieError> {
+        if !cookie_value(value) {
+            return Err(CookieError::InvalidValue);
+        }
+        let mut s = format!("{}={value}; Path=/; HttpOnly; SameSite=Lax", self.name);
+        if self.transport == CookieTransport::Secure {
+            s.push_str("; Secure");
+        }
+        match self.lifetime {
+            Lifetime::Session => {}
+            Lifetime::Delete => s.push_str("; Max-Age=0"),
+            Lifetime::Seconds(age) => s.push_str(&format!("; Max-Age={age}")),
+        }
+        Ok(s)
+    }
 }
 
 #[cfg(test)]
@@ -111,12 +187,20 @@ mod tests {
     #[test]
     fn http_prefixed_session_cookies_require_secure() {
         for name in ["__Http-id", "__hTtP-id", "__Host-Http-id"] {
-            assert!(session(name, "v", false, None).is_err());
-            let cookie = session(name, "v", true, None).unwrap();
+            assert!(matches!(
+                SessionCookie::new(name, CookieTransport::Plain, Lifetime::Session),
+                Err(CookieError::SecureRequired)
+            ));
+            let cookie = SessionCookie::new(name, CookieTransport::Secure, Lifetime::Session)
+                .unwrap()
+                .encode("v")
+                .unwrap();
             assert!(cookie.contains("; HttpOnly"));
             assert!(cookie.contains("; Secure"));
         }
-        assert!(session("__HttpOnly-id", "v", false, None).is_ok());
+        assert!(
+            SessionCookie::new("__HttpOnly-id", CookieTransport::Plain, Lifetime::Session).is_ok()
+        );
     }
 
     #[test]
@@ -130,7 +214,12 @@ mod tests {
             };
             basic(&head)
         };
-        let pair = |user: &str, password: &str| Some((user.into(), password.into()));
+        let pair = |user: &str, password: &str| {
+            Ok(Some(Basic {
+                user: user.into(),
+                password: password.into(),
+            }))
+        };
         assert_eq!(basic_of("Basic dTpw"), pair("u", "p"));
         assert_eq!(basic_of("bASIC  dTpwOng="), pair("u", "p:x"));
         assert_eq!(basic_of("Basic Og=="), pair("", ""));
@@ -147,7 +236,7 @@ mod tests {
             "Basic /zr/",
             "Bearer dTpw",
         ] {
-            assert_eq!(basic_of(refused), None, "{refused}");
+            assert!(basic_of(refused).is_err(), "{refused}");
         }
     }
 
@@ -172,10 +261,10 @@ mod tests {
                 ("duplicate", "second"),
             ]
         );
-        assert_eq!(cookie(&head, "good"), Some("a=b"));
-        assert_eq!(cookie(&head, "empty"), Some(""));
+        assert_eq!(cookie(&head, "good"), Ok(Some("a=b")));
+        assert_eq!(cookie(&head, "empty"), Ok(Some("")));
         for name in ["bad name", "spaced", "quoted", "opaque", "duplicate"] {
-            assert_eq!(cookie(&head, name), None);
+            assert!(cookie(&head, name).is_err());
         }
     }
 }

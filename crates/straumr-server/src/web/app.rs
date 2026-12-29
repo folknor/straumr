@@ -341,7 +341,7 @@ impl App {
                 && let Some(reply) = cors::preflight(&head)
             {
                 let failure = upload.answer();
-                return match Reply::from(reply).settled(upload, failure) {
+                return match reply.settled(upload, failure) {
                     Ok(reply) => reply,
                     Err(task) => task.await,
                 };

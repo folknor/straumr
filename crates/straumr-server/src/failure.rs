@@ -1043,6 +1043,10 @@ ours! {
         #[cfg(feature = "web")]
         crate::web::sse::InvalidField,
         #[cfg(feature = "web")]
+        crate::web::field::FieldError,
+        #[cfg(feature = "web")]
+        crate::web::headers::CookieError,
+        #[cfg(feature = "web")]
         crate::web::RewriteError,
         #[cfg(feature = "compression")]
         crate::web::ZstdStalled,

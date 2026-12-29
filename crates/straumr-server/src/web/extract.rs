@@ -49,7 +49,7 @@
 //! let mut app = App::default();
 //! app.route(Method::PUT, "/goods/:id", BodyLimit(1 << 16), typed(&shop, rename))
 //!     .layer(|mut req, next| async move {
-//!         let user = headers::bearer(&req.head.view()).unwrap_or("nobody").to_owned();
+//!         let user = headers::bearer(&req.head.view()).ok().flatten().unwrap_or("nobody").to_owned();
 //!         req.values.insert(Claims { user });
 //!         next.run(req).await
 //!     });

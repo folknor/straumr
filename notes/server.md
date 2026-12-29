@@ -366,21 +366,9 @@ Move Reader, Streamed, Home, Work, filter adapters and the shared length checks 
 
 # Extractors, forms and events
 
-## SRV-060 - An absent field and a broken one read alike
+## SRV-060 - Content declarations lose the field problem
 
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Malformed input and absence collapse early.** `headers.rs::credential`, `basic` and `cookie` return None for absence and several distinct invalid or duplicate cases. `unique` itself loses duplicate versus non-text. `media::declared` flattens those into unsupported type and `cors::preflight` converts all validation errors directly to a bare 400. That early response bypasses application layers and has no reply error. Keep the public refusal policy but carry typed, value-free distinctions to callers that need them. Use Result of an optional parsed value and a classified error, with tests for missing, duplicate, malformed and unsupported fields. A routine 400 need not produce a log per request.
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`headers::unique` collapses repeated fields and invalid text into InvalidData. `credential` and `cookie` erase still more into absence. Provide a typed singleton result for callers that need the distinction, with explicit projections for ignored conditions and rejected declarations. Return named, redacted Basic credentials in place of `(String, String)`. `session` takes two strings, a bool and optional seconds. Use checked cookie name/value, transport policy and a lifetime that distinguishes session, deletion and positive seconds. Preserve `cookie_pairs` as the common parser and the intentional difference between enumeration and unique lookup.
-
-## SRV-061 - Cookie errors do not name the field
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Validation errors have no subject.** `headers::session` returns bare InvalidData for an invalid name, invalid value and a required secure flag. Use small errors naming the field and rule, preserving only safe numeric context, register them with `failure::ours!` where appropriate and test Display, Debug and conversion with sentinel input. A typed constructor can also validate a fixed cookie policy at startup.
+`web/media.rs::declared` reduces missing, malformed, duplicate, non-text and unsupported declarations to the requested format. Preserve the typed reason behind the 415. Authorization, cookies, singleton access and preflight now retain these distinctions.
 
 ## SRV-062 - A broken multipart form does not say where or by which limit
 

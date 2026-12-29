@@ -1,5 +1,5 @@
 //! What a request says its body is.
-use super::{headers::unique, is_coded};
+use super::{field::unique, is_coded};
 use crate::{BodyError, Format, RequestHead};
 use straumr_http_core::grammar::is_token;
 

@@ -1,6 +1,6 @@
 //! Preconditions and single byte ranges for an existing representation.
 
-use super::headers::unique;
+use super::field::unique;
 use crate::{Method, RequestHead};
 use std::time::SystemTime;
 use straumr_http_core::{EntityTag, HttpDate};

@@ -370,7 +370,7 @@ impl AsyncRead for Closing {
 ///
 /// fn authorized(req: &Request) -> Result<(), Reply> {
 ///     match headers::bearer(&req.head.view()) {
-///         Some("secret") => Ok(()),
+///         Ok(Some("secret")) => Ok(()),
 ///         _ => Err(Reply::from(FinalStatus::UNAUTHORIZED).header("www-authenticate", "Bearer")),
 ///     }
 /// }
@@ -540,7 +540,7 @@ impl Reply {
     pub(super) fn some_trouble(&mut self) -> Option<&mut Trouble> {
         self.beside.as_mut().map(|beside| &mut beside.trouble)
     }
-    fn failed(response: Response, error: io::Error) -> Self {
+    pub(super) fn failed(response: Response, error: io::Error) -> Self {
         let mut reply = Self::from(response);
         reply.trouble().error = Some(error);
         reply
