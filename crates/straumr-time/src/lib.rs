@@ -48,8 +48,8 @@ pub use timer::{Timer, TimerWait};
 #[cfg(all(unix, feature = "socket", feature = "tokio"))]
 pub use unix::UnixStream;
 pub use waits::{
-    Bound, BoundedIo, Exchanged, Operation, Step, TransportWaits, Until, Watch, Way, exchange,
-    is_recalled, recalled, without_waiting,
+    Bound, BoundedIo, Cut, Exchanged, Operation, Opportunity, Step, TransportWaits, Until, Watch,
+    Way, exchange, is_recalled, recalled, without_waiting,
 };
 
 /// The longest step in waiting for a deadline. Some timers refuse or overflow

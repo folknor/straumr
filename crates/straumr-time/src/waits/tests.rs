@@ -376,17 +376,21 @@ fn a_bound_on_the_same_clock_keeps_its_end() {
         (system, Arc::clone(crate::SystemClock::shared())),
     ] {
         let mut read = Operation::default();
-        let until = read.within(Some(bounded(end, &driver, true, false)), || {
-            waits.until(Way::Read, Deadline::NEVER, &transport)
-        });
+        let until = read
+            .within(Some(bounded(end, &driver, true, false)), || {
+                waits.until(Way::Read, Deadline::NEVER, &transport)
+            })
+            .unwrap();
         assert_eq!(until.end(), Deadline::at(end));
         assert!(until.bounded());
     }
     // One that has passed was before a timeout that begins now.
     let (_, clock) = hand(start + PACE);
-    let error = Operation::default().within(Some(bounded(start, &clock, true, false)), || {
-        waits.until(Way::Read, Deadline::at(start + PACE), &clock)
-    });
+    let error = Operation::default()
+        .within(Some(bounded(start, &clock, true, false)), || {
+            waits.until(Way::Read, Deadline::at(start + PACE), &clock)
+        })
+        .unwrap();
     assert!(error.bounded());
 }
 
@@ -401,10 +405,12 @@ fn a_bound_on_another_clock_never_ends_early() {
         *time.lock().unwrap() += PACE;
         start
     });
-    let until = Operation::default().within(
-        Some(bounded(start + PACE * 4 / 5, &driver, HARD, false)),
-        || waits.until(Way::Write, Deadline::at(start + PACE * 3 / 2), &transport),
-    );
+    let until = Operation::default()
+        .within(
+            Some(bounded(start + PACE * 4 / 5, &driver, HARD, false)),
+            || waits.until(Way::Write, Deadline::at(start + PACE * 3 / 2), &transport),
+        )
+        .unwrap();
     assert!(!until.bounded(), "the own timeout is first");
     assert_eq!(until.end(), Deadline::at(start + PACE * 3 / 2));
     assert_eq!(until.bar(), Deadline::at(start + PACE * 9 / 5));
@@ -420,9 +426,11 @@ fn a_bound_across_the_full_clock_range_keeps_its_mark_and_end() {
         let driver = asked(move || first);
         let transport = asked(move || first);
         let bound = bounded(end, &driver, HARD, false);
-        let until = Operation::default().within(Some(bound), || {
-            waits.until(Way::Write, Deadline::NEVER, &transport)
-        });
+        let until = Operation::default()
+            .within(Some(bound), || {
+                waits.until(Way::Write, Deadline::NEVER, &transport)
+            })
+            .unwrap();
         assert!(until.bounded());
         assert_eq!([until.end(), until.bar()], [last; 2]);
     }
@@ -443,18 +451,21 @@ fn the_first_hard_bound_bars_writes_whatever_ends_the_wait() {
         (Deadline::NEVER, (20, true), (15, HARD), 15, true),
     ] {
         let (mut around, mut within) = (Operation::default(), Operation::default());
-        let (until, error) =
-            around.within(Some(bounded(at(outer.0), &clock, outer.1, false)), || {
+        let (until, error) = around
+            .within(Some(bounded(at(outer.0), &clock, outer.1, false)), || {
                 let inner = bounded(at(inner.0), &clock, inner.1, false);
-                within.within(Some(inner), || {
-                    let until = until(own);
-                    (until, waits.no_room_by(&until))
-                })
-            });
+                within
+                    .within(Some(inner), || {
+                        let until = until(own);
+                        (until.clone(), waits.no_room_by(&until))
+                    })
+                    .unwrap()
+            })
+            .unwrap();
         assert_eq!(until.end(), Deadline::at(at(end)));
         assert_eq!(until.bar(), Deadline::at(at(15)));
-        assert_eq!(within.cut(&error), cut);
-        assert!(!around.cut(&error));
+        assert_eq!(within.resume(&error), cut);
+        assert!(!around.resume(&error));
     }
 }
 
@@ -472,10 +483,14 @@ fn a_deadline_that_a_call_was_given_holds_in_every_bound() {
     let given = |end: u32| waits.until_given(Way::Write, Deadline::at(at(end)), &clock);
     let soft = || bounded(at(30), &clock, true, true);
     for bound in [&never as &dyn Fn() -> Bound, &soft] {
-        let until = Operation::default().within(Some(bound()), || given(10));
+        let until = Operation::default()
+            .within(Some(bound()), || given(10))
+            .unwrap();
         assert_eq!([until.end(), until.bar()], [Deadline::at(at(10)); 2]);
         assert!(!until.bounded());
-        let until = Operation::default().within(Some(bound()), || set(10));
+        let until = Operation::default()
+            .within(Some(bound()), || set(10))
+            .unwrap();
         assert_eq!([until.end(), until.bar()], [bound().end, Deadline::NEVER]);
     }
 
@@ -483,23 +498,29 @@ fn a_deadline_that_a_call_was_given_holds_in_every_bound() {
     for (first, second, holds) in [(20, 40, 20), (40, 20, 20)] {
         let mut write = Operation::default();
         for (given_end, bound) in [(first, 10), (second, 15)] {
-            let error = write.within(Some(bounded(at(bound), &clock, true, false)), || {
-                waits.no_room_by(&given(given_end))
-            });
-            assert!(write.cut(&error));
+            let error = write
+                .within(Some(bounded(at(bound), &clock, true, false)), || {
+                    waits.no_room_by(&given(given_end))
+                })
+                .unwrap();
+            assert!(write.resume(&error));
         }
-        let until = write.within(Some(bounded(at(30), &clock, true, true)), || given(50));
+        let until = write
+            .within(Some(bounded(at(30), &clock, true, true)), || given(50))
+            .unwrap();
         assert_eq!([until.end(), until.bar()], [Deadline::at(at(holds)); 2]);
         assert!(!until.bounded());
     }
 
     // The two kinds do not take each other's place.
     let mut write = Operation::default();
-    let error = write.within(Some(bounded(at(5), &clock, true, false)), || {
-        waits.no_room_by(&given(20))
-    });
-    assert!(write.cut(&error));
-    let until = write.within(None, || set(10));
+    let error = write
+        .within(Some(bounded(at(5), &clock, true, false)), || {
+            waits.no_room_by(&given(20))
+        })
+        .unwrap();
+    assert!(write.resume(&error));
+    let until = write.within(None, || set(10)).unwrap();
     assert_eq!(until.end(), Deadline::at(at(10)));
     assert_eq!(until.bar(), Deadline::at(at(20)));
 }
@@ -518,20 +539,24 @@ fn a_read_that_is_cut_keeps_its_own_end() {
     for _ in 0..2 {
         let begun = timed.now.get();
         for passed in [2, 4] {
-            let error = read.within(Some(bound(PACE * 2)), || timed.read());
+            let error = read.within(Some(bound(PACE * 2)), || timed.read()).unwrap();
             assert_eq!(error.kind(), ErrorKind::WouldBlock);
-            assert!(read.cut(&error));
+            assert!(read.resume(&error));
             assert_eq!(timed.now.get() - begun, PACE * passed);
         }
         // Also if there is no bound any more.
-        let error = read.within(None, || timed.read());
-        assert!(!read.cut(&error));
+        let error = read.within(None, || timed.read()).unwrap();
+        assert!(!read.resume(&error));
         assert_eq!(timed.now.get(), begun + PACE * 5);
     }
     // An error of an earlier use is not this one's.
-    let old = read.within(Some(bound(Duration::ZERO)), || timed.read());
-    let new = read.within(Some(bound(Duration::ZERO)), || timed.read());
-    assert!(!read.cut(&old) && read.cut(&new));
+    let old = read
+        .within(Some(bound(Duration::ZERO)), || timed.read())
+        .unwrap();
+    let new = read
+        .within(Some(bound(Duration::ZERO)), || timed.read())
+        .unwrap();
+    assert!(!read.resume(&old) && read.resume(&new));
 }
 
 #[test]
@@ -545,20 +570,22 @@ fn a_bound_can_leave_the_own_timeout_out() {
     let mut read = Operation::default();
     let mut alone = bound(PACE);
     alone.alone = true;
-    let error = read.within(Some(alone), || timed.read());
-    assert!(read.cut(&error));
+    let error = read.within(Some(alone), || timed.read()).unwrap();
+    assert!(read.resume(&error));
     assert!(timed.now.get() > begun);
     // Not that of a driver around it.
     let mut outer = Operation::default();
     let begun = timed.now.get();
-    let error = outer.within(Some(bound(Duration::ZERO)), || {
-        let mut alone = bound(PACE);
-        alone.alone = true;
-        let error = read.within(Some(alone), || timed.read());
-        assert!(!read.cut(&error));
-        error
-    });
-    assert!(outer.cut(&error));
+    let error = outer
+        .within(Some(bound(Duration::ZERO)), || {
+            let mut alone = bound(PACE);
+            alone.alone = true;
+            let error = read.within(Some(alone), || timed.read()).unwrap();
+            assert!(!read.resume(&error));
+            error
+        })
+        .unwrap();
+    assert!(outer.resume(&error));
     assert_eq!(timed.now.get(), begun);
 }
 
@@ -583,31 +610,39 @@ fn a_bound_without_an_end_has_no_mark() {
     let until = || waits.until(Way::Read, own, &asked(move || start));
     let (mut outer, mut inner) = (Operation::default(), Operation::default());
 
-    let alone = inner.within(Some(never(true)), until);
+    let alone = inner.within(Some(never(true)), until).unwrap();
     assert_eq!(alone.end(), Deadline::NEVER);
     assert!(!alone.bounded() && alone.bar() == Deadline::NEVER);
-    let ordinary = inner.within(Some(never(false)), until);
+    let ordinary = inner.within(Some(never(false)), until).unwrap();
     assert_eq!(ordinary.end(), own);
     assert!(!ordinary.bounded());
 
     // One that ends counts, though the transport would have ended before it.
-    let (around, error) = outer.within(Some(finite(9)), || {
-        inner.within(Some(never(true)), || {
-            let until = until();
-            (until, waits.nothing_by(&until))
+    let (around, error) = outer
+        .within(Some(finite(9)), || {
+            inner
+                .within(Some(never(true)), || {
+                    let until = until();
+                    (until.clone(), waits.nothing_by(&until))
+                })
+                .unwrap()
         })
-    });
+        .unwrap();
     assert!(around.bounded() && around.end() > own);
-    assert!(outer.cut(&error) && !inner.cut(&error));
+    assert!(outer.resume(&error) && !inner.resume(&error));
     let (mut outer, mut inner) = (Operation::default(), Operation::default());
-    let (inside, error) = outer.within(Some(never(true)), || {
-        inner.within(Some(finite(9)), || {
-            let until = until();
-            (until, waits.nothing_by(&until))
+    let (inside, error) = outer
+        .within(Some(never(true)), || {
+            inner
+                .within(Some(finite(9)), || {
+                    let until = until();
+                    (until.clone(), waits.nothing_by(&until))
+                })
+                .unwrap()
         })
-    });
+        .unwrap();
     assert!(inside.bounded() && inside.end() > own);
-    assert!(!outer.cut(&error) && inner.cut(&error));
+    assert!(!outer.resume(&error) && inner.resume(&error));
 }
 
 /// The driver of the inner one has a later end than the outer one's, and hears of a
@@ -620,12 +655,16 @@ fn the_bound_that_ends_first_is_told() {
         own: PACE * 9,
     };
     let (mut outer, mut inner) = (Operation::default(), Operation::default());
-    let error = outer.within(Some(bound(PACE)), || {
-        let error = inner.within(Some(bound(PACE * 5)), || timed.read());
-        assert!(!inner.cut(&error));
-        error
-    });
-    assert!(outer.cut(&error));
+    let error = outer
+        .within(Some(bound(PACE)), || {
+            let error = inner
+                .within(Some(bound(PACE * 5)), || timed.read())
+                .unwrap();
+            assert!(!inner.resume(&error));
+            error
+        })
+        .unwrap();
+    assert!(outer.resume(&error));
 }
 
 /// TLS finds no room in time, and looks for input because of that. What that read
@@ -636,22 +675,26 @@ fn a_read_for_want_of_room_has_the_mark_of_the_write() {
     let mut write = Operation::default();
     let clock = asked(move || start);
     let read = |waits: &TransportWaits| waits.until(Way::Read, Deadline::NEVER, &clock);
-    let error = write.within(Some(bound(Duration::ZERO)), || {
-        let until = waits.until(Way::Write, Deadline::NEVER, &clock);
-        let no_room = waits.no_room_by(&until);
-        without_waiting(&no_room, || waits.nothing_by(&read(&waits))).unwrap()
-    });
-    assert!(write.cut(&error));
+    let error = write
+        .within(Some(bound(Duration::ZERO)), || {
+            let until = waits.until(Way::Write, Deadline::NEVER, &clock);
+            let no_room = waits.no_room_by(&until);
+            without_waiting(&no_room, || waits.nothing_by(&read(&waits))).unwrap()
+        })
+        .unwrap();
+    assert!(write.resume(&error));
     // A write that ran into its own timeout leaves none.
     let mut write = Operation::default();
-    let error = write.within(Some(bound(PACE * 9)), || {
-        let until = waits.until(Way::Write, Deadline::at(start), &clock);
-        without_waiting(&waits.no_room_by(&until), || {
-            waits.nothing_by(&read(&waits))
+    let error = write
+        .within(Some(bound(PACE * 9)), || {
+            let until = waits.until(Way::Write, Deadline::at(start), &clock);
+            without_waiting(&waits.no_room_by(&until), || {
+                waits.nothing_by(&read(&waits))
+            })
+            .unwrap()
         })
-        .unwrap()
-    });
-    assert!(!write.cut(&error));
+        .unwrap();
+    assert!(!write.resume(&error));
 }
 
 /// The last step need not get as far as the transport.
@@ -663,23 +706,25 @@ fn an_exchange_tells_which_end_it_was() {
         let mut read = Operation::default();
         let seconds = Rc::clone(&fake.seconds);
         let bound = bound(Duration::from_secs(2));
-        let ended = read.within(Some(bound), || {
-            exchange(&waits.no_room(), |last| {
-                if !last {
-                    let now = start + Duration::from_secs(1) * seconds.get();
-                    let until = waits.until(Way::Read, at(start, own), &asked(move || now));
-                    waits.no_input(&until, || {
-                        Box::new(FakeWatch(start, Rc::clone(&fake.seconds), None))
-                    });
-                    drop(waits.nothing_by(&until));
-                }
-                Step::<()>::Blocked
+        let ended = read
+            .within(Some(bound), || {
+                exchange(&waits.no_room(), |last| {
+                    if !last {
+                        let now = start + Duration::from_secs(1) * seconds.get();
+                        let until = waits.until(Way::Read, at(start, own), &asked(move || now));
+                        waits.no_input(&until, || {
+                            Box::new(FakeWatch(start, Rc::clone(&fake.seconds), None))
+                        });
+                        drop(waits.nothing_by(&until));
+                    }
+                    Step::<()>::Blocked
+                })
             })
-        });
+            .unwrap();
         let Exchanged::NotNow(error) = ended else {
             panic!("{ended:?}")
         };
-        assert_eq!(read.cut(&error), cut);
+        assert_eq!(read.resume(&error), cut);
     }
 }
 
@@ -689,21 +734,100 @@ fn an_exchange_cannot_defer_an_expired_bound_forever() {
         let waits = TransportWaits::default();
         let mut operation = Operation::default();
         let mut looks = Vec::new();
-        let result = operation.within(Some(bound(Duration::ZERO)), || {
-            exchange(&waits.no_room(), |last| {
-                looks.push(last);
-                assert!(looks.len() <= 3);
-                if interrupted {
-                    Step::<()>::Interrupted
-                } else {
-                    Step::Again
-                }
+        let result = operation
+            .within(Some(bound(Duration::ZERO)), || {
+                exchange(&waits.no_room(), |last| {
+                    looks.push(last);
+                    assert!(looks.len() <= 3);
+                    if interrupted {
+                        Step::<()>::Interrupted
+                    } else {
+                        Step::Again
+                    }
+                })
             })
-        });
+            .unwrap();
         let Exchanged::NotNow(error) = result else {
             panic!("no timeout")
         };
-        assert!(operation.cut(&error));
+        assert!(operation.resume(&error));
         assert_eq!(looks, [false, true, true]);
     }
+}
+
+#[test]
+fn the_escaping_error_selects_one_transport_and_one_continuation() {
+    for selected in 0..2 {
+        let start = Instant::now();
+        let timed = [3, 5].map(|n| Timed {
+            waits: TransportWaits::default(),
+            now: Rc::new(Cell::new(start)),
+            own: PACE * n,
+        });
+        let mut op = Operation::default();
+        let errors = op
+            .within(Some(bound(PACE)), || {
+                let a = timed[0].read();
+                let b = Operation::default()
+                    .within(None, || timed[1].read())
+                    .unwrap();
+                [a, b]
+            })
+            .unwrap();
+        let error = &errors[selected];
+        assert_eq!(op.cut(error), Some(Cut::BoundElapsed));
+        assert_eq!(op.cut(error), Some(Cut::BoundElapsed));
+        assert!(op.resume(error));
+        assert!(!op.resume(&errors[1 - selected]));
+        op.within(None, || {
+            drop(timed[1 - selected].read());
+            drop(timed[selected].read());
+        })
+        .unwrap();
+        assert_eq!(timed[selected].now.get(), start + timed[selected].own);
+        assert_eq!(
+            timed[1 - selected].now.get(),
+            start + PACE + timed[1 - selected].own
+        );
+    }
+}
+
+#[test]
+fn a_wait_cannot_report_for_another_socket_or_direction() {
+    let a = TransportWaits::default();
+    let b = TransportWaits::default();
+    let until = own(&a, Deadline::NEVER);
+    assert!(std::panic::catch_unwind(|| b.nothing_by(&until)).is_err());
+    assert!(std::panic::catch_unwind(|| a.no_room_by(&until)).is_err());
+}
+
+#[test]
+fn a_teardown_call_is_bounded_or_refused_before_work() {
+    struct Last(std::sync::mpsc::Sender<bool>);
+    impl Drop for Last {
+        fn drop(&mut self) {
+            let ran = Cell::new(false);
+            let result = Operation::default().within(Some(bound(Duration::ZERO)), || {
+                ran.set(true);
+                expired_bound().is_some()
+            });
+            self.0
+                .send(match result {
+                    Ok(bounded) => bounded,
+                    Err(_) => !ran.get(),
+                })
+                .unwrap();
+        }
+    }
+    thread_local! {
+        static LAST: Cell<Option<Last>> = const { Cell::new(None) };
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        LAST.set(Some(Last(tx)));
+        Operation::default().within(None, || ()).unwrap();
+    })
+    .join()
+    .unwrap();
+    assert!(rx.recv().unwrap());
 }

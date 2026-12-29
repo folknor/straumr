@@ -218,7 +218,8 @@ pub fn say_loss(error: impl FnOnce() -> io::Error) {
 /// Does something in the middle of a poll that has nothing to do with the stream that is polled,
 /// such as a call of a waker or a poll of another connection. Whoever polls through
 /// [`ask`](crate::ask) or [`read_past_loss`] hears nothing of it, and it does not find itself in
-/// their call.
+/// their call. Blocking operation bounds and transport suspensions
+/// remain in effect throughout this synchronous call.
 ///
 /// ```
 /// use straumr_time::{Asked, apart, ask, come_again};

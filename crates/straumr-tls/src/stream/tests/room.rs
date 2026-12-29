@@ -177,9 +177,11 @@ fn is_cut_by_its_operation<S: Read + Write>(
     below.piece = 3;
     let bound = bound(below);
     let mut operation = Operation::default();
-    let read = operation.within(Some(bound), || stream.read(&mut [0]));
+    let read = operation
+        .within(Some(bound), || stream.read(&mut [0]))
+        .unwrap();
     let error = read.unwrap_err();
-    assert!(operation.cut(&error));
+    assert!(operation.resume(&error));
     let of_output = without_waiting(&error, || ()).is_some();
     assert!(!of_output, "nobody has looked for input");
     let below = pipe(&mut stream);
@@ -252,33 +254,35 @@ fn an_exchange_waits_for_the_transport_below() {
         stream.get_mut().waited = [0; 2];
         let bound = bound(stream.get_ref());
         let mut operation = Operation::default();
-        let ended = operation.within(Some(bound), || {
-            exchange(&no_room, |last| {
-                let pipe = stream.get_mut();
-                if pipe.watches.get() == 3 {
-                    match comes {
-                        Comes::Room => pipe.room = usize::MAX,
-                        Comes::Input => pipe.say(b"!"),
-                        Comes::Nothing(_) => {}
+        let ended = operation
+            .within(Some(bound), || {
+                exchange(&no_room, |last| {
+                    let pipe = stream.get_mut();
+                    if pipe.watches.get() == 3 {
+                        match comes {
+                            Comes::Room => pipe.room = usize::MAX,
+                            Comes::Input => pipe.say(b"!"),
+                            Comes::Nothing(_) => {}
+                        }
                     }
-                }
-                if !last {
-                    match stream.write(b"y") {
-                        Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                        written => return Step::Done(written),
+                    if !last {
+                        match stream.write(b"y") {
+                            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                            written => return Step::Done(written),
+                        }
                     }
-                }
-                match stream.read(&mut [0]) {
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => Step::Blocked,
-                    read => Step::Done(read),
-                }
+                    match stream.read(&mut [0]) {
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => Step::Blocked,
+                        read => Step::Done(read),
+                    }
+                })
             })
-        });
+            .unwrap();
         match ended {
             Exchanged::Done(Ok(1)) => assert!(!matches!(comes, Comes::Nothing(_))),
             Exchanged::NotNow(error) => {
                 assert!(matches!(comes, Comes::Nothing(_)), "{comes:?}");
-                assert_eq!(operation.cut(&error), waits == 10, "{comes:?}");
+                assert_eq!(operation.resume(&error), waits == 10, "{comes:?}");
             }
             ended => panic!("{comes:?}: {ended:?}"),
         }

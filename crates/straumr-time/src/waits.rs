@@ -3,10 +3,7 @@ use std::{
     cell::RefCell,
     fmt,
     io::{self, ErrorKind},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -76,9 +73,6 @@ thread_local! {
     static BOUNDS: RefCell<Vec<Active>> = const { RefCell::new(Vec::new()) };
 }
 
-/// One count for all threads, since an error can get from one to another.
-static LAST_MARK: AtomicU64 = AtomicU64::new(0);
-
 struct Entry {
     /// It keeps its allocation, so nobody else has the same one.
     waits: Arc<()>,
@@ -105,15 +99,26 @@ impl Silence {
         if let Some(before) = into
             && before.end <= self.end
         {
-            (self.end, self.mark) = (before.end, before.mark);
+            (self.end, self.mark) = (before.end, before.mark.clone());
         }
         into.replace(self)
     }
 }
 
-/// Which use of a bound.
+/// The exact call and transport that produced an error. A suspended read
+/// inherits the write's continuation, even when returned through another layer.
+#[derive(Clone, Debug)]
+pub(crate) struct Mark {
+    call: Arc<()>,
+    saved: Option<(Arc<()>, Way, Own)>,
+}
+
+/// Why an operation can continue with the time remaining on its original call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Mark(u64);
+pub enum Cut {
+    BoundElapsed,
+    OutputLost,
+}
 
 /// The direction of a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,9 +159,6 @@ impl fmt::Debug for Bound {
     }
 }
 
-/// The transport and its own ends of a call.
-type Kept = Option<(Arc<()>, Own)>;
-
 /// When a call ends without any bound.
 #[derive(Clone, Copy, Debug)]
 struct Own {
@@ -183,9 +185,8 @@ impl Own {
 struct Active {
     /// None if the call only goes on with what is kept.
     bound: Option<Bound>,
-    mark: Mark,
-    /// Of calls that this bound has ended, by direction.
-    kept: [Kept; 2],
+    call: Arc<()>,
+    saved: Option<(Arc<()>, Way, Own)>,
 }
 
 /// One read or one write of a driver, over as many calls of the transport as its timers
@@ -194,7 +195,7 @@ struct Active {
 /// A blocking call returns when the transport has waited long enough, and a driver may have
 /// something to do before that, such as a Ping. It makes the call [within](Self::within)
 /// a [`Bound`]. A transport that asks its [`TransportWaits`] for the end of each wait, as
-/// `TimedSocket` does, then returns by the end of the bound, and [`cut`](Self::cut) tells
+/// `TimedSocket` does, then returns by the end of the bound, and [`resume`](Self::resume) tells
 /// that from a timeout of its own. The driver does its work and makes the call again, which
 /// has what was left of the transport's own timeout. A transport that does not ask waits as
 /// long as it always does.
@@ -218,8 +219,8 @@ struct Active {
 ///     last_look: true,
 ///     alone: false,
 /// };
-/// let error = read.within(Some(bound), || socket.read(&mut [0])).unwrap_err();
-/// assert!(read.cut(&error));
+/// let error = read.within_io(Some(bound), || socket.read(&mut [0])).unwrap_err();
+/// assert!(read.resume(&error));
 /// # Ok(())
 /// # }
 /// # #[cfg(not(feature = "socket"))]
@@ -227,10 +228,8 @@ struct Active {
 /// ```
 #[derive(Default)]
 pub struct Operation {
-    mark: Option<Mark>,
-    kept: [Kept; 2],
-    /// The last call was cut, and the next one goes on with it.
-    goes_on: bool,
+    call: Option<Arc<()>>,
+    saved: Option<(Arc<()>, Way, Own)>,
 }
 
 impl fmt::Debug for Operation {
@@ -240,8 +239,20 @@ impl fmt::Debug for Operation {
 }
 
 impl Operation {
-    /// Does `work` within `bound`. Without one nothing ends its waits.
-    pub fn within<T>(&mut self, bound: Option<Bound>, work: impl FnOnce() -> T) -> T {
+    /// As [`within`](Self::within), with an I/O result from the transport.
+    pub fn within_io<T>(
+        &mut self,
+        bound: Option<Bound>,
+        work: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        self.within(bound, work)?
+    }
+
+    /// Does `work` within `bound`. All synchronous calls on this thread
+    /// inherit enclosing bounds, including those inside [`crate::apart`].
+    /// During thread teardown the scope can be unavailable. Then this
+    /// returns an error without invoking `work`.
+    pub fn within<T>(&mut self, bound: Option<Bound>, work: impl FnOnce() -> T) -> io::Result<T> {
         /// Takes the bound away, after a panic too.
         struct Ends;
         impl Drop for Ends {
@@ -251,47 +262,77 @@ impl Operation {
                 drop(active);
             }
         }
-        let kept = std::mem::take(&mut self.kept);
-        let goes_on = std::mem::take(&mut self.goes_on);
-        self.mark = None;
-        let mark = Mark(LAST_MARK.fetch_add(1, Ordering::Relaxed));
+        self.call = None;
+        let call = Arc::new(());
         let active = Active {
             bound,
-            mark,
-            kept: if goes_on { kept } else { [None, None] },
+            call: call.clone(),
+            saved: self.saved.take(),
         };
         if BOUNDS
             .try_with(|all| all.borrow_mut().push(active))
             .is_err()
         {
-            // With the thread nearly gone there are no bounds any more.
-            return work();
+            return Err(io::Error::other("thread wait scope unavailable"));
         }
-        self.mark = Some(mark);
-        let ends = Ends;
+        let _ends = Ends;
         let done = work();
-        let kept = BOUNDS.try_with(|all| {
-            let mut all = all.borrow_mut();
-            all.last_mut()
-                .map(|active| std::mem::take(&mut active.kept))
-        });
-        self.kept = kept.ok().flatten().unwrap_or_default();
-        drop(ends);
-        done
+        self.call = Some(call);
+        Ok(done)
     }
 
-    /// Whether the bound of the last call ended it, or the [news](crate::news_of_loss) of a loss,
-    /// and not a timeout of the transport. `error` is what the call gave. The next call has what
-    /// was left of that timeout.
-    pub fn cut(&mut self, error: &io::Error) -> bool {
-        self.goes_on = self.mark.is_some() && marked(error) == self.mark;
-        self.goes_on
+    /// Inspect an error of the latest attempt without changing its continuation.
+    #[must_use]
+    pub fn cut(&self, error: &io::Error) -> Option<Cut> {
+        let mark = marked(error)?;
+        if !Arc::ptr_eq(self.call.as_ref()?, &mark.call) {
+            return None;
+        }
+        Some(if crate::is_news_of_loss(error) {
+            Cut::OutputLost
+        } else {
+            Cut::BoundElapsed
+        })
+    }
+
+    /// Select the continuation in this error once. A failed selection leaves
+    /// any previously selected continuation intact.
+    pub fn resume(&mut self, error: &io::Error) -> bool {
+        if self.cut(error).is_none() {
+            return false;
+        }
+        self.saved = marked(error).and_then(|mark| mark.saved.clone());
+        self.call = None;
+        true
+    }
+}
+
+/// What the sample immediately before an I/O attempt permits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opportunity {
+    Barred,
+    AttemptOnly,
+    AttemptAndWait,
+}
+
+impl Opportunity {
+    /// A hard barrier takes precedence over the ordinary last look.
+    #[must_use]
+    pub fn at(now: Instant, end: Deadline, bar: Deadline, may_wait: bool) -> Self {
+        if bar.passed(now) {
+            Self::Barred
+        } else if !may_wait || end.passed(now) {
+            Self::AttemptOnly
+        } else {
+            Self::AttemptAndWait
+        }
     }
 }
 
 /// The end of one wait of a transport, from [`TransportWaits::until`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Until {
+    transport: Arc<()>,
     end: Deadline,
     own: Own,
     way: Way,
@@ -302,6 +343,26 @@ pub struct Until {
 }
 
 impl Until {
+    fn marked(&self, call: Arc<()>) -> Mark {
+        Mark {
+            call,
+            saved: Some((self.transport.clone(), self.way, self.own)),
+        }
+    }
+
+    /// The direction for which this plan was made.
+    #[must_use]
+    pub fn way(&self) -> Way {
+        self.way
+    }
+
+    fn check(&self, waits: &TransportWaits, way: Way) {
+        assert!(
+            self.way == way && Arc::ptr_eq(&self.transport, &waits.0),
+            "a wait belongs to one transport and direction"
+        );
+    }
+
     /// On the clock of the transport.
     #[must_use]
     pub fn end(&self) -> Deadline {
@@ -424,6 +485,7 @@ impl TransportWaits {
 
     fn until_by(&self, way: Way, own: Own, clock: &Arc<dyn Clock>) -> Until {
         let mut until = Until {
+            transport: self.0.clone(),
             end: own.end(),
             own,
             way,
@@ -434,12 +496,12 @@ impl TransportWaits {
         // Only the outermost scope counts, as for a wait in an exchange.
         let still = SUSPENDED.try_with(|all| {
             let all = all.borrow();
-            match all
+            match &all
                 .iter()
                 .find(|one| Arc::ptr_eq(&one.waits, &self.0))?
                 .scope
             {
-                Kind::Still(mark) => Some(mark),
+                Kind::Still(mark) => Some(mark.clone()),
                 Kind::Exchange(_) => None,
             }
         });
@@ -451,8 +513,10 @@ impl TransportWaits {
         let bounds = BOUNDS.try_with(|all| {
             let mut all = all.borrow_mut();
             for active in all.iter_mut() {
-                let kept = &mut active.kept[way as usize];
-                if let Some((_, own)) = kept.take_if(|(waits, _)| Arc::ptr_eq(waits, &self.0)) {
+                if let Some((_, _, own)) = active
+                    .saved
+                    .take_if(|(waits, side, _)| *side == way && Arc::ptr_eq(waits, &self.0))
+                {
                     until.own = until.own.min(own);
                 }
             }
@@ -460,13 +524,13 @@ impl TransportWaits {
         });
         until.end = until.own.timeout;
         until.bar = until.own.given;
-        let mut first: Option<(Deadline, Mark)> = None;
+        let mut first: Option<(Deadline, Arc<()>)> = None;
         for at in 0..bounds.unwrap_or(0) {
             // The clock is somebody else's, and is read outside of the borrow.
             let active = BOUNDS.try_with(|all| {
                 let all = all.borrow();
                 let active = all.get(at)?;
-                Some((active.bound.clone()?, active.mark))
+                Some((active.bound.clone()?, active.call.clone()))
             });
             let Ok(Some((bound, mark))) = active else {
                 continue;
@@ -490,14 +554,14 @@ impl TransportWaits {
             if !bound.last_look {
                 until.bar = until.bar.min(end);
             }
-            if first.is_none_or(|(first, _)| end < first) {
+            if first.as_ref().is_none_or(|(first, _)| end < *first) {
                 first = Some((end, mark));
             }
         }
         if let Some((end, mark)) = first
             && end < until.end
         {
-            (until.end, until.mark) = (end, Some(mark));
+            (until.end, until.mark) = (end, Some(until.marked(mark)));
         }
         // No bound leaves this one out.
         if until.own.given <= until.end {
@@ -509,47 +573,34 @@ impl TransportWaits {
     /// [`no_room`](Self::no_room) of a write or a flush that has waited, or would have.
     #[must_use]
     pub fn no_room_by(&self, until: &Until) -> io::Error {
-        self.keep(until);
+        until.check(self, Way::Write);
         io::Error::new(
             ErrorKind::WouldBlock,
-            NoRoom(Arc::clone(&self.0), until.mark),
+            NoRoom(Arc::clone(&self.0), until.mark.clone()),
         )
     }
 
     /// The [`WouldBlock`](ErrorKind::WouldBlock) of a read that has found nothing.
     #[must_use]
     pub fn nothing_by(&self, until: &Until) -> io::Error {
-        self.keep(until);
-        nothing(until.mark)
+        until.check(self, Way::Read);
+        nothing(until.mark.clone())
     }
 
     /// [`news_of_loss`](crate::news_of_loss) for a transport whose read may have waited, with
     /// an asynchronous stream inside for one. The next call goes on with the timeout of this one.
     #[must_use]
     pub fn news_of_loss(&self, until: &Until) -> Option<io::Error> {
+        until.check(self, Way::Read);
         if !crate::loss::is_news() {
             return None;
         }
-        let kept = BOUNDS.try_with(|all| {
-            let mut all = all.borrow_mut();
-            let active = all.last_mut().filter(|_| !until.inherited)?;
-            let own = (Arc::clone(&self.0), until.own);
-            Some((active.mark, active.kept[until.way as usize].replace(own)))
+        let mark = BOUNDS.try_with(|all| {
+            let all = all.borrow();
+            let active = all.last().filter(|_| !until.inherited)?;
+            Some(until.marked(active.call.clone()))
         });
-        Some(news(kept.ok().flatten().map(|(mark, _)| mark)))
-    }
-
-    /// The next call goes on with the timeout of this one.
-    fn keep(&self, until: &Until) {
-        let Some(mark) = until.mark.filter(|_| !until.inherited) else {
-            return;
-        };
-        let before = BOUNDS.try_with(|all| {
-            let mut all = all.borrow_mut();
-            let active = all.iter_mut().find(|active| active.mark == mark)?;
-            active.kept[until.way as usize].replace((Arc::clone(&self.0), until.own))
-        });
-        drop(before);
+        Some(news(mark.ok().flatten()))
     }
 
     /// For a read that found nothing while it was [suspended](Self::suspended), and
@@ -560,6 +611,7 @@ impl TransportWaits {
     /// A transport that never says this still works in an exchange, which then ends once
     /// neither direction can go on, whatever the timeout of the read is.
     pub fn no_input(&self, until: &Until, watch: impl FnOnce() -> Box<dyn Watch>) {
+        until.check(self, Way::Read);
         // Only the outermost scope can wait: around it nobody minds.
         fn left<'a>(all: &'a mut [Entry], waits: &Arc<()>) -> Option<&'a mut Option<Silence>> {
             let entry = all.iter_mut().find(|one| Arc::ptr_eq(&one.waits, waits))?;
@@ -574,7 +626,7 @@ impl TransportWaits {
         }
         let silence = Silence {
             end: until.end,
-            mark: until.mark,
+            mark: until.mark.clone(),
             watch: watch(),
         };
         // The one from before is somebody else's, and is dropped outside of the borrow.
@@ -702,13 +754,13 @@ pub fn is_recalled(error: &io::Error) -> bool {
         .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Recalled>)
 }
 
-fn marked(error: &io::Error) -> Option<Mark> {
+fn marked(error: &io::Error) -> Option<&Mark> {
     let payload = error.get_ref()?;
     match payload.downcast_ref() {
-        Some(NoRoom(_, mark)) => *mark,
+        Some(NoRoom(_, mark)) => mark.as_ref(),
         None => match payload.downcast_ref() {
-            Some(News(mark)) => *mark,
-            None => payload.downcast_ref().map(|Nothing(mark)| *mark),
+            Some(News(mark)) => mark.as_ref(),
+            None => payload.downcast_ref().map(|Nothing(mark)| mark),
         },
     }
 }
@@ -807,7 +859,7 @@ fn transport(error: &io::Error) -> Option<&Arc<()>> {
 /// assert!(without_waiting(&ErrorKind::WouldBlock.into(), || ()).is_none());
 /// ```
 pub fn without_waiting<T>(error: &io::Error, work: impl FnOnce() -> T) -> Option<T> {
-    scoped(transport(error)?, Kind::Still(marked(error)), work).map(|(done, _)| done)
+    scoped(transport(error)?, Kind::Still(marked(error).cloned()), work).map(|(done, _)| done)
 }
 
 /// What came of one step of an [`exchange`].
@@ -846,14 +898,17 @@ fn expired_bound() -> Option<Mark> {
             .try_with(|all| {
                 let all = all.borrow();
                 all.get(index)
-                    .map(|active| (active.bound.clone(), active.mark))
+                    .map(|active| (active.bound.clone(), active.call.clone()))
             })
             .ok()??;
         if let Some(bound) = bound
             && bound.end != Deadline::NEVER
             && bound.end.passed(crate::now(bound.clock.as_ref()))
         {
-            return Some(mark);
+            return Some(Mark {
+                call: mark,
+                saved: None,
+            });
         }
         index += 1;
     }
@@ -927,7 +982,9 @@ pub fn exchange<T>(error: &io::Error, mut step: impl FnMut(bool) -> Step<T>) -> 
         }
         let watch = observed.as_ref().map(|s| &s.watch);
         let end = observed.as_ref().map_or(Deadline::NEVER, |s| s.end);
-        let mark = outer.or_else(|| observed.as_ref().and_then(|s| s.mark));
+        let mark = outer
+            .clone()
+            .or_else(|| observed.as_ref().and_then(|s| s.mark.clone()));
         match made {
             Step::Done(done) => return Exchanged::Done(done),
             Step::Again | Step::Interrupted if last && retried => {

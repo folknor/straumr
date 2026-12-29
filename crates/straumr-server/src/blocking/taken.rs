@@ -153,14 +153,18 @@ impl Taken<'_> {
         let mut vain = Vain::new(PAUSE);
         loop {
             let (began, outer) = self.begin(&mut look)?;
-            if bar.passed(began) {
+            let turn = straumr_time::Opportunity::at(began, until.end(), bar, true);
+            if turn == straumr_time::Opportunity::Barred {
                 return Ok(None);
             }
-            let over = until.end().passed(began);
+            let over = turn == straumr_time::Opportunity::AttemptOnly;
             let flags = match attempt().map_err(for_application)? {
                 Attempt::Done(done) => return Ok(Some(done)),
                 // Only a read is ever asked to tell of one.
-                Attempt::Later(_) if let Some(news) = self.waits.news_of_loss(until) => {
+                Attempt::Later(_)
+                    if until.way() == Way::Read
+                        && let Some(news) = self.waits.news_of_loss(until) =>
+                {
                     return Err(news);
                 }
                 Attempt::Later(flags) => flags,

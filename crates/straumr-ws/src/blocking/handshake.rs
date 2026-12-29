@@ -2,7 +2,7 @@ use super::*;
 use crate::ServerHandshake;
 use crate::opening::{self, OpeningIo, RefusingIo, Unopened};
 use std::task::Context;
-use straumr_time::{Cutoff, Way, is_news_of_loss, over};
+use straumr_time::{Cutoff, Way, over};
 
 /// A punctual opening may additionally override the stream's own timeouts.
 /// The same probe follows the stream after the HTTP switch.
@@ -76,8 +76,10 @@ impl<'a, S> By<'a, S> {
                 Way::Read => &mut self.read,
                 Way::Write => &mut self.write,
             };
-            match operation.within(Some(bound), || call(self.stream)) {
-                Err(error) if operation.cut(&error) && !is_news_of_loss(&error) => {}
+            match operation.within_io(Some(bound), || call(self.stream)) {
+                Err(error)
+                    if operation.cut(&error) == Some(straumr_time::Cut::BoundElapsed)
+                        && operation.resume(&error) => {}
                 // A write is made again only after `WouldBlock`. This is the end of the stream, and
                 // not that of any time here.
                 Err(error) if way == Way::Write && error.kind() == io::ErrorKind::TimedOut => {

@@ -355,10 +355,19 @@ fn wait<T>(
 ) -> Option<io::Result<T>> {
     let mut alarm = Cutoff::after(Arc::clone(clock), Duration::MAX).alarm();
     alarm.set(end);
-    let passed =
-        |end: Deadline| end != Deadline::NEVER && end.passed(straumr_time::now(clock.as_ref()));
+    use straumr_time::Opportunity;
+    let turn = |may_wait| {
+        if end == Deadline::NEVER && bar == Deadline::NEVER {
+            return if may_wait {
+                Opportunity::AttemptAndWait
+            } else {
+                Opportunity::AttemptOnly
+            };
+        }
+        Opportunity::at(straumr_time::now(clock.as_ref()), end, bar, may_wait)
+    };
     let done = future::block_on(poll_fn(|cx| {
-        if passed(end) {
+        if turn(true) != Opportunity::AttemptAndWait {
             return Poll::Ready(None);
         }
         // The stream comes before the alarm. A ready write has taken
@@ -372,7 +381,7 @@ fn wait<T>(
         }
         alarm.poll(cx).map(|()| None)
     }));
-    done.or_else(|| attempt(wakes, || passed(bar), news, poll))
+    done.or_else(|| attempt(wakes, || turn(false) == Opportunity::Barred, news, poll))
 }
 
 impl BoundedIo for Stream {
@@ -641,13 +650,17 @@ fn a_loss_below_ends_one_read() {
     stream.clock = hand.handle();
     stream.read_timeout = Some(Duration::from_secs(5));
     let mut read = straumr_time::Operation::default();
-    let (told, loss) = read.within(None, || read_until_loss(|| stream.read(&mut [0])));
+    let (told, loss) = read
+        .within(None, || read_until_loss(|| stream.read(&mut [0])))
+        .unwrap();
     let told = told.unwrap_err();
     assert!(is_news_of_loss(&told));
     assert_eq!(loss.unwrap().kind(), ErrorKind::BrokenPipe);
     assert_eq!(hand.time() - start, Duration::from_secs(3));
-    assert!(read.cut(&told));
-    let (told, _) = read.within(None, || read_past_loss(|| stream.read(&mut [0])));
+    assert!(read.resume(&told));
+    let (told, _) = read
+        .within(None, || read_past_loss(|| stream.read(&mut [0])))
+        .unwrap();
     let told = told.unwrap_err();
     assert!(!is_news_of_loss(&told) && crate::error::is_timeout(&told));
     // The second look was over the end already, and the last one is made after it.
@@ -769,13 +782,16 @@ fn a_bound_that_bars_writes_bars_no_read() {
     stream.write_timeout = None;
     let mut operation = straumr_time::Operation::default();
     let mut byte = [0];
-    let read = operation.within(Some(passed.clone()), || stream.read(&mut byte));
+    let read = operation
+        .within(Some(passed.clone()), || stream.read(&mut byte))
+        .unwrap();
     assert_eq!((read.unwrap(), byte), (1, [42]));
     let error = operation
         .within(Some(passed), || stream.write(b"x"))
+        .unwrap()
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::WouldBlock);
-    assert!(operation.cut(&error));
+    assert!(operation.resume(&error));
 }
 
 #[test]

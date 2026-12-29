@@ -389,14 +389,17 @@ impl<S: Read + Write> WebSocket<S> {
                     discard: false,
                 }) => {
                     let bound = self.bound(&mut calls, turn, now, false);
-                    let result = calls.read.within(bound, || self.take_in(turn, max));
+                    let result = calls
+                        .read
+                        .within(bound, || self.take_in(turn, max))
+                        .unwrap_or_else(ReadFeedback::Failed);
                     let result = self.unless_due(&mut calls, result);
                     self.heard(turn, max.is_some(), result)?;
                 }
                 Err(Request::Read { discard: true, .. }) => {
                     let bound = self.bound(&mut calls, turn, now, false);
                     let mut chunk = [0; crate::tuning::STACK_READ];
-                    let read = calls.read.within(bound, || self.stream.read(&mut chunk));
+                    let read = calls.read.within_io(bound, || self.stream.read(&mut chunk));
                     let result = self.unless_due(&mut calls, ReadFeedback::of(read));
                     self.heard(turn, false, result)?;
                 }
@@ -406,8 +409,10 @@ impl<S: Read + Write> WebSocket<S> {
                         last_look: true,
                         ..bound
                     });
-                    let result = calls.write.within(bound, || end_output(&mut self.stream));
-                    turn.cut = result.as_ref().is_err_and(|e| calls.write.cut(e));
+                    let result = calls
+                        .write
+                        .within_io(bound, || end_output(&mut self.stream));
+                    turn.cut = result.as_ref().is_err_and(|e| calls.write.resume(e));
                     calls.early = turn.cut && self.too_early(&calls);
                     turn.shutdown = Some(Poll::Ready(result));
                 }
@@ -481,9 +486,9 @@ impl<S: Read + Write> WebSocket<S> {
         (turn.begun, turn.cut) = (now, false);
         let result = calls
             .write
-            .within(bound, || call(&mut self.stream, &mut self.driver.conn));
+            .within_io(bound, || call(&mut self.stream, &mut self.driver.conn));
         if let Err(error) = &result {
-            turn.cut = calls.write.cut(error);
+            turn.cut = calls.write.resume(error);
             calls.early = turn.cut && self.too_early(calls);
         }
         result
@@ -493,12 +498,12 @@ impl<S: Read + Write> WebSocket<S> {
     /// if this one was not over.
     fn unless_due(&self, calls: &mut Operations, read: ReadFeedback) -> ReadFeedback {
         match read {
-            ReadFeedback::Timeout(error) if calls.read.cut(&error) => {
+            ReadFeedback::Timeout(error) if calls.read.resume(&error) => {
                 calls.early = self.too_early(calls);
                 ReadFeedback::Due(error)
             }
             ReadFeedback::News(error) => {
-                calls.read.cut(&error);
+                calls.read.resume(&error);
                 ReadFeedback::News(error)
             }
             read => read,
@@ -556,9 +561,12 @@ impl<S: Read + Write> WebSocket<S> {
             unreachable!("an exchange follows a write that timed out")
         };
         let bound = self.bound(calls, turn, now, false);
-        let ended = calls.read.within(bound, || {
-            exchange(&no_room, |last| self.both_ways(turn, last))
-        });
+        let ended = calls
+            .read
+            .within(bound, || {
+                exchange(&no_room, |last| self.both_ways(turn, last))
+            })
+            .unwrap_or_else(Exchanged::Failed);
         let read = match ended {
             // Nothing is stuck any more, or nothing more is to be sent.
             Exchanged::Done(None) => return Ok(()),
@@ -568,7 +576,10 @@ impl<S: Read + Write> WebSocket<S> {
             Exchanged::Unable => {
                 turn.write_timeout = Some(no_room);
                 let bound = self.bound(calls, turn, now, false);
-                let read = calls.read.within(bound, || self.take_in(turn, None));
+                let read = calls
+                    .read
+                    .within(bound, || self.take_in(turn, None))
+                    .unwrap_or_else(ReadFeedback::Failed);
                 let read = self.unless_due(calls, read);
                 if matches!(read, ReadFeedback::Due(_)) {
                     // The output has its next turn, whose time may be what is over.

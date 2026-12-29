@@ -408,13 +408,13 @@ fn complete<T>(
     // the caller once its time is over.
     let mut cuts = 0;
     loop {
-        let began = steps.now();
-        if bar.passed(began) {
+        let turn = crate::Opportunity::at(steps.now(), end, bar, may_wait);
+        if turn == crate::Opportunity::Barred {
             return not_now();
         }
         match steps.attempt() {
             Err(error) if error.kind() == ErrorKind::Interrupted => {
-                if !may_wait || end.passed(began) {
+                if turn == crate::Opportunity::AttemptOnly {
                     cuts += 1;
                     if cuts == ATTEMPTS {
                         return not_now();
@@ -425,7 +425,7 @@ fn complete<T>(
             Err(error) if error.kind() == ErrorKind::WouldBlock => {}
             result => return result.map_err(over),
         }
-        if !may_wait || end.passed(began) {
+        if turn == crate::Opportunity::AttemptOnly {
             return not_now();
         }
         if vain.failed() {
@@ -651,14 +651,16 @@ mod tests {
                 alone: true,
             };
             let mut read = crate::Operation::default();
-            let error = read.within(Some(bound), || {
-                if given {
-                    near.read_until(&mut [0], Deadline::at(start))
-                } else {
-                    near.read(&mut [0])
-                }
-            });
-            (read.cut(&error.unwrap_err()), start.elapsed() >= MS * 30)
+            let error = read
+                .within(Some(bound), || {
+                    if given {
+                        near.read_until(&mut [0], Deadline::at(start))
+                    } else {
+                        near.read(&mut [0])
+                    }
+                })
+                .unwrap();
+            (read.resume(&error.unwrap_err()), start.elapsed() >= MS * 30)
         };
         assert_eq!(took(false), (true, true));
         assert!(!took(true).0);

@@ -101,42 +101,6 @@ tls/src/x509/time.rs Time::from_calendar, calendar, encode and Display and http-
 
 # What a wait proves
 
-## WAIT-012 - Two transports under one operation share the memory of a cut
-
-*Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`Operation::within` applies a bound to every participating transport on the thread. `Active.kept` has one slot per direction. Both `TransportWaits::keep` and `news_of_loss` replace that slot. If A and then B report a cut read under the same operation and the wrapper returns A's error, `cut` accepts the shared mark. On resumption A cannot take its saved timeout because the slot now names B. It starts over. A nested call on the same thread can cause the second report too. The ordinary single-socket tests do not cover this composition.
-
-Make continuation state travel with the error that actually escaped, including its transport identity and original ends, or make the single-transport restriction structural. Test two transports in both return orders and a reentrant call. Avoid a process-wide identity counter by using a live operation token as the mark. That also removes the wraparound assumption of `LAST_MARK`.
-
-*Design hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-There is also a cardinality assumption. `Active` and `Operation` keep one optional pair per direction. Two transports A and B under the same operation can both produce marked read errors. B's `keep` replaces A's entry. Returning A's error still makes `cut` true, yet resuming A gets a new own timeout. `within` explicitly covers every participating transport and the public API permits this sequence. The usual single bottom socket avoids it. Store continuations by transport identity and direction, or constrain the operation to one transport and enforce that binding. A per-error continuation must also retain the opposite direction when a read depends on a blocked write. The existing inheritance test is important here.
-
-## WAIT-013 - The result of a wait does not say which transport it is of
-
-*Design hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`TransportWaits::until` accepts Way, Deadline and a separate clock. Its result is Copy, has no transport identity, and can be submitted to any transport's `nothing_by`, `no_room_by`, `news_of_loss` or `no_input`. A read plan from A passed to B's `no_room_by` emits a write error suspending B, attributed to A's bound, and stores A's deadlines against B in the **read** slot. This is possible using only public methods. I found no such swap in the built-in drivers.
-
-Have the transport issue a borrowed read or write plan with methods on the plan itself. Split borrowing of the socket and waits where needed. Give the read plan one operation for reporting absence with an optional lazy watch. It should handle loss, retention and recording the watch together. Give the write plan the room error and its write barrier. Internally model attribution as `Own | Bound(Mark) | Inherited(Option<Mark>)` in place of mark plus inherited. Keep the two components of Own, since a later bound can suppress only the configured timeout. Represent the choice at `TimedSocket::write_by` as `Configured(Deadline) | Given(Deadline)` instead of end plus given. Pass the plan into the retry logic so end and bar cannot be reversed.
-
-## WAIT-014 - What cut a wait is asked by a call that changes the answer
-
-*Design hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`Operation::cut` mutates goes_on and returns bool. Calling it twice can revoke a previous decision. The old/new error test in `waits/tests.rs` actually exercises multiple classifications. A true result can mean either a bound or news of lost output, even in `within(None, ...)`. See the extra predicate in `straumr-ws/src/blocking/handshake.rs::By::call` and the separate branches in `blocking.rs::unless_due`. Skipping the question discards retained time on the next entry.
-
-Return an attempt result that owns its saved state. Give it a pure classification against the exact error and a consuming resume operation for `BoundElapsed` and `OutputLost`. Completing it releases the state. Provide a direct form for io::Result and an explicit form for drivers which turn the error into feedback first. A single private payload enum with variants for no room, nothing, news and recall can supply exhaustive projections for mark, transport, kind, safe formatting and public classification. Today adding a marked outcome requires remembering `waits::marked`, `transport`, `over::known`, and sometimes a predicate in another module. Preserve the exact outer payload rule tested by `only_the_error_itself_counts`. Looking down the source chain would transfer another call's authority.
-
-## WAIT-015 - When a last attempt is allowed is decided in three drivers
-
-*Design hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`socket.rs::complete`, `straumr-server/src/blocking/taken.rs::Taken::complete` and `straumr-ws/src/dial/blocking.rs::{wait,attempt}` each implement the ordering of a hard write barrier, an ordinary wait end, and a final attempt. Their callers independently give reads NEVER for the barrier and writes the calculated bar. Their suspended write paths are `TimedSocket::write_by`, `Taken::write` and `Stream::output`. They agree about bypassing driver bounds during suspension. The socket also honors a deadline explicitly given to write_until. That extra check is required. They agree that a ready result must survive crossing the end during the attempt. They differ in how unresolved attempts are counted and represented, as above.
-
-Put the decision on the directional plan as a transition from a sample to `Barred | AttemptOnly | AttemptAndWait`, then from an observation to complete, retry, wait or yield. Keep the pre-attempt sample. Sampling only after WouldBlock misses input that arrived while the process was stopped. Keep server cancellation, socket polling, async waker management and TLS byte ownership in their adapters. In particular, replacing all three loops with `Cutoff::race` could discard a completed write and cause bytes to be sent twice.
-
 ## WAIT-017 - An error of poll is readiness in one loop and a failure in another
 
 *Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
@@ -164,14 +128,6 @@ The disposal paths already differ. `ask_past_loss` drops displaced loss inside `
 blocking::take_in filters a simultaneous loss when ReadFeedback is Failed other than Interrupted. Turn::watch_read relies on straumr_time::ask_past_loss, which independently filters a ready permanent read error. opening::receive matches terminal errors, news, EOF and interrupted reads itself. They agree on ordinary terminal read errors. The time helper additionally drops the superseded loss inside apart. The blocking filter drops it directly. A foreign payload destructor can run other I/O. Put the simultaneous-result rule and isolated disposal in straumr-time, after each adapter has classified temporary outcomes. Keep the distinction between a blocking timeout and a final poll error.
 
 For a *previously known* loss, opening::drive_client plus refusal and Driver::{hold,give_up} independently prefer a peer explanation to the failed write. They share said_by_peer's immediate-payload test. A refusal explains an opening failure, a valid Close remains deliverable on an open connection, and ordinary malformed input does not replace the write error. Keep those protocol outcomes separate. Give the common choice between a previous write failure and a later I/O explanation one owner in the WS driver. Preserve tests/failed_writes.rs, tests/last_answers.rs and ending/tests::an_alert_explains_a_failed_write.
-
-## WAIT-020 - Without its thread-local state a call loses its limits
-
-*Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`Operation::within` runs the work unbounded if `BOUNDS.try_with` fails during thread teardown. `suspended` defaults to false, `scoped` declines the work, and `loss.rs::listen` runs without a listener when its slot is gone. The latter two behaviours have documentation or tests. The first can turn a finite call into an indefinite one while a thread is exiting. Also, `apart` isolates the poll and loss flags only. Unrelated synchronous work inside it still inherits bounds and transport suspensions.
-
-Use an explicit call context for participating transports. Where transparent forwarding requires thread-local state, provide one scoped entry operation with a fallible result before running work that requires a bound. Specify which state unrelated calls inherit. Enforce with teardown tests like `a_read_as_the_thread_ends_has_a_result`, an unavailable-slot test double, nested callbacks and panic unwinding. A text check cannot establish dynamic scope.
 
 ## WAIT-022 - Timekeeping and the protocol of streams are one crate
 

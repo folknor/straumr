@@ -143,7 +143,9 @@ return for them. It makes the call within a `straumr_time::Operation`, whose `Bo
 thread. The transport asks `TransportWaits::until` before it waits and gets the earlier of that end and its
 own. If the bound was first, the `WouldBlock` carries a mark for that one use of it, also through a
 `TlsStream`, and so does that of the read that a write without room leads to. Only the driver
-that set the bound knows the mark, by `Operation::cut`. It does its work and makes the call again,
+that set the bound knows the mark. `Operation::cut` distinguishes expiry from news of lost
+output without changing the operation. `Operation::resume` selects the saved transport,
+direction and deadlines of the returned error once. The driver then makes the call again,
 which has what was left of the transport's own timeout. So a timeout without the mark is the
 transport's, and is the caller's to hear of. A transport that does not ask cannot be interrupted.
 
