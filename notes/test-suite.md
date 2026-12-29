@@ -182,12 +182,6 @@ Add plan-level tests independent of the implementation's availability constants.
 * Separate scripted response serialization tests from fixture accounting tests. Check snapshots during a callback, after a panic, after deliberate disconnect and after an invalid response. Keep the existing retention and zero-cutoff cases.
 * Keep protocol offer order, snapshot contention, signer destruction outside the lock, per-leaf warnings and socket close replay as distinct tests. A single end-to-end TLS success cannot establish any of those invariants.
 
-## TST-101 - Tests of parking and locks repeat waits and names
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Test time and naming copies.** The park backend test macro repeats a 20 ms wait at several sites. The local restart test uses a 100 ms negative receive to infer lock contention, and lock tests and the observer fixture repeat the sibling name. Use one backend probe duration, actual lock-attempt notification and an injected retry clock. Derive fixture paths with the production name constructor and retain one independent literal assertion for the public filename contract. Keep real readiness and filesystem integration checks. Changing the constants alone cannot make scheduling deterministic.
-
 ## TST-102 - Tests of the web drivers by contract
 
 *Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*

@@ -29,6 +29,8 @@ fn ends(connection: Connection) -> (Peer, Endpoint) {
     )
 }
 
+const BACKEND_PROBE: Duration = Duration::from_millis(20);
+
 macro_rules! backend {
     ($name:ident, $sys:ty) => {
         #[test]
@@ -43,8 +45,8 @@ macro_rules! backend {
                 let mut keys = Vec::new();
                 // Rings and quiet sockets are not reported.
                 sys.ring();
-                sys.wait(&mut keys, Duration::from_millis(20)).unwrap();
-                sys.wait(&mut keys, Duration::from_millis(20)).unwrap();
+                sys.wait(&mut keys, BACKEND_PROBE).unwrap();
+                sys.wait(&mut keys, BACKEND_PROBE).unwrap();
                 assert!(keys.is_empty(), "{keys:?}");
                 client.write_all(b"x").unwrap();
                 let end = Instant::now() + patience();
@@ -55,7 +57,7 @@ macro_rules! backend {
                 // Deleted, it stays quiet though its input is unread.
                 sys.delete(&socket, 7, Interest::Input);
                 keys.clear();
-                sys.wait(&mut keys, Duration::from_millis(20)).unwrap();
+                sys.wait(&mut keys, BACKEND_PROBE).unwrap();
                 assert!(keys.is_empty(), "{keys:?}");
                 // Added again, it is reported again.
                 sys.add(&socket, 9, Interest::Input).unwrap();
@@ -73,7 +75,7 @@ macro_rules! backend {
                 sys.add(&socket, 10, Interest::Room).unwrap();
                 sys.ring();
                 for _ in 0..2 {
-                    sys.wait(&mut keys, Duration::from_millis(20)).unwrap();
+                    sys.wait(&mut keys, BACKEND_PROBE).unwrap();
                 }
                 // Over TCP there can be room again by now. That is told, and once more after this.
                 if !keys.is_empty() {
@@ -102,7 +104,7 @@ macro_rules! backend {
                     sys.delete(&socket, 11, both);
                 }
                 keys.clear();
-                sys.wait(&mut keys, Duration::from_millis(20)).unwrap();
+                sys.wait(&mut keys, BACKEND_PROBE).unwrap();
                 assert!(keys.is_empty(), "{keys:?}");
                 socket.shutdown(std::net::Shutdown::Write).unwrap();
                 reading.join().unwrap();
@@ -1094,7 +1096,7 @@ fn web_diagnostics_reach_the_observer() {
         let error = io::Error::from(kind);
         let scratch = straumr_test_support::Scratch::new("unlocked");
         // It cannot be opened as a file.
-        let lock = scratch.path().join(".s.sock.straumr-lock");
+        let lock = crate::web::local::lock_name(&scratch.path().join("s.sock")).unwrap();
         std::fs::create_dir(&lock).unwrap();
         let kind = io::ErrorKind::IsADirectory;
         let bound = crate::web::local::bind(scratch.path().join("s.sock")).unwrap();

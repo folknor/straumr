@@ -11,6 +11,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) fn lock_name(socket: &Path) -> io::Result<PathBuf> {
+    let mut name = OsString::from(".");
+    name.push(socket.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    name.push(".straumr-lock");
+    Ok(socket.with_file_name(name))
+}
+
+#[cfg(test)]
+thread_local! {
+    static CONTENDED: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> = const {std::cell::Cell::new(None)};
+}
+
 /// Serializes the check of a socket path and its removal with other binders
 /// and retiring listeners, also in other processes.
 ///
@@ -45,17 +57,35 @@ impl PathLock {
     /// Fails if the file cannot be made or the file system has no locks, and
     /// with `WouldBlock` if somebody keeps it for longer than `patience`.
     fn take(socket: &Path, patience: Duration) -> io::Result<Self> {
+        // real-time: it waits for other processes.
+        let start = Instant::now();
+        Self::take_with(
+            socket,
+            patience,
+            || start.elapsed(),
+            || {
+                #[cfg(test)]
+                if let Some(tx) = CONTENDED.take() {
+                    tx.send(()).unwrap();
+                }
+                // real-time: retry a lock held by a different process.
+                thread::sleep(PATH_LOCK_PAUSE);
+            },
+        )
+    }
+
+    fn take_with(
+        socket: &Path,
+        patience: Duration,
+        elapsed: impl Fn() -> Duration,
+        pause: impl Fn(),
+    ) -> io::Result<Self> {
         use rustix::fs::{Mode, OFlags, open};
-        let mut name = OsString::from(".");
-        name.push(socket.file_name().ok_or(io::ErrorKind::InvalidInput)?);
-        name.push(".straumr-lock");
-        let name = socket.with_file_name(name);
+        let name = lock_name(socket)?;
         // A FIFO must not wait for a reader before the first try, nor may
         // creating the lock create the target of a dangling link.
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-        // real-time: it waits for other processes.
-        let start = Instant::now();
         loop {
             let file = File::from(open(&name, flags, Mode::RUSR | Mode::WUSR)?);
             // Even a lock left by a crash is an empty regular file.
@@ -74,13 +104,11 @@ impl PathLock {
                     }
                     return Ok(Self { _file: file });
                 }
-                // real-time: as above.
-                Err(TryLockError::WouldBlock) => thread::sleep(PATH_LOCK_PAUSE),
+                Err(TryLockError::WouldBlock) => pause(),
                 Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(TryLockError::Error(error)) => return Err(error),
             }
-            // real-time: as above.
-            if start.elapsed() >= patience {
+            if elapsed() >= patience {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
         }
@@ -406,14 +434,11 @@ mod tests {
         let restart = PathLock::take(&path, PATH_LOCK_PATIENCE).unwrap();
         let (tx, rx) = mpsc::channel();
         let cleanup = thread::spawn(move || {
-            tx.send(()).unwrap();
+            super::CONTENDED.set(Some(tx));
             drop(file);
-            tx.send(()).unwrap();
         });
-        rx.recv().unwrap();
-        // real-time: nothing tells that it waits for the lock.
-        let waited = rx.recv_timeout(Duration::from_millis(100));
-        assert_eq!(waited, Err(mpsc::RecvTimeoutError::Timeout));
+        rx.recv_timeout(straumr_test_support::patience()).unwrap();
+        assert!(!cleanup.is_finished());
         super::prepare(&path, &restart).unwrap();
         let replacement = UnixListener::bind(&path).unwrap();
         drop(restart);
@@ -489,7 +514,7 @@ mod tests {
     fn a_lock_neither_follows_links_nor_removes_a_replacement() {
         let scratch = Scratch::new("lock-name");
         let path = scratch.path().join("s.sock");
-        let name = scratch.path().join(".s.sock.straumr-lock");
+        let name = super::lock_name(&path).unwrap();
         let target = scratch.path().join("missing");
         std::os::unix::fs::symlink(&target, &name).unwrap();
         assert!(PathLock::take(&path, Duration::ZERO).is_err());
@@ -516,7 +541,7 @@ mod tests {
         use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
         let scratch = Scratch::new("lock-fifo");
         let path = scratch.path().join("s.sock");
-        let name = scratch.path().join(".s.sock.straumr-lock");
+        let name = super::lock_name(&path).unwrap();
         mkfifoat(CWD, &name, Mode::RUSR | Mode::WUSR).unwrap();
         // Even a blocking open would return, so a regression cannot hang this test.
         let _reader = open(&name, OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty()).unwrap();
@@ -529,7 +554,7 @@ mod tests {
     fn a_path_without_a_lock_is_never_removed() {
         let scratch = Scratch::new("no-lock");
         let path = scratch.path().join("s.sock");
-        let name = scratch.path().join(".s.sock.straumr-lock");
+        let name = super::lock_name(&path).unwrap();
         // It cannot be opened as a file.
         fs::create_dir(&name).unwrap();
         assert!(PathLock::take(&path, PATH_LOCK_PATIENCE).is_err());
@@ -547,7 +572,16 @@ mod tests {
 
         // Nor is it waited for without end.
         let held = PathLock::take(&path, PATH_LOCK_PATIENCE).unwrap();
-        let late = PathLock::take(&path, Duration::from_millis(20)).err();
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        let step = super::PATH_LOCK_PAUSE;
+        let late = PathLock::take_with(
+            &path,
+            step * 2,
+            || elapsed.get(),
+            || elapsed.set(elapsed.get() + step),
+        )
+        .err();
+        assert_eq!(elapsed.get(), step * 2);
         assert_eq!(late.unwrap().kind(), io::ErrorKind::WouldBlock);
         assert!(name.exists());
         drop(held);
