@@ -365,7 +365,7 @@ impl<'a> Basic<'a> {
                 let at = |e: straumr_crypto::der::Error| OcspError::Embedded(certs.len(), e.into());
                 let cert = list
                     .read_element()
-                    .map(|value| value.encoded())
+                    .map(straumr_crypto::der::DerElement::encoded)
                     .map_err(at)?;
                 Reader::only_sequence(cert).map_err(at)?;
                 certs.push(cert);

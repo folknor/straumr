@@ -126,7 +126,7 @@ fn build_propagation_chain(
 fn name_constraints_reject_out_of_scope_intermediate() {
     let (root, sub1, sub2, leaf) = build_propagation_chain("evil.com", "host.example.com");
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
     let now = Time::fixture();
     let chain = alloc::vec![
         leaf.to_der().to_vec(),
@@ -152,7 +152,7 @@ fn name_constraints_reject_out_of_scope_intermediate() {
 fn name_constraints_accept_fully_in_scope_chain() {
     let (root, sub1, sub2, leaf) = build_propagation_chain("ca2.example.com", "host.example.com");
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
     let now = Time::fixture();
     let chain = alloc::vec![
         leaf.to_der().to_vec(),
@@ -177,7 +177,7 @@ fn name_constraints_accept_fully_in_scope_chain() {
 fn name_constraints_reject_out_of_scope_leaf_below_in_scope_intermediate() {
     let (root, sub1, sub2, leaf) = build_propagation_chain("ca2.example.com", "host.evil.com");
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
     let now = Time::fixture();
     let chain = alloc::vec![
         leaf.to_der().to_vec(),
@@ -295,7 +295,7 @@ fn anchor_name_constraints_permitted_accepts_in_subtree_leaf() {
     let (root, int, leaf) =
         build_anchor_nc_chain(Some(nc), "int.good.example", "host.good.example");
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
     let now = Time::fixture();
     Verifier::new(
         &store,
@@ -322,7 +322,7 @@ fn anchor_name_constraints_permitted_rejects_outside_leaf() {
     let (root, int, leaf) =
         build_anchor_nc_chain(Some(nc), "int.good.example", "host.evil.example");
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
     let now = Time::fixture();
     assert_eq!(
         why(Verifier::new(
@@ -351,7 +351,7 @@ fn anchor_name_constraints_permitted_rejects_outside_intermediate() {
     let (root, int, leaf) =
         build_anchor_nc_chain(Some(nc), "int.evil.example", "host.good.example");
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
     let now = Time::fixture();
     assert_eq!(
         why(Verifier::new(
@@ -377,7 +377,7 @@ fn anchor_name_constraints_excluded_rejects_matching_leaf() {
     .unwrap();
     let (root, int, leaf) = build_anchor_nc_chain(Some(nc), "int.good.example", "host.bad.example");
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
     let now = Time::fixture();
     assert_eq!(
         why(Verifier::new(
@@ -398,7 +398,7 @@ fn anchor_name_constraints_excluded_rejects_matching_leaf() {
 fn anchor_without_name_constraints_unaffected() {
     let (root, int, leaf) = build_anchor_nc_chain(None, "int.evil.example", "host.evil.example");
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
     let now = Time::fixture();
     Verifier::new(
         &store,
@@ -429,7 +429,7 @@ fn add_der_accepts_anchor_with_rfc822_constraints() {
     let (root, int, leaf) =
         build_anchor_nc_chain(Some(nc), "int.good.example", "host.good.example");
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
     assert_eq!(store.len(), 1);
     let now = Time::fixture();
     Verifier::new(
@@ -456,7 +456,7 @@ fn add_der_rejects_anchor_with_malformed_constraints() {
         build_anchor_nc_chain(Some(garbage_nc), "int.good.example", "host.good.example");
     let mut store = RootCertStore::new();
     assert!(matches!(
-        store.add_der(root.to_der().to_vec()),
+        store.add_der(root.to_der()),
         Err(crate::tls::StoreError::Certificate(_))
     ));
     assert!(store.is_empty());
@@ -468,7 +468,7 @@ fn add_der_rejects_anchor_with_malformed_constraints() {
     };
     let (root, _, _) =
         build_anchor_nc_chain(Some(unknown), "int.good.example", "host.good.example");
-    let err = store.add_der(root.to_der().to_vec()).unwrap_err();
+    let err = store.add_der(root.to_der()).unwrap_err();
     assert_eq!(
         alloc::format!("{err:?}"),
         "UnsupportedCritical(UnsupportedExtension)"
@@ -596,7 +596,7 @@ fn nc_self_issued_intermediate_is_skipped() {
     )
     .unwrap();
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
     let now = Time::fixture();
     let chain = alloc::vec![
         leaf.to_der().to_vec(),
@@ -672,7 +672,7 @@ fn rollover_and_alternate_issuers_keep_independent_path_state() {
     )
     .unwrap();
     let mut roots = RootCertStore::new();
-    roots.add_der(root_cert.to_der().to_vec()).unwrap();
+    roots.add_der(root_cert.to_der()).unwrap();
     let upper = Certificate::issue_with_extensions(
         &root,
         &root_name,

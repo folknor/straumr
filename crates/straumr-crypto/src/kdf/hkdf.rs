@@ -28,6 +28,16 @@ impl core::error::Error for Error where Self: Send + Sync + 'static {}
 pub struct Prk<D: Digest>(Zeroizing<D::Output>);
 
 impl<D: Digest> Prk<D> {
+    /// Expand to a fixed output whose length is checked at compile time.
+    pub fn expand_array<const N: usize>(&self, info: &[u8]) -> Zeroizing<[u8; N]> {
+        const {
+            assert!(N <= Prk::<D>::MAX_OUTPUT_LEN);
+        }
+        let mut out = Zeroizing::new([0; N]);
+        expand_checked(self, info, &mut out[..]);
+        out
+    }
+
     /// Maximum number of bytes addressable by the single-octet block counter.
     pub const MAX_OUTPUT_LEN: usize = 255 * D::OUTPUT_LEN;
 
@@ -66,6 +76,11 @@ pub fn hkdf_expand<D: Digest>(prk: &Prk<D>, info: &[u8], out: &mut [u8]) -> Resu
         return Err(Error::OutputTooLong);
     }
 
+    expand_checked(prk, info, out);
+    Ok(())
+}
+
+fn expand_checked<D: Digest>(prk: &Prk<D>, info: &[u8], out: &mut [u8]) {
     // Key the HMAC with `prk` once; each T(i) block clones this keyed state
     // rather than re-deriving the ipad/opad key schedule. `prf` holds
     // key-derived state and is wiped on drop.
@@ -91,8 +106,6 @@ pub fn hkdf_expand<D: Digest>(prk: &Prk<D>, info: &[u8], out: &mut [u8]) -> Resu
         filled += take;
         counter = counter.wrapping_add(1);
     }
-
-    Ok(())
 }
 
 #[cfg(test)]

@@ -74,14 +74,17 @@ impl NonceLayout {
     }
 
     fn bind(self, iv: &[u8]) -> NonceScheme {
-        const WRONG: &str = "TLS 1.2 write IV length does not match the suite's fixed_iv_length";
         match self {
-            Self::Explicit => NonceScheme::Explicit {
-                salt: iv.try_into().expect(WRONG),
-            },
-            Self::Xor => NonceScheme::Xor {
-                iv: iv.try_into().expect(WRONG),
-            },
+            Self::Explicit => {
+                let mut salt = [0; 4];
+                salt.copy_from_slice(iv);
+                NonceScheme::Explicit { salt }
+            }
+            Self::Xor => {
+                let mut nonce = [0; Nonce96::LEN];
+                nonce.copy_from_slice(iv);
+                NonceScheme::Xor { iv: nonce }
+            }
         }
     }
 }
@@ -173,8 +176,16 @@ impl RecordCrypter12 {
         let (c_key, rest) = kb.split_at(key_len);
         let (s_key, rest) = rest.split_at(key_len);
         let (c_iv, s_iv) = rest.split_at(iv_len);
-        let client_key = alg.import_key(c_key).expect("split at key length");
-        let server_key = alg.import_key(s_key).expect("split at key length");
+        // Both slices above and the destination are sized by the same algorithm.
+        let import = |bytes: &[u8]| {
+            let Ok(key) = alg.derive_key(|out| {
+                out.copy_from_slice(bytes);
+                Ok::<_, core::convert::Infallible>(())
+            });
+            key
+        };
+        let client_key = import(c_key);
+        let server_key = import(s_key);
         let client = Self::bound(client_key, layout.bind(c_iv));
         let server = Self::bound(server_key, layout.bind(s_iv));
         Pair12 {

@@ -457,7 +457,7 @@ fn on_client_hello<R: RngCore + CryptoRng>(
     // AFTER ServerKeyExchange and BEFORE ServerHelloDone.
     let server_hello = config.server_hello(&hello, &wants, alpn.as_ref());
     send(cx.records, &mut transcript, &server_hello)?;
-    cx.observed.alpn = alpn.map(|n| n.into_bytes());
+    cx.observed.alpn = alpn.map(super::super::config::AlpnName::into_bytes);
     // Only the queued ServerHello can acknowledge the client's offer.
     if limit.is_some() {
         cx.records.peer_record_size_limit = limit;

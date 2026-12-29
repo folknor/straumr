@@ -333,7 +333,7 @@ impl CrlStore {
     /// and keep an expired list that has no successor: it fails closed.
     pub fn retain(&mut self, mut keep: impl FnMut(&CertificateRevocationList) -> bool) {
         let mut retained = Self::new();
-        for stored in self.entries.crls.iter() {
+        for stored in &self.entries.crls {
             // No two of them are the same.
             if keep(&stored.crl) {
                 retained.push(stored.clone());

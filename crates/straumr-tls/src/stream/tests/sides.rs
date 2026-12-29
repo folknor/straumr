@@ -1041,7 +1041,7 @@ fn the_quiet_limit_follows_a_partial_read_across_drivers() {
                 stream.read_exact(&mut [0])
             };
             if short == 0 {
-                result.unwrap()
+                result.unwrap();
             } else {
                 assert_eq!(
                     Error::of(&result.unwrap_err()),

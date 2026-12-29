@@ -133,10 +133,12 @@ fn prepare(case: &Case, roots: RootCertStore) -> Result<Request<'_>, Vec<Failure
         .permit(AlgorithmId::MlDsa44)
         .permit(AlgorithmId::MlDsa65)
         .permit(AlgorithmId::MlDsa87);
-    let policy = CertificatePolicy::new(roots)
+    let Ok(policy) = CertificatePolicy::new(roots)
         .with_crls(crls)
         .with_signature_policy(signatures)
-        .unwrap();
+    else {
+        panic!("the Limbo signature policy must be valid")
+    };
     Ok(Request {
         policy,
         chain,

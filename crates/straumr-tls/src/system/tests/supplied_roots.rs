@@ -101,7 +101,7 @@ fn a_supplied_root_vouches_for_the_whole_path() {
     let path = [&leaf, &narrow, &pki.middle, &pki.root];
     let ders: Vec<_> = path[..3].iter().map(|c| c.to_der().to_vec()).collect();
     let mut roots = crate::tls::RootCertStore::new();
-    roots.add_der(pki.root.to_der().to_vec()).unwrap();
+    roots.add_der(pki.root.to_der()).unwrap();
     let search = crate::tls::CertificatePolicy::new(roots);
     assert_eq!(search.verify_server_path(&ders, &wall()), Ok(()));
     let judged = judge_both(&path[..3], &[], &path, &any);

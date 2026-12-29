@@ -184,7 +184,7 @@ fn bundled_roots_have_the_constraints_of_mozilla() {
     let mut constrained = 0;
     for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
         let (bare, ()) = RootInput::new(der)
-            .anchor::<_, crate::tls::StoreError>(Origin::Manual, |_| Ok(()))
+            .anchor::<_, crate::tls::StoreError>(Origin::MANUAL, |_| Ok(()))
             .unwrap();
         let loaded = store
             .anchors_with_subject(&bare.subject_der)

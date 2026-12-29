@@ -1,6 +1,5 @@
 //! The same bytes at the boundary of each certificate view.
 use super::*;
-use crate::x509::partial::Parts;
 
 #[test]
 fn critical_values_survive_assembly_and_inspection() {
@@ -50,9 +49,12 @@ fn critical_values_survive_assembly_and_inspection() {
         let assembled = prepared.finish(&signature).unwrap();
         assert_eq!(assembled, local);
         let der = assembled.to_der();
-        let parts = Parts::of(der).unwrap();
-        assert!(parts.algorithm().is_some());
-        assert!(parts.serial().is_some());
+        #[cfg(feature = "system-trust")]
+        {
+            let parts = crate::x509::partial::Parts::of(der).unwrap();
+            assert!(parts.algorithm().is_some());
+            assert!(parts.serial().is_some());
+        }
         assert_eq!(assembled.subject().unwrap(), subject.to_name().unwrap());
         assert_eq!(assembled.extensions().unwrap(), extensions);
         assembled.check_well_formed().unwrap();

@@ -158,7 +158,7 @@ fn ureq_bracketed_ipv6_verifies_ip_without_sni() {
     let validity = crate::support::dates::validity();
     let (cert, key) = Certificate::loopback_server(&validity, &["::1"]).unwrap();
     let mut roots = RootCertStore::new();
-    roots.add_der(cert.to_der().to_vec()).unwrap();
+    roots.add_der(cert.to_der()).unwrap();
     let server = ServerConfig::builder(
         ServerPolicy::public(),
         Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap(),
@@ -914,7 +914,7 @@ fn trusting_a_stranger() -> TlsConnector {
     let validity = crate::support::dates::validity();
     let (root, _) = straumr_tls::x509::Certificate::loopback_server(&validity, &[]).unwrap();
     let mut roots = RootCertStore::new();
-    roots.add_der(root.to_der().to_vec()).unwrap();
+    roots.add_der(root.to_der()).unwrap();
     trusting(roots)
 }
 
@@ -1166,7 +1166,7 @@ fn ureq_observer_panic_reaches_the_request() {
     });
     let connector = trusting(roots).on_handshake(|_| panic!("observer stopped"));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = agent(config(), connector).get(&url).call();
+        let _result = agent(config(), connector).get(&url).call();
     }));
     assert_eq!(
         result.unwrap_err().downcast_ref::<&str>(),

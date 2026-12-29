@@ -190,7 +190,7 @@ impl<S: Read + Write> TlsStream<S> {
                     let storage = &mut shaking.storage;
                     if let Err(error) = self.await_signer(
                         &mut port,
-                        signing::Schedule::new(readiness, &mut shaking.backoff, clock),
+                        &signing::Schedule::new(readiness, &mut shaking.backoff, clock),
                         clock,
                         wait,
                         storage,
@@ -207,7 +207,7 @@ impl<S: Read + Write> TlsStream<S> {
     fn await_signer(
         &mut self,
         port: &mut Blocking,
-        schedule: signing::Schedule,
+        schedule: &signing::Schedule,
         clock: &dyn Clock,
         wait: &mut Wait<'_, S>,
         storage: &mut Vec<u8>,

@@ -44,7 +44,10 @@ fn check_with_crls(
     now: &Time,
 ) -> Result<(), Error> {
     Verifier::new(store, crls, now, policy, ChainPurpose::Server)
-        .presented(&crate::tls::pki::Presentation::new(chain, &[Some(ocsp_der.to_vec())]).unwrap())
+        .presented(&crate::tls::pki::Presentation::new(
+            chain,
+            &[Some(ocsp_der.to_vec())],
+        )?)
         .map(|_| ())
 }
 
@@ -127,7 +130,7 @@ fn mldsa_direct_ocsp_authority_belongs_to_the_certificate() {
     let roots = |certs: &[&Certificate]| {
         let mut store = RootCertStore::new();
         for cert in certs {
-            store.add_der(cert.to_der().to_vec()).unwrap();
+            store.add_der(cert.to_der()).unwrap();
         }
         store
     };
@@ -305,7 +308,7 @@ fn pki() -> Pki {
     .unwrap();
 
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
     Pki {
         store,
         root,

@@ -550,8 +550,8 @@ impl From<CertificateReason> for Fault {
     }
 }
 
+#[cfg(test)]
 impl Fault {
-    #[cfg(test)]
     pub(crate) fn with_skips(
         mut self,
         items: impl IntoIterator<Item = (straumr_diagnostics::TlsCrl, CrlRejection)>,
@@ -563,7 +563,9 @@ impl Fault {
         self.skips = Some(skips.into());
         self
     }
+}
 
+impl Fault {
     /// A fault of the certificate at `position`, `None` for a local anchor.
     pub(crate) fn at(reason: CertificateReason, position: impl Into<Option<usize>>) -> Self {
         let position = position

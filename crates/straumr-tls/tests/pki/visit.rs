@@ -6,7 +6,7 @@ use std::{
 };
 use straumr_tls::tls::{Error, ReferenceName};
 
-const LIMIT: Duration = Duration::from_secs(10);
+const VISIT_TIMEOUT: Duration = Duration::from_secs(10);
 const LIST_BYTES: usize = 256 * 1024;
 const TARGETS: usize = 1024;
 const LINE: usize = 512;
@@ -106,7 +106,7 @@ fn reply(from: &mut impl BufRead, code: &[u8; 3], phase: &'static str) -> io::Re
     }
 }
 
-pub(super) struct Socket(TcpStream, Instant);
+pub(super) struct Socket(straumr_time::TimedSocket<TcpStream>, Instant);
 
 fn remaining(end: Instant, now: Instant) -> io::Result<Duration> {
     end.checked_duration_since(now)
@@ -118,7 +118,7 @@ impl Read for Socket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // real-time: one deadline for all socket operations of the live visit.
         self.0
-            .set_read_timeout(Some(remaining(self.1, Instant::now())?))?;
+            .set_read_timeout(Some(remaining(self.1, Instant::now())?));
         self.0.read(buf)
     }
 }
@@ -126,7 +126,7 @@ impl Write for Socket {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         // real-time: writes share the read deadline.
         self.0
-            .set_write_timeout(Some(remaining(self.1, Instant::now())?))?;
+            .set_write_timeout(Some(remaining(self.1, Instant::now())?));
         self.0.write(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -151,7 +151,7 @@ impl Target {
         connection: straumr_tls::tls::Connection,
     ) -> io::Result<straumr_tls::TlsStream<Socket>> {
         // real-time: a live peer has one allowance for the whole visit.
-        let end = Instant::now() + LIMIT;
+        let end = Instant::now() + VISIT_TIMEOUT;
         let worker = std::thread::spawn(move || {
             let socket = self.connect(end)?;
             straumr_tls::TlsStream::new(socket, connection)
@@ -170,7 +170,7 @@ impl Target {
             let left = remaining(end, Instant::now())?;
             match TcpStream::connect_timeout(&address, left) {
                 Ok(tcp) => {
-                    let mut socket = Socket(tcp, end);
+                    let mut socket = Socket(straumr_time::TimedSocket::new(tcp)?, end);
                     if self.smtp {
                         let mut lines = BufReader::new(&mut socket);
                         reply(&mut lines, b"220", "SMTP greeting")?;
@@ -276,8 +276,11 @@ fn survey_limits() {
     assert!(smtp(format!("{}220 done\r\n", "220-a\r\n".repeat(REPLY / 7 + 1)).as_bytes()).is_err());
     // real-time: origin only, time advances by arithmetic.
     let now = Instant::now();
-    let end = now + LIMIT;
-    assert_eq!(remaining(end, now + LIMIT / 2).unwrap(), LIMIT / 2);
+    let end = now + VISIT_TIMEOUT;
+    assert_eq!(
+        remaining(end, now + VISIT_TIMEOUT / 2).unwrap(),
+        VISIT_TIMEOUT / 2
+    );
     assert_eq!(
         remaining(end, end).unwrap_err().kind(),
         io::ErrorKind::TimedOut

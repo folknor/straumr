@@ -57,8 +57,8 @@ impl Finalizer {
         result
     }
 }
+#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
 impl Judgement {
-    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
     pub(crate) fn detail(self, detail: straumr_diagnostics::TlsSystemDetail) {
         if let Some(judgement) = self.0 {
             report!(Event::TlsSystemDetail { judgement, detail });
@@ -66,7 +66,6 @@ impl Judgement {
     }
 
     /// What the system had said about a peer that is refused.
-    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
     pub(crate) fn system(self, verdict: straumr_diagnostics::TlsSystemVerdict) {
         if let Some(judgement) = self.0 {
             report!(Event::TlsSystemVerdict { judgement, verdict });
@@ -81,6 +80,7 @@ struct SearchContext {
 }
 
 use straumr_diagnostics::{CertificateRejection, CrlRejection, TlsCrl};
+#[derive(Clone, Copy)]
 pub(super) enum SearchDetail {
     CertificateRejected {
         index: usize,
@@ -98,13 +98,6 @@ pub(super) enum SearchDetail {
         list: TlsCrl,
         cause: CrlRejection,
     },
-    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
-    StapleSkipped {
-        index: usize,
-        child_index: usize,
-        issuer: Option<[u8; 32]>,
-        cause: straumr_diagnostics::StapleRejection,
-    },
 }
 
 /// The details of one search for a path.
@@ -114,6 +107,28 @@ pub(super) struct Trail {
     open: Option<SearchContext>,
     issuers: Vec<[u8; 32]>,
     told: Vec<Event>,
+}
+
+#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+impl Trail {
+    pub(super) fn staple_skipped(
+        &mut self,
+        index: usize,
+        child_index: usize,
+        issuer: Option<[u8; 32]>,
+        cause: straumr_diagnostics::StapleRejection,
+    ) {
+        let Some(context) = self.open else { return };
+        let detail = Event::TlsStapleSkipped {
+            judgement: context.judgement,
+            search: context.search,
+            index,
+            child_index,
+            issuer: issuer.map(|key| self.issuer(key)),
+            cause,
+        };
+        self.record(context, detail);
+    }
 }
 
 impl Trail {
@@ -178,21 +193,11 @@ impl Trail {
                 list,
                 cause,
             },
-            #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
-            SearchDetail::StapleSkipped {
-                index,
-                child_index,
-                issuer,
-                cause,
-            } => Event::TlsStapleSkipped {
-                judgement,
-                search,
-                index,
-                child_index,
-                issuer: issuer.map(|key| self.issuer(key)),
-                cause,
-            },
         };
+        self.record(context, detail);
+    }
+
+    fn record(&mut self, SearchContext { judgement, search }: SearchContext, detail: Event) {
         if self.told.contains(&detail) {
             return;
         }

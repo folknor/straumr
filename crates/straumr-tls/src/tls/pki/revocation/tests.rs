@@ -58,7 +58,7 @@ fn crl_revokes_leaf_serial() {
     .unwrap();
 
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
 
     // Build a CRL that revokes serial 42.
     let signer_key = rsa_test_key_a();
@@ -155,7 +155,7 @@ fn a_crl_counts_by_its_number() {
     };
     let (listed, unlisted) = ([leaf(42)], [leaf(43)]);
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
     let now = Time::fixture();
     // It lists 42, and is signed as it is, whatever its number.
     let list = |number: Option<&[u8]>, spoiled: bool| {
@@ -287,7 +287,7 @@ fn a_crl_counts_however_it_spells_its_issuer() {
     )
     .unwrap();
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
     let chain = [leaf.to_der().to_vec()];
     let now = Time::fixture();
     let policy = policy();
@@ -350,7 +350,7 @@ fn an_undated_crl_revokes_and_never_vouches() {
     )
     .unwrap();
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
     let chain = [leaf.to_der().to_vec()];
     let now = Time::fixture();
     let later = Time::utc(2027, 1, 1, 0, 0, 0);
@@ -436,7 +436,7 @@ fn expired_crl_fails_closed() {
     .unwrap();
 
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
 
     let signer_key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&signer_key);
@@ -519,7 +519,7 @@ fn crl_signed_by_wrong_key_fails_closed() {
     .unwrap();
 
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
 
     // CRL signed by the OTHER key, not the CA. contains_serial would say
     // true, but the signature won't verify under the CA.
@@ -631,7 +631,7 @@ fn crl_issuer_without_crlsign_fails_closed() {
     .unwrap();
 
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
 
     // The intermediate signs a CRL that does not even list the leaf.
     // Because the intermediate lacks cRLSign, it is not a valid CRL
@@ -740,7 +740,7 @@ fn crl_with_crlsign_issuer_revokes() {
     .unwrap();
 
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
 
     let mut b = CrlBuilder::new(
         &int_name,
@@ -813,7 +813,7 @@ fn crl_verification_budget_is_bounded_but_not_tight() {
     .unwrap();
 
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
     let now = Time::fixture();
     let chain = alloc::vec![leaf.to_der().to_vec()];
 
@@ -1047,7 +1047,7 @@ fn crl_signed_with_sha1_rejected_under_modern_policy() {
     .unwrap();
 
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
 
     // Hand-build a SHA-1-RSA-signed CRL that revokes serial 99. The
     // inner and outer AlgorithmIdentifiers both carry

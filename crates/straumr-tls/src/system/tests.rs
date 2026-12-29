@@ -349,7 +349,7 @@ fn test_trust(roots: impl IntoIterator<Item = Vec<u8>>) -> SystemTrust {
 fn system_trust_replaces_what_was_chosen_before() {
     let mut roots = crate::tls::RootCertStore::new();
     let other = Pki::new();
-    roots.add_der(other.root.to_der().to_vec()).unwrap();
+    roots.add_der(other.root.to_der()).unwrap();
     let chain = other.chain(&other.leaf(&current(), oid::ID_KP_SERVER_AUTH));
     crate::tls::CertificatePolicy::new(roots.clone())
         .verify_server_path(&chain, &wall())
@@ -390,7 +390,7 @@ impl Pki {
         let (ca_name, issuer_name) = names();
         let usage = key_usage(Ku::KEY_CERT_SIGN | Ku::CRL_SIGN).unwrap();
         let mut extensions = vec![
-            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: path_len }),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len }),
             usage,
         ];
         extensions.extend(limit);
@@ -463,7 +463,7 @@ fn peer<'a>(
             },
             verification: crate::tls::CertificateVerification::Unchecked,
             stapled: crate::tls::pki::Stapled { ocsp, crl: None },
-            time: time,
+            time,
         }),
         judgement: crate::tls::pki::Judgement::begin(),
     }
@@ -1093,7 +1093,12 @@ fn extra_roots_charge_duplicates_before_deduplication() {
     let error = failure(collect_extras(core::iter::repeat(der)));
     assert_eq!(error.index(), EXTRA_ROOTS);
     assert_eq!(error.fault(), &ExtraRootFault::Count);
-    let error = failure(collect_extras([vec![0; ROOT_BUNDLE_BYTES as usize + 1]]));
+    let error = failure(collect_extras([vec![
+        0;
+        usize::try_from(ROOT_BUNDLE_BYTES)
+            .unwrap()
+            + 1
+    ]]));
     assert_eq!(error.fault(), &ExtraRootFault::Bytes);
 }
 

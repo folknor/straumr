@@ -78,7 +78,7 @@ impl<C> ServerSetup<C> {
     ) -> Result<(), Error> {
         let common = shared(self.active()?);
         *self = Self::Established {
-            _clock: common.clock.clone(),
+            _clock: std::sync::Arc::clone(&common.clock),
             _verifier: common.peer_verifier.clone(),
             _log: common.key_log.clone(),
         };

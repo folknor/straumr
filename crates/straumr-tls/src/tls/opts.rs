@@ -102,12 +102,12 @@ impl EngineCommon {
 
     /// The rules that a peer is judged by, with these roots.
     pub(crate) fn policy_over(&self, roots: &RootCertStore) -> super::CertificatePolicy {
-        super::CertificatePolicy::new(roots.clone())
-            .with_crls(self.crls.clone())
-            .with_signature_policy(self.signature_policy.clone())
-            .expect("implicit issuer policy")
-            .with_issuer_policy(self.issuer_policy.clone())
-            .expect("resolved issuer policy")
+        super::CertificatePolicy::configured(
+            roots.clone(),
+            self.crls.clone(),
+            self.signature_policy.clone(),
+            self.issuer_policy.clone(),
+        )
     }
 }
 

@@ -56,22 +56,28 @@ fn fits_path(intermediates: usize) -> bool {
 enum CandidateId {
     Leaf,
     Presented(usize),
-    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
     Platform(usize),
 }
 impl CandidateId {
+    fn at_height(height: usize, presented: Option<usize>) -> Self {
+        match presented {
+            Some(0) => Self::Leaf,
+            Some(entry) => Self::Presented(entry),
+            None => Self::Platform(height),
+        }
+    }
+
     fn position(self) -> Option<usize> {
         match self {
             Self::Leaf => Some(0),
             Self::Presented(entry) => Some(entry),
-            #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
             Self::Platform(_) => None,
         }
     }
 }
 
 enum CompletionError<'a> {
-    Edge(&'a Candidate<'a>, Issuer<'a>, Fault),
+    Edge(&'a Candidate<'a>, Issuer<'a>, Box<Fault>),
     Path(Fault),
 }
 
@@ -181,10 +187,12 @@ impl Work {
 
     /// Tells that `child` does not hold below `anchor`, or below another certificate.
     fn rejected(&mut self, child: CandidateId, issuer: Issuer<'_>, reason: &CertificateReason) {
+        // A platform-only certificate has no presentation index to report.
+        let Some(child_index) = child.position() else {
+            return;
+        };
         self.signatures.trail.tell(SearchDetail::PathRejected {
-            child_index: child
-                .position()
-                .expect("discovery only visits presented certificates"),
+            child_index,
             anchor: issuer.is_anchor(),
             issuer: issuer.view().fingerprint.0,
             cause: reason.diagnostic(),
@@ -273,6 +281,21 @@ struct StapleVerdict {
     verdict: Result<(), CertificateReason>,
 }
 
+#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+impl SignatureWork {
+    /// Tells that the response sent with `entry` could not establish a status.
+    pub fn staple_skipped(
+        &mut self,
+        entry: usize,
+        child_index: usize,
+        issuer: Option<crate::SpkiSha256>,
+        cause: straumr_diagnostics::StapleRejection,
+    ) {
+        self.trail
+            .staple_skipped(entry, child_index, issuer.map(|hash| hash.0), cause);
+    }
+}
+
 impl SignatureWork {
     pub fn new(judgement: Judgement) -> Self {
         Self {
@@ -295,23 +318,6 @@ impl SignatureWork {
             list,
             child_index,
             issuer: issuer.0,
-            cause,
-        });
-    }
-
-    /// Tells that the response sent with `entry` could not establish a status.
-    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
-    pub fn staple_skipped(
-        &mut self,
-        entry: usize,
-        child_index: usize,
-        issuer: Option<crate::SpkiSha256>,
-        cause: straumr_diagnostics::StapleRejection,
-    ) {
-        self.trail.tell(SearchDetail::StapleSkipped {
-            index: entry,
-            child_index,
-            issuer: issuer.map(|hash| hash.0),
             cause,
         });
     }
@@ -648,6 +654,83 @@ impl<'a> Issuer<'a> {
     }
 }
 
+#[cfg(test)]
+impl Verifier<'_> {
+    fn build_path<'d>(&self, chain: &'d [Vec<u8>]) -> Result<VerifiedLeaf<'d>, Fault> {
+        self.search(&Presentation::new(chain, &[])?)
+    }
+}
+
+#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+impl Verifier<'_> {
+    /// Holds a path that somebody else chose to every rule that the search has for one it
+    /// finds. Each certificate on it counts: what the search would do without is not left
+    /// out, since the other verifier may have accepted the path for that very certificate.
+    ///
+    /// `path` goes from the leaf up to `anchor`, whose certificate is the last one, and no
+    /// certificate is on it twice. The leaf alone is a pin, and whether it can be one is for the
+    /// caller to know: the extra roots of `SystemTrust` are all self-issued, and any
+    /// of those can (see `search_anchors`). The staples are those of the
+    /// chain that was `sent`, which starts with the same leaf, and a fault is laid to a
+    /// certificate by its place there. One that the system had from elsewhere has none.
+    pub(super) fn verify_chosen(
+        &self,
+        chosen: super::presentation::SuppliedPath<'_>,
+    ) -> Result<(), Fault> {
+        let super::presentation::SuppliedPath { sent, path, anchor } = chosen;
+        let exact = path.len() == 1;
+        let below = if exact { path } else { &path[..path.len() - 1] };
+        let identity =
+            |height: usize| CandidateId::at_height(height, sent.first_sent(&below[height]));
+        super::check_chain_size(below).map_err(|fault| Fault {
+            position: fault
+                .position
+                .and_then(|height| identity(height).position()),
+            ..fault
+        })?;
+        let mut work = Work::new(self.judgement);
+        if !fits_path(below.len() - 1) {
+            return Err(CertificateReason::PathDepth.into());
+        }
+        let candidates = below
+            .iter()
+            .enumerate()
+            .map(|(height, der)| {
+                let id = identity(height);
+                let mut candidate = self
+                    .candidate(der, id)
+                    .map_err(|reason| Fault::at(reason, id.position()))?;
+                candidate.staples = sent.staples(der);
+                Ok(candidate)
+            })
+            .collect::<Result<Vec<_>, Fault>>()?;
+        let leaf = &candidates[0];
+        let kind = check_leaf_profile(&leaf.cert, self.purpose)
+            .map_err(|reason| Fault::at(reason, leaf.id.position()))?;
+        let mut state = self.start(leaf, kind, anchor, exact, &mut work)?;
+        if !exact {
+            let mut issuer = Issuer::Anchor(anchor);
+            for child in candidates.iter().rev() {
+                if child.cert.issuer_der() != issuer.view().name {
+                    return Err(Fault::at(
+                        CertificateReason::UnknownIssuer,
+                        child.id.position(),
+                    ));
+                }
+                if let Some(next) = self.step(&state, issuer, child, &mut work)? {
+                    state = next;
+                    issuer = Issuer::Intermediate(child);
+                }
+            }
+        }
+        self.check_completed(&state, leaf, &mut work)
+            .map_err(|error| match error {
+                CompletionError::Path(fault) => fault,
+                CompletionError::Edge(_, _, fault) => *fault,
+            })
+    }
+}
+
 impl Verifier<'_> {
     fn candidate<'d>(
         &self,
@@ -705,11 +788,6 @@ impl Verifier<'_> {
         self.presented(&Presentation::new(chain, &[])?)
     }
 
-    #[cfg(test)]
-    fn build_path<'d>(&self, chain: &'d [Vec<u8>]) -> Result<VerifiedLeaf<'d>, Fault> {
-        self.search(&Presentation::new(chain, &[])?)
-    }
-
     pub(super) fn presented<'d>(&self, sent: &Presentation<'d>) -> Result<VerifiedLeaf<'d>, Error> {
         self.search(sent).map_err(Error::from)
     }
@@ -731,7 +809,7 @@ impl Verifier<'_> {
             if sent.first_sent(der) != Some(index) {
                 continue;
             }
-            match self.candidate(der, CandidateId::Presented(index)) {
+            match self.candidate(der, CandidateId::at_height(index, Some(index))) {
                 Ok(c) => candidates.push(c),
                 Err(e) => {
                     work.signatures
@@ -1004,76 +1082,6 @@ impl Verifier<'_> {
         .map_err(|reason| Fault::at(reason, child.id.position()))
     }
 
-    /// Holds a path that somebody else chose to every rule that the search has for one it
-    /// finds. Each certificate on it counts: what the search would do without is not left
-    /// out, since the other verifier may have accepted the path for that very certificate.
-    ///
-    /// `path` goes from the leaf up to `anchor`, whose certificate is the last one, and no
-    /// certificate is on it twice. The leaf alone is a pin, and whether it can be one is for the
-    /// caller to know: the extra roots of `SystemTrust` are all self-issued, and any
-    /// of those can (see `search_anchors`). The staples are those of the
-    /// chain that was `sent`, which starts with the same leaf, and a fault is laid to a
-    /// certificate by its place there. One that the system had from elsewhere has none.
-    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
-    pub(super) fn verify_chosen(
-        &self,
-        chosen: super::presentation::SuppliedPath<'_>,
-    ) -> Result<(), Fault> {
-        let super::presentation::SuppliedPath { sent, path, anchor } = chosen;
-        let exact = path.len() == 1;
-        let below = if exact { path } else { &path[..path.len() - 1] };
-        let identity = |height: usize| match sent.first_sent(&below[height]) {
-            Some(0) => CandidateId::Leaf,
-            Some(entry) => CandidateId::Presented(entry),
-            None => CandidateId::Platform(height),
-        };
-        super::check_chain_size(below).map_err(|fault| Fault {
-            position: fault
-                .position
-                .and_then(|height| identity(height).position()),
-            ..fault
-        })?;
-        let mut work = Work::new(self.judgement);
-        if !fits_path(below.len() - 1) {
-            return Err(CertificateReason::PathDepth.into());
-        }
-        let candidates = below
-            .iter()
-            .enumerate()
-            .map(|(height, der)| {
-                let id = identity(height);
-                let mut candidate = self
-                    .candidate(der, id)
-                    .map_err(|reason| Fault::at(reason, id.position()))?;
-                candidate.staples = sent.staples(der);
-                Ok(candidate)
-            })
-            .collect::<Result<Vec<_>, Fault>>()?;
-        let leaf = &candidates[0];
-        let kind = check_leaf_profile(&leaf.cert, self.purpose)
-            .map_err(|reason| Fault::at(reason, leaf.id.position()))?;
-        let mut state = self.start(leaf, kind, anchor, exact, &mut work)?;
-        if !exact {
-            let mut issuer = Issuer::Anchor(anchor);
-            for child in candidates.iter().rev() {
-                if child.cert.issuer_der() != issuer.view().name {
-                    return Err(Fault::at(
-                        CertificateReason::UnknownIssuer,
-                        child.id.position(),
-                    ));
-                }
-                if let Some(next) = self.step(&state, issuer, child, &mut work)? {
-                    state = next;
-                    issuer = Issuer::Intermediate(child);
-                }
-            }
-        }
-        self.check_completed(&state, leaf, &mut work)
-            .map_err(|error| match error {
-                CompletionError::Path(fault) | CompletionError::Edge(_, _, fault) => fault,
-            })
-    }
-
     fn check_edge(
         &self,
         child: &Candidate<'_>,
@@ -1127,9 +1135,9 @@ impl Verifier<'_> {
                 CompletionError::Edge(child, issuer, fault) => {
                     work.rejected(child.id, issuer, &fault.reason);
                     if !matches!(fault.reason, CertificateReason::Limit(_)) {
-                        work.refused.push((child.id, issuer.id(), fault.clone()));
+                        work.refused.push((child.id, issuer.id(), (*fault).clone()));
                     }
-                    fault
+                    *fault
                 }
             })
     }
@@ -1157,7 +1165,7 @@ impl Verifier<'_> {
                 )),
                 _ => self.check_staples(child, issuer, work),
             }
-            .map_err(|fault| CompletionError::Edge(child, issuer, fault))?;
+            .map_err(|fault| CompletionError::Edge(child, issuer, Box::new(fault)))?;
         }
         match self.refused_issuer(state) {
             None => Ok(()),

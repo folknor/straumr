@@ -69,8 +69,12 @@ fn the_readers_agree() {
             assert_eq!(a.is_empty(), b.is_empty());
             assert_eq!(a.is_empty(), c.is_empty());
             assert_eq!(
-                a.read_element().map(|value| value.encoded()).ok(),
-                b.read_element().map(|value| value.encoded()).ok()
+                a.read_element()
+                    .map(straumr_crypto::der::DerElement::encoded)
+                    .ok(),
+                b.read_element()
+                    .map(straumr_crypto::der::DerElement::encoded)
+                    .ok()
             );
         }
     };

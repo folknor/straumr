@@ -280,10 +280,10 @@ impl Certificate {
         crate::x509::StrictCertificate::read(der)?;
         let cert = Self::owned(der.to_vec());
         // The strict frame and SAN checks include every structural check.
-        cert.document
-            .well_formed
-            .set(Ok(()))
-            .expect("fresh certificate");
+        assert!(
+            cert.document.well_formed.set(Ok(())).is_ok(),
+            "fresh certificate"
+        );
         Ok(cert)
     }
 
@@ -481,7 +481,7 @@ impl Certificate {
 
     /// The identifier carried by the subjectKeyIdentifier extension, if present.
     pub fn subject_key_identifier(&self) -> Result<Option<Vec<u8>>, Error> {
-        self.read_extension(SUBJECT_KEY)
+        self.read_extension(&SUBJECT_KEY)
     }
 
     /// Verifies the certificate signature against `issuer`, dispatching on the
@@ -668,7 +668,7 @@ impl Certificate {
     /// Path length limits above [`u32::MAX`] are reported as [`u32::MAX`].
     /// Use [`Self::extensions`] for the original encoding.
     pub fn ca_status(&self) -> Result<CaStatus, Error> {
-        let stated = self.read_extension(BASIC_CONSTRAINTS)?;
+        let stated = self.read_extension(&BASIC_CONSTRAINTS)?;
         match stated {
             Some(status) => Ok(status),
             None => Ok(self.tbs()?.version.unstated()),
@@ -682,7 +682,7 @@ impl Certificate {
     /// `NameSubtrees::unsupported_forms` so the chain validator can fail
     /// closed when a subordinate certificate presents a name of that form.
     pub fn name_constraints(&self) -> Result<Option<NameConstraints>, Error> {
-        self.read_extension(NAME_CONSTRAINTS)
+        self.read_extension(&NAME_CONSTRAINTS)
     }
 
     /// Returns the `policyIdentifier` OIDs from the `certificatePolicies`
@@ -697,7 +697,7 @@ impl Certificate {
     /// A list of more entries than [`crate::x509::ParseLimit::CertificatePolicies`] allows is
     /// [`Error::LimitExceeded`] (it bounds RFC 5280 §6.1 policy-tree fan-out).
     pub fn certificate_policies(&self) -> Result<Option<Vec<PolicyOid>>, Error> {
-        self.read_extension(CERTIFICATE_POLICIES)
+        self.read_extension(&CERTIFICATE_POLICIES)
             .map(|read| read.map(|(oids, _)| oids))
     }
 
@@ -711,7 +711,7 @@ impl Certificate {
     /// A list of more pairs than [`crate::x509::ParseLimit::PolicyMappings`] allows is
     /// [`Error::LimitExceeded`] (it bounds RFC 5280 §6.1 policy-tree fan-out).
     pub fn policy_mappings(&self) -> Result<Option<Vec<PolicyMapping>>, Error> {
-        self.read_extension(POLICY_MAPPINGS)
+        self.read_extension(&POLICY_MAPPINGS)
     }
 
     /// Returns the `policyConstraints` extension (RFC 5280 §4.2.1.11) as
@@ -721,7 +721,7 @@ impl Certificate {
     /// Counts above [`u32::MAX`] are reported as [`u32::MAX`].
     /// Use [`Self::extensions`] for the original encoding.
     pub fn policy_constraints(&self) -> Result<Option<PolicyConstraints>, Error> {
-        self.read_extension(POLICY_CONSTRAINTS)
+        self.read_extension(&POLICY_CONSTRAINTS)
     }
 
     /// Returns the `inhibitAnyPolicy` skip-count (RFC 5280 §4.2.1.14), or
@@ -729,7 +729,7 @@ impl Certificate {
     /// Counts above [`u32::MAX`] are reported as [`u32::MAX`].
     /// Use [`Self::extensions`] for the original encoding.
     pub fn inhibit_any_policy(&self) -> Result<Option<u32>, Error> {
-        self.read_extension(INHIBIT_ANY_POLICY)
+        self.read_extension(&INHIBIT_ANY_POLICY)
     }
 
     /// Returns the raw inner DER (the `extnValue` body) of the
@@ -738,7 +738,7 @@ impl Certificate {
     /// DER OCTET STRING wrapping the TLS-serialized SCT list - see
     /// [`crate::x509::sct`] for parsing.
     pub fn sct_list_extension(&self) -> Result<Option<Vec<u8>>, Error> {
-        self.read_extension(SCT)
+        self.read_extension(&SCT)
     }
 
     /// Returns the raw DER `TBSCertificate` element (tag-length-value) - the
@@ -762,13 +762,13 @@ impl Certificate {
 
     /// Returns the certificate's declared key usages, if the extension is present.
     pub fn key_usage(&self) -> Result<KeyUsage, Error> {
-        let usage = self.read_extension(KEY_USAGE)?;
+        let usage = self.read_extension(&KEY_USAGE)?;
         Ok(usage.unwrap_or_default())
     }
 
     /// Returns the presence and purpose OIDs of the `extKeyUsage` extension.
     pub fn extended_key_usages(&self) -> Result<ExtendedKeyUsage, Error> {
-        let usages = self.read_extension(EXT_KEY_USAGE)?;
+        let usages = self.read_extension(&EXT_KEY_USAGE)?;
         Ok(usages.unwrap_or_default())
     }
 
@@ -800,7 +800,7 @@ impl Certificate {
 
     /// What `read` makes of the value of the extension `id`, or `None` if there is no such
     /// extension.
-    fn read_extension<T>(&self, codec: Codec<T>) -> Result<Option<T>, Error> {
+    fn read_extension<T>(&self, codec: &Codec<T>) -> Result<Option<T>, Error> {
         self.checked_extensions()?
             .get(codec.kind.oid())
             .map(|extension| (codec.decode)(extension.value))

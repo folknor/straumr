@@ -83,7 +83,7 @@ impl Ca {
                 subject: &DistinguishedName::common_name(HOST),
                 subject_key: &CertSigner::Ecdsa(&key).public_key(),
                 validity: &validity(),
-                serial: serial,
+                serial,
                 role: crate::x509::DeclaredRole::EndEntity,
                 dns_names: &[HOST],
             },

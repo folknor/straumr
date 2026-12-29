@@ -80,6 +80,6 @@ pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) 
     )
     .unwrap();
     let mut roots = RootCertStore::new();
-    roots.add_der(cert.to_der().to_vec()).unwrap();
+    roots.add_der(cert.to_der()).unwrap();
     (key, cert, pem.to_string(), roots)
 }

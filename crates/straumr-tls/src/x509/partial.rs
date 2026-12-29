@@ -68,7 +68,9 @@ impl<'a> Parts<'a> {
         let mut rest = self.rest.clone();
         for unique_id in [tag::context_primitive::<1>(), tag::context_primitive::<2>()] {
             if rest.peek_tag() == Some(unique_id) {
-                rest.read_element().map(|value| value.encoded()).ok()?;
+                rest.read_element()
+                    .map(straumr_crypto::der::DerElement::encoded)
+                    .ok()?;
             }
         }
         let extensions = Extensions::read_last_field(ExtensionsField::Certificate, rest, 3).ok()?;

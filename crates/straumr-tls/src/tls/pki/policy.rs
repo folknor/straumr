@@ -64,7 +64,7 @@ impl<'a> Row<'a> {
     fn advance(&mut self, policies: &'a Policies, any_counts: bool) {
         let next = self
             .transition(policies, any_counts)
-            .map(|matches| matches.collect());
+            .map(core::iter::Iterator::collect);
         if let Some(row) = next {
             *self = Self::Concrete(row);
         }
@@ -135,7 +135,7 @@ impl Counter {
     }
     fn advance(&mut self) {
         if let Self::Finite(n) = self {
-            *n = n.saturating_sub(1)
+            *n = n.saturating_sub(1);
         }
     }
     fn tighten(&mut self, limit: Option<u32>) {
@@ -143,7 +143,7 @@ impl Counter {
             *self = Self::Finite(match *self {
                 Self::Unbounded => n,
                 Self::Finite(old) => old.min(n),
-            })
+            });
         }
     }
 }

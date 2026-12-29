@@ -162,7 +162,7 @@ impl TlsConnector {
                 .chain(ConnectProxyConnector::default())
                 .chain(TcpConnector::default());
         let proxy = Arc::new(NamedHosts(DefaultResolver::default(), UreqRole::Proxy));
-        self.proxy_resolver = Some(proxy.clone());
+        self.proxy_resolver = Some(std::sync::Arc::clone(&proxy));
         Agent::with_parts(
             config,
             Dialler(way, proxy).chain(self),
@@ -269,9 +269,9 @@ impl<In: Transport, C: Connector<In>> Connector<In> for Dialler<C> {
             request_level: details.request_level,
             now: details.now,
             timeout: details.timeout,
-            current_time: details.current_time.clone(),
-            run_connector: details.run_connector.clone(),
-            register_shutdown: details.register_shutdown.clone(),
+            current_time: std::sync::Arc::clone(&details.current_time),
+            run_connector: std::sync::Arc::clone(&details.run_connector),
+            register_shutdown: std::sync::Arc::clone(&details.register_shutdown),
         };
         self.0
             .connect(&nested, previous)

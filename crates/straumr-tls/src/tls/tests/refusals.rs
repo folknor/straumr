@@ -607,7 +607,7 @@ fn an_expired_intermediate_is_named() {
                 issuer: &root.ca_name,
                 subject: &name,
                 subject_key: &AnyPublicKey::Ecdsa(key.public_key()),
-                validity: validity,
+                validity,
                 serial: 2,
                 role: crate::x509::DeclaredRole::Ca { path_len: None },
                 dns_names: &[],

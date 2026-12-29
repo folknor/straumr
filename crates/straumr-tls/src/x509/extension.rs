@@ -667,7 +667,7 @@ fn encode_subtrees(list: ConstraintList, names: &[Subtree]) -> Result<Vec<u8>, E
                 let prefix = usize::from(network.prefix_len());
                 for i in 0..bytes.len() {
                     let ones = prefix.saturating_sub(i * 8).min(8);
-                    bytes.push((0xff00_u16 >> ones) as u8);
+                    bytes.push((0xff00_u16 >> ones).to_le_bytes()[0]);
                 }
                 encode_tlv(GeneralNameForm::Ip as u8, &bytes)
             }
@@ -931,7 +931,7 @@ pub fn ct_poison() -> Extension {
 /// distinct extensions would cost tens of millions of comparisons. Real certificates have
 /// well under twenty (the CA/Browser Forum profile lists about a dozen) and the others
 /// fewer, so this leaves room for extensions of the issuer's own.
-pub(crate) const MAX_EXTENSIONS: usize = super::limits::EXTENSIONS;
+pub(super) use super::limits::EXTENSIONS as MAX_EXTENSIONS;
 
 /// One extension where it stands in an encoding.
 #[derive(Clone, Copy)]

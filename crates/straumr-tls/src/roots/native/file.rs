@@ -108,7 +108,7 @@ pub(super) fn decode(
                 .ok_or(SkipReason::LoadLimit(RootLimit::Certificates))?;
             match der.and_then(|der| {
                 store
-                    .admit(der, crate::tls::pki::Origin::Bundle)
+                    .admit(der, crate::tls::pki::Origin::BUNDLE)
                     .map_err(SkipReason::Refused)
             }) {
                 Ok(admission) => {
@@ -128,7 +128,7 @@ pub(super) fn decode(
         add(
             out,
             Some(index),
-            der.as_deref().map_err(|err| SkipReason::Pem(err.clone())),
+            der.as_deref().map_err(|err| SkipReason::Pem(*err)),
         )?;
     }
     if blocks.no_certificate().is_some() {

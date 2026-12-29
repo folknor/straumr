@@ -776,7 +776,7 @@ fn openssl_staples_for_the_whole_chain() {
     fs::write(dir.join("chain.pem"), middle.to_pem()).unwrap();
     fs::write(dir.join("key.pem"), leaf_key.to_pkcs8_pem()).unwrap();
     let mut roots = RootCertStore::new();
-    roots.add_der(root.to_der().to_vec()).unwrap();
+    roots.add_der(root.to_der()).unwrap();
 
     for (leaf_revoked, middle_revoked) in [(false, false), (false, true), (true, false)] {
         let staples = [

@@ -159,7 +159,7 @@ impl RootCertStore {
         for (index, decoded) in blocks.by_ref() {
             let added = decoded
                 .map_err(|cause| StoreError::Certificate(der::Error::from(cause).into()))
-                .and_then(|der| self.admit(&der, crate::tls::pki::Origin::Manual));
+                .and_then(|der| self.admit(&der, crate::tls::pki::Origin::MANUAL));
             match added {
                 Ok(change) => {
                     accepted += 1;
@@ -295,7 +295,7 @@ impl RootCertStore {
         let before = self.len();
         let mut skipped = alloc::vec::Vec::new();
         for der in bundle {
-            if let Err(reason) = self.admit(der, crate::tls::pki::Origin::Bundle) {
+            if let Err(reason) = self.admit(der, crate::tls::pki::Origin::BUNDLE) {
                 skipped.push(SkippedRoot { der, reason });
             }
         }
@@ -878,7 +878,7 @@ impl NativeRoots {
             RootsError::Unreadable {
                 setting: *setting,
                 ordinal: *ordinal,
-                source: source.clone(),
+                source: std::sync::Arc::clone(source),
                 report: self.clone().into(),
             }
         } else if let Some(reason) = &self.stopped {

@@ -44,7 +44,7 @@ pub(super) fn judge(
             continue;
         };
         let read = paired(&pair[0], &pair[1], policy);
-        for &entry in &row.responses {
+        for &(entry, _) in &row.responses {
             checks.check(entry, read.as_ref())?;
         }
     }

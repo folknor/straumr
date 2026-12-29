@@ -864,7 +864,7 @@ fn what_a_ca_issues_has_its_exact_name() {
         prepared.finish(&signature).unwrap(),
     ];
     let mut roots = RootCertStore::new();
-    roots.add_der(root.to_der().to_vec()).unwrap();
+    roots.add_der(root.to_der()).unwrap();
     let policy = CertificatePolicy::new(roots);
     let now = Time::utc(2027, 1, 1, 0, 0, 0);
     for (cert, serial) in issued.iter().zip(2..) {

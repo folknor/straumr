@@ -422,7 +422,7 @@ pub(crate) fn a_strangers_root() -> RootCertStore {
     )
     .unwrap();
     let mut roots = RootCertStore::new();
-    roots.add_der(root.to_der().to_vec()).unwrap();
+    roots.add_der(root.to_der()).unwrap();
     roots
 }
 

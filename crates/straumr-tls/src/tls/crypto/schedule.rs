@@ -222,11 +222,7 @@ fn expand_label<D: Digest, const N: usize>(
         assert!(N <= Prk::<D>::MAX_OUTPUT_LEN && N <= 0xffff);
     }
     let [.., high, low] = N.to_be_bytes();
-    let mut out = Zeroizing::new([0; N]);
-    let prk = Prk::<D>::from_output(secret.clone());
-    hkdf_expand::<D>(&prk, &label.info([high, low], context), &mut out[..])
-        .expect("fixed length checked at compile time");
-    out
+    Prk::<D>::from_output(secret.clone()).expand_array(&label.info([high, low], context))
 }
 
 /// The hash function fixed by the negotiated cipher suite.
@@ -340,14 +336,17 @@ impl TrafficSecret {
     /// The AEAD key and the IV (RFC 8446 §7.3).
     pub(super) fn key_iv(&self) -> (AeadKey, Zeroizing<[u8; 12]>) {
         with_secret!(&self.secret, |D, secret| {
-            let key = self
-                .aead
-                .derive_key(|out| {
-                    let length = u16::try_from(out.len()).expect("AEAD key fits HkdfLabel");
-                    let info = Label::KEY.info(length.to_be_bytes(), None);
-                    hkdf_expand(&Prk::<D>::from_output(secret.clone()), &info, out)
-                })
-                .expect("AEAD key fits HKDF output");
+            let key = match self.aead {
+                AeadAlgorithm::Aes128Gcm => {
+                    AeadKey::aes_128_gcm(expand_label::<D, _>(secret, Label::KEY, None))
+                }
+                AeadAlgorithm::Aes256Gcm => {
+                    AeadKey::aes_256_gcm(expand_label::<D, _>(secret, Label::KEY, None))
+                }
+                AeadAlgorithm::ChaCha20Poly1305 => {
+                    AeadKey::chacha20_poly1305(expand_label::<D, _>(secret, Label::KEY, None))
+                }
+            };
             (key, expand_label::<D, 12>(secret, Label::IV, None))
         })
     }
@@ -403,6 +402,7 @@ impl KeySchedule {
     ) -> (Self, HandshakeSecrets) {
         let mut chain = Chain::new(suite);
         chain.enter_handshake(shared.bytes());
+        drop(shared);
         let secrets = HandshakeSecrets {
             client: chain.client_handshake_traffic_secret(transcript),
             server: chain.server_handshake_traffic_secret(transcript),

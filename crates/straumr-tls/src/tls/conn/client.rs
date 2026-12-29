@@ -185,6 +185,7 @@ pub(super) struct ServerKeys {
 
 /// What the server's `CertificateRequest` has us do. Settled when that arrives, since its
 /// list of algorithms can take most of 64 KiB and serves nothing else.
+#[derive(Clone, Copy)]
 pub(crate) enum CertificateAnswer {
     /// There was none.
     NotAsked,

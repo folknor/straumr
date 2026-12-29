@@ -85,6 +85,7 @@ pub struct CtTimestamp(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CtScheme(pub [u8; 2]);
 
+#[derive(Clone, Copy)]
 enum Entry<'a> {
     Certificate(&'a [u8]),
     Precertificate {

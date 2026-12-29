@@ -18,6 +18,7 @@ use straumr_crypto::der::{encode_context, encode_integer, encode_sequence};
 use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey};
 use straumr_crypto::rsa::{RsaPrivateKey, RsaPublicKey};
 
+#[derive(Clone, Copy)]
 pub(crate) enum HostInput {
     Concrete,
     Patterns,
@@ -85,7 +86,7 @@ fn normalized_certificate_names() {
         "*.EXAMPLE.org.",
     ];
     assert_eq!(
-        names_from_strings(&hosts, crate::x509::HostInput::Patterns).unwrap(),
+        names_from_strings(hosts, crate::x509::HostInput::Patterns).unwrap(),
         [
             GeneralName::Dns("xn--bcher-kva.example".into()),
             GeneralName::Ip(core::net::Ipv6Addr::LOCALHOST.into()),
@@ -135,15 +136,15 @@ fn wildcard_counts_towards_the_normalized_dns_length() {
     assert_eq!(pattern.len(), 253);
     let rooted = alloc::format!("{pattern}.");
     assert_eq!(
-        names_from_strings(&[&rooted], crate::x509::HostInput::Patterns).unwrap(),
+        names_from_strings([&rooted], crate::x509::HostInput::Patterns).unwrap(),
         [GeneralName::Dns(pattern)]
     );
     // One more byte still fits the last label and the suffix alone.
     let longer = alloc::format!("{suffix}b");
-    assert!(names_from_strings(&[&longer], crate::x509::HostInput::Patterns).is_ok());
+    assert!(names_from_strings([&longer], crate::x509::HostInput::Patterns).is_ok());
     assert_eq!(
         names_from_strings(
-            &[&alloc::format!("*.{longer}")],
+            [&alloc::format!("*.{longer}")],
             crate::x509::HostInput::Patterns
         ),
         Err(Error::Malformed(Fault::HostName))
@@ -195,6 +196,7 @@ struct Issuance<'a> {
     extensions: &'a [Extension],
 }
 
+#[derive(Clone, Copy)]
 struct TbsInput<'a> {
     serial: &'a [u8],
     issuer: &'a [u8],
@@ -438,13 +440,13 @@ impl Certificate {
         Self::issue_general(
             &CertSigner::Rsa(issuer_key),
             crate::x509::Issue {
-                issuer: issuer,
-                subject: subject,
+                issuer,
+                subject,
                 subject_key: &AnyPublicKey::Rsa(subject_key.clone()),
-                validity: validity,
-                serial: serial,
-                role: role,
-                dns_names: dns_names,
+                validity,
+                serial,
+                role,
+                dns_names,
             },
         )
     }
@@ -481,10 +483,10 @@ impl Certificate {
                 issuer: &name,
                 subject: &name,
                 subject_key: &subject_key,
-                validity: validity,
-                serial: serial,
-                role: role,
-                dns_names: dns_names,
+                validity,
+                serial,
+                role,
+                dns_names,
             },
         )
     }
@@ -652,10 +654,10 @@ impl Certificate {
                 issuer: &name,
                 subject: &name,
                 subject_key: &key,
-                validity: validity,
-                serial: serial,
-                role: role,
-                dns_names: dns_names,
+                validity,
+                serial,
+                role,
+                dns_names,
             },
         )
     }

@@ -128,7 +128,7 @@ fn two_cert_chain_to_root() {
     .unwrap();
 
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
 
     // Within the validity window (exercises the expiry check positively).
     let now = Time::fixture();
@@ -173,7 +173,7 @@ fn platform_and_builtin_leaf_profiles_agree() {
     )
     .unwrap();
     let mut roots = RootCertStore::new();
-    roots.add_der(root.to_der().to_vec()).unwrap();
+    roots.add_der(root.to_der()).unwrap();
 
     for (extension, accepted) in [
         (
@@ -529,7 +529,7 @@ fn rejects_broken_signature() {
     .unwrap();
 
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
     assert_eq!(
         why(Verifier::new(
             &store,
@@ -589,7 +589,7 @@ fn rejects_non_ca_as_intermediate() {
     .unwrap();
 
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
     let chain = alloc::vec![leaf.to_der().to_vec(), bad_int.to_der().to_vec()];
     assert_eq!(
         why(Verifier::new(
@@ -622,7 +622,7 @@ fn rejects_expired_certificate() {
     .unwrap();
 
     let mut store = RootCertStore::new();
-    store.add_der(cert.to_der().to_vec()).unwrap();
+    store.add_der(cert.to_der()).unwrap();
 
     let now = Time::fixture();
     let policy = policy();
@@ -723,7 +723,7 @@ fn build_chain_with_int_eku(
     .unwrap();
 
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
     let chain = alloc::vec![leaf.to_der().to_vec(), int.to_der().to_vec()];
     (store, chain)
 }

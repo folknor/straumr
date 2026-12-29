@@ -494,7 +494,7 @@ mod tests {
                 target.log(KeyLogRecord {
                     random: &[0; 32],
                     value: Logged::Master(&[0; 48]),
-                })
+                });
             };
             for failed in [true, true, false, true] {
                 sink.writer_lock_for_test().sink.0 = failed;

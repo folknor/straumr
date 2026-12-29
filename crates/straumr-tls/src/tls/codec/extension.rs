@@ -624,6 +624,7 @@ fn encode_key_share_entry(out: &mut Vec<u8>, group: NamedGroup, public_key: &[u8
 }
 
 /// Parses a ServerHello `key_share` (a single `KeyShareEntry`).
+#[derive(Clone, Copy)]
 pub(crate) struct ServerShare<'a> {
     pub(crate) group: NamedGroup,
     pub(crate) bytes: &'a [u8],

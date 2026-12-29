@@ -263,7 +263,7 @@ impl Graph {
     }
     fn roots(&self) -> RootCertStore {
         let mut roots = RootCertStore::new();
-        roots.add_der(self.root.to_der().to_vec()).unwrap();
+        roots.add_der(self.root.to_der()).unwrap();
         roots
     }
 }
@@ -558,7 +558,7 @@ fn pki_public_hosts() {
     let mozilla = RootCertStore::mozilla;
     let (stranger, _) = Certificate::loopback_server(&validity(), &[]).unwrap();
     let mut strangers = RootCertStore::new();
-    strangers.add_der(stranger.to_der().to_vec()).unwrap();
+    strangers.add_der(stranger.to_der()).unwrap();
     let expired = Some(CertificateReason::Expired);
     for (index, (host, override_name, roots, expected)) in [
         ("example.com", None, mozilla(), None),

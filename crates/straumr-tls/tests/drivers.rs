@@ -208,7 +208,7 @@ fn drivers_tell_certificate_failures_apart() {
     )
     .unwrap();
     let mut ca_roots = RootCertStore::new();
-    ca_roots.add_der(ca.to_der().to_vec()).unwrap();
+    ca_roots.add_der(ca.to_der()).unwrap();
     let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let signer = CertSigner::Ecdsa(&key);
     let localhost = DistinguishedName::common_name("localhost");
@@ -247,7 +247,7 @@ fn drivers_tell_certificate_failures_apart() {
     )
     .unwrap();
     let mut elsewhere = RootCertStore::new();
-    elsewhere.add_der(stranger.to_der().to_vec()).unwrap();
+    elsewhere.add_der(stranger.to_der()).unwrap();
     let unknown = AlertDescription::UnknownCa;
     for version in [TLSv1_2, TLSv1_3] {
         for (cert, roots, name, seconds, reason, alert) in [

@@ -26,8 +26,8 @@ fn policy_extension_entry_caps() {
         .iter()
         .flat_map(|a| {
             refs.iter().map(move |b| extension::Mapping {
-                issuer: *a,
-                subject: *b,
+                issuer: a,
+                subject: b,
             })
         })
         .take(cap + 1)
@@ -83,7 +83,7 @@ fn policy_extension_entry_caps() {
     let map_pairs: Vec<_> = many_refs
         .iter()
         .map(|p| extension::Mapping {
-            issuer: *p,
+            issuer: p,
             subject: many_refs[0],
         })
         .collect();

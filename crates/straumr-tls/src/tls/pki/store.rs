@@ -54,32 +54,19 @@ pub(crate) struct RootInput<'a> {
     digest: CertSha256,
 }
 
-pub(crate) enum Origin {
-    Manual,
+/// The source of an anchor determines its grant from the certificate fingerprint.
+pub(crate) struct Origin(fn(CertSha256) -> Option<NameConstraints>);
+impl Origin {
+    pub(crate) const MANUAL: Self = Self(|_| None);
     #[cfg(any(
         feature = "native-roots",
         feature = "system-trust",
         feature = "webpki-roots"
     ))]
-    Bundle,
-    #[cfg(test)]
-    Test(NameConstraints),
-}
+    pub(crate) const BUNDLE: Self = Self(crate::roots::imposed_names);
 
-impl Origin {
-    // Only the one bundle table can impose a restriction on a given fingerprint.
-    fn grant(self, _digest: CertSha256) -> Option<NameConstraints> {
-        match self {
-            Self::Manual => None,
-            #[cfg(any(
-                feature = "native-roots",
-                feature = "system-trust",
-                feature = "webpki-roots"
-            ))]
-            Self::Bundle => crate::roots::imposed_names(_digest),
-            #[cfg(test)]
-            Self::Test(names) => Some(names),
-        }
+    fn grant(self, digest: CertSha256) -> Option<NameConstraints> {
+        (self.0)(digest)
     }
 }
 
@@ -123,6 +110,14 @@ pub(crate) enum Grant {
     ExternalPin,
 }
 
+#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+impl TrustAnchor {
+    /// Platform extras are checked for self-issuance on admission.
+    pub(crate) fn allows_extra(&self, exact: bool) -> bool {
+        self.grant(exact, true).is_some()
+    }
+}
+
 impl TrustAnchor {
     /// Only the grant for an exact leaf depends on who issued it.
     pub(crate) fn grant(&self, exact: bool, self_issued: bool) -> Option<Grant> {
@@ -132,12 +127,6 @@ impl TrustAnchor {
             (true, false, false) => Some(Grant::ExternalPin),
             _ => None,
         }
-    }
-
-    /// Platform extras are checked for self-issuance on admission.
-    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
-    pub(crate) fn allows_extra(&self, exact: bool) -> bool {
-        self.grant(exact, true).is_some()
     }
 
     /// The one check of whether a certificate can be a trust anchor, whoever
@@ -289,7 +278,7 @@ impl RootCertStore {
     /// [`StoreError`] distinguishes invalid certificates, unsupported critical
     /// extensions and key usages that the kind of key rules out.
     pub fn add_der(&mut self, der: impl AsRef<[u8]>) -> Result<(), StoreError> {
-        self.admit(der.as_ref(), Origin::Manual).map(drop)
+        self.admit(der.as_ref(), Origin::MANUAL).map(drop)
     }
 
     /// Adds a trust anchor from a PEM-encoded root certificate.
@@ -302,15 +291,15 @@ impl RootCertStore {
     pub(crate) fn admit(&mut self, der: &[u8], origin: Origin) -> Result<Admission, StoreError> {
         let input = RootInput::new(der);
         if let Some(&index) = self.anchors.by_fingerprint.get(&input.digest) {
-            return Ok(self.merge(index, origin.grant(input.digest)));
+            return Ok(self.merge(index, origin.grant(input.digest).is_none()));
         }
         self.insert(input.anchor::<_, StoreError>(origin, |_| Ok(()))?.0);
         Ok(Admission::Inserted)
     }
 
     /// Grants combine by union. A limited grant cannot narrow existing authority.
-    fn merge(&mut self, index: usize, imposed: Option<NameConstraints>) -> Admission {
-        if imposed.is_none() && self.anchors.list[index].imposed.is_some() {
+    fn merge(&mut self, index: usize, unrestricted: bool) -> Admission {
+        if unrestricted && self.anchors.list[index].imposed.is_some() {
             Arc::make_mut(&mut self.anchors).list[index].imposed = None;
             Admission::Relaxed
         } else {
@@ -321,7 +310,7 @@ impl RootCertStore {
     #[cfg(feature = "system-trust")]
     pub(crate) fn add_anchor(&mut self, anchor: TrustAnchor) {
         if let Some(&index) = self.anchors.by_fingerprint.get(&anchor.cert_sha256) {
-            self.merge(index, anchor.imposed);
+            self.merge(index, anchor.imposed.is_none());
         } else {
             self.insert(anchor);
         }
@@ -503,12 +492,14 @@ mod tests {
             ]
         };
         let imposed = || {
-            Origin::Test(NameConstraints {
-                permitted: NameSubtrees {
-                    dns: alloc::vec![DnsSubtree::from(".tr")],
-                    ..NameSubtrees::default()
-                },
-                ..NameConstraints::default()
+            Origin(|_| {
+                Some(NameConstraints {
+                    permitted: NameSubtrees {
+                        dns: alloc::vec![DnsSubtree::from(".tr")],
+                        ..NameSubtrees::default()
+                    },
+                    ..NameConstraints::default()
+                })
             })
         };
         // The root's own constraint permits what follows, or a part of it.
@@ -586,7 +577,7 @@ mod tests {
                 Admission::AlreadyGranted
             );
             let mut last = limited.clone();
-            assert_eq!(last.admit(der, Origin::Manual).unwrap(), Admission::Relaxed);
+            assert_eq!(last.admit(der, Origin::MANUAL).unwrap(), Admission::Relaxed);
             let mut first = RootCertStore::new();
             first.add_der(der).unwrap();
             assert_eq!(

@@ -155,7 +155,7 @@ mod tests {
     fn a_reserved_thread_outlasts_its_time_and_an_idle_one_ends() {
         for give in [true, false] {
             let pool = std::sync::Arc::new(Crew::new(patience()));
-            let crew = pool.clone();
+            let crew = std::sync::Arc::clone(&pool);
             let (jobs, queue) = mpsc::channel();
             let (entered, ready) = mpsc::channel();
             let (start, reserved) = mpsc::channel();
@@ -184,7 +184,7 @@ mod tests {
             if give {
                 let expected = hand.thread;
                 hand.give(Box::new(move || {
-                    assert_eq!(std::thread::current().id(), expected)
+                    assert_eq!(std::thread::current().id(), expected);
                 }));
             } else {
                 drop(hand);

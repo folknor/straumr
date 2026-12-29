@@ -915,6 +915,12 @@ fn wnaf(k: &Fe, w: u32) -> [i8; 257] {
     naf
 }
 
+#[cfg(any(test, straumr_bench))]
+fn opaque<T>(value: T) -> T {
+    // opaque: keep repeated public arithmetic inside the measurement window.
+    std::hint::black_box(value)
+}
+
 /// Fixed public operands for the arithmetic throughput instrument.
 #[cfg(any(test, straumr_bench))]
 pub struct P256Work {
@@ -947,28 +953,22 @@ impl P256Work {
 
     /// The barrier on the input prevents hoisting repeated public operations.
     pub fn multiply(&self) {
-        std::hint::black_box(
-            self.curve
-                .mul(std::hint::black_box(&self.first.x), &self.second.y),
-        );
+        opaque(self.curve.mul(opaque(&self.first.x), &self.second.y));
     }
 
     /// One field squaring.
     pub fn square(&self) {
-        std::hint::black_box(self.curve.sqr(std::hint::black_box(&self.first.x)));
+        opaque(self.curve.sqr(opaque(&self.first.x)));
     }
 
     /// One complete projective point addition.
     pub fn add(&self) {
-        std::hint::black_box(
-            self.curve
-                .point_add(std::hint::black_box(&self.first), &self.second),
-        );
+        opaque(self.curve.point_add(opaque(&self.first), &self.second));
     }
 
     /// One complete projective point doubling.
     pub fn double(&self) {
-        std::hint::black_box(self.curve.double(std::hint::black_box(&self.first)));
+        opaque(self.curve.double(opaque(&self.first)));
     }
 }
 

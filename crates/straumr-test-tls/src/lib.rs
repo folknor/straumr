@@ -90,7 +90,7 @@ impl ServerCertificate {
     /// This one alone.
     pub fn roots(&self) -> RootCertStore {
         let mut roots = RootCertStore::new();
-        roots.add_der(self.certificate.to_der().to_vec()).unwrap();
+        roots.add_der(self.certificate.to_der()).unwrap();
         roots
     }
 

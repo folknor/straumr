@@ -297,9 +297,6 @@ pub(crate) fn parse_extensions(bytes: &[u8], message: Message) -> Result<Vec<Raw
 /// Empty for local hellos. A server may echo only a checked peer ID.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct SessionId(Vec<u8>);
-impl SessionId {
-    const MAX: usize = 32;
-}
 
 impl core::ops::Deref for SessionId {
     type Target = [u8];
@@ -323,7 +320,7 @@ impl From<Vec<u8>> for SessionId {
 fn read_session_id(c: &mut Cursor<'_>, message: Message) -> Result<SessionId, Error> {
     let place = message.field(Field::SessionId);
     let sid = c.vec_u8(place)?;
-    if sid.len() > SessionId::MAX {
+    if sid.len() > crate::tls::limits::SESSION_ID_BYTES {
         return Err(place.breaks(FormRule::TooLong));
     }
     Ok(SessionId(sid.to_vec()))
@@ -421,7 +418,7 @@ impl ClientHello {
 
     /// A retry cookie comes from the peer and can overflow the extension block.
     pub(crate) fn try_encode(&self) -> Result<Vec<u8>, Error> {
-        if self.session_id.len() > SessionId::MAX {
+        if self.session_id.len() > crate::tls::limits::SESSION_ID_BYTES {
             return Err(Error::Internal(crate::tls::InternalFault::SessionIdLength));
         }
         self.encode_fields()

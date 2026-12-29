@@ -13,9 +13,9 @@ const THIS: HandshakeMessage = HandshakeMessage::ClientHello;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Compression {
-    OnlyNull,
-    IncludesNull,
-    NoNull,
+    NullOnly,
+    Mixed,
+    MissingNull,
 }
 
 pub(crate) struct DecodedHello {
@@ -34,11 +34,11 @@ impl DecodedHello {
             hello,
             versions,
             compression: if compression == [0] {
-                Compression::OnlyNull
+                Compression::NullOnly
             } else if compression.contains(&0) {
-                Compression::IncludesNull
+                Compression::Mixed
             } else {
-                Compression::NoNull
+                Compression::MissingNull
             },
         })
     }
@@ -61,7 +61,7 @@ impl DecodedHello {
         if self.hello.legacy_version != ProtocolVersion::TLSv1_2.as_u16() {
             return Err(ProtocolFault::LegacyVersion.into());
         }
-        if self.compression != Compression::OnlyNull {
+        if self.compression != Compression::NullOnly {
             return Err(ProtocolFault::CompressionMethods.into());
         }
         Ok(())
@@ -71,7 +71,7 @@ impl DecodedHello {
         if self.hello.legacy_version < ProtocolVersion::TLSv1_2.as_u16() {
             return Err(VersionFault::ClientHello.into());
         }
-        if self.compression == Compression::NoNull {
+        if self.compression == Compression::MissingNull {
             return Err(ProtocolFault::NoNullCompression.into());
         }
         if self
@@ -113,6 +113,7 @@ pub(crate) struct KeyExchange {
     groups: Vec<NamedGroup>,
     shares: Vec<(NamedGroup, Vec<u8>)>,
 }
+#[derive(Clone, Copy)]
 pub(crate) struct ClientShare<'a> {
     pub(crate) group: crate::tls::NamedGroup,
     pub(crate) bytes: &'a [u8],

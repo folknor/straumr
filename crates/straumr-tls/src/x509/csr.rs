@@ -239,8 +239,8 @@ impl<'a> RequestReview<'a> {
 }
 
 impl<'a> AuthorizedRequest<'a> {
-    pub(super) fn grant(&self) -> &RequestReview<'a> {
-        &self.0
+    pub(super) fn grant(self) -> RequestReview<'a> {
+        self.0
     }
 }
 
@@ -914,7 +914,7 @@ mod tests {
             CertificationRequest::create(&signer, &blank, &hosts),
             Err(NameField::Subject.breaks(NameRule::Blank))
         );
-        let names = names_from_strings(&hosts, crate::x509::HostInput::Patterns).unwrap();
+        let names = names_from_strings(hosts, crate::x509::HostInput::Patterns).unwrap();
         let exts = [extension::subject_alt_name(&names).unwrap()];
         let csr = CertificationRequest::from_der(
             sign(

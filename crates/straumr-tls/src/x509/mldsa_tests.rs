@@ -248,7 +248,7 @@ fn mixed_issuance_and_revocation() {
             )
             .unwrap();
             let mut roots = RootCertStore::new();
-            roots.add_der(root.to_der().to_vec()).unwrap();
+            roots.add_der(root.to_der()).unwrap();
             let chain = [leaf.to_der().to_vec()];
             let verifier = CertificatePolicy::new(roots);
             assert!(verifier.verify_server_path(&chain, &now).is_err());
@@ -437,7 +437,7 @@ fn external_issuance_binds_the_algorithm_and_the_exact_signed_bytes() {
     )
     .unwrap();
     let mut roots = RootCertStore::new();
-    roots.add_der(root.to_der().to_vec()).unwrap();
+    roots.add_der(root.to_der()).unwrap();
     let policy = SignaturePolicy::empty()
         .permit(AlgorithmId::MlDsa44)
         .permit(AlgorithmId::MlDsa65);

@@ -463,7 +463,7 @@ fn first_refusals(
             let strict = Certificate::parse_der(cert.to_der()).err();
             assert_eq!(strict, refusal, "{present:?}");
             let mut roots = RootCertStore::new();
-            let trusted = roots.add_der(cert.to_der().to_vec()).err();
+            let trusted = roots.add_der(cert.to_der()).err();
             assert_eq!(trusted, refusal.map(StoreError::Certificate));
             assert_eq!(roots.is_empty(), refusal.is_some());
         }

@@ -72,7 +72,7 @@ impl Fields {
         outer: AlgorithmIdentifier<'_>,
     ) -> Self {
         Self {
-            der: der.clone(),
+            der: std::sync::Arc::clone(der),
             version: tbs.version,
             serial: tbs.serial(),
             consistent: tbs.algorithm == outer,

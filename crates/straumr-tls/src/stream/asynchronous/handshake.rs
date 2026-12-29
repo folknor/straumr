@@ -40,7 +40,11 @@ impl Turn {
 async fn wait_for_signer(schedule: Schedule, clock: &dyn Clock) -> io::Result<()> {
     match schedule {
         Schedule::RetryAt(next) => {
-            clock.sleep_until(next).await;
+            let end = straumr_time::Deadline::at(next);
+            let mut arm = straumr_time::Arm::new(clock, end, straumr_time::now(clock))
+                .ok_or_else(|| io::Error::other("missing signer deadline"))?;
+            poll_fn(|cx| arm.poll(cx)).await;
+            arm.retire();
             Ok(())
         }
         Schedule::Descriptor(readiness) => wait_ready(readiness, straumr_time::SAMPLE).await,

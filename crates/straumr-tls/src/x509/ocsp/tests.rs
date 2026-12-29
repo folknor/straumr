@@ -1287,7 +1287,7 @@ fn who_cannot_check_a_signature_says_why() {
     let unknown = OcspResponse::from_der(PreparedOcsp::encode(
         good().build_tbs_response_data().unwrap(),
         &algorithm_identifier(OID_ARCHIVE_CUTOFF, straumr_crypto::der::Parameters::Absent),
-        Vec::new(),
+        &[],
         &[1],
     ))
     .unwrap();

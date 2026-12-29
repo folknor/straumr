@@ -61,7 +61,7 @@ pub(super) fn self_signed(signer: &CertSigner, validity: &Validity) -> Vec<u8> {
 /// A trust store holding exactly `der`.
 pub(super) fn roots_of(der: &[u8]) -> RootCertStore {
     let mut roots = RootCertStore::new();
-    roots.add_der(der.to_vec()).unwrap();
+    roots.add_der(der).unwrap();
     roots
 }
 
@@ -268,8 +268,8 @@ impl CaFixture {
                 issuer: &self.ca_name,
                 subject: &DistinguishedName::common_name(name),
                 subject_key: key,
-                validity: validity,
-                serial: serial,
+                validity,
+                serial,
                 role: crate::x509::DeclaredRole::EndEntity,
                 dns_names: &[name],
             },

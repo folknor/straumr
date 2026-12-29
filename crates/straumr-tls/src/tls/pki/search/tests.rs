@@ -51,7 +51,7 @@ fn verified_hostname_uses_the_selected_leaf() {
         "leaf.example",
     );
     let mut roots = RootCertStore::new();
-    roots.add_der(cert.to_der().to_vec()).unwrap();
+    roots.add_der(cert.to_der()).unwrap();
     let chain = [cert.to_der().to_vec()];
     let path = Verifier::new(
         &roots,
@@ -163,7 +163,7 @@ fn untrusted_self_signature_cannot_override_anchor_distrust() {
     )
     .unwrap();
     let mut roots = RootCertStore::new();
-    roots.add_der(ca.to_der().to_vec()).unwrap();
+    roots.add_der(ca.to_der()).unwrap();
     roots.distrust_cert_sha256(crate::CertSha256(ca.sha256_thumbprint()));
     let crls = CrlStore::new();
     let policy = SignaturePolicy::modern();

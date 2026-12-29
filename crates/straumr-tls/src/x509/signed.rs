@@ -184,10 +184,10 @@ impl KeptEnvelope {
 
 /// Where `part` lies in `whole`, which it was read out of.
 pub(crate) fn place(whole: &[u8], part: &[u8]) -> Range<usize> {
-    checked_range(Reader::new(whole), part).expect("located field in this document")
+    checked_range(&Reader::new(whole), part).expect("located field in this document")
 }
 
-fn checked_range(reader: Reader<'_>, part: &[u8]) -> Option<Range<usize>> {
+fn checked_range(reader: &Reader<'_>, part: &[u8]) -> Option<Range<usize>> {
     if part.is_empty() {
         return Some(0..0);
     }
@@ -201,8 +201,8 @@ fn checked_range(reader: Reader<'_>, part: &[u8]) -> Option<Range<usize>> {
 fn equal_bytes_in_another_document_are_not_a_location() {
     let data = alloc::vec![1, 2, 1, 2];
     let other = data.clone();
-    assert_eq!(checked_range(Reader::new(&data), &data[2..]), Some(2..4));
-    assert_eq!(checked_range(Reader::new(&data), &other[2..]), None);
+    assert_eq!(checked_range(&Reader::new(&data), &data[2..]), Some(2..4));
+    assert_eq!(checked_range(&Reader::new(&data), &other[2..]), None);
 }
 
 /// A signature with what it is over. Certificates, requests, CRLs and OCSP responses are all

@@ -70,6 +70,17 @@ impl IssuerPolicy {
         self.restricts() && is_p256(key)
     }
 
+    pub(super) fn implicit(
+        signatures: &crate::signature_registry::SignaturePolicy,
+    ) -> &'static Self {
+        use crate::signature_registry::Use;
+        static DEFAULT: std::sync::LazyLock<IssuerPolicy> =
+            std::sync::LazyLock::new(IssuerPolicy::default);
+        static STRICT: IssuerPolicy = IssuerPolicy::refuse_p256();
+        let p256 = signatures.permits_curve(Use::Chain, CurveId::P256);
+        if p256 { &DEFAULT } else { &STRICT }
+    }
+
     /// Derive a default only if the caller left the choice open.
     pub(crate) fn resolve<'a>(
         signatures: &crate::signature_registry::SignaturePolicy,
@@ -77,13 +88,9 @@ impl IssuerPolicy {
     ) -> Result<&'a Self, crate::tls::ConfigError> {
         use crate::signature_registry::Use;
         use crate::tls::{ConfigError, PolicySetting};
-        static DEFAULT: std::sync::LazyLock<IssuerPolicy> =
-            std::sync::LazyLock::new(IssuerPolicy::default);
-        static STRICT: IssuerPolicy = IssuerPolicy::refuse_p256();
         let p256 = signatures.permits_curve(Use::Chain, CurveId::P256);
         match requested {
-            None if p256 => Ok(&DEFAULT),
-            None => Ok(&STRICT),
+            None => Ok(Self::implicit(signatures)),
             Some(rule) if p256 || rule.refuses_p256_always() => Ok(rule),
             Some(_) => Err(ConfigError::NotInProfile(PolicySetting::Issuers)),
         }

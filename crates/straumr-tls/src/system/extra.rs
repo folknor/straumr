@@ -89,7 +89,7 @@ where
 /// Every extra root comes through here, whoever verifies with it. Subject and issuer have
 /// to be the same name, which a `RootCertStore` does not ask of a pin.
 fn parse_extra(input: RootInput<'_>) -> Result<(TrustAnchor, Validity), ExtraRootFault> {
-    input.anchor(Origin::Manual, |parsed| {
+    input.anchor(Origin::MANUAL, |parsed| {
         if !parsed.fields.self_issued() {
             return Err(ExtraRootFault::NotSelfIssued);
         }
@@ -133,7 +133,7 @@ impl Extra {
 
     fn from_input(der: Vec<u8>, (anchor, validity): (TrustAnchor, Validity)) -> Self {
         #[cfg(not(any(windows, target_os = "macos", test)))]
-        let _ = der;
+        drop(der);
         // Windows judges the validity of a pin by itself.
         #[cfg(not(any(target_os = "macos", test)))]
         let _ = validity;

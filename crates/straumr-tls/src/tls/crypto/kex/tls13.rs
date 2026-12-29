@@ -28,7 +28,7 @@ type Seeds = Box<KeySeeds>;
 type Reserved = Material<Seeds, Seeds>;
 type Sent = Material<Box<MlKem768DecapsKey>, Box<MlKem1024DecapsKey>>;
 impl<X, P> Material<X, P> {
-    fn group(&self) -> Group {
+    fn group(&self) -> Option<Group> {
         let kind = match self {
             Self::Ecdhe(EcdheKey::X25519(_)) => Exchange::Classical(Curve::X25519),
             Self::Ecdhe(EcdheKey::Nist(k)) => Exchange::Classical(Curve::Nist(k.curve())),
@@ -38,8 +38,7 @@ impl<X, P> Material<X, P> {
         crate::tls::NamedGroup::ALL
             .into_iter()
             .find(|g| g.exchange() == kind)
-            .expect("only registered exchanges reserve keys")
-            .to_wire()
+            .map(crate::tls::NamedGroup::to_wire)
     }
 }
 
@@ -134,19 +133,19 @@ pub(crate) struct Shares {
 }
 
 impl Shares {
-    fn new(entries: impl ExactSizeIterator<Item = Reserved>) -> Self {
+    fn new(entries: impl ExactSizeIterator<Item = Reserved>) -> Result<Self, Error> {
         let mut shares = Vec::with_capacity(entries.len());
         let mut keys = Vec::with_capacity(entries.len());
         for reservation in entries {
-            let group = reservation.group();
+            let group = reservation.group().ok_or(Error::InappropriateState)?;
             let (share, key) = reservation.share();
             shares.push((group, super::outgoing(share)));
             keys.push(key);
         }
-        Self {
+        Ok(Self {
             keys,
             extension: extension::client_key_shares(&shares),
-        }
+        })
     }
 }
 
@@ -171,12 +170,16 @@ impl ClientExchange {
                 reserved.push(entry);
             }
         }
-        if !send.iter().map(Material::group).eq(first.iter().copied()) {
+        if !send
+            .iter()
+            .map(Material::group)
+            .eq(first.iter().copied().map(Some))
+        {
             return Err(Error::InappropriateState);
         }
         Ok(Self {
             reserved,
-            sent: Shares::new(send.into_iter()),
+            sent: Shares::new(send.into_iter())?,
         })
     }
 
@@ -191,15 +194,15 @@ impl ClientExchange {
         if let Some(group) = group {
             let selected = unused
                 .into_iter()
-                .find(|key| key.group() == group)
+                .find(|key| key.group() == Some(group))
                 .ok_or_else(|| {
-                    if self.sent.keys.iter().any(|key| key.group() == group) {
+                    if self.sent.keys.iter().any(|key| key.group() == Some(group)) {
                         ProtocolFault::RetryShared
                     } else {
                         ProtocolFault::RetryUnoffered
                     }
                 })?;
-            self.sent = Shares::new(core::iter::once(selected));
+            self.sent = Shares::new(core::iter::once(selected))?;
         }
         Ok(self.sent)
     }
@@ -219,7 +222,7 @@ impl Shares {
         let key = self
             .keys
             .iter()
-            .find(|key| key.group() == group)
+            .find(|key| key.group() == Some(group))
             .ok_or(ProtocolFault::UnsharedGroup)?;
         match key {
             Sent::Ecdhe(key) => key.agree(peer, FROM),

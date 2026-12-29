@@ -70,7 +70,7 @@ impl Party {
                 subject: &subject.name,
                 subject_key: &subject.signer().public_key(),
                 validity: &validity(),
-                serial: serial,
+                serial,
                 role: if is_ca {
                     straumr_tls::x509::DeclaredRole::Ca { path_len: None }
                 } else {

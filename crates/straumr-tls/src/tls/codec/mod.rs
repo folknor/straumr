@@ -162,7 +162,7 @@ fn framed<const N: usize, E>(
         Ok(())
     });
     if result.is_err() {
-        out.truncate(start)
+        out.truncate(start);
     }
     result
 }
@@ -184,11 +184,11 @@ fn bounded<const N: usize>(out: &mut Vec<u8>, body: impl FnOnce(&mut Vec<u8>)) {
     );
 }
 pub(crate) fn with_len_u8(out: &mut Vec<u8>, body: impl FnOnce(&mut Vec<u8>)) {
-    bounded::<1>(out, body)
+    bounded::<1>(out, body);
 }
 pub(crate) fn with_len_u16(out: &mut Vec<u8>, body: impl FnOnce(&mut Vec<u8>)) {
-    bounded::<2>(out, body)
+    bounded::<2>(out, body);
 }
 pub(crate) fn with_len_u24(out: &mut Vec<u8>, body: impl FnOnce(&mut Vec<u8>)) {
-    bounded::<3>(out, body)
+    bounded::<3>(out, body);
 }

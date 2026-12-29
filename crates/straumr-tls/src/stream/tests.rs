@@ -596,7 +596,7 @@ fn watched(fault: Fault, at_server: bool, blocks: bool, watch: &Arc<Watch>) -> (
     };
     let (own, other) = if at_server { (bad, good) } else { (good, bad) };
     let mut roots = RootCertStore::new();
-    roots.add_der(cert.to_der().to_vec()).unwrap();
+    roots.add_der(cert.to_der()).unwrap();
     let server = ServerConfig::builder(ServerPolicy::public().tls13_only(), own)
         .client_auth(ClientAuth::new(roots.clone(), true).unwrap())
         .certificate_verifier(Arc::new(Anyone {
@@ -751,7 +751,7 @@ fn parked<S: Read + Write>(pipe: S, conn: Connection) -> TlsStream<S> {
             Ok(Next::Again) => {}
             Ok(Next::Input(input)) => {
                 let result = input.feed(&mut stream.conn);
-                stream.fed(result).unwrap()
+                stream.fed(result).unwrap();
             }
             Ok(Next::Signer(_)) => return stream,
             Ok(Next::Done) | Err(_) => panic!("nobody has signed"),

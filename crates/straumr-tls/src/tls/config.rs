@@ -156,7 +156,7 @@ impl ClientSettings {
         let resolved = self.policy.resolve(self.identity.as_ref())?;
         self.common.check(private)?;
         // A server names one of its list, a client all of them.
-        let alpn = AlpnOffer::new(self.alpn_protocols.clone())?;
+        let alpn = AlpnOffer::new(std::sync::Arc::clone(&self.alpn_protocols))?;
         if let Some(trust) = trust {
             self.check_trust(trust.auth(), private, &resolved)?;
         }

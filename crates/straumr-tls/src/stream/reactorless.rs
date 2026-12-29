@@ -125,7 +125,7 @@ impl<T> Awaited<T> {
             // panic: goes on in the task.
             State::Ready(result) => Ok(result.unwrap_or_else(|panic| resume_unwind(panic))),
             State::Lost => Err(std::io::Error::other("TLS worker ended without a result")),
-            _ => unreachable!("one consumer"),
+            _ => Err(std::io::Error::other("TLS worker result already taken")),
         }
     }
 }

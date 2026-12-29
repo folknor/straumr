@@ -352,7 +352,7 @@ impl PreparedOcsp {
         Self::encode(
             self.tbs,
             &self.algorithm.algorithm_identifier(),
-            self.certs,
+            &self.certs,
             signature,
         )
     }
@@ -360,7 +360,7 @@ impl PreparedOcsp {
     pub(super) fn encode(
         tbs: Vec<u8>,
         algorithm: &[u8],
-        certs: Vec<Vec<u8>>,
+        certs: &[Vec<u8>],
         signature: &[u8],
     ) -> Vec<u8> {
         // BasicOCSPResponse SEQUENCE { tbs, sigAlg, signature, [0] certs OPTIONAL }.

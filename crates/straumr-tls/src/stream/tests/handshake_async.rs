@@ -8,7 +8,7 @@ fn finish<T>(shaking: impl Future<Output = T>, mut meanwhile: impl FnMut()) -> T
     struct Ready(std::sync::mpsc::SyncSender<()>);
     impl Wake for Ready {
         fn wake(self: Arc<Self>) {
-            let _ = self.0.try_send(());
+            let _result = self.0.try_send(());
         }
     }
     let mut shaking = core::pin::pin!(shaking);
@@ -24,6 +24,7 @@ fn finish<T>(shaking: impl Future<Output = T>, mut meanwhile: impl FnMut()) -> T
         meanwhile();
         let left = end.saturating_duration_since(std::time::Instant::now());
         assert!(!left.is_zero(), "handshake did not finish");
+        // real-time: Only a real wake may repoll. The remaining watchdog budget bounds each wait.
         wakes.recv_timeout(left).expect("handshake lost a wake");
     }
 }

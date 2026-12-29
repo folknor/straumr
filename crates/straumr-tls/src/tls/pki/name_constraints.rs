@@ -492,7 +492,7 @@ fn dn_rdns(name_der: &[u8]) -> Directory<'_> {
             // Framed already, so what fails here is a tag number that no known type has.
             let value = straumr_crypto::der::Reader::new(der)
                 .read_element()
-                .map(|value| value.parts());
+                .map(straumr_crypto::der::DerElement::parts);
             let value = value.ok().and_then(|(t, v)| NameValue::decode(ty, t, v));
             out[rdn].push(Attribute {
                 oid: ty,

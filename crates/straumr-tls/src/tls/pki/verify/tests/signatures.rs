@@ -163,7 +163,7 @@ fn legacy_sha1_chain_only_under_opt_in() {
     let legacy = Certificate::from_der(der).unwrap();
 
     let mut store = RootCertStore::new();
-    store.add_der(legacy.to_der().to_vec()).unwrap();
+    store.add_der(legacy.to_der()).unwrap();
 
     // Default policy refuses.
     assert_eq!(
@@ -252,7 +252,7 @@ fn rejects_inner_outer_algid_mismatch() {
     let mismatched = Certificate::from_der(der).unwrap();
 
     let mut store = RootCertStore::new();
-    assert!(store.add_der(mismatched.to_der().to_vec()).is_err());
+    assert!(store.add_der(mismatched.to_der()).is_err());
 
     let with_sha1 =
         SignaturePolicy::modern().permit(crate::signature_registry::AlgorithmId::Pkcs1Sha1);
@@ -289,7 +289,7 @@ fn rejects_a_key_without_a_permitted_algorithm() {
     .unwrap();
 
     let mut store = RootCertStore::new();
-    store.add_der(cert.to_der().to_vec()).unwrap();
+    store.add_der(cert.to_der()).unwrap();
 
     // The cert is `sha256WithRSAEncryption`. A policy that permits only
     // P-384 must reject it; the default policy must accept it.
@@ -380,7 +380,7 @@ fn rsa_encryption_ca_issuing_pss_sha384_chain_validates() {
     )
     .unwrap();
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
     let chain = alloc::vec![leaf.to_der().to_vec(), int.to_der().to_vec()];
     let now = Time::fixture();
     let leaf_pub = Verifier::new(
@@ -500,7 +500,7 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
     .unwrap();
 
     let mut store = RootCertStore::new();
-    store.add_der(root.to_der().to_vec()).unwrap();
+    store.add_der(root.to_der()).unwrap();
     let chain = alloc::vec![leaf.to_der().to_vec(), int.to_der().to_vec()];
     let now = Time::fixture();
     let leaf_pub = Verifier::new(
@@ -602,7 +602,7 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
     )
     .unwrap();
     let mut store_384 = RootCertStore::new();
-    store_384.add_der(root_sha384.to_der().to_vec()).unwrap();
+    store_384.add_der(root_sha384.to_der()).unwrap();
     assert_eq!(
         why(Verifier::new(
             &store_384,

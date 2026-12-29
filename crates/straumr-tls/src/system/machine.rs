@@ -51,6 +51,7 @@ impl<'a> Server<'a> {
         self.name
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn name_exempt(&self) -> bool {
         self.check == crate::tls::trust::NameCheck::Exempt
     }

@@ -116,7 +116,7 @@ fn build_nc_chain(
 fn verify_nc_chain(root: &Certificate, int: &Certificate, leaf: &Certificate) -> Result<(), Error> {
     let mut store = RootCertStore::new();
     store
-        .add_der(root.to_der().to_vec())
+        .add_der(root.to_der())
         .map_err(|_| Error::from(Fault::from(Reason::Malformed(None))))?;
     let now = Time::fixture();
     Verifier::new(
@@ -614,7 +614,7 @@ fn a_critical_san_with_an_unread_form_is_refused_by_whoever_relies_on_it() {
                 }
                 // A pin is refused as it is installed.
                 let added = |cert: &Certificate| {
-                    let added = RootCertStore::new().add_der(cert.to_der().to_vec());
+                    let added = RootCertStore::new().add_der(cert.to_der());
                     added.err()
                 };
                 let anchor = critical.then(|| StoreError::UnsupportedCritical(id.into()));

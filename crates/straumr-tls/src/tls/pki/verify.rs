@@ -33,6 +33,7 @@ use crate::x509::{CaStatus, Certificate, KeyUsageBit, Time};
 use alloc::vec::Vec;
 use straumr_crypto::keys::AnyPublicKey;
 
+#[derive(Clone, Copy)]
 pub(crate) enum ServerIdentityCheck<'a> {
     PathOnly,
     Named(&'a ReferenceName, NameCheck),
@@ -59,8 +60,11 @@ impl<'a> Trust<'a> {
         policy: &'a SignaturePolicy,
         requested: Option<&'a IssuerPolicy>,
     ) -> Self {
-        let issuers =
-            IssuerPolicy::resolve(policy, requested).expect("validated certificate policy");
+        assert!(
+            IssuerPolicy::resolve(policy, requested).is_ok(),
+            "validated certificate policy"
+        );
+        let issuers = requested.unwrap_or_else(|| IssuerPolicy::implicit(policy));
         Self {
             roots,
             crls,
@@ -368,6 +372,24 @@ pub struct CertificatePolicy {
 }
 
 impl CertificatePolicy {
+    pub(crate) fn configured(
+        roots: RootCertStore,
+        crls: CrlStore,
+        signature_policy: SignaturePolicy,
+        issuers: IssuerPolicy,
+    ) -> Self {
+        assert!(
+            IssuerPolicy::resolve(&signature_policy, Some(&issuers)).is_ok(),
+            "resolved issuer policy"
+        );
+        Self {
+            roots,
+            crls,
+            signature_policy,
+            issuer_policy: Some(issuers),
+        }
+    }
+
     /// Trusts `roots`, with no CRLs, [`SignaturePolicy::modern`] and the default
     /// [`IssuerPolicy`].
     pub fn new(roots: RootCertStore) -> Self {

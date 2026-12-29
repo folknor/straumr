@@ -339,36 +339,31 @@ mod tests {
             let mut dry = Source(None, 0);
             assert_eq!(
                 certificate().sign_with_rng(key, &mut dry).err(),
-                Some(expected.clone())
+                Some(expected)
             );
             assert_eq!(
                 CertificationRequest::prepare(algorithm, &name, &public, &[])
                     .unwrap()
                     .sign_with_rng(key, &mut dry)
                     .err(),
-                Some(expected.clone())
+                Some(expected)
             );
             assert_eq!(
-                OcspResponseBuilder::good(&issuer, &issuer, validity.not_before.clone(), None)
+                OcspResponseBuilder::good(&issuer, &issuer, validity.not_before, None)
                     .unwrap()
                     .prepare(algorithm)
                     .unwrap()
                     .sign_with_rng(key, &mut dry)
                     .err(),
-                Some(expected.clone())
+                Some(expected)
             );
             assert_eq!(
-                CrlBuilder::new(
-                    &name,
-                    1.into(),
-                    validity.not_before.clone(),
-                    validity.not_after.clone()
-                )
-                .unwrap()
-                .prepare(algorithm)
-                .unwrap()
-                .sign_with_rng(key, &mut dry)
-                .err(),
+                CrlBuilder::new(&name, 1.into(), validity.not_before, validity.not_after)
+                    .unwrap()
+                    .prepare(algorithm)
+                    .unwrap()
+                    .sign_with_rng(key, &mut dry)
+                    .err(),
                 Some(CrlError::from(expected))
             );
             assert_eq!(dry.1, 4 * draws);

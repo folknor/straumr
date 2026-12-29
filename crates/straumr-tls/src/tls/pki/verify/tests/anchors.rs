@@ -62,7 +62,7 @@ fn anchors_at_first_trusted_ca_ignoring_cross_signed_tail() {
     )
     .unwrap();
     let mut store = RootCertStore::new();
-    store.add_der(real_root.to_der().to_vec()).unwrap();
+    store.add_der(real_root.to_der()).unwrap();
 
     let now = Time::fixture();
     // Full presented chain, ending in the un-anchorable cross-signed root.
@@ -142,7 +142,7 @@ fn ignores_expired_root_supplied_above_anchor() {
     )
     .unwrap();
     let mut store = RootCertStore::new();
-    store.add_der(valid_root.to_der().to_vec()).unwrap();
+    store.add_der(valid_root.to_der()).unwrap();
 
     let now = Time::fixture();
     let chain = alloc::vec![
@@ -205,7 +205,7 @@ fn anchors_at_trusted_intermediate() {
 
     // Trust ONLY the intermediate.
     let mut store = RootCertStore::new();
-    store.add_der(intermediate.to_der().to_vec()).unwrap();
+    store.add_der(intermediate.to_der()).unwrap();
 
     let now = Time::fixture();
     // chain = [leaf, intermediate]: anchors at the intermediate.
@@ -304,7 +304,7 @@ fn anchor_self_constraints_are_honoured() {
     };
     let check = |root: &Certificate, chain: alloc::vec::Vec<alloc::vec::Vec<u8>>| {
         let mut store = RootCertStore::new();
-        store.add_der(root.to_der().to_vec()).unwrap();
+        store.add_der(root.to_der()).unwrap();
         let now = Time::fixture();
         Verifier::new(
             &store,
@@ -418,7 +418,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
     let now = Time::fixture();
     let check = |anchor: &Certificate, chain: alloc::vec::Vec<alloc::vec::Vec<u8>>| {
         let mut store = RootCertStore::new();
-        store.add_der(anchor.to_der().to_vec()).unwrap();
+        store.add_der(anchor.to_der()).unwrap();
         Verifier::new(
             &store,
             &CrlStore::new(),
@@ -814,7 +814,7 @@ fn v3_anchor_without_basic_constraints_is_a_pin() {
     let now = Time::fixture();
     let check = |anchor: &Certificate, leaf: &Certificate| {
         let mut store = RootCertStore::new();
-        store.add_der(anchor.to_der().to_vec()).unwrap();
+        store.add_der(anchor.to_der()).unwrap();
         Verifier::new(
             &store,
             &CrlStore::new(),

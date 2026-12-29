@@ -1,7 +1,7 @@
 use crate::der::{AlgorithmIdentifier, Error, Reader};
 
 /// A borrowed `SubjectPublicKeyInfo` of a key of any kind. Only its framing has been checked:
-/// [`AnyPublicKey::from_spki_der`] reads the key.
+/// [`AnyPublicKey::from_spki_der`](super::AnyPublicKey::from_spki_der) reads the key.
 #[derive(Clone, Copy)]
 pub struct SubjectPublicKeyInfo<'a> {
     /// What kind of key it is.
