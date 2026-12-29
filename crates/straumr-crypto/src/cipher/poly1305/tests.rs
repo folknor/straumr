@@ -230,12 +230,12 @@ fn avx2_kernel_wipes_its_powers() {
 #[test]
 fn x86_state_roundtrips_both_vector_formats() {
     let mut st = imp::State::new(&[0xff; 16]);
-    st.block(&[0xff; 16], true);
+    st.block(Block::complete(&[0xff; 16]));
     let expected = st.reduce();
     let mut copy = imp::State::new(&[0xff; 16]);
     copy.set_h26(st.h26());
     assert_eq!(copy.reduce(), expected);
-    st.block(&[0x55; 16], true);
+    st.block(Block::complete(&[0x55; 16]));
     copy.set_h44(st.h44());
     assert_eq!(copy.reduce(), st.reduce());
     st.wipe();
@@ -386,7 +386,7 @@ fn rfc8439_a3_edge_cases() {
         let (blocks, tail) = msg.as_chunks::<16>();
         assert!(tail.is_empty());
         for block in blocks {
-            small.block(block, true);
+            small.block(Block::complete(block));
         }
         let pad = u128::from_le_bytes(key[16..].try_into().unwrap());
         assert_eq!(small.reduce().wrapping_add(pad).to_le_bytes(), tag);

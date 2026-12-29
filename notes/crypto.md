@@ -35,14 +35,6 @@ place is said in the hygiene accounts.
 
 Keep the representation conversion local to each hardware module. The x86 `HTable` is a descending array of transformed powers in `ghash/clmul_x86.rs`. The Arm table in `ghash/pmull_arm.rs` has the first power at index zero. Give each a private struct and operations for the requested group of powers. The different layouts are intentional. A shared array indexing convention would be misleading.
 
-## ALG-005 - Whole blocks are checked again and again because their type forgets them
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`Cbc::{encrypt,decrypt}` validate byte lengths. `AesKey::{encrypt_blocks,decrypt_blocks}` accept byte slices and assert alignment again. `MdBuffer::update` computes the full prefix and `Compress<B>::blocks` forgets the fact, leaving dispatchers such as `compress512_blocks` to assert it. These are rechecks. Carry `&mut [[u8; 16]]` or `&[[u8; B]]` through the internal calls, flattening at the vector boundary where needed. Use `as_chunks` and reject the remainder at the external CBC boundary before changing the chain. Preserve runtime validation at independently callable raw boundaries.
-
-In `cipher/poly1305.rs`, `State::block` takes a full array and a boolean indicating how the final bit is supplied. `update` supplies true and `finish` builds the padded partial block and supplies false. Use distinct constructors for a complete block and a nonempty short final fragment. Let those own padding and the indication consumed by both limb implementations. The zero padding of AEAD fields in `pad16` is a different operation and must remain separate.
-
 ## ALG-006 - The nonce has a type but no length to read, and pairs of write states and randoms can be swapped
 
 *Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*

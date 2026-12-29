@@ -39,10 +39,7 @@ impl Cbc {
     /// Returns [`InvalidLength`] (without modifying `data`) if the length is
     /// not a whole number of blocks.
     pub fn encrypt(&mut self, data: &mut [u8]) -> Result<(), InvalidLength> {
-        if !data.len().is_multiple_of(Cbc::BLOCK_LEN) {
-            return Err(InvalidLength);
-        }
-        let (blocks, _) = data.as_chunks_mut::<{ Cbc::BLOCK_LEN }>();
+        let blocks = super::aes::whole_blocks(data)?;
         for block in blocks {
             for (b, c) in block.iter_mut().zip(self.chain.iter()) {
                 *b ^= *c;
@@ -60,9 +57,7 @@ impl Cbc {
     /// Returns [`InvalidLength`] (without modifying `data`) if the length is
     /// not a whole number of blocks.
     pub fn decrypt(&mut self, data: &mut [u8]) -> Result<(), InvalidLength> {
-        if !data.len().is_multiple_of(Cbc::BLOCK_LEN) {
-            return Err(InvalidLength);
-        }
+        let blocks = super::aes::whole_blocks(data)?;
         // Unlike encryption, CBC decryption is parallel: every block's
         // inverse permutation is independent, so a window of blocks goes
         // through the batched `decrypt_blocks` (the hardware pipeline), after
@@ -70,14 +65,18 @@ impl Cbc {
         // keeps a copy of that (public) ciphertext, since decryption is in
         // place.
         use crate::tuning::CBC_BLOCKS;
-        let mut prev = [0u8; Cbc::BLOCK_LEN * CBC_BLOCKS];
-        for window in data.chunks_mut(Cbc::BLOCK_LEN * CBC_BLOCKS) {
-            let n = window.len();
-            prev[..Cbc::BLOCK_LEN].copy_from_slice(&self.chain);
-            prev[Cbc::BLOCK_LEN..n].copy_from_slice(&window[..n - Cbc::BLOCK_LEN]);
-            self.chain.copy_from_slice(&window[n - Cbc::BLOCK_LEN..]);
+        let mut prev = [[0u8; Cbc::BLOCK_LEN]; CBC_BLOCKS];
+        for window in blocks.chunks_mut(CBC_BLOCKS) {
+            let last = window.len() - 1;
+            prev[0] = self.chain;
+            prev[1..=last].copy_from_slice(&window[..last]);
+            self.chain = window[last];
             self.cipher.decrypt_blocks(window);
-            for (b, c) in window.iter_mut().zip(prev.iter()) {
+            for (b, c) in window
+                .as_flattened_mut()
+                .iter_mut()
+                .zip(prev.as_flattened())
+            {
                 *b ^= *c;
             }
         }

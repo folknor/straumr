@@ -98,7 +98,7 @@ impl Compress<64> for Sha256Compression {
 
     const LENGTH_BYTES: usize = 8;
 
-    fn blocks(state: &mut Self::State, data: &[u8]) {
+    fn blocks(state: &mut Self::State, data: &[[u8; 64]]) {
         compress256_blocks(state, data);
     }
 
@@ -179,8 +179,8 @@ pub(super) fn selected_kernel() -> &'static str {
 /// on aarch64), an x86_64 kernel with a vector message schedule, or the
 /// portable path. All produce identical state and are constant-time.
 #[inline]
-fn compress256_blocks(h: &mut [u32; 8], data: &[u8]) {
-    assert!(data.len().is_multiple_of(64));
+fn compress256_blocks(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
+    let data = blocks.as_flattened();
     match backend() {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         Backend::Hardware(isa) => super::sha_hw::compress256_blocks(isa, h, data),

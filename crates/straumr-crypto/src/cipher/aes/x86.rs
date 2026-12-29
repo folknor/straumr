@@ -238,10 +238,19 @@ mod tests {
                 fill(n as u64, &mut buf);
                 let data = buf[3..].to_vec();
                 let mut a = data.clone();
-                sw.encrypt_blocks(&mut a);
-                hw.encrypt_blocks(&mut buf[3..]);
+                sw.encrypt_blocks(
+                    crate::cipher::aes::whole_blocks(&mut a)
+                        .expect("encrypt_blocks needs whole blocks"),
+                );
+                hw.encrypt_blocks(
+                    crate::cipher::aes::whole_blocks(&mut buf[3..])
+                        .expect("encrypt_blocks needs whole blocks"),
+                );
                 assert_eq!(&buf[3..], &a[..], "{name} enc n={n}");
-                hw.decrypt_blocks(&mut buf[3..]);
+                hw.decrypt_blocks(
+                    crate::cipher::aes::whole_blocks(&mut buf[3..])
+                        .expect("decrypt_blocks needs whole blocks"),
+                );
                 assert_eq!(&buf[3..], &data[..], "{name} dec n={n}");
             }
         }

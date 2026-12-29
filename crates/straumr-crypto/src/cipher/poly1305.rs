@@ -94,6 +94,22 @@ impl Backend {
     }
 }
 
+struct Block<'a> {
+    bytes: &'a [u8; 16],
+    full: bool,
+}
+impl<'a> Block<'a> {
+    fn complete(bytes: &'a [u8; 16]) -> Self {
+        Self { bytes, full: true }
+    }
+    fn final_fragment(bytes: &'a mut [u8; 16], len: usize) -> Self {
+        assert!((1..16).contains(&len));
+        bytes[len] = 1;
+        bytes[len + 1..].fill(0);
+        Self { bytes, full: false }
+    }
+}
+
 impl Poly1305 {
     /// Creates a Poly1305 state from a 32-byte one-time key (`r ‖ s`).
     #[cfg(test)]
@@ -130,7 +146,7 @@ impl Poly1305 {
                 return;
             }
             let block = self.buffer;
-            self.st.block(&block, true);
+            self.st.block(Block::complete(&block));
             self.leftover = 0;
         }
 
@@ -173,7 +189,7 @@ impl Poly1305 {
 
         let (blocks, rem) = data.as_chunks::<16>();
         for block in blocks {
-            self.st.block(block, true);
+            self.st.block(Block::complete(block));
         }
         if !rem.is_empty() {
             self.buffer[..rem.len()].copy_from_slice(rem);
@@ -215,10 +231,8 @@ impl Poly1305 {
     /// Finalizes and returns the 16-byte authentication tag.
     pub fn finish(mut self) -> [u8; 16] {
         if self.leftover > 0 {
-            let mut block = [0u8; 16];
-            block[..self.leftover].copy_from_slice(&self.buffer[..self.leftover]);
-            block[self.leftover] = 1;
-            self.st.block(&block, false);
+            self.st
+                .block(Block::final_fragment(&mut self.buffer, self.leftover));
         }
         // tag = (h mod p + pad) mod 2¹²⁸.
         let h = self.st.reduce();
@@ -326,7 +340,7 @@ mod imp {
 
         /// Absorbs one block: `h = (h + m) · r`.
         #[inline]
-        pub(super) fn block(&mut self, m: &[u8; 16], full: bool) {
+        pub(super) fn block(&mut self, super::Block { bytes: m, full }: super::Block<'_>) {
             add_block(&mut self.h, m, full);
             self.h = mul(self.h, self.r, self.s);
         }
@@ -629,7 +643,7 @@ mod radix26 {
 
         /// Absorbs one block: `h = (h + m) · r`. `full` sets the implicit
         /// 2¹²⁸ bit (it is derived from the public message length).
-        pub(super) fn block(&mut self, m: &[u8; 16], full: bool) {
+        pub(super) fn block(&mut self, super::Block { bytes: m, full }: super::Block<'_>) {
             let hibit = u32::from(full) << 24;
             let t0 = le32(&m[0..4]);
             let t1 = le32(&m[4..8]);

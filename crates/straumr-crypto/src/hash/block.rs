@@ -20,10 +20,10 @@ pub(super) trait Compress<const B: usize>: Clone {
     const LENGTH_BIG_ENDIAN: bool = true;
 
     fn block(state: &mut Self::State, block: &[u8; B]) {
-        Self::blocks(state, block);
+        Self::blocks(state, core::slice::from_ref(block));
     }
 
-    fn blocks(state: &mut Self::State, data: &[u8]);
+    fn blocks(state: &mut Self::State, data: &[[u8; B]]);
 
     fn output(state: &Self::State, out: &mut [u8]);
 }
@@ -68,11 +68,10 @@ impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
             S::block(&mut self.state, &self.block);
         }
 
-        let full = data.len() - data.len() % B;
-        if full != 0 {
-            S::blocks(&mut self.state, &data[..full]);
+        let (full, tail) = data.as_chunks::<B>();
+        if !full.is_empty() {
+            S::blocks(&mut self.state, full);
         }
-        let tail = &data[full..];
         self.block[..tail.len()].copy_from_slice(tail);
         self.block_len = tail.len();
     }
@@ -202,8 +201,8 @@ mod tests {
         type State = [u8; 128];
         const LENGTH_BYTES: usize = N;
 
-        fn blocks(state: &mut Self::State, data: &[u8]) {
-            state.copy_from_slice(data.last_chunk::<128>().unwrap());
+        fn blocks(state: &mut Self::State, data: &[[u8; 128]]) {
+            *state = *data.last().unwrap();
         }
 
         fn output(state: &Self::State, out: &mut [u8]) {

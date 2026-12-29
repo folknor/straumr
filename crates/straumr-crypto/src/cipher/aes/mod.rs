@@ -200,21 +200,22 @@ impl AesKey {
     }
 
     #[inline]
-    pub(super) fn encrypt_blocks(&self, blocks: &mut [u8]) {
-        assert!(
-            blocks.len().is_multiple_of(16),
-            "encrypt_blocks needs whole blocks"
-        );
+    pub(super) fn encrypt_blocks(&self, blocks: &mut [[u8; 16]]) {
         with_schedule!(self, |s| crypt_blocks::<_, false>(s.backend, s, blocks));
     }
 
     #[inline]
-    pub(super) fn decrypt_blocks(&self, blocks: &mut [u8]) {
-        assert!(
-            blocks.len().is_multiple_of(16),
-            "decrypt_blocks needs whole blocks"
-        );
+    pub(super) fn decrypt_blocks(&self, blocks: &mut [[u8; 16]]) {
         with_schedule!(self, |s| crypt_blocks::<_, true>(s.backend, s, blocks));
+    }
+}
+
+pub(super) fn whole_blocks(bytes: &mut [u8]) -> Result<&mut [[u8; 16]], super::InvalidLength> {
+    let (blocks, tail) = bytes.as_chunks_mut();
+    if tail.is_empty() {
+        Ok(blocks)
+    } else {
+        Err(super::InvalidLength)
     }
 }
 
@@ -240,7 +241,8 @@ fn crypt_block<S: Schedule, const DEC: bool>(backend: Backend, s: &S, block: &mu
 }
 
 #[inline]
-fn crypt_blocks<S: Schedule, const DEC: bool>(backend: Backend, s: &S, blocks: &mut [u8]) {
+fn crypt_blocks<S: Schedule, const DEC: bool>(backend: Backend, s: &S, blocks: &mut [[u8; 16]]) {
+    let blocks = blocks.as_flattened_mut();
     match backend {
         Backend::Software => soft::crypt_blocks::<S, DEC>(s, blocks),
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -351,8 +353,18 @@ mod tests {
             }
             let cipher = AesKey::from(Aes256::new(&crate::Zeroizing::new([0u8; 32])));
             let mut buf = [0u8; 128];
-            let encrypted = crate::cpu::count_wiped(|| cipher.encrypt_blocks(&mut buf));
-            let decrypted = crate::cpu::count_wiped(|| cipher.decrypt_blocks(&mut buf));
+            let encrypted = crate::cpu::count_wiped(|| {
+                cipher.encrypt_blocks(
+                    crate::cipher::aes::whole_blocks(&mut buf)
+                        .expect("encrypt_blocks needs whole blocks"),
+                )
+            });
+            let decrypted = crate::cpu::count_wiped(|| {
+                cipher.decrypt_blocks(
+                    crate::cipher::aes::whole_blocks(&mut buf)
+                        .expect("decrypt_blocks needs whole blocks"),
+                )
+            });
             assert!(encrypted >= 15);
             assert!(decrypted >= 15);
         });
@@ -365,7 +377,9 @@ mod tests {
     fn encrypt_blocks_rejects_partial_block() {
         let cipher = AesKey::from(Aes128::new(&crate::Zeroizing::new([0u8; 16])));
         let mut buf = [0u8; 24];
-        cipher.encrypt_blocks(&mut buf);
+        cipher.encrypt_blocks(
+            crate::cipher::aes::whole_blocks(&mut buf).expect("encrypt_blocks needs whole blocks"),
+        );
     }
 
     #[test]
@@ -373,7 +387,9 @@ mod tests {
     fn decrypt_blocks_rejects_partial_block() {
         let cipher = AesKey::from(Aes256::new(&crate::Zeroizing::new([0u8; 32])));
         let mut buf = [0u8; 40];
-        cipher.decrypt_blocks(&mut buf);
+        cipher.decrypt_blocks(
+            crate::cipher::aes::whole_blocks(&mut buf).expect("decrypt_blocks needs whole blocks"),
+        );
     }
 
     #[test]
@@ -480,10 +496,19 @@ mod tests {
                 let mut data = [0u8; 16 * 23];
                 fill(0xDEAD_BEEF, &mut data);
                 let (mut hb, mut sb) = (data, data);
-                hw.encrypt_blocks(&mut hb);
-                sw.encrypt_blocks(&mut sb);
+                hw.encrypt_blocks(
+                    crate::cipher::aes::whole_blocks(&mut hb)
+                        .expect("encrypt_blocks needs whole blocks"),
+                );
+                sw.encrypt_blocks(
+                    crate::cipher::aes::whole_blocks(&mut sb)
+                        .expect("encrypt_blocks needs whole blocks"),
+                );
                 assert_eq!(hb, sb, "{} encrypt_blocks", stringify!($ty));
-                hw.decrypt_blocks(&mut hb);
+                hw.decrypt_blocks(
+                    crate::cipher::aes::whole_blocks(&mut hb)
+                        .expect("decrypt_blocks needs whole blocks"),
+                );
                 assert_eq!(hb, data, "{} decrypt_blocks roundtrip", stringify!($ty));
             }};
         }

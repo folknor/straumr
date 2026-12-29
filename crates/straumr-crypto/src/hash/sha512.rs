@@ -127,7 +127,7 @@ impl Compress<128> for Sha512Compression {
 
     const LENGTH_BYTES: usize = 16;
 
-    fn blocks(state: &mut Self::State, data: &[u8]) {
+    fn blocks(state: &mut Self::State, data: &[[u8; 128]]) {
         compress512_blocks(state, data);
     }
 
@@ -191,8 +191,8 @@ macro_rules! round_x86 {
 /// path. Taking all blocks at once keeps the state in registers across blocks
 /// and lets the 256-bit kernels schedule two blocks per pass.
 #[inline]
-pub(crate) fn compress512_blocks(h: &mut [u64; 8], data: &[u8]) {
-    assert!(data.len().is_multiple_of(128));
+pub(crate) fn compress512_blocks(h: &mut [u64; 8], blocks: &[[u8; 128]]) {
+    let data = blocks.as_flattened();
     #[cfg(target_arch = "aarch64")]
     if let Some(isa) = crate::cpu::ArmSha512::get() {
         return super::sha512_arm::compress512_blocks(isa, h, data);

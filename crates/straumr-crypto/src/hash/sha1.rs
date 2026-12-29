@@ -35,8 +35,8 @@ pub(super) fn backend() -> Option<super::sha_hw::ShaIsa> {
 /// avoiding the per-block spill/reload of repeated single-block calls - and
 /// otherwise loops the software compression.
 #[inline]
-fn compress_blocks(state: &mut [u32; 5], data: &[u8]) {
-    assert!(data.len().is_multiple_of(64));
+fn compress_blocks(state: &mut [u32; 5], blocks: &[[u8; 64]]) {
+    let data = blocks.as_flattened();
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if let Some(isa) = backend() {
         super::sha_hw::compress_sha1_blocks(isa, state, data);
@@ -133,7 +133,7 @@ impl Compress<64> for Sha1Compression {
 
     const LENGTH_BYTES: usize = 8;
 
-    fn blocks(state: &mut Self::State, data: &[u8]) {
+    fn blocks(state: &mut Self::State, data: &[[u8; 64]]) {
         compress_blocks(state, data);
     }
 

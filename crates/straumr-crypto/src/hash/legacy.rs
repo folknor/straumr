@@ -142,8 +142,8 @@ macro_rules! digest {
             const LENGTH_BYTES: usize = 8;
             const LENGTH_BIG_ENDIAN: bool = false;
 
-            fn blocks(state: &mut Self::State, data: &[u8]) {
-                for block in data.as_chunks::<64>().0 {
+            fn blocks(state: &mut Self::State, data: &[[u8; 64]]) {
+                for block in data {
                     $block(state, block);
                 }
             }

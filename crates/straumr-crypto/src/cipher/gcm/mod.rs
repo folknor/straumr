@@ -99,18 +99,18 @@ impl Gcm {
     fn gctr(&self, mut counter: GcmCounter, buf: &mut [u8]) {
         use crate::zeroize::Zeroize;
         const WINDOW: usize = 16 * crate::tuning::GCTR_BLOCKS;
-        let mut ks = [0u8; WINDOW];
+        let mut ks = [[0u8; 16]; crate::tuning::GCTR_BLOCKS];
         for chunk in buf.chunks_mut(WINDOW) {
-            let window = &mut ks[..chunk.len().next_multiple_of(16)];
-            for block in window.as_chunks_mut::<16>().0 {
+            let window = &mut ks[..chunk.len().div_ceil(16)];
+            for block in &mut *window {
                 *block = counter.0.to_be_bytes();
                 counter = counter.advance(1);
             }
             self.cipher.encrypt_blocks(window);
-            for (byte, key) in chunk.iter_mut().zip(window.iter()) {
+            for (byte, key) in chunk.iter_mut().zip(window.as_flattened()) {
                 *byte ^= *key;
             }
-            window.zeroize();
+            window.as_flattened_mut().zeroize();
         }
         counter.0.zeroize();
     }
