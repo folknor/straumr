@@ -139,6 +139,7 @@ use crate::h2::hpack::{Decoder, Encoder, HeaderField, HeaderList};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     max_concurrent_streams: u32,
+    client_stream_limit: u32,
     stream_window: u32,
     connection_window: u32,
     max_frame_size: u32,
@@ -171,6 +172,7 @@ impl Config {
     pub const fn new() -> Self {
         Self {
             max_concurrent_streams: tuning::STREAMS,
+            client_stream_limit: u32::MAX,
             stream_window: tuning::STREAM_WINDOW,
             connection_window: tuning::CONNECTION_WINDOW,
             max_frame_size: frame::DEFAULT_MAX_FRAME_SIZE,
@@ -200,12 +202,9 @@ impl Config {
     /// it grow by one response after another. A stream over the cap is reset
     /// with `REFUSED_STREAM` (and counts as a reset).
     ///
-    /// The defaults of [`reset_budget`](Self::reset_budget),
-    /// [`control_budget`](Self::control_budget) and
-    /// [`max_unread_answers`](Self::try_max_unread_answers) grow with it. A client
-    /// sends no such setting and is held to that of the server, so there it
-    /// serves for those alone: set it to the requests it will have open, if
-    /// they are more than 100.
+    /// This also sizes reset history and the default reset, control and
+    /// unread-answer budgets. On clients it only sizes these resources.
+    /// Use [Self::client_stream_limit] for local client admission.
     ///
     /// See [`Setting::bounds`] for the supported range.
     pub const fn try_max_concurrent_streams(mut self, n: u32) -> Result<Self, InvalidLimit> {
@@ -216,6 +215,15 @@ impl Config {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Limit client requests in flight independently of budget sizing.
+    /// The default is unlimited. Zero pauses admission. The peer can
+    /// further reduce the effective limit with SETTINGS.
+    #[must_use]
+    pub const fn client_stream_limit(mut self, limit: u32) -> Self {
+        self.client_stream_limit = limit;
+        self
     }
 
     /// The configured stream cap.
@@ -1517,6 +1525,27 @@ impl<R: Role> Connection<R> {
     /// Where the output ends, in all the bytes ever written.
     fn written(&self) -> u64 {
         self.consumed + self.out.len() as u64
+    }
+
+    fn opening_stream(&self, role: R::StreamState, end_stream: bool) -> Stream<R::StreamState> {
+        Stream {
+            peer_ended: !R::CLIENT && end_stream,
+            local_ended: R::CLIENT && end_stream,
+            role,
+            method: Kind::Other,
+            response: None,
+            received: 0,
+            request_length: None,
+            sent: 0,
+            recv_window: i64::from(self.config.stream_window),
+            held: 0,
+            parks: false,
+            parked: 0,
+            unreleased: 0,
+            send_window: i64::from(self.peer.initial_window_size),
+            wants_write: false,
+            ended_at: 0,
+        }
     }
 
     fn data_room(&self) -> usize {

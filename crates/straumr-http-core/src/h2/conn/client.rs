@@ -127,9 +127,12 @@ impl Connection<Client> {
         Self::with_config(config)
     }
 
-    /// Current peer limit, also used for pool admission.
+    /// Current minimum of the local and peer limits, also used for pool admission.
     pub fn stream_limit(&self) -> u32 {
-        self.peer.max_concurrent_streams.unwrap_or(u32::MAX)
+        self.peer
+            .max_concurrent_streams
+            .unwrap_or(u32::MAX)
+            .min(self.config.client_stream_limit)
     }
 
     /// Whether another request can ever be opened here. False is for good:
@@ -166,7 +169,7 @@ impl Connection<Client> {
     /// # Errors
     ///
     /// A [`SendError`]; nothing is written. [`SendError::Busy`] at the
-    /// peer's stream limit, [`SendError::GoingAway`] after a `GOAWAY` or once
+    /// effective stream limit, [`SendError::GoingAway`] after a `GOAWAY` or once
     /// every stream identifier has been used.
     pub fn send_request(
         &mut self,
@@ -174,34 +177,16 @@ impl Connection<Client> {
         end_stream: bool,
     ) -> Result<StreamId, SendError> {
         let stream = self.next_open()?;
-        let limit = self
-            .peer
-            .max_concurrent_streams
-            .map_or(usize::MAX, |n| n as usize);
+        let limit = self.stream_limit() as usize;
         if self.streams.len() >= limit {
             return Err(SendError::Busy);
         }
         let (section, request_length) = Section::request(request, end_stream)?;
         let end_stream = self.write_section(stream, section);
         self.next_stream = self.next_stream.saturating_add(2);
-        let s = Stream {
-            peer_ended: false,
-            local_ended: end_stream,
-            role: ClientStream::default(),
-            method: Kind::from(&request.method),
-            response: None,
-            received: 0,
-            request_length,
-            sent: 0,
-            recv_window: i64::from(self.config.stream_window),
-            held: 0,
-            parks: false,
-            parked: 0,
-            unreleased: 0,
-            send_window: i64::from(self.peer.initial_window_size),
-            wants_write: false,
-            ended_at: 0,
-        };
+        let mut s = self.opening_stream(ClientStream::default(), end_stream);
+        s.method = Kind::from(&request.method);
+        s.request_length = request_length;
         let _ = self.streams.insert(stream.value(), s);
         // It pays for the control frames that come of it, even if it is given up
         // before the server answers.

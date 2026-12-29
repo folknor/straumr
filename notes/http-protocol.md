@@ -449,22 +449,6 @@ Separate wire DATA octets (including padding), content octets and credit. `Strea
 
 `Ordered<T>` indexes both reset sequence numbers and absolute output byte positions as u64. Parameterize the order key. Use OutputEnd for consumed, ended_at, acknowledgments, answer positions and closing slots, a different sequence for reset_order and a block ID for Receiving::Fields. Rename ended_at to last_output_end since informational heads and partial DATA update it too. Keep relative buffer offsets such as begun separate.
 
-## MSG-070 - A client's own limit on streams has no single place
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**Role-dependent settings look uniform.** `Config::try_max_concurrent_streams` is server admission, and on a client sizes budgets and reset history. Its comment says the three budgets alone, while `with_config` also uses it for `late_cap`. `ClientConn::send_request` checks only the peer limit. The pooled client separately stores `cfg.limits.h2_streams` in `H2Engine::limit` and passes it into the core config in `straumr-http/src/client.rs`. The two currently agree by construction from the same input. The direct client has no equivalent local admission bound. Split local admission from budget sizing and let one effective admission function serve both the pool and opening a stream. Preserve the ability to choose different values deliberately. Test before and after peer SETTINGS and with a local cap below the peer's. Existing tests such as `many_streams_given_up_at_once_are_all_remembered` rely on the distinction.
-
-## MSG-071 - A new stream is set up twice
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**Role-specific state is initialized twice.** `conn/client.rs::send_request` and `conn/server.rs::request_block` each construct a full `Stream` with the same window sources, credit counters, write flags and end bookkeeping. The roles differ in which half is ended, how method and length are learned and what is in `role`. Put the shared initialization behind one constructor taking role-specific opening information. A private module owning the fields can enforce it. Test both directions with asymmetric windows and preexisting peer settings.
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-Give the stream index admission and retirement. Today send_request and request_block duplicate initial window and accounting setup. close_if_done, give_up, reset, peer RST and GOAWAY removal all release held credit and decide independently whether to remember late frames, retain a closing slot, count an answer or emit an event. These outcomes legitimately differ. Make retirement consume a stream and a typed reason and return the actions together. Preserve Ordered's two indexes and wire-order retirement despite reverse request completion. Put the client allocator and server pending-priority/slot state on the corresponding roles.
-
 ## MSG-073 - The growth of the window depends on which poll is called
 
 *Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*

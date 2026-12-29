@@ -511,6 +511,26 @@ fn test_early_no_content_does_not_end_the_request_upload() {
 }
 
 #[test]
+fn local_admission_survives_peer_settings() {
+    let mut c = ClientConn::new(Config::new().client_stream_limit(1));
+    assert_eq!(c.stream_limit(), 1);
+    let _ = c.send_request(&get("/"), true).unwrap();
+    for remote in [9, 0, 2] {
+        let mut wire = Vec::new();
+        frame::settings_frame(
+            &[(frame::SettingId::MAX_CONCURRENT_STREAMS, remote)],
+            16_384,
+            &mut wire,
+        )
+        .unwrap();
+        feed_all(&mut c, &wire);
+        while c.poll().unwrap().is_some() {}
+        assert_eq!(c.stream_limit(), remote.min(1));
+        assert_eq!(c.send_request(&get("/"), true), Err(SendError::Busy));
+    }
+}
+
+#[test]
 fn test_the_peer_stream_limit_makes_the_client_wait() {
     let (mut c, mut s) = pair(Config::new().try_max_concurrent_streams(1).unwrap());
     let first = c.send_request(&get("/a"), true).unwrap();

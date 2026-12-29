@@ -219,24 +219,7 @@ impl Connection<Server> {
             });
             return self.refuse(stream, ErrorCode::REFUSED_STREAM, end_stream);
         }
-        let mut s = Stream {
-            peer_ended: end_stream,
-            local_ended: false,
-            role: ServerStream::default(),
-            method: Kind::Other,
-            response: None,
-            received: 0,
-            request_length: None,
-            sent: 0,
-            recv_window: i64::from(self.config.stream_window),
-            held: 0,
-            parks: false,
-            parked: 0,
-            unreleased: 0,
-            send_window: i64::from(self.peer.initial_window_size),
-            wants_write: false,
-            ended_at: 0,
-        };
+        let mut s = self.opening_stream(ServerStream::default(), end_stream);
         let mapped = if self.list.is_oversized() {
             let most = self.config.get_max_header_list_size();
             Err(fields::over_budget(&self.list, &self.limits, most))

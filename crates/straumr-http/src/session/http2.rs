@@ -8,7 +8,6 @@ use straumr_http_core::h2::{
 
 pub(super) struct H2Engine {
     conn: conn::ClientConn,
-    limit: usize,
     quiet: Instant,
     ping_timeout: NonZeroDuration,
     ping_interval: NonZeroDuration,
@@ -25,8 +24,7 @@ pub(super) struct H2Engine {
 impl H2Engine {
     pub(super) fn new(cfg: &Settings, connection: ClientConnection, now: Instant) -> Self {
         Self {
-            conn: conn::ClientConn::new(cfg.h2),
-            limit: cfg.limits.h2_streams as usize,
+            conn: conn::ClientConn::new(cfg.h2.client_stream_limit(cfg.limits.h2_streams)),
             quiet: now,
             ping_timeout: cfg.ping_timeout,
             ping_interval: cfg.ping_interval,
@@ -59,7 +57,7 @@ impl Engine for H2Engine {
     const RESET: Option<Retirement> = None;
 
     fn limit(&self) -> usize {
-        self.limit.min(self.conn.stream_limit() as usize)
+        self.conn.stream_limit() as usize
     }
     fn feed(&mut self, bytes: &[u8], _: bool, now: Instant) -> Result<usize> {
         if bytes.is_empty() {
