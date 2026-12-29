@@ -11,7 +11,7 @@ const LENGTHS: [usize; 8] = [0, 1, 16, 100, 256, 1024 + 33, 2048, 4096 + 17];
 #[test]
 #[ignore = "requires Valgrind Memcheck and a release build"]
 fn authenticated() {
-    check(|| {
+    check("cipher::memcheck::authenticated", || {
         let nonce = Nonce96([9; 12]);
         at_every_level("AEAD", || {
             for algorithm in [
@@ -65,7 +65,7 @@ fn authenticated() {
 #[test]
 #[ignore = "requires Valgrind Memcheck and a release build"]
 fn chained_blocks() {
-    check(|| {
+    check("cipher::memcheck::chained_blocks", || {
         at_every_level("CBC", || {
             let mut key = crate::Zeroizing::new([0x42; 32]);
             hide(&mut key[..]);

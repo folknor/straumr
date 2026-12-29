@@ -27,16 +27,6 @@ place is said in the hygiene accounts.
 
 # Helpers with several copies
 
-## TST-002 - That a child test ran is proven by the English of the test harness, in many copies
-
-The other child tests now use the shared supervisor. Migrate Memcheck with its own command wrapper, keeping the diagnostic checks below.
-
-*Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*
-
-`launch` spells exit code 97 in both the Valgrind option and the status comparison. It derives the test name from a compiler-rendered closure path, assumes a crate prefix and closure suffix, and looks for an English libtest summary. The child marker is a second exact filter. The current count check is valuable because running zero tests must fail. The parent captures all output with `output()`, prints the entire stderr with `eprintln!` and has no local deadline. A stalled child waits for an outer guard, and noisy output accumulates until exit. This is a manual test diagnostic, outside the application event channel.
-
-Use one exit constant, pass an explicit test identity from the test harness, and require a child completion record tied to that identity in addition to the exit status. Keep the expected diagnostic checks and C locale. Use a supervised test peer with a deadline and bounded capture that continues draining both pipes. Test missing completion, wrong status, expected report, excess output and timeout with a controlled child. The actual Valgrind client request numbers and instruction sequence are an external ABI. Keep the positive and negative instrument tests as the independent check.
-
 ## TST-007 - Tests read the thread names of the system in several ways
 
 *Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*

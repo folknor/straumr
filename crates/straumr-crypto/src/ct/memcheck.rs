@@ -9,7 +9,7 @@ use alloc::vec;
 #[test]
 #[ignore = "requires Valgrind Memcheck and a release build"]
 fn searches() {
-    check(|| {
+    check("ct::memcheck::searches", || {
         // Around the words and the blocks of the search.
         for len in [1, 7, 8, 9, 127, 128, 129, 300, 16385] {
             for at in [None, Some(0), Some(len / 2), Some(len - 1)] {

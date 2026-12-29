@@ -18,8 +18,8 @@
 //! to a conditional move or to an instruction whose time depends on its operands.
 use crate::rng::{CryptoRng, RngCore, RngError};
 use core::cell::Cell;
-use std::process::Stdio;
 use std::string::String;
+use straumr_test_support::child;
 
 const RUNNING_ON_VALGRIND: usize = 0x1001;
 const MAKE_MEM_UNDEFINED: usize = 0x4d43_0001;
@@ -119,37 +119,29 @@ impl<R: CryptoRng> CryptoRng for HiddenRng<R> {}
 
 /// Runs `suite` under Memcheck, which must have nothing to report. Call it from a test
 /// with a closure, and with nothing before it.
-pub(crate) fn check<F: Fn()>(suite: F) {
-    launch(suite, None);
+pub(crate) fn check<F: Fn()>(test: &str, suite: F) {
+    launch(test, suite, None);
 }
 
 /// The same for a `suite` that Memcheck must report `expected` about.
-pub(crate) fn check_reports<F: Fn()>(expected: &str, suite: F) {
-    launch(suite, Some(expected));
+pub(crate) fn check_reports<F: Fn()>(test: &str, expected: &str, suite: F) {
+    launch(test, suite, Some(expected));
 }
 
 /// Runs the calling test again in a child process under Valgrind, and `suite` there.
-fn launch<F: Fn()>(suite: F, expected: Option<&str>) {
-    // An extra exact libtest filter tags the child even if the checker is
-    // missing, so it can never recursively start another Valgrind.
-    const CHILD: &str = "memcheck::under_valgrind";
-    if std::env::args_os().any(|arg| arg == CHILD) {
+fn launch<F: Fn()>(test: &str, suite: F, expected: Option<&str>) {
+    const REPORT: i32 = 97;
+    if child::enter(test, "memcheck") {
         let running = request(RUNNING_ON_VALGRIND, 0, 0, 0);
         assert_ne!(running, 0, "expected Valgrind");
         suite();
+        child::complete(test, "memcheck");
         return;
     }
     assert!(
         !core::hint::black_box(cfg!(debug_assertions)),
         "run with --release"
     );
-    // The path of a closure is that of the function it is in. If a compiler ever
-    // writes it differently, the child runs no test, which fails below.
-    let path = core::any::type_name::<F>();
-    let test = path
-        .strip_prefix("straumr_crypto::")
-        .and_then(|path| path.strip_suffix("::{{closure}}"))
-        .unwrap_or_else(|| panic!("{path} is not a closure of a test"));
     // An instruction that Valgrind does not know can be anywhere in a build for a later CPU.
     let beyond = crate::cpu::compiled_beyond_sandy_bridge();
     assert!(
@@ -160,23 +152,20 @@ fn launch<F: Fn()>(suite: F, expected: Option<&str>) {
     // Valgrind 3.27 reports SHA and VAES as the CPU has them, and stops at the first
     // such instruction. Up to this level it has all of them.
     crate::cpu::process::hold_child(&mut valgrind, crate::cpu::levels::named("haswell"));
-    let output = valgrind
-        .args(["--tool=memcheck", "--quiet", "--error-exitcode=97"])
+    valgrind
+        .args(["--tool=memcheck", "--quiet"])
+        .arg(std::format!("--error-exitcode={REPORT}"))
         .arg(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", test, "--nocapture", CHILD])
-        .stdin(Stdio::null())
-        .env("LC_ALL", "C")
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
+        .arg("--ignored")
+        .env("LC_ALL", "C");
+    child::select(&mut valgrind, test, "memcheck");
+    // Software instrumentation can take many times a normal test's patience.
+    let limit = straumr_test_support::patience() * 12;
+    let output = child::observe(&mut valgrind, test, "memcheck", limit, true);
     let stderr = String::from_utf8_lossy(&output.stderr);
     // The levels that ran, and what Memcheck reported.
     std::eprintln!("{test}:\n{stderr}");
-    assert!(
-        stdout.contains("test result: ok. 1 passed;"),
-        "{test}: {stdout}"
-    );
-    let code = if expected.is_some() { 97 } else { 0 };
+    let code = if expected.is_some() { REPORT } else { 0 };
     assert_eq!(output.status.code(), Some(code), "{test}");
     assert!(stderr.contains(expected.unwrap_or("")), "{test}");
 }
@@ -208,45 +197,60 @@ mod instrument {
     #[test]
     #[ignore = "requires Valgrind Memcheck and a release build"]
     fn a_branch_on_a_secret_is_reported() {
-        check_reports("Conditional jump", || branch(secret(1)));
+        check_reports(
+            "memcheck::instrument::a_branch_on_a_secret_is_reported",
+            "Conditional jump",
+            || branch(secret(1)),
+        );
     }
 
     #[test]
     #[ignore = "requires Valgrind Memcheck and a release build"]
     fn an_address_from_a_secret_is_reported() {
-        check_reports("Use of uninitialised value", || look_up(secret(1)));
+        check_reports(
+            "memcheck::instrument::an_address_from_a_secret_is_reported",
+            "Use of uninitialised value",
+            || look_up(secret(1)),
+        );
     }
 
     /// The one that was handed in, though the one that came back is public.
     #[test]
     #[ignore = "requires Valgrind Memcheck and a release build"]
     fn a_copy_made_before_the_release_is_still_secret() {
-        check_reports("Conditional jump", || {
-            let value = secret(1);
-            branch(declassify(value));
-            branch(value);
-        });
+        check_reports(
+            "memcheck::instrument::a_copy_made_before_the_release_is_still_secret",
+            "Conditional jump",
+            || {
+                let value = secret(1);
+                branch(declassify(value));
+                branch(value);
+            },
+        );
     }
 
     #[test]
     #[ignore = "requires Valgrind Memcheck and a release build"]
     fn a_released_value_is_public_and_its_neighbours_are_not() {
-        check(|| {
-            let value = declassify(secret(1));
-            branch(value);
-            look_up(value);
+        check(
+            "memcheck::instrument::a_released_value_is_public_and_its_neighbours_are_not",
+            || {
+                let value = declassify(secret(1));
+                branch(value);
+                look_up(value);
 
-            let mut bytes = [7u8; 600];
-            assert_eq!(hidden(&bytes), 0);
-            hide(&mut bytes);
-            assert!(all_hidden(&bytes));
-            declassify_mut(&mut bytes[100..400]);
-            assert!(all_hidden(&bytes[..100]) && all_hidden(&bytes[400..]));
-            assert_eq!(hidden(&bytes[100..400]), 0);
-            assert_eq!(released()[1], 300);
-            for &byte in &bytes[100..400] {
-                branch(byte.into());
-            }
-        });
+                let mut bytes = [7u8; 600];
+                assert_eq!(hidden(&bytes), 0);
+                hide(&mut bytes);
+                assert!(all_hidden(&bytes));
+                declassify_mut(&mut bytes[100..400]);
+                assert!(all_hidden(&bytes[..100]) && all_hidden(&bytes[400..]));
+                assert_eq!(hidden(&bytes[100..400]), 0);
+                assert_eq!(released()[1], 300);
+                for &byte in &bytes[100..400] {
+                    branch(byte.into());
+                }
+            },
+        );
     }
 }

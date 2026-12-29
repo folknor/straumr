@@ -47,7 +47,7 @@ fn macs<D: Digest>() {
 #[test]
 #[ignore = "requires Valgrind Memcheck and a release build"]
 fn hmac_and_hkdf() {
-    check(|| {
+    check("hash::memcheck::hmac_and_hkdf", || {
         at_every_level("HMAC and HKDF", || {
             macs::<Sha1>();
             macs::<Sha256>();
@@ -63,7 +63,7 @@ fn hmac_and_hkdf() {
 #[test]
 #[ignore = "requires Valgrind Memcheck and a release build"]
 fn passwords() {
-    check(|| {
+    check("hash::memcheck::passwords", || {
         at_every_level("PBKDF2", || {
             let password = bytes(20, true);
             let mut key = [0; 48];

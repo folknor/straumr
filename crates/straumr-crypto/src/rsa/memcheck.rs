@@ -81,7 +81,7 @@ fn sign(key: &RsaPrivateKey) {
 #[test]
 #[ignore = "requires Valgrind Memcheck and a release build"]
 fn signing() {
-    check(|| {
+    check("rsa::memcheck::signing", || {
         at_every_level("RSA signing", || {
             sign(&hidden_key(&crate::test_util::rsa_test_key_a()));
             // More than two factors have more of a CRT.
@@ -95,7 +95,7 @@ fn signing() {
 #[test]
 #[ignore = "requires Valgrind Memcheck and a release build"]
 fn the_other_private_operations() {
-    check(|| {
+    check("rsa::memcheck::the_other_private_operations", || {
         at_every_level("RSA private operation", || {
             let mut key = hidden_key(&crate::test_util::rsa_test_key_a());
             let c = BoxedUint::from_u64(2);
@@ -118,7 +118,7 @@ fn the_other_private_operations() {
 #[test]
 #[ignore = "requires Valgrind Memcheck and a release build"]
 fn generation() {
-    check(|| {
+    check("rsa::memcheck::generation", || {
         at_every_level("RSA key generation", || {
             let e = BoxedUint::from_u64(65537);
             let key = generate(512, &e, &mut rng()).unwrap();

@@ -70,7 +70,7 @@ fn sign(set: ParameterSet, secret: Secret, seed: u8) -> (usize, [bool; 3]) {
 #[test]
 #[ignore = "requires Valgrind Memcheck and a release build"]
 fn signing() {
-    check(|| {
+    check("mldsa::memcheck::signing", || {
         at_every_level("ML-DSA signing", || {
             for &set in ParameterSet::ALL {
                 let mut first = false;
@@ -94,7 +94,7 @@ fn signing() {
 #[test]
 #[ignore = "requires Valgrind Memcheck and a release build"]
 fn each_secret_of_a_signature() {
-    check(|| {
+    check("mldsa::memcheck::each_secret_of_a_signature", || {
         for (secret, expected) in [
             (Secret::K, [true; 3]),
             (Secret::Randomness, [true; 3]),

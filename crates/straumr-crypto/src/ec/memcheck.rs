@@ -12,7 +12,7 @@ const NOT_THE_KEY: &[u8] = b"message";
 #[test]
 #[ignore = "requires Valgrind Memcheck and a release build"]
 fn prime_curves() {
-    check(|| {
+    check("ec::memcheck::prime_curves", || {
         at_every_level("ECDSA and ECDH", || {
             for &curve in CurveId::ALL {
                 let mut rng = HiddenRng(crate::test_util::drbg(b"memcheck", b"ec"));
@@ -55,7 +55,7 @@ fn prime_curves() {
 #[test]
 #[ignore = "requires Valgrind Memcheck and a release build"]
 fn x25519() {
-    check(|| {
+    check("ec::memcheck::x25519", || {
         at_every_level("X25519", || {
             let mut rng = HiddenRng(crate::test_util::drbg(b"memcheck", b"x25519"));
             let ours = X25519PrivateKey::try_generate(&mut rng).unwrap();
@@ -80,13 +80,17 @@ fn x25519() {
 #[test]
 #[ignore = "requires Valgrind Memcheck and a release build"]
 fn a_secret_in_the_verification_is_reported() {
-    check_reports("Conditional jump", || {
-        let key = EcdsaPrivateKey::from_bytes(CurveId::P256, &[0x5a; 32]).unwrap();
-        let signature = key.sign::<crate::hash::Sha256>(NOT_THE_KEY).unwrap();
-        let mut digest = crate::hash::sha256(NOT_THE_KEY);
-        hide(&mut digest);
-        key.public_key()
-            .verify_prehash(&digest, &signature)
-            .unwrap();
-    });
+    check_reports(
+        "ec::memcheck::a_secret_in_the_verification_is_reported",
+        "Conditional jump",
+        || {
+            let key = EcdsaPrivateKey::from_bytes(CurveId::P256, &[0x5a; 32]).unwrap();
+            let signature = key.sign::<crate::hash::Sha256>(NOT_THE_KEY).unwrap();
+            let mut digest = crate::hash::sha256(NOT_THE_KEY);
+            hide(&mut digest);
+            key.public_key()
+                .verify_prehash(&digest, &signature)
+                .unwrap();
+        },
+    );
 }
