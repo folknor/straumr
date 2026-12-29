@@ -33,8 +33,8 @@ struct Streaming {
 enum Lent {
     /// In the reassembly buffer.
     Reassembled(MessageKind),
-    /// In the input buffer, at this range (single-frame fast path).
-    Input(MessageKind, usize, usize),
+    /// In the input buffer, from this offset to the current cursor. Moving the cursor revokes the loan.
+    Input(MessageKind, usize),
 }
 
 /// Control frames interrupt delivery, so remember whether the rest of the
@@ -88,6 +88,33 @@ pub(super) struct Progress {
     pub frame_generation: u8,
 }
 
+/// Only shared deadline queries race. They see identical input and
+/// compute the same answer, so the cache publishes no other memory.
+#[derive(Default)]
+struct Lookahead(std::sync::atomic::AtomicU8);
+impl Lookahead {
+    const UNKNOWN: u8 = 0;
+    const WAITING: u8 = 1;
+    const BUFFERED: u8 = 2;
+    fn appended(&mut self) {
+        if *self.0.get_mut() == Self::WAITING {
+            *self.0.get_mut() = Self::UNKNOWN;
+        }
+    }
+    fn check(&self, scan: impl FnOnce() -> bool) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        match self.0.load(Relaxed) {
+            Self::WAITING => false,
+            Self::BUFFERED => true,
+            _ => {
+                let end = scan();
+                self.0
+                    .store(if end { Self::BUFFERED } else { Self::WAITING }, Relaxed);
+                end
+            }
+        }
+    }
+}
 /// Input side: buffer, frame in progress, message reassembly.
 #[derive(Default)]
 pub(super) struct Reader {
@@ -124,7 +151,7 @@ pub(super) struct DataReceiver {
     message: Reassembly,
     message_generation: Generation,
     frame_generation: Generation,
-    end_buffered: std::sync::OnceLock<bool>,
+    end_buffered: Lookahead,
     pub(super) msg: WipedVec,
     /// A text message being reassembled: every byte in it was validated
     /// once, as it arrived, so delivering it needs no second pass.
@@ -275,9 +302,7 @@ impl Reader {
         if n == 0 {
             return;
         }
-        if self.data.end_buffered.get() == Some(&false) {
-            self.data.end_buffered.take();
-        }
+        self.data.end_buffered.appended();
         self.arrived = true;
         self.bytes_in = self.bytes_in.saturating_add(n as u64);
         self.window.lent = None;
@@ -345,11 +370,7 @@ impl Reader {
     pub(super) fn progress(&self) -> Progress {
         let message = if !self.in_message() {
             Activity::Idle
-        } else if *self
-            .data
-            .end_buffered
-            .get_or_init(|| self.has_message_end())
-        {
+        } else if self.data.end_buffered.check(|| self.has_message_end()) {
             Activity::Buffered
         } else {
             Activity::Waiting
@@ -1057,10 +1078,10 @@ fn poll_inner<'r>(
                 reader.data.message_generation.complete();
                 reader.messages_in = reader.messages_in.saturating_add(1);
                 if delivery == Delivery::Reuse {
-                    return Ok(Parsed::Loan(Lent::Input(kind, start, end)));
+                    return Ok(Parsed::Loan(Lent::Input(kind, start)));
                 }
                 if delivery == Delivery::Borrow {
-                    reader.window.lent = Some(Lent::Input(kind, start, end));
+                    reader.window.lent = Some(Lent::Input(kind, start));
                 }
                 return Ok(Parsed::Event(event));
             }
@@ -1071,7 +1092,7 @@ fn poll_inner<'r>(
                     // Reuse the empty binary buffer without revalidating it.
                     reader.data.text.reuse(reader.data.msg.take());
                 }
-                reader.data.end_buffered.take();
+                reader.data.end_buffered = Lookahead::default();
                 reader.data.message = match kind {
                     MessageKind::Text => Reassembly::Text(Utf8Stream::default()),
                     MessageKind::Binary => Reassembly::Binary,
@@ -1249,9 +1270,9 @@ impl Connection {
                 r.data.msg.swap(into);
                 Ok(kind)
             }
-            Lent::Input(kind, start, end) => {
+            Lent::Input(kind, start) => {
                 // budget: max_message: double only when more room is needed
-                let data = &r.window.input[start..end];
+                let data = &r.window.input[start..r.window.pos];
                 if data.len() > into.capacity() {
                     let target = into
                         .capacity()

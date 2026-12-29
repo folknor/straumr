@@ -300,12 +300,9 @@ fn test_blocking_recall_is_returned_and_is_no_silence() {
         let conn = Connection::server().with_keepalive(idle);
         WebSocket::from_upgraded_with_clock(stream, &[], conn, clock.handle())
     };
-    let recalled = |error: Error| {
+    let recalled = |error: Error, resume| {
         assert!(error.is_timeout());
-        assert_eq!(
-            error.interruption(),
-            Some(straumr_ws::Interruption::RetryRead)
-        );
+        assert_eq!(error.interruption(), Some(resume));
         assert!(matches!(error, Error::Io(e) if straumr_time::is_recalled(&e)));
     };
     let here = client_frame(1, true, b"here");
@@ -315,7 +312,7 @@ fn test_blocking_recall_is_returned_and_is_no_silence() {
         if stuck {
             assert!(ws.send_text("stuck").unwrap_err().is_timeout());
         }
-        recalled(ws.read().unwrap_err());
+        recalled(ws.read().unwrap_err(), straumr_ws::Interruption::RetryRead);
         assert!(ws.connection().is_open());
         assert_eq!(ws.read().unwrap(), Message::text("here"));
     }
@@ -324,7 +321,10 @@ fn test_blocking_recall_is_returned_and_is_no_silence() {
     ws.get_mut().told = true;
     assert!(matches!(ws.read(), Ok(Message::Close(None))));
     ws.get_mut().told = false;
-    recalled(ws.shutdown_with(|_| Ok(())).unwrap_err());
+    recalled(
+        ws.shutdown_with(|_| Ok(())).unwrap_err(),
+        straumr_ws::Interruption::ResumeTeardown,
+    );
     ws.shutdown_with(|_| panic!("it has ended")).unwrap();
 }
 

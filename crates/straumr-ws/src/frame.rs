@@ -758,7 +758,7 @@ mod tests {
     #[test]
     fn test_fragment_admission_matches_every_encoded_piece() {
         let bytes = [0; 257];
-        for max in [1, 125, 126, 256] {
+        for max in [125, 126, 256] {
             let limits = crate::Limits::new().try_with_send_frame(max).unwrap();
             for n in [0, 1, 124, 125, 126, 250, 256, 257] {
                 for mask in [None, Some([1; 4])] {

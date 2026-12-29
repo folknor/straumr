@@ -447,7 +447,7 @@ impl<S> Access<'_, S> {
         let mut caught = catch_unwind(AssertUnwindSafe(|| {
             result = job.run(core, &mut turn);
             if core.wanted == [None, None] && !wakers.interrupted() {
-                core.timer = None;
+                core.retire_timer();
             }
         }));
 

@@ -619,7 +619,7 @@ fn test_attack_debug_of_a_message_shows_no_payload() {
         let event = conn.poll().unwrap();
         for debug in [
             format!("{event:?}"),
-            format!("{:?}", event.to_message().unwrap()),
+            format!("{:?}", event.to_message().unwrap().unwrap()),
         ] {
             assert!(debug.ends_with(shown), "{debug}");
         }

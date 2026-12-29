@@ -289,6 +289,12 @@ struct Core<S> {
 }
 
 impl<S> Core<S> {
+    fn retire_timer(&mut self) {
+        if let Some(timer) = self.timer.take() {
+            timer.sleep.into_inner().retire();
+        }
+    }
+
     fn abort(&mut self, cause: crate::DriverAborted) -> Option<Timer> {
         self.driver.abort(cause);
         self.panicked = Some(cause);
@@ -346,7 +352,7 @@ impl<S> Core<S> {
             // Keep an earlier timer through a burst of traffic. Its one
             // extra wake costs less than rearming on every message.
             if self.timer.as_ref().is_some_and(|timer| timer.at > first) {
-                self.timer = None;
+                self.retire_timer();
             }
             ready!(turn.active());
             if self.timer.is_none() {
@@ -369,7 +375,7 @@ impl<S> Core<S> {
             if pending && now < timer.at {
                 return Poll::Pending;
             }
-            self.timer = None;
+            self.retire_timer();
             // A cancelled operation can leave a deadline behind. Retire
             // both due waits so the other half cannot spin on that timer.
             if self.wanted[other].is_some_and(|at| at <= now) {

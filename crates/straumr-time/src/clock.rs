@@ -291,6 +291,12 @@ pub struct Arm {
     sleep: Option<Sleep>,
 }
 impl Arm {
+    /// Retire an active sleep in the calling driver's panic boundary.
+    /// Ordinary drop contains destructor failures during cancellation or unwind.
+    pub fn retire(mut self) {
+        crate::foreign(|| drop(self.sleep.take()));
+    }
+
     /// Arm one step from a reading on this clock. An infinite deadline has no step.
     pub fn new(clock: &dyn Clock, end: Deadline, reading: Instant) -> Option<Self> {
         let at = end.wake(reading)?;

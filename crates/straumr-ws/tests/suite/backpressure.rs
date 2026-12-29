@@ -507,7 +507,7 @@ fn test_commit_and_advance_reject_excess_without_progress() {
     let mut conn = Connection::server();
     conn.send_text("abc").unwrap();
     conn.advance_output(1).unwrap();
-    assert!(conn.advance_output(conn.output().len()).is_err());
+    assert!(conn.advance_output(conn.output().len() + 1).is_err());
     assert_eq!(conn.output(), b"\x03abc");
     conn.advance_output(4).unwrap();
     assert!(conn.advance_output(1).is_err());
