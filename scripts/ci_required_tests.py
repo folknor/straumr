@@ -24,7 +24,11 @@ import xml.etree.ElementTree as ElementTree
 
 OUTPUT = {"system-out", "system-err"}
 
+CAPTURE = "straumr-test-support capture_skip_protocol"
+SKIP_PREFIX = "SKIPPED:"
+
 EVERYWHERE = [
+    CAPTURE,
     "straumr-tls::system http::system_ureq",
     "straumr-tls::system system_handshakes",
     # Only a recent enough OpenSSL can do this one.
@@ -251,6 +255,7 @@ def validate(kind, report):
 
     results = {}
     skipped = set()
+    captured = 0
     for case in ElementTree.parse(report).getroot().iter("testcase"):
         test = f"{case.get('classname')} {case.get('name')}"
         # A testcase that passed the first time holds nothing but its output.
@@ -260,11 +265,18 @@ def validate(kind, report):
         for child in case:
             if child.tag in OUTPUT:
                 for line in (child.text or "").splitlines():
-                    if line.startswith("SKIPPED:"):
-                        print(f"{test}: {line}")
+                    if test == CAPTURE and line == f"capture-v1 {SKIP_PREFIX}":
+                        captured += 1
+                    if line.startswith(SKIP_PREFIX):
+                        # Optional skips are visible, but do not block a release.
+                        # Reasons may contain paths or output from a child process.
+                        print(f"{test}: {SKIP_PREFIX} (reason omitted)")
                         skipped.add(test)
 
     missing = False
+    if CAPTURE in KINDS[kind][here] and captured != 1:
+        print("missing or duplicate successful stderr capture evidence")
+        missing = True
     for test in KINDS[kind][here]:
         runs = results.get(test, [])
         if runs == [[]] and test not in skipped:

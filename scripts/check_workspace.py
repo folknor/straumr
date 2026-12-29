@@ -159,6 +159,11 @@ def stage_errors(label, source):
         yield f"{label}: missing or misordered nextest stages"
     if not re.search(r"^ +cargo test --doc --locked --workspace --all-features ", source, re.M):
         yield f"{label}: missing workspace doctests"
+    evidence = re.findall(r"^ +python3? scripts/ci_doctest_runner.py --(prepare|verify)$|^ +cargo test (--doc) ", source, re.M)
+    if (evidence != [("prepare", ""), ("", "--doc"), ("verify", "")]
+            or not re.search(r"^ +CARGO_TARGET_\w+_RUNNER: .*ci_doctest_runner.py$", source, re.M)
+            or not re.search(r"^ +DOCTEST_TIMEOUTS: .*doctest-timeouts.txt$", source, re.M)):
+        yield f"{label}: missing doctest runner evidence"
     for action, pin in (("checkout", "3d3c42e5aac5ba805825da76410c181273ba90b1"),
                         ("upload-artifact", "cf430e030ddbb5b0abf93d22962f4752f3646cd9")):
         if set(re.findall(rf"^ +- uses: actions/{action}@(\S+)", source, re.M)) != {pin}:

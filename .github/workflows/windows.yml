@@ -131,13 +131,13 @@ jobs:
         # One at a time, libtest prints a test's name before it runs it, so a
         # hanging one is named.
         run: |
+          python scripts/ci_doctest_runner.py --prepare
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           cargo test --doc --locked --workspace --all-features --no-fail-fast -- --format pretty --test-threads=1 --nocapture 2>&1 |
             Tee-Object windows-logs/doctests.txt
           $status = $LASTEXITCODE
-          if (Test-Path $env:DOCTEST_TIMEOUTS) {
-            Get-Content $env:DOCTEST_TIMEOUTS
-            exit 1
-          }
+          python scripts/ci_doctest_runner.py --verify
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           exit $status
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

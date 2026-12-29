@@ -264,10 +264,18 @@ fn a_missing_test_peer_is_optional_only_on_windows() {
     assert!(test_peer("straumr-absent-peer").is_none());
 }
 
+const SKIP_PREFIX: &str = "SKIPPED:";
+
+#[test]
+fn capture_skip_protocol() {
+    use std::io::Write as _;
+    writeln!(std::io::stderr(), "capture-v1 {SKIP_PREFIX}").expect("record skip protocol");
+}
+
 /// Direct stderr bypasses libtest capture. Nextest can hide passing tests' output.
 pub fn skipped(reason: impl std::fmt::Display) {
     use std::io::Write;
-    drop(writeln!(std::io::stderr(), "SKIPPED: {reason}"));
+    writeln!(std::io::stderr(), "{SKIP_PREFIX} {reason}").expect("record skipped test");
 }
 
 fn required_path(name: &str) -> PathBuf {

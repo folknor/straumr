@@ -257,13 +257,7 @@ Cargo manifests determine workspace membership and available features. `brokkr.t
 
 ## KIT-060 - That a test was skipped is known from its output
 
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-Passing output is retained so `ci_required_tests.py` can find the exact SKIPPED prefix. The test-skip-owner lint and the single Rust writer are useful. The Python reader prints all skips but fails only required tests. Direct stderr errors are discarded, and the English prefix is a second protocol definition. Add a cross-language fixture for skip, duplicate, absent and successful cases and an explicit policy for optional skips. Archive bounded redacted output, including child summaries. Doctest timeout reporting similarly relies on DOCTEST_TIMEOUTS in every workflow and a writable log. Preflight the sink and require evidence that the runner was invoked, since an absent file alone cannot distinguish a working guard from a missing one.
-
-*Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
-
-`straumr-test-support::skipped`, the `test-skip-owner` textlint and `ci_required_tests.py` agree on a line prefix. The checker reads captured output and rejects skips for required tests. Loss of success-output retention would remove this evidence while an otherwise passing JUnit case could still satisfy the checker. Make a required capability return explicit completion evidence or require a positive completion marker for conditional cases. Check the report configuration as part of the stage contract.
+The Rust writer, captured protocol witness and JUnit reader now check the skip channel. Optional skips are reported without reasons and required skips fail. The full CI archives still include unbounded child output and the original JUnit output. Bound and redact those artifacts after validation, including on failed stages.
 
 ## KIT-061 - The lints for production leave the tools without rules
 

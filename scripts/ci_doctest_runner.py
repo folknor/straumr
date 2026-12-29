@@ -8,10 +8,12 @@ gets a line for each executable killed. The step has to fail if that file
 exists, since rustdoc takes any failure of a `should_panic` doctest for a pass.
 """
 
+from pathlib import Path
 import os
 import signal
 import subprocess
 import sys
+import uuid
 
 # rustdoc puts most of a crate's doctests into one executable. All of them
 # together take seconds.
@@ -29,18 +31,39 @@ def kill_tree(child):
 
 
 def main():
+    timeouts = Path(os.environ["DOCTEST_TIMEOUTS"])
+    if not timeouts.is_absolute():
+        raise ValueError("DOCTEST_TIMEOUTS must be absolute")
+    runs = timeouts.with_suffix(".runs")
+    if sys.argv[1:] == ["--prepare"]:
+        runs.mkdir()
+        with timeouts.open("x", encoding="utf-8") as sink:
+            sink.write("preflight")
+        timeouts.unlink()
+        return 0
+    if sys.argv[1:] == ["--verify"]:
+        if timeouts.exists():
+            print(timeouts.read_text(encoding="utf-8")[:4096], file=sys.stderr)
+            return 1
+        if not any(runs.glob("*.done")) or any(runs.glob("*.pending")):
+            print("missing or unfinished doctest runner invocation", file=sys.stderr)
+            return 1
+        return 0
     executable = sys.argv[1]
-    timeouts = os.environ["DOCTEST_TIMEOUTS"]
+    pending = runs / f"{uuid.uuid4().hex}.pending"
+    pending.touch(exist_ok=False)
     # rustdoc sets this only when no runner is configured. Without it the
     # doctests of a merged executable share one process.
     env = dict(os.environ, RUSTDOC_DOCTEST_BIN_PATH=executable)
     child = subprocess.Popen(sys.argv[1:], env=env, start_new_session=os.name != "nt")
     try:
-        return child.wait(timeout=LIMIT)
+        status = child.wait(timeout=LIMIT)
+        pending.rename(pending.with_suffix(".done"))
+        return status
     except subprocess.TimeoutExpired:
         pass
     package = os.environ.get("CARGO_PKG_NAME", "unknown package")
-    notice = f"TIMEOUT: doctests of {package} killed after {LIMIT} s: {executable}"
+    notice = f"TIMEOUT: doctests of {package} killed after {LIMIT} s"
     try:
         with open(timeouts, "a", encoding="utf-8") as record:
             record.write(notice + "\n")

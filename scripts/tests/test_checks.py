@@ -208,6 +208,17 @@ class Checks(unittest.TestCase):
                     patch.object(sys, "stdout", Mock()):
                 self.assertEqual(required.main(), status)
 
+    def test_capture_protocol(self):
+        case = '<testcase classname="straumr-test-support" name="capture_skip_protocol"><system-err>{}</system-err></testcase>'
+        for output, code in [("", 1), ("capture-v1 SKIPPED:", 0), ("capture-v1 SKIPPED:\ncapture-v1 SKIPPED:", 1)]:
+            xml = "<testsuite>" + case.format(output) + '<testcase classname="optional" name="other"><system-err>SKIPPED: private</system-err></testcase></testsuite>'
+            with patch.dict(required.KINDS["workspace"], {("linux", "x86_64"): [required.CAPTURE]}), \
+                    patch.object(sys, "platform", "linux"), \
+                    patch.object(required.platform, "machine", return_value="AMD64"), \
+                    patch("builtins.open", mock_open(read_data=xml.encode())), redirect_stdout(StringIO()) as log:
+                self.assertEqual(required.validate("workspace", "report"), code)
+                self.assertNotIn("private", log.getvalue())
+
     def test_required_tests_of_nobody(self):
         for kind, system, machine in [
             ("other", "linux", "x86_64"),
@@ -441,19 +452,25 @@ class Checks(unittest.TestCase):
                     self.assertEqual(len(re.findall(rules[name], text)), count)
 
     def test_doctest_exit_and_timeout(self):
-        with patch.object(sys, "argv", ["runner", "doc"]), \
-                patch.dict(runner.os.environ, DOCTEST_TIMEOUTS="log", CARGO_PKG_NAME="app"), \
+        with tempfile.TemporaryDirectory(dir=scratch()) as directory, \
+                patch.dict(runner.os.environ, DOCTEST_TIMEOUTS=str(Path(directory) / "log"), CARGO_PKG_NAME="app"), \
                 patch.object(subprocess, "Popen") as spawn, patch.object(runner, "kill_tree") as tree, \
-                patch("builtins.open", mock_open()) as log, redirect_stdout(StringIO()):
+                redirect_stdout(StringIO()), patch.object(sys, "stderr", StringIO()):
+            def run(arg):
+                with patch.object(sys, "argv", ["runner", arg]):
+                    return runner.main()
+            self.assertEqual(run("--prepare"), 0)
+            self.assertEqual(run("--verify"), 1)
             child = spawn.return_value
             child.wait.return_value = 7
-            self.assertEqual(runner.main(), 7)
-            log.assert_not_called()
+            self.assertEqual(run("doc"), 7)
+            self.assertEqual(run("--verify"), 0)
             tree.assert_not_called()
             child.wait.side_effect = [subprocess.TimeoutExpired("doc", runner.LIMIT), -9]
-            self.assertEqual(runner.main(), 1)
-            log().write.assert_called_once_with(
-                f"TIMEOUT: doctests of app killed after {runner.LIMIT} s: doc\n")
+            self.assertEqual(run("doc"), 1)
+            self.assertEqual(run("--verify"), 1)
+            self.assertEqual((Path(directory) / "log").read_text(),
+                             f"TIMEOUT: doctests of app killed after {runner.LIMIT} s\n")
             tree.assert_called_once_with(child)
             child.kill.assert_called_once()
             child.wait.assert_called_with(timeout=runner.CLEANUP)
