@@ -54,7 +54,7 @@ pub use fault::{
     RecordRule, VersionFault,
 };
 pub use groups::{NamedGroup, PrivateExchange};
-pub use identity::{Identity, ServerIdentity, SigningKey};
+pub use identity::{Identity, IdentityExclusion, ServerIdentity, SigningKey};
 pub use keylog::{KeyLog, KeyLogRecord};
 pub use keylog::{KeyLogMode, KeyLogRefusal, KeyLogStatus, WriterKeyLog, file_keylog};
 pub use peek::{ClientHelloInfo, ClientHelloPeeker, peek_client_hello};

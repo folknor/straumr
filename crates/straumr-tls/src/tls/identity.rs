@@ -90,7 +90,7 @@ pub struct Identity {
     leaf: AnyPublicKey,
     shown: Arc<ShownChain>,
     /// The entire transmitted list must be eligible, even beyond a pin.
-    chain_in_tls12: bool,
+    tls12_exclusion: Option<IdentityExclusion>,
     /// Signs under this whatever anybody permits or asks for.
     #[cfg(test)]
     insists: Option<SignatureScheme>,
@@ -106,7 +106,38 @@ fn chain_member_in_tls12(cert: &Certificate) -> Result<bool, crate::x509::Error>
     Ok(ParameterSet::from_oid(signature).is_none() && ParameterSet::from_oid(subject).is_none())
 }
 
+/// Why a requested version cannot use this identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityExclusion {
+    /// The signing mode is unavailable in this version.
+    SigningMode,
+    /// No signature scheme remains for the certified key.
+    NoScheme,
+    /// A known algorithm cannot be sent in this version.
+    Chain {
+        /// Zero-based position, leaf first.
+        index: usize,
+    },
+    /// A chain member did not supply readable eligibility evidence.
+    Unreadable {
+        /// Zero-based position, leaf first.
+        index: usize,
+    },
+}
+
 impl Identity {
+    pub(crate) fn exclusion(&self, version: ProtocolVersion) -> IdentityExclusion {
+        if !self.key.supports_signing_version(version) {
+            return IdentityExclusion::SigningMode;
+        }
+        if version == ProtocolVersion::TLSv1_2
+            && let Some(reason) = self.tls12_exclusion
+        {
+            return reason;
+        }
+        IdentityExclusion::NoScheme
+    }
+
     /// DER certificates, leaf first, and the key of the leaf.
     ///
     /// It checks that
@@ -200,7 +231,7 @@ impl Identity {
         }
         let chain = CertChain::new(chain).ok_or(ConfigError::IdentityChainEmpty)?;
         let unreadable = |index| move |cause| ConfigError::IdentityCertificate { index, cause };
-        let mut chain_in_tls12 = true;
+        let mut tls12_exclusion = None;
         // The one strict reading. What it refuses above the leaf is no fault by itself, so
         // each certificate is also asked for just what is judged of it here.
         let mut read = read_chain(chain.as_slice());
@@ -235,7 +266,13 @@ impl Identity {
                 )
                 | None => {}
             }
-            chain_in_tls12 &= chain_member_in_tls12(&certificate).unwrap_or(false);
+            if tls12_exclusion.is_none() {
+                tls12_exclusion = match chain_member_in_tls12(&certificate) {
+                    Ok(true) => None,
+                    Ok(false) => Some(IdentityExclusion::Chain { index }),
+                    Err(_) => Some(IdentityExclusion::Unreadable { index }),
+                };
+            }
             let broken = certificate.signed_with_broken_hash();
             if broken.map_err(unreadable(index))? && !shown.is_self_signed(index) {
                 return Err(ConfigError::IdentityWeakSignature { index });
@@ -276,7 +313,7 @@ impl Identity {
             signer,
             leaf,
             shown: Arc::new(shown),
-            chain_in_tls12,
+            tls12_exclusion,
             #[cfg(test)]
             insists: None,
         })
@@ -381,7 +418,7 @@ impl Identity {
                 Vec::new()
             };
         }
-        if version == ProtocolVersion::TLSv1_2 && !self.chain_in_tls12 {
+        if version == ProtocolVersion::TLSv1_2 && self.tls12_exclusion.is_some() {
             return Vec::new();
         }
         // Intrinsic preferences first. The registry binds each operation to the
@@ -402,7 +439,7 @@ impl Identity {
             // Test fixtures may deliberately present an unreadable leaf.
             validity: Self::test_validity(&chain),
             shown: Arc::new(ShownChain::of(&read_chain(&chain)).unwrap()),
-            chain_in_tls12: true,
+            tls12_exclusion: None,
             chain: CertChain::new(chain).unwrap(),
             leaf: key.public_key().unwrap(),
             key: Arc::new(key),
@@ -424,7 +461,7 @@ impl Identity {
             // Test fixtures may deliberately present an unreadable leaf.
             validity: Self::test_validity(&chain),
             shown: Arc::new(ShownChain::of(&read_chain(&chain)).unwrap()),
-            chain_in_tls12: true,
+            tls12_exclusion: None,
             chain: CertChain::new(chain).unwrap(),
             key: Arc::new(SigningKey::External {
                 schemes: alloc::vec![scheme],
@@ -601,11 +638,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(device.sig_kind(), None);
-        for policy in [ServerPolicy::public(), ServerPolicy::private()] {
+        for (policy, old) in [
+            (ServerPolicy::public(), true),
+            (ServerPolicy::private(), false),
+        ] {
             let server = ServerConfig::builder(policy, device.clone());
             assert_eq!(
                 server.build().err(),
-                Some(ConfigError::IdentityNotPermitted)
+                Some(ConfigError::IdentityNotPermitted {
+                    tls12: old.then_some(IdentityExclusion::SigningMode),
+                    tls13: Some(IdentityExclusion::NoScheme)
+                })
             );
         }
     }

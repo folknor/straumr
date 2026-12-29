@@ -76,7 +76,10 @@ fn an_external_key_needs_a_scheme_of_tls13() {
         &[Scheme::ECDSA_SECP256R1_SHA256, Scheme::RSA_PSS_RSAE_SHA256],
     ] {
         let identity = listing(schemes);
-        let refused = Some(ConfigError::IdentityNotPermitted);
+        let refused = Some(ConfigError::IdentityNotPermitted {
+            tls12: Some(crate::tls::IdentityExclusion::SigningMode),
+            tls13: Some(crate::tls::IdentityExclusion::NoScheme),
+        });
         let client = ClientConfig::builder(ClientPolicy::public(), Trust::in_a_stranger())
             .identity(identity.clone());
         assert_eq!(client.build().err(), refused, "{schemes:?}");
@@ -139,7 +142,7 @@ const fn beyond(setting: PolicySetting) -> ConfigError {
 /// Which versions an identity leaves to a server, and why there are none.
 #[test]
 fn a_server_serves_what_its_identity_can_sign() {
-    use ConfigError::{IdentityNotPermitted, NoUsableCipherSuites, NoUsableGroups};
+    use ConfigError::{NoUsableCipherSuites, NoUsableGroups};
     let public = ServerPolicy::public;
     let (p256, p384, p521) = (
         ecdsa(CurveId::P256),
@@ -156,17 +159,30 @@ fn a_server_serves_what_its_identity_can_sign() {
         (public(), &p256, both()),
         (public(), &p384, both()),
         (public(), &rsa(), both()),
-        (public(), &p521, Err(IdentityNotPermitted)),
+        (
+            public(),
+            &p521,
+            Err(ConfigError::IdentityNotPermitted {
+                tls12: Some(crate::tls::IdentityExclusion::NoScheme),
+                tls13: Some(crate::tls::IdentityExclusion::NoScheme),
+            }),
+        ),
         (
             public().min_rsa_bits(3072),
             &rsa(),
-            Err(IdentityNotPermitted),
+            Err(ConfigError::IdentityNotPermitted {
+                tls12: Some(crate::tls::IdentityExclusion::NoScheme),
+                tls13: Some(crate::tls::IdentityExclusion::NoScheme),
+            }),
         ),
         (public().min_rsa_bits(3072), &p256, both()),
         (
             public().no_256_bit_authentication(),
             &p256,
-            Err(IdentityNotPermitted),
+            Err(ConfigError::IdentityNotPermitted {
+                tls12: Some(crate::tls::IdentityExclusion::NoScheme),
+                tls13: Some(crate::tls::IdentityExclusion::NoScheme),
+            }),
         ),
         // Its own groups say nothing of its certificate.
         (public().no_256_bit_authentication(), &p384, both()),
@@ -194,7 +210,10 @@ fn a_server_serves_what_its_identity_can_sign() {
         (
             public().versions(&[TLSv1_2]),
             &external(),
-            Err(IdentityNotPermitted),
+            Err(ConfigError::IdentityNotPermitted {
+                tls12: Some(crate::tls::IdentityExclusion::SigningMode),
+                tls13: None,
+            }),
         ),
         (
             public().cipher_suites(&[of_ecdsa]),
@@ -203,8 +222,22 @@ fn a_server_serves_what_its_identity_can_sign() {
         ),
         (ServerPolicy::private(), &p384, new()),
         (ServerPolicy::private(), &external(), new()),
-        (ServerPolicy::private(), &p256, Err(IdentityNotPermitted)),
-        (ServerPolicy::private(), &rsa(), Err(IdentityNotPermitted)),
+        (
+            ServerPolicy::private(),
+            &p256,
+            Err(ConfigError::IdentityNotPermitted {
+                tls12: None,
+                tls13: Some(crate::tls::IdentityExclusion::NoScheme),
+            }),
+        ),
+        (
+            ServerPolicy::private(),
+            &rsa(),
+            Err(ConfigError::IdentityNotPermitted {
+                tls12: None,
+                tls13: Some(crate::tls::IdentityExclusion::NoScheme),
+            }),
+        ),
         // P-256 is not among the groups of a server, so it cannot be named either.
         (
             public().key_exchange_groups(&[Secp256r1]),
@@ -244,7 +277,10 @@ fn a_client_offers_what_its_identity_can_sign() {
             ClientConfig::builder(policy, Trust::in_a_stranger()).identity(identity.clone());
         client.build().map(|client| client.offer().clone())
     };
-    let refused = Err(ConfigError::IdentityNotPermitted);
+    let refused = Err(ConfigError::IdentityNotPermitted {
+        tls12: Some(crate::tls::IdentityExclusion::NoScheme),
+        tls13: Some(crate::tls::IdentityExclusion::NoScheme),
+    });
     for identity in [ecdsa(CurveId::P256), ecdsa(CurveId::P384), rsa()] {
         assert_eq!(offer(public(), &identity), public().offer());
     }

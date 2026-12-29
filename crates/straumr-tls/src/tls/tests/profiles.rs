@@ -608,12 +608,12 @@ fn judging(policy: ServerPolicy, roots: &RootCertStore) -> ServerConfig {
 fn a_chain_with_mldsa_cannot_be_sent_in_tls12() {
     let issuer = Party::new("issuer", MlDsa(ParameterSet::MlDsa65));
     let leaf = Party::new("leaf", P384);
-    for chain in [
+    for (index, chain) in [0, 1, 1].into_iter().zip([
         vec![issuer.leaf(&leaf)],
         vec![leaf.leaf(&leaf), issuer.ca(&issuer)],
         // Even if the only ML-DSA identifier is an unrelated subject's.
         vec![leaf.leaf(&leaf), leaf.ca(&issuer)],
-    ] {
+    ]) {
         let identity = Identity::new(chain, leaf.key()).unwrap();
         let old = &[TLSv1_2];
         let c = client(
@@ -623,7 +623,13 @@ fn a_chain_with_mldsa_cannot_be_sent_in_tls12() {
         .identity(identity.clone());
         let s = server(ServerPolicy::public().versions(old), identity.clone());
         for error in [c.build().err(), s.build().err()] {
-            assert_eq!(error, Some(ConfigError::IdentityNotPermitted));
+            assert_eq!(
+                error,
+                Some(ConfigError::IdentityNotPermitted {
+                    tls12: Some(crate::tls::IdentityExclusion::Chain { index }),
+                    tls13: None
+                })
+            );
         }
         let both = client(
             ClientPolicy::public(),
@@ -1362,10 +1368,13 @@ fn an_impossible_narrowing_builds_nothing() {
         let client = ClientConfig::builder(policy.client(versions), Trust::in_a_stranger())
             .identity(outside.clone());
         let server = ServerConfig::builder(policy.server(versions), outside.clone());
-        let none = Some(E::IdentityNotPermitted);
+        let none = Some(E::IdentityNotPermitted {
+            tls12: (policy != Private).then_some(crate::tls::IdentityExclusion::SigningMode),
+            tls13: Some(crate::tls::IdentityExclusion::NoScheme),
+        });
         assert_eq!(
             (client.build().err(), server.build().err()),
-            (none.clone(), none)
+            (none.clone(), none.clone())
         );
         // One that is replaced leaves the policy as it was.
         let server = ServerConfig::builder(policy.server(versions), own());
@@ -1374,7 +1383,7 @@ fn an_impossible_narrowing_builds_nothing() {
             .unwrap()
             .to_builder()
             .identity(outside.clone());
-        assert_eq!(server.build().err(), Some(E::IdentityNotPermitted));
+        assert_eq!(server.build().err(), none);
     }
 }
 

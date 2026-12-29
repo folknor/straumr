@@ -293,9 +293,19 @@ impl Requested {
         }
         let issuers = self.resolved_issuers()?;
         let signing = SigningSchemes::new(identity, self.versions, &self.signatures);
-        let versions = if identity.is_some() {
-            Versions::from_flags(signing.tls12.is_some(), signing.tls13.is_some())
-                .ok_or(ConfigError::IdentityNotPermitted)?
+        let versions = if let Some(id) = identity {
+            let excluded = |version| {
+                self.versions
+                    .each()
+                    .contains(&version)
+                    .then(|| id.exclusion(version))
+            };
+            Versions::from_flags(signing.tls12.is_some(), signing.tls13.is_some()).ok_or_else(
+                || ConfigError::IdentityNotPermitted {
+                    tls12: excluded(ProtocolVersion::TLSv1_2),
+                    tls13: excluded(ProtocolVersion::TLSv1_3),
+                },
+            )?
         } else {
             self.versions
         };

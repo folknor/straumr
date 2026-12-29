@@ -27,12 +27,6 @@ place is said in the hygiene accounts.
 
 # Configuration and policy
 
-## HND-007 - Why an identity fits no version is not told
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-`Requested::versions_for` collapses all identity exclusions into `IdentityNotPermitted`. Preserve a per-version reason such as unavailable signing mode, chain ineligible for TLS 1.2 or no permitted leaf scheme. `chain_member_in_tls12(...).unwrap_or(false)` currently loses even the difference between unreadable evidence and a recognized incompatible algorithm. Keep the certificate index. Preserve the existing first-fault rule for explicit policy narrowing.
-
 ## HND-016 - Modules of the configuration do several jobs
 
 *Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*

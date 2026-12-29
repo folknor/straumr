@@ -791,7 +791,10 @@ mod tests {
     fn a_refused_identity_leaves_the_old_one() {
         let acceptor = Acceptor::private(generated()).unwrap();
         let before = acceptor.offers();
-        let refused = Some(&tls::ConfigError::IdentityNotPermitted);
+        let refused = Some(&tls::ConfigError::IdentityNotPermitted {
+            tls12: None,
+            tls13: Some(tls::IdentityExclusion::NoScheme),
+        });
         let error = acceptor.set_identity(p256()).unwrap_err();
         assert_eq!(config_error(&error), refused);
         assert!(Arc::ptr_eq(&before, &acceptor.offers()));

@@ -316,7 +316,10 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
         if server && kind == "p521" {
             assert_eq!(
                 ours.as_ref().err(),
-                Some(&straumr_tls::tls::ConfigError::IdentityNotPermitted)
+                Some(&straumr_tls::tls::ConfigError::IdentityNotPermitted {
+                    tls12: (v == TLSv1_2).then_some(straumr_tls::tls::IdentityExclusion::NoScheme),
+                    tls13: (v == TLSv1_3).then_some(straumr_tls::tls::IdentityExclusion::NoScheme)
+                })
             );
             continue;
         }

@@ -882,7 +882,12 @@ pub enum ConfigError {
     /// [`SigningKey::External`](super::SigningKey::External) and a
     /// [`HandshakeSigner`](super::HandshakeSigner), a local one included, cannot sign in
     /// TLS 1.2 at all.
-    IdentityNotPermitted,
+    IdentityNotPermitted {
+        /// Exclusion in TLS 1.2, absent if not requested.
+        tls12: Option<super::IdentityExclusion>,
+        /// Exclusion in TLS 1.3, absent if not requested.
+        tls13: Option<super::IdentityExclusion>,
+    },
     /// A local signer requires an in-process private key.
     LocalKeyRequired,
     /// The policy leaves no cipher suite for the versions it permits, or for a server none
@@ -1057,8 +1062,14 @@ impl core::fmt::Display for ConfigError {
                 "the policy permits no handshake signature in a usable TLS version"
             }
             ConfigError::LocalKeyRequired => "a local signer requires an in-process private key",
-            ConfigError::IdentityNotPermitted => {
-                "the policy does not let the identity sign in any TLS version it permits"
+            ConfigError::IdentityNotPermitted { tls12, tls13 } => {
+                f.write_str("the identity cannot sign in any requested version")?;
+                for (version, reason) in [("1.2", tls12), ("1.3", tls13)] {
+                    if let Some(reason) = reason {
+                        write!(f, ", TLS {version} {reason:?}")?;
+                    }
+                }
+                return Ok(());
             }
             ConfigError::NoUsableCipherSuites => "the policy leaves no usable cipher suite",
             ConfigError::Http2Baseline {
