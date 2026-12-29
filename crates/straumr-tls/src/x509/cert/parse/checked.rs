@@ -220,32 +220,20 @@ impl core::fmt::Debug for SubjectAltNames<'_> {
 impl<'a> SubjectAltNames<'a> {
     fn decode(&mut self, der: &'a [u8]) -> Result<Processing, Error> {
         let mut all = Processing::Understood;
-        walk_general_names(der, |form, value| {
-            match self.add(form, value)? {
-                Processing::Understood => {}
-                Processing::Unsupported => all = Processing::Unsupported,
+        walk_general_names(der, |entry| {
+            self.count += 1;
+            self.forms.insert(entry.form);
+            match entry.decode()? {
+                DecodedName::Dns(name) => self.dns.push(name),
+                DecodedName::Ip(ip) => self.ips.push(ip),
+                DecodedName::Email(name) => self.emails.push(name),
+                DecodedName::Uri(name) => self.uris.push(name),
+                DecodedName::Directory(name) => self.directory.push(name),
+                DecodedName::Unsupported => all = Processing::Unsupported,
             }
             Ok(())
         })?;
         Ok(all)
-    }
-
-    /// An entry of a form that is not read here is framed and its form noted.
-    fn add(&mut self, form: Form, value: &'a [u8]) -> Result<Processing, Error> {
-        self.count += 1;
-        self.forms.insert(form);
-        match form {
-            Form::Dns => self.dns.push(dns_san_name(value)?),
-            Form::Ip => self.ips.push(ip_san_name(value)?),
-            Form::Email => self.emails.push(ia5_san_name(TextName::Email, value)?),
-            Form::Uri => self.uris.push(ia5_san_name(TextName::Uri, value)?),
-            Form::Directory => self.directory.push(directory_san_name(value)?),
-            Form::RegisteredId | Form::Other | Form::X400 | Form::EdiParty => {
-                check_unread_name(form, value)?;
-                return Ok(Processing::Unsupported);
-            }
-        }
-        Ok(Processing::Understood)
     }
 
     /// Refuses, for whoever signs, a value with an entry that no strict reader
@@ -253,12 +241,9 @@ impl<'a> SubjectAltNames<'a> {
     /// read passes, because others can: a form it does not know, or a directoryName
     /// with an attribute it does not support.
     pub(in crate::x509) fn check_for_signing(der: &'a [u8]) -> Result<(), Error> {
-        let mut names = Self::default();
-        let checked = walk_general_names(der, |form, value| {
-            names.add(form, value)?;
-            if form == Form::Directory {
-                Name::from_checked_der(directory_san_name(value)?)
-                    .check_for_signing(NameField::AltName)?;
+        let checked = walk_general_names(der, |entry| {
+            if let DecodedName::Directory(name) = entry.decode()? {
+                Name::from_checked_der(name).check_for_signing(NameField::AltName)?;
             }
             Ok(())
         });

@@ -37,14 +37,6 @@ place is said in the hygiene accounts.
 
 Give certificate extensions a closed set of known kinds plus an explicit unknown carrying the original OID. Generate the mapping both ways from one declaration and check uniqueness at compile time. Associate each codec with its OID and output type. Inspection should request a codec, never supply the pair. Have strict decoding match the known kinds exhaustively, including an explicit choice for inspection-only and opaque values. Return a typed interpretation together with any incomplete processing. Let a separate exhaustive role function in PKI decide eligibility for each processable kind. A new kind should force a choice even if every role refuses it. Keep the original extension bytes for emission and CT reconstruction. A CRL entry, a CRL, a request and the two OCSP extension positions share list framing, each with its own vocabulary and handling of critical values.
 
-## CERT-008 - Two dispatchers choose how to read a general name
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-`name_constraints.rs::GeneralNameForm` already gives tags a single definition. The next decision happens twice. `cert/parse.rs::parse_general_names` and `cert/parse/checked.rs::SubjectAltNames::add` both select the value parser for each form and classify the same four forms as unread. They agree. The CSR needs an ordered complete list and the path needs grouped borrowed values with a record of unprocessed forms. These outputs justify different consumers. They do not require two dispatchers. Signing also calls the directory parser again after `add` and allocates the grouped vectors to discard them.
-
-Have `walk_general_names` yield a framed entry with a single fallible conversion to a borrowed decoded name, including a framed unsupported variant. Use separate collectors for CSR, path and signing. Keep selective inspection lazy. The five public form accessors validate the requested form, and `check_structure` deliberately asks only about DNS. Preserve the walk's deferred unsupported result so a later malformed entry is still reported. Keep subtree interpretation separate from SAN interpretation.
-
 ## CERT-010 - A certificate that was read strictly is read again
 
 Strict parsing seeds structural success. It still discards the decoded key and fields. Consider a borrowed strict view with a private constructor for consumers that need both. Keep partial inspection lazy, keep trust separate and measure retained space before caching decoded fields.

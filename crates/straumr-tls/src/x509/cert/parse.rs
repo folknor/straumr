@@ -488,8 +488,8 @@ impl Certificate {
     ) -> Result<Vec<T>, Error> {
         let names = self.read_extension(oid::SUBJECT_ALT_NAME, |value| {
             let mut names = Vec::new();
-            walk_general_names(value, |form, entry| {
-                names.extend(f(form, entry)?);
+            walk_general_names(value, |entry| {
+                names.extend(f(entry.form, entry.value)?);
                 Ok(())
             })?;
             Ok(names)
@@ -765,9 +765,9 @@ impl Certificate {
         STRUCTURE_READS.set(STRUCTURE_READS.get() + 1);
         let (frame, _) = Frame::read(&self.document.der)?;
         if let Some(names) = frame.extensions.get(oid::SUBJECT_ALT_NAME) {
-            walk_general_names(names.value, |form, name| {
-                if form == Form::Dns {
-                    dns_san_name(name)?;
+            walk_general_names(names.value, |entry| {
+                if entry.form == Form::Dns {
+                    entry.decode()?;
                 }
                 Ok(())
             })?;
@@ -950,25 +950,53 @@ pub(crate) fn dns_san_name(value: &[u8]) -> Result<&str, Error> {
     Ok(s)
 }
 
+struct FramedName<'a> {
+    form: Form,
+    value: &'a [u8],
+}
+
+enum DecodedName<'a> {
+    Dns(&'a str),
+    Ip(IpAddr),
+    Email(&'a str),
+    Uri(&'a str),
+    Directory(&'a [u8]),
+    Unsupported,
+}
+
+impl<'a> FramedName<'a> {
+    fn decode(self) -> Result<DecodedName<'a>, Error> {
+        let Self { form, value } = self;
+        Ok(match form {
+            Form::Dns => DecodedName::Dns(dns_san_name(value)?),
+            Form::Ip => DecodedName::Ip(ip_san_name(value)?),
+            Form::Email => DecodedName::Email(ia5_san_name(TextName::Email, value)?),
+            Form::Uri => DecodedName::Uri(ia5_san_name(TextName::Uri, value)?),
+            Form::Directory => DecodedName::Directory(directory_san_name(value)?),
+            Form::RegisteredId | Form::Other | Form::X400 | Form::EdiParty => {
+                check_unread_name(form, value)?;
+                DecodedName::Unsupported
+            }
+        })
+    }
+}
+
 /// Every entry of a `SubjectAltName` value in its order, each exactly as it is
 /// encoded: written again they give the same bytes. An entry that
 /// [`GeneralName`] cannot express is [`Error::UnsupportedName`], so that nobody
 /// takes the list for all of them.
 pub(in crate::x509) fn parse_general_names(der: &[u8]) -> Result<Vec<GeneralName>, Error> {
     let mut out = Vec::new();
-    walk_general_names(der, |form, value| {
-        out.push(match form {
-            Form::Dns => GeneralName::Dns(dns_san_name(value)?.into()),
-            Form::Ip => GeneralName::Ip(ip_san_name(value)?),
-            Form::Email => GeneralName::Email(ia5_san_name(TextName::Email, value)?.into()),
-            Form::Uri => GeneralName::Uri(ia5_san_name(TextName::Uri, value)?.into()),
-            Form::Directory => {
-                GeneralName::DirectoryName(Name::from_checked_der(directory_san_name(value)?))
+    walk_general_names(der, |entry| {
+        out.push(match entry.decode()? {
+            DecodedName::Dns(name) => GeneralName::Dns(name.into()),
+            DecodedName::Ip(ip) => GeneralName::Ip(ip),
+            DecodedName::Email(name) => GeneralName::Email(name.into()),
+            DecodedName::Uri(name) => GeneralName::Uri(name.into()),
+            DecodedName::Directory(name) => {
+                GeneralName::DirectoryName(Name::from_checked_der(name))
             }
-            Form::RegisteredId | Form::Other | Form::X400 | Form::EdiParty => {
-                check_unread_name(form, value)?;
-                return Err(Error::UnsupportedName);
-            }
+            DecodedName::Unsupported => return Err(Error::UnsupportedName),
         });
         Ok(())
     })?;
@@ -985,7 +1013,7 @@ pub(in crate::x509) fn parse_general_names(der: &[u8]) -> Result<Vec<GeneralName
 /// that `f` finds wrong with another.
 fn walk_general_names<'a>(
     der: &'a [u8],
-    mut f: impl FnMut(Form, &'a [u8]) -> Result<(), Error>,
+    mut f: impl FnMut(FramedName<'a>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut seq = Reader::only_sequence(der)?;
     // RFC 5280 §4.2.1.6: `GeneralNames ::= SEQUENCE SIZE (1..MAX) OF
@@ -997,7 +1025,7 @@ fn walk_general_names<'a>(
     while !seq.is_empty() {
         let (t, value) = seq.read_any()?;
         let form = Form::decode(t).ok_or(Error::Malformed(Fault::AltNameForm))?;
-        match f(form, value) {
+        match f(FramedName { form, value }) {
             Err(Error::UnsupportedName) => unsupported = true,
             read => read?,
         }
