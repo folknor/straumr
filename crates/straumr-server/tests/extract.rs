@@ -898,3 +898,67 @@ fn a_query_that_does_not_fit_is_a_reply() {
     let error = BodyError::of(reply.error().unwrap()).unwrap();
     assert!(matches!(error, BodyError::Content(of) if of.format() == Format::Query));
 }
+
+#[test]
+fn automatic_collection_obeys_the_tighter_route_even_across_apps() {
+    use straumr_server::web::CollectionLimits;
+    let limits = CollectionLimits {
+        bytes: 2,
+        ..Default::default()
+    };
+    let mut inner = App::default();
+    inner.route(
+        Method::POST,
+        "/json",
+        LIMIT,
+        typed(&(), |Json(_): Json<u64>| async { FinalStatus::OK }),
+    );
+    let mut app = App::default();
+    app.blocking_route(Method::POST, "/json", LIMIT, move |req| {
+        inner.call_blocking(req)
+    })
+    .collection_limits(limits);
+    app.blocking_route(
+        Method::POST,
+        "/form",
+        LIMIT,
+        typed_blocking(&(), |Form(_): Form<HashMap<String, String>>| {
+            FinalStatus::OK
+        }),
+    )
+    .collection_limits(limits);
+    let few = Concurrency::with_queue(1, 1, Duration::from_secs(5));
+    app.collected_route(Method::POST, "/collect", LIMIT, &few, |_, _| {
+        FinalStatus::OK
+    })
+    .collection_limits(limits);
+    let mut multipart = limits;
+    multipart.multipart.part = 1;
+    app.route(
+        Method::POST,
+        "/multipart",
+        LIMIT,
+        typed(&(), |mut form: Multipart| async move {
+            let part = form.next().await?.unwrap();
+            Ok::<_, BodyError>(Json(part.text(LIMIT).await?))
+        }),
+    )
+    .collection_limits(multipart);
+    for (path, kind, body, status) in [
+        ("/json", "application/json", "12", 200),
+        ("/json", "application/json", "123", 413),
+        ("/form", "application/x-www-form-urlencoded", "a=", 200),
+        ("/form", "application/x-www-form-urlencoded", "a=b", 413),
+        ("/collect", "text/plain", "ab", 200),
+        ("/collect", "text/plain", "abc", 413),
+        (
+            "/multipart",
+            "multipart/form-data; boundary=b",
+            "--b\r\nContent-Disposition: form-data; name=a\r\n\r\nhi\r\n--b--",
+            413,
+        ),
+    ] {
+        let reply = app.call_blocking(request(Method::POST, path, kind, body));
+        assert_eq!(reply.response().status(), status, "{path} {body}");
+    }
+}

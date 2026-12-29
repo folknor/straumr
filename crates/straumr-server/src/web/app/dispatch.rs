@@ -30,6 +30,7 @@ impl Cursor {
 enum Endpoint {
     Matched {
         limit: BodyLimit,
+        collection: Arc<crate::web::CollectionLimits>,
         layers: Cursor,
         action: Action,
     },
@@ -107,6 +108,7 @@ impl Next {
                 route:
                     Route {
                         limit,
+                        collection,
                         layers,
                         handler,
                         coding,
@@ -115,6 +117,7 @@ impl Next {
                 req.params = params;
                 Endpoint::Matched {
                     limit,
+                    collection,
                     layers: Cursor::new(layers),
                     action: Action::Call { handler, coding },
                 }
@@ -150,14 +153,21 @@ impl Next {
         let upload = Arc::clone(&req.body.state);
         // The only way in for any body, be it the first or one that a layer has
         // put in its place. One that was let in before is so again.
-        if let Endpoint::Matched { limit, action, .. } = &mut self.endpoint
-            && req.body.enter(*limit).is_err()
+        if let Endpoint::Matched {
+            limit,
+            collection,
+            action,
+            ..
+        } = &mut self.endpoint
         {
-            // Logging and request taps also see this. No layer may demand an
-            // upload we refused, and whatever they pass on instead, the
-            // handler is out of reach.
-            req.body.refuse();
-            *action = Action::TooLarge(Arc::downgrade(&upload));
+            req.body.set_collection(collection);
+            if req.body.enter(*limit).is_err() {
+                // Logging and request taps also see this. No layer may demand an
+                // upload we refused, and whatever they pass on instead, the
+                // handler is out of reach.
+                req.body.refuse();
+                *action = Action::TooLarge(Arc::downgrade(&upload));
+            }
         }
         // A layer may have chosen other threads, or replaced the request with
         // one that has none.

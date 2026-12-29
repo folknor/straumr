@@ -86,7 +86,7 @@
 //! | [`OwnedRequestHead`], [`ContextInfo`], [`Peer`] | a copy of that of the request | |
 //! | `Json<T>` (`json`) | the body, last | [`BodyError::status`](crate::BodyError::status) |
 //! | `Form<T>` (`form`) | the body, last | [`BodyError::status`](crate::BodyError::status) |
-//! | `Multipart` (`multipart`) | the body as a form with the default `Limits`, last | 415 or 400 |
+//! | `Multipart` (`multipart`) | the body as a form with the route’s multipart limits, last | 415 or 400 |
 //! | [`Body`] | the body, still to be read, last | |
 //! | [`Request`] | all of it, last | |
 //!
@@ -463,29 +463,28 @@ impl<S: Sync> FromRequest<S> for Body {
     }
 }
 
-/// The body as JSON, see [`Request::json`], up to the limit of the route.
+/// The body as JSON, see [`Request::json`], up to both route limits.
 ///
 /// As a reply it is a 200 with this content. [`Reply::json`] has any other status. If the
 /// value cannot be written that becomes a 500, with the reason in [`Reply::error`].
 #[cfg(feature = "json")]
 #[derive(Clone, Copy)]
 pub struct Json<T>(pub T);
-/// The body as a form in the encoding of a query, see [`Request::form`], up to the limit of
-/// the route.
+/// The body as a form in the encoding of a query, see [`Request::form`], up to both route limits.
 #[cfg(feature = "form")]
 #[derive(Clone, Copy)]
 pub struct Form<T>(pub T);
-/// The limit of the route holds for every body, whoever reads it.
-#[cfg(any(feature = "json", feature = "form"))]
-const NO_CAP: crate::BodyLimit = crate::BodyLimit(u64::MAX);
 #[cfg(feature = "json")]
 impl<S: Sync, T: serde::de::DeserializeOwned> FromRequest<S> for Json<T> {
     type Rejection = crate::BodyError;
     async fn from_request(mut req: Request, _: &S) -> Result<Self, crate::BodyError> {
-        req.json(NO_CAP).await.map(Self)
+        req.json(crate::BodyLimit(req.body.collection().bytes))
+            .await
+            .map(Self)
     }
     fn from_request_blocking(mut req: Request, _: &S) -> Result<Self, crate::BodyError> {
-        req.json_blocking(NO_CAP).map(Self)
+        req.json_blocking(crate::BodyLimit(req.body.collection().bytes))
+            .map(Self)
     }
 }
 #[cfg(feature = "json")]
@@ -501,18 +500,21 @@ impl<T: serde::Serialize> From<Json<T>> for Reply {
 impl<S: Sync, T: serde::de::DeserializeOwned> FromRequest<S> for Form<T> {
     type Rejection = crate::BodyError;
     async fn from_request(mut req: Request, _: &S) -> Result<Self, crate::BodyError> {
-        req.form(NO_CAP).await.map(Self)
+        req.form(crate::BodyLimit(req.body.collection().bytes))
+            .await
+            .map(Self)
     }
     fn from_request_blocking(mut req: Request, _: &S) -> Result<Self, crate::BodyError> {
-        req.form_blocking(NO_CAP).map(Self)
+        req.form_blocking(crate::BodyLimit(req.body.collection().bytes))
+            .map(Self)
     }
 }
-/// With the default [`Limits`](super::multipart::Limits). For others take the
+/// With the route’s [`CollectionLimits`](super::CollectionLimits). For others take the
 /// [`Request`] and call [`Request::multipart`].
 #[cfg(feature = "multipart")]
 impl<S: Sync> FromRequest<S> for super::multipart::Multipart {
     type Rejection = crate::BodyError;
     async fn from_request(mut req: Request, _: &S) -> Result<Self, crate::BodyError> {
-        req.multipart(super::multipart::Limits::default())
+        req.multipart(req.body.collection().multipart)
     }
 }

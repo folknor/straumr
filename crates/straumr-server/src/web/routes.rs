@@ -48,6 +48,41 @@ pub(super) enum CodingPolicy {
     Any,
 }
 
+/// Limits on automatic buffering, independent of the streaming body limit.
+/// The tighter limit wins when handing a body to another app. Manual readers
+/// specify their own collection cap.
+#[derive(Clone, Copy)]
+pub struct CollectionLimits {
+    /// Remaining bytes for a collected route or the JSON and form extractors.
+    /// Defaults to the callback server's collection limit (1 MiB).
+    pub bytes: u64,
+    /// The streaming multipart extractor has its own per-part and total bounds.
+    #[cfg(feature = "multipart")]
+    pub multipart: super::multipart::Limits,
+}
+impl Default for CollectionLimits {
+    fn default() -> Self {
+        Self {
+            bytes: crate::Limits::new().max_body().0,
+            #[cfg(feature = "multipart")]
+            multipart: Default::default(),
+        }
+    }
+}
+impl CollectionLimits {
+    pub(super) fn tighten(&mut self, other: &Self) {
+        self.bytes = self.bytes.min(other.bytes);
+        #[cfg(feature = "multipart")]
+        {
+            let (a, b) = (&mut self.multipart, other.multipart);
+            a.parts = a.parts.min(b.parts);
+            a.header = a.header.min(b.header);
+            a.part = a.part.min(b.part);
+            a.total = a.total.min(b.total);
+        }
+    }
+}
+
 /// A route that was just registered, to give it layers of its own. They run
 /// after those of the app and of every set that the route is in, the first
 /// registered first. The same path with another method is another route.
@@ -72,6 +107,7 @@ pub(super) enum CodingPolicy {
 #[derive(Clone)]
 pub struct Route {
     pub(super) limit: BodyLimit,
+    pub(super) collection: Arc<CollectionLimits>,
     pub(super) layers: Layers,
     pub(super) handler: Handler,
     pub(super) coding: CodingPolicy,
@@ -81,9 +117,15 @@ impl Route {
         Self {
             limit,
             layers: Layers::default(),
+            collection: Arc::default(),
             handler,
             coding: CodingPolicy::Identity,
         }
+    }
+    /// Set the limits for collected routes and typed extractors.
+    pub fn collection_limits(&mut self, limits: CollectionLimits) -> &mut Self {
+        self.collection = Arc::new(limits);
+        self
     }
     /// Let the handler have content in any coding, such as gzip, for one that stores the
     /// bytes or passes them on as they are, or decodes them itself. The `content-encoding`

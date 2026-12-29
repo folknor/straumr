@@ -161,6 +161,7 @@ pub struct Body {
     source: Source,
     /// It goes wherever the body goes, and so do the limits it has met.
     budget: BodyBudget,
+    collection: Option<Arc<super::CollectionLimits>>,
     /// All of the body, as declared or as it is there. The head beside it may
     /// be another one's, since a layer can put the two together as it likes.
     length: Option<u64>,
@@ -206,6 +207,7 @@ impl Body {
         Self {
             source: Source::Empty,
             budget: BodyBudget::unlimited(),
+            collection: None,
             length: Some(0),
             state,
             mode: ReadMode::Async,
@@ -219,6 +221,7 @@ impl Body {
         Self {
             source: Source::Feed(source),
             budget: BodyBudget::unlimited(),
+            collection: None,
             length: state.left(),
             state,
             mode: ReadMode::Async,
@@ -370,6 +373,7 @@ impl Body {
         let spent = Self {
             source: Source::Taken,
             budget: BodyBudget::unlimited(),
+            collection: None,
             length: None,
             state: Arc::default(),
             mode: ReadMode::Async,
@@ -395,6 +399,18 @@ impl Body {
             self.state.stop_waiting(Waiting::Reader);
         }
     }
+    pub(super) fn set_collection(&mut self, limits: &Arc<super::CollectionLimits>) {
+        match &mut self.collection {
+            None => self.collection = Some(Arc::clone(limits)),
+            Some(previous) if Arc::ptr_eq(previous, limits) => {}
+            Some(previous) => Arc::make_mut(previous).tighten(limits),
+        }
+    }
+
+    pub(super) fn collection(&self) -> super::CollectionLimits {
+        self.collection.as_deref().copied().unwrap_or_default()
+    }
+
     /// Hold the body to the limit of a route, along with those it has met
     /// before. This is about all of it, with what was read elsewhere, so a
     /// chunked upload gets no further than one with a declared length.
@@ -432,7 +448,8 @@ impl Body {
     /// Receive all that is still to come, and keep the body, which has ended
     /// then. In blocking mode it is waited for on the calling thread.
     pub(super) async fn receive(&mut self, mode: ReadMode) -> Result<Vec<u8>, BodyError> {
-        self.budget.restrict_collection(BodyLimit(u64::MAX));
+        self.budget
+            .restrict_collection(BodyLimit(self.collection().bytes));
         struct Restore<'a>(&'a mut Body, ReadMode);
         impl Drop for Restore<'_> {
             fn drop(&mut self) {

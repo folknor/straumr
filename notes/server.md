@@ -358,12 +358,6 @@ Give the reader one timed poll operation with explicit outcomes for data, own er
 
 **Chunks assumes stable views.** `chunks.rs::poll_read` asks an application-provided AsRef for a fresh byte view after each partial read. A shorter view can make the saved offset invalid, and get(...).unwrap_or_default() silently treats that as exhaustion. A same-length changed view can splice data too. Require stable owned bytes or freeze a piece once when acquired. At minimum return InvalidData on an impossible offset. A test piece that changes its view between reads can enforce the selected contract.
 
-## SRV-056 - A limit for streaming also allows collecting
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**A streaming limit also authorizes buffering.** `extract.rs` passes NO_CAP to typed Json and Form. `body.rs::receive` spells the same maximum again for collected routes. `BodyBudget` still enforces all route limits and addressability. With a very large or unlimited route, however, there is no practical independent memory ceiling. The callback server's collection limit does not apply here. Conversely the typed multipart extractor chooses `Limits::default()` unconditionally, even if the route permits a different form size. Make collection policy explicit on the app or route, including typed multipart limits, and take the tighter remaining allowance. Use a distinct type for streaming versus collection and test typed async, blocking, collected and nested routes under different caps. Manual readers already accept a cap.
-
 ## SRV-059 - Reply, filters and driver parts import each other
 
 *Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*

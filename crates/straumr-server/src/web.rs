@@ -85,7 +85,7 @@ pub use params::{Params, RawPath};
 pub use refusal::Refusal;
 use reply::{Producer, Reader, ReplyBody, SyncReader, Upgrade};
 pub use reply::{Reply, Trailers};
-pub use routes::{Route, Routes};
+pub use routes::{CollectionLimits, Route, Routes};
 pub mod blocking;
 pub(crate) mod drive;
 mod h2;
