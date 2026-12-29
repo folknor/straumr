@@ -358,6 +358,8 @@ fn a_judgement_with_several_searches_keeps_them_apart() {
                 judgement,
                 search,
                 list: TlsCrl::Configured(0),
+                child_index: Some(0),
+                issuer: 0,
                 cause: CrlRejection::OutsideValidity,
             } => (judgement, search),
             other => panic!("{other:?}"),
@@ -371,6 +373,7 @@ fn a_judgement_with_several_searches_keeps_them_apart() {
             search: first,
             child_index: 0,
             anchor: true,
+            issuer: 0,
             cause: Cause::RevocationUndetermined,
         };
         assert_eq!(path, expected);

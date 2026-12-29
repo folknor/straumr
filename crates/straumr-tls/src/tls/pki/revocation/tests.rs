@@ -893,6 +893,7 @@ fn a_crl_is_signed_with_what_the_policy_permits() {
         let leaf = Certificate::decode_checked(leaf.to_der()).unwrap().fields;
         let key = IssuerKey::new(issuer.key);
         let view = IssuerView {
+            fingerprint: [0; 32],
             position: None,
             name: issuer.fields.subject,
             spki: issuer.fields.spki,

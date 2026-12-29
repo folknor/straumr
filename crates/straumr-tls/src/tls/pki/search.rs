@@ -21,7 +21,7 @@
 use super::crls::{Lists, StapledCrl};
 use super::error::{CertificateReason, Fault, OcspRefusal, PathLimit, SignatureFault};
 use super::issuers::{IssuerPolicy, is_p256};
-use super::judgement::{Judgement, Trail};
+use super::judgement::{Judgement, SearchDetail, Trail};
 use super::policy::PolicyState;
 use super::verify::*;
 #[cfg(test)]
@@ -44,7 +44,7 @@ use crate::{
 };
 use alloc::{boxed::Box, vec::Vec};
 use straumr_crypto::keys::AnyPublicKey;
-use straumr_diagnostics::{CrlRejection, Event, TlsCrl};
+use straumr_diagnostics::{CrlRejection, TlsCrl};
 
 struct Candidate<'a> {
     /// Position in the peer's chain. On a path that a platform chose there can be some that
@@ -204,16 +204,13 @@ impl Work {
     }
 
     /// Tells that `child` does not hold below `anchor`, or below another certificate.
-    fn rejected(&mut self, child: usize, anchor: bool, reason: &CertificateReason) {
-        self.signatures
-            .trail
-            .tell(|judgement, search| Event::TlsPathRejected {
-                judgement,
-                search,
-                child_index: child,
-                anchor,
-                cause: reason.diagnostic(),
-            });
+    fn rejected(&mut self, child: usize, issuer: Issuer<'_>, reason: &CertificateReason) {
+        self.signatures.trail.tell(SearchDetail::PathRejected {
+            child_index: child,
+            anchor: issuer.is_anchor(),
+            issuer: issuer.view().fingerprint,
+            cause: reason.diagnostic(),
+        });
     }
 
     /// Remembers why something was refused, and says whether to go on.
@@ -310,25 +307,36 @@ impl SignatureWork {
     }
 
     /// Tells that a try to use this list came to nothing.
-    pub fn skipped(&mut self, list: TlsCrl, cause: CrlRejection) {
-        self.trail.tell(|judgement, search| Event::TlsCrlSkipped {
-            judgement,
-            search,
+    pub fn skipped(
+        &mut self,
+        child_index: Option<usize>,
+        issuer: Fingerprint,
+        list: TlsCrl,
+        cause: CrlRejection,
+    ) {
+        self.trail.tell(SearchDetail::CrlSkipped {
             list,
+            child_index,
+            issuer,
             cause,
         });
     }
 
     /// Tells that the response sent with `entry` could not establish a status.
     #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
-    pub fn staple_skipped(&mut self, entry: usize, cause: straumr_diagnostics::StapleRejection) {
-        self.trail
-            .tell(|judgement, search| Event::TlsStapleSkipped {
-                judgement,
-                search,
-                index: entry,
-                cause,
-            });
+    pub fn staple_skipped(
+        &mut self,
+        entry: usize,
+        child_index: usize,
+        issuer: Option<Fingerprint>,
+        cause: straumr_diagnostics::StapleRejection,
+    ) {
+        self.trail.tell(SearchDetail::StapleSkipped {
+            index: entry,
+            child_index,
+            issuer,
+            cause,
+        });
     }
 
     /// To be asked before each signature check.
@@ -622,6 +630,7 @@ impl<'a> Issuer<'a> {
     fn view(self) -> IssuerView<'a> {
         match self {
             Self::Anchor(a) => IssuerView {
+                fingerprint: a.cert_sha256,
                 position: None,
                 name: &a.subject_der,
                 spki: &a.spki_der,
@@ -629,6 +638,7 @@ impl<'a> Issuer<'a> {
                 usage: a.usage(),
             },
             Self::Intermediate(c) => IssuerView {
+                fingerprint: c.fingerprint,
                 position: Some(c.index),
                 name: c.cert.subject,
                 spki: c.cert.spki,
@@ -724,9 +734,7 @@ impl Verifier<'_> {
                 Err(e) => {
                     work.signatures
                         .trail
-                        .tell(|judgement, search| Event::TlsCertificateRejected {
-                            judgement,
-                            search,
+                        .tell(SearchDetail::CertificateRejected {
                             index,
                             cause: e.diagnostic(),
                         });
@@ -930,7 +938,7 @@ impl Verifier<'_> {
             },
             Ok(state) => self.walk(route, Issuer::Anchor(anchor), &state, work),
             Err(e) => {
-                work.rejected(child.index, true, &e.reason);
+                work.rejected(child.index, Issuer::Anchor(anchor), &e.reason);
                 work.refuse(e, route.explains)
             }
         }
@@ -1122,7 +1130,7 @@ impl Verifier<'_> {
         self.check_completed(state, leaf, work)
             .map_err(|(edge, fault)| {
                 if let Some((child, issuer)) = edge {
-                    work.rejected(child.index, issuer.is_anchor(), &fault.reason);
+                    work.rejected(child.index, issuer, &fault.reason);
                     if !matches!(fault.reason, CertificateReason::Limit(_)) {
                         work.refused.push((child.index, issuer.id(), fault.clone()));
                     }
@@ -1261,11 +1269,7 @@ impl Verifier<'_> {
             // still succeed under the same global work allowance.
             if !leaf && state.path.len() + 1 >= VERIFY_LIMITS.depth {
                 work.failure.remember(CertificateReason::PathDepth.into());
-                work.rejected(
-                    child.index,
-                    issuer.is_anchor(),
-                    &CertificateReason::PathDepth,
-                );
+                work.rejected(child.index, issuer, &CertificateReason::PathDepth);
                 continue;
             }
             if let Err(limit) = work.expand() {
@@ -1278,7 +1282,7 @@ impl Verifier<'_> {
                 },
                 Ok(Some(next)) => self.walk(route, Issuer::Intermediate(child), &next, work),
                 Err(e) => {
-                    work.rejected(child.index, issuer.is_anchor(), &e.reason);
+                    work.rejected(child.index, issuer, &e.reason);
                     work.refuse(e, route.explains)
                 }
             };

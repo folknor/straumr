@@ -9,13 +9,18 @@ impl From<SignatureRefusal> for CrlRejection {
     fn from(reason: SignatureRefusal) -> Self {
         match reason {
             SignatureRefusal::UnsupportedAlgorithm => Self::UnsupportedAlgorithm,
-            // The diagnostics vocabulary combines key and algorithm refusals.
-            // Both mean that the signature lies outside the selected policy.
-            SignatureRefusal::DisallowedAlgorithm | SignatureRefusal::DisallowedKey => {
-                Self::DisallowedAlgorithm
-            }
+            SignatureRefusal::DisallowedAlgorithm => Self::DisallowedAlgorithm,
+            SignatureRefusal::DisallowedKey => Self::DisallowedKey,
         }
     }
+}
+
+#[test]
+fn crl_key_policy_has_its_own_cause() {
+    assert_eq!(
+        CrlRejection::from(SignatureRefusal::DisallowedKey),
+        CrlRejection::DisallowedKey
+    );
 }
 
 /// The kind of name that a name constraint refused.
@@ -428,9 +433,8 @@ impl CertificateReason {
             Self::UnsupportedCritical(_) => Cause::UnsupportedCritical,
             Self::RejectedIssuerCandidate(_) => Cause::RejectedIssuer,
             Self::NotCa => Cause::NotCa,
-            Self::MissingKeyUsage(bit) | Self::ForbiddenKeyUsage(bit) => {
-                Cause::KeyUsage(*bit as u8)
-            }
+            Self::MissingKeyUsage(bit) => Cause::MissingKeyUsage(*bit as u8),
+            Self::ForbiddenKeyUsage(bit) => Cause::ForbiddenKeyUsage(*bit as u8),
             Self::Purpose => Cause::Purpose,
             Self::CaExtensionOnLeaf => Cause::CaExtensionOnLeaf,
             Self::ExactAnchorRequired => Cause::ExactAnchorRequired,
@@ -452,7 +456,13 @@ impl CertificateReason {
             Self::DisallowedAlgorithm => Cause::DisallowedAlgorithm,
             Self::InvalidSignature(_) => Cause::InvalidSignature,
             Self::Expired | Self::NotYetValid | Self::OutsideValidity => Cause::Expired,
-            Self::OcspResponse(_) => Cause::OcspResponse,
+            Self::OcspResponse(why) => match why {
+                OcspRefusal::Response(_) => Cause::OcspResponse,
+                OcspRefusal::Check(_) => Cause::OcspCheck,
+                OcspRefusal::Responder(_) => Cause::OcspResponder,
+                OcspRefusal::StatusUnknown => Cause::OcspUnknown,
+                OcspRefusal::NoIssuer => Cause::OcspNoIssuer,
+            },
             Self::Revoked => Cause::Revoked,
             Self::UnknownIssuer => Cause::UnknownIssuer,
             Self::SelfSigned => Cause::SelfSigned,

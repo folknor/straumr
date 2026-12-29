@@ -56,7 +56,8 @@ pub enum CertificateRejection {
     UnsupportedCritical,
     NotCa,
     /// The rejected keyUsage BIT STRING position (RFC 5280 section 4.2.1.3).
-    KeyUsage(u8),
+    MissingKeyUsage(u8),
+    ForbiddenKeyUsage(u8),
     Purpose,
     CaExtensionOnLeaf,
     ExactAnchorRequired,
@@ -78,6 +79,10 @@ pub enum CertificateRejection {
     Expired,
     /// An OCSP response stapled on the certificate does not vouch for it.
     OcspResponse,
+    OcspCheck,
+    OcspResponder,
+    OcspUnknown,
+    OcspNoIssuer,
     Revoked,
     UnknownIssuer,
     SelfSigned,
@@ -105,6 +110,7 @@ pub enum CrlRejection {
     InvalidAlgorithm,
     UnsupportedAlgorithm,
     DisallowedAlgorithm,
+    DisallowedKey,
     MissingOrInvalidNumber,
     OutsideValidity,
     InvalidSignature,

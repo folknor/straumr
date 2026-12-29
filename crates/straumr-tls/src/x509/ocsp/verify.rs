@@ -219,6 +219,11 @@ impl SignerFailure for OcspCheckError {
 }
 
 impl<'a> Pair<'a> {
+    #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+    pub(crate) fn issuer_digest(&self) -> [u8; 32] {
+        straumr_crypto::hash::sha256(self.authority.spki)
+    }
+
     fn of(
         cert: &'a Certificate,
         subject: &'a [u8],

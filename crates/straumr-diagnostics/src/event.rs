@@ -622,6 +622,9 @@ events! {
     TlsCrlSkipped {
         judgement: u64,
         search: u64,
+        child_index: Option<usize>,
+        /// Zero-based within the search, shared with path rejections.
+        issuer: usize,
         list: TlsCrl,
         cause: CrlRejection,
     },
@@ -658,6 +661,8 @@ events! {
         search: u64,
         child_index: usize,
         anchor: bool,
+        /// Zero-based within the search.
+        issuer: usize,
         cause: CertificateRejection,
     },
     /// A handshake judged the certificate of its peer and refused it, whoever did: the
@@ -687,6 +692,9 @@ events! {
         search: u64,
         /// The entry that the response came with, in the chain as the server sent it.
         index: usize,
+        child_index: usize,
+        /// Issuer key within the platform search, if available.
+        issuer: Option<usize>,
         cause: StapleRejection,
     },
     /// What Windows or macOS had decided about a peer that is refused. If it had accepted,

@@ -44,12 +44,6 @@ The address event now gives position, family and trigger within one race. Distin
 route legs on the same connection still lack a race identifier. Local port retries
 and rejected self-connections inside one address attempt are not counted.
 
-## DIAG-016 - Events on certificate paths leave out the subject
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**The event can lose the subject of a decision.** `search::Work::rejected` gives a child index and an anchor boolean. Different intermediate issuers can produce identical details, which `judgement::Trail::tell` coalesces. `SignatureWork::skipped` gives the CRL ordinal or staple and cause without the certificate or issuer being tried. The event documentation explicitly allows one list to work for another issuer. Pass a search-local issuer ordinal and the affected peer index where known. Test that repeated attempts on one edge coalesce and distinct edges remain distinguishable within `DETAILS`. Keep the cap and omission marker. `error.rs` also maps both forbidden and missing usage to one event, all OCSP refusals to one cause, and a disallowed CRL key to a disallowed algorithm. Introduce safe subcategories where the underlying reason distinguishes them. Enforce by exhaustive matches and event tests, including a direct mapping test for the CRL key case.
-
 ## DIAG-017 - Fallbacks of the proxy search are told without where and why
 
 *Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*

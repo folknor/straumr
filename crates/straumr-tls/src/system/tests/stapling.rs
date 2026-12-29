@@ -393,6 +393,8 @@ fn a_staple_that_is_passed_over_is_told() {
         judgement,
         search,
         index,
+        child_index: 0,
+        issuer: Some(0),
         cause,
     });
     assert_eq!(events, expected.collect::<Vec<_>>());

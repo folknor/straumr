@@ -65,7 +65,8 @@ impl<'a> StapleChecks<'a> {
                 }
             }
         };
-        self.work.staple_skipped(entry, cause);
+        self.work
+            .staple_skipped(entry, position, pair.map(Pair::issuer_digest), cause);
         Ok(())
     }
 }

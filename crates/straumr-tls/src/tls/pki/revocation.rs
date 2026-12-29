@@ -75,6 +75,7 @@ impl Staple {
 /// one step up.
 #[derive(Clone, Copy)]
 pub(super) struct IssuerView<'a> {
+    pub(super) fingerprint: [u8; 32],
     /// Where the peer sent it, `None` for a local anchor.
     pub(super) position: Option<usize>,
     pub(super) name: &'a [u8],
@@ -220,7 +221,7 @@ pub(super) fn check_revocation(
     for (id, crl) in candidates {
         let mut skipped = |work: &mut super::search::SignatureWork, cause| {
             skips.record(id, cause);
-            work.skipped(id, cause);
+            work.skipped(position, issuer.fingerprint, id, cause);
         };
         // RFC 5280 §5.1.1.2: the CRL's `signatureAlgorithm` must be one we
         // accept under `policy` - the same whitelist that gates cert-chain
