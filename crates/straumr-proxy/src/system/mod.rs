@@ -198,7 +198,7 @@ impl SystemSettings {
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            let snapshot = crate::resolver::EnvironmentSnapshot::process();
+            let snapshot = crate::input::EnvironmentSnapshot::process();
             let helpers = HelperEnvironment::session(&snapshot);
             let vars = posix::DesktopEnvironment::from_snapshot(snapshot);
             posix::read(end, &vars, &helpers)

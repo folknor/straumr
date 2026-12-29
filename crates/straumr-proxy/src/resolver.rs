@@ -1,4 +1,5 @@
 //! Which routes a target takes.
+use crate::input::{EnvironmentSnapshot, Variables, hold_variables};
 use crate::{
     Bypass, Dialect, Error, ManualProxies, PacSource, Proxy, ProxySlot, Result, Route, RouteSlot,
     SystemSettings, Target,
@@ -10,7 +11,6 @@ use crate::{
 };
 use futures_lite::future::block_on;
 use std::{ffi::OsString, fmt, sync::Arc, time::Duration};
-use straumr_crypto::Zeroizing;
 use straumr_diagnostics::ProxyBypassList;
 use straumr_time::Cutoff;
 
@@ -212,29 +212,12 @@ enum Kind {
     Pac(Named),
     System(Box<System>),
 }
-type SettingsReader = dyn Fn(&Cutoff) -> Result<Option<SystemSettings>> + Send + Sync;
-type SettingsRead = Flight<Reading>;
-
+mod store;
+#[cfg(test)]
 use crate::work::{Budget, Retention};
-struct Reading {
-    retention: Retention,
-    result: std::result::Result<Option<Snapshot>, Arc<Error>>,
-    ttl: Option<Duration>,
-}
-
-fn cache_settings_error(error: &Error, budget: Budget) -> Retention {
-    match error {
-        Error::SettingsProgram { cause, .. } => cause.says().retention(budget),
-        Error::KdeSettings { cause, .. } => cause.says().retention(budget),
-        Error::MacOsSettings(cause) | Error::WinHttpSettings(cause) => {
-            cause.says().retention(budget)
-        }
-        Error::SystemRead(inner) => cache_settings_error(inner, budget),
-        // A custom reader can return any other error.
-        _ => Retention::Keep,
-    }
-}
-
+#[cfg(test)]
+use store::cache_settings_error;
+use store::{SettingsRead, SettingsReader};
 struct System {
     /// `NO_PROXY` holds for the system's proxies too.
     bypass: Bypass,
@@ -660,86 +643,6 @@ impl Resolver {
         let _caller = self.0.callers.enter()?;
         block_on(self.settings_with(&Runner::Caller, &mut self.allowance()))
             .map(|s| s.map(|s| s.settings))
-    }
-
-    async fn settings_with(
-        &self,
-        runner: &Runner,
-        time: &mut Allowance,
-    ) -> Result<Option<Snapshot>> {
-        let Kind::System(system) = &self.0.kind else {
-            return Ok(None);
-        };
-        let (reader, read, news) = match &system.source {
-            Settings::Fixed(s) => return Ok(Some((**s).clone())),
-            Settings::Live { reader, read, news } => (Arc::clone(reader), read, news),
-        };
-        // The last read may have the error of an application's reader, which can do
-        // anything when it is dropped: ask for these settings, for one.
-        let mut expired = None;
-        let entry = {
-            let now = straumr_time::now(self.0.clock.as_ref());
-            let mut read = read.lock();
-            if read.done().is_some_and(|(at, reading)| {
-                reading.retention == Retention::Retry
-                    || reading
-                        .ttl
-                        .is_some_and(|ttl| now.saturating_duration_since(at) >= ttl)
-            }) {
-                expired = Some(std::mem::take(&mut *read));
-            }
-            Arc::clone(&read)
-        };
-        drop(expired);
-        let budget = time.available();
-        let refresh = self.0.options.refresh();
-        let failure_ttl = self.0.options.failure_ttl();
-        let (seen, told) = (Arc::clone(news), Arc::clone(news));
-        let work = move |end: &Cutoff| {
-            let (result, events) = straumr_diagnostics::gather(|| {
-                reader(end).map(|s| s.map(Snapshot::new)).map_err(Arc::new)
-            });
-            let (retention, ttl) = match &result {
-                Ok(_) => (Retention::Keep, straumr_time::limit(refresh)),
-                Err(error) => (
-                    cache_settings_error(error, budget),
-                    Some(refresh.min(failure_ttl)),
-                ),
-            };
-            (
-                Reading {
-                    result,
-                    retention,
-                    ttl,
-                },
-                events,
-            )
-        };
-        // They go out in the order of the reads, with what there is to say of the result.
-        let keep = move |reading: &Reading, events| {
-            let result = reading.result.as_ref();
-            seen.read(
-                events,
-                result
-                    .map(|s| s.as_ref().map(|s| &s.settings))
-                    .map_err(|e| &**e),
-            )
-        };
-        let read = entry.join_then(runner, time, work, keep, move |read| told.deliver(read));
-        match &read
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::QuotaExceeded {
-                    Error::LookupCapacity
-                } else {
-                    Error::SettingsThread(e)
-                }
-            })?
-            .result
-        {
-            Ok(settings) => Ok(settings.clone()),
-            Err(error) => Err(Error::SystemRead(Arc::clone(error))),
-        }
     }
 }
 impl Inner {
@@ -1211,110 +1114,7 @@ impl ResolverBuilder {
     }
 }
 
-fn parse_proxy_setting(value: &str) -> Result<ProxySlot> {
-    if value.trim().is_empty() {
-        Ok(ProxySlot::default())
-    } else {
-        Proxy::parse(value).map(ProxySlot::from)
-    }
-}
-
-/// The value of any of them can be a secret, a login of a proxy or something that has
-/// nothing to do with proxies. So each is held as its encoded bytes, which are wiped, also
-/// where it is left out right after.
-pub(crate) type Variables = Vec<(OsString, Zeroizing<Vec<u8>>)>;
-
-pub(crate) fn hold_variables(vars: impl Iterator<Item = (OsString, OsString)>) -> Variables {
-    vars.map(|(key, value)| (key, Zeroizing::new(value.into_encoded_bytes())))
-        .collect()
-}
-
-/// Resolve duplicates and remove request headers before any desktop or proxy
-/// lookup. An empty first value still shadows later copies of the same name.
-pub(crate) struct EnvironmentSnapshot {
-    vars: Variables,
-    ignore_case: bool,
-}
-
-impl EnvironmentSnapshot {
-    pub(crate) fn process() -> Self {
-        Self::new(hold_variables(std::env::vars_os()), cfg!(windows))
-    }
-    pub(crate) fn new(mut vars: Variables, ignore_case: bool) -> Self {
-        let canonical = |name: &str| {
-            if ignore_case {
-                name.to_ascii_uppercase()
-            } else {
-                name.to_owned()
-            }
-        };
-        let mut seen = std::collections::BTreeSet::new();
-        vars.retain(|(key, _)| {
-            key.to_str()
-                .is_some_and(|name| seen.insert(canonical(name)))
-        });
-        // CGI supplies HTTP_* from request headers, including the Proxy header.
-        if seen.contains("REQUEST_METHOD") {
-            vars.retain(|(key, _)| {
-                key.to_str()
-                    .is_some_and(|name| !canonical(name).starts_with("HTTP_"))
-            });
-        }
-        Self { vars, ignore_case }
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    pub(crate) fn get(&self, name: &str) -> Option<&std::ffi::OsStr> {
-        use std::os::unix::ffi::OsStrExt;
-        let (_, value) = self.vars.iter().find(|(key, _)| key == name)?;
-        Some(std::ffi::OsStr::from_bytes(value))
-    }
-
-    #[cfg(any(test, all(unix, not(target_os = "macos"))))]
-    pub(crate) fn into_vars(self) -> Variables {
-        self.vars
-    }
-
-    fn proxy(&self, name: &str) -> Option<&(OsString, Zeroizing<Vec<u8>>)> {
-        let find = |name: &str| {
-            self.vars.iter().find(|(key, value)| {
-                key.to_str()
-                    .is_some_and(|k| k == name || self.ignore_case && k.eq_ignore_ascii_case(name))
-                    && !std::str::from_utf8(value).is_ok_and(|v| v.trim().is_empty())
-            })
-        };
-        find(name).or_else(|| find(&name.to_ascii_lowercase()))
-    }
-}
-
-fn environment(vars: &EnvironmentSnapshot) -> Table {
-    let get = |name: &str| vars.proxy(name);
-    let mut table = Table::default();
-    for &slot in RouteSlot::ALL {
-        let Some(variable) = slot.variable() else {
-            continue;
-        };
-        if let Some((key, value)) = get(variable) {
-            let proxy = std::str::from_utf8(value)
-                .map_err(|_| crate::SettingCause::Encoding)
-                .and_then(|value| parse_proxy_setting(value).map_err(Into::into))
-                .unwrap_or_else(|cause| {
-                    let name = key.to_str().expect("matched ASCII key");
-                    let variable =
-                        ProxyVariable::matched(slot, name).expect("matched environment variable");
-                    ProxySlot::Invalid(crate::SlotFailure::Variable(crate::VariableProblem {
-                        variable,
-                        slot,
-                        cause,
-                    }))
-                });
-            table.proxies.set(slot, proxy);
-        }
-    }
-    let list = get("NO_PROXY").map(|(_, v)| String::from_utf8_lossy(v));
-    table.bypass = Bypass::parse(&list.unwrap_or_default(), Dialect::NoProxy);
-    table
-}
-
+mod compile;
+use compile::{environment, parse_proxy_setting};
 #[cfg(test)]
 mod tests;

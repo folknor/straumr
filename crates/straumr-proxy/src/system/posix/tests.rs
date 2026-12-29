@@ -404,8 +404,8 @@ fn an_unknown_mode_is_not_an_absent_one() {
 
 #[test]
 fn discovery_kde_looks_up_the_merged_names_once() {
-    let mut vars = kde_variables(crate::resolver::EnvironmentSnapshot::new(
-        crate::resolver::hold_variables(
+    let mut vars = kde_variables(crate::input::EnvironmentSnapshot::new(
+        crate::input::hold_variables(
             [
                 ("REQUEST_METHOD".into(), "".into()),
                 ("HTTP_PROXY".into(), "header".into()),

@@ -10,7 +10,8 @@ mod place;
 use crate::work::{Allowance, Runner};
 use crate::{
     Error, Result, Target,
-    bypass::{Meter, Prefix, glob_within},
+    bypass::Prefix,
+    glob::{Meter, glob_within},
     work::{Turn, told_after},
 };
 use boa_engine::{

@@ -16,7 +16,7 @@ impl HelperEnvironment {
     pub(crate) fn process() -> Self {
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            Self::session(&crate::resolver::EnvironmentSnapshot::process())
+            Self::session(&crate::input::EnvironmentSnapshot::process())
         }
         #[cfg(not(all(unix, not(target_os = "macos"))))]
         {
@@ -30,7 +30,7 @@ impl HelperEnvironment {
 
 impl HelperEnvironment {
     #[cfg(all(unix, not(target_os = "macos")))]
-    pub(crate) fn session(snapshot: &crate::resolver::EnvironmentSnapshot) -> Self {
+    pub(crate) fn session(snapshot: &crate::input::EnvironmentSnapshot) -> Self {
         let names = [
             "PATH",
             "HOME",
@@ -75,7 +75,7 @@ impl HelperEnvironment {
         let vars = Some(Arc::new(checked(vars)?));
         #[cfg(not(all(unix, not(target_os = "macos"))))]
         let vars = {
-            drop(crate::resolver::hold_variables(vars.into_iter()));
+            drop(crate::input::hold_variables(vars.into_iter()));
             None
         };
         Ok(Self { pinned: true, vars })
@@ -112,7 +112,7 @@ fn checked(vars: Variables) -> Result<crate::resolver::Variables> {
     let mut seen = std::collections::BTreeSet::new();
     let mut kept = Vec::new();
     let mut searches = false;
-    for (name, value) in crate::resolver::hold_variables(vars.into_iter()) {
+    for (name, value) in crate::input::hold_variables(vars.into_iter()) {
         if !seen.insert(name.clone()) {
             continue;
         }
@@ -157,10 +157,9 @@ mod tests {
                 ("TOKEN", "secret"),
                 ("HOME", "/home/session"),
             ];
-            let vars = crate::resolver::hold_variables(
-                vars.into_iter().map(|(k, v)| (k.into(), v.into())),
-            );
-            HelperEnvironment::session(&crate::resolver::EnvironmentSnapshot::new(vars, false))
+            let vars =
+                crate::input::hold_variables(vars.into_iter().map(|(k, v)| (k.into(), v.into())));
+            HelperEnvironment::session(&crate::input::EnvironmentSnapshot::new(vars, false))
         };
         assert!(snapshot(".:relative").unavailable());
         let environment = snapshot(":/absolute:.");
