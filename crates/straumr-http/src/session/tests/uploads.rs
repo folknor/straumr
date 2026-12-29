@@ -216,8 +216,7 @@ fn readers_that_panic_cost_nobody_an_answer() {
         }
     }
     // Two under way when the runtime goes.
-    let (w, first) = wired(h2);
-    w.entry.capacity().set_max(2);
+    let (w, first) = wired_with(h2, |cfg| cfg.limits.h2_streams = 2);
     let second = w.entry.reserve().unwrap();
     let calls = [first, second].map(|r| queued(r, Deadline::NEVER, bombs()));
     let mut p = pump_of(w);

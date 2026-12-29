@@ -176,10 +176,10 @@ fn a_loss_beside_an_interrupted_read_counts() {
 /// One read ends an exchange whose upload is not over and another one, while a third waits.
 #[test]
 fn every_stream_knows_of_a_loss_that_came_beside_its_answer() {
-    let (mut p, mut first) = pumped(h2, Duration::MAX, stuck());
+    let (mut p, mut first) =
+        pumped_with(h2, Duration::MAX, stuck(), |cfg| cfg.limits.h2_streams = 3);
     p.push(&SETTINGS);
     p.run();
-    p.entry.capacity().set_max(3);
     let [second, late] = [(); 2].map(|()| p.entry.reserve().unwrap());
     let mut second = queued(second, Deadline::NEVER, Body::empty());
     p.run();

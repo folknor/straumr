@@ -144,10 +144,11 @@ fn a_failed_write_gives_a_request_no_more_time() {
 /// The frames of the connection, and those for others, give a stream no more time.
 #[test]
 fn each_stream_waits_for_its_own_answer_after_a_failed_write() {
-    let (mut p, mut first) = pumped(h2, Duration::MAX, Body::empty());
+    let (mut p, mut first) = pumped_with(h2, Duration::MAX, Body::empty(), |cfg| {
+        cfg.limits.h2_streams = 2
+    });
     p.push(&SETTINGS);
     p.run();
-    p.entry.capacity().set_max(2);
     let mut second = queued(p.entry.reserve().unwrap(), Deadline::NEVER, Body::empty());
     broken(&mut p);
     p.push(&H2_HEAD);
@@ -326,10 +327,11 @@ fn an_answer_on_a_broken_connection_waits_for_its_reader() {
 /// Every stream gets what arrived for it.
 #[test]
 fn each_stream_of_a_broken_connection_ends_for_itself() {
-    let (mut p, mut first) = pumped(h2, Duration::MAX, Body::bytes(b"abcdefg"));
+    let (mut p, mut first) = pumped_with(h2, Duration::MAX, Body::bytes(b"abcdefg"), |cfg| {
+        cfg.limits.h2_streams = 3
+    });
     p.push(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3]);
     p.run();
-    p.entry.capacity().set_max(3);
     let others = [(); 2].map(|()| p.entry.reserve().unwrap());
     let [mut second, mut late] = others.map(|place| queued(place, Deadline::NEVER, Body::empty()));
     // `:status: 200` for the first and no more, `:status: 204` for the

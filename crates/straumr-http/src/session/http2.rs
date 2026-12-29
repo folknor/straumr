@@ -425,6 +425,7 @@ mod tests {
         assert_eq!(engine.tick_at(due + interval).unwrap(), Deadline::NEVER);
         assert_eq!(engine.output().len(), quiet + probe.len());
         // Its answer, after the peer's SETTINGS, lets the next one go.
+        engine.consume(quiet + probe.len(), due);
         let mut answer = SETTINGS.to_vec();
         answer.extend_from_slice(&probe);
         answer[SETTINGS.len() + 4] = 1;

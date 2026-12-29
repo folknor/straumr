@@ -309,8 +309,7 @@ fn an_upload_goes_on_until_its_last_byte_is_written() {
 /// Neither for its own request nor for the one beside it.
 #[test]
 fn a_panic_with_the_data_of_a_stream_costs_nobody_the_connection() {
-    let (mut w, first) = wired(h2);
-    w.entry.capacity().set_max(2);
+    let (mut w, first) = wired_with(h2, |cfg| cfg.limits.h2_streams = 2);
     let second = w.entry.reserve().unwrap();
     let mut calls = [first, second].map(|r| w.sent(r, Body::empty()));
     w.received(&SETTINGS).unwrap();
@@ -333,8 +332,7 @@ fn a_panic_with_the_data_of_a_stream_costs_nobody_the_connection() {
 /// dropped by whoever wakes it.
 #[test]
 fn a_task_whose_waker_panics_costs_nobody_the_connection() {
-    let (mut w, first) = wired(h2);
-    w.entry.capacity().set_max(2);
+    let (mut w, first) = wired_with(h2, |cfg| cfg.limits.h2_streams = 2);
     let second = w.entry.reserve().unwrap();
     let mut calls = [first, second].map(|r| w.sent(r, Body::empty()));
     w.received(&SETTINGS).unwrap();
@@ -412,8 +410,7 @@ fn a_reader_that_panics_fails_its_own_request() {
     }
     let asked = Arc::default();
     let panics = || Body::stream(Panics(Arc::clone(&asked)), None);
-    let (w, first) = wired(h2);
-    w.entry.capacity().set_max(2);
+    let (w, first) = wired_with(h2, |cfg| cfg.limits.h2_streams = 2);
     let second = w.entry.reserve().unwrap();
     let mut broken = queued(first, Deadline::NEVER, panics());
     let mut other = queued(second, Deadline::NEVER, Body::bytes(b"abc"));
@@ -445,8 +442,7 @@ fn a_reader_that_panics_fails_its_own_request() {
 
 #[test]
 fn h2_partial_data_keeps_only_its_own_exchange_alive() {
-    let (mut w, first) = wired(h2);
-    w.entry.capacity().set_max(2);
+    let (mut w, first) = wired_with(h2, |cfg| cfg.limits.h2_streams = 2);
     let second = w.entry.reserve().unwrap();
     let mut one = w.sent(first, Body::empty());
     let mut two = w.sent(second, Body::empty());
