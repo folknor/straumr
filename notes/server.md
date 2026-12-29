@@ -564,12 +564,6 @@ Separate singleton field access from cookie and authorization helpers in `header
 
 **The first returned encoder selects a process-wide budget.** `compress/spares.rs::keep` samples available parallelism in a function-local OnceLock, silently falls back to one, and multiplies by SPARE_ENCODERS. A first caller with a restricted CPU view, later changes in allocation, or detection failure leave the whole process using that initial allowance. Hosts with many CPUs retain proportionally more memory regardless of memory limits. All apps share eviction and the lock. The cap is on idle charges only, with an estimated SPARE_CHARGE. Live streams keep private encoders. Provide an explicitly shareable pool with a startup byte budget, a visible resolved default and optional admission for live encoder memory. Inject the probe and test failure, high counts and independent pools. Existing tests exercise the deque and a default pair, not the OnceLock decision. The lock already releases evictions before destruction. Keep that property.
 
-## SRV-072 - The distance slots of DEFLATE are computed twice
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`compress/deflate.rs` builds DIST_CODE with one mapping for distances below the split and a shifted mapping above it. `dist_code` repeats that mapping with an additional mask. They agree for valid distances. Use one const slot function for construction and lookup and verify the entire legal distance domain against the base/extra rows at compile time. Pair each base with its extra width. Construct `Seq` from a checked match so its distance and cached code cannot disagree and its biased length is encoded once. Keep the packed representation in the hot loop. `Deflater::RETAINED` also repeats allocation sizes from `new`. Derive the fixed buffer charges from their types and the sequence charge from actual capacity in the pool.
-
 ## SRV-074 - The root of a directory is opened by other rules than what is in it
 
 *Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*

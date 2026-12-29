@@ -43,13 +43,38 @@ const LENGTH_BASE: [u16; 29] = [
 const LENGTH_EXTRA: [u8; 29] = [
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
 ];
-const DIST_BASE: [u16; 30] = [
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-];
-const DIST_EXTRA: [u8; 30] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
-    13,
+/// First distance and number of extra bits for each symbol.
+const DISTANCES: [(u16, u8); 30] = [
+    (1, 0),
+    (2, 0),
+    (3, 0),
+    (4, 0),
+    (5, 1),
+    (7, 1),
+    (9, 2),
+    (13, 2),
+    (17, 3),
+    (25, 3),
+    (33, 4),
+    (49, 4),
+    (65, 5),
+    (97, 5),
+    (129, 6),
+    (193, 6),
+    (257, 7),
+    (385, 7),
+    (513, 8),
+    (769, 8),
+    (1025, 9),
+    (1537, 9),
+    (2049, 10),
+    (3073, 10),
+    (4097, 11),
+    (6145, 11),
+    (8193, 12),
+    (12289, 12),
+    (16385, 13),
+    (24577, 13),
 ];
 const PRECODE_ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
@@ -71,32 +96,34 @@ static LENGTH_CODE: [u8; 256] = {
     t
 };
 
+const fn distance_slot(distance: usize) -> usize {
+    let d = distance - 1;
+    (if d < 256 { d } else { 256 + (d >> 7) }) & 511
+}
+
 static DIST_CODE: [u8; 512] = {
-    let mut t = [0u8; 512];
+    let mut table = [0; 512];
     let mut code = 0;
-    while code < 30 {
-        let base = DIST_BASE[code] as usize - 1;
-        let count = 1usize << DIST_EXTRA[code];
-        let mut i = 0;
-        while i < count {
-            let d = base + i;
-            if d < 256 {
-                t[d] = code as u8;
-            } else {
-                t[256 + (d >> 7)] = code as u8;
-            }
-            i += 1;
+    let mut distance = 1;
+    while code < DISTANCES.len() {
+        let (base, width) = DISTANCES[code];
+        assert!(distance == base as usize);
+        let end = distance + (1 << width);
+        while distance < end {
+            table[distance_slot(distance)] = code as u8;
+            distance += 1;
         }
         code += 1;
     }
-    t
+    assert!(distance == HISTORY + 1);
+    // Check the final table, including every distance sharing a slot.
+    while distance > 1 {
+        distance -= 1;
+        let (base, width) = DISTANCES[table[distance_slot(distance)] as usize];
+        assert!(distance.wrapping_sub(base as usize) < (1 << width));
+    }
+    table
 };
-
-#[inline(always)]
-fn dist_code(dist: usize) -> u8 {
-    let d = dist - 1;
-    DIST_CODE[(if d < 256 { d } else { 256 + (d >> 7) }) & 511]
-}
 
 const fn fixed_lit_lens() -> [u8; 288] {
     let mut l = [8u8; 288];
@@ -116,6 +143,20 @@ struct Seq {
     /// Less three.
     len: u8,
     dist_code: u8,
+}
+
+impl Seq {
+    fn new(literals: usize, dist: usize, len: usize) -> Self {
+        debug_assert!(literals <= BLOCK);
+        debug_assert!((1..=HISTORY).contains(&dist));
+        debug_assert!((MIN_MATCH..=MAX_MATCH).contains(&len));
+        Self {
+            literals: literals as u16,
+            dist: dist as u16,
+            len: (len - 3) as u8,
+            dist_code: DIST_CODE[distance_slot(dist)],
+        }
+    }
 }
 
 pub struct Deflater {
@@ -179,13 +220,12 @@ struct Freq {
 }
 
 impl Deflater {
-    /// What the buffers take, which is the same for all.
-    pub const RETAINED: usize = HISTORY
-        + BLOCK
-        + size_of::<[u16; 1 << HASH_BITS]>()
-        + (BLOCK / MIN_MATCH + 1) * size_of::<Seq>()
-        + BLOCK
-        + SLACK;
+    pub fn retained_bytes(&self) -> usize {
+        size_of_val(&*self.buf)
+            + size_of_val(&*self.head)
+            + size_of_val(&*self.lits)
+            + self.seqs.capacity() * size_of::<Seq>()
+    }
 
     #[expect(
         clippy::unwrap_used,
@@ -331,22 +371,17 @@ impl Deflater {
             if len == 16 {
                 len = common(buf, s - dist, s, MAX_MATCH.min(end - s));
             }
-            let code = dist_code(dist);
-            freq.len[usize::from(LENGTH_CODE[len - 3]) & 31] += 1;
-            freq.dist[usize::from(code) & 31] += 1;
             let run = s - from;
+            let seq = Seq::new(run, dist, len);
+            freq.len[usize::from(LENGTH_CODE[usize::from(seq.len)]) & 31] += 1;
+            freq.dist[usize::from(seq.dist_code) & 31] += 1;
             // Sixteen at once, as few runs are longer.
             lits[nlits..nlits + 16].copy_from_slice(&buf[from..from + 16]);
             if run > 16 {
                 lits[nlits + 16..nlits + run].copy_from_slice(&buf[from + 16..s]);
             }
             nlits += run;
-            self.seqs.push(Seq {
-                literals: run as u16,
-                dist: dist as u16,
-                len: (len - 3) as u8,
-                dist_code: code,
-            });
+            self.seqs.push(seq);
             let next = s + len;
             if next + 8 < end {
                 for at in [s + 1, s + 3, next - 2] {
@@ -402,7 +437,7 @@ impl Deflater {
                 extra += f * u64::from(LENGTH_EXTRA[sym - 257]);
             }
         }
-        for ((&f, &len), &x) in used.1.iter().zip(&dist_lens).zip(&DIST_EXTRA) {
+        for ((&f, &len), &(_, x)) in used.1.iter().zip(&dist_lens).zip(&DISTANCES) {
             let f = u64::from(f);
             dyn_bits += f * u64::from(len);
             fix_bits += f * 5;
@@ -504,7 +539,7 @@ impl Deflater {
         for (i, t) in dist[..30].iter_mut().enumerate() {
             *t = (
                 u32::from(dist_codes[i]) << 8 | u32::from(dist_lens[i]),
-                u32::from(DIST_BASE[i]) << 8 | u32::from(DIST_EXTRA[i]),
+                u32::from(DISTANCES[i].0) << 8 | u32::from(DISTANCES[i].1),
             );
         }
         let lits = &self.lits[..];

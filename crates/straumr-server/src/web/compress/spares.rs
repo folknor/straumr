@@ -24,7 +24,7 @@ impl Idle {
     fn charge(&self) -> usize {
         SPARE_CHARGE
             + match self {
-                Self::Gzip(_) => Deflater::RETAINED,
+                Self::Gzip(enc) => enc.retained_bytes(),
                 Self::Zstd(_, enc) => enc.retained_bytes(),
             }
     }
