@@ -27,12 +27,6 @@ place is said in the hygiene accounts.
 
 # Clocks, deadlines and sleeps
 
-## WAIT-004 - Off, unlimited and inherited are special durations
-
-*Design hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`Deadline` already has the right ordered representation. It loses information on returning a timeout from `left`, rounding a measured MAX down one nanosecond. `Deadline::after` interprets MAX as off, while `after_finite` accepts the entire measured range. `NonZeroDuration::MAX` excludes zero yet still admits off. Keep an explicit `Timeout::{Off,After(Duration)}` through arithmetic and share, and encode the sentinel only at requested boundaries. Use a separate positive interval where an actual recurrence is required. `tcp::Keepalive` has a third meaning for MAX, leave the OS setting alone. Express that as `Inherit | Set(...)` with the rounded and capped idle value made by the existing constructor. Keep zero's different socket and keepalive meanings.
-
 ## WAIT-008 - That a Tokio runtime has no timers or is not there is found by a panic
 
 *Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*

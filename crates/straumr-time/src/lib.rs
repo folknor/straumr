@@ -153,6 +153,62 @@ impl NonZeroDuration {
     }
 }
 
+/// An optional timeout. A measured span can use the entire duration range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Timeout {
+    Off,
+    After(Duration),
+}
+
+impl Timeout {
+    pub const fn decode(value: Duration) -> Self {
+        match limit(value) {
+            None => Self::Off,
+            Some(value) => Self::After(value),
+        }
+    }
+
+    /// Encode for duration-based settings. Only here must the largest
+    /// measured span round down a nanosecond to remain finite.
+    pub fn encode(self) -> Duration {
+        match self {
+            Self::Off => Duration::MAX,
+            Self::After(span) => span.min(Duration::MAX - Duration::from_nanos(1)),
+        }
+    }
+
+    pub fn starting(self, start: Instant) -> Deadline {
+        match self {
+            Self::Off => Deadline::NEVER,
+            Self::After(span) => Deadline::after_finite(start, span),
+        }
+    }
+
+    pub fn share(self, count: NonZeroU32) -> Self {
+        match self {
+            Self::Off => Self::Off,
+            Self::After(span) => Self::After(span / count.get()),
+        }
+    }
+}
+
+/// A recurring timer has a positive, finite period.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Interval(Duration);
+
+impl Interval {
+    pub const fn new(period: NonZeroDuration) -> Option<Self> {
+        match limit(period.get()) {
+            None => None,
+            Some(value) => Some(Self(value)),
+        }
+    }
+
+    pub const fn get(self) -> Duration {
+        self.0
+    }
+}
+
 /// When something ends, if ever. [`Deadline::NEVER`] is later than every
 /// instant.
 ///
@@ -191,10 +247,7 @@ impl Deadline {
     /// timeout past the end of the clock the last instant it can represent.
     #[must_use]
     pub fn after(start: Instant, timeout: Duration) -> Self {
-        match limit(timeout) {
-            None => Self::NEVER,
-            Some(timeout) => Self::after_finite(start, timeout),
-        }
+        Timeout::decode(timeout).starting(start)
     }
 
     // A measured interval between two instants is finite even at Duration::MAX.
@@ -227,10 +280,15 @@ impl Deadline {
     /// since a fraction of `Duration::MAX` is no longer off.
     #[must_use]
     pub fn left(self, now: Instant) -> Duration {
-        const FINITE: Duration = Duration::MAX.saturating_sub(Duration::from_nanos(1));
-        self.instant().map_or(Duration::MAX, |end| {
-            end.saturating_duration_since(now).min(FINITE)
-        })
+        self.remaining(now).encode()
+    }
+
+    /// Exact remaining span, before encoding for a duration-based setting.
+    pub fn remaining(self, now: Instant) -> Timeout {
+        match self.instant() {
+            None => Timeout::Off,
+            Some(end) => Timeout::After(end.saturating_duration_since(now)),
+        }
     }
 
     /// The first of `count` equal parts of the time left. Every part of never
@@ -240,14 +298,15 @@ impl Deadline {
         match self.instant() {
             None => self,
             Some(end) if end <= now => self,
-            Some(end) => Self::at(now + end.duration_since(now) / count.get()),
+            Some(_) => self.remaining(now).share(count).starting(now),
         }
     }
 
     /// One bounded wait, zero after expiry and None for an indefinite wait.
     #[must_use]
     pub fn step(self, now: Instant) -> Option<Duration> {
-        self.instant().map(|_| wait_step(self.left(now)))
+        self.instant()
+            .map(|end| wait_step(end.saturating_duration_since(now)))
     }
 
     /// The instant to arm a timer for, at most [`MAX_WAIT`] ahead of `now`,
@@ -368,6 +427,13 @@ mod tests {
 
     #[test]
     fn the_full_span_of_a_clock_stays_finite() {
+        let half = NonZeroU32::new(2).unwrap();
+        assert_eq!(
+            Timeout::After(Duration::MAX).share(half),
+            Timeout::After(Duration::MAX / 2)
+        );
+        assert_eq!(Timeout::decode(Duration::MAX).share(half), Timeout::Off);
+        assert_eq!(Interval::new(NonZeroDuration::MAX), None);
         let last = Deadline::after(Instant::now(), Duration::MAX - TICK);
         let end = last.instant().unwrap();
         // Only clocks with the full range of signed seconds and nanoseconds

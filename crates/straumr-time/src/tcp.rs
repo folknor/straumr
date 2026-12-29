@@ -6,12 +6,22 @@ pub const DEFAULT_TCP_KEEPALIVE: Duration = crate::tuning::DEFAULT_TCP_KEEPALIVE
 
 /// Idle time for a fresh socket. The maximum leaves the setting of the system as it is.
 #[derive(Clone, Copy, Debug)]
-pub struct Keepalive(Option<Duration>);
+pub enum Keepalive {
+    Inherit,
+    Set(Idle),
+}
+
+/// Rounded and capped for the socket API.
+#[derive(Clone, Copy, Debug)]
+pub struct Idle(Duration);
 
 impl Keepalive {
     #[must_use]
     pub fn new(idle: Duration) -> Self {
-        Self(crate::limit(idle).map(|time| {
+        let Some(time) = crate::limit(idle) else {
+            return Self::Inherit;
+        };
+        Self::Set(Idle({
             // socket2 truncates. Round up to at least one tick and respect
             // Linux's maximum even on systems that accept longer timers.
             let time = time.min(crate::tuning::KEEPALIVE_MAX);
@@ -27,7 +37,7 @@ impl Keepalive {
     }
 
     pub fn apply(self, socket: &Socket) -> io::Result<()> {
-        let Some(idle) = self.0 else {
+        let Self::Set(Idle(idle)) = self else {
             return Ok(());
         };
         let options = TcpKeepalive::new().with_time(idle);
@@ -92,7 +102,10 @@ mod tests {
     #[test]
     fn idle_ticks() {
         let tick = Duration::from_millis(if cfg!(windows) { 1 } else { 1000 });
-        let idle = |time| Keepalive::new(time).0;
+        let idle = |time| match Keepalive::new(time) {
+            Keepalive::Inherit => None,
+            Keepalive::Set(Idle(time)) => Some(time),
+        };
         assert_eq!(idle(Duration::MAX), None);
         assert_eq!(idle(Duration::ZERO), Some(tick));
         assert_eq!(idle(tick), Some(tick));

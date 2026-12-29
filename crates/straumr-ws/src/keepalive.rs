@@ -98,7 +98,7 @@ impl Add<Duration> for Millis {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Keepalive {
-    ping: Option<Duration>,
+    ping: Option<straumr_time::Interval>,
     idle: Option<Duration>,
     close: Option<Duration>,
     message: Option<Duration>,
@@ -157,7 +157,7 @@ impl Keepalive {
     /// ```
     #[must_use]
     pub const fn with_ping_interval(mut self, interval: straumr_time::NonZeroDuration) -> Self {
-        self.ping = straumr_time::limit(interval.get());
+        self.ping = straumr_time::Interval::new(interval);
         self
     }
 
@@ -231,7 +231,10 @@ impl Keepalive {
     /// See [`Keepalive::new`].
     #[must_use]
     pub const fn ping_interval(&self) -> Option<Duration> {
-        self.ping
+        match self.ping {
+            Some(period) => Some(period.get()),
+            None => None,
+        }
     }
 
     /// The idle timeout.
