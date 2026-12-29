@@ -88,6 +88,70 @@ fn parse_entry(entry: &str) -> Option<Route> {
         .map(Route::Proxy)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScriptKind {
+    Text,
+    Location,
+    Detect,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Backend {
+    Missing,
+    Portable,
+    WinHttp,
+    CfNetwork,
+}
+impl ScriptKind {
+    pub fn backend(self) -> Backend {
+        match self {
+            _ if cfg!(target_os = "macos") => Backend::CfNetwork,
+            Self::Location | Self::Detect if cfg!(windows) => Backend::WinHttp,
+            Self::Text | Self::Location | Self::Detect => {
+                if cfg!(feature = "pac") {
+                    Backend::Portable
+                } else {
+                    Backend::Missing
+                }
+            }
+        }
+    }
+}
+
+// Admission uses the original spelling too. URL parsing can silently remove
+// a trailing NUL before the native API receives the original string.
+pub(crate) fn location(raw: &str, backend: Backend) -> Option<url::Url> {
+    if raw.contains(char::from(0)) {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
+    let native = matches!(backend, Backend::WinHttp | Backend::CfNetwork);
+    match url.scheme() {
+        "file" if native || url.to_file_path().is_ok() => Some(url),
+        "http" | "https" if url.has_host() => {
+            if !native && (!url.username().is_empty() || url.password().is_some()) {
+                return None;
+            }
+            #[cfg(feature = "http-connector")]
+            straumr_http::OriginHost::from_url(url.clone())?;
+            Some(url)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn inline_fits(text: &str) -> bool {
+    #[cfg(feature = "pac")]
+    {
+        text.len() <= crate::tuning::pac::SCRIPT_BYTES
+    }
+    #[cfg(not(feature = "pac"))]
+    {
+        let _ = text;
+        true
+    }
+}
+
 /// A place to get a script from.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Source {
@@ -108,6 +172,14 @@ impl std::fmt::Debug for Source {
 }
 
 impl Source {
+    pub fn kind(&self) -> ScriptKind {
+        match self {
+            Self::Text(_) => ScriptKind::Text,
+            Self::Location(_) => ScriptKind::Location,
+            Self::Detect => ScriptKind::Detect,
+        }
+    }
+
     pub(crate) fn failure(&self, cause: impl Into<Arc<PacFailureCause>>) -> Error {
         self.failure_at(None, cause)
     }
@@ -162,12 +234,6 @@ pub(crate) struct Engine {
     scripts: script::cache::Cache,
 }
 impl Engine {
-    /// Without one, [`Self::evaluate`] is [`Error::MissingEngine`] for every
-    /// source and target. The one of Windows does not take a script given as
-    /// text, which needs the `pac` feature there too.
-    #[cfg(feature = "http-connector")]
-    pub const AVAILABLE: bool = cfg!(any(windows, target_os = "macos", feature = "pac"));
-
     pub fn new(
         timeout: Duration,
         auto_logon: bool,
@@ -201,10 +267,22 @@ impl Engine {
         runner: &Runner,
         time: &mut Allowance,
     ) -> Result<Pac> {
+        let backend = source.kind().backend();
+        if backend == Backend::Missing {
+            return Err(Error::MissingEngine);
+        }
+        if matches!(backend, Backend::CfNetwork | Backend::WinHttp)
+            && let Source::Location(url) = source
+            && location(url, backend).is_none()
+        {
+            return Err(source.failure(PacFailureCause::Native(
+                crate::NativePacFailure::ScriptLocation,
+            )));
+        }
         // Time that was spent before says nothing about a script, so nobody is
         // asked for one, and this is not a network without one either.
         #[cfg(any(windows, target_os = "macos"))]
-        if (cfg!(target_os = "macos") || !matches!(source, Source::Text(_))) && time.is_spent() {
+        if backend != Backend::Portable && time.is_spent() {
             return Err(source.failure(crate::PacFailureCause::Evaluate(
                 crate::ScriptFailure::BudgetSpent,
             )));
@@ -212,7 +290,7 @@ impl Engine {
         // Native auto-detection returns one result for the whole search.
         // Only the script engine sees the individual WPAD candidates.
         #[cfg(windows)]
-        if !matches!(source, Source::Text(_)) {
+        if backend == Backend::WinHttp {
             let asked = source.clone();
             let (this, target) = (Arc::clone(self), target.clone());
             let ask = move |_: &mut (), budget: &straumr_http::Cutoff| {

@@ -468,7 +468,10 @@ fn an_engine_is_missing_only_where_there_is_none() {
     let target = Target::parse("http://a.x/").unwrap();
     let routes = Resolver::pac_url("file:///no/such.pac").lookup(&target);
     let missing = matches!(routes, Err(Error::MissingEngine));
-    assert_eq!(missing, !Engine::AVAILABLE);
+    assert_eq!(
+        missing,
+        !cfg!(any(windows, target_os = "macos", feature = "pac"))
+    );
 }
 
 /// Paths are told apart only where a script could be asked about them.
@@ -529,10 +532,21 @@ fn only_a_script_makes_the_route_depend_on_the_path() {
             true,
         ),
         ("url", Resolver::pac_url("http://w/p"), true, false),
-        ("text", Resolver::pac_script(""), true, false),
+        (
+            "text",
+            Resolver::pac_script(""),
+            cfg!(any(target_os = "macos", feature = "pac")),
+            false,
+        ),
+        (
+            "unreadable",
+            given(&|s| s.pac = Some(PacSource::Unreadable)),
+            false,
+            true,
+        ),
     ] {
         let ask = |url| resolver.path_dependent(&url::Url::parse(url).unwrap());
-        let script = script && Engine::AVAILABLE;
+        let script = script && cfg!(any(windows, target_os = "macos", feature = "pac"));
         // An engine is given the path of these two.
         assert_eq!(ask("HTTP://far.x/a"), script, "{case}");
         assert_eq!(ask("ws://far.x/a"), script, "{case}");

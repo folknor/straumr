@@ -13,6 +13,7 @@ pub enum ConfigIssue {
     Unreadable { origin: Origin, field: &'static str },
     EmptyRoutes,
     InvalidPacLocation,
+    InlineScriptTooLong,
     MissingPacEngine,
     ZeroTimeout(&'static str),
     Ignored(&'static str),
@@ -111,31 +112,15 @@ fn slots(d: &mut fmt::DebugStruct<'_, '_>, proxies: &ManualProxies) {
 }
 
 fn location(url: &str, issues: &mut Vec<ConfigIssue>) {
-    // The portable fetcher parses a URL, then converts a local file or
-    // sends a web request. Native engines decide what they can actually load.
-    let valid = url::Url::parse(url).is_ok_and(|url| match url.scheme() {
-        "file" => cfg!(any(windows, target_os = "macos")) || url.to_file_path().is_ok(),
-        "http" | "https" => {
-            #[cfg(feature = "http-connector")]
-            {
-                // The portable HTTP client rejects URL credentials before sending.
-                (NATIVE || url.username().is_empty() && url.password().is_none())
-                    && straumr_http::OriginHost::from_url(url).is_some()
-            }
-            #[cfg(not(feature = "http-connector"))]
-            {
-                url.has_host()
-            }
-        }
-        _ => false,
-    });
-    if !valid {
+    if crate::pac::location(url, ScriptKind::Location.backend()).is_none() {
         issues.push(ConfigIssue::InvalidPacLocation);
     }
 }
-
-const NATIVE: bool = cfg!(any(windows, target_os = "macos"));
-const PORTABLE: bool = cfg!(all(feature = "pac", not(target_os = "macos")));
+fn inline(text: &str, issues: &mut Vec<ConfigIssue>) {
+    if ScriptKind::Text.backend() == Backend::Portable && !crate::pac::inline_fits(text) {
+        issues.push(ConfigIssue::InlineScriptTooLong);
+    }
+}
 
 fn settings(s: &SystemSettings, issues: &mut Vec<ConfigIssue>) {
     let origin = s.origin;
@@ -157,34 +142,27 @@ fn settings(s: &SystemSettings, issues: &mut Vec<ConfigIssue>) {
             field: "pac",
         });
     }
-    if (s.auto_detect || matches!(s.pac, Some(PacSource::Location(_)))) && !NATIVE && !PORTABLE
-        || matches!(s.pac, Some(PacSource::Text(_))) && !cfg!(target_os = "macos") && !PORTABLE
-    {
+    if let Some(PacSource::Text(text)) = &s.pac {
+        inline(text, issues);
+    }
+    if Scripts::settings(s).missing {
         issues.push(ConfigIssue::MissingPacEngine);
     }
 }
 
-impl Selection {
-    /// Whether this crate can come to ask a web server for a script. The engines of Windows
-    /// and macOS do that themselves. Settings that are read again can name one any time.
-    #[cfg(feature = "pac")]
-    pub(super) fn fetches_scripts(&self) -> bool {
-        let web = |url: &str| {
-            url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
-        };
-        let asked = match &self.kind {
-            Kind::Fixed(_) | Kind::Table(_) | Kind::Pac(Source::Text(_)) => false,
-            Kind::Pac(Source::Location(url)) => web(url),
-            Kind::Pac(Source::Detect) => true,
-            Kind::System(system) => system.given().is_none_or(|s| {
-                s.auto_detect || matches!(&s.pac, Some(PacSource::Location(url)) if web(url))
-            }),
-        };
-        asked && !NATIVE
-    }
-}
-
 impl Resolver {
+    /// Require a clean static inspection, including advisory findings.
+    /// Without this check invalid slots remain errors only for targets that select them.
+    /// A live settings source is never sampled here.
+    pub fn checked(self) -> std::result::Result<Self, Vec<ConfigIssue>> {
+        let issues = self.validate();
+        if issues.is_empty() {
+            Ok(self)
+        } else {
+            Err(issues)
+        }
+    }
+
     /// Inspect the snapshot without reading settings, executing PAC or opening sockets.
     /// Zero cache lifetimes disable reuse and are valid. A dynamic source may
     /// supply different settings on each refresh.
@@ -205,9 +183,7 @@ impl Resolver {
             issues.push(ShadowedLogins(o.logins.duplicates));
         }
         let mut live = false;
-        let mut text = false;
-        let mut named = false;
-        let mut detect = false;
+        let scripts = &self.0.scripts;
         match &self.0.kind {
             Kind::Fixed(routes) => {
                 if routes.is_empty() {
@@ -215,13 +191,12 @@ impl Resolver {
                 }
             }
             Kind::Pac(source) => {
-                if let Source::Location(url) = source {
-                    location(url, &mut issues);
+                match source {
+                    Source::Location(url) => location(url, &mut issues),
+                    Source::Text(text) => inline(text, &mut issues),
+                    Source::Detect => {}
                 }
-                if !NATIVE && !PORTABLE
-                    || matches!(source, Source::Text(_))
-                        && !cfg!(any(target_os = "macos", feature = "pac"))
-                {
+                if scripts.missing {
                     issues.push(MissingPacEngine);
                 }
             }
@@ -235,35 +210,22 @@ impl Resolver {
             Kind::System(system) => {
                 if let Some(s) = system.given() {
                     settings(s, &mut issues);
-                    text = matches!(s.pac, Some(PacSource::Text(_)));
-                    named = matches!(s.pac, Some(PacSource::Location(_)));
-                    detect = s.auto_detect;
                 } else {
                     live = true;
                 }
             }
         }
-        let remote = live || named || detect;
-        let portable = PORTABLE && (live || text || !cfg!(windows) && remote);
-        let lookup = live || portable || NATIVE && remote || cfg!(target_os = "macos") && text;
+        let lookup = live || scripts.runs;
         // The desktop is read through them, and a lease for a search of our own.
         let desktop = o.requested_source.unwrap_or(SourceKind::Desktop) == SourceKind::Desktop;
-        let helpers = cfg!(all(unix, not(target_os = "macos")))
-            && (live && desktop || PORTABLE && (live || detect));
+        let helpers =
+            cfg!(all(unix, not(target_os = "macos"))) && (live && desktop || scripts.helpers);
         for (set, used, name) in [
             (o.helpers.is_pinned(), helpers, "helper_environment"),
             (o.refresh.is_some(), live, "refresh"),
             (o.failure_ttl.is_some(), live, "settings_failure_ttl"),
-            (
-                o.failure.is_some(),
-                (live || named) && (NATIVE || PORTABLE),
-                "pac_failure",
-            ),
-            (
-                o.auto_logon.is_some(),
-                cfg!(windows) && remote,
-                "pac_auto_logon",
-            ),
+            (o.failure.is_some(), scripts.fallback, "pac_failure"),
+            (o.auto_logon.is_some(), scripts.auto_logon, "pac_auto_logon"),
             (o.lookup_timeout.is_some(), lookup, "lookup_timeout"),
         ] {
             if set && !used {
@@ -274,12 +236,12 @@ impl Resolver {
             issues.push(ZeroTimeout("lookup_timeout"));
         }
         #[cfg(feature = "pac")]
-        if self.0.pac_tls && !self.0.fetches_scripts() {
+        if self.0.pac_tls && !scripts.web {
             issues.push(Ignored("pac_tls"));
         }
         #[cfg(feature = "pac")]
         if let Some(tuning) = &o.pac_tuning {
-            if !portable {
+            if !scripts.portable {
                 issues.push(Ignored("pac_tuning"));
             } else if tuning.script.dns_timeout.is_zero() {
                 issues.push(ZeroTimeout("dns_timeout"));

@@ -196,7 +196,8 @@ fn fetch(location: &str, budget: &Cutoff, tls: &TlsPolicy) -> Result<Document, F
     if budget.expired() {
         return Err(Failed(PacFetchFailure::Deadline));
     }
-    let url = url::Url::parse(location).map_err(|_| Failed(PacFetchFailure::Location))?;
+    let url = crate::pac::location(location, crate::pac::Backend::Portable)
+        .ok_or(Failed(PacFetchFailure::Location))?;
     if url.scheme() == "file" {
         let path = url
             .to_file_path()

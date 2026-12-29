@@ -112,6 +112,66 @@ fn shadowed_settings_never_run_and_bad_slots_remain_target_specific() {
 }
 
 #[test]
+fn pac_admission_and_direct_tuning() {
+    assert_eq!(
+        Resolver::routes(vec![]).checked().unwrap_err(),
+        [EmptyRoutes]
+    );
+    assert!(
+        Resolver::builder()
+            .environment([("HTTPS_PROXY", "p:bad")])
+            .build()
+            .checked()
+            .is_err()
+    );
+    Resolver::builder()
+        .environment([] as [(&str, &str); 0])
+        .settings(SettingsSource::reader(|_| {
+            panic!("static inspection read settings")
+        }))
+        .build()
+        .checked()
+        .unwrap();
+    let mut file = SystemSettings::new(Origin::Application);
+    file.pac = Some(PacSource::Location("file:///tmp/script.pac".into()));
+    let file = Resolver::builder()
+        .environment([] as [(&str, &str); 0])
+        .settings(file)
+        .pac_failure(PacFailure::Error)
+        .build();
+    assert_eq!(
+        file.validate().contains(&Ignored("pac_failure")),
+        !cfg!(any(windows, target_os = "macos"))
+    );
+    for url in ["http://w/pac\0other", "http://w/pac\0"] {
+        assert!(
+            Resolver::pac_url(url)
+                .validate()
+                .contains(&InvalidPacLocation)
+        );
+    }
+    let text = Resolver::builder()
+        .lookup_timeout(Duration::ZERO)
+        .pac_script("");
+    let available = cfg!(any(feature = "pac", target_os = "macos"));
+    assert_eq!(text.validate().contains(&MissingPacEngine), !available);
+    assert_eq!(
+        text.validate().contains(&ZeroTimeout("lookup_timeout")),
+        available
+    );
+    #[cfg(all(feature = "pac", not(target_os = "macos")))]
+    for size in [1 << 20, (1 << 20) + 1] {
+        let text = " ".repeat(size);
+        assert_eq!(
+            Resolver::pac_script(&text)
+                .validate()
+                .contains(&InlineScriptTooLong),
+            size > 1 << 20
+        );
+    }
+}
+
+#[test]
 fn unconditional_and_conditional_settings() {
     assert_eq!(Resolver::routes(vec![]).validate(), [EmptyRoutes]);
     assert!(
@@ -255,6 +315,11 @@ fn trust_for_scripts_matters_only_where_they_are_fetched() {
         // It can redirect.
         ("http", Resolver::pac_url("http://w.test/p"), true),
         ("file", Resolver::pac_url("FILE:///w/p"), false),
+        (
+            "userinfo",
+            Resolver::pac_url("https://user:pass@w/p"),
+            false,
+        ),
         ("text", Resolver::pac_script(""), false),
         ("direct", Resolver::direct(), false),
         ("named", named("https://w.test/p"), true),

@@ -3,7 +3,7 @@ use crate::{
     Bypass, Dialect, Error, ManualProxies, PacSource, Proxy, ProxySlot, Result, Route,
     SystemSettings, Target,
     auth::ConfiguredLogins,
-    pac::{Engine, Pac, Source},
+    pac::{Backend, Engine, Pac, ScriptKind, Source},
     secret::SecretText,
     system::HelperEnvironment,
     target::RouteSlot,
@@ -184,9 +184,74 @@ impl System {
             Settings::Live { .. } => None,
         }
     }
-    /// Settings that are read again can gain a script, and count as having one.
-    fn may_name_script(&self) -> bool {
-        self.given().is_none_or(SystemSettings::uses_pac)
+}
+
+// The union of the scripts a selection can reach. Live settings may name
+// different kinds at each refresh and must never be sampled for pooling.
+#[derive(Default)]
+struct Scripts {
+    runs: bool,
+    missing: bool,
+    portable: bool,
+    web: bool,
+    helpers: bool,
+    auto_logon: bool,
+    fallback: bool,
+}
+impl Scripts {
+    fn add(&mut self, kind: ScriptKind, web: bool, system: bool) {
+        let backend = kind.backend();
+        self.missing |= backend == Backend::Missing;
+        self.runs |= backend != Backend::Missing;
+        self.portable |= backend == Backend::Portable;
+        self.web |= backend == Backend::Portable && web;
+        self.helpers |= backend == Backend::Portable && kind == ScriptKind::Detect;
+        self.auto_logon |= backend == Backend::WinHttp;
+        self.fallback |= system
+            && kind == ScriptKind::Location
+            && match backend {
+                Backend::Missing => false,
+                Backend::Portable => web,
+                Backend::WinHttp | Backend::CfNetwork => true,
+            };
+    }
+    fn location(&mut self, url: &str, system: bool) {
+        let web = crate::pac::location(url, ScriptKind::Location.backend())
+            .is_some_and(|url| matches!(url.scheme(), "http" | "https"));
+        self.add(ScriptKind::Location, web, system);
+    }
+    fn settings(settings: &SystemSettings) -> Self {
+        let mut plan = Self::default();
+        if settings.auto_detect {
+            plan.add(ScriptKind::Detect, true, true);
+        }
+        match &settings.pac {
+            Some(PacSource::Location(url)) => plan.location(url, true),
+            Some(PacSource::Text(_)) => plan.add(ScriptKind::Text, false, true),
+            Some(PacSource::Unreadable) | None => {}
+        }
+        plan
+    }
+    fn for_kind(kind: &Kind) -> Self {
+        let mut plan = Self::default();
+        match kind {
+            Kind::Fixed(_) | Kind::Table(_) => {}
+            Kind::Pac(Source::Location(url)) => plan.location(url, false),
+            Kind::Pac(source) => {
+                plan.add(source.kind(), source.kind() == ScriptKind::Detect, false)
+            }
+            Kind::System(system) => {
+                if let Some(settings) = system.given() {
+                    return Self::settings(settings);
+                }
+                for kind in [ScriptKind::Location, ScriptKind::Detect, ScriptKind::Text] {
+                    plan.add(kind, kind != ScriptKind::Text, true);
+                }
+                // No specific script has been requested yet.
+                plan.missing = false;
+            }
+        }
+        plan
     }
 }
 mod inspection;
@@ -218,6 +283,7 @@ struct Selection {
     clock: Arc<dyn straumr_http::Clock>,
     options: Options,
     kind: Kind,
+    scripts: Scripts,
     apart: Runner,
 }
 
@@ -283,13 +349,12 @@ impl Resolver {
     }
     /// Ask the PAC script at an `http`, `https` or `file` URL.
     pub fn pac_url(url: &str) -> Self {
-        let url = PacSource::location_url(url).unwrap_or_default();
-        Self::plain(Kind::Pac(Source::Location(url)))
+        Self::builder().pac_url(url)
     }
     /// Ask this script. macOS runs it natively and shows it what it shows the one
     /// of [`Self::pac_url`]. Every other system needs the `pac` feature.
     pub fn pac_script(text: &str) -> Self {
-        Self::plain(Kind::Pac(Source::Text(text.into())))
+        Self::builder().pac_script(text)
     }
 
     /// Authenticate the servers of PAC scripts by this policy. Without it they are, as
@@ -334,7 +399,7 @@ impl Resolver {
     #[cfg(feature = "pac")]
     fn fetching_by(&self, policy: crate::TlsPolicy, pac_tls: bool) -> Self {
         let selection = Arc::clone(&self.0.selection);
-        let engine = if selection.fetches_scripts() {
+        let engine = if selection.scripts.web {
             let clock = Arc::clone(&selection.clock);
             Arc::new(selection.options.engine(clock, policy))
         } else {
@@ -381,21 +446,12 @@ impl Resolver {
     /// path. That CFNetwork keeps it from the script is not relied on: each path is
     /// looked up all the same. The answer never changes for a resolver and an origin.
     ///
-    /// It is asked for every request, so a target is made only where it is compared with
-    /// `NO_PROXY`.
+    /// The fixed script plan is consulted before constructing a target.
     #[cfg(feature = "http-connector")]
     pub(crate) fn path_dependent(&self, url: &url::Url) -> bool {
-        Engine::AVAILABLE
-            && Target::would_show_path(url)
-            && match &self.0.kind {
-                Kind::Fixed(_) | Kind::Table(_) => false,
-                Kind::Pac(_) => true,
-                Kind::System(system) => {
-                    system.may_name_script()
-                        && Target::of_origin(url)
-                            .is_ok_and(|target| !system.bypass.matches(&target))
-                }
-            }
+        Target::would_show_path(url)
+            && self.0.scripts.runs
+            && Target::of_origin(url).is_ok_and(|target| self.0.may_ask_script(&target))
     }
 
     /// Whether a proxy with TLS is configured here. One that the system's settings or a
@@ -545,7 +601,7 @@ impl Inner {
         match &self.kind {
             Kind::Fixed(_) | Kind::Table(_) => false,
             Kind::Pac(_) => true,
-            Kind::System(system) => system.may_name_script() && !system.bypass.matches(target),
+            Kind::System(system) => !system.bypass.matches(target),
         }
     }
     /// The only way to a script, so that every lookup that asks one checks what
@@ -557,7 +613,11 @@ impl Inner {
         runner: &Runner,
         time: &mut Allowance,
     ) -> Result<Pac> {
-        debug_assert!(self.may_ask_script(target), "{target:?}");
+        debug_assert!(
+            source.kind().backend() == Backend::Missing
+                || (self.scripts.runs && self.may_ask_script(target)),
+            "{target:?}"
+        );
         self.engine.evaluate(source, target, runner, time).await
     }
     /// The routes of a script that somebody named, or why there is no way to it.
@@ -584,7 +644,9 @@ impl Inner {
     ) -> Result<Option<Vec<Route>>> {
         match self.ask(&Source::Detect, target, runner, time).await? {
             Pac::Routes(routes) => Ok(Some(routes)),
-            _ => Ok(None),
+            Pac::Unreachable(_) => Ok(None),
+            #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
+            Pac::Absent => Ok(None),
         }
     }
     async fn system(
@@ -675,6 +737,7 @@ impl Options {
             #[cfg(feature = "pac")]
             pac_tls: false,
             selection: Arc::new(Selection {
+                scripts: Scripts::for_kind(&kind),
                 kind,
                 apart: Runner::apart(),
                 clock,
@@ -891,6 +954,18 @@ impl ResolverBuilder {
         self.options.logins.add(proxy)?;
         Ok(self)
     }
+    /// Use only this script, with the selected clock, login defaults and budgets.
+    /// Environment bypass and system fallback do not apply.
+    pub fn pac_url(self, url: &str) -> Resolver {
+        self.options
+            .build(Kind::Pac(Source::Location(url.trim().into())))
+    }
+
+    /// Use only this inline script with the selected runtime options.
+    pub fn pac_script(self, text: &str) -> Resolver {
+        self.options.build(Kind::Pac(Source::Text(text.into())))
+    }
+
     /// Nothing is read from the system until the first lookup.
     pub fn build(self) -> Resolver {
         let vars = self

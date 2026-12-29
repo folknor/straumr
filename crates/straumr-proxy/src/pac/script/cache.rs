@@ -229,7 +229,7 @@ impl Cache {
         runner: &Runner,
         time: &mut Allowance,
     ) -> Result<Pac> {
-        if matches!(source, Source::Text(text) if text.len() > limits::SCRIPT_BYTES) {
+        if matches!(source, Source::Text(text) if !crate::pac::inline_fits(text)) {
             return Err(source.failure(crate::PacFailureCause::Evaluate(
                 crate::ScriptFailure::TooLong,
             )));

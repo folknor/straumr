@@ -608,7 +608,7 @@ mod tests {
         };
         assert_eq!(
             ask(&connector, "HTTP://host/path"),
-            crate::pac::Engine::AVAILABLE
+            cfg!(any(feature = "pac", target_os = "macos"))
         );
         assert!(!ask(&connector, "https://host/path"));
         let connector = HttpConnector::new(ProxyConnector::new(crate::Resolver::direct()));

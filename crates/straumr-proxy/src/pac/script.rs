@@ -322,7 +322,7 @@ impl PacScript {
     }
 
     fn load_inline(text: &str, timeout: Duration, runtime: Runtime) -> Result<Self> {
-        if text.len() > limits::SCRIPT_BYTES {
+        if !crate::pac::inline_fits(text) {
             return Err(Error::Script(crate::ScriptFailure::TooLong));
         }
         let budget = Cutoff::after(Arc::clone(&runtime.clock), timeout);
