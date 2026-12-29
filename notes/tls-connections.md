@@ -328,16 +328,6 @@ Hybrid component order is separately expressed by `Reserved::share`, `ClientExch
 
 `ServerCertificates`, `Stapled` and `completion::Shown` rely on positional correspondence between a chain and a separate OCSP vector. TLS 1.3 builds one slot per entry, TLS 1.2 builds zero or one, and missing trailing slots mean absence. Make a presented chain own that relationship from `codec/certificate.rs::CertificateList` onward. Provide iterators and indexed views for PKI and reporting. Keep the CRL attached to the leaf and preserve the distinction between an empty client answer, a missing required certificate and an empty server list.
 
-## HND-058 - The nonce layout of a TLS 1.2 suite is decided twice
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-Separately, TLS `crypto/aead12.rs::fixed_iv_len` and `RecordCrypter12::new` independently classify both AES variants as four-byte explicit-nonce salt and ChaCha as twelve-byte XOR IV. They agree. The assertion in `new` checks the first answer. The second match constructs the actual representation. Put length and binding on one TLS 1.2 nonce layout selected once per algorithm.
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`crypto/aead12.rs::fixed_iv_len` and `RecordCrypter12::new` independently partition AES-GCM and ChaCha into four-byte salt and twelve-byte XOR IV. `derive_pair` slices by one answer and construction copies by the other. They agree, with an assertion and `wrong_iv_length_panics` documenting the seam. Give a TLS 1.2 nonce layout ownership of fixed length, typed construction and explicit expansion. Keep the independent key-block and capture vectors. The cap check during planning and the check during sealing serve different purposes and should both remain.
-
 ## HND-059 - Framing, offers and proof share modules
 
 *Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*

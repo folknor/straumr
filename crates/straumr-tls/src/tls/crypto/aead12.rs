@@ -52,13 +52,37 @@ use alloc::vec::Vec;
 use straumr_crypto::cipher::AeadAlgorithm;
 use straumr_crypto::cipher::{Aead, AeadKey, AeadTag, Nonce96};
 
-/// `SecurityParameters.fixed_iv_length`: the per-direction IV bytes the
-/// `key_block` yields - 4 (the GCM salt, RFC 5288 §3) or 12 (the ChaCha20
-/// write IV, RFC 7905 §2).
-pub(crate) fn fixed_iv_len(alg: AeadAlgorithm) -> usize {
-    match alg {
-        AeadAlgorithm::Aes128Gcm | AeadAlgorithm::Aes256Gcm => 4,
-        AeadAlgorithm::ChaCha20Poly1305 => 12,
+#[derive(Clone, Copy)]
+enum NonceLayout {
+    Explicit,
+    Xor,
+}
+
+impl NonceLayout {
+    fn of(alg: AeadAlgorithm) -> Self {
+        match alg {
+            AeadAlgorithm::Aes128Gcm | AeadAlgorithm::Aes256Gcm => Self::Explicit,
+            AeadAlgorithm::ChaCha20Poly1305 => Self::Xor,
+        }
+    }
+
+    fn fixed_iv_len(self) -> usize {
+        match self {
+            Self::Explicit => 4,
+            Self::Xor => 12,
+        }
+    }
+
+    fn bind(self, iv: &[u8]) -> NonceScheme {
+        const WRONG: &str = "TLS 1.2 write IV length does not match the suite's fixed_iv_length";
+        match self {
+            Self::Explicit => NonceScheme::Explicit {
+                salt: iv.try_into().expect(WRONG),
+            },
+            Self::Xor => NonceScheme::Xor {
+                iv: iv.try_into().expect(WRONG),
+            },
+        }
     }
 }
 
@@ -99,25 +123,14 @@ pub(crate) struct RecordCrypter12 {
 impl RecordCrypter12 {
     /// Builds one direction's crypter. The write IV must match the key's
     /// algorithm (4 bytes for GCM or 12 for ChaCha20-Poly1305).
+    #[cfg(test)]
     pub(crate) fn new(key: AeadKey, write_iv: &[u8]) -> Self {
+        let nonce = NonceLayout::of(key.algorithm()).bind(write_iv);
+        Self::bound(key, nonce)
+    }
+
+    fn bound(key: AeadKey, nonce: NonceScheme) -> Self {
         let alg = key.algorithm();
-        assert_eq!(
-            write_iv.len(),
-            fixed_iv_len(alg),
-            "TLS 1.2 write IV length does not match the suite's fixed_iv_length"
-        );
-        let nonce = match alg {
-            AeadAlgorithm::Aes128Gcm | AeadAlgorithm::Aes256Gcm => {
-                let mut salt = [0u8; 4];
-                salt.copy_from_slice(write_iv);
-                NonceScheme::Explicit { salt }
-            }
-            AeadAlgorithm::ChaCha20Poly1305 => {
-                let mut iv = [0u8; 12];
-                iv.copy_from_slice(write_iv);
-                NonceScheme::Xor { iv }
-            }
-        };
         let aead = Aead::new(&key);
         // The cipher holds its own schedule; wipe the raw key now.
         drop(key);
@@ -134,7 +147,7 @@ impl RecordCrypter12 {
     /// Expands the RFC 5246 §6.3 `key_block` for a suite and returns the
     /// `(client_write, server_write)` crypters. The block is laid out as
     /// `client_write_key || server_write_key || client_write_IV ||
-    /// server_write_IV` with `key_len`-byte keys and [`fixed_iv_len`]-byte
+    /// server_write_IV` with `key_len`-byte keys and [`NonceLayout::fixed_iv_len`]-byte
     /// IVs (RFC 5288 §3 for GCM, RFC 7905 §2 for ChaCha20-Poly1305); the
     /// expansion buffer is wiped before returning.
     ///
@@ -149,7 +162,8 @@ impl RecordCrypter12 {
         client_random: &[u8; 32],
     ) -> (Self, Self) {
         let key_len = alg.key_len();
-        let iv_len = fixed_iv_len(alg);
+        let layout = NonceLayout::of(alg);
+        let iv_len = layout.fixed_iv_len();
         let mut kb = straumr_crypto::Zeroizing::new(alloc::vec![0u8; 2 * key_len + 2 * iv_len]);
         prf::key_block(hash, master, server_random, client_random, &mut kb);
         let (c_key, rest) = kb.split_at(key_len);
@@ -157,8 +171,8 @@ impl RecordCrypter12 {
         let (c_iv, s_iv) = rest.split_at(iv_len);
         let client_key = alg.import_key(c_key).expect("split at key length");
         let server_key = alg.import_key(s_key).expect("split at key length");
-        let client = Self::new(client_key, c_iv);
-        let server = Self::new(server_key, s_iv);
+        let client = Self::bound(client_key, layout.bind(c_iv));
+        let server = Self::bound(server_key, layout.bind(s_iv));
         (client, server)
     }
 
@@ -471,7 +485,7 @@ mod tests {
 
     /// The per-direction IV the key block yields for `alg`, as test filler.
     fn iv_for(alg: AeadAlgorithm) -> Vec<u8> {
-        (0xa1..).take(fixed_iv_len(alg)).collect()
+        (0xa1..).take(NonceLayout::of(alg).fixed_iv_len()).collect()
     }
 
     /// Round-trip a 100-byte payload under each supported AEAD; the wire
@@ -725,7 +739,7 @@ mod tests {
             (HashAlg::Sha384, AeadAlgorithm::Aes256Gcm, 32),
             (HashAlg::Sha256, AeadAlgorithm::ChaCha20Poly1305, 32),
         ] {
-            let iv_len = fixed_iv_len(alg);
+            let iv_len = NonceLayout::of(alg).fixed_iv_len();
             let mut kb = straumr_crypto::Zeroizing::new(alloc::vec![0u8; 2 * key_len + 2 * iv_len]);
             prf::key_block(hash, &master, &sr, &cr, &mut kb);
             let (c_key, s_key) = (&kb[..key_len], &kb[key_len..2 * key_len]);
