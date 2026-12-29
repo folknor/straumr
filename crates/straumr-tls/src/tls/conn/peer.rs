@@ -28,7 +28,7 @@ use crate::tls::pki::{
 };
 use crate::tls::{
     CertChain, CertificateMessageLimit, ClientAuth, Due, Error, ExtensionRule, HandshakeField,
-    HandshakeMessage, ProtocolFault, ProtocolVersion, VerifierError, VerifierUnavailable,
+    HandshakeMessage, ProtocolFault, ProtocolVersion, VerifierError,
 };
 use crate::x509::Time;
 use alloc::boxed::Box;
@@ -741,10 +741,7 @@ pub(crate) fn parse_certificate_request_13(body: &[u8]) -> Result<CertificateReq
 }
 
 /// Runs the caller's [`CertificateVerifier`](crate::tls::CertificateVerifier)
-/// (when one is installed) on the peer's X.509 chain, and is the one place that
-/// interprets its answer. One that chose `internal_error` could not check,
-/// whichever way it put that. A closure code, which goes out as the same alert,
-/// was meant as a refusal.
+/// (when one is installed) on the peer's X.509 chain, and applies its settled verdict.
 pub(crate) fn run_certificate_verifier(
     verifier: &Option<alloc::sync::Arc<dyn crate::tls::CertificateVerifier>>,
     peer: &crate::tls::PeerCertificates<'_>,
@@ -752,11 +749,5 @@ pub(crate) fn run_certificate_verifier(
     let Some(verifier) = verifier else {
         return Ok(());
     };
-    verifier.verify(peer).map_err(|answer| match answer {
-        VerifierError::Refused(refusal) if refusal.chose_internal_error() => {
-            Error::VerifierUnavailable(VerifierUnavailable::answered(refusal))
-        }
-        VerifierError::Refused(refusal) => Error::Certificate(refusal),
-        VerifierError::Unavailable(cause) => Error::VerifierUnavailable(cause),
-    })
+    verifier.verify(peer).map_err(VerifierError::verdict)
 }

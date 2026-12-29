@@ -133,6 +133,8 @@ impl From<CertificateReason> for CertificateError {
 impl From<Fault> for CertificateError {
     fn from(fault: Fault) -> Self {
         use AlertDescription as A;
+        // Every certificate reason needs an explicit wire default. Verifiers
+        // may override it independently of the evidence reported locally.
         let alert = match &fault.reason {
             CertificateReason::UnknownIssuer | CertificateReason::SelfSigned => A::UnknownCa,
             CertificateReason::Expired
@@ -233,6 +235,19 @@ pub enum VerifierError {
 }
 
 impl VerifierError {
+    /// Settle the callback answer before the engine chooses a wire alert.
+    /// A verifier choosing internal_error could not judge the peer. A
+    /// closure code is a refusal even though the same byte replaces it.
+    pub(crate) fn verdict(self) -> Error {
+        match self {
+            Self::Refused(refusal) if refusal.chose_internal_error() => {
+                Error::VerifierUnavailable(VerifierUnavailable::answered(refusal))
+            }
+            Self::Refused(refusal) => Error::Certificate(refusal),
+            Self::Unavailable(cause) => Error::VerifierUnavailable(cause),
+        }
+    }
+
     /// The verifier could not check the certificate, because of `cause`.
     pub fn unavailable(
         cause: impl Into<Box<dyn core::error::Error + Send + Sync + 'static>>,

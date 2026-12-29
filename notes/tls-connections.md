@@ -117,18 +117,6 @@ Give `config.rs::PeerCertificates` a role-specific payload. The constructions in
 
 In `refusal.rs`, certificate position, OCSP entry and judgement are interchangeable integers within their respective widths. Use distinct certificate and entry indices, and an opaque judgement ID shared with diagnostics. The two indices can genuinely differ for a repeated certificate. Preserve equality independent of judgement. Keep the chosen alert distinct from the normalized outbound fatal alert. A chosen internal error and a closure code rewritten to internal error have different verifier outcomes.
 
-## HND-030 - Which errors mean that a verifier could not answer is decided in stages
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-`VerifierError::from(AlertDescription)` constructs a refusal even for internal error. `conn/peer.rs::run_certificate_verifier` interprets a refusal that explicitly chose internal error as unavailable. `CertificateError::with_alert` canonicalizes code aliases, `chose_internal_error` consults the chosen value, and `alert` uses `AlertDescription::for_abort` to substitute for closure codes. This is a staged conversion with a real difference between raw and settled outcomes. Give the conversion one named owner in `refusal.rs` and expose a settled verdict to the engine. Do not derive it from the outbound byte. The tests in `refusal.rs` and `tls/error/tests.rs` already discriminate many of these cases.
-
-## HND-031 - A new reason for a refusal silently gets the alert for a bad certificate
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-I would keep `Error::diagnostic`, `Error::alert` and `Error::alert_tls12` separate. Attribution, wire response and the single TLS 1.2 certificate-required exception are different questions. `into_io` correctly consumes the diagnostic class. One smaller maintenance gap is `From<Fault> for CertificateError`, whose catch-all silently gives new reasons bad-certificate. Require an exhaustive default-alert decision beside the reason definition, while retaining explicit verifier overrides.
-
 # Hello and choice of version
 
 ## HND-032 - The offer is built twice and described again to judge the answer
