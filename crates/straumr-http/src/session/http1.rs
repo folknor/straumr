@@ -180,7 +180,10 @@ impl Engine for H1Engine {
     fn limit(&self) -> usize {
         1
     }
-    fn exclusive(&self) -> Option<((), usize)> {
+    fn serial(&self) -> Option<()> {
+        Some(())
+    }
+    fn input_credit(&self) -> Option<((), usize)> {
         Some(((), self.read_ahead))
     }
 
