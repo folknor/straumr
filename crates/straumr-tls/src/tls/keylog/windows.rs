@@ -376,7 +376,10 @@ mod tests {
 
     fn log(path: &Path) {
         let sink = file_keylog(path).unwrap();
-        sink.log("CLIENT_RANDOM", &[1; 32], &[2; 48]);
+        sink.log(crate::tls::KeyLogRecord {
+            random: &[1; 32],
+            value: crate::tls::keylog::Logged::Master(&[2; 48]),
+        });
     }
 
     /// In a directory that everybody may read, a log is for its user alone, and is taken again

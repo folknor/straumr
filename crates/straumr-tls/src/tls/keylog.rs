@@ -54,32 +54,81 @@ mod windows;
 /// `Send + Sync` because the same configuration (and therefore the same
 /// `Arc<dyn KeyLog>`) can back multiple concurrent connections.
 pub trait KeyLog: Send + Sync {
-    /// Record a secret. `label` is the NSS canonical label (e.g.
-    /// `"CLIENT_HANDSHAKE_TRAFFIC_SECRET"`), `client_random` is the
-    /// `ClientHello.random` keying the line, `secret` is the raw bytes.
-    fn log(&self, label: &str, client_random: &[u8; 32], secret: &[u8]);
+    /// Record one borrowed secret. Do not retain copies beyond their intended use.
+    fn log(&self, record: KeyLogRecord<'_>);
+}
+
+/// A borrowed NSS record. Only the handshake constructs these views.
+pub struct KeyLogRecord<'a> {
+    random: &'a [u8; 32],
+    value: Logged<'a>,
+}
+
+use super::crypto::{ApplicationSecrets, HandshakeSecrets, Secret, TrafficSecret};
+
+enum Logged<'a> {
+    Master(&'a [u8; 48]),
+    ClientHandshake(&'a TrafficSecret),
+    ServerHandshake(&'a TrafficSecret),
+    ClientApplication(&'a TrafficSecret),
+    ServerApplication(&'a TrafficSecret),
+    Exporter(&'a Secret),
+}
+
+impl<'a> KeyLogRecord<'a> {
+    /// Canonical NSS label.
+    pub fn label(&self) -> &'static str {
+        match self.value {
+            Logged::Master(_) => "CLIENT_RANDOM",
+            Logged::ClientHandshake(_) => "CLIENT_HANDSHAKE_TRAFFIC_SECRET",
+            Logged::ServerHandshake(_) => "SERVER_HANDSHAKE_TRAFFIC_SECRET",
+            Logged::ClientApplication(_) => "CLIENT_TRAFFIC_SECRET_0",
+            Logged::ServerApplication(_) => "SERVER_TRAFFIC_SECRET_0",
+            Logged::Exporter(_) => "EXPORTER_SECRET",
+        }
+    }
+    /// Random from the ClientHello.
+    pub fn client_random(&self) -> &'a [u8; 32] {
+        self.random
+    }
+    /// Raw secret bytes.
+    pub fn secret(&self) -> &'a [u8] {
+        match self.value {
+            Logged::Master(s) => s,
+            Logged::ClientHandshake(s)
+            | Logged::ServerHandshake(s)
+            | Logged::ClientApplication(s)
+            | Logged::ServerApplication(s) => s.as_slice(),
+            Logged::Exporter(s) => s.as_slice(),
+        }
+    }
 }
 
 impl dyn KeyLog {
-    pub(crate) fn log_master_secret(&self, random: &[u8; 32], master: &[u8]) {
-        self.log("CLIENT_RANDOM", random, master);
+    pub(crate) fn log_master_secret(&self, random: &[u8; 32], master: &[u8; 48]) {
+        self.log(KeyLogRecord {
+            random,
+            value: Logged::Master(master),
+        });
     }
 
-    pub(crate) fn log_handshake_secrets(&self, random: &[u8; 32], client: &[u8], server: &[u8]) {
-        self.log("CLIENT_HANDSHAKE_TRAFFIC_SECRET", random, client);
-        self.log("SERVER_HANDSHAKE_TRAFFIC_SECRET", random, server);
+    pub(crate) fn log_handshake_secrets(&self, random: &[u8; 32], secrets: &HandshakeSecrets) {
+        for value in [
+            Logged::ClientHandshake(&secrets.client),
+            Logged::ServerHandshake(&secrets.server),
+        ] {
+            self.log(KeyLogRecord { random, value });
+        }
     }
 
-    pub(crate) fn log_application_secrets(
-        &self,
-        random: &[u8; 32],
-        client: &[u8],
-        server: &[u8],
-        exporter: &[u8],
-    ) {
-        self.log("CLIENT_TRAFFIC_SECRET_0", random, client);
-        self.log("SERVER_TRAFFIC_SECRET_0", random, server);
-        self.log("EXPORTER_SECRET", random, exporter);
+    pub(crate) fn log_application_secrets(&self, random: &[u8; 32], secrets: &ApplicationSecrets) {
+        for value in [
+            Logged::ClientApplication(&secrets.client),
+            Logged::ServerApplication(&secrets.server),
+            Logged::Exporter(&secrets.exporter),
+        ] {
+            self.log(KeyLogRecord { random, value });
+        }
     }
 }
 
@@ -155,8 +204,8 @@ impl<W: std::io::Write + Send> WriterKeyLog<W> {
 }
 
 impl<W: std::io::Write + Send> KeyLog for WriterKeyLog<W> {
-    fn log(&self, label: &str, client_random: &[u8; 32], secret: &[u8]) {
-        let line = keylog_line(label, client_random, secret);
+    fn log(&self, record: KeyLogRecord<'_>) {
+        let line = keylog_line(record.label(), record.client_random(), record.secret());
         use straumr_diagnostics::{Event, report};
         // Key logging stays best effort. Report only local I/O kinds after
         // releasing the writer lock, without the line, label or destination.
@@ -346,6 +395,43 @@ mod tests {
     use alloc::vec::Vec;
 
     #[test]
+    fn named_secrets_keep_their_direction_and_client_random() {
+        let sink = WriterKeyLog::new(Vec::<u8>::new());
+        let log = &sink as &dyn KeyLog;
+        let random = [0x11; 32];
+        log.log_handshake_secrets(
+            &random,
+            &HandshakeSecrets {
+                client: TrafficSecret::aes128([1; 32]),
+                server: TrafficSecret::aes128([2; 32]),
+            },
+        );
+        log.log_application_secrets(
+            &random,
+            &ApplicationSecrets {
+                client: TrafficSecret::aes128([3; 32]),
+                server: TrafficSecret::aes128([4; 32]),
+                exporter: Secret::from([5; 32]),
+            },
+        );
+        let out = sink.writer_lock_for_test();
+        let mut lines = core::str::from_utf8(&out).unwrap().lines();
+        for (label, value) in [
+            ("CLIENT_HANDSHAKE_TRAFFIC_SECRET", "01"),
+            ("SERVER_HANDSHAKE_TRAFFIC_SECRET", "02"),
+            ("CLIENT_TRAFFIC_SECRET_0", "03"),
+            ("SERVER_TRAFFIC_SECRET_0", "04"),
+            ("EXPORTER_SECRET", "05"),
+        ] {
+            assert!(
+                lines.next().unwrap()
+                    == alloc::format!("{label} {} {}", "11".repeat(32), value.repeat(32))
+            );
+        }
+        assert!(lines.next().is_none());
+    }
+
+    #[test]
     fn writer_rearms_after_successful_write_and_flush() {
         struct Sink(bool);
 
@@ -368,7 +454,10 @@ mod tests {
         let sink = WriterKeyLog::new(Sink(true));
         for failed in [true, true, false, true] {
             sink.writer_lock_for_test().sink.0 = failed;
-            sink.log("CLIENT_RANDOM", &[0; 32], &[0; 48]);
+            sink.log(crate::tls::KeyLogRecord {
+                random: &[0; 32],
+                value: crate::tls::keylog::Logged::Master(&[0; 48]),
+            });
             assert_eq!(sink.writer_lock_for_test().failing, failed);
         }
     }
@@ -398,11 +487,17 @@ mod tests {
             remaining: 6,
         });
         for _ in 0..2 {
-            sink.log("CLIENT_RANDOM", &[1; 32], &[2; 48]);
+            sink.log(crate::tls::KeyLogRecord {
+                random: &[1; 32],
+                value: crate::tls::keylog::Logged::Master(&[2; 48]),
+            });
             assert!(sink.writer_lock_for_test().failing);
         }
         sink.writer_lock_for_test().sink.remaining = usize::MAX;
-        sink.log("CLIENT_RANDOM", &[3; 32], &[4; 48]);
+        sink.log(crate::tls::KeyLogRecord {
+            random: &[3; 32],
+            value: crate::tls::keylog::Logged::Master(&[4; 48]),
+        });
         let output = sink.writer_lock_for_test();
         let line = keylog_line("CLIENT_RANDOM", &[3; 32], &[4; 48]);
         assert_eq!(
@@ -460,7 +555,10 @@ mod tests {
         let sink =
             Arc::new_cyclic(|own| WriterKeyLog::new(Sink(Weak::clone(own), Arc::clone(&dropped))));
         for _ in 0..2 {
-            sink.log("CLIENT_RANDOM", &[0; 32], &[0; 48]);
+            sink.log(crate::tls::KeyLogRecord {
+                random: &[0; 32],
+                value: crate::tls::keylog::Logged::Master(&[0; 48]),
+            });
         }
         assert_eq!(dropped.load(Ordering::Relaxed), 4);
     }
@@ -473,7 +571,10 @@ mod tests {
         let sink: Arc<WriterKeyLog<Vec<u8>>> = Arc::new(WriterKeyLog::new(buf));
         let cr: [u8; 32] = [0xab; 32];
         let secret: [u8; 48] = [0xcd; 48];
-        sink.log("CLIENT_RANDOM", &cr, &secret);
+        sink.log(crate::tls::KeyLogRecord {
+            random: &cr,
+            value: crate::tls::keylog::Logged::Master(&secret),
+        });
         // We cannot recover the `Vec<u8>` from the Mutex-wrapped sink
         // without consuming it; instead lock and inspect.
         let got = sink.writer_lock_for_test();
@@ -516,7 +617,10 @@ mod tests {
         std::fs::write(&existing, b"").unwrap();
         std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
         let sink = file_keylog(&existing).unwrap();
-        sink.log("CLIENT_RANDOM", &[0x01; 32], &[0x02; 48]);
+        sink.log(crate::tls::KeyLogRecord {
+            random: &[0x01; 32],
+            value: crate::tls::keylog::Logged::Master(&[0x02; 48]),
+        });
         drop(sink);
         let mode = std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "existing keylog file must be owner-only");
@@ -550,13 +654,19 @@ mod tests {
         // A file the call creates itself: owner-only, and reopened fine.
         let fresh = dir.join("fresh.log");
         let sink = file_keylog(&fresh).unwrap();
-        sink.log("CLIENT_RANDOM", &[0x01; 32], &[0x02; 48]);
+        sink.log(crate::tls::KeyLogRecord {
+            random: &[0x01; 32],
+            value: crate::tls::keylog::Logged::Master(&[0x02; 48]),
+        });
         drop(sink);
         let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let len = std::fs::metadata(&fresh).unwrap().len();
         let sink = file_keylog(&fresh).unwrap();
-        sink.log("CLIENT_RANDOM", &[0x01; 32], &[0x02; 48]);
+        sink.log(crate::tls::KeyLogRecord {
+            random: &[0x01; 32],
+            value: crate::tls::keylog::Logged::Master(&[0x02; 48]),
+        });
         drop(sink);
         assert_eq!(std::fs::metadata(&fresh).unwrap().len(), 2 * len, "appends");
     }

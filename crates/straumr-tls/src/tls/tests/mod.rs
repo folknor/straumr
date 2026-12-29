@@ -253,7 +253,7 @@ mod versions;
 fn configs_report_key_logging_without_formatting_the_sink() {
     struct Sink;
     impl crate::tls::KeyLog for Sink {
-        fn log(&self, _: &str, _: &[u8; 32], _: &[u8]) {}
+        fn log(&self, _: crate::tls::KeyLogRecord<'_>) {}
     }
 
     assert!(!tls13_client_cfg().logs_keys());

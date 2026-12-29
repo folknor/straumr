@@ -316,15 +316,6 @@ Hybrid component order is separately expressed by `Reserved::share`, `ClientExch
 
 `crypto/suite.rs` already has a good single row per supported suite. Its result loses information again. `SuiteParams` is a bundle of independently constructible fields, `sig_kind: Option<SigKind>` doubles as the version, `lookup_tls12` and `lookup` return the same type, and `KeySchedule::new` takes any supported ID. Generate `Suite12` with a required authentication family and `Suite13` with its schedule parameters from those rows. Let the common public ID project to one of them. Carry them into `Hello12`, `Asked`, `Round::Retried`, server plans and the schedule. Generate uniqueness checks for wire codes at compile time. `implemented_suites_round_trip_and_partition_by_version` currently exercises the reverse lookup.
 
-## HND-054 - The TLS 1.3 key schedule can be used in any order, and both roles write it down
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-* `crypto/schedule.rs::Secret` carries digest width and wipes on drop. It also represents a transcript digest, chaining secret and exporter master. `KeySchedule` permits both transitions repeatedly, and every leaf method at every stage. `TrafficSecret` permits Finished and update operations in either epoch. `conn/completion.rs::PeerFinished<P>` proves the peer's identity and Finished together, but its TLS 1.3 constructor accepts either side's traffic secret. `Established::server13` accepts two interchangeable boxed secrets and a boxed generic secret.
-* Replace the mutable sequence with a constructor taking a TLS 1.3 suite, exchange result and transcript through ServerHello. Return handshake keys named by sender and a continuation consumed at server Finished. That yields named application keys and an exporter master. Derive the transcript digest through the suite-bound transcript. Restrict Finished operations to handshake keys and updates to application keys. Make the server flight's write-key installation and transfer of its live sequence an explicit move. Preserve the current short lifetimes and boxed storage. Do not retain a whole schedule to simplify field access.
-
-`client::on_server_hello` and `server::start_flight` independently establish the handshake schedule, include ServerHello and derive and log both handshake secrets. `client::on_finished` and `server::Signing::finish` independently enter master, snapshot through server Finished and derive and log both application secrets and exporter. They agree. Put both transitions in the schedule described above. Leave sending versus verifying Finished, the timing of each write epoch and the peer proof in the roles. TLS 1.2's shared `Keys12::derive` demonstrates the useful boundary.
-
 ## HND-055 - The two randoms of TLS 1.2 can be swapped
 
 *Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -462,20 +453,6 @@ Split `asynchronous.rs` by responsibility. The Tokio and futures-io adapters alr
 Give a handshake one signer schedule with an injectable monotonic clock, defaulting to the system clock independently of the application deadline. Use the same schedule for the blocking remaining time and async sleep. Test early input, interruption and exact expiry with `HandClock`. Keep real descriptor tests for the OS boundary. The existing clock rules can confine real-time exceptions to that adapter.
 
 # Key logs
-
-## HND-083 - Which secret is logged under which name depends on the order of arguments
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-The literal labels already live together on `dyn KeyLog`. The duplicated decision is the ordering of derived values passed to them. `tls/conn/client.rs` and `server.rs` each construct handshake and application arguments separately. The client's application arguments are application, read, exporter. The server's are read, write, exporter. They agree. `tls/conn/tests/keylog.rs` checks pairwise equality. A common swap on both sides would pass, and the TLS 1.3 test checks the random's hex length without comparing it to the ClientHello.
-
-Have `tls/crypto/schedule.rs` return named handshake and application bundles from the respective derivations. Have one projection of each bundle into log records before the engine assigns local read/write roles. Keep the timing of the calls in the engines and keep the schedule free of sink I/O. TLS 1.2 already has one call in `conn/keys12.rs`. Test the mapping with distinct known values per field and the actual client random in addition to the loopback check.
-
-## HND-084 - A key log takes any text and any bytes
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-`KeyLog::log` accepts arbitrary text and bytes. `keylog_line` writes the text verbatim. Even a line break or a wrong master-secret length is representable by a direct caller. Use a borrowed record with closed variants for TLS 1.2 master, handshake traffic by side, initial application traffic by side, and exporter. Project to NSS labels in one exhaustive formatter. Borrow the existing secret types internally, expose only a read-only view with private construction and avoid secret-bearing Debug. Keep the exact reservation and wiping tests.
 
 ## HND-085 - A key log has no limit, no state to ask for and loses its failures
 

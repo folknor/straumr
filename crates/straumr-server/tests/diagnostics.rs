@@ -302,7 +302,7 @@ fn an_acceptor_says_that_its_certificate_ages() {
 fn an_acceptor_that_logs_keys_says_so_once_for_each_identity() {
     struct Sink;
     impl straumr_tls::tls::KeyLog for Sink {
-        fn log(&self, _: &str, _: &[u8; 32], _: &[u8]) {}
+        fn log(&self, _: straumr_tls::tls::KeyLogRecord<'_>) {}
     }
     listen();
     // Nothing else in this binary logs keys.

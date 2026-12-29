@@ -173,7 +173,8 @@ fn a_tls12_client_that_leaves_early_can_read_the_answer() {
 /// Panics when it is told the secret with this label.
 struct Fragile(&'static str);
 impl crate::tls::KeyLog for Fragile {
-    fn log(&self, label: &str, _: &[u8; 32], _: &[u8]) {
+    fn log(&self, record: crate::tls::KeyLogRecord<'_>) {
+        let label = record.label();
         assert_ne!(label, self.0, "asked for");
     }
 }

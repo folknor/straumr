@@ -410,12 +410,12 @@ impl Drop for BrittleError {
 
 struct Silent;
 impl KeyLog for Silent {
-    fn log(&self, _: &str, _: &[u8; 32], _: &[u8]) {}
+    fn log(&self, _: crate::tls::KeyLogRecord<'_>) {}
 }
 /// Counts that it is dropped, and panics there.
 struct Brittle(Arc<AtomicUsize>);
 impl KeyLog for Brittle {
-    fn log(&self, _: &str, _: &[u8; 32], _: &[u8]) {}
+    fn log(&self, _: crate::tls::KeyLogRecord<'_>) {}
 }
 impl Drop for Brittle {
     fn drop(&mut self) {

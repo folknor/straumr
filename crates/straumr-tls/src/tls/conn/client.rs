@@ -591,18 +591,17 @@ fn on_server_hello(
     drop(offered.exchange);
     cx.observed.group = Some(group);
 
-    let mut schedule = KeySchedule::new(suite.id);
-    schedule.enter_handshake(&shared);
     transcript.update(message.raw());
     let th = transcript.current_hash();
-    let client = Box::new(schedule.client_handshake_traffic_secret(&th));
-    let secret = schedule.server_handshake_traffic_secret(&th);
-    let server = Box::new(ServerKeys { schedule, secret });
-
+    let (schedule, secrets) = KeySchedule::handshake(suite.id, &shared, &th);
     if let Some(log) = cx.side.config.common.key_log.as_ref() {
-        log.log_handshake_secrets(&offered.random, client.as_slice(), server.secret.as_slice());
+        log.log_handshake_secrets(&offered.random, &secrets);
     }
-
+    let client = Box::new(secrets.client);
+    let server = Box::new(ServerKeys {
+        schedule,
+        secret: secrets.server,
+    });
     cx.records
         .install_handshake_read(Message::ServerHello, server.secret.crypter(), None)?;
     cx.records.set_write(client.crypter());
@@ -852,7 +851,7 @@ fn on_finished(
         signing_seed,
         random,
         extensions: _,
-        server: mut keys,
+        server: keys,
         client: handshake,
     } = keyed;
     let server = PeerFinished::tls13(server, &keys.secret, &mut transcript, message)?;
@@ -862,21 +861,13 @@ fn on_finished(
 
     // Derive the application traffic secrets over Hash(CH..server
     // Finished).
-    keys.schedule.enter_master();
-    let th = transcript.current_hash();
-    let application = Box::new(keys.schedule.client_application_traffic_secret(&th));
-    let read = Box::new(keys.schedule.server_application_traffic_secret(&th));
-    let exporter = Box::new(keys.schedule.exporter_master_secret(&th));
-    drop(keys);
+    let secrets = keys.schedule.application(&transcript.current_hash());
     if let Some(log) = cx.side.config.common.key_log.as_ref() {
-        log.log_application_secrets(
-            &random,
-            application.as_slice(),
-            read.as_slice(),
-            exporter.as_slice(),
-        );
+        log.log_application_secrets(&random, &secrets);
     }
-
+    let exporter = Box::new(secrets.exporter);
+    let application = Box::new(secrets.client);
+    let read = Box::new(secrets.server);
     // The server writes under its application key from here on, whether or
     // not our own flight has to wait.
     cx.records.install_application(&server, read, None)?;

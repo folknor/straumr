@@ -713,8 +713,6 @@ fn start_flight<R: RngCore + CryptoRng>(
     .encode();
 
     // Derive handshake traffic secrets over Hash(CH..SH).
-    let mut schedule = KeySchedule::new(suite.id);
-    schedule.enter_handshake(&shared);
     send(cx.records, &mut transcript, &server_hello)?;
     // Until ServerHello, the group is only a candidate. The peer's share
     // or our source of randomness can still prevent the exchange.
@@ -722,15 +720,16 @@ fn start_flight<R: RngCore + CryptoRng>(
     cx.observed.suite = Some(suite.id);
 
     let th = transcript.current_hash();
-    let client = Box::new(schedule.client_handshake_traffic_secret(&th));
-    let server = schedule.server_handshake_traffic_secret(&th);
-    let keys = Box::new(FlightKeys { schedule, server });
-
-    let config = &cx.side.config;
-    if let Some(log) = config.common.key_log.as_ref() {
-        log.log_handshake_secrets(&ch.random, client.as_slice(), keys.server.as_slice());
+    let (schedule, secrets) = KeySchedule::handshake(suite.id, &shared, &th);
+    if let Some(log) = cx.side.config.common.key_log.as_ref() {
+        log.log_handshake_secrets(&ch.random, &secrets);
     }
-
+    let client = Box::new(secrets.client);
+    let keys = Box::new(FlightKeys {
+        schedule,
+        server: secrets.server,
+    });
+    let config = &cx.side.config;
     cx.records.set_write(keys.server.crypter());
     let inbound_limit = config.common.record_size_limit;
     let inbound_limit = inbound_limit.filter(|_| cx.records.record_size_limits().0.is_some());
@@ -824,7 +823,7 @@ impl Signing {
         let Self {
             mut transcript,
             random,
-            mut keys,
+            keys,
             client: handshake,
             demand,
         } = self;
@@ -835,19 +834,13 @@ impl Signing {
         send(cx.records, &mut transcript, &finished)?;
         // The whole flight must be queued before it counts as sent.
 
-        keys.schedule.enter_master();
-        let th = transcript.current_hash();
-        let read = Box::new(keys.schedule.client_application_traffic_secret(&th));
-        let write = Box::new(keys.schedule.server_application_traffic_secret(&th));
-        let exporter = Box::new(keys.schedule.exporter_master_secret(&th));
+        let secrets = keys.schedule.application(&transcript.current_hash());
         if let Some(log) = cx.side.config.common.key_log.as_ref() {
-            log.log_application_secrets(
-                &random,
-                read.as_slice(),
-                write.as_slice(),
-                exporter.as_slice(),
-            );
+            log.log_application_secrets(&random, &secrets);
         }
+        let exporter = Box::new(secrets.exporter);
+        let read = Box::new(secrets.client);
+        let write = Box::new(secrets.server);
         cx.records.set_write(write.crypter());
         #[cfg(test)]
         {

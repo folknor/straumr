@@ -380,33 +380,68 @@ impl TrafficSecret {
     }
 }
 
-/// The TLS 1.3 key schedule, carried through the handshake.
-///
-/// Built at the `ServerHello` boundary (when the suite is known); each method
-/// advances the secret chain or derives a leaf secret.
-pub(crate) struct KeySchedule {
-    aead: AeadAlgorithm,
-    /// The current chaining secret (early → handshake → master).
-    secret: Secret,
+/// Only the handshake stage crosses the ServerHello boundary. Consuming
+/// it derives both application directions and the exporter exactly once.
+pub(crate) struct KeySchedule(Chain);
+
+pub(crate) struct HandshakeSecrets {
+    pub(crate) client: TrafficSecret,
+    pub(crate) server: TrafficSecret,
+}
+
+pub(crate) struct ApplicationSecrets {
+    pub(crate) client: TrafficSecret,
+    pub(crate) server: TrafficSecret,
+    pub(crate) exporter: Secret,
 }
 
 impl KeySchedule {
+    pub(crate) fn handshake(
+        suite: SupportedCipherSuite,
+        shared: &[u8],
+        transcript: &Secret,
+    ) -> (Self, HandshakeSecrets) {
+        let mut chain = Chain::new(suite);
+        chain.enter_handshake(shared);
+        let secrets = HandshakeSecrets {
+            client: chain.client_handshake_traffic_secret(transcript),
+            server: chain.server_handshake_traffic_secret(transcript),
+        };
+        (Self(chain), secrets)
+    }
+
+    pub(crate) fn application(mut self, transcript: &Secret) -> ApplicationSecrets {
+        self.0.enter_master();
+        ApplicationSecrets {
+            client: self.0.client_application_traffic_secret(transcript),
+            server: self.0.server_application_traffic_secret(transcript),
+            exporter: self.0.exporter_master_secret(transcript),
+        }
+    }
+}
+
+struct Chain {
+    aead: AeadAlgorithm,
+    secret: Secret,
+}
+
+impl Chain {
     /// Starts the schedule of a suite at the Early Secret.
-    pub(crate) fn new(suite: SupportedCipherSuite) -> Self {
+    fn new(suite: SupportedCipherSuite) -> Self {
         let suite = suite.params();
-        KeySchedule {
+        Self {
             aead: suite.aead,
             secret: suite.hash.early_secret(),
         }
     }
 
     /// Advances Early → Handshake Secret with the (EC)DHE shared secret.
-    pub(crate) fn enter_handshake(&mut self, ecdhe: &[u8]) {
+    fn enter_handshake(&mut self, ecdhe: &[u8]) {
         self.secret = self.salt_for_next().extract(ecdhe);
     }
 
     /// Advances Handshake → Master Secret (extract with a zero IKM).
-    pub(crate) fn enter_master(&mut self) {
+    fn enter_master(&mut self) {
         self.secret = self.salt_for_next().extract_nothing();
     }
 
@@ -425,28 +460,28 @@ impl KeySchedule {
     }
 
     /// `client_handshake_traffic_secret` from `Hash(CH..SH)`.
-    pub(crate) fn client_handshake_traffic_secret(&self, transcript: &Secret) -> TrafficSecret {
+    fn client_handshake_traffic_secret(&self, transcript: &Secret) -> TrafficSecret {
         self.traffic(Label::CLIENT_HANDSHAKE, transcript)
     }
 
     /// `server_handshake_traffic_secret` from `Hash(CH..SH)`.
-    pub(crate) fn server_handshake_traffic_secret(&self, transcript: &Secret) -> TrafficSecret {
+    fn server_handshake_traffic_secret(&self, transcript: &Secret) -> TrafficSecret {
         self.traffic(Label::SERVER_HANDSHAKE, transcript)
     }
 
     /// `client_application_traffic_secret_0` from `Hash(CH..server Finished)`.
-    pub(crate) fn client_application_traffic_secret(&self, transcript: &Secret) -> TrafficSecret {
+    fn client_application_traffic_secret(&self, transcript: &Secret) -> TrafficSecret {
         self.traffic(Label::CLIENT_APPLICATION, transcript)
     }
 
     /// `server_application_traffic_secret_0` from `Hash(CH..server Finished)`.
-    pub(crate) fn server_application_traffic_secret(&self, transcript: &Secret) -> TrafficSecret {
+    fn server_application_traffic_secret(&self, transcript: &Secret) -> TrafficSecret {
         self.traffic(Label::SERVER_APPLICATION, transcript)
     }
 
     /// `exporter_master_secret` from `Hash(CH..server Finished)` - the seed
     /// for the application-layer [`tls_exporter`] (RFC 8446 §7.5).
-    pub(crate) fn exporter_master_secret(&self, transcript: &Secret) -> Secret {
+    fn exporter_master_secret(&self, transcript: &Secret) -> Secret {
         self.secret.derive(Label::EXPORTER_MASTER, Some(transcript))
     }
 }
@@ -523,7 +558,7 @@ mod tests {
             "860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8",
         ));
 
-        let mut ks = KeySchedule::new(SupportedCipherSuite::Aes128GcmSha256);
+        let mut ks = Chain::new(SupportedCipherSuite::Aes128GcmSha256);
 
         // Early Secret.
         assert_eq!(

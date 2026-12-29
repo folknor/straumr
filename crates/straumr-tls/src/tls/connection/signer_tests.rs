@@ -430,7 +430,7 @@ impl Drop for Brittle {
 }
 
 impl crate::tls::KeyLog for Brittle {
-    fn log(&self, _: &str, _: &[u8; 32], _: &[u8]) {}
+    fn log(&self, _: crate::tls::KeyLogRecord<'_>) {}
 }
 
 /// The other way round: no operation is left in a connection whose engine panics as it goes.

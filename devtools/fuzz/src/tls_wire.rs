@@ -56,7 +56,9 @@ thread_local! {
 }
 
 impl KeyLog for Secrets {
-    fn log(&self, label: &str, _client_random: &[u8; 32], secret: &[u8]) {
+    fn log(&self, record: straumr_tls::tls::KeyLogRecord<'_>) {
+        let label = record.label();
+        let secret = record.secret();
         LOG.with_borrow_mut(|log| log.push((label.to_owned(), secret.to_vec())));
     }
 }

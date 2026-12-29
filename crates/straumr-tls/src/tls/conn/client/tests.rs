@@ -59,7 +59,7 @@ impl ClientConnection {
             random: offered.random,
             extensions: offered.extensions,
             server: Box::new(ServerKeys {
-                schedule: KeySchedule::new(suite.id),
+                schedule: KeySchedule::handshake(suite.id, &[0; 32], &Secret::from([0; 32])).0,
                 secret: TrafficSecret::aes128([0x55; 32]),
             }),
             client: Box::new(TrafficSecret::aes128(CLIENT_HANDSHAKE)),

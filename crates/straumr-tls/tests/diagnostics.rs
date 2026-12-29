@@ -165,7 +165,7 @@ fn a_draw_that_fails_is_told_by_the_connection_that_it_is_for() {
 fn a_configuration_with_a_key_log_is_told_as_it_is_built() {
     struct Sink;
     impl KeyLog for Sink {
-        fn log(&self, _: &str, _: &[u8; 32], _: &[u8]) {}
+        fn log(&self, _: straumr_tls::tls::KeyLogRecord<'_>) {}
     }
     // Asking is not building.
     let ((), told) = observed(|| {

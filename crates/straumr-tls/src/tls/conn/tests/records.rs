@@ -787,7 +787,9 @@ fn tls12_client_drops_application_data_received_before_finished() {
     // record layer itself.
     struct Capture(Mutex<Option<[u8; 48]>>);
     impl KeyLog for Capture {
-        fn log(&self, label: &str, _client_random: &[u8; 32], secret: &[u8]) {
+        fn log(&self, record: crate::tls::KeyLogRecord<'_>) {
+            let label = record.label();
+            let secret = record.secret();
             if label == "CLIENT_RANDOM" {
                 let mut m = [0u8; 48];
                 m.copy_from_slice(secret);
