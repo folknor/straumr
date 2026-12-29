@@ -52,14 +52,6 @@ Give `Auth` transitions ownership of the state they consume. `Plan::Start` requi
 
 # Connecting through a proxy
 
-## PXY-063 - The connector decides, schedules and dials in one place
-
-*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-`connector.rs` owns shared configuration, preflight, budgets, route preparation, local SOCKS resolution and address retries, proxy TLS setup and dialing. `Search` both schedules futures and applies precedence, health changes and reporting. Move the resolver-order boundary, turn allocation, winner selection and final failure selection into a synchronous policy object consuming typed observations. Let Search own polling, alarms, cancellation and delivery of effects. Keep the existing pure verdict functions as inputs. Move local SOCKS address iteration and refusal retention beside SOCKS target preparation. A route worker should ask for the next destination and whether a new permit is needed without knowing the numeric families or reply list.
-
-Keep `job.rs` responsible for exclusive polling, wakeup, runtime entry and panic transfer. It currently imports a concrete login Turn while `logins.rs` defines the helper interface. A small capability for waking waiters and comparing the active grant would let the job depend only on that contract. Preserve the existing tests for a wake during polling, cancellation while out, and the original caller receiving a panic in `tests/parked.rs`. Keep `answer.rs` separate from attempt timeouts. It deliberately accepts an already available answer even when late.
-
 ## PXY-065 - Errors know neither their stage nor their domain
 
 *Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*

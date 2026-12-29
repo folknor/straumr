@@ -1049,3 +1049,5 @@ fn unpolled_callers_hold_their_ticket_until_drop() {
     let _last = owner.enter().unwrap();
     assert!(owner.enter().is_err());
 }
+
+pub(crate) mod grant;

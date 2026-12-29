@@ -32,6 +32,8 @@ use std::{
 use straumr_diagnostics::{Event, ProxyRoute, report};
 use straumr_time::{Alarm, Deadline};
 
+mod policy;
+use policy::{Allocation, Policy};
 enum Turn {
     /// `beyond` is the time that is left to the attempt after its turn.
     Within { alarm: Alarm, beyond: Duration },
@@ -156,17 +158,9 @@ pub(super) struct Search<'a> {
     plan: &'a Plan,
     reader: Reader,
     routes: &'a [Route],
-    /// Indexes of those that have not begun, in the order in which they will.
-    waiting: Vec<Position>,
+    policy: Policy,
     choices: Vec<super::Choice>,
-    /// In the order in which they began.
     running: Vec<Running>,
-    begun: usize,
-    /// Each with its [`Running::order`].
-    tried: Vec<(Start, FailedRoute)>,
-    /// Of those, the one whose failure is the verdict: the last that failed for good, other
-    /// than by a timeout after another. None behind it in the resolver's order is left.
-    decided: Option<Start>,
     unanswered: Vec<(&'a Proxy, ProxyRoute, Duration)>,
 }
 
@@ -186,12 +180,9 @@ impl<'a> Search<'a> {
             plan,
             reader,
             routes,
-            waiting: order.into_iter().map(Position).collect(),
+            policy: Policy::new(order),
             choices,
             running: Vec::new(),
-            begun: 0,
-            tried: Vec::new(),
-            decided: None,
             unanswered: Vec::new(),
         }
     }
@@ -199,8 +190,8 @@ impl<'a> Search<'a> {
     pub async fn run(mut self) -> Connected<Opened> {
         loop {
             let may_begin = self.running.iter().all(|r| matches!(r.turn, Turn::Over(_)));
-            if may_begin && !self.waiting.is_empty() && !self.begin() && self.running.is_empty() {
-                if self.decided.is_some() {
+            if may_begin && self.policy.pending() && !self.begin() && self.running.is_empty() {
+                if self.policy.decided.is_some() {
                     break;
                 }
                 // Without time a route is not tried, so it has not failed either.
@@ -208,7 +199,7 @@ impl<'a> Search<'a> {
                 return Err(selection_failure(
                     Some(self.means.context.connection()),
                     error,
-                    Some(self.failures()),
+                    Some(self.policy.failures()),
                 ));
             }
             if self.running.is_empty() {
@@ -231,23 +222,13 @@ impl<'a> Search<'a> {
                 None => {}
             }
         }
-        if self.tried.is_empty() {
-            let error = Error::Internal(crate::Invariant::EmptyPlan);
-            return Err(selection_failure(
+        Err(self.policy.final_failure().unwrap_or_else(|| {
+            selection_failure(
                 Some(self.means.context.connection()),
-                error,
+                Error::Internal(crate::Invariant::EmptyPlan),
                 None,
-            ));
-        }
-        self.tried.sort_by_key(|(order, _)| *order);
-        let decided = self.decided;
-        let decided = self
-            .tried
-            .iter()
-            .position(|(order, _)| Some(*order) == decided);
-        let (_, failed) = self.tried.remove(decided.unwrap_or(self.tried.len() - 1));
-        let others = Arc::new(self.failures());
-        Err(ConnectError::new(failed.error, Some(failed.route), others))
+            )
+        }))
     }
 
     fn place(&self, index: Position) -> ProxyRoute {
@@ -258,27 +239,19 @@ impl<'a> Search<'a> {
         straumr_time::now(self.plan.end.clock().as_ref())
     }
 
-    fn failures(&mut self) -> Vec<FailedRoute> {
-        self.tried.sort_by_key(|(order, _)| *order);
-        self.tried.drain(..).map(|(_, failed)| failed).collect()
-    }
-
     /// The next route, unless it is too late for it. Those that run end by themselves then.
     fn begin(&mut self) -> bool {
         let begun = self.now();
-        // After a verdict no more than a part of the time, so that there is some left
-        // to return it in.
-        let plan = match self.decided {
-            Some(_) => self.plan.share(begun, self.routes.len()),
-            None => self.plan.whole(),
-        };
-        let end = plan.end.end();
-        if end.passed(begun) {
+        let Some(Allocation {
+            plan,
+            index,
+            order,
+            share,
+        }) = self.policy.allocate(self.plan, begun)
+        else {
             return false;
-        }
-        let count = self.waiting.len();
-        let turn = if count > 1 && self.decided.is_none() {
-            let turn = Share::at(end, begun, count);
+        };
+        let turn = if let Some(turn) = share {
             let mut alarm = plan.end.alarm();
             alarm.set(turn.end);
             Turn::Within {
@@ -288,7 +261,6 @@ impl<'a> Search<'a> {
         } else {
             Turn::Keeps
         };
-        let index = self.waiting.remove(0);
         let mode = plan.mode;
         let attempt = Arc::new(Attempt::new(plan));
         let current = Arc::clone(&attempt);
@@ -328,7 +300,7 @@ impl<'a> Search<'a> {
             }
         };
         self.running.push(Running {
-            order: Start(self.begun),
+            order,
             index,
             begun,
             attempt,
@@ -336,7 +308,6 @@ impl<'a> Search<'a> {
             work,
             turn,
         });
-        self.begun += 1;
         true
     }
 
@@ -344,6 +315,7 @@ impl<'a> Search<'a> {
     fn opened(&mut self, i: usize, reached: Reached) -> Opened {
         let now = self.now();
         let winner = self.running.remove(i);
+        self.policy.won(winner.order);
         let index = winner.index;
         let place = self.place(index);
         let over = self.take_over(now, |_| true);
@@ -367,17 +339,17 @@ impl<'a> Search<'a> {
                 });
             }
         }
-        if !self.tried.is_empty() {
+        if self.policy.failed_count() != 0 {
             report!(Event::ProxyFailedOver {
                 route: place,
-                failed: self.tried.len(),
+                failed: self.policy.failed_count(),
             });
         }
         let way = Way {
             route: route.into(),
             #[cfg(feature = "http-connector")]
             place,
-            others: Arc::new(self.failures()),
+            others: Arc::new(self.policy.failures()),
         };
         match reached {
             Reached::Target(inner) => Opened::Target(Tunnel {
@@ -394,11 +366,7 @@ impl<'a> Search<'a> {
         let standing = running.standing(phase, waited.duration());
         // It never came to anything of this route.
         if matches!(error, Error::Timeout { step, .. } if step == ConnectStep::Routes) {
-            if self.decided.is_some() {
-                self.waiting.clear();
-            } else {
-                self.waiting.insert(0, running.index);
-            }
+            self.policy.unstarted(running.index);
             return;
         }
         let (order, index) = (running.order, running.index);
@@ -414,17 +382,13 @@ impl<'a> Search<'a> {
         };
         let unanswered = running.hold_against(standing.evidence(&error), &error);
         let error = running.reported(error);
-        // That the part of the time is over which there is after a verdict is worth less than
-        // the verdict.
-        let is_worth_more = self.decided.is_none() || !matches!(error, Error::Timeout { .. });
+        if last {
+            self.policy.stop_at(index, order, &error);
+        }
         self.tell(&running, error, unanswered);
         if !last {
             return;
         }
-        if is_worth_more {
-            self.decided = Some(order);
-        }
-        self.waiting.retain(|other| *other < index);
         self.give_up(over);
         for running in std::mem::take(&mut self.running) {
             if running.index < index {
@@ -519,7 +483,7 @@ impl<'a> Search<'a> {
         }
         self.forgive(running);
         let route = (&self.routes[running.index.0]).into();
-        self.tried
-            .push((running.order, FailedRoute { route, error }));
+        self.policy
+            .record(running.order, FailedRoute { route, error });
     }
 }

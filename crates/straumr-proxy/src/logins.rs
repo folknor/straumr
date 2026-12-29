@@ -77,28 +77,11 @@ impl Acquisition<'_> {
     }
 }
 
-/// A turn, for the attempt that has it and for those who wait for it.
-#[derive(Clone)]
-pub(crate) struct Turn {
-    entry: Arc<Entry>,
-    number: u64,
-}
-impl Turn {
-    /// The attempt can go on, and any of those who wait for the turn may see to that.
-    pub fn call(&self) {
-        self.entry.login.call();
+use crate::work::grant::{Helped, Notify, Turn};
+impl Notify for Entry {
+    fn call(&self) {
+        self.login.call();
     }
-    pub fn is(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.entry, &other.entry) && self.number == other.number
-    }
-}
-/// An attempt that goes on also while its own caller is not polled, as long as somebody waits
-/// for its turn.
-pub(crate) trait Helped: Send + Sync {
-    /// It has this turn now, or none any more. Told by the poll of the attempt itself.
-    fn serve(&self, turn: Option<Turn>);
-    /// Polls it once if it can go on and still has this turn. Whether it did.
-    fn help(&self, turn: &Turn) -> bool;
 }
 
 struct Entry {
@@ -271,7 +254,7 @@ impl Logins {
                     Admission::Held(holder) => {
                         if let Some(attempt) = holder.attempt.as_ref().and_then(Weak::upgrade) {
                             attempt.serve(Some(Turn {
-                                entry: Arc::clone(&entry),
+                                board: entry.clone(),
                                 number: holder.turn,
                             }));
                         }
@@ -357,7 +340,10 @@ impl Logins {
                     Continue(Waits::Until(end)) => pause.set(end),
                     Continue(Waits::For(number, attempt)) => {
                         let entry = Arc::clone(entry);
-                        let turn = Turn { entry, number };
+                        let turn = Turn {
+                            board: entry,
+                            number,
+                        };
                         // Once in each poll: if it can go on after that, this one was woken.
                         if std::mem::replace(&mut helped, true)
                             || !attempt.is_some_and(|attempt| attempt.help(&turn))

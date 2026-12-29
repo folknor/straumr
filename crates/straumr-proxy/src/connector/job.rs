@@ -7,7 +7,7 @@
 //! its own caller's all the same.
 use crate::{
     locks::JobLock,
-    logins::{Helped, Turn},
+    work::grant::{Helped, Turn},
 };
 use std::{
     any::Any,
