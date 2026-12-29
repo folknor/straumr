@@ -985,17 +985,17 @@ mod tests {
             connector: Arc::new(Direct(policy)),
             ..Config::default()
         };
-        let error = BlockingClient::try_new(config).err().unwrap();
-        assert_eq!(error.kind(), ErrorKind::TlsSetup);
-    }
-
-    /// The factory fails with what looks like the origin's certificate, from
         assert_eq!(config.validate().unwrap_err().kind(), ErrorKind::TlsSetup);
         #[cfg(feature = "tokio")]
         assert_eq!(
             Client::try_tokio(config.clone()).err().unwrap().kind(),
             ErrorKind::TlsSetup
         );
+        let error = BlockingClient::try_new(config).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::TlsSetup);
+    }
+
+    /// The factory fails with what looks like the origin's certificate, from
     /// a connection of its own.
     #[test]
     fn a_policy_that_cannot_be_used_reaches_nobody() {
