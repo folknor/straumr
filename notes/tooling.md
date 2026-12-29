@@ -39,10 +39,6 @@ The idle observations now enforce the script ranges even on direct invocation. H
 
 The final report has a bounded counted frame and typed Lua decoding, and old revisions still have a legacy reader. Report::put still infers most field kinds from Display text. Replace this inference with declarations of names, units, kinds, build modes and per-operation denominators, and enforce them in the Lua decoder. Workload-specific checks remain independent.
 
-## KIT-015 - Errors of the instruments lose their causes
-
-In http_client/cancel.rs, Caller::complete renders agent.send errors with to_string(). straumr_http::Error has a separate source that Display omits. Decide what is safe to show from that chain for requests to a supplied URL and retain the operation when rendering. Keep the deliberate cancellation outcomes separate.
-
 ## KIT-023 - Commands, reports, measurement and fixtures of the benches are one program
 
 The command reader, measurement library, procfs counters, shared manifest, fixture author and measured binary now have separate modules or executables. Move host discovery to a leaf without diagnostics and preserve check_observer. The benchmark still aliases the unobserved test support dependency. Pass the TLS root fixture into machine.rs or move that helper into test TLS so generic support no longer reaches into a sibling's testdata.

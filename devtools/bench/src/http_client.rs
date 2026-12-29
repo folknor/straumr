@@ -255,7 +255,7 @@ impl Agent {
             Driver::Blocking => BlockingClient::try_new(config).map(Self::Blocking),
             Driver::Tokio | Driver::TokioCurrent => Client::try_tokio(config).map(Self::Tokio),
         };
-        client.map_err(|e| format!("client: {e}"))
+        client.map_err(|e| format!("client: {}", straumr_proxy::WithCauses(&e)))
     }
 
     async fn send(&self, request: Request) -> straumr_http::Result<Answer> {
@@ -307,7 +307,10 @@ impl Answer {
     async fn finish(&mut self, content: &content::Content, buf: &mut [u8]) -> Result<u64, Failure> {
         let mut at = 0;
         loop {
-            let n = self.read(buf).await.map_err(|e| format!("body: {e}"))?;
+            let n = self
+                .read(buf)
+                .await
+                .map_err(|e| format!("body: {}", straumr_proxy::WithCauses(&e)))?;
             if n == 0 {
                 break;
             }

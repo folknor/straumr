@@ -72,8 +72,18 @@ struct Found {
 impl Caller {
     /// A whole exchange, on the kind of request that the peer always answers.
     async fn complete(&self, buf: &mut [u8]) -> Outcome {
-        let request = Request::new(Method::POST, &self.url).map_err(|e| e.to_string())?;
-        let mut answer = self.agent.send(request).await.map_err(|e| e.to_string())?;
+        let request = Request::new(Method::POST, &self.url).map_err(|e| {
+            format!(
+                "building the completion request: {}",
+                straumr_proxy::WithCauses(&e)
+            )
+        })?;
+        let mut answer = self.agent.send(request).await.map_err(|e| {
+            format!(
+                "sending the completion request: {}",
+                straumr_proxy::WithCauses(&e)
+            )
+        })?;
         answer.check(self.wire)?;
         answer.finish(&self.content, buf).await?;
         Ok(())
