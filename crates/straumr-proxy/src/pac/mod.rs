@@ -224,6 +224,8 @@ pub(crate) fn inline_fits(text: &str) -> bool {
 /// A place to get a script from.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Source {
+    #[cfg(target_os = "macos")]
+    Apple(String),
     Detect,
     Location(String),
     Text(String),
@@ -233,6 +235,8 @@ pub(crate) enum Source {
 impl std::fmt::Debug for Source {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            #[cfg(target_os = "macos")]
+            Self::Apple(_) => "Apple(..)",
             Self::Detect => "Detect",
             Self::Location(_) => "Location(..)",
             Self::Text(_) => "Text(..)",
@@ -245,6 +249,8 @@ impl Source {
         match self {
             Self::Text(_) => ScriptKind::Text,
             Self::Location(_) => ScriptKind::Location,
+            #[cfg(target_os = "macos")]
+            Self::Apple(_) => ScriptKind::Detect,
             Self::Detect => ScriptKind::Detect,
         }
     }
@@ -262,6 +268,8 @@ impl Source {
         let discovery = match self {
             Self::Location(_) => crate::PacDiscovery::Named,
             Self::Text(_) => crate::PacDiscovery::Inline,
+            #[cfg(target_os = "macos")]
+            Self::Apple(_) => crate::PacDiscovery::Wpad(None),
             Self::Detect => crate::PacDiscovery::Wpad(candidate),
         };
         Error::PacLookup {

@@ -685,11 +685,25 @@ impl Inner {
     /// The routes of the script of this network, or `None` if it has none.
     async fn detected(
         &self,
+        settings: &SystemSettings,
         target: &Target,
         runner: &Runner,
         time: &mut Allowance,
     ) -> Result<Option<Vec<Route>>> {
-        match self.ask(&Source::Detect, target, runner, time).await? {
+        #[cfg(target_os = "macos")]
+        let source = match &settings.apple_discovery {
+            None => Source::Detect,
+            Some(Ok(url)) => Source::Apple(url.clone()),
+            Some(Err(())) => {
+                return Err(Source::Detect.native_failure(crate::NativePacFailure::ScriptLocation));
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let source = {
+            let _ = settings;
+            Source::Detect
+        };
+        match self.ask(&source, target, runner, time).await? {
             Pac::Routes(routes) => Ok(Some(routes)),
             Pac::Unreachable(_) => Ok(None),
             #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
@@ -707,7 +721,7 @@ impl Inner {
         if s.auto_detect {
             // Without an engine there is no discovery, which is the same as
             // finding nothing.
-            match self.detected(target, runner, time).await {
+            match self.detected(&s, target, runner, time).await {
                 Ok(Some(routes)) => return Ok(routes),
                 Err(Error::MissingEngine) => {
                     straumr_diagnostics::report!(

@@ -67,12 +67,6 @@ Replace `Table.explicit`, `Table.invalid` and the parallel `ProxySlot::Unreadabl
 
 **Desktop and root selection degrades silently.** `DesktopEnvironment::from_snapshot` treats non-UTF-8 desktop as unnamed, any named non-KDE desktop as GNOME-compatible, and drops relative XDG roots. A nonempty all-relative XDG_CONFIG_DIRS yields no shared roots, unlike empty which selects /etc/xdg. Missing absolute HOME and XDG_CONFIG_HOME means no user file. Missing files are skipped, permission failures stop the read, but `KdeSettings` loses which root failed. Represent the chosen search plan and report ignored roots and read failures by root kind and ordinal without home paths. Extend the directory table in `system/posix/tests.rs` with all-relative, mixed and invalid desktop cases and failures at each position, retaining lock short-circuiting.
 
-## PXY-025 - The script of a Mac is worked out twice, from two readings
-
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-`system/macos.rs::settings` and `system/native_pac.rs::discovered` interpret both auto flags and URL presence. The former deliberately suppresses a URL under detection, the latter recovers it or chooses the well-known location. `cfnetwork::execute` reads the store again to do so. The branches complement one another for a stable store, but the settings cached and compared by News omit the detected URL, and evaluation can see a different generation. A change of that URL alone can change routing without Changed. Decode one typed Apple script selection per snapshot. Distinguish detection requested independently by the application from detection tied to an Apple snapshot. If fresh discovery per call is required, model it and report changes separately from settings refresh.
-
 # Scripts and search
 
 ## PXY-031 - Where a candidate of the search is from is an index

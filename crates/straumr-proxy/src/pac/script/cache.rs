@@ -286,6 +286,8 @@ fn load_source(
     tls: &TlsPolicy,
 ) -> Judged {
     let loaded = match source {
+        #[cfg(target_os = "macos")]
+        Source::Apple(_) => unreachable!("native discovery"),
         Source::Text(text) => load_text(text, budget, runtime),
         #[cfg(any(test, not(any(windows, target_os = "macos"))))]
         Source::Location(url) => fetch::load_named(url, budget, runtime, tls),

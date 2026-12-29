@@ -449,7 +449,7 @@ fn execute(source: &Source, target: &Target, budget: &straumr_http::Cutoff) -> R
         };
         let (execute, script) = match &script_source {
             Source::Detect => location(&native_pac::discovered(&settings()?)?)?,
-            Source::Location(script) => location(script)?,
+            Source::Apple(script) | Source::Location(script) => location(script)?,
             Source::Text(script) => (
                 CFNetworkExecuteProxyAutoConfigurationScript as Execute,
                 string(script).ok_or(failed(NativePacFailure::NoCfNetworkAnswer))?,

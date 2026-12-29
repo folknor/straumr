@@ -119,13 +119,15 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
         };
         // System Configuration drops the text of a script that has a location.
         s.pac = match values.text("ProxyAutoConfigURLString") {
-            // While discovery is on configd publishes the script it found as if
-            // it were configured, and it turns discovery off when one is
-            // configured. So this location is discovery's, whose evaluation
-            // reads it afresh. Taken for a configured one it would fail every
-            // connection of a network without a script under
-            // `PacFailure::Error`, and outlive the network.
-            Some(_) if s.auto_detect => None,
+            // configd publishes a detected URL under the configured key.
+            // Bind it to this read, including any decode failure.
+            Some(url) if s.auto_detect => {
+                s.apple_discovery = Some(url.ok_or(()).map(|url| {
+                    PacSource::location_url(url)
+                        .unwrap_or_else(|| super::native_pac::WELL_KNOWN.into())
+                }));
+                None
+            }
             Some(url) => Some(
                 url.and_then(PacSource::location)
                     .unwrap_or(PacSource::Unreadable),
@@ -140,6 +142,9 @@ pub(super) fn settings(values: &Settings) -> Option<SystemSettings> {
                 None => (!s.auto_detect).then_some(PacSource::Unreadable),
             },
         };
+    }
+    if s.auto_detect && s.apple_discovery.is_none() {
+        s.apple_discovery = Some(Ok(super::native_pac::WELL_KNOWN.into()));
     }
     let exceptions = match values.0.get("ExceptionsList") {
         Some(Value::List(list)) => list.as_slice(),
@@ -207,6 +212,22 @@ pub(super) mod tests {
         );
         let s = settings(&of([("ExceptionsList", Value::Other)])).unwrap();
         assert_eq!(s.bypass.skipped().len(), 1);
+    }
+
+    #[test]
+    fn discovered_url_changes_the_snapshot_without_becoming_configured() {
+        let read = |url: &str| {
+            settings(&of([
+                ("ProxyAutoConfigEnable", Number(1)),
+                ("ProxyAutoDiscoveryEnable", Number(1)),
+                ("ProxyAutoConfigURLString", text(url)),
+            ]))
+            .unwrap()
+        };
+        let first = read("http://a.test/p");
+        assert_ne!(first, read("http://b.test/p"));
+        assert!(first.auto_detect && first.pac.is_none());
+        assert_eq!(first.apple_discovery, Some(Ok("http://a.test/p".into())));
     }
 
     #[test]

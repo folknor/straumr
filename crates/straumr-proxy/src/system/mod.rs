@@ -102,6 +102,10 @@ pub struct SystemSettings {
     pub origin: Origin,
     /// Look for a PAC script with WPAD.
     pub auto_detect: bool,
+    /// A discovery decision tied to this store generation. An application
+    /// enabling discovery on its own has no such snapshot.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) apple_discovery: Option<std::result::Result<String, ()>>,
     pub pac: Option<PacSource>,
     pub proxies: ManualProxies,
     /// Applies to the proxies above, never to the answer of a PAC script.
@@ -122,6 +126,8 @@ impl SystemSettings {
         Self {
             origin,
             auto_detect: false,
+            #[cfg(any(target_os = "macos", test))]
+            apple_discovery: None,
             pac: None,
             proxies: ManualProxies::default(),
             bypass: Bypass::default(),

@@ -196,6 +196,8 @@ impl Resolver {
                 match source {
                     Source::Location(url) => location(url, &mut issues),
                     Source::Text(text) => inline(text, &mut issues),
+                    #[cfg(target_os = "macos")]
+                    Source::Apple(_) => {}
                     Source::Detect => {}
                 }
                 if scripts.missing {

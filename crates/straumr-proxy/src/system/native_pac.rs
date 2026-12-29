@@ -7,7 +7,7 @@ use crate::{
 };
 
 /// The script of the network when DHCP names none, as configd has it.
-const WELL_KNOWN: &str = "http://wpad/wpad.dat";
+pub(super) const WELL_KNOWN: &str = "http://wpad/wpad.dat";
 
 /// The script that automatic discovery stands for. While discovery is on and
 /// no script is configured, configd publishes the one it found as if it were
@@ -16,20 +16,10 @@ const WELL_KNOWN: &str = "http://wpad/wpad.dat";
 /// application can ask for discovery on a machine that has it off: then a
 /// configured script is not an answer.
 pub(super) fn discovered(settings: &Settings) -> Result<String> {
-    let on = settings.on("ProxyAutoDiscoveryEnable") && settings.on("ProxyAutoConfigEnable");
-    match settings.text("ProxyAutoConfigURLString") {
-        Some(location) if on => {
-            let location =
-                location.ok_or(Source::Detect.native_failure(NativePacFailure::ScriptLocation))?;
-            let location = location.trim();
-            Ok(if location.is_empty() {
-                WELL_KNOWN.into()
-            } else {
-                location.into()
-            })
-        }
-        _ => Ok(WELL_KNOWN.into()),
-    }
+    let choice = super::macos::settings(settings).and_then(|s| s.apple_discovery);
+    choice
+        .unwrap_or_else(|| Ok(WELL_KNOWN.into()))
+        .map_err(|()| Source::Detect.native_failure(NativePacFailure::ScriptLocation))
 }
 
 /// How one evaluation ended.
