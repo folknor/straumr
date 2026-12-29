@@ -1078,3 +1078,28 @@ fn web_contract_reply_reader_keeps_the_first_terminal_outcome() {
         }
     }
 }
+
+#[test]
+fn filtered_upload_error_is_bounded_before_commit() {
+    let input = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nZ\r\n";
+    for extra in [0, 1] {
+        let mut app = App::default();
+        app.route(Method::POST, "/", BodyLimit(9), move |req| async move {
+            assert!(req.body.collect(BodyLimit(9)).await.is_err());
+            let answer = Response::new(FinalStatus::new(422).unwrap()).body(vec![1; 1024 * 1024]);
+            let tail = move |out: &mut Vec<u8>| {
+                out.resize(out.len() + extra, 2);
+                Ok(())
+            };
+            Reply::from(answer).filter_body(filter(same, tail, unknown).0)
+        });
+        let output = block_on(app.exchange(input, Config::default())).unwrap();
+        if extra == 0 {
+            assert!(output.starts_with(b"HTTP/1.1 422 "));
+            assert!(output.ends_with(&vec![1; 1024 * 1024]));
+        } else {
+            assert!(output.starts_with(b"HTTP/1.1 400 "));
+            assert!(output.ends_with(b"\r\n\r\n"));
+        }
+    }
+}

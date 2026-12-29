@@ -139,12 +139,6 @@ Give the answer an origin such as application, handler failure, capacity refusal
 
 `Reply::settled` returns `Result<Reply, Task<Reply>>` where the error arm means work is pending. Use a ready-or-deferred settlement with one await operation. It should take a single observation pairing an upload with its failure. Today an arbitrary `Arc<UploadState>` and an unrelated `Option<BodyError>` type-check together. Keep the distinction between observing a layer return and calling `UploadState::answer` at the application boundary, particularly for duplex uploads.
 
-## SRV-050 - Filters can produce any amount
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Bounded reads do not bound filter output.** `filter.rs::BodyFilter` explicitly grants a raw growable Vec. `Chain::pass` checks declared lengths after production, and `drain` appends the contributions of every stage. `reply.rs::settle` collects the entire transformed buffered answer to a failed upload before sending it. Yielding there limits scheduling delay only. Supply a fallible bounded output sink, allow a stage to resume with more room, and put an independent ceiling on settlement with a fixed fallback on excess. Test expansion through several stages, finish-only output and the failed-upload path. A signature can bound framework-owned buffers. It cannot bound allocations inside application code.
-
 ## SRV-051 - Body preparation is opened in several places
 
 

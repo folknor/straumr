@@ -223,12 +223,14 @@ pub enum InvalidReply {
     MissingProducer,
     InvalidHandoff,
     SwitchingStream,
+    SettledErrorTooLarge,
 }
 impl std::fmt::Display for InvalidReply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::MissingProducer => "a stream or upgrade needs a producer or handoff",
             Self::InvalidHandoff => "a handoff needs a bodyless 101 or CONNECT success",
+            Self::SettledErrorTooLarge => "filtered upload error exceeds the settlement limit",
             Self::SwitchingStream => "a switching response cannot carry a stream",
         })
     }
@@ -1130,8 +1132,8 @@ impl Reply {
     /// One case runs the filters early. An application that answers a failed
     /// upload with a buffered error of its own has it filtered before
     /// [`App`](super::App) returns it, whatever becomes of the reply or of
-    /// the connection. If that
-    /// fails, the reply is the ordinary one for the upload, with the reason in
+    /// the connection. At most 1 MiB of filtered output is collected here.
+    /// If filtering fails or exceeds that limit, the reply is the ordinary one for the upload, with the reason in
     /// [`error`](Self::error), unless the handler has left one there.
     #[must_use]
     pub fn filter_body(mut self, filter: impl BodyFilter) -> Self {
@@ -1213,6 +1215,9 @@ impl Reply {
             let n = reader.read(&mut block).await?;
             if n == 0 {
                 break;
+            }
+            if n > crate::tuning::web::SETTLED_ERROR_BYTES - bytes.len() {
+                return Err(io::Error::other(InvalidReply::SettledErrorTooLarge));
             }
             bytes.extend_from_slice(&block[..n]);
             // It is always ready, and may be long.

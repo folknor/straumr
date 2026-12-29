@@ -133,6 +133,9 @@ pub(crate) const STUB_SILENCE: Duration = Duration::from_secs(10);
 
 #[cfg(feature = "web")]
 pub(crate) mod web {
+    /// Maximum filtered error body materialized before answering a failed upload.
+    pub(crate) const SETTLED_ERROR_BYTES: usize = 1024 * 1024;
+
     use super::Duration;
 
     // The defaults of `web::Config`.
