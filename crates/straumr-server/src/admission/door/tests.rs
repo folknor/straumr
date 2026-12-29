@@ -29,8 +29,10 @@ thread_local! {
 struct Nobody;
 impl Driver for Nobody {
     type Holder = ();
+    type Handle = ();
+    fn handle(_: &()) {}
     type Call = ();
-    fn wake((): &mut (), _: u64, why: Why) -> Option<()> {
+    fn wake((): &mut (), _: u64, why: Why, _: bool) -> Option<()> {
         WOKEN.with_borrow_mut(|woken| woken.push(why));
         None
     }

@@ -48,17 +48,15 @@ fn the_listener_never_calls_the_clock_under_the_registry_lock() {
     HANDLE.with(|handle| assert!(handle.set(stop.clone()).is_ok()));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let _seat = stop.0.enter((1, 0), Instant::now(), busy(socket)).unwrap();
+    let seat = stop.0.enter((1, 0), Instant::now(), busy(socket)).unwrap();
+    assert!(seat.claim());
     stop.shutdown();
     assert_eq!(stop.wait(Duration::ZERO), 1);
 }
 
 #[cfg(test)]
 fn busy(socket: TcpStream) -> Entry {
-    Entry {
-        reading_head: false,
-        ..Entry::new(&Endpoint::Tcp(Arc::new(socket), Security::Plain))
-    }
+    Entry::new(&Endpoint::Tcp(Arc::new(socket), Security::Plain))
 }
 /// As a server that listens nowhere has it.
 #[cfg(test)]
@@ -74,6 +72,7 @@ fn draining() -> (ShutdownHandle, straumr_test_support::Peer, Seat<Blocking>) {
     let socket = listener.accept().unwrap().0;
     let stop = ShutdownHandle::detached();
     let seat = stop.0.enter((1, 0), Instant::now(), busy(socket)).unwrap();
+    assert!(seat.claim());
     stop.shutdown();
     (stop, peer, seat)
 }
@@ -198,7 +197,7 @@ fn configuration_and_stop_have_a_single_order() {
     let before = ahead();
     stop.shutdown();
     let state = stop.lock();
-    assert_eq!(state.places.grace, admission.head_grace);
+    assert_eq!(state.grace(), admission.head_grace);
     assert_eq!(state.drain, admission.drain_timeout);
     assert!(matches!(state.stop, Stop::Draining(start) if start >= before));
 }
@@ -271,4 +270,36 @@ fn a_server_keeps_some_bells_while_it_serves() {
     drop(open);
     stop.keep_bell(bell());
     assert_eq!(kept(), 0);
+}
+
+#[test]
+fn graceful_wake_follows_head_idle_resume_and_claim() {
+    for step in 0..5 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let stop = ShutdownHandle::detached();
+        let seat = stop
+            .0
+            .enter((1, 0), Instant::now(), busy(listener.accept().unwrap().0))
+            .unwrap();
+        if step >= 1 {
+            assert!(seat.idle(Instant::now()));
+        }
+        if step >= 2 {
+            seat.resume();
+        }
+        if step >= 3 {
+            assert!(seat.claim());
+        }
+        if step == 4 {
+            assert!(seat.begin_head());
+        }
+        stop.shutdown();
+        assert_eq!(seat.reading(Entry::direct), (step != 3, step != 3));
+        assert_eq!(seat.update(|entry| entry.shut), step != 3);
+        stop.abort();
+        assert!(seat.update(|entry| entry.shut));
+        seat.close(|_| ());
+        assert_eq!(seat.reading(Entry::direct), (false, false));
+    }
 }

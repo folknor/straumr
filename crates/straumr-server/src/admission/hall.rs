@@ -41,11 +41,13 @@ pub(crate) enum Change {
 pub(crate) trait Driver {
     /// By what a connection is reached.
     type Holder;
+    type Handle;
+    fn handle(holder: &Self::Holder) -> Self::Handle;
     /// What is left to do for a connection once nothing is locked.
     type Call;
     /// Under the lock of the registry, so that the connection and whoever wakes it agree on what
     /// has been done to its socket. It runs no code of others.
-    fn wake(holder: &mut Self::Holder, id: u64, why: Why) -> Option<Self::Call>;
+    fn wake(holder: &mut Self::Holder, id: u64, why: Why, reading: bool) -> Option<Self::Call>;
     /// The calls that came of that, with nothing locked.
     fn call(&self, calls: Vec<Self::Call>);
     /// With nothing locked. If nobody waits right now, whoever does so next has to find it.
@@ -57,7 +59,7 @@ pub(crate) trait Driver {
 }
 
 pub(crate) struct Registry<W> {
-    pub places: Places<W>,
+    pub(super) places: Places<W>,
     /// What a stop leaves the connections, once the server serves.
     pub drain: Duration,
     pub stop: Stop,
@@ -115,6 +117,16 @@ impl<W> Registry<W> {
         }
     }
 
+    pub fn count(&self) -> usize {
+        self.places.len()
+    }
+    pub fn woken(&self, id: u64) -> bool {
+        self.stopped() || self.places.evicted(id)
+    }
+    #[cfg(test)]
+    pub fn grace(&self) -> Duration {
+        self.places.grace
+    }
     pub fn stopped(&self) -> bool {
         !matches!(self.stop, Stop::No)
     }
@@ -151,13 +163,15 @@ pub(crate) struct Hall<D: Driver> {
     /// here next.
     stop: StopSource,
     pub driver: D,
+    pub counts: Arc<Counts>,
 }
 
 impl<D: Driver> Hall<D> {
     /// How many connections there are is told to `counts`.
     pub fn new(driver: D, counts: Arc<Counts>) -> Self {
         Self {
-            state: RegistryLock::new(Registry::new(counts)),
+            state: RegistryLock::new(Registry::new(Arc::clone(&counts))),
+            counts,
             clock: OnceLock::new(),
             stop: StopSource::new(),
             driver,
@@ -253,7 +267,7 @@ impl<D: Driver> Hall<D> {
     fn tell(&self, mut state: RankedGuard<'_, Registry<D::Holder>>, why: Why) {
         self.stop.mark();
         let woken = state.places.holders_mut();
-        let calls = woken.filter_map(|(id, holder)| D::wake(holder, id, why));
+        let calls = woken.filter_map(|(id, reading, holder)| D::wake(holder, id, why, reading));
         let calls = calls.collect();
         drop(state);
         self.driver.ring(Change::Stopped);
@@ -288,12 +302,14 @@ impl<D: Driver> Hall<D> {
         now: Instant,
         holder: D::Holder,
     ) -> Option<Seat<D>> {
+        let handle = D::handle(&holder);
         let mut state = self.lock();
         if state.stopped() {
             return None;
         }
         state.places.admit(id, listener, now, holder);
         Some(Seat {
+            handle,
             hall: Arc::clone(self),
             id,
         })
@@ -313,11 +329,13 @@ impl<D: Driver> Hall<D> {
         }
         let (victims, next) = state.places.evict(demand, limit, now);
         let calls = victims.iter().filter_map(|victim| {
+            let reading = state.places.reading(victim.id);
             let holder = state.places.holder_mut(victim.id);
             D::wake(
                 holder.expect("chosen under this lock"),
                 victim.id,
                 Why::Evict,
+                reading,
             )
         });
         let calls = calls.collect();
@@ -387,6 +405,7 @@ impl<D: Driver> Hall<D> {
 
 /// The place of a connection, until this is dropped.
 pub(crate) struct Seat<D: Driver> {
+    pub handle: D::Handle,
     pub hall: Arc<Hall<D>>,
     pub id: u64,
 }
@@ -400,36 +419,58 @@ impl<D: Driver> Seat<D> {
         seat.expect("nobody knows of the hall yet")
     }
 }
-/// What the connection does, for every driver. `also` changes what the driver keeps of it, in the
-/// same step. False if the place is another's: the connection has to close.
+/// What the connection does, for every driver. False if the place is another's: the connection has to close.
 impl<D: Driver> Seat<D> {
-    /// It waits for a head from now on, or has work to do. After a stop it can do neither.
-    pub fn turn(&self, to_head: bool, also: impl FnOnce(&mut D::Holder)) -> bool {
-        // The application's clock can itself ask how many places are taken.
-        let now = to_head.then(|| self.hall.now());
-        self.enter(
-            |state| {
-                let stage = now.map_or(Stage::Busy, |now| state.places.head(now));
-                (!state.stopped()).then_some(stage)
-            },
-            also,
+    pub fn begin_head(&self) -> bool {
+        let now = self.hall.now();
+        self.enter(|state| (!state.stopped()).then(|| state.places.head(now)))
+    }
+    pub fn claim(&self) -> bool {
+        self.enter(|state| (!state.stopped()).then_some(Stage::Busy))
+    }
+    pub fn close<T>(&self, read: impl FnOnce(&D::Holder) -> T) -> (bool, T) {
+        let mut state = self.hall.lock();
+        let evicted = state.places.close(self.id);
+        (
+            evicted,
+            read(state.places.holder(self.id).expect("seat owns its place")),
         )
     }
-    /// Between requests, `since` then, anybody may have the place.
-    pub fn idle(&self, since: Instant) -> bool {
-        self.enter(|_| Some(Stage::Idle(since)), |_| {})
+    pub fn reading(&self, interruptible: impl FnOnce(&D::Holder) -> bool) -> (bool, bool) {
+        let state = self.hall.lock();
+        let reads = state.places.reading(self.id)
+            && state.places.holder(self.id).is_some_and(interruptible);
+        (reads, reads && state.woken(self.id))
     }
-    /// Something has come, after which the connection is idle no more. If that was too late, the
-    /// next [`turn`](Self::turn) says so.
+    #[cfg(any(feature = "web", feature = "tls"))]
+    pub fn evicted(&self) -> bool {
+        self.hall.lock().places.evicted(self.id)
+    }
+    pub fn update<T>(&self, change: impl FnOnce(&mut D::Holder) -> T) -> T {
+        let mut state = self.hall.lock();
+        change(
+            state
+                .places
+                .holder_mut(self.id)
+                .expect("seat owns its place"),
+        )
+    }
+    #[cfg(all(test, feature = "tls"))]
+    pub fn force_eviction(&self) {
+        assert!(self.hall.lock().places.evict_now(self.id));
+    }
+    #[cfg(all(test, feature = "web", feature = "tokio"))]
+    pub fn mark_evicted(&self, demand: Option<Demand>, now: Instant) -> usize {
+        self.hall.lock().places.evict(demand, 1, now).0.len()
+    }
+    pub fn idle(&self, since: Instant) -> bool {
+        self.enter(|_| Some(Stage::Idle(since)))
+    }
     pub fn resume(&self) {
         let now = self.hall.now();
-        let _kept = self.enter(|state| Some(state.places.head(now)), |_| {});
+        let _kept = self.enter(|state| Some(state.places.head(now)));
     }
-    fn enter(
-        &self,
-        stage: impl FnOnce(&Registry<D::Holder>) -> Option<Stage>,
-        also: impl FnOnce(&mut D::Holder),
-    ) -> bool {
+    fn enter(&self, stage: impl FnOnce(&Registry<D::Holder>) -> Option<Stage>) -> bool {
         let mut state = self.hall.lock();
         let Some(stage) = stage(&state) else {
             return false;
@@ -437,9 +478,6 @@ impl<D: Driver> Seat<D> {
         let super::Entered::Kept { wake } = state.places.enter(self.id, stage) else {
             return false;
         };
-        if let Some(holder) = state.places.holder_mut(self.id) {
-            also(holder);
-        }
         drop(state);
         if wake {
             self.hall.driver.ring(Change::Room);

@@ -822,13 +822,7 @@ async fn h2_eviction_is_visible_before_notification() {
     let mut pending = crate::admission::AdmissionQueue::new(Default::default(), Duration::MAX);
     pending.push(now, now, ()).unwrap();
     // Split the two operations that Hall::evict normally performs together.
-    let (victims, _) = place
-        .seat
-        .hall
-        .lock()
-        .places
-        .evict(pending.demand(), 1, now);
-    assert_eq!(victims.len(), 1);
+    assert_eq!(place.seat.mark_evicted(pending.demand(), now), 1);
     assert!(line.evicted());
     assert!(line.poll_evicted(&mut cx).is_pending());
     place.wake.notify_one();
@@ -1087,4 +1081,40 @@ async fn what_the_application_gave_a_server_is_dropped_in_time() {
         let stops = |event: &ListenerEvent| matches!(event, ListenerEvent::Stopping { .. });
         assert!(told.iter().any(stops), "{told:?}");
     }
+}
+
+#[tokio::test]
+async fn cancellation_before_first_poll_retains_teardown_identity() {
+    struct Panics;
+    impl Drop for Panics {
+        fn drop(&mut self) {
+            panic!("teardown")
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let mut tasks = Tasks::default();
+    let marker = Panics;
+    tasks.spawn(
+        Whose {
+            id: 73,
+            listener: 4,
+            ..Whose::default()
+        },
+        EventSink::new(tx),
+        async move {
+            let _marker = marker;
+            panic!("must not be polled");
+        },
+    );
+    tasks.running.abort_all();
+    assert!(tasks.join_next().await);
+    assert!(tasks.is_empty());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ListenerEvent::TaskPanicked {
+            id: 73,
+            listener: 4,
+            ..
+        })
+    ));
 }

@@ -27,16 +27,6 @@ place is said in the hygiene accounts.
 
 # Admission and shutdown
 
-## SRV-006 - The state for a stop is kept twice and changed in order
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**Shutdown state has two representations with a call-order contract.** `admission.rs::Place::stage` governs eviction. `blocking/listener.rs::Entry::reading_head` governs socket wake and attribution of a stop. `Slot::transition` updates both through an arbitrary closure passed to `Seat::turn`, `closing` updates both separately, `idle` and `resume` change only stage, and `never_waits` changes the blocking flags alone. The poller really does need a different wake strategy. The registry lock makes changes atomic but does not express which combinations are allowed. Represent the wake strategy separately and derive the ordinary head-wait decision from stage, with typed transitions for parking and closing. Test every transition followed by graceful stop, eviction and force, including an idle connection resuming. I found no demonstrated lost wake from this split.
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`Stage` and `Entry.reading_head` overlap but are not equivalent. Idle still counts as reading. `Slot::never_waits` sets reading_head false and polite true on entering HTTP/2 without changing the eviction stage. `Slot::closing` sets Busy and clears reading_head. `Blocking::wake`, `Slot::called_back`, `ShutdownHandle::woken`, `Conn::read`, and TLS `Wire::given_up` need different projections of these facts. Use a named transition for beginning a head, idling, resuming, claiming a request, entering multiplexed service and closing. Store the eviction stage and interrupt policy under one transition owner in Seat/Registry. Return the wake action from the transition. Keep actual successful shutdown as a separate observation. Do not derive eviction eligibility from the diagnostic Phase.
-
 ## SRV-007 - A failed wake-up under the registry lock cannot be reported
 
 *Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
@@ -60,12 +50,6 @@ place is said in the hygiene accounts.
 *Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
 
 `admission.rs::validate_listeners` proves that a nonempty range fits, then discards the proof. `admission/door.rs::accepted` and `retire`, `blocking/listener.rs::Listen::ready` and `Ready::serve`, and `web/runtime.rs` when building the listening events all add a base to an array index. They agree. Door correctly retains the holes of retired listeners. Number the sources once in a checked listener set. Use that number for setup errors, startup events, acceptance, retirement and connection identity. Only a private position returned by `Door::open` should be passed to `accepted`.
-
-## SRV-013 - Registry and places can be changed from outside admission
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-**Keep Door, Hall and Term as the spine of admission.** The two runtimes already share queueing, retirement, eviction coverage, drain and reporting order. Finish the separation by making Registry and Places private to admission. Today `blocking/listener.rs` reaches through the registry for closing, wakers, head state, wait predicates and counts. Supply seat operations and a read-only wait snapshot. Make Hall own the shared counts handle so Events, Blocking and Places cannot accidentally publish to different counters. Preserve release of holders outside the registry lock and deferred driver calls. Keep the fresh peer guard through clock and observer calls. A type for an accepted but untimed peer could own its rejection-on-drop responsibility instead of `Door.fresh` and a separate optional start travelling together.
 
 ## SRV-014 - Worker lifetime and recovery read the time themselves
 
@@ -359,16 +343,6 @@ Move Reader, Streamed, Home, Work, filter adapters and the shared length checks 
 `sync::Permits::run` plus `launch` and `Offload::admit` independently acquire a permit before reserving a thread and map failures to Full or NoThread. `sync::layer` and `Routes::synchronous` strip the supplied Offload down to permits and identity. Launch recovers threads from the request and samples Ambient again. `stage::admit`, `reply::into_reader` via `Home::into_offload`, and `sync::{check,pipe}` use the stored worker set and runtime. `app::Next::run` currently reconciles the thread choices. A moved future can have a different ambient runtime at execution than at capture. The distinction between an unclaimed body read by its creator and one prepared by a driver is deliberate.
 
 Pass the full execution context through the handler path and make Offload the only owner of reservation. Keep an explicit choice of capture time for the runtime, and use `Leave::holds` for permission to run a handler inline. Preserve `perform`'s permit lifetime, panic transfer and accounting after cancellation. The worker tests for a replaced request, a reused worker and a body supplied with its own workers belong at that boundary.
-
-## SRV-093 - A Tokio task is described in two containers
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Async task identity has two owners.** `runtime::Tasks` keeps JoinSet and a separate HashMap of task ID to connection data. `ended` treats a missing mapping on panic as default ID, listener and peer. `Held::new` similarly substitutes an unrelated fresh Notify if the holder lookup fails in release. Both should be impossible today. Return the actual holder with the seat and retain panic context inside a task wrapper, or make bookkeeping disagreement an explicit internal diagnostic. Test cancellation before first poll, panic during teardown and eviction immediately after admission. Check the map and set have equal cardinality after each transition if retained.
-
-*Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-`runtime::Tasks` maps task ID to `(u64, Peer, usize)`, reconstructing default attribution if a panicking task lacks an entry. Carry a named connection identity from admission through task tracking, events and poller registration. Represent missing attribution explicitly. `Held::new` similarly falls back to a fresh disconnected notification after a debug assertion. Have admission issue its seat and wake handle together so a holder cannot be fabricated.
 
 ## SRV-096 - How much a probe may read ahead is worked out on two paths
 

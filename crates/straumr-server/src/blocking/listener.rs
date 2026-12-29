@@ -30,7 +30,6 @@ pub(crate) use crate::admission::Origin;
 
 pub(crate) struct Entry {
     socket: Endpoint,
-    reading_head: bool,
     /// The connection says goodbye itself, and is told that it has to by the
     /// poller. Only force shuts its socket.
     #[cfg(feature = "web")]
@@ -42,10 +41,19 @@ pub(crate) struct Entry {
     waiting: Option<Waker>,
 }
 impl Entry {
+    fn direct(&self) -> bool {
+        #[cfg(feature = "web")]
+        {
+            !self.polite
+        }
+        #[cfg(not(feature = "web"))]
+        {
+            true
+        }
+    }
     fn new(socket: &Endpoint) -> Self {
         Self {
             socket: socket.clone(),
-            reading_head: true,
             #[cfg(feature = "web")]
             polite: false,
             shut: false,
@@ -65,7 +73,6 @@ impl Entry {
 #[derive(Default)]
 pub(crate) struct Blocking {
     changed: Signal,
-    counts: Arc<Counts>,
     accept_wake: AcceptWakeLock<Option<Arc<Bell>>>,
     /// Those that no handler has at the moment. There are none before the server serves, and
     /// none after it.
@@ -85,7 +92,8 @@ type EvictHook = Arc<dyn Fn(u64) + Send + Sync>;
 
 impl Blocking {
     fn wake_accept(&self) {
-        if let Some(socket) = self.accept_wake.lock().as_ref() {
+        let wake = self.accept_wake.lock().clone();
+        if let Some(socket) = wake {
             socket.ring();
         }
     }
@@ -100,11 +108,13 @@ pub(crate) enum Call {
 
 impl Reaches for Blocking {
     type Holder = Entry;
+    type Handle = ();
+    fn handle(_: &Entry) {}
     type Call = Call;
-    fn wake(entry: &mut Entry, id: u64, why: Why) -> Option<Call> {
+    fn wake(entry: &mut Entry, id: u64, why: Why, reading: bool) -> Option<Call> {
         match why {
             // The others have the drain time.
-            Why::Stop if !entry.reading_head => {}
+            Why::Stop if !reading => {}
             Why::Stop | Why::Evict => entry.wake(false),
             Why::Cut => entry.wake(true),
         }
@@ -235,15 +245,15 @@ impl ShutdownHandle {
     /// A connection that reads a head has been woken for that.
     pub(crate) fn woken(&self, id: u64) -> bool {
         let state = self.lock();
-        state.stopped() || state.places.evicted(id)
+        state.woken(id)
     }
 
     /// How many connections the server has, and what it has turned away or could not tell.
     pub fn stats(&self) -> ServerStats {
-        ServerStats::new(Arc::clone(&self.0.driver.counts))
+        ServerStats::new(Arc::clone(&self.0.counts))
     }
     fn left(&self) -> usize {
-        self.lock().places.len()
+        self.lock().count()
     }
 
     /// A bell for a handler that waits for its client too, if somebody has left one.
@@ -290,7 +300,7 @@ impl ShutdownHandle {
             let count = self.left();
             if count == 0
                 || !sleeper
-                    .sleep(deadline, None, |state| state.places.len() > 0)
+                    .sleep(deadline, None, |state| state.count() > 0)
                     .recheck()
             {
                 return self.left();
@@ -316,7 +326,7 @@ impl ShutdownHandle {
                 Drain::Wait { until, count } => {
                     // Whoever finds that the time has ended says so there.
                     let same = |state: &Registry<Entry>| {
-                        state.places.len() == count && state.deadline() == Ok(until)
+                        state.count() == count && state.deadline() == Ok(until)
                     };
                     let _late = sleeper.sleep(until, None, same);
                 }
@@ -360,10 +370,7 @@ impl Default for Events {
     fn default() -> Self {
         let counts = Arc::new(Counts::of_server());
         let sink = EventSink::counting(Arc::clone(&counts));
-        let driver = Blocking {
-            counts: Arc::clone(&counts),
-            ..Blocking::default()
-        };
+        let driver = Blocking::default();
         let hall = Hall::new(driver, counts);
         Self {
             stop: ShutdownHandle(Arc::new(hall)),
@@ -442,8 +449,11 @@ impl Slot {
     // Called both before reading the next head and at dispatch, including
     // protocol refusals. Stop cannot miss the transition back to idle.
     pub fn transition(&self, reading_head: bool) -> bool {
-        self.seat
-            .turn(reading_head, |entry| entry.reading_head = reading_head)
+        if reading_head {
+            self.seat.begin_head()
+        } else {
+            self.seat.claim()
+        }
     }
 
     /// The connection is about to close by itself, so from here on nobody
@@ -451,12 +461,7 @@ impl Slot {
     /// is nothing left to shut, and macOS makes an error of trying. One that was evicted
     /// can still have a goodbye to say.
     pub fn closing(&self) -> Place {
-        let (mut state, id) = (self.stop().lock(), self.whose.id);
-        let evicted = state.places.close(id);
-        let shut = state.places.holder_mut(id).is_some_and(|entry| {
-            entry.reading_head = false;
-            entry.shut
-        });
+        let (evicted, shut) = self.seat.close(|entry| entry.shut);
         match (shut, evicted) {
             (true, _) => Place::Shut,
             (false, true) => Place::Wanted,
@@ -480,37 +485,26 @@ impl Slot {
     /// over. It is for a handler, which has nothing at the socket that would end its wait. Look
     /// behind this whether that has happened already.
     pub(super) fn wakes(&self, waker: Option<Waker>) {
-        let mut state = self.stop().lock();
-        let before = match state.places.holder_mut(self.whose.id) {
-            Some(entry) => std::mem::replace(&mut entry.waiting, waker),
-            None => waker,
-        };
-        drop(state);
+        let before = self
+            .seat
+            .update(|entry| std::mem::replace(&mut entry.waiting, waker));
         drop(before);
     }
-
     pub fn reading_head(&self) -> bool {
-        self.stop()
-            .lock()
-            .places
-            .holder(self.whose.id)
-            .is_some_and(|entry| entry.reading_head)
+        self.seat.reading(Entry::direct).0
     }
 
     /// From here on the connection never waits but on the poller, and says
     /// goodbye itself if the server stops or wants the place.
     #[cfg(feature = "web")]
     pub fn never_waits(&self) {
-        let mut state = self.stop().lock();
-        if let Some(entry) = state.places.holder_mut(self.whose.id) {
-            (entry.reading_head, entry.polite) = (false, true);
-        }
+        self.seat.update(|entry| entry.polite = true);
     }
 
     /// Whether another peer is to have the place. That peer waits for it.
     #[cfg(any(feature = "tls", feature = "web"))]
     pub fn evicted(&self) -> bool {
-        self.stop().lock().places.evicted(self.whose.id)
+        self.seat.evicted()
     }
 
     /// Whether the server stops or wants the place for another peer. If it
@@ -522,9 +516,7 @@ impl Slot {
     /// Whoever sees what came of that is told so here: both happen under the
     /// lock.
     pub fn called_back(&self) -> bool {
-        let (state, id) = (self.stop().lock(), self.whose.id);
-        let reads = state.places.holder(id).is_some_and(|e| e.reading_head);
-        reads && (state.stopped() || state.places.evicted(id))
+        self.seat.reading(Entry::direct).1
     }
     /// The handle to ask [`ShutdownHandle::woken`] once the slot may belong to
     /// another thread. Holding on to the slot itself would keep it taken, and
@@ -568,11 +560,14 @@ impl Slot {
             stop: ShutdownHandle::detached(),
             sink: EventSink::default(),
         };
-        let entry = Entry {
-            reading_head,
-            ..Entry::new(&socket)
-        };
-        let seat = events.stop.0.enter((1, 0), Instant::now(), entry);
+        let seat = events
+            .stop
+            .0
+            .enter((1, 0), Instant::now(), Entry::new(&socket))
+            .expect("nobody has stopped it");
+        if !reading_head {
+            assert!(seat.claim());
+        }
         Self {
             whose: Whose {
                 id: 1,
@@ -580,7 +575,7 @@ impl Slot {
             },
             panicked: AtomicBool::new(false),
             socket,
-            seat: seat.expect("nobody has stopped it"),
+            seat,
             events,
             phase: PhaseLock::new(Phase::Setup),
         }
@@ -593,14 +588,8 @@ impl Slot {
             Fate::Stopped => self.stop().shutdown(),
             Fate::Forced => self.stop().abort(),
             Fate::Evicted => {
-                let id = self.whose.id;
-                assert!(self.stop().lock().places.evict_now(id));
-                self.stop()
-                    .lock()
-                    .places
-                    .holder_mut(id)
-                    .unwrap()
-                    .wake(false);
+                self.seat.force_eviction();
+                self.seat.update(|entry| entry.wake(false));
             }
         }
     }

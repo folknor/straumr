@@ -194,7 +194,7 @@ impl<W> Place<W> {
 
 /// Who has a place on the server. Whether a connection goes on or makes room
 /// is decided here, under one lock, for every driver.
-pub(crate) struct Places<W> {
+struct Places<W> {
     /// Whoever adds or takes away one says so to [`recount`](Self::recount).
     held: HashMap<u64, Place<W>>,
     /// How many of them are [idle](Place::is_idle).
@@ -266,10 +266,13 @@ impl<W> Places<W> {
     pub fn holder_mut(&mut self, id: u64) -> Option<&mut W> {
         self.held.get_mut(&id).map(|place| &mut place.holder)
     }
-    pub fn holders_mut(&mut self) -> impl Iterator<Item = (u64, &mut W)> {
+    fn reading(&self, id: u64) -> bool {
+        self.held.get(&id).is_some_and(|p| p.stage != Stage::Busy)
+    }
+    fn holders_mut(&mut self) -> impl Iterator<Item = (u64, bool, &mut W)> {
         self.held
             .iter_mut()
-            .map(|(id, place)| (*id, &mut place.holder))
+            .map(|(id, place)| (*id, place.stage != Stage::Busy, &mut place.holder))
     }
     /// The stage of whoever waits for a head from `now` on.
     pub fn head(&self, now: Instant) -> Stage {

@@ -54,7 +54,6 @@ use crate::{
 use futures_lite::{FutureExt as _, future::poll_once};
 use std::{
     any::Any,
-    collections::HashMap,
     convert::Infallible,
     future::{Future, poll_fn},
     io,
@@ -85,8 +84,12 @@ struct Tokio {
 impl Driver for Tokio {
     /// Told once if the connection has to make room.
     type Holder = Arc<Notify>;
+    type Handle = Arc<Notify>;
+    fn handle(holder: &Arc<Notify>) -> Arc<Notify> {
+        Arc::clone(holder)
+    }
     type Call = Arc<Notify>;
-    fn wake(holder: &mut Arc<Notify>, _: u64, why: Why) -> Option<Arc<Notify>> {
+    fn wake(holder: &mut Arc<Notify>, _: u64, why: Why, _: bool) -> Option<Arc<Notify>> {
         match why {
             // The stop has a token for that, and the server drops the tasks that are left.
             Why::Stop | Why::Cut => None,
@@ -127,10 +130,8 @@ struct Held {
 
 impl Held {
     fn new(seat: Seat<Tokio>) -> Self {
-        let wake = seat.hall.lock().places.holder(seat.id).map(Arc::clone);
-        debug_assert!(wake.is_some(), "a seat has its place");
         Self {
-            wake: wake.unwrap_or_default(),
+            wake: Arc::clone(&seat.handle),
             seat,
         }
     }
@@ -142,11 +143,11 @@ impl Held {
 
     /// It closes from here on. Whether it had to.
     fn close(&self) -> bool {
-        self.seat.hall.lock().places.close(self.seat.id)
+        self.seat.close(|_| ()).0
     }
 
     fn evicted(&self) -> bool {
-        self.seat.hall.lock().places.evicted(self.seat.id)
+        self.seat.evicted()
     }
 }
 
@@ -662,7 +663,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
     fn head(&mut self, head: bool) -> bool {
         self.head = head;
         // The stop of a caller's connection is known to nobody else.
-        !self.stopping() && self.place.seat.turn(head, |_| {})
+        !self.stopping()
+            && if head {
+                self.place.seat.begin_head()
+            } else {
+                self.place.seat.claim()
+            }
     }
 }
 impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Runs for Socket<'_, S, O> {
@@ -1274,7 +1280,7 @@ impl Server {
                     tokio::select! {
                         biased;
                         () = shutdown.as_mut() => break,
-                        _ = tasks.join_next(&self.events), if !tasks.is_empty() => continue,
+                        _ = tasks.join_next(), if !tasks.is_empty() => continue,
                         _ = poll_fn(|cx| alarm.poll(cx)) => continue,
                         () = hall.driver.changed.notified() => continue,
                         // real-time: for the system's sake, and the time of the runtime may be paused.
@@ -1331,10 +1337,8 @@ impl Server {
             });
             let alive = alive.clone();
             let tcp = self.config.transport.tcp;
-            tasks.spawn((id, peer, listener), async move {
+            tasks.spawn(whose.clone(), events, async move {
                 let place = place;
-                // For as long as there may be something to report.
-                let _events = events;
                 let mut running = Running {
                     whose,
                     phase: Phase::Setup,
@@ -1438,7 +1442,7 @@ impl Server {
                     alarm.set(until);
                     tokio::select! {
                         biased;
-                        _ = tasks.join_next(&self.events), if !tasks.is_empty() => {}
+                        _ = tasks.join_next(), if !tasks.is_empty() => {}
                         _ = poll_fn(|cx| alarm.poll(cx)) => {}
                         () = hall.driver.changed.notified() => {}
                     }
@@ -1449,7 +1453,7 @@ impl Server {
         if over.survivors() > 0 {
             tasks.running.abort_all();
         }
-        while tasks.join_next(&self.events).await {}
+        while tasks.join_next().await {}
         // Those of HTTP/2 were told to end with their connections. Whoever waits
         // for the server may take away what they use.
         drop(alive);
@@ -1461,12 +1465,47 @@ impl Server {
         result
     }
 }
-/// The tasks of the connections, and whose each is: of one that has panicked nothing is left
-/// but its number in the runtime.
+/// Attribution stays with the future even if cancelled before its first poll.
+/// The sink stays open until teardown has reported any panic.
+struct ConnectionTask<F> {
+    work: Option<Pin<Box<F>>>,
+    polling: bool,
+    whose: Whose,
+    events: EventSink,
+}
+impl<F: Future<Output = ()>> Future for ConnectionTask<F> {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.polling = true;
+        let result = self
+            .work
+            .as_mut()
+            .expect("work is taken only on drop")
+            .as_mut()
+            .poll(cx);
+        self.polling = false;
+        result
+    }
+}
+impl<F> Drop for ConnectionTask<F> {
+    fn drop(&mut self) {
+        let mut dropped = false;
+        straumr_base::panics::contain(|| {
+            drop(self.work.take());
+            dropped = true;
+        });
+        if self.polling || !dropped {
+            let Whose {
+                id, peer, listener, ..
+            } = self.whose;
+            self.events
+                .emit(ListenerEvent::TaskPanicked { id, peer, listener });
+        }
+    }
+}
 #[derive(Default)]
 struct Tasks {
     running: JoinSet<()>,
-    whose: HashMap<tokio::task::Id, (u64, Peer, usize)>,
 }
 impl Tasks {
     fn is_empty(&self) -> bool {
@@ -1474,37 +1513,22 @@ impl Tasks {
     }
     fn spawn(
         &mut self,
-        whose: (u64, Peer, usize),
+        whose: Whose,
+        events: EventSink,
         connection: impl Future<Output = ()> + Send + 'static,
     ) {
-        let task = self.running.spawn(connection).id();
-        self.whose.insert(task, whose);
+        self.running.spawn(ConnectionTask {
+            work: Some(Box::pin(connection)),
+            polling: false,
+            whose,
+            events,
+        });
     }
-    /// Waits for the next that is over. False if there is none.
-    async fn join_next(&mut self, events: &EventSink) -> bool {
-        let joined = self.running.join_next_with_id().await;
-        self.ended(joined, events)
-    }
-    fn ended(
-        &mut self,
-        joined: Option<Result<(tokio::task::Id, ()), tokio::task::JoinError>>,
-        events: &EventSink,
-    ) -> bool {
-        let Some(joined) = joined else {
+    async fn join_next(&mut self) -> bool {
+        let Some(result) = self.running.join_next().await else {
             return false;
         };
-        let task = match &joined {
-            Ok((task, ())) => *task,
-            Err(error) => error.id(),
-        };
-        let whose = self.whose.remove(&task);
-        if let Err(error) = joined {
-            // Or it was aborted.
-            if error.is_panic() {
-                let (id, peer, listener) = whose.unwrap_or_default();
-                events.emit(ListenerEvent::TaskPanicked { id, peer, listener });
-            }
-            // With what it panicked with.
+        if let Err(error) = result {
             discard(error);
         }
         true
