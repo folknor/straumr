@@ -260,7 +260,8 @@ fn driver_policy() {
     );
     assert_eq!(
         resume::next_expected(&serde_json::json!({"nextExpectedRanges":["10-","2-5"]}), 15)
-            .unwrap(),
+            .unwrap()
+            .start,
         2
     );
     assert!(resume::download("http://localhost", 3, "W/\"x\"").is_err());

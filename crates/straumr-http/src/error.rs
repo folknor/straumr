@@ -253,6 +253,76 @@ pub enum ErrorKind {
     Io,
 }
 
+/// A fixed event wins over a nested cause. Other events describe the
+/// failure when no connector or TLS detail is available.
+enum EventRule {
+    Fixed(HttpFailure),
+    Fallback(HttpFailure),
+    Local,
+    Transport,
+    Tls(TlsPeer),
+}
+struct Classification {
+    event: EventRule,
+    terminal: Option<io::ErrorKind>,
+    timeout: bool,
+}
+impl ErrorKind {
+    fn classification(self) -> Classification {
+        use EventRule::*;
+        use HttpFailure as F;
+        use io::ErrorKind as Io;
+        let (event, terminal, timeout) = match self {
+            Self::Limit(limit) => (
+                Fixed(F::Limit(limit.diagnostic())),
+                Some(Io::QuotaExceeded),
+                false,
+            ),
+            Self::Truncated => (Fixed(F::Truncated), Some(Io::UnexpectedEof), false),
+            Self::TlsSetup => (Fixed(F::TlsSetup), Some(Io::InvalidInput), false),
+            Self::TotalTimeout => (Fixed(F::Timeout), Some(Io::ConnectionAborted), true),
+            Self::ConnectTimeout | Self::IdleTimeout | Self::HeadTimeout => {
+                (Fallback(F::Timeout), Some(Io::ConnectionAborted), true)
+            }
+            Self::PingTimeout => (Fallback(F::PingTimeout), Some(Io::ConnectionAborted), true),
+            Self::Local(LocalKind::Socket) => (Local, None, false),
+            Self::Local(_) => (Local, Some(Io::Other), false),
+            Self::OriginCertificate | Self::OriginTls => (Tls(TlsPeer::Origin), None, false),
+            Self::ProxyCertificate | Self::ProxyTls => (Tls(TlsPeer::Proxy), None, false),
+            Self::Proxy
+            | Self::ProxyAuthenticationRequired
+            | Self::ProxyAuthenticationRejected
+            | Self::ProxyRefused(_)
+            | Self::Socks(_) => (Fallback(F::Proxy), Some(Io::Other), false),
+            Self::Connect | Self::Transport | Self::Io => (Transport, None, false),
+            Self::ConnectionClosed => (Transport, Some(Io::ConnectionAborted), false),
+            Self::Protocol => (Fallback(F::Protocol), Some(Io::InvalidData), false),
+            Self::Reset(_) => (Fallback(F::Reset), Some(Io::ConnectionReset), false),
+            Self::GoAway(_) => (Fallback(F::GoAway), Some(Io::ConnectionAborted), false),
+            Self::Invalid => (Fallback(F::Request), Some(Io::InvalidInput), false),
+            Self::PoolFull(_) => (Fallback(F::Request), Some(Io::QuotaExceeded), false),
+            Self::RequestBody | Self::UploadCutShort => {
+                (Fallback(F::Request), Some(Io::Other), false)
+            }
+            Self::Decode | Self::Resume | Self::Json => {
+                (Fallback(F::Request), Some(Io::InvalidData), false)
+            }
+        };
+        Classification {
+            event,
+            terminal,
+            timeout,
+        }
+    }
+}
+fn tls_event(peer: TlsPeer, cause: TlsCause) -> HttpFailure {
+    match peer {
+        TlsPeer::Origin => HttpFailure::OriginTls(cause),
+        TlsPeer::Proxy => HttpFailure::ProxyTls(cause),
+        TlsPeer::PacServer => HttpFailure::PacTls(cause),
+    }
+}
+
 impl ErrorKind {
     /// The kind of a failed lookup or dial. For a connector whose error has another
     /// source than this one: otherwise [`Error::from_dial`] does it all.
@@ -681,74 +751,34 @@ impl Error {
     /// address that the system gave up on is [`ErrorKind::Connect`] and not
     /// one of these.
     pub fn is_timeout(&self) -> bool {
-        matches!(
-            self.kind,
-            ErrorKind::ConnectTimeout
-                | ErrorKind::HeadTimeout
-                | ErrorKind::IdleTimeout
-                | ErrorKind::TotalTimeout
-                | ErrorKind::PingTimeout
-        )
+        self.kind.classification().timeout
     }
 
     /// The failure in the words of the diagnostics. What this client judged by itself comes
     /// first, then what TLS or a dial is known to have said, and last the kind alone.
     pub(crate) fn diagnostic(&self) -> HttpFailure {
-        use ErrorKind as Kind;
-        match self.kind {
-            Kind::Limit(limit) => return HttpFailure::Limit(limit.diagnostic()),
-            Kind::Truncated => return HttpFailure::Truncated,
-            Kind::TotalTimeout => return HttpFailure::Timeout,
-            Kind::TlsSetup => return HttpFailure::TlsSetup,
-            _ => {}
-        }
-        if let Some((peer, error)) = self.tls() {
-            let cause = TlsCause::Tls(error.diagnostic());
-            return match peer {
-                TlsPeer::Origin => HttpFailure::OriginTls(cause),
-                TlsPeer::Proxy => HttpFailure::ProxyTls(cause),
-                TlsPeer::PacServer => HttpFailure::PacTls(cause),
-            };
-        }
+        let event = self.kind.classification().event;
         let source = self.source.as_ref().map(Cause::error);
-        if let Some(dial) = source.and_then(|source| source.downcast_ref()) {
-            return DialError::diagnostic(dial);
-        }
-        if let Some(Known::Told(told)) = self.known() {
-            return *told;
+        if !matches!(event, EventRule::Fixed(_)) {
+            if let Some((peer, error)) = self.tls() {
+                return tls_event(peer, TlsCause::Tls(error.diagnostic()));
+            }
+            if let Some(dial) = source.and_then(|source| source.downcast_ref()) {
+                return DialError::diagnostic(dial);
+            }
+            if let Some(Known::Told(told)) = self.known() {
+                return *told;
+            }
         }
         let io = source.and_then(|source| source.downcast_ref::<io::Error>());
-        let under_tls = || io.map_or(TlsCause::Unknown, straumr_tls::failure_cause);
-        let kind = io.map(io::Error::kind);
-        match self.kind {
-            Kind::Limit(limit) => HttpFailure::Limit(limit.diagnostic()),
-            Kind::Truncated => HttpFailure::Truncated,
-            Kind::TlsSetup => HttpFailure::TlsSetup,
-            Kind::Local(_) => HttpFailure::Local(kind),
-            Kind::OriginCertificate | Kind::OriginTls => HttpFailure::OriginTls(under_tls()),
-            Kind::ProxyCertificate | Kind::ProxyTls => HttpFailure::ProxyTls(under_tls()),
-            Kind::Proxy
-            | Kind::ProxyAuthenticationRequired
-            | Kind::ProxyAuthenticationRejected
-            | Kind::ProxyRefused(_)
-            | Kind::Socks(_) => HttpFailure::Proxy,
-            Kind::ConnectTimeout | Kind::IdleTimeout | Kind::TotalTimeout | Kind::HeadTimeout => {
-                HttpFailure::Timeout
-            }
-            Kind::PingTimeout => HttpFailure::PingTimeout,
-            Kind::Connect | Kind::ConnectionClosed | Kind::Transport | Kind::Io => {
-                HttpFailure::Transport(kind)
-            }
-            Kind::Protocol => HttpFailure::Protocol,
-            Kind::Reset(_) => HttpFailure::Reset,
-            Kind::GoAway(_) => HttpFailure::GoAway,
-            Kind::Invalid
-            | Kind::PoolFull(_)
-            | Kind::RequestBody
-            | Kind::UploadCutShort
-            | Kind::Decode
-            | Kind::Resume
-            | Kind::Json => HttpFailure::Request,
+        match event {
+            EventRule::Local => HttpFailure::Local(io.map(io::Error::kind)),
+            EventRule::Transport => HttpFailure::Transport(io.map(io::Error::kind)),
+            EventRule::Tls(peer) => tls_event(
+                peer,
+                io.map_or(TlsCause::Unknown, straumr_tls::failure_cause),
+            ),
+            EventRule::Fallback(failure) | EventRule::Fixed(failure) => failure,
         }
     }
 
@@ -1212,34 +1242,12 @@ impl From<Error> for io::Error {
             let dial = source.downcast_ref::<DialError>().and_then(DialError::io);
             Some(dial.or_else(|| source.downcast_ref())?.kind())
         };
-        let kind = match error.kind {
-            ErrorKind::Truncated => Io::UnexpectedEof,
-            ErrorKind::Invalid | ErrorKind::TlsSetup => Io::InvalidInput,
-            ErrorKind::Limit(_) | ErrorKind::PoolFull(_) => Io::QuotaExceeded,
-            ErrorKind::Protocol | ErrorKind::Decode | ErrorKind::Json | ErrorKind::Resume => {
-                Io::InvalidData
-            }
-            ErrorKind::Reset(_) => Io::ConnectionReset,
-            ErrorKind::ConnectionClosed
-            | ErrorKind::GoAway(_)
-            | ErrorKind::ConnectTimeout
-            | ErrorKind::HeadTimeout
-            | ErrorKind::IdleTimeout
-            | ErrorKind::TotalTimeout
-            | ErrorKind::PingTimeout => Io::ConnectionAborted,
-            ErrorKind::Transport
-            | ErrorKind::Connect
-            | ErrorKind::Local(LocalKind::Socket)
-            | ErrorKind::OriginTls
-            | ErrorKind::OriginCertificate
-            | ErrorKind::ProxyTls
-            | ErrorKind::ProxyCertificate
-            | ErrorKind::Io => match below().unwrap_or(Io::Other) {
+        let kind = error.kind.classification().terminal.unwrap_or_else(|| {
+            match below().unwrap_or(Io::Other) {
                 Io::TimedOut | Io::WouldBlock | Io::Interrupted => Io::ConnectionAborted,
                 kind => kind,
-            },
-            _ => Io::Other,
-        };
+            }
+        });
         Self::new(kind, error)
     }
 }

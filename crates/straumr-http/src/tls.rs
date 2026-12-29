@@ -29,11 +29,10 @@ pub enum TlsPeer {
 type Make = dyn Fn(&str, &[&[u8]]) -> io::Result<ClientConfig> + Send + Sync;
 
 /// Where the configuration comes from, and with it who is trusted.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 enum Source {
     /// [`RootCertStore::configured`], once it is needed.
-    #[default]
-    Configured,
+    Configured(Arc<roots::Configured>),
     Trust(Trust),
     /// All of it is the caller's.
     Factory(Arc<Make>),
@@ -45,12 +44,20 @@ enum Source {
 /// [`RootCertStore::configured`]. This policy and its clones share the first successful
 /// load. One that fails is the failure of every connection that waited for it, and the next
 /// connection after that loads again, without a pause.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct TlsPolicy {
     source: Source,
     /// Not set is the public profile, and a factory's own policy.
     client: Option<ClientPolicy>,
-    configured: Arc<roots::Configured>,
+    overrides: Option<Overrides>,
+}
+impl Default for TlsPolicy {
+    fn default() -> Self {
+        Self::of(Source::Configured(Arc::default()))
+    }
+}
+#[derive(Clone, Default)]
+struct Overrides {
     /// Overrides what the configuration says about Extended Master Secret.
     ems: Option<bool>,
     entropy: Option<Arc<dyn straumr_crypto::rng::EntropySource>>,
@@ -76,8 +83,8 @@ impl TlsPolicy {
     /// A custom factory still runs only for an actual server name and offer.
     pub async fn preload(&self) -> io::Result<()> {
         self.check()?;
-        if matches!(self.source, Source::Configured) {
-            self.configured.get(RootCertStore::configured).await?;
+        if let Source::Configured(cache) = &self.source {
+            cache.get(RootCertStore::configured).await?;
         }
         Ok(())
     }
@@ -89,7 +96,7 @@ impl TlsPolicy {
             Source::Disabled => return Ok(()),
             Source::Factory(_) => return self.check_factory(),
             // Root loading is deferred until preload or the first TLS request.
-            Source::Configured => settings.check(),
+            Source::Configured(_) => settings.check(),
             Source::Trust(trust) => settings.trust(trust.clone()).check(),
         };
         checked.map_err(unusable)
@@ -138,7 +145,8 @@ impl TlsPolicy {
     fn of(source: Source) -> Self {
         Self {
             source,
-            ..Self::default()
+            client: None,
+            overrides: None,
         }
     }
     /// Build the configuration for a server name and the ALPN protocols to
@@ -171,21 +179,19 @@ impl TlsPolicy {
     /// Such a session cannot export keying material. Applies over
     /// whatever the configuration says, for every constructor. The private profile does not
     /// permit it.
-    pub fn require_extended_master_secret(self, required: bool) -> Self {
-        Self {
-            ems: Some(required),
-            ..self
-        }
+    pub fn require_extended_master_secret(mut self, required: bool) -> Self {
+        self.overrides.get_or_insert_default().ems = Some(required);
+        self
     }
     /// Overrides the TLS entropy source for any trust policy.
     pub fn with_entropy(mut self, entropy: Arc<dyn straumr_crypto::rng::EntropySource>) -> Self {
-        self.entropy = Some(entropy);
+        self.overrides.get_or_insert_default().entropy = Some(entropy);
         self
     }
 
     /// The time by the calendar that certificates are judged by, for any trust policy.
     pub fn with_clock(mut self, clock: Arc<dyn straumr_time::WallClock>) -> Self {
-        self.clock = Some(clock);
+        self.overrides.get_or_insert_default().clock = Some(clock);
         self
     }
 
@@ -242,13 +248,13 @@ impl TlsPolicy {
             Source::Factory(make) => {
                 self.check_factory()?;
                 let config = make(name, offer)?;
-                if !self.overrides() {
+                if self.overrides.is_none() {
                     return Ok(config);
                 }
                 config.to_builder()
             }
-            Source::Configured => {
-                let roots = self.configured.get(RootCertStore::configured).await?;
+            Source::Configured(cache) => {
+                let roots = cache.get(RootCertStore::configured).await?;
                 ours(Trust::roots(roots).map_err(unusable)?)
             }
             Source::Trust(trust) => ours(trust.clone()),
@@ -259,18 +265,22 @@ impl TlsPolicy {
         self.overridden(builder).build().map_err(unusable)
     }
 
-    fn overrides(&self) -> bool {
-        self.ems.is_some() || self.entropy.is_some() || self.clock.is_some()
-    }
-
     fn overridden<T>(&self, mut builder: ClientConfigBuilder<T>) -> ClientConfigBuilder<T> {
-        if let Some(required) = self.ems {
+        let Some(Overrides {
+            ems,
+            entropy,
+            clock,
+        }) = &self.overrides
+        else {
+            return builder;
+        };
+        if let Some(required) = *ems {
             builder = builder.require_extended_master_secret(required);
         }
-        if let Some(entropy) = &self.entropy {
+        if let Some(entropy) = entropy {
             builder = builder.rng(Arc::clone(entropy));
         }
-        if let Some(clock) = &self.clock {
+        if let Some(clock) = clock {
             builder = builder.clock(Arc::clone(clock));
         }
         builder
@@ -387,11 +397,21 @@ mod tests {
         let clone = policy.clone().require_extended_master_secret(true);
         futures_lite::future::block_on(async {
             let load = || Ok(RootCertStore::new());
-            policy.configured.get(load).await.unwrap();
+            let Source::Configured(first) = &policy.source else {
+                panic!()
+            };
+            let Source::Configured(second) = &clone.source else {
+                panic!()
+            };
+            assert!(Arc::ptr_eq(first, second));
+            first.get(load).await.unwrap();
             let again = || panic!("already loaded");
-            clone.configured.get(again).await.unwrap();
+            second.get(again).await.unwrap();
             let failed = || Err(straumr_tls::RootsError::NoSource);
-            let other = TlsPolicy::default().configured.get(failed).await;
+            let Source::Configured(cache) = TlsPolicy::default().source else {
+                panic!()
+            };
+            let other = cache.get(failed).await;
             assert!(other.is_err());
         });
     }
@@ -628,6 +648,24 @@ mod tests {
                     assert_eq!(told, Some(&Error::AlertReceived(alert)));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn entropy_alone_reaches_built_in_and_factory_configurations() {
+        let entropy: Arc<dyn straumr_crypto::rng::EntropySource> =
+            Arc::new(straumr_crypto::rng::OsRng);
+        for policy in [
+            TlsPolicy::with_trust(a_root()),
+            TlsPolicy::custom(|_, _| {
+                ClientConfig::builder(ClientPolicy::public(), unchecked())
+                    .build()
+                    .map_err(unusable)
+            }),
+        ] {
+            let policy = policy.with_entropy(entropy.clone());
+            let config = futures_lite::future::block_on(policy.config("example.com", &[])).unwrap();
+            assert!(Arc::ptr_eq(config.entropy_source(), &entropy));
         }
     }
 

@@ -48,6 +48,7 @@ pub struct Request {
     pub timeout: Option<Duration>,
     // None means: that of the configuration
     pub head_timeout: Option<Duration>,
+    pub(crate) upload: Option<Box<resume::Upload>>,
     pub(crate) resume: Option<resume::Download>,
     pub expect_continue: bool,
     pub redirects: Option<Redirect>,
@@ -118,6 +119,7 @@ impl Request {
             body: Body::empty(),
             timeout: None,
             head_timeout: None,
+            upload: None,
             resume: None,
             expect_continue: false,
             redirects: None,
@@ -128,17 +130,19 @@ impl Request {
     }
     /// A copy to send once more, if the body can be read again.
     pub(crate) fn again(&self) -> Option<Self> {
+        let body = self.body.replay()?;
         Some(Self {
             method: self.method.clone(),
             url: self.url.clone(),
             headers: self.headers.clone(),
-            body: self.body.replay()?,
-            timeout: self.timeout,
+            body,
+            timeout: None,
             head_timeout: self.head_timeout,
-            resume: self.resume.clone(),
+            upload: None,
+            resume: None,
             expect_continue: self.expect_continue,
-            redirects: self.redirects,
-            replay: self.replay,
+            redirects: None,
+            replay: None,
             decoded_limit: self.decoded_limit,
             never_index_target: self.never_index_target,
         })

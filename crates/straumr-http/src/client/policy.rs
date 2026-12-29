@@ -119,6 +119,11 @@ impl RequestPolicy {
         let host = OriginHost::from_url(request.url.clone())
             .ok_or_else(|| AdmissionFailure::Request(InvalidRequest::Host))?;
         let route = Self::route(&host, cfg)?;
+        if let Some(upload) = request.upload.take() {
+            upload
+                .validate(&request)
+                .map_err(AdmissionFailure::Request)?;
+        }
         let decode = decode::Plan::prepare(&mut request, cfg.decode)?;
         let headers = &mut request.headers;
         if let Some(agent) = &cfg.user_agent
@@ -355,6 +360,7 @@ impl RedirectPolicy {
             expect_continue,
             timeout: None,
             head_timeout: sent.head_timeout,
+            upload: None,
             resume: None,
             // Both were settled for the whole call.
             redirects: None,

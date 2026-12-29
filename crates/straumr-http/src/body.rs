@@ -20,6 +20,7 @@ pub(crate) type Reader = Box<dyn AsyncRead + Unpin + Send>;
 /// A replayable byte string or a one-shot reader. A declared length is checked
 /// against EOF including a final read for excess bytes.
 pub struct Body {
+    pub(crate) upload_pin: Option<Arc<()>>,
     pub(crate) length: Option<u64>,
     source: Source,
 }
@@ -34,6 +35,7 @@ impl Body {
     pub fn bytes(data: impl Into<Vec<u8>>) -> Self {
         let bytes = data.into();
         Self {
+            upload_pin: None,
             length: Some(bytes.len() as u64),
             source: Source::Bytes(bytes.into()),
         }
@@ -49,6 +51,7 @@ impl Body {
     /// the panic goes on in the task of the caller.
     pub fn stream(reader: impl AsyncRead + Unpin + Send + 'static, length: Option<u64>) -> Self {
         Self {
+            upload_pin: None,
             source: Source::Stream(Box::new(Guarded(Contained::new(reader)))),
             length,
         }
@@ -76,6 +79,7 @@ impl Body {
     pub(crate) fn replay(&self) -> Option<Self> {
         match &self.source {
             Source::Bytes(bytes) => Some(Self {
+                upload_pin: self.upload_pin.clone(),
                 length: self.length,
                 source: Source::Bytes(std::sync::Arc::<_>::clone(bytes)),
             }),

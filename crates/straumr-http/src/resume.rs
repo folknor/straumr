@@ -6,6 +6,7 @@
 //! [`next_expected`], says nothing of the request behind it.
 use super::*;
 use crate::error::Unbuilt;
+use std::{num::NonZeroU64, sync::Arc};
 
 fn failed(reason: ResumeError) -> Error {
     Error::with_source(ErrorKind::Resume, reason)
@@ -127,13 +128,15 @@ impl Download {
                 Some((decimal(a)?, decimal(b)?, decimal(total)?))
             })
             .ok_or(ResumeError::ContentRange)?;
-        if a != self.offset || a > b || b.checked_add(1) != Some(total) {
+        let span = Span::bounds(a, b.checked_add(1).ok_or(ResumeError::ContentRange)?, total)
+            .ok_or(ResumeError::ContentRange)?;
+        if span.start != self.offset || span.end_exclusive != total {
             return Err(ResumeError::ContentRange);
         }
         if self.total.is_some_and(|n| n != total) {
             return Err(ResumeError::CompleteLength);
         }
-        let len = total - a;
+        let len = span.end_exclusive - span.start;
         if h.contains_key(CONTENT_LENGTH) && text(h, CONTENT_LENGTH).and_then(decimal) != Some(len)
         {
             return Err(ResumeError::ContentLength);
@@ -142,39 +145,128 @@ impl Download {
     }
 }
 
-fn put(url: &str, range: String, body: Body) -> Result<Request> {
+/// A nonempty part of a representation of known size.
+struct Span {
+    start: u64,
+    end_exclusive: u64,
+}
+impl Span {
+    fn new(start: u64, size: u64, total: u64) -> Option<Self> {
+        Self::bounds(start, start.checked_add(size)?, total)
+    }
+    fn bounds(start: u64, end_exclusive: u64, total: u64) -> Option<Self> {
+        (start < end_exclusive && end_exclusive <= total).then_some(Self {
+            start,
+            end_exclusive,
+        })
+    }
+}
+
+pub(crate) struct Upload {
+    url: Url,
+    range: HeaderValue,
+    body: Arc<()>,
+}
+impl Upload {
+    pub(crate) fn validate(&self, req: &Request) -> std::result::Result<(), InvalidRequest> {
+        if req.method == Method::PUT
+            && req.url == self.url
+            && req.redirects == Some(Redirect::Manual)
+            && single(&req.headers, CONTENT_RANGE) == Some(self.range.as_bytes())
+            && req
+                .body
+                .upload_pin
+                .as_ref()
+                .is_some_and(|pin| Arc::ptr_eq(pin, &self.body))
+        {
+            Ok(())
+        } else {
+            Err(InvalidRequest::ResumedUpload)
+        }
+    }
+}
+fn put(url: &str, range: String, mut body: Body) -> Result<Request> {
+    let pin = Arc::new(());
+    body.upload_pin = Some(Arc::clone(&pin));
     let mut r = Request::new(Method::PUT, url)?
         .header("content-range", range)?
         .body(body);
+    r.url.set_fragment(None);
+    r.upload = Some(Box::new(Upload {
+        url: r.url.clone(),
+        range: r.headers[CONTENT_RANGE].clone(),
+        body: pin,
+    }));
     r.redirects = Some(Redirect::Manual);
     Ok(r)
 }
+/// The target, method, chunk and Content-Range are checked again before dispatch.
+/// Redirects must stay manual so a 308 can be interpreted by the caller.
 pub fn upload(url: &str, offset: u64, total: u64, chunk: Body) -> Result<Request> {
-    let next = chunk
+    let span = chunk
         .length
-        .and_then(|size| offset.checked_add(size))
-        .filter(|n| *n <= total && *n > offset)
+        .and_then(|size| Span::new(offset, size, total))
         .ok_or(Unbuilt::Invalid(InvalidRequest::UploadChunk))?;
-    put(url, format!("bytes {offset}-{}/{total}", next - 1), chunk)
+    put(
+        url,
+        format!("bytes {}-{}/{total}", span.start, span.end_exclusive - 1),
+        chunk,
+    )
 }
+/// A pinned empty PUT asking how much the server has stored.
 pub fn probe(url: &str, total: u64) -> Result<Request> {
     put(url, format!("bytes */{total}"), Body::empty())
 }
-/// Google Drive style 308. A missing Range means no bytes persisted.
-pub fn acknowledged(headers: &HeaderMap, total: u64) -> Result<u64> {
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prefix {
+    Empty,
+    Confirmed(NonZeroU64),
+}
+impl Prefix {
+    pub fn next_offset(self) -> u64 {
+        match self {
+            Self::Empty => 0,
+            Self::Confirmed(n) => n.get(),
+        }
+    }
+}
+
+/// Google Drive style acknowledgement. A missing Range on a 308 confirms
+/// an empty prefix. Any other status is refused.
+pub fn acknowledged(response: &Response, total: u64) -> Result<Prefix> {
+    parse_acknowledgement(response.status, &response.headers, total)
+}
+/// The same check on the status and headers of a response held separately.
+pub fn parse_acknowledgement(
+    status: StatusCode,
+    headers: &HeaderMap,
+    total: u64,
+) -> Result<Prefix> {
+    if status != StatusCode::PERMANENT_REDIRECT {
+        return Err(failed(ResumeError::UploadStatus(status)));
+    }
     if headers.contains_key(LOCATION) {
         return Err(failed(ResumeError::Location));
     }
     if !headers.contains_key(RANGE) {
-        return Ok(0);
+        return Ok(Prefix::Empty);
     }
     text(headers, RANGE)
         .and_then(|range| decimal(byte_range(range, '=')?.strip_prefix("0-")?)?.checked_add(1))
         .filter(|n| *n <= total)
+        .and_then(NonZeroU64::new)
+        .map(Prefix::Confirmed)
         .ok_or_else(|| failed(ResumeError::Offset))
 }
+/// This says nothing about bytes after the first gap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EarliestGap {
+    pub start: u64,
+}
+
 /// Graph can report multiple gaps. Resume at the earliest one.
-pub fn next_expected(json: &serde_json::Value, total: u64) -> Result<u64> {
+pub fn next_expected(json: &serde_json::Value, total: u64) -> Result<EarliestGap> {
     let gaps = json["nextExpectedRanges"].as_array();
     let start = |gap: &serde_json::Value| {
         let (a, b) = gap.as_str()?.split_once('-')?;
@@ -189,6 +281,7 @@ pub fn next_expected(json: &serde_json::Value, total: u64) -> Result<u64> {
         })
     })
     .flatten()
+    .map(|start| EarliestGap { start })
     .ok_or_else(|| failed(ResumeError::Offset))
 }
 
@@ -196,20 +289,53 @@ pub fn next_expected(json: &serde_json::Value, total: u64) -> Result<u64> {
 mod tests {
     use super::*;
     #[test]
+    fn upload_pins_reject_edits_even_at_the_same_length() {
+        for make in [
+            || upload("https://a/", 0, 2, Body::bytes(b"a")),
+            || probe("https://a/", 2),
+        ] {
+            for edit in 0..5 {
+                let mut req = make().unwrap();
+                let pin = req.upload.take().unwrap();
+                pin.validate(&req).unwrap();
+                match edit {
+                    0 => req.body = Body::bytes(vec![0; req.body.length.unwrap() as usize]),
+                    1 => req.url.set_path("/other"),
+                    2 => req.method = Method::POST,
+                    3 => req.redirects = None,
+                    _ => {
+                        req.headers.remove(CONTENT_RANGE);
+                    }
+                }
+                assert_eq!(pin.validate(&req), Err(InvalidRequest::ResumedUpload));
+            }
+        }
+        assert!(parse_acknowledgement(StatusCode::OK, &HeaderMap::new(), 2).is_err());
+        let last = upload("https://a/", u64::MAX - 1, u64::MAX, Body::bytes(b"x")).unwrap();
+        assert_eq!(
+            last.headers[CONTENT_RANGE],
+            "bytes 18446744073709551614-18446744073709551614/18446744073709551615"
+        );
+    }
+
+    #[test]
     fn open_range_and_acknowledgement_boundaries() {
         let req = download("https://a/", u64::MAX, "\"one\"").unwrap();
         req.resume.as_ref().unwrap().validate(&req).unwrap();
         assert_eq!(req.headers[RANGE], "bytes=18446744073709551615-");
         let mut h = HeaderMap::new();
-        assert_eq!(acknowledged(&h, 3).unwrap(), 0);
+        assert_eq!(
+            parse_acknowledgement(StatusCode::PERMANENT_REDIRECT, &h, 3).unwrap(),
+            Prefix::Empty
+        );
         h.insert(RANGE, HeaderValue::from_static("bytes=0-1"));
         for other in ["bytes=0-1", "bytes=0-2"] {
             let mut pair = h.clone();
             pair.append(RANGE, other.parse().unwrap());
-            assert!(acknowledged(&pair, 3).is_err());
+            assert!(parse_acknowledgement(StatusCode::PERMANENT_REDIRECT, &pair, 3).is_err());
         }
         h.insert(RANGE, HeaderValue::from_bytes(&[255]).unwrap());
-        assert!(acknowledged(&h, 3).is_err());
+        assert!(parse_acknowledgement(StatusCode::PERMANENT_REDIRECT, &h, 3).is_err());
     }
     #[test]
     fn resume_preserves_non_text_tags() {
@@ -318,7 +444,12 @@ mod tests {
             headers.insert(CONTENT_RANGE, format!("{unit} 3-5/6").parse().unwrap());
             headers.insert(RANGE, format!("{unit}=0-2").parse().unwrap());
             assert_eq!(pin.length(status, &headers).ok(), valid.then_some(3));
-            assert_eq!(acknowledged(&headers, 6).ok(), valid.then_some(3));
+            assert_eq!(
+                parse_acknowledgement(StatusCode::PERMANENT_REDIRECT, &headers, 6)
+                    .ok()
+                    .map(Prefix::next_offset),
+                valid.then_some(3)
+            );
         }
     }
 
@@ -338,7 +469,7 @@ mod tests {
             assert_eq!(error.kind(), ErrorKind::Resume, "{ranges}");
         }
         let answer = json("{\"nextExpectedRanges\": [\"3-\", \"1-2\"]}");
-        assert_eq!(next_expected(&answer, 5).unwrap(), 1);
+        assert_eq!(next_expected(&answer, 5).unwrap().start, 1);
         let error = upload("https://a/", 0, 5, Body::empty()).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::Invalid);
     }

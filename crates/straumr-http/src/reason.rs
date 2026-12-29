@@ -152,6 +152,7 @@ reasons! {
         UploadChunk => "the chunk has no length, or it does not fit in the upload",
         /// The URL, the method, the body, the redirect policy or one of the
         /// fields that pin the download.
+        ResumedUpload => "the pinned upload was changed after it was made",
         ResumedDownload => "the pinned download was changed after it was made",
         /// The path given to the `Unix` connector is empty, too long or has a zero
         /// byte in it. A name outside the file system, which Linux has, begins with
@@ -181,6 +182,7 @@ reasons! {
     /// offset for an upload: the source of
     /// [`ErrorKind::Resume`](crate::ErrorKind::Resume).
     ResumeError {
+        UploadStatus(status:crate::StatusCode) => "expected upload status {}, received {}"; expected = straumr_http_core::status::PERMANENT_REDIRECT,
         /// Another status than 206, such as a 200 that starts again.
         Status(status: straumr_http_core::Status) => "expected status {}, received {}"; expected = straumr_http_core::status::PARTIAL_CONTENT,
         /// `ETag` is missing or is another one: the file changed.

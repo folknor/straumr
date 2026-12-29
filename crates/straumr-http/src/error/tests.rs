@@ -212,7 +212,8 @@ fn a_request_that_could_not_be_made_was_not_sent() {
     config.limits.origins = 0;
     for error in [
         answer,
-        resume::acknowledged(&headers, 1).unwrap_err(),
+        resume::parse_acknowledgement(crate::StatusCode::PERMANENT_REDIRECT, &headers, 1)
+            .unwrap_err(),
         config.validate().unwrap_err(),
         // As a connector or a response gives them, until the client knows better.
         Error::invalid(Why::Scheme),
@@ -501,5 +502,21 @@ fn no_failure_tells_a_reader_to_go_on() {
         let error = error.into_read();
         assert_eq!(error.kind(), expected);
         assert_eq!(Error::from(error).kind(), kind);
+    }
+}
+
+#[test]
+fn fixed_diagnostics_win_over_a_nested_dial() {
+    for (kind, event) in [
+        (ErrorKind::Truncated, HttpFailure::Truncated),
+        (ErrorKind::TlsSetup, HttpFailure::TlsSetup),
+        (ErrorKind::TotalTimeout, HttpFailure::Timeout),
+        (
+            ErrorKind::Limit(LimitKind::HeaderMap),
+            HttpFailure::Limit(LimitKind::HeaderMap.diagnostic()),
+        ),
+    ] {
+        let error = Error::with_source(kind, DialError::Expired).told_as(HttpFailure::Proxy);
+        assert_eq!(error.diagnostic(), event);
     }
 }

@@ -27,23 +27,13 @@ place is said in the hygiene accounts.
 
 # Calls, replay and redirects
 
-## CLI-001 - A request carries decisions that were taken already, and copies them for a replay
+## CLI-001 - Prepared hops and upload intent
 
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
+Admission still hands a full Request to the session alongside OriginHost. Represent upload intent once for both engines and the Continue timer, distinguishing verified empty readers from replayable bytes. Share the prepared endpoint, headers and live decode pin.
 
-**The request carries decisions already taken.** `send_until` resolves total time and `follow` resolves redirect and replay policy before admission. `Request::again` still copies all three overrides. More specifically its `resume.clone()` can only copy None on the production path. Its only caller is `Admitted::again`, and `decode::Plan::prepare` already took the pin. The live pin is copied in the decode plan. The redirect constructor separately fills these fields with None. Split call options from a prepared hop and give only the latter a replay operation. Test resumed replay and per-request policy across a redirect and a stale connection. Keep the live pin and the per-hop head timeout.
+## CLI-002 - Avoid copying potential replay state
 
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`Request::again`, `Admitted::again`, `Admitted::sent` and `RedirectPolicy::next` each reconstruct a different subset of a request. `Sent` exists before dispatch and holds `Option<Body>` even though Some must itself replay. A zero-length reader is probed, replaced by empty bytes and exempted from stale replay with a local bool. It can now supply an empty redirect body. Preserve that distinction explicitly with prepared content variants for reusable bytes, verified empty reader and single-use stream. Encode Expect only for an upload. `session/http1::begin`, `session/http2::begin` and the exchange setup in session.rs currently decide whether to emit or wait for Continue from emptiness or the upload token plus the flag. They agree for admitted bodies. One prepared upload plan should supply the writer and timer, with protocol checks retained.
-
-Split call overrides (total, replay and redirect policy) from immutable hop metadata and consumed upload. Keep one endpoint from `OriginHost`, derive the origin and the on-wire path from it, and pass the session a ready request. Presently the session takes both Request and OriginHost, while `Hop.origin` and `RedirectStep::Follow.origin` separately supply the pool identity. Keep an origin for pre-admission errors too. This removes repeated URL and plan copies and the eager header-map clone on a potential replay. Measure before promising savings. In particular the original request headers are currently returned via `session::Head` for redirect processing.
-
-## CLI-002 - The state for a replay is copied before anybody knows whether it is needed
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Retry state is copied before eligibility is known.** `Admitted::sent` asks for a replay body even in manual mode. `Request::again` clones the URL and header map before discovering that a stream cannot replay. `Sent`, `Admitted::again` and the redirect literal each list the state that survives. Keep a shared immutable request description and acquire replayable body state before copying fields. Existing policy and replay tests can be supplemented with allocation counts for a pooled one-shot upload and a manual request. A compiler cannot tell whether a particular clone was useful.
+Admitted::sent still takes replay bytes even for manual redirects, and eligible pooled requests clone the URL and headers before a loss. Share prepared metadata and retain body state only when a redirect or replay may need it.
 
 ## CLI-004 - The evidence of what was processed is folded in several places
 
@@ -52,22 +42,6 @@ Split call overrides (total, replay and redirect policy) from immutable hop meta
 `Hop` actually spans the whole call. It keeps an optional current Progress, earlier live progress handles and already frozen lost errors. `Progress::evidence` folds redirects using maximum dispatch with at least MaybeSent and forces unprocessed false. `Hop::failure` separately folds lost attempts using maximum dispatch and conjunction of unprocessed. These are different contributions to one aggregate. `Hop::lose` deliberately records the current attempt alone. Preserve all three semantics.
 
 Make session expose an attempt snapshot and put the fold in a call history with explicit Redirected and Lost contributions. Use a named dispatch join instead of depending on enum declaration order. Keep stream, reuse, GOAWAY and silent end on the last attempt only. Keep live handles until their final state can be observed, in particular after reader drop. `From<Unbuilt>` and `Error::of_dial` currently ask the session for `Progress::evidence(None, &[])` to mean nothing sent. Give that fact its own constructor. Separate unknown evidence from known unsent and distinguish dial-only from begun exchanges. The current independent options permit a stream without a connection and a reuse bit with no begun exchange.
-
-## CLI-007 - The range of a pinned download is written twice, and offsets are plain numbers
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**The spelling of a pinned range is repeated.** `Request::range` formats an optional end and `Download::validate` separately formats the open-ended case for exact comparison. Both say `bytes=N-` today. Give the pin and the request one range formatter. Round-trip open ranges including the largest offset and keep tests that changing a pinned field is refused. The server's range-set parser and the upload acknowledgement dialect have different rules for lists and overflow. Do not conflate them.
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`Request::range`, `Download::validate`, `Download::length`, `upload`, `probe`, `acknowledged` and `next_expected` exchange offsets, inclusive ends, complete sizes and next offsets as u64. Download renders an open range twice, first via Request and then by formatting a comparison. Those spellings agree. The comparison is intentional evidence that later edits preserved the pin. Generate both from a checked range. Use a checked nonempty span with a named exclusive end where the complete length is known, and retain support for an inclusive u64::MAX in general Range. Model a confirmed prefix separately from an earliest reported gap. The latter is not evidence that every later byte is absent.
-
-## CLI-009 - An upload in chunks can be changed after its construction
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`download` installs a private pin that `decode::Plan::prepare` consumes and validates. `put` returns an ordinary mutable request with Manual as a default only. Body, Content-Range and redirect policy can subsequently change independently. Give upload chunks and probes their own request intent if their construction guarantees are to survive edits. `acknowledged` takes only headers and treats missing Range as zero even if the caller supplied a different response status. Offer an operation on an actual 308 response that distinguishes an empty prefix, a confirmed prefix and a refusal. Keep provider-specific JSON gaps separate from HTTP byte-range syntax.
 
 ## CLI-013 - The history of a chain is copied again and again
 
@@ -90,20 +64,6 @@ Make session expose an attempt snapshot and put the fold in a call history with 
 For result precedence, `too_late/in_time` and `within_total` in client.rs both promote late failures via `Error::behind_total` and reject late successes. They differ for an existing TotalTimeout. The latter preserves it, the former can wrap it in another TotalTimeout when the total has expired. A custom connector can return that kind through `transport::held_to`. Separately, `in_time` keeps an actual failure after only the connect limit and `held_to` lets the connector report its own last failure. Those are compatible. Preserve the final connector poll, the single clock sample in `a_result_is_judged_at_one_moment`, and the distinction between a shared dial result and a given caller's expired total in `tests/driver/deadlines.rs`.
 
 Use one call budget with a connect sub-budget and a result classifier taking the sampled instant. Carry the winning limit forward. `Cutoff::cap` already returns provenance, but picks Added on equality. HTTP gives total priority on equality, so encode that explicitly. `Spent::Deadline(end)` currently recovers ownership by comparing absolute ends. `of_own_limit`, `of_deadline`, `is_shared` and `behind_total` should be operations on a typed timeout, with connector-local, caller-connect and total distinct.
-
-## CLI-017 - The kind of an error is mapped to events twice, and some branches cannot run
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Four diagnostic branches cannot be reached.** `Error::diagnostic` returns immediately for Limit, Truncated, TotalTimeout and TlsSetup. It matches all four again after examining TLS, DialError and Told. Nothing mutates the kind in between. Compute the base mapping once and grant overrides only to eligible kinds. Test priority using conflicting known causes. A compiler's exhaustiveness check alone does not detect these duplicates across two matches.
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-In `src/error.rs::Error::diagnostic` the initial match returns for Limit, Truncated, TotalTimeout and TlsSetup. The later match repeats those exact cases, including TotalTimeout in a group. Those later branches cannot execute today. Use one exhaustive mapping that decides which kinds permit source refinement. Test precedence with a conflicting dial or TLS cause. This is dead branch logic, not grounds to delete the variants. I found no evidence sufficient to call an entire scoped module, public feature or compatibility path unused.
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`Error::is_timeout`, `Error::diagnostic` and `From<Error> for io::Error` enumerate the five timeout kinds. They agree on membership. Ping gets a distinct event and every timeout becomes terminal ConnectionAborted for readers. `timed_out_in` has a legitimate narrower concern, the two limits active during acquisition. `diagnostic` itself repeats the Limit, Truncated, TotalTimeout and TlsSetup mappings before inspecting details and again in the final match. They agree. Give each kind one exhaustive description with timeout category, terminal I/O mapping and whether the event is fixed or refined by a cause. Keep the fixed event precedence. The fallback in I/O conversion and the negative default of `repeats` currently require no review for a new kind.
 
 ## CLI-018 - The peer and the event of a TLS failure are chosen in several places
 
@@ -328,27 +288,9 @@ One latent liveness issue is worth recording. `run` catches the work panic, then
 
 Name the budget for the operations it covers. Offer a bounded startup loader and an injectable sublimit under the global limit. Publish queue and completion outcomes through diagnostics after state settlement, including worker failure and retry, without paths. Distinguish a join from a new load. Test with one permit, a blocked source, failed spawn and a reentrant observer using the existing logger test pattern. Preserve immediate explicit retry and document which failures are shared.
 
-## CLI-059 - Every TLS policy carries a cache that only one source reads
+## CLI-059 - TLS source selection and reference names
 
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-Every TlsPolicy has an Arc of Configured. `TlsPolicy::of` initializes it even for Trust, Disabled and Factory. Only Configured ever reads it, and no setter changes source. Even the eager configured constructor returns a Trust policy with an unused lazy cache. Move the cache into the Configured variant. This removes the unused allocation by construction. A clone identity test can retain the current sharing contract.
-
-*Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-In `tls.rs`, `Source` plus sibling fields lets a factory carry a second client policy, a disabled policy carry ignored settings and every source allocate a lazy root cache. `check_factory` detects the first combination at runtime. Model the choices as disabled, built-in with client policy and either lazy roots or explicit trust, and factory with its own policy. Put the cache only in lazy roots. Expose client-policy selection on the built-in builder. Give enabled sources the common overrides. Replace `Option<bool>` for extended master secret policy with inherit, require and allow legacy, preserving the profile check when building.
-
-Use `straumr_tls::tls::ReferenceName` at the TLS boundary. Today `OriginHost::dial_host` and `tls_name` both return strings, the factory takes a string, and the factory branch later parses the expected name. Preserve the rooted lookup spelling and bracketed wire authority separately. Parse a reference identity only when TLS is requested. A typed builder entry in straumr-tls would let the built-in and factory paths use the same reference value. The existing `ClientConfig::server_name` already returns that type. Retain the comparison against the factory's actual result and the ALPN subset check. A factory may deliberately narrow the offer to nothing.
-
-## CLI-060 - Two lists say which overrides a factory result needs
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`overrides()` enumerates EMS, entropy and clock and `overridden()` enumerates them again. The former gates rebuilding factory configurations. A new override added only to the latter would silently miss factories when used alone. Put overrides in a dedicated value with a single exhaustive application path, or use presence of an override bundle as the rebuild condition. Check each override alone against factory and nonfactory configurations with counting sources. Keep the existing explicit refusal of a separate ClientPolicy beside a factory.
-
-*Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-`TlsPolicy::overrides` lists EMS, entropy and wall clock to skip rebuilding factory results. `overridden` independently lists which changes to apply. A fourth override added only to the latter would work with built-in trust and appear to work with a factory when another override was also present. Store a single optional nonempty set of changes whose application is exhaustive, or always go through one builder path if rebuilding preserves all factory behavior. Test every override alone on a factory and in combination. `check` and `config` both calling `check_factory` is a deliberate reuse of the same rule.
+A factory can still carry a second client policy, rejected by check_factory, and a disabled policy can hold unused settings. Restrict policy selection to built-in sources and carry a parsed ReferenceName through the TLS boundary. Preserve rooted lookup names, bracketed authorities, the factory name comparison and ALPN subset check.
 
 # Addresses and transports
 

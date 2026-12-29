@@ -93,7 +93,7 @@ fn interop_streams() {
         assert!(r["headers"]["content-type"].is_null());
         let r = c.send(p.get("/progress")).unwrap();
         assert_eq!(r.status, 308);
-        assert_eq!(resume::acknowledged(&r.headers, 100).unwrap(), 43);
+        assert_eq!(resume::acknowledged(&r, 100).unwrap().next_offset(), 43);
         let r = c
             .send(resume::download(&(p.base.clone() + "/range"), 3, "\"v1\"").unwrap())
             .unwrap();
