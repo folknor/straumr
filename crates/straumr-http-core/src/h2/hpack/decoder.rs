@@ -210,7 +210,7 @@ impl Decoder {
             if len > limit {
                 // Neither destination can use this field. Of a Huffman string
                 // there may only be a prefix in scratch.
-                list.account(len + FIELD_OVERHEAD);
+                list.account(super::field_size(name_len, value_len));
                 let name = named.then(|| name.bytes(scratch));
                 list.lose(name, value.bytes(scratch), value_len);
                 if index_it {

@@ -774,7 +774,11 @@ fn a_setting_is_taken_or_refused_and_never_changed() {
             Config::get_max_header_block,
             Setting::HeaderBlock,
             1,
-            u32::MAX,
+            if usize::BITS == 32 {
+                2_147_483_647 - 16_777_215 - 9
+            } else {
+                u32::MAX
+            },
         ),
         (
             Config::try_max_unread_answers,
@@ -788,7 +792,11 @@ fn a_setting_is_taken_or_refused_and_never_changed() {
             Config::get_max_output,
             Setting::Output,
             10,
-            u32::MAX,
+            if usize::BITS == 32 {
+                2_147_483_647 - 16_777_215 - 9
+            } else {
+                u32::MAX
+            },
         ),
     ];
     for (set, get, setting, min, max) in cases {

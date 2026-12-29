@@ -132,6 +132,7 @@ pub(crate) fn field_line_len(name: &[u8], value: &[u8]) -> usize {
         .saturating_add(FIELD_OVERHEAD)
 }
 
+pub(crate) const COOKIE_SEPARATOR: &[u8] = b"; ";
 const SEPARATOR: &[u8] = b": ";
 const END: &[u8] = b"\r\n";
 pub(crate) const FIELD_OVERHEAD: usize = SEPARATOR.len() + END.len();

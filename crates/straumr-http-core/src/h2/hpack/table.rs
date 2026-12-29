@@ -20,8 +20,7 @@ use std::ops::Range;
 
 use super::tables::{STATIC, static_names};
 
-/// The size RFC 7541 counts for each entry on top of its name and value.
-pub(crate) const ENTRY_OVERHEAD: usize = 32;
+use super::field_size;
 
 /// The number of static table entries.
 pub(crate) const STATIC_LEN: usize = STATIC.len();
@@ -48,7 +47,7 @@ struct Entry {
 
 impl Entry {
     const fn size(&self) -> usize {
-        self.name.len + self.value.len + ENTRY_OVERHEAD
+        field_size(self.name.len, self.value.len)
     }
 }
 
@@ -147,7 +146,7 @@ impl Table {
     /// than the maximum empties the table and is not added (section 4.4).
     pub(crate) fn insert(&mut self, name: &[u8], value: &[u8]) {
         let len = name.len() + value.len();
-        if !self.evict_for(len + ENTRY_OVERHEAD) {
+        if !self.evict_for(field_size(name.len(), value.len())) {
             return;
         }
         self.clear_if_empty();
@@ -165,7 +164,7 @@ impl Table {
         let Some(Entry { mut name, .. }) = self.entry(index) else {
             return;
         };
-        if !self.evict_for(name.len + value.len() + ENTRY_OVERHEAD) {
+        if !self.evict_for(field_size(name.len, value.len())) {
             return;
         }
         if self.crowded(value.len()) {
@@ -356,7 +355,7 @@ mod tests {
             model.insert(0, (name, value));
             let mut size = 0;
             model.retain(|(name, value)| {
-                size += name.len() + value.len() + ENTRY_OVERHEAD;
+                size += name.len() + value.len() + super::super::FIELD_OVERHEAD;
                 size <= max
             });
             assert_eq!(t.len(), model.len(), "{i}");

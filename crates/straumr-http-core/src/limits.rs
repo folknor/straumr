@@ -8,6 +8,27 @@ use crate::{
     },
 };
 
+// Leave room for one additional maximum frame, including its header.
+// Representability alone does not guarantee available memory.
+const fn buffer_limit(ceiling: u64) -> u64 {
+    let available =
+        ceiling.saturating_sub(frame::MAX_FRAME_SIZE_LIMIT as u64 + frame::HEADER_LEN as u64);
+    if available < u32::MAX as u64 {
+        available
+    } else {
+        u32::MAX as u64
+    }
+}
+
+#[test]
+fn buffer_limits_leave_frame_room() {
+    assert_eq!(
+        buffer_limit(i32::MAX as u64),
+        i32::MAX as u64 - 16_777_215 - 9
+    );
+    assert_eq!(buffer_limit(i64::MAX as u64), u32::MAX as u64);
+}
+
 const fn lower(a: usize, b: usize) -> usize {
     if a < b { a } else { b }
 }
@@ -314,24 +335,30 @@ impl Limits {
     pub(crate) const fn field_list_size(&self) -> u32 {
         /// A list counts 32 bytes for a field beside its name and value. A line has
         /// four, for its colon, space and end.
-        const PER_LINE: usize = 28;
+        const PER_LINE: usize = hpack::FIELD_OVERHEAD - crate::wire::FIELD_OVERHEAD;
         /// All cookies are one line in HTTP/1.1, where each has two bytes for
         /// what separates it from the next. In a list each has its name and 32 bytes.
-        const PER_COOKIE: usize = 36;
+        const JOIN: usize = crate::wire::COOKIE_SEPARATOR.len();
+        const PER_COOKIE: usize = hpack::field_size(b"cookie".len(), 0) - JOIN;
         /// The five pseudo-fields cost 198 bytes beside their values. The scheme
         /// takes up to five, `CONNECT` is four longer than the `GET` it is written as,
         /// and a `host` beside the authority costs 28 more than its line. The rest is
         /// for the name of a protocol.
-        const PSEUDO: usize = 198 + 5 + 4 + 28 + PROTOCOL_ROOM;
+        const PSEUDO: usize = hpack::field_size(b":method".len(), b"CONNECT".len() - b"GET".len())
+            + hpack::field_size(b":scheme".len(), b"https".len())
+            + hpack::field_size(b":authority".len(), 0)
+            + hpack::field_size(b":path".len(), 0)
+            + hpack::field_size(b":protocol".len(), PROTOCOL_ROOM)
+            + PER_LINE;
         /// An empty value behind a name of one byte.
-        const SHORTEST_LINE: usize = 5;
+        const SHORTEST_LINE: usize = crate::wire::FIELD_OVERHEAD + 1;
 
         let section = lower(self.header_bytes, self.max_head_bytes());
         let line = lower(self.field_line, section);
         // The worst that fits into the bytes. A cookie costs more than another field and
         // takes less of them, so there are as many of those as there can be.
-        let cookies = lower(self.headers, line / 2);
-        let others = lower(self.headers, (section - 2 * cookies) / SHORTEST_LINE);
+        let cookies = lower(self.headers, line / JOIN);
+        let others = lower(self.headers, (section - JOIN * cookies) / SHORTEST_LINE);
         // A host beside the authority is there twice, and written once.
         let head = self.max_head_bytes() + PER_COOKIE * cookies + PER_LINE * others + line + PSEUDO;
         // Cookies are not joined in trailers.
@@ -931,7 +958,8 @@ impl Setting {
             Self::PipelineDepth => (1, MAX_PIPELINE_DEPTH as u64),
             // With none of these, no message could ever come, or the
             // acknowledgment of the first SETTINGS would end the connection.
-            Self::ConcurrentStreams | Self::HeaderBlock | Self::UnreadAnswers => (1, ANY),
+            Self::ConcurrentStreams | Self::UnreadAnswers => (1, ANY),
+            Self::HeaderBlock => (1, buffer_limit(isize::MAX as u64)),
             Self::StreamWindow | Self::ConnectionWindow => (INITIAL_WINDOW, WINDOW),
             Self::FrameSize => (
                 frame::DEFAULT_MAX_FRAME_SIZE as u64,
@@ -939,9 +967,15 @@ impl Setting {
             ),
             Self::HeaderTableSize | Self::EncoderTableSize => (0, TABLE),
             // The least a response can have, which is `:status` alone.
-            Self::HeaderListSize => (42, CAP),
+            Self::HeaderListSize => (
+                hpack::HeaderField::new(b":status", b"200").size() as u64,
+                CAP,
+            ),
             // A frame with one byte.
-            Self::Output => (10, ANY),
+            Self::Output => (
+                frame::HEADER_LEN as u64 + 1,
+                buffer_limit(isize::MAX as u64),
+            ),
         }
     }
 }

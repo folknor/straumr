@@ -70,7 +70,11 @@ use crate::tuning::METHOD_ROOM;
 
 /// The size RFC 7541 and RFC 9113 count for each field on top of its name
 /// and value.
-pub const FIELD_OVERHEAD: usize = table::ENTRY_OVERHEAD;
+pub const FIELD_OVERHEAD: usize = 32;
+
+pub(crate) const fn field_size(name: usize, value: usize) -> usize {
+    name.saturating_add(value).saturating_add(FIELD_OVERHEAD)
+}
 
 /// A field block the decoder refused. Every one is a connection error of
 /// type `COMPRESSION_ERROR` (RFC 9113 section 4.3): the decoder's dynamic
@@ -171,7 +175,7 @@ impl<'a> HeaderField<'a> {
     /// The size RFC 9113 counts for this field: name, value, and 32.
     #[must_use]
     pub const fn size(&self) -> usize {
-        self.name.len() + self.value.len() + FIELD_OVERHEAD
+        field_size(self.name.len(), self.value.len())
     }
 }
 

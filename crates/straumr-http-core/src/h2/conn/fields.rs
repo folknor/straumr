@@ -375,7 +375,7 @@ fn map(
             let mut first = true;
             for f in list.iter().filter(|f| f.name == b"cookie") {
                 if !first {
-                    out.extend_from_slice(b"; ");
+                    out.extend_from_slice(crate::wire::COOKIE_SEPARATOR);
                 }
                 first = false;
                 out.extend_from_slice(f.value);

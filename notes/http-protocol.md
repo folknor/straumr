@@ -527,12 +527,6 @@ Resolve Config into immutable local policy and role-specific startup settings. P
 
 **Output has no general byte ceiling.** The documented `max_output` is a DATA allowance. `write_section` builds the complete encoded block and copies it to the output. `send_head` allows repeated informational responses without consuming the final response slot. `max_interim` is enforced on receipt only. A direct application producing interim heads without draining can grow output indefinitely on one stream. A single large application head also sets the high-water mark of two buffers. The unread-answer count is not a byte budget. Add a local outgoing section limit and explicit backpressure for queued sections before changing HPACK state, reserving room for mandatory protocol output. Test a stalled sink and resumption, including a pending table size update. This concerns the public core producer contract. It does not establish that the web driver produces such a sequence.
 
-## MSG-076 - Settings allow sizes that a 32-bit host cannot hold
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**The advertised setting range assumes wide allocations.** `Setting::HeaderBlock` and `Setting::Output` allow `u32::MAX`. A contiguous byte vector on a 32-bit target cannot represent that capacity. `append_block` and the output writers grow ordinary vectors. Even on wider targets the settings are no guarantee of available memory. Validate representability with framing overhead at configuration time, and use fallible reservations where a refusal is required. Test arithmetic with a supplied synthetic address-space ceiling and run the boundary checks on a 32-bit build if supported. A check cannot promise available physical memory. The defaults are much smaller.
-
 ## MSG-078 - One module owns every part of a connection
 
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
@@ -554,18 +548,6 @@ Retain a small conductor that runs one transition and lends its result. Today St
 `h2/mod.rs::codepoints!` owns names and constants only. In `frame/mod.rs`, Frame::kind and parse independently map variants to numbers in opposite directions. Frame::stream, check's on_stream set and parse's need_stream/need_connection calls know the target rules. parse and check separately decide self-dependency, zero increments and priority-update target zero. check_push is already shared. Frame::payload_len, flow_len, parse/unpad and encode separately know the fixed widths and padding overhead. Flag extraction and flag emission are separate matches with fallbacks on emission. Existing round trips and `test_encode_refuses_what_decode_refuses` cover examples. I saw no present mismatch in the shared shapes.
 
 Apply the pattern from 80782dea here. Keep open wire numbers, convert once to KnownFrame or an opaque unknown value that cannot name a known frame. Generate the forward and reverse association from the same rows with duplicate patterns denied. Give each known payload a typed target, flag codec and measured writer. Require exhaustive dispatch for known frames. Keep error scope explicit, including the deliberate difference between self-dependency inside HEADERS and standalone PRIORITY. A wildcard should be confined to classifying a genuinely unknown wire number.
-
-## MSG-082 - The sizes of list entries and smallest frames are computed by hand
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**List accounting has a second implementation in constants.** `hpack/table.rs::ENTRY_OVERHEAD` feeds `hpack::FIELD_OVERHEAD` and `HeaderField::size`. `Limits::field_list_size` encodes it again in 28 per line, 36 per cookie and 198 for five pseudo-fields, then repeats 28 in `PSEUDO`. Its 5 for a shortest line, 2 for a cookie separator, scheme width and CONNECT to GET adjustment also depend on the rendering in `conn/fields.rs::map` and `../wire.rs`. These agree today. The tests mostly repeat the arithmetic. Derive the costs from const field and line sizes, the pseudo-field names and the actual separator. Keep the independent numerical examples and add a property comparing actual list sizes with the bound for representable heads and trailers, subject to the three documented exceptions. The constant-name exceptions in `brokkr.toml` permit these copies.
-
-**Two minimums are hand-computed.** `Setting::bounds` uses 42 for the smallest response list and 10 for a DATA frame carrying a byte. The respective owners are `HeaderField::size` on a three-digit status and `frame::HEADER_LEN + 1`. `a_setting_is_taken_or_refused_and_never_changed` already compares the list minimum with an actual field. Use those expressions in production and exercise the minimum output by sending a byte. This also keeps `has_data_room` in step with the builder.
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-HeaderField::size, table Entry::size, insert, insert_with_name_of and decoder's oversized accounting use the same name plus value plus overhead formula. FIELD_OVERHEAD already aliases ENTRY_OVERHEAD. `../limits.rs::field_list_size` encodes it indirectly as 28, 36 and the pseudo-field allowance, and Setting::bounds encodes the minimum :status as 42 and smallest nonempty DATA frame as 10. Derive these from const measurements and frame::HEADER_LEN. Leave independent literal expectations in tests.
 
 ## MSG-083 - Three entry points of HPACK treat a table that is too large differently
 
