@@ -99,6 +99,18 @@ struct Silence {
     watch: Box<dyn Watch>,
 }
 
+impl Silence {
+    // Keep the newest watch, with the first end and its mark even on a tie.
+    fn merge(mut self, into: &mut Option<Self>) -> Option<Self> {
+        if let Some(before) = into
+            && before.end <= self.end
+        {
+            (self.end, self.mark) = (before.end, before.mark);
+        }
+        into.replace(self)
+    }
+}
+
 /// Which use of a bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Mark(u64);
@@ -560,7 +572,7 @@ impl TransportWaits {
         if !wanted.unwrap_or(false) {
             return;
         }
-        let mut silence = Silence {
+        let silence = Silence {
             end: until.end,
             mark: until.mark,
             watch: watch(),
@@ -569,12 +581,7 @@ impl TransportWaits {
         let before = SUSPENDED.try_with(|all| {
             let mut all = all.borrow_mut();
             let left = left(&mut all, &self.0)?;
-            if let Some(before) = left
-                && before.end <= silence.end
-            {
-                (silence.end, silence.mark) = (before.end, before.mark);
-            }
-            left.replace(silence)
+            silence.merge(left)
         });
         drop(before);
     }
@@ -808,8 +815,10 @@ pub fn without_waiting<T>(error: &io::Error, work: impl FnOnce() -> T) -> Option
 pub enum Step<T> {
     /// The exchange is over.
     Done(T),
-    /// Something moved, or the step was cut short. The next one follows at once.
+    /// Something moved. The next step follows at once.
     Again,
+    /// The step was interrupted before it could tell whether anything moved.
+    Interrupted,
     /// There is no input, and the output finds no room.
     Blocked,
 }
@@ -830,6 +839,26 @@ pub enum Exchanged<T> {
     Failed(io::Error),
 }
 
+fn expired_bound() -> Option<Mark> {
+    let mut index = 0;
+    loop {
+        let (bound, mark) = BOUNDS
+            .try_with(|all| {
+                let all = all.borrow();
+                all.get(index)
+                    .map(|active| (active.bound.clone(), active.mark))
+            })
+            .ok()??;
+        if let Some(bound) = bound
+            && bound.end != Deadline::NEVER
+            && bound.end.passed(crate::now(bound.clock.as_ref()))
+        {
+            return Some(mark);
+        }
+        index += 1;
+    }
+}
+
 /// Goes on in both directions at once, with the transport that found no room and
 /// said `error` of it. It is for a stream whose own output is stuck in the
 /// middle of a message: a read that simply went on would not notice when there is room,
@@ -841,8 +870,8 @@ pub enum Exchanged<T> {
 /// input or room. That lasts until the first of the ends that the reads of the transport
 /// had when they found nothing. For reads with one timeout it is that of the first read,
 /// and nothing that moves puts it off. Then comes one more step, the last look, which only
-/// reads, so that nothing that came during a write is missed. It is made again if it
-/// says [`Again`](Step::Again).
+/// reads, so that nothing that came during a write is missed. A deferred last
+/// look gets one retry before returning [`NotNow`](Exchanged::NotNow).
 ///
 /// A step should do a bounded amount of work, since the time is looked at between the
 /// steps. It has to leave the transport where it is.
@@ -883,10 +912,10 @@ pub fn exchange<T>(error: &io::Error, mut step: impl FnMut(bool) -> Step<T>) -> 
     let Some(waits) = transport(error) else {
         return Exchanged::Unable;
     };
-    let (mut end, mut mark) = (Deadline::NEVER, None);
     let mut last = false;
-    // Also a step without a read, or whose read was cut short, is held to the end.
-    let mut watch = None;
+    let mut retried = false;
+    let mut outer = None;
+    let mut observed = None;
     let mut vain = Vain::new(PACE);
     loop {
         let Some((made, silence)) = scoped(waits, Kind::Exchange(None), || step(last)) else {
@@ -894,14 +923,19 @@ pub fn exchange<T>(error: &io::Error, mut step: impl FnMut(bool) -> Step<T>) -> 
         };
         let found = silence.is_some();
         if let Some(silence) = silence {
-            if silence.end < end {
-                (end, mark) = (silence.end, silence.mark);
-            }
-            watch = Some(silence.watch);
+            drop(silence.merge(&mut observed));
         }
+        let watch = observed.as_ref().map(|s| &s.watch);
+        let end = observed.as_ref().map_or(Deadline::NEVER, |s| s.end);
+        let mark = outer.or_else(|| observed.as_ref().and_then(|s| s.mark));
         match made {
             Step::Done(done) => return Exchanged::Done(done),
+            Step::Again | Step::Interrupted if last && retried => {
+                return Exchanged::NotNow(nothing(mark));
+            }
+            Step::Again | Step::Interrupted if last => retried = true,
             Step::Again => vain.moved(),
+            Step::Interrupted => {}
             Step::Blocked if last => return Exchanged::NotNow(nothing(mark)),
             Step::Blocked if !found => return Exchanged::NotNow(nothing(None)),
             Step::Blocked => {
@@ -932,6 +966,12 @@ pub fn exchange<T>(error: &io::Error, mut step: impl FnMut(bool) -> Step<T>) -> 
                     }
                 }
             }
+        }
+        // Before the first silent read there is no transport clock. Consult
+        // each enclosing bound on its own clock, outside the thread-local borrow.
+        if watch.is_none() && !last {
+            outer = expired_bound();
+            last = outer.is_some();
         }
         last |= watch
             .as_ref()

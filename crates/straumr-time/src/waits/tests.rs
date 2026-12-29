@@ -682,3 +682,28 @@ fn an_exchange_tells_which_end_it_was() {
         assert_eq!(read.cut(&error), cut);
     }
 }
+
+#[test]
+fn an_exchange_cannot_defer_an_expired_bound_forever() {
+    for interrupted in [true, false] {
+        let waits = TransportWaits::default();
+        let mut operation = Operation::default();
+        let mut looks = Vec::new();
+        let result = operation.within(Some(bound(Duration::ZERO)), || {
+            exchange(&waits.no_room(), |last| {
+                looks.push(last);
+                assert!(looks.len() <= 3);
+                if interrupted {
+                    Step::<()>::Interrupted
+                } else {
+                    Step::Again
+                }
+            })
+        });
+        let Exchanged::NotNow(error) = result else {
+            panic!("no timeout")
+        };
+        assert!(operation.cut(&error));
+        assert_eq!(looks, [false, true, true]);
+    }
+}

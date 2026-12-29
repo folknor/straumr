@@ -634,7 +634,7 @@ impl<S: Read + Write> WebSocket<S> {
                 self.driver.read(now, turn, false, ReadFeedback::Failed(e));
                 // That can have ended the connection.
                 match self.driver.offer(now) {
-                    Some(_) => Next::Again,
+                    Some(_) => Next::Interrupted,
                     None => Next::Done(None),
                 }
             }

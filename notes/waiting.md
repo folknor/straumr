@@ -117,14 +117,6 @@ tls/src/x509/time.rs Time::from_calendar, calendar, encode and Display and http-
 
 # What a wait proves
 
-## WAIT-011 - An exchange can go on for ever after its end
-
-*Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-In `waits.rs::exchange`, `Step::Again` resets `Vain` and immediately loops. Before any `no_input` there is no watch to check, even inside a finite `Operation`. After a watch has reported expiry, `last` stays true but another `Again` is still unlimited. A bounded amount of work per step, as required by the docs, gives no bound on this loop. The existing test `a_step_that_was_cut_short_is_held_to_the_end` supplies a watch first and cooperates on the final step. The WebSocket's `both_ways` has its own decision on an interrupted read. The generic API cannot count on that.
-
-Give the driver an explicit way to regain control on deferral, including on the last look. Separate progress from interruption and carry an outer cutoff independently of the first empty read. Test repeated deferrals before a watch and after expiry with a finite scripted call counter. No helper can constrain a callback that never returns.
-
 ## WAIT-012 - Two transports under one operation share the memory of a cut
 
 *Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
@@ -160,14 +152,6 @@ Return an attempt result that owns its saved state. Give it a pure classificatio
 `socket.rs::complete`, `straumr-server/src/blocking/taken.rs::Taken::complete` and `straumr-ws/src/dial/blocking.rs::{wait,attempt}` each implement the ordering of a hard write barrier, an ordinary wait end, and a final attempt. Their callers independently give reads NEVER for the barrier and writes the calculated bar. Their suspended write paths are `TimedSocket::write_by`, `Taken::write` and `Stream::output`. They agree about bypassing driver bounds during suspension. The socket also honors a deadline explicitly given to write_until. That extra check is required. They agree that a ready result must survive crossing the end during the attempt. They differ in how unresolved attempts are counted and represented, as above.
 
 Put the decision on the directional plan as a transition from a sample to `Barred | AttemptOnly | AttemptAndWait`, then from an observation to complete, retry, wait or yield. Keep the pre-attempt sample. Sampling only after WouldBlock misses input that arrived while the process was stopped. Keep server cancellation, socket polling, async waker management and TLS byte ownership in their adapters. In particular, replacing all three loops with `Cutoff::race` could discard a completed write and cause bytes to be sent twice.
-
-## WAIT-016 - Which end wins an exchange is reduced twice
-
-*Design hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`TransportWaits::no_input` reduces multiple silent reads in one step. `waits::exchange` independently reduces silence across steps. Both keep the earliest end with its mark, retain the earlier mark on a tie, and replace the watch with the newest one. One spells the tie as before <= new and the other as new < accumulated. They agree for constructible infinite ends, which have no winning bound. The outer loop then splits the three fields into locals and uses a separate found bool because a previous watch alone cannot authorize waiting on this step.
-
-Give Silence one merge method and store an optional aggregate in the exchange. Represent a blocked step with its own optional observation. Keep the existing distinction between no watch on this step and a final look which did not reach the transport. The latter still owes the winning mark. Similarly, `suspended`, `until_by` and `no_input`'s local `left` each search SUSPENDED. The first asks membership, the latter two separately select the outermost matching entry. One scoped lookup should project membership, inherited mark and eligibility to register a watch. Keep watch construction and disposal outside RefCell borrows.
 
 ## WAIT-017 - An error of poll is readiness in one loop and a failure in another
 
