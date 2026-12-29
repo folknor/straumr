@@ -574,14 +574,15 @@ Native engines parse the script's answer themselves. The connector maps a
 WinHTTP SOCKS result to `socks4` and a CFNetwork SOCKS result to `socks5h`.
 Both CFNetwork HTTP and HTTPS proxy types select a plain HTTP proxy.
 The portable engine caches up to 256 DNS names and retries an unknown name after
-at most 5 seconds. Each DNS input is limited to 1024 bytes and each answer
-to 64 addresses. Excess input or output fails the host call. The 1 MiB script
-limit applies before and after conversion to UTF-8. On a network change call
+at most 5 seconds. Its glob budget is 50,000,000 steps per call.
+Each DNS input is limited to 1024 bytes and each answer
+to 64 addresses. Excess input or output fails the host call. The script input limit is
+1 MiB. A Latin-1 script can expand to 2 MiB when decoded to UTF-8. On a network change call
 `Resolver::invalidate_network()` on portable engines to forget loaded scripts,
 their DNS state and cached failures across clones. Pending loads may finish
 for existing callers but cannot repopulate the cache.
 
-Its glob budget is 50,000,000 steps per call. A proxy address in
+A proxy address in
 a PAC result can take up to 300 bytes. Helper output has its own 1 MiB limit.
 
 At most 32 routes of an answer are used, the first ones that can be, whichever

@@ -14,10 +14,10 @@ pub(crate) const VARIABLE_BYTES: usize = {
     let mut max = 0;
     let mut i = 0;
     while i < RouteSlot::ALL.len() {
-        if let Some(name) = RouteSlot::ALL[i].variable() {
-            if name.len() > max {
-                max = name.len();
-            }
+        if let Some(name) = RouteSlot::ALL[i].variable()
+            && name.len() > max
+        {
+            max = name.len();
         }
         i += 1;
     }
@@ -302,6 +302,9 @@ fn settings_discovery_budgets() {
             "at most {} seconds. Its glob",
             pac::UNKNOWN_NAME_PAUSE.as_secs()
         ),
+        format!("Each DNS input is limited to {} bytes", pac::DNS_NAME_BYTES),
+        format!("to {} addresses.", pac::DNS_ADDRESSES),
+        format!("expand to {} MiB", pac::DECODED_SCRIPT_BYTES >> 20),
         format!("At most {} routes", PAC_ROUTES),
         format!("up to {} bytes. Helper", PAC_PLACE_BYTES),
         format!("own {} MiB limit", helper::OUTPUT >> 20),
