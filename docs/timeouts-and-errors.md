@@ -261,7 +261,7 @@ with `Error::Limit`, whose `TlsLimit` names it, unless the table says otherwise.
 | `Keepalive::with_ping_interval` | off | Silence without any incoming byte before queueing a Ping. Never zero, by its type. |
 | `Keepalive::with_idle_timeout` | off | Silence without any incoming byte before failing with `WsError::IdleTimeout` (queues Close 1001). |
 | `Keepalive::with_close_timeout` | 5 s (`Keepalive::DEFAULT_CLOSE_TIMEOUT`) | Wait for the closing handshake, final writes, or shutdown after either side starts closing or a failure occurs (`WsError::CloseTimeout`). |
-| `with_write_timeout` on `AcceptPolicy`, `ClientHandshake` or `Connection` | off | Output, or a flush, for which the stream has no room and has taken nothing meanwhile: `WsError::WriteTimeout`, and nothing more is sent. It covers the Pongs and Pings that a receive writes. Over TLS it can last up to twice as long. |
+| `with_write_timeout` on `AcceptPolicy`, `ClientOptions` or `Connection` | off | Output, or a flush, for which the stream has no room and has taken nothing meanwhile: `WsError::WriteTimeout`, and nothing more is sent. It covers the Pongs and Pings that a receive writes. Over TLS it can last up to twice as long. |
 | `Keepalive::with_message_timeout` | 60 s (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`) | Time a data message, frame header, or control frame may remain incomplete (`WsError::MessageTimeout`, queues Close 1008). Raise it along with `Limits::with_max_message`. |
 
 The engine rounds finite keepalive and write delays up to whole milliseconds.
@@ -269,7 +269,7 @@ A write timeout ends the connection when another attempt still finds no room.
 Elapsed time alone cannot tell whether the stream is writable again.
 
 The WebSocket `Limits` setters use bytes. Pass the result to `with_limits` on
-`AcceptPolicy`, `ClientHandshake` or `Connection`.
+`AcceptPolicy`, `ClientOptions` or `Connection`.
 
 | Setter | Default | Controls |
 |---|---:|---|
@@ -284,8 +284,8 @@ The WebSocket `Limits` setters use bytes. Pass the result to `with_limits` on
 
 The HTTP heads of the opening have budgets of their own, from 256 B to 16 MiB. A server reads a
 request of 16 KiB (`AcceptPolicy::try_with_max_request_head`), and so much does a client send
-(`ClientHandshake::try_with_max_request_head`). For the answer a client has 64 KiB, with all
-informational responses in front of it (`ClientHandshake::try_with_max_response_head`). A larger
+(`ClientOptions::try_with_max_request_head`). For the answer a client has 64 KiB, with all
+informational responses in front of it (`ClientOptions::try_with_max_response_head`). A larger
 one is rejected with `ResponseRejected::HeadTooLarge` whatever its status, also a refusal that
 would be `Error::Refused` otherwise. A parsed head of an HTTP server or client, as for
 `AcceptPolicy::upgrade`, has only the limits of whoever read it. One that is put together from

@@ -148,7 +148,7 @@ still incomplete after 60 s times out (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`), so
 connections. WebSocket extensions (including compression) are not supported.
 
 The heads of the opening handshake are limited by `AcceptPolicy::try_with_max_request_head`
-(16 KiB) on a server and `ClientHandshake::try_with_max_response_head` (64 KiB) on a client.
+(16 KiB) on a server and `ClientOptions::try_with_max_response_head` (64 KiB) on a client.
 Raise the second if a server refuses with a very large page of headers.
 
 ## Guides
