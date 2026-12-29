@@ -13,6 +13,7 @@
 //! a client's `session_ticket` extension is ignored, and its session id is
 //! never echoed.
 
+use super::common::ServerSetup;
 use super::completion::{Established, PeerFinished};
 use super::engine::Input;
 use super::engine::{Cx, Engine, Progress, Received, Side, Step, send};
@@ -142,7 +143,7 @@ pub(crate) type ServerConnection12<R> = Engine<Server12<R>>;
 /// What a TLS 1.2 server keeps. `rng` supplies the server
 /// random, the ephemeral key share, and (for RSA-PSS) the salt.
 pub(crate) struct Server12<R> {
-    pub(super) config: Arc<ServerConfig12>,
+    config: ServerSetup<ServerConfig12>,
     rng: R,
     /// Test-only: when `true`, the server pretends it does NOT support
     /// EMS - it ignores the client's offer and never echoes the
@@ -217,7 +218,7 @@ impl<R: RngCore + CryptoRng> ServerConnection12<R> {
         hello: Option<Box<DecodedHello>>,
     ) -> Self {
         let side = Server12 {
-            config,
+            config: ServerSetup::Handshake(config),
             rng,
             #[cfg(test)]
             force_no_ems: false,
@@ -268,7 +269,7 @@ impl<R: RngCore + CryptoRng> Side for Server12<R> {
                 on_client_key_exchange(cx, *exchanging, client, message)
             }
             ServerState12::CertificateVerify(mut keyed, read, client) => {
-                let offered = &cx.side.config.request.schemes;
+                let offered = &cx.side.config.active()?.request.schemes;
                 let client = client.prove12(offered, &mut keyed.transcript, message)?;
                 cx.observed.peer_signature_scheme = client.scheme();
                 cx.records.expect_change(read)?;
@@ -282,8 +283,10 @@ impl<R: RngCore + CryptoRng> Side for Server12<R> {
                 } = *keyed;
                 let client =
                     PeerFinished::tls12(client, &keys, cx.records, &mut transcript, message)?;
-                Established::server12(cx.records, transcript, keys, write, client)
-                    .map(Progress::Complete)
+                let established =
+                    Established::server12(cx.records, transcript, keys, write, client)?;
+                cx.side.config.finish(|config| &config.common)?;
+                Ok(Progress::Complete(established))
             }
         }
     }
@@ -335,7 +338,7 @@ fn on_client_hello<R: RngCore + CryptoRng>(
     };
     let ch = &offer.hello;
     let fields = OfferedHello::parse(ch);
-    let config = Arc::clone(&cx.side.config);
+    let config = Arc::clone(cx.side.config.active()?);
     let common = &config.common;
 
     // A version-spanning server can also negotiate TLS 1.3. Its
@@ -602,7 +605,7 @@ fn on_client_key_exchange<R: RngCore + CryptoRng>(
     drop(own);
 
     transcript.update(message.raw());
-    let key_log = cx.side.config.common.key_log.as_ref();
+    let key_log = cx.side.config.active()?.common.key_log.as_ref();
     let (keys, pair) = Keys12::derive(hello, premaster, &transcript, key_log);
     let keyed = Box::new(Keyed12 {
         keys,

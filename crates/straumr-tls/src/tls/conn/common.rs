@@ -1,7 +1,7 @@
-//! SNI and ALPN, the same in both versions.
+//! The server configuration lifetime, SNI and ALPN in both versions.
 use crate::tls::codec::extension as ext;
 use crate::tls::{Error, HandshakeMessage, ProtocolFault, ProtocolVersion};
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 
 /// The `server_name` extension's host name for a connection to
 /// `server_name`, or `None` when the ClientHello must omit the extension.
@@ -52,4 +52,36 @@ pub(super) fn check_alpn(
         return Err(ProtocolFault::UnofferedProtocol(message).into());
     }
     Ok(name)
+}
+
+/// The server needs the identity only during the handshake. Do not run
+/// a caller's destructor while committing the Finished transition. The RNG
+/// is owned separately by the engine, and the signer by Connection.
+pub(super) enum ServerSetup<C> {
+    Handshake(Arc<C>),
+    Established {
+        _clock: Arc<dyn crate::tls::WallClock>,
+        _verifier: Option<Arc<dyn crate::tls::CertificateVerifier>>,
+        _log: Option<Arc<dyn crate::tls::KeyLog>>,
+    },
+}
+impl<C> ServerSetup<C> {
+    pub(super) fn active(&self) -> Result<&Arc<C>, Error> {
+        match self {
+            Self::Handshake(config) => Ok(config),
+            Self::Established { .. } => Err(Error::InappropriateState),
+        }
+    }
+    pub(super) fn finish(
+        &mut self,
+        shared: fn(&C) -> &crate::tls::opts::ServerCommon,
+    ) -> Result<(), Error> {
+        let common = shared(self.active()?);
+        *self = Self::Established {
+            _clock: common.clock.clone(),
+            _verifier: common.peer_verifier.clone(),
+            _log: common.key_log.clone(),
+        };
+        Ok(())
+    }
 }

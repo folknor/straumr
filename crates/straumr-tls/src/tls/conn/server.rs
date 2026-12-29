@@ -6,6 +6,7 @@
 //! `Finished`). It then verifies the client's `Finished` and switches to the
 //! application traffic keys.
 
+use super::common::ServerSetup;
 use super::completion::{Established, PeerFinished};
 use super::engine::Input;
 use super::engine::{Cx, Engine, Progress, Received, Retry, Side, Step, Unsigned, send};
@@ -154,7 +155,7 @@ pub(crate) type ServerConnection<R> = Engine<Server13<R>>;
 /// What a TLS 1.3 server keeps. `rng` supplies the server
 /// random, the ephemeral key share, and (for RSA) the PSS salt.
 pub(crate) struct Server13<R> {
-    pub(super) config: Arc<ServerConfig>,
+    config: ServerSetup<ServerConfig>,
     rng: R,
     #[cfg(test)]
     server_secret: Option<TrafficSecret>,
@@ -349,7 +350,7 @@ impl<R: RngCore + CryptoRng> ServerConnection<R> {
         hello: Option<Box<DecodedHello>>,
     ) -> Self {
         let side = Server13 {
-            config,
+            config: ServerSetup::Handshake(config),
             rng,
             #[cfg(test)]
             server_secret: None,
@@ -404,7 +405,7 @@ impl<R: RngCore + CryptoRng> Side for Server13<R> {
                 }))
             }
             ServerState::ClientCertificateVerify(mut flown, client) => {
-                let offered = &cx.side.config.request.schemes;
+                let offered = &cx.side.config.active()?.request.schemes;
                 let client = client.prove13(offered, &mut flown.transcript, message)?;
                 cx.observed.peer_signature_scheme = client.scheme();
                 Ok(Progress::Continue(ServerState::ClientFinished(
@@ -419,7 +420,9 @@ impl<R: RngCore + CryptoRng> Side for Server13<R> {
                     exporter,
                 } = *flown;
                 let client = PeerFinished::tls13(client, &handshake, &mut transcript, message)?;
-                Established::server13(cx.records, read, exporter, client).map(Progress::Complete)
+                let established = Established::server13(cx.records, read, exporter, client)?;
+                cx.side.config.finish(|config| &config.common)?;
+                Ok(Progress::Complete(established))
             }
         }
     }
@@ -439,7 +442,7 @@ impl<R: RngCore + CryptoRng> Side for Server13<R> {
             return Err(Error::InappropriateState);
         };
         let Unsigned { scheme, content } = &flight.unsigned;
-        let identity = &cx.side.config.identity;
+        let identity = &cx.side.config.active()?.identity;
         identity.check_own_signature(*scheme, content, signature)?;
         // One that had begun was refused at its first byte.
         debug_assert!(cx.records.io.hs_pending.is_empty());
@@ -462,7 +465,7 @@ fn on_client_hello<R: RngCore + CryptoRng>(
         Some(offer) => *offer,
         None => DecodedHello::decode(message.body())?,
     };
-    let config = Arc::clone(&cx.side.config);
+    let config = Arc::clone(cx.side.config.active()?);
     let ch = &offer.hello;
     let fields = OfferedHello::parse(ch);
     let missing = |ty| Fault::Extension(Message::ClientHello, ty, ExtensionRule::Missing);
@@ -696,7 +699,7 @@ fn start_flight<R: RngCore + CryptoRng>(
 
     let th = transcript.current_hash();
     let (schedule, secrets) = KeySchedule::handshake(suite, answer.shared, &th);
-    if let Some(log) = cx.side.config.common.key_log.as_ref() {
+    if let Some(log) = cx.side.config.active()?.common.key_log.as_ref() {
         log.log_handshake_secrets(&ch.random, &secrets);
     }
     let client = Box::new(secrets.client);
@@ -704,7 +707,7 @@ fn start_flight<R: RngCore + CryptoRng>(
         schedule,
         server: secrets.server,
     });
-    let config = &cx.side.config;
+    let config = cx.side.config.active()?;
     cx.records.set_write(keys.server.crypter());
     let inbound_limit = config.common.record_size_limit;
     let inbound_limit = inbound_limit.filter(|_| cx.records.record_size_limits().0.is_some());
@@ -813,7 +816,7 @@ impl Signing {
         // The whole flight must be queued before it counts as sent.
 
         let secrets = keys.schedule.application(&transcript.current_hash());
-        if let Some(log) = cx.side.config.common.key_log.as_ref() {
+        if let Some(log) = cx.side.config.active()?.common.key_log.as_ref() {
             log.log_application_secrets(&random, &secrets);
         }
         let exporter = Box::new(secrets.exporter);

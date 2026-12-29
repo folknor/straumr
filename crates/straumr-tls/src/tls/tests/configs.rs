@@ -985,3 +985,39 @@ fn tls12_and_tls13_report_alpn_with_the_servers_answer() {
         assert_eq!((result.client, result.server), (Ok(()), Ok(())));
     }
 }
+
+/// A live WebSocket can outlast several identity reloads. The established
+/// engine must keep neither the key nor the chain alive on its own.
+#[test]
+fn an_established_server_releases_its_key_but_keeps_user_callbacks() {
+    struct Sink;
+    impl crate::tls::KeyLog for Sink {
+        fn log(&self, _: crate::tls::KeyLogRecord<'_>) {}
+    }
+    for versions in [&[TLSv1_2][..], &[TLSv1_3], &[TLSv1_2, TLSv1_3]] {
+        for &version in versions {
+            let own = ecdsa(CurveId::P384);
+            let key = Arc::downgrade(own.key());
+            let client = trusting(ClientPolicy::public().versions(&[version]), &own)
+                .build()
+                .unwrap();
+            let mut client = Connection::client(&client).unwrap();
+            let sink = Arc::new(Sink);
+            let callback = Arc::downgrade(&sink);
+            let config = ServerConfig::builder(ServerPolicy::public().versions(versions), own)
+                .key_log(sink)
+                .build()
+                .unwrap();
+            let mut server = Connection::server(&config);
+            drop(config);
+            assert!(key.upgrade().is_some());
+            let outcome = run(&mut client, &mut server);
+            assert_eq!((outcome.client, outcome.server), (Ok(()), Ok(())));
+            assert!(server.is_handshake_complete());
+            assert!(key.upgrade().is_none());
+            assert!(callback.upgrade().is_some());
+            drop(server);
+            assert!(callback.upgrade().is_none());
+        }
+    }
+}
