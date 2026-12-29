@@ -201,3 +201,20 @@ fn peer_manifests_round_trip() {
     std::fs::write(&path, vec![b' '; 16385]).unwrap();
     assert!(read_fixture(&path).is_err());
 }
+
+/// What the encrypted keys are encrypted with.
+pub const PASSWORD: &str = "straumr-bench";
+
+/// How many roots are compiled in, and the SHA-256 over all of them, each after
+/// its length.
+pub fn bundled_roots() -> (usize, String) {
+    use straumr_crypto::hash::Digest as _;
+    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS;
+    let mut all = Vec::new();
+    for der in roots {
+        all.extend_from_slice(&(der.len() as u64).to_be_bytes());
+        all.extend_from_slice(der);
+    }
+    let digest = straumr_tls::CertSha256(straumr_crypto::hash::Sha256::digest(&all));
+    (roots.len(), digest.to_string())
+}

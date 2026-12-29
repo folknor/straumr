@@ -69,11 +69,7 @@ Own the domain in one workload declaration. Generate choice parsers and renderer
 
 ## KIT-023 - Commands, reports, measurement and fixtures of the benches are one program
 
-*Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
-
-Split the bench binary internally into a command layer, a measurement library, workload modules and fixture authoring. Give the generator a separate executable so ordinary command dispatch cannot reach it. Keep shared typed fixture formats below generator and consumer. The current `common.rs` owns CLI grammar, error text, report formatting, phases, observer policy, proc inspection and fixture I/O. Moving proc sampling and statistics together would resolve the rank and tick discrepancies without coupling workload implementations. Keep measured programs and peers on opposite sides of the explicit wire contract. In particular the independent frame construction in `ws/shape.rs` is valuable.
-
-Move host discovery to a leaf test utility without diagnostics. The bench currently takes `straumr-test-support-unobserved` through a renamed workspace dependency and aliases it back in `main.rs` to avoid the default observer. Test-support's program lookup need not pull socket clocks or event observation into the dependency decision. Retain `check_observer` as a build-level confirmation even after the split. Move the machine root fixture dependency out of generic support or pass it in. `machine.rs` reaches into a sibling TLS testdata directory despite having no Cargo edge to it. The separate test-TLS crate is the right side of the boundary for constructors using finished TLS types.
+The command reader, measurement library, shared manifest, fixture author and measured binary now have separate entry points. The library's common module still mixes reporting, phases, proc inspection and filesystem utilities. Move host discovery into a leaf without diagnostics, preserving check_observer. The benchmark still aliases the unobserved test support dependency. Pass the TLS root fixture into machine.rs or move that helper into test TLS so generic support no longer reaches into a sibling's testdata.
 
 # Files and scratch space
 

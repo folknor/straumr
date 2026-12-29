@@ -15,13 +15,10 @@
 // Under its own name, see Cargo.toml.
 extern crate straumr_test_support_unobserved as straumr_test_support;
 
-mod alloc;
-mod common;
+use straumr_bench::{alloc, common, manifest};
 mod crypto;
-mod fixtures;
 mod http;
 mod http_client;
-mod manifest;
 mod network;
 mod pki;
 mod process;
@@ -47,7 +44,6 @@ const FAMILIES: &[Family] = &[
     Family(tls_stream::run),
     Family(ws::run),
     Family(sftp::run),
-    Family(fixtures::run),
 ];
 
 fn main() -> ExitCode {

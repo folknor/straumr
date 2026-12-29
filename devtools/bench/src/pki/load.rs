@@ -3,7 +3,7 @@
 
 use super::{Manifest, key_name, load_key};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
-use crate::fixtures::web::{PASSWORD, bundled_roots};
+use crate::manifest::{PASSWORD, bundled_roots};
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use straumr_crypto::ec::CurveId;

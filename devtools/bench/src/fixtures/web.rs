@@ -46,8 +46,7 @@ use straumr_tls::x509::{
     OcspResponseBuilder, PolicyOid, Time, Validity, extension, oid,
 };
 
-/// What the encrypted keys are encrypted with.
-pub const PASSWORD: &str = "straumr-bench";
+use crate::manifest::{PASSWORD, bundled_roots};
 
 /// The hostname that the last name of each leaf matches.
 const WEB_HOST: &str = "api.eu.shop.example";
@@ -515,20 +514,6 @@ fn bundled_fixture(dir: &Path) -> Result<u64, Failure> {
     }
     .encode()?;
     write(dir, "manifest.json", text.as_bytes())
-}
-
-/// How many roots are compiled in, and the SHA-256 over all of them, each after
-/// its length.
-pub fn bundled_roots() -> (usize, String) {
-    use straumr_crypto::hash::Digest as _;
-    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS;
-    let mut all = Vec::new();
-    for der in roots {
-        all.extend_from_slice(&(der.len() as u64).to_be_bytes());
-        all.extend_from_slice(der);
-    }
-    let digest = straumr_tls::CertSha256(Sha256::digest(&all));
-    (roots.len(), digest.to_string())
 }
 
 fn encrypted_key(out: &Path, name: &str) -> Result<u64, Failure> {
