@@ -1001,11 +1001,9 @@ impl Sftp {
             .child;
         let (stdin, stdout, stderr) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take());
-        if !collects {
-            // It holds the caller's file too. The rest of it stays: dropping what
-            // the caller has put in there can take until the session has begun.
-            command.stderr(std::process::Stdio::null());
-        }
+        // Release the rendered environment and redirected handles before login.
+        // A caller's captures can panic on drop, so the child is already guarded.
+        drop(command);
         let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
             return Err(crate::process::pipes_error(io::Error::other(
                 "the pipes are missing",
@@ -1040,10 +1038,7 @@ impl Sftp {
         #[cfg(all(unix, not(target_os = "linux")))]
         drop(wake);
         #[cfg(windows)]
-        let stderr = stderr.map(|stderr| {
-            let stderr = std::os::windows::io::OwnedHandle::from(stderr);
-            crate::windows_pipe::ProcessStderr(File::from(stderr))
-        });
+        let stderr = stderr.map(crate::windows_pipe::ProcessStderr::from_child);
         if let (Some(collector), Some(stderr)) = (collector, stderr) {
             give(&collector, stderr);
         }

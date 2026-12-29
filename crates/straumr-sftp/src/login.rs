@@ -23,29 +23,41 @@ use crate::limits::LINE_MAX;
 use crate::ssh::RejectedOption;
 
 /// The functions of OpenSSH that are made to mark what they say, and their files.
-const PLACES: [(&str, &str); 6] = [
-    ("sshconnect2.c", VERIFY),
-    ("sshconnect2.c", USERAUTH),
-    ("sshconnect2.c", LOGIN),
-    ("packet.c", FATAL),
-    ("sshconnect.c", WEAK),
-    ("sshconnect.c", CHECK),
-];
-/// Ends `ssh` if the host key is refused, for whatever reason, and is quiet
-/// otherwise.
-const VERIFY: &str = "verify_host_key_callback";
-/// Ends `ssh` when no way to log in is left.
-const USERAUTH: &str = "userauth";
-/// Says that the login succeeded.
-const LOGIN: &str = "ssh_userauth2";
-/// Ends `ssh` when the connection does.
-const FATAL: &str = "sshpkt_vfatal";
-/// Warns, since 10.1, that the key exchange was not a post-quantum one, and says nothing
-/// else. A later key exchange has another function for that, which is not marked: after the
-/// login nothing on standard error is known to be of `ssh`.
-const WEAK: &str = "warn_nonpq_kex";
-/// Says that a new host key was recorded.
-const CHECK: &str = "check_host_key";
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Verify,
+    UserAuth,
+    Login,
+    Fatal,
+    Weak,
+    Check,
+}
+
+impl Place {
+    fn origin(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Verify => ("sshconnect2.c", "verify_host_key_callback"),
+            Self::UserAuth => ("sshconnect2.c", "userauth"),
+            Self::Login => ("sshconnect2.c", "ssh_userauth2"),
+            Self::Fatal => ("packet.c", "sshpkt_vfatal"),
+            Self::Weak => ("sshconnect.c", "warn_nonpq_kex"),
+            Self::Check => ("sshconnect.c", "check_host_key"),
+        }
+    }
+
+    fn selected(new_keys: bool) -> impl Iterator<Item = Self> {
+        [
+            Self::Verify,
+            Self::UserAuth,
+            Self::Login,
+            Self::Fatal,
+            Self::Weak,
+            Self::Check,
+        ]
+        .into_iter()
+        .filter(move |place| new_keys || *place != Self::Check)
+    }
+}
 
 /// The value of `LogVerbose` that [`Login`] needs. `ssh` takes only the first one it
 /// is given, so it is a single list.
@@ -53,10 +65,8 @@ const CHECK: &str = "check_host_key";
 /// The file is left out, since a compiler can put a long path there, which `ssh`
 /// cuts.
 pub(crate) fn log_verbose(new_keys: bool) -> String {
-    PLACES
-        .iter()
-        .filter(|(_, function)| new_keys || *function != CHECK)
-        .map(|(_, function)| format!("*:{function}():*"))
+    Place::selected(new_keys)
+        .map(|place| format!("*:{}():*", place.origin().1))
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -220,7 +230,10 @@ impl Login {
         let refused_by = self.refused_by.take();
         let text = std::str::from_utf8(line).unwrap_or_default();
         let content = text.trim_end_matches(['\r', '\n']);
-        let Some(said) = self.pid.and_then(|pid| Said::parse(content, pid)) else {
+        let Some(said) = self
+            .pid
+            .and_then(|pid| Said::parse(content, pid, self.new_host_key != Notice::Unasked))
+        else {
             // Option parsing precedes login and has no PID mark. Never use
             // this text for a verdict or to infer the installed version.
             if self.phase == Phase::LoggingIn && self.hint.is_none() {
@@ -251,7 +264,8 @@ impl Login {
             return;
         };
         self.marks = LoginMarks::Seen;
-        let logged_in = said.function == LOGIN && said.message.starts_with("Authenticated to ");
+        let logged_in =
+            said.function == Place::Login && said.message.starts_with("Authenticated to ");
         if said.debug || logged_in {
             if logged_in && self.phase == Phase::LoggingIn {
                 self.phase = Phase::LoggedIn;
@@ -259,7 +273,7 @@ impl Login {
             return;
         }
         if self.phase == Phase::LoggingIn {
-            if said.function == WEAK {
+            if said.function == Place::Weak {
                 // Whatever the words. They are said only because of the mark, and in front of
                 // the reason of a failure they would look like it.
                 self.weak_key_exchange.see();
@@ -273,19 +287,19 @@ impl Login {
 
     fn judge(&mut self, said: &Said<'_>, refused_by: Option<&str>) {
         let verdict = match said.function {
-            VERIFY => Verdict::HostKey,
+            Place::Verify => Verdict::HostKey,
             // The methods behind it are the server's text.
-            USERAUTH if said.message.contains(": Permission denied (") => Verdict::Denied,
+            Place::UserAuth if said.message.contains(": Permission denied (") => Verdict::Denied,
             // The two lines are about the same peer, and nothing of `ssh` comes
             // between them. An `ssh` for a jump host that is refused like this ends,
             // and then this one says that its connection was closed.
-            FATAL
+            Place::Fatal
                 if refused_by.is_some()
                     && said.message.strip_prefix("Disconnected from ") == refused_by =>
             {
                 Verdict::Denied
             }
-            CHECK => {
+            Place::Check => {
                 if said.message.starts_with("Warning: Permanently added '")
                     && said.message.ends_with("to the list of known hosts.")
                 {
@@ -293,7 +307,7 @@ impl Login {
                 }
                 return;
             }
-            _ => return,
+            Place::UserAuth | Place::Fatal | Place::Login | Place::Weak => return,
         };
         self.phase = Phase::Refused(verdict);
     }
@@ -312,7 +326,7 @@ fn too_many_attempts(line: &str) -> Option<&str> {
 /// it could count as a refusal. If another `ssh` wrote the line, all that is lost is a
 /// verdict.
 fn is_cut_success(line: &str) -> bool {
-    line.split_once(&format!(":{LOGIN}():"))
+    line.split_once(&format!(":{}():", Place::Login.origin().1))
         .is_some_and(|(_, rest)| rest.contains(": Authenticated to ") && first_id(rest).is_none())
 }
 
@@ -328,7 +342,7 @@ fn first_id(rest: &str) -> Option<(&str, &str, &str)> {
 
 /// A line that the `ssh` started here has marked.
 struct Said<'a> {
-    function: &'static str,
+    function: Place,
     debug: bool,
     message: &'a str,
 }
@@ -337,13 +351,14 @@ impl<'a> Said<'a> {
     /// OpenSSH log.c sshlogv: `file:function():line (pid=1): `, since 10.0 with
     /// `bin=program, ` in front of the ID, and do_log puts the level before that if it
     /// is one for debugging.
-    fn parse(line: &'a str, pid: u32) -> Option<Self> {
+    fn parse(line: &'a str, pid: u32, new_keys: bool) -> Option<Self> {
         let marked = ["debug1: ", "debug2: ", "debug3: "]
             .iter()
             .find_map(|level| line.strip_prefix(level));
         let (place, rest) = marked.unwrap_or(line).split_once("():")?;
         let (file, function) = place.rsplit_once(':')?;
-        let &(expected, function) = PLACES.iter().find(|(_, name)| *name == function)?;
+        let function = Place::selected(new_keys).find(|place| place.origin().1 == function)?;
+        let expected = function.origin().0;
         // The compiler for Windows can put a path there.
         let known = if cfg!(windows) {
             !file.is_empty() && !file.contains(char::is_whitespace)
@@ -597,7 +612,9 @@ mod tests {
             assert!(!login.take_new_host_key());
             let mut unasked = Login::new(false, true, false);
             unasked.started(Some(PID));
-            unasked.read(format!("{mark}{added}").as_bytes());
+            let line = format!("{mark}{added}");
+            assert_eq!(unasked.read(line.as_bytes()), line.as_bytes());
+            assert_eq!(unasked.marks, LoginMarks::Unseen);
             assert!(!unasked.take_new_host_key());
         }
         for other in [

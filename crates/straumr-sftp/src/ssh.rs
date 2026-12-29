@@ -854,25 +854,15 @@ fn asked_host(host: &str, options: &[(String, String)]) -> std::result::Result<S
 /// Mirrors OpenSSH sshconnect2.c load_identity_file, including the older byte cut.
 fn passphrase_prompts(path: &Path) -> Result<Vec<String>> {
     let path = text(path, Setting::PrivateKey)?;
-    if path.len() > 100 && !path.is_char_boundary(100) {
-        return Err(Error::config(
-            Setting::PrivateKey,
-            SettingFault::CutByPrompt,
-        ));
+    let legacy = path
+        .get(..path.len().min(100))
+        .ok_or_else(|| Error::config(Setting::PrivateKey, SettingFault::CutByPrompt))?;
+    let prompt = |name: &str| format!("Enter passphrase for key '{name}': ");
+    let mut prompts = vec![prompt(legacy)];
+    if legacy != path {
+        prompts.push(prompt(path));
     }
-    Ok(vec![
-        format!("Enter passphrase for key '{}': ", cut(path, 100)),
-        format!("Enter passphrase for key '{path}': "),
-    ])
-}
-
-/// The first `max` bytes of `s`, as C's `%.*s`, or less so as not to split a character.
-fn cut(s: &str, max: usize) -> &str {
-    let mut end = s.len().min(max);
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    Ok(prompts)
 }
 
 fn search_dirs(path: &OsStr) -> impl Iterator<Item = PathBuf> + '_ {

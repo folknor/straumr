@@ -555,11 +555,10 @@ impl Sftp {
         let stderr = if collects {
             // Tokio's Windows process stderr uses a blocking thread. Own
             // the parent pipe directly so the reader can be cancelled.
-            let (reader, writer) = std::io::pipe().map_err(crate::process::pipes_error)?;
+            let (reader, writer) =
+                crate::windows_pipe::ProcessStderr::pair().map_err(crate::process::pipes_error)?;
             command.stderr(writer);
-            Some(stderr::Polled::new(crate::windows_pipe::ProcessStderr(
-                std::fs::File::from(std::os::windows::io::OwnedHandle::from(reader)),
-            )))
+            Some(stderr::Polled::new(reader))
         } else {
             None
         };

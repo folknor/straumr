@@ -369,18 +369,6 @@ Give the known options one typed identity with spelling, multiplicity, and optio
 
 **The helper's lookup contract is narrower than its documentation.** Built-in askpass uses printenv with the entire child environment as its lookup table. The statement that no other question is answered assumes that no other prompt names an inherited variable. For short key paths the old and current prompts are identical and the same secret is assigned twice. A custom helper receives no configured secret, as documented. Prefer a helper with explicit expected questions and a dedicated credential channel. At minimum deduplicate prompt keys and test unrelated inherited names and repeated prompts. The installed helper and caller-supplied commands remain trust boundaries.
 
-## SFT-055 - The shortened prompt has a loop that never runs
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**The old prompt cut has dead work.** The only call to `cut` follows an error return for a non-boundary at precisely the same offset. Its loop cannot decrement. Use one checked prefix for the legacy form and add the full form only when different. Retain the legacy form itself pending evidence that supported peers no longer ask it. Boundary tests with a multibyte character and short, exact and long paths enforce this.
-
-## SFT-056 - One driver keeps the command and its secrets during the login
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Credential lifetime differs by driver.** Rendering copies a wiped Secret into a normal Command environment. Tokio's `Child::spawn` drops the command immediately after taking ownership. Blocking `from_process` keeps the command through `Self::start`, replacing only an external stderr handle. This retains credentials, full inherited variables and any caller-owned command captures during the handshake. Validated templates also retain the selected environment across reconnects by design. Consume the command in one shared spawn function, release it after arming cleanup and before waiting, and test release with a drop witness while the opening is stalled. This shortens retention without promising to wipe OS or Command copies. Keep raw Command out of Debug logging.
-
 ## SFT-057 - A start is many loose values, and both drivers put it together
 
 *Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
@@ -427,14 +415,6 @@ Split `ssh.rs` into the public configuration, local resolution and environment s
 
 `Login::new(new_keys, marking, reads_config)` is three swappable booleans. `pid`, `marks` and the flags can disagree. Use a marking mode disabled for a reason or enabled with a bound PID and selected places. Derive public evidence from it. Replace `Said.function: &'static str` with the parsed place. Keep unmarked text, marked debug, marked message and cut success distinguishable. Replace `first_id`'s three string slices with named fields.
 
-## SFT-062 - Which marked lines matter is decided twice
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-`login::PLACES` already feeds both `log_verbose` and `Said::parse`. Those two uses are one source. The remaining duplication is the selection and meaning of the places. `log_verbose` omits CHECK unless new keys are allowed, `Login::new` independently arms the corresponding notice, and `Said::parse` recognizes the entire table regardless of selection. Under Strict a matching CHECK can therefore count toward Seen and lose its prefix even though no CHECK was requested. `Notice::Unasked` prevents an acceptance event. This is a difference in recognition and subscription, with no evidence of a changed host-key decision.
-
-Use a closed `Place` with one row per file, function and subscription condition. Produce both the option and the set the reader expects from that selection. Decide explicitly whether an unrequested known place should count as evidence. Exhaustively dispatch on `Place` in the login interpreter. Today LOGIN and WEAK are handled in `read_line`, the others in `judge`, whose wildcard silently absorbs a newly listed place. Keep the separate truncated-success rule conservative. Suppressing a later verdict and establishing a refusal require different evidence.
-
 ## SFT-063 - Reading a login depends on the English of ssh
 
 *Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
@@ -476,12 +456,6 @@ Use a closed `Place` with one row per file, function and subscription condition.
 *Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
 
 **External stderr is an explicit unbounded output channel.** Both from_command_with_stderr methods let the child write raw bytes directly to a supplied file, without a quota, rotation, write error reporting or a stop guarantee for descendants. A pipe without a reader stalls the child. Keep that choice explicit and caller-owned, offer a bounded collected sink with a separate sink failure event, and test full and closed sinks and surviving writers. The file belongs in the application's log area or a test's Scratch. The library cannot enforce retention on an inherited handle.
-
-## SFT-070 - A pipe of Windows relies on having one reader
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**One Windows pipe invariant exists only in the wiring.** `windows_pipe::ProcessStderr(pub(crate) File)` depends on a pipe with one reader between PeekNamedPipe and read. Either driver can construct it from an arbitrary File. An additional reader could consume the bytes in between and block the supposedly polling adapter. Hide the field and accept only the owned child stderr or a privately created pipe pair. Cover empty, broken, partial and stopped pipes on Windows. A type can constrain in-crate construction, not external handle duplication.
 
 ## SFT-071 - The writer of a pipe is a set of flags
 
@@ -541,7 +515,7 @@ Give `SftpPipeOp` in `straumr-diagnostics/src/sftp.rs` an exhaustive classificat
 
 *Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
 
-Build one process owner around spawn, extraction of handles, bound evidence, observation, freezing, retirement and the existing diagnostics reaper. Have both drivers acquire a guarded child before any fallible registration. Tokio already does this in `child::Child::spawn`. Blocking installs the child in `Pipes` before adapting the pipes. Preserve blocking's worker reservation before spawn and the rule that a failed setup never strands a child. Have the owner release the spent Command immediately. Tokio drops it explicitly. Blocking resets redirected stderr but retains the command, including its rendered environment, across the call to `Self::start` until the function returns.
+Build one process owner around spawn, extraction of handles, bound evidence, observation, freezing, retirement and the existing diagnostics reaper. Have both drivers acquire a guarded child before any fallible registration. Tokio already does this in `child::Child::spawn`. Blocking installs the child in `Pipes` before adapting the pipes. Preserve blocking's worker reservation before spawn and the rule that a failed setup never strands a child.
 
 Keep the lock ordering in `src/locks.rs`. Child access may be nested under Known. Pipes and Known must stay separate. Emit diagnostics, wake tasks, and drop foreign callbacks outside the locks. Preserve the existing `observe` serialization, `is_gone` proof and reaper. Abstract only the notification mechanism behind the process owner. The Linux writer waiting on a pidfd and wake pipe, Tokio AsyncFd and signal fallback, and Windows polling have genuinely different scheduling needs.
 

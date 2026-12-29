@@ -281,6 +281,23 @@ fn invalid_environment_names_are_rejected_before_lookup() {
 /// Any setting can be given a whole URL by mistake. The error says which
 /// setting it was and what is wrong, and nothing of the text.
 #[test]
+fn passphrase_prompts_keep_distinct_complete_forms() {
+    for len in [99, 100, 101] {
+        let path = "x".repeat(len);
+        let prompts = passphrase_prompts(Path::new(&path)).unwrap();
+        assert_eq!(prompts.len(), if len <= 100 { 1 } else { 2 });
+        assert_eq!(
+            prompts[0],
+            format!("Enter passphrase for key '{}': ", &path[..len.min(100)])
+        );
+        assert_eq!(
+            prompts.last().unwrap(),
+            &format!("Enter passphrase for key '{path}': ")
+        );
+    }
+}
+
+#[test]
 fn refused_settings_are_named_and_never_quoted() {
     use crate::Sftp;
     use SettingFault as Fault;
