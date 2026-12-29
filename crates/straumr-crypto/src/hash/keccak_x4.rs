@@ -356,6 +356,10 @@ impl<K: Permute<L>, const L: usize> KeccakXn<K, L> {
             rate <= MAX_RATE && rate.is_multiple_of(8),
             "Keccak rate must be a multiple of 8 and at most MAX_RATE"
         );
+        assert!(
+            msgs.iter().all(|msg| msg.len() < rate),
+            "each absorbed message must be shorter than the rate"
+        );
         // Absorb straight into `me.state` (rather than a local array moved
         // in afterwards) so no stray copy of the un-permuted, secret-bearing
         // state is left behind on the stack; `me` is wiped on drop.
@@ -367,12 +371,8 @@ impl<K: Permute<L>, const L: usize> KeccakXn<K, L> {
         };
         // `block` holds the last padded input in the clear (e.g. ML-KEM's
         // `sigma || nonce`): wiped before returning.
-        let mut block = [0u8; MAX_RATE];
+        let mut block = crate::Zeroizing::new([0u8; MAX_RATE]);
         for (l, msg) in msgs.iter().enumerate() {
-            assert!(
-                msg.len() < rate,
-                "each absorbed message must be shorter than the rate"
-            );
             block[..rate].fill(0);
             block[..msg.len()].copy_from_slice(msg);
             block[msg.len()] ^= pad;
@@ -381,7 +381,7 @@ impl<K: Permute<L>, const L: usize> KeccakXn<K, L> {
                 me.state[L * i + l] = u64::from_le_bytes(*chunk);
             }
         }
-        crate::zeroize::Zeroize::zeroize(&mut block[..]);
+        drop(block);
         me.permute();
         me
     }
@@ -492,6 +492,14 @@ mod tests {
     fn absorb_rejects_message_at_or_above_rate() {
         let msg = [0u8; 136];
         let msgs: [&[u8]; LANES] = [&msg[..]; LANES];
+        let _ = KeccakXn::shake256(Unreached, msgs);
+    }
+
+    #[test]
+    #[should_panic(expected = "shorter than the rate")]
+    fn absorb_rejects_invalid_last_lane() {
+        let mut msgs: [&[u8]; LANES] = [b"first"; LANES];
+        msgs[LANES - 1] = &[0; 136];
         let _ = KeccakXn::shake256(Unreached, msgs);
     }
 

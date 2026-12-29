@@ -68,17 +68,21 @@ impl From<crate::der::Error> for X25519Error {
     }
 }
 
-/// `(A - 2) / 4 = 121665` for Curve25519, applied with the small-constant
-/// multiplication [`Fe::mul_small`].
-const A24: u64 = 121665;
+/// The only constructor performs RFC 7748 §5 decoding on a guarded copy.
+pub(crate) struct ClampedScalar(Zeroizing<[u8; 32]>);
 
-/// RFC 7748 §5 scalar decoding for both multiplication paths.
-fn clamped(scalar: &[u8; 32]) -> Zeroizing<[u8; 32]> {
-    let mut k = Zeroizing::new(*scalar);
-    k[0] &= 248;
-    k[31] &= 127;
-    k[31] |= 64;
-    k
+impl ClampedScalar {
+    fn new(scalar: &[u8; 32]) -> Self {
+        let mut k = Zeroizing::new(*scalar);
+        k[0] &= 248;
+        k[31] &= 127;
+        k[31] |= 64;
+        Self(k)
+    }
+
+    pub(super) fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
 }
 
 /// Computes the raw X25519 function: `scalar * point` on Curve25519, returning
@@ -91,7 +95,7 @@ fn clamped(scalar: &[u8; 32]) -> Zeroizing<[u8; 32]> {
 ///   input should use [`X25519PrivateKey::diffie_hellman`] (which returns
 ///   `Result`) instead.
 fn x25519(scalar: &X25519PrivateKey, point: &X25519PublicKey) -> [u8; 32] {
-    let k = clamped(&scalar.scalar);
+    let k = ClampedScalar::new(&scalar.scalar);
 
     // Decode the u-coordinate: mask the top bit. The value may be a
     // non-canonical residue (`p ≤ u < 2^255`) - the lazy 51-bit
@@ -139,7 +143,7 @@ fn x25519(scalar: &X25519PrivateKey, point: &X25519PublicKey) -> [u8; 32] {
 // executables found no slow placement that could be reproduced. Four loads on the sibling
 // hardware thread each cost more than 50% in time, with little difference between
 // placements of the version that had been slow.
-fn ladder(k: &[u8; 32], x1: &Fe) -> (Fe, Fe) {
+fn ladder(k: &ClampedScalar, x1: &Fe) -> (Fe, Fe) {
     let x1 = *x1;
     let mut x2 = Fe::ONE;
     let mut z2 = Fe::ZERO;
@@ -153,7 +157,7 @@ fn ladder(k: &[u8; 32], x1: &Fe) -> (Fe, Fe) {
     let mut t = 255;
     while t > 0 {
         t -= 1;
-        let kt = (k[t / 8] >> (t % 8)) & 1;
+        let kt = (k.bytes()[t / 8] >> (t % 8)) & 1;
         swap ^= kt;
         let sw = mask_from_bit(swap as u64);
         Fe::cswap(&mut x2, &mut x3, sw);
@@ -177,7 +181,7 @@ fn ladder(k: &[u8; 32], x1: &Fe) -> (Fe, Fe) {
         x3 = da.add_lazy(&cb).sq();
         z3 = x1.mul(&da.sub_lazy(&cb).sq());
         x2 = aa.mul(&bb);
-        z2 = e.mul(&aa.add_lazy(&e.mul_small(A24)));
+        z2 = e.mul(&aa.add_lazy(&e.mul_small(super::curve25519::A24)));
     }
     let sw = mask_from_bit(swap as u64);
     Fe::cswap(&mut x2, &mut x3, sw);
@@ -201,7 +205,7 @@ fn ladder(k: &[u8; 32], x1: &Fe) -> (Fe, Fe) {
 /// as the ladder: the comb gathers by masked scans, and the projective
 /// `(Z + Y)/(Z − Y)` costs one constant-time inversion.
 fn x25519_base(scalar: &[u8; 32]) -> [u8; 32] {
-    let k = clamped(scalar);
+    let k = ClampedScalar::new(scalar);
 
     let mut p = crate::ec::curve25519::point::mul_base(&k);
     let mut num = p.z.add(&p.y);
@@ -413,7 +417,7 @@ mod tests {
             ub[31] &= 127;
             let x1 = Fe::from_bytes(&ub);
             for k in &ks {
-                let kc = clamped(k);
+                let kc = ClampedScalar::new(k);
                 let (x2, z2) = ladder(&kc, &x1);
                 let (vx2, vz2) = ifma::ladder(isa, &kc, &x1);
                 assert_eq!(x2.to_bytes(), vx2.to_bytes(), "x2 for u={u:02x?}");

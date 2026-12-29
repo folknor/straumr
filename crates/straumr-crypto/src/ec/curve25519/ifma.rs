@@ -198,12 +198,12 @@ cpu::entry! { Avx512IfmaVl =>
     /// The Montgomery ladder over bits 254..0 of the clamped scalar `k` from
     /// the u-coordinate `x1` (limbs `< 2^51`), returning `(x₂, z₂)` - the same
     /// projective result as the scalar ladder in `x25519`. The caller wipes `k`.
-    pub(crate) fn ladder(k: &[u8; 32], x1: &Fe) -> (Fe, Fe) => ladder_body;
+    pub(crate) fn ladder(k: &crate::ec::x25519::ClampedScalar, x1: &Fe) -> (Fe, Fe) => ladder_body;
 }
 
 #[inline(always)]
-fn ladder_body(isa: Avx512IfmaVl, k: &[u8; 32], x1: &Fe) -> (Fe, Fe) {
-    let a24 = Fe([121665, 0, 0, 0, 0]);
+fn ladder_body(isa: Avx512IfmaVl, k: &crate::ec::x25519::ClampedScalar, x1: &Fe) -> (Fe, Fe) {
+    let a24 = Fe([super::A24, 0, 0, 0, 0]);
     let mut v = splat_lanes(isa, [&Fe::ONE, &Fe::ZERO, x1, &Fe::ONE]);
     // Lanes 2, 3 of the last multiplier operand: [1, x1].
     let one_x1 = splat_lanes(isa, [&Fe::ZERO, &Fe::ZERO, &Fe::ONE, x1]).0;
@@ -217,7 +217,7 @@ fn ladder_body(isa: Avx512IfmaVl, k: &[u8; 32], x1: &Fe) -> (Fe, Fe) {
     let mut t = 255;
     while t > 0 {
         t -= 1;
-        let kt = (k[t / 8] >> (t % 8)) & 1;
+        let kt = (k.bytes()[t / 8] >> (t % 8)) & 1;
         swap ^= kt;
         let s = isa._mm256_set1_epi64x((mask_from_bit(swap as u64) & 2) as i64);
         swap = kt;

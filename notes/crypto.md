@@ -175,12 +175,6 @@ Move the raw compression optimizations behind a prepared-MAC implementation. Tod
 
 Put scalar and batched SHAKE behind the same hash module. `KeccakXn<K,L>` already relates lane count to capability through `Permute<L>`. Carry the SHAKE variant through to the output shape as well. Today `squeeze_blocks` takes `MAX_RATE` buffers and only writes the rate prefix. SHAKE256 leaves 32 bytes outside that prefix. Current noise consumers read only 128 bytes. Return exact rate arrays or views, with short-input validation at construction. Let a shared padding operation own domain and terminal-bit placement for `Keccak::finalize` and `KeccakXn::new`. The latter already reuses the SHAKE domain and rates. Keep scalar arbitrary-length absorption and batched single-block admission distinct. Rename the four-way module when it becomes the batch implementation for both widths.
 
-## ALG-025 - One path of the batched Keccak clears its scratch only on a normal return
-
-*Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**One cleanup path depends on normal return.** In `hash/keccak_x4.rs::KeccakXn::new`, the temporary padded block is cleared after the loop. Each lane's length assertion is inside the loop, so a later invalid lane can unwind after an earlier one filled the scratch block. The sponge itself has drop cleanup. The constructor is private and its production callers use bounded inputs. This is an internal cleanup inconsistency, not evidence of a public failure or diagnostic disclosure. Validate all lanes before copying and use the existing zeroizing owner for scratch. Test later-lane rejection and cleanup on unwind using a test observer. Preserve the assertions.
-
 ## ALG-026 - CPU detection, the choice of kernels and the evidence of tests share one module
 
 *Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
@@ -215,12 +209,6 @@ The fixed-width side has the same representation issue. `ec/values.rs` distingui
 
 `ec/key.rs::{sign_prehash,verify_prehash}` take arbitrary byte slices. Signing separately names the digest used for nonce derivation. `sign<D>` immediately erases the type of `D::digest(msg)`. Use `Prehash<D>` wrapping `D::Output` with constructors from a digest computation and an explicitly asserted external digest. The marker matters even for equal output widths. An external constructor can establish width and record the caller's assertion, never prove how the bytes were obtained. Preserve intentional arbitrary-width tests in `ec/key/tests.rs` against the inner conversion primitive. If independent nonce and message digests remain a supported operation, make both choices explicit.
 
-## ALG-031 - A clamped X25519 scalar is a plain array
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-`ec/x25519.rs::clamped` owns scalar decoding for both paths. Its result immediately becomes a borrowed 32-byte array at `ladder`, `curve25519/ifma.rs::ladder` and `curve25519/point.rs::mul_base`. A wiping `ClampedScalar` with a private constructor would express their common precondition. Keep the original private bytes for round trips. The raw ladder output and the checked `SharedSecret<32>` already have different roles.
-
 ## ALG-032 - The form of a SEC 1 point is worked out in many places
 
 *Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
@@ -228,12 +216,6 @@ The fixed-width side has the same representation issue. `ec/values.rs` distingui
 **Same geometry, intentionally different permitted forms.** `ec/values.rs::Affine::{from_sec1,to_sec1}` own ordinary point parsing and uncompressed output. `ec/key.rs::compressed` infers coordinate width from a completed vector and rewrites it. `check_public_point` enumerates both encodings for embedded keys. `ec/parameters.rs::from_ec_parameters_der` splits an uncompressed generator using the supplied prime width. TLS `crypto/kex/ecdhe.rs::EcdheKey::agree` calculates the uncompressed length and checks the tag. TLS `crypto/kex/tls13.rs::P384_POINT` calculates the length again for hybrid framing.
 
 Put length, tag and coordinate splitting on a SEC 1 form and field width in crypto. Let `CurveId` expose the const length for TLS. Encode compressed points directly from affine coordinates, avoiding creation and truncation of the full vector. Preserve TLS's uncompressed-only policy and error classification, explicit-parameter parsing before identification, and the cheap embedded-key comparison against the derived point. The latter need not decompress an untrusted point. `ec/key/tests.rs` covers compressed round trips and optional fields, and TLS tests exercise bad shares.
-
-## ALG-033 - The X25519 ladders each have their own copy of the curve's constant
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-Similarly `ec/x25519.rs::A24` and `ec/curve25519/ifma.rs::ladder_body` independently supply 121665. Put the parameter in `curve25519` and let each backend choose its representation. `ifma_ladder_matches_portable` checks agreement when exercised. Scalar clamping already has one owner.
 
 ## ALG-034 - The curve engine is tied to the protocols and the containers that use it
 

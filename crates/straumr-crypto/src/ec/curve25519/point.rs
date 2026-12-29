@@ -164,7 +164,12 @@ fn radix16_signed(scalar: &[u8; 32]) -> [i8; 65] {
 /// complete formulas, so the schedule depends only on the (public)
 /// scalar width. Any 256-bit scalar is consumed exactly (the recoding
 /// carry is the 65th digit). The scalar bytes are treated as secret.
-pub(crate) fn mul_base(scalar: &[u8; 32]) -> Point {
+pub(crate) fn mul_base(scalar: &crate::ec::x25519::ClampedScalar) -> Point {
+    mul_base_bytes(scalar.bytes())
+}
+
+// The arithmetic oracle also exercises full-width inputs, including a carry digit.
+fn mul_base_bytes(scalar: &[u8; 32]) -> Point {
     let mut digits = radix16_signed(scalar);
     #[cfg(target_arch = "x86_64")]
     if let Some(isa) = super::backend() {
@@ -411,7 +416,7 @@ mod tests {
     fn mul_base_matches_reference() {
         for s in &scalars(b"edwards25519-comb-reference") {
             let want = ref_mul_base(s);
-            assert_same(&mul_base(s), &want, "dispatched");
+            assert_same(&mul_base_bytes(s), &want, "dispatched");
             assert_same(&mul_base_portable(&radix16_signed(s)), &want, "portable");
         }
     }
