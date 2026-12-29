@@ -90,10 +90,9 @@ events! {
         requests: u64,
         end: HttpConnectionEnd,
     },
-    /// The content of a response could not be decoded. Its framing was fine.
+    /// A decoder rejected response bytes. Framing may still be incomplete.
     HttpDecodeRejected {
-        /// The one that the response came over.
-        connection: ClientConnection,
+        exchange: HttpExchange,
         coding: HttpCoding,
         cause: HttpDecodeRejection,
     },

@@ -674,9 +674,9 @@ impl<E: Engine> Session<E> {
                 return;
             }
         };
-        let reused = self.cap.begun();
-        self.wire.committed(reused);
-        job.pipe().progress.begun(E::stream(key), reused);
+        let ordinal = self.cap.begun();
+        self.wire.committed(ordinal > 1);
+        job.pipe().progress.begun(E::stream(key), ordinal);
         let head = ahead..self.wire.output().len();
         self.active
             .insert(key, Exchange::new(job, upload, now, &self.cfg, head));

@@ -110,7 +110,11 @@ fn a_refused_coding_is_reported_once_with_its_reason() {
         assert_eq!(refused, kind, "{coding:?} {cause:?}");
         let events = std::mem::take(&mut *EVENTS.lock().unwrap());
         let expected = [Event::HttpDecodeRejected {
-            connection,
+            exchange: straumr_diagnostics::HttpExchange {
+                connection,
+                ordinal: 1,
+                stream: None,
+            },
             coding,
             cause,
         }];

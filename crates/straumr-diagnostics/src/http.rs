@@ -208,3 +208,13 @@ pub enum HttpRetiredProtocol {
     Http1,
     Http2 { last_goaway: Option<H2ErrorCode> },
 }
+
+/// One request in start order on a connection, retained through body decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpExchange {
+    pub connection: crate::ClientConnection,
+    /// One-based, including replays and redirects.
+    pub ordinal: u64,
+    /// The peer-visible HTTP/2 stream number.
+    pub stream: Option<u32>,
+}

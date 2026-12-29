@@ -465,11 +465,11 @@ impl Capacity {
     fn last_word(&self) -> Arc<LastWord> {
         self.last_word.upgrade().unwrap_or_default()
     }
-    /// A request has begun. Returns whether one had before.
-    pub(super) fn begun(&self) -> bool {
+    /// A request has begun. Returns its one-based ordinal.
+    pub(super) fn begun(&self) -> u64 {
         let mut shared = self.lock();
         shared.requests += 1;
-        shared.requests > 1
+        shared.requests
     }
     /// Whether a request has begun.
     pub(super) fn served(&self) -> bool {
@@ -1105,7 +1105,7 @@ struct Record {
 #[derive(Clone, Copy)]
 struct Begun {
     stream: Option<StreamId>,
-    reused: bool,
+    ordinal: u64,
 }
 impl Record {
     /// Without a certain answer some of it may have been sent.
@@ -1160,8 +1160,17 @@ impl Progress {
     }
     /// Whoever waits for the head can give up before it comes, and still
     /// learns the stream.
-    pub(super) fn begun(&self, stream: Option<StreamId>, reused: bool) {
-        self.lock().begun = Some(Begun { stream, reused });
+    pub(super) fn begun(&self, stream: Option<StreamId>, ordinal: u64) {
+        self.lock().begun = Some(Begun { stream, ordinal });
+    }
+    /// Only called after the response head, which requires a committed request.
+    pub(crate) fn exchange(&self) -> straumr_diagnostics::HttpExchange {
+        let begun = self.lock().begun.expect("response before request");
+        straumr_diagnostics::HttpExchange {
+            connection: self.connection,
+            ordinal: begun.ordinal,
+            stream: begun.stream.map(StreamId::value),
+        }
     }
     pub(super) fn answered(&self) {
         self.lock().answered = true;
@@ -1205,7 +1214,7 @@ impl Progress {
             connection: Some(self.connection()),
             dispatch: record.dispatch(),
             unprocessed: record.unprocessed(),
-            reused: record.begun.map(|begun| begun.reused),
+            reused: record.begun.map(|begun| begun.ordinal > 1),
             redirected: false,
             goaway: record.goaway,
             ended_without_input: record.ended_without_input,

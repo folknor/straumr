@@ -53,8 +53,8 @@ pub use client::{allocate, next_connection_id};
 #[doc(hidden)]
 pub use gather::{PendingEvents, carry, gather};
 pub use http::{
-    H2ErrorCode, HttpCoding, HttpConnectionEnd, HttpDecodeRejection, HttpDialStage, HttpFailure,
-    HttpLimit, HttpProtocol, HttpRetiredProtocol, HttpRetirement,
+    H2ErrorCode, HttpCoding, HttpConnectionEnd, HttpDecodeRejection, HttpDialStage, HttpExchange,
+    HttpFailure, HttpLimit, HttpProtocol, HttpRetiredProtocol, HttpRetirement,
 };
 pub use proxy::{
     ForwardDispatch, ForwardLogin, HttpStatusCode, ProxyBypassList, ProxyHelperExit,

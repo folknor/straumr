@@ -242,7 +242,10 @@ impl Event {
                 end: HttpConnectionEnd::Retired(_),
                 ..
             }
-            | Self::HttpDecodeRejected { connection, .. }
+            | Self::HttpDecodeRejected {
+                exchange: crate::HttpExchange { connection, .. },
+                ..
+            }
             | Self::HttpDialFailureReused { connection }
             | Self::HttpGoAway { connection, .. }
             | Self::HttpLookupQueued { connection }
@@ -625,7 +628,11 @@ mod tests {
                 staggered: false,
             },
             Event::HttpDecodeRejected {
-                connection,
+                exchange: crate::HttpExchange {
+                    connection,
+                    ordinal: 1,
+                    stream: Some(1),
+                },
                 coding: HttpCoding::Gzip,
                 cause: HttpDecodeRejection::Corrupt,
             },

@@ -932,6 +932,10 @@ while an HTTP/2 connection goes on is only in the error of its request. A server
 frames than the client puts up with has reached a limit and need not have broken a rule: the error and the event
 name the `LimitKind`, such as `H2ControlFrames`.
 
+A decoder rejection is also reported as `HttpDecodeRejected`, even though the caller
+receives the error. Its exchange gives the connection, the one-based request ordinal and
+the HTTP/2 stream where applicable. The decoder may reject bytes before framing ends.
+
 A `connection` in an event is a number that no other connection in the process has, of a client or
 of a server. A client's connection has it from its dial on, so the events of a lookup, of the routes of
 a proxy, of HTTP and of a WebSocket on it can be put together. `straumr_http::Error::connection()`

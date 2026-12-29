@@ -69,14 +69,6 @@ TlsKeyLogFailed still lacks an opaque sink identifier. Keep paths and key materi
 
 **Request attribution stops at the connection.** `refusal.rs::diagnostic` maps to a bounded reason and `Whose::turned_away` supplies connection, listener and total. The same connection can have many concurrent HTTP/2 exchanges, with no stream or exchange identifier in that event. File failures add only tail length and coding. Carry an opaque exchange ID through the event sink and diagnostic conversion, with an optional registered route ID for matched requests. Test simultaneous requests on one connection and keep the once-per-exchange assertion in `tests/refusals.rs`. No raw URLs are needed.
 
-## DIAG-013 - A refused decoding does not name its exchange and says too much of the framing
-
-*Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`client.rs::follow` gives `decode::reader` only the connection. `HttpDecodeRejected` carries that, the coding and the reason. Several simultaneous HTTP/2 bodies can produce indistinguishable events, and serial HTTP/1 responses can be decoded after the connection has moved on. The event documentation says framing was fine. A decoder can reject the first bytes before the message ends. `Hold` even drains buffered bytes before returning a stored framing failure. The event proves what the decoder saw, without establishing final framing. The guide's rule against repeating single-call errors in events also omits this tested exception.
-
-Pass a small exchange identity from admission through progress to the decoder, including the stream where present and a per-connection ordinal. Keep URLs, headers and decoder text out. Document the exception and what was known. Extend `tests/diagnostics.rs` with two streams on one connection and a decode failure before framing completes. Assert exactly one attributable event and preserve a transport error that arrives first.
-
 ## DIAG-015 - Multiple address races on one connection
 
 The address event now gives position, family and trigger within one race. Distinct

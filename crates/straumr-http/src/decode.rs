@@ -146,11 +146,11 @@ fn coding(headers: &HeaderMap) -> Option<DecoderKind> {
     found
 }
 
-/// `connection` is the one that the body comes over.
+/// `exchange` is the one that the body comes over.
 pub(super) fn reader(
     headers: &mut HeaderMap,
     source: Reader,
-    connection: ClientConnection,
+    exchange: straumr_diagnostics::HttpExchange,
 ) -> Reader {
     let Some(coding) = coding(headers) else {
         return source;
@@ -159,7 +159,7 @@ pub(super) fn reader(
     headers.remove(CONTENT_ENCODING);
     let input = BufReader::with_capacity(crate::limits::DECODE_BUFFER, source);
     Box::new(Decoded {
-        connection,
+        exchange,
         coding,
         state: State::Initial(input),
     })
@@ -195,7 +195,7 @@ fn fault(reason: DecodeError) -> io::Error {
     };
     Error::with_source(kind, reason).into()
 }
-fn report(connection: ClientConnection, reason: DecodeError) {
+fn report(exchange: straumr_diagnostics::HttpExchange, reason: DecodeError) {
     use straumr_diagnostics::{Event, HttpCoding, HttpDecodeRejection as Cause};
     let (coding, cause) = match reason {
         DecodeError::Corrupt(coding) => (coding, Cause::Corrupt),
@@ -213,14 +213,14 @@ fn report(connection: ClientConnection, reason: DecodeError) {
         None => return,
     };
     straumr_diagnostics::report!(Event::HttpDecodeRejected {
-        connection,
+        exchange,
         coding,
         cause
     });
 }
 /// What a decoder says is replaced: its text is not ours to pass on.
 struct Decoded {
-    connection: ClientConnection,
+    exchange: straumr_diagnostics::HttpExchange,
     coding: DecoderKind,
     state: State,
 }
@@ -236,7 +236,7 @@ impl AsyncRead for Decoded {
         cx: &mut Context<'_>,
         out: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        let (coding, connection) = (self.coding, self.connection);
+        let (coding, exchange) = (self.coding, self.exchange);
         // Only the framed reader can confirm an empty body. Peek without
         // consuming anything, so even a one-byte prefix goes to the decoder.
         let decoded = loop {
@@ -270,7 +270,7 @@ impl AsyncRead for Decoded {
                 (Some(reason), fault(reason))
             };
             if let Some(reason) = reason {
-                report(connection, reason);
+                report(exchange, reason);
             }
             e
         })
@@ -425,8 +425,12 @@ mod tests {
         }
         h
     }
-    fn connection() -> ClientConnection {
-        ClientConnection::next(ClientPurpose::Application)
+    fn connection() -> straumr_diagnostics::HttpExchange {
+        straumr_diagnostics::HttpExchange {
+            connection: ClientConnection::next(ClientPurpose::Application),
+            ordinal: 1,
+            stream: None,
+        }
     }
     #[test]
     fn allocation_failure_is_local() {
