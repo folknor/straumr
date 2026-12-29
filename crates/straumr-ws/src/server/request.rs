@@ -54,7 +54,6 @@ pub struct ServerHandshake {
     buf: WipedText,
     target: Range<usize>,
     host: Range<usize>,
-    endpoint: straumr_http_core::grammar::StoredHostPort,
     origin: Option<Range<usize>>,
     /// The offered names, each with a comma after it, which no token holds.
     protocols: Range<usize>,
@@ -69,7 +68,6 @@ impl PartialEq for ServerHandshake {
             buf,
             target,
             host,
-            endpoint,
             origin,
             protocols,
         } = self;
@@ -77,7 +75,6 @@ impl PartialEq for ServerHandshake {
             && *buf == other.buf
             && *target == other.target
             && *host == other.host
-            && *endpoint == other.endpoint
             && *origin == other.origin
             && *protocols == other.protocols
     }
@@ -207,7 +204,6 @@ impl ServerHandshake {
         }
         let authority = request.authority().ok_or(RequestRefusal::InvalidHost)?;
         let host = authority.as_str().as_bytes();
-        let parsed = authority.endpoint();
         let mut upgrade = Listed::default();
         let mut connection = Listed::default();
         let mut origin = Singleton::default();
@@ -311,7 +307,6 @@ impl ServerHandshake {
             buf,
             target,
             host,
-            endpoint: straumr_http_core::grammar::StoredHostPort::new(parsed),
             origin,
             protocols: offered,
         })
@@ -359,7 +354,7 @@ impl ServerHandshake {
     }
 
     pub(super) fn authority(&self) -> HostPort<'_> {
-        self.endpoint.view(self.host())
+        HostPort::parse(self.host().as_bytes()).expect("validated immutable Host")
     }
 
     /// The number that the diagnostic events about this opening have, and those about the

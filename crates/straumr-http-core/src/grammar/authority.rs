@@ -60,28 +60,25 @@ pub struct OwnedAuthority {
 
 /// Endpoint metadata for an authority stored inside a larger buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoredHostPort {
+struct StoredHostPort {
     host: Host<usize>,
-    port: Option<u16>,
-    empty_port: bool,
+    port: Port,
 }
 
 impl StoredHostPort {
     /// Save the endpoint without borrowing its spelling.
-    pub fn new(endpoint: HostPort<'_>) -> Self {
+    fn new(endpoint: HostPort<'_>) -> Self {
         Self {
             host: endpoint.host.map_name(<[u8]>::len),
             port: endpoint.port,
-            empty_port: endpoint.empty_port,
         }
     }
 
     /// Supply the original authority slice from the buffer.
-    pub fn view<'a>(&self, text: &'a str) -> HostPort<'a> {
+    fn view<'a>(&self, text: &'a str) -> HostPort<'a> {
         HostPort {
             host: self.host.map_name(|len| &text.as_bytes()[..len]),
             port: self.port,
-            empty_port: self.empty_port,
         }
     }
 }
@@ -122,7 +119,7 @@ impl<'a> OriginForm<'a> {
     }
 }
 
-use super::{is_host_value, trim_ows};
+use super::trim_ows;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
@@ -196,38 +193,42 @@ impl Host<&[u8]> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct HostPort<'a> {
     pub host: Host<&'a [u8]>,
-    pub port: Option<u16>,
-    /// A `:` with no digits after it, which RFC 3986 allows.
-    pub empty_port: bool,
+    port: Port,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Port {
+    Absent,
+    Empty,
+    Number(u16),
 }
 
 impl<'a> HostPort<'a> {
-    /// Parses an authority exactly as given: no whitespace, no userinfo.
+    #[must_use]
+    pub const fn port(self) -> Option<u16> {
+        match self.port {
+            Port::Number(n) => Some(n),
+            Port::Absent | Port::Empty => None,
+        }
+    }
+
+    /// A colon with no digits after it, allowed by RFC 3986.
+    #[must_use]
+    pub const fn empty_port(self) -> bool {
+        matches!(self.port, Port::Empty)
+    }
+
+    /// Parses an authority exactly as given, without whitespace or userinfo.
     #[must_use]
     pub fn parse(s: &'a [u8]) -> Option<Self> {
-        if !is_host_value(s) {
-            return None;
-        }
-        let split = if s.first() == Some(&b'[') {
-            s.iter().position(|&b| b == b']')? + 1
-        } else {
-            s.iter().position(|&b| b == b':').unwrap_or(s.len())
-        };
-        let (host, rest) = s.split_at_checked(split)?;
+        let (host, digits) = super::wire_authority(s)?;
         let host = Host::parse(host)?;
-        let (port, empty_port) = match rest {
-            [] => (None, false),
-            [b':'] => (None, true),
-            [b':', digits @ ..] if digits.iter().all(u8::is_ascii_digit) => {
-                (Some(std::str::from_utf8(digits).ok()?.parse().ok()?), false)
-            }
-            _ => return None,
+        let port = match digits {
+            None => Port::Absent,
+            Some([]) => Port::Empty,
+            Some(digits) => Port::Number(std::str::from_utf8(digits).ok()?.parse().ok()?),
         };
-        Some(Self {
-            host,
-            port,
-            empty_port,
-        })
+        Some(Self { host, port })
     }
 }
 
@@ -248,10 +249,10 @@ impl<'a> Origin<'a> {
         let end = v.windows(3).position(|w| w == b"://")?;
         let scheme = v.get(..end)?;
         let authority = HostPort::parse(v.get(end + 3..)?)?;
-        (super::is_scheme(scheme) && !authority.empty_port).then_some(Self {
+        (super::is_scheme(scheme) && !authority.empty_port()).then_some(Self {
             scheme,
             host: authority.host,
-            port: authority.port,
+            port: authority.port(),
         })
     }
 }
@@ -329,11 +330,11 @@ mod tests {
         let hp = |v: &'static [u8]| HostPort::parse(v);
         assert_eq!(hp(b"a").unwrap().host, Host::Name(&b"a"[..]));
         let e = hp(b"a:").unwrap();
-        assert_eq!((e.port, e.empty_port), (None, true));
-        assert_eq!(hp(b"a:0").unwrap().port, Some(0));
-        assert_eq!(hp(b"a:65535").unwrap().port, Some(65535));
+        assert_eq!((e.port(), e.empty_port()), (None, true));
+        assert_eq!(hp(b"a:0").unwrap().port(), Some(0));
+        assert_eq!(hp(b"a:65535").unwrap().port(), Some(65535));
         assert_eq!(hp(b"[::1]").unwrap().host, Host::V6(Ipv6Addr::LOCALHOST));
-        assert_eq!(hp(b"[::1]:80").unwrap().port, Some(80));
+        assert_eq!(hp(b"[::1]:80").unwrap().port(), Some(80));
         assert_eq!(
             hp(b"1.2.3.4").unwrap().host,
             Host::V4(Ipv4Addr::new(1, 2, 3, 4))

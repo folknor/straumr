@@ -200,7 +200,7 @@ impl WsUrl {
         })?;
         let default = scheme.default_port();
         // budget: caller: parts of the URL the caller passes
-        let port = parsed.port.unwrap_or(default);
+        let port = parsed.port().unwrap_or(default);
         let name = match parsed.host {
             Host::Name(name) => std::str::from_utf8(name)
                 .map_err(|_| UrlError::InvalidAuthority)?

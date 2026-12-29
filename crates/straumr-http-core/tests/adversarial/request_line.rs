@@ -17,7 +17,7 @@ fn test_absolute_form_authority_overrides_host() {
     };
     assert_eq!(req.target(), "http://example.com:8080/a/b?x=1");
     assert_eq!(req.host(), Some("example.com:8080"));
-    assert_eq!(req.authority().unwrap().endpoint().port, Some(8080));
+    assert_eq!(req.authority().unwrap().endpoint().port(), Some(8080));
     assert_eq!(req.header("host"), Some(&b"other.test"[..]));
     assert_eq!(req.path(), "/a/b");
     assert_eq!(req.query(), Some("x=1"));
@@ -36,7 +36,7 @@ fn connect_authority_never_falls_back_to_a_different_host() {
         assert_eq!(req.header("host"), Some(&b"other.test:443"[..]));
         if target.starts_with('[') {
             assert_eq!(req.authority().unwrap().as_str(), target);
-            assert_eq!(req.authority().unwrap().endpoint().port, Some(8443));
+            assert_eq!(req.authority().unwrap().endpoint().port(), Some(8443));
         } else {
             assert!(req.authority().is_none());
         }

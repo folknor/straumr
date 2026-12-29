@@ -5,9 +5,7 @@
 //! [`HostPort`] and [`Origin`] additionally require a concrete endpoint.
 
 mod authority;
-pub use authority::{
-    Authority, Host, HostPort, Loopback, Origin, OriginForm, OwnedAuthority, StoredHostPort,
-};
+pub use authority::{Authority, Host, HostPort, Loopback, Origin, OriginForm, OwnedAuthority};
 
 mod class;
 pub(crate) use class::is_qdtext;
@@ -184,42 +182,34 @@ pub fn is_target_chars(s: &[u8]) -> bool {
 #[inline]
 #[must_use]
 pub fn is_host_value(s: &[u8]) -> bool {
-    if s.is_empty() {
-        // RFC 9112 section 3.2: an empty Host is how a client says the target
-        // URI has no authority.
-        return true;
-    }
-    let (host, port) = if s[0] == b'[' {
-        // IP-literal: "[" ... "]" [ ":" port ]
-        match s.iter().position(|&b| b == b']') {
-            Some(close) => {
-                if !is_ip_literal(&s[1..close]) {
-                    return false;
-                }
-                let rest = &s[close + 1..];
-                match rest {
-                    [] => (&s[..0], None),
-                    [b':', port @ ..] => (&s[..0], Some(port)),
-                    _ => return false,
-                }
-            }
-            None => return false,
+    wire_authority(s).is_some()
+}
+
+/// Split the wire grammar once. The port can be absent, empty, or a digit
+/// string too large for an endpoint. Only the concrete parser narrows it.
+pub(crate) fn wire_authority(s: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
+    let (host, rest) = if s.first() == Some(&b'[') {
+        let close = s.iter().position(|&b| b == b']')?;
+        if !is_ip_literal(&s[1..close]) {
+            return None;
         }
+        s.split_at(close + 1)
     } else {
-        match s.iter().rposition(|&b| b == b':') {
-            // A port needs a host: `:80` names no authority at all.
-            Some(0) => return false,
-            Some(colon) => (&s[..colon], Some(&s[colon + 1..])),
-            None => (s, None),
+        let (host, rest) = s.split_at(s.iter().position(|&b| b == b':').unwrap_or(s.len()));
+        if (!s.is_empty() && host.is_empty())
+            || !host_pct_ok(host)
+            || !host.iter().all(|&b| b == b'%' || is_host_char(b))
+        {
+            return None;
         }
+        (host, rest)
     };
-    // reg-name allows pct-encoded triples only: `%` and two hex digits.
-    if !host_pct_ok(host) {
-        return false;
-    }
-    let host_ok = host.iter().all(|&b| b == b'%' || is_host_char(b));
-    let port_ok = port.is_none_or(|p| p.iter().all(u8::is_ascii_digit));
-    host_ok && port_ok
+    let port = match rest {
+        [] => None,
+        [b':', digits @ ..] if digits.iter().all(u8::is_ascii_digit) => Some(digits),
+        _ => return None,
+    };
+    Some((host, port))
 }
 
 /// What RFC 3986 section 3.2.2 allows between the brackets of an

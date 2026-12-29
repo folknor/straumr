@@ -245,11 +245,8 @@ pub(crate) fn check_target(method: Kind, target: &[u8]) -> Result<CheckedTarget,
         TargetForm::Asterisk if method == Kind::Options => None,
         TargetForm::Authority => {
             // CONNECT needs a non-empty port outside the brackets of an IP literal.
-            if !is_authority(target)
-                || !target
-                    .iter()
-                    .rposition(|&b| b == b':')
-                    .is_some_and(|c| c + 1 < target.len() && !target[c..].contains(&b']'))
+            if !crate::grammar::wire_authority(target)
+                .is_some_and(|(_, port)| port.is_some_and(|p| !p.is_empty()))
             {
                 return Err(PeerError::InvalidTarget);
             }

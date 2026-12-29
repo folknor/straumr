@@ -106,7 +106,7 @@ impl OriginHost {
     /// sees a normalized path, so keep the original target for the wire.
     pub fn from_parts(scheme: Scheme, authority: &str, target: &str) -> Option<Self> {
         let endpoint = straumr_http_core::Authority::parse(authority)?.endpoint();
-        if endpoint.empty_port || !target.starts_with('/') {
+        if endpoint.empty_port() || !target.starts_with('/') {
             return None;
         }
         let target = straumr_http_core::OriginForm::parse(target)?;
@@ -122,7 +122,7 @@ impl OriginHost {
         (endpoint
             .host
             .eq_ignore_ascii_case(&origin.authority().endpoint().host)
-            && origin.port() == endpoint.port.unwrap_or(scheme.transport().default_port()))
+            && origin.port() == endpoint.port().unwrap_or(scheme.transport().default_port()))
         .then_some(origin)
     }
 

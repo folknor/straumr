@@ -88,7 +88,7 @@ impl<'a> Section<'a> {
     ) -> Result<(Self, Option<u64>), SendError> {
         let kind = Kind::from(&request.method);
         let connect = kind == Kind::Connect;
-        if connect && request.authority.endpoint().port.is_none() {
+        if connect && request.authority.endpoint().port().is_none() {
             return Err(SendError::Field(Malformed::Authority));
         }
         let target = match request.path {

@@ -242,7 +242,7 @@ fn same_authority(authority: &[u8], host: &[u8], scheme: Option<Scheme>) -> bool
         return false;
     };
     let default_port = scheme.map(|s| s.transport().default_port());
-    a.host.eq_ignore_ascii_case(&h.host) && a.port.or(default_port) == h.port.or(default_port)
+    a.host.eq_ignore_ascii_case(&h.host) && a.port().or(default_port) == h.port().or(default_port)
 }
 
 /// Checks a request's field section and maps it onto an HTTP/1.1 head.

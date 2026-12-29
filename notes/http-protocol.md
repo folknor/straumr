@@ -128,20 +128,6 @@ Move the reusable vectors into an opaque storage object. Let copying seal it wit
 
 `RawHead` uses empty spans for the other direction's start-line parts. `Span::get` also returns empty for an invalid range. Give a validated head a `StartLine::Request { method, target, version }` or `Response { version, status, reason }`. Keep fallible foreign offsets separate. Store the end offset already known at scan completion. `raw::head_len` currently searches for the final field's LF again on raw view and copy paths.
 
-## MSG-018 - The parts of an authority can be paired with another text
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`grammar/authority.rs::StoredHostPort::view` is public and takes an unrelated string. For a registered name it slices to the saved length directly. A shorter string panics. A different string of sufficient length supplies new name bytes alongside old port metadata. An IP uses the stored address regardless of the string. The internal uses in OwnedAuthority and `straumr-ws/src/server/request.rs` pair it with the original storage. The signature does not require that pairing.
-
-Keep metadata private inside an owner of the validated backing storage and range, or reparse at a public detached boundary and return a typed failure. Bounds checking alone cannot establish identity. Enforce with private fields and a compile-fail test for constructing a mismatched view, plus round trips for both backing stores.
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`grammar/authority.rs::HostPort` has public `Option<u16>` and `empty_port: bool`. Both a port and an empty port can be asserted together. `StoredHostPort::view` can pair a saved host length or IP and port with arbitrary text, even slicing past the end of a shorter string. `OwnedAuthority` already keeps the pairing private. The WebSocket server's `server/request.rs` stores the two separately too.
-
-Use a wire authority with a parsed host range and a port of absent, empty or digits. Narrow it separately to a concrete endpoint with a numeric port when possible, then to a CONNECT endpoint with an explicit port where required. Preserve the intentional wider grammar of `grammar::is_host_value` (including empty Host, IPvFuture and percent escapes) and the stricter endpoint rules of `Host::parse`. Keep stored indices private to the owner of the text. Expose typed conversion failures for absent host, unsupported host form, missing or empty port and numeric overflow where a caller must choose how to proceed. Today `RequestHead::authority` folds those applicable failures and absence into None. Empty ports survive even a successful conversion, so HTTP transport and WebSocket policy check the flag again.
-
 ## MSG-019 - The form of a target is thrown away and found again
 
 *Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
@@ -165,12 +151,6 @@ Use a wire authority with a parsed host range and a port of absent, empty or dig
 *Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
 
 For Host use absent or one span and a recorded duplicate failure if precedence requires postponement. For Expect preserve **both** known and other members. `tests` and the example on `RequestHead::has_unknown_expectation` allow them together. An expectation summary should distinguish what was seen from whether the version and framing make a wait meaningful. The outgoing `Continue::{Absent,Header,Wait}` is already a useful separate decision.
-
-## MSG-023 - A port is searched for three times
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`grammar::is_host_value` finds bracket and port boundaries, `HostPort::parse` splits them again and `check_target` locates a nonempty CONNECT port by searching back for a colon and excluding a closing bracket. The syntax and endpoint checks have different purposes. The boundary of the port is one fact. Use the wire authority above for all three.
 
 # Writing and state of HTTP/1.1
 
