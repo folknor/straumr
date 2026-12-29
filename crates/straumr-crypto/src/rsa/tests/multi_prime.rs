@@ -63,7 +63,7 @@ fn pkcs1_blob(
 fn three_prime_crt_matches_full_width_and_roundtrips() {
     let c = three_prime_components(b"rsa-three-prime-a");
     let key = c.key();
-    assert_eq!(key.num_primes(), 3);
+    assert_eq!(key.factor_count(), 3);
     let crt = &key.crt;
     assert_eq!(crt.others.len(), 1);
     // The derived coefficient is the RFC 8017 §3.2 `t₃ = (p·q)⁻¹ mod r`
@@ -71,7 +71,7 @@ fn three_prime_crt_matches_full_width_and_roundtrips() {
     let pq_inv = inv_mod_boxed(&c.p.mul(&c.q), &c.r).unwrap();
     assert_eq!(crt.others[0].t, pq_inv);
     assert_eq!(
-        crt.others[0].d,
+        crt.others[0].factor.d,
         c.d.reduce(&c.r.sub(&BoxedUint::from_u64(1)))
     );
 
@@ -82,7 +82,7 @@ fn three_prime_crt_matches_full_width_and_roundtrips() {
     assert_crt(&key, &c.n.sub(&BoxedUint::from_u64(12345)));
 
     let mut plain = key.clone();
-    plain.crt.others[0].d = BoxedUint::from_u64(0x1337);
+    plain.crt.others[0].factor.d = BoxedUint::from_u64(0x1337);
     for msg in [&b"three primes"[..], b"", b"garner"] {
         let signature = without_a_fault(|| key.sign_pkcs1v15::<Sha256>(msg)).unwrap();
         let (full_width, told) = observed(|| plain.sign_pkcs1v15::<Sha256>(msg).unwrap());
@@ -134,10 +134,57 @@ fn three_prime_pkcs1_and_pkcs8_roundtrip() {
     let t3 = inv_mod_boxed(&c.p.mul(&c.q), &c.r).unwrap();
     assert_eq!(*der, pkcs1_blob(1, &c, &c.d, &[(&c.r, &d3, &t3)], false));
 
+    let import = |coefficient: BoxedUint, policy: &RsaPolicy| {
+        RsaPrivateKey::from_crt_components(
+            PrivateComponents {
+                n: c.n.clone(),
+                e: c.e.clone(),
+                d: c.d.clone(),
+                factors: Factors {
+                    p: c.p.clone(),
+                    q: c.q.clone(),
+                    others: vec![c.r.clone()],
+                },
+            },
+            SuppliedCrt {
+                dp: key.crt.p.d.clone(),
+                dq: key.crt.q.d.clone(),
+                qinv: key.crt.qinv.clone(),
+                others: vec![ExtraCrt {
+                    exponent: d3.clone(),
+                    coefficient,
+                }],
+            },
+            policy,
+        )
+    };
+    assert_eq!(
+        *import(t3.clone(), &RsaPolicy::DEFAULT)
+            .unwrap()
+            .to_pkcs1_der(),
+        *der
+    );
+    assert!(matches!(
+        import(BoxedUint::from_u64(0), &RsaPolicy::DEFAULT),
+        Err(Error::InvalidKey)
+    ));
+    assert!(matches!(
+        import(
+            t3.clone(),
+            &RsaPolicy {
+                max_primes: 2,
+                ..RsaPolicy::DEFAULT
+            }
+        ),
+        Err(Error::PrimeCount {
+            observed: 3,
+            max: 2
+        })
+    ));
     let parsed = RsaPrivateKey::from_pkcs1_der(&der).unwrap();
-    assert_eq!(parsed.num_primes(), 3);
+    assert_eq!(parsed.factor_count(), 3);
     assert_eq!(parsed.crt.others.len(), 1);
-    assert_eq!(parsed.other_primes, vec![c.r.clone()]);
+    assert_eq!(parsed.factors().collect::<Vec<_>>(), vec![&c.p, &c.q, &c.r]);
     assert_eq!(*parsed.to_pkcs1_der(), *der);
     assert_eq!(
         parsed.sign_pkcs1v15::<Sha256>(b"via der").unwrap(),
@@ -146,7 +193,7 @@ fn three_prime_pkcs1_and_pkcs8_roundtrip() {
 
     let pkcs8 = key.to_pkcs8_der();
     let parsed = RsaPrivateKey::from_pkcs8_der(&pkcs8).unwrap();
-    assert_eq!(parsed.num_primes(), 3);
+    assert_eq!(parsed.factor_count(), 3);
     assert_eq!(*parsed.to_pkcs8_der(), *pkcs8);
     let parsed = RsaPrivateKey::from_pkcs8_pem(&key.to_pkcs8_pem()).unwrap();
     assert_eq!(*parsed.to_pkcs1_der(), *der);
@@ -158,7 +205,7 @@ fn three_prime_pkcs1_and_pkcs8_roundtrip() {
     let der = two.to_pkcs1_der();
     let body = Reader::new(&der).read_tlv(tag::SEQUENCE).unwrap();
     assert_eq!(&body[..3], &[0x02, 0x01, 0x00]);
-    assert_eq!(two.num_primes(), 2);
+    assert_eq!(two.factor_count(), 2);
 }
 
 /// The multi-prime parser rejects: a version that disagrees with the
@@ -182,8 +229,12 @@ fn three_prime_pkcs1_der_rejections() {
 
     // Right for `p` and `q`, so that only the check for `r` can refuse it.
     let d_of_two = c.d.reduce(&c.p.sub(&one).mul(&c.q.sub(&one)));
-    assert!(crt_exponents(&c.e, &d_of_two, &[&c.p, &c.q]).is_ok());
-    assert!(crt_exponents(&c.e, &d_of_two, &[&c.r]).is_err());
+    assert!(
+        [&c.p, &c.q]
+            .iter()
+            .all(|f| crt_exponent(&c.e, &d_of_two, f).is_ok())
+    );
+    assert!(crt_exponent(&c.e, &d_of_two, &c.r).is_err());
 
     use crate::der::Error::{Malformed, TrailingData, Truncated};
     let cases: [(&str, Vec<u8>, Error); 6] = [
@@ -261,7 +312,7 @@ fn corrupted_third_prime_exponent_falls_back_to_correct_signature() {
     let c = three_prime_components(b"rsa-three-prime-fault");
     let mut key = c.key();
     let sig_good = key.sign_pkcs1v15::<Sha256>(b"fault me").unwrap();
-    key.crt.others[0].d = BoxedUint::from_u64(0x1337);
+    key.crt.others[0].factor.d = BoxedUint::from_u64(0x1337);
     let sig = key.sign_pkcs1v15::<Sha256>(b"fault me").unwrap();
     assert_eq!(sig, sig_good);
     key.public_key()

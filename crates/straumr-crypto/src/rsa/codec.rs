@@ -1,5 +1,5 @@
 //! PKCS#1 and PKCS#8 for runtime-sized RSA keys.
-use super::key::validate_public_params;
+use super::key::{CheckedPublicParts, CrtInput, Factors};
 use super::{RsaPolicy, RsaPrivateKey, RsaPublicKey};
 use crate::bignum::BoxedUint;
 use alloc::vec::Vec;
@@ -166,8 +166,16 @@ impl RsaPrivateKey {
         }
         seq.finish()?;
         reader.finish()?;
-        validate_public_params(&n, &e, policy)?;
-        Self::from_factors(n, e, d, p, q, other_primes)
+        Self::assemble(
+            CheckedPublicParts::new(n, e, policy)?,
+            d,
+            Factors {
+                p,
+                q,
+                others: other_primes,
+            },
+            CrtInput::Rebuild,
+        )
     }
 
     /// Decodes a PKCS#1 PEM private key (`-----BEGIN RSA PRIVATE KEY-----`).
@@ -197,22 +205,26 @@ impl RsaPrivateKey {
                 .expect("width from bit length");
             crate::der::SecretWriter::integer(&octets)
         };
-        let multi = !self.other_primes.is_empty();
+        let multi = !crt.others.is_empty();
         let mut parts: Vec<SecretBytes> = alloc::vec![
             crate::der::SecretWriter::integer(&[u8::from(multi)]),
             int(&self.public.n),
             int(&self.public.e),
             int(&self.d),
-            int(&self.p),
-            int(&self.q),
-            int(&crt.dp),
-            int(&crt.dq),
+            int(&crt.p.value),
+            int(&crt.q.value),
+            int(&crt.p.d),
+            int(&crt.q.d),
             int(&crt.qinv),
         ];
         if multi {
-            let mut infos: Vec<SecretBytes> = Vec::with_capacity(self.other_primes.len());
-            for (r, other) in self.other_primes.iter().zip(&crt.others) {
-                let fields = [int(r), int(&other.d), int(&other.t)];
+            let mut infos: Vec<SecretBytes> = Vec::with_capacity(crt.others.len());
+            for other in &crt.others {
+                let fields = [
+                    int(&other.factor.value),
+                    int(&other.factor.d),
+                    int(&other.t),
+                ];
                 let body = crate::der::SecretWriter::concat(&[&fields[0], &fields[1], &fields[2]]);
                 infos.push(crate::der::SecretWriter::tlv(tag::SEQUENCE, &body));
             }

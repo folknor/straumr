@@ -6,17 +6,12 @@ use crate::bignum::safegcd::invert_odd;
 /// from (and as secret as) the prime factors.
 #[derive(Clone)]
 pub(in crate::rsa) struct RsaCrt {
-    pub(in crate::rsa) dp: BoxedUint,
-    pub(in crate::rsa) dq: BoxedUint,
+    pub(in crate::rsa) p: Factor,
+    pub(in crate::rsa) q: Factor,
     pub(in crate::rsa) qinv: BoxedUint,
-    /// Montgomery contexts for the two primes. They depend only on `p`/`q`, so
-    /// they are built once with the rest of the CRT parameters rather than on
-    /// every private-key operation.
-    mont_p: BoxedMontModulus,
-    mont_q: BoxedMontModulus,
     /// The `(dᵢ, tᵢ)` of each extra prime of a multi-prime key (RFC 8017
     /// §3.2, in `otherPrimeInfos` order); empty for a two-prime key.
-    pub(in crate::rsa) others: Vec<RsaOtherPrime>,
+    pub(in crate::rsa) others: Vec<ExtraFactor>,
 }
 
 /// CRT parameters of one extra prime `rᵢ` (`i ≥ 3`) of a multi-prime key:
@@ -24,9 +19,15 @@ pub(in crate::rsa) struct RsaCrt {
 /// `tᵢ = (r₁ ⋯ rᵢ₋₁)⁻¹ mod rᵢ` and the Montgomery context for `rᵢ`. As secret
 /// as the prime itself.
 #[derive(Clone)]
-pub(in crate::rsa) struct RsaOtherPrime {
-    pub(in crate::rsa) d: BoxedUint,
+pub(in crate::rsa) struct ExtraFactor {
+    pub(in crate::rsa) factor: Factor,
     pub(in crate::rsa) t: BoxedUint,
+}
+
+#[derive(Clone)]
+pub(in crate::rsa) struct Factor {
+    pub(in crate::rsa) value: BoxedUint,
+    pub(in crate::rsa) d: BoxedUint,
     mont: BoxedMontModulus,
 }
 
@@ -37,52 +38,37 @@ impl core::fmt::Debug for RsaCrt {
     }
 }
 
-/// Derives the CRT parameters from the factors, which are odd, at least 5 and
-/// distinct: a key is only made of such. `exponents` has `d mod (rᵢ − 1)` for each of
-/// them. There are none, and there is no key, if two factors have a divisor in common.
-/// Then one of them is no prime, and a coefficient has no inverse. Nothing else shows
-/// here that a factor is not prime. [`super::raw_private_checked`] releases no result that does
-/// not pass its check, whatever the factors are.
+/// Keep the checked exponent and context with their factor throughout its life.
 pub(in crate::rsa) fn derive_crt(
-    p: &BoxedUint,
-    q: &BoxedUint,
-    other_primes: &[BoxedUint],
-    exponents: Vec<BoxedUint>,
+    factors: crate::rsa::Factors,
+    e: &BoxedUint,
+    d: &BoxedUint,
 ) -> Option<alloc::boxed::Box<RsaCrt>> {
-    let mut exponents = exponents.into_iter();
-    let mut exponent = || exponents.next().expect("one for each factor");
-    // `x⁻¹ mod r`, and whether there is one is public.
-    let inverse = |x: &BoxedUint, r: &BoxedUint, mont: &BoxedMontModulus| {
-        let (inverse, present) = invert_odd(&mont.reduce(x), r);
+    let prepare = |value: BoxedUint| {
+        Some(Factor {
+            d: crate::rsa::key::crt_exponent(e, d, &value).ok()?,
+            mont: BoxedMontModulus::new(&value),
+            value,
+        })
+    };
+    let inverse = |x: &BoxedUint, r: &Factor| {
+        let (inverse, present) = invert_odd(&r.mont.reduce(x), &r.value);
         present.declassify().then_some(inverse)
     };
-    let (dp, dq) = (exponent(), exponent());
-    let mont_p = BoxedMontModulus::new(p);
-    let mont_q = BoxedMontModulus::new(q);
-    let qinv = inverse(q, p, &mont_p)?;
-    let mut others = Vec::with_capacity(other_primes.len());
-    if !other_primes.is_empty() {
-        // RFC 8017 §3.2: tᵢ = (r₁ · r₂ ⋯ rᵢ₋₁)⁻¹ mod rᵢ, with r₁ = p, r₂ = q.
-        // `prod` is the running product of the preceding primes.
-        let mut prod = p.mul(q);
-        for r in other_primes {
-            let mont = BoxedMontModulus::new(r);
-            others.push(RsaOtherPrime {
-                d: exponent(),
-                t: inverse(&prod, r, &mont)?,
-                mont,
-            });
-            prod = prod.mul(r);
+    let p = prepare(factors.p)?;
+    let q = prepare(factors.q)?;
+    let qinv = inverse(&q.value, &p)?;
+    let mut others = Vec::with_capacity(factors.others.len());
+    if !factors.others.is_empty() {
+        let mut prod = p.value.mul(&q.value);
+        for r in factors.others {
+            let factor = prepare(r)?;
+            let t = inverse(&prod, &factor)?;
+            prod = prod.mul(&factor.value);
+            others.push(ExtraFactor { factor, t });
         }
     }
-    Some(alloc::boxed::Box::new(RsaCrt {
-        dp,
-        dq,
-        qinv,
-        mont_p,
-        mont_q,
-        others,
-    }))
+    Some(alloc::boxed::Box::new(RsaCrt { p, q, qinv, others }))
 }
 
 /// Raw RSA private operation via the CRT, blinded with `pair`: one exponentiation
@@ -121,7 +107,7 @@ pub(super) fn candidate(key: &RsaPrivateKey, c: &BoxedUint, pair: &Blinder) -> B
     // The pair is in Montgomery form, so one Montgomery multiply by a plain
     // value yields the plain product.
     let c_blind = mont.mont_mul(c, &pair.a);
-    let (mont_p, mont_q) = (&crt.mont_p, &crt.mont_q);
+    let (mont_p, mont_q) = (&crt.p.mont, &crt.q.mont);
     // The two halves are independent: run them as one pair (in lock step on the
     // IFMA backend). Both exponents are below the prime, so its (public) width
     // bounds them.
@@ -129,10 +115,10 @@ pub(super) fn candidate(key: &RsaPrivateKey, c: &BoxedUint, pair: &Blinder) -> B
     let (m_p, m_q) = BoxedMontModulus::pow_bits_pair(
         mont_p,
         &mont_p.reduce(&c_blind),
-        SecretExponent(&crt.dp),
+        SecretExponent(&crt.p.d),
         mont_q,
         &mont_q.reduce(&c_blind),
-        SecretExponent(&crt.dq),
+        SecretExponent(&crt.q.d),
         bits,
     );
     let mut m = garner(key, &m_p, &m_q);
@@ -142,15 +128,17 @@ pub(super) fn candidate(key: &RsaPrivateKey, c: &BoxedUint, pair: &Blinder) -> B
     // the residue mod `R = p·q`; each extra prime lifts it to mod `R·rᵢ`.
     // `big_r` is a partial product of the primes - secret past `p·q`.
     if !crt.others.is_empty() {
-        let mut big_r = key.p.mul(&key.q);
-        for (op, r_i) in crt.others.iter().zip(key.other_primes.iter()) {
+        let mut big_r = crt.p.value.mul(&crt.q.value);
+        for extra in &crt.others {
+            let op = &extra.factor;
+            let r_i = &op.value;
             let m_i = op.mont.pow_bits(
                 &op.mont.reduce(&c_blind),
                 SecretExponent(&op.d),
                 64 * op.mont.limbs(),
             );
             let diff = op.mont.sub_residues(&m_i, &op.mont.reduce(&m));
-            let h = op.mont.mul_mod(&diff, &op.t);
+            let h = op.mont.mul_mod(&diff, &extra.t);
             m = m.add(&big_r.mul(&h));
             big_r = big_r.mul(r_i);
         }
@@ -164,8 +152,8 @@ pub(super) fn candidate(key: &RsaPrivateKey, c: &BoxedUint, pair: &Blinder) -> B
 /// (masked `sub_residues`, Montgomery `mul_mod`, fixed-schedule `add` / `mul`).
 fn garner(key: &RsaPrivateKey, m_p: &BoxedUint, m_q: &BoxedUint) -> BoxedUint {
     let crt = &key.crt;
-    let mont_p = &crt.mont_p;
+    let mont_p = &crt.p.mont;
     let diff = mont_p.sub_residues(m_p, &mont_p.reduce(m_q));
     let h = mont_p.mul_mod(&diff, &crt.qinv);
-    m_q.add(&key.q.mul(&h))
+    m_q.add(&crt.q.value.mul(&h))
 }

@@ -12,7 +12,7 @@ use core::sync::atomic::Ordering;
 use straumr_diagnostics::Event;
 use straumr_test_support::observed;
 
-/// Smallest modulus [`try_generate`] produces and [`RsaPrivateKey::from_crt_components`] accepts:
+/// Smallest modulus [`try_generate`] produces and [`RsaPrivateKey::from_crt_components`] accepts under the legacy policy:
 /// [`RsaPolicy::LEGACY`]'s floor, so every generated key reads back under it.
 /// Both primes have 128 bits or more, far above the trial-division table.
 pub(super) const MIN_RSA_KEYGEN_BITS: usize = RsaPolicy::LEGACY.min_bits;
@@ -44,15 +44,15 @@ pub(super) fn raw_input(k: usize, n: &BoxedUint, input: &[u8]) -> Result<BoxedUi
 /// `dmq1`, `iqmp`) - as the private operation uses them. A multi-prime key's
 /// per-prime `(dᵢ, tᵢ)` are not included.
 pub(super) fn crt_params(key: &RsaPrivateKey) -> (&BoxedUint, &BoxedUint, &BoxedUint) {
-    (&key.crt.dp, &key.crt.dq, &key.crt.qinv)
+    (&key.crt.p.d, &key.crt.q.d, &key.crt.qinv)
 }
 
 /// The modulus of `key` and its factors with the exponents `e = d = 1`. The private
 /// parts are consistent, and no parser and no policy takes the public exponent.
 pub(crate) fn with_exponent_one(key: &RsaPrivateKey) -> RsaPrivateKey {
     let one = BoxedUint::from_u64(1);
-    let (p, q) = (key.p.clone(), key.q.clone());
-    RsaPrivateKey::from_factors(key.public.n.clone(), one.clone(), one, p, q, Vec::new()).unwrap()
+    let (p, q) = (key.crt.p.value.clone(), key.crt.q.value.clone());
+    RsaPrivateKey::test_key(key.public.n.clone(), one.clone(), one, p, q, Vec::new()).unwrap()
 }
 
 /// The components of a three-prime key: `n = p · q · r`, `e = 65537`,
@@ -100,7 +100,7 @@ pub(super) fn key_with_primes<const N: usize>(bits: [usize; N]) -> RsaPrivateKey
     let (primes, n, d) = components(b"primes of these sizes", bits);
     let mut primes = primes.into_iter();
     let (p, q) = (primes.next().unwrap(), primes.next().unwrap());
-    RsaPrivateKey::from_factors(n, BoxedUint::from_u64(65537), d, p, q, primes.collect()).unwrap()
+    RsaPrivateKey::test_key(n, BoxedUint::from_u64(65537), d, p, q, primes.collect()).unwrap()
 }
 
 /// The CRT gives `c^d mod n`, which is returned. This looks at its own result:
@@ -128,7 +128,7 @@ pub(super) fn without_a_fault<T>(work: impl FnOnce() -> T) -> T {
 
 impl ThreePrime {
     pub(super) fn key(&self) -> RsaPrivateKey {
-        RsaPrivateKey::from_factors(
+        RsaPrivateKey::test_key(
             self.n.clone(),
             self.e.clone(),
             self.d.clone(),

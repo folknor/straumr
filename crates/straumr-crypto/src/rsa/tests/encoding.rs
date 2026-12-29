@@ -83,7 +83,7 @@ fn private_key_der_pem_roundtrip() {
     let decoded = RsaPrivateKey::from_pkcs1_der(&der).unwrap();
     assert_eq!(decoded.modulus(), key.modulus());
     assert_eq!(decoded.private_exponent(), key.private_exponent());
-    assert_eq!(decoded.primes(), key.primes());
+    assert_eq!(decoded.first_pair(), key.first_pair());
 
     let pem = key.to_pkcs1_pem();
     let decoded = RsaPrivateKey::from_pkcs1_pem(&pem).unwrap();
@@ -114,7 +114,7 @@ fn pkcs8_der_roundtrip() {
     let parsed = RsaPrivateKey::from_pkcs8_der(&der).unwrap();
     assert_eq!(parsed.modulus(), key.modulus());
     assert_eq!(parsed.private_exponent(), key.private_exponent());
-    assert_eq!(parsed.primes(), key.primes());
+    assert_eq!(parsed.first_pair(), key.first_pair());
 }
 
 #[test]
@@ -230,7 +230,7 @@ fn from_pkcs1_der_rejects_unit_exponent() {
 #[test]
 fn from_pkcs1_der_rejects_mismatched_modulus() {
     let key_a = rsa_test_key_a();
-    let (p, q) = key_a.primes();
+    let (p, q) = key_a.first_pair();
     // Modulus from key A's public key, then perturb the low byte to
     // ensure `p · q != n` while keeping the length identical.
     let mut n_bytes = minimal_octets(key_a.modulus());
@@ -264,7 +264,7 @@ fn from_pkcs1_der_rejects_mismatched_modulus() {
 #[test]
 fn from_pkcs1_der_rejects_equal_primes() {
     let key = rsa_test_key_a();
-    let (p, _q) = key.primes();
+    let (p, _q) = key.first_pair();
     let n_sq_lo = p.mul(p);
     let der = encode_sequence(
         &[
@@ -291,7 +291,7 @@ fn from_pkcs1_der_rejects_equal_primes() {
 #[test]
 fn from_pkcs1_der_rejects_unit_prime() {
     let key = rsa_test_key_a();
-    let (_p, q) = key.primes();
+    let (_p, q) = key.first_pair();
     let der = encode_sequence(
         &[
             encode_integer(&[0]),
@@ -457,7 +457,7 @@ fn private_parser_enforces_min_bits() {
 #[test]
 fn from_pkcs1_der_rejects_private_exponent_out_of_range() {
     let key = rsa_test_key_a();
-    let (p, q) = key.primes();
+    let (p, q) = key.first_pair();
     let blob = |d: &[u8]| {
         encode_sequence(
             &[
@@ -517,7 +517,7 @@ fn from_pkcs1_der_rejects_oversized_exponent() {
 #[test]
 fn from_pkcs8_der_rejects_mismatched_modulus() {
     let key_a = rsa_test_key_a();
-    let (p, q) = key_a.primes();
+    let (p, q) = key_a.first_pair();
     let mut n_bytes = minimal_octets(key_a.modulus());
     let last = n_bytes.len() - 1;
     n_bytes[last] ^= 2;

@@ -58,7 +58,10 @@ fn rejects_public_exponent_above_256_bits() {
     ));
     // Through the unchecked constructor + encoder, then back through
     // the SPKI and PKCS#1 parsers.
-    let unchecked = RsaPublicKey::from_checked_components(n.clone(), big_e);
+    let unchecked = RsaPublicKey::from_checked_components(CheckedPublicParts {
+        n: n.clone(),
+        e: big_e,
+    });
     assert!(
         crate::keys::AnyPublicKey::from_spki_der(
             &crate::keys::AnyPublicKey::Rsa(unchecked.clone()).to_spki_der()
@@ -94,7 +97,7 @@ fn rejects_public_exponent_above_256_bits() {
 fn from_pkcs1_der_rejects_private_exponent_out_of_range() {
     use crate::der::{encode_integer, encode_sequence};
     let key = rsa_test_key_a();
-    let (p, q) = key.primes();
+    let (p, q) = key.first_pair();
     let blob = |d: &[u8]| {
         encode_sequence(
             &[
@@ -140,8 +143,8 @@ fn from_pkcs1_der_rejects_inconsistent_private_exponent() {
                 encode_integer(&be(&key.public.n)),
                 encode_integer(&be(&key.public.e)),
                 encode_integer(&be(d)),
-                encode_integer(&be(&key.p)),
-                encode_integer(&be(&key.q)),
+                encode_integer(&be(&key.crt.p.value)),
+                encode_integer(&be(&key.crt.q.value)),
                 encode_integer(&[0]),
                 encode_integer(&[0]),
                 encode_integer(&[0]),
@@ -316,17 +319,17 @@ fn from_pkcs1_der_rejects_mismatched_modulus() {
     let be = |v: &BoxedUint| v.minimal_be_bytes();
     // Take sk_a's everything but graft sk_b's modulus on top.
     let one = BoxedUint::from_u64(1);
-    let dp = sk_a.d.reduce(&sk_a.p.sub(&one));
-    let dq = sk_a.d.reduce(&sk_a.q.sub(&one));
-    let qinv = inv_mod_boxed(&sk_a.q, &sk_a.p).unwrap();
+    let dp = sk_a.d.reduce(&sk_a.crt.p.value.sub(&one));
+    let dq = sk_a.d.reduce(&sk_a.crt.q.value.sub(&one));
+    let qinv = inv_mod_boxed(&sk_a.crt.q.value, &sk_a.crt.p.value).unwrap();
     let der = encode_sequence(
         &[
             encode_integer(&[0]),
             encode_integer(&be(sk_b.modulus())), // mismatched n
             encode_integer(&be(&sk_a.public.e)),
             encode_integer(&be(&sk_a.d)),
-            encode_integer(&be(&sk_a.p)),
-            encode_integer(&be(&sk_a.q)),
+            encode_integer(&be(&sk_a.crt.p.value)),
+            encode_integer(&be(&sk_a.crt.q.value)),
             encode_integer(&be(&dp)),
             encode_integer(&be(&dq)),
             encode_integer(&be(&qinv)),
@@ -372,8 +375,8 @@ fn from_pkcs1_der_rejects_oversized_primes_before_multiplication() {
     let before = crate::bignum::multiplications();
     for der in [
         build(&huge, &huge, &be(&sk.d)),
-        build(&be(&sk.p), &huge, &be(&sk.d)),
-        build(&be(&sk.p), &be(&sk.q), &huge),
+        build(&be(&sk.crt.p.value), &huge, &be(&sk.d)),
+        build(&be(&sk.crt.p.value), &be(&sk.crt.q.value), &huge),
     ] {
         assert!(matches!(
             RsaPrivateKey::from_pkcs1_der_with_policy(&der, &RsaPolicy::LEGACY),
@@ -385,7 +388,7 @@ fn from_pkcs1_der_rejects_oversized_primes_before_multiplication() {
     // lengths cannot multiply to `n`.
     let n = sk.modulus();
     let wide = BoxedUint::from_be_bytes(&huge);
-    assert!(validate_private_components(n, &[&wide, &sk.q]).is_err());
+    assert!(validate_private_components(n, &[&wide, &sk.crt.q.value]).is_err());
     let mut half = n.shr_bits(1);
     if !half.is_odd() {
         half = half.add(&BoxedUint::from_u64(1));
@@ -393,19 +396,28 @@ fn from_pkcs1_der_rejects_oversized_primes_before_multiplication() {
     assert!(validate_private_components(n, &[&half, &half]).is_err());
     assert!(
         RsaPrivateKey::from_crt_components(
-            n.clone(),
-            sk.public.e.clone(),
-            sk.d.clone(),
-            wide.clone(),
-            wide,
-            BoxedUint::from_u64(3),
-            BoxedUint::from_u64(3),
-            BoxedUint::from_u64(3),
+            PrivateComponents {
+                n: n.clone(),
+                e: sk.public.e.clone(),
+                d: sk.d.clone(),
+                factors: Factors {
+                    p: wide.clone(),
+                    q: wide,
+                    others: vec![]
+                }
+            },
+            SuppliedCrt {
+                dp: BoxedUint::from_u64(3),
+                dq: BoxedUint::from_u64(3),
+                qinv: BoxedUint::from_u64(3),
+                others: vec![]
+            },
+            &RsaPolicy::LEGACY
         )
         .is_err()
     );
     assert_eq!(crate::bignum::multiplications(), before);
-    assert!(validate_private_components(n, &[&sk.p, &sk.q]).is_ok());
+    assert!(validate_private_components(n, &[&sk.crt.p.value, &sk.crt.q.value]).is_ok());
     assert!(crate::bignum::multiplications() > before);
 }
 
@@ -417,16 +429,16 @@ fn from_pkcs1_der_rejects_equal_primes() {
     use crate::der::{encode_integer, encode_sequence};
     let sk = gen_small_key(b"rsa-pkcs1-eq-primes");
     let be = |v: &BoxedUint| v.minimal_be_bytes();
-    // Forge a key with p = q = sk.p. Then n = p² is the modulus we present.
-    let p_sq = sk.p.mul(&sk.p);
+    // Forge a key with p = q = sk.crt.p.value. Then n = p² is the modulus we present.
+    let p_sq = sk.crt.p.value.mul(&sk.crt.p.value);
     let der = encode_sequence(
         &[
             encode_integer(&[0]),
             encode_integer(&be(&p_sq)),
             encode_integer(&be(&sk.public.e)),
             encode_integer(&be(&sk.d)),
-            encode_integer(&be(&sk.p)),
-            encode_integer(&be(&sk.p)), // q := p
+            encode_integer(&be(&sk.crt.p.value)),
+            encode_integer(&be(&sk.crt.p.value)), // q := p
             // Padding for the three CRT params - parser doesn't validate
             // them, so any nonzero value works.
             encode_integer(&[1]),

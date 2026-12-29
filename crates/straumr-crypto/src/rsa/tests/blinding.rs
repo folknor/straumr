@@ -9,8 +9,8 @@ use core::sync::atomic::Ordering;
 fn rsa_contract_blinding_retries_non_units() {
     let uint = BoxedUint::from_u64;
     for (n, d, extra) in [(35, 7, vec![]), (385, 43, vec![uint(11)])] {
-        let key = RsaPrivateKey::from_factors(uint(n), uint(7), uint(d), uint(5), uint(7), extra)
-            .unwrap();
+        let key =
+            RsaPrivateKey::test_key(uint(n), uint(7), uint(d), uint(5), uint(7), extra).unwrap();
         let c = uint(2);
         let expected = assert_crt(&key, &c);
         let before = key.blinding.counter.load(Ordering::Relaxed);

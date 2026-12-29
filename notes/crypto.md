@@ -75,27 +75,6 @@ Move the trait to an engine module, implement adapters beside their engines and 
 
 # RSA and big integers
 
-## ALG-036 - RSA keys are built from positional parts whose checks nobody can see
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-`rsa/key.rs` exposes eight consecutive `BoxedUint` arguments to `RsaPrivateKey::from_crt_components`. Even its test adapter in `rsa/tests/key_construction.rs` has to unpack an eight-element array. Inside, `from_factors` takes six arguments, assumes the caller has checked the public components and calls `RsaPublicKey::from_checked_components` itself. The latter accepts two ordinary integers. The only evidence for "checked" is the caller's control flow. `rsa/tests/fixtures.rs::with_exponent_one` makes the distinction concrete. It uses that very constructor to get a key outside the public contract for a negative test.
-
-* Make the input a record with named public components, private exponent, first pair and ordered extra factors. Give externally supplied CRT data a separate record. Keep the two distinguished factors explicit because the coefficient for that pair has a different convention from the continuation.
-* Have the policy check mint private `CheckedPublicParts`. Consume it to build the public key, with the Montgomery context allocated only when needed. Make private assembly require that value. Generation can go through the same constructor after the product is known. Keep the early size screen on borrowed DER before expensive allocation. Keep the fixture escape confined to test code.
-* Have factor validation and exponent derivation produce records that keep each factor with its exponent. The resulting private key should own a first pair with its coefficient and a sequence of extra records, each containing the factor, exponent, coefficient and Montgomery context. Today `crt_exponents` returns a position-dependent vector, `private_op::derive_crt` consumes it with `expect`, and both `raw_private_crt` and `codec::to_pkcs1_der` zip `crt.others` with `key.other_primes`. A zip has no evidence of equal lengths or common ordering. Construction currently supplies both. This change removes the need to maintain that fact across clone, computation and export.
-* Call the imported values factors. The checks in `validate_private_components`, `crt_exponents` and `derive_crt` establish particular relationships. They do not establish primality. Keep that distinction in the type names. Generation has its own evidence from `keygen::random_prime`.
-
-The public `primes()` returns just the first pair even when `num_primes()` is larger. Its comment warns about this. Return a view of the complete ordered collection with an explicit first-pair accessor. That also gives export and inspection one traversal.
-
-## ALG-037 - Supplied CRT values are checked on one way in and rebuilt on the other
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Different today, deliberately.** `rsa/key.rs::from_crt_components` requires the three supplied values to agree with recomputation. `rsa/codec.rs::from_pkcs1_der_with_policy` reads bounded integers, discards the supplied values including extra exponents and coefficients, and rebuilds them. PEM and PKCS#8 funnel through the codec. `rsa/tests/key_construction.rs::from_crt_components_rejects_inconsistent_parts` and `rsa/tests/multi_prime.rs::three_prime_pkcs1_der_rejections` document opposite expectations. The DER comment explicitly says these fields need not round-trip. This is a distinction in what import promises, not evidence that an incorrect CRT result is released.
-
-Make the choice an input of private assembly, with separate modes for generated factors, checked supplied components and rebuilding redundant fields. Preserve the current distinction explicitly in the entry points. Keep syntax and size enforcement in the codec. Also make the policy visible on component import. It hardcodes `LEGACY`, while unqualified DER import uses `DEFAULT`. The different floors are documented. A format conversion should be able to ask for the same policy.
-
 ## ALG-038 - Plain and Montgomery values have the same type
 
 *Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*

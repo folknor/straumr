@@ -32,13 +32,13 @@ fn is_secret(value: &BoxedUint) -> bool {
 
 /// `key` made again from its parts, the private ones hidden.
 fn hidden_key(key: &RsaPrivateKey) -> RsaPrivateKey {
-    let key = RsaPrivateKey::from_factors(
+    let key = RsaPrivateKey::test_key(
         key.public.n.clone(),
         key.public.e.clone(),
         secret(&key.d),
-        secret(&key.p),
-        secret(&key.q),
-        key.other_primes.iter().map(secret).collect::<Vec<_>>(),
+        secret(&key.crt.p.value),
+        secret(&key.crt.q.value),
+        key.factors().skip(2).map(secret).collect::<Vec<_>>(),
     )
     .unwrap();
     assert_derived(&key);
@@ -48,11 +48,11 @@ fn hidden_key(key: &RsaPrivateKey) -> RsaPrivateKey {
 /// The marks of the parts are on what is derived from them, as far as this looks.
 fn assert_derived(key: &RsaPrivateKey) {
     let crt = &key.crt;
-    for value in [&crt.dp, &crt.dq, &crt.qinv] {
+    for value in [&crt.p.d, &crt.q.d, &crt.qinv] {
         assert!(is_secret(value));
     }
     for other in &crt.others {
-        assert!(is_secret(&other.d) && is_secret(&other.t));
+        assert!(is_secret(&other.factor.d) && is_secret(&other.t));
     }
     assert!(all_hidden(&key.blinding.seed[..]));
 }
@@ -110,7 +110,7 @@ fn the_other_private_operations() {
             let m = key.blinding.cache.held_during(work);
             assert!(is_secret(&m));
 
-            key.crt.dp = secret(&BoxedUint::from_u64(0x1337));
+            key.crt.p.d = secret(&BoxedUint::from_u64(0x1337));
             let (m, told) = observed(|| raw_private_checked(&key, &c, &salt).unwrap());
             assert_eq!(told, [Event::RsaFault { recovered: true }]);
             assert!(is_secret(&m));
@@ -126,7 +126,11 @@ fn generation() {
             let e = BoxedUint::from_u64(65537);
             let key = generate(512, &e, &mut rng()).unwrap();
             assert_eq!(key.public.n.bit_len(), 512);
-            assert!([&key.p, &key.q, &key.d].into_iter().all(is_secret));
+            assert!(
+                [&key.crt.p.value, &key.crt.q.value, &key.d]
+                    .into_iter()
+                    .all(is_secret)
+            );
             assert_derived(&key);
         });
     });

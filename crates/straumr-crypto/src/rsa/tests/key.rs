@@ -24,7 +24,7 @@ fn raw_public(key: &RsaPublicKey, input: &[u8]) -> Result<Vec<u8>, Error> {
 fn wrong_on_both_paths() -> RsaPrivateKey {
     let mut key = rsa_test_key_a();
     key.d = key.d.sub(&BoxedUint::from_u64(2));
-    key.crt.dp = BoxedUint::from_u64(0x1337);
+    key.crt.p.d = BoxedUint::from_u64(0x1337);
     key
 }
 
@@ -120,7 +120,11 @@ fn private_key_debug_redacts_secrets() {
     let s = alloc::format!("{key:?}");
     // The number that `private_exponent` hands out does not show itself either.
     let d = alloc::format!("{:?}", key.private_exponent());
-    for (name, secret) in [("d", &key.d), ("p", &key.p), ("q", &key.q)] {
+    for (name, secret) in [
+        ("d", &key.d),
+        ("p", &key.crt.p.value),
+        ("q", &key.crt.q.value),
+    ] {
         assert!(
             !s.contains(&alloc::format!(" {name}: ")),
             "Debug output names `{name}`"
@@ -144,7 +148,7 @@ fn corrupted_crt_half_falls_back_to_correct_signature() {
     let mut key = rsa_test_key_a();
     let good = key.sign_pkcs1v15::<Sha256>(b"fault me").unwrap();
     assert!(key.blinding.cache.uses_left() > 0);
-    key.crt.dp = BoxedUint::from_u64(0x1337);
+    key.crt.p.d = BoxedUint::from_u64(0x1337);
 
     // The first time there is a cached blinding pair. The fault may be in there, so
     // none is left for the next operation.
@@ -314,13 +318,13 @@ fn raw_round_trips_across_sizes() {
 fn crt_matches_full_width_for_factors_of_any_size() {
     fn check<const N: usize>(bits: [usize; N]) {
         let key = key_with_primes(bits);
-        assert_eq!(key.num_primes(), N);
+        assert_eq!(key.factor_count(), N);
         let n = &key.public.n;
         for v in [0, 1, 2, u64::MAX] {
             assert_crt(&key, &BoxedUint::from_u64(v));
         }
         assert_crt(&key, &n.sub(&BoxedUint::from_u64(1)));
-        for factor in [&key.p, &key.q].into_iter().chain(&key.other_primes) {
+        for factor in key.factors() {
             assert_crt(&key, factor);
             assert_crt(&key, &n.divrem(factor).0);
         }

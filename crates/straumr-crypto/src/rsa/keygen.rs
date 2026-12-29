@@ -97,7 +97,16 @@ pub(super) fn generate<R: RngCore + CryptoRng>(
         if invertible.declassify() {
             let mut n = p.mul(&q);
             n.declassify();
-            let key = RsaPrivateKey::from_factors(n, e.clone(), d, p, q, Vec::new())?;
+            let key = RsaPrivateKey::assemble(
+                super::key::CheckedPublicParts::new(n, e.clone(), &GENERATED)?,
+                d,
+                super::Factors {
+                    p,
+                    q,
+                    others: Vec::new(),
+                },
+                super::key::CrtInput::Generated,
+            )?;
             check(&key, rng)?;
             return Ok(key);
         }
@@ -224,7 +233,7 @@ mod tests {
         let key = RsaPrivateKey::try_generate(2048, &mut OsRng).unwrap();
         assert_eq!(key.modulus().bit_len(), 2048);
         assert_eq!(key.exponent(), &BoxedUint::from_u64(65537));
-        let (p, q) = key.primes();
+        let (p, q) = key.first_pair();
         for prime in [p, q] {
             assert_eq!(prime.bit_len(), 1024);
             assert!(is_prime(prime, &mut OsRng, 8));
@@ -298,7 +307,7 @@ mod tests {
         let (result, events) = observed(|| check(&key, &mut rng));
         result.unwrap();
         assert!(events.is_empty());
-        key.crt.dp = BoxedUint::from_u64(0x1337);
+        key.crt.p.d = BoxedUint::from_u64(0x1337);
         let (result, events) = observed(|| check(&key, &mut rng));
         assert_eq!(result, Err(Error::SelfCheck));
         assert_eq!(events, [Event::RsaFault { recovered: false }]);

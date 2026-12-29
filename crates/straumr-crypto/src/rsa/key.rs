@@ -16,6 +16,48 @@ use crate::bignum::{BoxedMontModulus, BoxedUint, PublicExponent};
 use crate::ct::{ConstantTimeEq, ConstantTimeLess};
 use crate::rng::{CryptoRng, RngCore};
 
+/// Ordered factors supplied by an importer. No primality is implied.
+pub struct Factors {
+    pub p: BoxedUint,
+    pub q: BoxedUint,
+    pub others: Vec<BoxedUint>,
+}
+/// The non-redundant fields of an RFC 8017 private key.
+pub struct PrivateComponents {
+    pub n: BoxedUint,
+    pub e: BoxedUint,
+    pub d: BoxedUint,
+    pub factors: Factors,
+}
+/// Redundant fields for one factor after the first two.
+pub struct ExtraCrt {
+    pub exponent: BoxedUint,
+    pub coefficient: BoxedUint,
+}
+/// Supplied exponents and coefficients, checked against the factors in order.
+pub struct SuppliedCrt {
+    pub dp: BoxedUint,
+    pub dq: BoxedUint,
+    pub qinv: BoxedUint,
+    pub others: Vec<ExtraCrt>,
+}
+pub(super) enum CrtInput {
+    Generated,
+    Rebuild,
+    Check(SuppliedCrt),
+}
+
+pub(super) struct CheckedPublicParts {
+    n: BoxedUint,
+    e: BoxedUint,
+}
+impl CheckedPublicParts {
+    pub(super) fn new(n: BoxedUint, e: BoxedUint, policy: &RsaPolicy) -> Result<Self, Error> {
+        validate_public_params(&n, &e, policy)?;
+        Ok(Self { n, e })
+    }
+}
+
 /// A runtime-sized RSA public key.
 #[derive(Clone, Debug)]
 pub struct RsaPublicKey {
@@ -65,11 +107,6 @@ pub struct RsaPrivateKey {
     /// which the private operations work in too.
     pub(super) public: RsaPublicKey,
     pub(super) d: BoxedUint,
-    pub(super) p: BoxedUint,
-    pub(super) q: BoxedUint,
-    /// The primes beyond `p` and `q` of a multi-prime key (RFC 8017 §3.2
-    /// `r_3 ... r_u`, in `otherPrimeInfos` order); empty for a two-prime key.
-    pub(super) other_primes: Vec<BoxedUint>,
     /// CRT parameters (`dP`, `dQ`, `qInv`, and the
     /// per-extra-prime `(dᵢ, tᵢ)` of a multi-prime key). In a `Box` so the
     /// extra `BoxedUint`s don't bloat every `AnyPrivateKey`.
@@ -226,24 +263,19 @@ pub(super) fn validate_private_components(
 /// factor of `n`, and only the check of each result would hold them back. Reducing `d` is a
 /// division of its whole width bit by bit, so what was checked is handed on and
 /// not computed again.
-fn crt_exponents(
+pub(super) fn crt_exponent(
     e: &BoxedUint,
     d: &BoxedUint,
-    primes: &[&BoxedUint],
-) -> Result<Vec<BoxedUint>, Error> {
+    factor: &BoxedUint,
+) -> Result<BoxedUint, Error> {
     let one = BoxedUint::from_u64(1);
-    primes
-        .iter()
-        .map(|prime| {
-            let pm1 = prime.sub(&one);
-            let dx = d.reduce(&pm1);
-            if e.mul(&dx).reduce(&pm1).ct_eq(&one).declassify() {
-                Ok(dx)
-            } else {
-                Err(Error::InvalidKey)
-            }
-        })
-        .collect()
+    let pm1 = factor.sub(&one);
+    let dx = d.reduce(&pm1);
+    if e.mul(&dx).reduce(&pm1).ct_eq(&one).declassify() {
+        Ok(dx)
+    } else {
+        Err(Error::InvalidKey)
+    }
 }
 
 pub(super) fn public_exponent_shape(e: &BoxedUint, policy: &RsaPolicy) -> bool {
@@ -251,7 +283,7 @@ pub(super) fn public_exponent_shape(e: &BoxedUint, policy: &RsaPolicy) -> bool {
 }
 
 impl RsaPublicKey {
-    fn from_checked_components(n: BoxedUint, e: BoxedUint) -> Self {
+    fn from_checked_components(CheckedPublicParts { n, e }: CheckedPublicParts) -> Self {
         let k = n.bit_len().div_ceil(8);
         let mont = BoxedMontModulus::new(&n);
         RsaPublicKey { n, e, mont, k }
@@ -270,8 +302,9 @@ impl RsaPublicKey {
         e: BoxedUint,
         policy: &RsaPolicy,
     ) -> Result<Self, Error> {
-        validate_public_params(&n, &e, policy)?;
-        Ok(Self::from_checked_components(n, e))
+        Ok(Self::from_checked_components(CheckedPublicParts::new(
+            n, e, policy,
+        )?))
     }
 
     /// The modulus `n`.
@@ -324,56 +357,43 @@ impl RsaPrivateKey {
         self.public.check_policy(policy)
     }
 
-    /// Builds a two-prime private key from all eight RFC 8017 §3.2
-    /// `RSAPrivateKey` components - `n`, `e`, `d`, `p`, `q`,
-    /// `dP = d mod (p − 1)`, `dQ = d mod (q − 1)` and `qInv = q⁻¹ mod p`
-    /// (OpenSSL's `n`, `e`, `d`, `p`, `q`, `dmp1`, `dmq1`, `iqmp`) -
-    /// checking the same relations as the PKCS#1 parser under
-    /// [`RsaPolicy::LEGACY`] plus the supplied CRT values:
-    /// * `n` of 256 to 16384 bits, including legacy sizes;
-    /// * `e` odd, `3 ≤ e < n`, `e < 2^256`; `1 ≤ d < n`;
-    /// * `p`, `q` odd, `≥ 5`, distinct, and `p · q = n`;
-    /// * `e · d ≡ 1 (mod p − 1)` and `(mod q − 1)`, i.e. `d` inverts `e`
-    ///   modulo `lcm(p − 1, q − 1)`, which is `λ(n)` if both are prime (a `d`
-    ///   reduced mod `λ(n)` and the textbook one mod `φ(n)` are both accepted);
-    /// * `dP`, `dQ`, `qInv` equal to `d mod (p − 1)`, `d mod (q − 1)` and
-    ///   `q⁻¹ mod p` (fully reduced, so `qInv · q ≡ 1 (mod p)`).
-    ///
-    /// `p` and `q` are not tested for primality (nor are they by the
-    /// parsers). With a composite one results can be wrong. Each is checked with
-    /// the public exponent, and a wrong one is not released. That says nothing of the
-    /// next one, or of the factors. The secret comparisons run
-    /// on the constant-time limb compare; which check of the private components
-    /// failed is not reported.
-    ///
-    /// # Errors
-    /// * [`Error::ModulusBits`] for a modulus outside 256..=16384 bits.
-    /// * Public key policy errors or [`Error::InvalidKey`] for inconsistent private components.
-    #[allow(clippy::too_many_arguments)] // the eight RFC 8017 components
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "takes the components as the constructors of the key do"
-    )]
+    /// Checks public policy and all supplied CRT values in RFC 8017 order.
+    /// The factors must be odd, distinct, pairwise coprime and at least five.
+    /// Their product must equal n and d must invert e modulo each factor minus one.
+    /// These checks do not establish primality.
     pub fn from_crt_components(
+        parts: PrivateComponents,
+        crt: SuppliedCrt,
+        policy: &RsaPolicy,
+    ) -> Result<Self, Error> {
+        let PrivateComponents { n, e, d, factors } = parts;
+        let public = CheckedPublicParts::new(n, e, policy)?;
+        let observed = 2 + factors.others.len();
+        if observed > policy.max_primes {
+            return Err(Error::PrimeCount {
+                observed,
+                max: policy.max_primes,
+            });
+        }
+        Self::assemble(public, d, factors, CrtInput::Check(crt))
+    }
+
+    // Tiny moduli and e = 1 are useful only to exercise the arithmetic.
+    #[cfg(test)]
+    pub(super) fn test_key(
         n: BoxedUint,
         e: BoxedUint,
         d: BoxedUint,
         p: BoxedUint,
         q: BoxedUint,
-        dp: BoxedUint,
-        dq: BoxedUint,
-        qinv: BoxedUint,
+        others: Vec<BoxedUint>,
     ) -> Result<Self, Error> {
-        validate_public_params(&n, &e, &RsaPolicy::LEGACY)?;
-        let key = Self::from_factors(n, e, d, p, q, Vec::new())?;
-        // The three values were computed anew.
-        // One public verdict over the three secret comparisons.
-        let crt = &key.crt;
-        let ok = crt.dp.ct_eq(&dp) & crt.dq.ct_eq(&dq) & crt.qinv.ct_eq(&qinv);
-        if !ok.declassify() {
-            return Err(Error::InvalidKey);
-        }
-        Ok(key)
+        Self::assemble(
+            CheckedPublicParts { n, e },
+            d,
+            Factors { p, q, others },
+            CrtInput::Rebuild,
+        )
     }
 
     /// Every private key is made here: from `n`, `e`, `d`, the first two factors
@@ -384,33 +404,34 @@ impl RsaPrivateKey {
     /// each of them less one, and that no two have a divisor in common. Failing that, it
     /// is [`Error::InvalidKey`]. So every key
     /// has CRT parameters and what the blinding needs.
-    ///
-    /// The size and shape of `n` and `e` are for the caller to check, under its
-    /// own policy.
-    pub(super) fn from_factors(
-        n: BoxedUint,
-        e: BoxedUint,
+    pub(super) fn assemble(
+        parts: CheckedPublicParts,
         d: BoxedUint,
-        p: BoxedUint,
-        q: BoxedUint,
-        other_primes: Vec<BoxedUint>,
+        factors: Factors,
+        input: CrtInput,
     ) -> Result<Self, Error> {
-        let crt = {
-            let mut factors: Vec<&BoxedUint> = alloc::vec![&p, &q];
-            factors.extend(other_primes.iter());
-            validate_private_exponent(&n, &d)?;
-            validate_private_components(&n, &factors)?;
-            let exponents = crt_exponents(&e, &d, &factors)?;
-            derive_crt(&p, &q, &other_primes, exponents).ok_or(Error::InvalidKey)?
-        };
-        let public = RsaPublicKey::from_checked_components(n, e);
+        let mut all = alloc::vec![&factors.p, &factors.q];
+        all.extend(&factors.others);
+        validate_private_exponent(&parts.n, &d)?;
+        validate_private_components(&parts.n, &all)?;
+        let crt = derive_crt(factors, &parts.e, &d).ok_or(Error::InvalidKey)?;
+        if let CrtInput::Check(s) = input {
+            if s.others.len() != crt.others.len() {
+                return Err(Error::InvalidKey);
+            }
+            let mut ok = crt.p.d.ct_eq(&s.dp) & crt.q.d.ct_eq(&s.dq) & crt.qinv.ct_eq(&s.qinv);
+            for (a, b) in crt.others.iter().zip(&s.others) {
+                ok &= a.factor.d.ct_eq(&b.exponent) & a.t.ct_eq(&b.coefficient);
+            }
+            if !ok.declassify() {
+                return Err(Error::InvalidKey);
+            }
+        }
+        let public = RsaPublicKey::from_checked_components(parts);
         Ok(RsaPrivateKey {
             blinding: Blinding::new(&d),
             public,
             d,
-            p,
-            q,
-            other_primes,
             crt,
         })
     }
@@ -439,15 +460,19 @@ impl RsaPrivateKey {
     }
 
     /// Number of factors, at least two.
-    pub fn num_primes(&self) -> usize {
-        2 + self.other_primes.len()
+    pub fn factor_count(&self) -> usize {
+        2 + self.crt.others.len()
     }
-
-    /// The first two factors `(p, q)`.
-    /// When [`Self::num_primes`] exceeds two, this pair alone cannot reconstruct the key.
-    /// Both are as secret as [`Self::private_exponent`].
-    pub fn primes(&self) -> (&BoxedUint, &BoxedUint) {
-        (&self.p, &self.q)
+    /// All secret factors in RFC 8017 order.
+    pub fn factors(&self) -> impl Iterator<Item = &BoxedUint> {
+        let (p, q) = self.first_pair();
+        [p, q]
+            .into_iter()
+            .chain(self.crt.others.iter().map(|o| &o.factor.value))
+    }
+    /// The two factors with the special coefficient q⁻¹ mod p.
+    pub fn first_pair(&self) -> (&BoxedUint, &BoxedUint) {
+        (&self.crt.p.value, &self.crt.q.value)
     }
 
     /// The signature over an encoded message: RSASP1 (RFC 8017 §5.2.1), as long as the
