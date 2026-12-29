@@ -1771,7 +1771,7 @@ message = "declare proxy bounds and defaults in crates/straumr-proxy/src/tuning.
 [[textlint]]
 name = "ws-tuning-owner"
 pattern = '^\s*(?:pub(?:\([^)]*\))? )?const \w+: (?:u8|u16|u32|u64|usize|(?:\w+::)*Duration) = (?:[0-9]|(?:\w+::)*Duration::from_)|\bwith_capacity\(\d|\bDuration::from_(?:secs|millis|micros)\(\d'
-except = ['const (?:SHORT: u8 = 126|LONG: u8 = 127);', 'let step = Duration::from_micros\(1\);', 'pub const (?:MAX_HEADER_LEN|MAX_CONTROL_PAYLOAD): usize =']
+except = ['const (?:SHORT: u8 = 126|LONG: u8 = 127);', 'Deadline::after\(now, Duration::from_secs\(1\)\)\.instant\(\) == Some\(now\)', 'pub const (?:MAX_HEADER_LEN|MAX_CONTROL_PAYLOAD): usize =']
 require_live_paths = true
 paths = ["crates/straumr-ws/src/**/*.rs"]
 exclude = ["crates/straumr-ws/src/tuning.rs"]
@@ -1826,7 +1826,7 @@ message = "name wait choices and OS bounds in tuning.rs"
 [[textlint]]
 name = "tls-platform-owners"
 pattern = '\bconst \w+: (?:i32|isize|&\[(?:isize|&str)\]) =|\b(?:Duration::from_(?:secs|millis)|with_capacity)\(\d'
-except = ['const (?:UNIX_)?(?:FILES|DIRS): &\[&str\]', 'const (?:ITEM_NOT_FOUND|NO_TRUST_SETTINGS|CERTIFICATE_EXPIRED|CERTIFICATE_NOT_VALID_YET|CERTIFICATE_REVOKED|NOT_TRUSTED|CREATE_CHAIN_FAILED|HOST_NAME_MISMATCH|OPERATIONAL):']
+except = ['const CURRENT_THREAD_EFFECTIVE_TOKEN: isize = -6;', 'const (?:UNIX_)?(?:FILES|DIRS): &\[&str\]', 'const (?:ITEM_NOT_FOUND|NO_TRUST_SETTINGS|CERTIFICATE_EXPIRED|CERTIFICATE_NOT_VALID_YET|CERTIFICATE_REVOKED|NOT_TRUSTED|CREATE_CHAIN_FAILED|HOST_NAME_MISMATCH|OPERATIONAL):']
 require_live_paths = true
 paths = ["crates/straumr-tls/src/connector.rs","crates/straumr-tls/src/connector/**/*.rs","crates/straumr-tls/src/roots/**/*.rs","crates/straumr-tls/src/system/**/*.rs","crates/straumr-tls/src/tls/keylog/windows.rs"]
 region = "code"

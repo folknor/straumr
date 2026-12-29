@@ -1,4 +1,5 @@
 //! What there is to tell about the settings that a resolver reads again and again.
+use crate::tuning::news::{CAUSES, QUEUED};
 use crate::{
     Error, FileFailure, NativeSettingsFailure, SettingsHelper, SettingsProgramFailure,
     WorkerFailure,
@@ -34,9 +35,6 @@ struct Known {
 }
 /// There can be none.
 type Read = Option<SystemSettings>;
-
-const QUEUED: usize = 256;
-const CAUSES: usize = 32;
 
 // A summary cannot be published until the last read it counts has finished.
 fn enqueue(queue: &mut VecDeque<(u64, Event)>, read: u64, event: Event) {

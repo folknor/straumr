@@ -2,6 +2,13 @@
 //! process-wide pools that other resolvers are already using.
 use std::time::Duration;
 
+/// Resolver reports retained while delivery stalls. One additional
+/// summary counts omitted reports. Distinct failures have their own cap.
+pub(crate) mod news {
+    pub(crate) const QUEUED: usize = 256;
+    pub(crate) const CAUSES: usize = 32;
+}
+
 pub(crate) const VARIABLE_BYTES: usize = {
     use crate::target::RouteSlot;
     let mut max = 0;
