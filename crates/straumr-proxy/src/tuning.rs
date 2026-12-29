@@ -41,6 +41,8 @@ pub(crate) mod helper {
     pub(crate) const READERS: usize = super::BLOCKING_READERS;
 }
 
+/// Initial allocation only. The header grows with its fields.
+pub(crate) const DIGEST_HEADER_BYTES: usize = 512;
 pub(crate) const LOGIN_SWEEP: usize = 64;
 pub(crate) const LOGIN_CAPACITY: usize = 1024;
 pub(crate) const LOGIN_BACKOFF: Duration = Duration::from_secs(64);

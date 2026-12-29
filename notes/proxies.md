@@ -376,33 +376,11 @@ Have `auth` produce a prepared authorization with its provenance, header and non
 
 **Wire names have multiple owners.** `handshake/connect.rs` defines the two proxy authentication fields, `straumr-http/src/session/http1.rs` spells them directly for forwarding and `straumr-http-core/src/fields.rs` classifies literal names. CONNECT emits title case and forwarding supplies lower case, equivalent here. Keep case-insensitive comparison and any deliberate output casing in the core. Both upper crates can depend on it without a cycle. Extend the pattern of `proxy-login-status-name` to these field names. Keep independent wire fixtures and the HPACK static table as protocol evidence, with a test comparing the named fields to their table entries.
 
-## PXY-040 - The names of the Digest algorithms are read and written by different code
-
-*Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Digest algorithm names are parsed and printed by independent matches.** `auth/digest.rs::Session::pick` uppercases and accepts four spellings, with MD5 also the absent default. `answer` maps the same hash/session pairs back to four strings. They agree modulo case. Give the four supported choices one table or enum with canonical text and a default. Round-trip every entry, retaining independent mixed-case, missing and unsupported fixtures. The same function starts its secret output buffer at a literal 512 bytes. This is an allocation hint with growth, no wire limit. If tuned, name it in `tuning.rs` where the existing lint can see it, or derive capacity from the fields.
-
-*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-`auth/digest.rs::Session::pick` maps four case-normalized names to `(Hash, sess)`, ranks SHA-256 above MD5 with a pairwise condition and defaults an omitted name to MD5. `Session::answer` spells the four combinations independently. They agree. A new hash requires a writer arm but can be missing from recognition or preference. Give each supported algorithm one canonical spelling, hash and key mode, derive recognition and rendering from the same rows, and give the hash an exhaustive preference. Preserve first occurrence among equal choices. Keep `counting_with` keyed by nonce and `is_same` keyed by full challenge identity. They answer different questions.
-
-## PXY-041 - The first message of NTLM is described twice
-
-*Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-**NTLM has two descriptions of the first message.** `auth/ntlm.rs::negotiate` writes `SIGNATURE` and little-endian message type 1. `auth/mod.rs::begins_ntlm` embeds both in a byte string used by SSPI, and its test repeats that string. Share the prefix and check the recognizer against the actual generated message, bare and wrapped, alongside the independent fixtures.
-
 ## PXY-042 - Lengths for SOCKS are proven far from where they are used
 
 *Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
 
 **SOCKS length proofs travel by convention.** `auth/credentials.rs::check` enforces the two one-octet lengths and the nonempty user. `handshake/socks.rs` later converts both with `expect`, citing one constructor. `ConfiguredLogins::apply` assigns credentials separately after exact address matching. Target length relies on `host::fits_dns` limiting names to 253 bytes. I found no current public path violating those bounds. A checked wire view carrying the lengths would remove the distant assumptions. Test 255 and 256 byte fields through both explicit and default logins and retain the intentional empty-password case.
-
-## PXY-043 - Two logins each report that there is no randomness
-
-*Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Entropy failure reporting is copied.** Digest and NTLM each wrap `try_fill` with the same `EntropyUnavailable` report then map to different error types. Keep their separately injectable sources. One fallible helper can own the event and return the original random-source error. Test one event per failed draw through each path and ban direct draws elsewhere in the login modules.
 
 ## PXY-044 - What a login may use is a set of flags
 

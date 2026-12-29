@@ -24,6 +24,13 @@ enum Hash {
     Sha256,
 }
 impl Hash {
+    fn preference(self) -> u8 {
+        match self {
+            Self::Md5 => 0,
+            Self::Sha256 => 1,
+        }
+    }
+
     /// Of a password or of a key that logs in as well as one, so the result is wiped.
     fn hex(self, parts: &[&[u8]]) -> Zeroizing<String> {
         fn run<D: Digest>(parts: &[&[u8]]) -> Zeroizing<String> {
@@ -38,6 +45,46 @@ impl Hash {
             Self::Md5 => run::<Md5>(parts),
             Self::Sha256 => run::<Sha256>(parts),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Algorithm {
+    name: &'static str,
+    hash: Hash,
+    sess: bool,
+}
+impl Algorithm {
+    const DEFAULT: Self = Self {
+        name: "MD5",
+        hash: Hash::Md5,
+        sess: false,
+    };
+    const ALL: [Self; 4] = [
+        Self::DEFAULT,
+        Self {
+            name: "MD5-sess",
+            hash: Hash::Md5,
+            sess: true,
+        },
+        Self {
+            name: "SHA-256",
+            hash: Hash::Sha256,
+            sess: false,
+        },
+        Self {
+            name: "SHA-256-sess",
+            hash: Hash::Sha256,
+            sess: true,
+        },
+    ];
+    fn parse(name: Option<&str>) -> Option<Self> {
+        let Some(name) = name else {
+            return Some(Self::DEFAULT);
+        };
+        Self::ALL
+            .into_iter()
+            .find(|a| a.name.eq_ignore_ascii_case(name))
     }
 }
 
@@ -56,8 +103,7 @@ pub(crate) struct Session {
     realm: String,
     nonce: String,
     opaque: Option<String>,
-    hash: Hash,
-    sess: bool,
+    algorithm: Algorithm,
     userhash: bool,
     /// Goes on in the next session if that has the same nonce. One that the proxy
     /// comes back to after another begins again.
@@ -95,13 +141,8 @@ impl Session {
                     .split(|&b| b == b',')
                     .any(|t| trim_ows(t).eq_ignore_ascii_case(b"auth"))
             });
-            let algorithm = c.param("algorithm").unwrap_or("MD5").to_ascii_uppercase();
-            let (hash, sess) = match algorithm.as_str() {
-                "MD5" => (Hash::Md5, false),
-                "MD5-SESS" => (Hash::Md5, true),
-                "SHA-256" => (Hash::Sha256, false),
-                "SHA-256-SESS" => (Hash::Sha256, true),
-                _ => continue,
+            let Some(algorithm) = Algorithm::parse(c.param("algorithm")) else {
+                continue;
             };
             let charset = c.param("charset").unwrap_or("UTF-8");
             if !auth || !charset.eq_ignore_ascii_case("UTF-8") {
@@ -111,8 +152,7 @@ impl Session {
                 realm: realm.to_owned(),
                 nonce: nonce.to_owned(),
                 opaque: c.param("opaque").map(str::to_owned),
-                hash,
-                sess,
+                algorithm,
                 userhash: c
                     .param("userhash")
                     .is_some_and(|v| v.eq_ignore_ascii_case("true")),
@@ -124,7 +164,7 @@ impl Session {
                 .is_some_and(|v| v.eq_ignore_ascii_case("true"));
             if best
                 .as_ref()
-                .is_none_or(|(b, _)| b.hash == Hash::Md5 && hash == Hash::Sha256)
+                .is_none_or(|(b, _)| b.algorithm.hash.preference() < algorithm.hash.preference())
             {
                 best = Some((session, stale));
             }
@@ -144,8 +184,7 @@ impl Session {
             realm: self.realm.clone(),
             nonce: self.nonce.clone(),
             opaque: self.opaque.clone(),
-            hash: self.hash,
-            sess: self.sess,
+            algorithm: self.algorithm,
             userhash: self.userhash,
             shared: Arc::clone(&self.shared),
             proven: AtomicBool::new(false),
@@ -153,7 +192,7 @@ impl Session {
     }
     /// Whether it is the same challenge.
     pub fn is_same(&self, other: &Self) -> bool {
-        let of = |s: &Self| (s.hash, s.sess, s.userhash);
+        let of = |s: &Self| (s.algorithm, s.userhash);
         self.nonce == other.nonce
             && self.realm == other.realm
             && self.opaque == other.opaque
@@ -175,20 +214,15 @@ impl Session {
     ) -> Result<http::HeaderValue> {
         // The count follows the server nonce even across algorithm changes.
         // Only a session algorithm can reuse the cached client nonce.
-        let cnonce = if self.sess
+        let cnonce = if self.algorithm.sess
             && let Some(existing) = self.shared.cnonce.get()
         {
             existing.clone()
         } else {
             let mut cnonce = [0u8; 16];
-            entropy
-                .try_fill(&mut cnonce)
-                .inspect_err(|_| {
-                    straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
-                })
-                .map_err(Error::Entropy)?;
+            super::draw(entropy, &mut cnonce).map_err(Error::Entropy)?;
             let fresh = crate::util::hex(&cnonce);
-            if self.sess {
+            if self.algorithm.sess {
                 self.shared.cnonce.get_or_init(|| fresh).clone()
             } else {
                 fresh
@@ -214,10 +248,10 @@ impl Session {
         nc: u32,
         cnonce: &str,
     ) -> Result<http::HeaderValue> {
-        let h = |parts: &[&[u8]]| self.hash.hex(parts);
+        let h = |parts: &[&[u8]]| self.algorithm.hash.hex(parts);
         let realm = self.realm.as_bytes();
         let mut ha1 = h(&[&login.user, b":", realm, b":", &login.password]);
-        if self.sess {
+        if self.algorithm.sess {
             ha1 = h(&[
                 ha1.as_bytes(),
                 b":",
@@ -239,13 +273,8 @@ impl Session {
             b":auth:",
             ha2.as_bytes(),
         ]);
-        let algorithm = match (self.hash, self.sess) {
-            (Hash::Md5, false) => "MD5",
-            (Hash::Md5, true) => "MD5-sess",
-            (Hash::Sha256, false) => "SHA-256",
-            (Hash::Sha256, true) => "SHA-256-sess",
-        };
-        let mut value = SecretBuf::with_capacity(512);
+        let algorithm = self.algorithm.name;
+        let mut value = SecretBuf::with_capacity(crate::tuning::DIGEST_HEADER_BYTES);
         self.write_user(&mut value, login)?;
         write!(
             value,
@@ -275,7 +304,10 @@ impl Session {
     fn write_user(&self, value: &mut SecretBuf, login: &Credentials) -> Result<()> {
         let scheme = super::DIGEST;
         if self.userhash {
-            let hashed = self.hash.hex(&[&login.user, b":", self.realm.as_bytes()]);
+            let hashed = self
+                .algorithm
+                .hash
+                .hex(&[&login.user, b":", self.realm.as_bytes()]);
             write!(value, "{scheme} username={}", Quoted(&hashed));
             return Ok(());
         }
@@ -361,7 +393,7 @@ mod tests {
         let login = Credentials::new("Mufasa", "Circle of Life");
         let (sha, stale) = Session::pick(&Challenges::new([RFC_7616])).unwrap();
         assert!(!stale);
-        assert_eq!(sha.hash, Hash::Sha256, "SHA-256 is preferred");
+        assert_eq!(sha.algorithm.hash, Hash::Sha256, "SHA-256 is preferred");
         let v = sha
             .answer(&login, "GET", "/dir/index.html", 1, CNONCE)
             .unwrap();
@@ -388,7 +420,7 @@ mod tests {
             .unwrap()
             + 2..];
         let (md5, _) = Session::pick(&Challenges::new([md5])).unwrap();
-        assert_eq!(md5.hash, Hash::Md5);
+        assert_eq!(md5.algorithm.hash, Hash::Md5);
         let v = md5
             .answer(&login, "GET", "/dir/index.html", 1, CNONCE)
             .unwrap();
@@ -403,7 +435,7 @@ mod tests {
             nonce=\"5TsQWLVdgBdmrQ0XsxbDODV+57QdFR34I9HAbC/RVvkK\"";
         let (s, _) = Session::pick(&Challenges::new([&challenge[..]])).unwrap();
         assert!(
-            s.userhash && s.hash == Hash::Sha256,
+            s.userhash && s.algorithm.hash == Hash::Sha256,
             "SHA-512-256 is skipped"
         );
         let login = Credentials::new("J\u{e4}s\u{f8}n Doe", "Secret, or not?");
@@ -428,7 +460,7 @@ mod tests {
     fn sess_counts_and_stale() {
         let c = b"Digest realm=\"r\", nonce=\"n\", qop=\"auth\", algorithm=MD5-sess, stale=TRUE";
         let (s, stale) = Session::pick(&Challenges::new([&c[..]])).unwrap();
-        assert!(stale && s.sess);
+        assert!(stale && s.algorithm.sess);
         let login = Credentials::new("u", "p");
         let ha1 = Hash::Md5.hex(&[Hash::Md5.hex(&[b"u:r:p"]).as_bytes(), b":n:c"]);
         let ha2 = Hash::Md5.hex(&[b"CONNECT:h:443"]);
@@ -442,6 +474,23 @@ mod tests {
             .unwrap();
         assert_eq!(field(&v, "nc"), "00000002");
     }
+    #[test]
+    fn digest_algorithm_names_round_trip() {
+        for a in Algorithm::ALL {
+            assert_eq!(Algorithm::parse(Some(a.name)), Some(a));
+            assert_eq!(
+                Algorithm::parse(Some(&a.name.to_ascii_lowercase())),
+                Some(a)
+            );
+        }
+        assert_eq!(Algorithm::parse(None), Some(Algorithm::DEFAULT));
+        assert_eq!(
+            Algorithm::parse(Some("sHa-256-SeSs")),
+            Some(Algorithm::ALL[3])
+        );
+        assert_eq!(Algorithm::parse(Some("SHA-512")), None);
+    }
+
     struct UnexpectedDraw;
 
     impl EntropySource for UnexpectedDraw {

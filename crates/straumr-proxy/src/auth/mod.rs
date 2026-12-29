@@ -236,8 +236,17 @@ pub(crate) fn provider_for(
 /// Negotiate. That one is the same for every user.
 #[cfg(any(windows, test))]
 pub(crate) fn begins_ntlm(token: &[u8]) -> bool {
-    let first = b"NTLMSSP\0\x01\0\0\0";
+    let first = ntlm::first_message();
     token.windows(first.len()).any(|part| part == first)
+}
+
+fn draw(
+    source: &dyn straumr_crypto::rng::EntropySource,
+    bytes: &mut [u8],
+) -> std::result::Result<(), straumr_crypto::rng::RngError> {
+    source.try_fill(bytes).inspect_err(|_| {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
+    })
 }
 
 pub(crate) fn windows_account(user: &str) -> (&str, &str) {

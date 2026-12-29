@@ -193,12 +193,7 @@ impl Exchange for Client {
             return Ok(Some(self.negotiate.clone().into()));
         };
         let mut client = [0u8; 8];
-        self.entropy
-            .try_fill(&mut client)
-            .inspect_err(|_| {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
-            })
-            .map_err(Error::Entropy)?;
+        super::draw(self.entropy.as_ref(), &mut client).map_err(Error::Entropy)?;
         self.state = State::Failed;
         let token = authenticate(
             self,
@@ -230,9 +225,24 @@ fn ntowf_v2(user: &str, domain: &str, password: &str) -> [u8; 16] {
     hmac_md5(&*nt, &[&who])
 }
 
+pub(super) fn first_message() -> [u8; 12] {
+    let mut prefix = [0; 12];
+    prefix[..8].copy_from_slice(SIGNATURE);
+    prefix[8..].copy_from_slice(&1u32.to_le_bytes());
+    prefix
+}
+
+#[test]
+fn recognize_generated_negotiate() {
+    let message = negotiate();
+    assert!(super::begins_ntlm(&message));
+    assert!(super::begins_ntlm(
+        &[b"wrapped".as_slice(), &message].concat()
+    ));
+}
+
 fn negotiate() -> Vec<u8> {
-    let mut m = SIGNATURE.to_vec();
-    m.extend_from_slice(&1u32.to_le_bytes());
+    let mut m = first_message().to_vec();
     m.extend_from_slice(&FLAGS.to_le_bytes());
     // No domain or workstation is announced.
     m.extend_from_slice(&[0; 16]);
