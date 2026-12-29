@@ -304,10 +304,10 @@ async fn unix_listener() {
     let path = scratch.path().join("s.sock");
     // A crashed predecessor leaves its socket file; the restart must not fail.
     drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
-    let local = runtime::Local::bind(&path).unwrap();
+    let local = runtime::Local::bind(&path).await.unwrap();
     // A second bind while this one listens is refused and keeps the path.
     assert_eq!(
-        runtime::Local::bind(&path).err().unwrap().kind(),
+        runtime::Local::bind(&path).await.err().unwrap().kind(),
         std::io::ErrorKind::AddrInUse
     );
     let mut app = App::default();
@@ -908,7 +908,7 @@ fn an_empty_line_does_not_save_an_idle_peer_from_eviction() {
 async fn mixed_listeners_share_slots_and_shutdown() {
     let scratch = straumr_test_support::Scratch::new("mixed");
     let path = scratch.path().join("s.sock");
-    let local = runtime::Local::bind(&path).unwrap();
+    let local = runtime::Local::bind(&path).await.unwrap();
     let listener = TcpListener::loopback();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
@@ -1164,7 +1164,7 @@ async fn cancelling_the_listener_reports_queued_rejections() {
 async fn local_listener_removes_its_path_before_drain() {
     let scratch = straumr_test_support::Scratch::new("drain");
     let path = scratch.path().join("s.sock");
-    let local = runtime::Local::bind(&path).unwrap();
+    let local = runtime::Local::bind(&path).await.unwrap();
     let mut app = App::default();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     app.route(straumr_server::Method::GET, "/", BodyLimit(0), move |req| {
@@ -1245,7 +1245,7 @@ async fn a_unix_client_that_reads_no_more_is_found_without_any_timeout() {
             let mut told = None;
             let clients = async { told = Some(client.await) };
             let served = if local {
-                let local = runtime::Local::bind(&path).unwrap();
+                let local = runtime::Local::bind(&path).await.unwrap();
                 local.serve(server, clients).await
             } else {
                 let listener = tokio::net::UnixListener::bind(&path).unwrap();

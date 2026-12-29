@@ -225,7 +225,7 @@ async fn a_route_says_who_takes_its_connection_on_every_listener() {
             }
             #[cfg(unix)]
             _ => {
-                let local = runtime::Local::bind(&path).unwrap();
+                let local = runtime::Local::bind(&path).await.unwrap();
                 local.serve(server, clients).await
             }
             #[cfg(not(unix))]

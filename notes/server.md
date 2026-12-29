@@ -267,18 +267,6 @@ Move the choice between caller-polled work and spawned Tokio work behind a job r
 
 # Unix sockets
 
-## SRV-107 - A socket path rests on the working directory and on who owns its folders
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Host assumptions and context.** `bind` resolves relative paths against the process working directory once. That stabilizes later cleanup across cwd changes. `check_parent` follows the parent path and checks the immediate directory's mode and UID against root and the effective user. Legitimate group-writable service directories are refused. This assumes stable operator-controlled ancestors and Unix ownership semantics throughout the lifetime. Capture the absolute socket location at configuration time, accept a directory handle where available and document the remaining deployment assumptions. Test relative resolution against an explicit base and parent replacement with isolated directories. No lint can verify deployment ownership. I found no production writes to another tool's cache or build output in scope.
-
-## SRV-108 - Retiring a Unix listener can block the executor
-
-*Hygiene hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Blocking retirement on Tokio.** `runtime::Local` owns a `SocketFile`. Retiring the listener in the async server or dropping its future can synchronously open, stat, lock, sleep, probe and remove. Each contended path can spend `PATH_LOCK_PATIENCE` retrying, with `thread::sleep(PATH_LOCK_PAUSE)`. Multiple listeners retire serially and filesystem calls themselves have no such bound. Synchronous construction also does this work and `UnixListener::from_std` assumes an active Tokio I/O runtime. Give blocking path work to a cleanup owner outside the executor, await normal retirement before drain and arrange the same ownership on cancellation. Document runtime prerequisites for bind. Inject a lock waiter with elapsed time and pause operations. A current-thread runtime test with a contended lock and a separate progress task should verify both normal shutdown and cancellation. Keep one real cross-process locking test. The present tests can vary patience but still wait real time.
-
 # The test stub
 
 # Other

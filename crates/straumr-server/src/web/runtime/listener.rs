@@ -29,6 +29,11 @@ impl<L, const N: usize> From<[L; N]> for Listeners<L> {
 }
 
 pub(super) trait Listen {
+    #[cfg(unix)]
+    fn retirement(&self) -> Option<async_channel::Receiver<()>> {
+        None
+    }
+
     type Stream: Setup + Send + 'static;
     fn poll(&self, cx: &mut Context<'_>) -> Poll<io::Result<(Self::Stream, Peer)>>;
     /// What there is to tell of it, as this listener. It is opened with `security`, unless it
@@ -89,6 +94,14 @@ pub(super) enum Accepted {
 }
 
 impl Listen for Listener {
+    #[cfg(unix)]
+    fn retirement(&self) -> Option<async_channel::Receiver<()>> {
+        match self {
+            Self::Local(local) => Some(local.retired.clone()),
+            _ => None,
+        }
+    }
+
     type Stream = Accepted;
     fn listens_on(&self, listener: usize, security: Security) -> ListensOn {
         match self {

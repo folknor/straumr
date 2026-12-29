@@ -1265,6 +1265,8 @@ impl Server {
         let on = numbers.iter().zip(&listeners);
         let on = on.map(|(index, l)| l.listens_on(index, security));
         let term = Term::begin(Arc::clone(&hall), self.events.clone(), on.collect());
+        #[cfg(unix)]
+        let retirements: Vec<_> = listeners.iter().filter_map(Listen::retirement).collect();
         let mut door = Door::new(
             (Arc::clone(&hall), self.events.clone()),
             self.admission,
@@ -1443,6 +1445,12 @@ impl Server {
             });
         }
         let result = door.close();
+        #[cfg(unix)]
+        for retired in retirements {
+            // Each owner starts cleanup independently when its listener drops.
+            // A closed channel also covers unwinding in the cleanup thread.
+            let _finished = retired.recv().await;
+        }
         term.stop();
         drop(shutdown);
         let over = loop {
@@ -1585,27 +1593,66 @@ pub fn sse() -> (tokio::io::DuplexStream, super::Reply) {
 #[cfg(unix)]
 pub struct Local {
     listener: tokio::net::UnixListener,
-    _file: super::local::SocketFile,
+    // Drop the socket before releasing the path owner, including on cancellation.
+    _release: std::sync::mpsc::Sender<()>,
+    retired: async_channel::Receiver<()>,
+    binding: std::num::NonZeroU64,
 }
 #[cfg(unix)]
 impl Local {
     /// Diagnostic number for path locking and cleanup.
     pub fn binding(&self) -> std::num::NonZeroU64 {
-        self._file.binding
+        self.binding
     }
 
-    /// Requires a Tokio runtime with I/O enabled. Binding performs
-    /// synchronous filesystem operations and can wait for the path lock.
-    pub fn bind(path: impl Into<std::path::PathBuf>) -> io::Result<Self> {
-        let (listener, file) = super::local::bind(path.into())?;
-        if let Err(error) = listener.set_nonblocking(true) {
-            drop(listener);
-            return Err(error);
+    /// Requires a Tokio runtime with I/O enabled. Resolve a relative name
+    /// at this call. One dedicated thread per listener binds and later cleans
+    /// up the path. Normal shutdown awaits cleanup before drain. Cancellation
+    /// releases the same owner without waiting for filesystem operations.
+    pub fn bind(path: impl Into<std::path::PathBuf>) -> impl Future<Output = io::Result<Self>> {
+        let path = std::path::absolute(path.into());
+        async move {
+            let path = path?;
+            let runtime = tokio::runtime::Handle::current();
+            let (ready, bound) = tokio::sync::oneshot::channel();
+            let (done, retired) = async_channel::bounded::<()>(1);
+            let (release, wait) = std::sync::mpsc::channel();
+            let owner =
+                straumr_diagnostics::NamedThread::new(straumr_diagnostics::ThreadRole::Reaper);
+            drop(owner.spawn(move || {
+                let result = super::local::bind(path).and_then(|(listener, file)| {
+                    if let Err(error) = listener.set_nonblocking(true) {
+                        drop(listener);
+                        return Err(error);
+                    }
+                    let _entered = runtime.enter();
+                    let listener = tokio::net::UnixListener::from_std(listener)?;
+                    Ok((
+                        Self {
+                            listener,
+                            _release: release,
+                            retired,
+                            binding: file.binding,
+                        },
+                        file,
+                    ))
+                });
+                drop(runtime);
+                match result {
+                    Ok((local, file)) => {
+                        drop(ready.send(Ok(local)));
+                        // The sender has no other owner, even if bind was cancelled.
+                        let _released = wait.recv();
+                        drop(file);
+                    }
+                    Err(error) => drop(ready.send(Err(error))),
+                }
+                drop(done);
+            })?);
+            bound
+                .await
+                .map_err(|_| io::Error::other("Unix listener owner ended during bind"))?
         }
-        Ok(Self {
-            listener: tokio::net::UnixListener::from_std(listener)?,
-            _file: file,
-        })
     }
     pub async fn serve(
         self,

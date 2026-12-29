@@ -1133,3 +1133,31 @@ fn only_a_provisional_excuse_can_be_revoked() {
         crate::FailureCause::Cancelled(Cancelled::Forced)
     );
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn local_listener_retirement_leaves_the_runtime_free() {
+    for cancelled in [false, true] {
+        let scratch = straumr_test_support::Scratch::new("local-owner");
+        let path = scratch.path().join("s.sock");
+        let local = Local::bind(&path).await.unwrap();
+        let retired = local.retired.clone();
+        let name = crate::web::local::lock_name(&path).unwrap();
+        let lock = std::fs::OpenOptions::new().write(true).open(name).unwrap();
+        lock.try_lock().unwrap();
+        let mut serving = Box::pin(local.serve(Server::new(App::default()), async {}));
+        if cancelled {
+            drop(serving);
+        } else {
+            assert!(poll_once(serving.as_mut()).await.is_none());
+            drop(lock);
+            serving.await.unwrap();
+            assert!(!path.exists());
+            continue;
+        }
+        assert!(!retired.is_closed());
+        drop(lock);
+        assert!(retired.recv().await.is_err());
+        assert!(!path.exists());
+    }
+}

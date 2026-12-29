@@ -133,7 +133,7 @@ async fn portal_over_unix() {
     );
     let scratch = straumr_test_support::Scratch::new("portal-flow");
     let path = scratch.path().join("s.sock");
-    let listener = runtime::Local::bind(&path).unwrap();
+    let listener = runtime::Local::bind(&path).await.unwrap();
     let (stop, rx) = oneshot::channel();
     let task = tokio::spawn(listener.serve(Server::new(app), async { rx.await.unwrap() }));
     let mut peer = tokio::net::UnixStream::connect(&path).await.unwrap();
