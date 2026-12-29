@@ -894,6 +894,8 @@ pub enum Error {
     InvalidPath(PathFault),
     /// The handle belongs to another session.
     ForeignHandle,
+    /// A file operation was requested for a directory handle or conversely.
+    HandleKind,
     /// The checkpoint was begun for another remote path, or with another
     /// [`UploadOptions::exclusive`](crate::UploadOptions::exclusive), or lacks
     /// confirmation of creation for a nonzero exclusive resume.
@@ -1183,6 +1185,7 @@ impl Error {
         let category = match self {
             Self::InvalidConfig(..) => "InvalidConfig",
             Self::InvalidPath(..) => "InvalidPath",
+            Self::HandleKind => "HandleKind",
             Self::ForeignHandle => "ForeignHandle",
             Self::CheckpointMismatch => "CheckpointMismatch",
             Self::NotReady => "NotReady",
@@ -1284,7 +1287,8 @@ impl fmt::Display for Error {
             }
             Error::InvalidPath(text) => write!(f, "invalid remote path: {text}"),
             Error::WorkerSpawn { name, .. } => write!(f, "cannot start the {name} thread"),
-            Error::ForeignHandle => f.write_str("the file belongs to another session"),
+            Error::HandleKind => f.write_str("wrong file or directory handle kind"),
+            Error::ForeignHandle => f.write_str("the handle was not opened by this session"),
             Error::CheckpointMismatch => f.write_str("the checkpoint does not fit this transfer"),
             Error::NotReady => f.write_str("the SFTP session has not begun yet"),
             Error::Internal(text) => write!(f, "internal SFTP error: {text}"),
@@ -1442,6 +1446,7 @@ impl From<Error> for io::Error {
         let kind = match &error {
             Error::InvalidConfig(_)
             | Error::InvalidPath(_)
+            | Error::HandleKind
             | Error::ForeignHandle
             | Error::CheckpointMismatch
             | Error::NotReady => io::ErrorKind::InvalidInput,

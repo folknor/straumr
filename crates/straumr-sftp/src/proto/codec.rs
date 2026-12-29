@@ -533,7 +533,7 @@ impl Message {
                 if handle.len() > MAX_HANDLE {
                     return Err(protocol(Violation::HandleTooLong));
                 }
-                Reply::Handle(Handle(handle.to_vec()))
+                Reply::Handle(Handle::raw(handle.to_vec()))
             }
             Tag::Data => {
                 let bytes = r.bytes()?;

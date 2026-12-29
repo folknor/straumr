@@ -27,14 +27,6 @@ place is said in the hygiene accounts.
 
 # Protocol and session
 
-## SFT-008 - Handles of files, directories and other sessions can be swapped
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-Where: `model::Handle`, `RemoteFile`, `Client::transient`
-
-Representation and proposed invariant: Raw bounded bytes are appropriate for the codec. Typed session calls accept a decoded handle from any session, and file and directory handles interchange. Mint session-bound file and directory handles when accepting OPEN and OPENDIR. Keep the higher-level owner check now implemented by Weak pointer identity. Give temporary ownership a token so a changing open returns its own handle without relying on last/pop and MissingHandle.
-
 ## SFT-010 - Attributes that were read and those to set are one type
 
 *Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*

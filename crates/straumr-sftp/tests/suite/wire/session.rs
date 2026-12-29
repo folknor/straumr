@@ -7,6 +7,49 @@ fn ready() -> Session {
     session
 }
 
+fn opened(session: &mut Session, dir: bool, bytes: &[u8]) -> Handle {
+    let p = common::remote("p");
+    let ticket = if dir {
+        session.request(calls::open_dir(&p))
+    } else {
+        session.request(calls::open(&p, OpenOptions::read(), &Attrs::default()))
+    }
+    .unwrap();
+    let request = session.take_output();
+    let id = u32::from_be_bytes(request[5..9].try_into().unwrap());
+    session.receive(&handle(id, bytes)).unwrap();
+    session.take_reply(ticket).unwrap().unwrap().unwrap()
+}
+
+#[test]
+fn raw_foreign_and_wrong_kind_handles_are_not_queued() {
+    let mut a = ready();
+    let mut b = ready();
+    let file = opened(&mut a, false, b"h");
+    let dir = opened(&mut a, true, b"h");
+    assert!(matches!(
+        b.request(calls::close(&file)),
+        Err(Error::ForeignHandle)
+    ));
+    assert!(matches!(
+        b.close_abandoned(&file),
+        Err(Error::ForeignHandle)
+    ));
+    assert!(matches!(
+        a.request(calls::read(&decoded(b"h"), 0, 1)),
+        Err(Error::ForeignHandle)
+    ));
+    assert!(matches!(
+        a.request(calls::read(&dir, 0, 1)),
+        Err(Error::HandleKind)
+    ));
+    assert!(matches!(
+        a.request(calls::read_dir(&file)),
+        Err(Error::HandleKind)
+    ));
+    assert!(a.output().is_empty() && b.output().is_empty());
+}
+
 #[test]
 fn replies_may_come_in_any_order() {
     let mut session = ready();
@@ -19,7 +62,15 @@ fn replies_may_come_in_any_order() {
     session.take_output();
     session.receive(&handle(1, b"h")).unwrap();
     assert_eq!(session.take_reply(first).unwrap(), None);
-    assert_eq!(session.take_reply(second).unwrap(), Some(Ok(decoded(b"h"))));
+    assert_eq!(
+        session
+            .take_reply(second)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .as_bytes(),
+        b"h"
+    );
     assert_eq!(session.take_reply(second).unwrap(), None);
     session.receive(&attrs(0, 1, 2)).unwrap();
     assert!(session.take_reply(first).unwrap().is_some());
@@ -47,15 +98,15 @@ fn debug_shows_no_file_contents() {
             "{text}"
         );
     }
-    let file = decoded(b"h");
-    let write = calls::write(&file, 0, secret);
     let mut session = ready();
+    let file = opened(&mut session, false, b"h");
+    let write = calls::write(&file, 0, secret);
     let mut shown = format!("{write:?}");
     session.request(write).unwrap();
     shown += &format!("{session:?}");
     let ticket = session.request(calls::read(&file, 0, 64).erase()).unwrap();
     session.take_output();
-    session.receive(&data(1, secret)).unwrap();
+    session.receive(&data(2, secret)).unwrap();
     shown += &format!("{session:?}");
     let answer = session.take_reply(ticket).unwrap().unwrap().unwrap();
     assert_eq!(answer, Answer::Data(Some(secret.to_vec())));
@@ -77,42 +128,56 @@ fn a_foreign_ticket_cannot_consume_a_reply() {
     second.take_output();
     second.receive(&handle(0, b"h")).unwrap();
     assert_eq!(second.take_reply(foreign).unwrap(), None);
-    assert_eq!(second.take_reply(ticket).unwrap(), Some(Ok(decoded(b"h"))));
+    assert_eq!(
+        second
+            .take_reply(ticket)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .as_bytes(),
+        b"h"
+    );
 }
 
 #[test]
 fn every_typed_call_takes_its_wire_reply() {
-    fn check<R>(call: Call<'_, R>, response: &[u8]) -> R {
-        let mut session = Session::new();
-        session.take_output();
-        session
-            .receive(&version(&[
-                ("posix-rename@openssh.com", "1"),
-                ("fsync@openssh.com", "1"),
-                ("hardlink@openssh.com", "1"),
-                ("statvfs@openssh.com", "2"),
-                ("limits@openssh.com", "1"),
-            ]))
-            .unwrap();
+    fn check<R>(session: &mut Session, call: Call<'_, R>, response: &[u8]) -> R {
         let ticket = session.request(call).unwrap();
-        session.take_output();
-        session.receive(response).unwrap();
+        let request = session.take_output();
+        let mut reply = response.to_vec();
+        reply[5..9].copy_from_slice(&request[5..9]);
+        session.receive(&reply).unwrap();
         session.take_reply(ticket).unwrap().unwrap().unwrap()
     }
+    let mut session = Session::new();
+    session.take_output();
+    session
+        .receive(&version(&[
+            ("posix-rename@openssh.com", "1"),
+            ("fsync@openssh.com", "1"),
+            ("hardlink@openssh.com", "1"),
+            ("statvfs@openssh.com", "2"),
+            ("limits@openssh.com", "1"),
+        ]))
+        .unwrap();
     let p = common::remote("a");
     let q = common::remote("b");
     let pair = PathPair { from: &p, to: &q };
     let target = SymlinkTarget::new("t").unwrap();
-    let file = decoded(b"h");
+    let file = opened(&mut session, false, b"h");
+    let directory = opened(&mut session, true, b"h");
     let a = Attrs::default();
     for call in [
         calls::open(&p, OpenOptions::read(), &a),
         calls::open_dir(&p),
     ] {
-        assert_eq!(check(call, &handle(0, b"h")), file);
+        assert_eq!(
+            check(&mut session, call, &handle(0, b"h")).as_bytes(),
+            file.as_bytes()
+        );
     }
     for call in [calls::stat(&p), calls::lstat(&p), calls::fstat(&file)] {
-        assert_eq!(check(call, &attrs(0, 7, 1)).size, Some(7));
+        assert_eq!(check(&mut session, call, &attrs(0, 7, 1)).size, Some(7));
     }
     for call in [
         calls::close(&file),
@@ -128,51 +193,67 @@ fn every_typed_call_takes_its_wire_reply() {
         calls::fsync(&file),
         calls::hard_link(pair),
     ] {
-        check(call, &status(0, 0));
+        check(&mut session, call, &status(0, 0));
     }
-    assert_eq!(check(calls::read(&file, 1, 2), &status(0, 1)), None);
-    assert_eq!(check(calls::read_dir(&file), &status(0, 1)), None);
-    assert_eq!(check(calls::read_dir(&file), &names(0, &[])), None);
     assert_eq!(
-        check(calls::read(&file, 1, 2), &data(0, b"ab")).unwrap(),
+        check(&mut session, calls::read(&file, 1, 2), &status(0, 1)),
+        None
+    );
+    assert_eq!(
+        check(&mut session, calls::read_dir(&directory), &status(0, 1)),
+        None
+    );
+    assert_eq!(
+        check(&mut session, calls::read_dir(&directory), &names(0, &[])),
+        None
+    );
+    assert_eq!(
+        check(&mut session, calls::read(&file, 1, 2), &data(0, b"ab")).unwrap(),
         b"ab"
     );
     for call in [calls::read_link(&p), calls::real_path(&p)] {
-        assert_eq!(check(call, &names(0, &[b"abc"])), b"abc");
+        assert_eq!(check(&mut session, call, &names(0, &[b"abc"])), b"abc");
     }
     assert_eq!(
-        check(calls::read_dir(&file), &names(0, &[b"a", b"b"]))
-            .unwrap()
-            .len(),
+        check(
+            &mut session,
+            calls::read_dir(&directory),
+            &names(0, &[b"a", b"b"])
+        )
+        .unwrap()
+        .len(),
         2
     );
     let extended = |count| (0..count).fold(fields().u32(0), Fields::u64).message(201);
-    check(calls::stat_vfs(&p), &extended(11));
-    check(calls::limits(), &extended(4));
+    check(&mut session, calls::stat_vfs(&p), &extended(11));
+    check(&mut session, calls::limits(), &extended(4));
 }
 
 #[test]
 fn unfit_replies_end_the_session() {
-    let read_handle = decoded(b"h");
+    use straumr_sftp::Op;
     let path = common::remote("p");
-    let read = calls::read(&read_handle, 0, 4).erase();
-    let open = calls::open_dir(&path).erase();
-    let stat = calls::stat(&path).erase();
-    let close_handle = decoded(b"h");
-    let cases: Vec<(Call<'_, Answer>, Vec<u8>)> = vec![
-        (stat, status(1, 2)),
-        (stat, status(0, 0)),
-        (stat, handle(0, b"h")),
-        (open, status(0, 0)),
-        (read, data(0, b"")),
-        (read, data(0, b"12345")),
-        (read, status(0, 0)),
-        (calls::close(&close_handle).erase(), attrs(0, 1, 1)),
-        (stat, version(&[])),
-        (stat, [attrs(0, 1, 1), attrs(0, 1, 1)].concat()),
-    ];
-    for (request, reply) in cases {
+    for (operation, reply) in [
+        (Op::Stat, status(2, 2)),
+        (Op::Stat, status(1, 0)),
+        (Op::Stat, handle(1, b"h")),
+        (Op::OpenDir, status(1, 0)),
+        (Op::Read, data(1, b"")),
+        (Op::Read, data(1, b"12345")),
+        (Op::Read, status(1, 0)),
+        (Op::Close, attrs(1, 1, 1)),
+        (Op::Stat, version(&[])),
+        (Op::Stat, [attrs(1, 1, 1), attrs(1, 1, 1)].concat()),
+    ] {
         let mut session = ready();
+        let file = opened(&mut session, false, b"h");
+        let request = match operation {
+            Op::Read => calls::read(&file, 0, 4).erase(),
+            Op::Close => calls::close(&file).erase(),
+            Op::Stat => calls::stat(&path).erase(),
+            Op::OpenDir => calls::open_dir(&path).erase(),
+            _ => unreachable!(),
+        };
         session.request(request).unwrap();
         session.take_output();
         let error = session.receive(&reply).unwrap_err();
@@ -289,18 +370,20 @@ proptest! {
     ) {
         let start = || {
             let mut session = ready();
+            let dir=opened(&mut session,true,b"h");
+            let file=opened(&mut session,false,b"i");
             for _ in 0..3 {
                 session.request(calls::open_dir(&RemotePath::new(b"p").unwrap())).unwrap();
             }
-            session.request(calls::read_dir(&decoded(b"h"))).unwrap();
-            session.request(calls::read(&decoded(b"h"), 0, 9)).unwrap();
+            session.request(calls::read_dir(&dir)).unwrap();
+            session.request(calls::read(&file, 0, 9)).unwrap();
             session.request(calls::stat(&RemotePath::new(b"p").unwrap())).unwrap();
             session.take_output();
             session
         };
         let mut stream = [
-            handle(0, b"h"), status(1, 4), handle(2, b"i"),
-            names(3, &[b"a", b"..", b"c"]), data(4, b"123"), attrs(5, 6, 7),
+            handle(2, b"h"), status(3, 4), handle(4, b"i"),
+            names(5, &[b"a", b"..", b"c"]), data(6, b"123"), attrs(7, 6, 7),
         ].concat();
         for (at, value) in damage {
             let at = at % stream.len();
@@ -433,11 +516,11 @@ fn uncollected_replies_count_as_outstanding() {
 fn the_longest_handle_fits_an_abandoned_close() {
     let mut session = ready();
     let bytes = [0xff; 256];
-    let handle = decoded(&bytes);
+    let handle = opened(&mut session, false, &bytes);
     session.close_abandoned(&handle).unwrap();
     assert_eq!(
         session.take_output(),
-        fields().u32(0).bytes(&bytes).message(4)
+        fields().u32(1).bytes(&bytes).message(4)
     );
 }
 
@@ -446,13 +529,13 @@ fn cleanup_respects_slots_held_by_uncollected_handles() {
     use straumr_sftp::session::MAX_OUTSTANDING;
     let mut session = ready();
     let path = common::remote("dir");
-    let handle_to_close = decoded(b"h");
+    let handle_to_close = opened(&mut session, false, b"h");
     for _ in 0..MAX_OUTSTANDING {
         session.request(calls::open_dir(&path)).unwrap();
     }
     session.take_output();
     for id in 0..u32::try_from(MAX_OUTSTANDING).unwrap() {
-        session.receive(&handle(id, &id.to_be_bytes())).unwrap();
+        session.receive(&handle(id + 1, &id.to_be_bytes())).unwrap();
         session.close_abandoned(&handle_to_close).unwrap();
     }
     assert!(matches!(

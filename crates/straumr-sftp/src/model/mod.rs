@@ -122,7 +122,13 @@ impl OpenOptions {
 
 /// An opaque, bounded server handle obtained from a decoded handle reply.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Handle(pub(crate) Vec<u8>);
+pub struct Handle(Vec<u8>, Option<(crate::session::SessionId, HandleKind)>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandleKind {
+    File,
+    Directory,
+}
 
 impl std::fmt::Debug for Handle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -133,6 +139,30 @@ impl std::fmt::Debug for Handle {
 }
 
 impl Handle {
+    pub(crate) fn raw(bytes: Vec<u8>) -> Self {
+        Self(bytes, None)
+    }
+    pub(crate) fn bind(mut self, session: crate::session::SessionId, kind: HandleKind) -> Self {
+        self.1 = Some((session, kind));
+        self
+    }
+    pub(crate) fn check(
+        &self,
+        session: crate::session::SessionId,
+        kind: Option<HandleKind>,
+    ) -> crate::Result<()> {
+        let Some((owner, actual)) = self.1 else {
+            return Err(crate::Error::ForeignHandle);
+        };
+        if owner != session {
+            return Err(crate::Error::ForeignHandle);
+        }
+        if kind.is_some_and(|expected| expected != actual) {
+            return Err(crate::Error::HandleKind);
+        }
+        Ok(())
+    }
+
     /// The server's exact handle bytes.
     pub fn as_bytes(&self) -> &[u8] {
         &self.0

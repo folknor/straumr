@@ -134,7 +134,7 @@ fn settings_session() {
     let mut out = Vec::new();
     let data = vec![0; MAX_CHUNK as usize];
     proto::Request::Write {
-        handle: &crate::Handle(vec![0; MAX_HANDLE]),
+        handle: &crate::Handle::raw(vec![0; MAX_HANDLE]),
         offset: 0,
         data: &data,
     }

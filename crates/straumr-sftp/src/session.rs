@@ -9,7 +9,7 @@
 use crate::error::protocol;
 use crate::limits::{CLOSE_RESERVE, OUTPUT_COMPACT_AT};
 pub use crate::limits::{MAX_OPEN_FILES, MAX_OUTSTANDING, REPLY_BYTES};
-use crate::model::{Attrs, Handle, Limits, StatVfs};
+use crate::model::{Attrs, Handle, HandleKind, Limits, StatVfs};
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 
@@ -460,6 +460,18 @@ impl Session {
         expect: Expect,
         abandoned: bool,
     ) -> Result<(RequestId, OutputPosition)> {
+        // Only an accepted OPEN or OPENDIR gives the wire bytes authority
+        // in this session. The raw codec remains usable independently.
+        match request {
+            Request::Read { handle, .. }
+            | Request::Write { handle, .. }
+            | Request::Fsync { handle } => handle.check(self.id, Some(HandleKind::File))?,
+            Request::ReadDir { handle } => handle.check(self.id, Some(HandleKind::Directory))?,
+            Request::Close { handle }
+            | Request::Fstat { handle }
+            | Request::FsetStat { handle, .. } => handle.check(self.id, None)?,
+            _ => {}
+        }
         // Keep consumed bytes from accumulating if writes and requests interleave.
         if self.output.len() + proto::frame_len(proto::MAX_PACKET) > OUTPUT_COMPACT_AT {
             self.output.drain(..self.written);
@@ -567,7 +579,14 @@ impl Session {
                 _ => Err(status),
             },
             reply => Ok(match (reply, pending.expect) {
-                (Reply::Handle(handle), Expect::Handle) => Answer::Handle(handle),
+                (Reply::Handle(handle), Expect::Handle) => Answer::Handle(handle.bind(
+                    self.id,
+                    match operation {
+                        Op::Open => HandleKind::File,
+                        Op::OpenDir => HandleKind::Directory,
+                        _ => return Err(mismatch(Mismatch::Kind)),
+                    },
+                )),
                 // OpenSSH also takes an empty READDIR batch as the end.
                 (Reply::Name(names), Expect::Name) => {
                     Answer::Name((!names.is_empty()).then_some(names))
