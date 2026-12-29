@@ -116,7 +116,11 @@ impl ServerCertificates {
     ) -> Result<(VerifiedServer, ServerKeyExchange), Error> {
         const THIS: HandshakeMessage = HandshakeMessage::ServerKeyExchange;
         let exchange = ServerKeyExchange::decode(message.body())?;
-        if !groups.contains(&exchange.group) {
+        // A spanning advertisement also names TLS 1.3-only exchanges.
+        if !groups.contains(&exchange.group)
+            || !crate::tls::NamedGroup::from_wire(exchange.group)
+                .is_some_and(crate::tls::NamedGroup::in_tls12)
+        {
             return Err(ProtocolFault::UnofferedGroup12.into());
         }
         // RFC 5246 §7.4.3: the signature's (hash, signature) pair "MUST be

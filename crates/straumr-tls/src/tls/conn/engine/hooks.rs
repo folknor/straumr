@@ -9,6 +9,11 @@ use crate::tls::crypto::TrafficSecret;
 use crate::tls::{CertChain, ContentType};
 
 impl<S: Side> Engine<S> {
+    pub(crate) fn assume_hello(&mut self, suite: SupportedCipherSuite, group: NamedGroup) {
+        self.observed.suite = Some(suite);
+        self.observed.group = Some(group);
+    }
+
     /// Takes the bytes to be sent to the peer.
     pub(crate) fn write_tls(&mut self) -> Vec<u8> {
         self.records.io_mut().write_tls()

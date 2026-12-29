@@ -54,6 +54,7 @@ impl ClientConnection {
             panic!("there was a retry");
         };
         let suite = lookup_suite(CipherSuite::AES_128_GCM_SHA256).unwrap();
+        self.assume_hello(suite.id, NamedGroup::X25519);
         let keyed = Keyed {
             transcript: transcript.with_alg(suite.hash),
             prepared_signer: offered.prepared_signer,
