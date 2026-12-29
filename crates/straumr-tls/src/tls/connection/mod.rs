@@ -418,14 +418,10 @@ impl Connection {
                     let (scheme, message) = engine
                         .pending_signature()
                         .ok_or(Error::InappropriateState)?;
-                    *op = Some(
-                        signer
-                            .start_sign(scheme, message, &self.signer_entropy)
-                            .map_err(super::SignerFailure::of)?,
-                    );
+                    *op = Some(signer.start_sign(scheme, message, &self.signer_entropy)?);
                 }
                 let device = op.as_mut().ok_or(Error::InappropriateState)?;
-                match device.resume().map_err(super::SignerFailure::of)? {
+                match device.resume()? {
                     super::signer::SignProgress::Pending => {
                         Ok(Some(Step::WantSigner(device.readiness())))
                     }

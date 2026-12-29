@@ -837,8 +837,8 @@ mod tests {
             _: SignatureScheme,
             _: &[u8],
             _: &dyn EntropySource,
-        ) -> Result<alloc::boxed::Box<dyn SignOp>, Error> {
-            Err(Error::InappropriateState)
+        ) -> Result<alloc::boxed::Box<dyn SignOp>, crate::tls::SignerFailure> {
+            Err(crate::tls::SignerFailure::new(Error::InappropriateState))
         }
         fn public_key_spki(&self) -> Option<Vec<u8>> {
             self.0.clone()

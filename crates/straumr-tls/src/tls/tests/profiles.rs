@@ -313,7 +313,7 @@ impl HandshakeSigner for Forger {
         scheme: SignatureScheme,
         message: &[u8],
         _: &dyn straumr_crypto::rng::EntropySource,
-    ) -> Result<Box<dyn SignOp>, Error> {
+    ) -> Result<Box<dyn SignOp>, crate::tls::SignerFailure> {
         let signed = signature(self.0.as_ref(), scheme.codepoint(), message);
         Ok(Box::new(Forged(Some(signed))))
     }
@@ -322,7 +322,7 @@ impl HandshakeSigner for Forger {
 struct Forged(Option<Vec<u8>>);
 
 impl SignOp for Forged {
-    fn resume(&mut self) -> Result<SignProgress, Error> {
+    fn resume(&mut self) -> Result<SignProgress, crate::tls::SignerFailure> {
         Ok(SignProgress::Done(self.0.take().unwrap()))
     }
 }

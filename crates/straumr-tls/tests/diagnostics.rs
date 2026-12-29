@@ -53,7 +53,7 @@ impl HandshakeSigner for Signer {
         scheme: SignatureScheme,
         message: &[u8],
         entropy: &dyn EntropySource,
-    ) -> Result<Box<dyn SignOp>, Error> {
+    ) -> Result<Box<dyn SignOp>, straumr_tls::tls::SignerFailure> {
         match self.1 {
             Device::Relies => self.0.start_sign(scheme, message, entropy),
             Device::Copes => {
@@ -62,7 +62,9 @@ impl HandshakeSigner for Signer {
                 }
                 self.0.start_sign(scheme, message, &OsRng)
             }
-            Device::Ignores => Err(Error::Entropy(RngError::Unavailable)),
+            Device::Ignores => Err(straumr_tls::tls::SignerFailure::new(Error::Entropy(
+                RngError::Unavailable,
+            ))),
         }
     }
 }
@@ -158,7 +160,12 @@ fn a_draw_that_fails_is_told_by_the_connection_that_it_is_for() {
     let dry = Well(AtomicBool::new(true));
     let scheme = SignatureScheme::RSA_PSS_RSAE_SHA256;
     let (asked, told) = draws(|| local().start_sign(scheme, b"m", &dry).err());
-    assert_eq!((asked, told), (Some(unavailable), 0));
+    let failure = asked.unwrap();
+    assert_eq!(
+        std::error::Error::source(&failure).unwrap().downcast_ref(),
+        Some(&unavailable)
+    );
+    assert_eq!(told, 0);
 }
 
 #[test]

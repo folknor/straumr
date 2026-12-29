@@ -527,7 +527,7 @@ impl HandshakeSigner for Device {
         scheme: SignatureScheme,
         message: &[u8],
         entropy: &dyn EntropySource,
-    ) -> Result<Box<dyn SignOp>, Error> {
+    ) -> Result<Box<dyn SignOp>, crate::tls::SignerFailure> {
         Ok(Box::new(Asked {
             fault: self.fault,
             waited: false,
@@ -541,7 +541,7 @@ impl SignOp for Asked {
     fn readiness(&self) -> Option<Readiness> {
         self.watch.idle.as_ref().map(|(near, _)| near.clone())
     }
-    fn resume(&mut self) -> Result<SignProgress, Error> {
+    fn resume(&mut self) -> Result<SignProgress, crate::tls::SignerFailure> {
         self.watch.resumed.fetch_add(1, Ordering::Relaxed);
         if self.fault == Fault::Waits {
             return match self.watch.go.load(Ordering::Relaxed) {
@@ -554,7 +554,7 @@ impl SignOp for Asked {
         }
         match self.fault {
             Fault::Wrong => Ok(SignProgress::Done(vec![0x30, 0])),
-            _ => Err(SignerFailure::new("declined").into()),
+            _ => Err(SignerFailure::new("declined")),
         }
     }
 }

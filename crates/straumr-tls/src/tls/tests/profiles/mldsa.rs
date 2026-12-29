@@ -249,7 +249,10 @@ fn mldsa_signing_entropy_is_fallible_on_either_side() {
                 b"m",
                 &FailOnSignature(AtomicUsize::new(3))
             )
-            .err(),
+            .err()
+            .and_then(|failure| core::error::Error::source(&failure)?
+                .downcast_ref::<Error>()
+                .cloned()),
         Some(error)
     );
 }

@@ -87,12 +87,6 @@ The classifications agree on usable production 1.2 identities. They differ on an
 
 Own the family projection on `SigKind` from an actual public key, the certificate type on that family, and local capability on the prepared signer. `ServerPlan::new` already filters suites by family. `server12::on_client_hello` allocates a fresh filtered candidate list from a second classification. Production should carry the resolved compatible suites. The test-only `ServerConfig12::from_key` uses a plan of defaults, so make that constructor resolve the family too. The peer's proof against the negotiated suite is an independent obligation and stays.
 
-## HND-026 - A device that signs reports any TLS error
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-`HandshakeSigner::start_sign` and `SignOp::resume` accept the whole TLS error vocabulary as their failure type. `SignerFailure::of` then wraps everything except an existing signer failure. Return a signer-specific failure with a source directly. Preserve the difference between a device failure and an invalid answer found by the engine.
-
 ## HND-027 - The role of the signer, the randomness and the key travel as loose arguments
 
 *Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*

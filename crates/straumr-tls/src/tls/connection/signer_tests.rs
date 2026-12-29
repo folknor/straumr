@@ -32,9 +32,9 @@ fn leaf() -> Vec<u8> {
 #[derive(Clone)]
 enum Does {
     Signs(Vec<u8>),
-    Refuses(Error),
+    Refuses(SignerFailure),
     Waits,
-    FailsLater(Error),
+    FailsLater(SignerFailure),
     PanicsOnStart,
     WaitsThenPanics,
     PanicsOnResume,
@@ -55,7 +55,7 @@ impl HandshakeSigner for Device {
         _: SignatureScheme,
         _: &[u8],
         _: &dyn EntropySource,
-    ) -> Result<Box<dyn SignOp>, Error> {
+    ) -> Result<Box<dyn SignOp>, crate::tls::SignerFailure> {
         self.asked.fetch_add(1, Ordering::Relaxed);
         match &self.does {
             Does::PanicsOnStart => panic!("start"),
@@ -67,7 +67,7 @@ impl HandshakeSigner for Device {
 
 struct Op(Does);
 impl SignOp for Op {
-    fn resume(&mut self) -> Result<SignProgress, Error> {
+    fn resume(&mut self) -> Result<SignProgress, crate::tls::SignerFailure> {
         match &self.0 {
             Does::WaitsThenPanics => {
                 self.0 = Does::PanicsOnResume;
@@ -193,7 +193,11 @@ fn a_signer_that_fails_ends_the_handshake_as_itself() {
             Error::ManualSignatureRequired,
             Error::from(own.clone()),
         ] {
-            for does in [Does::Refuses(said.clone()), Does::FailsLater(said.clone())] {
+            let failure = match &said {
+                Error::SignerFailed(failure) => failure.clone(),
+                other => SignerFailure::new(other.clone()),
+            };
+            for does in [Does::Refuses(failure.clone()), Does::FailsLater(failure)] {
                 let (identity, asked) = device(does);
                 let (mut conn, mut peer) = suspended(identity, at_server);
                 let error = conn.drive().err().unwrap();
@@ -419,7 +423,7 @@ fn a_panicking_signer_cannot_be_resumed_or_restarted() {
 /// An operation, or a key log, whose destructor panics.
 struct Brittle;
 impl SignOp for Brittle {
-    fn resume(&mut self) -> Result<SignProgress, Error> {
+    fn resume(&mut self) -> Result<SignProgress, crate::tls::SignerFailure> {
         Ok(SignProgress::Pending)
     }
 }

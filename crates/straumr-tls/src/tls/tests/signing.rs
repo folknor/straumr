@@ -250,7 +250,10 @@ fn local_signer_rejects_wrong_schemes_and_uses_supplied_entropy() {
         assert_eq!(
             signer
                 .start_sign(SignatureScheme::numbered(scheme), b"message", &Unavailable)
-                .err(),
+                .err()
+                .and_then(|failure| core::error::Error::source(&failure)?
+                    .downcast_ref::<Error>()
+                    .cloned()),
             Some(Error::UnsupportedSignatureScheme(
                 SignatureScheme::numbered(scheme)
             ))
@@ -258,7 +261,10 @@ fn local_signer_rejects_wrong_schemes_and_uses_supplied_entropy() {
     }
     assert_eq!(
         rsa.start_sign(SignatureScheme::numbered(0x0806), b"message", &Unavailable)
-            .err(),
+            .err()
+            .and_then(|failure| core::error::Error::source(&failure)?
+                .downcast_ref::<Error>()
+                .cloned()),
         Some(Error::Entropy(RngError::Unavailable))
     );
 }
@@ -303,7 +309,7 @@ fn drive_with_device_signer_round_trips() {
             _scheme: SignatureScheme,
             message: &[u8],
             _entropy: &dyn EntropySource,
-        ) -> Result<Box<dyn SignOp>, Error> {
+        ) -> Result<Box<dyn SignOp>, crate::tls::SignerFailure> {
             use std::io::Write;
             let (near, mut far) = UnixStream::pair().unwrap();
             // Pre-arm: a byte already waiting makes `near` readable, so the
@@ -323,7 +329,7 @@ fn drive_with_device_signer_round_trips() {
             clippy::unwrap_in_result,
             reason = "Failure of the fixture signer to produce a signature must fail the test"
         )]
-        fn resume(&mut self) -> Result<SignProgress, Error> {
+        fn resume(&mut self) -> Result<SignProgress, crate::tls::SignerFailure> {
             if !self.polled {
                 // First step: not ready yet - make the caller wait.
                 self.polled = true;

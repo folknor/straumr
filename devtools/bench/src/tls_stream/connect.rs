@@ -317,7 +317,7 @@ impl HandshakeSigner for Device {
         scheme: SignatureScheme,
         message: &[u8],
         entropy: &dyn EntropySource,
-    ) -> Result<Box<dyn SignOp>, tls::Error> {
+    ) -> Result<Box<dyn SignOp>, tls::SignerFailure> {
         let signature = self.key.start_sign(scheme, message, entropy)?;
         let done = Instant::now() + self.wait;
         let readiness = if self.descriptor {
@@ -347,7 +347,7 @@ struct Signing {
 }
 
 impl SignOp for Signing {
-    fn resume(&mut self) -> Result<SignProgress, tls::Error> {
+    fn resume(&mut self) -> Result<SignProgress, tls::SignerFailure> {
         let late = Instant::now().checked_duration_since(self.done);
         let mut asked = lock(&self.asked);
         asked.resumes += 1;

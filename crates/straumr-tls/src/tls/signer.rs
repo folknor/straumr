@@ -47,8 +47,8 @@ use super::error::Error;
 /// and other non-Unix systems the driver polls a pending operation instead.
 ///
 /// A signer that cannot sign says so with
-/// [`Error::SignerFailed`], made from a [`SignerFailure`] with any cause. Whatever other
-/// error it returns becomes the cause of one, since it is not about this connection. The peer
+/// [`SignerFailure`] carrying its own cause. The connection reports
+/// [`Error::SignerFailed`] and the peer
 /// gets `internal_error`. A signer at a client can ask its owner and refuse for them: the
 /// server has not been sent the certificate by then, and will not be.
 ///
@@ -84,7 +84,7 @@ pub trait HandshakeSigner: Send + Sync {
         scheme: SignatureScheme,
         message: &[u8],
         entropy: &dyn EntropySource,
-    ) -> Result<Box<dyn SignOp>, Error>;
+    ) -> Result<Box<dyn SignOp>, SignerFailure>;
 
     /// The DER `SubjectPublicKeyInfo` of the public half of this key, when the
     /// signer can produce it.
@@ -119,7 +119,7 @@ pub trait HandshakeSigner: Send + Sync {
 /// ready has the operation called again and again.
 pub trait SignOp: Send {
     /// Advance the operation one non-blocking step.
-    fn resume(&mut self) -> Result<SignProgress, Error>;
+    fn resume(&mut self) -> Result<SignProgress, SignerFailure>;
 
     /// An opaque readiness token to wait on while the last
     /// [`resume`](Self::resume) returned [`Pending`](SignProgress::Pending).
@@ -143,14 +143,6 @@ impl SignerFailure {
     /// The signer could not sign because of `cause`.
     pub fn new(cause: impl Into<Box<dyn core::error::Error + Send + Sync + 'static>>) -> Self {
         Self(Arc::from(cause.into()))
-    }
-
-    /// What a signer returned, as an event of its own.
-    pub(crate) fn of(error: Error) -> Error {
-        match error {
-            Error::SignerFailed(_) => error,
-            other => Self::new(other).into(),
-        }
     }
 }
 
@@ -367,14 +359,17 @@ impl HandshakeSigner for LocalSigner {
         scheme: SignatureScheme,
         message: &[u8],
         entropy: &dyn EntropySource,
-    ) -> Result<Box<dyn SignOp>, Error> {
+    ) -> Result<Box<dyn SignOp>, SignerFailure> {
         let mut rng = entropy;
-        let sig = self.key.sign(
-            super::ProtocolVersion::TLSv1_3,
-            scheme,
-            message,
-            Some(&mut rng),
-        )?;
+        let sig = self
+            .key
+            .sign(
+                super::ProtocolVersion::TLSv1_3,
+                scheme,
+                message,
+                Some(&mut rng),
+            )
+            .map_err(SignerFailure::new)?;
         Ok(Box::new(ReadySignOp { sig: Some(sig) }))
     }
 
@@ -389,12 +384,12 @@ struct ReadySignOp {
 }
 
 impl SignOp for ReadySignOp {
-    fn resume(&mut self) -> Result<SignProgress, Error> {
+    fn resume(&mut self) -> Result<SignProgress, SignerFailure> {
         match self.sig.take() {
             Some(sig) => Ok(SignProgress::Done(sig)),
             // resume() after Done: the driver clears the op on Done, so this is
             // only reachable on misuse.
-            None => Err(Error::InappropriateState),
+            None => Err(SignerFailure::new(Error::InappropriateState)),
         }
     }
 }

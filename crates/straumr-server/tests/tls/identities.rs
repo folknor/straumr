@@ -68,7 +68,7 @@ impl straumr_tls::tls::HandshakeSigner for Device {
         scheme: straumr_tls::signature_registry::SignatureScheme,
         message: &[u8],
         entropy: &dyn straumr_crypto::rng::EntropySource,
-    ) -> Result<Box<dyn straumr_tls::tls::SignOp>, straumr_tls::tls::Error> {
+    ) -> Result<Box<dyn straumr_tls::tls::SignOp>, straumr_tls::tls::SignerFailure> {
         let signature = Some(self.key.start_sign(scheme, message, entropy)?);
         let wait = Duration::from_millis(120);
         #[cfg(unix)]
@@ -86,7 +86,9 @@ impl straumr_tls::tls::HandshakeSigner for Device {
     }
 }
 impl straumr_tls::tls::SignOp for Signing {
-    fn resume(&mut self) -> Result<straumr_tls::tls::SignProgress, straumr_tls::tls::Error> {
+    fn resume(
+        &mut self,
+    ) -> Result<straumr_tls::tls::SignProgress, straumr_tls::tls::SignerFailure> {
         match self.at {
             Some(at) if at <= Instant::now() => self.signature.as_mut().unwrap().resume(),
             _ => Ok(straumr_tls::tls::SignProgress::Pending),
