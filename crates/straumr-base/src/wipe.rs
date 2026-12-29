@@ -38,9 +38,17 @@ macro_rules! plain {
     )+};
 }
 
-plain!(
-    u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, bool, char, f32, f64
-);
+/// Applies a callback macro to the primitive types supported by [`crate::wipe::slice`].
+#[macro_export]
+macro_rules! for_each_wipe_primitive {
+    ($callback:ident) => {
+        $callback!(
+            u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, bool, char, f32, f64
+        );
+    };
+}
+
+for_each_wipe_primitive!(plain);
 
 /// Puts `value` into `dst`.
 #[inline]

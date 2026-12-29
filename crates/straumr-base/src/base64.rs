@@ -94,15 +94,29 @@ pub fn decode(
     Ok(())
 }
 
-fn sextet(c: u8) -> Option<u8> {
-    match c {
-        b'A'..=b'Z' => Some(c - b'A'),
-        b'a'..=b'z' => Some(c - b'a' + 26),
-        b'0'..=b'9' => Some(c - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
+const INVALID: u8 = u8::MAX;
+const INVERSE: [u8; 256] = {
+    let mut table = [INVALID; 256];
+    let mut i = 0;
+    while i < ALPHABET.len() {
+        let byte = ALPHABET[i];
+        assert!(byte != b'=' && table[byte as usize] == INVALID);
+        table[byte as usize] = i as u8;
+        i += 1;
     }
+    table
+};
+
+fn sextet(c: u8) -> Option<u8> {
+    let value = INVERSE[usize::from(c)];
+    (value != INVALID).then_some(value)
+}
+
+/// Validates the entire input before delivering any bytes to an irreversible sink.
+/// Use [`decode`] for a single pass into disposable scratch storage.
+pub fn decode_checked(text: &[u8], push: impl FnMut(u8)) -> Result<(), Malformed> {
+    decode(text.iter().copied(), |_| {})?;
+    decode(text.iter().copied(), push)
 }
 
 #[cfg(test)]
@@ -114,6 +128,17 @@ mod tests {
         let mut bytes = Vec::new();
         decode(text.iter().copied(), |byte| bytes.push(byte)).ok()?;
         Some(bytes)
+    }
+
+    #[test]
+    fn checked_sink_sees_only_complete_input() {
+        let mut output = Vec::new();
+        for text in [b"Zm9vZh==".as_slice(), b"Zm9vZg=", b"Zm9vZg=a"] {
+            assert_eq!(decode_checked(text, |b| output.push(b)), Err(Malformed));
+            assert!(output.is_empty());
+        }
+        decode_checked(b"Zm9vZg==", |b| output.push(b)).unwrap();
+        assert_eq!(output, b"foof");
     }
 
     #[test]

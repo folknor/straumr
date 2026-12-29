@@ -95,7 +95,7 @@ fn long_divide(
                 scratch[j] = d;
                 bo = b;
             }
-            let ge = Choice::from((carry | (bo ^ 1)) as u8);
+            let ge = Choice::from_bit((carry | (bo ^ 1)) as u8);
             crate::ct::assign_limbs(&mut r[..m], &scratch[..m], ge);
             on_bit(i, bit, ge);
         }
@@ -516,7 +516,7 @@ impl ConstantTimeGreater for BoxedUint {
             let y = b.get(i).copied().unwrap_or(0);
             borrow = sbb(x, y, borrow).1;
         }
-        Choice::from(borrow as u8)
+        Choice::from_bit(borrow as u8)
     }
 }
 
@@ -654,7 +654,7 @@ mod tests {
                 let (mut shifted, carry) = adc_limbs(&r, &r, 0);
                 shifted[0] |= (x.limbs[i] >> bit) & 1;
                 let (diff, borrow) = sbb_limbs(&shifted, &d, 0);
-                let ge = Choice::from((carry | (borrow ^ 1)) as u8);
+                let ge = Choice::from_bit((carry | (borrow ^ 1)) as u8);
                 r = select_limbs(&diff, &shifted, ge);
                 let (mut q_shifted, _) = adc_limbs(&q, &q, 0);
                 q_shifted[0] |= ge.unwrap_u8() as Limb;
@@ -755,8 +755,8 @@ mod tests {
     fn conditional_select_and_ct_eq() {
         let a = BoxedUint::from_u64(0xAAAA);
         let b = BoxedUint::from_u64(0xBBBB);
-        assert_eq!(BoxedUint::conditional_select(&a, &b, Choice::from(1)), a);
-        assert_eq!(BoxedUint::conditional_select(&a, &b, Choice::from(0)), b);
+        assert_eq!(BoxedUint::conditional_select(&a, &b, Choice::from_bit(1)), a);
+        assert_eq!(BoxedUint::conditional_select(&a, &b, Choice::from_bit(0)), b);
 
         assert!(bool::from(a.ct_eq(&BoxedUint::from_limbs(vec![0xAAAA, 0]))));
         assert!(!bool::from(a.ct_eq(&b)));

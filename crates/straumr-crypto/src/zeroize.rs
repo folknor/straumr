@@ -105,9 +105,7 @@ macro_rules! impl_default_is_zeroes {
     )+};
 }
 
-impl_default_is_zeroes!(
-    u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, bool, char, f32, f64
-);
+straumr_base::for_each_wipe_primitive!(impl_default_is_zeroes);
 
 impl<Z: DefaultIsZeroes> Zeroize for Z {
     #[inline]

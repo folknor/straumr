@@ -731,16 +731,6 @@ Separate a deterministic, reproducible state with `RngCore` from a non-clonable 
 
 `SharedSecret<32>` identifies a width shared by X25519 and the ML-KEM variants. TLS `tls/crypto/kex/tls13.rs` takes `&[u8]` and `&SharedSecret<32>` in both `x_combined` and `p_combined`, with opposite concatenation orders. The DH result has already lost its group there. Tag the outputs by agreement mechanism and parameter set, preserve the tag through the hybrid combiner, and expose bytes at the actual concatenation or KDF boundary. Leave group-specific ordering in TLS. The current calls use the intended order.
 
-## ALG-081 - Choice::from means one thing in a debug build and another in a release build
-
-*Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*
-
-`ct/mod.rs::Choice::from(u8)` documents nonzero semantics but debug builds assert a bit first. Its all-byte test exercises the private normalization helper. Give the two contracts separate names and types, with an infallible public normalization for arbitrary bytes and a bit-only constructor for internal invariants. Check all 256 values through the public conversion in both build profiles.
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-`ct/mod.rs` uses `Choice::from(u8)` for a bit with a debug assertion and for nonzero normalization in release. `ct/barrier.rs::mask_from_bit` takes the low bit, which is intentional for callers such as `mlkem/poly.rs`. `const_mask_from_bit` expects an already clean bit. Give low-bit extraction and nonzero testing separate named constructors. Carry a normalized choice into mask expansion, with a distinct full-width mask for repeated limb selection. Keep the const path explicit. A public conversion whose domain depends on build mode is especially hard to explain. The normalization test itself distinguishes the build modes.
-
 ## ALG-082 - Output of secrets is a method on a wiping guard and not a place to write to
 
 *Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
@@ -752,27 +742,3 @@ Separate a deterministic, reproducible state with `RngCore` from a non-clonable 
 *Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
 
 Separate constant-time machinery from the decisions to release results.** Keep masks, comparisons and selection together. Put block padding semantics alongside CBC, using the same constant-time operations. Keep `last_nonzero` generic but return named byte and offset fields. Its TLS consumer in `tls/crypto/aead.rs` assigns the protocol meaning.
-
-## ALG-084 - Base64 has its alphabet twice, and gives output before its last check
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Base64 encodes the alphabet twice.** B/base64.rs owns both the literal alphabet and an independent range/offset inverse in `sextet`. They agree under the existing differential tests, including all bytes in one position. Derive the inverse at compile time from the alphabet and retain the external oracle. The existing `base64-owner` rule detects a second alphabet elsewhere, not an independent inverse here. Also make tentative output explicit at the API boundary. `decode` calls the sink before final padding and spare-bit checks. Current users such as server web/headers.rs discard the temporary on failure. Use a transactional buffer or a validated input type for callers that commit output and test a malformed final group after a valid prefix.
-
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-base/src/base64.rs ALPHABET and sextet independently specify the same 64 symbols. They agree. Generate a const inverse table from the forward alphabet, rejecting duplicate entries and reserving padding. Preserve the independent reference comparisons and malformed-tail checks. PEM whitespace handling, the WebSocket nonce length and the strict decoder are separate responsibilities. The push callback can see a prefix before the final check. Offer a checked value for callers that need to validate before exposing output, keeping the streaming path for private scratch buffers.
-
-## ALG-085 - Two crates list the primitive types that can be wiped
-
-*Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*
-
-`straumr-base/src/wipe.rs::plain!` and `zeroize.rs::impl_default_is_zeroes!` enumerate the same 16 primitive types. Base owns the sealed safety claim and cannot depend on crypto. Crypto also supports downstream implementations with a different default path. The lists agree. A crypto addition without base support fails to compile at `wipe::slice`, while a base addition can be missed by crypto. Keep the sealed trait in base. Use a base-owned macro to enumerate the types for both implementations or compare the two sets in a build check. Retain the independent primitive default tests. The architecture-specific fill and portable volatile implementation have a genuine platform reason to coexist and base tests exercise the fallback explicitly.
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-`straumr-base/src/wipe.rs::plain!` and `zeroize.rs::impl_default_is_zeroes!` enumerate exactly the same primitives for bulk slice wiping. Adding only to crypto would fail the base trait bound. Adding only to base would leave crypto without the implementation. Let base own one sealed primitive inventory and generate the crypto implementations from it, or move the primitive trait implementation beside the inventory. Keep `Choice` and `bignum/uint.rs::Uint` as local extensions. The open `Zeroize` hook, the internal default-value promise and permission to overwrite initialized storage as bytes have different contracts. Keep unsafe stores behind the sealed base boundary.
-
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-base/src/wipe.rs plain! and crypto/src/zeroize.rs impl_default_is_zeroes! enumerate exactly the same primitives. The call to wipe::slice catches a crypto addition without base support. Adding a base primitive alone need not extend crypto. Let base supply one primitive list to both implementations and generate the primitive coverage from it. Keep the sealed representation guarantee in base, separate from downstream Zeroize implementations and their destructor semantics. The test every_primitive_becomes_its_default currently samples seven types. Preserve the separate range, spare-capacity and fallback tests.

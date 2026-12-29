@@ -36,7 +36,7 @@ macro_rules! impl_ct_eq_uint {
                 // yields 1 for "different" and 0 for "equal".
                 let differ = (x | x.wrapping_neg()) >> (<$t>::BITS - 1);
                 // Flip to the "equal" sense; `Choice::from` applies the barrier.
-                Choice::from(((differ as u8) ^ 1) & 1)
+                Choice::from_low_bit((differ as u8) ^ 1)
             }
         }
     )+};

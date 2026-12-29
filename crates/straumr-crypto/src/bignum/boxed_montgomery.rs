@@ -58,7 +58,7 @@ fn add_mod_limbs(n: &[Limb], a: &[Limb], b: &[Limb]) -> Limbs {
     let (sum, carry) = adc_limbs(a, b, 0);
     let (diff, borrow) = sbb_limbs(&sum, n, 0);
     let subtract = carry | (borrow ^ 1);
-    select_limbs(&diff, &sum, Choice::from(subtract as u8))
+    select_limbs(&diff, &sum, Choice::from_bit(subtract as u8))
 }
 
 /// `out ← (a + b) mod n` for equal-length `a, b < n`, where `a` is consumed as
@@ -78,7 +78,7 @@ fn add_mod_in_place(n: &[Limb], a: &mut [Limb], b: &[Limb], out: &mut [Limb]) {
     }
     // Keep the difference when the add carried or the sum is >= n; else
     // take the sum back. One opaque mask for the whole select.
-    let subtract = Choice::from((c | (bo ^ 1)) as u8);
+    let subtract = Choice::from_bit((c | (bo ^ 1)) as u8);
     crate::ct::assign_limbs(&mut out[..n.len()], &a[..n.len()], !subtract);
 }
 
@@ -86,7 +86,7 @@ fn add_mod_in_place(n: &[Limb], a: &mut [Limb], b: &[Limb], out: &mut [Limb]) {
 pub(super) fn sub_mod_limbs(n: &[Limb], a: &[Limb], b: &[Limb]) -> Limbs {
     let (diff, borrow) = sbb_limbs(a, b, 0);
     let (wrapped, _) = adc_limbs(&diff, n, 0);
-    select_limbs(&wrapped, &diff, Choice::from(borrow as u8))
+    select_limbs(&wrapped, &diff, Choice::from_bit(borrow as u8))
 }
 
 /// Runtime-width Montgomery parameters for an odd modulus.
@@ -299,7 +299,7 @@ impl BoxedMontModulus {
             bo = b;
         }
         // Subtract when the shift overflowed or the shifted value is >= n.
-        let ge = Choice::from((carry | (bo ^ 1)) as u8);
+        let ge = Choice::from_bit((carry | (bo ^ 1)) as u8);
         crate::ct::assign_limbs(&mut x[..self.limbs], &tmp[..self.limbs], ge);
     }
 

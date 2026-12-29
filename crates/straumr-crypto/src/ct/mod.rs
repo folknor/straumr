@@ -100,14 +100,30 @@ impl DefaultIsZeroes for Choice {}
 
 impl Choice {
     #[inline]
-    fn normalize_byte(value: u8) -> Self {
+    pub(crate) fn from_bit(value: u8) -> Self {
+        debug_assert!(value <= 1, "Choice must be 0 or 1");
+        Self::from(value)
+    }
+
+    #[inline]
+    pub(crate) fn from_low_bit(value: u8) -> Self {
+        Self::from_bit(value & 1)
+    }
+}
+
+impl From<u8> for Choice {
+    /// Converts any byte using nonzero semantics, including even nonzero masks.
+    #[inline]
+    fn from(value: u8) -> Self {
         // Branchless byte-nonzero: `(x | -x) >> 7` is 1 for any nonzero `x`
         // and 0 for `x == 0`, with no data-dependent branch on `value`. The
         // barrier keeps LLVM from folding the bit back into whatever
         // comparison produced it and lowering the consumer to a branch.
         Choice(barrier::opaque(u64::from(((value | value.wrapping_neg()) >> 7) & 1)) as u8)
     }
+}
 
+impl Choice {
     /// Raw bit for branchless masks and bit packing only.
     #[inline]
     pub(crate) fn unwrap_u8(self) -> u8 {
@@ -126,25 +142,6 @@ impl Choice {
     #[inline(always)]
     pub fn declassify(self) -> bool {
         declassify(self.0) != 0
-    }
-}
-
-impl From<u8> for Choice {
-    /// Wraps a byte as a [`Choice`] using `!= 0` semantics.
-    ///
-    /// Debug builds assert the input is already `0` or `1`. In every build the
-    /// normalization is **branchless and constant time**: any nonzero byte maps
-    /// to `Choice(1)` and only `0` maps to `Choice(0)`. This avoids the old
-    /// `value & 1` foot-gun where a full `0xFF`/`0xFE` mask byte (the natural
-    /// output of constant-time mask computations) would be silently truncated
-    /// to its low bit - turning a `0xFE` "true" mask into `Choice(0)`.
-    /// (Internal callers should still keep the bit clean; the normalization is
-    /// a safety net, not a license to pass arbitrary bytes.)
-    #[inline]
-    fn from(value: u8) -> Self {
-        // Both valid bits must take the same path even in debug builds.
-        debug_assert!(value <= 1, "Choice must be 0 or 1");
-        Self::normalize_byte(value)
     }
 }
 
@@ -270,8 +267,9 @@ mod tests {
     #[test]
     fn choice_from_nonzero_normalization() {
         for v in 0..=u8::MAX {
+            assert_eq!(Choice::from_low_bit(v).unwrap_u8(), v & 1);
             assert_eq!(
-                Choice::normalize_byte(v).unwrap_u8(),
+                Choice::from(v).unwrap_u8(),
                 u8::from(v != 0),
                 "byte {v:#04x}"
             );

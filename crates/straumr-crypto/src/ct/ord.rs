@@ -57,7 +57,7 @@ macro_rules! impl_ct_ord_uint {
                     pow <<= 1;
                 }
                 // `Choice::from` applies the barrier.
-                Choice::from((bit & 1) as u8)
+                Choice::from_low_bit(bit as u8)
             }
         }
 

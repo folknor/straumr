@@ -192,7 +192,7 @@ fn sub_mod<const L: usize>(a: &Uint<L>, b: &Uint<L>, m: &Uint<L>) -> Uint<L> {
 /// Constant-time `a < b` as a [`Choice`] (one borrow chain).
 #[inline]
 fn ct_lt<const L: usize>(a: &Uint<L>, b: &Uint<L>) -> Choice {
-    Choice::from(a.sbb(b, 0).1 as u8)
+    Choice::from_bit(a.sbb(b, 0).1 as u8)
 }
 
 /// `v` as a `Uint`, for the tests that compare with the heap arithmetic. Its allocation may

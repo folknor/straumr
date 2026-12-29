@@ -58,7 +58,7 @@ fn digit(scalar: &Fe, pos: usize) -> usize {
 
 impl Engine<P384Params, 6> {
     fn gather(&self, row: &[Affine; 32], d: usize) -> Affine {
-        let negative = Choice::from(((d >> 5) ^ 1) as u8);
+        let negative = Choice::from_bit(((d >> 5) ^ 1) as u8);
         let index = (d ^ crate::ct::limb_mask(negative) as usize) & 31;
         let mut x = Zeroizing::new([0u64; 6]);
         let mut y = Zeroizing::new([0u64; 6]);

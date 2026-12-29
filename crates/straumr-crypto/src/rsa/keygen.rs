@@ -199,7 +199,7 @@ fn window_start(rng: &mut impl RngCore, bits: usize) -> Result<Zeroizing<Vec<u64
 fn offset(start: &[u64], delta: u64, bits: usize) -> Option<BoxedUint> {
     let (candidate, carry) = BoxedUint::from_slice(start).add_limb(delta);
     let beyond = candidate.shr_bits(bits);
-    let fits = Choice::from(u8::from(carry == 0)) & beyond.ct_is_zero();
+    let fits = Choice::from_bit(u8::from(carry == 0)) & beyond.ct_is_zero();
     fits.declassify().then_some(candidate)
 }
 

@@ -123,7 +123,7 @@ fn split_pow2(x: &BoxedUint) -> (BoxedUint, u32) {
     let mut k = 0;
     while (1usize << k) < width {
         let shifted = d.shr_bits(1 << k);
-        d = BoxedUint::conditional_select(&shifted, &d, Choice::from(((s >> k) & 1) as u8));
+        d = BoxedUint::conditional_select(&shifted, &d, Choice::from_bit(((s >> k) & 1) as u8));
         k += 1;
     }
     (d, s)

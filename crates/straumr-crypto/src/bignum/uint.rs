@@ -135,7 +135,7 @@ impl<const LIMBS: usize> Uint<LIMBS> {
     #[inline]
     pub(crate) fn reduce_once(&self, modulus: &Self) -> Self {
         let (difference, borrow) = self.sbb(modulus, 0);
-        Self::conditional_select(&difference, self, Choice::from((borrow ^ 1) as u8))
+        Self::conditional_select(&difference, self, Choice::from_bit((borrow ^ 1) as u8))
     }
 }
 
@@ -324,7 +324,7 @@ impl<const LIMBS: usize> Uint<LIMBS> {
     /// Returns a [`Choice`] that is true iff this value is odd.
     #[inline]
     pub(crate) fn is_odd(&self) -> Choice {
-        Choice::from((self.limbs[0] & 1) as u8)
+        Choice::from_bit((self.limbs[0] & 1) as u8)
     }
 
     /// Returns the bit length (position of the most significant set bit plus
@@ -406,7 +406,7 @@ impl<const LIMBS: usize> Uint<LIMBS> {
                 shifted.limbs[0] |= (self.limbs[i] >> bit) & 1;
                 // Subtract modulus when shifted overflowed or shifted >= modulus.
                 let (diff, borrow) = shifted.sbb(modulus, 0);
-                let ge = Choice::from((carry | (borrow ^ 1)) as u8);
+                let ge = Choice::from_bit((carry | (borrow ^ 1)) as u8);
                 r = Self::conditional_select(&diff, &shifted, ge);
             }
         }
@@ -438,7 +438,7 @@ impl<const LIMBS: usize> Uint<LIMBS> {
                 shifted.limbs[0] |= (self.limbs[i] >> bit) & 1;
                 let (mut q_shifted, _) = q.adc(&q, 0); // q <<= 1
                 let (diff, borrow) = shifted.sbb(divisor, 0);
-                let ge = Choice::from((carry | (borrow ^ 1)) as u8);
+                let ge = Choice::from_bit((carry | (borrow ^ 1)) as u8);
                 r = Self::conditional_select(&diff, &shifted, ge);
                 q_shifted.limbs[0] |= ge.unwrap_u8() as u64; // quotient bit
                 q = q_shifted;
@@ -467,7 +467,7 @@ impl<const LIMBS: usize> ConstantTimeGreater for Uint<LIMBS> {
     fn ct_gt(&self, other: &Self) -> Choice {
         // self > other iff (other - self) borrows.
         let (_, borrow) = other.sbb(self, 0);
-        Choice::from(borrow as u8)
+        Choice::from_bit(borrow as u8)
     }
 }
 
@@ -599,8 +599,8 @@ mod tests {
     fn conditional_select_picks_correctly() {
         let a = from_u128(0xaaaa_aaaa_aaaa_aaaa);
         let b = from_u128(0x5555_5555_5555_5555);
-        assert_eq!(U128::conditional_select(&a, &b, Choice::from(1)), a);
-        assert_eq!(U128::conditional_select(&a, &b, Choice::from(0)), b);
+        assert_eq!(U128::conditional_select(&a, &b, Choice::from_bit(1)), a);
+        assert_eq!(U128::conditional_select(&a, &b, Choice::from_bit(0)), b);
     }
 
     #[test]
