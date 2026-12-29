@@ -12,7 +12,7 @@ use crate::{
     status::ResponseKind,
 };
 #[cfg(feature = "client")]
-use crate::{HandOff, grammar::is_reason, status::response_kind};
+use crate::{grammar::is_reason, status::response_kind};
 
 pub(crate) fn parse_version(v: &[u8]) -> Result<Version, PeerError> {
     match v {
@@ -33,21 +33,55 @@ pub(crate) fn parse_version(v: &[u8]) -> Result<Version, PeerError> {
 #[derive(Default)]
 struct FieldFacts {
     content_length: Option<u64>,
-    te_seen: bool,
-    te_chunked: usize,
-    te_last_chunked: bool,
-    te_other: bool,
+    transfer: Transfer,
     close: bool,
     proxy_close: bool,
     keep_alive: bool,
     upgrade_token: bool,
     /// An `Upgrade` element other than `h2c`.
     upgrade_offer: bool,
-    expect_continue: bool,
-    /// An `Expect` element other than `100-continue`.
-    expect_other: bool,
-    hosts: usize,
-    host: Option<Span>,
+    expectations: Expectations,
+    host: HostField,
+}
+
+#[derive(Default)]
+struct Expectations {
+    continue_requested: bool,
+    other: bool,
+}
+
+#[derive(Default)]
+enum HostField {
+    #[default]
+    Absent,
+    One(Span),
+    Duplicate,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Transfer {
+    #[default]
+    Absent,
+    Empty,
+    Other,
+    Chunked,
+    OtherThenChunked,
+    NonFinalChunked,
+    RepeatedChunked,
+}
+
+impl Transfer {
+    fn observe(self, chunked: bool) -> Self {
+        use Transfer::*;
+        match (self, chunked) {
+            (RepeatedChunked, _) => RepeatedChunked,
+            (Absent | Empty, true) => Chunked,
+            (Other, true) => OtherThenChunked,
+            (Absent | Empty | Other, false) => Other,
+            (Chunked | OtherThenChunked | NonFinalChunked, true) => RepeatedChunked,
+            (Chunked | OtherThenChunked | NonFinalChunked, false) => NonFinalChunked,
+        }
+    }
 }
 
 impl FieldFacts {
@@ -67,21 +101,40 @@ impl FieldFacts {
 }
 
 #[derive(Clone, Copy)]
-struct FieldScanPolicy {
-    /// Total allowance across all Transfer-Encoding fields in this head.
-    max_empty_transfer_codings: usize,
-    ignore_framing: bool,
-    /// Accept legacy connection options only on the proxy hop.
-    proxy_connection: bool,
+enum Message {
+    Request,
+    #[cfg(feature = "client")]
+    Response {
+        kind: ResponseKind,
+        proxy: bool,
+    },
 }
 
-fn scan_fields(
-    head: &[u8],
-    fields: &[Field],
-    policy: FieldScanPolicy,
-) -> Result<FieldFacts, PeerError> {
+impl Message {
+    fn response(self) -> Option<ResponseKind> {
+        match self {
+            Self::Request => None,
+            #[cfg(feature = "client")]
+            Self::Response { kind, .. } => Some(kind),
+        }
+    }
+    fn proxy(self) -> bool {
+        match self {
+            Self::Request => false,
+            #[cfg(feature = "client")]
+            Self::Response { proxy, .. } => proxy,
+        }
+    }
+}
+
+fn scan_fields(head: &[u8], fields: &[Field], message: Message) -> Result<FieldFacts, PeerError> {
     let mut facts = FieldFacts::default();
-    let mut empty_codings = policy.max_empty_transfer_codings;
+    let mut empty_codings = match message {
+        Message::Request => 0,
+        #[cfg(feature = "client")]
+        Message::Response { .. } => crate::tuning::EMPTY_CODINGS,
+    };
+    let tunnel = message.response() == Some(ResponseKind::HandOff(crate::HandOff::Tunnel));
     // The lengths of the seven names below: most fields are ruled out before
     // any compare.
     const LENGTHS: u32 =
@@ -92,25 +145,23 @@ fn scan_fields(
             continue;
         }
         let value = field.value.get(head);
-        if !policy.ignore_framing && name.eq_ignore_ascii_case(b"content-length") {
+        if !tunnel && name.eq_ignore_ascii_case(b"content-length") {
             add_content_length(&mut facts.content_length, value)?;
-        } else if !policy.ignore_framing && name.eq_ignore_ascii_case(b"transfer-encoding") {
-            facts.te_seen = true;
+        } else if !tunnel && name.eq_ignore_ascii_case(b"transfer-encoding") {
+            if facts.transfer == Transfer::Absent {
+                facts.transfer = Transfer::Empty;
+            }
             let mut chunked_params = false;
             let on_grammar = transfer_codings(value, &mut empty_codings, |coding, params| {
-                facts.te_last_chunked = coding.eq_ignore_ascii_case(b"chunked");
-                if facts.te_last_chunked {
-                    facts.te_chunked += 1;
-                    chunked_params |= params;
-                } else {
-                    facts.te_other = true;
-                }
+                let chunked = coding.eq_ignore_ascii_case(b"chunked");
+                facts.transfer = facts.transfer.observe(chunked);
+                chunked_params |= chunked && params;
             });
             if !on_grammar || chunked_params {
                 return Err(PeerError::InvalidTransferEncoding);
             }
         } else if name.eq_ignore_ascii_case(b"connection")
-            || (policy.proxy_connection && name.eq_ignore_ascii_case(b"proxy-connection"))
+            || (message.proxy() && name.eq_ignore_ascii_case(b"proxy-connection"))
         {
             let proxy = name.len() == b"proxy-connection".len();
             for token in list_elements(value) {
@@ -126,15 +177,17 @@ fn scan_fields(
         } else if name.eq_ignore_ascii_case(b"upgrade") {
             facts.upgrade_offer |= list_elements(value).any(is_upgrade_protocol);
         } else if name.eq_ignore_ascii_case(b"host") {
-            facts.hosts += 1;
-            facts.host = Some(field.value);
+            facts.host = match facts.host {
+                HostField::Absent => HostField::One(field.value),
+                _ => HostField::Duplicate,
+            };
         } else if name.eq_ignore_ascii_case(b"expect") {
             // RFC 9110 section 10.1.1: the expectation is case-insensitive.
             for e in list_elements(value) {
                 if crate::fields::is_continue(e) {
-                    facts.expect_continue = true;
+                    facts.expectations.continue_requested = true;
                 } else {
-                    facts.expect_other = true;
+                    facts.expectations.other = true;
                 }
             }
         }
@@ -148,9 +201,10 @@ fn body_framing(
     facts: &FieldFacts,
     version: Version,
     limits: &Limits,
-    response: Option<ResponseKind>,
+    message: Message,
 ) -> Result<BodyFraming, PeerError> {
-    if facts.te_seen {
+    let response = message.response();
+    if facts.transfer != Transfer::Absent {
         if version == Version::Http10 {
             return Err(PeerError::TransferEncodingInHttp10);
         }
@@ -159,7 +213,9 @@ fn body_framing(
         }
         // Even metadata on HEAD and 304 must describe a possible coding
         // sequence. RFC 9112 section 6.1 forbids applying chunked twice.
-        if facts.te_chunked > 1 || response.is_some_and(|kind| !kind.allows_framing_fields()) {
+        if facts.transfer == Transfer::RepeatedChunked
+            || response.is_some_and(|kind| !kind.allows_framing_fields())
+        {
             return Err(PeerError::InvalidTransferEncoding);
         }
     }
@@ -168,14 +224,11 @@ fn body_framing(
     if response.is_some_and(|kind| kind != ResponseKind::Body) {
         return Ok(BodyFraming::None);
     }
-    if facts.te_seen {
-        if !facts.te_last_chunked {
-            return Err(PeerError::InvalidTransferEncoding);
-        }
-        if facts.te_other {
-            return Err(PeerError::UnsupportedTransferEncoding);
-        }
-        return Ok(BodyFraming::Chunked);
+    match facts.transfer {
+        Transfer::Absent => {}
+        Transfer::Chunked => return Ok(BodyFraming::Chunked),
+        Transfer::OtherThenChunked => return Err(PeerError::UnsupportedTransferEncoding),
+        _ => return Err(PeerError::InvalidTransferEncoding),
     }
     match facts.content_length {
         Some(n) if n > limits.max_body().0 => Err(limits.max_body().exceeded()),
@@ -321,31 +374,21 @@ pub(crate) fn interpret_request(
     let target = check_target(method, target_span.get(line))?;
     let (authority, origin) = target.spans(target_span);
 
-    let facts = scan_fields(
-        head,
-        fields,
-        FieldScanPolicy {
-            max_empty_transfer_codings: 0,
-            ignore_framing: false,
-            proxy_connection: false,
-        },
-    )?;
+    let facts = scan_fields(head, fields, Message::Request)?;
     // RFC 9110 section 9.3.6. Decide at the head, before applying body
     // limits or asking the sender to continue. A zero length is harmless.
-    if method == Kind::Connect && (facts.te_seen || facts.content_length.unwrap_or(0) != 0) {
+    if method == Kind::Connect
+        && (facts.transfer != Transfer::Absent || facts.content_length.unwrap_or(0) != 0)
+    {
         return Err(PeerError::ConnectBody);
     }
-    let framing = body_framing(&facts, version, limits, None)?;
-    if facts.hosts > 1 {
-        return Err(PeerError::InvalidHost);
-    }
-    if let Some(host) = facts.host {
-        if !is_host_value(host.get(head)) {
-            return Err(PeerError::InvalidHost);
-        }
-    } else if version == Version::Http11 {
-        return Err(PeerError::MissingHost);
-    }
+    let framing = body_framing(&facts, version, limits, Message::Request)?;
+    let host = match facts.host {
+        HostField::One(span) if is_host_value(span.get(head)) => Some(span),
+        HostField::Duplicate | HostField::One(_) => return Err(PeerError::InvalidHost),
+        HostField::Absent if version == Version::Http11 => return Err(PeerError::MissingHost),
+        HostField::Absent => None,
+    };
     Ok(RequestInfo {
         method,
         start_line: whole.end,
@@ -362,13 +405,13 @@ pub(crate) fn interpret_request(
         upgrade: version == Version::Http11 && facts.upgrade_token && facts.upgrade_offer,
         // Reported for any version, so the caller can answer 417 (RFC 9110
         // section 10.1.1 MAY); it never changes framing.
-        unknown_expectation: facts.expect_other,
+        unknown_expectation: facts.expectations.other,
         // RFC 9110 section 10.1.1: ignored in HTTP/1.0, and meaningless
         // without a body to wait for.
         expect_continue: version == Version::Http11
-            && facts.expect_continue
+            && facts.expectations.continue_requested
             && framing != BodyFraming::None,
-        host: facts.host,
+        host,
         authority,
         origin,
     })
@@ -425,22 +468,18 @@ pub(crate) fn interpret_response(
     let kind = response_kind(method, status);
     // RFC 9110 section 9.3.6 ignores both framing fields on a successful CONNECT.
     // RFC 9110 section 5.6.1.2 permits a bounded number of empty list elements.
-    let facts = scan_fields(
-        head,
-        fields,
-        FieldScanPolicy {
-            max_empty_transfer_codings: crate::tuning::EMPTY_CODINGS,
-            ignore_framing: kind == ResponseKind::HandOff(HandOff::Tunnel),
-            proxy_connection,
-        },
-    )?;
+    let message = Message::Response {
+        kind,
+        proxy: proxy_connection,
+    };
+    let facts = scan_fields(head, fields, message)?;
     // A length on a 1xx, a 101 included, is a server's mistake (RFC 9110
     // section 8.6) and stays without effect. RFC 9112 section 6.3 ends a
     // 1xx at its blank line whatever its fields say, so readers that follow
     // it agree on where the next byte belongs. Refusing the length would
     // fail WebSocket openings to servers that send `Content-Length: 0` with
     // a 101. HTTP/2 does refuse it: there it is a malformed message.
-    let framing = body_framing(&facts, version, limits, Some(kind))?;
+    let framing = body_framing(&facts, version, limits, message)?;
     let persistence = match kind {
         ResponseKind::HandOff(kind) => Persistence::HandOff(kind),
         _ => facts.persistence(version, framing),

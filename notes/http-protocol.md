@@ -140,18 +140,6 @@ Move the reusable vectors into an opaque storage object. Let copying seal it wit
 
 `parse_version` maps every nonzero HTTP/1 minor to Http11. `straumr-ws/src/client/verify.rs::verify_http` needs `head::is_http11` on raw bytes. Preserve the exact wire minor beside a projection to HTTP/1.0 or HTTP/1.1 behaviour. Similarly, `ServerConn::fail` substitutes GET and HTTP/1.0 when recovery fails. A partial start-line result should distinguish unknown from observed and centralize the fallback for error replies.
 
-## MSG-021 - The state of the transfer codings is a set of flags
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`parse/interpret.rs::FieldFacts` combines `te_seen`, a count, last-chunked and other-coding flags. Use a transfer coding accumulator with states absent, present without chunked, final chunked (with or without predecessors), chunked followed by another coding, and repeated chunked. Keep syntax and empty-member accounting separate. Decide admissibility at section end so the present error precedence, metadata exceptions and tunnel behaviour survive. Replace `Option<ResponseKind>` plus the independent scan policy booleans with a request or response interpretation context. Derive the empty-coding budget, tunnel exception and proxy rules from that context.
-
-## MSG-022 - Host and Expect are kept in fields that can hold too little or too much
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-For Host use absent or one span and a recorded duplicate failure if precedence requires postponement. For Expect preserve **both** known and other members. `tests` and the example on `RequestHead::has_unknown_expectation` allow them together. An expectation summary should distinguish what was seen from whether the version and framing make a wait meaningful. The outgoing `Continue::{Absent,Header,Wait}` is already a useful separate decision.
-
 # Writing and state of HTTP/1.1
 
 ## MSG-025 - Two writers of CONNECT each decide what is allowed
