@@ -432,7 +432,7 @@ impl ServerConn {
     /// let spare = conn.read_buf();
     /// let msg = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
     /// spare[..msg.len()].copy_from_slice(msg);
-    /// conn.commit(msg.len());
+    /// conn.commit(msg.len()).unwrap();
     /// assert!(matches!(conn.poll(), Ok(straumr_http_core::ServerEvent::Request(_))));
     /// ```
     pub fn read_buf(&mut self) -> &mut [u8] {
@@ -440,20 +440,18 @@ impl ServerConn {
     }
 
     /// Records that `n` bytes were written into [`read_buf`](Self::read_buf).
-    /// An `n` larger than the slice `read_buf` returned is clamped to its
-    /// length: committing bytes that were not written would hand stale
-    /// buffer contents to the parser.
+    /// Excess counts are rejected without changing buffered input.
     ///
     /// # Examples
     ///
     /// ```
     /// let mut conn = straumr_http_core::ServerConn::new();
     /// conn.read_buf()[0] = b'G';
-    /// conn.commit(1);
+    /// conn.commit(1).unwrap();
     /// assert!(matches!(conn.poll(), Ok(straumr_http_core::ServerEvent::NeedInput)));
     /// ```
-    pub fn commit(&mut self, n: usize) {
-        self.buf.commit(n);
+    pub fn commit(&mut self, n: usize) -> Result<(), straumr_base::BadCount> {
+        self.buf.commit(n)
     }
 
     /// Records that the peer closed its sending side. A connection idle

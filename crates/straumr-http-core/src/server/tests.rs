@@ -220,7 +220,7 @@ fn serve(conn: &mut ServerConn, mut wire: &[u8], eager: bool) -> (usize, usize) 
             assert!(!waiting || !spare.is_empty(), "no room for input");
             let n = spare.len().min(wire.len());
             spare[..n].copy_from_slice(&wire[..n]);
-            conn.commit(n);
+            conn.commit(n).unwrap();
             wire = &wire[n..];
         }
     }

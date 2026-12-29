@@ -364,11 +364,13 @@ impl Driver {
             )));
         }
         let read = self.io.read(stream, deadline, &mut buf[..n]);
-        let n = self.io.settle(read).map_err(Failed::wire)?;
+        let n = straumr_base::Transfer::Read
+            .count(n, self.io.settle(read))
+            .map_err(Failed::wire)?;
         if n == 0 {
             conn.feed_eof();
         } else {
-            conn.commit(n);
+            conn.commit(n).map_err(|e| Failed::wire(e.into()))?;
         }
         Ok(())
     }

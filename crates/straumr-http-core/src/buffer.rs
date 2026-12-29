@@ -281,16 +281,16 @@ impl Buffer {
     }
 
     /// Records that `n` bytes were written into [`spare`](Self::spare),
-    /// clamped to its length.
+    /// rejecting counts beyond its length.
     #[inline]
-    pub(crate) fn commit(&mut self, n: usize) {
-        // Clamped before the addition: `n` is the caller's and can be anything.
-        let n = n.min(self.data.len() - self.filled);
+    pub(crate) fn commit(&mut self, n: usize) -> Result<(), straumr_base::BadCount> {
+        straumr_base::Transfer::Read.check(self.data.len() - self.filled, n)?;
         self.filled += n;
         // A read that brought nothing leaves the parser waiting.
         if n > 0 {
             self.await_nothing();
         }
+        Ok(())
     }
 
     /// Copies as much of `bytes` as fits; returns how many were taken.
@@ -303,7 +303,7 @@ impl Buffer {
             }
             let n = spare.len().min(bytes.len());
             spare[..n].copy_from_slice(&bytes[..n]);
-            self.commit(n);
+            self.commit(n).unwrap();
             taken += n;
             bytes = &bytes[n..];
         }
@@ -371,17 +371,18 @@ mod tests {
     }
 
     #[test]
-    fn test_commit_clamps_any_count_to_the_spare_space() {
+    fn test_commit_rejects_excess_without_changing_input() {
         let mut b = Buffer::new(8192);
         assert_eq!(b.feed(b"G"), 1);
         assert_eq!(b.spare().len(), 4095);
-        b.commit(usize::MAX);
-        assert_eq!(b.unread().len(), 4096);
-        b.commit(usize::MAX);
+        assert!(b.commit(usize::MAX).is_err());
+        assert_eq!(b.unread(), b"G");
+        b.commit(4095).unwrap();
+        assert!(b.commit(usize::MAX).is_err());
         assert_eq!(b.unread().len(), 4096);
         // Without an allocation there is nothing to commit into.
         let mut b = Buffer::new(8192);
-        b.commit(usize::MAX);
+        assert!(b.commit(usize::MAX).is_err());
         assert!(b.unread().is_empty());
     }
 
@@ -406,17 +407,17 @@ mod tests {
         b.await_input();
         assert_eq!(b.spare().len(), 1000);
         assert_eq!(b.spare().len(), 1000);
-        b.commit(1000);
+        b.commit(1000).unwrap();
         b.consume(10);
         assert!(b.spare().is_empty());
 
         // An empty read keeps the permit; input uses it up.
         let mut b = full();
         b.await_input();
-        b.commit(0);
+        b.commit(0).unwrap();
         assert_eq!(b.spare().len(), 1000);
         b.await_input();
-        b.commit(1000);
+        b.commit(1000).unwrap();
         b.consume(10);
         assert!(b.spare().is_empty());
 
@@ -439,7 +440,7 @@ mod tests {
         b.consume(996);
         assert_eq!(b.spare().len(), 3996);
         assert_eq!(b.compacted, 100);
-        b.commit(3996);
+        b.commit(3996).unwrap();
         b.consume(3990);
         assert_eq!(b.spare().len(), 3990);
         assert_eq!(b.compacted, 106);
@@ -462,7 +463,7 @@ mod tests {
                 let window = b.spare().len();
                 assert_eq!(b.spare().len(), window);
                 windows.push(window);
-                b.commit(window);
+                b.commit(window).unwrap();
                 b.consume(window);
             }
             let large = windows.iter().filter(|n| **n >= BODY_WINDOW).count();
@@ -483,14 +484,14 @@ mod tests {
         for _ in 0..1000 {
             b.await_body();
             assert!(b.spare().len() > 1900);
-            b.commit(1000);
+            b.commit(1000).unwrap();
             b.consume(1000);
         }
         assert_eq!(b.storage_capacity(), 4096);
         // The end of a chunk line that is cut off goes along.
         b.await_body();
         b.spare()[..2].copy_from_slice(b"1f");
-        b.commit(2);
+        b.commit(2).unwrap();
         for _ in 0..2 {
             b.await_body();
             assert!(!b.spare().is_empty());

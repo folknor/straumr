@@ -76,10 +76,6 @@ tls/src/x509/time.rs Time::from_calendar, calendar, encode and Display and http-
 
 ## WAIT-023 - A count beyond the buffer is trusted, clamped or refused, by crate
 
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`buffer.rs::commit` takes the minimum of the reported count and available space. Both connections document this and the unit test fixes the behavior. Drivers get no signal when the count is inconsistent. Return a local usage error without advancing on an excessive count, or issue a borrowed writable region with a consuming checked commit. Require handling the result and test that the prior buffered input survives a rejected count. Retain the bound in all cases.
-
 *Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
 
 **Byte count contracts differ after upgrade.** Dial's `checked_count` rejects impossible counts with InvalidData on both adapters. Shared opening send and receive also check bounds. Generic blocking `take_in` passes the reported count to `commit`, which clamps to the remaining allocation, potentially larger than the limited slice offered. Both generic pumps pass write counts to `Driver::wrote`, where queue advancement silently clamps them. This concerns a misbehaving stream implementation. Centralize checked progress at the offered slice boundary, including `both_ways`, before updating counters or buffers. Extend `tests/dial_goodbye.rs::a_dialled_stream_rejects_impossible_byte_counts` to generic adapters and a limited read.

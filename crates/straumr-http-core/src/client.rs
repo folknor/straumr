@@ -714,19 +714,17 @@ impl ClientConn {
     }
 
     /// Records that `n` bytes were written into [`read_buf`](Self::read_buf).
-    /// An `n` larger than the slice `read_buf` returned is clamped to its
-    /// length: committing bytes that were not written would hand stale
-    /// buffer contents to the parser.
+    /// Excess counts are rejected without changing buffered input.
     ///
     /// # Examples
     ///
     /// ```
     /// let mut conn = straumr_http_core::ClientConn::new();
     /// conn.read_buf()[..4].copy_from_slice(b"HTTP");
-    /// conn.commit(4);
+    /// conn.commit(4).unwrap();
     /// ```
-    pub fn commit(&mut self, n: usize) {
-        self.buf.commit(n);
+    pub fn commit(&mut self, n: usize) -> Result<(), straumr_base::BadCount> {
+        self.buf.commit(n)
     }
 
     /// Records that the server closed its sending side: ends a body that

@@ -1489,7 +1489,9 @@ impl Upload {
         match result {
             Ok(0) => self.conn.feed_eof(),
             Ok(n) => {
-                self.conn.commit(n);
+                if let Err(error) = self.conn.commit(n) {
+                    self.lost(Phase::Body, error.into())
+                }
             }
             Err(e) if crate::exchange::phase_timeout(&e) => {
                 drop(self.fail(BodyError::Timeout(limit)));

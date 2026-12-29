@@ -826,11 +826,13 @@ async fn receive(
     if dest.is_empty() {
         return Err(Failed::internal(io::Error::other("parser input full")));
     }
-    let n = w.read(dest, d).await.map_err(Failed::wire)?;
+    let n = straumr_base::Transfer::Read
+        .count(dest.len(), w.read(dest, d).await)
+        .map_err(Failed::wire)?;
     if n == 0 {
         c.feed_eof();
     } else {
-        c.commit(n);
+        c.commit(n).map_err(|e| Failed::wire(e.into()))?;
     }
     Ok(())
 }
@@ -953,7 +955,9 @@ impl Upload {
         match w.read_arrived(buf).await {
             None => return Ok(false),
             Some(Ok(0)) => c.feed_eof(),
-            Some(Ok(n)) => c.commit(n),
+            Some(Ok(n)) => c
+                .commit(n)
+                .map_err(|e| self.state.lose_wire(Phase::Body, e.into()))?,
             Some(Err(error)) if error.kind() == io::ErrorKind::Interrupted => return Ok(false),
             Some(Err(error)) => return Err(self.state.lose_wire(Phase::Body, error)),
         }
