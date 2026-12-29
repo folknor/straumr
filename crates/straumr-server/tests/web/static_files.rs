@@ -261,7 +261,7 @@ fn disk_variants_and_traversal() {
     );
     assert_eq!(
         published.response().header_value("etag"),
-        Some(&b"W/\"br-000000000000002a\""[..])
+        Some(&b"\"br-000000000000002a\""[..])
     );
     assert!(published.response().header_value("last-modified").is_none());
 
@@ -297,6 +297,92 @@ fn disk_variants_and_traversal() {
             .status(),
         412
     );
+}
+
+#[cfg(all(feature = "files", any(unix, windows)))]
+#[test]
+fn disk_ranges_resume_only_the_selected_representation() {
+    use files::Directory;
+    let root = straumr_test_support::Scratch::new("disk-resume");
+    std::fs::write(root.path().join("a"), b"original").unwrap();
+    std::fs::write(root.path().join("a.br"), b"brotli").unwrap();
+    let serve = |dir: &Directory, fields: &str| {
+        dir.serve(&head(fields).view(), RawPath::new("a"), text(), NOW)
+    };
+    let tag = |reply: &Reply| {
+        let value = reply.response().header_value("etag").unwrap();
+        assert!(straumr_http_core::EntityTag::strong(value).is_some());
+        std::str::from_utf8(value).unwrap().to_owned()
+    };
+    let local = Directory::open(root.path()).unwrap();
+    let release = Directory::open_release(root.path(), 42).unwrap();
+    for dir in [&local, &release] {
+        let full = serve(dir, "Accept-Encoding: identity\r\n");
+        assert_eq!(
+            full.response().header_value("accept-ranges").unwrap(),
+            b"bytes"
+        );
+        let current = tag(&full);
+        let resume = |validator: &str| {
+            let fields = format!(
+                "Accept-Encoding: identity\r\nRange: bytes=3-\r\nIf-Range: {validator}\r\n"
+            );
+            serve(dir, &fields)
+        };
+        let part = resume(&current);
+        assert_eq!(part.response().status(), 206);
+        assert_eq!(tag(&part), current);
+        assert_eq!(
+            part.response().header_value("content-range").unwrap(),
+            b"bytes 3-7/8"
+        );
+        let mut bytes = Vec::new();
+        block_on(part.into_reader().unwrap().read_to_end(&mut bytes)).unwrap();
+        assert_eq!(bytes, b"ginal");
+        let matched = |validator: &str| {
+            let fields = format!("Accept-Encoding: identity\r\nIf-Match: {validator}\r\n");
+            serve(dir, &fields)
+        };
+        assert_eq!(matched(&current).response().status(), 200);
+        for stale in [format!("W/{current}"), String::from("\"other\"")] {
+            assert_eq!(resume(&stale).response().status(), 200);
+            assert_eq!(matched(&stale).response().status(), 412);
+        }
+    }
+    let br = tag(&serve(&release, "Accept-Encoding: br\r\n"));
+    let other = serve(
+        &release,
+        &format!("Accept-Encoding: identity\r\nRange: bytes=1-\r\nIf-Range: {br}\r\n"),
+    );
+    assert_eq!(other.response().status(), 200);
+    assert_ne!(tag(&other), br);
+}
+
+#[cfg(all(feature = "files", unix))]
+#[test]
+fn replacement_leaves_an_open_range_on_the_bytes_that_were_hashed() {
+    let root = straumr_test_support::Scratch::new("disk-replace");
+    let path = root.path().join("a");
+    let next = root.path().join("next");
+    std::fs::write(&path, b"old bytes").unwrap();
+    std::fs::write(&next, b"new bytes").unwrap();
+    let dir = files::Directory::open(root.path()).unwrap();
+    let serve = |fields: &str| dir.serve(&head(fields).view(), RawPath::new("a"), text(), NOW);
+    let first = serve("");
+    let tag = std::str::from_utf8(first.response().header_value("etag").unwrap()).unwrap();
+    let fields = format!("Range: bytes=1-\r\nIf-Range: {tag}\r\n");
+    let pending = serve(&fields);
+    assert_eq!(pending.response().status(), 206);
+    std::fs::rename(next, path).unwrap();
+    for (reply, status, expected) in [
+        (pending, 206, &b"ld bytes"[..]),
+        (serve(&fields), 200, &b"new bytes"[..]),
+    ] {
+        assert_eq!(reply.response().status(), status);
+        let mut bytes = Vec::new();
+        block_on(reply.into_reader().unwrap().read_to_end(&mut bytes)).unwrap();
+        assert_eq!(bytes, expected);
+    }
 }
 
 #[cfg(all(feature = "files", any(unix, windows)))]

@@ -35,6 +35,7 @@ use crate::tls::codec::{
     CertificateFormat, CertificateList, CertificateVerify, CipherSuite, ExtensionType, NamedGroup,
     Random, ServerHello, SignatureScheme, hs_type,
 };
+use crate::tls::config::AlpnName;
 use crate::tls::crypto::Sender;
 #[cfg(test)]
 use crate::tls::crypto::default_suites;
@@ -488,6 +489,18 @@ fn on_server_hello(
     let alpn = ext::find(&sh.extensions, ExtensionType::ALPN)
         .map(|body| super::common::check_alpn(body, offer.alpn.names(), THIS))
         .transpose()?;
+    if alpn
+        .as_deref()
+        .is_some_and(|name| AlpnName::requires_http2_baseline(name, ProtocolVersion::TLSv1_2))
+    {
+        // Configuration checked this before sending. A discrepancy in our
+        // actual offer is a local error, even if the peer chose h2.
+        AlpnName::check_http2_baseline(
+            offer.groups.iter().copied(),
+            offer.suites().iter().copied(),
+        )
+        .map_err(|_| InternalFault::HandshakeState)?;
+    }
     // Optional record_size_limit echo (RFC 8449): the server's value
     // bounds what we send; the value we offered now binds what the server
     // sends under the keys this handshake establishes. An echo we never

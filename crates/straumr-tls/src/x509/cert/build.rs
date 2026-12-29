@@ -571,7 +571,8 @@ impl Certificate {
     /// signing. Issuance refuses, among other things:
     ///
     /// - The validity ends before it begins.
-    /// - There are more extensions than [`ParseLimit::Extensions`](crate::x509::ParseLimit::Extensions) allows.
+    /// - There are more extensions than [`ParseLimit::Extensions`](crate::x509::ParseLimit::Extensions) allows,
+    ///   which is [`Error::ExtensionLimit`].
     /// - The subject's key is an RSA key of a size, or with a public exponent, that
     ///   [`RsaPolicy::LEGACY`](straumr_crypto::rsa::RsaPolicy::LEGACY) does not allow.
     /// - The serial number is zero or exceeds 159 bits, the issuer is empty, or a name has a

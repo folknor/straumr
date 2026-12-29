@@ -125,10 +125,13 @@ pub enum Event<'a> {
         /// Why.
         reason: Rejection,
     },
-    /// A stream that [`send_data`](ServerConn::send_data) could not finish
-    /// can be retried after a window update or output drain.
+    /// Retry a partial [`send_data`](ServerConn::send_data) after a window
+    /// update or drain, or a field section refused with [`SendError::OutputFull`]
+    /// after a drain. Sections can proceed even with both windows shut.
     Writable {
-        /// The stream.
+        /// For a refused request head this is the next client stream ID.
+        /// No stream has been opened or reserved. Retry `send_request` and
+        /// use the ID it returns. Other writes report their open stream.
         stream: StreamId,
     },
     /// The peer sent its first `GOAWAY`: no more streams can be opened. On a

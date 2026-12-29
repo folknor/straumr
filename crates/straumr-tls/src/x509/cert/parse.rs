@@ -514,9 +514,11 @@ impl Certificate {
     /// policy's whitelist, and the issuer key must pass
     /// [`SignaturePolicy::admit_key`](crate::signature_registry::SignaturePolicy::admit_key)
     /// (under [`SignaturePolicy::modern`](crate::signature_registry::SignaturePolicy::modern):
-    /// RSA of 2048 to 8192 bits, EC of at least 256-bit order).
-    /// A refused algorithm or key is [`Error::DisallowedAlgorithm`] or
-    /// [`Error::DisallowedKey`], and the signature is not checked then. An empty signature, and
+    /// RSA of 2048 to 8192 bits, EC on P-256, P-384 or P-521).
+    /// A key incompatible with a known signature algorithm gives
+    /// [`Unverified::Failed`](crate::x509::Unverified::Failed). For a compatible
+    /// pair the policy can refuse the algorithm or key with [`Error::DisallowedAlgorithm`]
+    /// or [`Error::DisallowedKey`] before verification. An empty signature, and
     /// one with another algorithm inside than outside, is [`Error::Malformed`] before that.
     ///
     /// This is how a caller outside TLS opts in to legacy keys: read the issuer key with
@@ -828,7 +830,7 @@ impl Certificate {
     /// - The framing of the extensions, none of them twice, and the dNSName
     ///   entries.
     ///
-    /// [`Error::LimitExceeded`] and [`Error::UnsupportedName`] say that this crate reads
+    /// [`Error::ExtensionLimit`] and [`Error::UnsupportedName`] say that this crate reads
     /// no further, because there are more extensions or another type of value in a name
     /// than it takes, and nothing about whether the certificate is sound. Entries of
     /// a `subjectAltName` in forms it does not know are no matter here.

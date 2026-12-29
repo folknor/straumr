@@ -9,7 +9,7 @@
 //! wake checks live in [`crate::wakers`]. Cloning a contained Arc only increments its count.
 //!
 //! Panic hooks run before containment and can print application data.
-use crate::nothing_locked;
+use crate::ambient::foreign;
 use std::{
     mem,
     ops::{Deref, DerefMut},
@@ -39,15 +39,13 @@ pub fn contain(work: impl FnOnce()) {
 
 /// Drop what is somebody else's, such as a waker, a reader or the payload of a panic.
 pub fn discard<T>(value: T) {
-    nothing_locked();
-    contain(|| drop(value));
+    foreign(|| contain(|| drop(value)));
 }
 
 /// Drop what is somebody else's where its panic can go on.
 #[track_caller]
 pub fn let_go<T>(value: T) {
-    nothing_locked();
-    drop(value);
+    foreign(|| drop(value));
 }
 
 /// Something of somebody else's that can go anywhere, also among what others need. A panic when

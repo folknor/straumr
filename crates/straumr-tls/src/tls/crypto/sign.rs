@@ -9,7 +9,7 @@
 
 use super::{Secret, Sender};
 use crate::signature_registry::{
-    Operation, RsaForm, SCHEMES, SignaturePolicy, Use, ecdsa_scheme, find_by_tls_scheme,
+    Kind, Operation, RsaForm, SCHEMES, SignaturePolicy, Use, ecdsa_scheme, find_by_tls_scheme,
     mldsa_scheme, operation, rsa_fits,
 };
 use crate::tls::codec::SignatureScheme;
@@ -24,9 +24,8 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use straumr_crypto::Zeroizing;
-#[cfg(test)]
 use straumr_crypto::ec::CurveId;
-use straumr_crypto::hash::Sha256;
+use straumr_crypto::hash::{HashId, Sha256};
 use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
 use straumr_crypto::rng::{CryptoRng, RngCore};
 use straumr_crypto::rsa::{Mgf1Scheme, PssSalt, PssSpec, RsaPrivateKey};
@@ -60,6 +59,17 @@ fn named(version: ProtocolVersion, scheme: SignatureScheme) -> Option<Operation>
     find_by_tls_scheme(version, Use::Handshake, scheme)?
         .kind()
         .one()
+}
+
+/// TLS 1.2 leaves the curve to the key. TLS 1.3 binds it in the scheme.
+/// Use the same registry for the candidate list and the digest actually signed.
+fn ecdsa_hash(version: ProtocolVersion, scheme: SignatureScheme, curve: CurveId) -> Option<HashId> {
+    let id = find_by_tls_scheme(version, Use::Handshake, scheme)?;
+    match id.kind() {
+        Kind::EcdsaAnyCurve(hash) => Some(hash),
+        Kind::One(Operation::Ecdsa(on, hash)) if on == curve => Some(hash),
+        Kind::One(_) => None,
+    }
 }
 
 fn rsa_signing_error(error: straumr_crypto::rsa::Error) -> Error {
@@ -251,7 +261,14 @@ impl SigningKey {
                         .is_some_and(|op| rsa_fits(Use::Handshake, op, key.public_key(), 0))
                 })
                 .collect(),
-            Self::Ecdsa(key) => alloc::vec![ecdsa_scheme(key.curve().natural_hash())],
+            Self::Ecdsa(key) => {
+                let curve = key.curve();
+                let preferred = ecdsa_scheme(curve.natural_hash());
+                core::iter::once(preferred)
+                    .chain(SCHEMES.into_iter().filter(|&s| s != preferred))
+                    .filter(|&scheme| ecdsa_hash(version, scheme, curve).is_some())
+                    .collect()
+            }
             Self::MlDsa(key) => alloc::vec![mldsa_scheme(key.parameter_set())],
             Self::External { schemes } => schemes
                 .iter()
@@ -323,7 +340,10 @@ impl SigningKey {
                 Ok(signature)
             }
             Self::Ecdsa(key) => {
-                let sig = key.sign_natural(content).map_err(Error::Entropy)?;
+                let hash = ecdsa_hash(version, scheme, key.curve())
+                    .ok_or(Error::UnsupportedSignatureScheme(scheme))?;
+                let sig = straumr_crypto::with_digest!(hash, D => key.sign::<D>(content))
+                    .map_err(Error::Entropy)?;
                 Ok(sig.to_der())
             }
             // The TLS context string is already in content. FIPS 204 ctx is empty.

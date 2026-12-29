@@ -1,4 +1,5 @@
 //! Direction transitions and the lifetime of the TLS session.
+mod handoff;
 use super::*;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use straumr_base::panics::contain;

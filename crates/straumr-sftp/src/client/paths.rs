@@ -69,13 +69,13 @@ impl<T: Transport> Client<T> {
         // Look for the deepest directory that exists before making any: a
         // server may hide the upper levels or refuse to make them.
         let mut missing = Vec::new();
-        let mut traffic = crate::limits::HISTORY_BYTES;
+        let mut traffic = crate::limits::MISSING_DIR_BYTES;
         for dir in path.ancestors() {
             // The root itself is never a missing intermediate directory.
             if dir.is_root() && &dir != path {
                 break;
             }
-            if missing.len() >= crate::limits::MOST_KEPT || dir.as_bytes().len() > traffic {
+            if missing.len() >= crate::limits::MISSING_DIRS || dir.as_bytes().len() > traffic {
                 return Err(Error::LimitExceeded(Limit::DirectoryDepth).into());
             }
             traffic -= dir.as_bytes().len();

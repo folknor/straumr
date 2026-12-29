@@ -113,13 +113,6 @@ pub(crate) const fn exceeds_budget(error: PeerError) -> bool {
 pub(crate) fn request_error(error: PeerError) -> RequestRefusal {
     match error {
         PeerError::MissingHost | PeerError::InvalidHost => RequestRefusal::InvalidHost,
-        PeerError::DuplicateContentLength
-        | PeerError::InvalidContentLength
-        | PeerError::ConflictingFraming
-        | PeerError::InvalidTransferEncoding
-        | PeerError::UnsupportedTransferEncoding
-        | PeerError::TransferEncodingInHttp10 => RequestRefusal::UnexpectedBody,
-        _ if matches!(error.limit(), Some(LimitKind::Body)) => RequestRefusal::UnexpectedBody,
         PeerError::OverLimit(limit) if too_large(error) => RequestRefusal::HeadTooLarge(limit),
         _ => RequestRefusal::HttpHead(error),
     }
@@ -179,4 +172,23 @@ impl<E: Copy> Progress<E> {
         self.failed = answer.as_ref().err().copied();
         answer
     }
+}
+
+#[test]
+fn start_line_and_whole_head_keep_their_distinct_http_statuses() {
+    let limits = straumr_http_core::Limits::new()
+        .try_with_max_start_line(16)
+        .unwrap();
+    let mut http = straumr_http_core::ServerConn::with_limits(limits);
+    let wire = b"GET /too-long HTTP/1.1\r\nHost: a\r\n\r\n";
+    assert_eq!(http.feed(wire), wire.len());
+    let Err(error) = http.poll() else {
+        panic!("expected a start line refusal");
+    };
+    assert_eq!(error.limit(), Some(LimitKind::StartLine));
+    let refusal = request_error(error);
+    assert!(matches!(refusal, RequestRefusal::HeadTooLarge(_)));
+    assert_eq!(refusal.status(), 414);
+    assert_eq!(refusal.response().status(), 414);
+    assert_eq!(RequestRefusal::HeadTooLarge(test_limit()).status(), 431);
 }

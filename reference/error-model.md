@@ -527,7 +527,14 @@ it: a thread that stops the server may get no further before the server has ende
 retired and told of as `AcceptFailed`, while the others go on. Only if it was the last one, or
 could not be made ready, does that end the server, as a `ListenerError`: it names the listener and what that
 could not do, and has the system's own error, with its code, as its source. A failure of the
-wait for all listeners is nobody's in particular and stays the system's error.
+wait for all listeners is nobody's in particular and stays the system's error. A server that had begun to
+serve has drained its connections by the time it returns either of them. So both go into a `ServeFailure` with
+the `DrainReport` (`Term::finish`, for every driver), since the event that has the same is best effort. An
+error from before that is returned as it is.
+
+What accept says concerns the listener, the host or a single peer (`accept_failure` in `admission/door.rs`).
+Only a shortage of the host and what nobody can name pause the listener. A peer that gives up while
+it waits to be accepted must not slow down those behind it.
 
 A client that is found gone while the server closes the connection is no failure
 (`failure::goodbye`), by the kind of the error, which is all that the system or a stream of
@@ -558,8 +565,9 @@ the direct payload of the `io::Error` there, and the cause is the application.
 
 That there is no room for a request is no failure, so it is never a `FailureCause`. Whoever
 finds that out, the workers, a `Concurrency` or the HTTP/2 connection, only says so in its result.
-In the web layer the 503 for it is made in one place (`Reply::refused`), which keeps the reason on
-the reply. `Next::run` tells the listener, before a layer can put something else in its place, and
+In the web layer the 503 for it is made in one place (`From<Refusal> for Reply`), which keeps the reason on
+the reply. `Refusal::of` is the one that recognises it in an `io::Error`, and an upload that found no thread
+(`BodyError::NoThread`) is one too. `Next::run` tells the listener, before a layer can put something else in its place, and
 the driver does where a body has no worker by the time its head should go out. Both go by the state
 of the request that the driver has made (`UploadState::claim_refusal`), so that a request is told
 once and with the first reason, whatever layers do about it, and one that no driver has made not

@@ -283,6 +283,23 @@ fn client(config: Config) -> ClientConn {
 }
 
 #[test]
+fn a_refused_request_wakes_without_reserving_a_stream() {
+    let mut c = ClientConn::new(Config::new().try_max_output(10).unwrap());
+    assert_eq!(c.send_request(&get("/"), true), Err(SendError::OutputFull));
+    assert_eq!(c.open_streams(), 0);
+    c.consume_output(usize::MAX);
+    assert_eq!(drain_client(&mut c), [C::Writable(1)]);
+    assert_eq!(c.open_streams(), 0);
+    assert_eq!(c.send_request(&get("/"), true), Ok(sid(1)));
+    assert_eq!(c.send_request(&get("/b"), true), Err(SendError::OutputFull));
+    c.consume_output(usize::MAX);
+    // Retrying before polling consumes the wake-up.
+    assert_eq!(c.send_request(&get("/b"), true), Ok(sid(3)));
+    c.consume_output(usize::MAX);
+    assert!(drain_client(&mut c).is_empty());
+}
+
+#[test]
 fn test_client_preface_refuses_push() {
     let c = ClientConn::new(Config::new());
     let out = c.output();

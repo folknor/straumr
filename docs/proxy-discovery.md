@@ -206,7 +206,8 @@ invalid UTF-8 is replaced with U+FFFD before the individual entries are parsed.
 - **Loopback**: discovered settings (environment and system) implicitly bypass
   loopback targets (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, and
   IPv4-mapped loopback) unless `NO_PROXY` contains `<-loopback>`. `<-loopback>`
-  removes only the implicit exception; explicit bypass rules still apply.
+  removes only the implicit exception; explicit bypass rules still apply. In the exceptions of
+  the system the entry has no effect, in `SystemSettings::manual` either.
   `Resolver::explicit` has no implicit loopback exception.
 
 Unparseable bypass entries are skipped (those targets keep using the proxy) and
@@ -1061,7 +1062,8 @@ across routes and how `ConnectError` reports the other routes that failed.
 Credentials come from the proxy URL, GNOME HTTP auth settings, or
 `ResolverBuilder::login(Proxy)`. `ResolverBuilder::login` supplies defaults for
 routes without credentials; the first entry matching the exact scheme, host,
-and port wins, and discovered credentials always take precedence. An entry
+and port wins, and discovered credentials always take precedence. An IPv4 address and its
+IPv4-mapped IPv6 form (`10.0.0.1` and `[::ffff:10.0.0.1]`) are the same host here. An entry
 without credentials masks later defaults for that address. The method returns
 a `Result` and rejects all headers, including `Proxy-Authorization`. Attach
 headers to an explicit route instead. Credentials
@@ -1103,7 +1105,10 @@ Supports RFC 7616 with `qop=auth` only, UTF-8 charset, and `SHA-256` /
 - If another request learns of Digest while a tunnel is about to send Basic,
   the tunnel switches to Digest. A forwarded request in that position (or
   meeting the first Digest challenge) fails with `ProxyAuthenticationRequired`
-  so the caller can retry on the next request.
+  so the caller can retry on the next request: the HTTP client has serialized its head by then,
+  and nothing can take it back.
+- A username that is not UTF-8 can only be sent hashed. If the challenge has no `userhash=true`, a tunnel and
+  a forwarded request fail at once with `InvalidInput::DigestCredentials`.
 
 ### Negotiate and NTLM
 
@@ -1153,7 +1158,10 @@ cross the network in the clear:
 
 A refused password is remembered per `(ProxyAddress, Credentials)` across
 connector clones and is not sent again until the entry is cleared,
-preventing retries from locking accounts. This works only as long as the
+preventing retries from locking accounts. A `ProxyAddress` with an IPv4 address equals the one with its
+IPv4-mapped IPv6 form, so the other spelling does not get the password out again. The
+turns of a login, its Digest nonces and the memory of proxies that are down go by the same rule, and
+so does a `Target`. What is dialled and shown keeps the spelling it was given. This works only as long as the
 connector lives, so [share one](#one-connector-for-the-program).
 
 - `ProxyConnector::refusal_count()` counts currently blocked logins, including

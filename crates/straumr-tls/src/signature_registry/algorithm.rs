@@ -238,8 +238,8 @@ impl AlgorithmId {
     ///
     /// Only RSASSA-PSS has parameters that matter (RFC 4055 §3.1): it verifies with the
     /// signature's MGF1 digest (any SHA-2, equal to the message digest or not - RFC 8017 §8.1)
-    /// and salt length, after checking that the message digest is that of the algorithm and
-    /// the trailer field is 1. Parameters meant for another algorithm are
+    /// and salt length. The message digest must match the algorithm. `PssParams`
+    /// represents only trailer field 1. Parameters for another algorithm give
     /// [`Error::UnsupportedAlgorithm`].
     pub fn verify_with_params(
         self,

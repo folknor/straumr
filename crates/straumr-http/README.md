@@ -120,9 +120,10 @@ check settings at construction. Invalid settings return an error.
   nothing can interrupt it, and if all 16 loads hang, no other policy can load. Tokio's
   paused test clock does not stand still for these calls. Set `Config::dial.resolver` in such a test.
 - `Body::reader`, with the `blocking` feature, starts a dedicated `straumr-read`
-  thread on first read under either driver. A thread startup failure is returned
-  to the reader. By default all clients share 64 active readers and 1,024 waiting
-  registrations. Excess reads fail with `QuotaExceeded`. Use `Body::reader_on` with a
+  thread on first read under either driver. If the thread cannot start, the request
+  fails with `LocalKind::ReaderThread` and the OS error. By default all clients share
+  64 active readers and 1,024 waiting registrations. Excess reads fail with
+  `LocalKind::ReaderAdmission` and `QuotaExceeded`. Use `Body::reader_on` with a
   shared `ReaderService` to set both limits. A read that blocks keeps its thread and
   its place even after cancellation.
 - Each blocking connection runs on a system thread with the default stack,

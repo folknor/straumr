@@ -646,8 +646,9 @@ impl Drop for Slot {
 }
 
 /// Bounded TCP listener with one thread and one descriptor per connection. A thread that has
-/// finished with a connection serves others, and ends after ten idle seconds. So whatever a handler
-/// leaves in a thread local is there for connections of other peers, and may be for good. With
+/// finished with a connection serves others until it has been idle for
+/// [`Config::worker_idle_timeout`] (ten seconds by default). Whatever a handler leaves in a
+/// thread local is there for connections of other peers, and may be for good. With
 /// [`Config::cancel_on_disconnect`] a handler in [`Context::wait`] has another descriptor on Linux and
 /// Android, and two on other systems, and the server keeps those of up to 32 handlers for the next ones.
 pub struct Server {
@@ -724,7 +725,9 @@ impl Server {
         self
     }
 
-    /// Serve until stopped. Returns the number of connections still registered
+    /// Serve until stopped. After startup, an error carries a
+    /// [`ServeFailure`](super::ServeFailure) with the drain report.
+    /// The report counts connections still registered
     /// when the listener stops waiting. A worker can observe drain expiry and
     /// unregister before the listener counts. Blocking application code cannot
     /// be preempted.
@@ -890,8 +893,7 @@ impl Ready {
         drop(bells);
         // Any drop of the application's may panic. A server that has drained says so last.
         drop((starter, events));
-        let survivors = term.finish(over);
-        result.map(|()| survivors)
+        term.finish(result, over)
     }
 }
 

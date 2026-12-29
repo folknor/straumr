@@ -239,9 +239,14 @@ fn a_rule_is_named_with_its_family_and_its_field() {
             "Ec.InvalidPoint",
         ),
         (
-            Some(Error::LimitExceeded(ParseLimit::Extensions)),
+            Some(Error::ExtensionLimit(ExtensionsField::Certificate, 64)),
             None,
             "Limit.Extensions",
+        ),
+        (
+            Some(Error::LimitExceeded(ParseLimit::CertificatePolicies)),
+            None,
+            "Limit.CertificatePolicies",
         ),
     ] {
         assert_eq!(named(error.as_ref()).names(), (field, rule));

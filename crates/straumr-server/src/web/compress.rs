@@ -273,9 +273,8 @@ impl Reply {
             Ok(lease) => lease,
             Err(_) if accepts.accept(ContentCoding::Identity) => return self,
             Err(reason) => {
-                self.replace(Self::capacity_response().header("vary", "Accept-Encoding"));
-                self.trouble().refusal = Some(reason.into());
-                return self;
+                self.replace_refused(reason.into());
+                return self.header("vary", "Accept-Encoding");
             }
         };
         let coding = setup.coding().token();

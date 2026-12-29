@@ -213,11 +213,17 @@ impl<T: Transport> Client<T> {
     /// End the session if its connection is known to be over. The call that finds
     /// this has its answer, and the next one is told.
     pub(super) fn notice_end(&mut self) {
+        self.end_if(T::take_end);
+    }
+
+    /// The same before a call, for an end since the last one.
+    pub(super) fn notice_end_ahead(&mut self) {
+        self.end_if(T::look_ahead);
+    }
+
+    fn end_if(&mut self, look: impl FnOnce(&mut T, &mut Session) -> Option<TransportEnd>) {
         if self.is_usable()
-            && let Some(end) = self
-                .connection
-                .transport
-                .take_end(&mut self.connection.session)
+            && let Some(end) = look(&mut self.connection.transport, &mut self.connection.session)
         {
             self.end_with(Reason::Transport(end));
         }

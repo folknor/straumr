@@ -2,7 +2,7 @@
 //! of reports can be counted there and delivered when the outermost turn has returned the core.
 
 use crate::{PolicyRefusal, Role};
-use straumr_diagnostics::{Event, WsFailure};
+use straumr_diagnostics::{ConnectionId, Event, WsFailure};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Report {
@@ -18,28 +18,15 @@ pub(crate) enum Report {
 }
 
 impl Report {
-    pub(crate) fn failed(connection: u64, role: Role, cause: WsFailure) {
+    pub(crate) fn failed(connection: ConnectionId, role: Role, cause: WsFailure) {
         Self::Failed(role, cause).send(connection);
     }
 
-    /// Tells this of the connection with that number, or of none if it is zero.
-    pub(crate) fn send(self, connection: u64) {
-        #[cfg(feature = "tokio")]
-        if straumr_diagnostics::REPORTING && deferred::count(connection, self) {
-            return;
-        }
-        self.deliver(connection);
+    pub(crate) fn send(self, connection: ConnectionId) {
+        Notice::Connected(connection, self).send();
     }
 
-    fn deliver(self, connection: u64) {
-        straumr_diagnostics::report!(self.event(connection));
-    }
-
-    pub(crate) fn event(self, connection: u64) -> Event {
-        let Some(connection) = straumr_diagnostics::ConnectionId::inherited(connection) else {
-            assert!(matches!(self, Self::EntropyUnavailable));
-            return Event::EntropyUnavailable;
-        };
+    pub(crate) fn event(self, connection: ConnectionId) -> Event {
         match self {
             Self::Cleanup(outcome) => Event::WsCleanupIncomplete {
                 connection,
@@ -58,6 +45,39 @@ impl Report {
             Self::RefusalWriteFailed(kind) => Event::WsRefusalWriteFailed { connection, kind },
             Self::EntropyUnavailable => Event::WsEntropyUnavailable { connection },
         }
+    }
+}
+
+/// A source may fail before a connection exists. This observation still
+/// has to wait for the outermost Tokio turn like any other.
+pub(crate) fn entropy_unavailable() {
+    Notice::EntropyUnavailable.send();
+}
+
+#[derive(Clone, Copy)]
+enum Notice {
+    Connected(ConnectionId, Report),
+    EntropyUnavailable,
+}
+
+impl Notice {
+    fn event(self) -> Event {
+        match self {
+            Self::Connected(id, report) => report.event(id),
+            Self::EntropyUnavailable => Event::EntropyUnavailable,
+        }
+    }
+
+    fn send(self) {
+        #[cfg(feature = "tokio")]
+        if straumr_diagnostics::REPORTING && deferred::count(self) {
+            return;
+        }
+        self.deliver();
+    }
+
+    fn deliver(self) {
+        straumr_diagnostics::report!(self.event());
     }
 }
 
@@ -105,7 +125,7 @@ mod deferred {
     }
 
     struct Pending {
-        kept: [Option<(u64, Report)>; KEPT],
+        kept: [Option<Notice>; KEPT],
         len: usize,
         debug: usize,
         warnings: usize,
@@ -123,13 +143,13 @@ mod deferred {
     }
 
     impl Pending {
-        fn add(&mut self, connection: u64, report: Report) {
+        fn add(&mut self, notice: Notice) {
             if let Some(slot) = self.kept.get_mut(self.len) {
-                *slot = Some((connection, report));
+                *slot = Some(notice);
                 self.len += 1;
                 return;
             }
-            let count = match report.event(connection).level() {
+            let count = match notice.event().level() {
                 straumr_diagnostics::Level::Debug => &mut self.debug,
                 straumr_diagnostics::Level::Warn | straumr_diagnostics::Level::Error => {
                     &mut self.warnings
@@ -139,8 +159,8 @@ mod deferred {
         }
 
         fn deliver(self) {
-            for (connection, report) in self.kept.into_iter().flatten() {
-                report.deliver(connection);
+            for notice in self.kept.into_iter().flatten() {
+                notice.deliver();
             }
             if self.debug != 0 || self.warnings != 0 {
                 straumr_diagnostics::report!(Event::WsReportsOmitted {
@@ -155,10 +175,10 @@ mod deferred {
         static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
     }
 
-    pub(super) fn count(connection: u64, report: Report) -> bool {
+    pub(super) fn count(notice: Notice) -> bool {
         PENDING.with_borrow_mut(|pending| {
             let Some(pending) = pending else { return false };
-            pending.add(connection, report);
+            pending.add(notice);
             true
         })
     }
@@ -200,7 +220,11 @@ mod deferred {
         pub(crate) fn expect(&self, reports: &[Report]) {
             PENDING.with_borrow(|pending| {
                 let pending = pending.as_ref().unwrap();
-                assert!(pending.kept.iter().flatten().map(|(_, r)| r).eq(reports));
+                let actual = pending.kept.iter().flatten().map(|notice| match notice {
+                    Notice::Connected(_, report) => Some(report),
+                    Notice::EntropyUnavailable => None,
+                });
+                assert!(actual.eq(reports.iter().map(Some)));
                 assert_eq!((pending.debug, pending.warnings), (0, 0));
             });
         }
@@ -216,18 +240,37 @@ mod deferred {
 
     #[cfg(test)]
     #[test]
+    fn entropy_before_and_after_connection_assignment_keeps_its_scope() {
+        let connection = ConnectionId::next();
+        let (_, events) = straumr_diagnostics::gather(|| {
+            let turn = Reports::begin();
+            entropy_unavailable();
+            Report::EntropyUnavailable.send(connection);
+            turn.finish();
+        });
+        assert_eq!(
+            events,
+            [
+                Event::EntropyUnavailable,
+                Event::WsEntropyUnavailable { connection }
+            ]
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
     fn nested_unwind_keeps_the_outer_diagnostics() {
         let outer = Reports::begin();
-        Report::PongSuppressed.send(1);
+        Report::PongSuppressed.send(ConnectionId::next());
         let result = std::panic::catch_unwind(|| {
             let _inner = Reports::begin();
-            Report::CloseTimeout.send(2);
+            Report::CloseTimeout.send(ConnectionId::next());
             panic!("transport");
         });
         assert!(result.is_err());
         outer.expect(&[Report::PongSuppressed, Report::CloseTimeout]);
         drop(outer);
-        assert!(!count(1, Report::PongSuppressed));
+        assert!(!count(Notice::EntropyUnavailable));
     }
 
     #[cfg(test)]
@@ -236,14 +279,15 @@ mod deferred {
         let (_, events) = straumr_diagnostics::gather(|| {
             let outer = Reports::begin();
             for n in 1..=KEPT + 1000 {
-                Report::PongSuppressed.send(n as u64);
+                Report::PongSuppressed.send(ConnectionId::inherited(n as u64).unwrap());
             }
-            Report::EntropyUnavailable.send(45);
+            Report::EntropyUnavailable.send(ConnectionId::next());
             outer.finish();
         });
         assert_eq!(events.len(), KEPT + 1);
         for (index, event) in events[..KEPT].iter().enumerate() {
-            assert_eq!(*event, Report::PongSuppressed.event(index as u64 + 1));
+            let id = ConnectionId::inherited(index as u64 + 1).unwrap();
+            assert_eq!(*event, Report::PongSuppressed.event(id));
         }
         assert_eq!(
             events[KEPT],

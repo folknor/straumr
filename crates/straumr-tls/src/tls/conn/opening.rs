@@ -120,7 +120,7 @@ impl Opening {
         Opened {
             offer,
             io: RecordBuffers {
-                inbuf: wire,
+                inbuf: wire.into(),
                 in_off: self.at,
                 hs_pending,
                 budget: self.budget,

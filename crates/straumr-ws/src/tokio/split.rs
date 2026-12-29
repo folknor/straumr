@@ -128,7 +128,7 @@ impl<S> Drop for Checkout<'_, S> {
         drop(place);
         discard(cancelled);
         discard(timer);
-        straumr_time::foreign(|| wake_all(own.into_iter().chain(other)));
+        wake_all(own.into_iter().chain(other));
     }
 }
 
@@ -182,7 +182,7 @@ impl<S> Shared<S> {
         checkout.publish(&mut parked);
         let waiting = self.wakers.signal();
         drop(parked);
-        straumr_time::foreign(|| wake_all(waiting.into_iter().flatten()));
+        wake_all(waiting.into_iter().flatten());
         discard(timer);
     }
 
@@ -192,7 +192,7 @@ impl<S> Shared<S> {
         }
         // panic: publish the failure before the setter unwinds.
         let now = match catch_unwind(AssertUnwindSafe(|| straumr_time::now(self.clock.as_ref()))) {
-            Ok(now) => Millis::from_duration(self.start.elapsed(now)),
+            Ok(now) => self.start.elapsed(now),
             Err(panic) => {
                 self.clock_failed();
                 // panic: goes on in the caller, whose clock it came from.
@@ -207,10 +207,10 @@ impl<S> Shared<S> {
             self.wakers.change(rules, now);
             return;
         };
-        core.driver.conn.set_keepalive(rules, now);
+        core.driver.conn.reset_keepalive(rules, now);
         let waiting = self.wakers.signal();
         drop(parked);
-        straumr_time::foreign(|| wake_all(waiting.into_iter().flatten()));
+        wake_all(waiting.into_iter().flatten());
     }
 
     fn check_reservation(&self, parked: &Parked<S>, message: &Message) -> Result<(), Error> {
@@ -518,7 +518,7 @@ impl<S> Access<'_, S> {
         }
         if let Err(panic) = caught {
             contain(|| reports.finish());
-            straumr_time::foreign(|| wake_all(other));
+            wake_all(other);
             drop(own);
             drop(replaced);
             discard(result);
@@ -527,11 +527,11 @@ impl<S> Access<'_, S> {
         }
         drop(replaced);
         if result.is_pending() {
-            straumr_time::foreign(|| wake_all(own));
+            wake_all(own);
         } else {
             drop(own);
         }
-        straumr_time::foreign(|| wake_all(other));
+        wake_all(other);
         reports.finish();
         Ok(result)
     }

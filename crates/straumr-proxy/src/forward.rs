@@ -4,7 +4,7 @@ pub(crate) mod adapter;
 #[cfg(feature = "http-connector")]
 use crate::{
     Error,
-    auth::{Attempt, Nonces, Plan, Prepared, Seen},
+    auth::{Attempt, Nonces, Prepared, Seen},
     logins::Permit,
 };
 use crate::{Proxy, ProxyConnector, Result};
@@ -230,9 +230,11 @@ pub(crate) struct Assessment {
 impl Forwarded {
     pub fn before_write(&mut self) -> Result<()> {
         if let Some(permit) = &self.turn.permit {
-            if matches!(self.used, Attempt::Basic) {
-                self.turn.nonces.allow_basic()?;
-            }
+            // HTTP already owns the serialized head. ForwardExchange can
+            // veto a write but cannot replace even a wholly unsent head.
+            // Rewriting at the stream would invalidate HTTP's byte counts
+            // and its evidence of how much of the head reached the proxy.
+            self.used.recheck(&self.turn.nonces, false).map(drop)?;
             permit.check()?;
         }
         Ok(())
@@ -307,16 +309,10 @@ impl Forwarded {
             _ if unnamed => Login::Anonymous,
             _ => Login::Inconclusive,
         };
-        // HTTP owns replay. Report whether Basic could have been encoded.
-        let error = match plan {
-            Err(e) => e,
-            Ok(Plan::Basic) => turn
-                .proxy
-                .basic_authorization()
-                .err()
-                .unwrap_or(Error::AuthenticationRequired),
-            Ok(_) => Error::AuthenticationRequired,
-        };
+        let error = plan
+            .and_then(|plan| plan.check_forward(&turn.proxy, &turn.nonces))
+            .err()
+            .unwrap_or(Error::AuthenticationRequired);
         assessed(login, Err(error))
     }
 }
@@ -414,11 +410,63 @@ mod tests {
     }
 
     #[test]
+    fn a_forwarded_challenge_checks_the_digest_username_without_spending_a_count() {
+        use straumr_http::Dispatch;
+        use straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED;
+
+        for hashed in [false, true] {
+            let routes = ProxyConnector::new(crate::Resolver::direct());
+            let proxy = Proxy::parse("http://%FF:p@p").unwrap();
+            let prepare = || {
+                block_on(admitted(&routes, &proxy)).authorize(
+                    &http::Method::GET,
+                    "http://o/",
+                    &straumr_crypto::rng::OsRng,
+                )
+            };
+            let (header, login) = prepare().unwrap();
+            assert!(header.unwrap().as_bytes().starts_with(b"Basic "));
+            let offer = format!("Digest realm=r, nonce=n, qop=auth, userhash={hashed}");
+            let result = login
+                .response(
+                    PROXY_AUTHENTICATION_REQUIRED,
+                    &[offer.as_bytes()],
+                    Dispatch::Sent,
+                )
+                .result;
+            if hashed {
+                assert!(matches!(result, Err(Error::AuthenticationRequired)));
+                let header = prepare().unwrap().0.unwrap();
+                let value = header.to_str().unwrap();
+                assert!(value.contains("userhash=true"));
+                assert!(value.contains("nc=00000001"));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Error::Invalid(crate::InvalidInput::DigestCredentials))
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn a_concurrent_digest_challenge_stops_prepared_basic_heads() {
-        use crate::{Handshake, Limits, Target, auth::Challenges};
+        use crate::{Handshake, Limits, Target};
+        use straumr_http::Dispatch;
+        use straumr_http_core::status::{OK, PROXY_AUTHENTICATION_REQUIRED};
         let routes = ProxyConnector::new(crate::Resolver::direct());
         let proxy = Proxy::parse("http://u:p@p").unwrap();
-        let forward = block_on(admitted(&routes, &proxy));
+        let another = || {
+            block_on(admitted(&routes, &proxy))
+                .authorize(&http::Method::GET, "http://o/", &straumr_crypto::rng::OsRng)
+                .unwrap()
+                .1
+        };
+        // A proven login admits two requests at once.
+        another().response(OK, &[], Dispatch::Sent).result.unwrap();
+        let challenger = another();
+        let forward = block_on(futures_lite::future::poll_once(admitted(&routes, &proxy)))
+            .expect("a proven login no longer waits for its turn");
         let nonces = Arc::clone(&forward.nonces);
         let (header, mut forward) = forward
             .authorize(&http::Method::GET, "http://o/", &straumr_crypto::rng::OsRng)
@@ -438,14 +486,20 @@ mod tests {
         begun.sent(1).unwrap();
 
         // While they wait for their sockets, another reply teaches the login Digest.
-        let challenge = Challenges::new([&b"Digest realm=r, nonce=n, qop=auth"[..]]);
-        crate::auth::LoginVerdict::judge(
-            straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED,
-            crate::auth::Sent::Anonymous,
-            &challenge,
-            &nonces,
-            &nonces.look(),
-        );
+        assert!(matches!(
+            challenger
+                .response(
+                    PROXY_AUTHENTICATION_REQUIRED,
+                    &[b"Digest realm=r, nonce=n, qop=auth"],
+                    Dispatch::Sent,
+                )
+                .result,
+            Err(Error::AuthenticationRequired)
+        ));
+        assert!(matches!(
+            forward.used.recheck(&nonces, true),
+            Ok(Some(crate::auth::Plan::Digest(_)))
+        ));
         assert!(matches!(
             forward.before_write(),
             Err(Error::AuthenticationRequired)

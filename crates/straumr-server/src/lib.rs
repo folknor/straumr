@@ -65,7 +65,7 @@ mod failure;
 mod goodbye;
 mod locks;
 mod pace;
-pub use straumr_diagnostics::DrainReason;
+pub use straumr_diagnostics::{ConnectionId, DrainReason};
 /// How a server finished. The count is taken when the drain ends, before
 /// lingering work can leave or be cancelled by the runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,7 +274,10 @@ pub struct Admission {
     /// [`admission_timeout`](Self::admission_timeout) of zero) nobody waits,
     /// and so nobody makes room. `Duration::MAX` lets only idle connections go.
     pub head_grace: Duration,
-    /// Backoff after a recoverable accept failure, by the time of the system.
+    /// How long a listener pauses after an accept that failed for want of a resource of the
+    /// host or for an unknown reason, by the time of the system. A single connection that
+    /// failed before it was accepted pauses nothing, and a listener that is broken itself
+    /// is retired.
     pub accept_retry: Duration,
     /// Server-wide pause when polling blocking listeners fails.
     pub listener_poll_retry: NonZeroDuration,

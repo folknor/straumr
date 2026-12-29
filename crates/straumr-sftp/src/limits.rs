@@ -143,3 +143,7 @@ fn settings_session() {
     .unwrap();
     assert_eq!(out.len(), WRITE_FRAMING + data.len());
 }
+
+/// Bound the number and combined path length of missing directories in create_dir_all.
+pub(crate) const MISSING_DIRS: usize = 1024;
+pub(crate) const MISSING_DIR_BYTES: usize = 8 * 1024 * 1024;

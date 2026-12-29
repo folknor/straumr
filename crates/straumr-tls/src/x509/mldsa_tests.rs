@@ -496,7 +496,9 @@ fn external_issuance_binds_the_algorithm_and_the_exact_signed_bytes() {
         (
             ParameterSet::MlDsa44,
             false,
-            Some(CertificateReason::UnsupportedAlgorithm),
+            Some(CertificateReason::InvalidSignature(Some(
+                Error::UnsupportedAlgorithm,
+            ))),
         ),
     ] {
         let alg = SignatureAlgId::MlDsa(set);

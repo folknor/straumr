@@ -123,6 +123,8 @@ pub const CRL_DISTRIBUTION_POINTS: Oid<'static> = straumr_crypto::oid!(2, 5, 29,
 /// X.509v3 extension that carries embedded SCTs in a certificate
 /// (RFC 6962 §3.3).
 pub const SCT_LIST: Oid<'static> = straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 11129, 2, 4, 2);
+/// SCT list beside an OCSP status (RFC 6962 §3.3).
+pub const OCSP_SCT_LIST: Oid<'static> = straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 11129, 2, 4, 5);
 /// `CT Precertificate Poison` (1.3.6.1.4.1.11129.2.4.3) - the critical
 /// extension that marks a precertificate (RFC 6962 §3.1). It is removed
 /// from the TBSCertificate when reconstructing the signed precert entry.

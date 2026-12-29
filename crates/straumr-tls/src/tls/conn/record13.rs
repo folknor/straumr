@@ -22,6 +22,7 @@ use crate::tls::{
     RecordSizeLimit, TlsLimit,
 };
 use alloc::boxed::Box;
+#[cfg(test)]
 use alloc::vec::Vec;
 
 /// Which end of the connection this is.
@@ -1160,7 +1161,7 @@ impl RecordLayer for ConnectionCore {
             self.sent_close_notify = true;
             if !self.delivers() {
                 // It would only be in the way of the peer's answer.
-                self.io.app_in = Vec::new();
+                self.io.app_in = Default::default();
             }
             if let Some(traffic) = self.traffic.as_mut() {
                 traffic.reply_pending = false;

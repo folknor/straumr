@@ -123,3 +123,62 @@ fn changing_transport_preserves_quiet_room_and_plaintext_order() {
         assert_eq!(&rest[taken..], &b"abcd"[taken..]);
     }
 }
+
+#[test]
+#[expect(
+    clippy::result_large_err,
+    reason = "the conversion gives the transport back"
+)]
+fn conversion_can_return_the_original_stream_with_its_unread_bytes() {
+    for version in [TLS12, TLS13] {
+        let mut stream = open(version);
+        stream.get_mut().say(b"abc");
+        stream.read_exact(&mut [0]).unwrap();
+        assert_eq!(&stream.plain[..stream.offset], &[0]);
+        let (error, stream) = stream
+            .try_convert_transport::<()>(|pipe| Err((ErrorKind::Unsupported.into(), Some(pipe))))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        let mut stream = (*stream.unwrap()).try_convert_transport(Ok).unwrap();
+        let mut rest = [0; 2];
+        stream.read_exact(&mut rest).unwrap();
+        assert_eq!(&rest, b"bc");
+        let (_, stream) = stream
+            .try_convert_transport::<()>(|_| Err((ErrorKind::Unsupported.into(), None)))
+            .unwrap_err();
+        assert!(stream.is_none());
+    }
+}
+
+#[test]
+#[expect(
+    clippy::result_large_err,
+    reason = "the conversion gives the transport back"
+)]
+fn a_detached_goodbye_is_only_a_fresh_alert_after_flushed_output() {
+    for version in [TLS12, TLS13] {
+        let (mut pipe, alert) = open(version).into_goodbye().unwrap();
+        pipe.peer.feed(&alert).unwrap();
+        assert!(pipe.peer.received_close_notify());
+        assert!(pipe.peer.recv().is_empty());
+
+        let mut stream = open(version);
+        stream.close().unwrap();
+        assert!(stream.into_goodbye().is_none());
+
+        for partial in [false, true] {
+            let mut stream = open(version);
+            if partial {
+                stream.get_mut().room = 7;
+            } else {
+                stream.get_mut().flushes.push_back(ErrorKind::WouldBlock);
+            }
+            assert_eq!(stream.write(b"secret").unwrap(), 6);
+            assert!(stream.output_owed());
+            let (_, stream) = stream
+                .try_convert_transport::<()>(|_| panic!("converted"))
+                .unwrap_err();
+            assert!(stream.unwrap().into_goodbye().is_none());
+        }
+    }
+}

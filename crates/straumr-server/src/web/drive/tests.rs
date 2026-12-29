@@ -353,3 +353,64 @@ async fn a_connection_that_fails_behind_some_of_an_upload_is_not_read_again() {
         assert_eq!(past.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }
+
+#[test]
+fn no_upload_thread_counts_once_even_without_a_reply() {
+    let cause = Arc::new(io::Error::other("no upload thread"));
+    let failure = BodyError::NoThread(Arc::clone(&cause));
+    for (reply, status) in [
+        (None, 0),
+        (Some(Reply::from(FinalStatus::OK)), 503),
+        (Some(Reply::from(failure.clone())), 503),
+        (Some(Reply::from(FinalStatus::FORBIDDEN)), 403),
+    ] {
+        let (tx, events) = std::sync::mpsc::sync_channel(8);
+        let sink = EventSink::new(tx);
+        let state = Arc::new(UploadState::wire(
+            crate::BodyFraming::Length(1),
+            Deadline::NEVER,
+            &crate::clock::system(),
+        ));
+        let whose = Whose {
+            exchange: Some(Arc::clone(&state)),
+            events: sink.weak(),
+            ..Whose::default()
+        };
+        let error = state.fail(failure.clone());
+        let settle = Settle::new(&state, &whose, Cut::Dropped);
+        if let Some(reply) = reply {
+            reply.report_refusal(&whose);
+            let mut reply = match reply.settled(Arc::clone(&state), Some(error)) {
+                Ok(reply) => reply,
+                Err(task) => block_on(task),
+            };
+            assert_eq!(reply.response().status(), status);
+            assert!(reply.response().closes());
+            assert!(matches!(
+                reply.upload_failure(),
+                Some(BodyError::NoThread(_))
+            ));
+            if status == 503 {
+                assert!(matches!(reply.refusal(), Some(Refusal::Upload(_))));
+            } else {
+                assert!(reply.refusal().is_none());
+            }
+            assert!(reply.error().is_none());
+            settle.done(true);
+            tell(&whose, &mut reply);
+        } else {
+            drop(settle);
+        }
+        assert!(state.untold().is_none());
+        assert_eq!(sink.refused(), 1);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            ListenerEvent::Refused {
+                refusal: Refusal::Upload(error),
+                total: 1,
+                ..
+            } if Arc::ptr_eq(&error, &cause)
+        ));
+        assert!(events.try_recv().is_err());
+    }
+}

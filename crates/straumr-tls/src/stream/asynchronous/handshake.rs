@@ -162,7 +162,7 @@ impl<S> TlsStream<S> {
                     storage.resize(room, 0);
                     match W::read(&mut self.io, cx, storage) {
                         Poll::Ready(Err(e)) if e.kind() == ErrorKind::Interrupted => {
-                            straumr_time::discard_foreign(e);
+                            straumr_base::panics::discard(e);
                             straumr_time::repoll(cx.waker());
                         }
                         Poll::Ready(result) => return Poll::Ready(Some(result)),

@@ -134,6 +134,9 @@ struct Pipes {
     process: Option<Process>,
     messages: Option<Arc<KnownLock<ProcessFailure>>>,
     buf: Vec<u8>,
+    /// So many bytes at the front of `buf` came before anybody had asked for them, and the session
+    /// has yet to get them.
+    unread: usize,
     written: u64,
     /// What `written` was when `poll_step` last returned.
     reported: u64,
@@ -141,6 +144,47 @@ struct Pipes {
 }
 
 impl Pipes {
+    /// Reads once, if nothing is left of the last read. Whatever ends the input ends it for good.
+    fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), TransportEnd>> {
+        if self.unread > 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let Some(read) = &mut self.read else {
+            return Poll::Ready(Err(TransportEnd::Ended));
+        };
+        let mut buf = ReadBuf::new(&mut self.buf);
+        match ready!(poll_again(read.as_mut().poll_read(cx, &mut buf), cx)) {
+            Ok(()) if !buf.filled().is_empty() => {
+                self.unread = buf.filled().len();
+                return Poll::Ready(Ok(()));
+            }
+            Ok(()) => {}
+            Err(error) => {
+                self.failure.get_or_insert(PipeFailure::new(
+                    self.session,
+                    PipeOp::ReadOutput,
+                    error,
+                ));
+            }
+        }
+        self.read = None;
+        Poll::Ready(Err(TransportEnd::Ended))
+    }
+
+    fn deliver(&mut self, session: &mut Session) -> std::result::Result<(), TransportEnd> {
+        let bytes = &self.buf[..std::mem::take(&mut self.unread)];
+        session.receive_input(bytes).map_err(Into::into)
+    }
+
+    fn poll_input(
+        &mut self,
+        cx: &mut Context<'_>,
+        session: &mut Session,
+    ) -> Poll<std::result::Result<(), TransportEnd>> {
+        ready!(self.poll_fill(cx))?;
+        Poll::Ready(self.deliver(session))
+    }
+
     /// Try one write so the caller can check its deadline between short writes.
     /// Ready when all is written and flushed, or cannot be.
     fn poll_output(&mut self, cx: &mut Context<'_>, session: &mut Session) -> Poll<()> {
@@ -225,26 +269,8 @@ impl Transport for Pipes {
         )]
         let _ = self.poll_output(cx, session);
         let wrote = std::mem::replace(&mut self.reported, self.written) != self.written;
-        let Some(read) = &mut self.read else {
-            return Poll::Ready(Err(StepError::End(TransportEnd::Ended)));
-        };
-        let mut buf = ReadBuf::new(&mut self.buf);
-        match poll_again(read.as_mut().poll_read(cx, &mut buf), cx) {
-            Poll::Ready(Ok(())) if !buf.filled().is_empty() => {
-                return Poll::Ready(session.receive_input(buf.filled()).map_err(Into::into));
-            }
-            Poll::Ready(Err(error)) => {
-                self.failure.get_or_insert(PipeFailure::new(
-                    self.session,
-                    PipeOp::ReadOutput,
-                    error,
-                ));
-                return Poll::Ready(Err(StepError::End(TransportEnd::Ended)));
-            }
-            Poll::Ready(Ok(())) => {
-                return Poll::Ready(Err(StepError::End(TransportEnd::Ended)));
-            }
-            Poll::Pending => {}
+        if let Poll::Ready(result) = self.poll_input(cx, session) {
+            return Poll::Ready(result.map_err(StepError::End));
         }
         if self.is_over(session) {
             return Poll::Ready(Err(StepError::End(TransportEnd::Ended)));
@@ -268,25 +294,8 @@ impl Transport for Pipes {
         let _ = self.poll_output(cx, session);
         // Ends soon: there are only so many replies to wait for, and one too
         // many is an error.
-        while let Some(read) = &mut self.read {
-            let mut buf = ReadBuf::new(&mut self.buf);
-            match poll_again(read.as_mut().poll_read(cx, &mut buf), cx) {
-                Poll::Ready(Ok(())) if !buf.filled().is_empty() => {
-                    session.receive_input(buf.filled())?;
-                }
-                Poll::Ready(Err(error)) => {
-                    self.failure.get_or_insert(PipeFailure::new(
-                        self.session,
-                        PipeOp::ReadOutput,
-                        error,
-                    ));
-                    return Err(TransportEnd::Ended);
-                }
-                Poll::Ready(Ok(())) => {
-                    return Err(TransportEnd::Ended);
-                }
-                Poll::Pending => break,
-            }
+        while let Poll::Ready(read) = self.poll_input(cx, session) {
+            read?;
         }
         if self.is_over(session) {
             return Err(TransportEnd::Ended);
@@ -303,11 +312,33 @@ impl Transport for Pipes {
     }
 
     fn is_broken(&self) -> bool {
-        matches!(self.write, Writer::Stopped | Writer::Finished)
+        self.read.is_none() || matches!(self.write, Writer::Stopped | Writer::Finished)
     }
 
     fn take_end(&mut self, session: &mut Session) -> Option<TransportEnd> {
         self.is_over(session).then_some(TransportEnd::Ended)
+    }
+
+    /// Nothing reads between two calls. A server can have closed its output and go on taking
+    /// changes, which nobody would confirm.
+    fn look_ahead(&mut self, session: &mut Session) -> Option<TransportEnd> {
+        if let Some(end) = self.take_end(session) {
+            return Some(end);
+        }
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        while let Poll::Ready(filled) = self.poll_fill(&mut cx) {
+            if let Err(end) = filled {
+                return Some(end);
+            }
+            // What answers nothing that was sent waits for the next read, which judges it.
+            if !session.awaits_reply() {
+                break;
+            }
+            if let Err(end) = self.deliver(session) {
+                return Some(end);
+            }
+        }
+        None
     }
 
     fn bytes_written(&self) -> u64 {
@@ -443,8 +474,14 @@ impl<T: AsyncWrite + Unpin> Sink for Async<T> {
 }
 
 macro_rules! wait {
-    ($client:expr, $method:ident($($argument:expr),*)) => {{
-        let operation=$client.begin();
+    ($client:expr, close()) => {
+        wait!(@ $client.begin_last(), close())
+    };
+    ($client:expr, $method:ident($($argument:expr),*)) => {
+        wait!(@ $client.begin(), $method($($argument),*))
+    };
+    (@ $operation:expr, $method:ident($($argument:expr),*)) => {{
+        let operation = $operation;
         let result = operation.client.$method($($argument),*).await;
         operation.deliver(result)
     }};
@@ -751,6 +788,7 @@ impl Sftp {
             messages: process.as_ref().map(|child| Arc::clone(&child.stderr)),
             process,
             buf: vec![0; crate::limits::IO_BUFFER],
+            unread: 0,
             written: 0,
             reported: 0,
             failure: None,
@@ -865,6 +903,7 @@ mod tests {
             process: None,
             messages: None,
             buf: Vec::new(),
+            unread: 0,
             written: 0,
             reported: 0,
             failure: None,
@@ -917,6 +956,55 @@ mod tests {
             ),
             "{result:?}"
         );
+    }
+
+    #[::tokio::test]
+    async fn an_idle_eof_prevents_the_next_change() {
+        let (reader, mut server) = ::tokio::io::duplex(32);
+        let (writer, mut requests) = ::tokio::io::duplex(64);
+        server.write_all(crate::driver::VERSION).await.unwrap();
+        let mut sftp = Sftp::from_io(reader, writer, SessionOptions::default())
+            .await
+            .unwrap();
+        drop(server);
+        let result = sftp.remove_file(RemotePath::new("/file").unwrap()).await;
+        assert!(matches!(result, Err(Error::Closed(_))), "{result:?}");
+        drop(sftp);
+        let mut bytes = Vec::new();
+        ::tokio::io::AsyncReadExt::read_to_end(&mut requests, &mut bytes)
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), 9); // INIT only
+    }
+
+    /// The reply counts, and the end behind it is seen before the next change goes out.
+    #[::tokio::test]
+    async fn an_eof_behind_the_reply_to_a_dropped_call_prevents_the_next_change() {
+        let (reader, mut server) = ::tokio::io::duplex(64);
+        let (writer, mut requests) = ::tokio::io::duplex(64);
+        server.write_all(crate::driver::VERSION).await.unwrap();
+        let mut sftp = Sftp::from_io(reader, writer, SessionOptions::default())
+            .await
+            .unwrap();
+        {
+            let first = std::pin::pin!(sftp.remove_file(RemotePath::new("/a").unwrap()));
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(first.poll(&mut cx).is_pending());
+        }
+        let mut done = [0; 21];
+        (done[3], done[4]) = (17, 101); // STATUS of request 0: OK
+        server.write_all(&done).await.unwrap();
+        drop(server);
+        let result = sftp.remove_file(RemotePath::new("/b").unwrap()).await;
+        assert!(matches!(result, Err(Error::Closed(_))), "{result:?}");
+        let dropped = sftp.take_dropped_changes().changes;
+        assert!(matches!(&dropped[..], [change] if change.outcome == crate::Outcome::Done));
+        drop(sftp);
+        let mut bytes = Vec::new();
+        ::tokio::io::AsyncReadExt::read_to_end(&mut requests, &mut bytes)
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), 9 + 15); // INIT and the first REMOVE
     }
 
     /// Accept INIT in full, then take a second for each byte of REMOVE.

@@ -1256,13 +1256,13 @@ const WRITE_TIME: Duration = Duration::from_secs(2);
 #[test]
 fn a_read_resumes_a_blocked_explicit_flush_with_an_empty_queue() {
     let mut d = Driver::new(Connection::server().with_write_timeout(WRITE_TIME), &[]);
-    let t = &mut Attempts::explicit_flush();
+    let t = &mut Attempts::blocking();
     assert!(matches!(
-        d.drain(NOW, t),
+        d.flush(NOW, t),
         Err(Request::Output(OutputOp::Flush))
     ));
     blocked(&mut d, NOW, t, true, false);
-    assert!(d.drain(NOW, t).unwrap().unwrap_err().is_timeout());
+    assert!(d.flush(NOW, t).unwrap().unwrap_err().is_timeout());
 
     let t = &mut Attempts::blocking();
     assert!(matches!(

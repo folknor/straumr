@@ -3,7 +3,6 @@ use crate::{
     Credentials, Error, Proxy, Result, Target,
     auth::{LoginVerdict, News},
     handshake::Phase,
-    host::bare,
     secret::SecretBuf,
 };
 use std::net::IpAddr;
@@ -19,7 +18,7 @@ impl Socks4 {
         let mut out = SecretBuf::default();
         out.push(&[4, 1]);
         out.push(&target.port().to_be_bytes());
-        let name = match (target.ip(), &target.host) {
+        let name = match (target.ip(), target.host.identity()) {
             // In 4a the marker is never a literal destination. Send even
             // a numeric host in that range in the trailing name field.
             (Some(IpAddr::V4(v4)), _)
@@ -132,7 +131,7 @@ impl Socks5 {
     fn request(target: &Target) -> Result<SecretBuf> {
         let mut out = SecretBuf::default();
         out.push(&[5, 1, 0]);
-        match (target.ip(), &target.host) {
+        match (target.ip(), target.host.identity()) {
             (Some(IpAddr::V4(v4)), _) => {
                 out.push(&[1]);
                 out.push(&v4.octets());
@@ -141,8 +140,8 @@ impl Socks5 {
                 out.push(&[4]);
                 out.push(&v6.octets());
             }
-            (None, host) => {
-                let name = bare(host);
+            (None, _) => {
+                let name = target.host();
                 out.push(&[
                     3,
                     u8::try_from(name.len())

@@ -578,6 +578,28 @@ mod tests {
     }
 
     #[test]
+    fn mapped_and_plain_addresses_share_a_turn_nonces_and_refusal() {
+        let logins = system();
+        let plain = Proxy::parse("http://u:p@10.0.0.1").unwrap();
+        let mapped = Proxy::parse("http://u:p@[::ffff:10.0.0.1]").unwrap();
+        assert_eq!(mapped.address().host(), "::ffff:10.0.0.1");
+        block_on(async {
+            let held = logins.ask(&plain).await.unwrap().unwrap();
+            assert!(poll_once(logins.ask(&mapped)).await.is_none());
+            assert!(Arc::ptr_eq(
+                &held.nonces(),
+                &logins.nonces(&mapped).unwrap()
+            ));
+            held.refused();
+            drop(held);
+            assert!(logins.ask(&mapped).await.is_err());
+            assert_eq!(logins.refusal_count(), 1);
+            assert!(logins.clear_refusal(&mapped));
+            assert!(logins.blocked(&plain).is_none());
+        });
+    }
+
+    #[test]
     fn caller_authorization_bypasses_stored_password_admission_and_refusal() {
         let logins = system();
         let proxy = Proxy::parse("http://u:p@p:1").unwrap();

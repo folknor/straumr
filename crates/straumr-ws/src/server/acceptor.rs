@@ -368,18 +368,14 @@ impl ServerOpening {
     pub(crate) fn reply(
         &mut self,
         chunk: &[u8],
-    ) -> Option<Result<Accepted<'static>, (RequestRefusal, Vec<u8>)>> {
+    ) -> Option<Result<Accepted<'static>, RequestRefusal>> {
         self.feed(chunk)
             .map(|a| a.map(Accepted::buffered))
             .map_err(|error| {
                 let HeadReadError::Rejected(error) = error else {
                     unreachable!("one growing opening, stopped at first outcome")
                 };
-                let mut response = Vec::new();
-                if error != RequestRefusal::AllocationFailed {
-                    error.write_response(&mut response);
-                }
-                (error, response)
+                error
             })
             .transpose()
     }

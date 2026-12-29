@@ -13,7 +13,6 @@ use std::{
 };
 use straumr_base::{
     Signal,
-    panics::let_go,
     wakers::{wake_all, waker_of},
 };
 
@@ -157,7 +156,7 @@ impl Timers {
         let mut state = self.state.lock();
         if !matches!(state.keeper, Keeper::Running | Keeper::Starting) {
             drop(state);
-            crate::discard_foreign(waker);
+            straumr_base::panics::discard(waker);
             return false;
         }
         let key = *sleep.get_or_insert_with(|| {
@@ -170,13 +169,13 @@ impl Timers {
         if first && old.is_none() {
             self.changed.notify_one();
         }
-        let_go(old);
+        straumr_base::panics::discard(old);
         true
     }
 
     fn leave(&self, key: (Instant, u64)) {
         let waker = self.state.lock().due.remove(&key);
-        crate::discard_foreign(waker);
+        straumr_base::panics::discard(waker);
     }
 
     /// Start the thread, unless somebody else is at it or it was refused just now. Whether it
@@ -195,7 +194,7 @@ impl Timers {
                 let first = state.fallback.is_none();
                 state.fallback.get_or_insert(until - RETRY);
                 drop(state);
-                crate::foreign(|| wake_all(due.into_values()));
+                wake_all(due.into_values());
                 if first {
                     transition(straumr_diagnostics::Event::TimerFallback);
                 }
@@ -242,7 +241,7 @@ impl Timers {
         };
         let due = std::mem::take(&mut state.due);
         drop(state);
-        crate::foreign(|| wake_all(due.into_values()));
+        wake_all(due.into_values());
         transition(straumr_diagnostics::Event::TimerKeeperExited);
     }
 
@@ -273,7 +272,7 @@ impl Timers {
             }
             if !wakers.is_empty() {
                 drop(state);
-                crate::foreign(|| wake_all(wakers));
+                wake_all(wakers);
                 state = self.state.lock();
                 continue;
             }
@@ -324,10 +323,7 @@ impl Future for SystemSleep {
             }
             return Poll::Ready(());
         }
-        if !KEEPER.get()
-            && timers.start(now)
-            && timers.enter(key, *at, crate::foreign(|| waker_of(cx)))
-        {
+        if !KEEPER.get() && timers.start(now) && timers.enter(key, *at, waker_of(cx)) {
             return Poll::Pending;
         }
         if let Some(key) = key.take() {
@@ -474,6 +470,37 @@ mod tests {
         watched(patience(), move || {
             block_on(SystemSleep::on(timers, Instant::now() + SHORT));
         });
+    }
+
+    #[cfg(feature = "stream")]
+    #[test]
+    fn replacing_a_timer_waker_keeps_its_drop_out_of_the_poll() {
+        struct Old;
+        impl Wake for Old {
+            fn wake(self: Arc<Self>) {
+                unreachable!("the replaced waker is only dropped")
+            }
+        }
+        impl Drop for Old {
+            fn drop(&mut self) {
+                crate::put_off();
+                crate::say_loss(|| io::ErrorKind::BrokenPipe.into());
+                panic!("old registration");
+            }
+        }
+        let timers = Timers::new(|_| unreachable!());
+        timers.state.lock().keeper = Keeper::Running;
+        let mut key = None;
+        let at = Instant::now() + BEYOND;
+        assert!(timers.enter(&mut key, at, Waker::from(Arc::new(Old))));
+        let mut cx = Context::from_waker(Waker::noop());
+        let (asked, loss) = crate::ask_past_loss::<()>(&mut cx, |_| {
+            assert!(timers.enter(&mut key, at, Waker::noop().clone()));
+            Poll::Pending
+        });
+        assert!(matches!(asked, crate::Asked::Nothing));
+        assert!(loss.is_none());
+        timers.leave(key.unwrap());
     }
 
     #[test]

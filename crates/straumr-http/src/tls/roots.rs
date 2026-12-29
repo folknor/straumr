@@ -7,8 +7,7 @@
 //!
 //! What must not happen is that callers load one after the other. With a source that takes long
 //! to fail, such as a directory whose server is gone, the last of them would run out of time
-//! and never hear why. So whoever comes while a load is under way has part in it, whatever
-//! comes of it.
+//! and never hear why. Callers share the outcome up to the limit on waiters for one load.
 use crate::{
     locks::RootsLock,
     offload::{self, Places, Sender, Shared},
@@ -111,7 +110,12 @@ impl Configured {
         loop {
             match self.turn() {
                 Turn::Join(attempt, waiting) => {
-                    let outcome = attempt.wait().await?;
+                    // A full list refuses just this caller. The load is still
+                    // under way and the caller never joined it. Waiting has
+                    // released the lock before an observer can ask again.
+                    let outcome = attempt.wait().await.inspect_err(|e| {
+                        report!(Event::HttpRootJoinRefused { kind: e.kind() });
+                    })?;
                     if waiting {
                         report!(Event::HttpRootJoined {
                             abandoned: outcome.is_none()
@@ -198,6 +202,39 @@ mod tests {
             drop(held);
             load.await.unwrap();
         });
+    }
+
+    #[test]
+    fn a_full_shared_load_reports_only_the_refused_caller() {
+        let roots = Configured::within(Places::new(1));
+        let Turn::Begin(claim, false) = roots.turn() else {
+            panic!("first caller owns the load");
+        };
+        let mut waiting = Vec::new();
+        for _ in 0..crate::socket::tuning::WAITERS {
+            let mut join = Box::pin(roots.get(works));
+            assert!(block_on(poll_once(&mut join)).is_none());
+            waiting.push(join);
+        }
+        let (result, events) = straumr_diagnostics::gather(|| {
+            block_on(poll_once(roots.get(works))).expect("full shared load")
+        });
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::QuotaExceeded);
+        assert_eq!(
+            events,
+            [Event::HttpRootJoinRefused {
+                kind: io::ErrorKind::QuotaExceeded,
+            }]
+        );
+
+        // Cancellation leaves a place on the same attempt.
+        drop(waiting.pop().unwrap());
+        let mut next = Box::pin(roots.get(|| panic!("already loading")));
+        assert!(block_on(poll_once(&mut next)).is_none());
+        claim.put(Arc::new(works()));
+        let (result, events) = straumr_diagnostics::gather(|| block_on(next));
+        result.unwrap();
+        assert_eq!(events, [Event::HttpRootJoined { abandoned: false }]);
     }
 
     #[test]

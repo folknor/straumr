@@ -9,6 +9,7 @@ use crate::tls::AlertOutcome;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
+use straumr_base::wipe::Bytes;
 
 use super::super::conn::drain_into;
 use super::super::error::{AlertDescription, Error};
@@ -25,7 +26,7 @@ pub(super) struct Session {
     /// The engine, or the version selector standing in for one. Taken away for good once
     /// the connection has failed, was aborted or was given up.
     state: Option<Live>,
-    /// Empty as long as there is an engine.
+    /// Only the completion flag can be set while the engine is live.
     remains: Remains,
 }
 
@@ -80,11 +81,19 @@ impl Session {
         }
     }
 
+    /// A panic can drop the engine without passing through end(). Remember only
+    /// what was complete on entry, before the step can change the handshake.
+    fn take(&mut self) -> Option<Live> {
+        let live = self.state.take()?;
+        self.remains.complete = live.engine.is_handshake_complete();
+        Some(live)
+    }
+
     /// Does what cannot be resumed if it fails part way. An error ends the session.
     ///
     /// The engine is out of the session meanwhile. The caller's verifier, key log and
     /// source of randomness run in here, and if one of them panics, the engine is dropped
-    /// and not left half way for whoever catches that. Nothing remains to be asked then.
+    /// and not left half way for whoever catches that. Only prior handshake completion survives.
     pub(super) fn advance<T>(
         &mut self,
         step: impl FnOnce(
@@ -92,7 +101,7 @@ impl Session {
             &mut Operation,
         ) -> (Box<dyn SessionEngine>, Result<T, Error>),
     ) -> Result<T, Error> {
-        let Live { engine, mut op } = self.state.take().ok_or(Error::InappropriateState)?;
+        let Live { engine, mut op } = self.take().ok_or(Error::InappropriateState)?;
         let (engine, done) = step(engine, &mut op);
         if done.is_ok() {
             // Restore the engine before dropping a completed or cancelled
@@ -129,7 +138,7 @@ impl Session {
         if let Some(Live {
             mut engine,
             op: _op,
-        }) = self.state.take()
+        }) = self.take()
         {
             engine.abort(description);
             self.end(engine);
@@ -138,7 +147,7 @@ impl Session {
 
     /// Ends the session and tells nobody. What was queued stays. Nothing happens if it has ended.
     pub(super) fn forget(&mut self) {
-        if let Some(Live { engine, op: _op }) = self.state.take() {
+        if let Some(Live { engine, op: _op }) = self.take() {
             self.end(engine);
         }
     }
@@ -156,7 +165,7 @@ impl Session {
 #[derive(Default)]
 struct Remains {
     output: Vec<u8>,
-    received: Vec<u8>,
+    received: Bytes,
     settled: super::engine::Snapshot,
     alpn: Option<Vec<u8>>,
     peer_certificates: Option<crate::tls::CertChain>,
@@ -183,7 +192,9 @@ impl Remains {
         engine.write_into(&mut remains.output);
         // An engine gives out what the peer sent, and tells what it showed, only after the end
         // of the handshake.
-        engine.take_received_into(&mut remains.received);
+        let mut received = Vec::new();
+        engine.take_received_into(&mut received);
+        remains.received = received.into();
         let seen = engine.negotiated();
         remains.settled = seen.settled;
         remains.alpn = seen.alpn.map(<[u8]>::to_vec);
@@ -198,7 +209,7 @@ impl Observed for Remains {
         drain_into(&mut self.output, out)
     }
     fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
-        drain_into(&mut self.received, out)
+        self.received.drain_into(out)
     }
     fn pending_output(&self) -> usize {
         self.output.len()

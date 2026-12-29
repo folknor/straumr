@@ -672,6 +672,11 @@ events! {
     },
     /// A caller joined an unfinished trust load, possibly one abandoned by its leader.
     HttpRootJoined { abandoned: bool, },
+    /// A caller found the waiting list of an unfinished trust load full, so its request failed.
+    /// The load goes on for those who wait.
+    HttpRootJoinRefused {
+        kind: std::io::ErrorKind,
+    },
     /// So many of the compiled-in roots cannot be used and are not trusted.
     TlsBundledRootsSkipped {
         count: usize,

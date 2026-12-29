@@ -12,7 +12,8 @@
 //!   * [`parse_sct_list`] - decode a TLS-serialized `SignedCertificateTimestamp
 //!     List` (RFC 6962 §3.3), as carried in the cert's embedded-SCT extension
 //!     (OID 1.3.6.1.4.1.11129.2.4.2), in a TLS `signed_certificate_timestamp`
-//!     extension, or in an OCSP response.
+//!     extension, or in an OCSP response. [`crate::x509::OcspSingleResponse::sct_list`]
+//!     handles the OCSP extension wrapper and parses the list.
 //!   * [`Sct`] - one parsed SCT of version 1 (log id, timestamp, extensions,
 //!     and the TLS `digitally-signed` blob), and [`ListedSct`], which can also be
 //!     of a version that nobody here knows.
@@ -340,7 +341,7 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Strips the DER `OCTET STRING` wrapper from an embedded-SCT extension value
+/// Strips the DER `OCTET STRING` wrapper from a certificate or OCSP SCT extension
 /// and parses the inner `SignedCertificateTimestampList`. The
 /// `SignedCertificateTimestampList` extension's `extnValue` is itself a DER
 /// `OCTET STRING` whose content is the TLS-serialized list (RFC 6962 §3.3).

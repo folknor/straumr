@@ -1,9 +1,6 @@
 //! Which targets skip the proxy, in the syntax of each settings source.
 use crate::host::HostPattern;
-use crate::{
-    Target, TargetScheme,
-    host::{loopback, split_port},
-};
+use crate::{Target, TargetScheme, host::split_port};
 use std::net::IpAddr;
 
 /// The syntax a list is written in.
@@ -94,6 +91,7 @@ pub enum BypassProblem {
 /// An unreadable rule. The original text can contain private names.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SkippedBypass {
+    /// Zero-based among nonblank entries, including unreadable ones and directives.
     pub index: usize,
     pub reason: BypassProblem,
     text: String,
@@ -170,13 +168,7 @@ impl Bypass {
         )
     }
     pub fn from_entries<'a>(entries: impl IntoIterator<Item = &'a str>, dialect: Dialect) -> Self {
-        Self::native(
-            entries
-                .into_iter()
-                .filter(|s| !s.trim().is_empty())
-                .map(Some),
-            dialect,
-        )
+        Self::native(entries.into_iter().map(Some), dialect)
     }
     pub(crate) fn native<'a>(
         entries: impl IntoIterator<Item = Option<&'a str>>,
@@ -187,7 +179,11 @@ impl Bypass {
             reversed: syntax.reversed,
             ..Self::default()
         };
-        for (index, entry) in entries.into_iter().enumerate() {
+        for (index, entry) in entries
+            .into_iter()
+            .filter(|entry| entry.is_none_or(|text| !text.trim().is_empty()))
+            .enumerate()
+        {
             let Some(entry) = entry.map(str::trim) else {
                 list.skipped.push(SkippedBypass {
                     index,
@@ -196,9 +192,6 @@ impl Bypass {
                 });
                 continue;
             };
-            if entry.is_empty() {
-                continue;
-            }
             if entry.eq_ignore_ascii_case("<-loopback>") {
                 list.remove_loopback = true;
             } else {
@@ -249,7 +242,7 @@ impl Bypass {
     pub(crate) fn in_context(&self, target: &Target, context: Context) -> bool {
         if matches!(context, Context::Standalone)
             && !self.remove_loopback
-            && loopback(&target.host).is_some()
+            && target.host.loopback().is_some()
         {
             return true;
         }

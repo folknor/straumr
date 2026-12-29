@@ -15,13 +15,13 @@ use crate::{
 use std::{
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll, Wake, Waker},
+    task::{Context, Poll, Wake},
     time::{Duration, Instant},
 };
 use straumr_base::{
     RankedGuard,
     panics::let_go,
-    wakers::{wake_all, waker_of},
+    wakers::{CallerWaker, wake_all},
 };
 use straumr_http_core::h2::conn::ResponseHead;
 use straumr_time::Clock;
@@ -33,7 +33,7 @@ pub(super) struct Bell(BellLock<Rung>);
 struct Rung {
     /// Each at most once, which its mail sees to.
     streams: Vec<u32>,
-    owner: Option<Waker>,
+    owner: Option<CallerWaker>,
 }
 impl Bell {
     fn ring(&self, stream: u32) {
@@ -46,7 +46,7 @@ impl Bell {
     /// The streams that have rung since. If there are none, `cx` is woken by
     /// the next.
     pub fn answer(&self, cx: &Context<'_>) -> Vec<u32> {
-        let waker = waker_of(cx);
+        let waker = CallerWaker::new(cx.waker());
         let mut rung = self.0.lock();
         let old = if rung.streams.is_empty() {
             rung.owner.replace(waker)
@@ -55,7 +55,7 @@ impl Bell {
         };
         let streams = std::mem::take(&mut rung.streams);
         drop(rung);
-        let_go(old);
+        drop(old);
         streams
     }
 }
@@ -124,7 +124,7 @@ struct Inner {
     dropped: usize,
     /// If the connection has yet to hear of that.
     parks: Option<bool>,
-    reader: Option<Waker>,
+    reader: Option<CallerWaker>,
     /// The client is waited for once a read has found nothing, until something comes, also if
     /// that read was given up: a source is not told of that, and cannot tell a reader that is
     /// gone from one that has yet to be polled again. So this has nothing to do with `reader`
@@ -137,7 +137,7 @@ struct Inner {
     /// The connection has taken a block and has yet to ask for more.
     sending: bool,
     spare: Vec<u8>,
-    writer: Option<Waker>,
+    writer: Option<CallerWaker>,
     alarm: Deadline,
 }
 impl Inner {
@@ -145,7 +145,7 @@ impl Inner {
         self.give_up.min(self.alarm)
     }
     /// The reader is done waiting, for whatever reason.
-    fn stop_waiting(&mut self) -> Option<Waker> {
+    fn stop_waiting(&mut self) -> Option<CallerWaker> {
         self.give_up = Deadline::NEVER;
         self.reader.take()
     }
@@ -444,7 +444,7 @@ impl Mail {
     pub fn publish(&self, part: Part) -> impl Future<Output = Result<(), Over>> {
         let mut part = Some(part);
         std::future::poll_fn(move |cx| {
-            let waker = waker_of(cx);
+            let waker = CallerWaker::new(cx.waker());
             let mut inner = self.inner.lock();
             if inner.over {
                 return Poll::Ready(Err(Over));
@@ -452,7 +452,7 @@ impl Mail {
             if inner.part.is_some() {
                 let old = inner.writer.replace(waker);
                 drop(inner);
-                let_go(old);
+                drop(old);
                 return Poll::Pending;
             }
             inner.part = part.take();
@@ -464,7 +464,7 @@ impl Mail {
     /// before asking a streamed source for more and starting its silence timer.
     pub async fn flushed(&self) -> Result<(), Over> {
         std::future::poll_fn(|cx| {
-            let waker = waker_of(cx);
+            let waker = CallerWaker::new(cx.waker());
             let mut inner = self.inner.lock();
             if inner.over {
                 return Poll::Ready(Err(Over));
@@ -474,14 +474,14 @@ impl Mail {
             }
             let old = inner.writer.replace(waker);
             drop(inner);
-            let_go(old);
+            drop(old);
             Poll::Pending
         })
         .await
     }
     /// Have the task of `cx` woken at `end` at the latest.
     pub fn wake_at(&self, cx: &Context<'_>, end: Deadline) {
-        let waker = waker_of(cx);
+        let waker = CallerWaker::new(cx.waker());
         let mut inner = self.inner.lock();
         let old = inner.writer.replace(waker);
         inner.alarm = end;
@@ -491,7 +491,7 @@ impl Mail {
         } else {
             drop(inner);
         }
-        let_go(old);
+        drop(old);
     }
     /// There is nothing more to come from here.
     pub fn done(&self) {
@@ -518,7 +518,7 @@ impl Mail {
     }
 
     fn poll_data(&self, cx: &Context<'_>, out: &mut [u8]) -> Poll<Result<usize, BodyError>> {
-        let waker = waker_of(cx);
+        let waker = CallerWaker::new(cx.waker());
         let now = straumr_time::now(self.clock.as_ref());
         let mut inner = self.inner.lock();
         if inner.unwanted {
@@ -569,7 +569,7 @@ impl Mail {
         } else {
             drop(inner);
         }
-        let_go(waited);
+        drop(waited);
         Poll::Pending
     }
     fn park(&self, on: bool) {

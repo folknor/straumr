@@ -57,13 +57,12 @@ impl CrlBuilder {
     }
 
     /// Lists an existing serial, even one too wide to issue here.
-    /// Signing and preparation reject [`CrlReason::RemoveFromCRL`]
-    /// because the builder produces complete CRLs.
+    /// Pass `None` to omit the reason.
     pub fn revoke(
         &mut self,
         serial: SerialNumber,
         revocation_date: Time,
-        reason: Option<CrlReason>,
+        reason: Option<RevocationReason>,
     ) -> &mut Self {
         self.entries.push(RevokedCertificate {
             serial,
@@ -180,15 +179,11 @@ impl PreparedCrl {
 }
 
 /// Encodes a `cRLReason` per-entry extension carrying an ENUMERATED.
-pub(super) fn crl_reason_extension(reason: CrlReason) -> crate::x509::Extension {
-    // ENUMERATED ::= a single-byte body for the reason code.
-    let enumerated = straumr_crypto::der::encode_enumerated(
-        straumr_crypto::der::SmallCode::new(reason as u8).expect("small status or reason"),
-    );
+pub(super) fn crl_reason_extension(reason: RevocationReason) -> crate::x509::Extension {
     crate::x509::Extension {
         oid: OidBuf::from_static(oid::CRL_REASON_CODE),
         critical: false,
-        value: enumerated,
+        value: reason.to_der(),
     }
 }
 
@@ -201,11 +196,9 @@ fn encode_revoked(entry: &RevokedCertificate) -> Result<Vec<u8>, Error> {
     let mut body = Vec::new();
     body.extend_from_slice(&serial);
     body.extend_from_slice(&rdate);
-    if let Some(reason) = entry.reason
-        && reason != CrlReason::Unspecified
-    {
+    if let Some(reason) = entry.reason {
         // `crlEntryExtensions ::= Extensions ::= SEQUENCE OF Extension`.
-        let ext = crl_reason_extension(reason.in_complete_crl()?);
+        let ext = crl_reason_extension(reason);
         body.extend_from_slice(&crate::x509::extension::encode_extensions(&[ext]));
     }
     Ok(encode_sequence(&body))

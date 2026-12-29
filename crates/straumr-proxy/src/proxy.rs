@@ -1,11 +1,10 @@
 //! Proxy endpoints, scheme vocabularies.
 use crate::{
     Credentials, Error, Result,
-    host::{bare, parse_host, parse_port, split_port},
+    host::{HostName, parse_host, parse_port, split_port},
     secret::SecretBuf,
 };
 use std::{fmt, str::FromStr};
-use url::Host;
 /// The protocol a proxy speaks, and who resolves the name of the origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -146,10 +145,13 @@ impl Scheme {
 
 /// Which proxy it is, and nothing of how to log in to it. Display is
 /// `scheme://host:port`.
+///
+/// An IPv4 address and its IPv4-mapped IPv6 form are the same proxy. Display and
+/// dialing keep the form in which it was given.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ProxyAddress {
     scheme: Scheme,
-    pub(crate) host: Host<String>,
+    pub(crate) host: HostName,
     port: std::num::NonZeroU16,
 }
 
@@ -159,7 +161,7 @@ impl ProxyAddress {
     }
     /// The host without brackets.
     pub fn host(&self) -> String {
-        bare(&self.host)
+        self.host.bare()
     }
     pub fn port(&self) -> u16 {
         self.port.get()

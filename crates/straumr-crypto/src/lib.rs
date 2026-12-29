@@ -88,7 +88,7 @@ mod wycheproof;
 ///
 /// Primitives: `aes`, `ghash`, `gcm`, `chacha20`, `poly1305`,
 /// `chacha20poly1305`, `sha1`, `sha256`, `sha512` (also SHA-384),
-/// `sha512_one_block`, `keccak_x4` (the widest available ML-KEM SHAKE
+/// `sha512_one_block`, `keccak_widest` (the widest available ML-KEM SHAKE
 /// kernel, which needs a full batch of independent inputs), `montgomery`
 /// (exponentiation modulo an RSA-2048 prime) and `x25519`. Each label comes
 /// from the decision that its dispatch makes.
@@ -107,6 +107,7 @@ pub fn kernels() -> alloc::vec::Vec<(&'static str, &'static str)> {
 fn kernel_report_has_unique_names() {
     let report = kernels();
     assert_eq!(report.len(), 13);
+    assert!(report.iter().any(|&(name, _)| name == "keccak_widest"));
     for (i, &(name, kernel)) in report.iter().enumerate() {
         assert!(!name.is_empty() && !kernel.is_empty());
         assert!(report[..i].iter().all(|&(other, _)| other != name));

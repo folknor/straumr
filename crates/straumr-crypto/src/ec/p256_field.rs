@@ -48,6 +48,7 @@
 
 use crate::bignum::Uint;
 use crate::bignum::safegcd::SafegcdModulus;
+use crate::ct::barrier::mask_from_bit;
 
 /// A 256-bit base-field element in Montgomery form (`a·R mod p`, `R = 2²⁵⁶`),
 /// four little-endian 64-bit limbs in `[0, p)`.
@@ -86,12 +87,6 @@ const R2: Fe = {
 /// (`(aR)⁻¹ = a⁻¹R⁻¹`) back into Montgomery form (`a⁻¹R`) with one
 /// multiplication (`a⁻¹R⁻¹ · R³ · R⁻¹`).
 const R3: Fe = mul_const(&R2, &R2);
-
-/// Returns an all-ones/all-zeros `u64` mask from a 0/1 bit, behind the
-/// crate's optimisation barrier: without it LLVM sees a mask that is provably
-/// `0` or `−1` and lowers the masked selects below into a conditional
-/// move or branch on the bit. One barrier per selection.
-use crate::ct::barrier::mask_from_bit;
 
 /// [`mask_from_bit`] without the barrier, for the `const` chain that
 /// derives compile-time constants (`R2`, `R3`, the Montgomery form of the

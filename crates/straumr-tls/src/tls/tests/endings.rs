@@ -173,6 +173,26 @@ fn a_tls12_client_that_leaves_early_can_read_the_answer() {
     is_over(&mut client);
 }
 
+#[test]
+fn a_panic_after_completion_preserves_only_the_fact_of_completion() {
+    for (client, server) in versions() {
+        let mut client = Connection::client(&client).unwrap();
+        let mut server = Connection::server(&server);
+        drive_pair(&mut client, &mut server);
+        for conn in [&mut client, &mut server] {
+            assert!(conn.is_handshake_complete());
+            catch_unwind(AssertUnwindSafe(|| {
+                conn.session
+                    .advance::<()>(|_, _| panic!("during a later step"))
+            }))
+            .unwrap_err();
+            is_over(conn);
+            assert!(conn.is_handshake_complete());
+            assert!(conn.handshake_info().is_none());
+        }
+    }
+}
+
 /// Panics when it is told the secret with this label.
 struct Fragile(&'static str);
 impl crate::tls::KeyLog for Fragile {

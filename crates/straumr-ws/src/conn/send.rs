@@ -250,7 +250,7 @@ impl Encoding<'_> {
             Endpoint::Client(m) => m
                 .next_key()
                 .inspect_err(|_| {
-                    crate::reports::Report::EntropyUnavailable.send(self.session.connection.get());
+                    crate::reports::Report::EntropyUnavailable.send(self.session.connection);
                 })
                 .map(Some)
                 .map_err(WsError::RandomUnavailable),
@@ -327,7 +327,7 @@ impl Encoding<'_> {
             .unwrap_or(self.queue.out.len());
         self.queue.out.truncate(start);
         if self.queue.tail.deferred.is_some() {
-            crate::reports::Report::PongSuppressed.send(self.session.connection.get());
+            crate::reports::Report::PongSuppressed.send(self.session.connection);
         }
         if self.pong_fits(payload.len()) {
             self.queue.tail.deferred = None;
@@ -451,8 +451,8 @@ impl Writer {
         }
     }
 
-    pub(super) fn connection(&self) -> u64 {
-        self.session.connection.get()
+    pub(super) fn connection(&self) -> super::Id {
+        self.session.connection
     }
 
     pub(super) fn role(&self) -> Role {

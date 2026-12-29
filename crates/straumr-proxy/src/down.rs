@@ -15,6 +15,7 @@
 //! `ProxyConnector::open` for why a route that fails rules out none that it was put before.
 use crate::{
     Proxy, Route, Target,
+    host::HostName,
     locks::DownLock,
     proxy::ProxyAddress,
     tuning::health::{BUDGETS, DOWN_CAPACITY, FAIR_WAIT, SHORT_GAP},
@@ -25,7 +26,6 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_time::Clock;
-use url::Host;
 
 /// On the list's own clock: the attempts that report and ask need not be on the same one.
 /// So how long a wait was is told by whoever waited, and which wait came after which by
@@ -107,7 +107,7 @@ pub(crate) struct Wait {
 }
 
 /// The origin that a proxy is asked for.
-type Place = (Host<String>, u16);
+type Place = (HostName, u16);
 fn place(target: &Target) -> Place {
     (target.host.clone(), target.port())
 }

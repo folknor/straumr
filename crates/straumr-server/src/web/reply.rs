@@ -1,5 +1,5 @@
 use super::{
-    NoPlace, NoValue, NoWorker, Refusal, Upgraded, Values, blocking,
+    NoValue, Refusal, Upgraded, Values, blocking,
     blocks::Owed,
     chunks::Chunks,
     filter::{Awaited, BodyFilter, BodyReader, Chain, Destination, Filtered, Work},
@@ -406,26 +406,18 @@ impl From<crate::RefusalStatus> for Reply {
         Response::from(status).into()
     }
 }
-/// A 500, or the [`status`](BodyError::status) of a [`BodyError`] if the error
-/// is that of a request body, see [`BodyError::of`]. No other error is taken for
-/// the client's fault, whatever its kind. Logging layers find it in
-/// [`Reply::error`]. A [`NoWorker`] or [`NoPlace`] is no failure of the handler: it gives
-/// the 503 that every other part of a request gives that finds no worker or no place, and
-/// is the [`refusal`](Reply::refusal) then.
+/// A [refusal](Refusal::of) gives a 503 with its reason in [`Reply::refusal`].
+/// Otherwise a [body error](BodyError::of) gives its [status](BodyError::status)
+/// and everything else a 500. Both keep the error in [`Reply::error`].
 impl From<io::Error> for Reply {
     fn from(error: io::Error) -> Self {
-        if let Some(body) = BodyError::of(&error) {
-            let response = unreadable(body);
-            return Self::failed(response, error);
+        if let Some(reason) = Refusal::of(&error) {
+            return reason.into();
         }
-        let payload = error.get_ref();
-        if let Some(none) = payload.and_then(|e| e.downcast_ref::<NoWorker>()) {
-            return none.clone().into();
-        }
-        if let Some(none) = payload.and_then(|e| e.downcast_ref::<NoPlace>()) {
-            return none.clone().into();
-        }
-        let response = Response::new(crate::FinalStatus::INTERNAL_SERVER_ERROR);
+        let response = BodyError::of(&error).map_or_else(
+            || Response::new(crate::FinalStatus::INTERNAL_SERVER_ERROR),
+            unreadable,
+        );
         Self::failed(response, error)
     }
 }
@@ -438,11 +430,12 @@ fn unreadable(error: &BodyError) -> Response {
     }
     response
 }
-/// Its [`status`](BodyError::status), with the error in [`Reply::error`]. A
+/// Its [`status`](BodyError::status), with [`BodyError::NoThread`] in
+/// [`Reply::refusal`] and all other errors in [`Reply::error`]. A
 /// [`BodyError::UnsupportedCoding`] has `accept-encoding: identity` as well.
 impl From<BodyError> for Reply {
     fn from(error: BodyError) -> Self {
-        Self::failed(unreadable(&error), error.into())
+        Self::from(io::Error::from(error))
     }
 }
 /// As a [`BodyError::Content`], also for a query or a path.
@@ -553,15 +546,6 @@ impl Reply {
         reply.trouble().error = Some(error);
         reply
     }
-    pub(super) fn capacity_response() -> Response {
-        Response::new(crate::failure::NO_CAPACITY)
-    }
-    /// The one answer of the web layer to whoever finds no room.
-    pub(super) fn refused(refusal: impl Into<Refusal>) -> Self {
-        let mut reply = Self::from(Self::capacity_response());
-        reply.trouble().refusal = Some(refusal.into());
-        reply
-    }
     /// The answer to a request whose time is over. What still runs for it must not hold
     /// up another one, so this closes.
     #[cfg(feature = "tokio")]
@@ -669,9 +653,10 @@ impl Reply {
         self.beside.as_ref().is_some_and(|b| b.trouble.timed_out)
     }
     /// Why there was no room for the request, if this is the 503 for that. It tells it
-    /// from a 503 of the application's own. Nothing has failed then, so
-    /// [`error`](Self::error) is silent. [`ListenerEvent::Refused`](crate::ListenerEvent::Refused)
-    /// has the same.
+    /// from a 503 of the application's own. A refusal itself leaves
+    /// [`error`](Self::error) silent. An independent handler or filter error
+    /// is still there if the upload found no thread as well.
+    /// [`ListenerEvent::Refused`](crate::ListenerEvent::Refused) tells of the first refusal.
     ///
     /// Like the [values](Self::with_value) it tells of what was decided here: it stays if
     /// the answer to a failed upload takes the place of the response. A reply that the
@@ -772,7 +757,11 @@ impl Reply {
             kept = false;
         }
         if !kept {
-            self.replace(unreadable(&failure));
+            if let Some(reason) = Refusal::upload(&failure) {
+                self.replace_refused(reason);
+            } else {
+                self.replace(unreadable(&failure));
+            }
             self.trouble().replaced = Some(Arc::downgrade(&upload));
         }
         self.beside().trailers = None;
@@ -980,7 +969,7 @@ impl Reply {
     /// let mut app = App::default();
     /// app.blocking_route(straumr_server::Method::GET, "/ws", BodyLimit(0), |req| {
     ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    ///     let (head, connection) = match policy.upgrade(&req.head.view(), core::num::NonZeroU64::new(req.info().id)) {
+    ///     let (head, connection) = match policy.upgrade(&req.head.view(), req.info().connection_id()) {
     ///         Ok(upgrade) => upgrade.into_parts(),
     ///         Err(refused) => return refused.response().into(),
     ///     };
@@ -1020,7 +1009,7 @@ impl Reply {
     /// let mut app = App::default();
     /// app.route(Method::GET, "/ws", BodyLimit(0), |req| async move {
     ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    ///     let (head, connection) = match policy.upgrade(&req.head.view(), core::num::NonZeroU64::new(req.info().id)) {
+    ///     let (head, connection) = match policy.upgrade(&req.head.view(), req.info().connection_id()) {
     ///         Ok(upgrade) => upgrade.into_parts(),
     ///         Err(refused) => return refused.response().into(),
     ///     };
@@ -1072,7 +1061,7 @@ impl Reply {
     /// app.blocking_route(straumr_server::Method::GET, "/ws", BodyLimit(0), move |req| {
     ///     let subscribers = subscribers.clone();
     ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    ///     let (head, connection) = match policy.upgrade(&req.head.view(), core::num::NonZeroU64::new(req.info().id)) {
+    ///     let (head, connection) = match policy.upgrade(&req.head.view(), req.info().connection_id()) {
     ///         Ok(upgrade) => upgrade.into_parts(),
     ///         Err(refused) => return refused.response().into(),
     ///     };

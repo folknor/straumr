@@ -70,7 +70,8 @@ pub enum LimitKind {
     UrlBytes,
     /// `ClientLimits::request_fields`.
     RequestFields,
-    /// `ClientLimits::request_field_bytes`.
+    /// `ClientLimits::request_field_bytes`, or over HTTP/2 the 256 KiB that a whole field
+    /// section may take, decoded and with the pseudo-fields and the overhead of each field.
     RequestFieldBytes,
     /// More fields than a [`HeaderMap`](crate::HeaderMap) holds, or a longer
     /// name, in a request or a response. Not a setting.
@@ -146,6 +147,10 @@ pub enum LocalKind {
     Random,
     /// No thread could be started for the connection.
     Thread,
+    /// The blocking reader service could not admit the request body.
+    ReaderAdmission,
+    /// No thread could be started for the blocking request body reader.
+    ReaderThread,
     /// What drives the connection is gone: its runtime was shut down, or a body's
     /// reader, a forward proxy or a transport of the caller's panicked in it.
     Task,
@@ -292,7 +297,7 @@ impl ErrorKind {
                 (Fallback(F::Timeout), Some(Io::ConnectionAborted), true)
             }
             Self::PingTimeout => (Fallback(F::PingTimeout), Some(Io::ConnectionAborted), true),
-            Self::Local(LocalKind::Socket) => (Local, None, false),
+            Self::Local(LocalKind::Socket | LocalKind::ReaderAdmission) => (Local, None, false),
             Self::Local(_) => (Local, Some(Io::Other), false),
             Self::OriginCertificate | Self::OriginTls => (Tls(TlsPeer::Origin), None, false),
             Self::ProxyCertificate | Self::ProxyTls => (Tls(TlsPeer::Proxy), None, false),
@@ -825,6 +830,12 @@ impl fmt::Display for ErrorKind {
             Self::Limit(limit) => return limit.fmt(f),
             Self::Local(LocalKind::Random) => "the system gave no random numbers",
             Self::Local(LocalKind::Thread) => "no thread could be started for the connection",
+            Self::Local(LocalKind::ReaderAdmission) => {
+                "the blocking reader service could not admit the request body"
+            }
+            Self::Local(LocalKind::ReaderThread) => {
+                "no thread could be started for the request body reader"
+            }
             Self::Local(LocalKind::Task) => "the task that drives the connection is gone",
             Self::Local(LocalKind::Socket) => "this host could not set up a connection",
             Self::Local(LocalKind::DecoderAllocation) => {

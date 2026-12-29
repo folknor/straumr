@@ -10,7 +10,7 @@ mod ask;
 pub use context::apart;
 mod clock;
 mod context;
-pub use context::{discard_foreign, foreign, repoll};
+pub use context::repoll;
 mod locks;
 #[cfg(feature = "stream")]
 mod loss;

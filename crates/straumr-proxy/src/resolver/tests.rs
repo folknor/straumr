@@ -70,7 +70,13 @@ fn discovery_loopback_override_reaches_system_routes() {
     })
     .unwrap();
     assert_eq!(show(explicit.lookup(&target)), "http://p:80");
-    settings.bypass = Bypass::parse("localhost:81", Dialect::WinInet);
+    settings.bypass = Bypass::parse("<-loopback>;localhost:81", Dialect::WinInet);
+    assert_eq!(show(settings.manual(&target)), "direct");
+    let protected = Resolver::builder()
+        .environment([("NO_PROXY", "")])
+        .settings(settings.clone())
+        .build();
+    assert_eq!(show(protected.lookup(&target)), "direct");
     let resolver = Resolver::builder()
         .environment([("NO_PROXY", "<-loopback>")])
         .settings(settings)

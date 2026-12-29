@@ -1053,6 +1053,10 @@ fn the_quiet_limit_follows_a_partial_read_across_drivers() {
 }
 
 #[test]
+#[expect(
+    clippy::result_large_err,
+    reason = "the conversion gives the transport back"
+)]
 fn handoff_refuses_pending_and_completed_transport_shutdown() {
     for pending in [true, false] {
         let mut stream = open(TLS13);
@@ -1061,9 +1065,31 @@ fn handoff_refuses_pending_and_completed_transport_shutdown() {
         }
         assert_eq!(Tasks::new().close(&mut stream).is_pending(), pending);
         assert!(!stream.output_owed());
+        let (error, original) = stream
+            .try_convert_transport::<()>(|_| panic!("converted"))
+            .unwrap_err();
+        assert!(matches!(StreamFailure::of(&error), StreamFailure::Closed));
+        let stream = *original.unwrap();
         let error = stream
             .try_map_transport::<()>(|_| panic!("converted"))
             .unwrap_err();
         assert!(matches!(StreamFailure::of(&error), StreamFailure::Closed));
+    }
+}
+
+#[test]
+fn shutdown_prevents_detaching_parts_or_a_final_alert() {
+    use crate::stream::asynchronous::Ending as TransportEnd;
+    for ending in [
+        TransportEnd::Closing,
+        TransportEnd::Unsure,
+        TransportEnd::Closed,
+    ] {
+        let mut stream = open(TLS13);
+        stream.ending = ending;
+        assert!(stream.into_goodbye().is_none());
+        let mut stream = open(TLS13);
+        stream.ending = ending;
+        assert!(stream.into_parts().is_err());
     }
 }

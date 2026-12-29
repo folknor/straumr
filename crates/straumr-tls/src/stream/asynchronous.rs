@@ -17,11 +17,8 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     task::Wake,
 };
-use straumr_base::{
-    nothing_locked,
-    panics::{contain, discard, run_both},
-};
-use straumr_time::{Asked, Clock, SystemClock, apart, ask, put_off};
+use straumr_base::{panics::run_both, wakers::CallerWaker};
+use straumr_time::{Asked, Clock, SystemClock, ask, put_off};
 
 /// How the driver reaches a transport of type `S`.
 pub(super) trait Wire<S> {
@@ -185,7 +182,7 @@ impl<'a, 'cx, W> Polled<'a, 'cx, W> {
                     return Ok(done);
                 }
                 Poll::Ready(Err(e)) if e.kind() == ErrorKind::Interrupted => {
-                    straumr_time::discard_foreign(e);
+                    straumr_base::panics::discard(e);
                     let again = &mut self.writing;
                     if again.now() {
                         continue;
@@ -221,7 +218,7 @@ impl<S, W: Wire<S>> Port<S> for Polled<'_, '_, W> {
         loop {
             match ask(self.cx, |cx| W::read(io, cx, buf)) {
                 Asked::Ready(Err(e)) if e.kind() == ErrorKind::Interrupted => {
-                    straumr_time::discard_foreign(e);
+                    straumr_base::panics::discard(e);
                     let again = &mut self.reading;
                     if !again.now() {
                         return Err(Stop::Later(self.come_again()));

@@ -38,6 +38,8 @@ pub fn known<'a>(error: &'a (dyn StdError + 'static)) -> Option<Known<'a>> {
     let known = known.or_else(|| {
         straumr_base::plain!(error;
             crate::body::Missed,
+            crate::body::Panicked,
+            crate::body::ImpossibleCount,
             crate::InvalidSetting,
             crate::BodyMismatch,
             crate::DecodeError,

@@ -1075,10 +1075,10 @@ message = "derive a Cutoff from the caller's cutoff or a timeout, pairing raw de
 [[textlint]]
 name = "isolated-repoll"
 pattern = '\.\s*wake_by_ref\s*\(\s*\)'
-except = ['self\.wake_by_ref\(\)']
+except = ['\bself(?:\.wakes)?\.wake_by_ref\(\)']
 require_live_paths = true
-paths = ["crates/straumr-time/src/**/*.rs", "crates/straumr-tls/src/stream/asynchronous.rs", "crates/straumr-ws/src/tokio*.rs", "crates/straumr-ws/src/tokio/**/*.rs"]
-exclude = ["crates/straumr-time/src/context.rs"]
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-base/src/wakers.rs", "crates/straumr-time/src/context.rs", "crates/straumr-family-tests/src/**", "crates/straumr-test-support/src/**", "crates/straumr-test-tls/src/**", "crates/straumr-test-wait/src/**"]
 region = "code"
 test_code = "skip"
 message = "use straumr_time::repoll for executor callbacks"
@@ -1674,16 +1674,16 @@ test_code = "skip"
 message = "give the default a name in the tuning.rs of the crate"
 
 # A 503 for want of a worker or a place has to say so to the listener and to layers.
-# `Reply::refused` keeps the reason, and `Reply::late` is about time.
+# `From<Refusal> for Reply` keeps the reason, and `Reply::late` is about time.
 [[textlint]]
 name = "server-capacity-answer-owner"
 pattern = '\b(?:SERVICE_UNAVAILABLE|NO_CAPACITY)\b'
 require_live_paths = true
 paths = ["crates/straumr-server/src/web/**/*.rs"]
-exclude = ["crates/straumr-server/src/web/reply.rs"]
+exclude = ["crates/straumr-server/src/web/refusal.rs", "crates/straumr-server/src/web/reply.rs"]
 region = "code"
 test_code = "skip"
-message = "answer with Reply::refused, which keeps the reason, or return the NoWorker or NoPlace"
+message = "make the reply from a Refusal, which keeps the reason, or return the NoWorker or NoPlace"
 
 # An application that listens to one server has only its channel, and the process-wide
 # diagnostics do not say which server an event is about. What no server can be asked for says

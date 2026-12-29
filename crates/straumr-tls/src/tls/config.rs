@@ -98,6 +98,30 @@ impl AlpnList {
 /// one u8 prefix even if the whole list would not fit in a ClientHello.
 pub(crate) struct AlpnName(Vec<u8>);
 impl AlpnName {
+    /// RFC 9113 §9.2.2 requires support for the baseline, even when
+    /// another suite or group wins. Server configurations do not guarantee
+    /// that support, so selection skips names that require it.
+    pub(crate) fn requires_http2_baseline(name: &[u8], version: ProtocolVersion) -> bool {
+        version == ProtocolVersion::TLSv1_2 && name == crate::ALPN_H2
+    }
+
+    /// Check either the compiled offer or the actual ClientHello after a version handoff.
+    pub(crate) fn check_http2_baseline(
+        mut groups: impl Iterator<Item = super::codec::NamedGroup>,
+        mut suites: impl Iterator<Item = super::codec::CipherSuite>,
+    ) -> Result<(), ConfigError> {
+        let missing_p256 = !groups.any(|g| g == NamedGroup::Secp256r1.to_wire());
+        let baseline = SupportedCipherSuite::EcdheRsaAes128GcmSha256.params().suite;
+        let missing_suite = !suites.any(|s| s == baseline);
+        if missing_p256 || missing_suite {
+            return Err(ConfigError::Http2Baseline {
+                missing_p256,
+                missing_suite,
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.0
     }
@@ -165,16 +189,16 @@ impl ClientSettings {
     }
 
     fn check_alpn(plan: &Offer, alpn: &AlpnOffer) -> Result<(), ConfigError> {
-        let old = plan.versions != Versions::Tls13;
-        let missing_p256 = !plan.groups.contains(&NamedGroup::Secp256r1);
-        let missing_suite = !plan
-            .cipher_suites
-            .contains(&SupportedCipherSuite::EcdheRsaAes128GcmSha256);
-        if old && (missing_p256 || missing_suite) && alpn.names().iter().any(|p| p == H2) {
-            return Err(ConfigError::Http2Baseline {
-                missing_p256,
-                missing_suite,
-            });
+        if plan.versions != Versions::Tls13
+            && alpn
+                .names()
+                .iter()
+                .any(|name| AlpnName::requires_http2_baseline(name, ProtocolVersion::TLSv1_2))
+        {
+            AlpnName::check_http2_baseline(
+                plan.groups.iter().map(|g| g.to_wire()),
+                plan.cipher_suites.iter().map(|s| s.params().suite),
+            )?;
         }
         Ok(())
     }
@@ -223,8 +247,6 @@ impl ClientSettings {
         Err(ConfigError::PlatformVerifierConflict(conflict))
     }
 }
-
-pub(crate) use crate::ALPN_H2 as H2;
 
 /// What a server was asked to be.
 #[derive(Clone)]

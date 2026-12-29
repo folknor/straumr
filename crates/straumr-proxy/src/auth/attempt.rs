@@ -80,6 +80,18 @@ impl Attempt {
         })
     }
 
+    /// A concurrent challenge can supersede a prepared Basic header. Only
+    /// a writer that can still replace the entire head may switch schemes.
+    pub fn recheck(&self, nonces: &Nonces, replaceable: bool) -> Result<Option<Plan>> {
+        if !matches!(self, Self::Basic) || !nonces.wants_digest() {
+            Ok(None)
+        } else if replaceable {
+            Ok(Some(Plan::Digest(Next::Current)))
+        } else {
+            Err(Error::AuthenticationRequired)
+        }
+    }
+
     /// Of the proxy's credentials.
     pub(crate) fn sent(&self) -> Sent<'_> {
         match self {
@@ -193,6 +205,28 @@ impl Attempt {
     }
 }
 impl Plan {
+    /// Forwarding leaves replay to HTTP. Check what a new request would
+    /// use, without publishing a late offer or spending a nonce count.
+    #[cfg(feature = "http-connector")]
+    pub fn check_forward(&self, proxy: &Proxy, nonces: &Nonces) -> Result<()> {
+        match self {
+            Self::Basic => proxy.basic_authorization().map(drop),
+            Self::Digest(_) => {
+                let login = proxy
+                    .credentials
+                    .as_ref()
+                    .ok_or(Error::AuthenticationRequired)?;
+                let answer = nonces
+                    .unasked()
+                    .ok_or(Error::Internal(crate::Invariant::LoginPlan))?;
+                answer.check_user(login)
+            }
+            Self::Start(..) | Self::Initial(_) | Self::Continue(..) => {
+                Err(Error::Internal(crate::Invariant::LoginPlan))
+            }
+        }
+    }
+
     pub fn identity(&self) -> bool {
         match self {
             Self::Start(selected, _) => selected.identity.is_configured(),
@@ -231,7 +265,9 @@ impl Plan {
                 send(active, out)
             }
             Self::Basic => {
-                nonces.allow_basic()?;
+                // This is an answer to a Basic-only challenge. A cached
+                // Digest nonce cannot turn that into a Digest challenge.
+                Attempt::Basic.recheck(nonces, false).map(drop)?;
                 let value = proxy
                     .basic_authorization()?
                     .ok_or(Error::AuthenticationRequired)?;

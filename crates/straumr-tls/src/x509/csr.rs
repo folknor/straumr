@@ -307,7 +307,7 @@ impl CertificationRequest {
     /// [`Certificate::issue_with_extensions`](super::Certificate::issue_with_extensions):
     /// a subject with a character that its attribute cannot hold or with nothing
     /// but white space, an extension that is there twice, more extensions than [`ParseLimit::Extensions`](crate::x509::ParseLimit::Extensions) allows
-    /// ([`Error::LimitExceeded`]), and a `subjectAltName`
+    /// ([`Error::ExtensionLimit`]), and a `subjectAltName`
     /// with an entry that names nobody or that a reader has to refuse. The subject
     /// can be empty. The other extensions are the caller's own affair.
     pub fn create_with_extensions(

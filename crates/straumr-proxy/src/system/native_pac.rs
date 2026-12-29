@@ -51,6 +51,10 @@ pub(super) fn judge(outcome: Outcome, source: &Source) -> Result<Pac> {
                 "kCFErrorDomainCFNetwork" => NativeErrorDomain::CfNetwork,
                 _ => NativeErrorDomain::Other,
             };
+            // Detect can mean a DHCP location as well as a guessed host.
+            // Neither the source nor a generic PAC error establishes that a
+            // guess returned 404, 410 or 421. Treating it as absent could
+            // bypass a named or broken script and send traffic directly.
             if !matches!(source, Source::Text(_)) && unreachable(domain, code) {
                 return Ok(Pac::Unreachable(
                     crate::PacUnreachable::CfNetwork { domain, code },
@@ -146,6 +150,8 @@ mod tests {
             (URL, 1, false),
             (URL, 2, false),
             (OWN, 308, false),
+            (OWN, 404, false),
+            (URL, 404, false),
             (OWN, 309, false),
             (URL, -1001, false),
             (URL, -1002, false),

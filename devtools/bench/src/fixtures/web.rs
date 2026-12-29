@@ -43,8 +43,8 @@ use straumr_crypto::keys::pbes2::{self, CipherChoice, Pbes2Params, Prf};
 use straumr_crypto::rng::RngCore as _;
 use straumr_crypto::rsa::RsaPrivateKey;
 use straumr_tls::x509::{
-    Certificate, CrlBuilder, CrlReason, DistinguishedName, Extension, GeneralName, KeyUsageBits,
-    OcspResponseBuilder, PolicyOid, Time, Validity, extension, oid,
+    Certificate, CrlBuilder, DistinguishedName, Extension, GeneralName, KeyUsageBits,
+    OcspResponseBuilder, PolicyOid, RevocationReason, Time, Validity, extension, oid,
 };
 
 use crate::manifest::{PASSWORD, bundled_roots};
@@ -368,7 +368,7 @@ fn web_fixture(dir: &Path, kind: Web) -> Result<u64, Failure> {
             since,
             Some(until),
             time(2026, 5, 25),
-            Some(CrlReason::Superseded),
+            Some(RevocationReason::Superseded),
         )
         .map_err(failed("OCSP response"))?;
         let delegated = good()?.delegated_responder_cert(responder.to_der().to_vec());
@@ -396,12 +396,12 @@ fn web_fixture(dir: &Path, kind: Web) -> Result<u64, Failure> {
 
 /// The two lists draw the same keys, serials and dates from one seed.
 fn crl_fixture(dir: &Path, reasons: bool) -> Result<u64, Failure> {
-    const REASONS: [CrlReason; 5] = [
-        CrlReason::KeyCompromise,
-        CrlReason::Superseded,
-        CrlReason::CessationOfOperation,
-        CrlReason::AffiliationChanged,
-        CrlReason::PrivilegeWithdrawn,
+    const REASONS: [RevocationReason; 5] = [
+        RevocationReason::KeyCompromise,
+        RevocationReason::Superseded,
+        RevocationReason::CessationOfOperation,
+        RevocationReason::AffiliationChanged,
+        RevocationReason::PrivilegeWithdrawn,
     ];
     let mut rng = drbg("straumr-bench/pki/crl-5k");
     let (root, issuing) = authorities(Web::P384, &mut rng)?;

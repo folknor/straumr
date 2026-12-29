@@ -89,7 +89,8 @@ impl<'a> StrictCertificate<'a> {
 pub(super) use cert::HostInput;
 pub use cert::{CaStatus, Certificate, Issue, PreparedCertificate};
 pub use crl::{
-    CertificateRevocationList, CrlBuilder, CrlError, CrlReason, PreparedCrl, RevokedCertificate,
+    CertificateRevocationList, CrlBuilder, CrlError, PreparedCrl, RevocationReason,
+    RevokedCertificate,
 };
 pub use csr::{
     AuthorizedRequest, CertificationRequest, PreparedRequest, RequestReview, VerifiedRequest,
@@ -152,7 +153,8 @@ pub enum Error {
     /// of DER too, where the reader of the structure checks them.
     Malformed(Fault),
     /// It has more entries of a kind than this crate reads, which says nothing
-    /// about whether it is sound.
+    /// about whether it is sound. Extension lists report [`Self::ExtensionLimit`]
+    /// so the caller also knows which list and which entry exceeded the bound.
     LimitExceeded(ParseLimit),
     /// The document exceeds the selected byte or record allowance.
     DocumentLimit { bytes: usize, records: usize },
@@ -172,7 +174,8 @@ pub enum Error {
 #[non_exhaustive]
 pub enum ParseLimit {
     /// Extensions in one list: of a certificate or a request, of a CRL or one of its
-    /// entries, of an OCSP response or one of its rows.
+    /// entries, of an OCSP response or one of its rows. Exceeding this bound
+    /// gives [`Error::ExtensionLimit`].
     Extensions,
     /// Entries of `certificatePolicies`.
     CertificatePolicies,

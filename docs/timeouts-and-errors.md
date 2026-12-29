@@ -119,7 +119,7 @@ is for, and what the client and the servers use in place of these defaults.
 | `Config::reset_budget` | 200, 4 for each response | Until it is set, two for each concurrent stream, as if there were at least 100. |
 | `Config::control_budget` | 1000, 10 for each piece of work | Until it is set, ten for each concurrent stream, as if there were at least 100. |
 | `Config::try_max_unread_answers` | 1000 | As the control budget. |
-| `Config::try_max_output` | 256 KiB | The setting. |
+| `Config::try_max_output` | 256 KiB | The setting. Body data has to fit. A field section, of up to 256 KiB decoded, may begin below it and go over it. |
 
 ### `straumr-server`
 
@@ -169,7 +169,7 @@ These intervals control how often the server checks or retries something.
 | Interval | Default | What it controls |
 | --- | --- | --- |
 | `TransportConfig::read_slice` | 100 ms | Interval at which a blocking read looks for what cannot end its wait (capped at one day): a stop of your own on a connection that you drive yourself, the calls of a stream that was taken over, and a clock that does not keep the system's time. |
-| `Admission::accept_retry` | 25 ms | Pause on the affected listener after a failed accept. Other listeners can progress. Zero is rejected. |
+| `Admission::accept_retry` | 25 ms | Pause on the affected listener after an accept that failed for want of a resource of the host or for an unknown reason. A connection that was aborted before it was accepted causes none. Other listeners can progress. Zero is rejected. |
 | `Admission::listener_poll_retry` | 25 ms | Pause across all blocking listeners after a recoverable listener poll failure. The web connection poller uses its own `poll_retry`. |
 | `Admission::worker_retry` | 25 ms | Pause across all blocking listeners when no worker could be reserved. The failed connection is released before the pause. |
 | `blocking::Config::disconnect_poll_interval` | 5 ms | With `cancel_on_disconnect`, how long a waiting handler leaves its client alone after something has come from it that is not its end, or while TLS has something for it that finds no room, and how often it looks for that end if the system has no descriptor left to wait for the client with. A failed wake descriptor or poll also triggers sampling. `ServerStats::sampled_waits` counts these waits. `HandlerSampling` tells of the first of a streak, and `Recovered` from `Streak::HandlerWait` that a later wait had its descriptor again. Otherwise the end wakes it at once. |
@@ -1318,7 +1318,10 @@ lost if there is no room, so it is no substitute for a check that the server ans
 
 `AcceptFailed` says that a listener is broken and accepts nobody any more. The others go
 on. Only when the last one has failed does the server drain its connections and return the
-error, as a `ListenerError`.
+error. `ServeFailure::of` finds it there, as `error` with a `ListenerError` in it, and beside it the
+`DrainReport` in `drain`, also if nobody received the `Drained` event. A blocking server that cannot
+wait for its listeners any more ends in the same way, with the system's own error in `error`. A server that
+never began to serve has nothing to drain and returns its error as it is.
 
 Both drivers check for inherited positive TCP linger before a socket can enter the
 admission queue. If they cannot check or clear it, they drop the socket and report
@@ -1339,7 +1342,10 @@ not wait for new connections (`WaitsFor::Listeners`) or for those that are parke
 of a parked connection, which is then looked at now and then instead. The first failure of each kind is reported
 per listener until the next successful registration there. A wait failure is reported once until
 a wait succeeds. A contained panic of the poller produces `PollPanicked` once until it makes progress.
-Each listener reports the first `AcceptRetry` until it accepts again.
+Each listener reports the first `AcceptRetry` until it accepts again. If the connection was aborted, reset or
+refused before it was accepted, only that peer is concerned, and the listener goes on with the next one at once. After
+any other error that a listener can recover from it pauses for `Admission::accept_retry`: the host is short of
+descriptors or memory, its network is down, or the reason is not known. Both belong to the same streak.
 
 `Recovered` identifies the streak that ended, including a pool that can start workers again,
 a handler wait that has its wake descriptor again (`Streak::HandlerWait`, after `HandlerSampling`) and
@@ -1364,7 +1370,7 @@ does not look, so renew by a timer and not by this event. The certificates above
 #### Requests without room
 
 `Rejected` is about a connection that got no place on the server. A request can find no
-room as well: no worker under `App::max_workers`, no thread to make one, no place under a
+room as well: no worker under `App::max_workers`, no thread to make one or to receive the upload, no place under a
 `Concurrency` limit, or, on HTTP/2, no stream, because work goes on for others that the client
 has cancelled. It gets a 503, or its stream is refused before the application sees it. That is
 no failure of anybody's code, so there is no `Failure` for it but a `Refused`, with a
@@ -1381,8 +1387,10 @@ or its limits had no room for, and not that of the 503s that were sent. These do
 - a wait that is given up, because the client has left or the time for the request is over. If
   that comes at the same moment as the refusal, either can be first
 - a stream that is refused since the server stops or the connection has lost its place
-- an upload that found no thread to be received on. That is a `Failure` in `Phase::Body`, with
-  `BodyError::NoThread`
+
+An upload that found no thread to be received on is a `Refusal::Upload`. Whoever reads the body gets
+`BodyError::NoThread`, which becomes that refusal if it is returned as the reply, and `Reply::upload_failure()`
+has it too.
 
 `NoThread` says that the system gives a server no more threads. The server goes on: what
 needs one is refused or tried again, on the blocking web server after `poll_retry`. A new connection

@@ -109,6 +109,8 @@ pub enum ServerRefusal {
     PlaceTimeout,
     /// The system gave no thread that would keep the time of such a wait.
     PlaceThread,
+    /// The timer stopped while a request waited for a place.
+    PlaceTimerStopped,
     /// The work on other requests of the same HTTP/2 connection.
     Streams,
 }
@@ -189,7 +191,7 @@ pub enum PathOperation {
     Cleanup,
 }
 
-/// How admission ended for a server that finished draining.
+/// How the server finished draining its connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrainReason {
     Clean,

@@ -62,12 +62,12 @@ fn roundtrip_two_entries_and_verify() {
     b.revoke(
         SerialNumber::from_magnitude(&[0x01]),
         Time::utc(2026, 2, 1, 0, 0, 0),
-        Some(CrlReason::KeyCompromise),
+        Some(RevocationReason::KeyCompromise),
     );
     b.revoke(
         SerialNumber::from_magnitude(&[0x02, 0x03]),
         Time::utc(2026, 2, 2, 0, 0, 0),
-        Some(CrlReason::Superseded),
+        Some(RevocationReason::Superseded),
     );
     let crl = b.sign_with_rng(&signer, &mut signing_rng()).unwrap();
 
@@ -88,9 +88,9 @@ fn roundtrip_two_entries_and_verify() {
     let entries = crl.entries();
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].serial.magnitude(), &[0x01]);
-    assert_eq!(entries[0].reason, Some(CrlReason::KeyCompromise));
+    assert_eq!(entries[0].reason, Some(RevocationReason::KeyCompromise));
     assert_eq!(entries[1].serial.magnitude(), &[0x02, 0x03]);
-    assert_eq!(entries[1].reason, Some(CrlReason::Superseded));
+    assert_eq!(entries[1].reason, Some(RevocationReason::Superseded));
 
     // Signature verifies against the issuer.
     let issuer_pub = signer.public_key();
@@ -270,7 +270,7 @@ fn two_phase_external_signing_matches_one_shot() {
         b.revoke(
             SerialNumber::from_magnitude(&[0x01]),
             Time::utc(2026, 2, 1, 0, 0, 0),
-            Some(CrlReason::KeyCompromise),
+            Some(RevocationReason::KeyCompromise),
         );
         b
     };
@@ -1132,27 +1132,44 @@ fn a_broken_field_of_a_crl_is_named() {
 }
 
 #[test]
+fn only_concrete_revocation_reasons_round_trip() {
+    use RevocationReason::*;
+    for (code, reason) in [
+        (1, KeyCompromise),
+        (2, CACompromise),
+        (3, AffiliationChanged),
+        (4, Superseded),
+        (5, CessationOfOperation),
+        (6, CertificateHold),
+        (9, PrivilegeWithdrawn),
+        (10, AaCompromise),
+    ] {
+        let der = [0x0a, 1, code];
+        assert_eq!(reason.to_der(), der);
+        assert_eq!(RevocationReason::from_der(&der), Ok(Some(reason)));
+    }
+    assert!(matches!(
+        RevocationReason::from_der(&[0x0a, 1, 0, 5, 0]),
+        Err(Error::Der(_))
+    ));
+}
+
+#[test]
 fn removal_belongs_only_in_a_delta_crl() {
-    let removal = CrlReason::RemoveFromCRL;
-    assert_eq!(
-        with_entry_extension(&crl_reason_extension(removal).to_der()),
-        Err(CrlError::Entry(0, Error::Malformed(Fault::RemoveFromCrl)))
-    );
-    let hold = CrlReason::CertificateHold;
-    let crl = with_entry_extension(&crl_reason_extension(hold).to_der()).unwrap();
+    let hold = RevocationReason::CertificateHold;
+    let mut extension = crl_reason_extension(hold);
+    let crl = with_entry_extension(&extension.to_der()).unwrap();
     assert_eq!(crl.entries()[0].reason, Some(hold));
 
-    let at = Time::utc(2026, 1, 1, 0, 0, 0);
-    let mut builder =
-        CrlBuilder::new(&issuer_dn(), 1.into(), at, Time::utc(2099, 1, 1, 0, 0, 0)).unwrap();
-    builder.revoke(SerialNumber::from_magnitude(&[7]), at, Some(removal));
-    assert!(matches!(
-        builder.prepare(
-            SignatureAlgId::RsaPkcs1(straumr_crypto::hash::HashId::Sha256),
-            &[1]
-        ),
-        Err(Error::Malformed(Fault::RemoveFromCrl))
-    ));
+    // Neither wire code can be supplied to the builder.
+    extension.value = alloc::vec![0x0a, 1, 8];
+    assert_eq!(
+        with_entry_extension(&extension.to_der()),
+        Err(CrlError::Entry(0, Error::Malformed(Fault::RemoveFromCrl)))
+    );
+    extension.value = alloc::vec![0x0a, 1, 0];
+    let crl = with_entry_extension(&extension.to_der()).unwrap();
+    assert_eq!(crl.entries()[0].reason, None);
 }
 
 /// An entry's extension is refused as an entry's, with its identifier,
@@ -1183,7 +1200,7 @@ fn unsupported_entry_extensions_say_where_and_which() {
 /// list and the identifier of its key.
 #[test]
 fn what_is_known_and_never_critical_is_refused_as_critical() {
-    let reason = crl_reason_extension(CrlReason::KeyCompromise).value;
+    let reason = crl_reason_extension(RevocationReason::KeyCompromise).value;
     let date = Time::utc(2026, 1, 1, 0, 0, 0)
         .to_generalized_time(TimeField::Time)
         .unwrap();

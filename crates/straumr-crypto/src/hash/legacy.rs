@@ -1,5 +1,5 @@
 //! Legacy digests for HTTP proxy authentication interoperability.
-//! The compression functions come from this workspace's straumr-proxy.
+//! `straumr-proxy` uses MD4 and HMAC-MD5 for NTLM.
 
 use super::Digest;
 use super::block::{Compress, MdBuffer};

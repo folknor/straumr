@@ -537,21 +537,21 @@ test("mlkem passes op and count", function()
     local r = run {
         bench = "mlkem", params = { "--op", "decapsulate", "--count", "1000" },
         calls = { { stderr = with_phases({
-            "op=decapsulate", "kernel_keccak_x4=scalar", "count=1000", "fold=17",
+            "op=decapsulate", "kernel_keccak_widest=avx512-8way", "count=1000", "fold=17",
         }) } },
     }
     assert(r.outcome == "completed", r.reason)
     local f = flags(r.calls[1].argv)
     assert(r.calls[1].argv[1] == "mlkem", r.calls[1].argv[1])
     assert(f.op == "decapsulate" and f.set == nil and f.count == "1000", "wrong argv")
-    assert(r.record.child.kernel_keccak_x4 == "scalar", tostring(r.record.child.kernel_keccak_x4))
+    assert(r.record.child.kernel_keccak_widest == "avx512-8way", tostring(r.record.child.kernel_keccak_widest))
 end)
 
 test("mlkem fails a child that ran another count", function()
     local r = run {
         bench = "mlkem", params = { "--count", "1000" },
         calls = { { stderr = with_phases({
-            "op=keygen", "kernel_keccak_x4=scalar", "count=999", "fold=0",
+            "op=keygen", "kernel_keccak_widest=scalar", "count=999", "fold=0",
         }) } },
     }
     assert(r.outcome == "failed", r.outcome)
@@ -562,7 +562,7 @@ test("mlkem passes --set only if it is given, and checks it", function()
         local r = run {
             bench = "mlkem", params = { "--set", "1024", "--count", "1000" },
             calls = { { stderr = with_phases({
-                "op=keygen", "public_key_bytes=" .. case[1], "kernel_keccak_x4=scalar",
+                "op=keygen", "public_key_bytes=" .. case[1], "kernel_keccak_widest=scalar",
                 "count=1000", "fold=0",
             }) } },
         }

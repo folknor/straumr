@@ -505,7 +505,7 @@ impl Future for Attendant {
                     };
                     let Some(end) = dial.help(now, self.turn) else {
                         // Others have their turn on this thread as well.
-                        cx.waker().wake_by_ref();
+                        straumr_time::repoll(cx.waker());
                         return Poll::Pending;
                     };
                     end

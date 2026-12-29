@@ -4,16 +4,16 @@
 -- time), encapsulate (encapsulate_deterministic, a fresh message each time)
 -- or decapsulate (one ciphertext, checked outside the window to recover the
 -- encapsulated secret). ML-KEM is the public caller of the multi-lane
--- Keccak, so the wall moves with kernel_keccak_x4. Sandy Bridge runs
+-- Keccak, so the wall moves with kernel_keccak_widest. Sandy Bridge runs
 -- scalar Keccak because the four-way kernel requires AVX2 and the
 -- eight-way kernel requires AVX-512.
 --
 -- --mask (STRAUMR_TEST_CPU, sandybridge by default) picks the dispatch the
--- Sandy Bridge baseline would get; kernel_keccak_x4= names the sponge it
--- selected. A masked run on newer silicon measures that dispatch on that
--- silicon, not Sandy Bridge timing. The default count is sized for roughly
--- a minute on a modern x86 host. fold= is the XOR of one byte of every
--- result, so the work is consumed.
+-- Sandy Bridge baseline would get. kernel_keccak_widest= names the widest
+-- available batch. Shorter jobs may use narrower kernels. A masked run on newer
+-- silicon measures that dispatch on that silicon, not Sandy Bridge timing.
+-- The default count is sized for roughly a minute on a modern x86 host.
+-- fold= is the XOR of one byte of every result, so the work is consumed.
 --
 -- Without --set nothing is passed on, so runs of ML-KEM-768 pair with those from
 -- before there was a choice, and revisions from then still run.
@@ -30,7 +30,7 @@ function bench(params, keys)
     }):ok()
     local child = result.parse(r, {
         "setup_ms", "window_ms", "teardown_ms", "op", "count", "fold",
-        "kernel_keccak_x4",
+        "kernel_keccak_widest",
     }, keys)
     if child.op ~= params.op then
         fail("the child ran " .. tostring(child.op) .. ", not " .. params.op)

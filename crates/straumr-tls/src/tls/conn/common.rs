@@ -1,6 +1,7 @@
 //! The server configuration lifetime, SNI and ALPN in both versions.
 use crate::tls::InternalFault;
 use crate::tls::codec::extension as ext;
+use crate::tls::config::AlpnName;
 use crate::tls::{Error, HandshakeMessage, ProtocolFault, ProtocolVersion};
 use alloc::{sync::Arc, vec::Vec};
 
@@ -23,7 +24,7 @@ pub(super) fn select_alpn(
     offered: Option<&[Vec<u8>]>,
     protocols: &crate::tls::config::AlpnList,
     version: ProtocolVersion,
-) -> Result<Option<crate::tls::config::AlpnName>, Error> {
+) -> Result<Option<AlpnName>, Error> {
     let Some(offered) = offered else {
         return Ok(None);
     };
@@ -31,10 +32,7 @@ pub(super) fn select_alpn(
         return Ok(None);
     }
     protocols
-        .select(|p| {
-            (version == ProtocolVersion::TLSv1_3 || p != crate::tls::config::H2)
-                && offered.contains(p)
-        })
+        .select(|p| !AlpnName::requires_http2_baseline(p, version) && offered.contains(p))
         .map(Some)
         .ok_or(Error::NoApplicationProtocol)
 }

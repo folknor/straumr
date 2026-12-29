@@ -88,7 +88,7 @@ pub(crate) fn explanation(error: Error) -> Option<Error> {
     {
         Some(error)
     } else {
-        straumr_time::discard_foreign(error);
+        straumr_base::panics::discard(error);
         None
     }
 }

@@ -311,7 +311,7 @@ impl From<NoWorker> for io::Error {
 /// A 503 with this as its [`refusal`](Reply::refusal).
 impl From<NoWorker> for Reply {
     fn from(error: NoWorker) -> Self {
-        Self::refused(error)
+        super::Refusal::from(error).into()
     }
 }
 

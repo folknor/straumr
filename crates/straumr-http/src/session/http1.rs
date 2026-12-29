@@ -494,8 +494,16 @@ impl Engine for H1Engine {
         if excess || !self.conn.remaining_input().is_empty() {
             return Err(unsolicited());
         }
-        Ok((!self.conn.is_reusable() || !self.output().is_empty())
-            .then_some(Retirement::Http1NonPersistent))
+        if !self.conn.is_reusable() || !self.output().is_empty() {
+            return Ok(Some(Retirement::Http1NonPersistent));
+        }
+        // ResponseEnd leaves the completed response available until the next
+        // poll. We never pipeline, so that poll must put the core at idle.
+        if !matches!(self.conn.poll(), Ok(h1::ClientEvent::Idle)) {
+            return Err(Error::invariant());
+        }
+        self.conn.shrink_idle();
+        Ok(None)
     }
 }
 #[cfg(test)]
@@ -783,6 +791,38 @@ mod tests {
             } else {
                 assert_eq!(fed.unwrap(), ANSWER.len());
             }
+        }
+    }
+
+    #[test]
+    fn reusable_responses_release_the_input_storage() {
+        let now = Instant::now();
+        let request = Request::get("http://example.com/").unwrap();
+        let host = OriginHost::from_url(request.url.clone()).unwrap();
+        for size in [0, 8192] {
+            let mut wire = H1Engine::new(&Settings::new(Config::default()).unwrap(), None);
+            wire.begin(&request, &host).unwrap();
+            wire.consume(wire.output().len(), now);
+            let mut answer =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n").into_bytes();
+            answer.resize(answer.len() + size, b'x');
+            assert_eq!(wire.feed(&answer, false, now).unwrap(), answer.len());
+            assert!(matches!(
+                wire.poll(false, now, &mut |()| {}).unwrap(),
+                Step::Exchange((), ExchangeEvent::Head { end, .. }) if end == (size == 0)
+            ));
+            if size != 0 {
+                assert!(matches!(
+                    wire.poll(false, now, &mut |()| {}).unwrap(),
+                    Step::Exchange((), ExchangeEvent::Data { bytes, .. }) if bytes.len() == size
+                ));
+                assert!(matches!(
+                    wire.poll(false, now, &mut |()| {}).unwrap(),
+                    Step::Exchange((), ExchangeEvent::End)
+                ));
+            }
+            assert!(wire.response_end(false).unwrap().is_none());
+            assert_eq!(wire.conn.into_buffer().capacity(), 0);
         }
     }
 

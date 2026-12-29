@@ -885,7 +885,12 @@ fn a_broken_listener_leaves_the_others_serving() {
             );
         }
         let ended = serving.join().unwrap().unwrap_err();
-        let ended = ended
+        let failure = straumr_server::blocking::ServeFailure::of(&ended).unwrap();
+        assert_eq!(failure.error.kind(), ended.kind());
+        assert_eq!(failure.drain.reason, straumr_server::DrainReason::Clean);
+        assert_eq!(failure.drain.survivors, 0);
+        let ended = failure
+            .error
             .get_ref()
             .unwrap()
             .downcast_ref::<straumr_server::ListenerError>();

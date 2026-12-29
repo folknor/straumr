@@ -743,7 +743,9 @@ impl Connection {
     /// (a protocol error, or a peer alert - including an injected
     /// pre-handshake `close_notify`). Completion is reported only for a
     /// handshake that really finished, so an attacker cannot make an
-    /// unauthenticated connection look established.
+    /// unauthenticated connection look established. Once true, it stays true
+    /// across later failures, including a panic during a subsequent step.
+    /// Such a panic drops the engine and its negotiated details.
     pub fn is_handshake_complete(&self) -> bool {
         self.session.seen().is_handshake_complete()
     }

@@ -1,5 +1,7 @@
 //! Tokio drivers. Shutdown closes the listeners, wakes idle readers and gives
-//! active handlers and upgraded sessions a shared drain budget.
+//! active handlers and upgraded sessions a shared drain budget. If the last
+//! listener fails, the returned error carries a [`ServeFailure`] with the
+//! listener error and the drain report.
 //!
 //! Pass an array or vector of listeners to [`Server::tcp`] to share one
 //! admission budget. Use [`Server::serve`] for a mix of transports.
@@ -39,6 +41,7 @@ use super::{
     quiet::{self, Patience, Wait},
     reply::TokioTakeover,
 };
+pub use crate::events::ServeFailure;
 use crate::{
     Cancelled, ConnectionError, EventSink, InvalidSetting, ListenerEvent, Phase, Security,
     ServerStats, Stopped,
@@ -565,7 +568,7 @@ impl Inlet {
                     Err(error) => return Poll::Ready(departed(error)),
                 }
             }
-            cx.waker().wake_by_ref();
+            straumr_time::repoll(cx.waker());
             Poll::Pending
         });
         // The application was polled before this, and may have used up the
@@ -745,7 +748,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Runs for Socket<'_, S, O> {
                 }
             };
             if again {
-                cx.waker().wake_by_ref();
+                straumr_time::repoll(cx.waker());
             }
             Poll::Pending
         })
@@ -1487,8 +1490,7 @@ impl Server {
         // The application's, whose drop may panic. A server that has drained says so last, and
         // nothing can drop it from here on.
         drop((accept, threads, config, self, clock, hall));
-        let report = term.finish(over);
-        result.map(|()| report)
+        term.finish(result, over)
     }
 }
 /// Attribution stays with the future even if cancelled before its first poll.

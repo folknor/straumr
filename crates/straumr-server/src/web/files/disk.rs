@@ -199,10 +199,13 @@ impl Directory {
     /// once. Below that handle, links are refused and names follow the host
     /// filesystem's case rules (case-insensitive lookup on Windows). Use an
     /// exact-name index such as embedded assets for uniform replica lookup.
-    /// Local validators read and hash the selected file even for HEAD and
-    /// ranges. Publish by atomic replacement. For date-only clients advance
-    /// modification times by at least a second. Siblings must be strictly
-    /// newer and published together. Use a release on coarse clocks.
+    /// The strong ETag hashes the selected file even for HEAD and ranges.
+    /// Publish by atomic replacement. Never edit a published file in place,
+    /// even through another name. The same open handle supplies the hash
+    /// and later the bytes, including after a replacement.
+    /// For date-only clients advance modification times by at least a second.
+    /// Siblings must be strictly newer and published together. Use a release
+    /// on coarse clocks.
     pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
         let root = root.as_ref();
         if !root.is_absolute() {
@@ -247,7 +250,13 @@ impl Directory {
     /// Open an immutable publication whose identity and compressed
     /// representations were deployed together. Use the same revision
     /// for the same files on every replica and a new revision for
-    /// every changed publication.
+    /// every changed publication. The revision and coding form the strong
+    /// ETag. For each resource, the bytes of each coding must be identical
+    /// everywhere that revision is used, including precompressed siblings.
+    ///
+    /// A strong tag stands for these very bytes, so
+    /// [`App::compress`](crate::web::App::compress) leaves these replies alone, as it does
+    /// those of [`open`](Self::open) for their date. Deploy the siblings that clients should get.
     pub fn open_release(root: impl AsRef<Path>, revision: u64) -> io::Result<Self> {
         let mut directory = Self::open(root)?;
         directory.publication = Publication::release(revision);
@@ -356,7 +365,7 @@ impl Directory {
                 .publication
                 .tag(&mut file, encoding.token())
                 .map_err(|e| attempt.error(FileOperation::Validate, e))?;
-            let parsed = EntityTag::parse(tag.as_bytes()).ok_or_else(|| {
+            let parsed = EntityTag::strong(tag.as_bytes()).ok_or_else(|| {
                 attempt.error(FileOperation::Validate, io::ErrorKind::InvalidData.into())
             })?;
             let delivery = Meta {

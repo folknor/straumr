@@ -413,8 +413,8 @@ impl App {
                 None => reply,
             };
             #[cfg(feature = "compression")]
-            if let (Some(whose), Some(reason)) = (reporter, reply.refusal()) {
-                whose.refused(reason);
+            if let Some(whose) = reporter {
+                reply.report_refusal(&whose);
             }
             self.decorate(reply)
         }

@@ -242,20 +242,23 @@ The same happens to code of others where a check stands before it. A new place t
 asks `straumr_base::nothing_locked()` first, unless one of these does so already:
 
 - The waker of a caller is kept as a `CallerWaker`, or cloned with `wakers::waker_of` and dropped
-  with `panics::let_go`, and woken with `wakers::wake` or `wake_all`. They keep a panic of it to
-  themselves. `Waker::wake` would drop the waker as it unwinds, and the process ends if that panics
-  too, so `waker-owner` finds each `.wake()`. A comment `// own wake:` on the line above says why one runs no code of
-  others. The asynchronous `TlsStream` of `straumr-tls` lends its wakers and wakes them more than once, so it
-  has a type of its own with the same rules. `let_go` is also for an error that may have a
+  with `panics::discard` or `let_go`, and woken with `wakers::wake` or `wake_all`. The wakes, `discard` and the
+  drop of a `CallerWaker` keep a panic of it to themselves. `Waker::wake` would drop the waker as it unwinds,
+  and the process ends if that panics too, so `waker-owner` finds each `.wake()`. A comment `// own wake:` on the line
+  above says why one runs no code of others. `discard` and `let_go` are also for an error that may have a
   cause of somebody else's.
+- All of these go through `straumr_base::ambient::foreign`, which takes the marks of the surrounding poll
+  away for the call. So a task that a waker runs inline cannot have that poll taken for one that was put off, or
+  tell it of an output that another stream has lost. Whatever else runs code of others in the middle of a poll
+  uses `foreign`, or `straumr_time::apart`, which does not check the locks.
 - `report!` and `emit` of `straumr-diagnostics` ask even if no observer is set, or the events are
   gathered to be told later. So no event is reported with a lock held.
 - The timers of `straumr-time` and its functions `now`, `unix`, `keeps_system_time` and `Arm::new`
   ask before calling an application's clock. Use those functions for direct calls. The text rule
   `checked-clock` looks for bare calls by name, except for known receivers with methods of the
   same name and the system clock. An arm checks polling and destruction too.
-  `isolated-repoll` routes executor wakes in these drivers through `straumr_time::repoll`,
-  which checks the lock and isolates the active poll and lost output.
+- A poll that wants to be called again wakes its task with `straumr_time::repoll`, which goes through
+  `foreign` as well. `isolated-repoll` finds a direct `wake_by_ref`.
 
 A lock that is held for code of others on purpose, or that nobody ever locks, stays a plain one, with a
 comment `// unranked:` above that says why. The initialiser of a `OnceLock` or `LazyLock` is not

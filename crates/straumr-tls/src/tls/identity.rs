@@ -1016,8 +1016,9 @@ mod tests {
         // PKCS#1 with SHA-512 is none that PUBLIC permits.
         let pkcs1 = [&PSS[..], &[0x0401, 0x0501]].concat();
         for (identity, old, new, private) in [
-            (ecdsa(p256), &[0x0403][..], &[0x0403][..], &[][..]),
-            (ecdsa(p384), &[0x0503], &[0x0503], &[0x0503]),
+            // In TLS 1.2 the scheme names no curve, and the hash of the curve comes first.
+            (ecdsa(p256), &[0x0403, 0x0503][..], &[0x0403][..], &[][..]),
+            (ecdsa(p384), &[0x0503, 0x0403], &[0x0503], &[0x0503]),
             (ecdsa(p521), &[], &[], &[]),
             (of_rsa(leaf_of(&CertSigner::Rsa(&rsa))), &pkcs1, &PSS, &[]),
             (of_rsa(leaf_of(&sha384)), &[0x080a], &[0x080a], &[]),

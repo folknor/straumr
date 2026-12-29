@@ -562,9 +562,13 @@ impl<D: Driver> Term<D> {
         self.tell();
         drain
     }
-    /// The driver waits for nothing any more, and has let go of what is the application's. How
-    /// many connections were left at the end of the drain.
-    pub fn finish(self, report: crate::DrainReport) -> crate::DrainReport {
+    /// The driver has let go of the application. Return the same snapshot we
+    /// tell the channel, even when admission ended with an error.
+    pub fn finish(
+        self,
+        admission: std::io::Result<()>,
+        report: crate::DrainReport,
+    ) -> std::io::Result<crate::DrainReport> {
         let sink = self.sink.clone();
         // With the clock, whose drop may panic as well. There is no news any more.
         drop(self);
@@ -572,7 +576,16 @@ impl<D: Driver> Term<D> {
             survivors: report.survivors,
             reason: report.reason,
         });
-        report
+        match admission {
+            Ok(()) => Ok(report),
+            Err(error) => {
+                let failure = crate::events::ServeFailure {
+                    error,
+                    drain: report,
+                };
+                Err(std::io::Error::new(failure.error.kind(), failure))
+            }
+        }
     }
     /// One at a time: if telling the first panics, the other is still there for the drop.
     fn tell(&self) {

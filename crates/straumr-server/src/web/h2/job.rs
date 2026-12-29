@@ -164,7 +164,7 @@ impl Runs for Page<'_> {
                 return Poll::Ready(quiet::told(read));
             }
             match quiet.wait() {
-                Wait::Again => cx.waker().wake_by_ref(),
+                Wait::Again => straumr_time::repoll(cx.waker()),
                 Wait::Until(end) => self.mail.wake_at(cx, end),
             }
             Poll::Pending

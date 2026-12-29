@@ -46,6 +46,13 @@ impl ManualQueueClock {
         wake_all(wakes);
     }
 
+    /// Wake outstanding timers before their deadlines, as on keeper exit.
+    #[cfg(test)]
+    pub(super) fn stop(&self) {
+        let due = std::mem::take(&mut self.0.lock().due);
+        wake_all(due.into_values());
+    }
+
     #[cfg(test)]
     pub(super) fn refuse(&self, on: bool) {
         self.0.lock().refuse = on;

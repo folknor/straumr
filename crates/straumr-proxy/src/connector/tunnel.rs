@@ -53,18 +53,11 @@ impl Leave for Inner {
     fn leave(self) {
         let Self::Tls(tls) = self else { return };
         // This leaves the driver behind, whose close would wake the task that last waited for
-        // the proxy. It fails after a failure in either direction, and while the transport has
-        // still to take or flush something. That can be a part of a request with a password,
-        // which nobody may send any more.
-        let Ok((mut heard, mut session, _)) = tls.into_parts() else {
-            return;
-        };
-        if session.close().is_err() {
-            return;
-        }
-        // Nothing, if the proxy had its answer to a `close_notify` before.
-        let goodbye = session.pop();
-        if !goodbye.is_empty() {
+        // the proxy. There is no goodbye after a failure in either direction, nor while the
+        // transport has still to take or flush something. That can be a part of a request with a
+        // password, which nobody may send any more. And none if the proxy had its answer to a
+        // `close_notify` before.
+        if let Some((mut heard, goodbye)) = tls.into_goodbye() {
             last_words(&mut heard.socket, &goodbye);
         }
     }

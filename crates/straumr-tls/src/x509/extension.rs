@@ -1109,9 +1109,10 @@ pub(super) fn admit_extension<'a>(
         }
         count += 1;
     }
-    ParseLimit::Extensions
-        .check(count)
-        .map_err(|_| Error::ExtensionLimit(field, count - 1))
+    if count > ParseLimit::Extensions.max() {
+        return Err(Error::ExtensionLimit(field, count - 1));
+    }
+    Ok(())
 }
 
 /// Whether two identifiers are equal. Most in a list are of one length and differ in the last

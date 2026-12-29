@@ -2,6 +2,8 @@
 #![deny(unsafe_code)]
 
 #[doc(hidden)]
+pub mod ambient;
+#[doc(hidden)]
 pub mod base64;
 #[doc(hidden)]
 pub mod calendar;

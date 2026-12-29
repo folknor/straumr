@@ -8,6 +8,8 @@ use crate::tls::{
     },
 };
 use alloc::vec::Vec;
+use straumr_base::wipe::Bytes;
+
 /// Bound consecutive empty records separately from the bytes awaiting
 /// collection by the application. Reading must not reset the empty count.
 /// The other quiet-peer bounds, and how they relate, are in `tls::limits`.
@@ -104,7 +106,7 @@ pub(crate) fn drain_into(from: &mut Vec<u8>, out: &mut Vec<u8>) -> usize {
 /// protected and what a record type means.
 #[derive(Default)]
 pub(crate) struct RecordBuffers {
-    pub(super) inbuf: Vec<u8>,
+    pub(super) inbuf: Bytes,
     /// Read cursor into `inbuf`: the bytes before it are consumed records.
     /// Records are parsed (and decrypted in place) at the cursor and the
     /// consumed prefix is dropped by [`Self::compact`], so a burst of
@@ -115,7 +117,7 @@ pub(crate) struct RecordBuffers {
     /// Reassembly buffer for handshake-message bytes spanning records.
     pub(super) hs_pending: HandshakeReassembly,
     /// Decrypted application data awaiting the application.
-    pub(super) app_in: Vec<u8>,
+    pub(super) app_in: Bytes,
     pub(super) budget: ReceiveBudget,
 }
 
@@ -167,12 +169,12 @@ impl RecordBuffers {
 
     /// Drops the consumed prefix of `inbuf`.
     pub(super) fn compact(&mut self) {
-        drop_read(&mut self.inbuf, &mut self.in_off);
+        self.inbuf.consume(core::mem::take(&mut self.in_off));
     }
 
     /// Drops every received byte not yet handed to the state machine.
     pub(super) fn discard_input(&mut self) {
-        self.inbuf = Vec::new();
+        self.inbuf = Bytes::default();
         self.in_off = 0;
         self.hs_pending.clear();
     }
@@ -208,11 +210,11 @@ impl RecordBuffers {
 
     #[cfg(test)]
     pub(super) fn take_received(&mut self) -> Vec<u8> {
-        core::mem::take(&mut self.app_in)
+        core::mem::take(&mut self.app_in).into_vec()
     }
 
     pub(super) fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
-        drain_into(&mut self.app_in, out)
+        self.app_in.drain_into(out)
     }
 }
 
@@ -345,6 +347,23 @@ impl HandshakeReassembly {
 mod tests {
     use super::*;
     use crate::tls::TlsLimit;
+
+    #[test]
+    fn compaction_and_collection_keep_only_the_unread_bytes() {
+        let mut records = RecordBuffers::default();
+        records.feed(b"plaintextpartial");
+        records.in_off = 9;
+        records.compact();
+        assert_eq!(&*records.inbuf, b"partial");
+        assert_eq!(records.in_off, 0);
+        records.app_in.extend_from_slice(b"second");
+        let mut out = b"first".to_vec();
+        assert_eq!(records.take_received_into(&mut out), 6);
+        assert_eq!(out, b"firstsecond");
+        assert!(records.app_in.is_empty());
+        records.discard_input();
+        assert!(records.inbuf.is_empty());
+    }
 
     /// A handshake message of `len` bytes, of a type without a limit of its own.
     fn message(len: usize, fill: u8) -> Vec<u8> {

@@ -206,6 +206,7 @@ impl fmt::Display for Mutation {
             Self::Rename { to, .. } | Self::PosixRename { to, .. } | Self::HardLink { to, .. } => {
                 write!(f, " to {to}")
             }
+            Self::Symlink { target, .. } => write!(f, " to {target}"),
             Self::Write { progress, .. } => write!(
                 f,
                 " ({} of {} bytes confirmed)",
@@ -786,6 +787,15 @@ impl Changes {
 mod tests {
     use super::*;
     use crate::{Leftover, Publication};
+
+    #[test]
+    fn symlink_shows_both_operands() {
+        let change = Mutation::Symlink {
+            link: path("/link"),
+            target: SymlinkTarget::new("../target").unwrap(),
+        };
+        assert_eq!(change.to_string(), "symlink /link to ../target");
+    }
 
     fn path(name: &str) -> RemotePath {
         RemotePath::new(name).unwrap()

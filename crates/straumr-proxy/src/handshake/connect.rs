@@ -3,8 +3,7 @@
 use crate::{
     Error, HttpViolation, Invariant, Limits, Proxy, ProxyViolation, Result, Target,
     auth::{
-        Active, Attempt, Challenges, LoginVerdict, News, Next, Nonces, Plan, PreparedStep, Seen,
-        Selected,
+        Active, Attempt, Challenges, LoginVerdict, News, Nonces, Plan, PreparedStep, Seen, Selected,
     },
     handshake::Phase,
     secret::SecretBuf,
@@ -232,14 +231,11 @@ impl Connect {
     /// since this one was made. If nothing of it was sent, this is the same request
     /// with an answer to that challenge.
     pub fn before_write(&mut self, untouched: bool) -> Result<Option<SecretBuf>> {
-        if !matches!(self.login, Attempt::Basic) || !self.nonces.wants_digest() {
+        let Some(plan) = self.login.recheck(&self.nonces, untouched)? else {
             return Ok(None);
-        }
-        if !untouched {
-            return Err(Error::AuthenticationRequired);
-        }
+        };
         self.seen = self.nonces.look();
-        let answer = Plan::Digest(Next::Current).carry_out(
+        let answer = plan.carry_out(
             &self.proxy,
             self.authority.view().as_str(),
             &self.nonces,

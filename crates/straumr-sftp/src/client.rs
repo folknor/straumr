@@ -224,18 +224,29 @@ impl<T: Transport> Client<T> {
 
     // The edge to the caller.
 
-    /// A public call begins.
     pub(crate) fn file_evidence(&self) -> Option<&FileEvidence> {
         self.evidence.as_ref()
     }
 
+    /// A public call begins.
     pub(crate) fn begin(&mut self) -> Operation<'_, T> {
+        // It can have ended since the last call.
+        self.begin_after(Self::notice_end_ahead)
+    }
+
+    /// The close of the session begins. A server that has closed its output already is no failure
+    /// then: ours is still to be closed, and that says whether all of it was taken.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn begin_last(&mut self) -> Operation<'_, T> {
+        self.begin_after(Self::notice_end)
+    }
+
+    fn begin_after(&mut self, notice: impl FnOnce(&mut Self)) -> Operation<'_, T> {
         self.evidence = None;
         // First, so that they are closed before what this call asks for.
         self.adopt_dropped_files();
         let receipts = self.changes.begin();
-        // It can have ended since the last call.
-        self.notice_end();
+        notice(self);
         Operation {
             client: self,
             receipts,

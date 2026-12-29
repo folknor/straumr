@@ -22,8 +22,8 @@ mod tls;
 const TOO_LARGE: &[u8] = b"HTTP/1.1 431 ";
 const FORBIDDEN: &[u8] = b"HTTP/1.1 403 ";
 
-/// A head of 20 KiB, and one that is refused by the policy with something behind it.
-fn requests() -> [(Vec<u8>, &'static [u8], RequestRefusal); 2] {
+/// Oversized, policy-refused and HTTP-invalid openings, some with unread input.
+fn requests() -> [(Vec<u8>, &'static [u8], RequestRefusal); 5] {
     let mut large = b"GET / HTTP/1.1\r\nHost: a\r\nX-Pad: ".to_vec();
     large.resize(20 * 1024, b'x');
     let mut foreign = b"GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\n\
@@ -39,6 +39,21 @@ fn requests() -> [(Vec<u8>, &'static [u8], RequestRefusal); 2] {
             foreign,
             FORBIDDEN,
             RequestRefusal::Policy(straumr_ws::PolicyRefusal::Origin),
+        ),
+        (
+            b"GET / HTTP/2.0\r\nHost: a\r\n\r\n".to_vec(),
+            b"HTTP/1.1 505 ",
+            RequestRefusal::HttpHead(straumr_ws::PeerError::UnsupportedVersion),
+        ),
+        (
+            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec(),
+            b"HTTP/1.1 505 ",
+            RequestRefusal::HttpHead(straumr_ws::PeerError::UnsupportedVersion),
+        ),
+        (
+            b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n".to_vec(),
+            b"HTTP/1.1 501 ",
+            RequestRefusal::HttpHead(straumr_ws::PeerError::UnsupportedTransferEncoding),
         ),
     ]
 }

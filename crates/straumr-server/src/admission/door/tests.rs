@@ -308,15 +308,21 @@ fn the_listeners_take_turns_and_one_that_has_failed_has_none() {
     assert!(now.retry.is_none());
     assert_eq!(open(&door, &now), [2, 0, 1]);
 
-    // This one pauses, and is told of once.
+    // A failed peer takes its turn but leaves the listener ready.
     for _ in 0..2 {
         assert!(door.accepted(Position(2), Err(refused())).is_none());
+        let now = wait(&mut door);
+        assert!(now.retry.is_none());
+        assert_eq!(open(&door, &now), [0, 1, 2]);
     }
     let told: Vec<_> = server.events.try_iter().collect();
     assert!(matches!(
         told[..],
         [ListenerEvent::AcceptRetry { listener: 9, .. }]
     ));
+    // Even within the same streak a shortage must pause this listener.
+    let shortage = io::ErrorKind::OutOfMemory.into();
+    assert!(door.accepted(Position(2), Err(shortage)).is_none());
     let now = wait(&mut door);
     assert!(now.retry.is_some_and(|at| at > now.now));
     assert_eq!(open(&door, &now), [0, 1]);
@@ -337,6 +343,49 @@ fn the_listeners_take_turns_and_one_that_has_failed_has_none() {
     assert_eq!(open(&door, &now), [1, 2]);
     assert!(door.close().is_ok());
     assert_eq!(server.closed.get(), 3);
+}
+
+#[test]
+fn the_drain_survives_a_listener_failure_and_a_closed_channel() {
+    let clock = HandClock::new();
+    let (server, mut door) = server(clock.handle(), 1, (1, 0));
+    let term = server.begin();
+    drop(server.events);
+    let _busy = door.accepted(Position(0), Ok(("busy", PEER))).unwrap();
+    assert!(door.accepted(Position(0), Err(broken())).is_none());
+    let admission = term.close(door);
+    clock.advance(STEP * 5);
+    let Drain::Over(over) = term.drain(clock.time()) else {
+        panic!("the drain deadline has passed")
+    };
+    let error = term.finish(admission, over).unwrap_err();
+    assert_eq!(error.kind(), broken().kind());
+    let failure = crate::blocking::ServeFailure::of(&error).unwrap();
+    assert_eq!(failure.drain.reason, crate::DrainReason::Expired);
+    assert_eq!(failure.drain.survivors, 1);
+    let listener = failure
+        .error
+        .get_ref()
+        .unwrap()
+        .downcast_ref::<ListenerError>()
+        .unwrap();
+    assert_eq!(listener.listener(), 7);
+    assert_eq!(listener.error().raw_os_error(), broken().raw_os_error());
+}
+
+#[test]
+fn a_fatal_poll_error_keeps_its_system_code_and_the_drain() {
+    let clock = HandClock::new();
+    let (server, door) = server(clock.handle(), 1, (1, 0));
+    let term = server.begin();
+    term.close(door).unwrap();
+    let Drain::Over(over) = term.drain(clock.time()) else {
+        panic!("there are no connections")
+    };
+    let error = term.finish(Err(broken()), over).unwrap_err();
+    let failure = crate::blocking::ServeFailure::of(&error).unwrap();
+    assert_eq!(failure.error.raw_os_error(), broken().raw_os_error());
+    assert_eq!(failure.drain, over);
 }
 
 /// Also if a stop comes before anybody has asked what to do next.
@@ -481,7 +530,10 @@ fn a_drain_ends_with_the_last_connection_or_cuts_it_off() {
                 Ok(Deadline::NEVER)
             }
         );
-        assert_eq!(term.finish(over).survivors, usize::from(late));
+        assert_eq!(
+            term.finish(Ok(()), over).unwrap().survivors,
+            usize::from(late)
+        );
         drop(first);
         let told = server.events.try_iter().map(|event| match event {
             ListenerEvent::Stopping { forced } => usize::from(forced),
@@ -495,18 +547,31 @@ fn a_drain_ends_with_the_last_connection_or_cuts_it_off() {
     }
 }
 
+#[test]
+fn only_known_connection_failures_skip_the_pause() {
+    for kind in [
+        io::ErrorKind::ConnectionAborted,
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::ConnectionRefused,
+    ] {
+        assert_eq!(accept_failure(&kind.into()), AcceptFailure::Peer);
+    }
+    assert_eq!(
+        accept_failure(&io::Error::other("unknown")),
+        AcceptFailure::Host
+    );
+    assert_eq!(accept_failure(&broken()), AcceptFailure::Listener);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
-fn linux_retries_pending_errors_and_resource_pressure() {
+fn linux_distinguishes_pending_errors_from_resource_pressure() {
     use rustix::io::Errno;
     for errno in [
         Errno::PERM,
         Errno::INTR,
         Errno::NFILE,
         Errno::MFILE,
-        Errno::CONNABORTED,
-        Errno::CONNRESET,
-        Errno::PROTO,
         Errno::NETDOWN,
         Errno::NOPROTOOPT,
         Errno::HOSTDOWN,
@@ -517,10 +582,21 @@ fn linux_retries_pending_errors_and_resource_pressure() {
         Errno::NOBUFS,
         Errno::NOMEM,
     ] {
-        assert!(retryable_accept(&errno.into()), "{errno}");
+        assert_eq!(
+            accept_failure(&errno.into()),
+            AcceptFailure::Host,
+            "{errno}"
+        );
+    }
+    for errno in [Errno::CONNABORTED, Errno::CONNRESET, Errno::PROTO] {
+        assert_eq!(
+            accept_failure(&errno.into()),
+            AcceptFailure::Peer,
+            "{errno}"
+        );
     }
     for errno in [Errno::BADF, Errno::INVAL, Errno::NOTSOCK] {
-        assert!(!retryable_accept(&errno.into()));
+        assert_eq!(accept_failure(&errno.into()), AcceptFailure::Listener);
     }
 }
 

@@ -300,19 +300,28 @@ impl Session {
         }
         value.into_header().map_err(|_| bad_uri)
     }
+    /// Only a literal username needs UTF-8. A userhash is made directly
+    /// from the original bytes and has no literal name to encode.
+    pub(super) fn literal_user<'a>(&self, login: &'a Credentials) -> Result<Option<&'a str>> {
+        if self.userhash {
+            return Ok(None);
+        }
+        std::str::from_utf8(&login.user)
+            .map(Some)
+            .map_err(|_| Error::Invalid(crate::InvalidInput::DigestCredentials))
+    }
+
     /// The scheme and the name of the user, in one of its three forms.
     fn write_user(&self, value: &mut SecretBuf, login: &Credentials) -> Result<()> {
         let scheme = super::DIGEST;
-        if self.userhash {
+        let Some(user) = self.literal_user(login)? else {
             let hashed = self
                 .algorithm
                 .hash
                 .hex(&[&login.user, b":", self.realm.as_bytes()]);
             write!(value, "{scheme} username={}", Quoted(&hashed));
             return Ok(());
-        }
-        let user = std::str::from_utf8(&login.user)
-            .map_err(|_| Error::Invalid(crate::InvalidInput::DigestCredentials))?;
+        };
         if user.bytes().all(|b| (0x20..0x7f).contains(&b)) {
             write!(value, "{scheme} username={}", Quoted(user));
         } else {

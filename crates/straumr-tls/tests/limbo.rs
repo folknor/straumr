@@ -804,7 +804,8 @@ fn a_verifier_that_gives_up_needs_a_row() {
     finds(&case, &known, &[]);
 
     use straumr_tls::x509::{Error, ParseLimit};
-    let parse = CertificateReason::Malformed(Some(Error::LimitExceeded(ParseLimit::Extensions)));
+    let parse =
+        CertificateReason::Malformed(Some(Error::LimitExceeded(ParseLimit::CertificatePolicies)));
     let nested = |reason| CertificateReason::RejectedIssuerCandidate(Box::new(reason));
     for (reason, gave_up) in [
         (parse.clone(), true),

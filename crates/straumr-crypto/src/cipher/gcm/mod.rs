@@ -510,9 +510,8 @@ mod tests {
 
     /// Independent serial-software GHASH reference: `X = 0`, then fold each
     /// 16-byte (zero-padded) block of `aad`, then each block of `ct`, then the
-    /// length block - every step a single `gf_mul` by `h`. Deliberately *not*
-    /// the aggregated-reduction path, so it cross-checks the hardware
-    /// `ghash_blocks` 4-block grouping + serial remainder.
+    /// length block. Each step uses a single software `gf_mul` by `h`,
+    /// independent of how the hardware groups blocks.
     ///
     /// Gated like its only caller below: without the carryless-multiply
     /// backend there is no aggregated path to cross-check.
@@ -529,12 +528,9 @@ mod tests {
         gf_mul(x ^ len_block, h)
     }
 
-    /// Differential guard for the aggregated-reduction GHASH (`Ghash::update`,
-    /// reached via `Gcm::encrypt`'s hardware path): the real tag must match an
-    /// independent serial-software GHASH reference across many ciphertext lengths
-    /// - spanning every full/partial 4-block group residue and multiple groups -
-    ///   and AAD lengths that exercise the AAD→CT accumulator handoff. The shipped
-    ///   NIST KATs only hit the 0-remainder and single-4-block-group cases.
+    /// Compare the tag from `Gcm::try_encrypt` on hardware with serial GHASH.
+    /// Vary both lengths to cover partial groups and the transition from
+    /// associated data to ciphertext.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn aggregated_ghash_matches_serial_reference() {

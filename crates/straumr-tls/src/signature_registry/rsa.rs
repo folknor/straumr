@@ -41,7 +41,7 @@ pub(super) fn verify_pkcs1<D: Pkcs1Digest>(
         .map_err(Error::Rsa)
 }
 
-/// RSASSA-PSS with exactly these `params`, whose trailer field the caller has found to be 1.
+/// RSASSA-PSS with exactly these `params`. The trailer is fixed by `PssParams`.
 ///
 /// An `id-RSASSA-PSS` key has to permit them (RFC 4055 §3.3: digests equal, salt at least the
 /// key's). For [`RsaForm::RsaEncryption`] such a key is refused: RFC 8446 §4.2.3 defines
@@ -102,10 +102,8 @@ mod tests {
     #[test]
     fn pkcs1_oids_resolve_to_pkcs1_entries_only() {
         // The `sha*WithRSAEncryption` OIDs identify PKCS#1 v1.5 in X.509 and
-        // must resolve to the PKCS#1 entries. The PSS-RSAE entries used to
-        // also list these OIDs, which made the dispatch depend on
-        // `ALGORITHMS` slice ordering - they now carry no X.509 OIDs at all
-        // (RSA-PSS in X.509 is `id-RSASSA-PSS`).
+        // must resolve to the PKCS#1 entries. RSA-PSS with SHA-2 has its own
+        // OID, `id-RSASSA-PSS`, with the digest in its parameters.
         for (o, id) in [
             (
                 algorithm_oid::SHA256_WITH_RSA,
@@ -389,7 +387,7 @@ mod tests {
 
     /// `verify_with_params` honours the signature's `RSASSA-PSS-params`:
     /// the salt length is the signature's (not assumed equal to the
-    /// digest), parameters naming another digest or trailer are refused,
+    /// digest), parameters naming another message digest are refused,
     /// parameters naming another MGF1 digest verify under that digest (and
     /// so fail for a plain-profile signature), and a restricted key bounds
     /// the salt from below.

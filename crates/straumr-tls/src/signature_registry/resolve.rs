@@ -1,10 +1,9 @@
 //! From the `AlgorithmIdentifier` of a signature and the key that is said to have made it
 //! to the algorithm that verifies it.
 
-use super::{AlgorithmId, Kind, Operation, RsaForm, find_by_oid};
+use super::{AlgorithmId, Operation, RsaForm, Use, find_by_oid, operation};
 use crate::x509::{Error, SignatureAlgorithmIdentifier};
-use straumr_crypto::algorithm_oid;
-use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
+use straumr_crypto::keys::AnyPublicKey;
 
 /// Verifies `signature` over `message` by `key`, as `algorithm` says that it was made: the
 /// entry that they [resolve](resolve()) to, with the parameters of `algorithm`
@@ -15,7 +14,7 @@ use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
 /// are DER `Ecdsa-Sig-Value`. An unsupported identifier and a key of another kind are
 /// [`Error::UnsupportedAlgorithm`]. So is an [`AnyPublicKey::RsaPss`] key with a
 /// PKCS#1 v1.5 OID, or with parameters that its restriction does not permit
-/// ([`PssRestriction::permits_params`]).
+/// ([`straumr_crypto::keys::PssRestriction::permits_params`]).
 ///
 /// This checks the signature without a strength policy: there is an entry for RSA with
 /// SHA-1. Callers must separately apply a [`SignaturePolicy`](super::SignaturePolicy) or
@@ -30,78 +29,64 @@ pub fn verify(
     entry.verify_with_params(key, message, signature, algorithm.params())
 }
 
-/// The entry that [`verify`] selects for `key` and `algorithm`, or `None` if it refuses
-/// the pair before there is one.
+/// The entry for this identifier if the key can make such signatures.
+/// Returns `None` for unknown identifiers and incompatible keys alike.
+/// This checks the key form, ML-DSA parameter set and PSS restrictions.
+/// Key strength and room in an RSA modulus are separate checks.
 ///
-/// An entry does not mean that the key can make such a signature. For example,
-/// `sha256WithRSAEncryption` selects the entry for RSA PKCS#1 with SHA-256 under an ECDSA
-/// key too. Both that entry and
-/// [`SignaturePolicy::permits`](super::SignaturePolicy::permits) refuse the key.
-///
-/// To ask a policy about a signature, ask about the entry from here. [`find_by_oid`]
-/// knows neither the key nor the parameters.
-///
-/// An ML-DSA key and an ML-DSA OID go together only if both name the same parameter set,
-/// and neither goes with anything else.
-///
-/// `id-RSASSA-PSS` names no digest. The `RSASSA-PSS-params` do (RFC 4055 §3.1), and the
-/// entry is the one for the digest of the *message*: `rsa-pss-rsae-<digest>` under an
-/// [`AnyPublicKey::Rsa`] key, as in TLS, and `rsa-pss-pss-<digest>` under any that is left. The
-/// mask may be made with another digest (RFC 8017 §8.1). There is no entry for a trailer
-/// field other than 1, which RFC 4055 does not allow, for parameters that the restriction
-/// of an [`AnyPublicKey::RsaPss`] key does not permit, and for an identifier without
-/// parameters, which stands for the defaults with SHA-1.
-///
-/// Any other OID has the entry of [`find_by_oid`], except under an
-/// [`AnyPublicKey::RsaPss`] key, which may be used with RSASSA-PSS alone (RFC 4055 §1.2).
-/// That leaves the SHAKE forms of RFC 8702, and those only without a restriction, since
-/// one names SHA-2 and MGF1.
+/// For `id-RSASSA-PSS` the message digest comes from the signature parameters
+/// and the key selects the RSAE or PSS form. The MGF1 digest can differ from
+/// the message digest. Fixed SHAKE identifiers need no parameters.
 pub fn resolve(
     key: &AnyPublicKey,
     algorithm: &SignatureAlgorithmIdentifier<'_>,
 ) -> Option<AlgorithmId> {
-    let (id, params) = if algorithm.oid() == algorithm_oid::ID_RSASSA_PSS {
-        let params = algorithm.pss_params()?;
+    match classify(key, algorithm) {
+        Resolution::Compatible(id, _) => Some(id),
+        Resolution::Unknown | Resolution::Mismatch => None,
+    }
+}
+
+/// Only an unknown identifier says anything about every potential issuer.
+/// A mismatch rules out just the key being tried.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Resolution {
+    Unknown,
+    Mismatch,
+    Compatible(AlgorithmId, Operation),
+}
+
+pub(super) fn classify(
+    key: &AnyPublicKey,
+    algorithm: &SignatureAlgorithmIdentifier<'_>,
+) -> Resolution {
+    let id = if let Some(params) = algorithm.pss_params() {
         let form = match key {
             AnyPublicKey::Rsa(_) => RsaForm::RsaEncryption,
-            // ECDSA and X25519 make no RSA signature. They get an entry all the same, which
-            // refuses the key, so the signature is known and the key is what is wrong.
+            AnyPublicKey::RsaPss(_, restriction) if restriction.permits_params(params) => {
+                RsaForm::RsassaPss
+            }
             AnyPublicKey::RsaPss(..)
             | AnyPublicKey::Ecdsa(_)
             | AnyPublicKey::X25519(_)
-            | AnyPublicKey::MlDsa(_) => RsaForm::RsassaPss,
+            | AnyPublicKey::MlDsa(_) => return Resolution::Mismatch,
         };
-        (Operation::Pss(form, params.hash()).id(), Some(params))
+        Operation::Pss(form, params.hash()).id()
+    } else if let Some(id) = find_by_oid(algorithm.oid()) {
+        id
     } else {
-        (find_by_oid(algorithm.oid())?, None)
+        return Resolution::Unknown;
     };
-    let (mldsa, shake) = match id.kind() {
-        Kind::One(operation) => match operation {
-            Operation::MlDsa(set) => (Some(set), false),
-            Operation::PssShake128 | Operation::PssShake256 => (None, true),
-            Operation::Pkcs1Sha1
-            | Operation::Pkcs1(_)
-            | Operation::Pss(..)
-            | Operation::Ecdsa(..) => (None, false),
-        },
-        Kind::EcdsaAnyCurve(_) => (None, false),
-    };
-    // ML-DSA goes with its own set alone, and a key for PSS alone with what it permits.
-    let known = match key {
-        AnyPublicKey::MlDsa(key) => mldsa == Some(key.parameter_set()),
-        AnyPublicKey::RsaPss(_, restriction) => match params {
-            Some(params) => restriction.permits_params(params),
-            None => shake && *restriction == PssRestriction::Unrestricted,
-        },
-        AnyPublicKey::Rsa(_) | AnyPublicKey::Ecdsa(_) | AnyPublicKey::X25519(_) => mldsa.is_none(),
-    };
-    known.then_some(id)
+    match operation(Use::Chain, id, key) {
+        Some(op) => Resolution::Compatible(id, op),
+        None => Resolution::Mismatch,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::{AlgorithmId as Id, SignaturePolicy, SignatureRefusal, Use, operation};
-    use super::{resolve, verify};
+    use super::{Resolution, classify, resolve, verify};
     use crate::test_util::rsa_test_key_a;
     use crate::x509::SignatureAlgorithmIdentifier as Algorithm;
     use crate::x509::{Error, oid};
@@ -144,10 +129,9 @@ mod tests {
         Algorithm::rsa_pss(PssParams::new(HashId::Sha256, mgf1_hash, salt_len))
     }
 
-    /// Every kind of key with every identifier: which entry it is, and whether that
-    /// entry then looks at the signature. An entry for a key that it refuses is an
-    /// answer too, since a policy names what it refuses by it. A pair without an entry
-    /// and one that does not fit are both `UnsupportedAlgorithm` to who verifies.
+    /// Every identifier against every kind of key, including keys the
+    /// default policy has no use for. Only unknown identifiers fail policy
+    /// as unsupported. A mismatch always fails verification.
     #[test]
     fn every_key_and_identifier_has_its_answer() {
         const NONE: Option<Id> = None;
@@ -164,194 +148,139 @@ mod tests {
 
         let by_oid = |oid| Algorithm::from_oid(oid).unwrap();
         let by_hash = |hash| Algorithm::rsa_pss(PssParams::for_hash(hash));
-        // The entry for: an RSA key, one for PSS alone, that pinned to SHA-256, and
-        // both ECDSA and X25519. Then which of these the entry does not refuse for
-        // its kind or restriction, with ECDSA and X25519 apart.
-        let (yes, no) = (true, false);
-        let pkcs1 = [yes, no, no, no, no];
-        let ec = [no, no, no, yes, no];
-        let shake = [yes, yes, no, no, no];
-        let nobody = [no; 5];
+        // Expected entries for plain RSA, unrestricted PSS, SHA-256
+        // restricted PSS and ECDSA respectively.
+        let pkcs1 = |id| [Some(id), NONE, NONE, NONE];
+        let ec = |id| [NONE, NONE, NONE, Some(id)];
+        let shake = |id| [Some(id), Some(id), NONE, NONE];
+        let pss256 = |pinned| {
+            [
+                Some(Id::PssRsaeSha256),
+                Some(Id::PssPssSha256),
+                pinned,
+                NONE,
+            ]
+        };
         let rows = [
-            (
-                by_oid(algorithm_oid::SHA1_WITH_RSA),
-                [Some(Id::Pkcs1Sha1), NONE, NONE, Some(Id::Pkcs1Sha1)],
-                pkcs1,
-            ),
+            (by_oid(algorithm_oid::SHA1_WITH_RSA), pkcs1(Id::Pkcs1Sha1)),
             (
                 by_oid(algorithm_oid::SHA256_WITH_RSA),
-                [Some(Id::Pkcs1Sha256), NONE, NONE, Some(Id::Pkcs1Sha256)],
-                pkcs1,
+                pkcs1(Id::Pkcs1Sha256),
             ),
             (
                 by_oid(algorithm_oid::SHA384_WITH_RSA),
-                [Some(Id::Pkcs1Sha384), NONE, NONE, Some(Id::Pkcs1Sha384)],
-                pkcs1,
+                pkcs1(Id::Pkcs1Sha384),
             ),
             (
                 by_oid(algorithm_oid::SHA512_WITH_RSA),
-                [Some(Id::Pkcs1Sha512), NONE, NONE, Some(Id::Pkcs1Sha512)],
-                pkcs1,
+                pkcs1(Id::Pkcs1Sha512),
             ),
             (
                 by_oid(algorithm_oid::ECDSA_WITH_SHA256),
-                [
-                    Some(Id::EcdsaSha256AnyCurve),
-                    NONE,
-                    NONE,
-                    Some(Id::EcdsaSha256AnyCurve),
-                ],
-                ec,
+                ec(Id::EcdsaSha256AnyCurve),
             ),
             (
                 by_oid(algorithm_oid::ECDSA_WITH_SHA384),
-                [
-                    Some(Id::EcdsaSha384AnyCurve),
-                    NONE,
-                    NONE,
-                    Some(Id::EcdsaSha384AnyCurve),
-                ],
-                ec,
+                ec(Id::EcdsaSha384AnyCurve),
             ),
             (
                 by_oid(algorithm_oid::ECDSA_WITH_SHA512),
-                [
-                    Some(Id::EcdsaSha512AnyCurve),
-                    NONE,
-                    NONE,
-                    Some(Id::EcdsaSha512AnyCurve),
-                ],
-                ec,
+                ec(Id::EcdsaSha512AnyCurve),
             ),
             (
                 by_oid(algorithm_oid::ID_RSASSA_PSS_SHAKE128),
-                [
-                    Some(Id::PssShake128),
-                    Some(Id::PssShake128),
-                    NONE,
-                    Some(Id::PssShake128),
-                ],
-                shake,
+                shake(Id::PssShake128),
             ),
             (
                 by_oid(algorithm_oid::ID_RSASSA_PSS_SHAKE256),
-                [
-                    Some(Id::PssShake256),
-                    Some(Id::PssShake256),
-                    NONE,
-                    Some(Id::PssShake256),
-                ],
-                shake,
+                shake(Id::PssShake256),
             ),
-            (
-                by_hash(HashId::Sha256),
-                [
-                    Some(Id::PssRsaeSha256),
-                    Some(Id::PssPssSha256),
-                    Some(Id::PssPssSha256),
-                    Some(Id::PssPssSha256),
-                ],
-                [yes, yes, yes, no, no],
-            ),
+            (by_hash(HashId::Sha256), pss256(Some(Id::PssPssSha256))),
             (
                 by_hash(HashId::Sha384),
-                [
-                    Some(Id::PssRsaeSha384),
-                    Some(Id::PssPssSha384),
-                    NONE,
-                    Some(Id::PssPssSha384),
-                ],
-                [yes, yes, no, no, no],
+                [Some(Id::PssRsaeSha384), Some(Id::PssPssSha384), NONE, NONE],
             ),
             (
                 by_hash(HashId::Sha512),
-                [
-                    Some(Id::PssRsaeSha512),
-                    Some(Id::PssPssSha512),
-                    NONE,
-                    Some(Id::PssPssSha512),
-                ],
-                [yes, yes, no, no, no],
+                [Some(Id::PssRsaeSha512), Some(Id::PssPssSha512), NONE, NONE],
             ),
-            // Another mask, a salt that is shorter than the pinned key's, and one that
-            // is longer than the modulus has room for.
-            (
-                pss_sha256(HashId::Sha384, 32),
-                [
-                    Some(Id::PssRsaeSha256),
-                    Some(Id::PssPssSha256),
-                    NONE,
-                    Some(Id::PssPssSha256),
-                ],
-                [yes, yes, no, no, no],
-            ),
-            (
-                pss_sha256(HashId::Sha256, 20),
-                [
-                    Some(Id::PssRsaeSha256),
-                    Some(Id::PssPssSha256),
-                    NONE,
-                    Some(Id::PssPssSha256),
-                ],
-                [yes, yes, no, no, no],
-            ),
+            // Another mask, too little salt for the key, and a salt which
+            // the key permits but the modulus has no room for.
+            (pss_sha256(HashId::Sha384, 32), pss256(NONE)),
+            (pss_sha256(HashId::Sha256, 20), pss256(NONE)),
             (
                 pss_sha256(HashId::Sha256, 223),
-                [
-                    Some(Id::PssRsaeSha256),
-                    Some(Id::PssPssSha256),
-                    Some(Id::PssPssSha256),
-                    Some(Id::PssPssSha256),
-                ],
-                [yes, yes, yes, no, no],
+                pss256(Some(Id::PssPssSha256)),
             ),
-            // Bare PSS is refused by the constructor, before resolution.
-            (by_oid(oid::ECDSA_WITH_SHA1), [NONE; 4], nobody),
-            (by_oid(algorithm_oid::ID_ED25519), [NONE; 4], nobody),
-            (by_oid(straumr_crypto::oid!(1, 2, 3)), [NONE; 4], nobody),
         ];
 
-        let check =
-            |key: &AnyPublicKey, algorithm: &Algorithm, id: Option<Id>, accepts_key: bool| {
-                let entry = resolve(key, algorithm);
-                assert_eq!(entry, id, "{key:?} {algorithm:?}");
-                if let Some(id) = id {
-                    let operation = operation(Use::Chain, id, key);
-                    assert_eq!(operation.is_some(), accepts_key, "{key:?} {algorithm:?}");
-                }
-                // No signature is empty, so all are refused, and it matters where.
-                let refusal = verify(key, algorithm, b"hi", &[]).unwrap_err();
+        let modern = SignaturePolicy::modern();
+        let check = |key: &AnyPublicKey, algorithm: &Algorithm, id: Option<Id>| {
+            assert_eq!(resolve(key, algorithm), id, "{key:?} {algorithm:?}");
+            if let Some(id) = id {
+                assert!(operation(Use::Chain, id, key).is_some());
+            } else {
+                assert_eq!(classify(key, algorithm), Resolution::Mismatch);
+                let signs = !matches!(key, AnyPublicKey::X25519(_));
                 assert_eq!(
-                    refusal != Error::UnsupportedAlgorithm,
-                    accepts_key,
-                    "{key:?} {algorithm:?}: {refusal:?}"
+                    modern.check_chain_signature(key, algorithm),
+                    signs.then_some(()).ok_or(SignatureRefusal::DisallowedKey)
                 );
-            };
-        for (algorithm, [by_rsa, by_pss, by_pinned, by_other], accepts_key) in &rows {
-            check(&plain, algorithm, *by_rsa, accepts_key[0]);
-            check(&unrestricted, algorithm, *by_pss, accepts_key[1]);
-            check(&pinned, algorithm, *by_pinned, accepts_key[2]);
-            for key in &curves {
-                check(key, algorithm, *by_other, accepts_key[3]);
+                #[cfg(feature = "system-trust")]
+                assert_eq!(
+                    modern.check_verified_link(key, algorithm),
+                    Err(SignatureRefusal::UnsupportedAlgorithm)
+                );
             }
-            check(&x25519, algorithm, *by_other, accepts_key[4]);
-            for (set, _) in sets {
-                check(&mldsa(set), algorithm, NONE, no);
+            // No signature is empty. Only compatible pairs reach the primitive.
+            let refusal = verify(key, algorithm, b"hi", &[]).unwrap_err();
+            assert_eq!(
+                refusal != Error::UnsupportedAlgorithm,
+                id.is_some(),
+                "{key:?} {algorithm:?}: {refusal:?}"
+            );
+        };
+        let ml = sets.map(|(set, _)| mldsa(set));
+        let classical = [&plain, &unrestricted, &pinned, &x25519]
+            .into_iter()
+            .chain(&curves);
+        for (algorithm, [by_rsa, by_pss, by_pinned, by_ec]) in &rows {
+            check(&plain, algorithm, *by_rsa);
+            check(&unrestricted, algorithm, *by_pss);
+            check(&pinned, algorithm, *by_pinned);
+            for key in &curves {
+                check(key, algorithm, *by_ec);
+            }
+            for key in core::iter::once(&x25519).chain(&ml) {
+                check(key, algorithm, NONE);
             }
         }
-        // ML-DSA has an identifier for each set, and only the key of that set goes
-        // with it.
         for (set, id) in sets {
             let algorithm = by_oid(set.oid());
-            for key in [&plain, &unrestricted, &pinned, &x25519]
-                .into_iter()
-                .chain(&curves)
-            {
-                check(key, &algorithm, NONE, no);
+            for key in classical.clone() {
+                check(key, &algorithm, NONE);
             }
-            for (other, _) in sets {
-                let same = set == other;
-                check(&mldsa(other), &algorithm, same.then_some(id), same);
+            for ((other, _), key) in sets.into_iter().zip(&ml) {
+                check(key, &algorithm, (set == other).then_some(id));
+            }
+        }
+        for oid in [
+            oid::ECDSA_WITH_SHA1,
+            algorithm_oid::ID_ED25519,
+            straumr_crypto::oid!(1, 2, 3),
+        ] {
+            let algorithm = by_oid(oid);
+            for key in classical.clone().chain(&ml) {
+                assert_eq!(classify(key, &algorithm), Resolution::Unknown);
+                assert_eq!(resolve(key, &algorithm), None);
+                assert_eq!(
+                    modern.check_chain_signature(key, &algorithm),
+                    Err(SignatureRefusal::UnsupportedAlgorithm)
+                );
+                assert_eq!(
+                    verify(key, &algorithm, b"hi", &[]),
+                    Err(Error::UnsupportedAlgorithm)
+                );
             }
         }
         // An entry with a new identifier belongs into the table.
@@ -365,13 +294,12 @@ mod tests {
         }
     }
 
-    /// What a policy says before anything is verified, which names the refusal that a
-    /// user sees. A key of another kind passes if the policy has a use for both the entry
-    /// and the key, and the verification refuses the pair.
+    /// A policy judges compatible pairs. Mismatches fail even when a
+    /// policy independently permits the signature algorithm and the key. A key
+    /// that cannot sign at all is what is wrong, whatever the signature.
     #[test]
     fn a_policy_judges_the_pair_that_was_resolved() {
         const OK: Result<(), SignatureRefusal> = Ok(());
-        const UNKNOWN: Result<(), SignatureRefusal> = Err(SignatureRefusal::UnsupportedAlgorithm);
         const ALGORITHM: Result<(), SignatureRefusal> = Err(SignatureRefusal::DisallowedAlgorithm);
         const KEY: Result<(), SignatureRefusal> = Err(SignatureRefusal::DisallowedKey);
         let (modern, private) = (SignaturePolicy::modern(), SignaturePolicy::private());
@@ -386,38 +314,26 @@ mod tests {
         let sha256 = Algorithm::rsa_pss(PssParams::for_hash(HashId::Sha256));
         let by_oid = |oid| Algorithm::from_oid(oid).unwrap();
         for (key, algorithm, by_modern, by_private) in [
-            // Another kind of key than the entry is for.
-            (&p384, &sha256, OK, ALGORITHM),
-            (
-                &p384,
-                &by_oid(algorithm_oid::SHA256_WITH_RSA),
-                OK,
-                ALGORITHM,
-            ),
-            (
-                &p384,
-                &by_oid(algorithm_oid::SHA1_WITH_RSA),
-                ALGORITHM,
-                ALGORITHM,
-            ),
+            (&p384, &sha256, OK, OK),
+            (&p384, &by_oid(algorithm_oid::SHA256_WITH_RSA), OK, OK),
+            (&p384, &by_oid(algorithm_oid::SHA1_WITH_RSA), OK, OK),
             (
                 &p384,
                 &by_oid(algorithm_oid::ID_RSASSA_PSS_SHAKE128),
-                ALGORITHM,
-                ALGORITHM,
+                OK,
+                OK,
             ),
-            (&x25519, &sha256, KEY, ALGORITHM),
+            (&x25519, &sha256, KEY, KEY),
             (&x25519, &by_oid(algorithm_oid::ECDSA_WITH_SHA256), KEY, KEY),
-            (&rsa, &by_oid(algorithm_oid::ECDSA_WITH_SHA256), OK, KEY),
-            // No entry at all.
+            (&rsa, &by_oid(algorithm_oid::ECDSA_WITH_SHA256), OK, OK),
             (
                 &unrestricted,
                 &by_oid(algorithm_oid::SHA256_WITH_RSA),
-                UNKNOWN,
-                UNKNOWN,
+                OK,
+                OK,
             ),
-            (&ml, &sha256, UNKNOWN, UNKNOWN),
-            (&rsa, &by_oid(ParameterSet::MlDsa44.oid()), UNKNOWN, UNKNOWN),
+            (&ml, &sha256, OK, OK),
+            (&rsa, &by_oid(ParameterSet::MlDsa44.oid()), OK, OK),
             // The hash is permitted with some curve, and this key is on another one.
             (&p256, &by_oid(algorithm_oid::ECDSA_WITH_SHA256), OK, KEY),
             (&p256, &by_oid(algorithm_oid::ECDSA_WITH_SHA384), OK, KEY),
@@ -450,10 +366,9 @@ mod tests {
             }
         }
 
-        // The key has to be of use to the policy, not only the entry. Even then no such
-        // signature is permitted, and none verifies.
+        // Even permitting both kinds leaves the pair incompatible.
         let entry = SignaturePolicy::empty().permit(Id::PssPssSha256);
-        assert_eq!(entry.check_chain_signature(&p384, &sha256), KEY);
+        assert_eq!(entry.check_chain_signature(&p384, &sha256), OK);
         let both = entry.permit(Id::EcdsaP384Sha384);
         assert_eq!(both.check_chain_signature(&p384, &sha256), OK);
         assert!(!both.permits(Use::Chain, Id::PssPssSha256, &p384));
@@ -508,10 +423,9 @@ mod tests {
     /// dispatches to the entry for the form of the key and the digest *its
     /// parameters* name, a PSS-restricted key refuses every PKCS#1 v1.5 OID
     /// and any PSS parameters incompatible with its restriction (§3.3:
-    /// digest equal, salt at least the key's), an identifier without
-    /// parameters (the SHA-1 defaults) resolves to nothing - while the same
-    /// modulus as `AnyPublicKey::Rsa` still verifies PKCS#1 v1.5 and PSS
-    /// over any digest.
+    /// digest equal, salt at least the key's). A bare PSS identifier
+    /// is refused at construction. The same modulus as `AnyPublicKey::Rsa`
+    /// still verifies PKCS#1 v1.5 and PSS over any supported digest.
     #[test]
     fn rsa_pss_key_dispatches_only_to_matching_pss_entries() {
         let sk = rsa_test_key_a();

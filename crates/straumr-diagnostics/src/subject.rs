@@ -367,6 +367,7 @@ impl Event {
                 (Warn, None),
             ),
             Self::EntropyUnavailable
+            | Self::HttpRootJoinRefused { .. }
             | Self::ProxyClockUnavailable
             | Self::ProxyBypassEntrySkipped { .. }
             | Self::ProxyDiscovery { .. }

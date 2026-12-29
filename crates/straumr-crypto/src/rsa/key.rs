@@ -195,7 +195,8 @@ fn validate_private_exponent(n: &BoxedUint, d: &BoxedUint) -> Result<(), Error> 
 /// Validates that the parsed PKCS#1 / PKCS#8 private-key components are
 /// internally consistent: each prime is odd and at least `5`, the primes are
 /// pairwise distinct, and their product is `n` (RFC 8017 §3.2; `primes` is
-/// `p`, `q`, then the extra primes of a multi-prime key).///
+/// `p`, `q`, then the extra primes of a multi-prime key).
+///
 /// Of a key that is refused this shows which check it failed, and of any key the sizes
 /// of its primes. Nothing else about them steers a branch.
 ///

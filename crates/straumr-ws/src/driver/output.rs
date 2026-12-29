@@ -33,14 +33,7 @@ impl Driver {
                 // A flush is asked for only once the queue is empty.
                 self.output.close_out |= self.conn.state() == State::Closing;
             }
-            Err(e) => {
-                // Even an explicit flush of a clean queue can find transport
-                // output waiting. Keep the work alongside its write timer.
-                if turn.is_blocking() && e.kind() == io::ErrorKind::WouldBlock {
-                    self.output.dirty = true;
-                }
-                self.write_error(now, turn, IoOperation::Flush, e);
-            }
+            Err(e) => self.write_error(now, turn, IoOperation::Flush, e),
         }
     }
 
@@ -84,6 +77,11 @@ impl Driver {
     /// The last write or flush found no room. Whether that was once too often, which
     /// both halves have to hear of.
     pub(crate) fn no_room(&mut self, now: Duration, turn: &mut Attempts) -> bool {
+        // A clean stream can still have transport bytes to flush. Keep a
+        // blocked flush and its timer together even if its caller goes away.
+        if turn.call == Call::ExplicitFlush && self.conn.buffered_output() == 0 {
+            self.output.dirty = true;
+        }
         let stalled = self.conn.output_stalled(turn.begun);
         if stalled {
             self.abandon(now, turn, Abandoned::Stalled);
@@ -119,6 +117,12 @@ impl Driver {
         } else {
             OutputOp::Flush
         }
+    }
+
+    /// An explicit flush reaches the transport even with no WebSocket output.
+    pub(crate) fn flush(&mut self, now: Duration, turn: &mut Attempts) -> Suspension<()> {
+        turn.call = Call::ExplicitFlush;
+        self.drain(now, turn)
     }
 
     /// Sender entry. Never consumes an outcome belonging to receive.

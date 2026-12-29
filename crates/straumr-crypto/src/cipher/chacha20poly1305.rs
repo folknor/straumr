@@ -489,8 +489,8 @@ only one tip for the future, sunscreen would be it.",
         }
     }
 
-    /// The fallible twins' guard: exactly `MAX_PLAINTEXT_LEN` is accepted,
-    /// one byte more is `InputTooLong` (a buffer that size cannot be
+    /// The shared length guard accepts exactly `MAX_PLAINTEXT_LEN`. One
+    /// byte more gives `AeadLengthError::Payload` (a buffer that size cannot be
     /// allocated in a test, so the comparison is driven directly).
     #[test]
     fn try_length_guard_reports_input_too_long() {
@@ -502,27 +502,25 @@ only one tip for the future, sunscreen would be it.",
         );
     }
 
-    /// `try_encrypt` / `try_decrypt` agree with the panicking API and report
-    /// a bad tag as `TagMismatch`, leaving the ciphertext in place.
+    /// A failed open preserves the ciphertext for a retry with the correct tag.
     #[test]
     fn try_encrypt_decrypt_roundtrip() {
         let aead = ChaCha20Poly1305::new(&crate::Zeroizing::new([3u8; 32]));
         let nonce = [4u8; 12];
         let pt = [0x6Bu8; 300];
-        let (mut a, mut b) = (pt, pt);
-        let ta = aead.try_encrypt(Nonce96(nonce), b"ad", &mut a).unwrap();
-        let tb = aead.try_encrypt(Nonce96(nonce), b"ad", &mut b).unwrap();
-        assert_eq!((a, ta), (b, tb));
-        let mut bad = tb;
+        let mut buf = pt;
+        let tag = aead.try_encrypt(Nonce96(nonce), b"ad", &mut buf).unwrap();
+        let ciphertext = buf;
+        let mut bad = tag;
         bad.0[0] ^= 1;
         assert_eq!(
-            aead.try_decrypt(Nonce96(nonce), b"ad", &mut b, &bad),
+            aead.try_decrypt(Nonce96(nonce), b"ad", &mut buf, &bad),
             Err(AeadError::TagMismatch)
         );
-        assert_eq!(b, a);
-        aead.try_decrypt(Nonce96(nonce), b"ad", &mut b, &tb)
+        assert_eq!(buf, ciphertext);
+        aead.try_decrypt(Nonce96(nonce), b"ad", &mut buf, &tag)
             .unwrap();
-        assert_eq!(b, pt);
+        assert_eq!(buf, pt);
     }
 
     #[test]

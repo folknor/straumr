@@ -63,6 +63,11 @@ pub(crate) struct Answer {
     renewed: bool,
 }
 impl Answer {
+    #[cfg(feature = "http-connector")]
+    pub(super) fn check_user(&self, login: &Credentials) -> Result<()> {
+        self.session.literal_user(login).map(drop)
+    }
+
     pub fn authorization(
         &self,
         login: &Credentials,
@@ -97,15 +102,6 @@ impl Nonces {
     /// Whether the proxy has asked for Digest. Basic is not sent to it any more.
     pub fn wants_digest(&self) -> bool {
         self.lock().current.is_some()
-    }
-    /// A Basic head may have been prepared before a concurrent request
-    /// learned that this proxy wants Digest. Check again at the write.
-    pub fn allow_basic(&self) -> Result<()> {
-        if self.wants_digest() {
-            Err(crate::Error::AuthenticationRequired)
-        } else {
-            Ok(())
-        }
     }
     /// The renewal is used up without a success. Forgetting that would allow another.
     pub fn is_spent(&self) -> bool {

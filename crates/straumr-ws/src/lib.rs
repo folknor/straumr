@@ -135,7 +135,7 @@ mod url;
 #[doc = include_str!("../README.md")]
 struct Readme;
 
-pub use straumr_diagnostics::{WsRefusal as PolicyRefusal, WsRole as Role};
+pub use straumr_diagnostics::{ConnectionId, WsRefusal as PolicyRefusal, WsRole as Role};
 
 /// HTTP types used by the handshake adapters.
 pub use straumr_http_core::{Method, PeerError, RefusalStatus, Status};

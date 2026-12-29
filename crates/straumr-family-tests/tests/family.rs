@@ -69,9 +69,7 @@ fn app() -> App {
         "/ws",
         BodyLimit(0),
         |req| async move {
-            match ws::AcceptPolicy::new()
-                .upgrade(&req.head.view(), core::num::NonZeroU64::new(req.info().id))
-            {
+            match ws::AcceptPolicy::new().upgrade(&req.head.view(), req.info().connection_id()) {
                 Ok(upgrade) => {
                     let (response, state) = upgrade.into_state();
                     Reply::upgrade(response, state)
@@ -389,8 +387,8 @@ mod asynchronous {
             let mut app = app();
             let method = straumr_http_core::Method::GET;
             app.route(method, "/echo", BodyLimit(0), |req| async move {
-                let accepted = ws::AcceptPolicy::new()
-                    .upgrade(&req.head.view(), core::num::NonZeroU64::new(req.info().id));
+                let accepted =
+                    ws::AcceptPolicy::new().upgrade(&req.head.view(), req.info().connection_id());
                 let (response, connection) = accepted.unwrap().into_parts();
                 Reply::takeover_tokio(response, |up| async move {
                     let tls = up.info.tls.as_ref().expect("TLS upgrade metadata");

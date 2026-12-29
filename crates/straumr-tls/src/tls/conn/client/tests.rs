@@ -1487,7 +1487,7 @@ fn a_server_goes_on_while_the_client_waits_for_a_signature() {
     // and answers nothing.
     let (mut client, mut server) = waiting();
     // As much as is kept for a reader. It must not hold up what follows.
-    client.records.io.app_in = vec![0; crate::tls::limits::MAX_PENDING_PLAINTEXT.max()];
+    client.records.io.app_in = vec![0; crate::tls::limits::MAX_PENDING_PLAINTEXT.max()].into();
     client.send_close_notify().unwrap();
     let mut wire = client.write_tls();
     let mut handshake = Direction::new(TrafficSecret::aes128(CLIENT_HANDSHAKE));

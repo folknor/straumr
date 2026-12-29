@@ -170,6 +170,85 @@ unsafe fn volatile_words(ptr: *mut u8, len: usize) {
     }
 }
 
+/// Bytes that can hold application secrets. Only slices are exposed for mutation:
+/// growing a Vec directly can release the old allocation before we can erase it.
+#[derive(Default)]
+pub struct Bytes(Vec<u8>);
+
+impl From<Vec<u8>> for Bytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Bytes {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+impl Drop for Bytes {
+    fn drop(&mut self) {
+        self.0.clear();
+        spare(self.0.spare_capacity_mut());
+    }
+}
+
+impl Bytes {
+    pub fn extend_from_slice(&mut self, bytes: &[u8]) {
+        let needed = self
+            .len()
+            .checked_add(bytes.len())
+            .expect("buffer too long");
+        if needed > self.0.capacity() {
+            let mut next = Vec::with_capacity(needed.max(self.0.capacity().saturating_mul(2)));
+            next.extend_from_slice(self);
+            *self = Self(next);
+        }
+        self.0.extend_from_slice(bytes);
+    }
+
+    /// Erase the duplicate tail left by moving unread bytes to the front.
+    pub fn consume(&mut self, count: usize) {
+        if count == self.len() {
+            *self = Self::default();
+        } else if count != 0 {
+            self.0.copy_within(count.., 0);
+            let keep = self.len() - count;
+            slice(&mut self.0[keep..]);
+            self.0.truncate(keep);
+        }
+    }
+
+    /// Give ownership to the caller, who takes responsibility for erasure.
+    pub fn into_vec(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0)
+    }
+
+    /// Exchange storage with an empty destination. Otherwise copy and erase
+    /// the source, preserving its allocation for reuse.
+    pub fn drain_into(&mut self, out: &mut Vec<u8>) -> usize {
+        let count = self.len();
+        if out.is_empty() {
+            std::mem::swap(&mut self.0, out);
+        } else {
+            let mut destination = Self(std::mem::take(out));
+            destination.extend_from_slice(self);
+            *out = destination.into_vec();
+            slice(self);
+            self.0.clear();
+        }
+        count
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,5 +344,28 @@ mod tests {
         let mut fixed: Box<str> = "s\u{f8}t".into();
         text(&mut fixed);
         assert_eq!(&*fixed, "\0\0\0\0");
+    }
+
+    #[test]
+    fn secret_bytes_preserve_the_suffix_and_erase_copied_storage() {
+        let mut bytes = Bytes::from(b"first second".to_vec());
+        bytes.consume(6);
+        assert_eq!(&*bytes, b"second");
+        let mut out = b"prefix".to_vec();
+        assert_eq!(bytes.drain_into(&mut out), 6);
+        assert_eq!(out, b"prefixsecond");
+        assert!(bytes.is_empty());
+        let room = bytes.0.capacity();
+        // SAFETY: consume erased the tail and drain_into erased the rest.
+        unsafe { bytes.0.set_len(12) };
+        assert_eq!(&*bytes, &[0; 12]);
+        bytes.extend_from_slice(&vec![1; room + 1]);
+        let at = bytes.as_ptr();
+        out.clear();
+        assert_eq!(bytes.drain_into(&mut out), 13 + room);
+        assert_eq!(at, out.as_ptr());
+        assert!(bytes.is_empty());
+        bytes.consume(0);
+        assert_eq!(bytes.0.capacity(), 0);
     }
 }

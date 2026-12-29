@@ -104,23 +104,31 @@ fn test_attack_cswsh_two_origins_refused() {
 
 #[test]
 fn test_attack_smuggled_body_refused_400() {
-    for extra in [
-        "Content-Length: 5\r\n",
-        "Transfer-Encoding: chunked\r\n",
-        "Content-Length: 0\r\nContent-Length: 5\r\n",
-        "Content-Length: 0\r\nContent-Length: 00\r\n",
-        "Content-Length: 00\r\nTransfer-Encoding: chunked\r\n",
-        "Content-Length: 01\r\n",
-        "Content-Length: 0, 0\r\n",
-        "transfer-encoding: identity\r\n",
+    use RequestRefusal::{HttpHead, UnexpectedBody};
+    use straumr_ws::PeerError;
+    let duplicate = HttpHead(PeerError::DuplicateContentLength);
+    for (extra, expected) in [
+        ("Content-Length: 5\r\n", UnexpectedBody),
+        ("Transfer-Encoding: chunked\r\n", UnexpectedBody),
+        ("Content-Length: 0\r\nContent-Length: 5\r\n", duplicate),
+        ("Content-Length: 0\r\nContent-Length: 00\r\n", duplicate),
+        (
+            "Content-Length: 00\r\nTransfer-Encoding: chunked\r\n",
+            HttpHead(PeerError::ConflictingFraming),
+        ),
+        ("Content-Length: 01\r\n", UnexpectedBody),
+        (
+            "Content-Length: 0, 0\r\n",
+            HttpHead(PeerError::InvalidContentLength),
+        ),
+        (
+            "transfer-encoding: identity\r\n",
+            HttpHead(PeerError::InvalidTransferEncoding),
+        ),
     ] {
-        let wire = request(extra);
-        assert_eq!(
-            ServerHandshake::from_head(&wire).unwrap_err(),
-            RequestRefusal::UnexpectedBody,
-            "{extra:?}"
-        );
-        assert_eq!(RequestRefusal::UnexpectedBody.status(), 400);
+        let refused = ServerHandshake::from_head(&request(extra)).unwrap_err();
+        assert_eq!(refused, expected, "{extra:?}");
+        assert_eq!(refused.status(), 400);
     }
     let fields = [
         ("Host", &b"chat.example"[..]),

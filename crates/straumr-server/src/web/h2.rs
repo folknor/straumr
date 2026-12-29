@@ -800,7 +800,7 @@ impl<'a> Conn<'a> {
                 Turn::Over(over) => return Poll::Ready(over),
             }
         }
-        cx.waker().wake_by_ref();
+        straumr_time::repoll(cx.waker());
         Poll::Pending
     }
 
@@ -1487,7 +1487,12 @@ impl<'a> Conn<'a> {
             }
             Err(refused) => {
                 if let Some(error) = refused {
-                    let failed = Failed::internal(io::Error::other(error));
+                    let failed = match error {
+                        SendError::SectionTooLarge { .. } => {
+                            Failed::application(io::Error::other(error))
+                        }
+                        _ => Failed::internal(io::Error::other(error)),
+                    };
                     let failed = stream.whose.break_off(failed);
                     stream.whose.upload_over();
                     self.whose
@@ -2062,8 +2067,17 @@ impl Stream<'_> {
                     .fields()
                     .map(|(name, value)| HeaderField::new(name.as_bytes(), value))
                     .collect();
-                engine.send_trailers(stream, &fields).map_err(Some)?;
-                Ok(true)
+                match engine.send_trailers(stream, &fields) {
+                    Ok(()) => Ok(true),
+                    // The head or last body block in this turn can have
+                    // filled the output. Keep the trailers until fill runs
+                    // again after the transport drains it.
+                    Err(SendError::OutputFull) => {
+                        self.end = Some(End::Whole(Some(trailers)));
+                        Ok(false)
+                    }
+                    Err(error) => Err(Some(error)),
+                }
             }
             Some(End::Broken) => Err(None),
         }

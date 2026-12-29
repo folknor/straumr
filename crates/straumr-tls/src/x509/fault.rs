@@ -76,7 +76,7 @@ described! {
         CriticalReason = "the cRLReason of an entry is critical",
         CriticalInvalidityDate = "the invalidityDate of an entry is critical",
         RevocationReason = "the reason of a revocation is a code that is not assigned",
-        RemoveFromCrl = "an entry of a complete CRL has the reason removeFromCRL",
+        RemoveFromCrl = "removeFromCRL is only allowed in a delta CRL",
 
         RequestVersion = "the certification request has a version other than v1",
         EmptyAttribute = "an attribute of the certification request has no value",

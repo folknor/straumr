@@ -105,6 +105,12 @@ pub(crate) trait Transport {
     /// they can say more. Output that [`Transport::poll_close`] has closed is no end.
     fn take_end(&mut self, session: &mut Session) -> Option<TransportEnd>;
 
+    /// As [`Transport::take_end`], after a look at the server that does not wait, before a
+    /// call sends anything. A driver that reads all the time knows it already.
+    fn look_ahead(&mut self, session: &mut Session) -> Option<TransportEnd> {
+        self.take_end(session)
+    }
+
     /// Bytes the server's side has accepted. Any change is progress.
     fn bytes_written(&self) -> u64;
 

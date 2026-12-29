@@ -158,6 +158,9 @@ impl Engine for H2Engine {
                         ErrorKind::ConnectionClosed
                     }
                     conn::SendError::Field(_) => ErrorKind::Invalid,
+                    conn::SendError::SectionTooLarge { .. } => {
+                        ErrorKind::Limit(LimitKind::RequestFieldBytes)
+                    }
                     _ => return Error::invariant_from(e),
                 };
                 Error::with_source(kind, e)
@@ -512,6 +515,27 @@ mod tests {
                 HeaderField::new(b"x-custom", b"public"),
             ]
         );
+    }
+
+    #[test]
+    fn a_request_larger_than_the_engine_section_limit_keeps_the_limit_error() {
+        let mut cfg = Config::default();
+        cfg.limits.request_field_bytes = 1 << 20;
+        let mut engine = H2Engine::new(&Settings::new(cfg).unwrap(), connection(), Instant::now());
+        let request = Request::new(Method::GET, "https://example.com/")
+            .unwrap()
+            .header("x", vec![b'a'; 300 * 1024])
+            .unwrap();
+        let host = OriginHost::from_url(request.url.clone()).unwrap();
+        let error = engine.begin(&request, &host).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Limit(LimitKind::RequestFieldBytes));
+        assert!(matches!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<conn::SendError>(),
+            Some(conn::SendError::SectionTooLarge { limit: 262_144 })
+        ));
+        assert_eq!(engine.conn.open_streams(), 0);
     }
 
     #[test]

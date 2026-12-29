@@ -61,6 +61,8 @@ fn adaptive_window_keeps_growing_across_samples() {
         to_server(&mut c, &mut s);
         windows.push(c.windows.stream_window);
     }
+    // Only adaptive probes went out. Their answers leave read confirmation alone.
+    assert_eq!(c.acknowledged(), 0);
     // Growth does not stop after the first sample, and it reaches the cap.
     let grown = windows.windows(2).filter(|w| w[1] > w[0]).count();
     assert!(grown >= 5, "{windows:?}");

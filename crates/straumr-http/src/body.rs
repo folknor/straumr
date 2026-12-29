@@ -167,7 +167,8 @@ impl Body {
 
     #[cfg(feature = "blocking")]
     /// Charge the service on first read, including a zero-length probe. A full
-    /// queue refuses the read with [`io::ErrorKind::QuotaExceeded`].
+    /// queue gives [`LocalKind::ReaderAdmission`] with [`io::ErrorKind::QuotaExceeded`].
+    /// A thread that could not start gives [`LocalKind::ReaderThread`] with the OS error.
     pub fn reader_on(
         service: ReaderService,
         reader: impl io::Read + Send + 'static,
@@ -185,8 +186,13 @@ impl Body {
     ) -> Self {
         let reader: BlockingSource = Contained::new(Box::new(reader));
         let start = Box::pin(async move {
-            let place = service.0.take_reporting(|| {}).await?;
+            let place = service
+                .0
+                .take_reporting(|| {})
+                .await
+                .map_err(|e| ReaderRefusal::wrap(LocalKind::ReaderAdmission, e))?;
             Pipe::start(thread, reader, place)
+                .map_err(|e| ReaderRefusal::wrap(LocalKind::ReaderThread, e))
         });
         Self::stream(
             Blocking {
@@ -350,7 +356,7 @@ impl Pipe {
                 .unwrap_or_else(|panic| resume_unwind(panic));
             match result {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    straumr_time::discard_foreign(error);
+                    straumr_base::panics::discard(error);
                     return straumr_time::come_again(cx);
                 }
                 result => self.available = 0..result?,
@@ -363,6 +369,29 @@ impl Pipe {
         Poll::Ready(Ok(n))
     }
 }
+
+/// Only startup can make this marker. The application reader can return
+/// exactly the same I/O kinds once it runs.
+#[cfg(feature = "blocking")]
+#[derive(Debug)]
+pub(crate) struct ReaderRefusal(pub(crate) LocalKind, pub(crate) io::Error);
+
+#[cfg(feature = "blocking")]
+impl ReaderRefusal {
+    fn wrap(kind: LocalKind, error: io::Error) -> io::Error {
+        io::Error::new(error.kind(), Self(kind, error))
+    }
+}
+
+#[cfg(feature = "blocking")]
+impl std::fmt::Display for ReaderRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&ErrorKind::Local(self.0), f)
+    }
+}
+
+#[cfg(feature = "blocking")]
+impl std::error::Error for ReaderRefusal where Self: Send + Sync + 'static {}
 
 #[cfg(feature = "blocking")]
 enum Startup {
@@ -642,7 +671,7 @@ impl Body {
                     next => return next,
                 }
             }
-            cx.waker().wake_by_ref();
+            straumr_time::repoll(cx.waker());
             Poll::Pending
         });
         Self::stream(chunks.into_async_read(), length)
@@ -720,8 +749,12 @@ mod stream_tests {
             let count = error.get_ref().and_then(std::error::Error::source).unwrap();
             let count: &straumr_base::BadCount = count.downcast_ref().unwrap();
             assert_eq!((count.offered, count.reported), (1, 2));
+            let error = Error::request_body(error);
+            assert!(format!("{error:?}").contains("ImpossibleCount"));
+            let shown = straumr_base::OperatorError::new(&error, crate::known).to_string();
+            assert!(shown.contains("ImpossibleCount"), "{shown}");
             assert!(matches!(
-                Error::request_body(error).body_failure(),
+                error.body_failure(),
                 Some(RequestBodyFailure::ImpossibleCount)
             ));
         }
@@ -833,7 +866,13 @@ mod tests {
             let mut reader =
                 Body::reader_thread(service.clone(), io::empty(), Some(0), thread).open();
             let (read, events) = straumr_diagnostics::gather(|| block_on(reader.read(&mut [0])));
-            let error = read.unwrap_err();
+            let failure = Error::request_body(read.unwrap_err());
+            assert_eq!(failure.kind(), ErrorKind::Local(LocalKind::ReaderThread));
+            assert!(failure.body_failure().is_none());
+            let error = std::error::Error::source(&failure)
+                .unwrap()
+                .downcast_ref::<io::Error>()
+                .unwrap();
             assert!(error.raw_os_error().is_some());
             assert_eq!(
                 events,
@@ -895,6 +934,24 @@ mod tests {
     }
 
     #[test]
+    fn a_readers_own_quota_error_stays_its_own() {
+        struct Full;
+        impl io::Read for Full {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::QuotaExceeded.into())
+            }
+        }
+        let error = block_on(Body::reader(Full, Some(0)).prepare())
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::RequestBody);
+        assert!(matches!(
+            error.body_failure(),
+            Some(RequestBodyFailure::Reader(e)) if e.kind() == io::ErrorKind::QuotaExceeded
+        ));
+    }
+
+    #[test]
     fn a_reader_keeps_its_place_until_the_worker_returns() {
         let one = std::num::NonZeroUsize::MIN;
         let service = ReaderService::new(one, one);
@@ -912,6 +969,18 @@ mod tests {
             block_on(another().read(&mut [0])).unwrap_err().kind(),
             io::ErrorKind::QuotaExceeded
         );
+        let refused = Body::reader_on(service.clone(), io::empty(), Some(0));
+        let error = block_on(poll_once(refused.prepare()))
+            .expect("full reader service")
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::Local(LocalKind::ReaderAdmission));
+        assert!(error.body_failure().is_none());
+        assert_eq!(
+            error.diagnostic(),
+            straumr_diagnostics::HttpFailure::Local(Some(io::ErrorKind::QuotaExceeded))
+        );
+        assert_eq!(io::Error::from(error).kind(), io::ErrorKind::QuotaExceeded);
         drop(queued);
         let mut next = another();
         assert!(block_on(poll_once(next.read(&mut [0]))).is_none());

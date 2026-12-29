@@ -91,7 +91,7 @@ impl OcspResponseBuilder {
         this_update: Time,
         next_update: Option<Time>,
         revocation_time: Time,
-        reason: Option<CrlReason>,
+        reason: Option<RevocationReason>,
     ) -> Result<Self, Error> {
         Self::with_status(
             leaf,
@@ -242,12 +242,8 @@ impl OcspResponseBuilder {
                 ri.extend_from_slice(
                     &revocation_time.to_generalized_time(TimeField::RevocationTime)?,
                 );
-                if let Some(r) = reason {
-                    let enumerated = straumr_crypto::der::encode_enumerated(
-                        straumr_crypto::der::SmallCode::new(*r as u8)
-                            .expect("small status or reason"),
-                    );
-                    ri.extend_from_slice(&encode_context::<0>(&enumerated));
+                if let Some(reason) = reason {
+                    ri.extend_from_slice(&encode_context::<0>(&reason.to_der()));
                 }
                 encode_tlv(tag::context::<1>(), &ri)
             }

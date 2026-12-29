@@ -83,7 +83,7 @@ impl Drop for DialIo {
                     crate::reports::Report::Cleanup(straumr_diagnostics::WsCleanup::DialClose(
                         e.kind(),
                     ))
-                    .send(self.connection.get());
+                    .send(self.connection);
                 }
             });
         }

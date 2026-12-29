@@ -202,9 +202,8 @@ impl<'a> Embedded<'a> {
             variants: Vec::new(),
         };
         for &asset in assets {
-            let tag = EntityTag::parse(asset.etag.as_bytes())
-                .filter(|_| !asset.etag.starts_with("W/"))
-                .ok_or(AssetError::InvalidStrongTag)?;
+            let tag =
+                EntityTag::strong(asset.etag.as_bytes()).ok_or(AssetError::InvalidStrongTag)?;
             for (other, parsed) in &set.variants {
                 if other.encoding == asset.encoding {
                     return Err(AssetError::DuplicateCoding);

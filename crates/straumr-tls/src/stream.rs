@@ -5,6 +5,7 @@ use crate::tls::{Connection, Error, Readiness, Step, StreamStop};
 use alloc::vec::Vec;
 use core::fmt;
 use std::io::{self, ErrorKind};
+use straumr_base::wipe;
 
 mod failure;
 use drive::WireQueue;
@@ -131,8 +132,9 @@ pub struct TlsStream<S> {
     io: S,
     conn: Connection,
     /// Plaintext that nobody has read yet, from `offset` on. There is always some if this is not
-    /// empty: see [`hand_out`](Self::hand_out).
-    plain: Vec<u8>,
+    /// empty: see [`hand_out`](Self::hand_out). It is erased as it is handed out, and what is
+    /// abandoned with the stream as well.
+    plain: wipe::Bytes,
     offset: usize,
     goodbye: Goodbye,
     read_phase: ReadPhase,
@@ -188,7 +190,7 @@ impl<S> TlsStream<S> {
     fn start(io: S, conn: Connection) -> Self {
         Self {
             io,
-            plain: Vec::new(),
+            plain: wipe::Bytes::default(),
             offset: 0,
             // The session may come from another driver.
             goodbye: if conn.said_goodbye() {
@@ -244,10 +246,13 @@ impl<S> TlsStream<S> {
     /// transport ends and the next begins makes no difference.
     fn fill(&mut self) -> io::Result<bool> {
         if self.plain.is_empty() {
-            self.conn.recv_into(&mut self.plain);
+            // Trades places with the engine's buffer, so nothing is copied.
+            let mut plain = Vec::new();
+            self.conn.recv_into(&mut plain);
+            self.plain = plain.into();
             if self.plain.is_empty() {
                 // It can have room all the same, from an earlier driver of this session.
-                self.plain = Vec::new();
+                self.plain = wipe::Bytes::default();
                 self.input.check()?;
             } else {
                 self.quiet.reset();
@@ -255,14 +260,18 @@ impl<S> TlsStream<S> {
         }
         Ok(!self.plain.is_empty())
     }
-    /// Shows `put` the plaintext, and lets go of what it says it took. The buffer goes with its
-    /// last byte.
+    /// Shows `put` the plaintext, and erases what it says it took: a short read can leave the
+    /// buffer alive for as long as the connection. The buffer goes with its last byte, and its
+    /// drop erases the rest.
     fn hand_out(&mut self, put: impl FnOnce(&[u8]) -> usize) -> usize {
         let n = put(&self.plain[self.offset..]);
-        self.offset += n;
-        if self.offset == self.plain.len() {
-            self.plain = Vec::new();
+        let end = self.offset + n;
+        if end == self.plain.len() {
+            self.plain = wipe::Bytes::default();
             self.offset = 0;
+        } else {
+            wipe::slice(&mut self.plain[self.offset..end]);
+            self.offset = end;
         }
         n
     }
@@ -320,52 +329,34 @@ impl<S> TlsStream<S> {
     pub fn into_inner(self) -> S {
         self.io
     }
-    fn transferable(&self) -> io::Result<()> {
-        self.input.check()?;
-        self.output.check()?;
-        if self.output_owed() {
-            return Err(Error::OutputQueued.into_io());
-        }
-        Ok(())
-    }
-
     /// Continue the same stream after converting its transport, for example
     /// from asynchronous to blocking I/O. Preserves unread data and the quiet
     /// byte budget. Registrations for the old driver are discarded.
     /// Flush first. Failed streams and transports whose asynchronous shutdown
-    /// has begun cannot change drivers.
+    /// has begun cannot change drivers. An error drops the stream:
+    /// [`try_convert_transport`](Self::try_convert_transport) can give it back.
     pub fn try_map_transport<T>(
         self,
         convert: impl FnOnce(S) -> io::Result<T>,
     ) -> io::Result<TlsStream<T>> {
-        self.transferable()?;
-        #[cfg(any(feature = "tokio", feature = "futures-io"))]
-        if self.ending != asynchronous::Ending::Open {
-            return Err(failure::closed());
-        }
-        let mut next = TlsStream::start(convert(self.io)?, self.conn);
-        next.plain = self.plain;
-        next.offset = self.offset;
-        next.quiet = self.quiet;
-        next.goodbye = self.goodbye;
-        next.read_phase = self.read_phase;
-        next.search = self.search;
-        #[cfg(any(feature = "tokio", feature = "futures-io"))]
-        {
-            next.answer = self.answer;
-        }
-        Ok(next)
+        // The refused stream or the lost transport is dropped here.
+        self.try_convert_transport(|io| convert(io).map_err(|error| (error, None)))
+            .map_err(|(error, _)| error)
     }
 
     /// Detach the raw transport, session and unread plaintext. This discards
     /// driver accounting. Use [Self::try_map_transport] to continue a stream.
-    /// Fails after either direction fails or while output is [owed](Self::output_owed).
+    /// The same streams are refused as there: after either direction has failed, while
+    /// output is [owed](Self::output_owed), and once an asynchronous shutdown of the
+    /// transport has begun, which the parts could not tell. The plaintext is the caller's
+    /// to erase from here on.
     pub fn into_parts(mut self) -> io::Result<(S, Connection, Vec<u8>)> {
-        self.transferable()?;
-        self.plain.drain(..self.offset);
+        self.check_handoff()?;
+        self.plain.consume(self.offset);
+        let mut plain = self.plain.into_vec();
         // A handshake can take in application data before the first stream read.
-        self.conn.recv_into(&mut self.plain);
-        Ok((self.io, self.conn, self.plain))
+        self.conn.recv_into(&mut plain);
+        Ok((self.io, self.conn, plain))
     }
     /// Whether the transport has still to take or flush something: the rest of
     /// a write that returned its count, an answer to the peer, a close_notify.

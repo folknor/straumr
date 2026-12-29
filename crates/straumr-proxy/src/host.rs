@@ -1,48 +1,135 @@
 //! Host syntax and classification shared by routes, bypass and login policy.
-use std::net::IpAddr;
+use std::{borrow::Cow, fmt, hash::Hash, net::IpAddr};
 use url::Host;
 
 pub(crate) use straumr_http_core::grammar::Loopback;
-pub(crate) fn loopback(host: &Host<String>) -> Option<Loopback> {
-    use straumr_http_core::grammar::Host as Endpoint;
-    match host {
-        Host::Domain(name) => Endpoint::Name(name.as_str()),
-        Host::Ipv4(ip) => Endpoint::V4(*ip),
-        Host::Ipv6(ip) => Endpoint::V6(*ip),
-    }
-    .loopback()
+
+/// Which host it is, of a proxy, a target or an entry of a list. `10.0.0.1` and
+/// `::ffff:10.0.0.1` are the same peer, so equality and hashing go by the canonical host. Only a
+/// mapped address needs a separate spelling, for dialing, certificate names and authorities. It
+/// is shown as it was spelled, an IPv6 address in brackets.
+#[derive(Clone, Debug, Eq)]
+pub(crate) struct HostName {
+    identity: Host<String>,
+    mapped: bool,
 }
 
-pub(crate) fn ip(host: &Host<String>) -> Option<IpAddr> {
-    match host {
-        Host::Ipv4(v4) => Some(IpAddr::V4(*v4)),
-        // ::ffff:10.0.0.1 is the same peer as 10.0.0.1.
-        Host::Ipv6(v6) => Some(IpAddr::V6(*v6).to_canonical()),
-        Host::Domain(_) => None,
+impl HostName {
+    fn new(host: Host<String>) -> Self {
+        if let Host::Ipv6(v6) = host
+            && let IpAddr::V4(v4) = v6.to_canonical()
+        {
+            return Self {
+                identity: Host::Ipv4(v4),
+                mapped: true,
+            };
+        }
+        Self {
+            identity: host,
+            mapped: false,
+        }
+    }
+
+    pub fn identity(&self) -> &Host<String> {
+        &self.identity
+    }
+
+    fn spelling(&self) -> Cow<'_, Host<String>> {
+        match self.identity {
+            Host::Ipv4(v4) if self.mapped => Cow::Owned(Host::Ipv6(v4.to_ipv6_mapped())),
+            _ => Cow::Borrowed(&self.identity),
+        }
+    }
+
+    /// As it was spelled, without brackets.
+    pub fn bare(&self) -> String {
+        match &*self.spelling() {
+            Host::Domain(d) => d.clone(),
+            Host::Ipv4(v4) => v4.to_string(),
+            Host::Ipv6(v6) => v6.to_string(),
+        }
+    }
+
+    /// The address, if it is one: of a mapped one the IPv4 address.
+    pub fn ip(&self) -> Option<IpAddr> {
+        match self.identity {
+            Host::Ipv4(v4) => Some(IpAddr::V4(v4)),
+            Host::Ipv6(v6) => Some(IpAddr::V6(v6)),
+            Host::Domain(_) => None,
+        }
+    }
+
+    pub fn loopback(&self) -> Option<Loopback> {
+        use straumr_http_core::grammar::Host as Endpoint;
+        match &self.identity {
+            Host::Domain(name) => Endpoint::Name(name.as_str()),
+            Host::Ipv4(ip) => Endpoint::V4(*ip),
+            Host::Ipv6(ip) => Endpoint::V6(*ip),
+        }
+        .loopback()
     }
 }
-pub(crate) fn bare(host: &Host<String>) -> String {
-    match host {
-        Host::Domain(d) => d.clone(),
-        Host::Ipv4(v4) => v4.to_string(),
-        Host::Ipv6(v6) => v6.to_string(),
+
+impl From<IpAddr> for HostName {
+    fn from(address: IpAddr) -> Self {
+        Self::new(match address {
+            IpAddr::V4(ip) => Host::Ipv4(ip),
+            IpAddr::V6(ip) => Host::Ipv6(ip),
+        })
     }
 }
+
+impl fmt::Display for HostName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.spelling().fmt(f)
+    }
+}
+
+impl PartialEq for HostName {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+}
+
+impl Hash for HostName {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.identity.hash(state);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Family {
+    V4,
+    V6,
+}
+impl Family {
+    pub fn of(address: IpAddr) -> Self {
+        match address.to_canonical() {
+            IpAddr::V4(_) => Self::V4,
+            IpAddr::V6(_) => Self::V6,
+        }
+    }
+}
+
 /// A bare or bracketed host. IDNA and IPv4 shorthand are normalized, so
 /// nothing that could split a request line or a SOCKS field gets through.
-pub(crate) fn parse_host(text: &str) -> Option<Host<String>> {
+pub(crate) fn parse_host(text: &str) -> Option<HostName> {
     if let Ok(v6) = text.parse::<std::net::Ipv6Addr>() {
-        return Some(Host::Ipv6(v6));
+        return Some(HostName::new(Host::Ipv6(v6)));
     }
-    match Host::parse(text).ok()? {
+    let host = match Host::parse(text).ok()? {
         Host::Domain(mut d) => {
             if d.ends_with('.') {
                 d.pop();
             }
-            fits_dns(&d, 0).then_some(Host::Domain(d))
+            if !fits_dns(&d, 0) {
+                return None;
+            }
+            Host::Domain(d)
         }
-        host => Some(host),
-    }
+        host => host,
+    };
+    Some(HostName::new(host))
 }
 /// Whether DNS can have this name, which is in ASCII and without the root dot, with
 /// `reserved` more bytes in front of it.
@@ -77,7 +164,7 @@ pub(crate) fn split_port(text: &str) -> Option<(&str, Option<u16>)> {
 /// be one that never matches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HostPattern {
-    Exact(Host<String>),
+    Exact(HostName),
     Below { domain: String, apex: bool },
 }
 impl HostPattern {
@@ -85,7 +172,7 @@ impl HostPattern {
         literal(text).map(Self::Exact)
     }
     pub(crate) fn below(text: &str, apex: bool) -> Option<Self> {
-        let Host::Domain(domain) = literal(text)? else {
+        let Host::Domain(domain) = literal(text)?.identity else {
             return None;
         };
         Some(Self::Below { domain, apex })
@@ -108,7 +195,7 @@ impl HostPattern {
                 pattern.push_str(label);
             } else {
                 // A numeric label on its own would parse as an IPv4 address.
-                let Host::Domain(name) = literal(&format!("{label}.test"))? else {
+                let Host::Domain(name) = literal(&format!("{label}.test"))?.identity else {
                     return None;
                 };
                 pattern.push_str(name.strip_suffix(".test")?);
@@ -117,13 +204,14 @@ impl HostPattern {
         Some(pattern)
     }
     pub(crate) fn is_name(&self) -> bool {
-        matches!(self, Self::Below { .. } | Self::Exact(Host::Domain(_)))
+        match self {
+            Self::Below { .. } => true,
+            Self::Exact(host) => matches!(host.identity(), Host::Domain(_)),
+        }
     }
-    pub(crate) fn matches(&self, host: &Host<String>) -> bool {
-        match (self, host) {
-            (Self::Exact(own), host) => {
-                own == host || ip(own).is_some_and(|own| Some(own) == ip(host))
-            }
+    pub(crate) fn matches(&self, host: &HostName) -> bool {
+        match (self, host.identity()) {
+            (Self::Exact(own), _) => own == host,
             (Self::Below { domain, apex }, Host::Domain(host)) => {
                 (*apex && host == domain)
                     || host
@@ -137,8 +225,9 @@ impl HostPattern {
 /// URLs allow a `*` in a host. In a list it is a wildcard in a place where there can be
 /// none. It is looked for afterwards, since IDNA and percent-encoding can write it in
 /// other ways.
-fn literal(text: &str) -> Option<Host<String>> {
-    parse_host(text).filter(|host| !matches!(host, Host::Domain(name) if name.contains('*')))
+fn literal(text: &str) -> Option<HostName> {
+    parse_host(text)
+        .filter(|host| !matches!(host.identity(), Host::Domain(name) if name.contains('*')))
 }
 
 #[cfg(test)]
@@ -149,18 +238,18 @@ mod tests {
     fn loopback_names_are_distinct_from_addresses() {
         for name in ["localhost", "name.localhost.", "LOCALHOST."] {
             assert!(matches!(
-                loopback(&parse_host(name).unwrap()),
+                parse_host(name).unwrap().loopback(),
                 Some(Loopback::Localhost)
             ));
         }
         for address in ["127.1", "[::1]", "::ffff:127.0.0.1"] {
             assert!(matches!(
-                loopback(&parse_host(address).unwrap()),
+                parse_host(address).unwrap().loopback(),
                 Some(Loopback::Literal(_))
             ));
         }
         for remote in ["notlocalhost", "localhost.test", "192.0.2.1"] {
-            assert!(loopback(&parse_host(remote).unwrap()).is_none());
+            assert!(parse_host(remote).unwrap().loopback().is_none());
         }
     }
 

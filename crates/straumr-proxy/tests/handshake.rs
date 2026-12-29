@@ -166,6 +166,10 @@ fn requests() {
         sent("http://p", "http://[::1]:81/"),
         "CONNECT [::1]:81 HTTP/1.1\r\nHost: [::1]:81\r\n\r\n"
     );
+    assert_eq!(
+        sent("http://p", "http://[::ffff:192.0.2.1]:81/"),
+        "CONNECT [::ffff:c000:201]:81 HTTP/1.1\r\nHost: [::ffff:c000:201]:81\r\n\r\n"
+    );
     // A token of the application takes the place of Basic.
     let proxy = Proxy::parse("http://u:p@p")
         .unwrap()
@@ -283,6 +287,20 @@ fn unusable_combinations_fail_before_any_byte() {
         assert!(Proxy::parse(proxy).is_err(), "{proxy}");
     }
 }
+#[test]
+fn digest_checks_the_literal_user_on_the_first_challenge() {
+    let reply = "HTTP/1.1 407 No\r\nContent-Length: 0\r\n\
+        Proxy-Authenticate: Digest realm=r, nonce=n, qop=auth\r\n\r\n";
+    let (result, io) = run("http://%FF:p@p", reply);
+    assert!(matches!(
+        result,
+        Err(Error::Invalid(
+            straumr_proxy::InvalidInput::DigestCredentials
+        ))
+    ));
+    assert_eq!(io.sent().matches("CONNECT ").count(), 1);
+}
+
 #[test]
 fn a_login_basic_cannot_carry_waits_for_the_challenge() {
     let digest = "HTTP/1.1 407 No\r\nContent-Length: 0\r\n\

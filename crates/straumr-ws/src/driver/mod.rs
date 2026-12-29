@@ -183,8 +183,7 @@ pub(crate) struct Attempts {
     pub(crate) cut: bool,
     /// The write is one of a call that reads, whose timers all go on meanwhile.
     receiving: bool,
-    /// It only sends what it can of a reply, behind a message that is about to be
-    /// returned.
+    /// A successful transport flush already satisfied this call.
     flushed: bool,
 }
 
@@ -211,13 +210,6 @@ impl Attempts {
         Self {
             wait: Wait::Blocking { bounded: false },
             ..Self::default()
-        }
-    }
-
-    pub(crate) fn explicit_flush() -> Self {
-        Self {
-            call: Call::ExplicitFlush,
-            ..Self::blocking()
         }
     }
 

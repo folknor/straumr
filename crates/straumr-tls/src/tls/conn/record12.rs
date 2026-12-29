@@ -358,12 +358,13 @@ impl RecordLayer for Records12 {
             });
         let chunks = fragments(data, cap);
         let write = self.write.as_ref().ok_or(InternalFault::RecordEpoch)?;
+        // Draining the queue cannot recover a spent key. Report that first.
+        write.check_application_capacity(chunks.len())?;
         let overhead = RECORD_HEADER_LEN + write.expansion();
         let wire_len = data
             .len()
             .saturating_add(chunks.len().saturating_mul(overhead));
         self.io.check_output(wire_len)?;
-        write.check_application_capacity(chunks.len())?;
         for chunk in chunks {
             self.emit_encrypted(ContentType::ApplicationData, chunk)?;
         }
@@ -528,20 +529,24 @@ mod tests {
             assert!(records.io.write_tls().is_empty());
         }
 
-        // The queue is asked before the key. TLS 1.3 has it the other way round.
-        let mut write = key();
-        write.set_seq_for_test(
-            crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max(),
-        );
         let mut records = Records12::of_client();
-        records.write = Some(write);
+        records.write = Some(key());
         let full = crate::tls::limits::MAX_PENDING_OUTPUT;
         records.io.output.buffer().resize(full, 0);
         assert_eq!(
             records.send_application_data(b"x"),
             Err(Error::OutputBufferFull)
         );
-        records.io.write_tls();
+        let mut write = key();
+        write.set_seq_for_test(
+            crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max(),
+        );
+        records.write = Some(write);
+        assert_eq!(
+            records.send_application_data(b"x"),
+            Err(Error::Limit(TlsLimit::WriteKeyRecords(23_726_565)))
+        );
+        assert_eq!(records.io.write_tls().len(), full);
         assert_eq!(
             records.send_application_data(b"x"),
             Err(Error::Limit(TlsLimit::WriteKeyRecords(23_726_565)))

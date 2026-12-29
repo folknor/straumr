@@ -26,7 +26,7 @@ struct Slots {
     fired: bool,
     contended: bool,
     rearm: bool,
-    change: Option<Box<(Keepalive, Millis)>>,
+    change: Option<Box<(Keepalive, Duration)>>,
 }
 
 impl Slots {
@@ -68,7 +68,7 @@ impl Wakers {
         self.interrupted.load(Ordering::Acquire)
     }
 
-    pub(super) fn change(&self, rules: Keepalive, now: Millis) {
+    pub(super) fn change(&self, rules: Keepalive, now: Duration) {
         let mut slots = self.lock();
         // budget: fixed: at most one pending change, only on contention
         **slots.change.get_or_insert_with(|| Box::new((rules, now))) = (rules, now);
@@ -76,7 +76,7 @@ impl Wakers {
         self.changed.store(true, Ordering::Release);
     }
 
-    pub(super) fn take_change(&self) -> Option<(Keepalive, Millis)> {
+    pub(super) fn take_change(&self) -> Option<(Keepalive, Duration)> {
         // Only the poll owner consumes a change. Serialize the reset
         // with the next setter, without locking on every clock reading.
         if !self.changed.load(Ordering::Acquire) {

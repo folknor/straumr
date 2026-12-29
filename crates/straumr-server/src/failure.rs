@@ -14,7 +14,8 @@ use straumr_time::lasting;
 /// [`io::Error`] that reading a `web::Body` gives, see [`of`](Self::of), and a body
 /// that has failed fails the same way again.
 ///
-/// As a reply it gives its [`status`](Self::status).
+/// As a reply it gives its [`status`](Self::status). [`NoThread`](Self::NoThread) is no failure of
+/// the request there but a `web::Refusal`.
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum BodyError {
@@ -238,7 +239,8 @@ impl From<PeerError> for BodyError {
 }
 
 /// What a client is told if this server is out of threads, workers or places. It may try
-/// again. The web layer says so with `web::Reply::refused` alone, which keeps the reason.
+/// again. The web layer makes this answer from a `web::Refusal` alone, which keeps the reason,
+/// also for a [`BodyError::NoThread`].
 pub(crate) const NO_CAPACITY: FinalStatus = FinalStatus::SERVICE_UNAVAILABLE;
 
 impl BodyError {
@@ -651,8 +653,10 @@ impl ConnectionError {
 
 /// A listener could not be made ready, or the last of them cannot go on, which ended
 /// the server. One that fails while others go on is only told of, in
-/// [`ListenerEvent::AcceptFailed`](crate::ListenerEvent::AcceptFailed). This is the
-/// direct payload of the [`io::Error`] that serving returns, and has the same kind.
+/// [`ListenerEvent::AcceptFailed`](crate::ListenerEvent::AcceptFailed). If a listener could not
+/// be made ready, this is the direct payload of the [`io::Error`] that serving returns. Once the
+/// server has run, it is that of [`ServeFailure::error`](crate::blocking::ServeFailure::error).
+/// The kind is the same in both.
 /// The original, with the code of the operating system, is its source.
 pub struct ListenerError {
     listener: usize,
@@ -1231,6 +1235,7 @@ ours! {
     whole:
         ConnectionError,
         ListenerError,
+        crate::events::ServeFailure,
         #[cfg(feature = "files")]
         crate::web::files::FileError,
         #[cfg(feature = "tls")]

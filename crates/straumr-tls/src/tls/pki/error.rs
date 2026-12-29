@@ -74,7 +74,9 @@ pub enum CertificateReason {
     /// It is not a certificate this crate can read, or its public key is
     /// mathematically impossible. The cause is what was wrong with it, unless
     /// only the system knows. With
-    /// [`LimitExceeded`](crate::x509::Error::LimitExceeded) or
+    /// [`ExtensionLimit`](crate::x509::Error::ExtensionLimit),
+    /// [`LimitExceeded`](crate::x509::Error::LimitExceeded),
+    /// [`DocumentLimit`](crate::x509::Error::DocumentLimit) or
     /// [`UnsupportedName`](crate::x509::Error::UnsupportedName) that is a limit of this
     /// crate and need not be a defect.
     Malformed(Option<crate::x509::Error>),
@@ -137,9 +139,9 @@ pub enum CertificateReason {
     Distrusted,
     /// CRLs name its issuer, and none of them can be used.
     RevocationUndetermined,
-    /// Its signature algorithm is unknown, or there is no way to check it with the key of
-    /// the issuer that was tried, such as an ML-DSA key of another parameter set. A key of
-    /// another kind can also be [`InvalidSignature`](Self::InvalidSignature).
+    /// The verifier does not support the signature algorithm. In built-in
+    /// path search a known algorithm with an incompatible issuer key gives
+    /// [`InvalidSignature`](Self::InvalidSignature).
     UnsupportedAlgorithm,
     /// Its signature algorithm is not one the signature policy allows.
     DisallowedAlgorithm,

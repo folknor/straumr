@@ -206,20 +206,23 @@ impl<L, S, D: Driver> Door<L, S, D> {
         };
         let (socket, peer) = match result {
             Ok(given) => given,
-            Err(error) if retryable_accept(&error) => {
-                // real-time: what the system had run out of comes back by its own.
+            Err(error) => {
                 let now = self.host.host_time();
-                listener.retry.fail(now, self.accept_retry);
+                match accept_failure(&error) {
+                    AcceptFailure::Listener => {
+                        self.retire(index, error);
+                        return None;
+                    }
+                    AcceptFailure::Host => listener.retry.fail(now, self.accept_retry),
+                    AcceptFailure::Peer => {}
+                }
+                // Both retries belong to the same streak until an accept succeeds.
                 if listener.accepts.failed_at(now) {
                     self.sink.emit(ListenerEvent::AcceptRetry {
                         listener: number,
                         error,
                     });
                 }
-                return None;
-            }
-            Err(error) => {
-                self.retire(index, error);
                 return None;
             }
         };
@@ -421,21 +424,43 @@ fn reject<S>(sink: &EventSink, peer: &Arrival<S>, reason: Reason) {
     sink.reject(peer.id, peer.origin.peer, peer.origin.listener, reason);
 }
 
-pub(super) fn retryable_accept(error: &io::Error) -> bool {
-    // Only a listener that is broken itself is retired. Unknown errors can concern a single
-    // peer (including firewall refusals) or transient resource pressure.
+#[derive(Debug, PartialEq, Eq)]
+enum AcceptFailure {
+    Listener,
+    Host,
+    Peer,
+}
+
+fn accept_failure(error: &io::Error) -> AcceptFailure {
     #[cfg(unix)]
     {
         use rustix::io::Errno;
-        !matches!(
+        if matches!(
             Errno::from_io_error(error),
             Some(Errno::BADF | Errno::INVAL | Errno::NOTSOCK)
-        )
+        ) {
+            return AcceptFailure::Listener;
+        }
     }
+    // WSAEINVAL (socket is not listening), WSAENOTSOCK (invalid socket).
     #[cfg(windows)]
-    {
-        // WSAEINVAL (socket is not listening), WSAENOTSOCK (invalid socket).
-        !matches!(error.raw_os_error(), Some(10022 | 10038))
+    if matches!(error.raw_os_error(), Some(10022 | 10038)) {
+        return AcceptFailure::Listener;
+    }
+    if straumr_time::tcp::exhausted(error) {
+        return AcceptFailure::Host;
+    }
+    // Only skip the pause for a failed connection. A network outage, a policy
+    // denial or an unknown error can persist even with an empty backlog.
+    match error.kind() {
+        io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionRefused => AcceptFailure::Peer,
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        _ if rustix::io::Errno::from_io_error(error) == Some(rustix::io::Errno::PROTO) => {
+            AcceptFailure::Peer
+        }
+        _ => AcceptFailure::Host,
     }
 }
 

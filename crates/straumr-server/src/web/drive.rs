@@ -1143,9 +1143,9 @@ impl Unsent {
                 crate::invalid_response()
             }
             Self::Busy(none) => {
-                let refusal = none.into();
-                whose.refused(&refusal);
-                Reply::refused(refusal).response
+                let reply = Reply::from(none);
+                reply.report_refusal(whose);
+                reply.response
             }
         };
         // What the discarded reply had of these headers does not count: an
@@ -1256,6 +1256,14 @@ impl Drop for Settle<'_> {
             self.state.lose(lost);
         }
         self.state.close();
+        // The blocking driver can run out of threads while waiting for
+        // the upload. Claim that refusal before upload_over reports body
+        // failures, even if a layer answered for it or no handler returned.
+        if let Some(reason) = self.state.failure().and_then(Refusal::upload)
+            && self.state.untold().is_some()
+        {
+            self.whose.refused(&reason);
+        }
         if !self.replied {
             self.whose.upload_over();
         }

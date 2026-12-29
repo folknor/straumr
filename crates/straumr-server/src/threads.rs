@@ -28,7 +28,7 @@ pub(crate) type Job = Box<dyn FnOnce() + Send>;
 /// one left idle for the idle timeout ends, as do all of them with the last
 /// clone.
 ///
-/// Each web server builds its own from its `worker_idle_timeout`. Work that no
+/// Each server builds its own from its `worker_idle_timeout`. Work that no
 /// server drives uses [`shared`](Self::shared), unless it is told otherwise:
 ///
 /// - a connection that you drive yourself by [`Resources::threads`](crate::web::Resources::threads),

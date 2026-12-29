@@ -103,13 +103,23 @@ impl Default for Clock {
 }
 
 impl Clock {
+    // A wait starts at the next whole millisecond. Only elapsed whole
+    // milliseconds can expire another wait, so never advance now to the
+    // rounded start. A late sample from the other half cannot move us back.
+    fn start(&self, elapsed: Duration) -> Millis {
+        Millis::ceiling(elapsed).max(self.now)
+    }
+
+    fn sample(&mut self, elapsed: Duration) -> Millis {
+        self.now = Millis::from_duration(elapsed).max(self.now);
+        self.start(elapsed)
+    }
+
     fn start_ending(&mut self, now: Duration) {
-        if let CloseTimer::Waiting(delay) = self.close {
-            // Round the start up and observations down so a fraction of a
-            // millisecond at the transition cannot shorten the wait.
-            if let Some(at) = delay.deadline(Millis::ceiling(now).max(self.now)) {
-                self.close = CloseTimer::Running(Point::store(at));
-            }
+        if let CloseTimer::Waiting(delay) = self.close
+            && let Some(at) = delay.deadline(self.start(now))
+        {
+            self.close = CloseTimer::Running(Point::store(at));
         }
     }
 
@@ -169,12 +179,19 @@ impl ProgressTimer {
     }
 
     /// Records what is in progress at `now` and tells whether it is overdue.
-    fn observe(&mut self, active: bool, seq: u8, now: Millis, limit: Timeout) -> bool {
+    fn observe(
+        &mut self,
+        active: bool,
+        seq: u8,
+        start: Millis,
+        now: Millis,
+        limit: Timeout,
+    ) -> bool {
         if !active {
             self.started = None;
             return false;
         }
-        self.start(seq, now);
+        self.start(seq, start);
         due(self.started, limit).is_some_and(|d| d <= now)
     }
 
@@ -252,11 +269,13 @@ impl Connection {
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
     pub fn set_keepalive(&mut self, keepalive: Keepalive, now: Millis) {
+        self.reset_keepalive(keepalive, Duration::from_millis(now.0));
+    }
+
+    pub(crate) fn reset_keepalive(&mut self, keepalive: Keepalive, elapsed: Duration) {
         let clock = &mut self.clock;
         clock.set(keepalive);
-        // What was seen after `now` was read counts from when it was seen.
-        clock.now = clock.now.max(now);
-        let now = clock.now;
+        let now = clock.sample(elapsed);
         clock.last_rx = Some(Point::store(now));
         clock.ping_attempted = false;
         // The new baseline already accounts for bytes fed since the last tick.
@@ -462,9 +481,8 @@ impl Connection {
     pub(crate) fn record_input(&mut self, elapsed: Duration) {
         if self.reader.arrived || self.clock.last_rx.is_none() {
             self.reader.arrived = false;
-            let now = Millis::from_duration(elapsed).max(self.clock.now);
-            self.clock.now = now;
-            self.clock.last_rx = Some(Point::store(now));
+            let start = self.clock.sample(elapsed);
+            self.clock.last_rx = Some(Point::store(start));
             self.clock.ping_attempted = false;
         }
     }
@@ -473,8 +491,8 @@ impl Connection {
     /// They check expiry against the same sample before calling this, so
     /// the parser stays live for their late search.
     pub(crate) fn tick(&mut self, elapsed: Duration) -> Result<Tick, WsError> {
-        let now = Millis::from_duration(elapsed).max(self.clock.now);
-        self.clock.now = now;
+        let start = self.clock.sample(elapsed);
+        let now = self.clock.now;
         if !self.is_open() && !self.should_close_transport() {
             self.start_ending(elapsed);
             if self.ending_expired(elapsed) {
@@ -492,6 +510,7 @@ impl Connection {
         }
         self.record_input(elapsed);
         let progress = self.reader.observe_progress();
+        self.clock.observe_progress(progress, start);
         let plan = self.plan(progress);
         let clock = &mut self.clock;
         let writer = &mut self.writer;
@@ -500,7 +519,6 @@ impl Connection {
             clock.start_ending(elapsed);
             return Err(writer.on_error(WsError::IdleTimeout));
         }
-        clock.observe_progress(progress);
         if is_due(plan.progress) {
             clock.start_ending(elapsed);
             return Err(writer.on_error(WsError::MessageTimeout));
@@ -531,7 +549,7 @@ impl Connection {
     /// busy with what was ahead of them, and a peer that nobody reads from
     /// may have had no room to send the rest.
     pub(crate) fn before_read(&mut self, elapsed: Duration) {
-        let at = Millis::from_duration(elapsed).max(self.clock.now);
+        let at = self.clock.start(elapsed);
         self.start_progress(at);
     }
 
@@ -558,10 +576,10 @@ impl Connection {
         if self.state() == State::Closed || self.ending_expired(elapsed) {
             return Ok(());
         }
-        let now = Millis::from_duration(elapsed).max(self.clock.now);
-        self.clock.now = now;
+        let start = self.clock.sample(elapsed);
+        let now = self.clock.now;
         let progress = self.reader.observe_progress();
-        self.clock.observe_progress(progress);
+        self.clock.observe_progress(progress, start);
         if self
             .clock
             .progress_date(progress)
@@ -671,16 +689,18 @@ impl Clock {
         );
         [message, frame].into_iter().flatten().min()
     }
-    fn observe_progress(&mut self, p: Progress) {
+    fn observe_progress(&mut self, p: Progress, start: Millis) {
         self.message_timer.observe(
             p.message == Activity::Waiting,
             p.message_generation,
+            start,
             self.now,
             self.message,
         );
         self.partial_timer.observe(
             p.frame == Activity::Waiting,
             p.frame_generation,
+            start,
             self.now,
             self.message,
         );
@@ -722,20 +742,20 @@ mod tests {
         let mut t = ProgressTimer::default();
         // Inactive: nothing armed, and observing clears it.
         assert_eq!(t.deadline(false, 0, Millis(5), limit), None);
-        assert!(!t.observe(false, 0, Millis(5), limit));
+        assert!(!t.observe(false, 0, Millis(5), Millis(5), limit));
         // Not yet observed: the deadline runs from now, as observe would start it.
         assert_eq!(t.deadline(true, 0, Millis(5), limit), Some(Millis(15)));
-        assert!(!t.observe(true, 0, Millis(5), limit));
+        assert!(!t.observe(true, 0, Millis(5), Millis(5), limit));
         // Same unit: the start stays.
         assert_eq!(t.deadline(true, 0, Millis(9), limit), Some(Millis(15)));
-        assert!(!t.observe(true, 0, Millis(14), limit));
-        assert!(t.observe(true, 0, Millis(15), limit));
+        assert!(!t.observe(true, 0, Millis(14), Millis(14), limit));
+        assert!(t.observe(true, 0, Millis(15), Millis(15), limit));
         // The next unit starts over.
         assert_eq!(t.deadline(true, 1, Millis(20), limit), Some(Millis(30)));
-        assert!(!t.observe(true, 1, Millis(20), limit));
+        assert!(!t.observe(true, 1, Millis(20), Millis(20), limit));
         assert_eq!(t.deadline(true, 1, Millis(25), limit), Some(Millis(30)));
         // Off never fires.
         assert_eq!(t.deadline(true, 1, Millis(25), Timeout::Off), None);
-        assert!(!t.observe(true, 1, Millis(u64::MAX), Timeout::Off));
+        assert!(!t.observe(true, 1, Millis(u64::MAX), Millis(u64::MAX), Timeout::Off));
     }
 }

@@ -169,7 +169,7 @@ use crate::{
     conn::{Connection, Polled},
     driver::{Attempts, Driver, OutputOp, ReadFeedback, ReadPlan, Request, Step, Suspension},
     error::{Error, WsError},
-    keepalive::{Keepalive, Millis},
+    keepalive::Keepalive,
     message::{Message, Received},
 };
 
@@ -863,8 +863,8 @@ impl<S: Read + Write> WebSocket<S> {
     /// assert!(ws.connection().is_open());
     /// ```
     pub fn set_keepalive(&mut self, keepalive: Keepalive) {
-        let now = Millis::from_duration(self.elapsed());
-        self.driver.conn.set_keepalive(keepalive, now);
+        let now = self.elapsed();
+        self.driver.conn.reset_keepalive(keepalive, now);
     }
 
     /// Sends an owned [`Message`].
@@ -1028,7 +1028,7 @@ impl<S: Read + Write> WebSocket<S> {
     ///
     /// See [`send_text`](Self::send_text).
     pub fn flush(&mut self) -> Result<(), Error> {
-        self.pump(&mut Attempts::explicit_flush(), Driver::drain)
+        self.pump(&mut Attempts::blocking(), Driver::flush)
     }
 }
 

@@ -762,3 +762,29 @@ fn test_async_reserved_close_starts_when_the_engine_accepts_it() {
         Poll::Ready(Some(Err(Error::Protocol(WsError::CloseTimeout))))
     ));
 }
+
+#[test]
+fn changing_keepalive_between_milliseconds_preserves_the_whole_wait() {
+    let origin = std::time::Instant::now();
+    let clock = HandClock::at(origin);
+    let mut ws = WebSocket::from_upgraded_with_clock(
+        Eager::default(),
+        &[],
+        Connection::server(),
+        clock.handle(),
+    );
+    let rules = Keepalive::new().with_idle_timeout(Duration::from_millis(10));
+    clock.set(origin + Duration::from_micros(1900));
+    ws.set_keepalive(rules);
+    assert_eq!(
+        ws.connection().next_deadline(),
+        Some(straumr_ws::Millis(12))
+    );
+    let (mut recv, mut send) = ws.split();
+    clock.set(origin + Duration::from_micros(2900));
+    send.set_keepalive(rules);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut receive = pin!(recv.recv());
+    assert!(receive.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(alarm(&clock), origin + Duration::from_millis(13));
+}

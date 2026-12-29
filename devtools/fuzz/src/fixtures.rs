@@ -13,9 +13,9 @@ use straumr_crypto::{
     rsa::{RsaPolicy, RsaPrivateKey},
 };
 use straumr_tls::x509::{
-    CertSigner, Certificate, CertificateRevocationList, CertificationRequest, CrlBuilder,
-    CrlReason, CtLog, DistinguishedName, Extension, GeneralName, KeyUsageBits, ListedSct, OcspHash,
-    OcspResponseBuilder, PolicyOid, Sct, Time, Validity,
+    CertSigner, Certificate, CertificateRevocationList, CertificationRequest, CrlBuilder, CtLog,
+    DistinguishedName, Extension, GeneralName, KeyUsageBits, ListedSct, OcspHash,
+    OcspResponseBuilder, PolicyOid, RevocationReason, Sct, Time, Validity,
     extension::{
         authority_key_identifier, basic_constraints, certificate_policies, crl_distribution_points,
         ct_poison, extended_key_usage, inhibit_any_policy, key_usage, name_constraints,
@@ -342,7 +342,7 @@ pub fn crls() -> [CertificateRevocationList; 2] {
     full.revoke(
         straumr_tls::x509::SerialNumber::from_magnitude(&[2]),
         then(),
-        Some(CrlReason::KeyCompromise),
+        Some(RevocationReason::KeyCompromise),
     )
     .revoke(
         straumr_tls::x509::SerialNumber::from_magnitude(&[1; 20]),
@@ -352,7 +352,7 @@ pub fn crls() -> [CertificateRevocationList; 2] {
     .revoke(
         straumr_tls::x509::SerialNumber::from_magnitude(&[0x80]),
         then(),
-        Some(CrlReason::CertificateHold),
+        Some(RevocationReason::CertificateHold),
     );
     [
         builder(1.into()).sign(&signer).unwrap(),
@@ -377,7 +377,7 @@ pub fn staples() -> [(&'static str, Vec<u8>); 4] {
         from,
         None,
         Time::utc_checked(2028, 1, 1, 0, 0, 0).expect("valid fixture date"),
-        Some(CrlReason::Superseded),
+        Some(RevocationReason::Superseded),
     )
     .unwrap()
     // Without an end it counts for a day.

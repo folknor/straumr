@@ -76,7 +76,7 @@ use super::fault::{ExtensionsField, NameField, TimeField, TimeRule};
 use super::signed::{Envelope, KeptSignature, Signed, Unverified, place};
 use super::time::Window;
 use super::{
-    CertSigner, Certificate, CrlReason, Error, Extension, Fault, Name, SerialNumber,
+    CertSigner, Certificate, Error, Extension, Fault, Name, RevocationReason, SerialNumber,
     SignatureAlgId, SignatureAlgorithmIdentifier, Time, UnsupportedExtension, oid,
 };
 use crate::signature_registry::SignaturePolicy;
@@ -128,12 +128,12 @@ pub enum OcspCertStatus {
     /// `good [0]` - the certificate is in scope and not revoked.
     Good,
     /// `revoked [1]` - carries the responder's `revocationTime` and the
-    /// optional `revocationReason` extension.
+    /// optional `revocationReason` field.
     Revoked {
         /// `RevokedInfo.revocationTime`.
         revocation_time: Time,
         /// Optional reason carried in `[0] EXPLICIT CRLReason`.
-        reason: Option<CrlReason>,
+        reason: Option<RevocationReason>,
     },
     /// `unknown [2]` - the responder does not have status for this serial
     /// number under the queried issuer.
@@ -178,6 +178,21 @@ pub struct OcspSingleResponse {
     /// Optional `nextUpdate` - the time after which the status may not be
     /// authoritative any longer.
     pub next_update: Option<Time>,
+    sct_extension: Option<Vec<u8>>,
+}
+
+impl OcspSingleResponse {
+    /// Parses the SCT list carried beside this status (RFC 6962 §3.3).
+    /// An absent list gives `Ok(None)`. A malformed noncritical list fails only
+    /// this accessor. Parsing verifies neither the response nor the SCTs.
+    /// Use [`OcspResponse::responses_for`] to select rows for the certificate
+    /// and [`crate::x509::sct::verify_standalone_scts`] to check the list.
+    pub fn sct_list(&self) -> Result<Option<super::SctList>, Error> {
+        self.sct_extension
+            .as_deref()
+            .map(super::sct::sct_list_from_extension)
+            .transpose()
+    }
 }
 
 impl core::fmt::Debug for OcspSingleResponse {
@@ -1006,9 +1021,7 @@ fn read_single_response(
             if !ri.is_empty() && ri.peek_tag() == Some(tag::context::<0>()) {
                 // [0] EXPLICIT CRLReason ::= ENUMERATED
                 let body = ri.read_tlv(tag::context::<0>())?;
-                let mut br = Reader::new(body);
-                reason = Some(CrlReason::read(&mut br)?);
-                br.finish()?;
+                reason = RevocationReason::from_der(body)?;
             }
             // No trailing bytes inside RevokedInfo after the optional reason.
             ri.finish()?;
@@ -1038,8 +1051,8 @@ fn read_single_response(
         next_update = Some(read_generalized_time(TimeField::NextUpdate, &mut nr)?);
         nr.finish()?;
     }
-    // singleExtensions [1] EXPLICIT Extensions OPTIONAL. The values are not
-    // surfaced, but a critical extension here qualifies the very status this
+    // singleExtensions [1] EXPLICIT Extensions OPTIONAL. Even when we can
+    // read a value on demand, a critical extension qualifies the status this
     // SingleResponse asserts (id-pkix-ocsp-archive-cutoff scopes a `good` to
     // archived information; id-pkix-ocsp-extended-revoke redefines
     // `unknown`), so any critical one must reject rather than be
@@ -1063,6 +1076,9 @@ fn read_single_response(
         status,
         this_update,
         next_update,
+        sct_extension: extensions
+            .get(oid::OCSP_SCT_LIST)
+            .map(|extension| extension.value.to_vec()),
     })
 }
 

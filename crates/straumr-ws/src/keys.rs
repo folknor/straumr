@@ -117,7 +117,7 @@ impl EncodedNonce {
 fn fill_entropy(source: &dyn EntropySource, dest: &mut [u8]) -> Result<(), RngError> {
     source.try_fill(dest).inspect_err(|_| {
         // It has no connection: a source can be asked before there is one, and by others.
-        crate::reports::Report::EntropyUnavailable.send(0);
+        crate::reports::entropy_unavailable();
     })
 }
 

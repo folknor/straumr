@@ -238,12 +238,10 @@ fn tls12_client_presents_no_certificate_the_request_does_not_admit() {
     use crate::tls::Error;
     use crate::tls::opts::EngineIdentity;
 
-    let sha256_only = || {
-        SignaturePolicy::empty()
-            .permit(crate::signature_registry::AlgorithmId::EcdsaSha256AnyCurve)
-            .permit(crate::signature_registry::AlgorithmId::EcdsaP256Sha256)
-            .permit(crate::signature_registry::AlgorithmId::PssRsaeSha256)
-    };
+    // An ECDSA key signs with either hash in TLS 1.2, so only a server that asks for RSA has no
+    // use for this one.
+    let rsa_only =
+        || SignaturePolicy::empty().permit(crate::signature_registry::AlgorithmId::PssRsaeSha256);
     let client_key = crate::test_util::p384_key(b"unsuitable-client-key");
     let client_cert_der = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&client_key),
@@ -268,7 +266,7 @@ fn tls12_client_presents_no_certificate_the_request_does_not_admit() {
                 opts.client_auth =
                     Some(crate::tls::ClientAuth::new(server_roots, required).unwrap());
             })
-            .judging(sha256_only())
+            .judging(rsa_only())
             .configure(|opts| opts.verification_time = Some(fixture_time()));
         let cc =
             EngineIdentity::with_ecdsa(alloc::vec![client_cert_der.clone()], client_key.clone());

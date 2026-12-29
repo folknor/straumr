@@ -6,7 +6,6 @@ use crate::{
     down::{DownList, Reader, Tunnels},
     drive::Progress,
     forward::{Forward, Mode},
-    host::bare,
     logins::{Logins, Permit},
     socket::Driver,
     unclaimed::Unclaimed,

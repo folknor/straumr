@@ -230,6 +230,51 @@ breaking: raise the requirements on all straumr crates together.
 - **straumr-sftp**: **Breaking change**: `AttrPatch` made from `Attrs` leaves out the size, so that copying the attributes of a file does not cut or extend another. Set it with `AttrPatch::with_size`.
 - **straumr-sftp**: `Sftp::messages` still has the last words of `ssh` once the session is over. An upload that is refused before it begins does not bind its checkpoint. A listing with more than two
   dot entries is `Error::UnsafeName` with `PathFault::ExcessDotEntries`.
+- **straumr-ws**, **straumr-server**: **Breaking change**: `Connection::id` and `ServerHandshake::connection` give a `ConnectionId`, which both crates export, and
+  `AcceptPolicy::upgrade` takes one. They had a `u64` and a `NonZeroU64`. `ContextInfo::connection_id` of straumr-server gives it, so a handler passes `req.info().connection_id()`.
+- **straumr-ws**: **Breaking change**: A malformed opening gets the status that every HTTP server here gives it: 505 for another version of HTTP, 501 for an unknown
+  transfer coding and 414 for a long start line, where it was 400 or 431. Bad framing is `RequestRefusal::HttpHead` and no longer `UnexpectedBody`, which is
+  for a request with a body. A server without memory for the opening answers 503 and returns `RequestRefusal::AllocationFailed`. It said nothing to the client.
+- **straumr-ws**: The idle, `Ping` and message timers no longer fire up to a millisecond early. `flush` of the Tokio driver always flushes the stream, as that of the blocking
+  driver does, also if the WebSocket has nothing to send.
+- **straumr-time**: **Breaking change**: `foreign` and `discard_foreign` are gone. A waker that is cloned, called or dropped inside of a poll can no longer have that
+  poll taken for one that was put off, or tell it of an output that another stream has lost. That held for some of the drivers only.
+- **straumr-tls**: Received data is wiped from memory: the buffers in which records are decrypted, and what a stream keeps until it is read. `docs/security.md` says where that ends.
+- **straumr-tls**: `TlsStream::try_convert_transport` is `try_map_transport` with the stream given back if it cannot change its transport, or if the conversion returns the
+  transport. `into_goodbye` gives the transport and a last `close_notify`, if there is one that may be sent.
+  **Breaking change**: `into_parts` refuses a stream whose transport an asynchronous close has begun to shut down, as `try_map_transport` does. It gave the transport away without a word of that.
+- **straumr-tls**: **Breaking change**: `x509::RevocationReason` replaces `CrlReason`. It has no `Unspecified`, for which the reason is `None`, and no `RemoveFromCRL`, which is refused in OCSP
+  responses too. `OcspResponseBuilder` could sign either. `from_u8` is private.
+- **straumr-tls**: `OcspSingleResponse::sct_list` gives the SCTs that a responder has sent beside a status.
+- **straumr-tls**: A TLS 1.2 identity on P-256 or P-384 also signs with the hash of the other curve, for a peer that lists no other. Such a handshake failed, although the signature policies of both ends allowed it.
+- **straumr-tls**: **Breaking change**: An issuer whose key cannot have made a signature gives `InvalidSignature` whatever the two kinds are. For ML-DSA keys and RSA keys for PSS alone it was
+  `UnsupportedAlgorithm`, which hid better reasons, such as that a certificate is self-signed. An X25519 key, which signs nothing, stays `DisallowedKey`. `signature_registry::resolve` gives `None` for each such pair. What is refused has not changed.
+- **straumr-tls**: `Connection::is_handshake_complete` stays true if code of yours panics in a later step. A TLS 1.2 write whose key is used up says so also if the output queue is full. A client checks
+  the `h2` that a TLS 1.2 server has chosen against what it has offered. Too many extensions are documented as the `Error::ExtensionLimit` that they are.
+- **straumr-crypto**: **Breaking change**: The label `keccak_x4` of `kernels()` is `keccak_widest`.
+- **straumr-http-core**: **Breaking change**: `Config::try_max_output` bounds field sections as well as data. A head or trailers may begin below it and go over it once. They had a fixed bound of 256 KiB, so one
+  large body could hold them up for as long as it lasted. `Event::Writable` tells when a section that got `SendError::OutputFull` can be sent, for a refused request with the number that its stream would have.
+- **straumr-http**: A request with more header fields than HTTP/2 takes in one section fails with `LimitKind::RequestFieldBytes`. It was reported as a broken invariant of this crate.
+- **straumr-http**: **Breaking change**: If the reader of a request body gets no place or no thread, that is `ErrorKind::Local` with the new `LocalKind::ReaderAdmission` or `LocalKind::ReaderThread`. It was
+  `ErrorKind::RequestBody`, as if the reader had failed. `Debug` and `OperatorError` name a reader that panicked or gave an impossible count.
+- **straumr-http**: An idle HTTP/1.1 connection holds no input buffer. It kept what the largest responses had needed.
+- **straumr-http**, **straumr-diagnostics**: The event `HttpRootJoinRefused` tells of a caller that found too many others waiting for the same load of TLS roots.
+- **straumr-server**: **Breaking change**: If the last listener fails, the error has a `ServeFailure` with the listener's error and the `DrainReport`, which was lost. `ServeFailure::of` finds it. The `ListenerError`
+  is the payload of its `error` and no longer that of what `serve` returns, except for a listener that could not be made ready.
+- **straumr-server**: A connection that is aborted before it is accepted no longer makes its listener pause for `Admission::accept_retry`. A client that did so again and again could slow down the others.
+- **straumr-server**, **straumr-diagnostics**: **Breaking change**: An upload that finds no thread is a refusal: the new `Refusal::Upload` in `Reply::refusal` and `ListenerEvent::Refused`, and no `Failure` or `Reply::error`. A `Refusal`
+  inside an `io::Error` gives a 503 as a reply and not a 500. `Refusal::of` finds it, and `From<Refusal> for Reply` makes the 503. A timer that stops while a request waits for a place is
+  `NoPlace::TimerStopped` and `ServerRefusal::PlaceTimerStopped`. It was reported as a thread that could not be started.
+- **straumr-server**: **Breaking change**: The entity tags of `files::Directory` are strong, so that a client can resume a download with `If-Range`, `resume::download` of straumr-http among them. Files must be replaced and not edited
+  in place, also under another name. `App::compress` leaves such replies alone, which concerns those of `open_release`: deploy compressed siblings.
+- **straumr-server**: A response head over 256 KiB on HTTP/2 is reported as a failure of the application and not of the server. Trailers behind a head that fills the output wait for room. They could reset the stream.
+- **straumr-proxy**: **Breaking change**: An IPv4 address and its IPv4-mapped IPv6 form are the same host in a `ProxyAddress` and a `Target`. A password that a proxy had refused could go out to it again under the other spelling. What is dialled,
+  sent and shown keeps its spelling.
+- **straumr-proxy**: **Breaking change**: `SystemSettings::manual` ignores `<-loopback>` in the exceptions of the system, as a `Resolver` does. `SystemProblem::index` counts through all assignments to a slot, and
+  `SkippedBypass::index` leaves out blank entries on macOS too.
+- **straumr-proxy**: A forwarded request fails with `InvalidInput::DigestCredentials` at the first challenge if its username cannot be sent. Only the next request said so.
+- **straumr-sftp**: The Tokio driver looks for the end of the connection before each call but `close`, which the blocking one always knew. A change could be sent to a server that had hung up, and was `Error::Unconfirmed` then where it is `Error::Closed` now.
+- **straumr-sftp**: The text of a refused `symlink` names its target. `create_dir_all` has limits of its own, which are those it had: 1,024 missing directories, and 8 MiB for all their paths.
 
 ## 0.0.2 - 2026-12-28
 

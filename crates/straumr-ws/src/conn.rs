@@ -343,7 +343,7 @@ impl Connection {
     /// assert_ne!(Connection::server().id(), Connection::server().id());
     /// ```
     #[must_use]
-    pub fn id(&self) -> u64 {
+    pub fn id(&self) -> crate::ConnectionId {
         self.writer.connection()
     }
 

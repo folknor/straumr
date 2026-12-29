@@ -86,6 +86,7 @@ pub struct ContextInfo {
     /// The servers of this crate give each connection a number that no other has in this
     /// process, so it is clear also in the log of an [`App`](super::App) that several of them serve. For a
     /// stream of your own take one from [`next_connection_id`](crate::next_connection_id).
+    /// Zero is none.
     pub id: u64,
     /// Which listener the connection came in on, so that each can have its
     /// own trust, such as which forwarding header to believe. Both servers count
@@ -104,6 +105,12 @@ pub struct ContextInfo {
     pub tls: Option<Arc<crate::tls::Info>>,
 }
 impl ContextInfo {
+    /// The [`id`](Self::id) as the other crates of the family take it, such as
+    /// `AcceptPolicy::upgrade` of straumr-ws, whose events then name the same connection.
+    /// `None` if there is none, as in a request made in the process.
+    pub fn connection_id(&self) -> Option<crate::ConnectionId> {
+        crate::ConnectionId::inherited(self.id)
+    }
     pub(super) fn whose(&self) -> Whose {
         Whose {
             id: self.id,

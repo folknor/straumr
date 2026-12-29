@@ -381,8 +381,8 @@ impl ServerHandshake {
     /// [`Connection`] that comes of it. It is new, or that of the connection that the HTTP server
     /// gave to [`AcceptPolicy::upgrade`]. Clones have the same.
     #[must_use]
-    pub fn connection(&self) -> u64 {
-        self.connection.get()
+    pub fn connection(&self) -> crate::ConnectionId {
+        self.connection
     }
 
     /// The `Sec-WebSocket-Accept` value for this request.

@@ -82,7 +82,7 @@ where
                 }
             }
         }
-        cx.waker().wake_by_ref();
+        straumr_time::repoll(cx.waker());
         Poll::Pending
     }
 }

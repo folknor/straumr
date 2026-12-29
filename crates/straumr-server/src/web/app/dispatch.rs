@@ -190,9 +190,7 @@ impl Next {
             // Before any layer sees it, since one may start the body itself.
             // And one that turns this into a page of its own must not hide that there was no
             // room.
-            if let Some(refusal) = reply.refusal() {
-                offload.whose.refused(refusal);
-            }
+            reply.report_refusal(&offload.whose);
             reply.attach(offload);
             let failure = upload.failure().cloned();
             match reply.settled(upload, failure) {

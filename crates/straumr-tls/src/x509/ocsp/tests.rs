@@ -204,7 +204,7 @@ fn revoked_with_reason_roundtrip() {
         Time::utc(2026, 6, 1, 0, 0, 0),
         None,
         Time::utc(2026, 5, 1, 0, 0, 0),
-        Some(CrlReason::KeyCompromise),
+        Some(RevocationReason::KeyCompromise),
     )
     .unwrap()
     .sign(&signer)
@@ -221,7 +221,7 @@ fn revoked_with_reason_roundtrip() {
                 revocation_time.to_unix_checked().unwrap(),
                 Time::utc(2026, 5, 1, 0, 0, 0).to_unix_checked().unwrap()
             );
-            assert_eq!(*reason, Some(CrlReason::KeyCompromise));
+            assert_eq!(*reason, Some(RevocationReason::KeyCompromise));
         }
         other => panic!("expected revoked, got {other:?}"),
     }
@@ -783,6 +783,42 @@ fn ext(id: Oid<'_>, critical: bool) -> Extension {
     }
 }
 
+#[test]
+fn scts_belong_to_the_row_and_are_read_on_demand() {
+    use crate::x509::ListedSct;
+
+    let mut list = ext(
+        straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 11129, 2, 4, 5),
+        false,
+    );
+    list.value = encode_octet_string(&[0, 3, 0, 1, 42]);
+    let response = handmade_response(core::slice::from_ref(&list), &[]).unwrap();
+    let entries = response.responses()[0].sct_list().unwrap().unwrap();
+    assert!(matches!(
+        &entries[..],
+        [ListedSct::Unsupported { version: 42 }]
+    ));
+
+    let misplaced =
+        handmade_response(&[ext(oid::SCT_LIST, false)], core::slice::from_ref(&list)).unwrap();
+    assert!(misplaced.responses()[0].sct_list().unwrap().is_none());
+
+    list.value = encode_octet_string(&[0, 0]);
+    let response = handmade_response(core::slice::from_ref(&list), &[]).unwrap();
+    assert_eq!(
+        response.responses()[0].sct_list().unwrap_err(),
+        Error::Malformed(Fault::EmptySctList)
+    );
+    list.critical = true;
+    assert_eq!(
+        handmade_response(&[list], &[]),
+        Err(OcspError::UnsupportedSingleExtension(
+            0,
+            oid::OCSP_SCT_LIST.into()
+        ))
+    );
+}
+
 /// RFC 6960 inherits the X.509 §4.2 rule that an unrecognized
 /// CRITICAL extension MUST cause rejection. `archive-cutoff` scopes a
 /// `good` to archived information about an already-expired certificate;
@@ -993,6 +1029,20 @@ fn a_broken_row_says_what_is_wrong_with_it() {
     let at = at.to_generalized_time(TimeField::Time).unwrap();
     let good = [0x80, 0];
     assert_eq!(read(&[&good, &at]), None);
+    let with_reason = |code| {
+        let reason = encode_context::<0>(&[0x0a, 1, code]);
+        let status = encode_context::<1>(&[&at[..], &reason].concat());
+        let row = encode_sequence(&[&id[..], &status, &at].concat());
+        read_single_response(&mut Reader::new(&row), 0).map(|row| row.status)
+    };
+    assert!(matches!(
+        with_reason(0),
+        Ok(OcspCertStatus::Revoked { reason: None, .. })
+    ));
+    assert_eq!(
+        with_reason(8),
+        Err(OcspError::Invalid(Error::Malformed(Fault::RemoveFromCrl)))
+    );
     let wrong_type = |field| Fault::Time(field, TimeRule::Type);
     let reason = encode_context::<0>(&straumr_crypto::der::encode_enumerated(
         straumr_crypto::der::SmallCode::new(7).expect("small status or reason"),

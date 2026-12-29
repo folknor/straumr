@@ -204,9 +204,7 @@ impl std::task::Wake for Slot {
 
     fn wake_by_ref(self: &Arc<Self>) {
         let task = self.0.lock().take();
-        // The executor can run other I/O inline. Neither its report of a lost
-        // write nor its panic belongs to the stream that woke this dial.
-        straumr_time::apart(|| straumr_base::wakers::wake_all(task));
+        straumr_base::wakers::wake_all(task);
     }
 }
 

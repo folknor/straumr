@@ -1641,7 +1641,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
             }
         }
         // Whatever was ready last has left no waker behind.
-        cx.waker().wake_by_ref();
+        straumr_time::repoll(cx.waker());
         Poll::Pending
     })
     .await;

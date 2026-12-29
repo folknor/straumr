@@ -1,5 +1,6 @@
 //! Task wakers, panic isolation and deferred handoffs.
 use crate::{
+    ambient::foreign,
     nothing_locked,
     panics::{Contained, contain},
 };
@@ -14,8 +15,7 @@ use std::{
 /// The waker of whoever polls, to keep. A panic of the clone goes on.
 #[track_caller]
 pub fn waker_of(cx: &Context<'_>) -> Waker {
-    nothing_locked();
-    cx.waker().clone()
+    foreign(|| cx.waker().clone())
 }
 
 /// The waker of a task of somebody else's, to be kept until there is something to wake it for.
@@ -24,8 +24,7 @@ pub struct CallerWaker(Contained<Waker>);
 
 impl CallerWaker {
     pub fn new(waker: &Waker) -> Self {
-        nothing_locked();
-        waker.clone().into()
+        foreign(|| waker.clone()).into()
     }
 
     /// This one compares two pointers, and can be asked with a lock held.
@@ -41,9 +40,14 @@ impl CallerWaker {
         self.signal();
     }
 
-    fn signal(&self) {
-        nothing_locked();
-        contain(|| self.0.wake_by_ref());
+    /// Borrow the registration when combining it with another task's waker.
+    pub fn waker(&self) -> &Waker {
+        &self.0
+    }
+
+    /// Wake without consuming the registration, also for a shared transport.
+    pub fn signal(&self) {
+        foreign(|| contain(|| self.0.wake_by_ref()));
     }
 }
 
@@ -55,16 +59,16 @@ impl From<Waker> for CallerWaker {
 
 /// As [`CallerWaker::wake`].
 pub fn wake(waker: impl Into<CallerWaker>) {
-    nothing_locked();
-    waker.into().wake();
+    foreign(|| waker.into()).wake();
 }
 
 /// Wake all of them, as [`wake`] does.
 pub fn wake_all(wakers: impl IntoIterator<Item: Into<CallerWaker>>) {
-    nothing_locked();
-    for waker in wakers {
-        wake(waker);
-    }
+    foreign(|| {
+        for waker in wakers {
+            waker.into().wake();
+        }
+    });
 }
 
 /// The waker of a task for those who would not outlive its panic: code of others that calls it,
@@ -159,17 +163,18 @@ impl Drop for Together {
 /// Wake handoff recipients in order after the outermost settlement.
 /// An inline executor can pass the same resource on without growing the stack.
 pub fn handoff(wakers: impl IntoIterator<Item = CallerWaker>) {
-    nothing_locked();
-    let _all = Together::begin();
-    for waker in wakers {
-        let mut left = Some(waker);
-        let _gone = WAKES.try_with(|wakes| {
-            if let Some(queue) = &mut *wakes.borrow_mut() {
-                queue.extend(left.take());
-            }
-        });
-        wake_all(left);
-    }
+    foreign(|| {
+        let _all = Together::begin();
+        for waker in wakers {
+            let mut left = Some(waker);
+            let _gone = WAKES.try_with(|wakes| {
+                if let Some(queue) = &mut *wakes.borrow_mut() {
+                    queue.extend(left.take());
+                }
+            });
+            wake_all(left);
+        }
+    });
 }
 
 #[cfg(test)]

@@ -1,16 +1,15 @@
 //! Who ends the wait for input once a stream can send nothing any more.
 use crate::{Asked, ask, is_news_of_loss};
-use crate::{
-    apart,
-    context::observation::{Listener, Restore, Scope, replace},
-    discard_foreign,
-};
 #[cfg(test)]
-use crate::{news_of_loss, repoll};
+use crate::{apart, news_of_loss, repoll};
 use std::{
     io,
     task::{Context, Poll},
     time::Duration,
+};
+use straumr_base::{
+    ambient::{listen, listener},
+    panics::discard,
 };
 
 /// How long a client waits for an answer once it can send nothing any more. The peer can have
@@ -33,7 +32,7 @@ pub const LAST_ANSWER_TIME: Duration = crate::tuning::LAST_ANSWER_TIME;
 ///
 /// It reaches as far as [`ask`](crate::ask) does: through any streams that only hand the
 /// read on, and not to one that is read by another task. A stream that also polls something
-/// that has nothing to do with this read does that [`apart`].
+/// that has nothing to do with this read does that [`crate::apart`].
 ///
 /// A read that blocks tells nobody anything before it returns. So this is for one whose caller
 /// has the loss already and has begun its limit, over a stream that a limit can end, see
@@ -62,16 +61,6 @@ pub fn read_past_loss<T>(read: impl FnOnce() -> T) -> (T, Option<io::Error>) {
 /// the loss.
 pub fn read_until_loss<T>(read: impl FnOnce() -> T) -> (T, Option<io::Error>) {
     listen(false, read)
-}
-
-fn listen<T>(known: bool, read: impl FnOnce() -> T) -> (T, Option<io::Error>) {
-    let _around = Restore::after(Scope::Open(Listener { known, heard: None }));
-    let done = read();
-    let lost = match replace(Scope::Closed) {
-        Some(Scope::Open(listener)) => listener.heard,
-        _ => None,
-    };
-    (done, lost)
 }
 
 /// [`ask`] and [`read_past_loss`] in one, for whoever polls a stream. The caller ends the wait at
@@ -118,7 +107,7 @@ pub fn simultaneous_loss(
     if lost.is_some()
         && failure.is_some_and(|e| e.kind() != io::ErrorKind::Interrupted && !is_news_of_loss(e))
     {
-        discard_foreign(lost);
+        discard(lost);
         None
     } else {
         lost
@@ -129,41 +118,19 @@ pub fn simultaneous_loss(
 /// the wait for input.
 #[must_use]
 pub fn waits_past_loss() -> bool {
-    look(|_| true)
-}
-
-/// Asks the listener, if there is one. `ask` runs nobody else's code.
-fn look(ask: impl FnOnce(&Listener) -> bool) -> bool {
-    let Some(scope) = replace(Scope::Closed) else {
-        return false;
-    };
-    let answer = matches!(&scope, Scope::Open(listener) if ask(listener));
-    replace(scope);
-    answer
+    listener().is_some()
 }
 
 /// Whether a loss was said that the caller does not know of, who then reads [until](read_until_loss) one.
 pub(crate) fn is_news() -> bool {
-    look(|listener| !listener.known && listener.heard.is_some())
+    listener() == Some((false, true))
 }
 
 /// For a stream that is read and has lost its output for good: tells a caller of
 /// [`read_past_loss`], whatever the read comes to. The first one that is said counts. `error` is
 /// not asked for if nobody listens.
 pub fn say_loss(error: impl FnOnce() -> io::Error) {
-    match replace(Scope::Closed) {
-        Some(Scope::Open(Listener { known, heard: None })) => {
-            // It stays open if the error cannot be made.
-            let mut said = Restore(Scope::Open(Listener { known, heard: None }));
-            let heard = Some(apart(error));
-            said.0 = Scope::Open(Listener { known, heard });
-        }
-        other => {
-            // The unused closure may own values with destructors too.
-            let _around = Restore(other.unwrap_or_default());
-            apart(|| drop(error));
-        }
-    }
+    straumr_base::ambient::say_loss(error);
 }
 
 #[cfg(test)]
@@ -264,9 +231,55 @@ mod tests {
         let waker = std::task::Waker::from(std::sync::Arc::new(Inline));
         let ((), loss) = read_past_loss(|| {
             repoll(&waker);
-            discard_foreign(waker);
+            discard(waker);
         });
         assert!(loss.is_none());
+    }
+
+    #[test]
+    fn base_wakes_and_cleanup_cannot_mark_the_enclosing_poll() {
+        use std::{sync::Arc, task::Waker};
+        use straumr_base::{
+            panics::{Contained, discard, let_go},
+            wakers::{CallerWaker, handoff, wake_all},
+        };
+
+        struct Inline;
+        impl std::task::Wake for Inline {
+            fn wake(self: Arc<Self>) {
+                crate::put_off();
+                say(BrokenPipe);
+                panic!("inline task");
+            }
+        }
+        impl Drop for Inline {
+            fn drop(&mut self) {
+                crate::put_off();
+                say(ConnectionReset);
+            }
+        }
+        let task = || CallerWaker::from(Waker::from(Arc::new(Inline)));
+        let mut cx = Context::from_waker(Waker::noop());
+        let (asked, lost) = ask_past_loss(&mut cx, |_| {
+            task().wake();
+            wake_all([task()]);
+            handoff([task()]);
+            drop(Contained::new(Inline));
+            discard(Inline);
+            let_go(Inline);
+            Poll::<io::Result<()>>::Pending
+        });
+        assert!(matches!(asked, Asked::Nothing));
+        assert!(lost.is_none());
+
+        let (asked, lost) = ask_past_loss(&mut cx, |_| {
+            crate::put_off();
+            say(WriteZero);
+            task().wake();
+            Poll::<io::Result<()>>::Pending
+        });
+        assert!(matches!(asked, Asked::PutOff));
+        assert_eq!(lost.unwrap().kind(), WriteZero);
     }
 
     #[test]

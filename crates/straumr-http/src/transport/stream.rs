@@ -227,7 +227,7 @@ impl Transport {
         contain(|| {
             let mut cx = Context::from_waker(Waker::noop());
             if let Poll::Ready(Err(error)) = Pin::new(&mut io).poll_close(&mut cx) {
-                straumr_time::discard_foreign(error);
+                straumr_base::panics::discard(error);
             }
         });
         discard(io);

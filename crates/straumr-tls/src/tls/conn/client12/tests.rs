@@ -857,3 +857,43 @@ fn unchecked_client(
     let mut rng = crate::test_util::drbg(seed, b"nonce");
     ClientConnection12::new(config, loopback(), &mut rng).unwrap()
 }
+
+/// The baseline has to be available, even if the server prefers another suite.
+/// Override the compiled offer to exercise the check on the actual hello.
+#[test]
+fn tls12_h2_requires_the_baseline_in_the_offer() {
+    let baseline = CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
+    let chosen = CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384;
+    let p256 = NamedGroup::SECP256R1;
+    let x = NamedGroup::X25519;
+    for (suites, groups, accepted) in [
+        (&[chosen, baseline][..], &[x, p256][..], true),
+        (&[chosen, baseline], &[x], false),
+        (&[chosen], &[x, p256], false),
+    ] {
+        let mut rng = crate::test_util::drbg(b"h2-baseline", b"nonce");
+        let config = ClientConfig12::trusting(RootCertStore::new())
+            .configure(|opts| opts.alpn_protocols = crate::tls::config::AlpnOffer::of(&[b"h2"]));
+        let mut client =
+            ClientConnection12::new_with_offer(config, loopback(), &mut rng, suites, groups);
+        let _ = client.write_tls();
+        client.read_tls(&synth_sh_record(
+            chosen,
+            alloc::vec![
+                ext::renegotiation_info_empty(),
+                ext::extended_master_secret_empty(),
+                ext::alpn_protocols(&[b"h2"]),
+            ],
+        ));
+        if accepted {
+            client.process_new_packets().unwrap();
+            assert_eq!(client.alpn_protocol(), Some(crate::ALPN_H2));
+        } else {
+            assert_eq!(
+                client.process_new_packets(),
+                Err(Error::Internal(InternalFault::HandshakeState))
+            );
+            assert_eq!(client.alpn_protocol(), None);
+        }
+    }
+}

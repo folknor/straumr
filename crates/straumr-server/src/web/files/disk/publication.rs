@@ -32,7 +32,7 @@ impl Publication {
     pub(super) fn tag(self, mut source: impl Read, coding: &str) -> io::Result<String> {
         use straumr_crypto::hash::{Digest, Sha256};
         match self {
-            Self::Release(Revision(id)) => Ok(format!("W/\"{coding}-{id:016x}\"")),
+            Self::Release(Revision(id)) => Ok(format!("\"{coding}-{id:016x}\"")),
             Self::Local => {
                 let mut digest = Sha256::new();
                 let mut block = [0; crate::tuning::BLOCK];
@@ -45,7 +45,7 @@ impl Publication {
                     }
                 }
                 let bytes = digest.finalize();
-                let mut tag = format!("W/\"{coding}-local-");
+                let mut tag = format!("\"{coding}-local-");
                 const HEX: &[u8] = b"0123456789abcdef";
                 for b in bytes {
                     tag.push(char::from(HEX[usize::from(b >> 4)]));

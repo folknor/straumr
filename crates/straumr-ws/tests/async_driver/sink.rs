@@ -317,3 +317,48 @@ async fn feed_admits_exact_wire_size_without_writing() {
         assert!(once(pin!(ws.feed(""))).await.is_pending());
     }
 }
+
+#[tokio::test]
+async fn explicit_flush_reaches_a_clean_stream_on_both_sender_interfaces() {
+    let stream = Eager::default();
+    stream.set(|s| s.stick_after_flush = true);
+    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+    ws.flush().await.unwrap();
+    assert!(once(pin!(ws.flush())).await.is_pending());
+    stream.set(|s| s.stuck_flush = false);
+    let (_recv, mut send) = ws.split();
+    send.flush().await.unwrap();
+    assert!(
+        once(pin!(SinkExt::<Message>::flush(&mut send)))
+            .await
+            .is_pending()
+    );
+    stream.set(|s| s.fail_flush = true);
+    assert!(matches!(send.flush().await, Err(Error::Io(_))));
+}
+
+#[tokio::test]
+async fn delivering_a_message_does_not_force_a_clean_flush() {
+    let stream = Eager::default();
+    stream.set(|s| {
+        s.input = client_frame(1, true, b"ok");
+        s.fail_flush = true;
+    });
+    let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
+    assert_eq!(next(&mut ws).await, Message::text("ok"));
+    ws.feed("reply").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_receive_resumes_a_cancelled_transport_flush() {
+    let stream = Eager::default();
+    stream.set(|s| s.stuck_flush = true);
+    let mut ws = WebSocket::from_upgraded(stream.clone(), &[], Connection::server());
+    assert!(once(pin!(ws.flush())).await.is_pending());
+    stream.set(|s| {
+        s.stuck_flush = false;
+        s.stick_after_flush = true;
+    });
+    assert!(once(pin!(ws.recv())).await.is_pending());
+    stream.set(|s| assert!(s.stuck_flush));
+}

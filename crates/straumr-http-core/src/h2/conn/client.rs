@@ -138,18 +138,6 @@ impl Connection<Client> {
         self.next_open().is_ok()
     }
 
-    fn next_open(&self) -> Result<StreamId, SendError> {
-        match self.state {
-            State::Closed => Err(SendError::Closed),
-            State::Draining { .. } => Err(SendError::GoingAway),
-            _ if self.peer_goaway.is_some() => Err(SendError::GoingAway),
-            _ => self
-                .next_stream
-                .map(ClientId::wire)
-                .ok_or(SendError::GoingAway),
-        }
-    }
-
     /// Opens a stream with a request head; returns its identifier. Names
     /// are lowercased. Host and connection-specific fields are rejected.
     /// `end_stream` means

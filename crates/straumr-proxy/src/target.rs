@@ -1,10 +1,10 @@
 //! Destination schemes, routing slots and the URL exposed to PAC.
 use crate::{
     Error, Result,
-    host::{bare, ip, parse_host},
+    host::{HostName, parse_host},
 };
 use std::{fmt, net::IpAddr};
-use url::{Host, Url};
+use url::Url;
 
 use crate::RouteSlot;
 /// A normalized scheme outside the four web schemes. Only constructed
@@ -71,10 +71,14 @@ fn in_the_open(scheme: straumr_http_core::WebScheme) -> bool {
 }
 
 /// What a route is chosen for: a scheme, a host and a port.
+///
+/// An IPv4 address and its IPv4-mapped IPv6 form are the same host, as in a
+/// [`ProxyAddress`](crate::ProxyAddress). A PAC script and a proxy are told of it in the form
+/// in which it was given.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Target {
     scheme: TargetScheme,
-    pub(crate) host: Host<String>,
+    pub(crate) host: HostName,
     port: std::num::NonZeroU16,
     pub(crate) path: String,
 }
@@ -126,23 +130,19 @@ impl Target {
     }
     /// The host without brackets.
     pub fn host(&self) -> String {
-        bare(&self.host)
+        self.host.bare()
     }
     pub fn port(&self) -> u16 {
         self.port.get()
     }
     pub(crate) fn ip(&self) -> Option<IpAddr> {
-        ip(&self.host)
+        self.host.ip()
     }
     pub(crate) fn at_address(&self, address: std::net::SocketAddr) -> Result<Self> {
         let port = std::num::NonZeroU16::new(address.port())
             .ok_or(Error::Invalid(crate::InvalidInput::TargetPort))?;
-        let host = match address.ip() {
-            IpAddr::V4(ip) => Host::Ipv4(ip),
-            IpAddr::V6(ip) => Host::Ipv6(ip),
-        };
         Ok(Self {
-            host,
+            host: address.ip().into(),
             port,
             ..self.clone()
         })
@@ -228,6 +228,16 @@ mod tests {
             "a.b-c"
         );
         assert!(Target::new("1bad", "h", 1).is_err());
+    }
+
+    #[test]
+    fn a_mapped_address_is_the_same_target_and_keeps_its_spelling() {
+        let of = |url| Target::parse(url).unwrap();
+        let (plain, mapped) = (of("http://10.0.0.1/"), of("http://[::ffff:10.0.0.1]/"));
+        assert!(plain == mapped && plain != of("http://[::10.0.0.1]/"));
+        assert_eq!(plain.ip(), mapped.ip());
+        assert_eq!(mapped.host(), "::ffff:10.0.0.1");
+        assert_eq!(mapped.pac_url(), "http://[::ffff:a00:1]/");
     }
 
     #[test]

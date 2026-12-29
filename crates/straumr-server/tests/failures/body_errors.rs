@@ -99,12 +99,7 @@ fn sized(path: &str, body: &str) -> Vec<u8> {
 
 #[test]
 fn returned_body_errors_keep_their_status_through_io() {
-    let thread = BodyError::NoThread(Arc::new(io::Error::other("no thread")));
-    for (error, status) in [
-        (BodyError::TooLarge, 413),
-        (BodyError::Unavailable, 500),
-        (thread, 503),
-    ] {
+    for (error, status) in [(BodyError::TooLarge, 413), (BodyError::Unavailable, 500)] {
         let wrapped = io::Error::from(error.clone());
         for reply in [Reply::from(error), Reply::from(wrapped)] {
             assert_eq!(reply.response().status(), status);
@@ -112,7 +107,18 @@ fn returned_body_errors_keep_their_status_through_io() {
                 BodyError::of(reply.error().unwrap()).unwrap().status(),
                 status
             );
+            assert!(reply.refusal().is_none());
         }
+    }
+    // That there was no room is no error of the body.
+    let thread = BodyError::NoThread(Arc::new(io::Error::other("no thread")));
+    for reply in [
+        Reply::from(thread.clone()),
+        Reply::from(io::Error::from(thread)),
+    ] {
+        assert_eq!(reply.response().status(), 503);
+        assert!(matches!(reply.refusal(), Some(web::Refusal::Upload(_))));
+        assert!(reply.error().is_none());
     }
 }
 

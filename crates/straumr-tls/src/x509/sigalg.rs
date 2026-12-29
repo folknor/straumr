@@ -27,8 +27,8 @@ pub enum SignatureParams {
     #[default]
     None,
     /// The `RSASSA-PSS-params` (RFC 4055 §3.1) following `id-RSASSA-PSS`:
-    /// the digest, the MGF1 digest, the salt length and the trailer field
-    /// the signature was made with.
+    /// the digest, the MGF1 digest and the salt length the signature was
+    /// made with. The trailer field can only be 1, or the identifier is refused.
     RsaPss(PssParams),
 }
 

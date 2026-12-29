@@ -42,7 +42,7 @@ pub(crate) const DEFAULT_HEAD_GRACE: Duration = Duration::from_secs(2);
 pub(crate) const DEFAULT_ACCEPT_RETRY: Duration = Duration::from_millis(25);
 pub(crate) const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
-// That of the web servers and of `Threads`. The callback server has it without a setting.
+// Shared default for callback and web servers and for `Threads`.
 
 pub(crate) const DEFAULT_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -278,8 +278,9 @@ fn settings_callback_docs() {
     let listener = include_str!("blocking/listener.rs");
     assert!(listener.contains(&format!("up to {SPARE_BELLS} handlers")));
     assert_eq!(DEFAULT_WORKER_IDLE_TIMEOUT, Duration::from_secs(10));
-    assert!(listener.contains("ten idle seconds"));
+    assert!(listener.contains("[`Config::worker_idle_timeout`]"));
     let cfg = crate::blocking::Config::default();
+    assert_eq!(cfg.worker_idle_timeout, DEFAULT_WORKER_IDLE_TIMEOUT);
     let n = cfg.admission.max_connections;
     let mb = cfg.collection_limit.0 >> 20;
     let docs = include_str!("blocking.rs");

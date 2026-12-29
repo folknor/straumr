@@ -94,6 +94,6 @@ fn the_first_reason_survives_a_later_cut() {
                 crate::DrainReason::Expired
             }
         );
-        assert_eq!(term.finish(over).survivors, 1);
+        assert_eq!(term.finish(Ok(()), over).unwrap().survivors, 1);
     }
 }

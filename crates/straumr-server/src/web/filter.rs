@@ -513,7 +513,7 @@ impl Filtered {
                 let late = now.duration_since(*since.get_or_insert(now)) >= JOINING;
                 // The source may be ready for ever.
                 if full || late {
-                    cx.waker().wake_by_ref();
+                    straumr_time::repoll(cx.waker());
                     return Poll::Pending;
                 }
             }

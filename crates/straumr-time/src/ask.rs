@@ -36,7 +36,7 @@ pub fn come_again<T>(cx: &Context<'_>) -> Poll<T> {
 /// [`come_again`] for a stream whose task is sure to be woken already, once its poll is over.
 #[doc(hidden)]
 pub fn put_off() {
-    crate::context::put_off();
+    straumr_base::ambient::put_off();
 }
 
 /// Polls a stream and tells apart the two things that `Pending` can mean.
@@ -51,11 +51,11 @@ pub fn put_off() {
 /// read, does that within an `ask` of its own, or [`apart`](crate::apart) if it is nothing to
 /// this stream.
 pub fn ask<T>(cx: &mut Context<'_>, poll: impl FnOnce(&mut Context<'_>) -> Poll<T>) -> Asked<T> {
-    let _around = crate::context::unmarked();
-    if let Poll::Ready(ready) = poll(cx) {
+    let (result, put_off) = straumr_base::ambient::poll(|| poll(cx));
+    if let Poll::Ready(ready) = result {
         return Asked::Ready(ready);
     }
-    if crate::context::was_put_off() {
+    if put_off {
         return Asked::PutOff;
     }
     // Without any budget nobody can tell whether Tokio has looked or has held the task back. If

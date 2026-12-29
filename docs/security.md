@@ -299,15 +299,15 @@ defaults for the others.
   answers this side: acknowledgments, window updates for the body data it sent,
   and frames that were on their way when it gave up a request. Each of these has
   a bound of its own, described at `Config::control_budget`.
-- **Output** that the peer does not read is bounded in two ways. Body data
-  waits while the output is full (`max_output`), at 128 KiB on the web server
-  and 256 KiB on the client. Headers and control frames can still be queued
+- **Output** that the peer does not read is bounded in two ways. Body data and
+  field sections wait while the output is full (`max_output`), at 128 KiB on the web server
+  and 256 KiB on the client. Data has to fit. A head or trailers may begin as long as there is
+  any room, and go over the mark once. Each such section may take up to 256 KiB, decoded and
+  with the overhead of its fields. Control frames can still be queued
   then, but by default the connection ends when more than 1000 answers to the
   peer's own frames wait unread (`max_unread_answers`). Those are `PING` and
   `SETTINGS` acknowledgments, resets, window updates and responses to requests
-  that the client has reset. Each counts as one, whatever its size, so the
-  memory this takes depends on how large the headers of the application's
-  responses are.
+  that the client has reset. Each counts as one, whatever its size.
 
 If `max_concurrent_streams` is over 100, the defaults of the last three limits
 grow with it: two resets, ten control frames and ten unread answers for each
@@ -444,6 +444,12 @@ shortens the time in which a core dump, swap or a bug that reads freed memory ca
 
 - **Keys (`straumr-crypto`, `straumr-tls`):** private keys and what is derived from them, in types
   that wipe themselves on drop.
+- **Received data (`straumr-tls`):** the buffers in which records are decrypted, and those in which
+  a `Connection` or a `TlsStream` keeps the data until it is read. Each is wiped when it
+  is dropped or replaced by a larger one, and a part that was read as soon as that is handed out. What nobody read
+  goes with the stream. The wiping ends where the data leaves: the buffer that a read fills, and what
+  `Connection::recv`, `recv_into` and `TlsStream::into_parts` give, belong to the caller. The data on its way out is
+  encrypted from the caller's own memory, and what is kept of handshake messages is not wiped.
 - **Proxy logins (`straumr-proxy`):** every allocation that this crate makes for the user and the
   password of a proxy, for the keys that Digest and NTLM derive from them, and for the login
   messages, tokens and fields that it sends. Each is wiped when it is replaced or
@@ -482,7 +488,7 @@ These stay as they are:
 - bypass lists such as `no_proxy`, and the locations and texts of PAC scripts;
 - a request that `straumr-http` sends to an HTTP proxy without a tunnel: its own buffers have
   the `Proxy-Authorization` field;
-- what TLS, the transport, the operating system and its libraries (WinHTTP, SSPI, CFNetwork) copy;
+- what the transport, the operating system and its libraries (WinHTTP, SSPI, CFNetwork) copy;
 - the environment that `ssh` gets with the password or the passphrase (see below);
 - registers, the stack, and pages that were swapped out.
 

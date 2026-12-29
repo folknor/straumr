@@ -74,7 +74,9 @@ impl Add<Duration> for Millis {
 /// is: see [`Connection::with_write_timeout`](crate::Connection::with_write_timeout).
 ///
 /// Pass [`Duration::MAX`] to turn a timer off; its getter then returns `None`.
-/// The engine rounds configured delays up to whole milliseconds.
+/// The engine rounds configured delays up to whole milliseconds. Drivers
+/// round timer starts up and observations down, so a fractional millisecond
+/// cannot shorten the wait.
 ///
 /// Times are measured between calls to
 /// [`on_time`](crate::Connection::on_time), so precision is the spacing of

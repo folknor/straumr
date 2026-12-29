@@ -167,7 +167,7 @@ fn nobody_is_cut_off_after_a_clean_drain() {
     let term = term(&stop);
     let over = stop.drained(&term);
     assert_eq!(
-        term.finish(over),
+        term.finish(Ok(()), over).unwrap(),
         crate::DrainReport {
             reason: crate::DrainReason::Clean,
             survivors: 0

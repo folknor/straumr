@@ -2,8 +2,8 @@
 //! sizes and times of what goes with that, such as revocation and the roots of the system. In
 //! `x509/`, `tls/pki/`, `system/`, `roots.rs` and `roots/` any other constant that is a number
 //! comes from a format or a system (`brokkr.toml` checks). What a connection may take is in
-//! `tls/limits.rs`, with the relations between the two, and the sizes of keys are up to the
-//! signature policy.
+//! `tls/limits.rs`, with the relations between the two. The signature policy chooses the
+//! permitted curves and RSA floor. Its default floor and fixed RSA ceiling live here.
 
 #[cfg(all(windows, feature = "system-trust"))]
 use core::time::Duration;

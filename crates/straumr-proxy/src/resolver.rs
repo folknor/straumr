@@ -794,7 +794,7 @@ impl Inner {
         }
         // The environment bypass was already applied, including its
         // loopback policy. Only explicit system exceptions remain.
-        s.manual_in(target, crate::bypass::Context::AlreadyApplied)
+        s.after_environment(target)
     }
 }
 

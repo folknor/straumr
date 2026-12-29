@@ -301,7 +301,7 @@ impl<S> Core<S> {
 
     fn apply_change(&mut self, wakers: &Wakers) {
         if let Some((rules, now)) = wakers.take_change() {
-            self.driver.conn.set_keepalive(rules, now);
+            self.driver.conn.reset_keepalive(rules, now);
         }
     }
 
@@ -560,7 +560,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                 // Try to send an automatic reply now. Neither backpressure
                 // nor a failed write can take back a delivered message.
                 if result.is_ok() {
-                    drop(self.poll_flush(turn));
+                    drop(self.pump(turn, Driver::drain));
                 }
                 Poll::Ready(Some(result))
             }
@@ -599,7 +599,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     }
 
     fn poll_flush(&mut self, turn: &mut Turn<'_, '_>) -> Poll<Result<(), Error>> {
-        self.pump(turn, Driver::drain)
+        self.pump(turn, Driver::flush)
     }
 
     fn poll_close(
@@ -866,7 +866,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     pub fn set_keepalive(&mut self, keepalive: Keepalive) {
         // panic: retire the transport before propagating a clock failure.
         let now = match catch_unwind(AssertUnwindSafe(|| self.core.elapsed())) {
-            Ok(now) => Millis::from_duration(now),
+            Ok(now) => now,
             Err(panic) => {
                 let timer = self.core.abort(crate::DriverAborted::KeepaliveClock);
                 self.wakers.fire();
@@ -875,7 +875,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
                 resume_unwind(panic);
             }
         };
-        self.core.driver.conn.set_keepalive(keepalive, now);
+        self.core.driver.conn.reset_keepalive(keepalive, now);
         // One that was polled and not dropped waits for what held then.
         self.wakers.fire();
     }
@@ -1091,7 +1091,7 @@ macro_rules! sending {
                 self.feed_item(Item::Message(&message.into())).await
             }
 
-            /// Writes everything queued.
+            /// Writes everything queued and flushes the stream, even when the queue was empty.
             ///
             /// # Errors
             ///
@@ -1315,12 +1315,12 @@ fn observer_can_access_the_other_half_after_a_turn() {
             }]
         ));
         assert!(!DROPPED.get());
-        const NUMBER: u64 = u64::MAX;
+        let number = crate::conn::Id::next();
         let ready = recv.access().receive(&mut cx, |_, _| {
             for &report in Reports::ALL {
-                report.send(NUMBER);
+                report.send(number);
                 let inner = Reports::begin();
-                report.send(NUMBER);
+                report.send(number);
                 inner.finish();
             }
             SEEN.with_borrow(|seen| assert!(seen.is_empty()));
@@ -1333,7 +1333,7 @@ fn observer_can_access_the_other_half_after_a_turn() {
         let seen = SEEN.take();
         assert_eq!(seen.len(), Reports::ALL.len() * 2);
         for &report in Reports::ALL {
-            let known = seen.iter().filter(|&&e| e == report.event(NUMBER));
+            let known = seen.iter().filter(|&&e| e == report.event(number));
             assert_eq!(known.count(), 2);
         }
     });

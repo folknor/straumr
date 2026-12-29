@@ -67,6 +67,23 @@ impl Fixture {
 }
 
 #[test]
+fn mapped_spellings_share_proxy_and_origin_history() {
+    let f = fixture();
+    let reader = with(SECOND);
+    f.opens("192.0.2.1", "q", "10.0.0.1");
+    assert_eq!(
+        f.order("[::ffff:10.0.0.1] q", Some("::ffff:192.0.2.1"), reader),
+        "q [::ffff:10.0.0.1]"
+    );
+    assert_eq!(
+        f.order("10.0.0.1 q", Some("::192.0.2.1"), reader),
+        "10.0.0.1 q"
+    );
+    f.list.failed(&proxy("10.0.0.1"), reader);
+    assert!(f.list.holds(&proxy("[::ffff:10.0.0.1]")));
+}
+
+#[test]
 fn one_connectors_ttl_does_not_erase_anothers_history() {
     let f = fixture();
     let mut reader = with(SECOND);

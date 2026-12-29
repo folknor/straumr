@@ -74,7 +74,10 @@ pub(crate) const CONNECTION_WINDOW: u32 = 1024 * 1024;
 pub(crate) const LEAST_HEADER_BLOCK: u32 = 64 * 1024;
 /// The `CONTINUATION` frames of a block beside those that its size needs.
 pub(crate) const SPARE_CONTINUATIONS: u32 = 32;
+/// Default high-water mark for queued HTTP/2 output.
 pub(crate) const OUTPUT: u32 = 256 * 1024;
+/// Decoded bytes in one atomic outgoing HTTP/2 field section.
+pub(crate) const OUTGOING_SECTION: usize = 256 * 1024;
 /// The three budgets below are for each concurrent stream, as if there were at least so many.
 pub(crate) const LEAST_STREAMS: u32 = 100;
 pub(crate) const RESETS_PER_STREAM: u32 = 2;

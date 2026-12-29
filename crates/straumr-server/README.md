@@ -115,8 +115,8 @@ fn main() -> io::Result<()> {
   A `BodyError`, also inside the
   `io::Error` of a failed read, gives its `BodyError::status()`: a 4xx if the
   client is at fault, such as 408 for a slow upload, 413 for one that is too
-  large and 415 for one of another type, and otherwise 500, or 503 if the system
-  had no thread to receive the upload. Ordinary application I/O errors give 500. If the upload has failed by
+  large and 415 for one of another type, and otherwise 500. If the system
+  had no thread to receive the upload, that is a 503 and a `Refusal`, not an error. Ordinary application I/O errors give 500. If the upload has failed by
   the time a handler answers, its own answer is sent only if that is a buffered
   4xx or 5xx, and otherwise the one for the failure. Middleware can inspect
   returned errors with `Reply::error()`, upload failures with
@@ -441,6 +441,25 @@ On success, the blocking and Tokio servers return a `DrainReport`. Its `reason` 
 why the drain ended. Its `survivors` counts the connections still present
 at that instant, before the runtime can cancel lingering work.
 
+A server whose last listener has failed drains its connections too, and then returns that error.
+`ServeFailure::of` finds both in it, for either server: `drain` is the report, and `error` what ended the
+accepting, with a `ListenerError` as its payload. An error from before the server began to serve has no
+`ServeFailure`:
+
+```rust,no_run
+use straumr_server::{WithCauses, web::blocking::{ServeFailure, Server}};
+
+# fn run(server: Server) {
+match server.serve() {
+    Ok(drain) => println!("{:?}, {} left", drain.reason, drain.survivors),
+    Err(error) => match ServeFailure::of(&error) {
+        Some(failure) => eprintln!("{}, {} left", WithCauses(&failure.error), failure.drain.survivors),
+        None => eprintln!("{}", WithCauses(&error)),
+    },
+}
+# }
+```
+
 Graceful shutdown tells HTTP/2 clients to stop sending new requests and gives
 existing requests up to the drain timeout to finish. There are no upgrades on
 HTTP/2. A WebSocket client uses HTTP/1.1 on the same listener.
@@ -466,7 +485,7 @@ use straumr_ws::{AcceptPolicy, Endpoint, Transport, tokio::WebSocket};
 let mut app = App::default();
 app.route(straumr_server::Method::GET, "/ws", BodyLimit(0), |req| async move {
     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    let (head, connection) = match policy.upgrade(&req.head.view(), core::num::NonZeroU64::new(req.info().id)) {
+    let (head, connection) = match policy.upgrade(&req.head.view(), req.info().connection_id()) {
         Ok(upgrade) => upgrade.into_parts(),
         Err(refused) => return refused.response().into(),
     };
@@ -489,7 +508,7 @@ Server::new(app).tcp(listener, stop).await?;
 
 Every listener accepts a bounded `SyncSender<ListenerEvent>` via `with_events`
 to report rejected connections, failures (with `Phase` and `FailureCause`), panics, and
-requests that the web server had no worker, place or stream for, without blocking the server.
+requests that the web server had no worker, place, stream or thread for, without blocking the server.
 It also hears what the server listens on, that the system cannot accept or wait for sockets and that it
 can again, which connections had to make room, that
 the server stops, and how many connections were left when it had drained. The `id` of a connection is

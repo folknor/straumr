@@ -224,6 +224,25 @@ fn a_crl_counts_by_its_number() {
         (Some(unknown_status(Skip::InvalidSignature, 1)), skipped)
     );
 
+    // A current, numbered list signed by a namesake with a different
+    // kind of key gives the same diagnostic as a spoiled signature.
+    let ml = straumr_crypto::mldsa::PrivateKey::from_seed(
+        straumr_crypto::mldsa::ParameterSet::MlDsa44,
+        &[7; 32],
+    );
+    let end = Time::utc(2099, 1, 1, 0, 0, 0);
+    let namesake = crate::x509::CrlBuilder::new(&ca_name, 3.into(), now, end)
+        .unwrap()
+        .sign(&CertSigner::MlDsa(&ml))
+        .unwrap();
+    assert_eq!(
+        verify(&namesake, &unlisted),
+        (
+            Some(unknown_status(Skip::InvalidSignature, 1)),
+            vec![CrlRejection::InvalidSignature]
+        )
+    );
+
     let clean = crate::x509::CrlBuilder::new(&ca_name, 2.into(), now, now)
         .unwrap()
         .sign(&signer)

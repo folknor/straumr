@@ -59,12 +59,10 @@ use straumr_crypto::keys::AnyPublicKey;
 const PEM_LABEL: PemLabel = PemLabel::X509Crl;
 
 byte_enum! {
-    /// Reasons a certificate may be revoked (RFC 5280 §5.3.1).
+    /// A reason for revocation in a complete CRL or OCSP status (RFC 5280 §5.3.1).
+    /// An absent or `unspecified` reason is `None`. Writers omit it.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum CrlReason {
-        /// `unspecified` (0). No `crlEntryExtensions` will be emitted when this
-        /// is the only reason on an entry.
-        Unspecified = 0,
+    pub enum RevocationReason {
         /// `keyCompromise` (1).
         KeyCompromise = 1,
         /// `cACompromise` (2).
@@ -77,36 +75,33 @@ byte_enum! {
         CessationOfOperation = 5,
         /// `certificateHold` (6).
         CertificateHold = 6,
-        /// `removeFromCRL` (8). Only allowed in delta CRLs. Both [`CrlBuilder`]
-        /// and [`CertificateRevocationList`] handle complete CRLs and refuse it.
-        RemoveFromCRL = 8,
         /// `privilegeWithdrawn` (9).
         PrivilegeWithdrawn = 9,
         /// `aACompromise` (10).
         AaCompromise = 10,
     }
 
-    /// Parses a single-byte ENUMERATED value into a `CrlReason`. Returns
-    /// `None` for values outside the set defined in
-    /// RFC 5280 §5.3.1 (value 7 is reserved; values ≥ 11 are unassigned).
-    /// Callers that want a permissive mapping can `.unwrap_or(Unspecified)`
-    /// explicitly.
-    pub fn from_u8
+    fn from_u8
 }
 
-impl CrlReason {
-    /// Reads the ENUMERATED that comes next in `reader`.
-    pub(super) fn read(reader: &mut Reader<'_>) -> Result<Self, Error> {
-        Self::from_u8(reader.read_enumerated_octet()?)
-            .ok_or(Error::Malformed(Fault::RevocationReason))
+impl RevocationReason {
+    // Both formats use CRLReason. Only a delta CRL can undo an earlier entry.
+    pub(super) fn from_der(der: &[u8]) -> Result<Option<Self>, Error> {
+        let mut reader = Reader::new(der);
+        let code = reader.read_enumerated_octet()?;
+        reader.finish()?;
+        match code {
+            0 => Ok(None),
+            8 => Err(Error::Malformed(Fault::RemoveFromCrl)),
+            code => Self::from_u8(code)
+                .map(Some)
+                .ok_or(Error::Malformed(Fault::RevocationReason)),
+        }
     }
 
-    /// RFC 5280 §5.3.1 reserves removeFromCRL for a change to a base CRL.
-    fn in_complete_crl(self) -> Result<Self, Error> {
-        match self {
-            Self::RemoveFromCRL => Err(Error::Malformed(Fault::RemoveFromCrl)),
-            reason => Ok(reason),
-        }
+    pub(super) fn to_der(self) -> Vec<u8> {
+        use straumr_crypto::der::{SmallCode, encode_enumerated};
+        encode_enumerated(SmallCode::new(self as u8).expect("one-octet revocation reason"))
     }
 }
 
@@ -199,7 +194,7 @@ pub struct RevokedCertificate {
     /// Time at which the certificate was revoked.
     pub revocation_date: Time,
     /// Optional reason code from the `cRLReason` entry extension.
-    pub reason: Option<CrlReason>,
+    pub reason: Option<RevocationReason>,
 }
 
 /// A signed DER list with checked structure and unique revoked serials.
@@ -399,7 +394,7 @@ struct Entry<'a> {
     /// Of the serial number, without a sign pad.
     magnitude: &'a [u8],
     revocation_date: Time,
-    reason: Option<CrlReason>,
+    reason: Option<RevocationReason>,
     has_extensions: bool,
 }
 
@@ -438,10 +433,7 @@ impl<'a> Entry<'a> {
                         return Err(Error::Malformed(fault).into());
                     }
                     if id == oid::CRL_REASON_CODE {
-                        let mut value = Reader::new(value);
-                        let code = CrlReason::read(&mut value)?;
-                        value.finish()?;
-                        reason = Some(code.in_complete_crl()?);
+                        reason = RevocationReason::from_der(value)?;
                     }
                 } else if critical {
                     // RFC 5280 §5.3: an unrecognized *critical* entry

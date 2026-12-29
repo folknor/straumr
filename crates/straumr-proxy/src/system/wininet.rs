@@ -92,9 +92,13 @@ pub(crate) fn settings(options: &InternetOptions) -> SystemSettings {
         // Chromium also accepts comma lists within one assignment. A comma
         // in a login must never turn part of the login into a server.
         let plain = !server.contains('@');
-        for (index, entry) in server.split(|c| plain && c == ',').enumerate() {
-            if matches!(slot, ProxySlot::Invalid(_)) {
-                break;
+        for entry in server.split(|c| plain && c == ',') {
+            // Repeated assignments append to the same failover list.
+            // Bare servers and socks= also share one fallback slot.
+            let index = match slot {
+                ProxySlot::Unset => 0,
+                ProxySlot::Set(list) => list.as_slice().len(),
+                ProxySlot::Invalid(_) => break,
             };
             match Proxy::parse_endpoint(entry, default, Vocabulary::WinInet, None) {
                 Ok(proxy) => slot.push(proxy),
@@ -128,6 +132,27 @@ mod tests {
             Route::Proxy(p) => p.to_string(),
         }
     }
+    #[test]
+    fn positions_follow_the_slot_across_assignments() {
+        for (list, index) in [
+            ("http=a;http=b:bad", 1),
+            ("http=a,b;https=c;http=d:bad,e", 2),
+            ("a;socks=b:bad", 1),
+            ("http=u:pa,ss@a;http=b:bad", 1),
+        ] {
+            assert!(
+                matches!(
+                    read(list, "").manual(&Target::parse("http://a.x/").unwrap()),
+                    Err(crate::Error::InvalidSystemSettings(crate::SystemProblem {
+                        index: Some(actual),
+                        ..
+                    })) if actual == index
+                ),
+                "{list}"
+            );
+        }
+    }
+
     #[test]
     fn discovery_windows_proxy_lists() {
         let routes = |list, url| read(list, "").manual(&Target::parse(url).unwrap()).unwrap();

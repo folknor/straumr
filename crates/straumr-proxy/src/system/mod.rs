@@ -221,15 +221,16 @@ impl SystemSettings {
                 .iter()
                 .any(|&key| key != RouteSlot::Ftp && !self.proxies.get(key).is_unset())
     }
-    /// The answer of the manual proxies.
+    /// Manual discovery with an empty NO_PROXY. Only NO_PROXY may lift
+    /// implicit loopback protection, even if the system list requests it.
     pub fn manual(&self, target: &Target) -> Result<Vec<Route>> {
-        self.manual_in(target, crate::bypass::Context::Standalone)
+        if Bypass::default().matches(target) {
+            return Ok(vec![Route::Direct]);
+        }
+        self.after_environment(target)
     }
-    pub(crate) fn manual_in(
-        &self,
-        target: &Target,
-        context: crate::bypass::Context,
-    ) -> Result<Vec<Route>> {
+    pub(crate) fn after_environment(&self, target: &Target) -> Result<Vec<Route>> {
+        let context = crate::bypass::Context::AlreadyApplied;
         if let Some(cause) = self.source_problem {
             return Err(crate::Error::InvalidSystemSettings(crate::SystemProblem {
                 origin: self.origin,

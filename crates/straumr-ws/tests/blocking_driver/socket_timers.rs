@@ -171,3 +171,21 @@ fn test_blocking_write_timeout_covers_what_a_read_sends() {
         );
     });
 }
+
+#[test]
+fn keepalive_reset_between_milliseconds_rounds_the_start_up() {
+    let origin = Instant::now();
+    let clock = HandClock::at(origin);
+    let mut ws = WebSocket::from_upgraded_with_clock(
+        Script::default(),
+        &[],
+        Connection::server(),
+        clock.handle(),
+    );
+    clock.set(origin + Duration::from_micros(1900));
+    ws.set_keepalive(pings(Duration::from_millis(10)));
+    assert_eq!(
+        ws.connection().next_deadline(),
+        Some(straumr_ws::Millis(12))
+    );
+}

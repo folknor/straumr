@@ -53,7 +53,7 @@ pub(crate) fn selected_kernels() -> [(&'static str, &'static str); 5] {
         ("sha256", sha256::selected_kernel()),
         ("sha512", sha512::selected_kernel(usize::MAX)),
         ("sha512_one_block", sha512::selected_kernel(1)),
-        ("keccak_x4", keccak),
+        ("keccak_widest", keccak),
     ]
 }
 

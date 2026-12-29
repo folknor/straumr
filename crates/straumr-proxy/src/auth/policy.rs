@@ -1,6 +1,6 @@
 use crate::{
     Error, InvalidInput, Proxy, Result,
-    host::{HostPattern, Loopback, loopback},
+    host::{HostPattern, Loopback},
 };
 
 /// Which proxies may be logged in to with a system identity. Empty by
@@ -68,15 +68,13 @@ impl LoginPolicy {
         if proxy.scheme().is_socks() {
             return false;
         }
-        let listed = self
-            .hosts
-            .iter()
-            .any(|entry| entry.matches(&proxy.address.host));
+        let host = &proxy.address.host;
+        let listed = self.hosts.iter().any(|entry| entry.matches(host));
         listed
             && (self.plain
                 || proxy.scheme().secure()
                 // Password disclosure requires a literal loopback address.
-                || matches!(loopback(&proxy.address.host), Some(Loopback::Literal(_))))
+                || matches!(host.loopback(), Some(Loopback::Literal(_))))
     }
 }
 

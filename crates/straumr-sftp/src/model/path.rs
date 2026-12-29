@@ -184,6 +184,12 @@ impl SymlinkTarget {
     }
 }
 
+impl fmt::Display for SymlinkTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
 /// A single remote path component: never empty, never `.` or `..`, and
 /// without a slash or a NUL byte.
 ///

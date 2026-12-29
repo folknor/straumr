@@ -87,8 +87,8 @@ pub(crate) trait RefusingIo: OpeningIo {
 
 /// Why there is no connection for a request.
 pub(crate) enum Unopened {
-    /// With the response that is still to be [sent](refuse).
-    Refused(RequestRefusal, Vec<u8>),
+    /// The response is still to be [sent](refuse).
+    Refused(RequestRefusal),
     Failed(Error),
 }
 
@@ -103,7 +103,7 @@ impl From<io::Error> for Unopened {
 /// returns Interrupted. The race owns the timeout and its error type.
 fn permit(io: &mut impl OpeningIo, cx: &Context<'_>) -> Poll<()> {
     if io.cutoff().is_some_and(Cutoff::expired) {
-        cx.waker().wake_by_ref();
+        straumr_time::repoll(cx.waker());
         return Poll::Pending;
     }
     if let Some(remaining) = io.allowance()
@@ -154,7 +154,7 @@ async fn receive<T>(
                 Listen::UntilLoss => read_until_loss(read),
                 Listen::PastLoss => {
                     let (read, repeated) = read_past_loss(read);
-                    straumr_time::discard_foreign(repeated);
+                    straumr_base::panics::discard(repeated);
                     (read, None)
                 }
             };
@@ -184,7 +184,7 @@ async fn receive<T>(
                     return Poll::Ready(Err(Cut::Failed(ended)));
                 }
                 Asked::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
-                    straumr_time::discard_foreign(e);
+                    straumr_base::panics::discard(e);
                     None
                 }
                 Asked::Ready(Err(e)) if is_news_of_loss(&e) => Some(e),
@@ -198,7 +198,7 @@ async fn receive<T>(
                 Asked::Nothing | Asked::PutOff => None,
             };
             if let Some(loss) = loss {
-                straumr_time::discard_foreign(failed);
+                straumr_base::panics::discard(failed);
                 return Poll::Ready(Err(Cut::Lost(loss)));
             }
             if let Some(error) = failed {
@@ -227,11 +227,21 @@ pub(crate) async fn accept(
                 .map_err(|(op, e)| Unopened::Failed(Error::opening(op, e)))?;
             Ok(accepted)
         }
-        Err((RequestRefusal::AllocationFailed, _)) => {
-            Err(io::Error::from(io::ErrorKind::OutOfMemory).into())
-        }
-        Err((refused, response)) => Err(Unopened::Refused(refused, response)),
+        Err(refused) => Err(Unopened::Refused(refused)),
     }
+}
+
+// The opening may already have failed to reserve storage. Do not allocate
+// another buffer just to tell the peer. Keep the bytes tied to the HTTP
+// writer in the test below.
+const UNAVAILABLE: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+#[test]
+fn allocation_failure_has_the_same_response_without_allocating() {
+    let mut response = Vec::new();
+    RequestRefusal::AllocationFailed.write_response(&mut response);
+    assert_eq!(UNAVAILABLE, response.as_slice());
 }
 
 /// Decide the outcome after the adapter's deadline race. A refusal
@@ -244,10 +254,17 @@ pub(crate) async fn complete_accept(
     match opened {
         Ok(accepted) => Ok(accepted),
         Err(Unopened::Failed(error)) => Err(error),
-        Err(Unopened::Refused(refused, response)) => {
+        Err(Unopened::Refused(refused)) => {
+            let mut bytes = Vec::new();
+            let response = if refused == RequestRefusal::AllocationFailed {
+                UNAVAILABLE
+            } else {
+                refused.write_response(&mut bytes);
+                bytes.as_slice()
+            };
             refuse(
                 io,
-                &response,
+                response,
                 connection,
                 straumr_http_core::RefusalDrain::DEFAULT,
             )
@@ -260,7 +277,7 @@ pub(crate) async fn complete_accept(
 /// it is only reported.
 fn told(sent: &io::Result<()>, connection: crate::conn::Id) -> bool {
     if let Err(error) = sent {
-        crate::reports::Report::RefusalWriteFailed(error.kind()).send(connection.get());
+        crate::reports::Report::RefusalWriteFailed(error.kind()).send(connection);
     }
     sent.is_ok()
 }
@@ -281,7 +298,7 @@ pub(crate) async fn refuse(
     if told(&sent, connection) {
         let end = io.cap(drain.timeout);
         use straumr_diagnostics::WsCleanup;
-        let report = |outcome| crate::reports::Report::Cleanup(outcome).send(connection.get());
+        let report = |outcome| crate::reports::Report::Cleanup(outcome).send(connection);
         if let Err(e) = io.goodbye() {
             report(WsCleanup::Goodbye(e.kind()));
         }
@@ -320,7 +337,7 @@ async fn goodbye(
     })
     .await;
     if let Err(e) = ended {
-        crate::reports::Report::Cleanup(WsCleanup::Shutdown(e.kind())).send(connection.get());
+        crate::reports::Report::Cleanup(WsCleanup::Shutdown(e.kind())).send(connection);
     }
     poll_fn(|cx| {
         let mut chunk = [0; crate::tuning::STACK_READ];
@@ -421,13 +438,13 @@ pub(crate) async fn drive_client(
             Some(AnswerError::Io(IoOperation::Read, read))
         }
         Some(Err(Cut::Failed(read))) => {
-            straumr_time::discard_foreign(read);
+            straumr_base::panics::discard(read);
             None
         }
         _ => None,
     };
     if let Some(explained) = explained {
-        straumr_time::discard_foreign(lost);
+        straumr_base::panics::discard(lost);
         return Err(explained);
     }
     if whole.is_some_and(|end| end.expired()) {
@@ -498,6 +515,8 @@ fn settings_refusal_stops_at_the_injected_allowance() {
         caps: Vec<Duration>,
         ended: bool,
         discarded: usize,
+        response: Vec<u8>,
+        eof: bool,
     }
     impl OpeningIo for Peer {
         fn cap(&mut self, time: Duration) -> Option<Cutoff> {
@@ -505,6 +524,7 @@ fn settings_refusal_stops_at_the_injected_allowance() {
             None
         }
         fn poll_write(&mut self, _: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+            self.response.extend_from_slice(bytes);
             Poll::Ready(Ok(bytes.len()))
         }
         fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<io::Result<usize>> {
@@ -521,6 +541,9 @@ fn settings_refusal_stops_at_the_injected_allowance() {
         }
         fn poll_discard(&mut self, _: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
             assert!(self.ended);
+            if self.eof {
+                return Poll::Ready(Ok(0));
+            }
             let n = buf.len().min(3);
             self.discarded += n;
             assert!(self.discarded <= 7);
@@ -546,4 +569,15 @@ fn settings_refusal_stops_at_the_injected_allowance() {
     );
     assert_eq!(peer.caps, [Duration::MAX, drain.timeout]);
     assert_eq!(peer.discarded, drain.bytes);
+
+    let mut peer = Peer {
+        eof: true,
+        ..Peer::default()
+    };
+    let refused = RequestRefusal::AllocationFailed;
+    let opened = Err(Unopened::Refused(refused));
+    let result = pin!(complete_accept(&mut peer, id, opened)).poll(&mut cx);
+    assert!(matches!(result, Poll::Ready(Err(Error::Request(error))) if error == refused));
+    assert_eq!(peer.response, UNAVAILABLE);
+    assert!(peer.ended);
 }

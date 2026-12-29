@@ -74,6 +74,7 @@ use super::{
     park::{Interest, Key, Poller, Reason, Times},
     reply::{Opening, Takeover},
 };
+pub use crate::events::ServeFailure;
 use crate::tuning::web::VAIN_WAITS;
 use crate::{
     BodyError, Cancelled, InvalidSetting, ListenerEvent, Phase, ServerConn,
@@ -252,7 +253,8 @@ impl Server {
     /// were still registered when the server stopped waiting for them: none
     /// are left, the drain time has ended, or it was aborted. One counts from
     /// its handshake on until it is closed, with a request in progress or as
-    /// an upgraded session.
+    /// an upgraded session. After startup, an error carries a [`ServeFailure`]
+    /// with the drain report.
     pub fn serve(self) -> io::Result<crate::DrainReport> {
         self.validate()?;
         self.events.stop.configure(
@@ -943,7 +945,7 @@ async fn attend<T>(
         };
         match peer.look(cx, turn)? {
             None => {
-                cx.waker().wake_by_ref();
+                straumr_time::repoll(cx.waker());
                 cell.wait(Ask::called())
             }
             // As there: a stop is no news to the application.
@@ -1694,7 +1696,7 @@ impl Feed for Borrowed {
             };
             self.reads = 0;
             let Some((begun, (fetching, waiting))) = begun else {
-                cx.waker().wake_by_ref();
+                straumr_time::repoll(cx.waker());
                 return Poll::Pending;
             };
             // The driver reports it, as it does any failure of an upload.

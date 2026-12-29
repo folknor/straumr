@@ -86,7 +86,7 @@ pub(super) async fn race<T>(
         loop {
             if budget == 0 && waiting.len() > 0 {
                 deferred = starts;
-                cx.waker().wake_by_ref();
+                straumr_time::repoll(cx.waker());
                 return Poll::Pending;
             }
             let staggered = starts == 0;

@@ -1366,7 +1366,7 @@ fn test_close_with_a_code() {
 fn stalled_head_output_is_bounded_and_refusals_leave_updates_pending() {
     let (mut conn, mut reader) = open(Config::new().try_encoder_table_size(0).unwrap());
     run_ok(&mut conn, &Client::bare().get(1, "/").take());
-    let limit = crate::tuning::OUTPUT as usize;
+    let limit = crate::tuning::OUTGOING_SECTION;
     let big = vec![b'v'; limit];
     let send = |conn: &mut ServerConn, n: usize| {
         conn.send_headers(
@@ -1391,6 +1391,7 @@ fn stalled_head_output_is_bounded_and_refusals_leave_updates_pending() {
     assert_eq!(conn.output(), before);
     assert_eq!(before[9], 0x20);
     assert!(!reader.read(&mut conn).is_empty());
+    assert_eq!(run(&mut conn, &[]), [Ev::Writable(1)]);
     assert_eq!(send(&mut conn, 1), Ok(ResponsePlan::Interim));
 }
 
@@ -1663,6 +1664,53 @@ fn drain_discards_whole_exchanges_above_the_cutoff() {
 }
 
 #[test]
+fn sections_share_the_output_mark_but_need_no_data_credit() {
+    let (mut conn, _) = open(Config::new().try_max_output(10).unwrap());
+    run_ok(&mut conn, &Client::bare().get(1, "/a").get(3, "/b").take());
+    conn.send_window = 0;
+    assert_eq!(
+        conn.send_headers(sid(1), crate::status::OK, &[], false),
+        Ok(ResponsePlan::Body)
+    );
+    let head = |conn: &mut ServerConn| conn.send_headers(sid(3), crate::status::OK, &[], true);
+    assert_eq!(head(&mut conn), Err(SendError::OutputFull));
+    assert_eq!(conn.send_trailers(sid(1), &[]), Err(SendError::OutputFull));
+    conn.consume_output(conn.output().len() - 10);
+    assert!(conn.poll().unwrap().is_none());
+    conn.consume_output(1);
+    assert!(matches!(conn.poll().unwrap(), Some(Event::Writable { stream }) if stream == sid(1)));
+    conn.send_trailers(sid(1), &[]).unwrap();
+    // The trailers filled it again before the second waiter was polled.
+    assert!(conn.poll().unwrap().is_none());
+    conn.consume_output(usize::MAX);
+    assert_eq!(run(&mut conn, &[]), [Ev::Writable(3)]);
+    assert_eq!(head(&mut conn), Ok(ResponsePlan::Ended));
+}
+
+#[test]
+fn sections_can_start_above_the_default_output_mark() {
+    let (mut conn, _) = open(Config::new().try_max_output(1 << 20).unwrap());
+    run_ok(&mut conn, &Client::bare().get(1, "/").take());
+    let value = vec![b'~'; 100_000];
+    for _ in 0..3 {
+        assert_eq!(
+            conn.send_headers(
+                sid(1),
+                crate::status::EARLY_HINTS,
+                &[HeaderField::new(b"x", &value)],
+                false,
+            ),
+            Ok(ResponsePlan::Interim)
+        );
+    }
+    assert!(conn.output().len() > crate::tuning::OUTPUT as usize);
+    assert_eq!(
+        conn.send_headers(sid(1), crate::status::OK, &[], true),
+        Ok(ResponsePlan::Ended)
+    );
+}
+
+#[test]
 fn draining_output_wakes_a_partial_write() {
     let (mut conn, mut reader) = open(Config::new().try_max_output(12).unwrap());
     run_ok(&mut conn, &Client::bare().get(1, "/").take());
@@ -1726,6 +1774,7 @@ fn a_stream_that_is_always_ready_leaves_the_others_their_turn() {
     let mut c = Client::bare();
     run_ok(&mut conn, &c.get(1, "/a").get(3, "/b").get(5, "/c").take());
     for id in [1, 3, 5] {
+        let _ = reader.read(&mut conn);
         assert_eq!(
             conn.send_headers(sid(id), crate::status::OK, &[], false),
             Ok(ResponsePlan::Body)
@@ -2321,6 +2370,7 @@ fn writable_accounts_for_other_streams_between_polls() {
     let (mut conn, mut reader) = open(Config::new().try_max_output(10).unwrap());
     run_ok(&mut conn, &Client::bare().get(1, "/a").get(3, "/b").take());
     for id in [1, 3] {
+        let _ = reader.read(&mut conn);
         assert_eq!(
             conn.send_headers(sid(id), crate::status::OK, &[], false),
             Ok(ResponsePlan::Body)

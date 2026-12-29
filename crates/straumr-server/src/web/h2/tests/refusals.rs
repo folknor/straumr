@@ -439,3 +439,76 @@ fn interim_send_failure_retains_the_engine_error() {
     ));
     assert!(events.try_recv().is_err());
 }
+
+#[test]
+fn an_oversized_reply_is_an_application_failure() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
+    let (tx, events) = std::sync::mpsc::sync_channel(4);
+    let sink = crate::EventSink::new(tx);
+    conn.whose.events = sink.weak();
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    let id = client.send_request(&parts(Method::GET), true).unwrap();
+    conn.input = client.output().to_vec().into();
+    digest(&mut conn, &mut crate::web::drive::memory_link());
+    let reply = Response::new(FinalStatus::OK).header("x", vec![b'a'; 300 * 1024]);
+    conn.streams.get_mut(&id.value()).unwrap().head =
+        Some(ResponseHead::new(&Method::GET, &reply, None).unwrap());
+    assert!(conn.fill());
+    assert_eq!(
+        read(&mut client, conn.engine.output()),
+        [(id.value(), Err(ErrorCode::INTERNAL_ERROR))]
+    );
+    let crate::ListenerEvent::Failure {
+        phase: Phase::Response,
+        cause: crate::FailureCause::Application,
+        error,
+        ..
+    } = events.try_recv().unwrap()
+    else {
+        panic!()
+    };
+    assert!(matches!(
+        error.get_ref().unwrap().downcast_ref::<SendError>(),
+        Some(SendError::SectionTooLarge { limit: 262_144 })
+    ));
+}
+
+#[test]
+fn a_head_that_fills_the_output_leaves_its_trailers_for_the_next_turn() {
+    let app = App::default();
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    let id = client.send_request(&parts(Method::GET), true).unwrap();
+    conn.input = client.output().to_vec().into();
+    digest(&mut conn, &mut crate::web::drive::memory_link());
+    let reply = Response::new(FinalStatus::OK)
+        .header("x", vec![b'~'; 160 * 1024])
+        .chunked();
+    let trailers = crate::web::reply::Trailers::new()
+        .field("x-end", "yes")
+        .checked()
+        .unwrap();
+    let stream = conn.streams.get_mut(&id.value()).unwrap();
+    stream.head = Some(ResponseHead::new(&Method::GET, &reply, None).unwrap());
+    stream.end = Some(End::Whole(Some(trailers)));
+    assert!(conn.fill());
+    assert!(conn.engine.output().len() >= ENGINE_OUTPUT as usize);
+    let stream = conn.streams.get(&id.value()).unwrap();
+    assert!(stream.head.is_none() && matches!(stream.end, Some(End::Whole(Some(_)))));
+    conn.engine.consume_output(usize::MAX);
+    assert!(conn.fill());
+    assert!(matches!(
+        frame::decode(conn.engine.output(), 16_384).unwrap(),
+        frame::Decoded::Frame {
+            frame: Frame::Headers {
+                stream,
+                end_stream: true,
+                ..
+            },
+            ..
+        } if stream == id
+    ));
+}

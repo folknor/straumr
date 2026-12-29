@@ -176,7 +176,7 @@ async fn farewell<E: Engine>(
             }
         }
         // Whatever was ready last has left no waker behind.
-        cx.waker().wake_by_ref();
+        straumr_time::repoll(cx.waker());
         alarm.poll(cx).map(|_| Outcome::Expired)
     })
     .await

@@ -920,3 +920,36 @@ fn verifiers_refuse_by_cause() {
     assert_eq!(SigKind::of(&key), Some(SigKind::Ecdsa));
     assert_eq!(SigKind::of(&rsa), Some(SigKind::Rsa));
 }
+
+#[test]
+fn tls12_signs_with_the_peers_hash_while_tls13_binds_the_curve() {
+    use crate::signature_registry::AlgorithmId;
+    use straumr_crypto::ec::EcdsaPrivateKey;
+
+    let mut rng = crate::test_util::drbg(b"ecdsa-pairs", b"nonce");
+    let policy = SignaturePolicy::modern().permit(AlgorithmId::EcdsaP521Sha256);
+    let msg = b"ServerKeyExchange params";
+    for (curve, hash) in [
+        (CurveId::P256, HashId::Sha384),
+        (CurveId::P384, HashId::Sha256),
+        (CurveId::P521, HashId::Sha256),
+    ] {
+        let key = EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
+        let public = AnyPublicKey::Ecdsa(key.public_key());
+        let key = SigningKey::Ecdsa(key);
+        let other = ecdsa_scheme(hash);
+        let natural = ecdsa_scheme(curve.natural_hash());
+        let choose = |version, offered: &[SignatureScheme]| {
+            key.negotiate(version, LeafRsaForm::Other, offered)
+        };
+        assert_eq!(choose(TLS12, &[other, natural]), Some(natural));
+        assert_eq!(choose(TLS12, &[other]), Some(other));
+        let sig = key.sign(TLS12, other, msg, Some(&mut rng)).unwrap();
+        verify_signature(TLS12, SIGNED, other, &public, msg, &sig, &policy).unwrap();
+        assert_eq!(choose(TLS13, &[other]), None);
+        assert_eq!(
+            key.sign(TLS13, other, msg, Some(&mut rng)),
+            Err(Error::UnsupportedSignatureScheme(other))
+        );
+    }
+}

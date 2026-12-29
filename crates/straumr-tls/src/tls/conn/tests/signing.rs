@@ -266,3 +266,19 @@ fn tls12_tells_a_broken_message_from_a_broken_signature() {
         }
     }
 }
+
+#[test]
+fn tls12_p384_server_accepts_a_sha256_only_offer() {
+    let (server, cert) = p384_server12();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert).unwrap();
+    let mut client = client_config12(roots);
+    let scheme = crate::tls::codec::SignatureScheme::ECDSA_SECP256R1_SHA256;
+    client.test_signature_algorithms = Some(alloc::vec![scheme]);
+    let mut rng = crate::test_util::drbg(b"p384-sha256-client", b"nonce");
+    let mut client = ClientConnection12::new(client, loopback(), &mut rng).unwrap();
+    let rng = crate::test_util::drbg(b"p384-sha256-server", b"nonce");
+    let mut server = ServerConnection12::new(server, rng);
+    pair::run(&mut client, &mut server).completed();
+    assert_eq!(client.peer_signature_scheme(), Some(scheme));
+}

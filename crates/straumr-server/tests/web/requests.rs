@@ -246,3 +246,50 @@ fn direct_call_checks_buffered_length_before_dispatch() {
         assert_eq!(reply.response().status(), status);
     }
 }
+
+#[test]
+fn capacity_errors_keep_the_reason_through_io() {
+    use std::{error::Error, io};
+    use straumr_server::BodyError;
+
+    let cause = Arc::new(io::Error::other("private thread error"));
+    let upload = BodyError::NoThread(Arc::clone(&cause));
+    let reason = Refusal::Upload(Arc::clone(&cause));
+    let wrapped = io::Error::other(reason.clone());
+    assert!(matches!(Refusal::of(&wrapped), Some(Refusal::Upload(_))));
+    for reply in [
+        Reply::from(upload.clone()),
+        Reply::from(io::Error::from(upload)),
+        Reply::from(reason),
+        Reply::from(wrapped),
+    ] {
+        assert_eq!(reply.response().status(), 503);
+        assert!(reply.error().is_none());
+        let refusal = reply.refusal().unwrap();
+        assert!(matches!(refusal, Refusal::Upload(e) if Arc::ptr_eq(e, &cause)));
+        assert!(!format!("{refusal:?}").contains("private thread error"));
+        let source = refusal
+            .source()
+            .unwrap()
+            .downcast_ref::<io::Error>()
+            .unwrap();
+        assert!(std::ptr::eq(source, cause.as_ref()));
+    }
+    for error in [
+        io::Error::from(NoWorker::Full),
+        io::Error::from(NoPlace::Full),
+        io::Error::other(Refusal::Streams),
+    ] {
+        let reason = Refusal::of(&error).unwrap();
+        let reply = Reply::from(error);
+        assert_eq!(reply.response().status(), 503);
+        assert_eq!(reply.refusal().unwrap().to_string(), reason.to_string());
+        assert!(reply.error().is_none());
+    }
+    let nested = io::Error::other(io::Error::other(Refusal::Streams));
+    assert!(Refusal::of(&nested).is_none());
+    let reply = Reply::from(nested);
+    assert_eq!(reply.response().status(), 500);
+    assert!(reply.error().is_some());
+    assert!(reply.refusal().is_none());
+}

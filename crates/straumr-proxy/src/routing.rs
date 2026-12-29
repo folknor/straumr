@@ -44,6 +44,9 @@ pub struct SystemProblem {
     pub origin: Origin,
     pub field: SettingField,
     pub cause: SettingCause,
+    /// Where in the list of the slot the proxy is that cannot be used, counted from zero. If a
+    /// setting assigns to a slot more than once, as `http=a;http=b` does, the assignments
+    /// make one list and are counted through.
     pub index: Option<usize>,
 }
 impl SystemProblem {

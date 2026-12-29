@@ -42,7 +42,7 @@ pub enum RequestRefusal {
     /// [`AcceptPolicy::max_request_head`](crate::AcceptPolicy::max_request_head) of a raw one, or
     /// the ceiling of straumr-http-core for one that
     /// [`ServerHandshake::from_request`](crate::ServerHandshake::from_request) puts together.
-    /// Answered with 431.
+    /// The HTTP limit determines the status (414 for a start line, 431 for the whole head).
     HeadTooLarge(straumr_http_core::OverLimit),
     /// Missing, repeated or invalid `Host` authority.
     InvalidHost,
@@ -60,7 +60,8 @@ pub enum RequestRefusal {
     UnsupportedVersion,
     /// A `Sec-WebSocket-Protocol` offer is invalid or exceeds the limit.
     InvalidProtocol,
-    /// The upgrade request declares or expects a body or has invalid framing. The bytes after the head must be
+    /// The upgrade request declares or expects a body. Invalid HTTP framing is
+    /// reported by [`HttpHead`](Self::HttpHead). The bytes after the head must be
     /// WebSocket frames only, or a front proxy that reads the body would
     /// disagree with this end about where the frames start (request
     /// smuggling). Answer `400`.
@@ -98,9 +99,7 @@ impl fmt::Display for RequestRefusal {
             Self::InvalidProtocol => {
                 f.write_str("invalid, repeated, or excessive subprotocol offer")
             }
-            Self::UnexpectedBody => {
-                f.write_str("the upgrade request declares a body or has invalid framing")
-            }
+            Self::UnexpectedBody => f.write_str("the upgrade request declares or expects a body"),
             Self::Policy(PolicyRefusal::Origin) => {
                 f.write_str("the Origin is not allowed to connect")
             }
@@ -119,9 +118,9 @@ impl fmt::Display for RequestRefusal {
 impl core::error::Error for RequestRefusal where Self: Send + Sync + 'static {}
 
 impl RequestRefusal {
-    /// The HTTP status a server should answer a refused request with: 426
-    /// for an unsupported version, 431 for an oversized head, 403 for a
-    /// refused Origin or Host, 400 otherwise.
+    /// HTTP parse and limit errors carry the status chosen by the HTTP layer.
+    /// An unsupported WebSocket version gets 426, a refused Origin or Host
+    /// gets 403, allocation failure gets 503 and other opening errors get 400.
     ///
     /// # Examples
     ///
@@ -135,17 +134,12 @@ impl RequestRefusal {
         match self {
             Self::AllocationFailed => straumr_http_core::RefusalStatus::SERVICE_UNAVAILABLE,
             Self::UnsupportedVersion => straumr_http_core::RefusalStatus::UPGRADE_REQUIRED,
-            Self::HttpHead(error) if crate::head::exceeds_budget(*error) => {
-                straumr_http_core::RefusalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE
-            }
-            Self::HeadTooLarge(_) => {
-                straumr_http_core::RefusalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE
-            }
+            Self::HttpHead(error) => error.status(),
+            Self::HeadTooLarge(limit) => limit.status(),
             Self::Policy(PolicyRefusal::Origin | PolicyRefusal::Host) => {
                 straumr_http_core::RefusalStatus::FORBIDDEN
             }
             Self::NotGet
-            | Self::HttpHead(_)
             | Self::MalformedHead
             | Self::InvalidHost
             | Self::InvalidOrigin

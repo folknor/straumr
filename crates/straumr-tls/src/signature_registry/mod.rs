@@ -146,42 +146,44 @@ impl SignaturePolicy {
         algorithm: &crate::x509::SignatureAlgorithmIdentifier<'_>,
     ) -> Result<(), SignatureRefusal> {
         let unsupported = SignatureRefusal::UnsupportedAlgorithm;
-        let entry = resolve(key, algorithm).ok_or(unsupported)?;
+        let resolve::Resolution::Compatible(_, op) = resolve::classify(key, algorithm) else {
+            return Err(unsupported);
+        };
         if matches!(key, AnyPublicKey::RsaPss(..)) && algorithm.pss_params().is_none() {
             return Err(unsupported);
         }
-        let op = operation(Use::Chain, entry, key).ok_or(unsupported)?;
         self.check(Use::Chain, op, key)
     }
 
-    /// Resolve the signature with the actual issuer key (including PSS
-    /// restrictions) before consulting the certificate-path policy.
+    /// Apply policy to a potential issuer. This must be paired with local
+    /// signature verification. An incompatible key passes this step because
+    /// verification rejects it even under a policy permitting both algorithms.
     pub(crate) fn check_chain_signature(
         &self,
         key: &AnyPublicKey,
         algorithm: &crate::x509::SignatureAlgorithmIdentifier<'_>,
     ) -> Result<(), SignatureRefusal> {
-        let algo = resolve(key, algorithm).ok_or(SignatureRefusal::UnsupportedAlgorithm)?;
-        match operation(Use::Chain, algo, key) {
-            // Whether the key is at fault, or this signature of a good one.
-            Some(operation) => match self.check(Use::Chain, operation, key) {
-                Err(SignatureRefusal::DisallowedAlgorithm)
-                    if self.permits_some(Use::Chain, algo)
-                        && self.admit_key(Use::Chain, key).is_err() =>
-                {
-                    Err(SignatureRefusal::DisallowedKey)
-                }
-                verdict => verdict,
-            },
-            // A namesake of the issuer with a key of another kind. That the
-            // signature is not by it is for the verification to say, which
-            // refuses the pair.
-            None if !self.permits_some(Use::Chain, algo) => {
-                Err(SignatureRefusal::DisallowedAlgorithm)
+        use resolve::Resolution;
+        let (algo, operation) = match resolve::classify(key, algorithm) {
+            Resolution::Unknown => return Err(SignatureRefusal::UnsupportedAlgorithm),
+            // This one signs nothing at all, so it is no issuer's under any policy.
+            Resolution::Mismatch if matches!(key, AnyPublicKey::X25519(_)) => {
+                return Err(SignatureRefusal::DisallowedKey);
             }
-            None => self
-                .admit_key(Use::Chain, key)
-                .map_err(|_| SignatureRefusal::DisallowedKey),
+            // A namesake cannot tell us whether the real issuer passes policy.
+            // Verification rejects this pair before doing signature arithmetic.
+            // Platform links have no such step and use check_verified_link.
+            Resolution::Mismatch => return Ok(()),
+            Resolution::Compatible(id, op) => (id, op),
+        };
+        match self.check(Use::Chain, operation, key) {
+            Err(SignatureRefusal::DisallowedAlgorithm)
+                if self.permits_some(Use::Chain, algo)
+                    && self.admit_key(Use::Chain, key).is_err() =>
+            {
+                Err(SignatureRefusal::DisallowedKey)
+            }
+            verdict => verdict,
         }
     }
 

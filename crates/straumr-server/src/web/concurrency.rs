@@ -354,9 +354,7 @@ impl Future for Turn<'_> {
         let done = if let Some(Ticket { id, outcome }) = &self.ticket {
             match outcome.get() {
                 Some(Outcome::Granted) => Poll::Ready(Ok(self.granted())),
-                Some(Outcome::Stopped) => Poll::Ready(Err(NoPlace::NoThread(Arc::new(
-                    io::Error::other("timer stopped"),
-                )))),
+                Some(Outcome::Stopped) => Poll::Ready(Err(NoPlace::TimerStopped)),
                 Some(Outcome::Late) => Poll::Ready(Err(NoPlace::TimedOut)),
                 None => {
                     #[expect(
@@ -459,12 +457,15 @@ pub enum NoPlace {
     TimedOut,
     /// The system has no thread to give that would keep the time of the wait.
     NoThread(Arc<io::Error>),
+    /// The timer stopped before the wait ended.
+    TimerStopped,
 }
 impl fmt::Debug for NoPlace {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Full => f.write_str("Full"),
             Self::TimedOut => f.write_str("TimedOut"),
+            Self::TimerStopped => f.write_str("TimerStopped"),
             Self::NoThread(error) => f.debug_tuple("NoThread").field(&shown(error)).finish(),
         }
     }
@@ -475,6 +476,7 @@ impl fmt::Display for NoPlace {
             Self::Full => "every place under the concurrency limit is taken",
             Self::TimedOut => "no place under the concurrency limit was free in time",
             Self::NoThread(_) => "no thread could be started for a wait with a timeout",
+            Self::TimerStopped => "the timer stopped while waiting for a place",
         })
     }
 }
@@ -485,7 +487,7 @@ where
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::NoThread(error) => Some(&**error),
-            Self::Full | Self::TimedOut => None,
+            Self::Full | Self::TimedOut | Self::TimerStopped => None,
         }
     }
 }
@@ -495,6 +497,7 @@ impl From<NoPlace> for io::Error {
             NoPlace::Full => io::ErrorKind::WouldBlock,
             NoPlace::TimedOut => io::ErrorKind::TimedOut,
             NoPlace::NoThread(error) => error.kind(),
+            NoPlace::TimerStopped => io::ErrorKind::Other,
         };
         Self::new(kind, error)
     }
@@ -502,7 +505,7 @@ impl From<NoPlace> for io::Error {
 /// A 503 with this as its [`refusal`](Reply::refusal).
 impl From<NoPlace> for Reply {
     fn from(error: NoPlace) -> Self {
-        Self::refused(error)
+        super::Refusal::from(error).into()
     }
 }
 
@@ -833,6 +836,37 @@ mod tests {
             assert_eq!(place.is_some(), parallel > 0);
             assert!(matches!(now(&limit), Some(Err(NoPlace::Full))));
         }
+    }
+
+    #[test]
+    fn a_timer_that_stops_releases_the_waiter_and_names_the_refusal() {
+        let clock = ManualQueueClock::new(Instant::now());
+        let limit = Concurrency::with_queue_clock(clock.clone(), 1, 1, SHORT);
+        let place = limit.acquire_blocking().unwrap();
+        let bell = Arc::default();
+        let mut turn = join(&limit, &bell);
+        clock.stop();
+        assert_eq!(bell.rung(), 1);
+        let Poll::Ready(Err(error)) = poll(&mut turn, &bell) else {
+            panic!("the timer has stopped")
+        };
+        assert!(matches!(error, NoPlace::TimerStopped));
+        assert!(std::error::Error::source(&error).is_none());
+        assert_eq!(
+            error.to_string(),
+            "the timer stopped while waiting for a place"
+        );
+        let error = io::Error::from(error);
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        let reply = Reply::from(error);
+        assert_eq!(reply.response().status(), 503);
+        assert_eq!(
+            reply.refusal().unwrap().diagnostic(),
+            straumr_diagnostics::ServerRefusal::PlaceTimerStopped
+        );
+        assert_eq!(clock.pending(), 0);
+        drop(place);
+        assert_eq!(counts(&limit), (0, 0, 0));
     }
 
     #[test]

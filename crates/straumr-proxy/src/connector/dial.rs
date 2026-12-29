@@ -87,7 +87,7 @@ impl ProxyConnector {
     /// A stream to the proxy itself.
     async fn reach(&self, means: &Means, seen: &AttemptProgress) -> Result<Unclaimed<Inner>> {
         let proxy = &seen.proxy;
-        let host = bare(&proxy.address.host);
+        let host = proxy.host();
         let offer: &[&[u8]] = &[straumr_tls::ALPN_HTTP_11];
         // Built before the proxy is dialled, so a TLS setting that cannot be
         // used (roots that fail to load, a failing factory) reaches nobody

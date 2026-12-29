@@ -123,7 +123,10 @@ mod tests {
         for proxy in ["u:p@p:81", "other:p@p:81", "q:81", "u:p@q:81"] {
             defaults.add(Proxy::parse(proxy).unwrap()).unwrap();
         }
+        defaults.add(Proxy::parse("u:p@10.0.0.1").unwrap()).unwrap();
         for (endpoint, expected) in [
+            ("[::ffff:10.0.0.1]", "u:p@10.0.0.1"),
+            ("[::10.0.0.1]", "[::10.0.0.1]"),
             ("p:81", "u:p@p:81"),
             ("discovered:p@p:81", "discovered:p@p:81"),
             ("p:80", "p:80"),

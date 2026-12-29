@@ -39,21 +39,21 @@ pub trait Clock: Send + Sync {
 #[must_use]
 #[track_caller]
 pub fn now(clock: &dyn Clock) -> Instant {
-    crate::foreign(|| clock.now())
+    straumr_base::ambient::foreign(|| clock.now())
 }
 
 /// Ask [`Clock::keeps_system_time`] with the same check as [`now`].
 #[must_use]
 #[track_caller]
 pub fn keeps_system_time(clock: &dyn Clock) -> bool {
-    crate::foreign(|| clock.keeps_system_time())
+    straumr_base::ambient::foreign(|| clock.keeps_system_time())
 }
 
 /// Read [`WallClock::unix`] with the same check as [`now`].
 #[must_use]
 #[track_caller]
 pub fn unix(clock: &dyn WallClock) -> Option<Duration> {
-    crate::foreign(|| clock.unix())
+    straumr_base::ambient::foreign(|| clock.unix())
 }
 
 /// Whether an instant of one clock is known to be the same time on the other: they are one
@@ -299,13 +299,13 @@ impl Arm {
     /// Retire an active sleep in the calling driver's panic boundary.
     /// Ordinary drop contains destructor failures during cancellation or unwind.
     pub fn retire(mut self) {
-        crate::foreign(|| drop(self.sleep.take()));
+        straumr_base::ambient::foreign(|| drop(self.sleep.take()));
     }
 
     /// Arm one step from a reading on this clock. An infinite deadline has no step.
     pub fn new(clock: &dyn Clock, end: Deadline, reading: Instant) -> Option<Self> {
         let at = end.wake(reading)?;
-        let sleep = crate::foreign(|| clock.sleep_until(at));
+        let sleep = straumr_base::ambient::foreign(|| clock.sleep_until(at));
         Some(Self {
             at,
             sleep: Some(sleep),
@@ -315,12 +315,12 @@ impl Arm {
         self.at
     }
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        crate::foreign(|| self.sleep.as_mut().expect("armed").as_mut().poll(cx))
+        straumr_base::ambient::foreign(|| self.sleep.as_mut().expect("armed").as_mut().poll(cx))
     }
 }
 impl Drop for Arm {
     fn drop(&mut self) {
-        crate::discard_foreign(self.sleep.take());
+        straumr_base::panics::discard(self.sleep.take());
     }
 }
 

@@ -687,11 +687,12 @@ impl Config {
         }
     }
 
-    /// Output budget for [`send_data`](ServerConn::send_data), including
-    /// DATA frame headers (default 256 KiB, and no less than a frame
-    /// takes that carries one byte). Control frames and empty end markers
-    /// remain available. Field sections have a separate 256 KiB limit and
-    /// wait while at least that much output is queued.
+    /// Output high-water mark (default 256 KiB, minimum one DATA frame
+    /// carrying one byte). DATA must fit including frame headers. A field
+    /// section may start below the mark and cross it in one write. Its
+    /// decoded size is independently limited to 256 KiB so even the smallest
+    /// queue can send a head. Control frames and empty end markers remain
+    /// available.
     ///
     /// See [`Setting::bounds`] for the supported range.
     pub const fn try_max_output(mut self, n: u32) -> Result<Self, InvalidLimit> {
@@ -1106,7 +1107,8 @@ pub enum SendError {
     /// The outgoing field list, including pseudo-fields and HPACK per-field
     /// overhead, exceeds the local section limit.
     SectionTooLarge { limit: usize },
-    /// Drain output before attempting another field section.
+    /// Drain output before attempting another field section. [`Event::Writable`]
+    /// signals when the section can be retried.
     OutputFull,
     /// No open stream with this identifier (never opened, reset, or done).
     UnknownStream,
@@ -1186,6 +1188,7 @@ struct Stream<S> {
     unreleased: u32,
     send_window: i64,
     wants_write: bool,
+    wants_section: bool,
     /// End offset of the latest local field section or DATA, including 1xx.
     last_output_end: OutputEnd,
 }
@@ -1323,8 +1326,13 @@ impl<S> Stream<S> {
         }
     }
 
-    fn take_writable(&mut self) -> bool {
+    fn take_data_waiter(&mut self) -> bool {
         self.send != Half::Ended && self.send_window > 0 && std::mem::take(&mut self.wants_write)
+    }
+
+    fn take_writable(&mut self, data: bool) -> bool {
+        let body = data && self.take_data_waiter();
+        (self.send != Half::Ended && std::mem::take(&mut self.wants_section)) || body
     }
 }
 
@@ -1521,6 +1529,8 @@ pub struct Connection<R: Role> {
     /// can go on. Checked at delivery, since the caller can use the space or
     /// end a stream between polls.
     check_writable: bool,
+    /// A refused request has no stream yet. All retries share the next ID.
+    wants_open: bool,
     /// The last stream reported for that. The check starts after it, so that
     /// one that fills the space each time cannot keep the others waiting.
     last_writable: Option<ClientId>,
@@ -1669,6 +1679,7 @@ impl<R: Role> Connection<R> {
             probes: Probes::default(),
             events: VecDeque::new(),
             check_writable: false,
+            wants_open: false,
             last_writable: None,
             error: None,
             pending_priority: BTreeMap::new(),
@@ -1817,14 +1828,19 @@ impl<R: Role> Connection<R> {
             unreleased: 0,
             send_window: i64::from(self.peer.initial_window_size),
             wants_write: false,
+            wants_section: false,
             last_output_end: OutputEnd(0),
         }
+    }
+
+    fn output_room(&self) -> usize {
+        (self.config.max_output as usize).saturating_sub(self.out.len())
     }
 
     fn data_room(&self) -> usize {
         let max_frame = self.peer.max_frame_size as usize;
         // Each complete frame and the last partial one need their own header.
-        let room = (self.config.max_output as usize).saturating_sub(self.out.len());
+        let room = self.output_room();
         let full = max_frame + frame::HEADER_LEN;
         (room / full) * max_frame + (room % full).saturating_sub(frame::HEADER_LEN)
     }
@@ -1833,22 +1849,46 @@ impl<R: Role> Connection<R> {
         self.send_window > 0 && self.data_room() != 0
     }
 
+    fn next_open(&self) -> Result<StreamId, SendError> {
+        match self.state {
+            State::Closed => Err(SendError::Closed),
+            State::Draining { .. } => Err(SendError::GoingAway),
+            _ if self.peer_goaway.is_some() => Err(SendError::GoingAway),
+            _ => self
+                .next_stream
+                .map(ClientId::wire)
+                .ok_or(SendError::GoingAway),
+        }
+    }
+
     fn next_writable(&mut self) -> Option<StreamId> {
         if !self.check_writable {
             return None;
         }
-        let ready =
-            |(&id, s): (&ClientId, &mut Stream<R::StreamState>)| s.take_writable().then_some(id);
+        if self.output_room() == 0 {
+            self.check_writable = false;
+            return None;
+        }
+        // Sections need neither a DATA frame header nor flow-control credit.
+        let data = self.can_write_data();
+        let ready = |(&id, s): (&ClientId, &mut Stream<R::StreamState>)| {
+            s.take_writable(data).then_some(id)
+        };
         let last = self.last_writable.map_or(0, |id| id.0);
-        let mut next = None;
-        if self.can_write_data() {
-            next = self
-                .streams
-                .range_mut(last.saturating_add(1)..)
-                .find_map(ready);
-            if next.is_none() {
-                next = self.streams.range_mut(..=last).find_map(ready);
-            }
+        let mut next = self
+            .streams
+            .range_mut(last.saturating_add(1)..)
+            .find_map(ready);
+        // The unopened stream follows every existing one in the rotation.
+        if next.is_none()
+            && std::mem::take(&mut self.wants_open)
+            && let Ok(stream) = self.next_open()
+        {
+            self.last_writable = None;
+            return Some(stream);
+        }
+        if next.is_none() {
+            next = self.streams.range_mut(..=last).find_map(ready);
         }
         // Each stream reported stops waiting, so the check comes to an end.
         self.check_writable = next.is_some();
@@ -1924,7 +1964,8 @@ impl<R: Role> Connection<R> {
 
     /// Whether the peer has acknowledged this side's `SETTINGS`. A driver
     /// that wants `SETTINGS_TIMEOUT` closes the connection when this stays
-    /// false past its deadline.
+    /// false past its deadline. Neither the straumr HTTP client nor the web
+    /// server sets such a deadline. Both leave this optional timeout off.
     #[must_use]
     pub fn settings_acked(&self) -> bool {
         self.settings_unacked.is_empty()
@@ -2803,7 +2844,10 @@ impl<R: Role> Connection<R> {
                         }
                         return Ok((Step::Nothing, Paid::by(Bound::Once)));
                     }
-                    // Our own sample's answer, at most one per one sent.
+                    // This ACK proves the peer read everything ahead of the
+                    // adaptive PING. We use it only for the window sample and
+                    // do not count it toward `acknowledged`. Confirming those
+                    // same bytes costs the server at most one extra PING.
                     if payload == BDP_PING
                         && let Some(b) = &mut self.bdp
                         && b.sampling()
@@ -2902,7 +2946,7 @@ impl<R: Role> Connection<R> {
                 }
                 let paid = self.ledger.update()?;
                 s.send_window += inc;
-                if room && s.take_writable() {
+                if room && s.take_data_waiter() {
                     return Ok((Step::Writable(stream), paid));
                 }
                 Ok((Step::Nothing, paid))
@@ -3139,11 +3183,18 @@ impl<R: Role> Connection<R> {
     ) -> Result<bool, SendError> {
         // One bounded section may cross the high water mark. Control frames
         // use their own budget and never have to wait behind this check.
-        let limit = tuning::OUTPUT as usize;
+        let limit = tuning::OUTGOING_SECTION;
         if section.size() > limit {
             return Err(SendError::SectionTooLarge { limit });
         }
-        if self.out.len() >= limit {
+        let full = self.output_room() == 0;
+        if let Some(s) = self.streams.get_mut(&stream.value()) {
+            s.wants_section = full;
+        } else {
+            debug_assert!(R::CLIENT && self.next_open() == Ok(stream));
+            self.wants_open = full;
+        }
+        if full {
             return Err(SendError::OutputFull);
         }
         let end_stream = section.end_stream();

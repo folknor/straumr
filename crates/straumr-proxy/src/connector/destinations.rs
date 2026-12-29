@@ -1,18 +1,6 @@
 //! Local SOCKS resolution and address refusal policy.
 use super::*;
-// As the handshake sends it: a mapped address goes out as the IPv4 one it stands for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Family {
-    V4,
-    V6,
-}
-fn family(ip: std::net::IpAddr) -> Family {
-    if ip.to_canonical().is_ipv4() {
-        Family::V4
-    } else {
-        Family::V6
-    }
-}
+use crate::host::Family;
 
 pub(super) struct Destinations {
     pub current: Target,
@@ -30,7 +18,7 @@ impl Destinations {
         let (attempt, proxy, target) = (&seen.attempt, &seen.proxy, &seen.target);
         let mut addresses = Vec::new().into_iter();
         let current = if proxy.scheme().resolves_locally() && target.ip().is_none() {
-            let peer = (&*bare(&target.host), target.port());
+            let peer = (&*target.host(), target.port());
             let (first, rest) = attempt
                 .socks_destination(connector.network.as_ref(), peer, means)
                 .await?
@@ -38,10 +26,10 @@ impl Destinations {
             addresses = rest;
             attempt.start(ConnectStep::Login)?;
             let address = if matches!(proxy.scheme().protocol(), crate::proxy::Protocol::Socks4(_))
-                && family(first.ip()) != Family::V4
+                && Family::of(first.ip()) != Family::V4
             {
                 addresses
-                    .find(|address| family(address.ip()) == Family::V4)
+                    .find(|address| Family::of(address.ip()) == Family::V4)
                     .ok_or(Error::Unsupported(
                         crate::UnsupportedFeature::Ipv6ThroughSocks4,
                     ))?
@@ -76,7 +64,7 @@ impl Destinations {
             | Socks5Reply::TTL_EXPIRED => {}
             // Only two families. A second such refusal rules out both.
             Socks5Reply::ADDRESS_TYPE_UNSUPPORTED if self.rejected_family.is_none() => {
-                self.rejected_family = self.current.ip().map(family);
+                self.rejected_family = self.current.ip().map(Family::of);
             }
             _ => return Err(Error::Socks(reply)),
         }
@@ -86,7 +74,7 @@ impl Destinations {
         }
         let Some(next) = self
             .addresses
-            .find(|a| Some(family(a.ip())) != self.rejected_family)
+            .find(|a| Some(Family::of(a.ip())) != self.rejected_family)
         else {
             return Err(Error::Socks(reply));
         };

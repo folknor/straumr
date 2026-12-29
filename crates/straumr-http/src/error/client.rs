@@ -276,9 +276,16 @@ impl Error {
         }
     }
 
-    /// The reader of a request's body failed. What its error says of TLS or of a
-    /// request is about another one.
+    /// Only our own startup marker identifies a local refusal. What the
+    /// reader's error says of TLS or of a request is about another one.
     pub(crate) fn request_body(error: io::Error) -> Self {
+        #[cfg(feature = "blocking")]
+        let error = match error.downcast::<crate::body::ReaderRefusal>() {
+            Ok(crate::body::ReaderRefusal(kind, source)) => {
+                return Self::with_source(ErrorKind::Local(kind), source);
+            }
+            Err(error) => error,
+        };
         let mismatch = error
             .get_ref()
             .and_then(|e| e.downcast_ref::<crate::body::Missed>());

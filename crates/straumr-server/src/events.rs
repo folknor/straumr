@@ -33,6 +33,48 @@ pub use straumr_diagnostics::ServerStreak as Streak;
 /// What the server could not wait for, in [`ListenerEvent::PollWaitFailed`].
 pub use straumr_diagnostics::ServerWaitsFor as WaitsFor;
 
+/// A running server failed and drained its connections. This is the direct
+/// payload of the returned [`io::Error`], with the same kind. Startup errors
+/// have no drain and are returned directly.
+pub struct ServeFailure {
+    /// The error that ended admission. For a failed accept its payload is
+    /// [`crate::ListenerError`]. A fatal poll failure keeps its system code.
+    pub error: io::Error,
+    /// The same snapshot as [`ListenerEvent::Drained`], even if that event was lost.
+    pub drain: crate::DrainReport,
+}
+
+impl ServeFailure {
+    /// The admission error and drain report, if serving had started.
+    pub fn of(error: &io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+}
+
+impl fmt::Debug for ServeFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServeFailure")
+            .field("error", &shown(&self.error))
+            .field("drain", &self.drain)
+            .finish()
+    }
+}
+
+impl fmt::Display for ServeFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("server stopped because admission failed")
+    }
+}
+
+impl std::error::Error for ServeFailure
+where
+    Self: Send + Sync + 'static,
+{
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 /// The number for one more connection. The servers of this crate number theirs in this way, a
 /// peer that is rejected as well, and so do the clients of the family, so no two connections of a
 /// process have the same one. Take
@@ -64,8 +106,9 @@ pub enum ListenerEvent {
         listener: usize,
         error: Arc<io::Error>,
     },
-    /// Once per listener and streak until a successful accept, which is told as
-    /// [`Recovered`](Self::Recovered).
+    /// The listener tries again immediately for a failed peer, after a pause
+    /// for host or unknown errors. Once per streak until a successful accept,
+    /// which is told as [`Recovered`](Self::Recovered).
     AcceptRetry { listener: usize, error: io::Error },
     /// Something failed that the server has answered, or that ended the
     /// connection.
@@ -107,12 +150,14 @@ pub enum ListenerEvent {
     /// come back with a [`Refusal`](crate::web::Refusal), its body has found no worker, or
     /// its HTTP/2 stream was refused. `total` counts these for the server.
     ///
+    /// An upload that found no thread to wait for it counts as well, as
+    /// [`Refusal::Upload`](crate::web::Refusal::Upload).
+    ///
     /// This is told once for each request, for the first refusal that comes up. It does not
     /// say what the client got: a layer can put another answer in its place, and so can the
     /// time of the request. There is none for a [`NoPlace`](crate::web::NoPlace) or a
     /// [`NoWorker`](crate::web::NoWorker) that the application has dealt with itself, nor
-    /// for one that got nowhere since whoever waited had given up. An upload that found no
-    /// thread is a [`Failure`](Self::Failure).
+    /// for one that got nowhere since whoever waited had given up.
     #[cfg(feature = "web")]
     Refused {
         stream: Option<u32>,

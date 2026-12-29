@@ -1,8 +1,7 @@
 use super::*;
 
-/// A policy can have a use for both the algorithm of a signature and a key of
-/// another kind. That the key did not make the signature is then found by verifying,
-/// and whoever asked the policy first tells the two refusals apart.
+/// A namesake with an incompatible key cannot tell us whether the actual
+/// issuer passes policy. Certificates, CRLs and OCSP all reject the pair.
 #[test]
 fn a_key_of_another_kind_is_refused_by_the_verification() {
     use crate::signature_registry::SignatureRefusal;
@@ -26,52 +25,67 @@ fn a_key_of_another_kind_is_refused_by_the_verification() {
     let fields = Certificate::decode_checked(cert.to_der()).unwrap().fields;
     let judged = |key: &AnyPublicKey, policy| verify_cert_against_issuer(&fields, key, policy);
     assert_eq!(judged(&signer.public_key(), &modern), Ok(()));
-    // The policy has let the pair pass, so the cause is about the two and not about it.
-    let mismatch = crate::x509::Error::UnsupportedAlgorithm;
+    let private = SignaturePolicy::private();
     assert_eq!(
-        judged(&other, &modern),
-        Err(SignatureFault::Invalid(mismatch))
+        judged(&signer.public_key(), &private),
+        Err(SignatureFault::Refused(
+            SignatureRefusal::DisallowedAlgorithm
+        ))
     );
-    for (key, policy, refusal) in [
-        (
-            &AnyPublicKey::X25519(x25519),
-            &modern,
-            SignatureRefusal::DisallowedKey,
-        ),
-        (
-            &other,
-            &SignaturePolicy::private(),
-            SignatureRefusal::DisallowedAlgorithm,
-        ),
-    ] {
-        assert_eq!(judged(key, policy), Err(SignatureFault::Refused(refusal)));
-    }
-
-    let unsupported = Err(crate::x509::Error::UnsupportedAlgorithm);
-    assert_eq!(cert.verify_signature_with(&other), unsupported);
+    let large = modern.clone().with_min_rsa_bits(4096);
     assert_eq!(
-        cert.verify_signature_with_policy(&other, &modern),
-        Err(crate::x509::Unverified::Failed(mismatch))
+        judged(&signer.public_key(), &large),
+        Err(SignatureFault::Refused(SignatureRefusal::DisallowedKey))
     );
     let now = Time::fixture();
     let crl = CrlBuilder::new(&name, 1.into(), now, Time::utc(2099, 1, 1, 0, 0, 0))
         .unwrap()
         .sign(&signer)
         .unwrap();
-    assert_eq!(crl.verify_signature_with(&other), unsupported);
     let response = OcspResponseBuilder::good(&cert, &cert, now, None)
         .unwrap()
         .sign(&signer)
         .unwrap();
-    assert_eq!(response.verify_signature_with(&other), unsupported);
     assert_eq!(
-        response.verify_signature_with_policy(&other, &modern),
-        Err(OcspCheckError::InvalidSignature(mismatch))
-    );
-    assert_eq!(
-        response.verify_signature_with_policy(&other, &SignaturePolicy::private()),
+        response.verify_signature_with_policy(&signer.public_key(), &private),
         Err(OcspCheckError::SignaturePolicy)
     );
+    use straumr_crypto::keys::PssRestriction;
+    use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
+    let ml = PrivateKey::from_seed(ParameterSet::MlDsa44, &[7; 32]);
+    let mismatch = crate::x509::Error::UnsupportedAlgorithm;
+    for key in [
+        other,
+        AnyPublicKey::RsaPss(rsa.public_key().clone(), PssRestriction::Unrestricted),
+        AnyPublicKey::MlDsa(ml.public_key().clone()),
+    ] {
+        assert_eq!(cert.verify_signature_with(&key), Err(mismatch));
+        assert_eq!(crl.verify_signature_with(&key), Err(mismatch));
+        assert_eq!(response.verify_signature_with(&key), Err(mismatch));
+        for policy in [&modern, &private] {
+            assert_eq!(judged(&key, policy), Err(SignatureFault::Invalid(mismatch)));
+            let failed = Err(crate::x509::Unverified::Failed(mismatch));
+            assert_eq!(cert.verify_signature_with_policy(&key, policy), failed);
+            assert_eq!(crl.verify_signature_with_policy(&key, policy), failed);
+            assert_eq!(
+                response.verify_signature_with_policy(&key, policy),
+                Err(OcspCheckError::InvalidSignature(mismatch))
+            );
+        }
+    }
+    // This key signs nothing at all, which is wrong with it whatever the signature.
+    let x25519 = AnyPublicKey::X25519(x25519);
+    assert_eq!(cert.verify_signature_with(&x25519), Err(mismatch));
+    for policy in [&modern, &private] {
+        assert_eq!(
+            judged(&x25519, policy),
+            Err(SignatureFault::Refused(SignatureRefusal::DisallowedKey))
+        );
+        assert_eq!(
+            response.verify_signature_with_policy(&x25519, policy),
+            Err(OcspCheckError::KeyPolicy)
+        );
+    }
 }
 
 #[test]
@@ -536,6 +550,28 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
         )
     );
 
+    // A PSS-only namesake cannot prevent the diagnosis of an untrusted
+    // self-signed leaf. Its key differs from the leaf's in both form and modulus.
+    let untrusted = Certificate::self_signed(
+        &int_key,
+        &ca_name,
+        &validity(),
+        7,
+        crate::x509::DeclaredRole::EndEntity,
+    )
+    .unwrap();
+    assert_eq!(
+        why(Verifier::new(
+            &store,
+            &CrlStore::new(),
+            &now,
+            &policy(),
+            ChainPurpose::Server
+        )
+        .verify(&[untrusted.to_der().to_vec()])),
+        Fault::at(Reason::SelfSigned, 0)
+    );
+
     // PKCS#1 v1.5 under the PSS-restricted CA key: the leaf is signed
     // with `sha256WithRSAEncryption` by the same private key, and the
     // chain is refused (RFC 4055 §1.2).
@@ -561,7 +597,10 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
             ChainPurpose::Server
         )
         .verify(&[leaf_v15.to_der().to_vec()])),
-        Fault::at(Reason::UnsupportedAlgorithm, 0)
+        Fault::at(
+            Reason::InvalidSignature(Some(crate::x509::Error::UnsupportedAlgorithm)),
+            0
+        )
     );
     // ... whereas the same certificate under the CA's `rsaEncryption`
     // form would verify - the refusal is the restriction, not the math.
@@ -612,7 +651,10 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
             ChainPurpose::Server
         )
         .verify(&[leaf_direct.to_der().to_vec()])),
-        Fault::at(Reason::UnsupportedAlgorithm, 0)
+        Fault::at(
+            Reason::InvalidSignature(Some(crate::x509::Error::UnsupportedAlgorithm)),
+            0
+        )
     );
     assert!(leaf_direct.verify_signature_with(&ca_sha384).is_err());
     // Sanity: the correctly-restricted anchor accepts the same leaf.

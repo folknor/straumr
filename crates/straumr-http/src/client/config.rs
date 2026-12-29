@@ -145,6 +145,11 @@ pub struct IdlePool {
 #[derive(Clone)]
 pub struct Config {
     /// Default: `ClientLimits::default()`.
+    ///
+    /// HTTP/2 also limits the complete outgoing field section to 256 KiB,
+    /// including pseudo-fields such as the request path and the per-field
+    /// overhead. Exceeding it reports [`crate::LimitKind::RequestFieldBytes`]
+    /// even when the configured field and URL budgets allow the request.
     pub limits: crate::ClientLimits,
     /// Every time here runs on this clock, except what the system does by itself
     /// for [`DialOptions::keepalive`]. Without one it is the driver's own, which

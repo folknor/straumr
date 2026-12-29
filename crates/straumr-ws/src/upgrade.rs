@@ -5,7 +5,7 @@ use std::{any::Any, io};
 
 use straumr_http_core::{RequestHead, Response};
 
-use crate::{AcceptPolicy, Connection, Decision, RequestRefusal, ServerHandshake};
+use crate::{AcceptPolicy, Connection, ConnectionId, Decision, RequestRefusal, ServerHandshake};
 
 /// An accepted WebSocket upgrade and the connection configured by the
 /// policy that authorized it. Constructed by [`AcceptPolicy::upgrade`].
@@ -20,8 +20,9 @@ impl AcceptPolicy {
     /// Pass the request head through unchanged, including Origin and Host.
     ///
     /// `connection` is the number that the HTTP server has for the connection, which is
-    /// `req.info().id` in straumr-server. The diagnostic events about the WebSocket then have the
-    /// same. Pass `None` to allocate a new number.
+    /// `req.info().connection_id()` in straumr-server. The diagnostic events about the WebSocket
+    /// then have the same. Pass `None` to allocate a new number, and
+    /// [`ConnectionId::inherited`] for a number of a server of your own.
     ///
     /// # Errors
     ///
@@ -31,11 +32,14 @@ impl AcceptPolicy {
     ///
     /// ```
     /// use straumr_http_core::{RequestHead, Response};
-    /// use straumr_ws::{AcceptPolicy, Connection, Endpoint, Transport};
+    /// use straumr_ws::{AcceptPolicy, Connection, ConnectionId, Endpoint, Transport};
     ///
-    /// fn route(head: &RequestHead<'_>, connection: u64) -> (Response, Option<Connection>) {
+    /// fn route(
+    ///     head: &RequestHead<'_>,
+    ///     connection: Option<ConnectionId>,
+    /// ) -> (Response, Option<Connection>) {
     ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    ///     match policy.upgrade(head, core::num::NonZeroU64::new(connection)) {
+    ///     match policy.upgrade(head, connection) {
     ///         Ok(upgrade) => {
     ///             let (response, connection) = upgrade.into_parts();
     ///             (response, Some(connection))
@@ -47,12 +51,9 @@ impl AcceptPolicy {
     pub fn upgrade(
         &self,
         head: &RequestHead<'_>,
-        connection: Option<core::num::NonZeroU64>,
+        connection: Option<ConnectionId>,
     ) -> Result<Upgrade, RequestRefusal> {
-        let request = ServerHandshake::numbered(
-            head,
-            connection.and_then(|id| straumr_diagnostics::ConnectionId::inherited(id.get())),
-        )?;
+        let request = ServerHandshake::numbered(head, connection)?;
         let decision = self.check(&request)?;
         Ok(Upgrade {
             response: decision.response(),
@@ -221,6 +222,10 @@ mod tests {
             assert_eq!(&out[1..], raw);
         }
         for cause in [
+            RequestRefusal::AllocationFailed,
+            RequestRefusal::HttpHead(crate::PeerError::Http2Preface),
+            RequestRefusal::HttpHead(crate::PeerError::UnsupportedVersion),
+            RequestRefusal::HttpHead(crate::PeerError::UnsupportedTransferEncoding),
             RequestRefusal::UnsupportedVersion,
             RequestRefusal::MalformedHead,
             RequestRefusal::HeadTooLarge(crate::head::test_limit()),

@@ -110,7 +110,7 @@ pub fn ended_by(error: &io::Error) -> Option<&io::Error> {
 pub fn poll_again<T>(result: Poll<io::Result<T>>, cx: &Context<'_>) -> Poll<io::Result<T>> {
     match result {
         Poll::Ready(Err(error)) if error.kind() == ErrorKind::Interrupted => {
-            crate::apart(|| drop(error));
+            straumr_base::panics::discard(error);
             crate::come_again(cx)
         }
         other => other,
@@ -162,6 +162,31 @@ mod tests {
         assert_eq!(lasting(ErrorKind::TimedOut), ErrorKind::TimedOut);
         assert_eq!(lasting(ErrorKind::Interrupted), ErrorKind::Other);
         assert_eq!(lasting(ErrorKind::WouldBlock), ErrorKind::Other);
+    }
+
+    #[test]
+    fn an_interrupted_errors_destructor_cannot_cancel_the_retry() {
+        #[derive(Debug)]
+        struct Interrupted;
+        impl std::fmt::Display for Interrupted {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("interrupted")
+            }
+        }
+        impl std::error::Error for Interrupted {}
+        impl Drop for Interrupted {
+            fn drop(&mut self) {
+                crate::say_loss(|| ErrorKind::BrokenPipe.into());
+                panic!("interrupted error dropped");
+            }
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        let (asked, loss) = crate::ask_past_loss(&mut cx, |cx| {
+            let error = io::Error::new(ErrorKind::Interrupted, Interrupted);
+            poll_again::<()>(Poll::Ready(Err(error)), cx)
+        });
+        assert!(matches!(asked, crate::Asked::PutOff));
+        assert!(loss.is_none());
     }
 
     #[test]

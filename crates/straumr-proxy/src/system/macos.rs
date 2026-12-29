@@ -198,7 +198,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn malformed_native_settings_retain_their_positions() {
+    fn native_positions_count_unreadable_entries_and_skip_blanks() {
         for key in ["__SCOPED__", "HTTPEnable", "ProxyAutoDiscoveryEnable"] {
             let s = settings(&of([(key, Value::Other)])).unwrap();
             assert_eq!(s.source_problem, Some(crate::SettingCause::Malformed));
@@ -211,7 +211,7 @@ pub(super) mod tests {
                 .iter()
                 .map(|e| e.index)
                 .collect::<Vec<_>>(),
-            [1, 2]
+            [0, 1]
         );
         let s = settings(&of([("ExceptionsList", Value::Other)])).unwrap();
         assert_eq!(s.bypass.skipped().len(), 1);
