@@ -113,7 +113,7 @@ impl ClientSettings {
         let old = plan.versions != Versions::Tls13;
         let missing_p256 = !plan.groups.contains(&NamedGroup::Secp256r1);
         let missing_suite = !plan
-            .suites
+            .cipher_suites
             .contains(&SupportedCipherSuite::EcdheRsaAes128GcmSha256);
         if old && (missing_p256 || missing_suite) && self.alpn_protocols.iter().any(|p| p == H2) {
             return Err(ConfigError::Http2Baseline {
