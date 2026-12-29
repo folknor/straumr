@@ -7,7 +7,14 @@
 mod counting;
 pub use counting::{Counting, Heap, Measured, allocations, live_bytes, measure};
 #[allow(unsafe_code)]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod freed;
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[test]
+fn freed_memory_evidence_unavailable() {
+    skipped("freed-memory inspection requires x86_64 or aarch64");
+}
 
 mod clock;
 mod dates;

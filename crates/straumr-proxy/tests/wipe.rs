@@ -1,3 +1,4 @@
+#![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 //! No block is freed with a login in it, or with something made of one: not where the
 //! login is read, not where a message is put together, and not where either is given up.
 //!

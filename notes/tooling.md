@@ -253,12 +253,6 @@ Test Server::concurrent starts one scoped thread per connection. Stop is effecti
 
 HandClock::at still samples wall time, even for dated and undated construction that overwrites it. SkewedClock uses unchecked addition and a private 5 ms recheck. Paused time detection, in `straumr-test-wait`, spins up to 50 million system reads and assumes the host clock advances. Supply both initial times explicitly, check arithmetic and move runtime construction and paused-time proof into one owner. Test overflow, unavailable wall time and a stationary source. Real system measurements still need real clocks.
 
-## KIT-051 - The search for freed memory is one per process
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-`freed.rs::search` leaks each marker set for reader lifetime, has two process-global atomics, permits nested or overlapping searches and leaves monitoring active on panic. A single-test binary does not guarantee a single invocation. Use exclusive scoped registration and unwind reset, with reader quiescence before reclamation or a single immutable installation per child. Test overlap, panic and a second search. Its unconditional unsupported-architecture compile_error also excludes every support user on RISC-V even when nobody uses Freed. Gate the special instrument and dependent evidence explicitly, check an ordinary support build there and ensure unsupported evidence is reported separately.
-
 ## KIT-054 - Private defaults are checked by searching the source
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*

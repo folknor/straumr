@@ -1,3 +1,4 @@
+#![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 //! What `basic` and `bearer` of a request allocate for a login is never freed with it in
 //! there, as long as nobody has begun to write the request out for a connection.
 //!
@@ -26,6 +27,15 @@ fn value(request: &Request) -> &HeaderValue {
 
 #[test]
 fn a_login_that_was_not_sent_is_never_freed_unwiped() {
+    assert!(
+        std::panic::catch_unwind(|| search(vec![], || {
+            search(vec![], || ());
+        }))
+        .is_err()
+    );
+    assert!(std::panic::catch_unwind(|| search(vec![], || panic!("worker"))).is_err());
+    assert_eq!(search(vec![], || ()), None);
+
     straumr_test_support::child::isolated(
         "a_login_that_was_not_sent_is_never_freed_unwiped",
         exercise,

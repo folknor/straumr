@@ -1,3 +1,4 @@
+#![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 //! A buffer that held message bytes went back to the
 //! allocator with them still in it whenever it was freed or regrown in
 //! normal operation (a message over `retain`, a large send once written,

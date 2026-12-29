@@ -1,7 +1,7 @@
 //! Whether memory is given back with something in it that had to be wiped.
 use std::{
     alloc::{GlobalAlloc, Layout, System},
-    sync::atomic::{AtomicPtr, AtomicUsize, Ordering::SeqCst},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::SeqCst},
 };
 
 /// The longest marker, in bytes.
@@ -12,6 +12,37 @@ type Markers = Vec<Vec<u8>>;
 /// Null while nobody looks.
 static MARKERS: AtomicPtr<Markers> = AtomicPtr::new(std::ptr::null_mut());
 static FOUND: AtomicUsize = AtomicUsize::new(NOTHING);
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static READERS: AtomicUsize = AtomicUsize::new(0);
+
+struct Registration;
+
+impl Registration {
+    fn acquire() -> Self {
+        assert!(
+            !ACTIVE.swap(true, SeqCst),
+            "overlapping freed-memory searches"
+        );
+        Self
+    }
+
+    fn stop(&self) {
+        MARKERS.store(std::ptr::null_mut(), SeqCst);
+        // Every reader that saw this registration incremented before the
+        // null store in the same total order. Later readers see null.
+        while READERS.load(SeqCst) != 0 {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.stop();
+        ACTIVE.store(false, SeqCst);
+    }
+}
 
 /// The system's allocator, which looks at every block that is freed while a [`search`]
 /// runs, and hands out none meanwhile with old bytes in it. It leaves `realloc` as it is by default: an allocation, a copy, and a free of the
@@ -36,15 +67,17 @@ unsafe impl GlobalAlloc for Freed {
     }
 
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+        READERS.fetch_add(1, SeqCst);
         let markers = MARKERS.load(SeqCst);
         if !markers.is_null() {
-            // SAFETY: `search` leaks the markers, so they are never gone. The block is
+            // SAFETY: registration waits for this reader before freeing markers.
             // the caller's to read until it is freed below.
             let found = unsafe { find(&*markers, block, layout.size()) };
             if let Some(index) = found {
                 let _first = FOUND.compare_exchange(NOTHING, index, SeqCst, SeqCst);
             }
         }
+        READERS.fetch_sub(1, SeqCst);
         // SAFETY: as the caller promises.
         unsafe { System.dealloc(block, layout) }
     }
@@ -62,16 +95,23 @@ pub fn search(markers: Vec<Vec<u8>>, work: impl FnOnce()) -> Option<usize> {
     // Not one of the caller's, and in no block but this one.
     let control: Vec<u8> = (0u8..32).map(|n| n.wrapping_mul(37) ^ 0xa5).collect();
     let block = Box::new(control.clone());
-    let own = markers.len();
-    let markers = Box::leak(Box::new(markers));
-    markers.push(control);
+    // Declare the guard last so even unwinding stops all readers before
+    // the marker storage can be destroyed. Verify the allocator separately.
+    let controls = vec![control];
+    let registration = Registration::acquire();
     FOUND.store(NOTHING, SeqCst);
-    MARKERS.store(markers, SeqCst);
+    MARKERS.store(std::ptr::from_ref(&controls).cast_mut(), SeqCst);
+    drop(std::hint::black_box(block));
+    registration.stop();
+    assert_eq!(
+        FOUND.swap(NOTHING, SeqCst),
+        0,
+        "freed blocks are not looked at"
+    );
+    MARKERS.store(std::ptr::from_ref(&markers).cast_mut(), SeqCst);
     work();
-    let found = FOUND.swap(NOTHING, SeqCst);
-    drop(block);
-    MARKERS.store(std::ptr::null_mut(), SeqCst);
-    assert_eq!(FOUND.load(SeqCst), own, "freed blocks are not looked at");
+    registration.stop();
+    let found = FOUND.load(SeqCst);
     (found != NOTHING).then_some(found)
 }
 
@@ -133,6 +173,4 @@ unsafe fn copy(from: *const u8, to: *mut u8, n: usize) {
             options(nostack),
         );
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    compile_error!("no way to read a freed block on this architecture");
 }
