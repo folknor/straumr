@@ -16,6 +16,13 @@ than the parser's, to bound the cost. `straumr-tls` has one of its own.
 
 ## Dispatch
 
+Every CPU on which the process can run must support the features reported
+at detection for the lifetime of the process. This includes migration between
+cores and VM hosts. Expose a stable common feature set or restrict scheduling
+before starting the process. Detection is cached and a key can move between
+threads with its original capability tokens. `straumr_crypto::kernels()`
+reports dispatch choices for the current profile.
+
 Build distributable binaries with the baseline CPU. A global native target
 can generate unsupported instructions outside any guarded function and can
 make a standard feature probe a compile-time constant. The unit test

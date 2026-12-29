@@ -30,8 +30,7 @@ pub(crate) mod test_support;
 mod uint;
 
 pub use boxed::BoxedUint;
-#[cfg(straumr_bench)]
-pub(crate) use boxed_montgomery::bench_kernel as montgomery_bench_kernel;
+pub(crate) use boxed_montgomery::selected_kernel as montgomery_selected_kernel;
 pub(crate) use boxed_montgomery::{BoxedMontModulus, PowerTable};
 pub(crate) use montgomery::{MontModulus, inv_mod_2_64};
 pub(crate) use mul::mac;

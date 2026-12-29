@@ -184,8 +184,7 @@ impl Poly1305 {
 
     /// The bulk kernel [`update`](Self::update) picks for a message of `len` bytes
     /// under the active CPU profile.
-    #[cfg(straumr_bench)]
-    pub(super) fn bench_kernel(len: usize) -> &'static str {
+    pub(super) fn selected_kernel(len: usize) -> &'static str {
         #[cfg(not(target_arch = "x86_64"))]
         let _ = len;
         #[cfg(target_arch = "x86_64")]

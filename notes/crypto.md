@@ -255,12 +255,6 @@ Keep `cpu.rs` responsible for feature implications, detection, proof constructio
 
 Move vector memory conversion and wiping into a CPU submodule. Separate the level catalogue and scoped mask from trace collection and the external probe harness. The harness deliberately deduplicates by observed answers while the probe deduplicates by effective masks. Those answer different questions.
 
-## ALG-027 - Dispatch takes it that every CPU of the machine can do the same
-
-*Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Dispatch assumes stable process-wide CPU capabilities.** `cpu.rs::host` caches once and AES and ChaCha keys retain tokens across calls and thread transfers. The thread-local test cap also cannot change an existing key or follow a spawned thread. This is documented in the walkers. A host exposing incompatible instruction sets across permitted CPUs without a common feature view could fault after migration. A conservative feature view merely loses acceleration. Document the stable common-set requirement alongside the baseline build rule in `CPU.md`. A Rust type cannot enforce scheduler or VM behavior. For tests, construct fixtures inside each level and assert entries on the observing thread. The probe's nonzero question count alone does not prove every key was constructed there.
-
 # Elliptic curves
 
 ## ALG-028 - Which curves exist, and which engine each has, is enumerated many times

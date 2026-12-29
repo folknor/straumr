@@ -44,7 +44,7 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
 /// The kernel for AES-GCM, which every payload here goes through.
 fn put_kernel(report: &mut Report) {
     #[cfg(straumr_bench)]
-    for (name, kernel) in straumr_crypto::bench::kernels() {
+    for (name, kernel) in straumr_crypto::kernels() {
         if name == "gcm" {
             report.put("kernel_gcm", kernel);
         }

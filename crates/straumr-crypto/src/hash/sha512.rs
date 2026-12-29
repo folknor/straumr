@@ -242,8 +242,7 @@ fn x86_backend(blocks: usize) -> X86Backend {
 
 /// The kernel [`compress512_blocks`] picks for calls of `blocks` blocks under
 /// the active CPU profile.
-#[cfg(straumr_bench)]
-pub(super) fn bench_kernel(blocks: usize) -> &'static str {
+pub(super) fn selected_kernel(blocks: usize) -> &'static str {
     let _ = blocks; // only x86_64 selects by it
     #[cfg(target_arch = "aarch64")]
     if crate::cpu::ArmSha512::get().is_some() {

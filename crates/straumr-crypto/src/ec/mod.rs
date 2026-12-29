@@ -23,8 +23,7 @@ mod values;
 mod weierstrass;
 mod x25519;
 
-#[cfg(straumr_bench)]
-pub(crate) use curve25519::bench_kernel as x25519_bench_kernel;
+pub(crate) use curve25519::selected_kernel as x25519_selected_kernel;
 pub use curves::CurveId;
 pub use key::{EcPublicKey, EcdhPrivateKey, EcdsaPrivateKey, EcdsaSignature};
 /// Limbs of the widest prime field any curve here uses (P-521), the bound

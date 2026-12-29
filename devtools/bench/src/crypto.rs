@@ -68,7 +68,7 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
 /// window. Absent from a build without `straumr_bench`.
 fn put_kernels(report: &mut Report) {
     #[cfg(straumr_bench)]
-    for (name, kernel) in straumr_crypto::bench::kernels() {
+    for (name, kernel) in straumr_crypto::kernels() {
         report.put(&format!("kernel_{name}"), kernel);
     }
     #[cfg(not(straumr_bench))]

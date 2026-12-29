@@ -27,23 +27,6 @@ The entries were written while this was part of `straumr-tls`. Paths under
 
 ---
 
-## CRY-015 - Only a bench build reports the selected kernels
-
-*From `tls-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-A caller can ask `cipher::aes_gcm_accelerated` whether AES-GCM would use
-hardware instructions. TLS uses that answer in `tls/crypto/suite.rs` to order
-suites. The caller cannot ask which kernels the dispatcher chose.
-`bench::kernels` is available only under `cfg(straumr_bench)`. A guest whose
-hypervisor hides an instruction can fall back to software without an event.
-
-Move: make the report a normal public function, or report one event at the first
-use. `kernels()` as it is discloses nothing secret.
-
-Enforceable: not needed beyond the function being there.
-
-Bench: PARTLY - `brokkr bench tls-bulk --suite tls13-aes128-gcm --mask sandybridge,portable --bytes 67108864`, wall and record.child.kernel_aes and kernel_gcm: what the silent fallback costs, and which kernels ran. Missed: that a program outside the bench build can ask.
-
 ## CRY-030 - Where two kernels of `purecrypto` came from is not known
 
 *From `tls-symmetric`; paths relative to `crates/straumr-crypto/`.*

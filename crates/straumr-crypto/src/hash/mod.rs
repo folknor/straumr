@@ -31,8 +31,7 @@ pub use shake::{Shake128, Shake256, shake128, shake256};
 /// The digest and Keccak kernels this process dispatches to, as
 /// (primitive, kernel) pairs, under the active CPU profile (including any
 /// `STRAUMR_TEST_CPU` mask). Keccak reports the widest available ML-KEM lane set.
-#[cfg(straumr_bench)]
-pub(crate) fn bench_kernels() -> [(&'static str, &'static str); 5] {
+pub(crate) fn selected_kernels() -> [(&'static str, &'static str); 5] {
     #[cfg(target_arch = "x86_64")]
     let sha1 = if sha1::backend().is_some() {
         "sha-ni"
@@ -59,9 +58,9 @@ pub(crate) fn bench_kernels() -> [(&'static str, &'static str); 5] {
     let keccak = "scalar";
     [
         ("sha1", sha1),
-        ("sha256", sha256::bench_kernel()),
-        ("sha512", sha512::bench_kernel(usize::MAX)),
-        ("sha512_one_block", sha512::bench_kernel(1)),
+        ("sha256", sha256::selected_kernel()),
+        ("sha512", sha512::selected_kernel(usize::MAX)),
+        ("sha512_one_block", sha512::selected_kernel(1)),
         ("keccak_x4", keccak),
     ]
 }

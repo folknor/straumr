@@ -85,8 +85,8 @@ impl ChaChaPoly1305Parts {
     /// a kernel leaves of them goes through the scalar code.
     pub fn kernels(len: usize) -> [&'static str; 2] {
         [
-            super::chacha20::bench_kernel(len),
-            Poly1305::bench_kernel(len),
+            super::chacha20::selected_kernel(len),
+            Poly1305::selected_kernel(len),
         ]
     }
 }

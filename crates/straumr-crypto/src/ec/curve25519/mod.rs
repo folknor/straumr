@@ -16,8 +16,7 @@ pub(crate) fn backend() -> Option<crate::cpu::Avx512IfmaVl> {
 }
 
 /// The kernel both take in this process, for the bench instruments.
-#[cfg(straumr_bench)]
-pub(crate) fn bench_kernel() -> &'static str {
+pub(crate) fn selected_kernel() -> &'static str {
     #[cfg(target_arch = "x86_64")]
     if backend().is_some() {
         return "avx512ifma";

@@ -70,8 +70,7 @@ pub(super) fn gcm_accelerated() -> bool {
 /// The standalone AES, GHASH and GCM kernels a key expanded now would get, as
 /// (primitive, kernel) pairs. GHASH and the fused GCM loop take their tier
 /// from the AES key's backend, so all three follow from `detect_backend`.
-#[cfg(straumr_bench)]
-pub(super) fn bench_kernels() -> [(&'static str, &'static str); 3] {
+pub(super) fn selected_kernels() -> [(&'static str, &'static str); 3] {
     let (aes, ghash, gcm) = match detect_backend() {
         Backend::Software => ("soft", "soft", "two-pass"),
         #[cfg(target_arch = "x86_64")]

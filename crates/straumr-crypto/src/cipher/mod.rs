@@ -39,9 +39,8 @@ pub fn aes_gcm_accelerated() -> bool {
 /// (primitive, kernel) pairs, under the active CPU profile (including any
 /// `STRAUMR_TEST_CPU` mask). Each name comes from the dispatcher's own
 /// probe, so it cannot drift from what the dispatch selects.
-#[cfg(straumr_bench)]
-pub(crate) fn bench_kernels() -> [(&'static str, &'static str); 6] {
-    let [aes, ghash, gcm] = aes::bench_kernels();
+pub(crate) fn selected_kernels() -> [(&'static str, &'static str); 6] {
+    let [aes, ghash, gcm] = aes::selected_kernels();
     #[cfg(target_arch = "x86_64")]
     let stitched = poly1305::Backend::detect().stitching().is_some();
     #[cfg(not(target_arch = "x86_64"))]
@@ -50,8 +49,8 @@ pub(crate) fn bench_kernels() -> [(&'static str, &'static str); 6] {
         aes,
         ghash,
         gcm,
-        ("chacha20", chacha20::bench_kernel(usize::MAX)),
-        ("poly1305", poly1305::Poly1305::bench_kernel(usize::MAX)),
+        ("chacha20", chacha20::selected_kernel(usize::MAX)),
+        ("poly1305", poly1305::Poly1305::selected_kernel(usize::MAX)),
         (
             "chacha20poly1305",
             // The stitched loop takes the same token as Poly1305's IFMA

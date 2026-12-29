@@ -158,8 +158,7 @@ fn backend() -> Backend {
 }
 
 /// The kernel [`compress256_blocks`] picks under the active CPU profile.
-#[cfg(straumr_bench)]
-pub(super) fn bench_kernel() -> &'static str {
+pub(super) fn selected_kernel() -> &'static str {
     match backend() {
         #[cfg(target_arch = "x86_64")]
         Backend::Hardware(_) => "sha-ni",

@@ -23,9 +23,6 @@ extern crate std;
 #[cfg(test)]
 extern crate self as straumr_crypto;
 pub mod algorithm_oid;
-// The benchmark instruments' way in (devtools/bench), compiled only when a
-// bench's rustflags pass the cfg: the CPU mask outside tests and the
-// selected-kernel report. No other build has this module.
 #[cfg(straumr_bench)]
 pub mod bench;
 pub mod bignum;
@@ -82,3 +79,34 @@ mod secret_debug {
 mod test_util;
 #[cfg(test)]
 mod wycheproof;
+
+/// The kernels selected in this process, as (primitive, kernel) pairs, under the active
+/// CPU profile. Names describe long inputs except for the explicit
+/// one-block probe. Short inputs may take a scalar tail.
+///
+/// Primitives: `aes`, `ghash`, `gcm`, `chacha20`, `poly1305`,
+/// `chacha20poly1305`, `sha1`, `sha256`, `sha512` (also SHA-384),
+/// `sha512_one_block`, `keccak_x4` (the widest available ML-KEM SHAKE
+/// kernel, which needs a full batch of independent inputs), `montgomery`
+/// (exponentiation modulo an RSA-2048 prime) and `x25519`. Each label comes
+/// from the decision that its dispatch makes.
+#[must_use]
+pub fn kernels() -> alloc::vec::Vec<(&'static str, &'static str)> {
+    let mut all = alloc::vec::Vec::new();
+    all.extend(crate::cipher::selected_kernels());
+    all.extend(crate::hash::selected_kernels());
+    all.push(("montgomery", crate::bignum::montgomery_selected_kernel()));
+    all.push(("x25519", crate::ec::x25519_selected_kernel()));
+    all
+}
+
+#[cfg(test)]
+#[test]
+fn kernel_report_has_unique_names() {
+    let report = kernels();
+    assert_eq!(report.len(), 13);
+    for (i, &(name, kernel)) in report.iter().enumerate() {
+        assert!(!name.is_empty() && !kernel.is_empty());
+        assert!(report[..i].iter().all(|&(other, _)| other != name));
+    }
+}

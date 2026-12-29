@@ -211,8 +211,7 @@ impl ChaCha20 {
 
 /// The kernel [`ChaCha20::xor_ctr32`] picks for a buffer of `len` bytes under the
 /// active CPU profile.
-#[cfg(straumr_bench)]
-pub(super) fn bench_kernel(len: usize) -> &'static str {
+pub(super) fn selected_kernel(len: usize) -> &'static str {
     match Backend::detect().kernel(len) {
         #[cfg(target_arch = "x86_64")]
         Kernel::Avx512f(_) => "avx512-16way",
