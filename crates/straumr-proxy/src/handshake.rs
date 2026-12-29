@@ -125,8 +125,27 @@ impl Default for Limits {
     }
 }
 
+/// The complete decision heard from the proxy on this transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reply {
+    Connect,
+    SocksMethod,
+    SocksPassword,
+    SocksDestination,
+}
+
+/// Evidence from the most recent received bytes or provider operation, even on error.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Observation {
+    pub reply: Option<Reply>,
+    pub login: Option<LoginVerdict>,
+    pub release_turn: bool,
+    pub awaiting_input: bool,
+}
+
 /// A tunnel handshake. Only the selected protocol owns its login and reply state.
 pub struct Handshake {
+    observation: Observation,
     protocol: Protocol,
     phase: Phase,
     left: usize,
@@ -217,6 +236,7 @@ impl Handshake {
             }
         };
         Ok(Self {
+            observation: Observation::default(),
             protocol,
             phase,
             left,
@@ -272,6 +292,7 @@ impl Handshake {
 
     /// Prepare the answer to the proxy's challenge. An error is final.
     pub fn log_in(&mut self) -> Result<()> {
+        self.observation = Observation::default();
         let result = match (&self.phase, &mut self.protocol) {
             (Phase::Login { .. }, Protocol::Connect(h)) => h.log_in(),
             _ => Err(Error::Misuse(crate::Misuse::OutOfOrder)),
@@ -299,6 +320,7 @@ impl Handshake {
     /// An error is final. Do not start another request when the current
     /// reply has already used the last byte of the total budget.
     pub fn received(&mut self, bytes: &[u8]) -> Result<()> {
+        self.observation = Observation::default();
         let result = self.accept(bytes);
         self.settle(result)
     }
@@ -308,9 +330,11 @@ impl Handshake {
             if self.left == 0 && !matches!(phase, Phase::Open | Phase::Login { last: true }) {
                 return Err(Error::Protocol(crate::ProxyViolation::ReplyTooLong));
             }
+            self.observation.awaiting_input = matches!(phase, Phase::Read);
             self.phase = phase;
             Ok(())
         });
+        self.observation.login = self.news();
         if result.is_err() {
             self.fail();
         }
@@ -328,9 +352,9 @@ impl Handshake {
         }
         self.left -= bytes.len();
         match &mut self.protocol {
-            Protocol::Connect(h) => h.receive(bytes),
-            Protocol::Socks4(h) => h.receive(bytes),
-            Protocol::Socks5(h) => h.receive(bytes),
+            Protocol::Connect(h) => h.receive(bytes, &mut self.observation),
+            Protocol::Socks4(h) => h.receive(bytes, &mut self.observation),
+            Protocol::Socks5(h) => h.receive(bytes, &mut self.observation),
         }
     }
 
@@ -393,9 +417,9 @@ impl Handshake {
         Ok(())
     }
 
-    /// The proxy has settled how to log in, and no password goes out any more.
-    pub(crate) fn past_login(&self) -> bool {
-        matches!(&self.protocol, Protocol::Socks5(h) if h.past_login())
+    /// Evidence emitted by the last call to received or log_in.
+    pub fn observation(&self) -> Observation {
+        self.observation
     }
 
     /// An HTTP proxy may open a tunnel without examining the credentials,

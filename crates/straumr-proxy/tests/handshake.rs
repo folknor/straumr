@@ -1247,3 +1247,26 @@ fn ambiguous_exchange_tokens_do_not_open_a_tunnel() {
         Err(Error::Protocol(_))
     ));
 }
+
+#[test]
+fn socks_distinguishes_partial_method_and_refused_password() {
+    use straumr_proxy::{LoginVerdict, Reply};
+    let mut h = shake("socks5h://u:p@p", "http://o.x/");
+    let send = |h: &mut Handshake| {
+        let Step::Send(bytes) = h.step() else {
+            panic!()
+        };
+        h.sent(bytes.len()).unwrap();
+        h.flushed().unwrap();
+    };
+    send(&mut h);
+    h.received(&[5]).unwrap();
+    assert!(h.observation().reply.is_none());
+    h.received(&[2]).unwrap();
+    assert_eq!(h.observation().reply, Some(Reply::SocksMethod));
+    assert!(!h.observation().release_turn);
+    send(&mut h);
+    h.received(&[1, 1]).unwrap_err();
+    assert_eq!(h.observation().reply, Some(Reply::SocksPassword));
+    assert_eq!(h.observation().login, Some(LoginVerdict::Refused));
+}

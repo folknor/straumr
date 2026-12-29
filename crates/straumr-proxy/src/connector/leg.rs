@@ -117,26 +117,25 @@ impl<F: Future<Output = Result<Option<Permit>>>> Line for Leg<'_, '_, F> {
         }
         Poll::Ready(Ok(()))
     }
-    fn heard(&mut self, handshake: &mut Handshake, settled: bool) -> Result<()> {
+    fn heard(&mut self, evidence: crate::Observation) -> Result<()> {
         *self.started = false;
         self.seen.answered();
         // Before anything else can fail or wait: other attempts have to know.
         if let Some(permit) = self.permit {
-            if settled {
+            if evidence.reply.is_some() {
                 permit.answered();
             }
-            if let Some(news) = handshake.news() {
+            if let Some(news) = evidence.login {
                 permit.record(news);
             }
             // Only the origin is waited for now. Without a password there is no
             // verdict that would end the turn.
-            if handshake.past_login() {
+            if evidence.release_turn {
                 permit.pass_turn();
             }
         }
         // For the rest of a reply it is the proxy that is waited for again.
-        let resumed = matches!(handshake.step(), crate::Step::Receive(_));
-        if resumed {
+        if evidence.awaiting_input {
             if self.attempt.step() == ConnectStep::Login {
                 self.attempt.start_message()?;
             } else {

@@ -1,5 +1,7 @@
 //! Absolute-form eligibility and the login held across a forwarded request.
 #[cfg(feature = "http-connector")]
+pub(crate) mod adapter;
+#[cfg(feature = "http-connector")]
 use crate::{
     Error,
     auth::{Attempt, Nonces, Plan, Prepared, Seen},

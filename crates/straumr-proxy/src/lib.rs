@@ -36,6 +36,7 @@ mod util;
 mod work;
 pub(crate) use straumr_http::tls;
 
+pub use crate::auth::LoginVerdict;
 pub use crate::auth::{
     Credentials, Exchange, LoginError, LoginPolicy, LoginProvider, LoginScheme, Ntlm, Proof,
 };
@@ -51,7 +52,7 @@ pub use crate::error::{
     Result, ScriptFailure, ScriptPosition, SettingsHelper, SettingsProgramFailure, SocksViolation,
     TimeLimit, UnsupportedFeature, WorkerFailure, WpadCandidate, WpadFailure,
 };
-pub use crate::handshake::{Handshake, HandshakeBudget, Limits, Step};
+pub use crate::handshake::{Handshake, HandshakeBudget, Limits, Observation, Reply, Step};
 #[cfg(feature = "http-connector")]
 pub use crate::http::HttpConnector;
 pub use crate::network::{

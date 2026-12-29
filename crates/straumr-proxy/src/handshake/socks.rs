@@ -70,7 +70,7 @@ impl Socks4 {
     pub fn needed(&self) -> usize {
         8 - self.reply.len()
     }
-    pub fn receive(&mut self, bytes: &[u8]) -> Result<Phase> {
+    pub fn receive(&mut self, bytes: &[u8], heard: &mut super::Observation) -> Result<Phase> {
         self.reply.extend_from_slice(bytes);
         if self.reply[0] != 0 {
             return Err(Error::Protocol(crate::ProxyViolation::Socks(
@@ -80,9 +80,11 @@ impl Socks4 {
         if let Some(&code) = self.reply.get(1)
             && let Err(reply) = crate::Socks4Reply::decode(code)
         {
+            heard.reply = Some(super::Reply::SocksDestination);
             return Err(Error::Socks(SocksReply::V4(reply)));
         }
         Ok(if self.needed() == 0 {
+            heard.reply = Some(super::Reply::SocksDestination);
             Phase::Open
         } else {
             Phase::Read
@@ -127,10 +129,6 @@ impl Socks5 {
         matches!(self.state, State::Login)
     }
 
-    pub fn past_login(&self) -> bool {
-        matches!(self.state, State::Reply)
-    }
-
     fn request(target: &Target) -> Result<SecretBuf> {
         let mut out = SecretBuf::default();
         out.push(&[5, 1, 0]);
@@ -172,7 +170,7 @@ impl Socks5 {
         total - self.buf.len()
     }
 
-    pub fn receive(&mut self, bytes: &[u8]) -> Result<Phase> {
+    pub fn receive(&mut self, bytes: &[u8], heard: &mut super::Observation) -> Result<Phase> {
         self.buf.extend_from_slice(bytes);
         // The login has its own subnegotiation version (RFC 1929 section 2), but
         // some servers put that of SOCKS there. Only the status says how it went.
@@ -188,6 +186,11 @@ impl Socks5 {
         }
         let Some(&code) = self.buf.get(1) else {
             return Ok(Phase::Read);
+        };
+        heard.reply = match self.state {
+            State::Method(_) => Some(super::Reply::SocksMethod),
+            State::Login => Some(super::Reply::SocksPassword),
+            State::Reply => None,
         };
         let phase = match &self.state {
             State::Method(credentials) => match (code, credentials) {
@@ -221,6 +224,7 @@ impl Socks5 {
             }
             State::Reply => {
                 if let Err(reply) = crate::Socks5Reply::decode(code) {
+                    heard.reply = Some(super::Reply::SocksDestination);
                     return Err(Error::Socks(SocksReply::V5(reply)));
                 }
                 if self.buf.get(2).is_some_and(|&reserved| reserved != 0) {
@@ -237,9 +241,12 @@ impl Socks5 {
                 if self.needed() > 0 {
                     return Ok(Phase::Read);
                 }
+                heard.reply = Some(super::Reply::SocksDestination);
                 Phase::Open
             }
         };
+        heard.release_turn =
+            matches!(phase, Phase::Send { .. }) && matches!(self.state, State::Reply);
         self.buf.clear();
         Ok(phase)
     }

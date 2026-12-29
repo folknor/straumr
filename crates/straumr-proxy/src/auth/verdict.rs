@@ -11,7 +11,7 @@ pub(crate) enum Sent<'a> {
 
 /// What one complete HTTP reply says about the credentials on the request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LoginVerdict {
+pub enum LoginVerdict {
     Accepted,
     Refused,
     /// Digest has called one nonce too many stale. The credentials are not sent any

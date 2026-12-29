@@ -98,14 +98,6 @@ Give `Auth` transitions ownership of the state they consume. `Plan::Start` requi
 
 Keep `job.rs` responsible for exclusive polling, wakeup, runtime entry and panic transfer. It currently imports a concrete login Turn while `logins.rs` defines the helper interface. A small capability for waking waiters and comparing the active grant would let the job depend only on that contract. Preserve the existing tests for a wake during polling, cancellation while out, and the original caller receiving a panic in `tests/parked.rs`. Keep `answer.rs` separate from attempt timeouts. It deliberately accepts an already available answer even when late.
 
-## PXY-064 - Whether a login wait has ended is read off the next step
-
-*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-`drive::settled` infers whether a password wait ended from the next Step and a blacklist of error variants. `Leg::heard` also queries news, past_login, and the resumed step, then decides whether to clear pending, pass the turn and restart timing. A new failure defaults to settled even if it occurs before a complete answer. Have the protocol transition emit reply completeness, login finding and turn release directly alongside its next I/O requirement, including on errors. This keeps the distinct SOCKS method, password and destination replies visible and lets the public sans-IO path and connector observe the same facts. Keep asynchronous admission and provider calls outside the parser.
-
-`http.rs` combines path-based route interning, deadline accounting, origin TLS, forwarding callbacks and error translation. Separate the routed connector and route ID lifetime from the forwarding adapter. Move the latter beside `forward.rs` with a small interface to the shared login owner. Keep the HTTP client responsible for request method, absolute target and delivery progress. The proxy should not have to rediscover those from a duplex wrapper.
-
 ## PXY-065 - Errors know neither their stage nor their domain
 
 *Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*

@@ -32,25 +32,11 @@ pub(crate) trait Line {
     /// Asked before each step of a login.
     fn before_login(&mut self, handshake: &mut Handshake) -> Poll<Result<()>>;
     /// After what the proxy said was heard, and after each step of a login.
-    /// `settled`: it was a whole reply and the answer to that, if one is due, is
-    /// ready.
-    fn heard(&mut self, handshake: &mut Handshake, settled: bool) -> Result<()>;
+    fn heard(&mut self, evidence: crate::Observation) -> Result<()>;
 }
 
 fn interrupted<T>(result: &Result<T>) -> bool {
     matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::Interrupted)
-}
-
-/// Whether a reply has been heard to its end. A broken reply, a misdriven
-/// handshake or a bug says nothing about the password.
-fn settled(result: &Result<()>, handshake: &Handshake) -> bool {
-    match result {
-        Ok(()) => !matches!(handshake.step(), Step::Receive(_) | Step::Login),
-        Err(e) => !matches!(
-            e,
-            Error::Protocol(_) | Error::Misuse(_) | Error::Internal(_)
-        ),
-    }
 }
 
 /// Any error but [`Error::NotReady`] ends the handshake.
@@ -95,8 +81,7 @@ fn advance(handshake: &mut Handshake, line: &mut impl Line) -> Poll<Result<Progr
                     Ok(0) => return Poll::Ready(Err(handshake.eof())),
                     Ok(n) => {
                         let result = handshake.received(&buf[..n]);
-                        let settled = settled(&result, handshake);
-                        let heard = line.heard(handshake, settled);
+                        let heard = line.heard(handshake.observation());
                         result.and(heard)?;
                     }
                     result if interrupted(&result) => {}
@@ -106,8 +91,7 @@ fn advance(handshake: &mut Handshake, line: &mut impl Line) -> Poll<Result<Progr
             Step::Login => {
                 ready!(line.before_login(handshake))?;
                 let result = handshake.log_in();
-                let settled = settled(&result, handshake);
-                let heard = line.heard(handshake, settled);
+                let heard = line.heard(handshake.observation());
                 result.and(heard)?;
             }
         }
@@ -143,7 +127,7 @@ impl<S: Read + Write> Line for Plain<&mut S> {
     fn before_login(&mut self, _: &mut Handshake) -> Poll<Result<()>> {
         Poll::Ready(Ok(()))
     }
-    fn heard(&mut self, _: &mut Handshake, _: bool) -> Result<()> {
+    fn heard(&mut self, _: crate::Observation) -> Result<()> {
         Ok(())
     }
 }

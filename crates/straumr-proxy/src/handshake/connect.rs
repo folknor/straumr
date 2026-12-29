@@ -124,46 +124,51 @@ impl Connect {
         self.conn.handoff_read_bound().min(HANDSHAKE_READ_SIZE)
     }
 
-    pub fn receive(&mut self, bytes: &[u8]) -> Result<Phase> {
+    pub fn receive(&mut self, bytes: &[u8], heard: &mut super::Observation) -> Result<Phase> {
         if self.conn.feed(bytes) != bytes.len() {
             return Err(Error::Internal(Invariant::HttpInput));
         }
-        self.advance()
+        self.advance(heard)
     }
 
-    fn advance(&mut self) -> Result<Phase> {
+    fn advance(&mut self, heard: &mut super::Observation) -> Result<Phase> {
         loop {
             let event = self.conn.poll().map_err(response_error)?;
             match event {
                 ClientEvent::NeedInput => return Ok(Phase::Read),
-                ClientEvent::Response(head) => match head.status() {
-                    status if status.class() == straumr_http_core::StatusClass::Success => continue, // wait for Upgraded
-                    straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED => {
-                        let offers = Challenges::new(head.header_all(PROXY_AUTHENTICATE));
-                        let reusable = self.conn.reusable_after_drain();
-                        // First, so that no limit of ours hides a refusal.
-                        let (verdict, plan) =
-                            self.login
-                                .judge(&self.proxy, &offers, &self.nonces, &self.seen);
-                        self.news.is(verdict);
-                        let plan = plan?;
-                        let http = |v| Error::Protocol(ProxyViolation::Http(v));
-                        self.requests_left = self
-                            .requests_left
-                            .checked_sub(1)
-                            .ok_or(http(HttpViolation::TooManyLoginRequests))?;
-                        if !reusable && self.login.connection_bound() {
-                            return Err(http(HttpViolation::ClosedDuringLogin));
+                ClientEvent::Response(head) => {
+                    heard.reply = Some(super::Reply::Connect);
+                    match head.status() {
+                        status if status.class() == straumr_http_core::StatusClass::Success => {
+                            continue;
+                        } // wait for Upgraded
+                        straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED => {
+                            let offers = Challenges::new(head.header_all(PROXY_AUTHENTICATE));
+                            let reusable = self.conn.reusable_after_drain();
+                            // First, so that no limit of ours hides a refusal.
+                            let (verdict, plan) =
+                                self.login
+                                    .judge(&self.proxy, &offers, &self.nonces, &self.seen);
+                            self.news.is(verdict);
+                            let plan = plan?;
+                            let http = |v| Error::Protocol(ProxyViolation::Http(v));
+                            self.requests_left = self
+                                .requests_left
+                                .checked_sub(1)
+                                .ok_or(http(HttpViolation::TooManyLoginRequests))?;
+                            if !reusable && self.login.connection_bound() {
+                                return Err(http(HttpViolation::ClosedDuringLogin));
+                            }
+                            self.due = Some(Due::Answer { plan, reusable });
+                            return Ok(Phase::Login { last: false });
                         }
-                        self.due = Some(Due::Answer { plan, reusable });
-                        return Ok(Phase::Login { last: false });
+                        _ => {
+                            return Err(Error::Refused {
+                                status: head.status(),
+                            });
+                        }
                     }
-                    _ => {
-                        return Err(Error::Refused {
-                            status: head.status(),
-                        });
-                    }
-                },
+                }
                 ClientEvent::Body(_) => {}
                 ClientEvent::ResponseEnd => {
                     if !self.conn.is_reusable() {
@@ -252,7 +257,7 @@ impl Connect {
                     return self.request(Some(&answer)).map(Phase::Reconnect);
                 }
                 self.retry = Some(answer);
-                self.advance()
+                self.advance(&mut super::Observation::default())
             }
             Some(Due::Finish { token, verdict }) => {
                 let sent = self.login.sends_credentials();
