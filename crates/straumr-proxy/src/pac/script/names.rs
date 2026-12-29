@@ -3,7 +3,7 @@
 use super::{BUDGET, RUNTIME, Refused, Runtime, fell_short, limits, spend};
 use crate::{
     WorkerFailure,
-    answer::NoAnswer,
+    aside::Completion,
     aside::{Unanswered, Underway, begin},
 };
 use std::{
@@ -86,25 +86,21 @@ impl Names {
 
     /// Every end of a lookup passes here. Otherwise one that a call has read would be
     /// news to nobody who was loaded without it. If nobody knows the name, this returns why.
-    fn settle(
-        &mut self,
-        host: &str,
-        end: Result<Option<Answer>, NoAnswer>,
-    ) -> Result<Vec<IpAddr>, Lack> {
+    fn settle(&mut self, host: &str, end: Completion<Answer>) -> Result<Vec<IpAddr>, Lack> {
         let (at, list) = match end {
-            Ok(Some((at, Ok(list)))) => (at, list),
-            Ok(Some((at, Err(Unresolved::Missing)))) => (at, Vec::new()),
+            Completion::Finished((at, Ok(list))) => (at, list),
+            Completion::Finished((at, Err(Unresolved::Missing))) => (at, Vec::new()),
             // The script had better not be loaded again before there is a new lookup.
-            Ok(Some((at, Err(Unresolved::ForNow)))) => {
+            Completion::Finished((at, Err(Unresolved::ForNow))) => {
                 self.entries.insert(host.into(), Entry::Failed(at));
                 return Err(Lack::Answer(Shortage::NameUnavailable));
             }
             // It never began.
-            Ok(None) => {
+            Completion::Skipped => {
                 self.lose(host);
                 return Err(Lack::Answer(Shortage::NameTimeout));
             }
-            Ok(Some((_, Err(Unresolved::Local)))) | Err(_) => {
+            Completion::Finished((_, Err(Unresolved::Local))) | Completion::Lost => {
                 self.lose(host);
                 return Err(Lack::Means(Shortage::NameLookup));
             }
@@ -129,8 +125,8 @@ impl Names {
         for (host, entry) in &self.entries {
             if let Entry::Asked(asked) = entry {
                 match asked.lookup.look() {
-                    Err(NoAnswer::Expired) => {}
-                    end => over.push((host.clone(), end)),
+                    std::task::Poll::Pending => {}
+                    std::task::Poll::Ready(end) => over.push((host.clone(), end)),
                 }
             }
         }
@@ -334,7 +330,7 @@ fn look_up(
         &asked.until
     };
     Ok(match asked.lookup.wait(end) {
-        Err(NoAnswer::Expired) => {
+        std::task::Poll::Pending => {
             NAMES.with_borrow_mut(|names| names.entries.insert(host.into(), Entry::Asked(asked)));
             Err(Lack::Answer(if told {
                 Shortage::NamePending
@@ -342,7 +338,7 @@ fn look_up(
                 Shortage::NameTimeout
             }))
         }
-        end => NAMES.with_borrow_mut(|names| names.settle(host, end)),
+        std::task::Poll::Ready(end) => NAMES.with_borrow_mut(|names| names.settle(host, end)),
     })
 }
 

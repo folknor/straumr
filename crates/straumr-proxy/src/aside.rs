@@ -63,22 +63,37 @@ pub(crate) fn begin<T: Send + 'static>(
 /// Work on a thread of its own. Whoever has this can wait for it more than once.
 pub(crate) struct Underway<T>(async_channel::Receiver<Option<T>>);
 
+/// Only terminal observations enter the DNS cache. A wait that times
+/// out leaves the receiver live for a later poll.
+pub(crate) enum Completion<T> {
+    Finished(T),
+    Skipped,
+    Lost,
+}
+impl<T> From<Option<T>> for Completion<T> {
+    fn from(value: Option<T>) -> Self {
+        value.map_or(Self::Skipped, Self::Finished)
+    }
+}
 impl<T> Underway<T> {
-    /// The result, or `None` if the thread got to run too late to begin. It is given
-    /// once: after that, as after a panic, the work is [`NoAnswer::Gone`].
-    /// [`NoAnswer::Expired`] means that it is still at it.
-    pub(crate) fn wait(&self, end: &Cutoff) -> Result<Option<T>, NoAnswer> {
-        answer(end, &self.0)
+    pub(crate) fn wait(&self, end: &Cutoff) -> std::task::Poll<Completion<T>> {
+        use std::task::Poll::*;
+        match answer(end, &self.0) {
+            Ok(value) => Ready(value.into()),
+            Err(NoAnswer::Expired) => Pending,
+            Err(NoAnswer::Gone) => Ready(Completion::Lost),
+        }
     }
 
-    /// The same at once.
     #[cfg(feature = "pac")]
-    pub(crate) fn look(&self) -> Result<Option<T>, NoAnswer> {
+    pub(crate) fn look(&self) -> std::task::Poll<Completion<T>> {
         use async_channel::TryRecvError::{Closed, Empty};
-        self.0.try_recv().map_err(|why| match why {
-            Empty => NoAnswer::Expired,
-            Closed => NoAnswer::Gone,
-        })
+        use std::task::Poll::*;
+        match self.0.try_recv() {
+            Ok(value) => Ready(value.into()),
+            Err(Empty) => Pending,
+            Err(Closed) => Ready(Completion::Lost),
+        }
     }
 
     /// Without taking the result.
@@ -88,10 +103,11 @@ impl<T> Underway<T> {
     }
 
     fn finish(self, end: &Cutoff) -> Result<T, Unanswered> {
+        use std::task::Poll::*;
         match self.wait(end) {
-            Ok(Some(result)) => Ok(result),
-            Ok(None) | Err(NoAnswer::Expired) => Err(Unanswered::Expired),
-            Err(NoAnswer::Gone) => Err(Unanswered::Worker(WorkerFailure::Stopped)),
+            Ready(Completion::Finished(result)) => Ok(result),
+            Ready(Completion::Skipped) | Pending => Err(Unanswered::Expired),
+            Ready(Completion::Lost) => Err(Unanswered::Worker(WorkerFailure::Stopped)),
         }
     }
 }

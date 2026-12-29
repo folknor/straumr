@@ -138,7 +138,7 @@ struct Table {
 }
 
 enum Kind {
-    Fixed(Vec<Route>),
+    Fixed(std::result::Result<Vec<Route>, crate::InvalidInput>),
     Table(Box<Table>),
     /// Given by the application, so a failure is never papered over.
     Pac(Source),
@@ -327,7 +327,11 @@ impl Resolver {
     /// The same routes for every target. An empty plan fails closed at lookup
     /// and is reported by [`Self::validate`] before any connection is needed.
     pub fn routes(routes: Vec<Route>) -> Self {
-        Self::plain(Kind::Fixed(routes))
+        Self::plain(Kind::Fixed(
+            (!routes.is_empty())
+                .then_some(routes)
+                .ok_or(crate::InvalidInput::EmptyRouteList),
+        ))
     }
     /// Reports the first malformed proxy field in http, https, all order.
     pub fn explicit(config: &ProxyConfig) -> std::result::Result<Self, ConfigError> {
@@ -468,6 +472,7 @@ impl Resolver {
         match &self.0.kind {
             Kind::Fixed(routes) => routes
                 .iter()
+                .flatten()
                 .any(|route| matches!(route, Route::Proxy(proxy) if secure(proxy))),
             Kind::Table(table) => manual(&table.proxies),
             Kind::System(system) => {
@@ -482,7 +487,7 @@ impl Resolver {
         let inner = &*self.0;
         let mut time = self.allowance();
         let routes = match &inner.kind {
-            Kind::Fixed(routes) => routes.clone(),
+            Kind::Fixed(routes) => routes.clone().map_err(Error::Invalid)?,
             Kind::Table(table) => table.proxies.routes(
                 &table.bypass,
                 if table.explicit {
@@ -509,9 +514,7 @@ impl Resolver {
                 None => vec![Route::Direct],
             },
         };
-        if routes.is_empty() {
-            return Err(Error::Invalid(crate::InvalidInput::EmptyRouteList));
-        }
+        debug_assert!(!routes.is_empty());
         Ok(routes)
     }
     /// Proxy variables with invalid values, in HTTP, HTTPS, and ALL order.

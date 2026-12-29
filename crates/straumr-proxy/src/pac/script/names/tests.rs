@@ -221,7 +221,7 @@ fn a_reply_that_is_too_late_is_drained() {
     let (to, from) = async_channel::bounded(1);
     let past = Cutoff::after(Arc::new(straumr_http::SystemClock), Duration::ZERO);
     let (answer, events) = gather(|| receive::<()>(&past, &from));
-    assert!(matches!(answer, Err(NoAnswer::Expired)) && events.is_empty());
+    assert!(matches!(answer, Err(crate::answer::NoAnswer::Expired)) && events.is_empty());
     let event = Event::ProxyPacShortage {
         loading: false,
         cause: Shortage::NameTimeout,

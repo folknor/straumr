@@ -57,7 +57,7 @@ impl fmt::Debug for Resolver {
         let options = &self.0.options;
         match &self.0.kind {
             Kind::Fixed(routes) => {
-                d.field("fixed_routes", &routes.len());
+                d.field("fixed_routes", &routes.as_ref().map_or(0, Vec::len));
             }
             Kind::Pac(source) => {
                 d.field("pac", source);
@@ -188,7 +188,7 @@ impl Resolver {
         let scripts = &self.0.scripts;
         match &self.0.kind {
             Kind::Fixed(routes) => {
-                if routes.is_empty() {
+                if routes.is_err() {
                     issues.push(EmptyRoutes);
                 }
             }
