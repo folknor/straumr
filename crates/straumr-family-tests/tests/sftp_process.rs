@@ -14,24 +14,25 @@ use straumr_sftp::{
 };
 use straumr_test_support::{HandClock, Peer, Scratch, patience};
 
-#[path = "../src/sftp_contract.rs"]
-#[expect(
-    dead_code,
-    reason = "the peer alone parses roles and sends the version packet"
-)]
-mod contract;
-use contract::*;
+use straumr_family_tests::sftp_contract::*;
+use straumr_test_support::HEIR_PAUSE;
 
 const LOG: &str = "log";
 
-/// The longest pause is private to straumr-sftp, so it is read from the source.
 #[test]
-fn the_heir_waits_longer_than_a_session_pauses() {
-    let limits = include_str!("../../straumr-sftp/src/limits.rs");
-    let name = "REAP_BACKOFF_MAX: Duration = Duration::from_millis(";
-    let (_, value) = limits.split_once(name).expect("the constant was renamed");
-    let pause = value.split(')').next().unwrap().parse().unwrap();
-    assert!(HEIR_PAUSE >= 4 * Duration::from_millis(pause));
+fn sftp_peer_reports_usage_errors() {
+    for args in [
+        &[][..],
+        &["unknown", "1"],
+        &["Parent", "1"],
+        &["Fail", "bad"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_sftp_peer"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+    }
 }
 
 fn peer(role: Role) -> Command {
@@ -64,7 +65,9 @@ impl Line {
     /// A peer whose descendant calls here.
     fn peer(&self, role: Role) -> Command {
         let mut command = peer(role);
-        command.arg(self.0.local_addr().unwrap().to_string());
+        command
+            .arg(self.0.local_addr().unwrap().to_string())
+            .arg(HEIR_PAUSE.as_millis().to_string());
         command
     }
     /// Lets the descendant that has called go on, and waits for all that it has to say.

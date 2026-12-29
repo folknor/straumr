@@ -37,7 +37,10 @@ impl Read for Server {
 /// The version is asked for with the one session, and nothing of the upload.
 fn upload(source: &Arc<dyn EntropySource>) -> straumr_sftp::Error {
     let (stop, stopped) = channel();
-    let server = Server(Cursor::new([0, 0, 0, 5, 2, 0, 0, 0, 3]), stopped);
+    let server = Server(
+        Cursor::new(*straumr_family_tests::sftp_contract::VERSION),
+        stopped,
+    );
     let options = SessionOptions {
         entropy: Arc::clone(source),
         ..SessionOptions::default()

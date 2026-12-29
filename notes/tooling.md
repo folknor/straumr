@@ -31,7 +31,7 @@ place is said in the hygiene accounts.
 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
 
-The documented exit contract in `main.rs` gives usage 2. Pair syntax, duplicate flags and unknown commands get 2, but missing required flags, bad choices, bad numbers and leftover flags get 1 along with runtime failures. Both this binary and the fuzz engine collect `env::args()`, which can panic on an OS path that is valid but not Unicode. The SFTP family peer unwraps missing arguments and expects a known role. Use OS strings for paths, typed usage errors for text and ranges, and one exit mapping per CLI. Assert the codes for each class, including Unix non-UTF-8 paths.
+The documented exit contract in `main.rs` gives usage 2. Pair syntax, duplicate flags and unknown commands get 2, but missing required flags, bad choices, bad numbers and leftover flags get 1 along with runtime failures. Both this binary and the fuzz engine collect `env::args()`, which can panic on an OS path that is valid but not Unicode. Use OS strings for paths, typed usage errors for text and ranges, and one exit mapping per CLI. Assert the codes for each class, including Unix non-UTF-8 paths.
 
 ## KIT-002 - Parameters of the benches are described several times
 
@@ -312,16 +312,6 @@ Test TLS properly converts shared date seconds because support cannot depend on 
 *Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
 
 Family signals::Reader installs its cleanup owner after blocking accept and the initial byte. A child that exits before connecting can strand setup. `said` reads to EOF without checking exit status and drop ignores kill and wait failures. Linux task state inspection depends on readable procfs and stable task entries. Use the guarded process owner, timed handshake and explicit status plus a bounded transcript, and test a child dying at each stage. Include PID and operation in procfs errors.
-
-## KIT-053 - Roles of the SFTP peer are spelled twice
-
-*Hygiene hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench and to `devtools/fuzz/` for the fuzzers; test support, test TLS and family are `crates/straumr-test-support`, `crates/straumr-test-tls` and `crates/straumr-family-tests`.*
-
-Family SFTP roles use Debug as a protocol and a separate parse list. The VERSION bytes in sftp_contract recur in entropy's fake session. The peer allocates the declared packet size, indexes the body without checking minimum length and treats any prefix read failure as normal end. Give the family crate a shared protocol module with a single role table, version packet, explicit length bounds and clean EOF handling. Test every role and short frames. The private reap interval is checked by source spelling against HEIR_PAUSE, a useful cross-boundary check but sensitive to formatting. Check the duration relation in the owning crate against a shared fixture value instead.
-
-*Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
-
-Make `src/sftp_contract.rs` a library module shared by the peer binary and integration tests through Cargo. `Role::argument` uses Debug and `Role::parse` separately lists nine variants. A new role can print but fail round-trip. Generate stable spelling and exhaustive parsing from a single role declaration. Give roles requiring a callback address a payload in the launch plan. Keep the process behavior in the executable and the independent session assertions in the tests.
 
 ## KIT-054 - Private defaults are checked by searching the source
 

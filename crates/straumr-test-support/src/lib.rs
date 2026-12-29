@@ -48,6 +48,24 @@ use std::process::{Command, Output};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// All proxy selectors, plus the CGI switch. Checked against the route slots.
+pub const PROXY_VARIABLES: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "REQUEST_METHOD",
+];
+
+pub fn proxy_child(test: &str, case: &str, values: &[(&str, &str)]) -> Command {
+    let mut cmd = child::command(test, case);
+    for name in PROXY_VARIABLES {
+        cmd.env_remove(name).env_remove(name.to_ascii_lowercase());
+    }
+    cmd.envs(values.iter().copied());
+    cmd
+}
+
 fn find(tool: &str) -> Option<PathBuf> {
     let extra: &[&str] = match tool {
         "sshd" => &["/usr/sbin"],
@@ -279,6 +297,9 @@ pub fn fixtures(manifest_dir: &str) -> PathBuf {
 /// such a descendant can outlive its parent, start the parent elsewhere, and have the descendant
 /// speak with the test over a socket.
 pub struct Scratch(PathBuf);
+
+/// Delay before the SFTP test descendant checks its inherited stderr.
+pub const HEIR_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl Scratch {
     pub fn new(label: &str) -> Self {
