@@ -6,12 +6,13 @@ mod tbs;
 use super::*;
 use crate::test_dates::validity;
 use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
+use crate::tls::pki::profile::CaRole;
 use crate::x509::cert::build_tbs_raw;
+use crate::x509::extension;
 use crate::x509::fault::ExtensionsRule;
 use crate::x509::name_constraints;
 use crate::x509::{DistinguishedName, DnsSubtree, IpSubtree};
 use crate::x509::{KeyUsageBits, Time};
-use crate::x509::{cert::CaRole, extension};
 use alloc::vec;
 use straumr_crypto::algorithm_oid;
 use straumr_crypto::der::algorithm_identifier;
@@ -1307,7 +1308,7 @@ fn distinct_extensions_are_accepted() {
 /// No arc is too large to be read, passed over, or refused by name.
 #[test]
 fn an_identifier_of_any_size_is_like_any_other() {
-    use crate::x509::cert::CaRole;
+    use crate::tls::pki::profile::CaRole;
     use crate::x509::{CertSigner, DistinguishedName, KeyPurpose, UnsupportedExtension};
     let key = crate::test_util::rsa_test_key_a();
     let validity = validity();

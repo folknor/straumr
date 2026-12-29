@@ -63,12 +63,6 @@ The same `PolicyLimits` means presence flags at a trust anchor and numeric skip 
 
 Certificate clones share one immutable owner including both caches. The offset producer in `x509/signed.rs` still assumes a subslice by pointer subtraction and the projection methods accept independent DER. Bind projections to their owner and derive offsets from a reader. Share the issuer, validity and subject progression across TBS, inspection and OCSP field reading while preserving partial inspection and refusal order.
 
-## CERT-020 - Reading and relying on a certificate share modules and limits
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Separate wire interpretation from reliance.** `cert.rs` currently owns TLS chain purpose, role-specific KU and EKU rules and exact-leaf anchor permission. `mod.rs` adds critical processing. `limits.rs` combines parser bounds with path depth, closures, comparisons, expansions and signature work. Move chain purpose, anchor exceptions, role profiles and search budgets to PKI. Keep extension meanings, declared CA status and parse bounds in X.509. Give platform and native paths the same chain-size contract. Retain the compile-time relationships in `tls/limits.rs`. Group the role checks so callers can see that `CaStatus::permits` includes usage for issuers while leaves and responders require a separate usage check.
-
 ## CERT-021 - The two directions of an extension live apart
 
 *Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*

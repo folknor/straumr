@@ -188,7 +188,7 @@ mod tests {
     fn a_certificate_has_its_limit_in_the_list() {
         use crate::tls::Error;
         use crate::tls::pki::{CertificateReason, Fault, PathLimit};
-        let most = crate::x509::limits::VERIFY_LIMITS.certificate_bytes;
+        let most = crate::tls::pki::limits::VERIFY_LIMITS.certificate_bytes;
         for format in [Tls12, Tls13Server, Tls13Client] {
             for (len, fits) in [(most, true), (most + 1, false)] {
                 let chain = [alloc::vec![1], alloc::vec![2; len], alloc::vec![3]];

@@ -223,7 +223,7 @@ fn key_usage_decipher_only_uses_second_byte() {
 
 #[test]
 fn extended_key_usage_policy_by_role() {
-    use super::super::cert::CaRole::*;
+    use crate::tls::pki::profile::CaRole::*;
     let wildcard = ExtendedKeyUsage::Present(vec![KeyPurpose::ANY]);
     let server = ExtendedKeyUsage::Present(vec![KeyPurpose::SERVER_AUTH]);
     let responder = ExtendedKeyUsage::Present(vec![KeyPurpose::OCSP_SIGNING]);

@@ -21,6 +21,7 @@
 use super::crls::{Lists, StapledCrl};
 use super::error::{CertificateReason, Fault, OcspRefusal, PathLimit, SignatureFault};
 use super::judgement::{Judgement, SearchDetail, Trail};
+use super::limits::VERIFY_LIMITS;
 use super::policy::PolicyState;
 use super::verify::*;
 #[cfg(test)]
@@ -31,15 +32,13 @@ use super::{
     revocation::{IssuerView, Rules, Staple, check_revocation, check_staple},
     store::TrustAnchor,
 };
-pub(in crate::tls) use crate::x509::cert::ChainPurpose;
+use crate::tls::pki::profile::CaRole;
+pub(in crate::tls) use crate::tls::pki::profile::ChainPurpose;
 use crate::x509::cert::{CaConstraints, CertFields, ParsedCert};
 use crate::{
     signature_registry::{SignaturePolicy, SignatureRefusal, Use},
     tls::{Error, pki::Trust},
-    x509::{
-        CaStatus, Certificate, KeyUsageBit, NameConstraints, Time, cert::CaRole,
-        limits::VERIFY_LIMITS,
-    },
+    x509::{CaStatus, Certificate, KeyUsageBit, NameConstraints, Time},
 };
 use alloc::{boxed::Box, vec::Vec};
 use straumr_crypto::keys::AnyPublicKey;

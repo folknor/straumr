@@ -822,7 +822,7 @@ pub fn ct_poison() -> Extension {
 /// distinct extensions would cost tens of millions of comparisons. Real certificates have
 /// well under twenty (the CA/Browser Forum profile lists about a dozen) and the others
 /// fewer, so this leaves room for extensions of the issuer's own.
-pub(crate) const MAX_EXTENSIONS: usize = super::limits::VERIFY_LIMITS.extensions;
+pub(crate) const MAX_EXTENSIONS: usize = super::limits::EXTENSIONS;
 
 /// One extension where it stands in an encoding.
 #[derive(Clone, Copy)]

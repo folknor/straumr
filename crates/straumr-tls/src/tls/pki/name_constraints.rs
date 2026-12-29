@@ -7,7 +7,7 @@ use crate::x509::{DnsSubtree, EmailSubtree, HostSubtree, NameValue, cert::CertFi
 use alloc::{string::String, vec::Vec};
 use straumr_crypto::der::Oid;
 
-use crate::x509::cert::ChainPurpose;
+use crate::tls::pki::profile::ChainPurpose;
 
 struct Names<'a> {
     cert: &'a CertFields<'a>,

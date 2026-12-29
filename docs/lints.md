@@ -202,7 +202,7 @@ checks names and signatures. It does not see aliases, getters or trait methods.
 
 A limit, a default or an interval has one home in each of these crates, with the reason for it beside
 it: `src/tuning.rs` in `straumr-http-core` and `straumr-server`, and in `straumr-tls` `src/tls/limits.rs`
-for the engines and `src/x509/limits.rs` for trust. WebSocket keeps its public and private choices in
+for the engines and `src/x509/limits.rs` and `src/tls/pki/limits.rs` for trust. WebSocket keeps its public and private choices in
 `src/tuning.rs`. `ws-tuning-owner` covers qualified durations, public declarations
 and literal reservation hints. HTTP client defaults live in `src/limits.rs` and
 `src/socket/tuning.rs` under `http-client-tuning-owner`. `http-core-tuning-owner`, `server-tuning-owner`,

@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn depth_limit_reserves_space_for_leaf_and_allows_shorter_paths() {
-    let depth = crate::x509::limits::VERIFY_LIMITS.depth;
+    let depth = crate::tls::pki::limits::VERIFY_LIMITS.depth;
     let chain = build_deep_chain(depth, &[], &[]);
     let mut roots = roots(&[]);
     assert_eq!(why(verify(&roots, &chain)), Fault::from(Reason::PathDepth));

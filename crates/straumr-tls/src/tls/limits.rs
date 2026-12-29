@@ -48,7 +48,7 @@
 //! all of them.
 
 use super::{Error, TlsLimit};
-use crate::x509::limits::VERIFY_LIMITS;
+use crate::tls::pki::limits::VERIFY_LIMITS;
 mod sizes;
 pub use sizes::{CertificateMessageLimit, RecordSizeLimit};
 pub(crate) mod scheduling;

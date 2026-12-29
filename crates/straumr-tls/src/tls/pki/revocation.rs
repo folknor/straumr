@@ -20,7 +20,7 @@ use super::crls::{Coverage, Lists};
 use super::error::{CertificateReason, Fault, OcspRefusal};
 use super::store::RootCertStore;
 #[cfg(test)]
-use crate::x509::limits::VERIFY_LIMITS;
+use crate::tls::pki::limits::VERIFY_LIMITS;
 use crate::x509::{
     KeyUsage,
     cert::CertFields,

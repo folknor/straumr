@@ -493,7 +493,7 @@ fn policies_that_are_all_mapped_to_each_other_do_not_multiply() {
     assert_eq!(pairs.len(), policies.len().pow(2));
     let issuer = [asserts(&refs), maps(&pairs)];
     let roots = roots(&[limits(Some(0), None)]);
-    let deepest = crate::x509::limits::VERIFY_LIMITS.depth - 1;
+    let deepest = crate::tls::pki::limits::VERIFY_LIMITS.depth - 1;
     let chain = build_deep_chain(deepest, &issuer, &[asserts(&refs)]);
     verify(&roots, &chain).unwrap();
     let stranger = build_deep_chain(deepest, &issuer, &[asserts(&[POLICY_A])]);

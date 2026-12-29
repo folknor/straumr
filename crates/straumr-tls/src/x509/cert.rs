@@ -7,7 +7,7 @@ pub(crate) use parse::Located;
 
 use alloc::vec::Vec;
 
-use super::extension::{ExtendedKeyUsage, KeyPurpose, KeyUsage};
+use super::extension::KeyUsage;
 
 pub(crate) use build::HostInput;
 pub use build::{Issue, PreparedCertificate};
@@ -75,55 +75,6 @@ pub enum CaStatus {
     LegacyUnstated,
 }
 
-/// The TLS authentication purpose applies to every issuer on the path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ChainPurpose {
-    Server,
-    Client,
-}
-
-impl ChainPurpose {
-    pub(crate) fn required_eku(self) -> KeyPurpose {
-        match self {
-            Self::Server => KeyPurpose::SERVER_AUTH,
-            Self::Client => KeyPurpose::CLIENT_AUTH,
-        }
-    }
-}
-
-/// The certificate's position determines critical extension processing,
-/// issuing authority and permitted key usages.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CaRole {
-    Anchor,
-    Intermediate,
-    Leaf,
-    OcspResponder,
-}
-
-impl CaRole {
-    pub(crate) fn permits_eku(self, eku: &ExtendedKeyUsage, purpose: &KeyPurpose) -> bool {
-        match self {
-            Self::Anchor | Self::Intermediate => {
-                matches!(eku, ExtendedKeyUsage::Absent)
-                    || eku.contains(&KeyPurpose::ANY)
-                    || eku.contains(purpose)
-            }
-            Self::Leaf => matches!(eku, ExtendedKeyUsage::Absent) || eku.contains(purpose),
-            Self::OcspResponder => purpose == &KeyPurpose::OCSP_SIGNING && eku.contains(purpose),
-        }
-    }
-
-    pub(crate) fn permits_usage(self, usage: KeyUsage) -> bool {
-        use super::KeyUsageBit::*;
-        match self {
-            Self::Anchor | Self::Intermediate => usage.permits(KeyCertSign),
-            Self::Leaf => usage.permits(DigitalSignature),
-            Self::OcspResponder => usage.permits(DigitalSignature) || usage.permits(NonRepudiation),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Version {
     V1 = 0,
@@ -149,20 +100,6 @@ impl Version {
 }
 
 impl CaStatus {
-    pub(crate) fn permits(self, usage: KeyUsage, role: CaRole) -> bool {
-        use super::KeyUsageBit::KeyCertSign;
-
-        let declared_ca = matches!(self, Self::Ca { .. });
-        match role {
-            CaRole::Anchor | CaRole::Intermediate => {
-                (declared_ca || matches!((self, role), (Self::LegacyUnstated, CaRole::Anchor)))
-                    && role.permits_usage(usage)
-            }
-            CaRole::Leaf => declared_ca || !usage.is_set(KeyCertSign),
-            CaRole::OcspResponder => !declared_ca && !usage.is_set(KeyCertSign),
-        }
-    }
-
     /// Whether the certificate is of somebody who signs certificates or CRLs.
     /// Those name their issuer, so its subject cannot be empty (RFC 5280
     /// §4.1.2.6), whatever else names it.

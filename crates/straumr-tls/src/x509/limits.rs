@@ -1,4 +1,4 @@
-//! What is chosen about trust: the bounds of parsing X.509 and of verifying a path, and the
+//! Bounds of parsing X.509, and the
 //! sizes and times of what goes with that, such as revocation and the roots of the system. In
 //! `x509/`, `tls/pki/`, `system/`, `roots.rs` and `roots/` any other constant that is a number
 //! comes from a format or a system (`brokkr.toml` checks). What a connection may take is in
@@ -8,42 +8,10 @@
 #[cfg(all(windows, feature = "system-trust"))]
 use core::time::Duration;
 
-/// The limits of the peer pool also apply before platform verification, and once more to the
-/// path that a platform has chosen, which can have certificates that the peer did not send.
-pub(crate) struct VerifyLimits {
-    pub certificates: usize,
-    pub certificate_bytes: usize,
-    pub chain_bytes: usize,
-    pub signatures: usize,
-    pub expansions: usize,
-    pub closures: usize,
-    pub depth: usize,
-    pub comparisons: usize,
-    /// Larger RDNs are undecodable for exhaustive attribute pairing.
-    pub rdn_attributes: usize,
-    /// Per certificatePolicies or policyMappings extension, and so for the policies that a
-    /// path can come to: no certificate adds more than it has.
-    pub policy_entries: usize,
-    /// Bounds quadratic duplicate detection in every list of extensions.
-    pub extensions: usize,
-}
-
-pub(crate) const VERIFY_LIMITS: VerifyLimits = VerifyLimits {
-    certificates: 64,
-    certificate_bytes: 128 * 1024,
-    chain_bytes: 512 * 1024,
-    signatures: 64,
-    expansions: 512,
-    closures: 32,
-    depth: 10,
-    comparisons: 100_000,
-    rdn_attributes: 8,
-    policy_entries: 256,
-    extensions: 64,
-};
-
-// One certificate of the largest size is no reason to refuse a chain for its bytes.
-const _: () = assert!(VERIFY_LIMITS.certificate_bytes <= VERIFY_LIMITS.chain_bytes);
+/// Entries in one policy or mapping list.
+pub(super) const POLICY_ENTRIES: usize = 256;
+/// Caps quadratic duplicate detection in one extension list.
+pub(super) const EXTENSIONS: usize = 64;
 
 /// SCTs in one list. The public name is [`MAX_SCTS`](super::MAX_SCTS).
 pub(crate) const SCTS: usize = 32;

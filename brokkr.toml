@@ -367,7 +367,7 @@ message = "in straumr-crypto use crate::ct::barrier::{opaque, mask_from_bit}, or
 # one file, beside the assertions that keep the overlapping ones consistent. This goes by the
 # form, whatever the name: a constant that is a number or a time. What is excepted is part of a
 # wire format and has only the value that its RFC gives it. A number inside of an expression is
-# not seen. Path validation has its own limits, in `x509/limits.rs`, and the file of the key log
+# not seen. Path validation has its own limits, in `tls/pki/limits.rs`, and the file of the key log
 # has only sizes of structures of Windows.
 [[textlint]]
 name = "tls-limits-owner"
@@ -389,10 +389,10 @@ pattern = '^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) \w+: (?:u8|u16|u32|u64|us
 except = ['const (?:USER: u32 = 0|ADMIN: u32 = 1|SYSTEM: u32 = 2);', 'const DEFINED: u16 = 0 \$\(\| Self::from_bit\(KeyUsageBit::', '= (?:super::)*(?:limits::)?(?:VERIFY_LIMITS\.\w+|SCTS|OCSP_MAX_AGE);', '\bconst (?:MIN_RESPONSE_NONCE|MIN_REQUEST_NONCE|MAX_NONCE|RANDOM_NONCE_LEN): usize =', '\bconst (?:LAST_UTC_SECOND|FROM_1601|TICKS): u64 =', '\bconst (?:SUCCESSFUL|CTX0|CTX1): u8 =', '\bconst (?:REVOCATION_MILLIS|MAX_RSA_BITS): u32 = \{', '\bconst \w+: u32 = 0x']
 require_live_paths = true
 paths = ["crates/straumr-tls/src/signature_registry/**/*.rs","crates/straumr-tls/src/x509/**/*.rs", "crates/straumr-tls/src/tls/pki/**/*.rs", "crates/straumr-tls/src/system/**/*.rs", "crates/straumr-tls/src/roots.rs", "crates/straumr-tls/src/roots/**/*.rs"]
-exclude = ["crates/straumr-tls/src/x509/limits.rs"]
+exclude = ["crates/straumr-tls/src/x509/limits.rs", "crates/straumr-tls/src/tls/pki/limits.rs"]
 region = "code"
 test_code = "skip"
-message = "declare it in crates/straumr-tls/src/x509/limits.rs, or except it here if a format or a system gives it"
+message = "declare it in x509/limits.rs or tls/pki/limits.rs, or except it here if a format or a system gives it"
 
 # What the tests of path validation run is what ships: no field, parameter, variant or step of it
 # is there for tests alone. Whatever is inside an item is indented or has something before it, so

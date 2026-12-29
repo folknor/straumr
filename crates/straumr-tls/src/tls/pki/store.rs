@@ -2,8 +2,9 @@
 
 use super::error::{CertificateReason, StoreError};
 use super::search::IssuerKey;
+use crate::tls::pki::profile::CaRole;
 use crate::x509::cert::{CaConstraints, ParsedCert, PolicyLimits};
-use crate::x509::{Certificate, KeyUsage, NameConstraints, cert::CaRole};
+use crate::x509::{Certificate, KeyUsage, NameConstraints};
 use crate::{CertSha256, SpkiSha256};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;

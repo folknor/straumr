@@ -16,7 +16,7 @@ fn why_limit() -> Error {
 fn chain_limit_matches_path_builder() {
     let limit = crate::tls::pki::MAX_CERTIFICATE_ENTRIES;
     assert_eq!(limit, 64);
-    assert_eq!(limit, crate::x509::limits::VERIFY_LIMITS.certificates);
+    assert_eq!(limit, crate::tls::pki::limits::VERIFY_LIMITS.certificates);
     for count in [17, limit - 1, limit, limit + 1] {
         let mut results = vec![];
         for tls13 in [false, true] {

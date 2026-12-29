@@ -3,7 +3,8 @@
 
 use super::codec::SignatureScheme;
 use crate::signature_registry::SignaturePolicy;
-use crate::x509::cert::{CaRole, ParsedCert};
+use crate::tls::pki::profile::CaRole;
+use crate::x509::cert::ParsedCert;
 use crate::x509::{Certificate, Error, KeptAlgorithm, SignatureAlgorithmIdentifier};
 use alloc::vec::Vec;
 use straumr_crypto::keys::AnyPublicKey;

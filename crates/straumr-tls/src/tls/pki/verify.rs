@@ -26,9 +26,10 @@ use super::{
 };
 use crate::signature_registry::{SignaturePolicy, Use};
 use crate::tls::config::NameCheck;
+use crate::tls::pki::profile::CaRole;
 use crate::tls::{CertificateError, Error, ReferenceName};
 use crate::x509::cert::{CertFields, ParsedCert};
-use crate::x509::{CaStatus, Certificate, KeyUsageBit, Time, cert::CaRole};
+use crate::x509::{CaStatus, Certificate, KeyUsageBit, Time};
 use alloc::vec::Vec;
 use straumr_crypto::keys::AnyPublicKey;
 

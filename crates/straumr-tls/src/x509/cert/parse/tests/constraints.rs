@@ -108,7 +108,7 @@ fn an_ip_subtree_has_a_mask_as_wide_as_the_address() {
 /// What is wrong with a subtree is told of the list that it is in.
 #[test]
 fn a_broken_subtree_says_in_which_list_it_is() {
-    use straumr_crypto::der::{encode_context, encode_tlv};
+    use straumr_crypto::der::encode_tlv;
     let good = subtree_of(&encode_tlv(0x82, b"a.example"), &[]);
     let mapped = core::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets();
     let mapped = [&mapped[..], &[0xff; 16]].concat();

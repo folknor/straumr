@@ -206,9 +206,7 @@ impl ParseLimit {
     pub const fn max(self) -> usize {
         match self {
             Self::Extensions => extension::MAX_EXTENSIONS,
-            Self::CertificatePolicies | Self::PolicyMappings => {
-                limits::VERIFY_LIMITS.policy_entries
-            }
+            Self::CertificatePolicies | Self::PolicyMappings => limits::POLICY_ENTRIES,
             Self::Hosts => limits::HOSTS,
             Self::Scts => MAX_SCTS,
         }
@@ -347,43 +345,6 @@ impl core::fmt::Debug for UnsupportedExtension {
     }
 }
 
-impl cert::CaRole {
-    fn recognizes_critical(self, id: Oid<'_>) -> bool {
-        match id {
-            oid::BASIC_CONSTRAINTS
-            | oid::KEY_USAGE
-            | oid::EXT_KEY_USAGE
-            | oid::SUBJECT_ALT_NAME => true,
-            oid::NAME_CONSTRAINTS | oid::POLICY_CONSTRAINTS | oid::INHIBIT_ANY_POLICY => {
-                matches!(self, Self::Anchor | Self::Intermediate | Self::Leaf)
-            }
-            oid::CERTIFICATE_POLICIES | oid::POLICY_MAPPINGS => {
-                matches!(self, Self::Intermediate | Self::Leaf)
-            }
-            oid::ID_PKIX_OCSP_NOCHECK => matches!(self, Self::OcspResponder),
-            _ => false,
-        }
-    }
-
-    /// Refuses a critical extension that cannot be processed: one that nobody here knows, or
-    /// not in this role, or one with something in it that nobody here knows, such as a policy
-    /// qualifier or an `otherName`. RFC 5280 §4.2 asks this of whoever relies on the
-    /// certificate. It says nothing against the certificate, so a strict reader lets it pass,
-    /// and whoever goes on to trust one has to come here.
-    pub(crate) fn check_critical_extensions(
-        self,
-        cert: &cert::CertFields<'_>,
-    ) -> Result<(), UnsupportedExtension> {
-        for extension in &cert.critical {
-            let understood = extension.processing == cert::Processing::Understood;
-            if !understood || !self.recognizes_critical(extension.id) {
-                return Err(extension.id.into());
-            }
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod error_tests {
     use super::Error;
@@ -492,7 +453,8 @@ mod error_tests {
 
 #[cfg(test)]
 mod profile_tests {
-    use super::{cert::CaRole::*, oid};
+    use super::oid;
+    use crate::tls::pki::profile::CaRole::*;
 
     #[test]
     fn critical_certificate_extensions_by_role() {

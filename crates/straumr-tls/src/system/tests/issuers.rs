@@ -117,7 +117,7 @@ fn system_judges_the_issuers_of_the_path() {
 #[test]
 fn system_counts_all_simple_chains_together() {
     use crate::tls::PathLimit;
-    use crate::x509::limits::VERIFY_LIMITS;
+    use crate::tls::pki::limits::VERIFY_LIMITS;
 
     let pki = Pki::new();
     let leaf = pki

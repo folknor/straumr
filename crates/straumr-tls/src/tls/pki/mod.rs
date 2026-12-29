@@ -1,6 +1,8 @@
 //! TLS PKI: trust anchors and certificate-chain verification.
 
-use crate::x509::limits::VERIFY_LIMITS;
+pub(crate) mod limits;
+pub(crate) mod profile;
+use limits::VERIFY_LIMITS;
 
 /// A nonempty TLS certificate list in presentation order, leaf first.
 /// Entries are the original DER bytes. Construction asserts no trust or path

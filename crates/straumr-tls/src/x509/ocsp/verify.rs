@@ -4,9 +4,10 @@ use super::{
     ResponderId, Target, Window, key_bits, sha1,
 };
 use crate::signature_registry::{SignaturePolicy, Use};
+use crate::tls::pki::profile::CaRole;
 use crate::x509::{
     Certificate, KeyPurpose, KeyUsage, SerialNumber, Time, VerifiedStaple,
-    cert::{CaRole, CertFields, ParsedCert},
+    cert::{CertFields, ParsedCert},
     ocsp::{
         CandidateSigner, OcspCertStatus, OcspCheckError, OcspCheckOptions, OcspResponse, OcspSigner,
     },

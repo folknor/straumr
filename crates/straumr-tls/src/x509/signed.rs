@@ -310,7 +310,7 @@ impl From<Exhausted> for crate::x509::ocsp::OcspCheckError {
 
 impl SignatureBudget {
     pub(crate) fn new() -> Self {
-        Self(super::limits::VERIFY_LIMITS.signatures)
+        Self(crate::tls::pki::limits::VERIFY_LIMITS.signatures)
     }
 
     pub(crate) fn charge(&mut self) -> Result<(), Exhausted> {
