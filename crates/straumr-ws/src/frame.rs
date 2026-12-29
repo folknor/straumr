@@ -19,19 +19,33 @@ use crate::error::{CallRefusal, WsError};
 /// ```
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum Opcode {
     /// 0x0: a later fragment of a fragmented message.
-    Continuation,
+    Continuation = 0,
     /// 0x1: the first (or only) frame of a UTF-8 text message.
-    Text,
+    Text = 1,
     /// 0x2: the first (or only) frame of a binary message.
-    Binary,
+    Binary = 2,
     /// 0x8: begins or answers the closing handshake.
-    Close,
+    Close = 8,
     /// 0x9: asks the peer for a Pong.
-    Ping,
+    Ping = 9,
     /// 0xA: answers a Ping (or is sent unsolicited as a heartbeat).
+    Pong = 10,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Control {
+    Close,
+    Ping,
     Pong,
+}
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    Continue,
+    Start(crate::MessageKind),
+    Control(Control),
 }
 
 impl Opcode {
@@ -44,15 +58,35 @@ impl Opcode {
     /// ```
     #[must_use]
     pub const fn from_u8(value: u8) -> Option<Self> {
-        Some(match value {
-            0x0 => Self::Continuation,
-            0x1 => Self::Text,
-            0x2 => Self::Binary,
-            0x8 => Self::Close,
-            0x9 => Self::Ping,
-            0xA => Self::Pong,
-            _ => return None,
-        })
+        let mut index = 0;
+        while index < Self::ALL.len() {
+            let opcode = Self::ALL[index];
+            if opcode.as_u8() == value {
+                return Some(opcode);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    const ALL: [Self; 6] = [
+        Self::Continuation,
+        Self::Text,
+        Self::Binary,
+        Self::Close,
+        Self::Ping,
+        Self::Pong,
+    ];
+
+    pub(crate) const fn kind(self) -> Kind {
+        match self {
+            Self::Continuation => Kind::Continue,
+            Self::Text => Kind::Start(crate::MessageKind::Text),
+            Self::Binary => Kind::Start(crate::MessageKind::Binary),
+            Self::Close => Kind::Control(Control::Close),
+            Self::Ping => Kind::Control(Control::Ping),
+            Self::Pong => Kind::Control(Control::Pong),
+        }
     }
 
     /// The 4-bit wire value.
@@ -64,14 +98,7 @@ impl Opcode {
     /// ```
     #[must_use]
     pub const fn as_u8(&self) -> u8 {
-        match self {
-            Self::Continuation => 0x0,
-            Self::Text => 0x1,
-            Self::Binary => 0x2,
-            Self::Close => 0x8,
-            Self::Ping => 0x9,
-            Self::Pong => 0xA,
-        }
+        *self as u8
     }
 
     /// Whether this is a control opcode (close, ping, pong).
@@ -83,7 +110,7 @@ impl Opcode {
     /// ```
     #[must_use]
     pub const fn is_control(&self) -> bool {
-        matches!(self, Self::Close | Self::Ping | Self::Pong)
+        matches!(self.kind(), Kind::Control(_))
     }
 
     /// Whether this is a data opcode (text, binary, continuation).
@@ -112,7 +139,7 @@ impl Opcode {
 /// let h = FrameHeader::new(Opcode::Binary, true, MAX_PAYLOAD_LEN).with_mask([1, 2, 3, 4]);
 /// assert_eq!(h.encoded_len(), MAX_HEADER_LEN);
 /// ```
-pub const MAX_HEADER_LEN: usize = 14;
+pub const MAX_HEADER_LEN: usize = header_len(MAX_PAYLOAD_LEN, true);
 
 /// The largest control frame payload (RFC 6455 section 5.5).
 ///
@@ -221,15 +248,45 @@ pub struct FrameHeader {
     pub payload_len: u64,
 }
 
+const SHORT: u8 = 126;
+const LONG: u8 = 127;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Length {
+    Inline(u8),
+    Short,
+    Long,
+}
+
+impl Length {
+    const fn canonical(n: u64) -> Self {
+        if n <= MAX_CONTROL_PAYLOAD as u64 {
+            Self::Inline(n.to_be_bytes()[7])
+        } else if n <= u16::MAX as u64 {
+            Self::Short
+        } else {
+            Self::Long
+        }
+    }
+    const fn marker(self) -> u8 {
+        match self {
+            Self::Inline(n) => n,
+            Self::Short => SHORT,
+            Self::Long => LONG,
+        }
+    }
+    const fn width(self) -> usize {
+        match self {
+            Self::Inline(_) => 0,
+            Self::Short => 2,
+            Self::Long => 8,
+        }
+    }
+}
+
 /// Width of the shortest encoding, including the optional masking key.
 pub(crate) const fn header_len(len: u64, masked: bool) -> usize {
-    const INLINE_MAX: u64 = MAX_CONTROL_PAYLOAD as u64;
-    let base = match len {
-        0..=INLINE_MAX => 2,
-        126..=65535 => 4,
-        _ => 10,
-    };
-    base + if masked { 4 } else { 0 }
+    2 + Length::canonical(len).width() + if masked { 4 } else { 0 }
 }
 
 /// The remaining frames of a data send. Even an empty send has one frame.
@@ -250,6 +307,10 @@ impl<'a> Fragments<'a> {
             opcode,
             fin,
         }
+    }
+
+    pub(crate) fn largest_frame(&self) -> u64 {
+        self.rest.map_or(0, |data| data.len().min(self.max) as u64)
     }
 
     /// Constant-time admission even for a huge send with tiny fragments.
@@ -373,34 +434,27 @@ impl FrameHeader {
                 return Err(WsError::ControlTooLong);
             }
         }
-        let ext = match len7 {
-            126 => 2,
-            127 => 8,
-            _ => 0,
+        let form = match len7 {
+            SHORT => Length::Short,
+            LONG => Length::Long,
+            n => Length::Inline(n),
         };
+        let ext = form.width();
         let total = 2 + ext + if masked { 4 } else { 0 };
         let Some(header) = bytes.get(..total) else {
             return Ok(None);
         };
-        let payload_len = match len7 {
-            126 => {
-                let n = u64::from(u16::from_be_bytes([header[2], header[3]]));
-                if n < 126 {
-                    return Err(WsError::InvalidLength);
-                }
-                n
-            }
-            127 => {
+        let payload_len = match form {
+            Length::Inline(n) => u64::from(n),
+            Length::Short | Length::Long => {
                 let mut be = [0u8; 8];
-                be.copy_from_slice(&header[2..10]);
-                let n = u64::from_be_bytes(be);
-                if n <= u64::from(u16::MAX) || n > MAX_PAYLOAD_LEN {
-                    return Err(WsError::InvalidLength);
-                }
-                n
+                be[8 - ext..].copy_from_slice(&header[2..2 + ext]);
+                u64::from_be_bytes(be)
             }
-            n => u64::from(n),
         };
+        if payload_len > MAX_PAYLOAD_LEN || Length::canonical(payload_len) != form {
+            return Err(WsError::InvalidLength);
+        }
         let mask = masked.then(|| {
             let k = &header[2 + ext..total];
             [k[0], k[1], k[2], k[3]]
@@ -513,19 +567,10 @@ impl FrameHeader {
     pub(crate) fn encode_header_into(&self, header: &mut [u8; MAX_HEADER_LEN]) -> usize {
         header[0] = (u8::from(self.fin) << 7) | (self.rsv << 4) | self.opcode.as_u8();
         let mask_bit = if self.mask.is_some() { 0x80 } else { 0 };
-        let at = header_len(self.payload_len, false);
-        let bytes = self.payload_len.to_be_bytes();
-        match at {
-            2 => header[1] = mask_bit | bytes[7],
-            4 => {
-                header[1] = mask_bit | 126;
-                header[2..4].copy_from_slice(&bytes[6..]);
-            }
-            _ => {
-                header[1] = mask_bit | 127;
-                header[2..10].copy_from_slice(&bytes);
-            }
-        }
+        let form = Length::canonical(self.payload_len);
+        let at = 2 + form.width();
+        header[1] = mask_bit | form.marker();
+        header[2..at].copy_from_slice(&self.payload_len.to_be_bytes()[8 - form.width()..]);
         if let Some(key) = self.mask {
             header[at..at + 4].copy_from_slice(&key);
             at + 4
@@ -578,6 +623,18 @@ pub fn apply_mask(data: &mut [u8], key: [u8; 4], offset: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_every_opcode_byte() {
+        for byte in 0..=255 {
+            let parsed = Opcode::from_u8(byte);
+            assert_eq!(parsed.is_some(), matches!(byte, 0..=2 | 8..=10));
+            if let Some(code) = parsed {
+                assert_eq!(code.as_u8(), byte);
+                assert_eq!(code.is_control(), byte >= 8);
+            }
+        }
+    }
 
     #[test]
     fn test_frame_rfc6455_section_5_7_examples_match() {

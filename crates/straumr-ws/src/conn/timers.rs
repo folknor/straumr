@@ -4,25 +4,39 @@ use super::{Connection, GiveUp, State, recv::Reader};
 use crate::{Keepalive, Millis, Tick, WsError};
 use core::time::Duration;
 
+/// Byte alignment lets optional points and finite delays keep all 64 bits
+/// without seven bytes of padding per timer. Native order, never on the wire.
+#[derive(Clone, Copy, Debug)]
+struct Point([u8; 8]);
+
+impl Point {
+    fn store(at: Millis) -> Self {
+        Self(at.0.to_ne_bytes())
+    }
+    fn load(self) -> Millis {
+        Millis(u64::from_ne_bytes(self.0))
+    }
+}
+
 /// A configured delay in milliseconds.
 #[derive(Clone, Copy, Debug)]
 enum Timeout {
     Off,
-    After(u64),
+    After([u8; 8]),
 }
 
 impl Timeout {
     fn from_duration(duration: Option<Duration>) -> Self {
         match duration {
             None => Self::Off,
-            Some(duration) => Self::After(Millis::ceiling(duration).0),
+            Some(duration) => Self::After(Millis::ceiling(duration).0.to_ne_bytes()),
         }
     }
 
     fn deadline(self, start: Millis) -> Option<Millis> {
         match self {
             Self::Off => None,
-            Self::After(delay) => Some(Millis(start.0.saturating_add(delay))),
+            Self::After(delay) => Some(Millis(start.0.saturating_add(u64::from_ne_bytes(delay)))),
         }
     }
 }
@@ -32,7 +46,7 @@ impl Timeout {
 #[derive(Clone, Copy, Debug)]
 enum CloseTimer {
     Waiting(Timeout),
-    Running(Millis),
+    Running(Point),
 }
 
 /// The connection's clock state in the caller's milliseconds. A driver
@@ -45,12 +59,12 @@ pub(super) struct Clock {
     message: Timeout,
     write: Timeout,
     /// When the transport first had no room for output, with none taken since.
-    stuck: Option<Millis>,
+    stuck: Option<Point>,
     /// That was seen with nothing queued: it is a flush that waits.
     flush_waits: bool,
     /// When new input bytes were last noticed: by a driver as it reads them,
     /// otherwise by the tick after them. The start, before there were any.
-    last_rx: Option<Millis>,
+    last_rx: Option<Point>,
     /// Whether a keepalive Ping was attempted since the last input.
     ping_attempted: bool,
     /// The message in progress, keyed by the messages received before it.
@@ -91,7 +105,7 @@ impl Clock {
             // Round the start up and observations down so a fraction of a
             // millisecond at the transition cannot shorten the wait.
             if let Some(at) = delay.deadline(Millis::ceiling(now).max(self.now)) {
-                self.close = CloseTimer::Running(at);
+                self.close = CloseTimer::Running(Point::store(at));
             }
         }
     }
@@ -99,7 +113,7 @@ impl Clock {
     fn close_deadline(&self) -> Option<Millis> {
         match self.close {
             CloseTimer::Waiting(_) => None,
-            CloseTimer::Running(at) => Some(at),
+            CloseTimer::Running(at) => Some(at.load()),
         }
     }
 
@@ -108,13 +122,16 @@ impl Clock {
     fn next_close(&self) -> Option<Millis> {
         match self.close {
             CloseTimer::Waiting(delay) => delay.deadline(self.now),
-            CloseTimer::Running(at) => Some(at),
+            CloseTimer::Running(at) => Some(at.load()),
         }
     }
 
     /// When output that has no room at `now` has waited too long.
     fn write_end(&self, now: Duration) -> Option<Millis> {
-        let since = self.stuck.unwrap_or_else(|| Millis::ceiling(now));
+        let since = self
+            .stuck
+            .map(Point::load)
+            .unwrap_or_else(|| Millis::ceiling(now));
         self.write.deadline(since)
     }
 
@@ -137,15 +154,15 @@ impl Clock {
 /// the tick and the deadline cannot disagree on when a unit started.
 #[derive(Clone, Copy, Debug, Default)]
 struct ProgressTimer {
-    started: Option<Millis>,
-    seq: u64,
+    started: Option<Point>,
+    seq: [u8; 8],
 }
 
 impl ProgressTimer {
     /// Whether a unit that is `active`, `seq` units in, would start its time
     /// at the next observation rather than keep the one it has.
     const fn starts_over(&self, seq: u64) -> bool {
-        self.started.is_none() || self.seq != seq
+        self.started.is_none() || u64::from_ne_bytes(self.seq) != seq
     }
 
     /// Records what is in progress at `now` and tells whether it is overdue.
@@ -161,16 +178,16 @@ impl ProgressTimer {
     /// Counts from `at` in place of an earlier start.
     fn restart(&mut self, at: Millis) {
         if let Some(started) = &mut self.started
-            && *started < at
+            && started.load() < at
         {
-            *started = at;
+            *started = Point::store(at);
         }
     }
 
     fn start(&mut self, seq: u64, at: Millis) {
         if self.starts_over(seq) {
-            self.started = Some(at);
-            self.seq = seq;
+            self.started = Some(Point::store(at));
+            self.seq = seq.to_ne_bytes();
         }
     }
 
@@ -181,7 +198,7 @@ impl ProgressTimer {
             return None;
         }
         let since = match self.started {
-            Some(started) if !self.starts_over(seq) => started,
+            Some(started) if !self.starts_over(seq) => started.load(),
             _ => now,
         };
         limit.deadline(since)
@@ -189,8 +206,8 @@ impl ProgressTimer {
 }
 
 /// The deadline of an armed timer.
-fn due(at: Option<Millis>, timeout: Timeout) -> Option<Millis> {
-    timeout.deadline(at?)
+fn due(at: Option<Point>, timeout: Timeout) -> Option<Millis> {
+    timeout.deadline(at?.load())
 }
 
 impl Connection {
@@ -233,7 +250,7 @@ impl Connection {
         // What was seen after `now` was read counts from when it was seen.
         clock.now = clock.now.max(now);
         let now = clock.now;
-        clock.last_rx = Some(now);
+        clock.last_rx = Some(Point::store(now));
         clock.ping_attempted = false;
         // The new baseline already accounts for bytes fed since the last tick.
         self.reader.arrived = false;
@@ -347,7 +364,7 @@ impl Connection {
             return true;
         }
         let begun = Millis::ceiling(begun);
-        self.clock.stuck.get_or_insert(begun);
+        self.clock.stuck.get_or_insert(Point::store(begun));
         self.clock.flush_waits |= self.buffered_output() == 0;
         false
     }
@@ -434,7 +451,7 @@ impl Connection {
             self.reader.arrived = false;
             let now = Millis::from_duration(elapsed).max(self.clock.now);
             self.clock.now = now;
-            self.clock.last_rx = Some(now);
+            self.clock.last_rx = Some(Point::store(now));
             self.clock.ping_attempted = false;
         }
     }
@@ -620,14 +637,17 @@ mod tests {
         assert_eq!(Millis::ceiling(part) + part, Millis(2));
         assert_eq!(Timeout::from_duration(None).deadline(Millis(0)), None);
         for at in [Millis(u64::MAX - 1), Millis(u64::MAX)] {
-            assert_eq!(due(Some(at), Timeout::After(0)), Some(at));
+            assert_eq!(
+                due(Some(Point::store(at)), Timeout::After([0; 8])),
+                Some(at)
+            );
             assert_eq!(at + part, Millis(u64::MAX));
         }
     }
 
     #[test]
     fn test_progress_timer_deadline_matches_observe() {
-        let limit = Timeout::After(10);
+        let limit = Timeout::After(10_u64.to_ne_bytes());
         let mut t = ProgressTimer::default();
         // Inactive: nothing armed, and observing clears it.
         assert_eq!(t.deadline(false, 0, Millis(5), limit), None);

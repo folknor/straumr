@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     CloseCode, CloseFrame, Message, MessageKind, Received, WsError,
-    frame::{ControlPayload, FrameHeader, MAX_HEADER_LEN, Opcode, apply_mask},
+    frame::{Control, ControlPayload, FrameHeader, Kind, MAX_HEADER_LEN, apply_mask},
     tuning::{INPUT_MIN, MOVE_MIN},
 };
 use straumr_crypto::Zeroize;
@@ -224,11 +224,11 @@ impl Reader {
             let Some(rest) = unread[len..].get(size..) else {
                 return false;
             };
-            match header.opcode {
-                Opcode::Continuation if header.fin => return true,
-                Opcode::Close => return true,
-                Opcode::Continuation | Opcode::Ping | Opcode::Pong => unread = rest,
-                _ => return false,
+            match header.opcode.kind() {
+                Kind::Continue if header.fin => return true,
+                Kind::Control(Control::Close) => return true,
+                Kind::Continue | Kind::Control(Control::Ping | Control::Pong) => unread = rest,
+                Kind::Start(_) => return false,
             }
         }
         false
@@ -836,12 +836,12 @@ fn poll_inner<'r>(
             }
             let available = unread.len() - header_len;
 
-            if header.opcode.is_control() {
+            if let Kind::Control(control) = header.opcode.kind() {
                 // At most 125 bytes: wait until the whole frame is here.
                 let len = usize::try_from(header.payload_len)
                     .map_err(|_| writer.fail(WsError::FrameTooLarge))?;
                 if available < len {
-                    if header.opcode == Opcode::Close {
+                    if control == Control::Close {
                         // Leave the buffered wire image untouched for the next poll.
                         let mut scratch = [0; crate::frame::MAX_CONTROL_PAYLOAD];
                         let prefix = &mut scratch[..available];
@@ -872,19 +872,19 @@ fn poll_inner<'r>(
                     apply_mask(payload, key, 0);
                 }
                 let payload = reader.input.get(start..start + len).unwrap_or(&[]);
-                match header.opcode {
-                    Opcode::Ping => {
+                match control {
+                    Control::Ping => {
                         reader.pings_in = reader.pings_in.saturating_add(1);
                         // RFC 6455 section 5.5.2 ends this duty on receipt
                         // of the peer's Close, even if we sent ours first.
                         writer.queue_pong(payload)?;
                         return Ok(Parsed::Event(Event::Ping(payload)));
                     }
-                    Opcode::Pong => {
+                    Control::Pong => {
                         reader.pongs_in = reader.pongs_in.saturating_add(1);
                         return Ok(Parsed::Event(Event::Pong(payload)));
                     }
-                    _ => {
+                    Control::Close => {
                         reader.closes_in = reader.closes_in.saturating_add(1);
                         let frame = match parse_close(payload, len) {
                             Ok(frame) => frame,
@@ -897,21 +897,21 @@ fn poll_inner<'r>(
             }
 
             reader.frames_in = reader.frames_in.saturating_add(1);
-            let kind = match (header.opcode, reader.message.kind()) {
-                (Opcode::Continuation, Some(kind)) => kind,
-                (Opcode::Continuation, None) => {
+            let kind = match (header.opcode.kind(), reader.message.kind()) {
+                (Kind::Continue, Some(kind)) => kind,
+                (Kind::Continue, None) => {
                     return Err(writer.fail(WsError::UnexpectedContinuation));
                 }
-                (_, Some(_)) => return Err(writer.fail(WsError::ExpectedContinuation)),
-                (Opcode::Text, None) => MessageKind::Text,
-                (_, None) => MessageKind::Binary,
+                (Kind::Start(_), Some(_)) => return Err(writer.fail(WsError::ExpectedContinuation)),
+                (Kind::Start(kind), None) => kind,
+                (Kind::Control(_), _) => unreachable!("control frames returned above"),
             };
             let total = (reader.message_len() as u64).saturating_add(header.payload_len);
             if total > limits.max_message() {
                 return Err(writer.fail(WsError::MessageTooLarge));
             }
 
-            if header.opcode != Opcode::Continuation
+            if matches!(header.opcode.kind(), Kind::Start(_))
                 && header.fin
                 && available as u64 >= header.payload_len
             {

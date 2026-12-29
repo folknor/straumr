@@ -33,7 +33,7 @@ use crate::{
 /// limit to share the encoding across them all.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct PreparedMessage {
-    frames: Arc<[u8]>,
+    frames: Arc<Vec<u8>>,
     payload_len: usize,
     largest_frame: u64,
 }
@@ -67,7 +67,7 @@ impl PreparedMessage {
     /// ```
     /// let m = straumr_ws::PreparedMessage::binary(&[1, 2, 3]);
     /// assert_eq!(m.as_bytes(), [0x82, 3, 1, 2, 3]);
-    /// assert_eq!((m.len(), m.payload_len()), (5, 3));
+    /// assert_eq!((m.encoded_len(), m.payload_len()), (5, 3));
     /// ```
     #[must_use]
     pub fn binary(data: &[u8]) -> Self {
@@ -99,33 +99,70 @@ impl PreparedMessage {
     /// use straumr_ws::{Limits, PreparedMessage};
     ///
     /// let m = PreparedMessage::binary_with(&[0; 250], &Limits::new().try_with_send_frame(125).unwrap());
-    /// assert_eq!(m.len(), 2 * (2 + 125));
+    /// assert_eq!(m.encoded_len(), 2 * (2 + 125));
     /// ```
     #[must_use]
     pub fn binary_with(data: &[u8], limits: &Limits) -> Self {
         Self::encode(Opcode::Binary, data, limits)
     }
 
-    // Without memory for it this aborts, like any other allocation of the
-    // caller's, and there is no fallible constructor. The encoding is the
-    // caller's own object, made outside of any connection from a message that
-    // the caller already holds, so no peer has a say in its size. The
-    // connection reserves its own queue fallibly when it accepts these frames.
+    /// Prepare binary data under a wire byte ceiling, including fragmentation.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::WsError::OutputFull`] before allocation if too large, or
+    /// [`crate::CallRefusal::AllocationFailed`] if the encoding cannot be reserved.
+    /// The fixed-size reference counter uses the ordinary allocator.
+    pub fn try_binary(
+        data: &[u8],
+        limits: &Limits,
+        ceiling: usize,
+    ) -> Result<Self, crate::WsError> {
+        Self::bounded(Opcode::Binary, data, limits, ceiling)
+    }
+
+    /// Prepare UTF-8 text under the same ceiling as [`Self::try_binary`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_binary`].
+    pub fn try_text(text: &str, limits: &Limits, ceiling: usize) -> Result<Self, crate::WsError> {
+        Self::bounded(Opcode::Text, text.as_bytes(), limits, ceiling)
+    }
+
     fn encode(opcode: Opcode, data: &[u8], limits: &Limits) -> Self {
+        Self::bounded(opcode, data, limits, usize::MAX).expect("memory for prepared frames")
+    }
+
+    fn bounded(
+        opcode: Opcode,
+        data: &[u8],
+        limits: &Limits,
+        ceiling: usize,
+    ) -> Result<Self, crate::WsError> {
         let fragments = Fragments::new(opcode, true, data, limits);
-        // budget: caller: the caller's message with its exact frame overhead
-        let mut frames = Vec::with_capacity(fragments.encoded_len(false));
+        let size = fragments.encoded_len(false);
+        if size > ceiling {
+            return Err(crate::WsError::OutputFull);
+        }
+        let largest_frame = fragments.largest_frame();
+        let mut frames = Vec::new();
+        // budget: caller: exact encoded size under the supplied ceiling
+        frames
+            .try_reserve_exact(size)
+            .map_err(|_| crate::WsError::Refused(crate::CallRefusal::AllocationFailed))?;
         for (header, piece) in fragments {
             header
                 .encode(&mut frames)
                 .expect("data frame payload length fits in 63 bits");
             frames.extend_from_slice(piece);
         }
-        Self {
-            frames: frames.into(),
+        Ok(Self {
+            // budget: fixed: shared ownership of the already reserved buffer
+            frames: Arc::new(frames),
             payload_len: data.len(),
-            largest_frame: limits.send_frame().min(data.len() as u64),
-        }
+            largest_frame,
+        })
     }
 
     /// The encoded frames.
@@ -148,21 +185,20 @@ impl PreparedMessage {
     ///
     /// See [`binary`](Self::binary).
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub fn encoded_len(&self) -> usize {
         self.frames.len()
     }
 
-    /// Whether the encoding is empty (never: an empty message is one
-    /// two-byte frame).
+    /// Whether the payload is empty. Its frame still has a header.
     ///
     /// # Examples
     ///
     /// ```
-    /// assert!(!straumr_ws::PreparedMessage::text("").is_empty());
+    /// assert!(straumr_ws::PreparedMessage::text("").is_empty());
     /// ```
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.frames.is_empty()
+        self.payload_len == 0
     }
 
     /// The message payload length.

@@ -92,7 +92,22 @@ impl CloseCode {
     /// ```
     #[must_use]
     pub const fn is_sendable(&self) -> bool {
-        matches!(self.0, 1000..=1003 | 1007..=1014 | 3000..=4999)
+        matches!(
+            *self,
+            Self::NORMAL
+                | Self::GOING_AWAY
+                | Self::PROTOCOL_ERROR
+                | Self::UNSUPPORTED_DATA
+                | Self::INVALID_PAYLOAD
+                | Self::POLICY_VIOLATION
+                | Self::MESSAGE_TOO_BIG
+                | Self::MANDATORY_EXTENSION
+                | Self::INTERNAL_ERROR
+                | Self::SERVICE_RESTART
+                | Self::TRY_AGAIN_LATER
+                | Self::BAD_GATEWAY
+        ) || self.is_registered()
+            || self.is_private_use()
     }
 
     /// Whether the code is for private use by applications (4000-4999).
@@ -132,7 +147,10 @@ impl CloseCode {
     /// ```
     #[must_use]
     pub const fn is_reporting_only(&self) -> bool {
-        matches!(self.0, 1005 | 1006 | 1015)
+        matches!(
+            *self,
+            Self::NO_STATUS | Self::ABNORMAL | Self::TLS_HANDSHAKE
+        )
     }
 }
 
@@ -214,6 +232,18 @@ impl From<CloseFrame<'_>> for OwnedCloseFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_all_wire_statuses() {
+        for n in 0..=u16::MAX {
+            let code = CloseCode::new(n);
+            assert_eq!(
+                code.is_sendable(),
+                matches!(n, 1000..=1003 | 1007..=1014 | 3000..=4999)
+            );
+            assert_eq!(code.is_reporting_only(), matches!(n, 1005 | 1006 | 1015));
+        }
+    }
 
     #[test]
     fn test_close_code_sendable_ranges_at_boundaries() {

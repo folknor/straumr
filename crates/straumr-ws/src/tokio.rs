@@ -628,7 +628,7 @@ impl Item<'_> {
         let masked = role == Role::Client;
         let control = |len: usize| len.saturating_add(header_len(len as u64, masked));
         match self {
-            Self::Prepared(m) => m.len(),
+            Self::Prepared(m) => m.encoded_len(),
             Self::Message(Message::Text(t)) => {
                 Fragments::new(Opcode::Text, true, t.as_bytes(), limits).encoded_len(masked)
             }

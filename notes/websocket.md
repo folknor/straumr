@@ -139,17 +139,7 @@ Keep a raw header inspection API. Give the engine a checked header with a data s
 
 ## WSK-022 - What an opcode, a length and a mask mean is written several times
 
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Wire tables repeat the same values.** Opcode's conversions and control classification, header_len, decode and encode_header_into encode overlapping tables. CloseCode's named constants, sendable ranges, reporting-only values and private/registered ranges overlap too. They currently agree on the inspected boundaries. Derive the opcode projections from one declaration, use named length tags and derive MAX_HEADER_LEN from the longest masked encoding. Express the close predicates in terms of the assigned constants and ranges. Keep the role-specific 1010 initiation rule in Writer::close distinct from echo. Exhaustively check all opcode bytes and close code values against independent tables and keep the existing header property tests. `tests/common/mod.rs::raw_into` deliberately needs an independent wire spelling to construct arbitrary frames. Preserve that independence.
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-**Opcode identity and class.** `frame.rs` defines the forward and reverse tables plus `is_control` and its complement. `conn/send.rs::MessageKind::opcode` maps starts. `conn/recv.rs::poll_inner` maps the other way, treating the remaining control as Close and the remaining data start as Binary. `Reader::has_message_end` classifies the opcodes again for lookahead. `Fragments::next` and `Writer::send_fragment` choose continuation for automatic and caller-directed splits respectively. These agree for the six opcodes. The wildcard arms give a new opcode old semantics without requiring a decision. Use one declaration of wire nibble and semantic kind, generating both conversions with duplicate patterns denied. Match exhaustively over Start(MessageKind), Continue and Control(ControlKind). Require every control to define delivery and effect on an in-progress message. Keep independent literal wire examples as tests.
-
-**Canonical length.** `header_len` chooses widths by magnitude, `FrameHeader::decode` chooses widths by marker and independently checks minimal magnitudes, and `encode_header_into` maps header byte counts back to markers with a default long arm. They agree. Introduce inline, short and long length forms with marker, width and legal range. Decode the marker, read its bytes and compare with the canonical form for the value. Use the same form in sizing and encoding. Keep early refusal of impossible control headers before waiting for extended bytes. `Fragments::encoded_len` and iteration also separately describe splitting. Derive a full-piece count and final-piece length once, including the empty frame, and retain constant-time sizing. Derive `PreparedMessage::largest_frame` from that plan instead of independently taking the minimum. `tests/backpressure.rs::exact_fragment_budgets_match_prepared_and_masked_wire` is useful evidence of current agreement.
-
-**Masking and reserves.** `OutputQueue::frame_size` and `write_fragments` infer masking by comparing the role. `next_mask` matches the endpoint, `send_prepared` separately excludes clients, and receive matches role and mask presence. Present answers agree. Give the endpoint a directional wire format for sizing and emission and a peer-format check. `CONTROL_MAX` belongs to framing because input compaction also uses it. `AUTOMATIC` in send uses MAX_HEADER_LEN to mean the entire largest keepalive Ping. This works because the timestamp in `tick` is eight bytes and a masked short header is six, coincidentally the 14-byte maximum header. Derive that term from the actual Ping payload and frame size. Keep the partial Pong, latest Pong and final Close terms explicit. The reservations test checks the resulting numbers.
+Outgoing frame sizes and receive mask checks still project direction separately from the endpoint. Fragment sizing and splitting use the same maximum but compute the piece count and boundaries separately.
 
 ## WSK-024 - Which errors close with which code, and how they are reported, is listed twice
 
@@ -179,12 +169,6 @@ Define a closed engine failure kind with exhaustive projections to reporting sta
 
 **Separate bounded input from caller-owned bulk handoff.** `feed_all` intentionally escapes the input window. `Reader::hold` allocates exactly unread plus rest and copies the unread prefix. Repeated bulk appends without polling can therefore recopy the whole accumulated input on every call. `Acceptor::finish` also takes the entire leftover slice while the client returns a borrow. Offer symmetric leftover handoff and make bulk ownership explicit. Keep normal driver reads bounded. `PreparedMessage::is_empty` asks whether encoded frames are empty, which never happens even for empty data. Name wire size and payload emptiness separately.
 
-## WSK-026 - Prepared messages have no bound, and is_empty is never true
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Config and prepared data are bounded by their callers.** PreparedMessage::encode allocates for the entire encoded input then converts the Vec to Arc storage. The supplied Limits governs fragment size. Queue room is checked only in send_prepared. Where callers expect bounded preparation, expose a fallible constructor with an explicit encoded-byte ceiling checked before allocation. Verify exact-size, over-budget and empty payloads. The current is_empty can never report true. Fragments starts with Some(data) even for empty data and always emits at least a header. The doctest records this. Rename len to encoded_len and use payload_len for application emptiness. This is evidence of a constant predicate, not proof that no external consumer calls it.
-
 ## WSK-030 - Receiving has several responsibilities in one place
 
 *Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
@@ -203,7 +187,7 @@ Define a closed engine failure kind with exhaustive projections to reporting sta
 
 ## WSK-032 - A keepalive that could not be sent looks as if none was due
 
-A failed Ping is visible to the caller of on_time, but the drivers still need a nonterminal diagnostic with the connection number for allocation and mask failures. EntropyUnavailable alone has no subject.
+Live entropy failures now have a connection ID. The drivers still discard Tick::PingFailed on allocation failure. Report this nonterminal outcome through the observer as well.
 
 ## WSK-033 - When the engine wakes is projected in one place and decided in another
 
@@ -279,9 +263,7 @@ Error::is_timeout is a test of two I/O kinds. It covers a resumable blocking ope
 
 ## WSK-051 - An I/O error does not say which operation it was
 
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-`Error::Io` and `DialError::Io` cannot distinguish a read, write, flush or shutdown with the same underlying error. Even `Driver::abort` says a poll panicked when `Shared::clock_failed` retired an idle core from a setter. Use typed operation and abort-origin fields, preserving the original io::Error for TLS inspection and source traversal. Assert the operation for identical injected kinds and the setter case. Keep the existing Shown redaction tests.
+Error::Io and DialError::Io still omit the transport operation (read, write, flush or shutdown). Preserve the original io::Error for TLS inspection, traversal and redaction.
 
 ## WSK-053 - Splitting relies on a sequence spread over three types
 

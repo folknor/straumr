@@ -379,7 +379,16 @@ fn exact_fragment_budgets_match_prepared_and_masked_wire() {
         let payload = vec![9; len];
         let limits = Limits::new().try_with_send_frame(max).unwrap();
         let prepared = PreparedMessage::binary_with(&payload, &limits);
-        assert_eq!(prepared.len(), len + headers);
+        assert_eq!(prepared.encoded_len(), len + headers);
+        assert_eq!(prepared.is_empty(), payload.is_empty());
+        assert_eq!(
+            PreparedMessage::try_binary(&payload, &limits, len + headers),
+            Ok(prepared.clone())
+        );
+        assert_eq!(
+            PreparedMessage::try_binary(&payload, &limits, len + headers - 1),
+            Err(WsError::OutputFull)
+        );
         for masked in [false, true] {
             let expected = len + headers + if masked { count * 4 } else { 0 };
             let endpoint = || {
