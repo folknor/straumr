@@ -2,6 +2,7 @@
 
 import hashlib
 from pathlib import Path
+import re
 import sys
 
 crates = Path(__file__).resolve().parents[1] / "crates"
@@ -16,6 +17,17 @@ def notice_errors():
         yield "converter commits differ from NOTICE"
 
 
+def mldsa_pin_errors(source, expected):
+    # The package excludes SHA256SUMS, so these two pins travel with the tests.
+    pins = re.findall(
+        r'^const \w+: Fixture = Fixture\s*\{\s*file:\s*"([^"]+)",'
+        r'\s*digest:\s*"([0-9a-f]{64})",?\s*\};', source, re.MULTILINE)
+    for file in ("sample.bin", "full.bin"):
+        name = f"mldsa/{file}"
+        if [digest for path, digest in pins if path == file] != [expected.get(name)]:
+            yield f"straumr-crypto: {name}: expected one matching SHA-256 pin in vectors.rs"
+
+
 def inventory_errors(crate):
     # A fixture belongs to a crate whose own tests read it. Those of another crate may too.
     data = crate / "testdata"
@@ -27,6 +39,8 @@ def inventory_errors(crate):
         if name in expected:
             yield f"{crate.name}: duplicate pin for {name}"
         expected[name] = digest
+    if crate == crypto:
+        yield from mldsa_pin_errors((crate / "src/mldsa/vectors.rs").read_text(), expected)
     for path in data.rglob("*"):
         if not path.is_file() or path == data / "SHA256SUMS":
             continue
