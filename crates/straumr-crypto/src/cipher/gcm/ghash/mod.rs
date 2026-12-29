@@ -54,12 +54,12 @@ impl Ghash {
         let h = u128::from_be_bytes(block);
         block.zeroize();
         #[cfg(target_arch = "x86_64")]
-        if let Some(tier) = cipher.wide_tier() {
+        if let super::Plan::Clmul(tier) = cipher.plan() {
             let table = Box::new(hw::ghash_table(tier.xmm(), h));
             return Self(Engine::Clmul { h, tier, table });
         }
         #[cfg(target_arch = "aarch64")]
-        if let Some(isa) = cipher.hardware() {
+        if let super::Plan::Pmull(isa) = cipher.plan() {
             let table = hw::ghash_table(isa, h);
             return Self(Engine::Pmull { isa, table });
         }

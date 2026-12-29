@@ -17,8 +17,7 @@ mod soft;
 mod x86;
 #[cfg(target_arch = "x86_64")]
 pub(super) mod x86_wide;
-#[cfg(target_arch = "x86_64")]
-use super::wide_x86::Tier;
+use super::gcm::Plan;
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::AesNi as AesIsa;
 #[cfg(target_arch = "aarch64")]
@@ -35,8 +34,7 @@ enum Backend {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     Hardware {
         isa: AesIsa,
-        #[cfg(target_arch = "x86_64")]
-        wide: Option<Tier>,
+        plan: Plan,
     },
 }
 
@@ -46,54 +44,24 @@ fn detect_backend() -> Backend {
     if let Some(isa) = AesIsa::get() {
         return Backend::Hardware {
             isa,
-            #[cfg(target_arch = "x86_64")]
-            wide: Tier::get(),
+            plan: Plan::hardware(isa),
         };
     }
     Backend::Software
 }
 
-/// Whether a key expanded now would run AES-GCM on the CPU's AES and
-/// carry-less multiply instructions. AES instructions alone are not enough:
-/// without the rest of the x86 baseline GHASH stays in software. On Arm the
-/// hardware backend always brings PMULL.
-pub(super) fn gcm_accelerated() -> bool {
-    match detect_backend() {
-        Backend::Software => false,
-        #[cfg(target_arch = "x86_64")]
-        Backend::Hardware { wide, .. } => wide.is_some(),
-        #[cfg(target_arch = "aarch64")]
-        Backend::Hardware { .. } => true,
+impl Backend {
+    fn plan(self) -> Plan {
+        match self {
+            Self::Software => Plan::Software,
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            Self::Hardware { plan, .. } => plan,
+        }
     }
 }
 
-/// The standalone AES, GHASH and GCM kernels a key expanded now would get, as
-/// (primitive, kernel) pairs. GHASH and the fused GCM loop take their tier
-/// from the AES key's backend, so all three follow from `detect_backend`.
-pub(super) fn selected_kernels() -> [(&'static str, &'static str); 3] {
-    let (aes, ghash, gcm) = match detect_backend() {
-        Backend::Software => ("soft", "soft", "two-pass"),
-        #[cfg(target_arch = "x86_64")]
-        Backend::Hardware { wide: None, .. } => ("aesni", "soft", "two-pass"),
-        #[cfg(target_arch = "x86_64")]
-        Backend::Hardware {
-            wide: Some(Tier::Xmm(_)),
-            ..
-        } => ("aesni", "clmul-xmm", "fused-xmm"),
-        #[cfg(target_arch = "x86_64")]
-        Backend::Hardware {
-            wide: Some(Tier::Ymm(_)),
-            ..
-        } => ("aesni", "vpclmul-ymm", "fused-ymm"),
-        #[cfg(target_arch = "x86_64")]
-        Backend::Hardware {
-            wide: Some(Tier::Zmm(_)),
-            ..
-        } => ("aesni", "vpclmul-zmm", "fused-zmm"),
-        #[cfg(target_arch = "aarch64")]
-        Backend::Hardware { .. } => ("armv8-aes", "pmull", "fused-pmull"),
-    };
-    [("aes", aes), ("ghash", ghash), ("gcm", gcm)]
+pub(super) fn selected_plan() -> Plan {
+    detect_backend().plan()
 }
 
 mod sealed {
@@ -173,20 +141,8 @@ macro_rules! with_schedule {
 pub(super) use with_schedule;
 
 impl AesKey {
-    #[cfg(target_arch = "x86_64")]
-    pub(super) fn wide_tier(&self) -> Option<Tier> {
-        match with_schedule!(self, |s| s.backend) {
-            Backend::Software => None,
-            Backend::Hardware { wide, .. } => wide,
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    pub(super) fn hardware(&self) -> Option<AesIsa> {
-        match with_schedule!(self, |s| s.backend) {
-            Backend::Software => None,
-            Backend::Hardware { isa } => Some(isa),
-        }
+    pub(super) fn plan(&self) -> Plan {
+        with_schedule!(self, |s| s.backend.plan())
     }
 
     #[inline]
@@ -456,11 +412,14 @@ mod tests {
     fn gcm_acceleration_needs_aes_and_carryless_multiply() {
         use crate::cpu::levels::with_level;
         for level in ["portable", "aes-only", "clmul-only"] {
-            assert!(!with_level(level, gcm_accelerated), "{level}");
+            assert!(
+                !with_level(level, crate::cipher::aes_gcm_accelerated),
+                "{level}"
+            );
         }
         for level in ["westmere", "sandybridge", "haswell", "host"] {
             assert_eq!(
-                with_level(level, gcm_accelerated),
+                with_level(level, crate::cipher::aes_gcm_accelerated),
                 crate::cpu::WideXmm::get().is_some(),
                 "{level}"
             );

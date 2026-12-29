@@ -31,7 +31,7 @@ pub use aead::{Aead, AeadAlgorithm, AeadKey, KeyLengthError};
 /// ChaCha20-Poly1305, which a caller with a choice between the two wants to
 /// know. It promises no speed and no particular kernel.
 pub fn aes_gcm_accelerated() -> bool {
-    aes::gcm_accelerated()
+    aes::selected_plan().accelerated()
 }
 
 /// The symmetric kernels this process dispatches to for long messages, as
@@ -39,7 +39,7 @@ pub fn aes_gcm_accelerated() -> bool {
 /// `STRAUMR_TEST_CPU` mask). Each name comes from the dispatcher's own
 /// probe, so it cannot drift from what the dispatch selects.
 pub(crate) fn selected_kernels() -> [(&'static str, &'static str); 6] {
-    let [aes, ghash, gcm] = aes::selected_kernels();
+    let [aes, ghash, gcm] = aes::selected_plan().kernels();
     #[cfg(target_arch = "x86_64")]
     let stitched = poly1305::Backend::detect().stitching().is_some();
     #[cfg(not(target_arch = "x86_64"))]

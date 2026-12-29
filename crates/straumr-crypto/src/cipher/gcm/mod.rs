@@ -25,6 +25,61 @@ use crate::zeroize::ZeroizeOnDrop;
 pub use fused_x86::{GcmBlocks, gcm_at_every_level};
 use ghash::Ghash;
 
+#[cfg(target_arch = "x86_64")]
+use super::wide_x86::Tier;
+
+/// Chosen once at key expansion, even when the key is later wrapped
+/// under a different test capability mask.
+#[derive(Clone, Copy)]
+pub(super) enum Plan {
+    Software,
+    #[cfg(target_arch = "x86_64")]
+    AesOnly,
+    #[cfg(target_arch = "x86_64")]
+    Clmul(Tier),
+    #[cfg(target_arch = "aarch64")]
+    Pmull(crate::cpu::ArmAes),
+}
+impl Plan {
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn hardware(_: crate::cpu::AesNi) -> Self {
+        Tier::get().map_or(Self::AesOnly, Self::Clmul)
+    }
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn hardware(isa: crate::cpu::ArmAes) -> Self {
+        Self::Pmull(isa)
+    }
+
+    pub(super) fn accelerated(self) -> bool {
+        match self {
+            Self::Software => false,
+            #[cfg(target_arch = "x86_64")]
+            Self::AesOnly => false,
+            #[cfg(target_arch = "x86_64")]
+            Self::Clmul(_) => true,
+            #[cfg(target_arch = "aarch64")]
+            Self::Pmull(_) => true,
+        }
+    }
+
+    pub(super) fn kernels(self) -> [(&'static str, &'static str); 3] {
+        let (aes, ghash, gcm) = match self {
+            Self::Software => ("soft", "soft", "two-pass"),
+            #[cfg(target_arch = "x86_64")]
+            Self::AesOnly => ("aesni", "soft", "two-pass"),
+            #[cfg(target_arch = "x86_64")]
+            Self::Clmul(Tier::Xmm(_)) => ("aesni", "clmul-xmm", "fused-xmm"),
+            #[cfg(target_arch = "x86_64")]
+            Self::Clmul(Tier::Ymm(_)) => ("aesni", "vpclmul-ymm", "fused-ymm"),
+            #[cfg(target_arch = "x86_64")]
+            Self::Clmul(Tier::Zmm(_)) => ("aesni", "vpclmul-zmm", "fused-zmm"),
+            #[cfg(target_arch = "aarch64")]
+            Self::Pmull(_) => ("armv8-aes", "pmull", "fused-pmull"),
+        };
+        [("aes", aes), ("ghash", ghash), ("gcm", gcm)]
+    }
+}
+
 /// A GCM counter block whose low word advances without carrying into the nonce.
 #[derive(Clone, Copy)]
 struct GcmCounter(u128);
@@ -600,7 +655,13 @@ mod tests {
                 (Tier::get(), Aes256::new(&crate::Zeroizing::new([42; 32])))
             });
             let gcm = with_level("portable", || Gcm::new(key));
-            assert_eq!(gcm.cipher.wide_tier(), tier);
+            assert_eq!(
+                match gcm.cipher.plan() {
+                    Plan::Clmul(t) => Some(t),
+                    _ => None,
+                },
+                tier
+            );
             assert_eq!(gcm.ghash.clmul().map(|(t, _)| t), tier);
             let mut data = [0; 128];
             let result = gcm.fused_bulk(GcmCounter(2), &[], &mut data, Seal);

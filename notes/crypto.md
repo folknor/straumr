@@ -45,14 +45,6 @@ Keep the representation conversion local to each hardware module. The x86 `HTabl
 
 `Nonce96` establishes width. The caller owns uniqueness, and the TLS drivers already have the sequence and direction that justify it. Keep that ownership there. Making the byte wrapper non-Copy would do little when its public array can simply be reconstructed. For TLS 1.2, return a named pair of client and server write states from `derive_pair`. Both elements of today's tuple have the same type, and the PRF also takes two same-shaped randoms in a particular order.
 
-## ALG-009 - Which accelerated GCM runs is inferred in several places
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`cipher/aes/mod.rs::{detect_backend,gcm_accelerated,bench_kernels}`, `ghash/mod.rs::Ghash::new` via `AesKey::{wide_tier,hardware}`, and `gcm/mod.rs::fused_bulk` via `Ghash::{clmul,pmull}` together encode the capability-to-mode mapping. They agree on software, AES-only x86, the three wide tiers, and accelerated Arm. The token query is shared. What is independently inferred is whether that AES choice entails hardware GHASH and a fused loop. The GCM probe's `GcmBlocks::observe` instead predicts a tier directly from `Tier::get`, intentionally checking execution.
-
-Put a plan in GCM with a two-pass case that can still use hardware AES and hardware variants carrying the proof and table construction they need. Let acceleration reporting, benchmark names and key construction project from that plan. Keep the actual completion check independent. This also removes the need for plain AES schedules used by CBC to know a GCM vector width. Keep the selected plan with the key as `gcm_keeps_key_tier` requires.
-
 # Elliptic curves
 
 ## ALG-028 - Which curves exist, and which engine each has, is enumerated many times
