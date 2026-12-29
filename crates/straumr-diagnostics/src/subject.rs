@@ -19,6 +19,8 @@ pub enum EventSubject {
     /// A server as a whole, or one of its listeners.
     Server(u64),
     Identity(std::num::NonZeroU64),
+    SocketBinding(std::num::NonZeroU64),
+    KeyLog(usize),
 }
 
 /// As the events have it. The connection of a client is there once, so what is said of it is said
@@ -216,7 +218,8 @@ impl Event {
             Self::WsReportsOmitted { warnings, .. } => {
                 parts(None, (if warnings == 0 { Debug } else { Warn }, None))
             }
-            Self::WsEntropyUnavailable { connection }
+            Self::WsPingAllocationFailed { connection }
+            | Self::WsEntropyUnavailable { connection }
             | Self::WsFailed {
                 connection,
                 cause: WsFailure::AllocationFailed,
@@ -253,6 +256,7 @@ impl Event {
                 parts(Some(Client(connection)), (Debug, None))
             }
             Self::ServerRequestTimeout { id: connection, .. }
+            | Self::WsCleanupIncomplete { connection, .. }
             | Self::WsCloseTimeout { connection }
             | Self::WsFailed { connection, .. }
             | Self::WsPongSuppressed { connection }
@@ -353,14 +357,19 @@ impl Event {
             | Self::ProxyPacShortage { .. }
             | Self::ProxyPacWorkerQuarantined { .. }
             | Self::ProxySettingsReadFailed { .. }
-            | Self::ServerPathLockUnavailable { .. }
-            | Self::ServerSocketCleanupFailed { .. }
             | Self::ThreadStartFailed { .. }
             | Self::TlsBundledRootsSkipped { .. }
             | Self::TlsInstalledRootsSkipped { .. }
             | Self::TlsKeyLogEnabled { .. }
-            | Self::TlsKeyLogFailed { .. }
             | Self::TlsVerifierLimitReached { .. } => parts(None, (Warn, None)),
+            Self::ServerPathLockUnavailable { binding, .. }
+            | Self::ServerSocketCleanupFailed { binding, .. } => parts(
+                Some(Other(EventSubject::SocketBinding(binding))),
+                (Warn, None),
+            ),
+            Self::TlsKeyLogFailed { sink, .. } => {
+                parts(Some(Other(EventSubject::KeyLog(sink))), (Warn, None))
+            }
             Self::HttpInvariant { .. } | Self::RsaFault { .. } => parts(None, (Error, None)),
             Self::HttpOriginEvicted { .. }
             | Self::ProxyDiscoveryEngineMissing

@@ -76,6 +76,9 @@ async fn within<T>(end: Option<Cutoff>, work: impl Future<Output = T>) -> Option
 
 /// What a server needs besides to end a connection that it has refused.
 pub(crate) trait RefusingIo: OpeningIo {
+    fn goodbye(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     /// Ends the output. Reading goes on.
     fn poll_end_output(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
     /// Reads what nobody wants. Zero is the end.
@@ -251,8 +254,17 @@ pub(crate) async fn refuse(
     let sent = sent.unwrap_or_else(|| Err(io::ErrorKind::TimedOut.into()));
     if told(&sent, connection) {
         let end = io.cap(drain.timeout);
-        // It has done what it could, in time or not.
-        let _late = within(end, goodbye(io, drain.bytes)).await;
+        use straumr_diagnostics::WsCleanup;
+        let report = |outcome| crate::reports::Report::Cleanup(outcome).send(connection.get());
+        if let Err(e) = io.goodbye() {
+            report(WsCleanup::Goodbye(e.kind()));
+        }
+        let result = within(end, goodbye(io, drain.bytes, connection)).await;
+        match result {
+            None => report(WsCleanup::Expired),
+            Some(Some(outcome)) => report(outcome),
+            Some(None) => {}
+        }
     }
 }
 
@@ -264,9 +276,14 @@ pub(crate) async fn refuse(
 /// It follows every refusal: that nothing was left by the last read says nothing about what is
 /// on its way. After a failed write it must not run, since the end of the output can
 /// send what a stream still holds.
-async fn goodbye(io: &mut impl RefusingIo, mut left: usize) {
+async fn goodbye(
+    io: &mut impl RefusingIo,
+    mut left: usize,
+    connection: crate::conn::Id,
+) -> Option<straumr_diagnostics::WsCleanup> {
+    use straumr_diagnostics::WsCleanup;
     // Whether or not the client hears of the end, it can have the refusal.
-    let _ended = poll_fn(|cx| {
+    let ended = poll_fn(|cx| {
         loop {
             ready!(permit(io, cx));
             match ready!(io.poll_end_output(cx)) {
@@ -276,6 +293,9 @@ async fn goodbye(io: &mut impl RefusingIo, mut left: usize) {
         }
     })
     .await;
+    if let Err(e) = ended {
+        crate::reports::Report::Cleanup(WsCleanup::Shutdown(e.kind())).send(connection.get());
+    }
     poll_fn(|cx| {
         let mut chunk = [0; crate::tuning::STACK_READ];
         while left > 0 {
@@ -283,13 +303,14 @@ async fn goodbye(io: &mut impl RefusingIo, mut left: usize) {
             let room = left.min(chunk.len());
             match ready!(io.poll_discard(cx, &mut chunk[..room])) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Ok(0) | Err(_) => break,
+                Ok(0) => return Poll::Ready(None),
+                Err(e) => return Poll::Ready(Some(WsCleanup::Discard(e.kind()))),
                 Ok(n) => left = left.saturating_sub(n),
             }
         }
-        Poll::Ready(())
+        Poll::Ready(Some(WsCleanup::DrainLimit))
     })
-    .await;
+    .await
 }
 
 pub(crate) async fn connect(
@@ -450,10 +471,16 @@ fn settings_refusal_stops_at_the_injected_allowance() {
         bytes: 7,
     };
     let mut cx = Context::from_waker(Waker::noop());
-    assert!(
-        pin!(refuse(&mut peer, b"no", crate::conn::fresh_id(), drain))
-            .poll(&mut cx)
-            .is_ready()
+    let id = crate::conn::fresh_id();
+    let (result, events) =
+        straumr_test_support::observed(|| pin!(refuse(&mut peer, b"no", id, drain)).poll(&mut cx));
+    assert!(result.is_ready());
+    assert_eq!(
+        events,
+        [straumr_diagnostics::Event::WsCleanupIncomplete {
+            connection: id.get(),
+            outcome: straumr_diagnostics::WsCleanup::DrainLimit
+        }]
     );
     assert_eq!(peer.caps, [Duration::MAX, drain.timeout]);
     assert_eq!(peer.discarded, drain.bytes);

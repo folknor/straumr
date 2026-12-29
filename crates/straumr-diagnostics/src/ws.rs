@@ -41,3 +41,22 @@ pub enum WsRefusal {
     /// The client offered none of the required subprotocols (400).
     ProtocolRequired,
 }
+
+/// Secondary outcomes after the primary WebSocket result has been decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WsCleanup {
+    /// The failure Close could not be allocated.
+    CloseAllocation,
+    /// The TLS refusal goodbye failed.
+    Goodbye(std::io::ErrorKind),
+    /// The transport failed to end its output.
+    Shutdown(std::io::ErrorKind),
+    /// A refusal drain read failed.
+    Discard(std::io::ErrorKind),
+    /// The bounded refusal drain reached its byte limit.
+    DrainLimit,
+    /// The deadline ended refusal cleanup.
+    Expired,
+    /// A usable, flushed stream failed its one close attempt during dial cancellation.
+    DialClose(std::io::ErrorKind),
+}

@@ -6,6 +6,8 @@ use straumr_diagnostics::{Event, WsFailure};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Report {
+    Cleanup(straumr_diagnostics::WsCleanup),
+    PingAllocationFailed,
     Failed(Role, WsFailure),
     Refused(PolicyRefusal),
     RefusalWriteFailed(std::io::ErrorKind),
@@ -35,6 +37,11 @@ impl Report {
 
     pub(crate) fn event(self, connection: u64) -> Event {
         match self {
+            Self::Cleanup(outcome) => Event::WsCleanupIncomplete {
+                connection,
+                outcome,
+            },
+            Self::PingAllocationFailed => Event::WsPingAllocationFailed { connection },
             Self::Failed(role, cause) => Event::WsFailed {
                 connection,
                 role,
@@ -63,6 +70,8 @@ mod deferred {
     #[cfg(test)]
     impl Reports {
         pub(crate) const ALL: &[Report] = &[
+            Report::Cleanup(straumr_diagnostics::WsCleanup::DrainLimit),
+            Report::PingAllocationFailed,
             Report::PongSuppressed,
             Report::CloseTimeout,
             Report::EntropyUnavailable,

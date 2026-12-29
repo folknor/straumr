@@ -138,10 +138,15 @@ fn before(end: Deadline) -> io::Result<()> {
 }
 
 impl<S: Punctual> RefusingIo for By<'_, S> {
+    fn goodbye(&mut self) -> io::Result<()> {
+        match self.call(Way::Write, S::say_goodbye) {
+            Poll::Ready(done) => done,
+            Poll::Pending => unreachable!("blocking call"),
+        }
+    }
     fn poll_end_output(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         // The peer has the refusal without it, so its failure or a timeout is no reason to
         // leave out the end of the socket, which waits for nobody.
-        let _said = self.call(Way::Write, S::say_goodbye);
         Poll::Ready(self.stream.shut_output())
     }
 

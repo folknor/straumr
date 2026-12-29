@@ -395,6 +395,7 @@ impl Dialer {
 
     async fn establish(&self, opening: Opening) -> Result<Opened, DialError> {
         let Opening { target, client } = opening;
+        let connection = target.context.connection().id;
         let deadline = target.deadline.clone();
         let Transport {
             // Declared before the stream, so that it is dropped after it. The route can hold the
@@ -404,7 +405,7 @@ impl Dialer {
             tls_peer,
             origin_handshake: handshake,
         } = target.connect(self.connector.as_ref()).await?;
-        let mut io = DialIo::new(io, deadline.clone());
+        let mut io = DialIo::new(io, deadline.clone(), connection);
         if !matches!(route, TransportRoute::Origin(Protocol::Http1)) {
             return Err(DialError::Connector(HttpError::with_source(
                 ErrorKind::Invalid,

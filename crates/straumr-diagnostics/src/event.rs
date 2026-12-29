@@ -420,6 +420,8 @@ events! {
     /// has held it for too long, anything else that it cannot be had in this
     /// directory.
     ServerPathLockUnavailable {
+        binding: std::num::NonZeroU64,
+        operation: PathOperation,
         kind: std::io::ErrorKind,
     },
     /// The listener loop is ending.
@@ -476,6 +478,7 @@ events! {
     },
     /// The file of a Unix socket is still there although its server has ended.
     ServerSocketCleanupFailed {
+        binding: std::num::NonZeroU64,
         kind: std::io::ErrorKind,
     },
     ServerStopping {
@@ -689,6 +692,10 @@ events! {
         /// The time since that event, if there was one.
         since: Option<std::time::Duration>,
     },
+    /// An optional keepalive Ping could not be allocated. The connection stays open.
+    WsPingAllocationFailed { connection: u64, },
+    /// The original failure or refusal still determines the caller's result.
+    WsCleanupIncomplete { connection: u64, outcome: WsCleanup, },
     /// A mask refill failed on a live connection.
     WsEntropyUnavailable { connection: u64, },
     /// Reports beyond the fixed per-turn storage of the Tokio driver.

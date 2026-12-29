@@ -63,9 +63,9 @@ pub use proxy::{
     RoutePosition,
 };
 pub use server::{
-    AdmissionRejection, HandlerWaitFailure, ServerCause, ServerConnection, ServerIdentityStage,
-    ServerPhase, ServerRefusal, ServerSecurity, ServerStreak, ServerTransport, ServerWaitsFor,
-    StubPhase,
+    AdmissionRejection, HandlerWaitFailure, PathOperation, ServerCause, ServerConnection,
+    ServerIdentityStage, ServerPhase, ServerRefusal, ServerSecurity, ServerStreak, ServerTransport,
+    ServerWaitsFor, StubPhase,
 };
 pub use sftp::{SftpEnd, SftpPipeOp, SftpTimeout};
 #[doc(hidden)]
@@ -82,7 +82,7 @@ pub use tls_events::{
     CertificateRejection, CrlRejection, StapleRejection, TlsCrl, TlsRole, TlsSystemVerdict,
     TlsVerifierLimit,
 };
-pub use ws::{WsFailure, WsRefusal, WsRole};
+pub use ws::{WsCleanup, WsFailure, WsRefusal, WsRole};
 
 /// Whether this build includes event dispatch, for drivers that defer reports.
 #[doc(hidden)]

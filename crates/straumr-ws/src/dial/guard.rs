@@ -11,6 +11,7 @@ use straumr_base::panics::{contain, discard};
 /// answer to a key update, may go out.
 pub(super) struct DialIo {
     remaining: usize,
+    connection: crate::conn::Id,
     stream: State,
     deadline: Cutoff,
 }
@@ -22,8 +23,9 @@ enum State {
 }
 
 impl DialIo {
-    pub(super) fn new(io: Box<dyn Duplex>, deadline: Cutoff) -> Self {
+    pub(super) fn new(io: Box<dyn Duplex>, deadline: Cutoff, connection: crate::conn::Id) -> Self {
         Self {
+            connection,
             remaining: crate::tuning::TURN,
             stream: State::Clean(io),
             deadline,
@@ -76,8 +78,13 @@ impl Drop for DialIo {
         if clean && !std::thread::panicking() {
             contain(|| {
                 let mut cx = Context::from_waker(Waker::noop());
-                // Whether it worked makes no difference to anybody.
-                drop(Pin::new(&mut io).poll_close(&mut cx));
+                // Pending is ordinary cancellation. Only a completed failure is reported.
+                if let Poll::Ready(Err(e)) = Pin::new(&mut io).poll_close(&mut cx) {
+                    crate::reports::Report::Cleanup(straumr_diagnostics::WsCleanup::DialClose(
+                        e.kind(),
+                    ))
+                    .send(self.connection.get());
+                }
             });
         }
         discard(io);

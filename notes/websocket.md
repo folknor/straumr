@@ -77,10 +77,6 @@ Outgoing frame sizes and receive mask checks still project direction separately 
 
 # Timers
 
-## WSK-032 - A keepalive that could not be sent looks as if none was due
-
-Live entropy failures now have a connection ID. The drivers still discard Tick::PingFailed on allocation failure. Report this nonterminal outcome through the observer as well.
-
 ## WSK-033 - When the engine wakes is projected in one place and decided in another
 
 *Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
@@ -104,16 +100,6 @@ Attempts currently mixes three axes.
 * The call's purpose is expressed by finishing, flush_stream, receiving and reply. Some change as the operation proceeds. Model the original operation and the current direction separately.
 * The wait mechanism is blocking plus bounded, or implicit pollable via Default. In blocking/handshake, By::new and connect_by take adjacent alone and bounded booleans. The actual choices are an ordinary punctual opening, a deadline that overrides socket waits, and a best-effort opening over arbitrary I/O. The returned socket's with_bounded_reads is selected again by the outer wrapper. Pass a policy carrying the capability and derive the opening bound and installed probe from it. Preserve BoundedIo::bounded as a per-call question for generic streams.
 * Evidence about waits is spread across write_pending, write_timeout, stuck, cut, begun, asked and shutdown: Option<Poll<io::Result<()>>>. A previously stuck exchange and the latest write result can coexist. Model the persistent exchange token separately from the latest completion. Use straumr_time::Way instead of write: bool in Driver::limit and blocking::bound. Return a named limit with an explicit last-attempt policy instead of (Millis, bool). Keep the close-wins-ties rule and shutdown's exceptional last attempt visible.
-
-## WSK-047 - Failures of cleanup are dropped
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**Cleanup results vanish at multiple boundaries.** After a refusal, blocking `poll_end_output` drops the TLS goodbye result and gives only the socket result. `opening::goodbye` discards the end result and treats discard read errors like EOF. `refuse` ignores expiry of that work. The original refusal rightly wins, and a failed refusal write already has an event. There is no evidence of which later cleanup step failed. Similarly `DialIo::drop` intentionally gives an eligible abandoned stream one poll and ignores its outcome. Keep bounded cleanup and the primary error. Return a small cleanup outcome internally and report actual failures with phase, kind and ID, separating expected cancellation and exhausted budgets. Test via the refusal and dial-goodbye scripted peers, including no close of unflushed output and no callback that can propagate a panic from Drop.
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Secondary failures have inconsistent visibility.** Writer::fail ignores the result of queue_close to preserve the original error. The timer documentation promises a queued Close for idle and message expiry, though an already closing connection or failed enqueue need not produce one. In opening.rs, told reports a refusal write failure, while refuse and goodbye discard deadline expiry, end-output failure, discard error and byte exhaustion. Preserve the primary failure. Record secondary outcomes once through the existing reporting channel, distinguishing normal EOF from exhaustion, and qualify the Close documentation. Test with a scripted stream and allocator and check the original caller error plus the secondary event. No need to log every malformed opening, which the guide explicitly excludes.
 
 ## WSK-048 - What an error lets the caller do is not said
 

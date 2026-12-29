@@ -555,7 +555,12 @@ impl Writer {
             // A client may fail to obtain a mask for this Close, and then
             // ends without one. The original failure stands, and what was
             // accepted before it still goes out: its sender was told so.
-            let _queued = self.queue_close(Some(crate::CloseFrame { code, reason: "" }));
+            let queued = self.queue_close(Some(crate::CloseFrame { code, reason: "" }));
+            // A mask failure already emits the connection's entropy event.
+            if matches!(queued, Err(WsError::AllocationFailed)) {
+                crate::reports::Report::Cleanup(straumr_diagnostics::WsCleanup::CloseAllocation)
+                    .send(self.connection());
+            }
         }
         self.end(ClosedBy::Failed);
         crate::reports::Report::failed(self.connection(), self.role(), failure.cause);

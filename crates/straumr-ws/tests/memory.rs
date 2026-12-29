@@ -216,8 +216,13 @@ fn test_memory_per_connection_matches_formula() {
     //    aborting the process (try_reserve on every reassembly growth).
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     use straumr_diagnostics::{Event as Diagnostic, Level, WsFailure, WsRole};
+    static PING_FAILURES: AtomicUsize = AtomicUsize::new(0);
     static FAILURES: AtomicUsize = AtomicUsize::new(0);
     straumr_diagnostics::set_observer(|event| {
+        if matches!(event, Diagnostic::WsPingAllocationFailed { .. }) {
+            PING_FAILURES.fetch_add(1, Relaxed);
+            return;
+        }
         assert!(matches!(
             event,
             Diagnostic::WsFailed {
@@ -338,6 +343,7 @@ fn test_memory_per_connection_matches_formula() {
     let tick = conn.on_time(Millis(1));
     GLOBAL.fail_above(usize::MAX);
     assert_eq!(tick, Ok(Tick::PingFailed(WsError::AllocationFailed)));
+    assert_eq!(PING_FAILURES.load(Relaxed), 1);
     assert!(conn.is_open());
     assert_eq!(conn.next_deadline(), None);
 

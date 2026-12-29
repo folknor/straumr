@@ -510,7 +510,12 @@ impl Connection {
             return Ok(match writer.queue_ping(&now.as_u64().to_be_bytes()) {
                 Ok(true) => Tick::PingQueued,
                 Ok(false) => Tick::PingFull,
-                Err(error) => Tick::PingFailed(error),
+                Err(error) => {
+                    if error == WsError::AllocationFailed {
+                        crate::reports::Report::PingAllocationFailed.send(writer.connection());
+                    }
+                    Tick::PingFailed(error)
+                }
             });
         }
         Ok(Tick::Nothing)
