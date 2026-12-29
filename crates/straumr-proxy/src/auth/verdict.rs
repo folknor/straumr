@@ -50,7 +50,7 @@ impl News {
 impl LoginVerdict {
     /// Also how to answer with Digest, if that is asked for and worth it. `seen` is
     /// what was known when the request was made.
-    pub(super) fn judge(
+    pub(crate) fn judge(
         status: straumr_http_core::Status,
         sent: Sent<'_>,
         offers: &Challenges,
