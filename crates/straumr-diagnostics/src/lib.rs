@@ -3,6 +3,10 @@
 //! forwards the same events to the application's logger. With neither
 //! feature, dispatch compiles away.
 //!
+//! Observer installation and number allocation are shared by callers linked
+//! to the same instance of this crate. Independently linked copies have
+//! independent registries and may issue overlapping numbers.
+//!
 //! # What an observer may do
 //!
 //! An observer runs on the thread that an event comes from, in the middle of the work, and so does

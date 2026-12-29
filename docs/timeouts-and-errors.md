@@ -936,7 +936,11 @@ A decoder rejection is also reported as `HttpDecodeRejected`, even though the ca
 receives the error. Its exchange gives the connection, the one-based request ordinal and
 the HTTP/2 stream where applicable. The decoder may reject bytes before framing ends.
 
-A `connection` in an event is a number that no other connection in the process has, of a client or
+Process-wide observer installation and numbering assume one linked copy of
+`straumr-diagnostics`. Separate versions or independently linked libraries can
+have separate callbacks and overlapping counters.
+
+A `connection` in an event is a number that no other connection in that instance has, of a client or
 of a server. A client's connection has it from its dial on, so the events of a lookup, of the routes of
 a proxy, of HTTP and of a WebSocket on it can be put together. `straumr_http::Error::connection()`
 gives the connection that a request was given, or that of the dial that failed,

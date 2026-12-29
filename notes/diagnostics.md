@@ -38,13 +38,6 @@ place is said in the hygiene accounts.
 * Give diagnostics opaque ConnectionId, ServerId, SessionId, JudgementId and SearchId over NonZeroU64, with allocation and read-only access to the number. Keep one connection namespace across clients, servers, proxy routes and WebSocket upgrades. Keep purpose on the client context. Use Option at the boundaries where identity really can be absent. For instance server/src/web/runtime.rs request_timeout can know the connection and listener without having a server. Give it a smaller connection reference. ws/src/conn.rs numbered can take an optional inherited ID. A transferred ID and a request for a fresh one should be distinguishable.
 * Give Trail a SearchContext containing the two IDs. Have tell take a SearchDetail enum without either number and attach its own context. Keep deduplication and the omission limit there. Give chain position, OCSP entry and configured CRL index separate types. In particular TlsPeerRefused currently accepts two Option<usize> from different collections. Keep both when both are known.
 
-## DIAG-008 - Ownership of TLS verdicts and process identity
-
-Judgement remains Copy. Split the consuming finalization handle from the correlation token and
-test that rechecks can emit details but only the outer handshake concludes the judgement.
-Process-wide uniqueness and observer installation assume one linked instance of diagnostics.
-The reaper's name is repeated in diagnostics/src/process.rs and sftp/src/process.rs.
-
 ## DIAG-011 - Events of a helper have its query or its process, never both
 
 *Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*

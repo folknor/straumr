@@ -168,7 +168,7 @@ pub(crate) fn server_chain12(body: &[u8]) -> Result<crate::tls::CertChain, Error
 /// [`judge_server`] or [`judge_client`], so nothing is numbered here if there is no refusal.
 fn refused_unread<T>(role: TlsRole, result: Result<T, Error>) -> Result<T, Error> {
     match result {
-        Err(refused @ Error::Certificate(_)) => Judgement::begin().settle(role, Err(refused)),
+        Err(refused @ Error::Certificate(_)) => Judgement::handshake().1.settle(role, Err(refused)),
         other => other,
     }
 }
@@ -559,9 +559,9 @@ pub(super) fn judge_server(
     evidence: &ServerCertificates,
     admit: impl FnOnce(&AnyPublicKey) -> Result<(), Error>,
 ) -> Result<AnyPublicKey, Error> {
-    let judgement = Judgement::begin();
+    let (judgement, finish) = Judgement::handshake();
     let verdict = server_verdict(common, name, evidence, admit, judgement);
-    judgement.settle(TlsRole::Client, verdict)
+    finish.settle(TlsRole::Client, verdict)
 }
 
 fn server_verdict(
@@ -625,9 +625,9 @@ pub(super) fn judge_client(
     roots: &RootCertStore,
     chain: &crate::tls::CertChain,
 ) -> Result<AnyPublicKey, Error> {
-    let judgement = Judgement::begin();
+    let (judgement, finish) = Judgement::handshake();
     let verdict = client_verdict(common, roots, chain, judgement);
-    judgement.settle(TlsRole::Server, verdict)
+    finish.settle(TlsRole::Server, verdict)
 }
 
 fn client_verdict(

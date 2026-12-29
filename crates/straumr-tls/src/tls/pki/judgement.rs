@@ -1,6 +1,6 @@
 //! What holds the diagnostics about one peer together, and keeps them few.
 //!
-//! A judgement is told once, by [`Judgement::settle`], whatever refused the peer. Everything
+//! A judgement is told once, by [`Finalizer::settle`], whatever refused the peer. Everything
 //! else is a detail on the way there. What a call returns to the application that made it is
 //! told by its result alone, so a [`CertificatePolicy`](super::CertificatePolicy) asked by
 //! itself gives details and no verdict.
@@ -21,7 +21,16 @@ fn next_number() -> u64 {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Judgement(Option<u64>);
 
+/// Only the outer handshake gets this consuming handle. Searches, rechecks
+/// and platform callbacks receive only the copyable correlation token.
+pub(crate) struct Finalizer(Judgement);
+
 impl Judgement {
+    pub(crate) fn handshake() -> (Self, Finalizer) {
+        let token = Self::begin();
+        (token, Finalizer(token))
+    }
+
     pub(crate) fn begin() -> Self {
         Self(Event::judgement_enabled().then(next_number))
     }
@@ -35,12 +44,13 @@ impl Judgement {
             other => other,
         }
     }
-
+}
+impl Finalizer {
     /// The end of a handshake's judgement by the side that is `role`. That a peer could not be
     /// judged is no refusal.
     pub(crate) fn settle<T>(self, role: TlsRole, result: Result<T, Error>) -> Result<T, Error> {
-        let result = self.mark(result);
-        if let (Some(judgement), Err(Error::Certificate(refusal))) = (self.0, &result) {
+        let result = self.0.mark(result);
+        if let (Some(judgement), Err(Error::Certificate(refusal))) = (self.0.0, &result) {
             report!(Event::TlsPeerRefused {
                 judgement,
                 role,
@@ -52,7 +62,8 @@ impl Judgement {
         }
         result
     }
-
+}
+impl Judgement {
     /// What the system had said about a peer that is refused.
     #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
     pub(crate) fn system(self, verdict: straumr_diagnostics::TlsSystemVerdict) {
@@ -114,15 +125,21 @@ mod tests {
             ..Fault::at(CertificateReason::Revoked, 1)
         };
         let ((), events) = observed(|| {
-            let judgement = Judgement::begin();
-            let told = judgement.settle::<()>(TlsRole::Server, Err(fault.clone().into()));
+            let (judgement, finish) = Judgement::handshake();
+            let checked = judgement.mark::<()>(Err(fault.clone().into()));
+            let told = finish.settle(TlsRole::Server, judgement.mark(checked));
             let error = told.unwrap_err();
             assert_eq!(error, fault.into());
             assert_eq!(error.certificate().unwrap().judgement(), judgement.0);
             let other = Error::NoVerificationTime;
-            let told = judgement.settle::<()>(TlsRole::Server, Err(other.clone()));
+            let told = Judgement::handshake()
+                .1
+                .settle::<()>(TlsRole::Server, Err(other.clone()));
             assert_eq!(told, Err(other));
-            assert_eq!(judgement.settle(TlsRole::Server, Ok(7)), Ok(7));
+            assert_eq!(
+                Judgement::handshake().1.settle(TlsRole::Server, Ok(7)),
+                Ok(7)
+            );
         });
         let [
             Event::TlsPeerRefused {
@@ -162,7 +179,7 @@ mod tests {
             );
             let silent = Judgement(None);
             Trail::new(silent).tell(|_, _| panic!("nobody asked"));
-            silent.settle(TlsRole::Client, numbered)
+            Finalizer(silent).settle(TlsRole::Client, numbered)
         });
         assert_eq!(told.unwrap_err().certificate().unwrap().judgement(), None);
         assert_eq!(events, []);
