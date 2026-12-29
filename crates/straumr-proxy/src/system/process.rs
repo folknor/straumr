@@ -188,8 +188,7 @@ fn supervise(
     // for one that closed it early, and wake on the caller's clock even when the next exit
     // check would come much later.
     let mut sleeper = straumr_time::Sleeper::alone(Arc::clone(end.clock()));
-    let mut pauses =
-        straumr_time::Backoff::new(helper::FIRST_POLL, helper::MAX_POLL, helper::POLL_PART);
+    let mut pauses = helper::backoff();
     loop {
         sleeper.begin();
         let Some(child) = &mut running.child else {

@@ -17,7 +17,7 @@ use crate::{
     Proxy, Route, Target,
     locks::DownLock,
     proxy::ProxyAddress,
-    tuning::{BUDGETS, DOWN_CAPACITY, DOWN_TTL, FAIR_WAIT},
+    tuning::{BUDGETS, DOWN_CAPACITY, FAIR_WAIT, SHORT_GAP},
 };
 use std::{
     collections::HashMap,
@@ -90,7 +90,7 @@ impl Chain {
     /// come to `FAIR_WAIT` stays, and it is for each reader to say how long it counts.
     /// So one more silent wait confirms it.
     fn is_over(&self, now: Instant) -> bool {
-        self.silent < FAIR_WAIT && now.saturating_duration_since(self.last) >= DOWN_TTL
+        self.silent < FAIR_WAIT && now.saturating_duration_since(self.last) >= SHORT_GAP
     }
 }
 

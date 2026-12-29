@@ -128,7 +128,31 @@ type Opened = (Tunnel, Option<Forward>);
 /// connection can try the password from then on.
 type Reached = (Unclaimed<Inner>, Option<Forward>);
 
+/// Effective connection budgets, including any builder overrides.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct ConnectorSettings {
+    pub timeout: Duration,
+    pub keepalive: Duration,
+    pub limits: Limits,
+    pub down_ttl: Duration,
+    pub socks_addresses: usize,
+    pub login_backoff: Duration,
+}
+
 impl ProxyConnector {
+    /// Snapshot of the budgets used by this connector.
+    pub fn settings(&self) -> ConnectorSettings {
+        ConnectorSettings {
+            timeout: self.timeout,
+            keepalive: self.keepalive,
+            limits: self.limits,
+            down_ttl: self.down_ttl,
+            socks_addresses: self.socks_addresses,
+            login_backoff: self.login_backoff,
+        }
+    }
+
     /// The one of this process, for the proxy settings of the environment and the system
     /// ([`Resolver::default`]). Every call gives a clone of the same connector, so what one
     /// part of the program learns of a refused login or of a proxy that is down holds for

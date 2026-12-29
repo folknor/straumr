@@ -237,7 +237,7 @@ fn read_name(
         }
         // Leave room beyond the longest DNS name and reject even an
         // apparently terminated result if it might have been truncated.
-        let mut bytes = [0xff; 1024];
+        let mut bytes = [0xff; crate::tuning::pac::fetch::HOSTNAME_BYTES];
         let result = query(&mut bytes);
         if end.expired() {
             return Err(deadline());

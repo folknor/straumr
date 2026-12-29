@@ -939,33 +939,19 @@ fn guide_proxy() {
     use straumr_http::socket::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_TCP_KEEPALIVE};
     use straumr_proxy::{PacTuning, ProxyConnector, ResolverBuilder};
 
-    for binding in [
-        "timeout: straumr_http::socket::DEFAULT_CONNECT_TIMEOUT .saturating_sub(crate::tuning::CONNECT_MARGIN),",
-        "keepalive: straumr_http::socket::DEFAULT_TCP_KEEPALIVE,",
-        "down_ttl: crate::tuning::DOWN_TTL,",
-        "login_backoff: crate::tuning::LOGIN_BACKOFF,",
-        "socks_addresses: crate::tuning::SOCKS_ADDRESSES,",
-        "limits: Limits::default(),",
-    ] {
-        contains_once(CONNECTOR, binding);
-    }
-    for binding in [
-        "source: SettingsSource::Desktop, options: Options::default(),",
-        "#[derive(Default)] struct Options {",
-        "self.lookup_timeout.unwrap_or(crate::tuning::LOOKUP_TIMEOUT)",
-        "self.refresh.unwrap_or(crate::tuning::SETTINGS_REFRESH)",
-        "self.failure_ttl .unwrap_or(crate::tuning::SETTINGS_FAILURE_TTL)",
-    ] {
-        contains_once(RESOLVER, binding);
-    }
+    let builder = straumr_proxy::Resolver::builder();
+    let times = builder.times();
+    let config = ProxyConnector::new(builder.build()).settings();
     let margin = seconds("CONNECT_MARGIN", 1);
-    let timeout = DEFAULT_CONNECT_TIMEOUT.saturating_sub(margin);
-    let down = seconds("DOWN_TTL", 300);
-    let backoff = seconds("LOGIN_BACKOFF", 64);
-    let lookup = seconds("LOOKUP_TIMEOUT", 3);
-    let refresh = seconds("SETTINGS_REFRESH", 60);
-    let failure = seconds("SETTINGS_FAILURE_TTL", 30);
-    let limits = straumr_proxy::Limits::default();
+    let timeout = config.timeout;
+    assert_eq!(timeout, DEFAULT_CONNECT_TIMEOUT.saturating_sub(margin));
+    assert_eq!(config.keepalive, DEFAULT_TCP_KEEPALIVE);
+    let down = config.down_ttl;
+    let backoff = config.login_backoff;
+    let lookup = times.lookup_timeout;
+    let refresh = times.refresh;
+    let failure = times.failure_ttl;
+    let limits = config.limits;
     let pac = PacTuning::default();
     let script = &pac.script;
     macro_rules! pac_fields {
@@ -990,7 +976,10 @@ fn guide_proxy() {
                         limits.login_requests()
                     ),
                 ),
-                (method!(ProxyConnector::with_socks_addresses), "4".into()),
+                (
+                    method!(ProxyConnector::with_socks_addresses),
+                    config.socks_addresses.to_string(),
+                ),
                 (
                     method!(ProxyConnector::with_keepalive),
                     time(DEFAULT_TCP_KEEPALIVE),

@@ -764,7 +764,25 @@ pub struct ResolverBuilder {
     source: SettingsSource,
     options: Options,
 }
+/// Effective times for settings and script discovery.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct DiscoveryTimes {
+    pub lookup_timeout: Duration,
+    pub refresh: Duration,
+    pub failure_ttl: Duration,
+}
+
 impl ResolverBuilder {
+    /// Snapshot of the discovery budgets selected so far.
+    pub fn times(&self) -> DiscoveryTimes {
+        DiscoveryTimes {
+            lookup_timeout: self.options.lookup_timeout(),
+            refresh: self.options.refresh(),
+            failure_ttl: self.options.failure_ttl(),
+        }
+    }
+
     /// Supplies the clock for what is kept here and for the time a lookup may
     /// take, and for a [`ProxyConnector`](crate::ProxyConnector) made with
     /// this resolver. All of these outlive a connection, and a lookup can

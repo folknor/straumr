@@ -42,7 +42,7 @@ pub use crate::auth::{
 #[cfg(windows)]
 pub use crate::auth::{Sspi, SspiFailure, SspiOperation};
 pub use crate::bypass::{Bypass, Dialect};
-pub use crate::connector::{BlockingTunnel, ProxyConnector, Tunnel};
+pub use crate::connector::{BlockingTunnel, ConnectorSettings, ProxyConnector, Tunnel};
 pub use crate::drive::{Progress, drive};
 pub use crate::error::{
     ConnectStep, DialStep, DialTarget, Error, FileFailure, HostFile, HttpViolation, InvalidInput,
@@ -62,8 +62,8 @@ pub use crate::pac::PacScript;
 pub use crate::pac::parse_pac_result;
 pub use crate::proxy::{ManualProxies, Proxy, ProxyAddress, ProxySlot, Route, Scheme};
 pub use crate::resolver::{
-    ConfigError, ConfigIssue, PacFailure, ProxyConfig, ProxyVariable, Resolver, ResolverBuilder,
-    SettingsSource,
+    ConfigError, ConfigIssue, DiscoveryTimes, PacFailure, ProxyConfig, ProxyVariable, Resolver,
+    ResolverBuilder, SettingsSource,
 };
 pub use crate::route::{ConnectError, FailedRoute, RouteTaken};
 pub use crate::secret::{LoginToken, SecretText};

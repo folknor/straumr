@@ -1759,7 +1759,7 @@ message = "only the retained Scratch supplies paths for trust file changes"
 # The exceptions name NTLM flags, WinHTTP errors and the CFString encoding.
 [[textlint]]
 name = "proxy-tuning-owner"
-pattern = '^\s*(?:pub(?:\([a-z]+\))? )?const [A-Z_][A-Z_0-9]*: (?:usize|u32|u64|Duration)\b'
+pattern = '^\s*(?:pub(?:\([a-z]+\))? )?const [A-Z_][A-Z_0-9]*: (?:usize|u32|u64|Duration)\b|\[0xff; [0-9]{3,}\]|for _ in 0\.\.[0-9]+ \{'
 require_live_paths = true
 paths = ["crates/straumr-proxy/src/**/*.rs"]
 exclude = ["crates/straumr-proxy/src/tuning.rs", "crates/straumr-proxy/src/testing.rs", "crates/straumr-proxy/src/**/tests.rs", "crates/straumr-proxy/src/pac/script/cache/tests/*.rs"]

@@ -898,9 +898,9 @@ fn js_number(group: &str) -> Option<f64> {
 /// Only myIpAddress substitutes loopback when no address is available.
 fn own_address(v6: bool) -> Option<IpAddr> {
     let (bind, peer) = if v6 {
-        ("[::]:0", "[2001:db8::1]:9")
+        limits::PROBE_V6
     } else {
-        ("0.0.0.0:0", "192.0.2.1:9")
+        limits::PROBE_V4
     };
     let ask = || {
         let socket = UdpSocket::bind(bind)?;

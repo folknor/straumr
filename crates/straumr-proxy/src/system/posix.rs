@@ -532,7 +532,7 @@ fn active_proxy(
         }
         Ok(None)
     };
-    for _ in 0..2 {
+    for _ in 0..crate::tuning::NM_ATTEMPTS {
         match lookup() {
             Err(crate::Error::SettingsProgram {
                 program: crate::SettingsHelper::Nmcli,

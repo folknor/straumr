@@ -113,12 +113,6 @@ Use a time tuning module with named choices, separate OS constraints and derived
 
 **Two TLS lifetime choices bypass the tuning inventory.** `tls.rs::Identity::self_signed_with_sources` uses one day of backdating and `365 * DAY` after issuance. `tls/aging.rs::stage` encodes the warning fraction as multiplication by 10. A day is a unit explicitly excepted in `brokkr.toml`. The number of days and fraction are policy. Neither the named-duration nor the named-size pattern catches these expressions. Name them in `tuning.rs`, distinguish backdating from forward lifetime and keep the strict inequality. Extend the aging boundary tests with a generated certificate checked against the supplied wall clock. Check the fraction in the diagnostics rustdoc and guide against the named policy, or generate their wording. The existing time and entropy injection points are useful.
 
-## SET-013 - Some numbers of the proxy search escape the rule
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Some chosen numbers evade the owner rule.** `proxy-tuning-owner` matches typed const declarations. The 1024-byte hostname buffer, two NetworkManager attempts and UDP probe endpoints are inline. `POLL_PART` is fixed to NonZeroU32::MIN. Its rationale records a deliberate schedule, so give the helper backoff a named constructor and test the schedule. `guide_proxy` and `guide_proxy_limits` in `straumr-family-tests/tests/settings.rs` already check many bindings and prose claims. They do not tie the 8-script cache, 256-name cache, 5-second unknown-name pause, helper OUTPUT, PAC_ROUTES, PAC_PLACE_BYTES, glob budgets and redirect count together with their documentation. In particular helper OUTPUT, files BYTES and SCRIPT_BYTES happen to be 1 MiB but cover different resources. Publish an inventory by owner and unit, extend the checks from commit 75be4664 and lint inline sizes and retries. Preserve independent boundary assertions such as the 32-route test. OS codes and grammar widths belong to their respective adapters.
-
 ## SET-014 - The rules on TLS limits miss the connector, tables and platform codes
 
 *Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
@@ -170,18 +164,6 @@ Put chosen verification limits in the trust inventory, keep the public associate
 *Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
 
 `types.rs` hardcodes ChunkSize::MAX and asserts equality with MAX_PACKET minus OVERHEAD. `Client::read_chunk/write_chunk` recompute that room, with different peer constraints. `limits.rs` already owns the constants. Derive the maximum there. `api.rs::transfer_limits` correctly delegates to the same calculations as the transfers.
-
-## SET-024 - The memory of short waits uses the lifetime of a mark
-
-*Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-**The memory of short waits borrows the default lifetime of a different decision.** `down.rs` uses `DOWN_TTL` directly in `Chain::is_over` for the gap between short waits. `ProxyConnector::on` also uses it to initialize the reader's configurable lifetime of a mark or a preference. The gap stays 300 s even for a clone given a different lifetime. This agrees with the two rules in `docs/proxy-discovery.md`. Tuning the reader default would silently change the shared accumulation rule for *all* readers. Give the gap its own name in `tuning.rs` and keep it on the shared list. Test a pair of readers with different TTLs just below and at the gap using the hand clock. Keep the existing tests for the lifetime of completed marks.
-
-## SET-025 - The budget classes of proxies do not say what they need
-
-*Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-**The budget classes have an unstated ordering requirement.** `down::class` uses `partition_point` on `tuning::BUDGETS`. The comment calls these upper bounds. Equality actually goes to the next class, so the bounds are exclusive. The 1500 ms breakpoint is also the value of `FAIR_WAIT`. There is no indication whether the two must move together. Specify that decision, reference the constant if coupled, and assert strict increase at compile time. Table-test each breakpoint and its two neighbours. The guide describes similar budgets but gives no way to tell which requests share evidence. Generate or check the interval list there.
 
 ## SET-026 - The block of the server is also a rule for compression, for time and for copies
 
@@ -253,8 +235,3 @@ The 64 and 1,024 copies in rustdoc, the handbook and the guides already have cov
 
 **The guide is partly checked already.** `straumr-family-tests/tests/settings.rs::guide_websocket` checks live default getters, opening head defaults and security text, and even inspects the source for the refusal limits. It does not derive the prose ranges for opening heads, the input buffer range or the minimum charge per close-search read from those definitions. The request budget test in `tests/handshake.rs` pins 256 and 16 MiB, and `tests/opening_responses.rs` repeats 64 KiB for the default. These agree today. Check ranges and charges in the guide from the same definitions, using crate-local tests for private constants. Keep independent assertions only where the test deliberately freezes a published contract.
 
-## SET-040 - Defaults of the proxies are checked by reading their source
-
-*Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-The existing `proxy-tuning-owner` rule catches named constants of selected types. The family suite's `tests/settings.rs` checks actual handshake defaults against the timeout table and pins many other values by matching source and guide text, including the 1.5 s threshold and the login capacities. Those are deliberate second spellings across a documentation boundary. Keep the checks, but expose a read-only defaults record for the settings now tested by Rust source fragments. For example the suite recomputes the connector timeout from the HTTP default and margin and supplies the string "4" for SOCKS addresses. Reading the constructed settings would allow implementation changes and still catch drift. This follows the ownership and guide checks of 75be4664.

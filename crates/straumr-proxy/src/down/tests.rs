@@ -292,7 +292,7 @@ fn silence_gets_old() {
     for anew in [true, false] {
         let waiting = f.before(SECOND);
         assert!(waiting.chain.is_some());
-        f.clock.advance(DOWN_TTL);
+        f.clock.advance(SHORT_GAP);
         assert!(f.before(SECOND).chain.is_none());
         if anew {
             assert!(!f.before(SECOND).silent(with(SECOND), SECOND / 2));
@@ -452,4 +452,38 @@ fn every_win_has_its_own_age() {
     assert!(!f.list.has_winners(&target("other"), reader));
     f.clock.advance(TTL / 2);
     assert!(!f.list.has_winners(&target("o"), reader));
+}
+
+#[test]
+fn settings_short_history() {
+    for (gap, marked) in [(SHORT_GAP - MOMENT, true), (SHORT_GAP, false)] {
+        let f = fixture();
+        let a = Reader {
+            ttl: SECOND,
+            share: SECOND,
+        };
+        let b = Reader {
+            ttl: SHORT_GAP * 2,
+            share: SECOND,
+        };
+        assert!(!f.before(SECOND).silent(a, SECOND));
+        f.clock.advance(gap);
+        assert_eq!(f.before(SECOND).silent(b, SECOND), marked);
+        assert_eq!(f.is_behind(a), marked);
+        assert_eq!(f.is_behind(b), marked);
+    }
+}
+
+#[test]
+fn settings_classes() {
+    let tick = Duration::from_nanos(1);
+    for (i, t) in BUDGETS.into_iter().enumerate() {
+        assert_eq!(class(t - tick), i);
+        assert_eq!(class(t), i + 1);
+        assert_eq!(class(t + tick), i + 1);
+    }
+    let guide = include_str!("../../../../docs/proxy-discovery.md");
+    let list = BUDGETS.map(|t| t.as_millis().to_string()).join(", ");
+    assert!(guide.contains(&format!("Classes start at 0, {list} ms")));
+    assert!(guide.contains(&format!("within {} seconds", SHORT_GAP.as_secs())));
 }

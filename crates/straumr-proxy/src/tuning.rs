@@ -20,6 +20,10 @@ const _: () = assert!(GLOB_FIRST <= GLOB_WIDEST);
 pub(crate) const SETTINGS_FAILURE_TTL: Duration = Duration::from_secs(30);
 pub(crate) const SETTINGS_REFRESH: Duration = Duration::from_secs(60);
 pub(crate) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Shared history expires independently of any one reader's mark lifetime.
+pub(crate) const SHORT_GAP: Duration = Duration::from_secs(300);
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+pub(crate) const NM_ATTEMPTS: usize = 2;
 pub(crate) const DOWN_TTL: Duration = Duration::from_secs(300);
 pub(crate) const SOCKS_ADDRESSES: usize = 4;
 #[cfg(any(
@@ -36,7 +40,16 @@ pub(crate) mod helper {
     /// has stayed after closing its output. gsettings and nmcli do not stay: they close it by
     /// ending. A shorter first pause made no start of a real nmcli faster, and a descriptor
     /// that tells of the end would only serve helpers that there are none of.
-    pub(crate) const POLL_PART: NonZeroU32 = NonZeroU32::MIN;
+    pub(crate) fn backoff() -> straumr_time::Backoff {
+        straumr_time::Backoff::new(FIRST_POLL, MAX_POLL, NonZeroU32::MIN)
+    }
+    #[test]
+    fn settings_helper_schedule() {
+        let mut pauses = backoff();
+        for ms in [1, 2, 4, 8, 16, 32, 64, 100, 100] {
+            assert_eq!(pauses.pause(), Duration::from_millis(ms));
+        }
+    }
     pub(crate) const OUTPUT: usize = 1 << 20;
     pub(crate) const READERS: usize = super::BLOCKING_READERS;
 }
@@ -71,7 +84,9 @@ fn login_delays_double_within_both_limits() {
 /// one lost packet. It is well below what each of two or three proxies gets of a connect
 /// timeout of 5 seconds. Shorter waits add up to it, see `BUDGETS`.
 pub(crate) const FAIR_WAIT: Duration = Duration::from_millis(1500);
-/// Upper bounds of the classes of requests for which waits below `FAIR_WAIT` add up, by the
+/// The fair wait begins a class of its own so that budgets below it
+/// cannot contribute to that class.
+/// Exclusive upper bounds of the classes of requests for which waits below `FAIR_WAIT` add up, by the
 /// time that a request has for each of its routes. Finer means that who has a little more
 /// time is less often bound by what others found out with less. Coarser means that the
 /// requests of one client, which differ by what came before the proxy, learn together.
@@ -82,10 +97,17 @@ pub(crate) const BUDGETS: [Duration; 9] = [
     Duration::from_millis(750),
     Duration::from_millis(1000),
     Duration::from_millis(1250),
-    Duration::from_millis(1500),
+    FAIR_WAIT,
     Duration::from_millis(2000),
     Duration::from_millis(3000),
 ];
+const _: () = {
+    let mut i = 1;
+    while i < BUDGETS.len() {
+        assert!(BUDGETS[i - 1].as_nanos() < BUDGETS[i].as_nanos());
+        i += 1;
+    }
+};
 /// Of proxies, and again of what is known of them for single targets.
 pub(crate) const DOWN_CAPACITY: usize = 1024;
 pub(crate) const LOOKUP_CAPACITY: usize = 16;
@@ -125,6 +147,9 @@ pub(crate) mod pac {
 
     /// Longer thrown strings are not rendered to locate an exception.
     pub(crate) const THROWN_TEXT: usize = 64 << 10;
+    // Documentation addresses for local routing decisions. No datagram is sent.
+    pub(crate) const PROBE_V4: (&str, &str) = ("0.0.0.0:0", "192.0.2.1:9");
+    pub(crate) const PROBE_V6: (&str, &str) = ("[::]:0", "[2001:db8::1]:9");
     pub(crate) const SCRIPT_BYTES: usize = 1 << 20;
     pub(crate) const SCRIPT_STACK: usize = 16 << 20;
     pub(crate) const LOOP_ITERATIONS: u64 = 20_000_000;
@@ -142,6 +167,7 @@ pub(crate) mod pac {
     #[cfg(any(test, not(any(windows, target_os = "macos"))))]
     pub(crate) mod fetch {
         pub(crate) const READERS: usize = super::super::BLOCKING_READERS;
+        pub(crate) const HOSTNAME_BYTES: usize = 1024;
         pub(crate) const REDIRECTS: usize = 3;
     }
 }
@@ -198,4 +224,26 @@ impl Default for PacTuning {
             failure_ttl: Duration::from_secs(30),
         }
     }
+}
+
+#[cfg(all(test, feature = "pac"))]
+#[test]
+fn settings_discovery_budgets() {
+    let guide = include_str!("../../../docs/proxy-discovery.md");
+    for phrase in [
+        format!("up to {} scripts", pac::CACHED_SCRIPTS),
+        format!("up to {} DNS names", pac::CACHED_NAMES),
+        format!(
+            "at most {} seconds. Its glob",
+            pac::UNKNOWN_NAME_PAUSE.as_secs()
+        ),
+        format!("At most {} routes", PAC_ROUTES),
+        format!("up to {} bytes. Helper", PAC_PLACE_BYTES),
+        format!("own {} MiB limit", helper::OUTPUT >> 20),
+        format!("up to {} redirects", pac::fetch::REDIRECTS),
+    ] {
+        assert!(guide.contains(&phrase), "{phrase}");
+    }
+    assert_eq!(pac::GLOB_STEPS, 50_000_000);
+    assert!(guide.contains("50,000,000 steps per call"));
 }

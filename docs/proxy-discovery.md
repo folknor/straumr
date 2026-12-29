@@ -546,6 +546,10 @@ out there too, so a script sees no more than the origin of any URL and cannot ch
 Native engines parse the script's answer themselves. The connector maps a
 WinHTTP SOCKS result to `socks4` and a CFNetwork SOCKS result to `socks5h`.
 Both CFNetwork HTTP and HTTPS proxy types select a plain HTTP proxy.
+The portable engine caches up to 256 DNS names and retries an unknown name after
+at most 5 seconds. Its glob budget is 50,000,000 steps per call. A proxy address in
+a PAC result can take up to 300 bytes. Helper output has its own 1 MiB limit.
+
 At most 32 routes of an answer are used, the first ones that can be, whichever
 engine ran the script. They [share the time](#failover-between-routes) for the connection. The resolver skips unusable
 entries. It reports `ScriptFailure::UnusableAnswer` if none remain or skipping an earlier
@@ -946,7 +950,8 @@ parts, and nothing begins beside a silent route.
   - Shorter waits add up to 1.5 seconds, if they came one after the other and the proxy
     has not answered since. Two routes under a connect timeout of 2 seconds have a second
     each if lookup took no time. The sum belongs to a budget class and also
-    counts for smaller classes. The connector divides the time that is left when it begins with the
+    counts for smaller classes. Classes start at 0, 125, 250, 500, 750, 1000, 1250, 1500, 2000, 3000 ms.
+    Equality starts the next class. The connector divides the time that is left when it begins with the
     routes, after the lookup and after any wait in the pool of the client, by the original route count, once. The time actually available can
     differ. An early failure can leave more for a later route. Waiting half a
     second for a login can leave only half a second before another route wins.
