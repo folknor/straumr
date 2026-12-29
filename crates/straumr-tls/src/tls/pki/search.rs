@@ -269,31 +269,10 @@ impl Work {
     }
 }
 
-pub(super) struct SignatureBudget(usize);
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct Exhausted;
-
+use crate::x509::{Exhausted, SignatureBudget};
 impl From<Exhausted> for CertificateReason {
     fn from(_: Exhausted) -> Self {
         Self::Limit(PathLimit::Signatures)
-    }
-}
-
-impl From<Exhausted> for crate::x509::ocsp::OcspCheckError {
-    fn from(_: Exhausted) -> Self {
-        Self::SignatureLimit
-    }
-}
-
-impl SignatureBudget {
-    pub(super) fn new() -> Self {
-        Self(VERIFY_LIMITS.signatures)
-    }
-
-    pub(super) fn charge(&mut self) -> Result<(), Exhausted> {
-        self.0 = self.0.checked_sub(1).ok_or(Exhausted)?;
-        Ok(())
     }
 }
 

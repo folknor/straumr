@@ -129,12 +129,6 @@ Proposed contract: An issuance constraint set with named permitted and excluded 
 
 # Signatures, OCSP and SCTs
 
-## CERT-039 - Reading, building and judging OCSP share a module
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Separate OCSP wire data, construction and judgement.** `ocsp.rs` currently spans DER, mutable builders, freshness, matching, nonce binding, signer discovery and error classification. Public checking methods are implemented in `tls/pki/revocation.rs` alongside path-specific work. Move the reusable verifier with its public methods, candidate selection and authenticated outcome into an OCSP verification module. Leave trust-store checks, path work and platform reporting in adapters. Keep CRL framing and entry indexing together but separate issuance. Preserve the serial index's lexicographic order. `SortedSerial` sorts by a padded head then magnitude while `lists` searches by magnitude alone. They agree because the prefix ordering is monotonic. Encapsulate construction and lookup in one index with that invariant.
-
 # Path validation
 
 ## CERT-043 - A certificate, its place in the presentation and its place on the path are one number

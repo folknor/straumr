@@ -296,3 +296,25 @@ impl core::error::Error for Unverified {
         }
     }
 }
+
+pub(crate) struct SignatureBudget(pub(crate) usize);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Exhausted;
+
+impl From<Exhausted> for crate::x509::ocsp::OcspCheckError {
+    fn from(_: Exhausted) -> Self {
+        Self::SignatureLimit
+    }
+}
+
+impl SignatureBudget {
+    pub(crate) fn new() -> Self {
+        Self(super::limits::VERIFY_LIMITS.signatures)
+    }
+
+    pub(crate) fn charge(&mut self) -> Result<(), Exhausted> {
+        self.0 = self.0.checked_sub(1).ok_or(Exhausted)?;
+        Ok(())
+    }
+}

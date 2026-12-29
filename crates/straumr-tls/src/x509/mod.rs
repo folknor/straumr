@@ -47,7 +47,7 @@ mod serial;
 mod sigalg;
 mod signed;
 pub use signed::Unverified;
-pub(crate) use signed::{AdmissionFailure, Admitted};
+pub(crate) use signed::{AdmissionFailure, Admitted, Exhausted, SignatureBudget};
 mod signer;
 mod time;
 

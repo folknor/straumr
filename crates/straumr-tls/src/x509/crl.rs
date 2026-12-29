@@ -223,165 +223,13 @@ struct Listed {
     entries: Range<usize>,
     /// Where each listed serial's magnitude lies in `der`, sorted by the
     /// magnitude's bytes, so a lookup is a binary search.
-    serials: Vec<Range<usize>>,
+    serials: SerialIndex,
 }
 
-/// Builder for a [`CertificateRevocationList`].
-pub struct CrlBuilder {
-    issuer: Name,
-    this_update: Time,
-    next_update: Option<Time>,
-    entries: Vec<RevokedCertificate>,
-    /// The number allocated by the issuer.
-    crl_number: CrlNumber,
-}
-
-impl CrlBuilder {
-    /// Starts a new CRL of `issuer`: the subject of the CA's certificate, as
-    /// [`Certificate::subject`](super::Certificate::subject) gives it. It is
-    /// [`Error::Malformed`] if that is empty (RFC 5280 §5.1.2.3) or has nothing
-    /// but white space in its attributes, or if `next_update` is before
-    /// `this_update`.
-    ///
-    /// RFC 5280 §5.2.3 requires conforming CRL issuers to include a
-    /// `cRLNumber` extension, and the chain validator refuses a CRL without
-    /// one. Allocate the next number from the issuer's persistent sequence
-    /// before construction. Signing and preparation refuse numbers wider
-    /// than 159 bits. The issuer coordinates allocation across processes.
-    ///
-    /// §5.1.2.5 requires a `nextUpdate` as well: by then there is a newer
-    /// list, and after it this one counts for nothing any more.
-    pub fn new(
-        issuer: &dyn ToName,
-        crl_number: CrlNumber,
-        this_update: Time,
-        next_update: Time,
-    ) -> Result<Self, Error> {
-        let issuer = issuer.to_field(NameField::Issuer)?;
-        if issuer.is_empty() {
-            return Err(NameField::Issuer.breaks(NameRule::Empty));
-        }
-        issuer.check_for_signing(NameField::Issuer)?;
-        check_window(&this_update, Some(&next_update))?;
-        Ok(CrlBuilder {
-            issuer,
-            this_update,
-            next_update: Some(next_update),
-            entries: Vec::new(),
-            crl_number,
-        })
-    }
-
-    /// Leaves `nextUpdate` out, as no CA may.
-    #[cfg(test)]
-    pub(crate) fn undated(mut self) -> Self {
-        self.next_update = None;
-        self
-    }
-
-    /// Lists an existing serial, even one too wide to issue here.
-    /// Signing and preparation reject [`CrlReason::RemoveFromCRL`]
-    /// because the builder produces complete CRLs.
-    pub fn revoke(
-        &mut self,
-        serial: SerialNumber,
-        revocation_date: Time,
-        reason: Option<CrlReason>,
-    ) -> &mut Self {
-        self.entries.push(RevokedCertificate {
-            serial,
-            revocation_date,
-            reason,
-        });
-        self
-    }
-
-    /// Signs the accumulated CRL with `signer`, producing a
-    /// [`CertificateRevocationList`].
-    pub fn sign(self, signer: &CertSigner<'_>) -> Result<CertificateRevocationList, CrlError> {
-        // system source: `sign_with_rng` takes another
-        self.sign_with_rng(signer, &mut straumr_crypto::rng::OsRng)
-    }
-
-    /// Signs the list with a caller-supplied source for signing and blinding.
-    pub fn sign_with_rng(
-        self,
-        signer: &CertSigner<'_>,
-        rng: &mut (impl straumr_crypto::rng::RngCore + straumr_crypto::rng::CryptoRng),
-    ) -> Result<CertificateRevocationList, CrlError> {
-        let prepared = self.prepare(signer.algorithm())?;
-        prepared.sign_with_rng(signer, rng)
-    }
-
-    /// Begins two-phase signing for a CA key held outside the process
-    /// (TPM/HSM): encodes the `TBSCertList` with the `sig_alg` algorithm
-    /// identifier and returns a [`PreparedCrl`] exposing the exact bytes to
-    /// sign. The caller signs [`PreparedCrl::tbs`] with its external key and
-    /// calls [`PreparedCrl::finish`] with the signature to assemble the CRL.
-    ///
-    /// No key material is required here - `sig_alg` must match the algorithm
-    /// the external signer will use, since it is written into both the inner
-    /// `signature` field and the outer `signatureAlgorithm`.
-    pub fn prepare(self, sig_alg: SignatureAlgId) -> Result<PreparedCrl, Error> {
-        let algid = sig_alg.algorithm_identifier();
-        let tbs = encode_tbs_cert_list(
-            self.issuer.to_der(),
-            &self.this_update,
-            self.next_update.as_ref(),
-            &self.entries,
-            Some(&self.crl_number),
-            &algid,
-        )?;
-        Ok(PreparedCrl {
-            tbs,
-            algorithm: sig_alg,
-        })
-    }
-}
-
-/// A `TBSCertList` awaiting an externally produced signature.
-///
-/// Returned by [`CrlBuilder::prepare`]. Sign [`tbs`](Self::tbs) with the CA's
-/// out-of-process key, then call [`finish`](Self::finish) with the resulting
-/// signature to obtain the complete [`CertificateRevocationList`].
-pub struct PreparedCrl {
-    tbs: Vec<u8>,
-    algorithm: SignatureAlgId,
-}
-
-impl PreparedCrl {
-    /// Signs with the supplied source after checking the prepared algorithm.
-    /// The caller must select the correct key among keys of that algorithm.
-    pub fn sign_with_rng(
-        self,
-        signer: &crate::x509::CertSigner<'_>,
-        rng: &mut (impl straumr_crypto::rng::RngCore + straumr_crypto::rng::CryptoRng),
-    ) -> Result<CertificateRevocationList, CrlError> {
-        let signature = self.algorithm.sign(signer, self.tbs(), rng)?;
-        self.finish(&signature)
-    }
-
-    /// The DER `TBSCertList` bytes the external signer must sign. The signer
-    /// applies the hash/padding of the algorithm passed to
-    /// [`CrlBuilder::prepare`]; these bytes are unhashed.
-    pub fn tbs(&self) -> &[u8] {
-        &self.tbs
-    }
-
-    /// Assembles the final `CertificateList` from the externally produced
-    /// `signature` (the raw `signatureValue` bytes, encoding as documented on
-    /// the [`SignatureAlgId`] variant).
-    /// The assembled DER goes through [`CertificateRevocationList::from_der`],
-    /// which checks structure. It does not verify the signature.
-    pub fn finish(self, signature: &[u8]) -> Result<CertificateRevocationList, CrlError> {
-        let der = encode_sequence(&crate::x509::signed::signed_fields(
-            self.tbs,
-            &self.algorithm.algorithm_identifier(),
-            signature,
-        ));
-        CertificateRevocationList::from_der(der)
-    }
-}
+mod build;
+pub use build::{CrlBuilder, PreparedCrl};
+#[cfg(test)]
+use build::{crl_reason_extension, encode_tbs_cert_list};
 
 /// A list that ends before it begins is never current, so it could neither revoke
 /// anything nor say that something is not revoked.
@@ -393,43 +241,28 @@ fn check_window(this_update: &Time, next_update: Option<&Time>) -> Result<(), Er
     }
 }
 
-/// Encodes a `cRLReason` per-entry extension carrying an ENUMERATED.
-fn crl_reason_extension(reason: CrlReason) -> super::Extension {
-    // ENUMERATED ::= a single-byte body for the reason code.
-    let enumerated = straumr_crypto::der::encode_enumerated(reason as u8);
-    super::Extension {
-        oid: OidBuf::from_static(oid::CRL_REASON_CODE),
-        critical: false,
-        value: enumerated,
-    }
-}
+/// The prefix key in SortedSerial preserves lexicographic order, so searches
+/// compare the original magnitudes without recomputing that key.
+#[derive(PartialEq, Eq)]
+struct SerialIndex(Vec<Range<usize>>);
 
-/// Encodes one row of `revokedCertificates`.
-fn encode_revoked(entry: &RevokedCertificate) -> Result<Vec<u8>, Error> {
-    let serial = encode_integer(entry.serial.magnitude());
-    let rdate = entry
-        .revocation_date
-        .to_der_choice(TimeField::RevocationDate)?;
-    let mut body = Vec::new();
-    body.extend_from_slice(&serial);
-    body.extend_from_slice(&rdate);
-    if let Some(reason) = entry.reason
-        && reason != CrlReason::Unspecified
-    {
-        // `crlEntryExtensions ::= Extensions ::= SEQUENCE OF Extension`.
-        let ext = crl_reason_extension(reason.in_complete_crl()?);
-        body.extend_from_slice(&super::extension::encode_extensions(&[ext]));
+impl SerialIndex {
+    fn len(&self) -> usize {
+        self.0.len()
     }
-    Ok(encode_sequence(&body))
-}
+    fn new(der: &[u8], serials: Vec<SortedSerial<'_>>) -> Result<Self, Error> {
+        Ok(Self(
+            sort_distinct(serials)?
+                .iter()
+                .map(|serial| place(der, serial.magnitude))
+                .collect(),
+        ))
+    }
 
-/// Encodes the non-critical `cRLNumber` top-level extension carrying the
-/// unsigned big-endian `number` as a DER INTEGER.
-fn crl_number_extension(number: &[u8]) -> super::Extension {
-    super::Extension {
-        oid: OidBuf::from_static(oid::CRL_NUMBER),
-        critical: false,
-        value: encode_integer(number),
+    fn contains(&self, der: &[u8], magnitude: &[u8]) -> bool {
+        self.0
+            .binary_search_by(|range| der[range.clone()].cmp(magnitude))
+            .is_ok()
     }
 }
 
@@ -472,48 +305,6 @@ fn sort_distinct(mut serials: Vec<SortedSerial<'_>>) -> Result<Vec<SortedSerial<
         return Err(Error::Malformed(Fault::CrlDuplicateSerial));
     }
     Ok(serials)
-}
-
-/// Encodes a `TBSCertList`, with the inner `signature` algid set to `algid`
-/// (DER bytes - the outer `signatureAlgorithm` must equal this) and, when
-/// `crl_number` is given, a `crlExtensions` block holding the `cRLNumber`.
-fn encode_tbs_cert_list(
-    issuer_der: &[u8],
-    this_update: &Time,
-    next_update: Option<&Time>,
-    entries: &[RevokedCertificate],
-    crl_number: Option<&CrlNumber>,
-    algid: &[u8],
-) -> Result<Vec<u8>, Error> {
-    // A serial listed twice makes a CRL no parser here accepts: refused
-    // before anything is signed.
-    let serials = entries.iter().map(|e| e.serial.magnitude());
-    sort_distinct(serials.map(SortedSerial::new).collect())?;
-    let mut body = Vec::new();
-    // version = v2 (1) - required when extensions or v2 fields are present.
-    body.extend_from_slice(&encode_integer(&[1]));
-    body.extend_from_slice(algid);
-    body.extend_from_slice(issuer_der);
-    body.extend_from_slice(&this_update.to_der_choice(TimeField::ThisUpdate)?);
-    if let Some(n) = next_update {
-        body.extend_from_slice(&n.to_der_choice(TimeField::NextUpdate)?);
-    }
-    if !entries.is_empty() {
-        let mut list = Vec::new();
-        for e in entries {
-            list.extend_from_slice(&encode_revoked(e)?);
-        }
-        body.extend_from_slice(&encode_sequence(&list));
-    }
-    // `crlExtensions [0] EXPLICIT Extensions OPTIONAL`.
-    if let Some(number) = crl_number {
-        if !number.issuable() {
-            return Err(Error::Malformed(Fault::CrlNumberTooWide));
-        }
-        let exts = super::extension::encode_extensions(&[crl_number_extension(number.magnitude())]);
-        body.extend_from_slice(&encode_context(0, &exts));
-    }
-    Ok(encode_sequence(&body))
 }
 
 /// All of a CRL, read in one pass. There is no other reader of one.
@@ -765,7 +556,7 @@ impl CertificateRevocationList {
             serials,
             number,
         } = Frame::read(&der)?;
-        let serials = sort_distinct(serials)?;
+        let serials = SerialIndex::new(&der, serials)?;
         let listed = Listed {
             issuer,
             this_update,
@@ -773,10 +564,7 @@ impl CertificateRevocationList {
             signed: KeptSignature::of(&der, signed),
             number,
             entries: place(&der, entries),
-            serials: serials
-                .iter()
-                .map(|serial| place(&der, serial.magnitude))
-                .collect(),
+            serials,
             der,
         };
         Ok(CertificateRevocationList(Arc::new(listed)))
@@ -904,9 +692,7 @@ impl CertificateRevocationList {
     /// Whether the CRL lists this magnitude: a binary search of the index.
     fn lists(&self, magnitude: &[u8]) -> bool {
         let Listed { der, serials, .. } = &*self.0;
-        serials
-            .binary_search_by(|range| der[range.clone()].cmp(magnitude))
-            .is_ok()
+        serials.contains(der, magnitude)
     }
 
     /// Checks whether the CRL lists this serial number.
