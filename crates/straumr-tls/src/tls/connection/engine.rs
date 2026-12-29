@@ -21,18 +21,29 @@ use super::super::version::ProtocolVersion;
 /// then and nothing else.
 #[derive(Default)]
 pub(super) struct EngineReport<'a> {
-    pub(super) cipher_suite: Option<SupportedCipherSuite>,
-    pub(super) group: Option<super::super::codec::NamedGroup>,
     pub(super) alpn: Option<&'a [u8]>,
     pub(super) peer_certificates: Option<&'a crate::tls::CertChain>,
+    /// By position in `peer_certificates`.
+    pub(super) peer_ocsp_responses: &'a [Option<Vec<u8>>],
+    pub(super) settled: Snapshot,
+}
+impl core::ops::Deref for EngineReport<'_> {
+    type Target = Snapshot;
+    fn deref(&self) -> &Snapshot {
+        &self.settled
+    }
+}
+#[derive(Default, Clone, Copy)]
+pub(super) struct Snapshot {
+    pub(super) handshake: Option<super::HandshakeInfo>,
+    pub(super) cipher_suite: Option<SupportedCipherSuite>,
+    pub(super) group: Option<super::super::codec::NamedGroup>,
     pub(super) peer_signature_scheme: Option<SignatureScheme>,
     pub(super) retry: Option<Retry>,
     pub(super) peer_key_updates: u64,
     pub(super) sent_key_updates: u64,
     /// TLS 1.2 only, and only once the handshake completed.
     pub(super) extended_master_secret: Option<bool>,
-    /// By position in `peer_certificates`.
-    pub(super) peer_ocsp_responses: &'a [Option<Vec<u8>>],
     pub(super) record_size_limit: bool,
 }
 
@@ -161,17 +172,20 @@ where
         let established = self.established();
         let updates = self.records().key_updates();
         EngineReport {
-            cipher_suite: *suite,
-            group: *group,
             alpn: alpn.as_deref(),
             peer_certificates: established.and_then(Established::peer_certificates),
-            peer_signature_scheme: *peer_signature_scheme,
-            retry: *retry,
-            peer_key_updates: updates.received,
-            sent_key_updates: updates.sent,
-            extended_master_secret: established.and_then(Established::extended_master_secret),
             peer_ocsp_responses: established.map_or(&[], Established::peer_ocsp_responses),
-            record_size_limit: self.records().record_size_limit_negotiated(),
+            settled: Snapshot {
+                handshake: self.handshake_info(),
+                cipher_suite: *suite,
+                group: *group,
+                peer_signature_scheme: *peer_signature_scheme,
+                retry: *retry,
+                peer_key_updates: updates.received,
+                sent_key_updates: updates.sent,
+                extended_master_secret: established.and_then(Established::extended_master_secret),
+                record_size_limit: self.records().record_size_limit_negotiated(),
+            },
         }
     }
     fn peer_server_name(&self) -> Option<&str> {

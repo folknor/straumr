@@ -50,14 +50,6 @@ In `refusal.rs`, certificate position, OCSP entry and judgement are interchangea
 
 Within TLS 1.3, `on_server_hello` and `on_hello_retry_request` each decide that the session ID must be empty, test suite membership and resolve a first selection as TLS 1.3. They agree. Move those decisions to the offer's server-selection operation. Keep the different error ordering for version selection, repeated retry, record boundary and a changed pinned suite. The existing `selects_tls13` is already one answer.
 
-## HND-035 - What a connection was observed to do is kept in two shapes
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-`HandshakeInfo` has independently writable version and suite even though `EngineReport::version` derives the former from the latter once chosen. Make it an immutable established result with version derived from suite. Represent a pending retry separately from a chosen suite. `Connection::handshake_info` currently can answer none after the complete flag if any of several optional fields or the group conversion is missing. Convert once when establishing, preserving the partial observations available before completion and after failure.
-
-Separate copyable observations from owned or borrowed variable-size evidence. `Remains::of` currently fills an `EngineReport<'static>` with empty placeholders and `Remains::negotiated` patches the borrowed fields back in. Share one observation structure between live and ended views and own only the evidence allowed to survive. Keep the engine and traffic secrets out of that snapshot.
-
 ## HND-041 - Which extensions are known, where they may be and who reads them is answered apart
 
 *Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*

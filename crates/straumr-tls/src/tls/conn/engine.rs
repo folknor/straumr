@@ -315,7 +315,7 @@ pub(super) enum Phase<S: Side> {
     /// records to hear how it ends, and ours because a record layer without one writes
     /// plaintext. A Certificate that was due then can still be on its way.
     Cancelled(Option<CertificateMessageLimit>),
-    Established(Established),
+    Established(Established, crate::tls::HandshakeInfo),
     /// Over before the handshake was complete. This is also in place while a step runs, so it
     /// is what a step leaves behind that fails or panics. No operation that succeeds leaves it.
     /// The record layer is as it was and can still send the alert, which is all that this can
@@ -357,9 +357,15 @@ impl<S: Side> Engine<S> {
     }
 
     /// What a complete handshake led to, also when the connection has failed since.
+    pub(crate) fn handshake_info(&self) -> Option<crate::tls::HandshakeInfo> {
+        match &self.phase {
+            Phase::Established(_, info) => Some(*info),
+            _ => None,
+        }
+    }
     pub(crate) fn established(&self) -> Option<&Established> {
         match &self.phase {
-            Phase::Established(established) => Some(established),
+            Phase::Established(established, _) => Some(established),
             _ => None,
         }
     }
@@ -577,7 +583,21 @@ impl<S: Side> Engine<S> {
         };
         self.phase = match step(&mut cx, *state)? {
             Progress::Continue(state) => Phase::Handshaking(Box::new(state)),
-            Progress::Complete(established) => Phase::Established(established),
+            Progress::Complete(established) => {
+                let seen = &self.observed;
+                let group = seen
+                    .group
+                    .and_then(crate::tls::NamedGroup::from_wire)
+                    .ok_or(Error::Internal(crate::tls::InternalFault::UnsupportedGroup))?;
+                let suite = seen.suite.ok_or(Error::InappropriateState)?;
+                let info = crate::tls::HandshakeInfo::settled(
+                    suite,
+                    group,
+                    seen.retry.is_some(),
+                    seen.peer_signature_scheme,
+                );
+                Phase::Established(established, info)
+            }
             Progress::HandOff(handoff) => Phase::HandedOff(handoff),
         };
         Ok(())

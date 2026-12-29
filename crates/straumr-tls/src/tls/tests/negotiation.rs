@@ -253,26 +253,25 @@ fn negotiated_parameters_of_a_fresh_handshake() {
         // The client shares X25519MLKEM768 and the server prefers it.
         assert_eq!(c.negotiated_group(), Some(NamedGroup::X25519MlKem768));
         assert!(!c.hello_retry_request_used());
-        assert_eq!(
-            c.handshake_info(),
-            Some(crate::tls::HandshakeInfo {
-                version: ProtocolVersion::TLSv1_3,
-                cipher_suite: c.negotiated_cipher_suite().unwrap(),
-                group: NamedGroup::X25519MlKem768,
-                retried: false,
-                peer_signature_scheme: c.peer_signature_scheme(),
-            })
-        );
+        let info = c.handshake_info().unwrap();
+        assert_eq!(info.version(), ProtocolVersion::TLSv1_3);
+        assert_eq!(info.cipher_suite(), c.negotiated_cipher_suite().unwrap());
+        assert_eq!(info.group(), NamedGroup::X25519MlKem768);
+        assert!(!info.retried());
+        assert_eq!(info.peer_signature_scheme(), c.peer_signature_scheme());
         assert!(!c.record_size_limit_negotiated());
         assert_eq!((c.sent_key_updates(), c.peer_key_updates()), (0, 0));
     }
     assert!(client.peer_ocsp_response(0).is_none());
     // Only the server signed.
     assert_eq!(
-        client.handshake_info().unwrap().peer_signature_scheme,
+        client.handshake_info().unwrap().peer_signature_scheme(),
         Some(SignatureScheme::ECDSA_SECP256R1_SHA256)
     );
-    assert_eq!(server.handshake_info().unwrap().peer_signature_scheme, None);
+    assert_eq!(
+        server.handshake_info().unwrap().peer_signature_scheme(),
+        None
+    );
 }
 
 /// Nothing is reported while the handshake can still fail, though the group is
@@ -337,7 +336,7 @@ fn default_peers_agree_on_the_best_group() {
         drive_pair(&mut client, &mut server);
         for side in [&client, &server] {
             let info = side.handshake_info().unwrap();
-            assert_eq!((info.group, info.retried), (group, false));
+            assert_eq!((info.group(), info.retried()), (group, false));
         }
     }
     let offering = |groups: &[NamedGroup]| {
@@ -399,7 +398,7 @@ fn server_key_exchange_groups_selects_and_retries() {
         drive_pair(&mut client, &mut server);
         for side in [&client, &server] {
             let info = side.handshake_info().unwrap();
-            assert_eq!((info.group, info.retried), (group, retried));
+            assert_eq!((info.group(), info.retried()), (group, retried));
         }
     }
 }

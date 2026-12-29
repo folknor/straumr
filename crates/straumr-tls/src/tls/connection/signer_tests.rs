@@ -233,7 +233,7 @@ fn sealed_output_before_signing_already_names_the_suite() {
     let signature = key().sign::<Sha384>(&request.message).unwrap();
     server.provide_signature(signature.to_der()).unwrap();
     drive_pair(&mut client, &mut server);
-    assert_eq!(server.handshake_info().unwrap().cipher_suite, suite);
+    assert_eq!(server.handshake_info().unwrap().cipher_suite(), suite);
 }
 
 /// `drive` cannot sign, says so, and leaves everything as it is until the caller has.

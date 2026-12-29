@@ -673,11 +673,11 @@ fn survey(
         let info = tls.connection().handshake_info().unwrap();
         let said = format!(
             "{:?} {} {} {} {:#06x}{}",
-            info.version,
-            info.group.name(),
-            if info.retried { "retried" } else { "direct" },
-            info.cipher_suite.name(),
-            info.peer_signature_scheme.unwrap().codepoint(),
+            info.version(),
+            info.group().name(),
+            if info.retried() { "retried" } else { "direct" },
+            info.cipher_suite().name(),
+            info.peer_signature_scheme().unwrap().codepoint(),
             match tls.connection().extended_master_secret() {
                 Some(false) => " without EMS",
                 _ => "",

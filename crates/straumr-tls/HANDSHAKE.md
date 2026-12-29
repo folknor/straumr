@@ -215,7 +215,7 @@ When P-384 is allowed it can also sign certificates with SHA-256 or SHA-512.
 A transition path may mix the two families. The rule applies to the leaf, the
 issuers on the chosen path through the anchor, CRL signatures and OCSP responders.
 An exact pin on a CA-issued leaf relies on no issuer. The signature on each
-handshake is still required. After completion, `handshake_info().unwrap().peer_signature_scheme`
+handshake is still required. After completion, `handshake_info().unwrap().peer_signature_scheme()`
 identifies the signature actually verified, or is `None` for a client without a
 certificate. In transition mode this says nothing about the family of each issuer, so it is
 for a migration and promises less than either family alone.

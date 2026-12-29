@@ -138,7 +138,7 @@ fn a_p384_hybrid_retry_needs_no_more_entropy() {
     .unwrap();
     let out = run(&mut client, &mut Connection::server(&server));
     assert_eq!((out.client, out.server), (Ok(()), Ok(())));
-    assert!(client.handshake_info().unwrap().retried);
+    assert!(client.handshake_info().unwrap().retried());
 }
 
 /// A caller-supplied [`EntropySource`] (here an HMAC-DRBG behind a mutex)

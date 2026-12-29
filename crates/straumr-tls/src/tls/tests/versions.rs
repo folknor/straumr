@@ -99,7 +99,7 @@ fn suites_decide_the_versions_of_both_roles() {
         assert_eq!(sentinel(&flight), marked);
         client.feed(&flight).unwrap();
         drive_pair(&mut client, &mut server);
-        assert_eq!(client.handshake_info().unwrap().version, version);
+        assert_eq!(client.handshake_info().unwrap().version(), version);
     }
     let mut client = Connection::client(&new_client).unwrap();
     let mut server = Connection::server(&old_server);

@@ -1142,8 +1142,8 @@ impl<'a> Conversation<'a> {
         let server = Hello::read(server).unwrap();
         assert!(client.suites.contains(&server.suites[0]), "the suite");
         let info = self.subject.handshake_info().unwrap();
-        assert_eq!(info.cipher_suite.codepoint(), server.suites[0]);
-        assert_eq!(info.retried, self.retried());
+        assert_eq!(info.cipher_suite().codepoint(), server.suites[0]);
+        assert_eq!(info.retried(), self.retried());
 
         let offers13 = client.extension(SUPPORTED_VERSIONS);
         let offers13 = offers13.is_some_and(|list| {
@@ -1152,13 +1152,13 @@ impl<'a> Conversation<'a> {
         });
         let chosen = server.extension(SUPPORTED_VERSIONS);
         if self.talk.is_tls13() {
-            assert_eq!(info.version, ProtocolVersion::TLSv1_3);
+            assert_eq!(info.version(), ProtocolVersion::TLSv1_3);
             assert!(offers13);
             assert_eq!(chosen, Some(&[3, 4][..]));
             assert_eq!(server.session, client.session);
             return;
         }
-        assert_eq!(info.version, ProtocolVersion::TLSv1_2);
+        assert_eq!(info.version(), ProtocolVersion::TLSv1_2);
         assert_eq!(chosen, None);
         assert!(!self.retried());
         let bound = |hello: &Hello<'_>| hello.extension(EXTENDED_MASTER_SECRET).is_some();
@@ -1174,7 +1174,7 @@ impl<'a> Conversation<'a> {
         let info = self.subject.handshake_info().unwrap();
         // Whoever has shown one has signed with this, see `wire::is_signed`.
         let scheme = shown.map(|_| SignatureScheme::ECDSA_SECP256R1_SHA256);
-        assert_eq!(info.peer_signature_scheme, scheme);
+        assert_eq!(info.peer_signature_scheme(), scheme);
 
         const ALPN: u16 = 16;
         const KEY_SHARE: u16 = 51;
@@ -1191,7 +1191,7 @@ impl<'a> Conversation<'a> {
             // Behind the type for a named curve.
             (hello, &last(kind::SERVER_KEY_EXCHANGE)[5..7])
         };
-        assert_eq!(info.group.codepoint().to_be_bytes(), group, "the group");
+        assert_eq!(info.group().codepoint().to_be_bytes(), group, "the group");
         // A list of one name, each with its length.
         let chosen = wire::extension_of(chosen_in, ALPN).map(|list| &list[3..]);
         assert_eq!(self.subject.alpn_selected(), chosen, "the protocol");

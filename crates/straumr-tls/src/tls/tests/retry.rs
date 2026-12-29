@@ -46,10 +46,16 @@ fn no_first_shares_cost_a_retry_and_nothing_else() {
     drive_pair(&mut client, &mut server);
     for side in [&client, &server] {
         let info = side.handshake_info().unwrap();
-        assert_eq!((info.group, info.retried), (NamedGroup::Secp256r1, true));
+        assert_eq!(
+            (info.group(), info.retried()),
+            (NamedGroup::Secp256r1, true)
+        );
         // The numbers are those of the wire.
         let told = info.diagnostic();
-        assert_eq!((told.version.0, told.group.0, told.retried), (0x0304, 23, true));
-        assert_eq!(told.cipher_suite.0, info.cipher_suite.codepoint());
+        assert_eq!(
+            (told.version.0, told.group.0, told.retried),
+            (0x0304, 23, true)
+        );
+        assert_eq!(told.cipher_suite.0, info.cipher_suite().codepoint());
     }
 }

@@ -392,10 +392,10 @@ pub(super) fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
         },
     );
     if let Some(info) = &first.0 {
-        report.put("agreed_version", format!("{:?}", info.version));
-        report.put("agreed_suite", info.cipher_suite.name());
-        report.put("agreed_group", info.group.name());
-        if let Some(scheme) = info.peer_signature_scheme {
+        report.put("agreed_version", format!("{:?}", info.version()));
+        report.put("agreed_suite", info.cipher_suite().name());
+        report.put("agreed_group", info.group().name());
+        if let Some(scheme) = info.peer_signature_scheme() {
             report.put("server_scheme", format!("x{:04x}", scheme.codepoint()));
         }
     }
@@ -410,7 +410,7 @@ pub(super) fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
         }
         client_bytes += exchange.client_bytes;
         server_bytes += exchange.server_bytes;
-        retried += u64::from(settled.0.is_some_and(|info| info.retried));
+        retried += u64::from(settled.0.is_some_and(|info| info.retried()));
     }
     phases.close_window();
     report.put("count", count);

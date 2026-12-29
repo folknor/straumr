@@ -896,10 +896,10 @@ fn private_ends_meet() {
     for (end, peer) in [(&c, &server), (&s, &client)] {
         assert_eq!(end.peer_certificates(), Some(peer.chain()));
         let info = end.handshake_info().unwrap();
-        assert_eq!(info.version, TLSv1_3);
-        assert_eq!((info.group, info.retried), (Secp384r1MlKem1024, false));
+        assert_eq!(info.version(), TLSv1_3);
+        assert_eq!((info.group(), info.retried()), (Secp384r1MlKem1024, false));
         assert_eq!(
-            info.peer_signature_scheme,
+            info.peer_signature_scheme(),
             Some(SignatureScheme::ECDSA_SECP384R1_SHA384)
         );
     }
@@ -941,7 +941,7 @@ fn a_private_end_with_the_public_hybrid_meets_a_public_one() {
         let mut s = Connection::server(&theirs.unwrap());
         let out = run(&mut c, &mut s);
         assert_eq!((out.client, out.server), (Ok(()), Ok(())));
-        assert_eq!(c.handshake_info().unwrap().group, X25519MlKem768);
+        assert_eq!(c.handshake_info().unwrap().group(), X25519MlKem768);
     }
 }
 

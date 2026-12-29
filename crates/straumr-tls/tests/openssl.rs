@@ -519,7 +519,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
         if let Some(expected) = pq {
             let info = tls.connection().handshake_info().unwrap();
             assert_eq!(
-                info.peer_signature_scheme
+                info.peer_signature_scheme()
                     .map(straumr_tls::signature_registry::SignatureScheme::codepoint),
                 (!server || mutual).then_some(expected)
             );

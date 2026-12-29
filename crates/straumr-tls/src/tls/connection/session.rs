@@ -157,8 +157,7 @@ impl Session {
 struct Remains {
     output: Vec<u8>,
     received: Vec<u8>,
-    /// Without what it would borrow, which follows.
-    settled: EngineReport<'static>,
+    settled: super::engine::Snapshot,
     alpn: Option<Vec<u8>>,
     peer_certificates: Option<crate::tls::CertChain>,
     peer_ocsp_responses: Vec<Option<Vec<u8>>>,
@@ -185,35 +184,11 @@ impl Remains {
         // An engine gives out what the peer sent, and tells what it showed, only after the end
         // of the handshake.
         engine.take_received_into(&mut remains.received);
-        let EngineReport {
-            cipher_suite,
-            group,
-            alpn,
-            peer_certificates,
-            peer_signature_scheme,
-            retry,
-            peer_key_updates,
-            sent_key_updates,
-            extended_master_secret,
-            peer_ocsp_responses,
-            record_size_limit,
-        } = engine.negotiated();
-        remains.alpn = alpn.map(<[u8]>::to_vec);
-        remains.peer_certificates = peer_certificates.cloned();
-        remains.peer_ocsp_responses = peer_ocsp_responses.to_vec();
-        remains.settled = EngineReport {
-            cipher_suite,
-            group,
-            alpn: None,
-            peer_certificates: None,
-            peer_signature_scheme,
-            retry,
-            peer_key_updates,
-            sent_key_updates,
-            extended_master_secret,
-            peer_ocsp_responses: &[],
-            record_size_limit,
-        };
+        let seen = engine.negotiated();
+        remains.settled = seen.settled;
+        remains.alpn = seen.alpn.map(<[u8]>::to_vec);
+        remains.peer_certificates = seen.peer_certificates.cloned();
+        remains.peer_ocsp_responses = seen.peer_ocsp_responses.to_vec();
         remains
     }
 }
@@ -251,7 +226,7 @@ impl Observed for Remains {
             alpn: self.alpn.as_deref(),
             peer_certificates: self.peer_certificates.as_ref(),
             peer_ocsp_responses: &self.peer_ocsp_responses,
-            ..self.settled
+            settled: self.settled,
         }
     }
     fn peer_server_name(&self) -> Option<&str> {

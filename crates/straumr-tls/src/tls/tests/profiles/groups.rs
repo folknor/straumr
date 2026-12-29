@@ -39,8 +39,8 @@ fn a_key_exchange_has_a_group_of_the_profile() {
                     assert_eq!((out.client, out.server), (Ok(()), Ok(())), "{what}");
                     for end in [&client, &server] {
                         let info = end.handshake_info().unwrap();
-                        assert_eq!(info.version, version, "{what}");
-                        assert_eq!((info.group, info.retried), (group, retried), "{what}");
+                        assert_eq!(info.version(), version, "{what}");
+                        assert_eq!((info.group(), info.retried()), (group, retried), "{what}");
                     }
                 };
 
@@ -189,7 +189,7 @@ fn a_server_asks_for_the_best_group_of_its_profile() {
             let out = run(&mut client, &mut Connection::server(&server));
             assert_eq!((out.client, out.server), (Ok(()), Ok(())));
             let info = client.handshake_info().unwrap();
-            assert_eq!((info.group, info.retried), (best, true), "{policy:?}");
+            assert_eq!((info.group(), info.retried()), (best, true), "{policy:?}");
         }
     }
 }

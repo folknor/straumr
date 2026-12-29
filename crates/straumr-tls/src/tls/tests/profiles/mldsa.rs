@@ -210,8 +210,8 @@ fn mldsa_manual_signers_receive_the_complete_input_and_must_sign_it() {
         assert_eq!((out.client, out.server), (Ok(()), Ok(())));
         for end in [&client, &server] {
             let info = end.handshake_info().unwrap();
-            assert!(info.retried);
-            assert_eq!(info.peer_signature_scheme, Some(SignatureScheme::MLDSA65));
+            assert!(info.retried());
+            assert_eq!(info.peer_signature_scheme(), Some(SignatureScheme::MLDSA65));
         }
     }
 }

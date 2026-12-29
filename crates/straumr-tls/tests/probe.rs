@@ -153,7 +153,7 @@ fn mldsa87_fragmented_mutual_authentication_after_retry() {
                 assert!(end.record_size_limit_negotiated());
                 let info = end.handshake_info().unwrap();
                 assert_eq!(
-                    (info.retried, info.group, info.peer_signature_scheme),
+                    (info.retried(), info.group(), info.peer_signature_scheme()),
                     (true, group, Some(SignatureScheme::MLDSA87))
                 );
                 assert_eq!(end.peer_certificates().unwrap().as_slice().len(), 3);

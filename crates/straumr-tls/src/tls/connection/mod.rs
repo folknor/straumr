@@ -38,7 +38,7 @@ pub enum AlertOutcome {
 
 mod engine;
 #[cfg(test)]
-mod opening_tests;
+pub(super) mod opening_tests;
 mod select;
 mod session;
 #[cfg(test)]
@@ -143,24 +143,51 @@ impl core::fmt::Debug for SignatureRequest {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub struct HandshakeInfo {
-    pub version: ProtocolVersion,
-    pub cipher_suite: SupportedCipherSuite,
-    /// The group of the key exchange.
-    pub group: NamedGroup,
-    /// Whether there was a TLS 1.3 HelloRetryRequest, which cost a round trip. A
-    /// server sends one to ask for another key share, or to have a cookie echoed.
-    pub retried: bool,
-    /// What the peer signed the handshake with. `None` on a server whose client
-    /// has no certificate.
-    pub peer_signature_scheme: Option<SignatureScheme>,
+    cipher_suite: SupportedCipherSuite,
+    group: NamedGroup,
+    retried: bool,
+    peer_signature_scheme: Option<SignatureScheme>,
 }
-
 impl HandshakeInfo {
+    pub(crate) fn settled(
+        cipher_suite: SupportedCipherSuite,
+        group: NamedGroup,
+        retried: bool,
+        peer_signature_scheme: Option<SignatureScheme>,
+    ) -> Self {
+        Self {
+            cipher_suite,
+            group,
+            retried,
+            peer_signature_scheme,
+        }
+    }
+    /// The protocol version of the agreed suite.
+    pub fn version(self) -> ProtocolVersion {
+        self.cipher_suite.version()
+    }
+    /// The cipher suite negotiated by both peers.
+    pub fn cipher_suite(self) -> SupportedCipherSuite {
+        self.cipher_suite
+    }
+    /// The group of the key exchange.
+    pub fn group(self) -> NamedGroup {
+        self.group
+    }
+    /// Whether a HelloRetryRequest cost a round trip.
+    pub fn retried(self) -> bool {
+        self.retried
+    }
+    /// The peer's handshake signature scheme, absent for an unauthenticated client.
+    pub fn peer_signature_scheme(self) -> Option<SignatureScheme> {
+        self.peer_signature_scheme
+    }
+
     /// This in the numbers of the diagnostics. Nothing here tells of a handshake: whoever runs the
     /// connection does, and says with it which connection that was.
     pub fn diagnostic(&self) -> straumr_diagnostics::TlsHandshake {
         straumr_diagnostics::TlsHandshake {
-            version: straumr_diagnostics::TlsVersionCode(self.version.as_u16()),
+            version: straumr_diagnostics::TlsVersionCode(self.version().as_u16()),
             cipher_suite: straumr_diagnostics::TlsSuiteCode(self.cipher_suite.codepoint()),
             group: straumr_diagnostics::TlsGroupCode(self.group.codepoint()),
             retried: self.retried,
@@ -795,14 +822,7 @@ impl Connection {
     /// What the handshake settled, once it has
     /// [completed](Self::is_handshake_complete).
     pub fn handshake_info(&self) -> Option<HandshakeInfo> {
-        let settled = self.established()?;
-        Some(HandshakeInfo {
-            version: settled.version()?,
-            cipher_suite: settled.cipher_suite?,
-            group: NamedGroup::from_wire(settled.group?)?,
-            retried: settled.retry.is_some(),
-            peer_signature_scheme: settled.peer_signature_scheme,
-        })
+        self.session.seen().negotiated().handshake
     }
 
     /// The IANA `SignatureScheme` code point (RFC 8446 §4.2.3) the peer's
