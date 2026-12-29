@@ -442,10 +442,12 @@ impl Driver {
         let (plan, response) = head_out(conn, candidate, date.as_ref(), &mut out, |failed| {
             self.io.failure(Phase::Response, failed);
         })?;
-        let mut body = if matches!(plan, crate::BodyPlan::Raw(_)) {
-            response.body_bytes().unwrap_or_default()
-        } else {
-            &[]
+        let mut body = match plan {
+            crate::BodyPlan::None => &[][..],
+            crate::BodyPlan::Raw(n) => crate::exchange::raw_body(&response, n)?,
+            crate::BodyPlan::Stream(_) => {
+                return Err(Failed::internal(io::Error::other(BufferedFinalRequired)));
+            }
         };
         // A small one goes out in the same write. More of a large one would
         // save none: the stream is offered all of that at once.

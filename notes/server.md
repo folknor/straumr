@@ -35,12 +35,6 @@ place is said in the hygiene accounts.
 
 # Exchanges and failures
 
-## SRV-023 - A callback can return a body that it cannot send
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-A callback can return a streaming Response although it cannot supply the producer. `Driver::send` only discovers this at send time and substitutes a 500 with BufferedFinalRequired. Use a buffered final type backed by HTTP core's outgoing body model, and exhaustively consume the committed BodyPlan. Keep method-dependent handoff validation at the point the request is known. The callback, web and stub all ask `ServerConn::would_hand_off` already. Their capabilities genuinely differ.
-
 ## SRV-024 - Two durations and two clocks travel as the same type
 
 *Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
@@ -120,14 +114,6 @@ Have preparation consume the source and return a plan with these alternatives.
 Let a consuming start operation yield the running body. A protocol-specific commit associates the body token or HTTP/2 head with that plan. Keep the HTTP/1 engine's own framing checks. Treat the source length, filtered output length and length actually announced as distinct fields of a plan. `reply::filter_body` intentionally advertises unknown length for some filters producing zero, so inferring all three from the header would be wrong. Preserve `Runs::Inline = Infallible` where blocking is impossible. That is already a good example of the desired design.
 
 The cleanup order is part of this API. Keep a guard alive across a pending empty check, tell workers why a reply failed before releasing readers, release an unused reservation before dropping user work, and retain an empty filter through commit. The last two are explicitly exercised in `stage.rs`. The double-start and double-furnish tests should become unrepresentable calls.
-
-## SRV-046 - What must happen before a response goes out is ordered twice
-
-*Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-`drive::request` and `h2/job::Job::work` independently order trouble reporting and `Reply::answers`. `drive::{answer,commit}` and `h2/job::answer` decide whether a handoff is acceptable, whether to furnish, whether to replace a failed response, when to clear the stage and which producer to start. `Unsent::stand_in` already owns the status and decoration of the replacement. HTTP/1 explicitly refuses a stream declaration with no stream. HTTP/2 chooses buffered delivery by exclusion and defaults missing bytes to empty. The normal builders keep these aligned. HTTP/2 computes the Date field before potentially waiting for an empty check, HTTP/1 after it. HTTP/2 starts a reserved nonempty producer before publishing the head, HTTP/1 after writing the head. That difference affects when user code can run and which failures prevent it.
-
-Use the consuming plan above and one common preparation operation. Make the Date sampling point and producer activation point explicit. HTTP/2 can reasonably begin once committed to its mailbox, independent of socket delivery. Preserve protocol-specific framing and trailer eligibility. HTTP/1 requires chunked output, HTTP/2 can have trailers after known nonzero content. The preflight of a declared empty source must remain before commit on both.
 
 ## SRV-047 - The reason for an answer is inferred from other fields
 

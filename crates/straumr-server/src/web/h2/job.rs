@@ -223,7 +223,10 @@ async fn answer(
             .await;
     }
     if !matches!(reply.body, ReplyBody::Stream(_)) {
-        let bytes = reply.response.take_body().unwrap_or_default();
+        let bytes = reply
+            .response
+            .take_body()
+            .ok_or_else(|| disagree(crate::DriverFault::MissingSource))?;
         return buffered(page, head, &bytes, trailers).await;
     }
     // On its worker before the head is out.

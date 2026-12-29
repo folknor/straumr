@@ -246,7 +246,7 @@ impl Reply {
         }
         // The plan alone says whether a body follows (none for HEAD).
         let chunks = match plan {
-            BodyPlan::Raw(_) => vec![response.body_bytes().unwrap_or_default()],
+            BodyPlan::Raw(n) => vec![crate::exchange::raw_body(&response, n)?],
             BodyPlan::Stream(_) => self.chunks.iter().map(Vec::as_slice).collect(),
             BodyPlan::None => return Ok(ControlFlow::Continue(())),
         };

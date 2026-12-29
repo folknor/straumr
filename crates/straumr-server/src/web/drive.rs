@@ -1403,7 +1403,7 @@ async fn answer<W: Wire>(
     let chunked = reply.response.outgoing_body() == crate::OutgoingBody::Chunked;
     let trailers = reply.take_trailers().filter(|_| chunked);
     let rest = match plan {
-        BodyPlan::Raw(_) => with_head(out, reply.response.body_bytes().unwrap_or_default()),
+        BodyPlan::Raw(n) => with_head(out, crate::exchange::raw_body(&reply.response, n)?),
         _ => &[],
     };
     send(w, cfg, out).await?;

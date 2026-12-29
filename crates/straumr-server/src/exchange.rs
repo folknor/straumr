@@ -166,6 +166,23 @@ pub(crate) fn head_out(
     })
 }
 
+/// A committed raw body must be present in full. A discrepancy here
+/// would otherwise leave the peer waiting for bytes on a reusable connection.
+pub(crate) fn raw_body(response: &Response, length: u64) -> Result<&[u8], Failed> {
+    response
+        .body_bytes()
+        .filter(|body| body.len() as u64 == length)
+        .ok_or_else(|| Failed::internal(io::Error::other(crate::blocking::BufferedFinalRequired)))
+}
+
+#[test]
+fn a_raw_body_must_match_its_committed_plan() {
+    let ok = || Response::new(crate::FinalStatus::OK);
+    assert!(raw_body(&ok().chunked(), 0).is_err());
+    assert!(raw_body(&ok().body("abc"), 4).is_err());
+    assert_eq!(raw_body(&ok().body("abc"), 3).unwrap(), b"abc");
+}
+
 /// Sans-IO policy over ServerConn. The application can borrow a head for
 /// synchronous dispatch or own it while streaming through an async handler.
 pub(crate) struct Exchange {
