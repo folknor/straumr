@@ -592,16 +592,15 @@ fn test_blocking_deadline_within_a_write_still_finds_the_close() {
     assert_eq!(ws.get_ref().0.written.len(), 1);
 }
 
-/// A Close queued on the connection itself is bounded from the next call.
+/// A queued Close is bounded from admission even if nobody pumps the stream.
 #[test]
 fn test_blocking_close_through_the_connection_is_bounded() {
     let mut script = Script::reads([]);
     script.then = Some(io::ErrorKind::WouldBlock);
     let (mut ws, clock) = closing(script);
-    ws.connection_mut().close(CloseCode::NORMAL, "").unwrap();
-    // Refused, and a call all the same.
-    assert!(matches!(ws.send_text("late"), Err(Error::Closed)));
+    ws.queue_message(&straumr_ws::Message::Close(None)).unwrap();
     clock.advance(CLOSING * 2);
+    assert!(matches!(ws.send_text("late"), Err(Error::Closed)));
     ws.get_mut().then = None;
     assert!(matches!(
         ws.flush(),

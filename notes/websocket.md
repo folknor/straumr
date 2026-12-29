@@ -227,14 +227,6 @@ The drivers still store their own clock and origin. Share the translation of ela
 
 **Two ways to reconfigure an active timer.** `Connection::with_keepalive` is documented for before use but remains callable on a live value. It changes the delays while retaining silence, progress and Ping history. `set_keepalive` takes a time and restarts those histories. Both preserve a running close deadline. Put initial settings on a builder and leave the timed operation on the live engine. A type boundary can enforce this. Retain the reset and fixed-close tests in `tests/keepalive.rs`.
 
-## WSK-039 - When a close starts its deadline depends on who sent it
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-Writer::close changes phase. tokio::Item::queue explicitly starts the clock for feed and Sink, Driver::handshake does so for finish, Driver::close relies on drain calling watch, blocking::queue relies on the next pump sample, and connection_mut permits a much later first observation. Driver::hold, watch and Connection::start_driver also handle independently encountered closing states. Clock::start_ending already owns the one-shot latch. The decision still scattered is which instant to latch.
-
-An explicit close uses the sample before queueing, a blocking send of Message::Close samples again after queueing, and a raw queued Close may wait until the next driver call. A custom clock or a slow mask refill makes the distinction observable. Have one driver enqueue transition record the chosen sample for all accepted local Closes. Keep observation of a peer Close and initial adoption separate. Use an explicit start-versus-resume operation for blocking::close, the Tokio close future's started flag, idempotent Sink::poll_close and finish. Preserve the rejection of a second explicit close. The reserved-close test in async_driver/timers.rs pins acceptance rather than reservation as the start.
-
 ## WSK-040 - Tokio has a second copy of the logic of an alarm
 
 *Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
@@ -242,18 +234,6 @@ An explicit close uses the sample before queueing, a blocking send of Message::C
 blocking::bound and Core::poll_sleep both convert from the driver origin to Deadline. Tokio additionally implements arming, early wake, lagging sleep and rearming alongside straumr_time::Alarm::poll. Both use Deadline::wake. Alarm accepts a ready final sleep directly, whereas Core checks now and can spend more turn budget if a sleep reports early. Core also keeps an earlier timer for two changing interests. Share the one-sleep observation primitive in straumr-time, leaving the two interests, interrupt checks, budget and wake selection in Tokio. Replacing the loop with a single opaque wait would lose those properties.
 
 # Drivers
-
-## WSK-041 - The engine can be exchanged behind its driver
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**A blocking caller can replace the engine under its driver.** `WebSocket::connection_mut` hands out the entire Connection for queuing fragments. A safe assignment can change the ID, role and limits while `Driver::new`'s search allowance, held outcome, dirty flag, failed write and time origin remain. Direct calls to advance output or poll input can also bypass driver bookkeeping. Offer a borrowing queue interface with fragmentation and close operations. Require consumption of the wrapper to take over the engine. Enforce the boundary by signature and test queued fragments, the first close deadline and output left after a partial write.
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-blocking::WebSocket::connection_mut goes further. It hands out a replaceable Connection while Driver retains search allowance, dirty, delivery, abandonment, close_out and the clock origin. Even ordinary direct polling can consume a Close behind the delivery machine. mem::replace can put a new open connection behind Delivery::Ended or an earlier write failure. Similarly get_mut permits direct stream work while a flush is owed. The useful operations described in the code are queueing, fragments and setting socket options.
-
-Give handshakes a fresh, single-use upgrade result containing connection, negotiated metadata and the unread tail, with an explicit constructor for an external upgrade. Consume that result once to start the clock. For actual driver handoff transfer the entire live state with its time origin. Offer a constrained queueing borrow along the lines of conn/send::Sender, extended for fragments and guarded by Driver::sendable. Keep read-only observations and consuming extraction. Make any raw stream intervention explicit about loss of driver guarantees. This also gives one place to start the close timer for a queued Close.
 
 ## WSK-042 - A connection with a history can be given to a driver with a new clock
 
@@ -303,23 +283,11 @@ Attempts currently mixes three axes.
 
 Error::is_timeout is a test of two I/O kinds. It covers a resumable blocking operation, an opening with no socket left, and a recalled read that says nothing about silence. A terminal stream timeout is instead wrapped by straumr_time::over, and protocol deadlines are typed WsError values. A timed-out send has already accepted the message. Retrying the send can duplicate it. Expose a typed interruption with a continuation such as retry read, flush accepted output, resume teardown, or opening expired. Preserve the original error and distinguish is_recalled and ended_by. Keep protocol deadlines terminal.
 
-## WSK-049 - An aborted driver looks like any stream error
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-Driver::abort fabricates io::Error::other("a poll of the connection panicked"). Shared::reserve on a retired parked core gives a bare Other. A caller on the surviving half cannot reliably distinguish retirement from an arbitrary stream error. Add a driver-aborted outcome, shared by immediate and deferred paths. Preserve the original unwind, a held peer Close and the first real failure. tests/async_driver/panics.rs exercises exactly these ordering constraints.
-
 ## WSK-051 - An I/O error does not say which operation it was
 
 *Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
 
 `Error::Io` and `DialError::Io` cannot distinguish a read, write, flush or shutdown with the same underlying error. Even `Driver::abort` says a poll panicked when `Shared::clock_failed` retired an idle core from a setter. Use typed operation and abort-origin fields, preserving the original io::Error for TLS inspection and source traversal. Assert the operation for identical injected kinds and the setter case. Keep the existing Shown redaction tests.
-
-## WSK-052 - Which work remains at the end is decided in three places
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-Driver::abort, finish and end also each decide whether lingering work remains from read_done, abandoned and expiry. abort uses remembered expired and finished because it cannot consult a possibly panicking clock. Have one teardown state compute remaining obligations from recorded evidence, with time observation as a separate transition. Keep the distinction between blocking finish, which leaves transport ownership to the caller, and shutdown.
 
 ## WSK-053 - Splitting relies on a sequence spread over three types
 
@@ -330,12 +298,6 @@ Driver::abort, finish and end also each decide whether lingering work remains fr
 *Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
 
 **Separate Tokio checkout from the protocol turn.** Access::poll currently checks out the box, registers a waker, consumes a deferred error, runs user code, encodes another task's reservation, handles panic, applies settings, publishes observations, retires timers, releases wakers and delivers diagnostics. Shared::clock_failed repeats part of abort and publication. Core and Parked each hold an Admission, although only a completed refusal should cross reunite and split. Use a checkout object with one publication path for normal return, interruption and unwind. Store only an optional completed refusal on the whole socket. Keep Vacant, Waiting, Encoding and Failed in the shared reservation owner, retaining allocation reuse for a failed encoding. Replace the side plus Option<Message> plus arbitrary closure convention with explicit receive, send and reserve operations. Preserve the Parked then Slots lock order, and run clocks, sleeps, entropy, drops, wakes and reports outside locks. Preserve the distinction between contention, a transport wake during a read, and a keepalive rearm in tokio/wakers.
-
-## WSK-054 - A queued message can hold much more memory than its size
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**One queued item has no capacity bound.** `Shared::reserve` tests encoded length or close reason length and retains the caller's entire Message, including spare allocation, while the core is checked out. The module documents this. It bounds item count and wire size, leaving retained memory dependent on the application's allocation. Refusal also drops the owned message inside reserve while the caller still holds Parked. Use a capacity-bounded representation prepared outside the lock, or account for capacity explicitly and return refused ownership outside the guard. Test large spare capacity with a small payload and a parked receiver. This is caller-provided storage, not a growing queue of peer messages.
 
 ## WSK-055 - The driver has no module for what it still owes
 

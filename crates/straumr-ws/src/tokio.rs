@@ -108,8 +108,8 @@
 //! the same, without another crate.
 //!
 //! If the receiver is polling, `SendHalf::start_send` can buffer one item
-//! until that poll ends. The buffer owns the caller's item, including any
-//! spare capacity. The output limit counts encoded bytes. The engine then
+//! until that poll ends. The buffer retains at most the output budget in data
+//! storage or one bounded control payload. The engine then
 //! tries to queue the item. A Close starts
 //! its deadline at that point, with the rules then in force. A refusal
 //! (including a peer Close that got there first) reaches the next sending
@@ -277,7 +277,7 @@ struct Core<S> {
     /// mean its goodbye by that, and then its flush says so too.
     shut_already: bool,
     /// A poll did. The driver is at its end, and the clock may be what panicked.
-    panicked: bool,
+    panicked: Option<crate::DriverAborted>,
     clock: Arc<dyn Clock>,
     start: Instant,
     timer: Option<Timer>,
@@ -286,9 +286,9 @@ struct Core<S> {
 }
 
 impl<S> Core<S> {
-    fn abort(&mut self) -> Option<Timer> {
-        self.driver.abort();
-        self.panicked = true;
+    fn abort(&mut self, cause: crate::DriverAborted) -> Option<Timer> {
+        self.driver.abort(cause);
+        self.panicked = Some(cause);
         self.wanted = [None; 2];
         self.timer.take()
     }
@@ -321,7 +321,7 @@ impl<S> Core<S> {
     }
 
     fn elapsed(&self) -> Duration {
-        if self.panicked {
+        if self.panicked.is_some() {
             // Nothing depends on the time any more.
             return Duration::ZERO;
         }
@@ -643,15 +643,10 @@ impl Item<'_> {
     }
 
     fn queue(&self, conn: &mut Connection, now: Duration) -> Result<(), WsError> {
-        match self {
+        conn.enqueue_at(now, |conn| match self {
             Self::Message(m) => conn.send(m),
             Self::Prepared(m) => conn.send_prepared(m),
-        }?;
-        if self.is_close() {
-            // feed and Sink::start_send can return without driving a flush.
-            conn.start_ending(now);
-        }
-        Ok(())
+        })
     }
 
     fn is_close(&self) -> bool {
@@ -783,7 +778,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
                 driver: Driver::new(connection, leftover),
                 admission: split::Admission::Vacant,
                 shut_already: false,
-                panicked: false,
+                panicked: None,
                 start: straumr_time::now(clock.as_ref()),
                 clock,
                 timer: None,
@@ -861,7 +856,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
         let now = match catch_unwind(AssertUnwindSafe(|| self.core.elapsed())) {
             Ok(now) => Millis::from_duration(now),
             Err(panic) => {
-                let timer = self.core.abort();
+                let timer = self.core.abort(crate::DriverAborted::KeepaliveClock);
                 self.wakers.fire();
                 discard(timer);
                 // panic: goes on in the caller, whose clock it came from.

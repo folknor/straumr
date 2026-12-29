@@ -414,13 +414,9 @@ fn blocking_send<S: Read + Write>(
         let message = held.get(i).unwrap_or(&load.message);
         match load.sending {
             Sending::Each => ws.send(message).map_err(failed)?,
-            Sending::Queued => ws
-                .connection_mut()
-                .send(message)
-                .map_err(|e| e.to_string())?,
+            Sending::Queued => ws.queue_message(message).map_err(|e| e.to_string())?,
             Sending::Prepared => {
-                ws.connection_mut()
-                    .send_prepared(&load.prepared)
+                ws.queue_prepared(&load.prepared)
                     .map_err(|e| e.to_string())?;
                 ws.flush().map_err(failed)?;
             }

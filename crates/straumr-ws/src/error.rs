@@ -654,6 +654,27 @@ const _: () = {
     if_error::<RequestRefusal>();
 };
 
+/// Why a Tokio driver retired after a panic. This is the inner error of
+/// the I/O error delivered to the surviving half.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverAborted {
+    /// A poll unwound while the driver held the connection.
+    Poll,
+    /// The clock panicked during a keepalive change.
+    KeepaliveClock,
+}
+
+impl fmt::Display for DriverAborted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Poll => "a poll of the connection panicked",
+            Self::KeepaliveClock => "the clock panicked during a keepalive change",
+        })
+    }
+}
+
+impl std::error::Error for DriverAborted {}
+
 /// Why a driver call ([`blocking`](crate::blocking) or `tokio`) failed.
 ///
 /// # Examples
@@ -712,6 +733,15 @@ impl Error {
                 | CallRefusal::AllocationFailed => Self::Protocol(e),
             },
             e => Self::Protocol(e),
+        }
+    }
+
+    /// Whether the driver retired after a panic, and where it happened.
+    #[must_use]
+    pub fn aborted(&self) -> Option<DriverAborted> {
+        match self {
+            Self::Io(e) => e.get_ref()?.downcast_ref::<DriverAborted>().copied(),
+            _ => None,
         }
     }
 

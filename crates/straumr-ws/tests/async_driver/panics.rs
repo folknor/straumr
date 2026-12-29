@@ -61,7 +61,10 @@ fn panic_of<T>(poll: impl FnOnce() -> Poll<T>) -> &'static str {
 #[track_caller]
 fn assert_io<T: std::fmt::Debug>(polled: Poll<Result<T, Error>>) {
     match polled {
-        Poll::Ready(Err(Error::Io(e))) => assert_eq!(e.kind(), io::ErrorKind::Other),
+        Poll::Ready(Err(Error::Io(e))) => {
+            assert_eq!(e.kind(), io::ErrorKind::Other);
+            assert!(e.get_ref().unwrap().is::<straumr_ws::DriverAborted>());
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -367,7 +370,13 @@ fn keepalive_clock_panic_retires_the_socket_and_wakes_the_receiver() {
         };
         assert_eq!(count.0.load(Ordering::SeqCst), 1);
         ws.set_keepalive(Keepalive::new());
-        assert_io(pin!(ws.recv()).poll(&mut cx).map(Option::unwrap));
+        let Poll::Ready(Some(Err(error))) = pin!(ws.recv()).poll(&mut cx) else {
+            panic!("missing abort")
+        };
+        assert_eq!(
+            error.aborted(),
+            Some(straumr_ws::DriverAborted::KeepaliveClock)
+        );
         assert_io(pin!(ws.flush()).poll(&mut cx));
     }
 }

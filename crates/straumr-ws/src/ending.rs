@@ -30,6 +30,21 @@ pub(crate) fn elapsed(start: std::time::Instant, now: std::time::Instant) -> Dur
     }
 }
 
+impl Connection {
+    /// Driver admission samples the start before encoding, including a slow mask refill.
+    pub(crate) fn enqueue_at(
+        &mut self,
+        now: Duration,
+        send: impl FnOnce(&mut Self) -> Result<(), WsError>,
+    ) -> Result<(), WsError> {
+        send(self)?;
+        if self.state() == State::Closing {
+            self.start_ending(now);
+        }
+        Ok(())
+    }
+}
+
 /// Input is still read, for a Close only, until there is none or the search
 /// has cost its allowance. A late caller can find an answer given in time,
 /// and a peer that floods cannot keep the connection.
@@ -258,18 +273,27 @@ impl Driver {
         }
     }
 
-    /// A poll panicked, which leaves the state of the transport unknown. No more
+    /// Whether we still owe the peer a read after the handshake. Abort can
+    /// inspect this without sampling a clock that may itself have failed.
+    fn lingers(&self) -> bool {
+        self.abandoned.is_none() && !self.read_done && !self.expired
+    }
+
+    fn wait_for_peer(&mut self, now: Duration) -> bool {
+        self.lingers() && !self.watch(now)
+    }
+
+    /// A poll or setter panicked, which leaves the state of the transport unknown. No more
     /// I/O is safe, including a shutdown that might flush bytes.
     ///
     /// A failed write and an outcome that is held stay what they are. So nothing
     /// is dropped here that somebody else made while handling the first panic.
     #[cfg(feature = "tokio")]
-    pub(crate) fn abort(&mut self) {
-        let lingers = self.abandoned.is_none() && !self.read_done && !self.expired;
-        let teardown = !self.finished && (lingers || self.can_shut_down());
+    pub(crate) fn abort(&mut self, cause: crate::DriverAborted) {
+        let teardown = !self.finished && (self.lingers() || self.can_shut_down());
         self.conn.give_up(GiveUp::Transport);
         // budget: fixed: one error
-        let error = Arc::new(io::Error::other("a poll of the connection panicked"));
+        let error = Arc::new(io::Error::other(cause));
         if self.write_failure().is_none() {
             self.abandoned = Some(Abandoned::Write(Arc::clone(&error)));
         }
@@ -583,7 +607,7 @@ impl Driver {
         reason: &str,
     ) -> Step<()> {
         if self.sendable(now).is_ok()
-            && let Err(e) = self.conn.close(code, reason)
+            && let Err(e) = self.conn.enqueue_at(now, |conn| conn.close(code, reason))
         {
             return Ok(Err(Error::refused(e)));
         }
@@ -925,10 +949,12 @@ impl Driver {
     fn handshake(&mut self, now: Duration, turn: &mut Attempts) -> Step<()> {
         turn.finishing = true;
         if self.sendable(now).is_ok() {
-            if let Err(e) = self.conn.close(CloseCode::NORMAL, "") {
+            if let Err(e) = self
+                .conn
+                .enqueue_at(now, |conn| conn.close(CloseCode::NORMAL, ""))
+            {
                 return Ok(Err(Error::refused(e)));
             }
-            self.conn.start_ending(now);
         }
         // A blocking read could wait forever for the answer to a Close
         // still waiting to leave. This also holds when finish is retried
@@ -980,7 +1006,7 @@ impl Driver {
         if let Err(e) = self.handshake(now, turn)? {
             return Ok(Err(e));
         }
-        if !turn.blocking && !self.read_done && self.abandoned.is_none() && !self.watch(now) {
+        if !turn.blocking && self.wait_for_peer(now) {
             return Err(match turn.read {
                 // More can be there already, and nothing else would wake this call for it.
                 None | Some(ReadFeedback::Bytes(_)) => Request::Read {
@@ -1016,7 +1042,7 @@ impl Driver {
             }
         }
         // After a failed write nothing is on its way that a reset could still cost.
-        if !self.read_done && self.abandoned.is_none() && !self.watch(now) {
+        if self.wait_for_peer(now) {
             if let Some(ReadFeedback::Timeout(e)) = turn.read.take() {
                 return Ok(Err(e.into()));
             }

@@ -638,7 +638,7 @@ fn abort_fails_a_finish_only_while_it_has_work() {
         let now = if late { LATE } else { NOW };
         let t = &mut Attempts::default();
         assert!(matches!(d.drain(now, t), Ok(Ok(()))));
-        d.abort();
+        d.abort(crate::DriverAborted::Poll);
         let told = d.finish(NOW, t).unwrap();
         if late {
             told.unwrap();

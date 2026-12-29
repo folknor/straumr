@@ -35,7 +35,7 @@
 //!
 //! A read returning `WouldBlock` or `TimedOut` releases unused connection
 //! buffers. The client retains its masking batch across these reads. Call
-//! [`crate::Connection::release_memory`] through `connection_mut` to free it too.
+//! [`WebSocket::release_memory`] to free it too.
 //!
 //! ## Timeouts
 //!
@@ -717,12 +717,59 @@ impl<S: Read + Write> WebSocket<S> {
         Ok(message)
     }
 
+    fn enqueue(
+        &mut self,
+        send: impl FnOnce(&mut Connection) -> Result<(), WsError>,
+    ) -> Result<(), Error> {
+        let now = self.elapsed();
+        self.driver.sendable(now)?;
+        self.driver
+            .conn
+            .enqueue_at(now, send)
+            .map_err(Error::refused)
+    }
+
+    /// Queue a message without flushing. A Close starts its timer immediately.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send`] at admission, before transport I/O.
+    pub fn queue_message(&mut self, message: &Message) -> Result<(), Error> {
+        self.enqueue(|conn| conn.send(message))
+    }
+
+    /// Queue a prepared broadcast for the next flush.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::send_prepared`], or the driver has stopped sending.
+    pub fn queue_prepared(&mut self, message: &crate::PreparedMessage) -> Result<(), Error> {
+        self.enqueue(|conn| conn.send_prepared(message))
+    }
+
+    /// Queue a text fragment for the next flush.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::send_text_fragment`], or the driver has stopped sending.
+    pub fn queue_text_fragment(&mut self, text: &str, fin: bool) -> Result<(), Error> {
+        self.enqueue(|conn| conn.send_text_fragment(text, fin))
+    }
+
+    /// Queue a binary fragment for the next flush.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::send_binary_fragment`], or the driver has stopped sending.
+    pub fn queue_binary_fragment(&mut self, data: &[u8], fin: bool) -> Result<(), Error> {
+        self.enqueue(|conn| conn.send_binary_fragment(data, fin))
+    }
+
     fn queue(
         &mut self,
         send: impl FnOnce(&mut Connection) -> Result<(), WsError>,
     ) -> Result<(), Error> {
-        self.driver.sendable(self.elapsed())?;
-        send(&mut self.driver.conn).map_err(Error::refused)?;
+        self.enqueue(send)?;
         self.pump(&mut Attempts::blocking(), Driver::drain)
     }
 
@@ -1026,23 +1073,9 @@ impl<S> WebSocket<S> {
         &self.driver.conn
     }
 
-    /// The connection, mutably, for example to send a fragmented message, or
-    /// to queue one without writing it: what it queues leaves with the next
-    /// call, such as [`flush`](Self::flush). After a Close queued here the
-    /// close timeout runs from that call.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::io::Cursor;
-    /// use straumr_ws::{Connection, blocking::WebSocket};
-    ///
-    /// let mut ws = WebSocket::from_upgraded(Cursor::new(Vec::new()), &[], Connection::server());
-    /// ws.connection_mut().send_text_fragment("a", false)?;
-    /// # Ok::<(), straumr_ws::WsError>(())
-    /// ```
-    pub fn connection_mut(&mut self) -> &mut Connection {
-        &mut self.driver.conn
+    /// Free idle connection buffers without changing the driver state.
+    pub fn release_memory(&mut self) {
+        self.driver.conn.release_memory();
     }
 
     /// The stream.
@@ -1055,7 +1088,8 @@ impl<S> WebSocket<S> {
         &self.stream
     }
 
-    /// The stream, mutably (to set timeouts).
+    /// The stream, mutably (to set timeouts). Direct reads, writes or seeks
+    /// bypass framing and invalidate the driver's delivery and flush guarantees.
     ///
     /// # Examples
     ///

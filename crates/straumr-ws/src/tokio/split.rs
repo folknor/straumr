@@ -17,7 +17,7 @@ struct Parked<S> {
     core: Option<Box<Core<S>>>,
     stats: Stats,
     state: State,
-    panicked: bool,
+    panicked: Option<crate::DriverAborted>,
     admission: Admission,
 }
 
@@ -92,17 +92,17 @@ impl<S> Shared<S> {
 
     fn clock_failed(&self) {
         let mut parked = self.parked.lock();
-        if parked.panicked {
+        if parked.panicked.is_some() {
             return;
         }
-        parked.panicked = true;
+        parked.panicked = Some(crate::DriverAborted::KeepaliveClock);
         let Some(mut core) = parked.core.take() else {
             // The poll owner publishes the abort and wakes both waiters.
             self.wakers.interrupt();
             return;
         };
         drop(parked);
-        let timer = core.abort();
+        let timer = core.abort(crate::DriverAborted::KeepaliveClock);
         let mut parked = self.parked.lock();
         parked.stats = core.driver.conn.stats();
         parked.state = core.driver.conn.state();
@@ -114,7 +114,7 @@ impl<S> Shared<S> {
     }
 
     fn set_keepalive(&self, rules: Keepalive) {
-        if self.parked.lock().panicked {
+        if self.parked.lock().panicked.is_some() {
             return;
         }
         // panic: publish the failure before the setter unwinds.
@@ -127,7 +127,7 @@ impl<S> Shared<S> {
             }
         };
         let mut parked = self.parked.lock();
-        if parked.panicked {
+        if parked.panicked.is_some() {
             return;
         }
         let Some(core) = &mut parked.core else {
@@ -140,31 +140,29 @@ impl<S> Shared<S> {
         wake_all(waiting.into_iter().flatten());
     }
 
-    fn reserve(&self, parked: &mut Parked<S>, message: Message) -> Result<(), Error> {
-        if parked.panicked {
-            return Err(io::Error::from(io::ErrorKind::Other).into());
+    fn check_reservation(&self, parked: &Parked<S>, message: &Message) -> Result<(), Error> {
+        if let Some(cause) = parked.panicked {
+            return Err(io::Error::other(cause).into());
         }
         if !matches!(parked.admission, Admission::Vacant) {
             return Err(Error::Protocol(WsError::OutputFull));
         }
         // Close has its own headroom. Bound the reason even before the
         // engine can validate the code and the state of the connection.
-        match &message {
+        match message {
             Message::Close(Some(frame)) if frame.reason.len() > crate::frame::MAX_CLOSE_REASON => {
                 return Err(Error::refused(WsError::Refused(
                     crate::CallRefusal::ReasonTooLong,
                 )));
             }
             Message::Close(_) => {}
-            _ if Item::Message(&message).size(self.role, &self.limits) as u64
+            _ if Item::Message(message).size(self.role, &self.limits) as u64
                 > self.limits.max_output() =>
             {
                 return Err(Error::Protocol(WsError::OutputFull));
             }
             _ => {}
         }
-        // budget: fixed: one reservation, moving the caller's message
-        parked.admission = Admission::Deferred(Box::new(Deferred::Waiting(message)));
         Ok(())
     }
 }
@@ -255,7 +253,28 @@ impl<S> Access<'_, S> {
         self.poll(Side::Send, cx, None, |core, turn, _| run(core, turn))?
     }
 
-    pub(super) fn start_send(self, item: Message) -> Result<(), Error> {
+    pub(super) fn start_send(self, mut item: Message) -> Result<(), Error> {
+        // A split send may be parked. Release excess capacity before taking a lock,
+        // even if the receiver takes the core between here and checkout.
+        if let Self::Split(shared) = &self {
+            let limit = shared.limits.max_output();
+            match &mut item {
+                Message::Text(text) if text.capacity() as u64 > limit => {
+                    *text = core::mem::take(text).into_boxed_str().into_string();
+                }
+                Message::Binary(bytes) if bytes.capacity() as u64 > limit => {
+                    *bytes = core::mem::take(bytes).into_boxed_slice().into_vec();
+                }
+                Message::Close(Some(frame))
+                    if frame.reason.capacity() > crate::frame::MAX_CLOSE_REASON =>
+                {
+                    frame.reason = core::mem::take(&mut frame.reason)
+                        .into_boxed_str()
+                        .into_string();
+                }
+                _ => {}
+            }
+        }
         let mut cx = Context::from_waker(Waker::noop());
         match self.poll(Side::Send, &mut cx, Some(item), |core, turn, item| {
             Poll::Ready(core.enqueue(&item.expect("start_send has one item"), turn))
@@ -295,7 +314,13 @@ impl<S> Access<'_, S> {
                 // boxed connection moved into the local Option.
                 let Some(boxed) = parked.core.take() else {
                     if let Some(message) = start {
-                        shared.reserve(&mut parked, message)?;
+                        if let Err(error) = shared.check_reservation(&parked, &message) {
+                            drop(parked);
+                            return Err(error);
+                        }
+                        // budget: fixed: one reservation, moving the bounded message
+                        parked.admission =
+                            Admission::Deferred(Box::new(Deferred::Waiting(message)));
                     } else {
                         let old = wakers.contend(side, mine);
                         drop(parked);
@@ -373,11 +398,11 @@ impl<S> Access<'_, S> {
             turn.again = true;
             turn.tell_other = true;
             // Stop setters and new reservations while the core is out.
-            if let Some(place) = &mut parked {
-                place.panicked = true;
-            }
+            let cause = parked.as_mut().map_or(crate::DriverAborted::Poll, |place| {
+                *place.panicked.get_or_insert(crate::DriverAborted::Poll)
+            });
             drop(parked);
-            timer = core.abort();
+            timer = core.abort(cause);
             parked = shared.map(|s| s.parked.lock());
             if let Some(place) = &mut parked
                 && matches!(place.admission, Admission::Encoding)
@@ -429,6 +454,32 @@ mod tests {
     use super::*;
     use futures_util::SinkExt;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn parked_send_does_not_retain_spare_capacity() {
+        let (stream, _peer) = ::tokio::io::duplex(64);
+        let conn = Connection::server().with_limits(Limits::new().with_max_output(16));
+        let (recv, mut send) = WebSocket::from_upgraded(stream, &[], conn).split();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut bytes = Vec::with_capacity(1 << 20);
+        bytes.push(7);
+        assert!(
+            recv.access()
+                .receive(&mut cx, |_, _| {
+                    send.start_send_unpin(Message::Binary(bytes)).unwrap();
+                    let parked = recv.0.parked.lock();
+                    let Admission::Deferred(item) = &parked.admission else {
+                        panic!("no reservation")
+                    };
+                    let Deferred::Waiting(Message::Binary(bytes)) = &**item else {
+                        panic!("wrong item")
+                    };
+                    assert_eq!(bytes.capacity(), 1);
+                    Poll::Ready(())
+                })
+                .is_ready()
+        );
+    }
 
     #[tokio::test]
     async fn deferred_refusal_survives_a_new_checkout_and_resplit() {
