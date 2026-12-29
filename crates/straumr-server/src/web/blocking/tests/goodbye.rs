@@ -207,7 +207,7 @@ fn the_close_timeout_ends_a_goodbye_of_a_session_without_room() {
                 config.transport.clocks.monotonic = Some(clock.handle());
                 let admission = crate::Admission::default();
                 let link = Socket::open(&slot, admission, clock.time(), &config);
-                let link = link.map_err(|failed| failed.error).unwrap();
+                let link = link.map_err(Failed::into_error).unwrap();
                 Stream {
                     read_slice: link.io.read_slice(),
                     link,

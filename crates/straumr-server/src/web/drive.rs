@@ -820,7 +820,7 @@ impl Upload {
         let done = w.handle(owes, work).await;
         self.state.stop_waiting(Waiting::Driver);
         // Whoever still has the body is told as well.
-        done.map_err(|failed| self.state.lose_wire(Phase::Handler, failed.error))
+        done.map_err(|failed| self.state.lose_wire(Phase::Handler, failed.into_error()))
     }
     /// Send the interim response. False if nobody wants the body any more.
     async fn interim(
@@ -1001,7 +1001,7 @@ impl Upload {
                                     return Err(self.astray(e.at(Phase::Body)));
                                 }
                                 if !crate::exchange::phase_timeout(&e.error) {
-                                    return Err(self.state.lose_wire(Phase::Body, e.error));
+                                    return Err(self.state.lose_wire(Phase::Body, e.into_error()));
                                 }
                                 self.fail(BodyError::Timeout(limit));
                                 return self.attend(w, c, false, task.as_mut()).await;
@@ -1775,7 +1775,8 @@ fn request<W: Wire>(
             let mut work = std::pin::pin!(app.serve(req, w.leave()));
             let settle = Settle::new(&state, &whose, cut);
             let reply = w.handle(|_| Some(0), work.as_mut()).await;
-            let reply = reply.map_err(|failed| state.lose_wire(Phase::Handler, failed.error));
+            let reply =
+                reply.map_err(|failed| state.lose_wire(Phase::Handler, failed.into_error()));
             settle.done(reply.is_ok());
             reply?
         } else {

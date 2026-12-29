@@ -325,7 +325,7 @@ fn an_upload_that_makes_room_for_others_comes_before_a_look() {
                 Poll::Pending => {
                     assert!(signal.take());
                     let look = body.lent.look(&cx, turn);
-                    assert_eq!(look.map_err(|failed| failed.error).unwrap(), None);
+                    assert_eq!(look.map_err(Failed::into_error).unwrap(), None);
                 }
                 Poll::Ready(Ok(n)) => {
                     read += n;
@@ -618,7 +618,7 @@ fn the_application_comes_first_after_a_read_for_its_body() {
     let signal = Arc::<Flag>::default();
     let waker = Waker::from(Arc::clone(&signal));
     let cx = Context::from_waker(&waker);
-    let look = |turn| lent.look(&cx, turn).map_err(|failed| failed.error).unwrap();
+    let look = |turn| lent.look(&cx, turn).map_err(Failed::into_error).unwrap();
     // One that ends during the turn it began in.
     let turn = lent.turn();
     let (fetching, waiting) = Fetching::new(&lent);

@@ -386,7 +386,7 @@ mod tests {
             let mut runs = Reads::default();
             let mut next = || block_on(body.next(&mut runs, &mut [0; BLOCK]));
             for block in blocks {
-                assert_eq!(next().map_err(|failed| failed.error).unwrap(), block);
+                assert_eq!(next().map_err(Failed::into_error).unwrap(), block);
             }
             // The end stays one.
             let after = next().map_err(|failed| failed.error.kind());

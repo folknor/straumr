@@ -940,7 +940,7 @@ impl Whose {
             listener: self.listener,
             phase: failed.phase.unwrap_or(phase),
             cause: failed.cause,
-            error: failed.error,
+            error: failed.into_error(),
         });
     }
     /// An upload that failed and was answered.

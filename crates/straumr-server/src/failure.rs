@@ -635,7 +635,13 @@ where
 }
 impl From<ConnectionError> for io::Error {
     fn from(ended: ConnectionError) -> Self {
-        ended.error
+        io::Error::new(ended.error.kind(), ended)
+    }
+}
+impl ConnectionError {
+    /// Discard the connection phase and classification explicitly.
+    pub fn into_inner(self) -> io::Error {
+        self.error
     }
 }
 
@@ -721,20 +727,66 @@ where
 /// conversion from an [`io::Error`] on purpose: each place that has one says
 /// where it comes from.
 #[cfg_attr(test, derive(Debug))]
-pub(crate) struct Failed {
+pub(crate) struct Failed(Report);
+
+/// The read-only view of a failure. Only an origin can construct a Failed.
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct Report {
     /// If that is not what the connection is doing by the time of the report.
     pub phase: Option<Phase>,
     pub cause: FailureCause,
     pub error: io::Error,
 }
+impl crate::exchange::HeadFailure {
+    pub fn failed(&self) -> Failed {
+        match self {
+            Self::Parse(e) => Failed::new(
+                FailureCause::from(*e),
+                io::Error::new(io::ErrorKind::InvalidData, *e),
+            ),
+            Self::Timeout => Failed::new(FailureCause::Timeout, crate::time::expired()),
+        }
+    }
+}
+
+impl std::ops::Deref for Failed {
+    type Target = Report;
+    fn deref(&self) -> &Report {
+        &self.0
+    }
+}
+
+#[cfg(feature = "web")]
+pub(crate) struct Recorded(Option<Phase>, FailureCause, Kept);
+#[cfg(feature = "web")]
+impl Recorded {
+    pub fn told(&self) -> io::Error {
+        self.2.told()
+    }
+    pub fn restore(self) -> Failed {
+        Failed(Report {
+            phase: self.0,
+            cause: self.1,
+            error: self.2.into_error(),
+        })
+    }
+}
+
 impl Failed {
-    pub fn new(cause: FailureCause, error: io::Error) -> Self {
-        Self {
+    pub fn into_error(self) -> io::Error {
+        self.0.error
+    }
+    #[cfg(feature = "web")]
+    pub fn record(self) -> Recorded {
+        Recorded(self.phase, self.cause, Kept::new(self.0.error))
+    }
+    fn new(cause: FailureCause, error: io::Error) -> Self {
+        Self(Report {
             phase: (cause == FailureCause::Cancelled(Cancelled::ConnectionDeadline))
                 .then_some(Phase::Connection),
             cause,
             error,
-        }
+        })
     }
     /// From an operation on the client's connection.
     pub fn wire(error: io::Error) -> Self {
@@ -768,10 +820,10 @@ impl Failed {
         if self.phase == Some(Phase::Connection) {
             return self;
         }
-        Self {
+        Self(Report {
             phase: Some(phase),
-            ..self
-        }
+            ..self.0
+        })
     }
     /// Pin the phase in which this ended the connection. If its time was up,
     /// that is the phase, whatever it was doing.
@@ -787,12 +839,9 @@ impl Failed {
     /// The same for anybody else.
     #[cfg(feature = "web")]
     pub fn kept(self, tell: impl FnOnce(&Kept)) -> Self {
-        let kept = Kept::new(self.error);
-        tell(&kept);
-        Self {
-            error: kept.into_error(),
-            ..self
-        }
+        let record = self.record();
+        tell(&record.2);
+        record.restore()
     }
     /// Whether this server ended the operation itself, to stop or to give the
     /// place to another peer. What failed before that is no such thing, even
@@ -838,7 +887,7 @@ impl Failed {
         ConnectionError {
             phase: self.phase.unwrap_or(current),
             cause: self.cause,
-            error: self.error,
+            error: self.0.error,
         }
     }
 }

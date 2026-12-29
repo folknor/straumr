@@ -213,7 +213,33 @@ struct Socket<'a, S, O> {
 /// its requests may go on, and the time of the connection may run out over that,
 /// which changes nothing. Also that its end is no failure, for as long as that
 /// holds. An error is for whoever drives a stream of its own.
-type Ending = Option<Result<(), Failed>>;
+enum Ending {
+    Active,
+    Excused,
+    Settled(Result<(), Failed>),
+}
+impl Ending {
+    fn disposition(&mut self, state: h2::Disposition) {
+        if !matches!(self, Self::Settled(_)) {
+            *self = match state {
+                h2::Disposition::Active => Self::Active,
+                h2::Disposition::Excused => Self::Excused,
+            };
+        }
+    }
+    fn settle(&mut self, result: impl FnOnce() -> Result<(), Failed>) {
+        if !matches!(self, Self::Settled(_)) {
+            *self = Self::Settled(result());
+        }
+    }
+    fn result(self) -> Option<Result<(), Failed>> {
+        match self {
+            Self::Active => None,
+            Self::Excused => Some(Ok(())),
+            Self::Settled(result) => Some(result),
+        }
+    }
+}
 /// What came of a wait for input: what the stream has given, or, outside of
 /// that, that a time is up.
 type Input = io::Result<io::Result<usize>>;
@@ -838,16 +864,11 @@ impl<'p, S: AsyncRead + AsyncWrite + Unpin, O: Owner> h2::Link for Line<'p, S, O
             ended,
             ..
         } = &mut self.socket;
-        **ended = Some(owner.hear(whose, **phase, failed));
+        ended.settle(|| owner.hear(whose, **phase, failed));
         Ok(())
     }
-    fn excuse(&mut self, excused: bool) {
-        let ended = &mut *self.socket.ended;
-        if excused {
-            ended.get_or_insert(Ok(()));
-        } else if matches!(ended, Some(Ok(()))) {
-            *ended = None;
-        }
+    fn disposition(&mut self, state: h2::Disposition) {
+        self.socket.ended.disposition(state);
     }
     fn release(self) -> Ashore<'p> {
         let Self { socket, alarm, .. } = self;
@@ -860,7 +881,7 @@ impl<'p, S: AsyncRead + AsyncWrite + Unpin, O: Owner> h2::Link for Line<'p, S, O
             ended,
             ..
         } = socket;
-        ended.get_or_insert(Ok(()));
+        ended.settle(|| Ok(()));
         drop(stream);
         Ashore {
             cfg,
@@ -962,7 +983,7 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
         events: events.weak(),
         ..info.whose()
     };
-    let (mut phase, mut ended) = (Phase::Setup, None);
+    let (mut phase, mut ended) = (Phase::Setup, Ending::Active);
     let stop = info.stop.clone();
     let total = Deadline::after(
         straumr_time::now(clock.as_ref()),
@@ -983,7 +1004,7 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
         let task = std::pin::pin!(connection(stream, app, &cfg, info, host));
         bounded(&clock, total, &ends, |_| false, task).await
     };
-    if let Some(ended) = ended {
+    if let Some(ended) = ended.result() {
         return ended.map(|()| None).map_err(|failed| failed.ended(phase));
     }
     served.or_else(
@@ -1044,7 +1065,7 @@ struct Running {
 }
 impl Drop for Running {
     fn drop(&mut self) {
-        if !self.done && self.ended.is_none() && !self.phase.waits() {
+        if !self.done && matches!(self.ended, Ending::Active) && !self.phase.waits() {
             let cut = Cut::Task(Arc::clone(&self.ends));
             self.whose.failure(self.phase, cut.reason().into());
         }
@@ -1331,7 +1352,7 @@ impl Server {
                 let mut running = Running {
                     whose,
                     phase: Phase::Setup,
-                    ended: None,
+                    ended: Ending::Active,
                     ends: Arc::clone(&ends),
                     done: false,
                 };
@@ -1407,7 +1428,7 @@ impl Server {
                 running.done = true;
                 match result {
                     Ok(Ok(_)) => {}
-                    Ok(Err(Unfinished::Over)) if running.ended.is_some() => {}
+                    Ok(Err(Unfinished::Over)) if !matches!(running.ended, Ending::Active) => {}
                     Ok(Err(unfinished)) => {
                         let called_back = stop.stopping() || place.evicted();
                         if let Some(failed) = unfinished.failure(running.phase, called_back) {

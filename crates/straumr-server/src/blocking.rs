@@ -685,7 +685,7 @@ fn cut_off(failed: Failed, limit: UploadLimit) -> Result<BodyError, Failed> {
     {
         return Err(failed);
     }
-    Ok(BodyError::read(failed.error, limit))
+    Ok(BodyError::read(failed.into_error(), limit))
 }
 
 #[test]

@@ -35,18 +35,6 @@ place is said in the hygiene accounts.
 
 # Exchanges and failures
 
-## SRV-020 - Failures and connection errors are built and read apart from their origin
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`Failed` has independently writable phase, cause and I/O error. Restrict construction to the origin-specific operations. `failure/tests.rs::who_said_it_decides_whose_it_was` demonstrates why downcasting any arbitrary error at the end cannot recover this information. Keep the original payload available alongside the typed category. `ConnectionError` converted into io::Error currently drops both phase and cause. Make discarding context an explicit extraction. Keep the safe rendering rules of `ours!` and the tests for shared and foreign errors.
-
-*Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-`h2::Conn::reset_by_peer` and `../failure::FailureCause::wire` both classify a peer ResetCause as a cancelled peer with ConnectionReset. They agree. Build the typed error once and use the existing classifier through `Failed::wire`. Keep local resets under Http2Error. `h2/job::learned` deals with a different question, whether a handler merely repeated the upload loss. Preserve its identity comparison.
-
-`blocking::waits` is already shared with `runtime::Unfinished::failure` and connection cleanup. Move it onto Phase or the shared lifecycle policy, and match every phase explicitly. A new phase silently becomes active work with the present positive list. Likewise, the distinction between an HTTP/2 result still in progress, a provisionally excused close and a settled result is currently spread across `Conn::{finish,tell,broken,excused}`, `serve`, and Tokio `Line::{report,excuse,release}`. The latter stores both revocable and final success as Some(Ok(())). Make the connection return a named disposition, with the driver deciding only where to deliver it. Preserve a first reported failure across a later close error and an expired outer timer.
-
 ## SRV-023 - A callback can return a body that it cannot send
 
 *Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*

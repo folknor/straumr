@@ -233,7 +233,7 @@ async fn a_reply_that_waits_for_its_end_is_not_over() {
     let measured = b"GET /none HTTP/1.0\r\n\r\n";
     for (input, expected) in [(old, Phase::Response), (measured, Phase::Linger)] {
         let place = Held::alone((1, 0), system());
-        let (mut phase, mut ended) = (Phase::Setup, None);
+        let (mut phase, mut ended) = (Phase::Setup, Ending::Active);
         let host = Host {
             total: Deadline::NEVER,
             place: &place,
@@ -772,7 +772,7 @@ async fn an_interruption_is_no_error_to_http2() {
         inlet: Inlet::default(),
         whose: info.whose(),
         phase: &mut Phase::Head,
-        ended: &mut None,
+        ended: &mut Ending::Active,
     };
     let mut line = Line::new(socket);
     let mut buf = [0; 2];
@@ -810,7 +810,7 @@ async fn h2_eviction_is_visible_before_notification() {
         inlet: Inlet::default(),
         whose: info.whose(),
         phase: &mut Phase::Head,
-        ended: &mut None,
+        ended: &mut Ending::Active,
     };
     let mut line = Line::new(socket);
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -849,7 +849,7 @@ async fn idle_buffers_go_once_a_read_has_to_wait() {
         inlet: Inlet::default(),
         whose: info.whose(),
         phase: &mut Phase::Head,
-        ended: &mut None,
+        ended: &mut Ending::Active,
     };
     for early in [true, false] {
         let shrunk = AtomicBool::new(false);
@@ -1117,4 +1117,19 @@ async fn cancellation_before_first_poll_retains_teardown_identity() {
             ..
         })
     ));
+}
+
+#[test]
+fn only_a_provisional_excuse_can_be_revoked() {
+    let mut end = Ending::Active;
+    end.disposition(h2::Disposition::Excused);
+    end.disposition(h2::Disposition::Active);
+    assert!(matches!(end, Ending::Active));
+    end.settle(|| Err(Cancelled::Forced.into()));
+    end.disposition(h2::Disposition::Excused);
+    end.settle(|| panic!("a later close must not replace a settled failure"));
+    assert_eq!(
+        end.result().unwrap().unwrap_err().cause,
+        crate::FailureCause::Cancelled(Cancelled::Forced)
+    );
 }

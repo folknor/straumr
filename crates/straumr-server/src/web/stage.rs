@@ -221,7 +221,7 @@ fn check(admitted: sync::Admitted, work: Work) -> Reader {
         }),
         Work::Write(producer) => sync::check(admitted, move |alive| {
             let alive = || alive().map_err(Failed::application);
-            reply::run_empty(producer, &alive).map_err(|failed| failed.error)
+            reply::run_empty(producer, &alive).map_err(Failed::into_error)
         }),
     }
 }

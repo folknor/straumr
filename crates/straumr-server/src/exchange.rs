@@ -237,7 +237,8 @@ pub(crate) fn instead(
     out: &mut Vec<u8>,
 ) -> Result<(BodyPlan, Response), Failed> {
     out.clear();
-    let prepared = prepare(conn, &response).map_err(|failed| Failed::internal(failed.error))?;
+    let prepared =
+        prepare(conn, &response).map_err(|failed| Failed::internal(failed.into_error()))?;
     let plan = prepared.commit(date, out);
     Ok((plan, response))
 }
@@ -471,19 +472,6 @@ impl Exchange {
 pub(crate) fn expectation_refusal(head: &RequestHead<'_>, route_unknown: bool) -> Option<Response> {
     (!route_unknown && head.has_unknown_expectation())
         .then(|| Response::new(crate::FinalStatus::EXPECTATION_FAILED))
-}
-
-impl HeadFailure {
-    pub fn failed(&self) -> Failed {
-        use crate::FailureCause;
-        match self {
-            Self::Parse(e) => Failed::new(
-                FailureCause::from(*e),
-                io::Error::new(io::ErrorKind::InvalidData, *e),
-            ),
-            Self::Timeout => Failed::new(FailureCause::Timeout, crate::time::expired()),
-        }
-    }
 }
 
 /// What the application did with the body of one request, shared by the body

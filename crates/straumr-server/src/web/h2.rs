@@ -294,6 +294,19 @@ pub(super) trait Stay {
     /// The server stops. Not asked again after that.
     fn poll_stop(&mut self, cx: &mut Context<'_>) -> Poll<()>;
 }
+/// Whether an outer timer still has a failure to report. This decision
+/// remains revocable until the socket is released or a failure is reported.
+#[derive(Clone, Copy)]
+pub(super) enum Disposition {
+    Active,
+    Excused,
+}
+impl Disposition {
+    fn observed(excused: bool) -> Self {
+        if excused { Self::Excused } else { Self::Active }
+    }
+}
+
 /// The connection as something to poll, while it has its socket.
 pub(super) trait Link: Stay {
     type Wire: Wire;
@@ -321,7 +334,7 @@ pub(super) trait Link: Stay {
     /// From here on it is no failure if somebody else ends the connection, or it is
     /// one again. For a driver whose own timer can do that before the connection
     /// hears of it.
-    fn excuse(&mut self, _excused: bool) {}
+    fn disposition(&mut self, _state: Disposition) {}
     /// Let go of the socket.
     fn release(self) -> Self::Left;
     /// If requests are to run as tasks of their own.
@@ -377,7 +390,7 @@ pub(super) fn serve<L: Link>(
         let failed = result.is_err();
         let mut ended = result.or_else(|failed| link.report(failed));
         if !failed {
-            link.excuse(excused);
+            link.disposition(Disposition::observed(excused));
         }
         if let Some(unread) = close {
             let goodbye = Goodbye {
@@ -1078,7 +1091,7 @@ impl<'a> Conn<'a> {
             Room::Full
         } else if self.busy(link, phase) {
             self.farewell = None;
-            link.excuse(false);
+            link.disposition(Disposition::Active);
             self.served = true;
             return Room::Yes;
         } else {
@@ -1554,7 +1567,7 @@ impl<'a> Conn<'a> {
         end = end.min(until);
         if self.last.is_some() {
             let excused = self.excused(link);
-            link.excuse(excused);
+            link.disposition(Disposition::observed(excused));
             return Turn::Wait(end);
         }
 
@@ -1593,7 +1606,7 @@ impl<'a> Conn<'a> {
             }
         }
         let excused = self.excused(link);
-        link.excuse(excused);
+        link.disposition(Disposition::observed(excused));
         Turn::Wait(end)
     }
     fn reply_pending(&self) -> bool {

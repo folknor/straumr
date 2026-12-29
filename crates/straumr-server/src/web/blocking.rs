@@ -1080,7 +1080,7 @@ impl Wire for Direct<'_> {
         // What a look has found says so already.
         let reply = reply.map_err(|failed| match failed.phase {
             Some(_) => failed,
-            None => state.lose_wire(Phase::Handler, failed.error),
+            None => state.lose_wire(Phase::Handler, failed.into_error()),
         });
         // Only now is it what ends the exchange, and `work` has yet to go, as has a reply that
         // does not count.
@@ -1382,7 +1382,7 @@ impl Upload {
             self.left.map(|left| left.saturating_sub(buffered))
         };
         let found = look(&mut self.link, owes);
-        found.map_err(|failed| self.state.lose_wire(Phase::Handler, failed.error))
+        found.map_err(|failed| self.state.lose_wire(Phase::Handler, failed.into_error()))
     }
     /// Get the parser what is there for it. That does not wait, so it may be
     /// on anybody's thread, and it costs the peer none of its time.

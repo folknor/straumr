@@ -314,7 +314,7 @@ impl Work {
         let fed = self.feed(&mut out);
         std::mem::take(&mut out.outcome)
             .end(fed)
-            .map_err(|failed| failed.error)?;
+            .map_err(Failed::into_error)?;
         out.finish()
     }
 }

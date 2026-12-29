@@ -529,3 +529,17 @@ fn source_silence_survives_sharing_and_differs_from_an_application_timeout() {
     assert!(failed.error.get_ref().unwrap().is::<Silent>());
     assert!(io::Error::from(io::ErrorKind::TimedOut).get_ref().is_none());
 }
+
+#[test]
+fn converting_connection_failure_preserves_the_report() {
+    let error = io::Error::from(Failed::application(foreign()).ended(Phase::Handler));
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    let report = error
+        .get_ref()
+        .unwrap()
+        .downcast_ref::<ConnectionError>()
+        .unwrap();
+    assert_eq!(report.phase, Phase::Handler);
+    assert_eq!(report.cause, FailureCause::Application);
+    assert!(report.error.get_ref().unwrap().is::<Foreign>());
+}
