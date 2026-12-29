@@ -24,6 +24,48 @@ fn an_unreadable_stapled_crl_is_refused() {
         crl[at..at + 10].copy_from_slice(&with);
         crl
     };
+    // Leave both identifiers identical but give a non-RSA algorithm
+    // forbidden NULL parameters. Structure remains inspectable.
+    let mut invalid_algorithm = s.crl(9);
+    for at in (2..=invalid_algorithm.len() - oid.len()).rev() {
+        if invalid_algorithm[at..].starts_with(&oid) {
+            invalid_algorithm[at - 1] = 6;
+            invalid_algorithm[at + 6..at + 8].copy_from_slice(&[5, 0]);
+        }
+    }
+    let missing = instead_of_number([6, 3, 0x55, 0x1d, 0x63, 4, 3, 2, 1, 1]);
+    let invalid = instead_of_number([6, 3, 0x55, 0x1d, 0x14, 4, 3, 2, 1, 0xff]);
+    for (index, der) in [missing, invalid, invalid_algorithm]
+        .into_iter()
+        .enumerate()
+    {
+        use crate::tls::{CrlLimits, CrlRefreshError};
+        let inspected = crate::x509::CertificateRevocationList::from_der(der.clone()).unwrap();
+        let cause = inspected.check_admission().unwrap_err();
+        assert!(matches!(
+            (index, &cause),
+            (0, CrlError::MissingNumber)
+                | (1, CrlError::InvalidNumber(_))
+                | (2, CrlError::InvalidAlgorithm(_))
+        ));
+        let own = Identity::new(vec![s.leaf.clone()], s.key.clone()).unwrap();
+        assert_eq!(
+            ServerIdentity::new(own).stapled_crl(der.clone()).err(),
+            Some(crate::tls::ConfigError::StapledCrl(cause.clone()))
+        );
+        let mut store = store_of(s.crl(9));
+        let limits = CrlLimits {
+            lists: 2,
+            bytes: 4096,
+        };
+        assert_eq!(
+            store.refresh([s.crl(7), der.clone()], limits, |_, _| true),
+            Err(CrlRefreshError::List { index: 1, cause })
+        );
+        assert_eq!(store.len(), 1);
+        let server = s.server(Some(der));
+        assert!(connect(s.client().crls(store), &server).0.is_ok());
+    }
     let scoped = instead_of_number([0x06, 0x03, 0x55, 0x1d, 0x1c, 0x04, 0x03, 0x30, 0x01, 0x00]);
     let critical = instead_of_number([0x06, 0x03, 0x55, 0x1d, 0x63, 0x01, 0x01, 0xff, 0x04, 0x00]);
     let extension = |refusal: &CrlError, last: u8| {

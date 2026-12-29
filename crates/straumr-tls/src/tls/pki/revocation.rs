@@ -506,7 +506,7 @@ pub(super) fn check_revocation(
             work.skipped(id, reason.into());
             continue;
         }
-        if !matches!(crl.crl_number(), Ok(Some(_))) {
+        if crl.required_number().is_err() {
             work.skipped(id, CrlRejection::MissingOrInvalidNumber);
             continue;
         }

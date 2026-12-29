@@ -118,6 +118,12 @@ pub enum CrlError {
     /// The signature's algorithm is not the same inside what is signed and beside it (RFC
     /// 5280 §5.1.1.2).
     AlgorithmMismatch,
+    /// A list admitted for revocation checking must have a number.
+    MissingNumber,
+    /// The encoded number cannot be read.
+    InvalidNumber(Error),
+    /// The signature identifier cannot be decoded for verification.
+    InvalidAlgorithm(Error),
     /// The name of its issuer is empty or cannot be read, so nobody can tell which
     /// certificates it is about.
     Issuer(Error),
@@ -147,6 +153,9 @@ impl core::fmt::Display for CrlError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Invalid(_) => f.write_str("the CRL cannot be read or made"),
+            Self::MissingNumber => f.write_str("the CRL has no number"),
+            Self::InvalidNumber(_) => f.write_str("the CRL number is invalid"),
+            Self::InvalidAlgorithm(_) => f.write_str("the CRL signature algorithm is invalid"),
             Self::AlgorithmMismatch => {
                 f.write_str("the CRL names two different signature algorithms")
             }
@@ -163,7 +172,11 @@ where
 {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::Invalid(e) | Self::Issuer(e) => Some(e),
+            Self::Invalid(e)
+            | Self::Issuer(e)
+            | Self::InvalidNumber(e)
+            | Self::InvalidAlgorithm(e) => Some(e),
+            Self::MissingNumber => None,
             Self::AlgorithmMismatch
             | Self::UnsupportedExtension(_)
             | Self::UnsupportedEntryExtension(_) => None,
@@ -182,9 +195,10 @@ pub struct RevokedCertificate {
     pub reason: Option<CrlReason>,
 }
 
-/// A signed, DER-encoded X.509 v2 CRL. All of it is parsed and checked
-/// once, when the value is made: a CRL with a part that cannot be read, or that
-/// lists a serial twice, never exists. Cloning shares the DER.
+/// A signed DER list with checked structure and unique revoked serials.
+/// Inspection preserves absent or invalid numbers and defers decoding the
+/// signature parameters. Use [Self::check_admission] before configuration.
+/// Cloning shares the DER.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CertificateRevocationList(Arc<Listed>);
 
@@ -715,6 +729,9 @@ impl CertificateRevocationList {
     ///   not, one that makes the list more or less than a complete CRL of its issuer
     ///   ([`CrlError::UnsupportedExtension`] and [`CrlError::UnsupportedEntryExtension`] say
     ///   which). Other extensions that are not critical are ignored.
+    ///
+    /// The list number and signature parameters may still fail
+    /// [Self::check_admission].
     pub fn from_der(der: Vec<u8>) -> Result<Self, CrlError> {
         let Frame {
             signed,
@@ -812,6 +829,21 @@ impl CertificateRevocationList {
     ) -> Result<(), Error> {
         let signature = self.0.signed.within(&self.0.der);
         Ok(signature.verify_with_policy(issuer_key, policy)?)
+    }
+
+    /// Require readable signature parameters and a valid list number.
+    /// This does not authenticate the list or check its dates. An undated
+    /// list can still revoke certificates.
+    pub fn check_admission(&self) -> Result<(), CrlError> {
+        self.signature_algorithm()
+            .map_err(CrlError::InvalidAlgorithm)?;
+        self.required_number().map(|_| ())
+    }
+
+    pub(crate) fn required_number(&self) -> Result<&CrlNumber, CrlError> {
+        self.crl_number()
+            .map_err(CrlError::InvalidNumber)?
+            .ok_or(CrlError::MissingNumber)
     }
 
     /// The unsigned list number, including values wider than this crate issues.

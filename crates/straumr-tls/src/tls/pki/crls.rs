@@ -49,7 +49,7 @@ use crate::x509::{CertificateRevocationList, KeyUsage, KeyUsageBit};
 /// and handshake message limit), if the client asked for one, which is never added to a store.
 /// CRL signature checks share the path
 /// verification budget. Identical DER counts once, including staples.
-/// Use [`Self::retain`] to retire old lists when refreshing coverage.
+/// Use [`Self::refresh`] for checked, bounded replacement or [`Self::retain`] to retire old lists.
 #[derive(Clone, Default)]
 pub struct CrlStore {
     crls: Arc<Vec<StoredCrl>>,
@@ -81,6 +81,10 @@ impl StapledCrl {
     pub(crate) fn from_der(der: &[u8]) -> Result<Self, crate::x509::CrlError> {
         let crl = CertificateRevocationList::from_der(der.to_vec())?;
         Ok(Self(StoredCrl::new(crl)))
+    }
+
+    pub(crate) fn check_admission(&self) -> Result<(), crate::x509::CrlError> {
+        self.0.crl.check_admission()
     }
 
     /// Whether it has a `nextUpdate`, without which it vouches for nothing.
@@ -174,7 +178,83 @@ pub struct PemCrls {
     pub skipped: Vec<(usize, StoreError)>,
 }
 
+/// Submitted DER limits, charged before deduplication.
+#[derive(Clone, Copy, Debug)]
+pub struct CrlLimits {
+    /// Maximum number of lists.
+    pub lists: usize,
+    /// Maximum total DER bytes.
+    pub bytes: usize,
+}
+
+/// Why the old store remains in place. Input indices start at zero.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CrlRefreshError {
+    /// Too many submitted lists.
+    Count { index: usize },
+    /// The cumulative DER allowance was exceeded.
+    Bytes { index: usize },
+    /// This list did not pass static admission.
+    List {
+        index: usize,
+        cause: crate::x509::CrlError,
+    },
+    /// The caller declined the new coverage.
+    Coverage,
+}
+
+impl core::fmt::Display for CrlRefreshError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Count { index } => write!(f, "too many CRLs at index {index}"),
+            Self::Bytes { index } => write!(f, "CRL byte limit exceeded at index {index}"),
+            Self::List { index, .. } => write!(f, "unusable CRL at index {index}"),
+            Self::Coverage => f.write_str("replacement CRL coverage declined"),
+        }
+    }
+}
+
+impl core::error::Error for CrlRefreshError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::List { cause, .. } => Some(cause),
+            _ => None,
+        }
+    }
+}
+
 impl CrlStore {
+    /// Replace all lists only after static admission and explicit review of
+    /// the old and proposed coverage, in that order. An empty proposal
+    /// disables checking if approved. Verification still checks policy,
+    /// dates, issuer authority and signatures.
+    pub fn refresh(
+        &mut self,
+        lists: impl IntoIterator<Item = Vec<u8>>,
+        limits: CrlLimits,
+        approve: impl FnOnce(&Self, &Self) -> bool,
+    ) -> Result<(), CrlRefreshError> {
+        let mut next = Self::new();
+        let mut left = limits.bytes;
+        for (index, der) in lists.into_iter().enumerate() {
+            if index >= limits.lists {
+                return Err(CrlRefreshError::Count { index });
+            }
+            left = left
+                .checked_sub(der.len())
+                .ok_or(CrlRefreshError::Bytes { index })?;
+            let refused = |cause| CrlRefreshError::List { index, cause };
+            let crl = CertificateRevocationList::from_der(der).map_err(refused)?;
+            crl.check_admission().map_err(refused)?;
+            next.add(crl);
+        }
+        if !approve(self, &next) {
+            return Err(CrlRefreshError::Coverage);
+        }
+        *self = next;
+        Ok(())
+    }
+
     /// An empty store.
     pub fn new() -> Self {
         CrlStore::default()
@@ -325,6 +405,40 @@ mod tests {
         store.add_der(crl.to_der().to_vec()).unwrap();
         store.add(crl.clone());
         assert_eq!(store.len(), 1);
+        let old = store.clone();
+        let der = crl.to_der().to_vec();
+        let limits = CrlLimits {
+            lists: 1,
+            bytes: der.len(),
+        };
+        assert_eq!(
+            store.refresh([der.clone(), der.clone()], limits, |_, _| true),
+            Err(CrlRefreshError::Count { index: 1 })
+        );
+        assert_eq!(
+            store.refresh(
+                [der.clone(), der.clone()],
+                CrlLimits { lists: 2, ..limits },
+                |_, _| true
+            ),
+            Err(CrlRefreshError::Bytes { index: 1 })
+        );
+        assert_eq!(
+            store.refresh([], limits, |_, _| false),
+            Err(CrlRefreshError::Coverage)
+        );
+        assert_eq!(store.len(), 1);
+        store
+            .refresh([], limits, |before, after| {
+                before.len() == 1 && after.is_empty()
+            })
+            .unwrap();
+        assert!(store.is_empty());
+        assert_eq!(old.len(), 1);
+        for _ in 0..2 {
+            store.refresh([der.clone()], limits, |_, _| true).unwrap();
+            assert_eq!(store.len(), 1);
+        }
         let mut bundle = CrlStore::new();
         let bad = "-----BEGIN X509 CRL-----\nAAAA\n-----END X509 CRL-----\n";
         let other = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";

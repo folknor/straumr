@@ -357,16 +357,6 @@ Use a shared checked path collector that charges counts and lengths before reser
 
 # Stores and roots
 
-## CERT-065 - A CRL that can never be used is taken without a word
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**CRL admission and usability have separate answers even for facts already known.** `crls.rs` admits a parsed list. `src/x509/crl.rs` retains a fallible number and provides a fallible algorithm accessor. `revocation::check_revocation` only reports an absent or invalid number or unreadable algorithm when a matching issuer is checked. `src/tls/identity.rs::ServerIdentity::stapled_crl` checks size, parsing and next update, so a dated list missing its number can be configured and later skipped. The API documents deferred checks. Give operators a checked configuration path that reports these static facts at load with list ordinal and typed reason. Keep issuer key, policy and time checks at verification. Preserve the existing coverage and revocation semantics, including undated lists that can revoke. Never quietly drop an unusable list on import. Share a classification type between import, the staple builder and verification. Test each static condition through all three, including stores containing a usable companion.
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Delayed CRL number error.** The type comment on CertificateRevocationList promises all of it is checked when made. `read_crl_extensions` deliberately stores a bad number as an inner Result. Construction can succeed and `crl_number()` fail later. Explain the distinction on the type and constructor, and expose a checked admission operation for callers that need a usable numbered list at configuration time. Test malformed, missing and valid numbers through inspection and store admission separately. Preserve the inspection use case. OCSP's noncritical nonce has a similar deferred result, explicitly documented at its reader.
-
 ## CERT-067 - Hashes of certificates, keys and encodings are one type, and a root is admitted by convention
 
 *Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
@@ -400,12 +390,6 @@ Require a grant origin at admission, with one exhaustive projection to imposed c
 *Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
 
 **Indexes have different consistency conventions.** `store.rs` groups anchors and both indexes under one Arc, but `anchors_with_subject` silently drops an invalid index via `filter_map`. `crls.rs` has two independently copy-on-write Arcs, with `push` updating the issuer index before appending the record. `retain` already builds a replacement before swapping. No concurrent writer or observed broken index was found. Group the CRL records and index under one private owner and give both stores one insertion operation each. Check index completeness, membership and order against a linear model after clone, add, duplicate and retain. Do not turn an internal lookup inconsistency into an ordinary unknown issuer without any diagnostic.
-
-## CERT-070 - A CRL store that is refreshed grows without a bound
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**Refresh has no retention policy of its own.** `CrlStore` explicitly has no cap. Same DER is deduplicated, successive versions of a list accumulate until the application calls `retain`. Every lookup considers the configured lists for that issuer. The signature budget does not limit stored bytes or the number of entries considered before a signature is attempted. Root additions, distrust sets and private anchor sets likewise grow with distinct application inputs. These are application-owned collections. A peer's single CRL is a separate borrowed overlay. For refreshers provide a checked snapshot replacement with submitted count and byte limits, explicit coverage review and retention of the previous snapshot on failure. Test repeated refresh, refusal and clone isolation. The library cannot infer safe retirement from age or a supplied CRL number alone.
 
 ## CERT-073 - Counts alone hide a partial load and a rollback
 
