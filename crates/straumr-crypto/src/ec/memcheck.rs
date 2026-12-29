@@ -29,9 +29,10 @@ fn prime_curves() {
                     assert!(hidden(&key.to_bytes()) >= curve.order_len() - 1);
                     let public = key.public_key();
                     assert_eq!(hidden(&public.to_sec1()), 0);
-                    let signature = key.sign_natural(NOT_THE_KEY).unwrap();
+                    let (signature, count, [r, s]) =
+                        released(|| key.sign_natural(NOT_THE_KEY).unwrap());
                     // Whole limbs of r and s, but for the empty top of P-521.
-                    let [r, s] = released();
+                    assert!(count >= 2);
                     assert!(r.min(s) >= curve.order_len(), "{r} {s}");
                     assert_eq!(hidden(&signature.to_bytes()), 0);
                     crate::with_digest!(curve.natural_hash(), D => {

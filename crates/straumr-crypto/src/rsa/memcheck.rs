@@ -62,18 +62,21 @@ fn sign(key: &RsaPrivateKey) {
     let mut rng = rng();
     // The first derives a blinding pair and the later ones update it.
     for _ in 0..3 {
-        let signature = key
-            .sign_pkcs1v15_with_rng::<Sha256, _>(b"message", &mut rng)
-            .unwrap();
-        assert_eq!(released()[1], signature.len());
+        let (signature, count, lengths) = released(|| {
+            key.sign_pkcs1v15_with_rng::<Sha256, _>(b"message", &mut rng)
+                .unwrap()
+        });
+        assert!(count >= 1);
+        assert_eq!(lengths[1], signature.len());
         assert_eq!(hidden(&signature), 0);
         public
             .verify_pkcs1v15::<Sha256>(b"message", &signature)
             .unwrap();
     }
     let pss = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest);
-    let signature = pss.sign(key, b"message", &mut rng).unwrap();
-    assert_eq!(released()[1], signature.len());
+    let (signature, count, lengths) = released(|| pss.sign(key, b"message", &mut rng).unwrap());
+    assert!(count >= 1);
+    assert_eq!(lengths[1], signature.len());
     assert_eq!(hidden(&signature), 0);
     pss.verify(public, b"message", &signature).unwrap();
 }

@@ -52,16 +52,6 @@ Reshape tests by the contract they exercise. In RSA, `tests/fixtures.rs::try_gen
 
 For EC, move backend comparisons from `key/tests.rs` to engine tests, retain RFC answers at the public signing boundary and keep the small synthetic retry case with signing. For ML-DSA and ML-KEM, separate independent vectors and installed-peer interop from packed-format and container tests. Keep the independent oracles independent. Generating expected encodings from the new layout would make round trips easier to pass while removing the evidence that the layout matches an external implementation.
 
-## TST-036 - What was released to the world is remembered without its operation
-
-*Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*
-
-`memcheck.rs::RELEASED` retains two lengths per thread. `ec/memcheck.rs` reads both and `rsa/memcheck.rs` reads the last. Thread locality prevents interference between threads but a read alone cannot establish which call produced the recorded lengths. Compare the before/after measurement in `ct/barrier.rs::count_masks`. Return a scoped observation with a count and the lengths produced during that operation. Test consecutive observations including an empty one. This concerns test evidence only.
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-In `memcheck.rs`, `RELEASED` is a rolling pair of counts. `ec/memcheck.rs` interprets them as r and s and `rsa/memcheck.rs` uses the last as a signature. Earlier events disappear and a count has no identity. Use a scoped test recorder with named release events and an expected sequence for the operation under observation. Retain the negative instrument controls, hidden-neighbour checks and release-build requirement. Separate the Valgrind request backend from the child-process runner. The latter currently depends on compiler closure spelling, a fixed CPU ceiling and the test harness's English success text.
-
 ## TST-037 - A new kind of key can lack tests without a failure
 
 *Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*

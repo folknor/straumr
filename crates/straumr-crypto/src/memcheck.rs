@@ -63,21 +63,38 @@ pub(crate) fn hide<T: ?Sized>(value: &mut T) {
 }
 
 std::thread_local! {
-    static RELEASED: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
+    static RELEASED: Cell<(usize, [usize; 2])> = const { Cell::new((0, [0; 2])) };
 }
 
 /// Takes the marks off again.
 pub(crate) fn reveal<T: ?Sized>(value: &mut T) {
     let secret = hidden_at(core::ptr::from_ref(value).cast(), size_of_val(value));
-    RELEASED.set([RELEASED.get()[1], secret]);
+    let (count, [_, last]) = RELEASED.get();
+    RELEASED.set((count + 1, [last, secret]));
     mark(value, MAKE_MEM_DEFINED);
 }
 
-/// How many bytes of the last two values given to [`reveal`] on this thread were secret
-/// until then, the last one second. This is where a signature shows that it was made
-/// of secrets.
-pub(crate) fn released() -> [usize; 2] {
-    RELEASED.get()
+/// The last two releases made by this call, in order. Earlier releases
+/// include verdicts and retries, whose number depends on the operation.
+pub(crate) fn released<T>(operation: impl FnOnce() -> T) -> (T, usize, [usize; 2]) {
+    let before = RELEASED.get().0;
+    let result = operation();
+    let (after, mut lengths) = RELEASED.get();
+    let count = after - before;
+    lengths[..2usize.saturating_sub(count)].fill(0);
+    (result, count, lengths)
+}
+
+#[test]
+fn releases_belong_to_one_operation() {
+    let mut byte = 1u8;
+    let (_, count, _) = released(|| {
+        reveal(&mut byte);
+        reveal(&mut byte);
+    });
+    assert_eq!(count, 2);
+    assert_eq!(released(|| ()), ((), 0, [0, 0]));
+    assert_eq!(released(|| reveal(&mut byte)).1, 1);
 }
 
 /// How many of `bytes` have a bit that depends on a secret. None do outside Valgrind.
@@ -243,10 +260,10 @@ mod instrument {
                 assert_eq!(hidden(&bytes), 0);
                 hide(&mut bytes);
                 assert!(all_hidden(&bytes));
-                declassify_mut(&mut bytes[100..400]);
+                let (_, count, lengths) = released(|| declassify_mut(&mut bytes[100..400]));
                 assert!(all_hidden(&bytes[..100]) && all_hidden(&bytes[400..]));
                 assert_eq!(hidden(&bytes[100..400]), 0);
-                assert_eq!(released()[1], 300);
+                assert_eq!((count, lengths), (1, [0, 300]));
                 for &byte in &bytes[100..400] {
                     branch(byte.into());
                 }
