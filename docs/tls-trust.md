@@ -201,6 +201,11 @@ left in. `logs_keys()` on `ClientConfig` and `ServerConfig` says whether there i
 every `build()` with one reports `TlsKeyLogEnabled` to `straumr-diagnostics`, with the side
 (`TlsRole`) that the configuration is for.
 
+Choose `KeyLogMode::CreateNew` or `KeyLogMode::Append` for an existing file and pass
+a byte allowance to `file_keylog`. Each attempt reserves a whole line, even if writing fails.
+When the next line cannot fit, logging stops. Check `WriterKeyLog::status` for dropped lines
+and errors. The application controls rotation and retention.
+
 `file_keylog` makes one that writes to a file whose permissions are for the effective user
 alone. On Unix it sets the mode of a file that is there already, and refuses one of another
 user. On Windows such a file has to have permissions like that before. Neither takes the file away

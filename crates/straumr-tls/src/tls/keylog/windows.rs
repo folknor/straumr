@@ -5,6 +5,7 @@
 //! tightened here, so no file goes from open to private while somebody has a handle on it.
 #![allow(unsafe_code)]
 
+use super::{KeyLogMode, KeyLogRefusal};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::{
@@ -34,11 +35,11 @@ use windows_sys::{
             TOKEN_USER, TokenUser,
         },
         Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ALL_ACCESS, FILE_APPEND_DATA,
+            BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_APPEND_DATA,
             FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
             FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
-            GetVolumeInformationByHandleW, OPEN_ALWAYS, READ_CONTROL, SYNCHRONIZE,
+            GetVolumeInformationByHandleW, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE,
         },
         System::SystemServices::{
             ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, FILE_PERSISTENT_ACLS,
@@ -50,15 +51,15 @@ use windows_sys::{
 
 /// Creates the file, or opens it to append if it is there, and checks the open handle in
 /// either case.
-pub(super) fn open_private(path: &Path) -> io::Result<File> {
+pub(super) fn open_private(path: &Path, mode: KeyLogMode) -> io::Result<File> {
     let path = verbatim(path)?;
     let user = User::effective()?;
-    let file = open_or_create(&path, &user)?;
+    let file = open_or_create(&path, &user, mode)?;
     check(&file, &user)?;
     Ok(file)
 }
 
-fn refuse<T>(why: &'static str) -> io::Result<T> {
+fn refuse<T>(why: KeyLogRefusal) -> io::Result<T> {
     Err(io::Error::other(why))
 }
 
@@ -85,11 +86,11 @@ fn verbatim(path: &Path) -> io::Result<Vec<u16>> {
         .file_name()
         .is_none_or(|name| name.encode_wide().any(|unit| unit == COLON))
     {
-        return refuse("keylog path does not name a plain file; refusing to write secrets to it");
+        return refuse(KeyLogRefusal::Stream);
     }
     let units: Vec<u16> = path.as_os_str().encode_wide().collect();
     if units.contains(&0) {
-        return refuse("keylog path holds a NUL");
+        return refuse(KeyLogRefusal::Nul);
     }
     let prefix = match path.components().next() {
         Some(Component::Prefix(prefix)) => Some(prefix.kind()),
@@ -102,7 +103,7 @@ fn verbatim(path: &Path) -> io::Result<Vec<u16>> {
         Some(Prefix::UNC(..)) => (r"\\?\UNC\", &units[2..]),
         // Whatever else is verbatim can lead to any object of the system.
         Some(Prefix::DeviceNS(_) | Prefix::Verbatim(_)) | None => {
-            return refuse("keylog path names a device; refusing to write secrets to it");
+            return refuse(KeyLogRefusal::Device);
         }
     };
     let mut whole: Vec<u16> = start.encode_utf16().collect();
@@ -122,7 +123,9 @@ impl User {
     fn effective() -> io::Result<Self> {
         // What `GetCurrentThreadEffectiveToken` of processthreadsapi.h gives, which is an inline
         // function there. It is no handle to close.
-        let token: HANDLE = ptr::without_provenance_mut((-6_isize).cast_unsigned());
+        const CURRENT_THREAD_EFFECTIVE_TOKEN: isize = -6;
+        let token: HANDLE =
+            ptr::without_provenance_mut(CURRENT_THREAD_EFFECTIVE_TOKEN.cast_unsigned());
         let mut user = Self(Box::new([0; _]));
         let mut used = 0;
         let size = u32::try_from(size_of_val(&*user.0)).map_err(io::Error::other)?;
@@ -156,7 +159,7 @@ const ACL_SIZE: usize =
     size_of::<ACL>() + size_of::<ACCESS_ALLOWED_ACE>() + SECURITY_MAX_SID_SIZE as usize;
 
 /// The descriptor is only for a file that is created. One that is there keeps its own.
-fn open_or_create(path: &[u16], user: &User) -> io::Result<File> {
+fn open_or_create(path: &[u16], user: &User, mode: KeyLogMode) -> io::Result<File> {
     let mut acl = [0_u32; ACL_SIZE.div_ceil(size_of::<u32>())];
     let acl_size = u32::try_from(size_of_val(&acl)).map_err(io::Error::other)?;
     let acl = acl.as_mut_ptr().cast::<ACL>();
@@ -201,7 +204,10 @@ fn open_or_create(path: &[u16], user: &User) -> io::Result<File> {
             // As the standard library opens files, for whoever reads the log as it grows.
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             &raw const attributes,
-            OPEN_ALWAYS,
+            match mode {
+                KeyLogMode::Append => OPEN_EXISTING,
+                KeyLogMode::CreateNew => CREATE_NEW,
+            },
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
             ptr::null_mut(),
         )
@@ -218,17 +224,24 @@ fn open_or_create(path: &[u16], user: &User) -> io::Result<File> {
 fn check(file: &File, user: &User) -> io::Result<()> {
     let handle = file.as_raw_handle();
     // SAFETY: the handle is open.
-    if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
-        return refuse("keylog path is not a regular file; refusing to write secrets to it");
+    let kind = unsafe { GetFileType(handle) };
+    if kind == windows_sys::Win32::Storage::FileSystem::FILE_TYPE_UNKNOWN {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(0) {
+            return Err(error);
+        }
+    }
+    if kind != FILE_TYPE_DISK {
+        return refuse(KeyLogRefusal::FileKind);
     }
     let mut about = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the handle is open and `about` is writable.
     done(unsafe { GetFileInformationByHandle(handle, &raw mut about) })?;
     if about.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        return refuse("keylog path is not a regular file; refusing to write secrets to it");
+        return refuse(KeyLogRefusal::FileKind);
     }
     if about.nNumberOfLinks != 1 {
-        return refuse("keylog file has more than one hard link; refusing to write secrets to it");
+        return refuse(KeyLogRefusal::LinkCount);
     }
     // A file system can show a descriptor that it does not go by.
     let mut volume = 0;
@@ -247,21 +260,14 @@ fn check(file: &File, user: &User) -> io::Result<()> {
         )
     })?;
     if volume & FILE_PERSISTENT_ACLS == 0 {
-        return refuse(
-            "keylog file is on a volume without permissions; refusing to write secrets to it",
-        );
+        return refuse(KeyLogRefusal::PermissionsUnsupported);
     }
     let descriptor = Descriptor::of(file)?;
     if !user.is(descriptor.owner) {
-        return refuse(
-            "keylog file already exists and is owned by another user; refusing to write secrets to it",
-        );
+        return refuse(KeyLogRefusal::Owner);
     }
     if !descriptor.grants_only(user)? {
-        return refuse(
-            "keylog file already exists and others may have access to it; \
-             refusing to write secrets to it (delete it, or name a new one)",
-        );
+        return refuse(KeyLogRefusal::AccessList);
     }
     Ok(())
 }
@@ -375,7 +381,16 @@ mod tests {
     }
 
     fn log(path: &Path) {
-        let sink = file_keylog(path).unwrap();
+        let sink = file_keylog(
+            path,
+            if path.exists() {
+                KeyLogMode::Append
+            } else {
+                KeyLogMode::CreateNew
+            },
+            4096,
+        )
+        .unwrap();
         sink.log(crate::tls::KeyLogRecord {
             random: &[1; 32],
             value: crate::tls::keylog::Logged::Master(&[2; 48]),
@@ -435,7 +450,7 @@ mod tests {
 
         let ordinary = dir.join("ordinary.txt");
         fs::write(&ordinary, b"before").unwrap();
-        assert!(file_keylog(&ordinary).is_err());
+        assert!(file_keylog(&ordinary, KeyLogMode::Append, 4096).is_err());
         assert_eq!(fs::read(&ordinary).unwrap(), b"before");
         assert!(!private(&ordinary));
 
@@ -448,24 +463,25 @@ mod tests {
             .output()
             .unwrap();
         assert!(given.status.success(), "{given:?}");
-        assert!(file_keylog(&path).is_err());
+        assert!(file_keylog(&path, KeyLogMode::Append, 4096).is_err());
 
         let linked = dir.join("linked.log");
         log(&linked);
         fs::hard_link(&linked, dir.join("second-name.log")).unwrap();
-        assert!(file_keylog(&linked).is_err());
+        assert!(file_keylog(&linked, KeyLogMode::Append, 4096).is_err());
 
-        assert!(file_keylog(dir).is_err());
-        assert!(file_keylog(Path::new(r"\\.\NUL")).is_err());
+        assert!(file_keylog(dir, KeyLogMode::Append, 4096).is_err());
+        assert!(file_keylog(Path::new(r"\\.\NUL"), KeyLogMode::Append, 4096).is_err());
         let stream = format!("{}:stream", dir.join("keys2.log").display());
-        assert!(file_keylog(Path::new(&stream)).is_err());
+        assert!(file_keylog(Path::new(&stream), KeyLogMode::CreateNew, 4096).is_err());
         assert!(!dir.join("keys2.log").exists());
     }
 
     #[test]
     fn file_keylog_does_not_follow_a_link() {
         /// ERROR_PRIVILEGE_NOT_HELD: who may make links is a setting of the system.
-        const NOT_ALLOWED: i32 = 1314;
+        const NOT_ALLOWED: i32 =
+            windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD.cast_signed();
         let scratch = open_directory();
         let target = scratch.path().join("keys.log");
         log(&target);
@@ -478,9 +494,9 @@ mod tests {
             }
             made => made.unwrap(),
         }
-        assert!(file_keylog(&link).is_err());
+        assert!(file_keylog(&link, KeyLogMode::Append, 4096).is_err());
         // Without the look at the path that comes first.
-        assert!(open_private(&link).is_err());
+        assert!(open_private(&link, KeyLogMode::Append).is_err());
         assert_eq!(fs::read(&target).unwrap(), before);
     }
 

@@ -1136,8 +1136,9 @@ Some events say what no error does:
   refusal, and after that for the first that is a minute or more after the last event. `refused` counts
   all since then, this one included, and `since` says how long ago that was. The refusals after the last
   event of a bad time are only counted in the next one, which can be days later.
-- `TlsKeyLogFailed` gives the first write or flush error kind for a key log writer.
-  A successful line enables reporting again.
+- `TlsKeyLogFailed` identifies a writer by an opaque number and gives both write and flush
+  error kinds or reports budget exhaustion. A change in errors or a successful line enables
+  reporting again.
 - `TlsKeyLogEnabled`: a configuration was built that [logs its keys](tls-trust.md#key-logs).
 - `SftpKeyExchangeWarned`, at `Warn`: `ssh` has warned that the connection has no post-quantum key exchange, so
   that what is recorded of it now may be read one day. It comes at most once for a session, for its first key

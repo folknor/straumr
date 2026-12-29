@@ -55,7 +55,7 @@ pub use fault::{
 pub use groups::{NamedGroup, PrivateExchange};
 pub use identity::{Identity, ServerIdentity, SigningKey};
 pub use keylog::{KeyLog, KeyLogRecord};
-pub use keylog::{WriterKeyLog, file_keylog};
+pub use keylog::{KeyLogMode, KeyLogRefusal, KeyLogStatus, WriterKeyLog, file_keylog};
 pub use peek::{ClientHelloInfo, ClientHelloPeeker, peek_client_hello};
 pub use pki::{
     CertChain, CertificatePolicy, CertificateReason, CrlStore, IssuerPolicy, NameForm, OcspRefusal,

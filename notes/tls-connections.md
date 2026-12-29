@@ -454,28 +454,6 @@ Give a handshake one signer schedule with an injectable monotonic clock, default
 
 # Key logs
 
-## HND-085 - A key log has no limit, no state to ask for and loses its failures
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`file_keylog` appends and flushes indefinitely. The caller chooses the path, but the convenience sink has no byte allowance, rollover, stop signal or error accessor. With no diagnostics listener a full volume silently loses records. `TlsKeyLogFailed` carries only the I/O kind. A simultaneous write and flush failure reports only the write, and a different error during the same failure streak is suppressed. The rearm test inspects a private flag without asserting emitted events. Make storage policy explicit, support a bounded stop with counters and an opaque sink identifier, and expose status independently of logging. Test the event sequence for flush-only failure, repeated failure, recovery and exhaustion. Keep labels, secrets, paths and foreign error text out of the event. Retention time and ownership of rotated files belong to the application.
-
-## HND-087 - A refused key log file is an error of plain text
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-Both platform files build free-form `io::Error::other` messages for the same refusal classes. Windows tests `nNumberOfLinks != 1` but says more than one even for zero. Windows `GetFileType` collapses every non-disk result into a regular-file refusal. The preliminary symlink metadata error is ignored on both platforms in favor of the final open. Keep that probe advisory, preserve OS errors when available and expose a common operation and refusal enum with one renderer. Test zero, one and multiple links and failed metadata probes with injected results.
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-`file_keylog`, the Unix helpers and Windows `verbatim`, `check` and `Descriptor::grants_only` reduce most policy refusals to `io::Error::other` with prose. Supply a typed path-free refusal for symbolic link, wrong file kind, changed entry, wrong owner, link count, mode, unsupported permissions and unacceptable ACL, with Windows path-specific cases. Keep OS call failures distinct. The operator can then decide whether naming a fresh file helps. Unix deliberately tightens an existing file and Windows refuses a permissive existing ACL. Keep those policies separate. The pre-open symlink message and handle checks, and the Unix ownership checks before and after chmod, are deliberate rechecks.
-
-## HND-088 - A refused key log file can leave a new file or changed permissions
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-Unix opens or creates and changes an existing file's permissions before the final mode check. Windows opens or creates before checking volume capabilities and the descriptor. A failed result can therefore leave a new empty file or changed mode. Neither backend owns the parent directory. State these effects in the API and distinguish create-new from append-existing. Test failures after creation and after permission changes. Avoid deleting an existing caller file on failure. For examples use an explicitly supplied application-owned private directory instead of the relative `keys.log` in module rustdoc. I found no automatic production write into build output or tool caches.
-
 ## HND-089 - Windows codes of the key log are plain numbers, and a test can pass without its subject
 
 *Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*

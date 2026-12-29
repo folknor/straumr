@@ -32,10 +32,10 @@
 //!
 //! ```no_run
 //! use std::path::Path;
-//! use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust, file_keylog};
+//! use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust, KeyLogMode, file_keylog};
 //!
 //! fn logged(trust: Trust, private_dir: &Path) -> Result<ClientConfig, Box<dyn std::error::Error>> {
-//!     let sink = file_keylog(&private_dir.join("keys.log"))?;
+//!     let sink = file_keylog(&private_dir.join("keys.log"), KeyLogMode::CreateNew, 1 << 20)?;
 //!     Ok(ClientConfig::builder(ClientPolicy::public(), trust).key_log(sink).build()?)
 //! }
 //! ```
@@ -136,15 +136,27 @@ impl dyn KeyLog {
 /// `std::io::Write`. The writer is held behind a `Mutex` so the sink is
 /// `Send + Sync`, and locked as it writes, so the writer must not log through this again. Writes
 /// and flushes are best effort. Failures produce
-/// one `TlsKeyLogFailed` diagnostic per writer until a full line succeeds.
+/// a `TlsKeyLogFailed` diagnostic when the combination of errors changes.
 pub struct WriterKeyLog<W: std::io::Write + Send> {
     // unranked: it is held for the writer, which is code of others.
     writer: straumr_base::Lock<Output<W>>,
 }
 
+/// Snapshot of one writer, with no destination or secret material.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyLogStatus {
+    pub sink: usize,
+    pub remaining: Option<u64>,
+    pub stopped: bool,
+    pub written: u64,
+    pub dropped: u64,
+    pub write_error: Option<std::io::ErrorKind>,
+    pub flush_error: Option<std::io::ErrorKind>,
+}
+
 pub(crate) struct Output<W> {
     sink: W,
-    failing: bool,
+    status: KeyLogStatus,
     partial: bool,
 }
 
@@ -185,11 +197,32 @@ impl<W: std::io::Write + Send> WriterKeyLog<W> {
     /// Wraps `w` in a `Mutex` and returns a [`KeyLog`] that writes one line
     /// per call.
     pub fn new(w: W) -> Self {
+        Self::with_allowance(w, None)
+    }
+
+    /// Reserve whole lines before writing. A failed attempt consumes its
+    /// reservation. Stop permanently when the next line would exceed the limit.
+    pub fn bounded(w: W, allowance: u64) -> Self {
+        Self::with_allowance(w, Some(allowance))
+    }
+
+    /// Snapshot of the most recent attempt and cumulative line counts.
+    pub fn status(&self) -> KeyLogStatus {
+        self.writer.lock().status
+    }
+
+    fn with_allowance(w: W, remaining: Option<u64>) -> Self {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
         Self {
             // unranked: as above.
             writer: straumr_base::Lock::new(Output {
                 sink: w,
-                failing: false,
+                status: KeyLogStatus {
+                    sink: NEXT.fetch_add(1, Ordering::Relaxed),
+                    remaining,
+                    ..KeyLogStatus::default()
+                },
                 partial: false,
             }),
         }
@@ -209,22 +242,97 @@ impl<W: std::io::Write + Send> KeyLog for WriterKeyLog<W> {
         use straumr_diagnostics::{Event, report};
         // Key logging stays best effort. Report only local I/O kinds after
         // releasing the writer lock, without the line, label or destination.
-        let (results, failure) = {
-            let mut writer = self.writer.lock();
-            let results = (writer.write_line(line.as_bytes()), writer.sink.flush());
-            let result = results.0.as_ref().and(results.1.as_ref());
-            let failure = result.err().map(std::io::Error::kind);
-            // The mutex orders updates. Report outside it so observers can reenter.
-            let was_failing = core::mem::replace(&mut writer.failing, failure.is_some());
-            (results, failure.filter(|_| !was_failing))
+        let mut writer = self.writer.lock();
+        let mut status = writer.status;
+        let previous = (status.write_error, status.flush_error, status.stopped);
+        if status.stopped {
+            writer.status.dropped = status.dropped.saturating_add(1);
+            return;
+        }
+        let required = line.len() as u64 + u64::from(writer.partial);
+        let results = if status.remaining.is_some_and(|left| left < required) {
+            status.stopped = true;
+            status.write_error = None;
+            status.flush_error = None;
+            None
+        } else {
+            if let Some(left) = &mut status.remaining {
+                *left -= required;
+            }
+            // Charge before entering caller code, even if the writer panics.
+            writer.status = status;
+            let write = writer.write_line(line.as_bytes());
+            let flush = writer.sink.flush();
+            status.write_error = write.as_ref().err().map(std::io::Error::kind);
+            status.flush_error = flush.as_ref().err().map(std::io::Error::kind);
+            Some((write, flush))
         };
-        // Errors of the writer's own, which can do anything as they go, such as to log here.
+        let current = (status.write_error, status.flush_error, status.stopped);
+        let failed = current != (None, None, false);
+        if failed {
+            status.dropped = status.dropped.saturating_add(1);
+        } else {
+            status.written = status.written.saturating_add(1);
+        }
+        writer.status = status;
+        drop(writer);
+        // Foreign error destructors and observers can reenter the writer.
         drop(results);
-        if let Some(kind) = failure {
-            report!(Event::TlsKeyLogFailed { kind });
+        if failed && current != previous {
+            report!(Event::TlsKeyLogFailed {
+                sink: status.sink,
+                write: status.write_error,
+                flush: status.flush_error,
+                exhausted: status.stopped
+            });
         }
     }
 }
+
+/// How the destination is opened. Both modes check the open handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyLogMode {
+    /// Fail if the destination already exists.
+    CreateNew,
+    /// Require an existing file.
+    Append,
+}
+
+/// Path-free policy failure carried by [`std::io::Error::get_ref`].
+/// Failures of system calls retain their native error codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyLogRefusal {
+    SymbolicLink,
+    FileKind,
+    ChangedEntry,
+    Owner,
+    LinkCount,
+    Mode,
+    PermissionsUnsupported,
+    AccessList,
+    Stream,
+    Device,
+    Nul,
+}
+
+impl core::fmt::Display for KeyLogRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::SymbolicLink => "key log path is a symbolic link",
+            Self::FileKind => "key log requires a regular file",
+            Self::ChangedEntry => "key log path no longer names the opened file directly",
+            Self::Owner => "key log belongs to another user",
+            Self::LinkCount => "key log requires exactly one hard link",
+            Self::Mode => "key log did not take owner-only read and write permissions",
+            Self::PermissionsUnsupported => "key log volume lacks persistent permissions",
+            Self::AccessList => "key log access is not limited to its owner",
+            Self::Stream => "key log path does not name a plain file",
+            Self::Device => "key log path names a device",
+            Self::Nul => "key log path contains a NUL",
+        })
+    }
+}
+impl std::error::Error for KeyLogRefusal {}
 
 /// Creates the file `path`, or appends to it, as a [`WriterKeyLog`] ready to register as the
 /// `key_log` of a configuration. Whoever reads the file can read the traffic, so its
@@ -250,23 +358,26 @@ impl<W: std::io::Write + Send> KeyLog for WriterKeyLog<W> {
 /// Nothing here takes a file away from somebody who had it open before.
 ///
 /// For a file of your own making, on any system, there is [`WriterKeyLog::new`], which checks
-/// nothing.
-pub fn file_keylog(path: &std::path::Path) -> std::io::Result<Arc<WriterKeyLog<std::fs::File>>> {
+/// nothing. The allowance bounds new bytes reserved by this sink, including failed attempts.
+/// Existing bytes are excluded. Rotation and retention belong to the caller.
+pub fn file_keylog(
+    path: &std::path::Path,
+    mode: KeyLogMode,
+    allowance: u64,
+) -> std::io::Result<Arc<WriterKeyLog<std::fs::File>>> {
     // Give a clearer error before the system refuses the link that was opened.
     #[cfg(any(unix, windows))]
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(std::io::Error::other(
-            "keylog path is a symbolic link; refusing to write secrets through it",
-        ));
+        return Err(std::io::Error::other(KeyLogRefusal::SymbolicLink));
     }
-    open_private(path).map(|file| Arc::new(WriterKeyLog::new(file)))
+    open_private(path, mode).map(|file| Arc::new(WriterKeyLog::bounded(file, allowance)))
 }
 
 #[cfg(windows)]
 use windows::open_private;
 
 #[cfg(not(any(unix, windows)))]
-fn open_private(_: &std::path::Path) -> std::io::Result<std::fs::File> {
+fn open_private(_: &std::path::Path, _: KeyLogMode) -> std::io::Result<std::fs::File> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "nothing here can keep a keylog file private on this system; \
@@ -278,7 +389,7 @@ fn open_private(_: &std::path::Path) -> std::io::Result<std::fs::File> {
 const PRIVATE_MODE: u32 = 0o600;
 
 #[cfg(unix)]
-fn open_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+fn open_private(path: &std::path::Path, mode: KeyLogMode) -> std::io::Result<std::fs::File> {
     use rustix::fs::OFlags;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
@@ -286,16 +397,14 @@ fn open_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let uid = rustix::process::geteuid().as_raw();
     let f = std::fs::OpenOptions::new()
         .append(true)
-        .create(true)
+        .create_new(mode == KeyLogMode::CreateNew)
         .mode(PRIVATE_MODE)
         // A FIFO with no reader would block before the handle check.
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed())
         .open(path)?;
     let meta = f.metadata()?;
     if !meta.file_type().is_file() {
-        return Err(std::io::Error::other(
-            "keylog path is not a regular file; refusing to write secrets to it",
-        ));
+        return Err(std::io::Error::other(KeyLogRefusal::FileKind));
     }
     same_entry(path, &meta)?;
     // Refuse a foreign or multiply linked file before changing its mode.
@@ -313,9 +422,7 @@ fn check_private(file: &std::fs::File, uid: u32) -> std::io::Result<()> {
     let meta = file.metadata()?;
     check_owner(meta.uid(), uid, meta.nlink())?;
     if meta.mode() & 0o7777 != PRIVATE_MODE {
-        return Err(std::io::Error::other(alloc::format!(
-            "keylog file did not take mode {PRIVATE_MODE:04o}. Refusing to write secrets to it",
-        )));
+        return Err(std::io::Error::other(KeyLogRefusal::Mode));
     }
     Ok(())
 }
@@ -329,10 +436,7 @@ fn same_entry(path: &std::path::Path, opened: &std::fs::Metadata) -> std::io::Re
     let named = std::fs::symlink_metadata(path)?;
     if named.file_type().is_symlink() || named.dev() != opened.dev() || named.ino() != opened.ino()
     {
-        return Err(std::io::Error::other(
-            "keylog path does not name the file that was opened (a symbolic link?); \
-             refusing to write secrets through it",
-        ));
+        return Err(std::io::Error::other(KeyLogRefusal::ChangedEntry));
     }
     Ok(())
 }
@@ -345,14 +449,10 @@ fn same_entry(path: &std::path::Path, opened: &std::fs::Metadata) -> std::io::Re
 #[cfg(unix)]
 fn check_owner(file_uid: u32, process_uid: u32, nlink: u64) -> std::io::Result<()> {
     if file_uid != process_uid {
-        return Err(std::io::Error::other(
-            "keylog file is owned by another user; refusing to write secrets to it",
-        ));
+        return Err(std::io::Error::other(KeyLogRefusal::Owner));
     }
     if nlink != 1 {
-        return Err(std::io::Error::other(
-            "keylog file does not have exactly one hard link; refusing to write secrets to it",
-        ));
+        return Err(std::io::Error::other(KeyLogRefusal::LinkCount));
     }
     Ok(())
 }
@@ -452,14 +552,49 @@ mod tests {
         }
 
         let sink = WriterKeyLog::new(Sink(true));
-        for failed in [true, true, false, true] {
-            sink.writer_lock_for_test().sink.0 = failed;
-            sink.log(crate::tls::KeyLogRecord {
-                random: &[0; 32],
-                value: crate::tls::keylog::Logged::Master(&[0; 48]),
-            });
-            assert_eq!(sink.writer_lock_for_test().failing, failed);
-        }
+        let id = sink.status().sink;
+        let limited = WriterKeyLog::bounded(Vec::<u8>::new(), 177);
+        let ((), events) = straumr_test_support::observed(|| {
+            let log = |target: &dyn KeyLog| {
+                target.log(KeyLogRecord {
+                    random: &[0; 32],
+                    value: Logged::Master(&[0; 48]),
+                })
+            };
+            for failed in [true, true, false, true] {
+                sink.writer_lock_for_test().sink.0 = failed;
+                log(&sink);
+                assert_eq!(sink.status().write_error.is_some(), failed);
+                assert_eq!(sink.status().flush_error.is_some(), failed);
+            }
+            for _ in 0..3 {
+                log(&limited);
+            }
+        });
+        assert_eq!(limited.status().written, 1);
+        assert_eq!(limited.status().dropped, 2);
+        assert!(limited.status().stopped);
+        assert_eq!(sink.status().dropped, 3);
+        let error = Some(std::io::ErrorKind::Other);
+        let failed = straumr_diagnostics::Event::TlsKeyLogFailed {
+            sink: id,
+            write: error,
+            flush: error,
+            exhausted: false,
+        };
+        assert_eq!(
+            events,
+            [
+                failed,
+                failed,
+                straumr_diagnostics::Event::TlsKeyLogFailed {
+                    sink: limited.status().sink,
+                    write: None,
+                    flush: None,
+                    exhausted: true
+                }
+            ]
+        );
     }
 
     #[test]
@@ -491,7 +626,7 @@ mod tests {
                 random: &[1; 32],
                 value: crate::tls::keylog::Logged::Master(&[2; 48]),
             });
-            assert!(sink.writer_lock_for_test().failing);
+            assert!(sink.status().write_error.is_some());
         }
         sink.writer_lock_for_test().sink.remaining = usize::MAX;
         sink.log(crate::tls::KeyLogRecord {
@@ -504,7 +639,7 @@ mod tests {
             output.bytes.strip_prefix(b"CLIENT\n"),
             Some(line.as_bytes())
         );
-        assert!(!output.failing);
+        assert!(output.status.write_error.is_none());
     }
 
     /// An error is a value of the writer's own, and what its drop does is not
@@ -616,7 +751,7 @@ mod tests {
         let existing = dir.join("existing.log");
         std::fs::write(&existing, b"").unwrap();
         std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let sink = file_keylog(&existing).unwrap();
+        let sink = file_keylog(&existing, KeyLogMode::Append, 4096).unwrap();
         sink.log(crate::tls::KeyLogRecord {
             random: &[0x01; 32],
             value: crate::tls::keylog::Logged::Master(&[0x02; 48]),
@@ -629,31 +764,40 @@ mod tests {
         let before = std::fs::read(&existing).unwrap();
         let link = dir.join("link.log");
         std::os::unix::fs::symlink(&existing, &link).unwrap();
-        assert!(file_keylog(&link).is_err(), "symlink must be refused");
+        let err = file_keylog(&link, KeyLogMode::Append, 4096).err().unwrap();
+        assert_eq!(
+            err.get_ref().unwrap().downcast_ref::<KeyLogRefusal>(),
+            Some(&KeyLogRefusal::SymbolicLink)
+        );
         assert_eq!(std::fs::read(&existing).unwrap(), before);
 
         // A dangling symlink is refused too (it must not be created through).
         let dangling = dir.join("dangling.log");
         std::os::unix::fs::symlink(dir.join("nowhere.log"), &dangling).unwrap();
-        assert!(file_keylog(&dangling).is_err());
+        assert!(file_keylog(&dangling, KeyLogMode::Append, 4096).is_err());
         assert!(!dir.join("nowhere.log").exists());
 
         // A directory is not a regular file.
-        assert!(file_keylog(dir).is_err());
+        assert!(file_keylog(dir, KeyLogMode::Append, 4096).is_err());
 
         // A second hard link to an existing file: refused, mode untouched.
         let linked = dir.join("linked.log");
         std::fs::write(&linked, b"").unwrap();
         std::fs::set_permissions(&linked, std::fs::Permissions::from_mode(0o644)).unwrap();
         std::fs::hard_link(&linked, dir.join("second-name.log")).unwrap();
-        assert!(file_keylog(&linked).is_err(), "hard-linked file refused");
+        assert!(
+            file_keylog(&linked, KeyLogMode::Append, 4096).is_err(),
+            "hard-linked file refused"
+        );
         let mode = std::fs::metadata(&linked).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644, "a refused file must be left as it was");
         assert!(std::fs::read(&linked).unwrap().is_empty());
 
         // A file the call creates itself: owner-only, and reopened fine.
         let fresh = dir.join("fresh.log");
-        let sink = file_keylog(&fresh).unwrap();
+        assert!(file_keylog(&fresh, KeyLogMode::Append, 4096).is_err());
+        let sink = file_keylog(&fresh, KeyLogMode::CreateNew, 4096).unwrap();
+        assert!(file_keylog(&fresh, KeyLogMode::CreateNew, 4096).is_err());
         sink.log(crate::tls::KeyLogRecord {
             random: &[0x01; 32],
             value: crate::tls::keylog::Logged::Master(&[0x02; 48]),
@@ -662,7 +806,7 @@ mod tests {
         let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let len = std::fs::metadata(&fresh).unwrap().len();
-        let sink = file_keylog(&fresh).unwrap();
+        let sink = file_keylog(&fresh, KeyLogMode::Append, 4096).unwrap();
         sink.log(crate::tls::KeyLogRecord {
             random: &[0x01; 32],
             value: crate::tls::keylog::Logged::Master(&[0x02; 48]),
@@ -739,7 +883,7 @@ mod tests {
         let scratch = straumr_test_support::Scratch::new("keylog");
         let fifo = scratch.path().join("fifo");
         mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR).unwrap();
-        assert!(file_keylog(&fifo).is_err());
+        assert!(file_keylog(&fifo, KeyLogMode::Append, 4096).is_err());
     }
 
     #[cfg(unix)]
