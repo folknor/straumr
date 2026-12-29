@@ -151,6 +151,7 @@ pub(crate) struct Subprotocol(String);
 
 impl Subprotocol {
     pub(crate) fn offer(tokens: &[&str]) -> Result<Vec<Self>, ConfigError> {
+        // budget: fixed: insert into the bounded stack array
         let mut offers = Offers::new();
         for token in tokens {
             offers.insert(token.as_bytes())?;

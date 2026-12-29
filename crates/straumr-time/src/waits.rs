@@ -109,7 +109,7 @@ impl Silence {
 /// inherits the write's continuation, even when returned through another layer.
 #[derive(Clone, Debug)]
 pub(crate) struct Mark {
-    call: Arc<()>,
+    call: std::num::NonZeroU64,
     saved: Option<(Arc<()>, Way, Own)>,
 }
 
@@ -185,7 +185,7 @@ impl Own {
 struct Active {
     /// None if the call only goes on with what is kept.
     bound: Option<Bound>,
-    call: Arc<()>,
+    call: std::num::NonZeroU64,
     saved: Option<(Arc<()>, Way, Own)>,
 }
 
@@ -228,7 +228,7 @@ struct Active {
 /// ```
 #[derive(Default)]
 pub struct Operation {
-    call: Option<Arc<()>>,
+    call: Option<std::num::NonZeroU64>,
     saved: Option<(Arc<()>, Way, Own)>,
 }
 
@@ -263,10 +263,13 @@ impl Operation {
             }
         }
         self.call = None;
-        let call = Arc::new(());
+        // Distinguish calls even across nested scopes and threads without
+        // allocating a fresh reference count for every successful read.
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let call = straumr_diagnostics::allocate(&CALLS);
         let active = Active {
             bound,
-            call: call.clone(),
+            call,
             saved: self.saved.take(),
         };
         if BOUNDS
@@ -285,7 +288,7 @@ impl Operation {
     #[must_use]
     pub fn cut(&self, error: &io::Error) -> Option<Cut> {
         let mark = marked(error)?;
-        if !Arc::ptr_eq(self.call.as_ref()?, &mark.call) {
+        if self.call? != mark.call {
             return None;
         }
         Some(if crate::is_news_of_loss(error) {
@@ -343,7 +346,7 @@ pub struct Until {
 }
 
 impl Until {
-    fn marked(&self, call: Arc<()>) -> Mark {
+    fn marked(&self, call: std::num::NonZeroU64) -> Mark {
         Mark {
             call,
             saved: Some((self.transport.clone(), self.way, self.own)),
@@ -524,13 +527,13 @@ impl TransportWaits {
         });
         until.end = until.own.timeout;
         until.bar = until.own.given;
-        let mut first: Option<(Deadline, Arc<()>)> = None;
+        let mut first: Option<(Deadline, std::num::NonZeroU64)> = None;
         for at in 0..bounds.unwrap_or(0) {
             // The clock is somebody else's, and is read outside of the borrow.
             let active = BOUNDS.try_with(|all| {
                 let all = all.borrow();
                 let active = all.get(at)?;
-                Some((active.bound.clone()?, active.call.clone()))
+                Some((active.bound.clone()?, active.call))
             });
             let Ok(Some((bound, mark))) = active else {
                 continue;
@@ -598,7 +601,7 @@ impl TransportWaits {
         let mark = BOUNDS.try_with(|all| {
             let all = all.borrow();
             let active = all.last().filter(|_| !until.inherited)?;
-            Some(until.marked(active.call.clone()))
+            Some(until.marked(active.call))
         });
         Some(news(mark.ok().flatten()))
     }
@@ -898,7 +901,7 @@ fn expired_bound() -> Option<Mark> {
             .try_with(|all| {
                 let all = all.borrow();
                 all.get(index)
-                    .map(|active| (active.bound.clone(), active.call.clone()))
+                    .map(|active| (active.bound.clone(), active.call))
             })
             .ok()??;
         if let Some(bound) = bound

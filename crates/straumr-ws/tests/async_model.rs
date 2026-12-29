@@ -326,8 +326,8 @@ fn run(seed: u64, constrained: bool) -> bool {
     waited
 }
 
-#[test]
-fn test_async_model_feed_waits_before_closing() {
+#[tokio::test(start_paused = true)]
+async fn test_async_model_feed_waits_before_closing() {
     let mut waits = 0;
     for seed in 0..64 {
         waits += usize::from(run(seed, true));

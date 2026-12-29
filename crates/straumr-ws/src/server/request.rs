@@ -209,6 +209,7 @@ impl ServerHandshake {
         let mut origin = Singleton::default();
         let mut key = Singleton::default();
         let mut version = Singleton::default();
+        // budget: fixed: insert into the bounded stack array
         let mut offer = grammar::Offers::new();
         let mut protocol_field = false;
         let mut extension_field = false;
