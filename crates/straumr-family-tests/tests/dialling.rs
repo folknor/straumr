@@ -31,7 +31,11 @@ struct Known(Mutex<Vec<String>>);
 impl straumr_http::Resolver for Known {
     fn resolve(&self, host: &str, port: u16) -> Resolve {
         self.0.lock().unwrap().push(host.to_owned());
-        let list = vec![SocketAddr::from(([127, 0, 0, 1], port)); 2];
+        // Repeated addresses are coalesced before scheduling the race.
+        let list = vec![
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            SocketAddr::from(([127, 0, 0, 2], port)),
+        ];
         Box::pin(async move { Ok(list) })
     }
 }

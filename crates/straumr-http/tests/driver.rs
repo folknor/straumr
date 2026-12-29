@@ -234,7 +234,7 @@ fn debug_output_has_header_names_and_no_values() {
     // Nothing beside the names either, such as a length.
     assert_eq!(
         format!("{request:?}"),
-        r#"Request { method: GET, headers: ["referer", "authorization", "x-tenant", "x-tenant"], .. }"#
+        r#"Request { method: GET, headers: ["referer", "..", "x-tenant", "x-tenant"], .. }"#
     );
     let shown = format!("{:?}", *response);
     let names = r#"headers: ["location", "x-tenant", "content-length"], .. }"#;

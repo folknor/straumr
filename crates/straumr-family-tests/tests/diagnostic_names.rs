@@ -36,7 +36,11 @@ fn check(driver: &str, source: &str, model: &str, target: &str) {
 
 #[test]
 fn diagnostic_names_agree_in_both_directions() {
-    let http = include_str!("../../straumr-http/src/error.rs");
+    let http = concat!(
+        include_str!("../../straumr-http/src/error.rs"),
+        "\n",
+        include_str!("../../straumr-http/src/error/client.rs"),
+    );
     let model = include_str!("../../straumr-diagnostics/src/http.rs");
     check(http, "ConnectStage", model, "HttpDialStage");
     check(http, "LimitKind", model, "HttpLimit");

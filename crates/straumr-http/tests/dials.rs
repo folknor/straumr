@@ -222,7 +222,7 @@ async fn an_origin_that_makes_room() {
         if let Some(first) = first {
             // The connection of before ends in a task of its own.
             let both = async {
-                while events.len() < 2 {
+                while events.len() < 3 {
                     tokio::task::yield_now().await;
                     events.extend(told());
                 }
@@ -238,7 +238,12 @@ async fn an_origin_that_makes_room() {
                 purpose: straumr_diagnostics::ClientPurpose::Application,
                 connections: 1,
             };
-            assert_eq!(events, [evicted, retired]);
+            let closed = Event::HttpTransportClosed {
+                connection: first,
+                farewell: false,
+                outcome: straumr_diagnostics::HttpShutdown::Complete,
+            };
+            assert_eq!(events, [evicted, retired, closed]);
         } else {
             first = Some(connection);
             assert_eq!(events, []);

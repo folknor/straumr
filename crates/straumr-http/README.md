@@ -226,7 +226,9 @@ whether to retry. `Error::lost_attempts()` has the failures behind which the cli
 itself went on.
 
 Errors produced by this crate omit URLs, header values, and bodies, and `Debug`
-on `Request` and `Response` prints header names only. `Display` describes one
+on `Request` and `Response` shows up to eight header names and a count of
+omitted entries. A sensitive value or a name longer than 64 bytes makes the
+name appear as `..`. `Display` describes one
 layer; `WithCauses` prints it with every cause behind it:
 
 ```rust
