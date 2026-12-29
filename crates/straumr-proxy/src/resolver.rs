@@ -15,16 +15,40 @@ use straumr_crypto::Zeroizing;
 use straumr_diagnostics::ProxyBypassList;
 use straumr_http::Cutoff;
 
+const VARIABLE_BYTES: usize = {
+    let mut max = 0;
+    let mut i = 0;
+    while i < RouteSlot::ALL.len() {
+        if let Some(name) = RouteSlot::ALL[i].variable() {
+            if name.len() > max {
+                max = name.len();
+            }
+        }
+        i += 1;
+    }
+    max
+};
+
 /// An environment variable that selects a proxy, in the spelling that was found.
 /// Padded with zeros to the longest of the names, so that it can be copied.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ProxyVariable([u8; "HTTPS_PROXY".len()]);
+pub struct ProxyVariable([u8; VARIABLE_BYTES]);
 
 impl ProxyVariable {
+    #[cfg(test)]
     pub(crate) fn new(name: &str) -> Self {
-        let mut bytes = [0; "HTTPS_PROXY".len()];
+        RouteSlot::ALL
+            .iter()
+            .find_map(|slot| Self::matched(*slot, name))
+            .unwrap()
+    }
+    fn matched(slot: RouteSlot, name: &str) -> Option<Self> {
+        if !slot.variable()?.eq_ignore_ascii_case(name) {
+            return None;
+        }
+        let mut bytes = [0; VARIABLE_BYTES];
         bytes[..name.len()].copy_from_slice(name.as_bytes());
-        Self(bytes)
+        Some(Self(bytes))
     }
 
     /// The name of the variable, such as `https_proxy`.
@@ -123,20 +147,6 @@ struct Table {
     explicit: bool,
     proxies: ManualProxies,
     bypass: Bypass,
-}
-
-/// Those with a variable of their own. `FTP_PROXY` is none of them, though the
-/// settings of KDE can name it. A variable listed here keeps the settings of
-/// the system from being read, so one for FTP would take the system's proxies
-/// from every other target.
-const SLOTS: [RouteSlot; 3] = [RouteSlot::Http, RouteSlot::Https, RouteSlot::Fallback];
-
-fn variable(slot: RouteSlot) -> &'static str {
-    match slot {
-        RouteSlot::Http => "HTTP_PROXY",
-        RouteSlot::Https => "HTTPS_PROXY",
-        RouteSlot::Ftp | RouteSlot::Fallback => "ALL_PROXY",
-    }
 }
 
 enum Kind {
@@ -270,11 +280,10 @@ impl Resolver {
             explicit: true,
             ..Table::default()
         };
-        for (key, field, value) in [
-            (RouteSlot::Http, "http", &config.http),
-            (RouteSlot::Https, "https", &config.https),
-            (RouteSlot::Fallback, "all", &config.all),
-        ] {
+        for &key in RouteSlot::ALL {
+            let Some((field, value)) = key.explicit(config) else {
+                continue;
+            };
             let proxy =
                 parse_proxy_setting(value).map_err(|source| ConfigError { field, source })?;
             table.proxies.set(key, proxy);
@@ -406,14 +415,9 @@ impl Resolver {
     pub(crate) fn names_https_proxy(&self) -> bool {
         let secure = |proxy: &Proxy| proxy.scheme == crate::Scheme::Https;
         let manual = |proxies: &ManualProxies| {
-            let slots = [
-                &proxies.http,
-                &proxies.https,
-                &proxies.ftp,
-                &proxies.fallback,
-            ];
-            slots
-                .into_iter()
+            RouteSlot::ALL
+                .iter()
+                .map(|&key| proxies.get(key))
                 .any(|slot| matches!(slot, ProxySlot::Proxies(list) if list.iter().any(secure)))
         };
         match &self.0.kind {
@@ -885,9 +889,10 @@ impl ResolverBuilder {
     pub fn build(self) -> Resolver {
         let vars = self
             .environment
-            .unwrap_or_else(|| hold_variables(std::env::vars_os()));
-        let vars = EnvironmentSnapshot::new(vars, cfg!(windows));
-        let table = environment(&vars, cfg!(windows));
+            .map_or_else(EnvironmentSnapshot::process, |vars| {
+                EnvironmentSnapshot::new(vars, cfg!(windows))
+            });
+        let table = environment(&vars);
         table.bypass.report_skipped(ProxyBypassList::Environment);
         let kind = if !table.proxies.is_empty() || matches!(self.source, SettingsSource::Disabled) {
             Kind::Table(Box::new(table))
@@ -947,9 +952,15 @@ pub(crate) fn hold_variables(vars: impl Iterator<Item = (OsString, OsString)>) -
 
 /// Resolve duplicates and remove request headers before any desktop or proxy
 /// lookup. An empty first value still shadows later copies of the same name.
-pub(crate) struct EnvironmentSnapshot(Variables);
+pub(crate) struct EnvironmentSnapshot {
+    vars: Variables,
+    ignore_case: bool,
+}
 
 impl EnvironmentSnapshot {
+    pub(crate) fn process() -> Self {
+        Self::new(hold_variables(std::env::vars_os()), cfg!(windows))
+    }
     pub(crate) fn new(mut vars: Variables, ignore_case: bool) -> Self {
         let canonical = |name: &str| {
             if ignore_case {
@@ -970,26 +981,26 @@ impl EnvironmentSnapshot {
                     .is_some_and(|name| !canonical(name).starts_with("HTTP_"))
             });
         }
-        Self(vars)
+        Self { vars, ignore_case }
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     pub(crate) fn get(&self, name: &str) -> Option<&std::ffi::OsStr> {
         use std::os::unix::ffi::OsStrExt;
-        let (_, value) = self.0.iter().find(|(key, _)| key == name)?;
+        let (_, value) = self.vars.iter().find(|(key, _)| key == name)?;
         Some(std::ffi::OsStr::from_bytes(value))
     }
 
     #[cfg(any(test, all(unix, not(target_os = "macos"))))]
     pub(crate) fn into_vars(self) -> Variables {
-        self.0
+        self.vars
     }
 
-    fn proxy(&self, name: &str, ignore_case: bool) -> Option<&(OsString, Zeroizing<Vec<u8>>)> {
+    fn proxy(&self, name: &str) -> Option<&(OsString, Zeroizing<Vec<u8>>)> {
         let find = |name: &str| {
-            self.0.iter().find(|(key, value)| {
+            self.vars.iter().find(|(key, value)| {
                 key.to_str()
-                    .is_some_and(|k| k == name || ignore_case && k.eq_ignore_ascii_case(name))
+                    .is_some_and(|k| k == name || self.ignore_case && k.eq_ignore_ascii_case(name))
                     && !std::str::from_utf8(value).is_ok_and(|v| v.trim().is_empty())
             })
         };
@@ -997,18 +1008,24 @@ impl EnvironmentSnapshot {
     }
 }
 
-fn environment(vars: &EnvironmentSnapshot, ignore_case: bool) -> Table {
-    let get = |name: &str| vars.proxy(name, ignore_case);
+fn environment(vars: &EnvironmentSnapshot) -> Table {
+    let get = |name: &str| vars.proxy(name);
     let mut table = Table::default();
-    for slot in SLOTS {
-        if let Some((key, value)) = get(variable(slot)) {
+    for &slot in RouteSlot::ALL {
+        let Some(variable) = slot.variable() else {
+            continue;
+        };
+        if let Some((key, value)) = get(variable) {
             let proxy = std::str::from_utf8(value)
                 .ok()
                 .and_then(|value| parse_proxy_setting(value).ok())
                 .unwrap_or(ProxySlot::Unreadable);
             if matches!(proxy, ProxySlot::Unreadable) {
                 let name = key.to_str().expect("matched ASCII key");
-                table.invalid.push((slot, ProxyVariable::new(name)));
+                table.invalid.push((
+                    slot,
+                    ProxyVariable::matched(slot, name).expect("matched environment variable"),
+                ));
             }
             table.proxies.set(slot, proxy);
         }

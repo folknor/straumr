@@ -36,7 +36,7 @@ fn empty_first_copy_shadows_a_duplicate() {
 fn environment(vars: &[(OsString, OsString)], ignore_case: bool) -> Table {
     let vars = hold_variables(vars.iter().cloned());
     let snapshot = EnvironmentSnapshot::new(vars, ignore_case);
-    super::environment(&snapshot, ignore_case)
+    super::environment(&snapshot)
 }
 
 #[test]
@@ -72,6 +72,21 @@ fn discovery_loopback_override_reaches_system_routes() {
     }
     let listed = Target::new("http", "localhost", 81).unwrap();
     assert_eq!(show(resolver.lookup(&listed)), "direct");
+}
+
+#[test]
+fn slot_projections() {
+    let keys = RouteSlot::ALL;
+    assert_eq!(
+        keys.iter().map(|k| k.field()).collect::<Vec<_>>(),
+        ["http", "https", "ftp", "fallback"]
+    );
+    assert_eq!(
+        keys.iter().filter_map(|k| k.variable()).collect::<Vec<_>>(),
+        ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]
+    );
+    assert!(ProxyVariable::matched(RouteSlot::Http, "HTTP_PROXY_OVERSIZED").is_none());
+    assert!(ProxyVariable::matched(RouteSlot::Ftp, "ALL_PROXY").is_none());
 }
 
 #[test]

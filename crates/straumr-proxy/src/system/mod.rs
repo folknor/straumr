@@ -175,7 +175,9 @@ impl SystemSettings {
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            let vars = posix::DesktopEnvironment::from_vars(std::env::vars_os());
+            let vars = posix::DesktopEnvironment::from_snapshot(
+                crate::resolver::EnvironmentSnapshot::process(),
+            );
             posix::read(end, &vars, &HelperEnvironment::default())
         }
         #[cfg(not(any(windows, unix)))]
@@ -190,13 +192,10 @@ impl SystemSettings {
     /// Whether anything is set for targets other than FTP.
     #[cfg(any(all(unix, not(target_os = "macos")), test))]
     pub(crate) fn covers_more_than_ftp(&self) -> bool {
-        let ManualProxies {
-            http,
-            https,
-            ftp: _,
-            fallback,
-        } = &self.proxies;
-        self.uses_pac() || [http, https, fallback].iter().any(|slot| !slot.is_unset())
+        self.uses_pac()
+            || RouteSlot::ALL
+                .iter()
+                .any(|&key| key != RouteSlot::Ftp && !self.proxies.get(key).is_unset())
     }
     /// The answer of the manual proxies.
     pub fn manual(&self, target: &Target) -> Result<Vec<Route>> {

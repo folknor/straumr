@@ -96,13 +96,10 @@ impl fmt::Debug for Resolver {
     }
 }
 
-fn fields(proxies: &ManualProxies) -> [(&'static str, &ProxySlot); 4] {
-    [
-        ("http", &proxies.http),
-        ("https", &proxies.https),
-        ("ftp", &proxies.ftp),
-        ("fallback", &proxies.fallback),
-    ]
+fn fields(proxies: &ManualProxies) -> impl Iterator<Item = (&'static str, &ProxySlot)> {
+    RouteSlot::ALL
+        .iter()
+        .map(|&key| (key.field(), proxies.get(key)))
 }
 
 fn slots(d: &mut fmt::DebugStruct<'_, '_>, proxies: &ManualProxies) {

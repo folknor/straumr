@@ -359,6 +359,7 @@ pub(crate) struct DesktopEnvironment {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 impl DesktopEnvironment {
+    #[cfg(test)]
     pub(crate) fn from_vars(
         vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     ) -> Self {

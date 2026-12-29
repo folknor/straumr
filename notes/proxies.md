@@ -93,28 +93,6 @@ Use an ordered plan with optional discovery, optional configured script and a ma
 
 Separate explicit list matching from the implicit policy of the route source. Compile the override into the outer policy once, with distinct standalone, explicit and already-applied contexts. Leave explicit system exceptions after PAC. A reversed list with skipped entries must retain its special behavior. Move separator, apex, bare-name reach, local port support, glob scope and reversal out of scattered dialect predicates into an exhaustive Dialect description. Those predicates answer different questions, but a new dialect currently inherits answers from every negative test.
 
-## PXY-006 - One snapshot of the environment is read under two rules of case
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**One snapshot has two case policies in its signature.** `ResolverBuilder::build` passes `cfg!(windows)` separately to `EnvironmentSnapshot::new` for deduplication and CGI filtering and to `environment` for selection. Both agree today. A case-folded snapshot read case-sensitively could discard the only spelling that lookup accepts. Store the policy in the snapshot or index canonical names with original spellings once. Exercise both modes in the existing injected environment tests. Keep KDE's exact-name lookup distinct. `SystemSettings::read_now` deliberately takes a fresh desktop snapshot, unlike the builder. Make both use one process snapshot constructor and restrict `vars_os` to it by textlint.
-
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-`ProxyVariable` stores a padded array sized by the longest current spelling. Its constructor accepts arbitrary text and relies on callers for length. Bind the actual spelling to the recognized key at lookup. Store the case policy in EnvironmentSnapshot instead of passing ignore_case independently to new and proxy. Keep first occurrence, uppercase preference where applicable, CGI filtering, and the distinction between the discovery snapshot and the helper process environment.
-
-## PXY-007 - The slots for proxies are listed in many places
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Slot metadata has multiple owners.** Compare `SLOTS`, `variable`, the field triples in `Resolver::explicit`, `names_https_proxy`, `inspection::fields`, `ManualProxies::{get,set}` and `SystemSettings::covers_more_than_ftp`. The last and the environment deliberately omit FTP for different reasons. `variable(Ftp)` nevertheless returns ALL_PROXY, a branch the loop never takes. `ProxyVariable` sizes two buffers by spelling HTTPS_PROXY again and trusts its input to fit. Give the exhaustive slot enum one descriptor with field name, optional environment name and explicit accessor, derive iteration and maximum name length, and test distinct spellings, order, FTP exclusion and fallback. Keep the guide's FTP-only source selection test independent.
-
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-`target.rs::RouteSlot`, `ManualProxies` fields and get/set, `resolver.rs::names_https_proxy`, inspection's `fields`, and `SystemSettings::covers_more_than_ftp` each enumerate the manual shape. Only some force a new field to be handled. GNOME, KDE and macOS have parallel key-to-slot lists in `system/posix.rs` and `system/macos.rs`. WinInet has its own mapping above. `resolver.rs::{SLOTS,variable,environment}` and `Resolver::explicit` each know the three non-FTP inputs. Today they agree. The FTP arm of variable says ALL_PROXY but SLOTS never visits it. FTP reaches ALL_PROXY through the ordinary fallback, which is a different fact.
-
-Give the manual table one exhaustive iterator of typed fields, with access and diagnostic names derived from it. Give each source an explicit projection to those fields, including absence of an FTP variable. Keep the POSIX preference for a reader covering more than FTP in the desktop chooser. Keep `ManualProxies::routes` as the one owner of target slot then fallback. Its treatment of unreadable as set is essential. `ResolverBuilder::build` chooses the entire environment when any slot is set, even an unreadable one. It must never merge unused slots from the desktop.
-
 ## PXY-008 - An invalid setting loses its reason and its place
 
 *Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*

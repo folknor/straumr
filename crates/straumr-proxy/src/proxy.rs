@@ -423,24 +423,6 @@ pub struct ManualProxies {
 }
 
 impl ManualProxies {
-    pub(crate) fn get(&self, slot: RouteSlot) -> &ProxySlot {
-        match slot {
-            RouteSlot::Http => &self.http,
-            RouteSlot::Https => &self.https,
-            RouteSlot::Ftp => &self.ftp,
-            RouteSlot::Fallback => &self.fallback,
-        }
-    }
-
-    pub(crate) fn set(&mut self, slot: RouteSlot, value: ProxySlot) {
-        match slot {
-            RouteSlot::Http => self.http = value,
-            RouteSlot::Https => self.https = value,
-            RouteSlot::Ftp => self.ftp = value,
-            RouteSlot::Fallback => self.fallback = value,
-        }
-    }
-
     pub(crate) fn is_empty(&self) -> bool {
         self == &Self::default()
     }
