@@ -188,12 +188,6 @@ The server HTTP/1 conformance matrix already compares dispatch, refusal, phase a
 
 # WebSocket
 
-## TST-116 - Tests of the drivers should use one transcript
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**Organize tests by evidence and keep real adapters in the loop.** ending/tests.rs constructs Attempts and injects completions directly, sometimes preloading shutdown. This is useful for priority rules but can bypass request legality. Drive a shared transcript through emitted requests and typed completions. Cover both roles, dirty versus queued output, loss plus peer explanation, cancellation at each operation, close expiry and shutdown fallback. Assert bytes, returned outcomes in order, reports and the absence of further stream calls. Reuse the same scenarios at the blocking and Tokio boundaries where their contracts agree. Keep distinct adapter tests for socket timing, blocking exchange, inline wakes, deferred admission, observer reentry, panic and runtime changes. tests/async_model.rs checks wake progress under scheduling variation. Extend that model with reservation, reconfiguration and retirement transitions. Keep tests/dial_goodbye.rs for ownership and drop order and tests/dial/deadlines.rs for stage and clock provenance. Agreement tests remain useful after the decision itself has one owner.
-
 # SFTP
 
 ## TST-122 - SFTP tests should follow contracts

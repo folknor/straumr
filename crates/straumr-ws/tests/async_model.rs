@@ -133,7 +133,13 @@ async fn send_all(
 ) {
     for m in messages {
         if flush {
-            send.send(m).await.unwrap();
+            use futures_util::SinkExt;
+            std::future::poll_fn(|cx| SinkExt::poll_ready_unpin(&mut send, cx))
+                .await
+                .unwrap();
+            send.set_keepalive(straumr_ws::Keepalive::new());
+            SinkExt::start_send_unpin(&mut send, m).unwrap();
+            send.flush().await.unwrap();
         } else {
             let mut feed = pin!(send.feed(m));
             std::future::poll_fn(|cx| {
@@ -198,7 +204,17 @@ fn run(seed: u64, constrained: bool) -> bool {
     let mut peer = straumr_test_ws::client([3; 32]);
     let mut peer_got = Vec::new();
     let ws = WebSocket::from_upgraded(Stream(Arc::clone(&pipe)), &[], connection);
-    let (mut recv, send) = ws.split();
+    let (mut recv, mut send) = ws.split();
+    // Reuniting retires a split registration before the next split can wake.
+    if seed.is_multiple_of(3) {
+        let (flag, waker) = flag();
+        assert!(step(&mut recv, &waker).is_pending());
+        let ws = recv
+            .reunite(send)
+            .unwrap_or_else(|_| panic!("matching halves"));
+        (recv, send) = ws.split();
+        drop(flag);
+    }
     let (recv_flag, recv_waker) = flag();
     let (send_flag, send_waker) = flag();
     let flush = !constrained && rng.below(2) == 0;
@@ -223,6 +239,11 @@ fn run(seed: u64, constrained: bool) -> bool {
             peer_got.len(),
             sender.is_some()
         );
+        if turn == 1 {
+            recv.set_keepalive(
+                straumr_ws::Keepalive::new().with_idle_timeout(std::time::Duration::from_secs(60)),
+            );
+        }
         // Everything that can happen next.
         let mut next = Vec::new();
         if receiving && recv_flag.0.load(Ordering::SeqCst) {
