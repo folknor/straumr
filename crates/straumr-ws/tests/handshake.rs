@@ -3,8 +3,7 @@
 //! an HTTP layer, the facts a server needs for its policy (Origin, Host,
 //! target), refusals, and RFC 6455's own example.
 
-#[path = "common/masks.rs"]
-mod masks;
+mod common;
 
 use proptest::prelude::*;
 use straumr_ws::{
@@ -392,11 +391,17 @@ connection: upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\n\r\n"
 
 #[test]
 fn test_client_handshake_raw_heads_round_trip() {
-    let client = ClientHandshake::with_nonce(*b"the sample nonce")
+    let source = straumr_ws::straumr_crypto::rng::entropy_source(|bytes| {
+        bytes.copy_from_slice(b"the sample nonce");
+        Ok(())
+    });
+    let client = ClientHandshake::try_with_entropy(&*source)
+        .unwrap()
         .with_protocols(&["chat", "superchat"])
         .unwrap()
         .with_origin("http://example.com")
         .unwrap();
+    assert_eq!(client.key(), "dGhlIHNhbXBsZSBub25jZQ==");
     let mut request = Vec::new();
     client
         .write_request("server.example.com", "/chat", &mut request)
@@ -498,7 +503,7 @@ fn test_accept_key_rfc6455_example_matches() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(2048))]
+    #![proptest_config(ProptestConfig::with_cases(common::PARSER_CASES))]
 
     #[test]
     fn prop_from_head_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..300)) {
@@ -890,7 +895,7 @@ fn http_upgrade_pairs_the_negotiated_fields_with_policy_limits() {
     let recovered = Upgrade::recover(Box::new(connection)).unwrap();
     assert_eq!(recovered.limits().max_message(), 8192);
     assert!(Upgrade::recover(Box::new(())).is_err());
-    assert!(Upgrade::recover(Box::new(masks::client([7; 32]))).is_err());
+    assert!(Upgrade::recover(Box::new(common::masks::client([7; 32]))).is_err());
 }
 
 #[test]

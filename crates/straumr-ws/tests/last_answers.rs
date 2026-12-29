@@ -1,13 +1,14 @@
 //! What a WebSocket still hears of a peer that nothing can be sent to any more, over sockets whose
-//! two directions end apart. The peer says why only a while after a write has failed, or it says nothing.
+//! two directions end apart. The peer answers after a write has failed, or it says nothing.
 #![cfg(unix)]
 
 use std::{
-    io::{ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Write},
     net::Shutdown,
     os::unix::net::UnixStream,
+    sync::mpsc,
     thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use straumr_test_support::{patience, watched};
 use straumr_time::{BoundedIo, LAST_ANSWER_TIME};
@@ -21,40 +22,10 @@ use straumr_ws::{
 mod tls;
 
 const CLOSE: &[u8] = &[0x88, 2, 0x03, 0xF0];
-/// Well within the time that there is, and long after the write.
-const LATER: Duration = Duration::from_millis(200);
-
-/// A wait of [`LAST_ANSWER_TIME`] may take less than this, which leaves room for a busy machine.
-const OVER: Duration = Duration::from_secs(4);
-
-/// How this end finds out that it can send nothing.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Finds {
-    Writing,
-    /// TLS has to answer the peer in the middle of a read.
-    Reading,
-}
+const REFUSAL: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\r\n";
 
 fn went(error: &Error) -> bool {
     matches!(error, Error::Io(e) if e.kind() == ErrorKind::BrokenPipe)
-}
-
-/// The failure was told when the time was up.
-fn in_time(start: Instant) {
-    let took = start.elapsed();
-    assert!((LAST_ANSWER_TIME..OVER).contains(&took), "{took:?}");
-}
-
-/// Says it after a while. The thread returns the socket, so whoever judges first and joins it
-/// then, without a panic there, knows that nothing ended because the peer has closed.
-fn say<W: Write + Send + 'static>(mut far: W, what: &'static [u8]) -> thread::JoinHandle<W> {
-    thread::spawn(move || {
-        // real-time: the other end waits by the time of the system.
-        thread::sleep(LATER);
-        far.write_all(what).unwrap();
-        far.flush().unwrap();
-        far
-    })
 }
 
 /// Every write of this end fails from here on, and what the peer says still comes. On Linux the
@@ -69,35 +40,77 @@ fn pair() -> (TimedSocket<UnixStream>, UnixStream) {
     (TimedSocket::new(near).unwrap(), far)
 }
 
-fn secured() -> (TlsStream<TimedSocket<UnixStream>>, TlsStream<UnixStream>) {
-    let (near, far) = pair();
-    let (server, client) = tls::configs();
-    let far = thread::spawn(move || TlsStream::new(far, Session::server(&server)).unwrap());
-    let near = TlsStream::new(near, Session::client(&client).unwrap()).unwrap();
-    (near, far.join().unwrap())
+/// Below TLS so even the write made inside a read can release the peer.
+struct Observed {
+    socket: TimedSocket<UnixStream>,
+    failed: Option<mpsc::Sender<Instant>>,
+    allow_read: bool,
 }
 
-/// The Close that comes late is told, then the failure. Without one the failure comes once the
-/// time is up.
-fn judge<S: Read + Write + BoundedIo + Send + 'static>(near: S, finds: Finds, answers: bool) {
-    let connection = Connection::try_client().unwrap();
-    let mut ws = WebSocket::from_upgraded(near, &[], connection).with_bounded_reads();
-    let start = Instant::now();
-    if finds == Finds::Writing {
-        assert!(went(&ws.send_text("x").unwrap_err()));
+impl Read for Observed {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        assert!(self.allow_read, "unexpected wait for a last answer");
+        self.socket.read(buf)
     }
-    watched(patience(), move || {
+}
+
+impl Write for Observed {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let result = self.socket.write(buf);
+        if let Err(error) = &result
+            && error.kind() == ErrorKind::BrokenPipe
+            && let Some(failed) = self.failed.take()
+        {
+            failed.send(Instant::now()).map_err(io::Error::other)?;
+        }
+        result
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
+}
+
+impl BoundedIo for Observed {
+    fn bounded(&self) -> bool {
+        self.socket.bounded()
+    }
+}
+
+/// Keep the peer open until the verdict, including when it says nothing.
+fn judge<S, W>(near: S, mut far: W, reading: Option<mpsc::Receiver<Instant>>, answers: bool)
+where
+    S: BoundedIo + Send + 'static,
+    W: Write + Send + 'static,
+{
+    watched(patience() + LAST_ANSWER_TIME, move || {
+        let connection = Connection::try_client().unwrap();
+        let mut ws = WebSocket::from_upgraded(near, &[], connection).with_bounded_reads();
+        if reading.is_none() {
+            assert!(went(&ws.send_text("x").unwrap_err()));
+        }
+        let peer = thread::spawn(move || {
+            let loss = reading.map(|failed| failed.recv().unwrap());
+            if answers {
+                far.write_all(CLOSE).unwrap();
+                far.flush().unwrap();
+            }
+            (loss, far)
+        });
+        let start = Instant::now();
         if answers {
             let Message::Close(Some(close)) = ws.read().unwrap() else {
                 panic!("no Close")
             };
             assert_eq!(close.code, CloseCode::POLICY_VIOLATION);
-            assert!(start.elapsed() < LAST_ANSWER_TIME * 2);
         }
         assert!(went(&ws.read().unwrap_err()));
+        let end = Instant::now();
         assert!(matches!(ws.read(), Err(Error::Closed)));
+        drop(ws);
+        let (loss, _open) = peer.join().unwrap();
         if !answers {
-            in_time(start);
+            assert!(end.duration_since(loss.unwrap_or(start)) >= LAST_ANSWER_TIME);
         }
     });
 }
@@ -105,29 +118,33 @@ fn judge<S: Read + Write + BoundedIo + Send + 'static>(near: S, finds: Finds, an
 #[test]
 fn a_blocking_receive_hears_a_late_close() {
     for answers in [true, false] {
-        let said = if answers { CLOSE } else { b"" };
         let (near, far) = pair();
         mute(&near);
-        let far = say(far, said);
-        judge(near, Finds::Writing, answers);
-        drop(far.join().unwrap());
+        judge(near, far, None, answers);
     }
 }
 
 #[test]
 fn a_blocking_receive_hears_a_late_close_through_tls() {
-    for finds in [Finds::Writing, Finds::Reading] {
+    for reading in [true, false] {
         for answers in [true, false] {
-            let said = if answers { CLOSE } else { b"" };
-            let (near, mut far) = secured();
-            mute(near.get_ref());
-            if finds == Finds::Reading {
+            let (socket, far) = pair();
+            let (go, failed) = mpsc::channel();
+            let near = Observed {
+                socket,
+                failed: reading.then_some(go),
+                allow_read: true,
+            };
+            let (server, client) = tls::configs();
+            let far = thread::spawn(move || TlsStream::new(far, Session::server(&server)).unwrap());
+            let near = TlsStream::new(near, Session::client(&client).unwrap()).unwrap();
+            let mut far = far.join().unwrap();
+            mute(&near.get_ref().socket);
+            if reading {
                 far.request_key_update().unwrap();
                 far.flush().unwrap();
             }
-            let far = say(far, said);
-            judge(near, finds, answers);
-            drop(far.join().unwrap());
+            judge(near, far, reading.then_some(failed), answers);
         }
     }
 }
@@ -137,8 +154,13 @@ fn a_blocking_receive_hears_a_late_close_through_tls() {
 #[test]
 fn nobody_else_waits_for_an_answer() {
     for bounded in [true, false] {
-        let (near, far) = pair();
-        mute(&near);
+        let (socket, far) = pair();
+        mute(&socket);
+        let near = Observed {
+            socket,
+            failed: None,
+            allow_read: false,
+        };
         let connection = Connection::try_client().unwrap();
         let mut ws = WebSocket::from_upgraded(near, &[], connection);
         if bounded {
@@ -146,40 +168,82 @@ fn nobody_else_waits_for_an_answer() {
         }
         assert!(went(&ws.send_text("x").unwrap_err()));
         watched(patience(), move || {
-            let start = Instant::now();
             let ended = if bounded {
                 ws.finish()
             } else {
                 ws.read().map(drop)
             };
             assert!(went(&ended.unwrap_err()));
-            assert!(start.elapsed() < LAST_ANSWER_TIME);
         });
         drop(far);
     }
 }
 
 #[test]
-fn a_blocking_opening_hears_a_late_refusal() {
-    const REFUSAL: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\r\n";
+fn a_blocking_opening_hears_a_queued_refusal_or_waits_out_silence() {
     for answers in [true, false] {
-        let (near, far) = pair();
+        let (near, mut far) = pair();
         mute(&near);
-        let far = say(far, if answers { REFUSAL } else { b"" });
-        let start = Instant::now();
-        let error = watched(patience(), move || {
-            let handshake = ClientHandshake::try_new().unwrap();
-            blocking::connect_with(near, "a.example", "/", &handshake).unwrap_err()
-        });
         if answers {
-            assert!(
-                matches!(&error, Error::Refused(reply) if reply.status() == 503),
-                "{error:?}"
-            );
-        } else {
-            assert!(went(&error), "{error:?}");
-            in_time(start);
+            far.write_all(REFUSAL).unwrap();
         }
-        drop(far.join().unwrap());
+        watched(patience() + LAST_ANSWER_TIME, move || {
+            let handshake = ClientHandshake::try_new().unwrap();
+            let start = Instant::now();
+            let error = blocking::connect_with(near, "a.example", "/", &handshake).unwrap_err();
+            if answers {
+                assert!(
+                    matches!(&error, Error::Refused(reply) if reply.status() == 503),
+                    "{error:?}"
+                );
+            } else {
+                assert!(went(&error), "{error:?}");
+                assert!(start.elapsed() >= LAST_ANSWER_TIME);
+            }
+        });
+        drop(far);
     }
+}
+
+/// `Punctual` is sealed. A dialled stream lets us see the read alarm inside `connect_until`.
+/// With no overall deadline, only a failed write can arm it.
+#[cfg(feature = "dial")]
+#[test]
+fn a_blocking_opening_hears_a_late_refusal() {
+    use std::net::TcpListener;
+    use straumr_test_support::HandClock;
+    use straumr_ws::{Deadline, Dialer};
+
+    watched(patience() + LAST_ANSWER_TIME, || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        let peer = thread::spawn(move || {
+            let socket = TimedSocket::new(listener.accept().unwrap().0).unwrap();
+            blocking::accept(socket).unwrap().into_inner()
+        });
+        let clock = HandClock::new();
+        let dialer = Dialer::new().with_clock(clock.handle());
+        let handshake = ClientHandshake::try_new().unwrap();
+        let (ws, _) = blocking::dial(&url, &handshake, &dialer).unwrap();
+        let mut near = ws.into_inner();
+        let mut far = peer.join().unwrap();
+        near.shutdown().unwrap();
+        let before = clock.made();
+        let peer = thread::spawn(move || {
+            clock.sleep_after(before);
+            assert!(
+                matches!(&clock.pending()[..], [end] if *end - clock.time() <= LAST_ANSWER_TIME)
+            );
+            far.write_all(REFUSAL).unwrap();
+            far
+        });
+        let handshake = ClientHandshake::try_new().unwrap();
+        let error = blocking::connect_until(near, "a.example", "/", &handshake, Deadline::NEVER)
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::Refused(reply) if reply.status() == 503),
+            "{error:?}"
+        );
+        drop(peer.join().unwrap());
+    });
 }

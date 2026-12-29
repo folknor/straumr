@@ -23,30 +23,36 @@ fn stream() -> Vec<u8> {
 
 /// Hands each read over with `feed_all`, then polls until the connection
 /// needs input, draining the output after every poll.
-fn run_reads(conn: &mut Connection, reads: &[&[u8]]) -> (Vec<Ev>, Vec<u8>) {
-    let mut events = Vec::new();
+fn run_reads(conn: &mut Connection, reads: &[&[u8]], expected: &[Ev]) -> Vec<u8> {
+    let mut remaining = expected.iter();
     let mut out = Vec::new();
     for read in reads {
         conn.feed_all(read);
         loop {
-            let event = match conn.poll() {
-                Ok(Event::Text(t)) => Ev::Text(t.to_string()),
-                Ok(Event::Binary(b)) => Ev::Binary(b.to_vec()),
-                Ok(Event::Ping(p)) => Ev::Ping(p.to_vec()),
-                Ok(Event::Pong(p)) => Ev::Pong(p.to_vec()),
-                Ok(Event::Close(f)) => {
-                    Ev::Close(f.map(|f| (f.code.as_u16(), f.reason.to_string())))
+            let stop = match conn.poll() {
+                Ok(Event::NeedInput | Event::Closed) => true,
+                result => {
+                    let event = Ev::from_poll(result);
+                    assert_eq!(
+                        remaining.next(),
+                        Some(&event),
+                        "read of {} bytes",
+                        read.len()
+                    );
+                    false
                 }
-                Ok(_) => break,
-                Err(e) => Ev::Err(e),
             };
-            events.push(event);
-            let o = conn.output().to_vec();
-            conn.advance_output(o.len());
-            out.extend_from_slice(&o);
+            let output = conn.output();
+            out.extend_from_slice(output);
+            let written = output.len();
+            conn.advance_output(written);
+            if stop {
+                break;
+            }
         }
     }
-    (events, out)
+    assert_eq!(remaining.len(), 0, "missing events after final read");
+    out
 }
 
 #[test]
@@ -70,18 +76,17 @@ fn test_feed_all_reads_cutting_frames_anywhere_match_one_feed() {
         s.len(),
     ] {
         let reads: Vec<&[u8]> = s.chunks(size).collect();
-        let (events, out) = run_reads(&mut Connection::server(), &reads);
-        assert_eq!(events, expected, "reads of {size} bytes");
+        let out = run_reads(&mut Connection::server(), &reads, &expected);
         assert_eq!(out, expected_out, "reads of {size} bytes");
     }
     // Every cut point of one read into two, across the small frames
     // around the large one.
     let small: Vec<u8> = s[..20].iter().chain(&s[s.len() - 60..]).copied().collect();
-    let (expected, _) = drive(&mut Connection::server(), &[&small], false);
+    let (expected, expected_out) = drive(&mut Connection::server(), &[&small], false);
     for cut in 0..=small.len() {
         let (a, b) = small.split_at(cut);
-        let (events, _) = run_reads(&mut Connection::server(), &[a, b]);
-        assert_eq!(events, expected, "cut at {cut}");
+        let out = run_reads(&mut Connection::server(), &[a, b], &expected);
+        assert_eq!(out, expected_out, "cut at {cut}");
     }
 }
 
@@ -90,13 +95,12 @@ fn test_feed_all_after_partial_feed_keeps_order() {
     // The mistake `feed_all` exists for: a read larger than the input
     // buffer. Mixed with `feed`, nothing is lost or reordered.
     let s = stream();
-    let (expected, _) = drive(&mut Connection::server(), &[&s], false);
+    let (expected, expected_out) = drive(&mut Connection::server(), &[&s], false);
     let mut conn = Connection::server();
-    let taken = conn.feed(&s);
+    let taken = common::feed_progress(&mut conn, &s, "partial feed");
     assert!(taken < s.len());
     conn.feed_all(&s[taken..]);
-    let (events, _) = run_reads(&mut conn, &[&[]]);
-    assert_eq!(events, expected);
+    assert_eq!(run_reads(&mut conn, &[&[]], &expected), expected_out);
 }
 
 #[test]
@@ -112,15 +116,10 @@ fn test_feed_all_grows_then_returns_to_the_input_buffer() {
     let mut conn = Connection::server();
     conn.feed_all(&read);
     assert!(conn.memory_in_use() >= read.len());
-    let mut messages = 0;
-    loop {
-        match conn.poll().unwrap() {
-            Event::Binary(_) => messages += 1,
-            Event::NeedInput => break,
-            e => panic!("{e:?}"),
-        }
+    for _ in 0..20_000 {
+        assert!(matches!(conn.poll().unwrap(), Event::Binary(_)));
     }
-    assert_eq!(messages, 20_000);
+    assert!(matches!(conn.poll().unwrap(), Event::NeedInput));
     // The next read goes into a buffer of the input buffer's size.
     conn.feed_all(&frame);
     assert!(matches!(conn.poll().unwrap(), Event::Binary(_)));

@@ -5,7 +5,7 @@ use std::{
     task::{Context, Poll},
 };
 use straumr_http::{Clock, Sleep};
-use straumr_test_support::{HandClock, when_woken, woken_within};
+use straumr_test_support::{HandClock, watched, when_woken, woken_within};
 use straumr_ws::Keepalive;
 
 /// The time there is to dial, on a clock that is moved once the dial waits.
@@ -105,24 +105,42 @@ fn test_deadline_at_each_stage() {
 
 #[test]
 fn test_timeouts_can_be_off_or_huge() {
-    let slow = serve(|s| {
-        // real-time: nothing tells that the client waits, and has set its timers.
-        thread::sleep(SHORT);
+    for timeout in [Duration::MAX, Duration::MAX - Duration::from_nanos(1)] {
+        // Exercise the drivers' own timers too, including their handling of overflow.
+        for clock in [Some(HandClock::new()), None] {
+            watched(patience(), move || echo_with_timeout(timeout, clock));
+        }
+    }
+}
+
+fn echo_with_timeout(timeout: Duration, clock: Option<Arc<HandClock>>) {
+    let mut dialer = Dialer::new().with_timeout(timeout);
+    if let Some(clock) = &clock {
+        dialer = dialer.with_clock(clock.handle());
+    }
+    let server = serve(move |s| {
+        // The upgrade polls its alarm before writing the request. Leave the
+        // request for echo and look while the upgrade still needs our reply.
+        assert_eq!(s.peek(&mut [0]).unwrap(), 1);
+        if let Some(clock) = &clock {
+            if timeout == Duration::MAX {
+                assert!(clock.pending().is_empty());
+            } else {
+                assert!(clock.waits(straumr_time::MAX_WAIT), "{:?}", clock.pending());
+            }
+        }
         echo(s);
     });
-    let url = format!("ws://{slow}/ws?v=1");
-    for timeout in [Duration::MAX, Duration::MAX - Duration::from_nanos(1)] {
-        let dialer = Dialer::new().with_timeout(timeout);
-        works_tokio(&url, &dialer);
-        let (mut ws, _) = blocking::dial(&url, &request(), &dialer).unwrap();
-        ws.get_mut().set_read_timeout(Some(timeout));
-        ws.get_mut().set_write_timeout(Some(timeout));
-        assert_eq!(ws.read().unwrap(), Message::text("/ws?v=1"));
-        ws.send_text("hi").unwrap();
-        assert_eq!(ws.read().unwrap(), Message::text("hi"));
-        ws.finish().unwrap();
-        ws.into_inner().shutdown().unwrap();
-    }
+    let url = format!("ws://{server}/ws?v=1");
+    works_tokio(&url, &dialer);
+    let (mut ws, _) = blocking::dial(&url, &request(), &dialer).unwrap();
+    ws.get_mut().set_read_timeout(Some(timeout));
+    ws.get_mut().set_write_timeout(Some(timeout));
+    assert_eq!(ws.read().unwrap(), Message::text("/ws?v=1"));
+    ws.send_text("hi").unwrap();
+    assert_eq!(ws.read().unwrap(), Message::text("hi"));
+    ws.finish().unwrap();
+    ws.into_inner().shutdown().unwrap();
 }
 
 /// Stands still until told to leap, and then jumps to whatever is waited for.

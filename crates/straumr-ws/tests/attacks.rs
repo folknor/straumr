@@ -345,22 +345,31 @@ fn test_attack_unmasked_client_frame_fails_1002() {
     assert_eq!(conn.output(), [0x88, 0x02, 0x03, 0xEA]);
 }
 
-// T-7: predictable masking keys.
+// T-7: predictable masking keys. Distinct first keys are an OS integration
+// smoke check only. Even a predictable counter could pass it.
 #[test]
-fn test_attack_masking_keys_unpredictable_across_connections() {
-    let key = |conn: &mut Connection| {
-        conn.send_binary(b"x").unwrap();
-        let out = conn.output().to_vec();
-        [out[2], out[3], out[4], out[5]]
-    };
+fn test_attack_os_masking_keys_distinct_across_connections() {
     let mut seen = std::collections::BTreeSet::new();
-    for _ in 0..1000 {
-        let mut conn = Connection::try_client().unwrap();
-        let _ = seen.insert(key(&mut conn));
+    for _ in 0..1_000 {
+        let mut conn = Connection::try_client().expect("OS entropy for first masking batch");
+        conn.send_binary(b"x").unwrap();
+        let out = conn.output();
+        let _ = seen.insert([out[2], out[3], out[4], out[5]]);
     }
     assert!(seen.len() > 990, "{} distinct first keys", seen.len());
+}
+
+#[test]
+fn test_attack_injected_masks_follow_source_across_refills() {
+    // With a zero seed the source emits consecutive little-endian words.
+    let mut conn = common::masks::client([0; 32]);
+    for word in 0_u32..1_000 {
+        conn.send_binary(b"x").unwrap();
+        let [a, b, c, d] = word.to_le_bytes();
+        assert_eq!(conn.output(), [0x82, 0x81, a, b, c, d, b'x' ^ a]);
+        conn.advance_output(7);
+    }
     // Debug hides the masking batch.
-    let conn = Connection::try_client().unwrap();
     let text = format!("{conn:?}");
     assert!(!text.contains("seed") && !text.contains("pool"), "{text}");
 }

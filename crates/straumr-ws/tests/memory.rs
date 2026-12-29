@@ -7,7 +7,7 @@
 
 use straumr_ws::{
     CallRefusal, CloseCode, Connection, Event, Keepalive, Limits, Millis, PreparedMessage,
-    ServerHandshake, WsError,
+    ServerHandshake, Tick, WsError,
 };
 
 use straumr_test_support::Heap;
@@ -21,23 +21,28 @@ fn frame_into(out: &mut Vec<u8>, b0: u8, payload: &[u8]) {
     common::raw_into(out, b0, true, payload);
 }
 
-fn drive(conn: &mut Connection, wire: &[u8]) -> usize {
+// Keep borrowed events in the measured path. Owning them would allocate.
+fn drive(conn: &mut Connection, mut rest: &[u8], expected: usize, phase: &str) {
     let mut events = 0;
-    let mut rest = wire;
     loop {
-        let n = conn.feed(rest);
-        rest = &rest[n..];
-        loop {
-            match conn.poll() {
-                Ok(Event::NeedInput) => break,
-                Ok(Event::Closed) | Err(_) => return events,
-                Ok(_) => events += 1,
+        match conn.poll() {
+            Ok(Event::NeedInput) if rest.is_empty() => break,
+            Ok(Event::NeedInput) => {
+                let n = common::feed_progress(conn, rest, phase);
+                rest = &rest[n..];
             }
-        }
-        if rest.is_empty() {
-            return events;
+            Ok(Event::Text(_) | Event::Binary(_) | Event::Ping(_)) => {
+                events += 1;
+                assert!(
+                    events <= expected,
+                    "{phase}: extra event, {} bytes left",
+                    rest.len()
+                );
+            }
+            other => panic!("{phase}: {other:?}, {} bytes left", rest.len()),
         }
     }
+    assert_eq!(events, expected, "{phase}");
 }
 
 #[test]
@@ -58,7 +63,7 @@ fn test_memory_per_connection_matches_formula() {
     }
     let base = GLOBAL.begin();
     let mut conn = Connection::server().with_limits(limits);
-    assert_eq!(drive(&mut conn, &wire), 1);
+    drive(&mut conn, &wire, 1, "reassembly");
     let peak = GLOBAL.peak_since(base);
     let bound = limits.input_buffer() + (4 << 20);
     let regrow = bound + (2 << 20);
@@ -73,10 +78,12 @@ fn test_memory_per_connection_matches_formula() {
     let base = GLOBAL.begin();
     let mut conn = Connection::server().with_limits(limits);
     let chunk = [7u8; 1000];
-    let mut sent = 0;
-    while conn.send_binary(&chunk).is_ok() {
-        sent += 1;
+    // An unmasked 1000-byte frame has a four-byte header.
+    let sent = usize::try_from(limits.max_output()).unwrap() / (chunk.len() + 4);
+    for _ in 0..sent {
+        conn.send_binary(&chunk).unwrap();
     }
+    assert_eq!(conn.send_binary(&chunk), Err(WsError::OutputFull));
     assert!(conn.buffered_output() as u64 <= limits.max_output());
     let peak = GLOBAL.peak_since(base);
     let bound = 2 * ((1 << 20) + usize::try_from(Limits::CONTROL_HEADROOM).unwrap()) + 64 * 1024;
@@ -91,7 +98,7 @@ fn test_memory_per_connection_matches_formula() {
     frame_into(&mut small, 0x81, b"hello");
     let base = GLOBAL.begin();
     let mut conn = Connection::server();
-    assert_eq!(drive(&mut conn, &small), 1);
+    drive(&mut conn, &small, 1, "idle release");
     conn.send_text("reply").unwrap();
     let n = conn.output().len();
     conn.advance_output(n);
@@ -110,7 +117,7 @@ fn test_memory_per_connection_matches_formula() {
     }
     let mut conn = Connection::server();
     // Warm-up: one full round grows every buffer to its working size.
-    let _ = drive(&mut conn, &wire);
+    drive(&mut conn, &wire, 3_000, "small messages");
     for _ in 0..100 {
         conn.send_text("ok").unwrap();
     }
@@ -118,7 +125,7 @@ fn test_memory_per_connection_matches_formula() {
     conn.advance_output(n);
     let before = GLOBAL.allocations();
     for _ in 0..10 {
-        let _ = drive(&mut conn, &wire);
+        drive(&mut conn, &wire, 3_000, "small messages");
         for _ in 0..100 {
             conn.send_text("ok").unwrap();
         }
@@ -167,8 +174,8 @@ fn test_memory_per_connection_matches_formula() {
     let mut conn = Connection::server().with_keepalive(Keepalive::new().with_ping_interval(
         straumr_ws::NonZeroDuration::new(core::time::Duration::from_secs(60)).unwrap(),
     ));
-    let _on_time_result = conn.on_time(Millis(0));
-    let _ = drive(&mut conn, &fragments);
+    assert_eq!(conn.on_time(Millis(0)), Ok(Tick::Nothing));
+    drive(&mut conn, &fragments, 200, "fragments and pings");
     for _ in 0..100 {
         conn.send_prepared(&prepared).unwrap();
     }
@@ -176,8 +183,8 @@ fn test_memory_per_connection_matches_formula() {
     conn.advance_output(n);
     let before = GLOBAL.allocations();
     for round in 0..10 {
-        let _ = drive(&mut conn, &fragments);
-        let _on_time_result = conn.on_time(Millis(round));
+        drive(&mut conn, &fragments, 200, "fragments and pings");
+        assert_eq!(conn.on_time(Millis(round)), Ok(Tick::Nothing));
         for _ in 0..100 {
             conn.send_prepared(&prepared).unwrap();
         }
@@ -194,7 +201,9 @@ fn test_memory_per_connection_matches_formula() {
     let mut close = Vec::new();
     frame_into(&mut close, 0x88, &[0x03, 0xE8]);
     let before = GLOBAL.allocations();
-    let _ = drive(&mut conn, &close);
+    assert_eq!(conn.feed(&close), close.len());
+    assert!(matches!(conn.poll(), Ok(Event::Close(Some(_)))));
+    assert!(matches!(conn.poll(), Ok(Event::Closed)));
     assert_eq!(conn.output(), [0x88, 0x02, 0x03, 0xE8]);
     assert_eq!(
         GLOBAL.allocations() - before,
@@ -238,13 +247,16 @@ fn test_memory_per_connection_matches_formula() {
     let mut buffered = Connection::server();
     buffered.feed_all(&big);
     let input_error = buffered.poll().err();
-    let mut result = Ok(Event::NeedInput);
     let mut rest = &big[..];
-    while !rest.is_empty() && result.is_ok() {
-        let n = conn.feed(rest);
+    let reassembly_error = loop {
+        let n = common::feed_progress(&mut conn, rest, "reassembly allocation failure");
         rest = &rest[n..];
-        result = conn.poll().map(|_| Event::NeedInput);
-    }
+        match conn.poll() {
+            Ok(Event::NeedInput) if !rest.is_empty() => {}
+            Err(error) => break error,
+            Ok(other) => panic!("expected reassembly failure, got {other:?}"),
+        }
+    };
     GLOBAL.fail_above(usize::MAX);
     assert_eq!(input_error, Some(WsError::AllocationFailed));
     let no_memory = WsError::Refused(CallRefusal::AllocationFailed);
@@ -262,7 +274,7 @@ fn test_memory_per_connection_matches_formula() {
         sender.output(),
         [previous.as_slice(), b"\x82\x04next"].concat()
     );
-    assert_eq!(result.unwrap_err(), WsError::AllocationFailed);
+    assert_eq!(reassembly_error, WsError::AllocationFailed);
     assert_eq!(
         WsError::AllocationFailed.close_code(),
         Some(CloseCode::INTERNAL_ERROR)

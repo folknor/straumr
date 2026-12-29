@@ -142,7 +142,8 @@ mod tests {
             let head =
                 b"GET / HTTP/1.1\r\nHost: a\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n";
             assert_eq!(conn.feed(head), head.len());
-            while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
+            assert!(matches!(conn.poll().unwrap(), ServerEvent::Request(_)));
+            assert!(matches!(conn.poll().unwrap(), ServerEvent::RequestEnd));
             let mut encoded = Vec::new();
             conn.respond(response, &mut encoded).unwrap();
 

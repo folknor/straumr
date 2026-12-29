@@ -120,7 +120,7 @@ fn expected(msgs: &[Msg]) -> Vec<Ev> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(512))]
+    #![proptest_config(ProptestConfig::with_cases(common::MODEL_CASES))]
 
     #[test]
     fn prop_header_round_trip(
@@ -347,7 +347,7 @@ fn frame_soup() -> impl Strategy<Value = Vec<u8>> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(2048))]
+    #![proptest_config(ProptestConfig::with_cases(common::PARSER_CASES))]
 
     #[test]
     fn prop_never_panics_on_arbitrary_bytes(
@@ -514,7 +514,7 @@ fn serialize((scheme, host, port): &(String, String, Option<u16>)) -> String {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(512))]
+    #![proptest_config(ProptestConfig::with_cases(common::MODEL_CASES))]
 
     #[test]
     fn prop_head_reader_matches_from_head_for_every_cut(
@@ -573,7 +573,7 @@ fn op() -> impl Strategy<Value = Op> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(512))]
+    #![proptest_config(ProptestConfig::with_cases(common::MODEL_CASES))]
 
     #[test]
     fn prop_output_never_exceeds_budget_plus_headroom(

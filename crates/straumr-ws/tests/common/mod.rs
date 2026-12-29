@@ -11,6 +11,10 @@ use straumr_ws::{
     frame::{FrameHeader, Opcode, apply_mask},
 };
 
+// Structured round trips and models do more work per case than parser probes.
+pub const MODEL_CASES: u32 = 512;
+pub const PARSER_CASES: u32 = 2_048;
+
 pub const KEY: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +25,34 @@ pub enum Ev {
     Pong(Vec<u8>),
     Close(Option<(u16, String)>),
     Err(WsError),
+}
+
+impl Ev {
+    /// Drivers handle NeedInput and Closed themselves, then record every other outcome.
+    pub fn from_poll(result: Result<Event<'_>, WsError>) -> Self {
+        match result {
+            Ok(Event::Text(t)) => Self::Text(t.to_owned()),
+            Ok(Event::Binary(b)) => Self::Binary(b.to_vec()),
+            Ok(Event::Ping(p)) => Self::Ping(p.to_vec()),
+            Ok(Event::Pong(p)) => Self::Pong(p.to_vec()),
+            Ok(Event::Close(frame)) => {
+                Self::Close(frame.map(|f| (f.code.as_u16(), f.reason.to_owned())))
+            }
+            Ok(other) => panic!("unexpected event {other:?}"),
+            Err(e) => Self::Err(e),
+        }
+    }
+}
+
+/// After NeedInput a nonempty feed must move the driver forward.
+pub fn feed_progress(conn: &mut Connection, pending: &[u8], phase: &str) -> usize {
+    let n = conn.feed(pending);
+    assert!(
+        n > 0,
+        "{phase}: feed stalled with {} bytes left",
+        pending.len()
+    );
+    n
 }
 
 /// A frame from raw parts: `b0` is the first header byte (FIN, RSV,
@@ -102,28 +134,6 @@ pub fn drive(conn: &mut Connection, pieces: &[&[u8]], eof: bool) -> (Vec<Ev>, Ve
     for _ in 0..10_000_000 {
         let result = conn.poll();
         let stop = match result {
-            Ok(Event::Text(t)) => {
-                events.push(Ev::Text(t.to_string()));
-                false
-            }
-            Ok(Event::Binary(b)) => {
-                events.push(Ev::Binary(b.to_vec()));
-                false
-            }
-            Ok(Event::Ping(p)) => {
-                events.push(Ev::Ping(p.to_vec()));
-                false
-            }
-            Ok(Event::Pong(p)) => {
-                events.push(Ev::Pong(p.to_vec()));
-                false
-            }
-            Ok(Event::Close(frame)) => {
-                events.push(Ev::Close(
-                    frame.map(|f| (f.code.as_u16(), f.reason.to_string())),
-                ));
-                false
-            }
             Ok(Event::NeedInput) => {
                 assert!(!eof_fed, "NeedInput after EOF");
                 while pending.is_empty() && next < pieces.len() {
@@ -139,16 +149,14 @@ pub fn drive(conn: &mut Connection, pieces: &[&[u8]], eof: bool) -> (Vec<Ev>, Ve
                         true
                     }
                 } else {
-                    let n = conn.feed(pending);
-                    assert!(n > 0, "input buffer full while the parser waits for input");
+                    let n = feed_progress(conn, pending, "piecewise driver");
                     pending = &pending[n..];
                     false
                 }
             }
             Ok(Event::Closed) => true,
-            Ok(other) => panic!("unknown event {other:?}"),
-            Err(e) => {
-                events.push(Ev::Err(e));
+            result => {
+                events.push(Ev::from_poll(result));
                 false
             }
         };
