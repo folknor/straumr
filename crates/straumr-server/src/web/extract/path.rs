@@ -1,7 +1,7 @@
 //! The captures of a route as a type of the application's.
 use super::{FromRequestParts, Params, Parts, Reply};
+use crate::ContentError;
 use crate::web::params::Decoded;
-use crate::{ContentError, Format};
 use serde::de::{
     self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, IntoDeserializer, MapAccess,
     SeqAccess, VariantAccess, Visitor, value::StrDeserializer,
@@ -109,11 +109,13 @@ fn read<T: DeserializeOwned>(params: &Params) -> Result<T, PathError> {
     // All of them, whichever `T` looks at, so that it does not matter in what order.
     let captures = params
         .decoded()
-        .ok_or_else(|| PathError::Content(ContentError::malformed(Format::Path)))?;
+        .ok_or_else(|| PathError::Content(ContentError::Path { malformed: true }))?;
     T::deserialize(Captures(captures)).map_err(|error| match error {
         Error::Route => PathError::Route(TypeName(type_name::<T>())),
         // By now it is about what was made of the captures.
-        Error::Captures | Error::Content => PathError::Content(ContentError::other(Format::Path)),
+        Error::Captures | Error::Content => {
+            PathError::Content(ContentError::Path { malformed: false })
+        }
     })
 }
 

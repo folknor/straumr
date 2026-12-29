@@ -1,5 +1,6 @@
 //! The permissive CORS policy for preflights and actual responses.
-use super::field::{FieldError, unique};
+use super::field::unique;
+use crate::FieldError;
 use crate::{RequestHead, Response};
 
 use straumr_http_core::grammar::{is_token, list_members};

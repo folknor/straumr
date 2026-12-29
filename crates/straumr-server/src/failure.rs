@@ -33,7 +33,7 @@ pub enum BodyError {
     /// The `content-type` of the request is missing, malformed, no UTF-8, there twice, or
     /// that of something else than the handler asked for. Nothing was read for that, so the
     /// handler can still ask for another format.
-    UnsupportedType(Format),
+    UnsupportedType(DeclarationError),
     /// The `content-encoding` of the request names a coding, such as gzip. This server decodes
     /// none, so whoever took the bytes for the content would get it wrong. Nothing was read for
     /// that. See `web::Route::any_content_coding`.
@@ -68,14 +68,63 @@ pub enum UploadLimit {
     Progress,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FieldError {
+    Missing,
+    Duplicate,
+    NonText,
+    Malformed,
+    Unsupported,
+}
+impl std::fmt::Display for FieldError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Missing => "missing HTTP field",
+            Self::Duplicate => "repeated HTTP field or parameter",
+            Self::NonText => "HTTP field is not UTF-8",
+            Self::Malformed => "malformed HTTP field",
+            Self::Unsupported => "unsupported HTTP field value",
+        })
+    }
+}
+impl std::error::Error for FieldError {}
+
+/// Formats that can be declared by a body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyFormat {
+    Json,
+    Form,
+    Multipart,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeclarationError {
+    pub requested: BodyFormat,
+    pub reason: FieldError,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JsonPosition {
+    pub line: usize,
+    pub column: usize,
+}
+
 /// Content, or the query of a request, that is not what it should be. It never
 /// holds any of it, and neither does it say what a parser said, which may quote
 /// it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ContentError {
-    format: Format,
-    malformed: bool,
-    position: Option<(usize, usize)>,
+#[non_exhaustive]
+pub enum ContentError {
+    Json {
+        malformed: bool,
+        position: JsonPosition,
+    },
+    Form,
+    Query,
+    Path {
+        malformed: bool,
+    },
+    Multipart,
 }
 
 /// What a body was read as, or which other part of the request it was.
@@ -94,54 +143,21 @@ pub enum Format {
 }
 
 impl ContentError {
-    /// It is well-formed, and not what the application asked for.
-    #[cfg(any(feature = "form", feature = "extract"))]
-    pub(crate) fn other(format: Format) -> Self {
-        Self {
-            format,
-            malformed: false,
-            position: None,
-        }
-    }
-    #[cfg(any(feature = "multipart", feature = "extract"))]
-    pub(crate) fn malformed(format: Format) -> Self {
-        Self {
-            format,
-            malformed: true,
-            position: None,
-        }
-    }
-    /// Read JSON as a `T`. Bytes that are no UTF-8 are no JSON, also in a part that `T`
-    /// has no use for and the parser would pass over.
-    #[cfg(feature = "json")]
-    pub(crate) fn read_json<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, Self> {
-        let refused = |malformed, line, column| Self {
-            format: Format::Json,
-            malformed,
-            position: Some((line, column)),
-        };
-        let text = std::str::from_utf8(data).map_err(|error| {
-            let before = &data[..error.valid_up_to()];
-            let lines = before.split(|&b| b == b'\n');
-            let last = lines.clone().next_back().unwrap_or_default();
-            refused(true, lines.count(), last.len() + 1)
-        })?;
-        serde_json::from_str(text).map_err(|error| {
-            // The parser stops at the first thing that does not fit, and has seen
-            // nothing of the rest by then. Nor does the category of its error tell: it
-            // calls a number that is too large a mistake in the syntax.
-            match serde_json::from_str::<serde::de::IgnoredAny>(text) {
-                Ok(_) => refused(false, error.line(), error.column()),
-                Err(error) => refused(true, error.line(), error.column()),
-            }
-        })
-    }
-    #[cfg(feature = "form")]
-    pub(crate) fn read_form<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, Self> {
-        serde_urlencoded::from_bytes(data).map_err(|_| Self::other(Format::Form))
-    }
     pub fn format(&self) -> Format {
-        self.format
+        match self {
+            Self::Json { .. } => Format::Json,
+            Self::Form => Format::Form,
+            Self::Query => Format::Query,
+            Self::Path { .. } => Format::Path,
+            Self::Multipart => Format::Multipart,
+        }
+    }
+    pub fn position(&self) -> Option<JsonPosition> {
+        if let Self::Json { position, .. } = self {
+            Some(*position)
+        } else {
+            None
+        }
     }
     /// Whether it does not even follow the rules of its format. Otherwise it does, and is not
     /// what the application asked for: a field is missing or has another type, a number is
@@ -152,30 +168,37 @@ impl ContentError {
     /// and a multipart form is only refused for that. A path is if a capture
     /// is no UTF-8 behind its percent-encoding.
     pub fn is_malformed(&self) -> bool {
-        self.malformed
+        matches!(
+            self,
+            Self::Json {
+                malformed: true,
+                ..
+            } | Self::Path { malformed: true }
+                | Self::Multipart
+        )
     }
     /// Where the JSON is [malformed](Self::is_malformed), or else where it was refused,
     /// counted from one.
     pub fn line(&self) -> Option<usize> {
-        self.position.map(|(line, _)| line)
+        self.position().map(|p| p.line)
     }
     /// The byte in that line, counted from one, or zero ahead of the first.
     pub fn column(&self) -> Option<usize> {
-        self.position.map(|(_, column)| column)
+        self.position().map(|p| p.column)
     }
 }
 impl fmt::Display for ContentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self.format {
-            Format::Json if self.malformed => "the content is not valid JSON",
+        f.write_str(match self.format() {
+            Format::Json if self.is_malformed() => "the content is not valid JSON",
             Format::Json => "the content is not the expected JSON",
             Format::Form => "the content is not the expected form",
             Format::Multipart => "the content is not a valid multipart form",
             Format::Query => "the query is not the expected one",
             Format::Path => "the path is not the expected one",
         })?;
-        match self.position {
-            Some((line, column)) => write!(f, ", at line {line}, column {column}"),
+        match self.position() {
+            Some(JsonPosition { line, column }) => write!(f, ", at line {line}, column {column}"),
             None => Ok(()),
         }
     }
@@ -1043,7 +1066,7 @@ ours! {
         #[cfg(feature = "web")]
         crate::web::sse::InvalidField,
         #[cfg(feature = "web")]
-        crate::web::field::FieldError,
+        FieldError,
         #[cfg(feature = "web")]
         crate::web::headers::CookieError,
         #[cfg(feature = "web")]

@@ -255,7 +255,7 @@ fn forwarding_spoofs() {
 #[test]
 fn session_auth_events() {
     let h = head("Cookie: a=b; sid=123\r\nAuthorization: Bearer abc==\r\n");
-    use field::FieldError;
+    use straumr_server::FieldError;
     assert_eq!(bearer(&h.view()), Ok(Some("abc==")));
     assert_eq!(cookie(&h.view(), "sid"), Ok(Some("123")));
     assert_eq!(cookie(&h.view(), "absent"), Ok(None));
@@ -335,7 +335,7 @@ fn direct_router_oauth_json_form() {
 #[cfg(all(feature = "json", feature = "form"))]
 #[test]
 fn a_body_is_read_as_what_the_head_says() {
-    use straumr_server::{BodyError, Format};
+    use straumr_server::{BodyError, BodyFormat};
     type Fields = std::collections::HashMap<String, String>;
     const ALL: BodyLimit = BodyLimit(100);
     let request = |kind: &str| {
@@ -347,7 +347,7 @@ fn a_body_is_read_as_what_the_head_says() {
         assert!(std::error::Error::source(&error).is_none());
         let shown = format!("{error} {error:?}");
         assert!(!shown.contains("text"), "{shown}");
-        matches!(error, BodyError::UnsupportedType(of) if of == format)
+        matches!(error, BodyError::UnsupportedType(of) if of.requested == format)
     };
     for blocking in [false, true] {
         let json = |req: &mut Request| {
@@ -363,7 +363,7 @@ fn a_body_is_read_as_what_the_head_says() {
         } else {
             block_on(req.form::<Fields>(ALL)).unwrap_err()
         };
-        assert!(unsupported(error, Format::Form));
+        assert!(unsupported(error, BodyFormat::Form));
         // The handler goes on to the other format.
         assert_eq!(json(&mut req).unwrap()["x"], "3");
         // It was the application that asked twice, and no empty document.
@@ -372,7 +372,7 @@ fn a_body_is_read_as_what_the_head_says() {
         assert!(block_on(req.body.collect(ALL)).is_err());
 
         let mut req = request("text/plain");
-        assert!(unsupported(json(&mut req).unwrap_err(), Format::Json));
+        assert!(unsupported(json(&mut req).unwrap_err(), BodyFormat::Json));
         let fields = if blocking {
             req.json_any_type_blocking::<Fields>(ALL)
         } else {
@@ -894,8 +894,8 @@ fn malformed_preflight_keeps_the_field_problem() {
     let mut app = App::default();
     app.permissive_cors();
     for (method, problem) in [
-        (b"X Y".as_slice(), field::FieldError::Malformed),
-        (b"\xff", field::FieldError::NonText),
+        (b"X Y".as_slice(), straumr_server::FieldError::Malformed),
+        (b"\xff", straumr_server::FieldError::NonText),
     ] {
         let request = Request::build(straumr_server::Method::OPTIONS, "/")
             .header("host", "a")
@@ -911,7 +911,7 @@ fn malformed_preflight_keeps_the_field_problem() {
                 .unwrap()
                 .get_ref()
                 .unwrap()
-                .downcast_ref::<field::FieldError>(),
+                .downcast_ref::<straumr_server::FieldError>(),
             Some(&problem)
         );
     }

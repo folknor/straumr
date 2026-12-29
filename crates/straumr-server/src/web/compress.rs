@@ -414,7 +414,7 @@ impl Reply {
         // Content-Type is one media type. Only what is before the first
         // parameter matters here.
         let media_type = r.header_value("content-type").and_then(|value| {
-            let value = value.split(|&b| b == b';').next()?;
+            let value = super::field::essence(value);
             Some(std::str::from_utf8(value).ok()?.trim().to_ascii_lowercase())
         });
         let allowed = !matches!(self.body, ReplyBody::Upgrade(_))

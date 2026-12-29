@@ -1,25 +1,7 @@
 //! Reading fields that must occur at most once.
 use crate::RequestHead;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FieldError {
-    Duplicate,
-    NonText,
-    Malformed,
-    Unsupported,
-}
-impl std::fmt::Display for FieldError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Duplicate => "repeated HTTP field or parameter",
-            Self::NonText => "HTTP field is not UTF-8",
-            Self::Malformed => "malformed HTTP field",
-            Self::Unsupported => "unsupported HTTP field value",
-        })
-    }
-}
-impl std::error::Error for FieldError {}
-
+use crate::FieldError;
 pub fn unique<'a>(h: &RequestHead<'a>, name: &str) -> Result<Option<&'a str>, FieldError> {
     let mut fields = h.header_all(name);
     let first = fields.next();
@@ -30,4 +12,16 @@ pub fn unique<'a>(h: &RequestHead<'a>, name: &str) -> Result<Option<&'a str>, Fi
         .map(std::str::from_utf8)
         .transpose()
         .map_err(|_| FieldError::NonText)
+}
+
+/// Only the bytes before the first parameter. Callers choose their own
+/// whitespace and validation policy for this view.
+#[cfg(any(
+    feature = "compression",
+    feature = "json",
+    feature = "form",
+    feature = "multipart"
+))]
+pub(super) fn essence(value: &[u8]) -> &[u8] {
+    value.split(|b| *b == b';').next().unwrap_or_default()
 }

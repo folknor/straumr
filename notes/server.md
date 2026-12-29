@@ -366,10 +366,6 @@ Move Reader, Streamed, Home, Work, filter adapters and the shared length checks 
 
 # Extractors, forms and events
 
-## SRV-060 - Content declarations lose the field problem
-
-`web/media.rs::declared` reduces missing, malformed, duplicate, non-text and unsupported declarations to the requested format. Preserve the typed reason behind the 415. Authorization, cookies, singleton access and preflight now retain these distinctions.
-
 ## SRV-062 - A broken multipart form does not say where or by which limit
 
 *Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
@@ -385,20 +381,6 @@ Move Reader, Streamed, Home, Work, filter adapters and the shared length checks 
 *Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
 
 `multipart::find` recognizes CRLF, double dash and refused padding as boundary candidates, including partial lookahead. `scan` classifies the pair again. `advance` independently maps the first pair to Headers or Tail. They agree on accepted suffixes. Return a typed delimiter from one recognizer that can also say incomplete, ordinary content or refused padding. The first boundary requires a delimiter, while a near miss in data can be content. Preserve that context and the independent slow oracle in the cut tests.
-
-## SRV-065 - A body format allows declarations that are never right
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`media::declared` accepts `Format::Query` and `Path` only to reject them. A body format should bind its declaration matcher, parsed parameter result, decoder and diagnostic format. JSON and form need no retained parameter collection, while multipart needs precisely one validated boundary. Model declared versus explicitly untyped input separately from coding. Keep `Format` for reporting across all sources. `ContentError` in `src/failure.rs` can encode a JSON position on a path or malformed query internally. Use format-specific detail with a named JSON position. Preserve the second JSON parse that distinguishes syntax from a type mismatch.
-
-## SRV-068 - Decoding, declarations and header helpers are mixed
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`web.rs` currently mixes the public module surface, context, request, query parsing and eight JSON/form reader combinations. `media.rs` validates declarations, `extract.rs` chooses readers, and `src/failure.rs` runs serde. Move actual decoding and its error classification into format modules. Let the shared failure layer own safe diagnostic values. Use one declared/any-type choice per decoder and project it through async and blocking collection. Retain the typed-handler macro's useful compile-time restriction that only the final extractor can consume the request. Preserve blocking overrides and the Result extractor's ability to handle rejection.
-
-Separate singleton field access from cookie and authorization helpers in `headers.rs`. Conditional dates, CORS and content declarations currently depend on an authentication/cookie module for text cardinality. Keep their treatment of malformed input local. Share a media essence view where useful. `media::declared` validates the whole declaration, `multipart::headers` stores almost raw part type text after excluding nested multipart, and `compress_for` only needs normalized essence. These are different contracts. A part's `Option<String>` should make its raw status explicit.
 
 # Compression and files
 

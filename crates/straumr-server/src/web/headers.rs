@@ -4,7 +4,8 @@ use std::io;
 use straumr_base::base64;
 use straumr_http_core::grammar::is_token;
 
-use super::field::{FieldError, unique};
+use super::field::unique;
+use crate::FieldError;
 use FieldError::{Duplicate, Malformed, Unsupported};
 
 fn credential<'a>(h: &RequestHead<'a>, scheme: &str) -> Result<Option<&'a str>, FieldError> {

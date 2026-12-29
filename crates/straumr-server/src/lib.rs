@@ -73,8 +73,9 @@ pub use exchange::{BLOCK, HandoffRefused, HeadErrors};
 #[cfg(feature = "web")]
 pub use failure::Http2Error;
 pub use failure::{
-    BodyError, Cancelled, ConnectionError, ContentError, FailureCause, Format, ListenerError,
-    ListenerOperation, Phase, UploadLimit,
+    BodyError, BodyFormat, Cancelled, ConnectionError, ContentError, DeclarationError,
+    FailureCause, FieldError, Format, JsonPosition, ListenerError, ListenerOperation, Phase,
+    UploadLimit,
 };
 mod setting;
 pub use setting::InvalidSetting;

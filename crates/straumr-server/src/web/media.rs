@@ -1,6 +1,6 @@
 //! What a request says its body is.
 use super::{field::unique, is_coded};
-use crate::{BodyError, Format, RequestHead};
+use crate::{BodyError, BodyFormat, DeclarationError, FieldError, RequestHead};
 use straumr_http_core::grammar::is_token;
 
 /// Nobody may take content in a coding for what it is before that.
@@ -18,34 +18,51 @@ pub(super) fn uncoded(head: &RequestHead<'_>) -> Result<(), BodyError> {
 /// coding is refused for that first.
 pub(super) fn declared<'a>(
     head: &RequestHead<'a>,
-    format: Format,
+    format: BodyFormat,
 ) -> Result<Vec<(&'a str, String)>, BodyError> {
     uncoded(head)?;
-    let field = unique(head, "content-type").ok().flatten();
-    let parsed = field.and_then(|field| {
-        let (essence, rest) = field.split_at(field.find(';').unwrap_or(field.len()));
-        let (kind, subtype) = essence.trim_ascii().split_once('/')?;
-        let is = |a: &str, b: &str| kind.eq_ignore_ascii_case(a) && subtype.eq_ignore_ascii_case(b);
-        let fits = match format {
-            Format::Json => {
-                // RFC 6839 section 3.1.
-                let suffixed = subtype.rsplit_once('+').is_some_and(|(name, suffix)| {
-                    is_token(name.as_bytes()) && suffix.eq_ignore_ascii_case("json")
-                });
-                is("application", "json") || (kind.eq_ignore_ascii_case("application") && suffixed)
-            }
-            Format::Form => is("application", "x-www-form-urlencoded"),
-            Format::Multipart => is("multipart", "form-data"),
-            Format::Query | Format::Path => false,
-        };
-        fits.then(|| params(rest)).flatten()
-    });
-    parsed.ok_or(BodyError::UnsupportedType(format))
+    let refused = |reason| {
+        BodyError::UnsupportedType(DeclarationError {
+            requested: format,
+            reason,
+        })
+    };
+    let field = unique(head, "content-type")
+        .map_err(refused)?
+        .ok_or_else(|| refused(FieldError::Missing))?;
+    let (essence, rest) = field.split_at(super::field::essence(field.as_bytes()).len());
+    let (kind, subtype) = essence
+        .trim_ascii()
+        .split_once('/')
+        .filter(|(a, b)| is_token(a.as_bytes()) && is_token(b.as_bytes()))
+        .ok_or_else(|| refused(FieldError::Malformed))?;
+    let is = |a: &str, b: &str| kind.eq_ignore_ascii_case(a) && subtype.eq_ignore_ascii_case(b);
+    let fits = match format {
+        BodyFormat::Json => {
+            // RFC 6839 section 3.1.
+            let suffixed = subtype.rsplit_once('+').is_some_and(|(name, suffix)| {
+                is_token(name.as_bytes()) && suffix.eq_ignore_ascii_case("json")
+            });
+            is("application", "json") || (kind.eq_ignore_ascii_case("application") && suffixed)
+        }
+        BodyFormat::Form => is("application", "x-www-form-urlencoded"),
+        BodyFormat::Multipart => is("multipart", "form-data"),
+    };
+    let parameters = parse_params(rest, format == BodyFormat::Multipart)
+        .ok_or_else(|| refused(FieldError::Malformed))?;
+    if !fits {
+        return Err(refused(FieldError::Unsupported));
+    }
+    Ok(parameters)
 }
 
 /// The parameters behind a type or a disposition, from the first semicolon on. A name
 /// can be there twice. Empty ones are allowed and left out (RFC 9110 section 5.6.6).
-pub(super) fn params(mut rest: &str) -> Option<Vec<(&str, String)>> {
+#[cfg(feature = "multipart")]
+pub(super) fn params(rest: &str) -> Option<Vec<(&str, String)>> {
+    parse_params(rest, true)
+}
+fn parse_params(mut rest: &str, retain: bool) -> Option<Vec<(&str, String)>> {
     let mut pairs = Vec::new();
     loop {
         rest = rest.trim_ascii_start();
@@ -83,7 +100,9 @@ pub(super) fn params(mut rest: &str) -> Option<Vec<(&str, String)>> {
         if text.chars().any(|c| c.is_ascii_control() && c != '\t') {
             return None;
         }
-        pairs.push((key, text));
+        if retain {
+            pairs.push((key, text));
+        }
         rest = tail;
     }
 }
@@ -93,7 +112,7 @@ mod tests {
     use super::*;
     use crate::{ServerConn, ServerEvent};
 
-    fn refused(format: Format, fields: &str) -> bool {
+    fn refused(format: BodyFormat, fields: &str) -> bool {
         let wire = format!("POST / HTTP/1.1\r\nHost: a\r\n{fields}\r\n");
         let mut conn = ServerConn::new();
         assert_eq!(conn.feed(wire.as_bytes()), wire.len());
@@ -103,10 +122,36 @@ mod tests {
         match declared(&head, format) {
             Ok(_) => false,
             Err(BodyError::UnsupportedType(named)) => {
-                assert_eq!(named, format);
+                assert_eq!(named.requested, format);
                 true
             }
             Err(other) => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn declarations_retain_the_refusal_without_the_value() {
+        for (fields, reason) in [
+            ("", FieldError::Missing),
+            ("Content-Type: sentinel\r\n", FieldError::Malformed),
+            ("Content-Type: text/sentinel\r\n", FieldError::Unsupported),
+            (
+                "Content-Type: text/sentinel\r\nContent-Type: text/sentinel\r\n",
+                FieldError::Duplicate,
+            ),
+        ] {
+            let wire = format!("POST / HTTP/1.1\r\nHost: a\r\n{fields}\r\n");
+            let mut conn = ServerConn::new();
+            assert_eq!(conn.feed(wire.as_bytes()), wire.len());
+            let ServerEvent::Request(head) = conn.poll().unwrap() else {
+                panic!("request")
+            };
+            let error = declared(&head, BodyFormat::Json).unwrap_err();
+            assert_eq!(error.status(), 415);
+            assert!(!format!("{error:?} {error}").contains("sentinel"));
+            assert!(
+                matches!(error, BodyError::UnsupportedType(problem) if problem.reason == reason)
+            );
         }
     }
 
@@ -125,9 +170,9 @@ mod tests {
             "application/*+json",
         ] {
             let field = format!("Content-Type: {kind}\r\n");
-            assert!(!refused(Format::Json, &field), "{kind}");
-            assert!(refused(Format::Form, &field), "{kind}");
-            assert!(refused(Format::Multipart, &field), "{kind}");
+            assert!(!refused(BodyFormat::Json, &field), "{kind}");
+            assert!(refused(BodyFormat::Form, &field), "{kind}");
+            assert!(refused(BodyFormat::Multipart, &field), "{kind}");
         }
         for kind in [
             "",
@@ -151,9 +196,9 @@ mod tests {
             "application/x-www-form-urlencoded",
         ] {
             let field = format!("Content-Type: {kind}\r\n");
-            assert!(refused(Format::Json, &field), "{kind}");
+            assert!(refused(BodyFormat::Json, &field), "{kind}");
         }
-        assert!(refused(Format::Json, ""));
+        assert!(refused(BodyFormat::Json, ""));
         // HTTP allows any byte above ASCII between quotes, and this does not.
         let wire =
             b"POST / HTTP/1.1\r\nHost: a\r\nContent-Type: application/json; x=\"\xff\"\r\n\r\n";
@@ -162,13 +207,19 @@ mod tests {
         let ServerEvent::Request(head) = conn.poll().unwrap() else {
             panic!("expected request");
         };
-        assert!(declared(&head, Format::Json).is_err());
+        assert!(matches!(
+            declared(&head, BodyFormat::Json),
+            Err(BodyError::UnsupportedType(DeclarationError {
+                reason: FieldError::NonText,
+                ..
+            }))
+        ));
         let twice = "Content-Type: application/json\r\n".repeat(2);
-        assert!(refused(Format::Json, &twice));
+        assert!(refused(BodyFormat::Json, &twice));
         let form = "Content-Type: application/x-www-form-urlencoded; charset=UTF-8\r\n";
-        assert!(!refused(Format::Form, form));
+        assert!(!refused(BodyFormat::Form, form));
         let multipart = "Content-Type: multipart/form-data; boundary=a\r\n";
-        assert!(!refused(Format::Multipart, multipart));
-        assert!(refused(Format::Query, form));
+        assert!(!refused(BodyFormat::Multipart, multipart));
+        // Query and path formats are unrepresentable here.
     }
 }

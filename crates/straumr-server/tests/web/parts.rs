@@ -347,9 +347,9 @@ fn web_contract_multipart_debug_shows_only_lengths() {
     let data = "--abc\r\nContent-Disposition: form-data; name=field; filename=photo.png\r\nContent-Type: image/png\r\n\r\ncontents\r\n--abc--";
     let mut form = form(data, multipart::Limits::default());
     let part = form.next_blocking().unwrap().unwrap();
-    assert_eq!(part.content_type.as_deref(), Some("image/png"));
+    assert_eq!(part.raw_content_type.as_deref(), Some("image/png"));
     assert_eq!(
         format!("{part:?}"),
-        "Part { name_len: 5, filename_len: Some(9), content_type_len: Some(9), .. }"
+        "Part { name_len: 5, filename_len: Some(9), raw_content_type_len: Some(9), .. }"
     );
 }

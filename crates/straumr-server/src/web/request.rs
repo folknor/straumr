@@ -1,6 +1,6 @@
 //! Synthetic requests and the context shared by both connection drivers.
 #[cfg(any(feature = "json", feature = "form"))]
-use super::media;
+use super::decode::{self, Declaration, Decoder};
 use super::{Body, Config, NoValue, Params, Peer, RawPath, Threads, Values, Whose};
 use crate::{BodyFraming, OwnedRequestHead, exchange::UploadState};
 use std::sync::{Arc, atomic::AtomicUsize};
@@ -154,13 +154,6 @@ impl From<&Whose> for Reporting {
         }
     }
 }
-#[cfg(feature = "form")]
-pub(super) fn query<T: serde::de::DeserializeOwned>(
-    head: &OwnedRequestHead,
-) -> Result<T, crate::ContentError> {
-    serde_urlencoded::from_str(head.view().query().unwrap_or(""))
-        .map_err(|_| crate::ContentError::other(crate::Format::Query))
-}
 pub(super) fn uncoded_token() -> &'static str {
     straumr_http_core::ContentCoding::Identity.token()
 }
@@ -244,7 +237,7 @@ impl Request {
     /// [`head`](Self::head).
     #[cfg(feature = "form")]
     pub fn query<T: serde::de::DeserializeOwned>(&self) -> Result<T, crate::ContentError> {
-        query(&self.head)
+        super::query(&self.head)
     }
     /// Read the body as JSON, up to the limit of the route and this cap.
     ///
@@ -290,8 +283,7 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        let body = self.declared(crate::Format::Json)?;
-        Ok(crate::ContentError::read_json(&body.collect(cap).await?)?)
+        decode::Json.read(self, cap, Declaration::Declared).await
     }
     /// [`json`](Self::json) for a synchronous handler.
     #[cfg(feature = "json")]
@@ -299,8 +291,7 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        let body = self.declared(crate::Format::Json)?.blocking();
-        Ok(crate::ContentError::read_json(&body.collect(cap)?)?)
+        decode::Json.blocking(self, cap, Declaration::Declared)
     }
     /// [`json`](Self::json) whatever the request says of its type, for senders that are known
     /// to leave it out or to call it `text/plain`. A page can have a browser send such
@@ -310,8 +301,7 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        let body = self.of_any_type()?;
-        Ok(crate::ContentError::read_json(&body.collect(cap).await?)?)
+        decode::Json.read(self, cap, Declaration::Any).await
     }
     /// [`json_any_type`](Self::json_any_type) for a synchronous handler.
     #[cfg(feature = "json")]
@@ -319,8 +309,7 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        let body = self.of_any_type()?.blocking();
-        Ok(crate::ContentError::read_json(&body.collect(cap)?)?)
+        decode::Json.blocking(self, cap, Declaration::Any)
     }
     /// Read the body as a form in the encoding of a query, up to the limit of the route
     /// and this cap.
@@ -344,8 +333,7 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        let body = self.declared(crate::Format::Form)?;
-        Ok(crate::ContentError::read_form(&body.collect(cap).await?)?)
+        decode::Form.read(self, cap, Declaration::Declared).await
     }
     /// [`form`](Self::form) for a synchronous handler.
     #[cfg(feature = "form")]
@@ -353,8 +341,7 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        let body = self.declared(crate::Format::Form)?.blocking();
-        Ok(crate::ContentError::read_form(&body.collect(cap)?)?)
+        decode::Form.blocking(self, cap, Declaration::Declared)
     }
     /// [`form`](Self::form) whatever the request says of its type.
     #[cfg(feature = "form")]
@@ -362,8 +349,7 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        let body = self.of_any_type()?;
-        Ok(crate::ContentError::read_form(&body.collect(cap).await?)?)
+        decode::Form.read(self, cap, Declaration::Any).await
     }
     /// [`form_any_type`](Self::form_any_type) for a synchronous handler.
     #[cfg(feature = "form")]
@@ -371,21 +357,7 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        let body = self.of_any_type()?.blocking();
-        Ok(crate::ContentError::read_form(&body.collect(cap)?)?)
-    }
-    /// The body, if the head says that it has this format.
-    #[cfg(any(feature = "json", feature = "form"))]
-    fn declared(&mut self, format: crate::Format) -> Result<Body, crate::BodyError> {
-        media::declared(&self.head.view(), format)?;
-        Ok(self.body.take())
-    }
-    /// The body, if it is in no coding. A [`Body`] cannot say that of itself, so whatever
-    /// takes one for content is a method here.
-    #[cfg(any(feature = "json", feature = "form"))]
-    fn of_any_type(&mut self) -> Result<Body, crate::BodyError> {
-        media::uncoded(&self.head.view())?;
-        Ok(self.body.take())
+        decode::Form.blocking(self, cap, Declaration::Any)
     }
 }
 

@@ -50,7 +50,7 @@ use super::{Body, Request, media};
 use crate::tuning::web::{
     DEFAULT_FORM, DEFAULT_PART, DEFAULT_PART_HEADER, DEFAULT_PARTS, FORM_READ, SEARCHED,
 };
-use crate::{BodyError, BodyLimit, ContentError, Format};
+use crate::{BodyError, BodyFormat, BodyLimit, ContentError};
 use futures_lite::future::block_on;
 use std::ops::Range;
 use straumr_http_core::grammar::is_token;
@@ -90,7 +90,7 @@ pub struct Part<'a> {
     /// What the client calls the file, if it says that it is one. Untrusted, and never a
     /// path in the filesystem.
     pub filename: Option<String>,
-    pub content_type: Option<String>,
+    pub raw_content_type: Option<String>,
 }
 // The headers of a part are request body bytes.
 impl std::fmt::Debug for Part<'_> {
@@ -99,7 +99,7 @@ impl std::fmt::Debug for Part<'_> {
         f.debug_struct("Part")
             .field("name_len", &self.name.len())
             .field("filename_len", &length(&self.filename))
-            .field("content_type_len", &length(&self.content_type))
+            .field("raw_content_type_len", &length(&self.raw_content_type))
             .finish_non_exhaustive()
     }
 }
@@ -125,7 +125,7 @@ impl Part<'_> {
     }
     /// As [`collect`](Self::collect), for text in UTF-8. Anything else is a
     /// [`BodyError::Content`], and the end of the form. Nothing looks at a charset in
-    /// the [`content_type`](Self::content_type).
+    /// the [`raw_content_type`](Self::raw_content_type).
     pub async fn text(self, cap: BodyLimit) -> Result<String, BodyError> {
         let data = self.form.collect(cap).await?;
         self.form.text(data)
@@ -140,7 +140,7 @@ impl Part<'_> {
 struct Head {
     name: String,
     filename: Option<String>,
-    content_type: Option<String>,
+    raw_content_type: Option<String>,
 }
 enum State {
     First,
@@ -165,7 +165,7 @@ pub struct Multipart {
     eof: bool,
 }
 fn invalid() -> BodyError {
-    ContentError::malformed(Format::Multipart).into()
+    ContentError::Multipart.into()
 }
 /// A part can be streamed past the size of one Vec on a narrow target.
 /// Only the headers and a part collected in memory need to fit in one.
@@ -228,7 +228,7 @@ fn find_cr(data: &[u8]) -> Option<usize> {
 fn headers(data: &[u8]) -> Result<Head, BodyError> {
     let mut name = None;
     let mut filename = None;
-    let mut content_type = None;
+    let mut raw_content_type = None;
     for line in std::str::from_utf8(data)
         .map_err(|_| invalid())?
         .split("\r\n")
@@ -260,12 +260,15 @@ fn headers(data: &[u8]) -> Result<Head, BodyError> {
             if name.is_none() {
                 return Err(invalid());
             }
-        } else if k.eq_ignore_ascii_case("content-type") && content_type.is_none() {
+        } else if k.eq_ignore_ascii_case("content-type") && raw_content_type.is_none() {
             let ty = v.trim_ascii();
-            if ty.to_ascii_lowercase().starts_with("multipart/") {
+            if super::field::essence(ty.as_bytes())
+                .get(..10)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"multipart/"))
+            {
                 return Err(invalid());
             }
-            content_type = Some(ty.to_string());
+            raw_content_type = Some(ty.to_string());
         } else if k.eq_ignore_ascii_case("content-type")
             || (k.eq_ignore_ascii_case("content-transfer-encoding")
                 && !matches!(
@@ -279,7 +282,7 @@ fn headers(data: &[u8]) -> Result<Head, BodyError> {
     Ok(Head {
         name: name.ok_or_else(invalid)?,
         filename,
-        content_type,
+        raw_content_type,
     })
 }
 impl Request {
@@ -296,7 +299,7 @@ impl Request {
     pub fn multipart(&mut self, limits: Limits) -> Result<Multipart, BodyError> {
         let marker = {
             let head = self.head.view();
-            let params = media::declared(&head, Format::Multipart)?;
+            let params = media::declared(&head, BodyFormat::Multipart)?;
             let mut boundaries = params
                 .iter()
                 .filter(|(key, _)| key.eq_ignore_ascii_case("boundary"));
@@ -344,13 +347,13 @@ impl Multipart {
         let Head {
             name,
             filename,
-            content_type,
+            raw_content_type,
         } = head?;
         Some(Part {
             form: self,
             name,
             filename,
-            content_type,
+            raw_content_type,
         })
     }
     /// Do it on this thread, which waits for the client itself if the body lets it.

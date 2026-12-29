@@ -118,9 +118,11 @@ pub mod multipart;
 pub mod runtime;
 pub mod sse;
 
+#[cfg(any(feature = "json", feature = "form"))]
+mod decode;
 mod request;
 #[cfg(feature = "form")]
-use request::query;
+use decode::query;
 pub use request::{ContextInfo, Request};
 use request::{is_coded, uncoded_token};
 

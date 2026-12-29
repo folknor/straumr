@@ -318,10 +318,9 @@ fn what_is_copied_is_the_payload_on_both_sides() {
         }
     }
     check(BodyError::TooLarge);
-    check(ContentError {
-        format: Format::Json,
+    check(ContentError::Json {
         malformed: true,
-        position: None,
+        position: JsonPosition { line: 1, column: 2 },
     });
     check(Cancelled::Forced);
     check(CutShort);

@@ -478,7 +478,7 @@ async fn read(mut form: Multipart, setup: Setup, blocks: bool) -> Seen {
             head: Head {
                 name: part.name.clone(),
                 filename: part.filename.clone(),
-                content_type: part.content_type.clone(),
+                content_type: part.raw_content_type.clone(),
             },
             data: Vec::new(),
             whole: false,
