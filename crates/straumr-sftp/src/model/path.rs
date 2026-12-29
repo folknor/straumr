@@ -104,7 +104,8 @@ impl RemotePath {
             .ok_or(Error::InvalidPath(crate::PathFault::MissingFileName))?;
         let mut random = [0; 16];
         entropy(&mut random)?;
-        let tag = format!(".straumr-{:032x}.part", u128::from_be_bytes(random));
+        let width = random.len() * 2;
+        let tag = format!(".straumr-{:0width$x}.part", u128::from_be_bytes(random));
         // Entropy that a caller supplies can hit the name itself, and that file
         // is not to be touched before it is replaced.
         if tag.as_bytes() == file {
@@ -283,4 +284,17 @@ impl fmt::Debug for RemoteName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&Line(&self.0), f)
     }
+}
+
+#[test]
+fn different_wire_names_can_alias_in_a_case_folding_directory() {
+    let target = RemotePath::new(format!("/.STRAUMR-{}.PART", "0".repeat(32))).unwrap();
+    let temporary = target
+        .temporary(|bytes| {
+            bytes.fill(0);
+            Ok(())
+        })
+        .unwrap();
+    assert_ne!(target, temporary);
+    assert!(target.as_bytes().eq_ignore_ascii_case(temporary.as_bytes()));
 }

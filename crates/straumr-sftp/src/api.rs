@@ -375,6 +375,11 @@ macro_rules! shared_methods {
         /// [`UploadOptions::mode`] its permissions hold from the start, and others
         /// may be able to read it during the transfer.
         ///
+        /// Publication assumes the server treats the generated name and target
+        /// as distinct. Only equal byte strings are rejected locally. Case folding
+        /// or other aliases can expose the target during upload. The server must
+        /// also accept the temporary component length.
+        ///
         /// On failure the temporary file is removed if possible. In the Tokio
         /// driver, the next call that asks the server something cleans up after a
         /// dropped future.

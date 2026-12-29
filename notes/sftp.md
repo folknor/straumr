@@ -237,18 +237,6 @@ Keep one operation coordinator over that driver. It owns begin, settlement, admi
 
 **Regular-file checks do not give ownership of the destination.** `open_regular` follows links with metadata and open, then checks the opened object. Unix requests NONBLOCK for FIFO replacement. Other platforms have no equivalent precaution here. Metadata and open are separate, so a path can change between them, and a regular target reached through a link passes both checks. `open_target` can shorten that target. Newly created files use host permissions and inherited ACLs. These choices are significant for a shared directory. Offer explicit replace versus create-new behavior and a directory-relative, link-policy-aware opener for callers needing confinement. Refuse unsupported guarantees. Test pre-existing links, replacement between checks via an injected opener, creation permissions and unsupported hosts. `RemoteName::as_local` only filters spelling. It cannot certify uniqueness, length limits, access rights or containment. I found no production writes to tool caches, build output or ignored scratch areas. Local writes belong at the caller's authorized target and remote staging in the destination directory.
 
-## SFT-042 - Names on the server are compared byte by byte
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Atomic names assume remote byte equality describes file identity.** `RemotePath::temporary` rejects an exact target collision. Case folding or other server name equivalence can make two different byte strings denote the same absent destination. In that case exclusive creation can make the final name visible before publication. Component-length limits can also refuse the generated name where the requested name fits. Document remote name assumptions beside the existing rename and temporary-file ownership caveats. Keep the random width and spelling in one formatter, derive the hex width from the byte count and test with fixed entropy and a case-folding simulated namespace. No generic local comparison can prove distinctness on every remote filesystem.
-
-## SFT-043 - Equal times are weak evidence that a file did not change
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Timestamp equality is limited evidence.** `Times` and download comparison use whole Unix seconds and optional size. Same-size edits within one timestamp tick can pass and a server that omits the initial size can switch the default download to EOF mode with no final comparison. The checkpoint docs already warn about the former. The README's statement about detecting changes omits these conditions. Describe the actual comparison matrix and expose which evidence was available. Test absent fields appearing and disappearing, same-second equality and changes between checkpoints. A test cannot prove file identity from these fields. Separately `local::open_tests::a_file_is_cut_only_if_it_is_too_long` relies on a writable, exactly round-trippable timestamp and truncation changing it. Test the decision through a recorded set-length action and leave timestamp behavior to a host capability test.
-
 # Starting ssh
 
 ## SFT-046 - The program can start after its time is over, and blocks the executor

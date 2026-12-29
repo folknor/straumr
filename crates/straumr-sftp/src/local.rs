@@ -94,13 +94,21 @@ fn open_source(path: &Path, offset: u64) -> io::Result<File> {
 }
 
 fn open_target(path: &Path, offset: u64) -> io::Result<File> {
+    open_target_with(path, offset, File::set_len)
+}
+
+fn open_target_with(
+    path: &Path,
+    offset: u64,
+    resize: impl FnOnce(&File, u64) -> io::Result<()>,
+) -> io::Result<File> {
     let options = &mut OpenOptions::new();
     let (file, length) = open_at(path, options.write(true).create(offset == 0), offset)
         .map_err(at(crate::LocalOp::OpenTarget))?;
     // Only where there is something to cut off. ext4 as it is usually mounted writes a file out
     // as it is closed if it was cut to nothing, also one that had just been made.
     if length > offset {
-        file.set_len(offset).map_err(at(crate::LocalOp::Resize))?;
+        resize(&file, offset).map_err(at(crate::LocalOp::Resize))?;
     }
     Ok(file)
 }
@@ -266,7 +274,6 @@ pub(crate) use tokio::{TokioFile, at_rest, open_upload as open_tokio_upload};
 mod open_tests {
     use super::*;
     use std::io::Write;
-    use std::time::{Duration, SystemTime};
 
     #[test]
     fn local_names_keep_their_base_and_last_component() {
@@ -309,7 +316,6 @@ mod open_tests {
     fn a_file_is_cut_only_if_it_is_too_long() {
         let dir = straumr_test_support::Scratch::new("sftp-local");
         let path = dir.path().join("file");
-        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
         for (before, offset, cut, after) in [
             ("", 0, false, "new"),
             ("old", 3, false, "oldnew"),
@@ -318,12 +324,17 @@ mod open_tests {
         ] {
             let mut file = File::create(&path).unwrap();
             file.write_all(before.as_bytes()).unwrap();
-            file.set_modified(old).unwrap();
             drop(file);
-            // Closed again, since Windows need not say before that when it was changed.
-            drop(open_target(&path, offset).unwrap());
+            let mut requested = None;
+            drop(
+                open_target_with(&path, offset, |file, size| {
+                    requested = Some(size);
+                    file.set_len(size)
+                })
+                .unwrap(),
+            );
+            assert_eq!(requested, cut.then_some(offset));
             let meta = path.metadata().unwrap();
-            assert_eq!(meta.modified().unwrap() != old, cut, "{before:?} {offset}");
             assert_eq!(meta.len(), offset);
 
             std::fs::write(&path, before).unwrap();

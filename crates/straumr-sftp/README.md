@@ -106,9 +106,15 @@ configuration file; supply your own program with `SshConfig::askpass` there.
   `append`), `Mode::new`, `PathPair`, and `SymlinkTarget` cover file operations
   and links.
 - Transfers are pipelined (`read`, `write`, `download`, `upload`,
-  `upload_atomic`). Downloads default to the size reported on open and fail
-  with `Error::Changed` if size or mtime changes; use `Length::UntilEof` for
-  files without a meaningful size.
+  `upload_atomic`). By default a download with a reported size checks it and
+  any reported modification time again at the end. Early EOF or a difference
+  gives `Error::Changed`. A required field disappearing gives
+  `Error::Unsupported`. Without an initial size, or with `Length::UntilEof`,
+  the client reads to EOF and skips the final comparison. When resuming at a
+  nonzero offset it checks the fields saved in `DownloadCheckpoint` before
+  reading. Its `size()` and `mtime()` show the evidence available. Times have
+  whole-second resolution, so edits of equal size within a second can pass.
+  `allow_changes` disables the comparisons.
 - Keep `DownloadCheckpoint` or `UploadCheckpoint` to resume across attempts or
   sessions (`UploadCheckpoint::resume` reconstructs one from saved state).
   `UploadOptions` controls permissions (`UploadMode::ServerDefault`, `OnCreate`,
