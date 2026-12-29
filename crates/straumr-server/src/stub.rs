@@ -783,7 +783,7 @@ impl Stub {
         // changes and the final result fit even if nobody waits yet.
         let (give, take) = mpsc::sync_channel::<Shutdown>(1);
         let (send, receive) = mpsc::sync_channel(3);
-        match straumr_diagnostics::NamedThread::new("stub-finish").spawn(move || {
+        match straumr_diagnostics::NamedThread::new("verify").spawn(move || {
             if let Ok(job) = take.recv() {
                 let done = job.run(|phase| {
                     drop(send.send(Progress::Waiting(phase)));
