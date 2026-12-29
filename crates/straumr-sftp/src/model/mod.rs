@@ -7,67 +7,116 @@ pub use path::{PathPair, RemoteName, RemotePath, SymlinkTarget};
 /// with read or write access. Creation and append enable writing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
-pub struct OpenOptions(pub(crate) u32);
+pub struct OpenOptions {
+    access: Access,
+    append: bool,
+    creation: Disposition,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Disposition {
+    Existing,
+    Create,
+    Truncate,
+    Exclusive,
+}
 
 impl OpenOptions {
-    const READ: u32 = 0x01;
-    const WRITE: u32 = 0x02;
-    const APPEND: u32 = 0x04;
-    const CREATE: u32 = 0x08;
-    const TRUNCATE: u32 = 0x10;
-    const EXCLUSIVE: u32 = 0x20;
+    pub(crate) const fn flags(self) -> u32 {
+        let access = match self.access {
+            Access::Read => 1,
+            Access::Write => 2,
+            Access::Both => 3,
+        };
+        let creation = match self.creation {
+            Disposition::Existing => 0,
+            Disposition::Create => 8,
+            Disposition::Truncate => 8 | 16,
+            Disposition::Exclusive => 8 | 32,
+        };
+        access | creation | if self.append { 4 } else { 0 }
+    }
 
     pub(crate) const fn writes(self) -> bool {
-        self.0 & Self::write().0 != 0
+        !matches!(self.access, Access::Read)
     }
-
     pub(crate) const fn appends(self) -> bool {
-        self.0 & Self::APPEND != 0
+        self.append
     }
-
-    /// Whether opening the file can itself change something.
     pub(crate) const fn changes(self) -> bool {
-        self.0 & (Self::CREATE | Self::TRUNCATE) != 0
+        !matches!(self.creation, Disposition::Existing)
     }
 
     /// Read an existing file.
     pub const fn read() -> Self {
-        Self(Self::READ)
+        Self {
+            access: Access::Read,
+            append: false,
+            creation: Disposition::Existing,
+        }
     }
 
     /// Write an existing file without truncation.
     pub const fn write() -> Self {
-        Self(Self::WRITE)
+        Self {
+            access: Access::Write,
+            ..Self::read()
+        }
     }
 
     /// Read and write an existing file.
     pub const fn read_write() -> Self {
-        Self(Self::read().0 | Self::write().0)
+        Self {
+            access: Access::Both,
+            ..Self::read()
+        }
+    }
+
+    const fn writable(mut self) -> Self {
+        if !self.writes() {
+            self.access = Access::Both;
+        }
+        self
     }
 
     /// Write at the end regardless of offset.
     pub const fn append(self) -> Self {
-        Self(self.0 | Self::write().0 | Self::APPEND)
+        Self {
+            append: true,
+            ..self.writable()
+        }
     }
 
     /// Create the file if missing.
-    pub const fn create(self) -> Self {
-        Self(self.0 | Self::write().0 | Self::CREATE)
+    pub const fn create(mut self) -> Self {
+        if !self.changes() {
+            self.creation = Disposition::Create;
+        }
+        self.writable()
     }
 
     /// Create the file or empty it if it exists.
-    pub const fn truncate(self) -> Self {
-        if self.0 & Self::EXCLUSIVE != 0 {
-            self
-        } else {
-            Self(self.create().0 | Self::TRUNCATE)
+    pub const fn truncate(mut self) -> Self {
+        if !matches!(self.creation, Disposition::Exclusive) {
+            self.creation = Disposition::Truncate;
         }
+        self.writable()
     }
 
     /// Create a new file exclusively. This takes precedence over truncation
     /// regardless of builder order.
     pub const fn create_new(self) -> Self {
-        Self((self.create().0 & !Self::TRUNCATE) | Self::EXCLUSIVE)
+        Self {
+            creation: Disposition::Exclusive,
+            ..self.writable()
+        }
     }
 }
 

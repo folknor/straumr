@@ -355,7 +355,7 @@ impl Request<'_> {
             } => {
                 out.head(kind::OPEN, id)?;
                 out.bytes(path.as_bytes())?;
-                out.u32(options.0)?;
+                out.u32(options.flags())?;
                 attrs.encode(out)
             }
             R::Read {

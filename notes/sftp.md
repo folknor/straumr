@@ -83,14 +83,6 @@ Where: `model::Handle`, `RemoteFile`, `Client::transient`
 
 Representation and proposed invariant: Raw bounded bytes are appropriate for the codec. Typed session calls accept a decoded handle from any session, and file and directory handles interchange. Mint session-bound file and directory handles when accepting OPEN and OPENDIR. Keep the higher-level owner check now implemented by Weak pointer identity. Give temporary ownership a token so a changing open returns its own handle without relying on last/pop and MissingHandle.
 
-## SFT-009 - Access, creation and place of a write are packed into flags
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-Where: `OpenOptions`, `Mutation::Write`
-
-Representation and proposed invariant: The public builder already protects creation flag combinations. Internally, access, append placement and creation policy are packed in a crate-visible integer. Use an access enum and creation disposition with a single wire conversion. Represent placement as Append or At(offset). Keep confirmed <= submitted <= total in a private progress value. Today append carries a meaningless zero offset and `write_at` and `Entry::conclude` both track the confirmed prefix for live and dropped reports.
-
 ## SFT-010 - Attributes that were read and those to set are one type
 
 *Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*

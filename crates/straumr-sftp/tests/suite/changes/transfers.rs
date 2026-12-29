@@ -50,15 +50,24 @@ fn a_write_that_fails_halfway_says_how_far_it_came() {
         let Error::Unconfirmed { change, .. } = error else {
             panic!("{error}");
         };
-        let expected = Mutation::Write {
-            path: remote("/a"),
-            append: false,
-            offset: 7,
-            length: 5,
-            submitted: 3,
-            confirmed: 2,
+        let Mutation::Write {
+            path,
+            placement,
+            progress,
+        } = change
+        else {
+            panic!("{change:?}")
         };
-        assert_eq!(change, expected);
+        assert_eq!(path, remote("/a"));
+        assert_eq!(placement, straumr_sftp::Placement::At(7));
+        assert_eq!(
+            (
+                progress.length(),
+                progress.submitted(),
+                progress.confirmed()
+            ),
+            (5, 3, 2)
+        );
 
         // The third is confirmed, and the fourth cannot be sent any more.
         let end = |id| Some([status(id, 0), BROKEN.to_vec()].concat());
@@ -98,11 +107,10 @@ fn a_dropped_write_stops_where_it_was() {
         assert!(matches!(
             dropped.change,
             Mutation::Write {
-                append: true,
-                submitted: 3,
-                confirmed: 3,
+                placement: straumr_sftp::Placement::Append,
+                progress,
                 ..
-            }
+            } if (progress.submitted(), progress.confirmed()) == (3, 3)
         ));
     });
 }

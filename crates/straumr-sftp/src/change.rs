@@ -23,6 +23,47 @@ use crate::text::ForeignText;
 use crate::types::InterruptedUpload;
 use crate::{RemotePath, SymlinkTarget};
 
+/// Where a positional write places its bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// The server chooses the end of the file.
+    Append,
+    /// The first byte offset.
+    At(u64),
+}
+
+/// Ordered byte counts for a write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteProgress {
+    length: u64,
+    submitted: u64,
+    confirmed: u64,
+}
+
+impl WriteProgress {
+    pub(crate) fn first(length: u64, submitted: u64) -> Self {
+        assert!(submitted <= length);
+        Self {
+            length,
+            submitted,
+            confirmed: 0,
+        }
+    }
+
+    /// Total bytes requested by the caller.
+    pub fn length(self) -> u64 {
+        self.length
+    }
+    /// Bytes that may have reached the server.
+    pub fn submitted(self) -> u64 {
+        self.submitted
+    }
+    /// Contiguous bytes acknowledged by the server.
+    pub fn confirmed(self) -> u64 {
+        self.confirmed
+    }
+}
+
 /// A change that the server was asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -40,17 +81,10 @@ pub enum Mutation {
     Write {
         /// The path the file was opened by.
         path: RemotePath,
-        /// Whether the file was opened to append, which leaves the place to the
-        /// server and `offset` without a meaning.
-        append: bool,
-        /// Where the data was to begin.
-        offset: u64,
-        /// The bytes to write in all.
-        length: u64,
-        /// How many of them, from the first on, may have reached the server.
-        submitted: u64,
-        /// How many of them, from the first on, the server says it has written.
-        confirmed: u64,
+        /// Where the write starts.
+        placement: Placement,
+        /// The requested, submitted and acknowledged lengths.
+        progress: WriteProgress,
     },
     /// Set attributes by path.
     SetAttrs {
@@ -172,9 +206,11 @@ impl fmt::Display for Mutation {
             Self::Rename { to, .. } | Self::PosixRename { to, .. } | Self::HardLink { to, .. } => {
                 write!(f, " to {to}")
             }
-            Self::Write {
-                length, confirmed, ..
-            } => write!(f, " ({confirmed} of {length} bytes confirmed)"),
+            Self::Write { progress, .. } => write!(
+                f,
+                " ({} of {} bytes confirmed)",
+                progress.confirmed, progress.length
+            ),
             _ => Ok(()),
         }
     }
@@ -332,8 +368,12 @@ impl Entry {
     /// write counts its bytes.
     pub(crate) fn conclude(&mut self, fate: Fate) {
         if let Mutation::Write {
-            submitted,
-            confirmed,
+            progress:
+                WriteProgress {
+                    submitted,
+                    confirmed,
+                    ..
+                },
             ..
         } = &mut self.change
         {
@@ -368,8 +408,9 @@ impl Entry {
 
     /// The next part of a write is asked for.
     fn write_on(&mut self, upto: u64, ticket: Ticket<Answer>) {
-        if let Mutation::Write { submitted, .. } = &mut self.change {
-            *submitted = upto;
+        if let Mutation::Write { progress, .. } = &mut self.change {
+            assert!(progress.confirmed <= upto && upto <= progress.length);
+            progress.submitted = upto;
         }
         self.state = State::Waiting(ticket);
     }
@@ -380,9 +421,9 @@ impl Entry {
             return Outcome::Unknown;
         };
         let partial = match self.change {
-            Mutation::Write {
-                confirmed, length, ..
-            } => confirmed != 0 && confirmed != length,
+            Mutation::Write { progress, .. } => {
+                progress.confirmed != 0 && progress.confirmed != progress.length
+            }
             _ => false,
         };
         match fate {
@@ -756,11 +797,12 @@ mod tests {
         ] {
             let change = Mutation::Write {
                 path: path("/a"),
-                append: false,
-                offset: 0,
-                length: 9,
-                submitted: before + 3,
-                confirmed: before,
+                placement: Placement::At(0),
+                progress: WriteProgress {
+                    length: 9,
+                    submitted: before + 3,
+                    confirmed: before,
+                },
             };
             let mut entry = Entry {
                 id: 0,
@@ -772,10 +814,8 @@ mod tests {
             };
             entry.conclude(fate);
             assert_eq!(entry.outcome(), expected);
-            assert!(
-                matches!(entry.change, Mutation::Write { submitted, confirmed, .. }
-                if (submitted, confirmed) == bytes)
-            );
+            assert!(matches!(entry.change, Mutation::Write { progress, .. }
+                if (progress.submitted(), progress.confirmed()) == bytes));
         }
     }
 }

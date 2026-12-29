@@ -1078,13 +1078,19 @@ impl<T: Transport> Client<T> {
         // One entry for the whole call. Between the answer to one chunk and the
         // request for the next nothing waits.
         let mut entry = None;
-        let mut confirmed = 0;
         for chunk in data.chunks(self.write_chunk()) {
+            let confirmed = match entry {
+                None => 0,
+                Some(id) => match self.changes.get(id).map(|entry| &entry.change) {
+                    Some(Mutation::Write { progress, .. }) => progress.confirmed(),
+                    _ => return Err(Error::Internal(crate::InternalFault::MissingEntry).into()),
+                },
+            };
             let result = self
                 .write_part(file, offset, data.len(), confirmed, chunk, &mut entry)
                 .await;
             match result {
-                Ok(()) => confirmed += chunk.len() as u64,
+                Ok(()) => {}
                 Err(fault)
                     if confirmed == 0 || matches!(fault.error, Error::Unconfirmed { .. }) =>
                 {
@@ -1116,11 +1122,12 @@ impl<T: Transport> Client<T> {
         } else {
             let change = Mutation::Write {
                 path: file.path.clone(),
-                append: file.options.appends(),
-                offset,
-                length: length as u64,
-                submitted,
-                confirmed: 0,
+                placement: if file.options.appends() {
+                    crate::Placement::Append
+                } else {
+                    crate::Placement::At(offset)
+                },
+                progress: crate::WriteProgress::first(length as u64, submitted),
             };
             *entry.insert(self.ask(change, None, request).await?)
         };

@@ -24,7 +24,7 @@ mod types;
 #[cfg(windows)]
 mod windows_pipe;
 
-pub use change::{DroppedChange, DroppedChanges, Mutation, Outcome};
+pub use change::{DroppedChange, DroppedChanges, Mutation, Outcome, Placement, WriteProgress};
 pub use client::FileEvidence;
 pub use driver::blocking::Sftp;
 pub use error::{
