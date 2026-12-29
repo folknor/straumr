@@ -559,6 +559,20 @@ impl Transport {
         }
     }
 }
+// A worker can start after the timer fires, even after cancellation.
+// Attribute the wait to what was happening while there was time left.
+fn lookup_wait(end: Cutoff) -> (socket::DialWaitObserver, impl Fn() -> bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let local = Arc::new(AtomicBool::new(false));
+    let state = Arc::clone(&local);
+    let observer = socket::DialWaitObserver::new(move |wait| {
+        if !end.expired() {
+            state.store(matches!(wait, socket::DialWait::Local), Ordering::Release);
+        }
+    });
+    (observer, move || local.load(Ordering::Acquire))
+}
+
 impl Target {
     /// Has `connector` open a connection, and gives up at the deadline whatever the
     /// connector does about that. A stream that comes too late is a timeout as well.
@@ -584,46 +598,43 @@ impl Target {
             Some(addr) => vec![addr],
             None => {
                 let stage = ConnectStage::Resolve;
-                use std::sync::atomic::{AtomicBool, Ordering};
-                let local = Arc::new(AtomicBool::new(false));
-                let state = Arc::clone(&local);
-                let observer = socket::DialWaitObserver::new(move |wait| {
-                    state.store(matches!(wait, socket::DialWait::Local), Ordering::Release);
-                });
-                let lookup = async {
-                    let (host, port) = (self.origin.dial_host(), self.origin.port());
-                    let list = self.context.resolve(host, port, &observer).await;
-                    list.map_err(|e| Error::from_dial(stage, e))
-                };
-                self.phase(stage, lookup).await.map_err(|error| {
-                    if error.kind() == ErrorKind::ConnectTimeout && local.load(Ordering::Acquire) {
-                        let cause = io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            TransportFailure::LookupPending,
-                        );
-                        Error::with_source(
-                            ErrorKind::ConnectTimeout,
-                            socket::DialError::Local(cause),
-                        )
-                        .at_stage(stage)
-                        .of_deadline(self.deadline.end())
-                    } else {
-                        error
-                    }
-                })?
+                let (observer, local) = lookup_wait(self.deadline.clone());
+                let (host, port) = (self.origin.dial_host(), self.origin.port());
+                self.context
+                    .resolve_until(host, port, &self.deadline, &observer)
+                    .await
+                    .map_err(|error| {
+                        if matches!(error, socket::DialError::Expired) && local() {
+                            let cause = io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                TransportFailure::LookupPending,
+                            );
+                            Error::with_source(
+                                ErrorKind::ConnectTimeout,
+                                socket::DialError::Local(cause),
+                            )
+                            .at_stage(stage)
+                            .of_deadline(self.deadline.end())
+                        } else {
+                            Error::from_dial(stage, error).of_deadline(self.deadline.end())
+                        }
+                    })?
             }
         };
         let stage = ConnectStage::Dial;
-        self.phase(stage, async {
-            let observer = socket::DialWaitObserver::default();
-            let dial = self
-                .context
-                .dial(list, self.driver, &self.deadline, &observer);
-            let socket = dial.await;
-            // A dial that expired did so at this very deadline.
-            socket.map_err(|e| Error::from_dial(stage, e).of_deadline(self.deadline.end()))
-        })
-        .await
+        let observer = socket::DialWaitObserver::default();
+        self.context
+            .dial(list, self.driver, &self.deadline, &observer)
+            .await
+            .map_err(|cause| {
+                let error =
+                    if matches!(cause, socket::DialError::Local(_)) && self.deadline.expired() {
+                        Error::with_source(ErrorKind::ConnectTimeout, cause).at_stage(stage)
+                    } else {
+                        Error::from_dial(stage, cause)
+                    };
+                error.of_deadline(self.deadline.end())
+            })
     }
 
     async fn phase<T>(
@@ -747,6 +758,22 @@ mod tests {
     use crate::*;
     use futures_lite::future;
     use std::{sync::Arc, task::Poll};
+    #[test]
+    fn worker_start_after_expiration_cannot_erase_local_wait() {
+        use socket::DialWait;
+        for late in [false, true] {
+            let clock = straumr_test_support::HandClock::new();
+            let limit = std::time::Duration::from_secs(1);
+            let (observer, local) = super::lookup_wait(Cutoff::after(clock.handle(), limit));
+            observer.on(DialWait::Local);
+            if late {
+                clock.advance(limit);
+            }
+            observer.on(DialWait::Resolver);
+            assert_eq!(local(), late);
+        }
+    }
+
     #[test]
     fn origin_parts_keep_the_authority_separate_from_the_target() {
         use straumr_http_core::h2::conn::Scheme;

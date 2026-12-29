@@ -434,7 +434,7 @@ impl Network for SystemNetwork {
                 driver, context, ..
             } = ask.means;
             let observer = term.observer(&ask.peer.end);
-            let dial = context.dial(addresses, driver, &ask.peer.end, &observer);
+            let dial = context.start_attempts(addresses, driver, &ask.peer.end, &observer);
             let socket = dial.await?;
             Ok(NetworkStream(Kind::Socket(socket)))
         })

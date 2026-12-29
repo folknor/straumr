@@ -130,6 +130,21 @@ impl DialContext {
         &self.options
     }
 
+    /// Resolve a host within the given time. A system call already in
+    /// progress keeps its DNS permit until the worker returns.
+    pub async fn resolve_until(
+        &self,
+        host: &str,
+        port: u16,
+        cutoff: &Cutoff,
+        observer: &DialWaitObserver,
+    ) -> Result<Vec<SocketAddr>, DialError> {
+        cutoff
+            .race(self.resolve(host, port, observer), DialError::Expired)
+            .await
+    }
+
+    /// Untimed lookup for callers that manage their own cancellation.
     /// The addresses of a host, at least one. `waits` hears nothing for a
     /// [known host](known_host).
     pub async fn resolve(
@@ -165,8 +180,8 @@ impl DialContext {
     /// [`DialError::Unreachable`], and finally [`DialError::NoRoute`]. Neither the order
     /// of the addresses nor that of their failures changes which of these it is.
     ///
-    /// Past `cutoff` no further address is tried. It does not end the tries under
-    /// way: the caller waits for it.
+    /// The cutoff bounds completion, including the last pending address.
+    /// A previous local failure takes precedence over expiration.
     ///
     /// `waits` hears `Peer` at the first address and at the last one, and `Local`
     /// for good at the first local failure: from then on a deadline cuts short a
@@ -178,6 +193,31 @@ impl DialContext {
         cutoff: &Cutoff,
         observer: &DialWaitObserver,
     ) -> Result<Socket, DialError> {
+        self.attempts(list, reactor, super::Window::Complete(cutoff), observer)
+            .await
+    }
+
+    /// Schedule attempts with a last-start cutoff only. The caller owns
+    /// completion and must cancel pending sockets at its deadline.
+    pub async fn start_attempts(
+        &self,
+        list: Vec<SocketAddr>,
+        reactor: Driver,
+        cutoff: &Cutoff,
+        observer: &DialWaitObserver,
+    ) -> Result<Socket, DialError> {
+        self.attempts(list, reactor, super::Window::Start(cutoff), observer)
+            .await
+    }
+
+    async fn attempts(
+        &self,
+        list: Vec<SocketAddr>,
+        reactor: Driver,
+        window: super::Window<'_>,
+        observer: &DialWaitObserver,
+    ) -> Result<Socket, DialError> {
+        let (super::Window::Start(cutoff) | super::Window::Complete(cutoff)) = window;
         let DialOptions {
             keepalive,
             attempt_delay: delay,
@@ -191,6 +231,6 @@ impl DialContext {
                 cutoff.clone(),
             ))
         };
-        super::race(self.connection, list, delay, cutoff, observer, connect).await
+        super::race(self.connection, list, delay, window, observer, connect).await
     }
 }

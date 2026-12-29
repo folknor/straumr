@@ -288,34 +288,6 @@ Use a validated, nonempty address set with a single conversion error, and keep B
 
 `DialContext::resolve`, the exhausted-with-no-failure branch of `socket.rs::race`, and proxy `Attempt::lookup` for `Found::Addresses` all manufacture Unreachable with NotFound. The same proxy function lowers `Found::ByName` to an empty list when allowed, and `SystemNetwork::connect` reports Local with InvalidInput for an empty list. These are legitimate different outcomes for different facts. The representation hides the difference. Normalize an empty address answer once at the raw lookup boundary and never send a by-name request through an address-only dial. Preserve known-host bypass at both entry points. They already call one owner, `known_host`, before handing work to different extension points.
 
-## CLI-063 - The cutoff of a dial ends only the start of attempts
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`DialContext::dial` documents this. A pending last attempt has no stagger alarm, and an earlier one with delay MAX can also wait indefinitely. `resolve` has no cutoff at all. `Target::phase` supplies the other half for direct HTTP. The proxy needs its own scheduling and a caller using the socket API must supply this independently. `tests/keepalive.rs::check` passes 30 seconds but awaits dial directly, so this does not bound the test. The TLS test helper uses MAX. A deadline checked before polling a step also cannot interrupt synchronous user code.
-
-Make the ordinary operation own a complete timed wait. Give the proxy an explicitly named lower-level attempt scheduler with a start cutoff. Keep separate semantics for `held_to` and `Cutoff::race` where required. The former grants a final poll for a connector to name the stage, the latter checks expiry before work. The existing late-connector test pins that distinction. Add never-ready one-address and MAX-delay tests for both APIs and guard real peer tests with test-support patience independent of the reactor.
-
-*Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-Make the distinction between an attempt start cutoff and a completion deadline visible too. `dial` stops starting addresses at the cutoff, but a pending attempt can still win or stay pending. `Target::phase` and the proxy's `Attempt::run` own completion. A public operation named `dial_until` that owns completion and an explicit lower-level race with a last-start cutoff would make it hard to accidentally wait indefinitely. Keep the proxy's ability to end a turn early and judge what was still pending.
-
-## CLI-064 - A timeout loses the local failure that came before it
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`race` remembers a Local failure even as it tries further addresses. The proxy consumes DialWait changes. Direct `Target::dial` installs the default ignoring observer for TCP. If one address fails locally and another stalls until expiry, `phase` drops the race and reports a bare Dial timeout. The local evidence that would win a completed race is gone. The unit test `a_local_failure_outlives_the_race_it_happened_in` checks the observer for Local plus Stall but stops at Pending. DNS does preserve a local timeout cause here.
-
-There is a second timing issue for DNS. The direct observer stores a boolean on the task and the offload worker. A worker can publish Resolver after the deadline, even after the waiter is dropped, before the timeout handler loads the boolean. The handler then loses evidence that the budget was spent waiting locally. Acquire/release orders memory but does not establish which state held at expiry. Compare the proxy's Report, which samples time left and has a term that closes. The lookup worker holds its permit until the OS returns, correctly, even on cancellation.
-
-Have the operation own an expiring record of wait transitions, retain the first local dial cause, and return the snapshot with a timeout. Freeze or reject late transitions on the supplied clock. Keep the timeout kind and deadline for sharing decisions. Test with a delayed worker barrier on both sides of expiry, cancellation, and Local followed by a pending attempt. Assert source, stage and HttpDialFailed cause as well as observer calls. Keep callbacks outside locks.
-
-*Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-`DialError::weight` and `or` decide the winning failure. The `worse` closure in `socket.rs::race` independently recognizes Local as absorbing for the observer, and the first/last Peer publication guard repeats that test. The existing scripted race test covers several orders. Make one accumulator own the strongest error and the transition to permanent local evidence, publishing changes from that state.
-
-There is a visibility difference outside the race. `Target::dial` installs a local-state observer for lookup but a default observer for TCP. A local failure followed by a stalled attempt can therefore end as a direct phase timeout without that local evidence. Proxy `network.rs::Report::pass_on` and `connector/attempt.rs::Attempt::term` preserve it for route judgment. The direct client has no next-route decision to make, but diagnostics could still carry the reason. Preserve deadline ownership separately from the strongest evidence. Test the Local then Stall script through the direct deadline adapter as well as the race.
-
 ## CLI-065 - A shortage while resolving is guessed from errno
 
 *Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*

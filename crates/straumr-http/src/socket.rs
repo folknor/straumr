@@ -196,11 +196,35 @@ fn interleave(list: Vec<SocketAddr>) -> Vec<SocketAddr> {
 }
 type Attempt<T> = Pin<Box<dyn Future<Output = Result<T, DialError>> + Send>>;
 
+#[derive(Clone, Copy)]
+enum Window<'a> {
+    Start(&'a Cutoff),
+    Complete(&'a Cutoff),
+}
+
+#[derive(Default)]
+struct Failures(Option<DialError>);
+impl Failures {
+    fn local(&self) -> bool {
+        matches!(self.0, Some(DialError::Local(_)))
+    }
+    fn add(&mut self, error: DialError, observer: &DialWaitObserver) {
+        let was_local = self.local();
+        self.0 = Some(match self.0.take() {
+            Some(first) => first.or(error),
+            None => error,
+        });
+        if !was_local && self.local() {
+            observer.on(DialWait::Local);
+        }
+    }
+}
+
 async fn race<T>(
     connection: ClientConnection,
     list: Vec<SocketAddr>,
     delay: Duration,
-    cutoff: &Cutoff,
+    window: Window<'_>,
     observer: &DialWaitObserver,
     connect: impl Fn(SocketAddr) -> Attempt<T>,
 ) -> Result<T, DialError> {
@@ -208,17 +232,9 @@ async fn race<T>(
     let mut running: Vec<Attempt<T>> = Vec::new();
     let mut stagger: Option<Alarm> = None;
     let mut started = 0usize;
-    let mut failed: Option<DialError> = None;
-    let worse = |failed: &mut Option<DialError>, e| {
-        if matches!(e, DialError::Local(_)) && !matches!(failed, Some(DialError::Local(_))) {
-            observer.on(DialWait::Local);
-        }
-        *failed = Some(match failed.take() {
-            Some(first) => first.or(e),
-            None => e,
-        });
-    };
-    std::future::poll_fn(|cx| {
+    let mut failed = Failures::default();
+    let (Window::Start(cutoff) | Window::Complete(cutoff)) = window;
+    let work = std::future::poll_fn(|cx| {
         // Each failure admits a replacement, including when several
         // attempts complete in the same poll. Poll each live attempt once.
         let mut starts = usize::from(started == 0);
@@ -227,7 +243,7 @@ async fn race<T>(
             match running[i].poll(cx) {
                 Poll::Ready(Ok(socket)) => return Poll::Ready(Ok(socket)),
                 Poll::Ready(Err(e)) => {
-                    worse(&mut failed, e);
+                    failed.add(e, observer);
                     starts += 1;
                     drop(running.swap_remove(i));
                 }
@@ -246,7 +262,7 @@ async fn race<T>(
             stagger = None;
             if waiting.len() > 0 && cutoff.expired() {
                 waiting = Vec::new().into_iter();
-                worse(&mut failed, DialError::Expired);
+                failed.add(DialError::Expired, observer);
             }
             if let Some(addr) = waiting.next() {
                 // The first poll is what dials, so nothing comes in between,
@@ -266,13 +282,13 @@ async fn race<T>(
                     );
                 }
                 let all_tried = waiting.len() == 0;
-                if (first || all_tried) && !matches!(failed, Some(DialError::Local(_))) {
+                if (first || all_tried) && !failed.local() {
                     observer.on(DialWait::Peer { all_tried });
                 }
                 match dialled {
                     Poll::Ready(Ok(socket)) => return Poll::Ready(Ok(socket)),
                     Poll::Ready(Err(e)) => {
-                        worse(&mut failed, e);
+                        failed.add(e, observer);
                         starts += 1;
                     }
                     Poll::Pending => running.push(attempt),
@@ -287,12 +303,19 @@ async fn race<T>(
                     return Poll::Pending;
                 }
                 return Poll::Ready(Err(failed
+                    .0
                     .take()
                     .unwrap_or_else(|| DialError::Unreachable(io::ErrorKind::NotFound.into()))));
             }
         }
-    })
-    .await
+    });
+    match window {
+        Window::Start(_) => work.await,
+        Window::Complete(_) => match cutoff.race(work, DialError::Expired).await {
+            Err(DialError::Expired) if failed.local() => Err(failed.0.unwrap()),
+            result => result,
+        },
+    }
 }
 
 #[cfg(all(test, feature = "blocking"))]
@@ -395,7 +418,7 @@ mod tests {
                 connection(),
                 list,
                 delay,
-                &long(),
+                Window::Start(&long()),
                 &observer,
                 connect,
             )));
@@ -500,7 +523,7 @@ mod tests {
                 connection(),
                 list,
                 delay,
-                &cutoff,
+                Window::Start(&cutoff),
                 &observer,
                 connect,
             )));
@@ -548,7 +571,14 @@ mod tests {
             let heard = Arc::new(Mutex::new(Vec::new()));
             let log = Arc::clone(&heard);
             let observer = DialWaitObserver::new(move |w| log.lock().unwrap().push(w));
-            let mut dial = Box::pin(race(connection(), list, delay, &cutoff, &observer, connect));
+            let mut dial = Box::pin(race(
+                connection(),
+                list,
+                delay,
+                Window::Start(&cutoff),
+                &observer,
+                connect,
+            ));
             // More polls than there are steps to take.
             block_on(async {
                 for _ in 0..8 {
@@ -563,6 +593,57 @@ mod tests {
                 heard.lock().unwrap().last(),
                 Some(&DialWait::Peer { all_tried })
             );
+        }
+    }
+
+    #[test]
+    fn completion_bounds_pending_attempts_and_retains_local_failure() {
+        use futures_lite::future::{block_on, pending, poll_once, ready};
+        for complete in [false, true] {
+            for ports in [&[1][..], &[1, 2], &[0, 1]] {
+                let clock = straumr_test_support::HandClock::new();
+                let delay = Duration::from_secs(1);
+                let end = Cutoff::after(clock.handle(), delay);
+                let window = if complete {
+                    Window::Complete(&end)
+                } else {
+                    Window::Start(&end)
+                };
+                let list = ports
+                    .iter()
+                    .map(|&port| SocketAddr::from(([127, 0, 0, 1], port)))
+                    .collect();
+                let observer = DialWaitObserver::default();
+                let connect = |addr: SocketAddr| -> Attempt<()> {
+                    if addr.port() == 0 {
+                        Box::pin(ready(Err(DialError::Local(
+                            io::ErrorKind::PermissionDenied.into(),
+                        ))))
+                    } else {
+                        Box::pin(pending())
+                    }
+                };
+                let mut dial = Box::pin(race(
+                    connection(),
+                    list,
+                    Duration::MAX,
+                    window,
+                    &observer,
+                    connect,
+                ));
+                assert!(block_on(poll_once(&mut dial)).is_none());
+                clock.advance(delay);
+                let done = block_on(poll_once(dial));
+                if !complete {
+                    assert!(done.is_none());
+                } else if ports[0] == 0 {
+                    assert!(
+                        matches!(done,Some(Err(DialError::Local(e))) if e.kind()==io::ErrorKind::PermissionDenied)
+                    );
+                } else {
+                    assert!(matches!(done, Some(Err(DialError::Expired))));
+                }
+            }
         }
     }
 
@@ -597,7 +678,14 @@ mod tests {
         let clock = straumr_test_support::HandClock::new();
         let cutoff = Cutoff::after(clock.handle(), Duration::from_millis(1500));
         let observer = DialWaitObserver::default();
-        let mut dial = Box::pin(race(connection(), list, delay, &cutoff, &observer, connect));
+        let mut dial = Box::pin(race(
+            connection(),
+            list,
+            delay,
+            Window::Start(&cutoff),
+            &observer,
+            connect,
+        ));
         assert!(block_on(poll_once(&mut dial)).is_none());
         assert_eq!(started.get(), 1);
         clock.advance(delay);

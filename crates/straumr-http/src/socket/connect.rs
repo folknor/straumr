@@ -179,7 +179,7 @@ impl DialWaitObserver {
     pub fn new(hear: impl Fn(DialWait) + Send + Sync + 'static) -> Self {
         Self(Some(Arc::new(hear)))
     }
-    pub(super) fn on(&self, wait: DialWait) {
+    pub(crate) fn on(&self, wait: DialWait) {
         if let Some(hear) = &self.0 {
             hear(wait);
         }
