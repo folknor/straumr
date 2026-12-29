@@ -30,6 +30,7 @@ pub(super) trait Port<S> {
     type Halt;
     /// Whether a call may keep the thread waiting.
     const BLOCKS: bool;
+    type ReadMode: Into<ReadMode>;
 
     fn read(&mut self, io: &mut S, buf: &mut [u8]) -> Result<usize, Stop<Self::Halt>>;
     fn write(&mut self, io: &mut S, buf: &[u8]) -> Result<usize, Stop<Self::Halt>>;
@@ -73,19 +74,35 @@ pub(super) struct Search {
     pub(super) unheard: usize,
 }
 
-/// What a read that has reached the end does about a close_notify of ours that is owed.
+pub(super) enum BlockingReadMode {
+    Normal,
+    PastOutput,
+}
+
+#[cfg(any(feature = "tokio", feature = "futures-io"))]
 #[derive(Clone, Copy)]
-pub(super) enum Answer {
-    /// Each read tries to send it, and gives the end in any case.
-    EachRead,
-    /// The end is given only once it is out. Nobody may poll the stream again after its end,
-    /// and the peer waits for the answer. If it cannot be sent that is the peer's loss, and the
-    /// stream ended either way.
-    #[cfg(any(feature = "tokio", feature = "futures-io"))]
+pub(super) enum AsyncReadMode {
     Awaited,
-    /// It is offered once, and then it is no reader's business any more.
-    #[cfg(any(feature = "tokio", feature = "futures-io"))]
     Once,
+}
+
+pub(super) enum ReadMode {
+    Blocking(BlockingReadMode),
+    #[cfg(any(feature = "tokio", feature = "futures-io"))]
+    Async(AsyncReadMode),
+}
+
+impl From<BlockingReadMode> for ReadMode {
+    fn from(mode: BlockingReadMode) -> Self {
+        Self::Blocking(mode)
+    }
+}
+
+#[cfg(any(feature = "tokio", feature = "futures-io"))]
+impl From<AsyncReadMode> for ReadMode {
+    fn from(mode: AsyncReadMode) -> Self {
+        Self::Async(mode)
+    }
 }
 
 /// A handshake between two calls of [`TlsStream::shake`].
@@ -242,15 +259,20 @@ impl<S> TlsStream<S> {
     pub(super) fn read_plain<P: Port<S>>(
         &mut self,
         port: &mut P,
-        sends: bool,
-        answer: Answer,
+        mode: P::ReadMode,
         put: impl FnOnce(&[u8]) -> usize,
     ) -> Result<usize, Stop<P::Halt>> {
         // A thread does not wait for room while there is something to hand out.
+        let mode = mode.into();
+        let sends = !matches!(mode, ReadMode::Blocking(BlockingReadMode::PastOutput));
         let mut offers = !P::BLOCKS;
         loop {
             // After the end only the answer to it is a reader's business.
-            let due = if self.eof { self.answering } else { offers };
+            let due = match self.read_phase {
+                ReadPhase::Delivering => offers,
+                ReadPhase::Answering => true,
+                ReadPhase::Ended => false,
+            };
             let stuck = if sends && due && self.output_owed() {
                 self.drain(port).err()
             } else {
@@ -258,15 +280,17 @@ impl<S> TlsStream<S> {
             };
             // Whatever the read comes to: data, an end or a wait are no word of the loss.
             self.say_loss();
-            if self.eof {
-                match answer {
-                    Answer::EachRead => {}
+            if self.read_phase != ReadPhase::Delivering {
+                match mode {
+                    ReadMode::Blocking(_) => {}
                     #[cfg(any(feature = "tokio", feature = "futures-io"))]
-                    Answer::Awaited if matches!(stuck, Some(Stop::Later(_))) => {
+                    ReadMode::Async(AsyncReadMode::Awaited)
+                        if matches!(stuck, Some(Stop::Later(_))) =>
+                    {
                         return stuck.map_or(Ok(0), Err);
                     }
                     #[cfg(any(feature = "tokio", feature = "futures-io"))]
-                    Answer::Awaited | Answer::Once => self.answering = false,
+                    ReadMode::Async(_) => self.read_phase = ReadPhase::Ended,
                 }
                 return Ok(0);
             }

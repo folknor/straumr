@@ -1,6 +1,6 @@
 //! The driver over `Read` and `Write`. What stops a call goes to the caller, who can make it
 //! again.
-use super::drive::{Answer, Next, Port, Search, Shaking, Stop};
+use super::drive::{BlockingReadMode, Next, Port, Search, Shaking, Stop};
 use super::*;
 use core::time::Duration;
 use std::{
@@ -48,6 +48,7 @@ impl Blocking {
 impl<S: Read + Write> Port<S> for Blocking {
     type Halt = io::Error;
     const BLOCKS: bool = true;
+    type ReadMode = BlockingReadMode;
 
     fn read(&mut self, io: &mut S, buf: &mut [u8]) -> Result<usize, Stop<io::Error>> {
         let mut read = || uninterrupted(|| io.read(buf));
@@ -250,12 +251,12 @@ impl<S: Read + Write> TlsStream<S> {
     ) -> io::Result<T> {
         self.unless_it_panics(|s| settle(call(s, &mut Blocking::default())))
     }
-    fn read_into(&mut self, out: &mut [u8], sends: bool) -> io::Result<usize> {
+    fn read_into(&mut self, out: &mut [u8], mode: BlockingReadMode) -> io::Result<usize> {
         if out.is_empty() {
             return Ok(0);
         }
         self.call(|s, port| {
-            s.read_plain(port, sends, Answer::EachRead, |plain| {
+            s.read_plain(port, mode, |plain| {
                 let n = out.len().min(plain.len());
                 out[..n].copy_from_slice(&plain[..n]);
                 n
@@ -294,7 +295,7 @@ impl<S: Read + Write> TlsStream<S> {
     /// It also gets what the peer sent before it closed, once the output has
     /// [failed](TlsStream#errors-and-going-on-after-one).
     pub fn read_past_output(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        self.read_into(out, false)
+        self.read_into(out, BlockingReadMode::PastOutput)
     }
 }
 impl<S: Read + Write> Write for TlsStream<S> {
@@ -317,7 +318,7 @@ impl<S: Read + Write> Write for TlsStream<S> {
 }
 impl<S: Read + Write> Read for TlsStream<S> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        self.read_into(out, true)
+        self.read_into(out, BlockingReadMode::Normal)
     }
 }
 /// It waits nowhere but in its transport.

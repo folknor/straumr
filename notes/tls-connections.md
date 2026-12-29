@@ -262,14 +262,6 @@ Put the ordering in `Shaking`. A completed wait supplies both events. Pending in
 
 Also narrow the saved `Shaking.step`. `shake` extracts WantSigner early, but `exchange` still accepts any `Step` and classifies everything except Complete and WantRead as Again after a successful send. A new step would silently join that group. Exhaustively translate Step into signer wait or a pending exchange with an explicit continuation after drain. Preserve the saved exchange across a stopped write, as exercised by `a_handshake_finishes_what_the_transport_has_stopped`.
 
-## HND-075 - The options of a read allow combinations that make no sense
-
-*Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-`read_plain` accepts `sends: bool`, an `Answer` and a port with `BLOCKS`. The actual calls are blocking normal, blocking past output, async waiting for an answer, and async offering the answer once. The independent arguments admit combinations such as awaiting a reply that the read may never send. Store the async preference as an enum instead of translating `end_first` on every poll. Have each driver construct only its valid read modes, with named projections for offering output, waiting after loss and handling EOF.
-
-Replace `eof` and `answering` with a read phase such as delivering, end with reply to attempt, and end reported without further reader involvement. Keep the engine's receipt of close separate. Decrypted bytes can still precede the end. Also keep the distinction between asking for a close, sealing it, delivering it and shutting down the underlying transport. `Goodbye::Said` means sealed even while bytes remain in `WireQueue`. This matters to `lost_output`, which intentionally excludes an undelivered goodbye. An output failure while answering can leave `answering` true on blocking reads even though `output_owed` is permanently false. A terminal transition should retire that obligation explicitly.
-
 ## HND-078 - Whether queued bytes may still go out after a failure is decided in several places
 
 *Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*

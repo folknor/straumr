@@ -3,7 +3,7 @@
 //! traits are thin shells over it, so a stream built over a tokio transport implements
 //! tokio's traits and one over a futures-io transport implements those.
 use super::crew::{Reserved, wait_ready};
-use super::drive::{Answer, Next, Port, Search, Shaking, Stop};
+use super::drive::{AsyncReadMode, Next, Port, Search, Shaking, Stop};
 use super::*;
 use crate::tls::Readiness;
 use core::{
@@ -209,6 +209,7 @@ impl<'a, 'cx, W> Polled<'a, 'cx, W> {
 impl<S, W: Wire<S>> Port<S> for Polled<'_, '_, W> {
     type Halt = Halt;
     const BLOCKS: bool = false;
+    type ReadMode = AsyncReadMode;
 
     fn read(&mut self, io: &mut S, buf: &mut [u8]) -> Result<usize, Stop<Halt>> {
         loop {
@@ -684,7 +685,7 @@ impl<S> TlsStream<S> {
     ///
     /// It makes no difference to the blocking reads, which try once in any case.
     pub fn end_before_answer(&mut self) {
-        self.end_first = true;
+        self.answer = AsyncReadMode::Once;
     }
 
     /// Hand decrypted bytes to `put`, which says how many it took. Ready
@@ -695,12 +696,7 @@ impl<S> TlsStream<S> {
         put: impl FnOnce(&[u8]) -> usize,
     ) -> Poll<io::Result<()>> {
         self.attend::<W, _>(cx, Side::Reader, |s, port| {
-            let answer = if s.end_first {
-                Answer::Once
-            } else {
-                Answer::Awaited
-            };
-            s.read_plain(port, true, answer, put).map(drop)
+            s.read_plain(port, s.answer, put).map(drop)
         })
     }
 

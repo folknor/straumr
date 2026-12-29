@@ -245,7 +245,7 @@ impl<S> TlsStream<S> {
     pub fn read_status(&self) -> StreamDirection {
         if self.input.is_set() {
             StreamDirection::Failed
-        } else if self.eof {
+        } else if self.read_phase != super::ReadPhase::Delivering {
             StreamDirection::Closed
         } else {
             StreamDirection::Open

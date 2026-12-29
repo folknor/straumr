@@ -127,11 +127,7 @@ pub struct TlsStream<S> {
     plain: Vec<u8>,
     offset: usize,
     goodbye: Goodbye,
-    /// The peer's close_notify was reached after the last of its data: every
-    /// later read is the end of the stream.
-    eof: bool,
-    /// That end asked for a close_notify of ours, which is not out yet.
-    answering: bool,
+    read_phase: ReadPhase,
     /// Why nothing more can be read. It cannot be read off the connection's
     /// lifecycle instead: transport I/O errors, an EOF without close_notify
     /// and the quiet-traffic limit all fail the stream before, or without,
@@ -148,11 +144,18 @@ pub struct TlsStream<S> {
     search: drive::Search,
     /// The end does not wait for the answer to it.
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
-    end_first: bool,
+    answer: drive::AsyncReadMode,
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     ending: asynchronous::Ending,
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     waiters: asynchronous::Waiters,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadPhase {
+    Delivering,
+    Answering,
+    Ended,
 }
 
 /// How far our side's close_notify has come.
@@ -227,8 +230,7 @@ impl<S> TlsStream<S> {
                 Goodbye::Unsaid
             },
             conn,
-            eof: false,
-            answering: false,
+            read_phase: ReadPhase::Delivering,
             input: Latch::default(),
             output: Latch::default(),
             quiet: 0,
@@ -236,7 +238,7 @@ impl<S> TlsStream<S> {
             flush_owed: false,
             search: drive::Search::default(),
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
-            end_first: false,
+            answer: drive::AsyncReadMode::Awaited,
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
             ending: asynchronous::Ending::Open,
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
@@ -464,7 +466,9 @@ impl<S> TlsStream<S> {
     /// was asked for, which is then to be sent too.
     fn say_goodbye(&mut self) -> io::Result<bool> {
         if self.goodbye != Goodbye::Asked {
-            self.answering &= self.goodbye != Goodbye::Said;
+            if self.goodbye == Goodbye::Said && self.read_phase == ReadPhase::Answering {
+                self.read_phase = ReadPhase::Ended;
+            }
             return Ok(false);
         }
         if let Err(error) = self.conn.close() {
@@ -480,14 +484,16 @@ impl<S> TlsStream<S> {
     /// own close_notify is asked for here; the driver sends it, and a peer
     /// that already went away does not turn the end into a failure.
     fn reached_end(&mut self) -> bool {
-        if !self.eof && self.conn.received_close_notify() {
-            self.eof = true;
+        if self.read_phase == ReadPhase::Delivering && self.conn.received_close_notify() {
+            self.read_phase = ReadPhase::Ended;
             if self.conn.reply_required() {
                 self.ask_goodbye();
-                self.answering = self.output_owed();
+                if self.output_owed() {
+                    self.read_phase = ReadPhase::Answering;
+                }
             }
         }
-        self.eof
+        self.read_phase != ReadPhase::Delivering
     }
 }
 
