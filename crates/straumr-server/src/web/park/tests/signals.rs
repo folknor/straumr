@@ -86,6 +86,10 @@ fn each_wait_accepts_only_its_signals() {
                 }
             }
             poller.forget(1);
+            if !interest.signals().pump {
+                drop(poller.take_if(1, |_| true));
+            }
+            assert_eq!(poller.parked(), 0);
         }
         poller.finish();
     }
