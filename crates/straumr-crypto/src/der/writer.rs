@@ -130,8 +130,8 @@ pub fn encode_string(tag: u8, s: &str) -> Vec<u8> {
 }
 
 /// Wraps `content` in a constructed context-specific tag `[n]`.
-pub fn encode_context(n: u8, content: &[u8]) -> Vec<u8> {
-    encode_tlv(tag::context(n), content)
+pub fn encode_context<const N: u8>(content: &[u8]) -> Vec<u8> {
+    encode_tlv(tag::context::<N>(), content)
 }
 
 /// Every destination is guarded before its first write. Only exact-sized
@@ -164,7 +164,7 @@ impl SecretWriter {
 }
 
 /// Encodes a nonnegative ENUMERATED value in one content octet.
-pub fn encode_enumerated(value: u8) -> Vec<u8> {
-    assert!(value < 128);
+pub fn encode_enumerated(value: super::SmallCode) -> Vec<u8> {
+    let value = value.get();
     encode_tlv(tag::ENUMERATED, &[value])
 }

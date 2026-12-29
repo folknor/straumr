@@ -9,7 +9,7 @@ use crate::text::text;
 fn pem(data: &[u8], marks: &mut Marks) {
     let s = text(data);
     if let Ok(body) = der::pem_decode(s, "CERTIFICATE") {
-        let again = der::pem_encode("CERTIFICATE", &body);
+        let again = der::pem_encode(straumr_crypto::der::PemLabel::Certificate, &body);
         assert_eq!(der::pem_decode(&again, "CERTIFICATE").as_ref(), Ok(&body));
         let mut blocks = der::pem_blocks(s).filter(|block| block.label() == Some("CERTIFICATE"));
         assert_eq!(blocks.next().map(|block| block.decode()), Some(Ok(body)));

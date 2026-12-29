@@ -45,7 +45,7 @@ fn containers_preserve_the_set_and_the_strict_public_field() {
         let load = |pem: &str| {
             AnyPrivateKey::from_pem(pem, PrivateKeyReadOptions::new().password(b"password"))
         };
-        let pem = pem_encode("PRIVATE KEY", &encoded);
+        let pem = pem_encode(straumr_crypto::der::PemLabel::PrivateKey, &encoded);
         let private = load(&pem).unwrap();
         assert_eq!(
             CertSigner::try_from(&private)
@@ -84,7 +84,7 @@ fn containers_preserve_the_set_and_the_strict_public_field() {
         };
         let bits = key.public_key().as_bytes();
         let implicit = straumr_crypto::der::encode_tlv(0x81, &[&[0][..], bits].concat());
-        let explicit = encode_context(1, &encode_bit_string(bits));
+        let explicit = encode_context::<1>(&encode_bit_string(bits));
         let AnyPrivateKey::MlDsa(read) = load(&encrypt(&container(implicit))).unwrap() else {
             panic!()
         };

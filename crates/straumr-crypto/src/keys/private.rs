@@ -587,13 +587,16 @@ mod tests {
         let parse = |s: &str| AnyPrivateKey::from_pem(s, PrivateKeyReadOptions::new());
         let commented = ["Convert to ENCRYPTED PRIVATE KEY after import.\n", &plain].concat();
         assert!(matches!(parse(&commented), Ok(AnyPrivateKey::X25519(_))));
-        let mislabeled = pem_encode("ENCRYPTED PRIVATE KEY", &key.to_pkcs8_der());
+        let mislabeled = pem_encode(
+            crate::der::PemLabel::EncryptedPrivateKey,
+            &key.to_pkcs8_der(),
+        );
         assert_eq!(
             parse(&mislabeled).unwrap_err(),
             PrivateKeyError::PemLabelMismatch
         );
         // The label is checked before asking for a password or reading the algorithm.
-        let envelope = pem_encode("PRIVATE KEY", &[0x30, 2, 0x30, 0]);
+        let envelope = pem_encode(crate::der::PemLabel::PrivateKey, &[0x30, 2, 0x30, 0]);
         assert_eq!(
             parse(&envelope).unwrap_err(),
             PrivateKeyError::PemLabelMismatch
@@ -604,7 +607,7 @@ mod tests {
     #[test]
     fn pkcs8_needs_a_first_tag_before_the_label_can_be_checked() {
         for der in [&[0x30, 0][..], &[0x30, 2, 5, 0]] {
-            let pem = crate::der::pem_encode("PRIVATE KEY", der);
+            let pem = crate::der::pem_encode(crate::der::PemLabel::PrivateKey, der);
             for result in [
                 AnyPrivateKey::from_pkcs8_der(der, PrivateKeyReadOptions::new()),
                 AnyPrivateKey::from_pem(&pem, PrivateKeyReadOptions::new()),
@@ -646,7 +649,8 @@ mod tests {
             rsa.to_pkcs1_pem(),
             rsa.to_pkcs8_pem(),
         ];
-        let beside = pem_encode("EC PARAMETERS", &[5, 0]) + &pem_encode("CERTIFICATE", &[5, 0]);
+        let beside = pem_encode(crate::der::PemLabel::EcParameters, &[5, 0])
+            + &pem_encode(crate::der::PemLabel::Certificate, &[5, 0]);
         let several = Some(PrivateKeyError::Der(PemError::Several.into()));
         for (i, pem) in pems.iter().enumerate() {
             let key = read(&[&beside, &**pem].concat()).unwrap();
@@ -659,7 +663,10 @@ mod tests {
                 assert_eq!(read(&[&**pem, &**other].concat()).err(), several);
             }
             // One that is not read here counts too.
-            let foreign = pem_encode("DSA PRIVATE KEY", &[5, 0]);
+            let foreign = pem_encode(
+                crate::der::CheckedPemLabel::try_from("DSA PRIVATE KEY").unwrap(),
+                &[5, 0],
+            );
             assert_eq!(read(&[&**pem, &foreign].concat()).err(), several);
         }
 
@@ -672,14 +679,14 @@ mod tests {
         assert!(matches!(refused, Some(PrivateKeyError::Rsa(_))));
         // P-224 is no curve of this crate.
         let curve =
-            crate::der::encode_context(0, &crate::der::encode_oid(crate::oid!(1, 3, 132, 0, 33)));
+            crate::der::encode_context::<0>(&crate::der::encode_oid(crate::oid!(1, 3, 132, 0, 33)));
         let fields = [
             crate::der::encode_integer(&[1]),
             crate::der::encode_octet_string(&[1; 28]),
             curve,
         ];
         let p224 = pem_encode(
-            "EC PRIVATE KEY",
+            crate::der::PemLabel::EcPrivateKey,
             &crate::der::encode_sequence(&fields.concat()),
         );
         assert_eq!(
@@ -695,10 +702,16 @@ mod tests {
             (traditional, PemError::Headers),
             (&beside, other(Some(PemLabel::EcParameters))),
             (
-                &pem_encode("OPENSSH PRIVATE KEY", b"openssh"),
+                &pem_encode(crate::der::PemLabel::OpensshPrivateKey, b"openssh"),
                 other(Some(PemLabel::OpensshPrivateKey)),
             ),
-            (&pem_encode("DSA PRIVATE KEY", &[5, 0]), other(None)),
+            (
+                &pem_encode(
+                    crate::der::CheckedPemLabel::try_from("DSA PRIVATE KEY").unwrap(),
+                    &[5, 0],
+                ),
+                other(None),
+            ),
         ] {
             let expected = PrivateKeyError::Der(DerError::Pem(expected));
             assert_eq!(read(pem).err(), Some(expected), "{pem}");

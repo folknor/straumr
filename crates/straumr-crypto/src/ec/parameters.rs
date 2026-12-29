@@ -258,7 +258,7 @@ mod tests {
             AnyPrivateKey, AnyPublicKey, PrivateKeyError, PrivateKeyReadOptions, PublicKeyError,
         };
         let sec1 = |parameters: Option<&[u8]>| {
-            let parameters = parameters.map_or_else(Vec::new, |der| encode_context(0, der));
+            let parameters = parameters.map_or_else(Vec::new, |der| encode_context::<0>(der));
             let head = [encode_integer(&[1]), encode_octet_string(&[7; 32])].concat();
             encode_sequence(&[head, parameters].concat())
         };

@@ -295,11 +295,11 @@ fn check_embedded_public_key(
     key: &EcdsaPrivateKey,
 ) -> Result<(), Error> {
     use crate::der::{Reader, tag};
-    if seq.peek_tag() != Some(tag::context(1)) {
+    if seq.peek_tag() != Some(tag::context::<1>()) {
         // Absent: the field is OPTIONAL, so this is a perfectly good key.
         return Ok(());
     }
-    let field = seq.read_tlv(tag::context(1))?;
+    let field = seq.read_tlv(tag::context::<1>())?;
     let mut pr = Reader::new(field);
     let bits = pr.read_bit_string()?;
     pr.finish()?;
@@ -327,9 +327,9 @@ impl EcdsaPrivateKey {
         use crate::der::{encode_bit_string, encode_context, encode_integer, tag};
         let scalar = crate::der::SecretWriter::tlv(tag::OCTET_STRING, &self.to_bytes());
         // parameters [0] EXPLICIT ECParameters.
-        let params = encode_context(0, &self.curve().to_ec_parameters_der());
+        let params = encode_context::<0>(&self.curve().to_ec_parameters_der());
         // publicKey [1] EXPLICIT BIT STRING (uncompressed SEC1 point).
-        let pubkey = encode_context(1, &encode_bit_string(&self.public_key().to_sec1()));
+        let pubkey = encode_context::<1>(&encode_bit_string(&self.public_key().to_sec1()));
         let body =
             crate::der::SecretWriter::concat(&[&encode_integer(&[1]), &scalar, &params, &pubkey]);
         crate::der::SecretWriter::tlv(tag::SEQUENCE, &body)
@@ -365,8 +365,8 @@ impl EcdsaPrivateKey {
             return Err(Error::Malformed);
         }
         let priv_bytes = seq.read_octet_string()?;
-        let curve = if seq.peek_tag() == Some(tag::context(0)) {
-            let params = seq.read_tlv(tag::context(0))?;
+        let curve = if seq.peek_tag() == Some(tag::context::<0>()) {
+            let params = seq.read_tlv(tag::context::<0>())?;
             let inner = CurveId::from_ec_parameters_der(params)?;
             if outer_curve.is_some_and(|outer| outer != inner) {
                 return Err(Error::Malformed);

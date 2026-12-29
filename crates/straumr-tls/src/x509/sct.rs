@@ -579,7 +579,7 @@ pub fn reconstruct_precert_tbs(cert: &Certificate) -> Result<Vec<u8>, Error> {
     // A list of extensions is not empty (RFC 5280 §4.1.2.9), so without any there is no
     // field. A precertificate always has the poison, and need not have another.
     if !kept.is_empty() {
-        rebuilt.extend_from_slice(&encode_context(3, &encode_sequence(&kept)));
+        rebuilt.extend_from_slice(&encode_context::<3>(&encode_sequence(&kept)));
     }
     Ok(encode_sequence(&rebuilt))
 }

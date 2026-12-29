@@ -111,15 +111,3 @@ The sites are `keys/public.rs::{from_spki_der_with_rsa_policy,to_spki_der}` on `
 | ML-DSA | `mldsa/encoding.rs::ParameterSet::{algorithm,from_algorithm}`, public and private codecs | Parameter rules already shared. Both generic dispatchers classify the OID again before entering the typed codec. |
 
 The independent decision is the inventory and grammar across formats. A typed reader confirming that its input really is its own family is a useful recheck. Keep that check. Put the inventory in `keys` with rows for OID, family, parameter rule, public codec and private availability. Generate reverse lookup and exhaustive projections. Model public-only PSS explicitly. Require a format argument for EC parsing. Reject duplicate identifiers at compile time. Keep `algorithm_oid.rs` a vocabulary including unsupported names such as Ed25519. Presence in it must never imply support.
-
-## ALG-076 - Tags and enumerated values above their range panic in the writer, and one that was read need not be writable
-
-*Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*
-
-`der/pem.rs` documents a panic for invalid custom labels. Both writers compute capacity and allocate before `push_document` asserts validity. `der/mod.rs::tag::{context,context_primitive}` assert the tag number is below 31, `encode_context` inherits that assertion, and `der/writer.rs::encode_enumerated` asserts a value below 128. These are public runtime arguments. A panic can terminate an aborting application. Use checked custom labels, short tag numbers and one-octet enumerated values with fallible conversions. Preserve infallible construction for known labels and checked constants. Test both sides of the boundaries and invalid text through the public API. The compile-time rejection in `oid!` is a different case.
-
-*Design hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`, those of TLS to `crates/straumr-tls/src/`.*
-
-A one-octet tag, a context number and an ENUMERATED code all travel as `u8`. `tag::context`, `context_primitive` and `encode_enumerated` assert their ranges. Provide checked short tags and small codes with const construction for literals. Keep open-tag scanning separate.
-
-`der/mod.rs::read_enumerated` reads any single octet as a `u8`. `der/writer.rs::encode_enumerated` asserts a value below 128. Thus a successful read need not be a writable code. The reader explicitly delegates status validation. TLS `x509/crl.rs` checks the reason and `x509/ocsp.rs` checks the response status. This is a mismatch in the reusable API, not evidence of successful acceptance by either protocol. The test `enumerated_status_range` covers 0 and 127 and wrong sizes. Separate raw-octet reading from a checked small-code codec and test the boundary in both directions.

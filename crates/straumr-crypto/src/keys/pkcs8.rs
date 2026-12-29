@@ -62,10 +62,10 @@ impl<'a> PrivateKeyInfo<'a> {
         };
         let algorithm = AlgorithmIdentifier::read(&mut seq)?;
         let private_key = seq.read_octet_string()?;
-        if seq.peek_tag() == Some(tag::context(0)) {
+        if seq.peek_tag() == Some(tag::context::<0>()) {
             // [0] IMPLICIT SET OF Attribute. Values have open types, but
             // their TLV framing and both SET orderings are still DER.
-            let mut attributes = seq.read_tagged_set_of(tag::context(0))?;
+            let mut attributes = seq.read_tagged_set_of(tag::context::<0>())?;
             while !attributes.is_empty() {
                 let mut attribute = attributes.read_sequence()?;
                 attribute.read_oid()?;
@@ -78,7 +78,7 @@ impl<'a> PrivateKeyInfo<'a> {
         // Some software writes v2 without a publicKey (see the module). Only the end of the
         // structure says that there is none: a field that cannot be read is an error.
         let public_key = if v2 && !seq.is_empty() {
-            Some(seq.read_implicit_bits(tag::context_primitive(1))?)
+            Some(seq.read_implicit_bits(tag::context_primitive::<1>())?)
         } else {
             None
         };
@@ -173,7 +173,7 @@ mod tests {
                     crate::der::Parameters::Absent,
                 ),
                 encode_octet_string(&[0; 32]),
-                encode_context(0, attrs),
+                encode_context::<0>(attrs),
             ]
             .concat();
             PrivateKeyInfo::parse(&encode_sequence(&body)).is_ok()

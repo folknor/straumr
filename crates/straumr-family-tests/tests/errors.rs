@@ -274,7 +274,10 @@ fn an_unusable_private_key_keeps_its_cause() {
     use straumr_crypto::{algorithm_oid, der, ec, keys::PrivateKeyError as KeyError, mldsa};
     use straumr_server::tls::{IdentityError, IdentityField};
     let encrypted = straumr_test_support::pem::P256_ENCRYPTED;
-    let damaged = der::pem_encode("PRIVATE KEY", &[0x30, 5, 2, 1, 0]);
+    let damaged = der::pem_encode(
+        straumr_crypto::der::PemLabel::PrivateKey,
+        &[0x30, 5, 2, 1, 0],
+    );
     // The algorithm has parameters, which neither of these may have.
     let [mldsa, x25519] = [algorithm_oid::ID_ML_DSA_44, algorithm_oid::ID_X25519].map(|oid| {
         let fields = [
@@ -282,7 +285,10 @@ fn an_unusable_private_key_keeps_its_cause() {
             der::algorithm_identifier(oid, straumr_crypto::der::Parameters::Null),
             der::encode_octet_string(&[]),
         ];
-        der::pem_encode("PRIVATE KEY", &der::encode_sequence(&fields.concat()))
+        der::pem_encode(
+            straumr_crypto::der::PemLabel::PrivateKey,
+            &der::encode_sequence(&fields.concat()),
+        )
     });
     // And that of this one has none, where the curve has to be.
     let ec = [
@@ -293,7 +299,10 @@ fn an_unusable_private_key_keeps_its_cause() {
         ),
         der::encode_octet_string(&[]),
     ];
-    let ec = der::pem_encode("PRIVATE KEY", &der::encode_sequence(&ec.concat()));
+    let ec = der::pem_encode(
+        straumr_crypto::der::PemLabel::PrivateKey,
+        &der::encode_sequence(&ec.concat()),
+    );
     let trailing = der::Error::TrailingData;
     for (pem, expected) in [
         (encrypted, KeyError::PasswordRequired),

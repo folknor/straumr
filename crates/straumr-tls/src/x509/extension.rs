@@ -494,7 +494,7 @@ pub fn subject_key_identifier_raw(ski: &[u8]) -> Extension {
 pub fn authority_key_identifier(issuer_ski: &[u8]) -> Extension {
     // AuthorityKeyIdentifier ::= SEQUENCE { keyIdentifier [0] IMPLICIT OCTET STRING OPTIONAL, ... }
     // [0] IMPLICIT OCTET STRING is a primitive context-specific tag 0x80.
-    let ki = encode_tlv(tag::context_primitive(0), issuer_ski);
+    let ki = encode_tlv(tag::context_primitive::<0>(), issuer_ski);
     Extension {
         oid: OidBuf::from_static(oid::AUTHORITY_KEY_IDENTIFIER),
         critical: false,
@@ -551,12 +551,12 @@ pub fn name_constraints(
     if !permitted.is_empty() {
         let subtrees = encode_subtrees(ConstraintList::Permitted, permitted)?;
         // permittedSubtrees [0] IMPLICIT GeneralSubtrees → constructed context 0xA0.
-        body.extend_from_slice(&encode_tlv(tag::context(0), &subtrees));
+        body.extend_from_slice(&encode_tlv(tag::context::<0>(), &subtrees));
     }
     if !excluded.is_empty() {
         let subtrees = encode_subtrees(ConstraintList::Excluded, excluded)?;
         // excludedSubtrees [1] IMPLICIT GeneralSubtrees → constructed context 0xA1.
-        body.extend_from_slice(&encode_tlv(tag::context(1), &subtrees));
+        body.extend_from_slice(&encode_tlv(tag::context::<1>(), &subtrees));
     }
     Ok(Extension {
         oid: OidBuf::from_static(oid::NAME_CONSTRAINTS),
@@ -723,13 +723,13 @@ pub fn policy_constraints(
     // INTEGER body is carried under the primitive context tag 0x80.
     if let Some(n) = require_explicit {
         body.extend_from_slice(&straumr_crypto::der::encode_unsigned(
-            tag::context_primitive(0),
+            tag::context_primitive::<0>(),
             &n.to_be_bytes(),
         ));
     }
     if let Some(n) = inhibit_mapping {
         body.extend_from_slice(&straumr_crypto::der::encode_unsigned(
-            tag::context_primitive(1),
+            tag::context_primitive::<1>(),
             &n.to_be_bytes(),
         ));
     }
@@ -774,13 +774,13 @@ pub fn crl_distribution_points(urls: &[&str]) -> Result<Extension, Error> {
         let gn = encode_tlv(GeneralNameForm::Uri as u8, url.as_bytes());
         // DistributionPointName ::= CHOICE { fullName [0] GeneralNames, ... }
         // [0] IMPLICIT GeneralNames → constructed context tag 0xA0.
-        let dpn = encode_tlv(tag::context(0), &gn);
+        let dpn = encode_tlv(tag::context::<0>(), &gn);
         // DistributionPoint ::= SEQUENCE {
         //   distributionPoint [0] DistributionPointName OPTIONAL,
         //   reasons [1] ReasonFlags OPTIONAL,
         //   cRLIssuer [2] GeneralNames OPTIONAL }
         // We emit only distributionPoint, wrapped in [0] EXPLICIT.
-        let dp_inner = encode_context(0, &dpn);
+        let dp_inner = encode_context::<0>(&dpn);
         body.extend_from_slice(&encode_sequence(&dp_inner));
     }
     Ok(Extension {
@@ -934,7 +934,11 @@ impl<'a> Extensions<'a> {
         let Some(found) = rest.peek_tag() else {
             return Ok(Self::default());
         };
-        if found != tag::context(number) {
+        if found
+            != tag::ShortTag::new(number)
+                .expect("fixed field number")
+                .constructed()
+        {
             return Err(field.breaks(ExtensionsRule::Unexpected));
         }
         let mut wrapper = Reader::new(rest.read_tlv(found)?);
@@ -1040,7 +1044,7 @@ pub(super) fn certificate_count(body: &[u8]) -> Result<u32, Error> {
 /// Encodes a slice of [`Extension`]s as the `[3] EXPLICIT Extensions` field
 /// of a `TBSCertificate`.
 pub(crate) fn encode_extensions_field(exts: &[Extension]) -> Vec<u8> {
-    encode_context(3, &encode_extensions(exts))
+    encode_context::<3>(&encode_extensions(exts))
 }
 
 /// Encodes Extensions before any enclosing explicit tag.

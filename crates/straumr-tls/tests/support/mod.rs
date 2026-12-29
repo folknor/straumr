@@ -60,7 +60,10 @@ pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) 
                 ]
                 .concat(),
             );
-            (signer, pem_encode_secret("PRIVATE KEY", &der))
+            (
+                signer,
+                pem_encode_secret(straumr_crypto::der::PemLabel::PrivateKey, &der),
+            )
         }
         SigningKey::MlDsa(k) => (CertSigner::MlDsa(k), k.to_pkcs8_pem()),
         SigningKey::Rsa(k) => (CertSigner::Rsa(k), k.to_pkcs8_pem()),

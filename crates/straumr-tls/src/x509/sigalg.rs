@@ -240,10 +240,10 @@ mod tests {
             encode_sequence(&[encode_oid(algorithm_oid::ID_MGF1), mgf1_hash_algid].concat());
         encode_sequence(
             &[
-                encode_context(0, &hash_algid),
-                encode_context(1, &mgf_algid),
-                encode_context(2, &encode_integer(&[salt_len])),
-                encode_context(3, &encode_integer(&[trailer])),
+                encode_context::<0>(&hash_algid),
+                encode_context::<1>(&mgf_algid),
+                encode_context::<2>(&encode_integer(&[salt_len])),
+                encode_context::<3>(&encode_integer(&[trailer])),
             ]
             .concat(),
         )
@@ -315,7 +315,7 @@ mod tests {
 
         let good = pss_params(algorithm_oid::ID_SHA256, algorithm_oid::ID_SHA384, 32);
         let hash = encode_sequence(&encode_oid(algorithm_oid::ID_SHA256));
-        let salt = encode_context(2, &encode_integer(&[32]));
+        let salt = encode_context::<2>(&encode_integer(&[32]));
         let null = encode_null();
         let wrong_tag = |found| {
             Error::Der(DerError::UnexpectedTag {
@@ -333,8 +333,8 @@ mod tests {
             };
             let mgf = [encode_oid(algorithm_oid::ID_MGF1), mask.clone()].concat();
             let fields = [
-                encode_context(0, message),
-                encode_context(1, &encode_sequence(&mgf)),
+                encode_context::<0>(message),
+                encode_context::<1>(&encode_sequence(&mgf)),
             ];
             encode_sequence(&fields.concat())
         };
@@ -355,7 +355,7 @@ mod tests {
             (foreign_digest(false), Err(Error::UnsupportedAlgorithm)),
             (null.clone(), Err(wrong_tag(tag::NULL))),
             (
-                encode_sequence(&[encode_context(0, &hash), salt].concat()),
+                encode_sequence(&[encode_context::<0>(&hash), salt].concat()),
                 Err(Error::UnsupportedAlgorithm),
             ),
             (
@@ -408,9 +408,9 @@ mod tests {
         let mgf = encode_sequence(&[encode_oid(algorithm_oid::ID_MGF1), hash.clone()].concat());
         let read = |salt: Option<&[u8]>| {
             let salt = salt.map_or_else(Vec::new, |body| {
-                encode_context(2, &encode_tlv(tag::INTEGER, body))
+                encode_context::<2>(&encode_tlv(tag::INTEGER, body))
             });
-            let params = [encode_context(0, &hash), encode_context(1, &mgf), salt].concat();
+            let params = [encode_context::<0>(&hash), encode_context::<1>(&mgf), salt].concat();
             SignatureAlgorithmIdentifier::from_der(&pss_algid(&encode_sequence(&params)))
                 .map(|alg| alg.pss_params().unwrap().salt_len)
         };

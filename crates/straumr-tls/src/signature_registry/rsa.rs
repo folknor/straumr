@@ -334,12 +334,12 @@ mod tests {
         let salt = if salt_len == 20 {
             alloc::vec::Vec::new()
         } else {
-            encode_context(2, &encode_integer(&[salt_len]))
+            encode_context::<2>(&encode_integer(&[salt_len]))
         };
         encode_sequence(
             &[
-                encode_context(0, &hash_algid),
-                encode_context(1, &mgf_algid),
+                encode_context::<0>(&hash_algid),
+                encode_context::<1>(&mgf_algid),
                 salt,
             ]
             .concat(),

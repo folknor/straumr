@@ -267,7 +267,7 @@ impl<'a> ResponderId<&'a [u8]> {
     fn read(data: &mut Reader<'a>) -> Result<Self, Error> {
         let (choice, value) = data.read_element()?.parts();
         let mut value = Reader::new(value);
-        let id = if choice == tag::context(1) {
+        let id = if choice == tag::context::<1>() {
             let name = value.read_element()?.encoded();
             // It is compared as it is encoded, so a value in it of a type that is not read
             // here is no matter. Everything else that is wrong with a name is.
@@ -275,7 +275,7 @@ impl<'a> ResponderId<&'a [u8]> {
                 Ok(()) | Err(Error::UnsupportedName) => Self::Name(name),
                 Err(error) => return Err(error),
             }
-        } else if choice == tag::context(2) {
+        } else if choice == tag::context::<2>() {
             Self::Key(value.read_octet_string()?)
         } else {
             return Err(Error::Malformed(Fault::ResponderChoice));
@@ -309,7 +309,7 @@ pub(crate) struct Embedded<'a> {
 /// The `BasicOCSPResponse` in the outermost structure, `OCSPResponse`.
 fn read_answer(der: &[u8]) -> Result<&[u8], OcspError> {
     let mut fields = Reader::only_sequence(der)?;
-    let status = fields.read_enumerated()?;
+    let status = fields.read_enumerated_octet()?;
     if status != SUCCESSFUL {
         let status =
             OcspErrorStatus::from_u8(status).ok_or(Error::Malformed(Fault::OcspResponseStatus))?;
@@ -320,7 +320,7 @@ fn read_answer(der: &[u8]) -> Result<&[u8], OcspError> {
     if fields.is_empty() {
         return Err(Error::Malformed(Fault::OcspNoResponse).into());
     }
-    let mut wrapper = Reader::new(fields.read_tlv(tag::context(0))?);
+    let mut wrapper = Reader::new(fields.read_tlv(tag::context::<0>())?);
     fields.finish()?;
     let mut bytes = wrapper.read_sequence()?;
     wrapper.finish()?;
@@ -359,8 +359,8 @@ impl<'a> Basic<'a> {
         let mut fields = Reader::only_sequence(der)?;
         let signed = Envelope::read(&mut fields)?.signed()?;
         let mut certs = Vec::new();
-        if fields.peek_tag() == Some(tag::context(0)) {
-            let mut list = Reader::only_sequence(fields.read_tlv(tag::context(0))?)?;
+        if fields.peek_tag() == Some(tag::context::<0>()) {
+            let mut list = Reader::only_sequence(fields.read_tlv(tag::context::<0>())?)?;
             while !list.is_empty() {
                 budget.admit(0, certs.len() + 1)?;
                 let at = |e: straumr_crypto::der::Error| OcspError::Embedded(certs.len(), e.into());
@@ -380,8 +380,8 @@ impl<'a> Basic<'a> {
         // is the default, and still it passes here when it is spelled out: there are
         // responders that do, the signature is over the bytes as they came, and it has no
         // second meaning.
-        if data.peek_tag() == Some(tag::context(0)) {
-            let mut version = Reader::new(data.read_tlv(tag::context(0))?);
+        if data.peek_tag() == Some(tag::context::<0>()) {
+            let mut version = Reader::new(data.read_tlv(tag::context::<0>())?);
             if version.read_integer_body()? != [0] {
                 return Err(Error::Malformed(Fault::OcspVersion).into());
             }
@@ -991,20 +991,20 @@ fn read_single_response(
     let (status_tag, status_body) = s.read_element()?.parts();
     let status = match status_tag {
         // [0] IMPLICIT NULL - primitive, empty body.
-        t if t == tag::context_primitive(0) => {
+        t if t == tag::context_primitive::<0>() => {
             if !status_body.is_empty() {
                 return Err(Error::Malformed(Fault::OcspGoodContents).into());
             }
             OcspCertStatus::Good
         }
         // [1] IMPLICIT SEQUENCE - RevokedInfo (constructed).
-        t if t == tag::context(1) => {
+        t if t == tag::context::<1>() => {
             let mut ri = Reader::new(status_body);
             let revocation_time = read_generalized_time(TimeField::RevocationTime, &mut ri)?;
             let mut reason = None;
-            if !ri.is_empty() && ri.peek_tag() == Some(tag::context(0)) {
+            if !ri.is_empty() && ri.peek_tag() == Some(tag::context::<0>()) {
                 // [0] EXPLICIT CRLReason ::= ENUMERATED
-                let body = ri.read_tlv(tag::context(0))?;
+                let body = ri.read_tlv(tag::context::<0>())?;
                 let mut br = Reader::new(body);
                 reason = Some(CrlReason::read(&mut br)?);
                 br.finish()?;
@@ -1017,7 +1017,7 @@ fn read_single_response(
             }
         }
         // [2] IMPLICIT NULL - primitive, empty body.
-        t if t == tag::context_primitive(2) => {
+        t if t == tag::context_primitive::<2>() => {
             if !status_body.is_empty() {
                 return Err(Error::Malformed(Fault::OcspUnknownContents).into());
             }
@@ -1030,9 +1030,9 @@ fn read_single_response(
     let this_update = read_generalized_time(TimeField::ThisUpdate, &mut s)?;
 
     let mut next_update = None;
-    if !s.is_empty() && s.peek_tag() == Some(tag::context(0)) {
+    if !s.is_empty() && s.peek_tag() == Some(tag::context::<0>()) {
         // [0] EXPLICIT GeneralizedTime
-        let body = s.read_tlv(tag::context(0))?;
+        let body = s.read_tlv(tag::context::<0>())?;
         let mut nr = Reader::new(body);
         next_update = Some(read_generalized_time(TimeField::NextUpdate, &mut nr)?);
         nr.finish()?;

@@ -219,14 +219,19 @@ fn change(list: &mut Vec<Element>, other: &mut Vec<Element>, words: &[&[u8]], rn
         4 => {
             list[i].tag = match rng.below(3) {
                 0 => TAGS[rng.below(TAGS.len())],
-                1 => tag::context(0) | (rng.byte() & 7),
-                _ => tag::context_primitive(0) | (rng.byte() & 7),
+                1 => tag::context::<0>() | (rng.byte() & 7),
+                _ => tag::context_primitive::<0>() | (rng.byte() & 7),
             }
         }
         5 => list.splice(i..i, guest).for_each(drop),
         6 => list.splice(i..=i, guest).for_each(drop),
         7 => {
-            let tag = [tag::SEQUENCE, tag::SET, tag::OCTET_STRING, tag::context(0)][rng.below(4)];
+            let tag = [
+                tag::SEQUENCE,
+                tag::SET,
+                tag::OCTET_STRING,
+                tag::context::<0>(),
+            ][rng.below(4)];
             let inner = vec![list.remove(i)];
             let body = Body::Elements(inner);
             list.insert(i, Element { tag, body });

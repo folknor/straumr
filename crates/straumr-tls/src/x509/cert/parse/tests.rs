@@ -395,7 +395,7 @@ fn well_formed_covers_every_field_for_unknown_algorithms() {
     }
     fn build(f: &Fields) -> Certificate {
         let mut tbs = [
-            encode_context(0, &encode_integer(&[2])),
+            encode_context::<0>(&encode_integer(&[2])),
             encode_tlv(tag::INTEGER, &f.serial),
             f.algorithm.clone(),
             f.issuer.clone(),
@@ -1233,7 +1233,7 @@ fn forge_cert_with_splices(
     let spki = AnyPublicKey::Rsa(key.public_key().clone()).to_spki_der();
     let mut body = alloc::vec::Vec::new();
     if version != 0 {
-        body.extend_from_slice(&encode_context(0, &encode_integer(&[version])));
+        body.extend_from_slice(&encode_context::<0>(&encode_integer(&[version])));
     }
     body.extend_from_slice(&encode_integer(&1u64.to_be_bytes()));
     body.extend_from_slice(&algid);
@@ -1485,7 +1485,7 @@ fn extension_explicit_critical_false_is_rejected() {
             .concat(),
         )
     };
-    let field = |ext: Vec<u8>| encode_context(3, &encode_sequence(&ext));
+    let field = |ext: Vec<u8>| encode_context::<3>(&encode_sequence(&ext));
     let bad = forge_v3_cert_with_splices(&[], &[], &field(raw_ext(&encode_boolean(false))));
     assert!(matches!(
         bad.extensions(),

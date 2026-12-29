@@ -130,7 +130,7 @@ fn an_installed_root_has_the_constraint_of_mozilla() {
     let bundle = scratch.path().join("bundle.pem");
     let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter();
     let pem: alloc::string::String = roots
-        .map(|der| straumr_crypto::der::pem_encode("CERTIFICATE", der))
+        .map(|der| straumr_crypto::der::pem_encode(straumr_crypto::der::PemLabel::Certificate, der))
         .collect();
     std::fs::write(&bundle, pem).unwrap();
     let mut store = RootCertStore::new();
@@ -413,7 +413,8 @@ fn an_empty_entry_names_no_directory() {
 
 #[test]
 fn each_refused_root_is_reported_where_it_was_found() {
-    let bad = straumr_crypto::der::pem_encode("CERTIFICATE", &[0x30, 0]);
+    let bad =
+        straumr_crypto::der::pem_encode(straumr_crypto::der::PemLabel::Certificate, &[0x30, 0]);
     let report = read_bundle(&bad.repeat(2));
     assert_eq!(report.loaded, 0);
     assert_eq!(report.skipped.len(), 2);

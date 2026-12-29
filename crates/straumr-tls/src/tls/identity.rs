@@ -903,12 +903,12 @@ mod tests {
         let key = p384_key(b"logon");
         let other_name = [
             encode_oid(straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 311, 20, 2, 3)),
-            encode_context(0, &encode_string(tag::UTF8_STRING, "user@corp")),
+            encode_context::<0>(&encode_string(tag::UTF8_STRING, "user@corp")),
         ];
         let names = Extension {
             oid: oid::SUBJECT_ALT_NAME.into(),
             critical: true,
-            value: encode_sequence(&encode_context(0, &other_name.concat())),
+            value: encode_sequence(&encode_context::<0>(&other_name.concat())),
         };
         let leaf = Certificate::issue_with_extensions(
             &CertSigner::Ecdsa(&p384_key(b"authority")),

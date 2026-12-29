@@ -172,20 +172,20 @@ impl PssParams {
         let mut body = Vec::new();
         // hashAlgorithm: a `HashId` is never the SHA-1 default.
         let hash = algorithm_identifier(self.hash.oid(), crate::der::Parameters::Absent);
-        body.extend_from_slice(&encode_context(0, &hash));
+        body.extend_from_slice(&encode_context::<0>(&hash));
         let mgf1_hash = algorithm_identifier(self.mgf1_hash.oid(), crate::der::Parameters::Absent);
         let mgf = algorithm_identifier(
             algorithm_oid::ID_MGF1,
             crate::der::Parameters::element(&mgf1_hash).expect("one encoded parameter"),
         );
-        body.extend_from_slice(&encode_context(1, &mgf));
+        body.extend_from_slice(&encode_context::<1>(&mgf));
         if self.salt_len != 20 {
             let salt = encode_integer(&self.salt_len.to_be_bytes());
-            body.extend_from_slice(&encode_context(2, &salt));
+            body.extend_from_slice(&encode_context::<2>(&salt));
         }
         if self.trailer_field != 1 {
             let trailer = encode_integer(&[self.trailer_field]);
-            body.extend_from_slice(&encode_context(3, &trailer));
+            body.extend_from_slice(&encode_context::<3>(&trailer));
         }
         encode_sequence(&body)
     }
@@ -258,7 +258,9 @@ impl<'a> Written<'a> {
     fn read(algorithm: &AlgorithmIdentifier<'a>) -> Result<Self, Error> {
         let mut params = algorithm.parameters().read_sequence()?;
         let mut field = |number| {
-            let number = tag::context(number);
+            let number = tag::ShortTag::new(number)
+                .expect("fixed field number")
+                .constructed();
             (params.peek_tag() == Some(number))
                 .then(|| params.read_tlv(number))
                 .transpose()
@@ -315,9 +317,9 @@ mod tests {
         );
         let read = |salt: Option<&[u8]>| {
             let salt = salt.map_or_else(Vec::new, |body| {
-                encode_context(2, &encode_tlv(tag::INTEGER, body))
+                encode_context::<2>(&encode_tlv(tag::INTEGER, body))
             });
-            let params = [encode_context(0, &hash), encode_context(1, &mgf), salt].concat();
+            let params = [encode_context::<0>(&hash), encode_context::<1>(&mgf), salt].concat();
             let der = encode_sequence(&params);
             let algorithm = algorithm_identifier(
                 algorithm_oid::ID_RSASSA_PSS,
@@ -364,10 +366,10 @@ mod tests {
                 crate::der::Parameters::element(&mask).expect("one encoded parameter"),
             );
             let fields = [
-                encode_context(0, &digest(hash)),
-                encode_context(1, &mask),
-                encode_context(2, &encode_tlv(tag::INTEGER, salt)),
-                encode_context(3, trailer),
+                encode_context::<0>(&digest(hash)),
+                encode_context::<1>(&mask),
+                encode_context::<2>(&encode_tlv(tag::INTEGER, salt)),
+                encode_context::<3>(trailer),
             ];
             let params = encode_sequence(&fields.concat());
             let algorithm = algorithm_identifier(

@@ -90,8 +90,8 @@ fn same_name(issuer: &[u8], subject: &[u8]) -> bool {
 impl Version {
     fn read(seq: &mut Reader<'_>) -> Result<Self, Error> {
         // `version [0] EXPLICIT Version DEFAULT v1`, so v1 (0) is never written.
-        Ok(if seq.peek_tag() == Some(tag::context(0)) {
-            let mut version = Reader::new(seq.read_tlv(tag::context(0))?);
+        Ok(if seq.peek_tag() == Some(tag::context::<0>()) {
+            let mut version = Reader::new(seq.read_tlv(tag::context::<0>())?);
             let number = version.read_integer_body()?;
             version.finish()?;
             match number {
@@ -140,12 +140,12 @@ impl<'a> Tbs<'a> {
         // most once and in that order, and RFC 5280 §4.1.2.8 has none in v1.
         for (tag, too_old, no_bits) in [
             (
-                tag::context_primitive(1),
+                tag::context_primitive::<1>(),
                 Fault::IssuerUniqueIdVersion,
                 Fault::IssuerUniqueIdBits,
             ),
             (
-                tag::context_primitive(2),
+                tag::context_primitive::<2>(),
                 Fault::SubjectUniqueIdVersion,
                 Fault::SubjectUniqueIdBits,
             ),
@@ -915,8 +915,8 @@ fn parse_policy_constraints(value: &[u8]) -> Result<(Option<u32>, Option<u32>), 
     // tagged on a primitive INTEGER, so they carry the PRIMITIVE
     // context tags 0x80 ([0]) / 0x81 ([1]) - not the constructed
     // 0xA0 / 0xA1.
-    const CTX0: u8 = tag::context_primitive(0);
-    const CTX1: u8 = tag::context_primitive(1);
+    const CTX0: u8 = tag::context_primitive::<0>();
+    const CTX1: u8 = tag::context_primitive::<1>();
     let require = if seq.peek_tag() == Some(CTX0) {
         Some(certificate_count(seq.read_tlv(CTX0)?)?)
     } else {
@@ -1088,7 +1088,7 @@ fn check_unread_name(form: Form, value: &[u8]) -> Result<(), Error> {
         // SEQUENCE { type-id OID, value [0] EXPLICIT ANY }
         Form::Other => {
             r.read_oid()?;
-            let mut value = Reader::new(r.read_tlv(tag::context(0))?);
+            let mut value = Reader::new(r.read_tlv(tag::context::<0>())?);
             value.read_unknown()?.encoded();
             value.finish()?;
         }
@@ -1102,10 +1102,13 @@ fn check_unread_name(form: Form, value: &[u8]) -> Result<(), Error> {
                 check_directory_string(tag, text)
                     .map_err(|rule| Error::Malformed(Fault::PartyName(field, rule)))
             };
-            if r.peek_tag() == Some(tag::context(0)) {
-                string(PartyNameField::NameAssigner, r.read_tlv(tag::context(0))?)?;
+            if r.peek_tag() == Some(tag::context::<0>()) {
+                string(
+                    PartyNameField::NameAssigner,
+                    r.read_tlv(tag::context::<0>())?,
+                )?;
             }
-            string(PartyNameField::PartyName, r.read_tlv(tag::context(1))?)?;
+            string(PartyNameField::PartyName, r.read_tlv(tag::context::<1>())?)?;
         }
         // SEQUENCE { SEQUENCE, SEQUENCE SIZE (1..) OF OPTIONAL,
         //            SET SIZE (1..) OF OPTIONAL }

@@ -232,9 +232,10 @@ fn ec_private_key_of_any_width_is_read_in_both_containers() {
         // The same scalar octets and public key as SEC1 and as PKCS#8.
         let parse = |d: &[u8], point: &[u8]| {
             let head = [encode_integer(&[1]), encode_octet_string(d)].concat();
-            let point = encode_context(1, &encode_bit_string(point));
-            let sec1 =
-                encode_sequence(&[&head[..], &encode_context(0, &params)[..], &point[..]].concat());
+            let point = encode_context::<1>(&encode_bit_string(point));
+            let sec1 = encode_sequence(
+                &[&head[..], &encode_context::<0>(&params)[..], &point[..]].concat(),
+            );
             let inner = encode_octet_string(&encode_sequence(&[head, point].concat()));
             let pkcs8 = encode_sequence(&[encode_integer(&[0]), alg.clone(), inner].concat());
             [
@@ -294,13 +295,12 @@ fn ec_private_key_optional_fields_are_validated() {
         let mut body = encode_integer(&[1]);
         body.extend_from_slice(&encode_octet_string(&sk.to_bytes()));
         if let Some(c) = params {
-            body.extend_from_slice(&encode_context(0, &encode_oid(c.named_curve_oid())));
+            body.extend_from_slice(&encode_context::<0>(&encode_oid(c.named_curve_oid())));
         }
         if let Some(k) = pubkey {
-            body.extend_from_slice(&encode_context(
-                1,
-                &encode_bit_string(&k.public_key().to_sec1()),
-            ));
+            body.extend_from_slice(&encode_context::<1>(&encode_bit_string(
+                &k.public_key().to_sec1(),
+            )));
         }
         encode_sequence(&body)
     };
@@ -396,8 +396,8 @@ fn a_refused_key_says_why() {
         EcdsaPrivateKey::from_sec1_der(&encode_sequence(&[head, rest.concat()].concat()))
     };
     let scalar = || encode_octet_string(&[7]);
-    let curve = || encode_context(0, &CurveId::P256.to_ec_parameters_der());
-    let point = |octets: &[u8]| encode_context(1, &encode_bit_string(octets));
+    let curve = || encode_context::<0>(&CurveId::P256.to_ec_parameters_der());
+    let point = |octets: &[u8]| encode_context::<1>(&encode_bit_string(octets));
     let public = sk.public_key().to_sec1();
     assert!(key(scalar(), &[curve(), point(&public)]).is_ok());
     assert!(key(scalar(), &[curve(), point(&compressed(public.clone()))]).is_ok());
@@ -617,7 +617,7 @@ fn sec1_version_encoding_errors_keep_the_der_cause() {
     use crate::der::{encode_context, encode_octet_string, encode_sequence, encode_tlv, tag};
 
     let curve = CurveId::P256;
-    let parameters = encode_context(0, &curve.to_ec_parameters_der());
+    let parameters = encode_context::<0>(&curve.to_ec_parameters_der());
     let scalar = encode_octet_string(&[7; 32]);
     for body in [&[][..], &[0, 1]] {
         let version = encode_tlv(tag::INTEGER, body);

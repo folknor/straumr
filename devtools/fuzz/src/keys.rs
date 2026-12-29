@@ -290,7 +290,7 @@ fn private_keys(data: &[u8], marks: &mut Marks) {
         let pem = any.to_pkcs8_pem();
         let again = AnyPrivateKey::from_pem(&pem, options.clone()).unwrap();
         assert!(*again.to_pkcs8_der() == *der);
-        let pem = pem_encode("PRIVATE KEY", data);
+        let pem = pem_encode(straumr_crypto::der::PemLabel::PrivateKey, data);
         let again = AnyPrivateKey::from_pem(&pem, options.clone()).unwrap();
         assert!(*again.to_pkcs8_der() == *der);
         let (typed, again, mark) = match any {
@@ -482,7 +482,7 @@ fn encrypted_keys(data: &[u8], marks: &mut Marks) {
         return;
     };
     assert_eq!(*by_default, plain);
-    let pem = pem_encode("ENCRYPTED PRIVATE KEY", data);
+    let pem = pem_encode(straumr_crypto::der::PemLabel::EncryptedPrivateKey, data);
     let by_pem = pbes2::decrypt_pem(&pem, pbes2::Password(PASSWORD)).unwrap();
     assert_eq!(*by_pem, plain);
     let again = AnyPrivateKey::from_pem(&pem, options).ok();

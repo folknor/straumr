@@ -97,7 +97,8 @@ byte_enum! {
 impl CrlReason {
     /// Reads the ENUMERATED that comes next in `reader`.
     pub(super) fn read(reader: &mut Reader<'_>) -> Result<Self, Error> {
-        Self::from_u8(reader.read_enumerated()?).ok_or(Error::Malformed(Fault::RevocationReason))
+        Self::from_u8(reader.read_enumerated_octet()?)
+            .ok_or(Error::Malformed(Fault::RevocationReason))
     }
 
     /// RFC 5280 §5.3.1 reserves removeFromCRL for a change to a base CRL.

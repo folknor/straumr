@@ -159,10 +159,10 @@ fn nc_ext_raw(
         |bases: &[Vec<u8>]| -> Vec<u8> { bases.iter().flat_map(|b| encode_sequence(b)).collect() };
     let mut body = Vec::new();
     if !permitted.is_empty() {
-        body.extend_from_slice(&encode_context(0, &subtrees(permitted)));
+        body.extend_from_slice(&encode_context::<0>(&subtrees(permitted)));
     }
     if !excluded.is_empty() {
-        body.extend_from_slice(&encode_context(1, &subtrees(excluded)));
+        body.extend_from_slice(&encode_context::<1>(&subtrees(excluded)));
     }
     crate::x509::Extension {
         oid: oid::NAME_CONSTRAINTS.into(),
@@ -495,10 +495,10 @@ fn other_name_tlv(value: &str) -> Vec<u8> {
     // Microsoft UPN 1.3.6.1.4.1.311.20.2.3.
     let body = [
         encode_oid(straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 311, 20, 2, 3)),
-        encode_context(0, &encode_string(tag::UTF8_STRING, value)),
+        encode_context::<0>(&encode_string(tag::UTF8_STRING, value)),
     ]
     .concat();
-    encode_context(0, &body)
+    encode_context::<0>(&body)
 }
 
 /// A raw `subjectAltName` extension from pre-encoded GeneralName TLVs.

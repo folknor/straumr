@@ -480,8 +480,8 @@ mod tests {
         };
         let (sha1, sha256) = (algorithm_oid::ID_SHA1, algorithm_oid::ID_SHA256);
         let sound = [
-            encode_context(0, &hash(sha256)),
-            encode_context(1, &mgf(sha256)),
+            encode_context::<0>(&hash(sha256)),
+            encode_context::<1>(&mgf(sha256)),
         ];
         for (algorithm, broken) in [
             (plain(algorithm_oid::SHA1_WITH_RSA, true), true),
@@ -510,7 +510,7 @@ mod tests {
             (pss(&sound[..1]), true),
             (pss(&sound[1..]), true),
             (
-                pss(&[encode_context(0, &hash(sha1)), sound[1].clone()]),
+                pss(&[encode_context::<0>(&hash(sha1)), sound[1].clone()]),
                 true,
             ),
             (pss(&sound), false),

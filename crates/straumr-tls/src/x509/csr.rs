@@ -74,7 +74,7 @@ impl<'a> Frame<'a> {
         SubjectPublicKeyInfo::from_der(spki)?;
         // RFC 2986 §4.1 requires the final [0] IMPLICIT SET OF even
         // when there are no attributes. Both SET levels use DER ordering.
-        let attributes = info.read_tagged_set_of(tag::context(0))?;
+        let attributes = info.read_tagged_set_of(tag::context::<0>())?;
         info.finish()?;
         Ok(Self {
             signed,
@@ -117,13 +117,13 @@ fn requested_extensions(mut attributes: Reader<'_>) -> Result<Extensions<'_>, Er
 /// a single `extensionRequest` attribute carrying the given Extensions.
 fn attributes(exts: &[Extension]) -> Vec<u8> {
     if exts.is_empty() {
-        return encode_context(0, &[]);
+        return encode_context::<0>(&[]);
     }
     // extensionRequest ::= Extensions ::= SEQUENCE OF Extension.
     let exts_seq = extension::encode_extensions(exts);
     let values = encode_tlv(tag::SET, &exts_seq); // values SET OF { Extensions }
     let attr = encode_sequence(&[encode_oid(oid::EXTENSION_REQUEST), values].concat());
-    encode_context(0, &attr) // [0] IMPLICIT SET OF Attribute
+    encode_context::<0>(&attr) // [0] IMPLICIT SET OF Attribute
 }
 
 /// A PKCS#10 request ready for the holder of the subject key to sign.
@@ -963,7 +963,7 @@ mod tests {
                     encode_integer(&[0]),
                     DistinguishedName::common_name("strict").to_der(),
                     signer.public_key().to_spki_der(),
-                    encode_context(0, &attr),
+                    encode_context::<0>(&attr),
                 ]
                 .concat(),
             );
@@ -1028,25 +1028,25 @@ mod tests {
         for id in oid::of_any_size() {
             let values = encode_tlv(tag::SET, &encode_integer(&[1]));
             let unknown = encode_sequence(&[encode_oid(id.as_oid()), values].concat());
-            assert!(read(&encode_context(0, &unknown)).unwrap().is_empty());
+            assert!(read(&encode_context::<0>(&unknown)).unwrap().is_empty());
         }
         let a = attr(1, &encode_integer(&[1]));
         let b = attr(2, &encode_integer(&[2]));
-        let ordered = encode_context(0, &[&a[..], &b[..]].concat());
+        let ordered = encode_context::<0>(&[&a[..], &b[..]].concat());
         assert!(read(&ordered).unwrap().is_empty());
         assert!(read(&[]).is_err());
         assert!(read(&[ordered, straumr_crypto::der::encode_null()].concat()).is_err());
-        assert!(read(&encode_context(0, &[b, a].concat())).is_err());
+        assert!(read(&encode_context::<0>(&[b, a].concat())).is_err());
         assert_eq!(
-            read(&encode_context(0, &attr(1, &[]))),
+            read(&encode_context::<0>(&attr(1, &[]))),
             Err(Error::Malformed(Fault::EmptyAttribute))
         );
         // The tag number of a value that nobody here knows can be one that nothing here uses.
         let high = attr(1, &[0x9f, 0x1f, 1, 0]);
-        assert!(read(&encode_context(0, &high)).unwrap().is_empty());
-        assert!(read(&encode_context(0, &[0x9f, 0x1f, 1, 0])).is_err());
+        assert!(read(&encode_context::<0>(&high)).unwrap().is_empty());
+        assert!(read(&encode_context::<0>(&[0x9f, 0x1f, 1, 0])).is_err());
         let unordered = [encode_integer(&[2]), encode_integer(&[1])].concat();
-        assert!(read(&encode_context(0, &attr(1, &unordered))).is_err());
+        assert!(read(&encode_context::<0>(&attr(1, &unordered))).is_err());
 
         let request = |extensions: &[u8]| {
             encode_sequence(
@@ -1058,7 +1058,7 @@ mod tests {
             )
         };
         assert_eq!(
-            read(&encode_context(0, &request(&[]))),
+            read(&encode_context::<0>(&request(&[]))),
             Err(ExtensionsField::Request.breaks(ExtensionsRule::Empty))
         );
         let mut repeated = [
@@ -1071,7 +1071,7 @@ mod tests {
         ];
         repeated.sort();
         assert_eq!(
-            read(&encode_context(0, &repeated.concat())),
+            read(&encode_context::<0>(&repeated.concat())),
             Err(Error::Malformed(Fault::DuplicateExtensionRequest))
         );
     }

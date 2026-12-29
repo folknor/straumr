@@ -53,7 +53,7 @@ impl PrivateKey {
     /// RFC 9881 seed form when possible, expanded form otherwise.
     pub fn to_pkcs8_der(&self) -> crate::SecretBytes {
         let inner = match self.seed() {
-            Some(seed) => crate::der::SecretWriter::tlv(tag::context_primitive(0), seed),
+            Some(seed) => crate::der::SecretWriter::tlv(tag::context_primitive::<0>(), seed),
             None => crate::der::SecretWriter::tlv(tag::OCTET_STRING, self.expanded_bytes()),
         };
         keys::pkcs8::encode(&self.parameter_set().algorithm(), &inner)
@@ -87,7 +87,7 @@ impl PrivateKey {
         let (kind, value) = inner.read_element()?.parts();
         inner.finish()?;
         let key = match kind {
-            t if t == tag::context_primitive(0) => seed(value)?,
+            t if t == tag::context_primitive::<0>() => seed(value)?,
             tag::OCTET_STRING => Self::from_expanded_bytes(set, value)?,
             tag::SEQUENCE => {
                 let mut pair = Reader::new(value);

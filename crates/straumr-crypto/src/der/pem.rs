@@ -14,7 +14,7 @@ pub use blocks::{PemBlock, PemBlocks, pem_blocks};
 macro_rules! labels {
     ($($name:ident $text:literal,)*) => {
         /// The labels of PEM that are known here. [`pem_encode`], [`pem_decode`] and their forms for
-        /// secrets take any other text as well.
+        /// secrets accept checked custom labels as well.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         #[non_exhaustive]
         pub enum PemLabel {
@@ -194,15 +194,25 @@ fn run_base64(s: &str, push: impl FnMut(u8)) -> Result<(), PemError> {
     base64::decode(text, push).map_err(|base64::Malformed| PemError::Base64)
 }
 
-/// Wraps DER `der` bytes in a PEM document with the given `label`, a [`PemLabel`] or a text of
-/// your own. For a secret there is [`pem_encode_secret`], and the keys have writers of their own.
-///
-/// # Panics
-/// If `label` could not be read again: it is empty, has a control character or five dashes in a
-/// row, or begins or ends with a dash, a space or a byte order mark. Every
-/// [`PemBlock::label`] will do.
-pub fn pem_encode(label: impl AsRef<str>, der: &[u8]) -> String {
-    let label = label.as_ref();
+/// A custom label that can be read back from a PEM boundary.
+#[derive(Clone, Copy)]
+pub struct CheckedPemLabel<'a>(&'a str);
+impl<'a> TryFrom<&'a str> for CheckedPemLabel<'a> {
+    type Error = PemError;
+    fn try_from(label: &'a str) -> Result<Self, PemError> {
+        is_label(label)
+            .then_some(Self(label))
+            .ok_or(PemError::Boundary)
+    }
+}
+impl From<PemLabel> for CheckedPemLabel<'static> {
+    fn from(label: PemLabel) -> Self {
+        Self(label.as_str())
+    }
+}
+/// Writes a document under a known label or a validated custom one.
+pub fn pem_encode<'a>(label: impl Into<CheckedPemLabel<'a>>, der: &[u8]) -> String {
+    let label = label.into().0;
     let mut out = String::with_capacity(document_len(label, der));
     push_document(&mut out, label, der);
     out
@@ -210,11 +220,8 @@ pub fn pem_encode(label: impl AsRef<str>, der: &[u8]) -> String {
 
 /// [`pem_encode`] for a secret, such as a private key in a format of your own.
 /// The document that is returned is the only copy it makes.
-///
-/// # Panics
-/// As [`pem_encode`] does.
-pub fn pem_encode_secret(label: impl AsRef<str>, der: &[u8]) -> SecretPem {
-    let label = label.as_ref();
+pub fn pem_encode_secret<'a>(label: impl Into<CheckedPemLabel<'a>>, der: &[u8]) -> SecretPem {
+    let label = label.into().0;
     let mut out = Zeroizing::new(String::with_capacity(document_len(label, der)));
     push_document(&mut out, label, der);
     SecretPem::new(out)
@@ -237,8 +244,6 @@ fn document_len(label: &str, der: &[u8]) -> usize {
 
 /// Writes exactly [`document_len`] bytes into `out` and nothing anywhere else.
 fn push_document(out: &mut String, label: &str, der: &[u8]) {
-    // The label is not shown: it can come from a document.
-    assert!(is_label(label), "this cannot be the label of a PEM block");
     // Check every append *before* writing. A size miscalculation cannot
     // reallocate the guarded string and abandon its old contents.
     let size = out.capacity();
@@ -328,7 +333,10 @@ mod tests {
     #[test]
     fn pem_roundtrip() {
         let der = [0x30u8, 0x03, 0x02, 0x01, 0x2a]; // SEQUENCE { INTEGER 42 }
-        let pem = pem_encode("TEST KEY", &der);
+        let pem = pem_encode(
+            crate::der::CheckedPemLabel::try_from("TEST KEY").unwrap(),
+            &der,
+        );
         assert!(pem.starts_with("-----BEGIN TEST KEY-----\n"));
         assert!(pem.trim_end().ends_with("-----END TEST KEY-----"));
         assert_eq!(pem_decode(&pem, "TEST KEY").unwrap(), der);
@@ -337,7 +345,14 @@ mod tests {
         assert_eq!(pem_decode(&pem, "OTHER"), Err(other));
 
         // The same for a secret.
-        assert_eq!(pem_encode_secret("TEST KEY", &der).as_str(), pem);
+        assert_eq!(
+            pem_encode_secret(
+                crate::der::CheckedPemLabel::try_from("TEST KEY").unwrap(),
+                &der
+            )
+            .as_str(),
+            pem
+        );
         assert_eq!(pem_decode_secret(&pem, "TEST KEY").unwrap()[..], der);
         let twice = [&pem[..], &pem].concat();
         let several = Error::Pem(PemError::Several);
@@ -353,7 +368,7 @@ mod tests {
     fn pem_documents_are_allocated_at_their_size() {
         for len in [0, 1, 47, 48, 49, 96, 1200, 2400, 5000] {
             let der = alloc::vec![0x5a; len];
-            let pem = pem_encode("PRIVATE KEY", &der);
+            let pem = pem_encode(crate::der::PemLabel::PrivateKey, &der);
             assert_eq!(pem.capacity(), pem.len(), "{len}");
             assert_eq!(pem_decode(&pem, "PRIVATE KEY").unwrap(), der);
         }
@@ -366,7 +381,7 @@ mod tests {
     fn pem_line_wrapping() {
         // 120 bytes -> 160 base64 chars -> wrapped into 64-char lines.
         let der = [0xabu8; 120];
-        let pem = pem_encode("DATA", &der);
+        let pem = pem_encode(crate::der::CheckedPemLabel::try_from("DATA").unwrap(), &der);
         for line in pem.lines() {
             assert!(line.len() <= 64, "line too long: {}", line.len());
         }
@@ -377,19 +392,20 @@ mod tests {
     #[test]
     fn a_label_that_cannot_be_read_is_not_written() {
         for label in ["", " A", "A ", "A-", "A\nB", "A-----B", "\u{feff}A"] {
-            for write in [
-                |label| drop(pem_encode(label, &[])),
-                |label| drop(pem_encode_secret(label, &[])),
-            ] {
-                assert!(
-                    std::panic::catch_unwind(|| write(label)).is_err(),
-                    "{label:?}"
-                );
-            }
+            assert!(matches!(
+                CheckedPemLabel::try_from(label),
+                Err(PemError::Boundary)
+            ));
         }
         for label in ["A", "A B", "A--B", "é"] {
             for der in [&b""[..], b"x"] {
-                assert_eq!(pem_decode(&pem_encode(label, der), label), Ok(der.to_vec()));
+                assert_eq!(
+                    pem_decode(
+                        &pem_encode(CheckedPemLabel::try_from(label).unwrap(), der),
+                        label
+                    ),
+                    Ok(der.to_vec())
+                );
             }
         }
     }

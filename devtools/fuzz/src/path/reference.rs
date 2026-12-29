@@ -106,17 +106,17 @@ struct General {
     unclear: bool,
 }
 
-const EMAIL: u8 = tag::context_primitive(1);
-const DNS: u8 = tag::context_primitive(2);
-const DIRECTORY: u8 = tag::context(4);
-const URI: u8 = tag::context_primitive(6);
-const IP: u8 = tag::context_primitive(7);
+const EMAIL: u8 = tag::context_primitive::<1>();
+const DNS: u8 = tag::context_primitive::<2>();
+const DIRECTORY: u8 = tag::context::<4>();
+const URI: u8 = tag::context_primitive::<6>();
+const IP: u8 = tag::context_primitive::<7>();
 /// `otherName`, `x400Address`, `ediPartyName` and `registeredID`.
 const UNREAD: [u8; 4] = [
-    tag::context(0),
-    tag::context(3),
-    tag::context(5),
-    tag::context_primitive(8),
+    tag::context::<0>(),
+    tag::context::<3>(),
+    tag::context::<5>(),
+    tag::context_primitive::<8>(),
 ];
 
 /// Those that are ASCII where all of their octets are.
@@ -186,7 +186,7 @@ impl Read {
             panic!("a certificate has fields");
         };
         // [0] with the version is missing in the first, and has 1 in the second.
-        let old = !matches!(elements(data)[0], (t, [.., 2]) if t == tag::context(0));
+        let old = !matches!(elements(data)[0], (t, [.., 2]) if t == tag::context::<0>());
         let issuer = cert.issuer().expect("it was read").to_der().to_vec();
         let subject = cert.subject().expect("it was read").to_der().to_vec();
         let mut read = Self {

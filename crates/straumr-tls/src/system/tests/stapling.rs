@@ -454,10 +454,9 @@ fn a_malformed_revocation_does_not_count_and_junk_beside_the_signer_does_no_harm
             .unwrap()
             .remaining()
             .to_vec();
-        fields.extend(encode_context(
-            1,
-            &encode_sequence(&extension.repeat(count)),
-        ));
+        fields.extend(encode_context::<1>(&encode_sequence(
+            &extension.repeat(count),
+        )));
         let tbs = encode_sequence(&fields);
         let signature = signer.sign(&tbs).unwrap();
         let algorithm = signer.algorithm_identifier();
@@ -466,7 +465,7 @@ fn a_malformed_revocation_does_not_count_and_junk_beside_the_signer_does_no_harm
             encode_oid(oid::ID_PKIX_OCSP_BASIC),
             encode_octet_string(&encode_sequence(&basic)),
         ];
-        let bytes = encode_context(0, &encode_sequence(&bytes.concat()));
+        let bytes = encode_context::<0>(&encode_sequence(&bytes.concat()));
         encode_sequence(&[&[0x0a, 1, 0][..], &bytes].concat())
     };
     assert_eq!(ask(with_extensions(1)), (revoked_by(0, 0), vec![], 1));

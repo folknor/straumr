@@ -533,10 +533,9 @@ mod tests {
         // Hand-built parameter blocks the parser must reject.
         let hash_algid = |h: Oid<'_>| encode_sequence(&[encode_oid(h), encode_null()].concat());
         let mgf = |h: Oid<'_>| {
-            encode_context(
-                1,
-                &encode_sequence(&[encode_oid(algorithm_oid::ID_MGF1), hash_algid(h)].concat()),
-            )
+            encode_context::<1>(&encode_sequence(
+                &[encode_oid(algorithm_oid::ID_MGF1), hash_algid(h)].concat(),
+            ))
         };
         let spki_with = |params: Vec<u8>| {
             let algid =
@@ -551,7 +550,7 @@ mod tests {
         // SHA-1 named explicitly, or a non-SHA-2 digest: unsupported.
         let sha1 = encode_sequence(
             &[
-                encode_context(0, &hash_algid(algorithm_oid::ID_SHA1)),
+                encode_context::<0>(&hash_algid(algorithm_oid::ID_SHA1)),
                 mgf(algorithm_oid::ID_SHA1),
             ]
             .concat(),
@@ -561,7 +560,7 @@ mod tests {
             Some(PublicKeyError::PssAlgorithm)
         );
         // Hash present but MGF absent (= MGF1-SHA-1 default): unsupported.
-        let no_mgf = encode_sequence(&encode_context(0, &hash_algid(algorithm_oid::ID_SHA256)));
+        let no_mgf = encode_sequence(&encode_context::<0>(&hash_algid(algorithm_oid::ID_SHA256)));
         assert_eq!(
             AnyPublicKey::from_spki_der(&spki_with(no_mgf)).err(),
             Some(PublicKeyError::PssAlgorithm)
@@ -569,10 +568,10 @@ mod tests {
         // trailerField 2 is not a value RFC 4055 allows.
         let bad_trailer = encode_sequence(
             &[
-                encode_context(0, &hash_algid(algorithm_oid::ID_SHA256)),
+                encode_context::<0>(&hash_algid(algorithm_oid::ID_SHA256)),
                 mgf(algorithm_oid::ID_SHA256),
-                encode_context(2, &encode_integer(&[32])),
-                encode_context(3, &encode_integer(&[2])),
+                encode_context::<2>(&encode_integer(&[32])),
+                encode_context::<3>(&encode_integer(&[2])),
             ]
             .concat(),
         );
@@ -583,9 +582,9 @@ mod tests {
         // Trailing junk after the params inside the AlgorithmIdentifier.
         let mut junk = encode_sequence(
             &[
-                encode_context(0, &hash_algid(algorithm_oid::ID_SHA256)),
+                encode_context::<0>(&hash_algid(algorithm_oid::ID_SHA256)),
                 mgf(algorithm_oid::ID_SHA256),
-                encode_context(2, &encode_integer(&[32])),
+                encode_context::<2>(&encode_integer(&[32])),
             ]
             .concat(),
         );

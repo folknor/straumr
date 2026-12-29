@@ -252,10 +252,9 @@ fn encode_tbs(input: TbsInput<'_>) -> Vec<u8> {
         extensions,
     } = input;
     let mut body = Vec::new();
-    body.extend_from_slice(&encode_context(
-        0,
-        &encode_integer(&[super::Version::V3 as u8]),
-    )); // version v3
+    body.extend_from_slice(&encode_context::<0>(&encode_integer(&[
+        super::Version::V3 as u8
+    ]))); // version v3
     body.extend_from_slice(&encode_integer(serial));
     body.extend_from_slice(algorithm);
     body.extend_from_slice(issuer);

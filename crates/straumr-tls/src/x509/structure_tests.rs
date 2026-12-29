@@ -65,14 +65,14 @@ impl Object {
             kind,
             tag: tag::SEQUENCE,
             version: match kind {
-                Kind::Certificate => encode_context(0, &encode_integer(&[2])),
+                Kind::Certificate => encode_context::<0>(&encode_integer(&[2])),
                 Kind::Request => encode_integer(&[0]),
                 Kind::Crl => encode_integer(&[1]),
                 Kind::Response => Vec::new(),
             },
             inner: algorithm(&[]),
             field: match kind {
-                Kind::Request => encode_context(0, &[]),
+                Kind::Request => encode_context::<0>(&[]),
                 Kind::Certificate | Kind::Crl | Kind::Response => Vec::new(),
             },
             entry: Vec::new(),
@@ -119,9 +119,9 @@ impl Object {
                     hash.clone(),
                     encode_integer(&[7]),
                 ];
-                let good = encode_tlv(tag::context_primitive(0), &[]);
+                let good = encode_tlv(tag::context_primitive::<0>(), &[]);
                 let rows = list(&[&encode_sequence(&id.concat()), &good, &generalized, entry]);
-                let responder = encode_context(2, &hash);
+                let responder = encode_context::<2>(&hash);
                 [version, &responder, &generalized, &rows, field].concat()
             }
         };
@@ -141,8 +141,16 @@ impl Object {
             encode_oid(oid::ID_PKIX_OCSP_BASIC),
             encode_octet_string(&signed),
         ];
-        let bytes = encode_context(0, &encode_sequence(&bytes.concat()));
-        encode_sequence(&[encode_enumerated(0), bytes].concat())
+        let bytes = encode_context::<0>(&encode_sequence(&bytes.concat()));
+        encode_sequence(
+            &[
+                encode_enumerated(
+                    straumr_crypto::der::SmallCode::new(0).expect("small status or reason"),
+                ),
+                bytes,
+            ]
+            .concat(),
+        )
     }
 
     /// Reads all of it. A certificate is the only one that can exist with a fault: the readers of
@@ -221,7 +229,18 @@ impl Place {
     /// An object with `list` where the extensions go, inside what wraps them, and `after`
     /// next to that.
     fn with(self, list: &[u8], after: &[u8]) -> Object {
-        let wrapped = |number| [&encode_context(number, list)[..], after].concat();
+        let wrapped = |number| {
+            [
+                &straumr_crypto::der::encode_tlv(
+                    straumr_crypto::der::tag::ShortTag::new(number)
+                        .unwrap()
+                        .constructed(),
+                    list,
+                )[..],
+                after,
+            ]
+            .concat()
+        };
         let field = |kind, field| Object {
             field,
             ..Object::new(kind)
@@ -238,7 +257,7 @@ impl Place {
                 let attribute = encode_sequence(&[id, values].concat());
                 field(
                     Kind::Request,
-                    [&encode_context(0, &attribute)[..], after].concat(),
+                    [&encode_context::<0>(&attribute)[..], after].concat(),
                 )
             }
             Self::Crl => field(Kind::Crl, wrapped(0)),
@@ -376,8 +395,8 @@ fn a_list_of_extensions_is_the_same_everywhere() {
         assert!(place.with(&[], &[]).read().is_err() || matches!(place, Place::CrlEntry));
         for after in [
             &null[..],
-            &encode_context(5, &null),
-            &encode_context(1, &list),
+            &encode_context::<5>(&null),
+            &encode_context::<1>(&list),
         ] {
             let after = place.with(&list, after).read();
             assert!(after.is_err(), "more after the field in {place:?}");
@@ -389,10 +408,19 @@ fn a_list_of_extensions_is_the_same_everywhere() {
                 Place::CrlEntry | Place::Row => &mut object.entry,
                 _ => &mut object.field,
             };
-            *target = [encode_context(number, &null), field].concat();
+            *target = [
+                straumr_crypto::der::encode_tlv(
+                    straumr_crypto::der::tag::ShortTag::new(number)
+                        .unwrap()
+                        .constructed(),
+                    &null,
+                ),
+                field,
+            ]
+            .concat();
             object.read()
         };
-        for hidden in [hidden(6, Vec::new()), hidden(6, encode_context(3, &list))] {
+        for hidden in [hidden(6, Vec::new()), hidden(6, encode_context::<3>(&list))] {
             match place {
                 // Neither has a field of its own for the list.
                 Place::Request | Place::CrlEntry => assert!(hidden.is_err(), "{place:?}"),
@@ -472,7 +500,7 @@ fn an_envelope_is_the_same_everywhere() {
         }
 
         // Only a response can bring certificates, and nobody judges them here.
-        let certs = |elements: &[u8]| encode_context(0, &encode_sequence(elements));
+        let certs = |elements: &[u8]| encode_context::<0>(&encode_sequence(elements));
         for (tail, fine) in [
             (certs(&[]), true),
             (certs(&encode_sequence(&[])), true),
@@ -480,14 +508,14 @@ fn an_envelope_is_the_same_everywhere() {
             // This is no certificate, damaged or not.
             (certs(&encode_integer(&[1])), false),
             (null.clone(), false),
-            (encode_context(1, &encode_sequence(&[])), false),
+            (encode_context::<1>(&encode_sequence(&[])), false),
             ([certs(&[]), null.clone()].concat(), false),
             ([certs(&[]), certs(&[])].concat(), false),
             (
-                encode_context(0, &[encode_sequence(&[]), null.clone()].concat()),
+                encode_context::<0>(&[encode_sequence(&[]), null.clone()].concat()),
                 false,
             ),
-            (encode_context(0, &null), false),
+            (encode_context::<0>(&null), false),
         ] {
             let read = read(&|object| object.tail = tail.clone());
             assert_eq!(
@@ -504,7 +532,7 @@ fn an_envelope_is_the_same_everywhere() {
 #[test]
 fn only_versions_that_are_known_are_read() {
     let number = |number| encode_integer(&[number]);
-    let wrapped = |version: &[u8]| encode_context(0, version);
+    let wrapped = |version: &[u8]| encode_context::<0>(version);
     let two = [number(0), number(0)].concat();
     for (kind, version, fine) in [
         (Kind::Certificate, vec![], true),
@@ -629,7 +657,7 @@ fn a_precertificate_has_everything_but_the_scts() {
         );
         for before in [&[][..], &unique] {
             let with = |extensions: &[&[u8]]| {
-                let list = encode_context(3, &encode_sequence(&extensions.concat()));
+                let list = encode_context::<3>(&encode_sequence(&extensions.concat()));
                 let object = Object {
                     field: [before, &list].concat(),
                     ..Object::new(Kind::Certificate)

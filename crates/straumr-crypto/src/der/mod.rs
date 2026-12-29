@@ -15,8 +15,8 @@ pub use algorithm::{AlgorithmIdentifier, Parameters, algorithm_identifier};
 pub use oid::{InvalidOidArcs, Oid, OidBuf};
 pub(crate) use pem::private_candidate;
 pub use pem::{
-    PemBlock, PemBlocks, PemError, PemLabel, base64_decode, base64_decode_secret, base64_encode,
-    pem_blocks, pem_decode, pem_decode_secret, pem_encode, pem_encode_secret,
+    CheckedPemLabel, PemBlock, PemBlocks, PemError, PemLabel, base64_decode, base64_decode_secret,
+    base64_encode, pem_blocks, pem_decode, pem_decode_secret, pem_encode, pem_encode_secret,
 };
 pub use writer::{
     encode_bit_string, encode_boolean, encode_context, encode_enumerated, encode_integer,
@@ -61,16 +61,30 @@ pub mod tag {
     /// UniversalString.
     pub const UNIVERSAL_STRING: u8 = 0x1c;
 
-    /// Primitive context-specific tag in short form.
-    pub const fn context_primitive(n: u8) -> u8 {
-        assert!(n < 31);
-        0x80 | n
+    /// A context number that fits in one identifier octet.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ShortTag(u8);
+    impl ShortTag {
+        /// Checks a runtime context number.
+        pub const fn new(n: u8) -> Option<Self> {
+            if n < 31 { Some(Self(n)) } else { None }
+        }
+        /// Primitive tag.
+        pub const fn primitive(self) -> u8 {
+            0x80 | self.0
+        }
+        /// Constructed tag.
+        pub const fn constructed(self) -> u8 {
+            0xa0 | self.0
+        }
     }
-
-    /// Constructed context-specific tag `[n]`.
-    pub const fn context(n: u8) -> u8 {
-        assert!(n < 31);
-        0xA0 | n
+    /// Primitive context tag checked at compile time.
+    pub const fn context_primitive<const N: u8>() -> u8 {
+        const { ShortTag::new(N).unwrap().primitive() }
+    }
+    /// Constructed context tag checked at compile time.
+    pub const fn context<const N: u8>() -> u8 {
+        const { ShortTag::new(N).unwrap().constructed() }
     }
 }
 
@@ -125,6 +139,19 @@ impl From<PemError> for Error {
     }
 }
 
+/// A nonnegative ENUMERATED code that fits one content octet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmallCode(u8);
+impl SmallCode {
+    /// Checks the single-octet domain.
+    pub const fn new(value: u8) -> Option<Self> {
+        if value < 128 { Some(Self(value)) } else { None }
+    }
+    /// The numeric value.
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
 /// A cursor that reads DER values from a borrowed byte slice.
 #[derive(Clone)]
 pub struct Reader<'a> {
@@ -261,8 +288,12 @@ impl<'a> Reader<'a> {
         Ok(Self::new(bytes))
     }
 
+    /// Reads exactly the codes supported by encode_enumerated.
+    pub fn read_enumerated(&mut self) -> Result<SmallCode, Error> {
+        SmallCode::new(self.read_enumerated_octet()?).ok_or(Error::Malformed)
+    }
     /// Reads one ENUMERATED octet. The status or reason decoder checks its code.
-    pub fn read_enumerated(&mut self) -> Result<u8, Error> {
+    pub fn read_enumerated_octet(&mut self) -> Result<u8, Error> {
         match self.read_tlv(tag::ENUMERATED)? {
             [value] => Ok(*value),
             _ => Err(Error::Malformed),
@@ -560,18 +591,21 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
     fn high_context_number_requires_long_form() {
-        encode_context(31, &[]);
+        assert!(tag::ShortTag::new(31).is_none());
+        assert_eq!(tag::context::<30>(), 0xbe);
+        assert_eq!(tag::context_primitive::<30>(), 0x9e);
     }
 
     #[test]
     fn enumerated_status_range() {
         for value in [0, 127] {
+            let value = SmallCode::new(value).unwrap();
             let der = encode_enumerated(value);
             assert_eq!(Reader::new(&der).read_enumerated(), Ok(value));
         }
-        for body in [&[][..], &[0, 1]] {
+        assert!(SmallCode::new(128).is_none());
+        for body in [&[][..], &[0, 1], &[128]] {
             let der = encode_tlv(tag::ENUMERATED, body);
             assert!(Reader::new(&der).read_enumerated().is_err());
         }

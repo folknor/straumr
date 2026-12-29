@@ -349,14 +349,14 @@ fn responses_for_serial_magnitude() {
         ];
         let time = from.to_generalized_time(TimeField::Time).unwrap();
         let status = match status {
-            OcspCertStatus::Good => encode_tlv(tag::context_primitive(0), &[]),
-            _ => encode_tlv(tag::context(1), &time),
+            OcspCertStatus::Good => encode_tlv(tag::context_primitive::<0>(), &[]),
+            _ => encode_tlv(tag::context::<1>(), &time),
         };
         encode_sequence(&[encode_sequence(&id.concat()), status, time].concat())
     };
     let respond = |rows: &[Vec<u8>]| {
         let data = [
-            encode_context(2, &encode_octet_string(&sha1(bits))),
+            encode_context::<2>(&encode_octet_string(&sha1(bits))),
             from.to_generalized_time(TimeField::Time).unwrap(),
             encode_sequence(&rows.concat()),
         ];
@@ -493,7 +493,7 @@ fn the_certificate_says_what_its_issuer_is_called() {
             .unwrap()
             .responder_id_by_name();
         let tbs = response.build_tbs_response_data().unwrap();
-        let own = encode_context(1, by.subject_der().unwrap());
+        let own = encode_context::<1>(by.subject_der().unwrap());
         assert!(tbs.windows(own.len()).any(|bytes| bytes == own));
         let response = response.sign(&signer).unwrap();
         // The name the certificate uses is one of its issuer too.
@@ -545,7 +545,7 @@ fn every_matching_row_counts() {
     };
     let respond = |rows: &[Vec<u8>]| {
         let named = sha1(issuer.subject_public_key_bits().unwrap());
-        let mut data = encode_context(2, &encode_octet_string(&named));
+        let mut data = encode_context::<2>(&encode_octet_string(&named));
         data.extend_from_slice(&from.to_generalized_time(TimeField::Time).unwrap());
         data.extend_from_slice(&encode_sequence(&rows.concat()));
         let tbs = encode_sequence(&data);
@@ -677,7 +677,7 @@ fn only_version_1_of_a_response_is_read() {
     let fields = Reader::new(&plain).read_tlv(tag::SEQUENCE).unwrap();
     let signer = CertSigner::Rsa(&key);
     let with_version = |version: &[u8]| {
-        let tbs = encode_sequence(&[&encode_context(0, version)[..], fields].concat());
+        let tbs = encode_sequence(&[&encode_context::<0>(version)[..], fields].concat());
         let signature = signer.sign(&tbs).unwrap();
         PreparedOcsp {
             tbs,
@@ -742,19 +742,19 @@ fn handmade_der(hash: Oid<'_>, single_exts: &[Extension], response_exts: &[Exten
 
     let now = Time::utc(2026, 1, 1, 0, 0, 0);
     let mut sr = cert_id;
-    sr.extend_from_slice(&encode_tlv(tag::context_primitive(0), &[])); // good [0] IMPLICIT NULL
+    sr.extend_from_slice(&encode_tlv(tag::context_primitive::<0>(), &[])); // good [0] IMPLICIT NULL
     sr.extend_from_slice(&now.to_generalized_time(TimeField::Time).unwrap()); // thisUpdate
     if !single_exts.is_empty() {
-        sr.extend_from_slice(&encode_context(1, &ext_block(single_exts)));
+        sr.extend_from_slice(&encode_context::<1>(&ext_block(single_exts)));
     }
     let responses = encode_sequence(&encode_sequence(&sr));
 
     // responderID byKey [2] EXPLICIT KeyHash.
-    let mut td = encode_context(2, &encode_octet_string(&[0x33u8; 20]));
+    let mut td = encode_context::<2>(&encode_octet_string(&[0x33u8; 20]));
     td.extend_from_slice(&now.to_generalized_time(TimeField::Time).unwrap()); // producedAt
     td.extend_from_slice(&responses);
     if !response_exts.is_empty() {
-        td.extend_from_slice(&encode_context(1, &ext_block(response_exts)));
+        td.extend_from_slice(&encode_context::<1>(&ext_block(response_exts)));
     }
     let tbs = encode_sequence(&td);
 
@@ -767,8 +767,10 @@ fn handmade_der(hash: Oid<'_>, single_exts: &[Extension], response_exts: &[Exten
     rb.extend_from_slice(&encode_octet_string(&basic));
     let response_bytes = encode_sequence(&rb);
 
-    let mut out = straumr_crypto::der::encode_enumerated(SUCCESSFUL);
-    out.extend_from_slice(&encode_context(0, &response_bytes));
+    let mut out = straumr_crypto::der::encode_enumerated(
+        straumr_crypto::der::SmallCode::new(SUCCESSFUL).expect("small status or reason"),
+    );
+    out.extend_from_slice(&encode_context::<0>(&response_bytes));
     encode_sequence(&out)
 }
 
@@ -906,7 +908,7 @@ fn the_name_of_a_responder_is_a_name() {
     let rest = fields.remaining();
     let signer = CertSigner::Rsa(&key);
     let read = |named: &[u8]| {
-        let responder = encode_context(1, named);
+        let responder = encode_context::<1>(named);
         let prepared = PreparedOcsp {
             tbs: encode_sequence(&[&responder[..], rest].concat()),
             algorithm: signer.algorithm(),
@@ -956,7 +958,7 @@ fn the_name_of_a_responder_is_a_name() {
             None => assert!(matches!(refused, Error::Der(_)), "{bad:02x?} {refused:?}"),
         }
     }
-    let neither = encode_context(3, &encode_sequence(&[]));
+    let neither = encode_context::<3>(&encode_sequence(&[]));
     assert_eq!(
         ResponderId::read(&mut Reader::new(&neither)).err(),
         Some(Error::Malformed(Fault::ResponderChoice))
@@ -992,12 +994,14 @@ fn a_broken_row_says_what_is_wrong_with_it() {
     let good = [0x80, 0];
     assert_eq!(read(&[&good, &at]), None);
     let wrong_type = |field| Fault::Time(field, TimeRule::Type);
-    let reason = encode_context(0, &straumr_crypto::der::encode_enumerated(7));
+    let reason = encode_context::<0>(&straumr_crypto::der::encode_enumerated(
+        straumr_crypto::der::SmallCode::new(7).expect("small status or reason"),
+    ));
     let revoked = [
-        encode_context(1, &short),
-        encode_context(1, &[&at[..], &reason].concat()),
+        encode_context::<1>(&short),
+        encode_context::<1>(&[&at[..], &reason].concat()),
     ];
-    let next = encode_context(0, &short);
+    let next = encode_context::<0>(&short);
     for (parts, fault) in [
         (vec![&[0x80, 1, 0][..], &at], Fault::OcspGoodContents),
         (vec![&[0x82, 1, 0], &at], Fault::OcspUnknownContents),
@@ -1048,7 +1052,7 @@ fn an_unknown_hash_in_a_row_spoils_no_other() {
             named,
         ];
         let time = at.to_generalized_time(TimeField::Time).unwrap();
-        let revoked = encode_tlv(tag::context(1), &time);
+        let revoked = encode_tlv(tag::context::<1>(), &time);
         let other = [encode_sequence(&id.concat()), revoked, time];
         let other = encode_sequence(&other.concat());
         let rows = encode_sequence(&[&other[..], row].concat());
@@ -1189,21 +1193,21 @@ fn a_response_has_a_body_if_it_is_successful_and_then_alone() {
         ("an error with a body", [&status(3), body, &[]], trailing()),
         (
             "of another type",
-            [&status(0), &encode_context(0, &bytes(other, &[])), &[]],
+            [&status(0), &encode_context::<0>(&bytes(other, &[])), &[]],
             Some(OcspError::UnsupportedType(OcspResponseType(Arc::new(
                 other.into(),
             )))),
         ),
         (
             "of another type, and damaged",
-            [&status(0), &encode_context(0, &bytes(other, &null)), &[]],
+            [&status(0), &encode_context::<0>(&bytes(other, &null)), &[]],
             trailing(),
         ),
         (
             "two in the wrapper",
             [
                 &status(0),
-                &encode_context(0, &[bytes(other, &[]), null.clone()].concat()),
+                &encode_context::<0>(&[bytes(other, &[]), null.clone()].concat()),
                 &[],
             ],
             trailing(),
@@ -1252,7 +1256,7 @@ fn what_a_check_misses_is_told_as_that() {
         value: encode_octet_string(&[]),
     };
     let extensions = extension::encode_extensions(&[damaged]);
-    let damaged = respond(rows, &encode_context(1, &extensions));
+    let damaged = respond(rows, &encode_context::<1>(&extensions));
     assert_eq!(
         damaged.check_for_cert(&leaf, &issuer, &at),
         Ok(OcspCertStatus::Good)

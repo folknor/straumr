@@ -161,7 +161,9 @@ impl PreparedCrl {
 /// Encodes a `cRLReason` per-entry extension carrying an ENUMERATED.
 pub(super) fn crl_reason_extension(reason: CrlReason) -> crate::x509::Extension {
     // ENUMERATED ::= a single-byte body for the reason code.
-    let enumerated = straumr_crypto::der::encode_enumerated(reason as u8);
+    let enumerated = straumr_crypto::der::encode_enumerated(
+        straumr_crypto::der::SmallCode::new(reason as u8).expect("small status or reason"),
+    );
     crate::x509::Extension {
         oid: OidBuf::from_static(oid::CRL_REASON_CODE),
         critical: false,
@@ -233,7 +235,7 @@ pub(super) fn encode_tbs_cert_list(
     if let Some(number) = crl_number {
         let exts =
             crate::x509::extension::encode_extensions(&[crl_number_extension(number.magnitude())]);
-        body.extend_from_slice(&encode_context(0, &exts));
+        body.extend_from_slice(&encode_context::<0>(&exts));
     }
     Ok(encode_sequence(&body))
 }

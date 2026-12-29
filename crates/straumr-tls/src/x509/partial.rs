@@ -36,7 +36,7 @@ impl<'a> Parts<'a> {
             let found = crate::x509::cert::Located::locate(
                 outer.read_sequence()?,
                 |seq| {
-                    if seq.peek_tag() == Some(tag::context(0)) {
+                    if seq.peek_tag() == Some(tag::context::<0>()) {
                         seq.read_element()?.encoded();
                     }
                     Ok::<_, straumr_crypto::der::Error>(())
@@ -66,7 +66,7 @@ impl<'a> Parts<'a> {
     /// for it, and for the rest the platform has seen to it. `None` if it cannot be told.
     pub(crate) fn usage(&self) -> Option<KeyUsage> {
         let mut rest = self.rest.clone();
-        for unique_id in [tag::context_primitive(1), tag::context_primitive(2)] {
+        for unique_id in [tag::context_primitive::<1>(), tag::context_primitive::<2>()] {
             if rest.peek_tag() == Some(unique_id) {
                 rest.read_element().map(|value| value.encoded()).ok()?;
             }

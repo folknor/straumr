@@ -232,7 +232,7 @@ impl OcspResponseBuilder {
         // CertStatus.
         let cert_status = match &self.status {
             // good [0] IMPLICIT NULL - primitive, empty body.
-            OcspCertStatus::Good => encode_tlv(tag::context_primitive(0), &[]),
+            OcspCertStatus::Good => encode_tlv(tag::context_primitive::<0>(), &[]),
             // revoked [1] IMPLICIT RevokedInfo - constructed SEQUENCE body.
             OcspCertStatus::Revoked {
                 revocation_time,
@@ -243,13 +243,16 @@ impl OcspResponseBuilder {
                     &revocation_time.to_generalized_time(TimeField::RevocationTime)?,
                 );
                 if let Some(r) = reason {
-                    let enumerated = straumr_crypto::der::encode_enumerated(*r as u8);
-                    ri.extend_from_slice(&encode_context(0, &enumerated));
+                    let enumerated = straumr_crypto::der::encode_enumerated(
+                        straumr_crypto::der::SmallCode::new(*r as u8)
+                            .expect("small status or reason"),
+                    );
+                    ri.extend_from_slice(&encode_context::<0>(&enumerated));
                 }
-                encode_tlv(tag::context(1), &ri)
+                encode_tlv(tag::context::<1>(), &ri)
             }
             // unknown [2] IMPLICIT NULL - primitive, empty body.
-            OcspCertStatus::Unknown => encode_tlv(tag::context_primitive(2), &[]),
+            OcspCertStatus::Unknown => encode_tlv(tag::context_primitive::<2>(), &[]),
         };
 
         // SingleResponse body.
@@ -263,7 +266,7 @@ impl OcspResponseBuilder {
         );
         if let Some(nu) = &self.next_update {
             let time = nu.to_generalized_time(TimeField::NextUpdate)?;
-            sr.extend_from_slice(&encode_context(0, &time));
+            sr.extend_from_slice(&encode_context::<0>(&time));
         }
         let single_response = encode_sequence(&sr);
 
@@ -281,8 +284,8 @@ impl OcspResponseBuilder {
             None => (&self.issuer_subject_tlv[..], &self.id.target.key.0[..]),
         };
         let responder_id = match self.naming {
-            ResponderNaming::Key => encode_context(2, &encode_octet_string(&sha1(key_bits))),
-            ResponderNaming::Name => encode_context(1, name),
+            ResponderNaming::Key => encode_context::<2>(&encode_octet_string(&sha1(key_bits))),
+            ResponderNaming::Name => encode_context::<1>(name),
         };
 
         // ResponseData (omit version, accept the default v1).
@@ -294,7 +297,7 @@ impl OcspResponseBuilder {
         if let Some(bytes) = &self.nonce {
             let extensions =
                 crate::x509::extension::encode_extensions(&[nonce_extension(&bytes.0)]);
-            td.extend_from_slice(&encode_context(1, &extensions));
+            td.extend_from_slice(&encode_context::<1>(&extensions));
         }
         Ok(encode_sequence(&td))
     }
@@ -365,7 +368,7 @@ impl PreparedOcsp {
         if !certs.is_empty() {
             // certs [0] EXPLICIT SEQUENCE OF Certificate.
             let certs_seq = encode_sequence(&certs.concat());
-            bocsp.extend_from_slice(&encode_context(0, &certs_seq));
+            bocsp.extend_from_slice(&encode_context::<0>(&certs_seq));
         }
         let basic = encode_sequence(&bocsp);
 
@@ -376,10 +379,12 @@ impl PreparedOcsp {
         let response_bytes = encode_sequence(&rb);
 
         // OCSPResponse ::= SEQUENCE { responseStatus, [0] responseBytes }.
-        let status = straumr_crypto::der::encode_enumerated(SUCCESSFUL);
+        let status = straumr_crypto::der::encode_enumerated(
+            straumr_crypto::der::SmallCode::new(SUCCESSFUL).expect("small status or reason"),
+        );
         let mut out = Vec::new();
         out.extend_from_slice(&status);
-        out.extend_from_slice(&encode_context(0, &response_bytes));
+        out.extend_from_slice(&encode_context::<0>(&response_bytes));
         encode_sequence(&out)
     }
 }
@@ -508,7 +513,7 @@ impl OcspRequestBuilder {
         if let Some(bytes) = &self.nonce {
             let extensions =
                 crate::x509::extension::encode_extensions(&[nonce_extension(&bytes.0)]);
-            tbs.extend_from_slice(&encode_context(2, &extensions));
+            tbs.extend_from_slice(&encode_context::<2>(&extensions));
         }
         let tbs_request = encode_sequence(&tbs);
 

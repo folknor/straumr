@@ -105,7 +105,10 @@ fn sign_again(der: &mut Vec<u8>, rng: &mut Rng, key: impl Fn(&[u8]) -> &'static 
 pub fn sign(der: &mut Vec<u8>, key: impl Fn(&[u8]) -> &'static EcdsaPrivateKey) {
     let parts = || {
         let mut fields = Reader::only_sequence(der).ok()?;
-        let (data, algorithm) = (fields.read_element().map(|value| value.encoded()).ok()?, fields.read_element().map(|value| value.encoded()).ok()?);
+        let (data, algorithm) = (
+            fields.read_element().map(|value| value.encoded()).ok()?,
+            fields.read_element().map(|value| value.encoded()).ok()?,
+        );
         let _old = fields.read_element().map(|value| value.encoded()).ok()?;
         let after = fields.remaining();
         let signature = key(after).sign_natural(data).ok()?.to_der();
@@ -120,13 +123,13 @@ pub fn sign(der: &mut Vec<u8>, key: impl Fn(&[u8]) -> &'static EcdsaPrivateKey) 
 fn inside(der: &[u8], change: impl FnOnce(&mut Vec<u8>)) -> Option<Vec<u8>> {
     let mut fields = Reader::only_sequence(der).ok()?;
     let status = fields.read_element().map(|value| value.encoded()).ok()?;
-    let mut bytes = Reader::only_sequence(fields.read_tlv(tag::context(0)).ok()?).ok()?;
+    let mut bytes = Reader::only_sequence(fields.read_tlv(tag::context::<0>()).ok()?).ok()?;
     let kind = bytes.read_element().map(|value| value.encoded()).ok()?;
     let mut basic = bytes.read_octet_string().ok()?.to_vec();
     change(&mut basic);
     let bytes = encode_sequence(&[kind, &encode_octet_string(&basic)].concat());
     Some(encode_sequence(
-        &[status, &encode_context(0, &bytes)].concat(),
+        &[status, &encode_context::<0>(&bytes)].concat(),
     ))
 }
 
@@ -295,7 +298,7 @@ fn fields(data: &[u8]) -> (&[u8], Vec<&[u8]>) {
     let whole = rest.remaining();
     let mut extensions = Vec::new();
     // Serial number, algorithm, issuer, validity, subject and key, whatever tag those have.
-    let fixed = 6 + usize::from(rest.peek_tag() == Some(tag::context(0)));
+    let fixed = 6 + usize::from(rest.peek_tag() == Some(tag::context::<0>()));
     for _ in 0..fixed {
         let _field = rest.read_element().expect("it was read").encoded();
     }
@@ -304,8 +307,8 @@ fn fields(data: &[u8]) -> (&[u8], Vec<&[u8]>) {
         if rest.is_empty() {
             return (before, extensions);
         }
-        if rest.peek_tag() == Some(tag::context(3)) {
-            let field = rest.read_tlv(tag::context(3)).expect("it was read");
+        if rest.peek_tag() == Some(tag::context::<3>()) {
+            let field = rest.read_tlv(tag::context::<3>()).expect("it was read");
             assert!(rest.is_empty());
             let mut list = Reader::only_sequence(field).expect("it was read");
             // Without any the field is not there.

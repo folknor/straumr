@@ -231,10 +231,10 @@ fn pem_selection_precedes_signer_suitability() {
         jose::Ps256Signer,
     };
     let samples = samples();
-    let rsa = pem_encode("PRIVATE KEY", &samples[0].written);
+    let rsa = pem_encode(crate::der::PemLabel::PrivateKey, &samples[0].written);
     for sample in samples {
-        let pem = pem_encode("PRIVATE KEY", &sample.written);
-        let adjacent = pem_encode("CERTIFICATE", &[0x30, 0]) + &pem;
+        let pem = pem_encode(crate::der::PemLabel::PrivateKey, &sample.written);
+        let adjacent = pem_encode(crate::der::PemLabel::Certificate, &[0x30, 0]) + &pem;
         let read = |s: &str| AnyPrivateKey::from_pem(s, PrivateKeyReadOptions::new());
         assert!(read(&adjacent).is_ok());
         assert_eq!(
@@ -266,7 +266,7 @@ fn key_usage() -> Vec<u8> {
         encode_oid(crate::oid!(2, 5, 29, 15)),
         encode_tlv(tag::SET, &bits),
     ];
-    encode_context(0, &encode_sequence(&usage.concat()))
+    encode_context::<0>(&encode_sequence(&usage.concat()))
 }
 
 const V1: &[u8] = &[0];
@@ -285,7 +285,7 @@ fn one_envelope_for_every_type_of_key() {
     for sample in samples() {
         let kind = sample.kind;
         let public = public_field(0, &sample.public);
-        let explicit = encode_context(1, &encode_bit_string(&sample.public));
+        let explicit = encode_context::<1>(&encode_bit_string(&sample.public));
         let foreign = public_field(0, &sample.foreign);
         let uneven = public_field(1, &[&sample.public[..], &[0]].concat());
         let miscounted = public_field(1, &sample.public);
@@ -314,10 +314,9 @@ fn one_envelope_for_every_type_of_key() {
             }
         }
         let twice = [&usage[..], &usage].concat();
-        let valueless = encode_context(
-            0,
-            &encode_sequence(&[&encode_oid(crate::oid!(2, 5, 29, 15))[..], &[0x31, 0]].concat()),
-        );
+        let valueless = encode_context::<0>(&encode_sequence(
+            &[&encode_oid(crate::oid!(2, 5, 29, 15))[..], &[0x31, 0]].concat(),
+        ));
         for (version, tail, expected) in [
             (&[2][..], &public[..], Error::Malformed),
             (&[2], &[], Error::Malformed),

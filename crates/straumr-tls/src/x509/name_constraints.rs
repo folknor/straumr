@@ -12,15 +12,15 @@ byte_enum! {
     /// GeneralName alternatives, including their required DER constructed bit.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum GeneralNameForm {
-        Other = tag::context(0),
-        Email = tag::context_primitive(1),
-        Dns = tag::context_primitive(2),
-        X400 = tag::context(3),
-        Directory = tag::context(4),
-        EdiParty = tag::context(5),
-        Uri = tag::context_primitive(6),
-        Ip = tag::context_primitive(7),
-        RegisteredId = tag::context_primitive(8),
+        Other = tag::context::<0>(),
+        Email = tag::context_primitive::<1>(),
+        Dns = tag::context_primitive::<2>(),
+        X400 = tag::context::<3>(),
+        Directory = tag::context::<4>(),
+        EdiParty = tag::context::<5>(),
+        Uri = tag::context_primitive::<6>(),
+        Ip = tag::context_primitive::<7>(),
+        RegisteredId = tag::context_primitive::<8>(),
     }
 
     pub(super) fn decode
@@ -327,14 +327,14 @@ pub(super) fn parse_name_constraints(value: &[u8]) -> Result<NameConstraints, Er
     let mut seq = Reader::only_sequence(value)?;
     let mut any_subtrees = false;
     // permittedSubtrees [0] IMPLICIT GeneralSubtrees → constructed tag 0xA0.
-    if seq.peek_tag() == Some(tag::context(0)) {
+    if seq.peek_tag() == Some(tag::context::<0>()) {
         any_subtrees = true;
-        let body = seq.read_tlv(tag::context(0))?;
+        let body = seq.read_tlv(tag::context::<0>())?;
         parse_subtrees(ConstraintList::Permitted, body, &mut out.permitted)?;
     }
-    if seq.peek_tag() == Some(tag::context(1)) {
+    if seq.peek_tag() == Some(tag::context::<1>()) {
         any_subtrees = true;
-        let body = seq.read_tlv(tag::context(1))?;
+        let body = seq.read_tlv(tag::context::<1>())?;
         parse_subtrees(ConstraintList::Excluded, body, &mut out.excluded)?;
     }
     seq.finish()?;

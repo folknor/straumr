@@ -240,7 +240,7 @@ impl Authority {
 }
 
 fn uri(uri: &str) -> Vec<u8> {
-    encode_tlv(tag::context_primitive(6), uri.as_bytes())
+    encode_tlv(tag::context_primitive::<6>(), uri.as_bytes())
 }
 
 /// `authorityInfoAccess`, for which the crate has no writer.

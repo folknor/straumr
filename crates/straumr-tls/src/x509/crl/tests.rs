@@ -852,7 +852,7 @@ fn crl_der_with_splices(before: &[u8], exts: &[u8], after: &[u8]) -> Vec<u8> {
     if !exts.is_empty() {
         // crlExtensions [0] EXPLICIT Extensions.
         let extensions = encode_sequence(exts);
-        tbs_body.extend_from_slice(&encode_tlv(tag::context(0), &extensions));
+        tbs_body.extend_from_slice(&encode_tlv(tag::context::<0>(), &extensions));
     }
     tbs_body.extend_from_slice(after);
     let tbs = encode_sequence(&tbs_body);
@@ -967,7 +967,7 @@ fn rejects_critical_issuing_distribution_point() {
 #[test]
 fn rejects_noncritical_issuing_distribution_point() {
     // IssuingDistributionPoint { onlyContainsCACerts [2] BOOLEAN TRUE }.
-    let idp = encode_sequence(&encode_tlv(tag::context(2), &[0xff]));
+    let idp = encode_sequence(&encode_tlv(tag::context::<2>(), &[0xff]));
     let der = crl_der_with_extensions(&ext(straumr_crypto::oid!(2, 5, 29, 28), false, &idp));
     assert_eq!(
         CertificateRevocationList::from_der(der),

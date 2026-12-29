@@ -181,7 +181,7 @@ fn a_crl_counts_by_its_number() {
                 critical: false,
                 value: number.to_vec(),
             };
-            tbs.extend(encode_context(0, &encode_sequence(&extension.to_der())));
+            tbs.extend(encode_context::<0>(&encode_sequence(&extension.to_der())));
         }
         let tbs = encode_sequence(&tbs);
         let mut signature = signer.sign(&tbs).unwrap();

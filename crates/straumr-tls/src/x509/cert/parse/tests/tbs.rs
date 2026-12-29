@@ -157,7 +157,7 @@ fn serial_with_21_octet_magnitude_is_rejected() {
     // is added by encode_integer; the INTEGER body itself is 21 bytes.
     let serial_body = [0x01u8; 21];
     let mut body = alloc::vec::Vec::new();
-    body.extend_from_slice(&encode_context(0, &encode_integer(&[2])));
+    body.extend_from_slice(&encode_context::<0>(&encode_integer(&[2])));
     body.extend_from_slice(&encode_integer(&serial_body));
     body.extend_from_slice(&algid);
     body.extend_from_slice(&name.to_der());
@@ -195,7 +195,7 @@ fn serial_with_20_octet_magnitude_and_leading_zero_is_accepted() {
     let mut serial_body = [0xCCu8; 20];
     serial_body[0] = 0x80;
     let mut body = alloc::vec::Vec::new();
-    body.extend_from_slice(&encode_context(0, &encode_integer(&[2])));
+    body.extend_from_slice(&encode_context::<0>(&encode_integer(&[2])));
     body.extend_from_slice(&encode_integer(&serial_body));
     body.extend_from_slice(&algid);
     body.extend_from_slice(&name.to_der());
@@ -232,10 +232,9 @@ fn negative_serial_is_rejected() {
     // must reject this as malformed per X.690.
     let neg = encode_tlv(tag::INTEGER, &[0xFF, 0x42]);
     let mut body = alloc::vec::Vec::new();
-    body.extend_from_slice(&encode_context(
-        0,
-        &straumr_crypto::der::encode_integer(&[2]),
-    ));
+    body.extend_from_slice(&encode_context::<0>(&straumr_crypto::der::encode_integer(
+        &[2],
+    )));
     body.extend_from_slice(&neg);
     body.extend_from_slice(&algid);
     body.extend_from_slice(&name.to_der());
@@ -328,9 +327,9 @@ fn inspection_does_not_change_what_is_refused_first() {
     );
     let mask = [encode_oid(algorithm_oid::ID_MGF1), digest.clone()].concat();
     let default_salt = [
-        encode_context(0, &digest),
-        encode_context(1, &encode_sequence(&mask)),
-        encode_context(2, &encode_integer(&[20])),
+        encode_context::<0>(&digest),
+        encode_context::<1>(&encode_sequence(&mask)),
+        encode_context::<2>(&encode_integer(&[20])),
     ];
     first_refusals(
         &encode_string(tag::UTF8_STRING, "\n"),
@@ -524,7 +523,7 @@ fn an_empty_issuer_comes_between_the_dates_and_their_order() {
     let read = |issuer: &DistinguishedName, dates: [&str; 2]| {
         let dates = dates.map(|date| encode_string(tag::UTC_TIME, date));
         let tbs = [
-            encode_context(0, &encode_integer(&[2])),
+            encode_context::<0>(&encode_integer(&[2])),
             encode_integer(&[1]),
             algorithm.clone(),
             issuer.to_der(),

@@ -349,7 +349,7 @@ fn name_constraints_permitted_only() {
     let mut r = Reader::new(&ext.value);
     let mut seq = r.read_sequence().unwrap();
     let (t, _) = seq.read_element().unwrap().parts();
-    assert_eq!(t, tag::context(0)); // permittedSubtrees [0]
+    assert_eq!(t, tag::context::<0>()); // permittedSubtrees [0]
 }
 
 #[test]
@@ -363,7 +363,7 @@ fn name_constraints_excluded_only() {
     let mut r = Reader::new(&ext.value);
     let mut seq = r.read_sequence().unwrap();
     let (t, _) = seq.read_element().unwrap().parts();
-    assert_eq!(t, tag::context(1)); // excludedSubtrees [1]
+    assert_eq!(t, tag::context::<1>()); // excludedSubtrees [1]
 }
 
 #[test]
@@ -397,9 +397,9 @@ fn crldp_single_url() {
     let mut r = Reader::new(&ext.value);
     let mut outer = r.read_sequence().unwrap();
     let mut dp = outer.read_sequence().unwrap();
-    let dpn_explicit = dp.read_tlv(tag::context(0)).unwrap();
+    let dpn_explicit = dp.read_tlv(tag::context::<0>()).unwrap();
     let mut dpn = Reader::new(dpn_explicit);
-    let names = dpn.read_tlv(tag::context(0)).unwrap();
+    let names = dpn.read_tlv(tag::context::<0>()).unwrap();
     let mut gns = Reader::new(names);
     let (t, v) = gns.read_element().unwrap().parts();
     assert_eq!(t, 0x86);
@@ -416,7 +416,7 @@ fn encode_extensions_field_wraps_explicit() {
     let exts = vec![basic_constraints(crate::x509::DeclaredRole::EndEntity)];
     let der = encode_extensions_field(&exts);
     // [3] EXPLICIT SEQUENCE { Extension }
-    assert_eq!(der[0], tag::context(3));
+    assert_eq!(der[0], tag::context::<3>());
 }
 
 #[test]

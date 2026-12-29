@@ -117,7 +117,12 @@ fn a_broken_subtree_says_in_which_list_it_is() {
         (1, ConstraintList::Excluded, NameField::ExcludedSubtree),
     ] {
         let read = |subtrees: &[u8]| {
-            let value = encode_sequence(&encode_context(number, subtrees));
+            let value = encode_sequence(&straumr_crypto::der::encode_tlv(
+                straumr_crypto::der::tag::ShortTag::new(number)
+                    .unwrap()
+                    .constructed(),
+                subtrees,
+            ));
             name_constraints::parse_name_constraints(&value).err()
         };
         assert_eq!(read(&good), None);
@@ -270,11 +275,10 @@ fn org_name(tag_byte: u8, value: &str) -> alloc::vec::Vec<u8> {
 fn name_constraint_subtrees_split_by_form() {
     use straumr_crypto::der::{encode_context, encode_sequence, encode_tlv, tag};
     let name = org_name(tag::UTF8_STRING, "Corp");
-    let other_name = encode_context(
-        0,
+    let other_name = encode_context::<0>(
         &[
             encode_oid(straumr_crypto::oid!(1, 3, 6, 1, 4, 1, 311, 20, 2, 3)),
-            encode_context(0, &encode_tlv(tag::UTF8_STRING, b"u@corp")),
+            encode_context::<0>(&encode_tlv(tag::UTF8_STRING, b"u@corp")),
         ]
         .concat(),
     );
@@ -286,8 +290,8 @@ fn name_constraint_subtrees_split_by_form() {
         subtree_of(&encode_tlv(0x87, &[10, 0, 0, 0, 255, 0, 0, 0]), &[]),
         subtree_of(&other_name, &[]),
         subtree_of(&encode_tlv(0x88, &[0x2b, 0x06, 0x01]), &[]),
-        subtree_of(&encode_context(3, &encode_sequence(&[])), &[]),
-        subtree_of(&encode_context(5, &encode_sequence(&[])), &[]),
+        subtree_of(&encode_context::<3>(&encode_sequence(&[])), &[]),
+        subtree_of(&encode_context::<5>(&encode_sequence(&[])), &[]),
     ]
     .concat();
     let mut out = NameSubtrees::default();
@@ -320,8 +324,8 @@ fn name_constraint_subtrees_split_by_form() {
     // Through the extension body, into the two lists.
     let nc_body = encode_sequence(
         &[
-            encode_context(0, &subtree_of(&encode_tlv(0x81, b"corp.example"), &[])),
-            encode_context(1, &subtree_of(&other_name, &[])),
+            encode_context::<0>(&subtree_of(&encode_tlv(0x81, b"corp.example"), &[])),
+            encode_context::<1>(&subtree_of(&other_name, &[])),
         ]
         .concat(),
     );
