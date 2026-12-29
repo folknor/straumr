@@ -259,10 +259,6 @@ fn prepare(addr: SocketAddr, keepalive: Keepalive) -> Result<socket2::Socket, Di
     Ok(socket)
 }
 
-/// How many sockets are tried for one address before an unusable port is a
-/// failure.
-const PORT_TRIES: usize = 3;
-
 /// Why one socket gave no connection.
 enum Fault {
     /// The local port that the system chose will not do, and another socket gets
@@ -289,7 +285,7 @@ async fn with_a_port<S, F: Future<Output = Result<S, Fault>>>(
     cutoff: &Cutoff,
     mut connect: impl FnMut() -> F,
 ) -> Result<S, DialError> {
-    let mut left = PORT_TRIES;
+    let mut left = super::tuning::PORT_TRIES.get();
     loop {
         left -= 1;
         match connect().await {
@@ -546,10 +542,14 @@ mod tests {
         let long = Cutoff::after(clock.handle(), Duration::from_secs(60));
         let over = Cutoff::after(clock.handle(), Duration::ZERO);
         let taken = Some(AddrInUse);
+        let attempts = crate::socket::tuning::PORT_TRIES.get();
+        let mut last = vec![taken; attempts];
+        last[attempts - 1] = None;
+        let exhausted = vec![taken; attempts];
         for (cutoff, steps, sockets, expected) in [
             (&long, &[taken, None][..], 2, "ok"),
-            (&long, &[taken, taken, None], 3, "ok"),
-            (&long, &[taken, taken, taken, None], 3, "local"),
+            (&long, &last, attempts, "ok"),
+            (&long, &exhausted, attempts, "local"),
             (&long, &[taken, Some(ConnectionRefused)], 2, "unreachable"),
             (&long, &[Some(AddrNotAvailable), None], 1, "no route"),
             (&over, &[taken, None], 1, "local"),

@@ -25,6 +25,16 @@ impl std::fmt::Debug for DnsPool {
 }
 
 impl DnsPool {
+    /// Total permits, including those in use.
+    pub fn capacity(&self) -> usize {
+        self.0.1
+    }
+
+    /// Whether both pools draw on the same permits.
+    pub fn shares_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn new(concurrency: NonZeroUsize) -> Self {
         Self(Places::new(concurrency.get()))
     }
@@ -36,3 +46,20 @@ impl Default for DnsPool {
         SHARED.clone()
     }
 }
+
+/// How often an interrupted read is made again at once. After that it is left to the next
+/// poll, so that timers have their turn.
+#[cfg(all(unix, feature = "blocking"))]
+pub(crate) const READS: usize = 16;
+
+/// How many sockets are tried for one address before an unusable port is a
+/// failure.
+pub(super) const PORT_TRIES: NonZeroUsize = NonZeroUsize::new(3).unwrap();
+
+/// How many loads there can be at a time in the process. Nothing ends one that hangs, and a
+/// program can make a policy for each of its clients. If all of them hang, others wait.
+pub(crate) const LOADS: usize = 16;
+
+/// Wake Windows polling after enqueuing a wait, see reactor::Rearm.
+#[cfg(feature = "blocking")]
+pub(super) const REARM: Duration = Duration::from_millis(1);

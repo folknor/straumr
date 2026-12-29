@@ -33,7 +33,7 @@ use std::{
 };
 use straumr_time::Alarm;
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Redirect {
     #[default]
     Manual,
@@ -461,32 +461,32 @@ impl std::ops::Deref for Settings {
 
 impl Default for Config {
     fn default() -> Self {
-        let secs = Duration::from_secs;
+        use crate::limits as defaults;
         Self {
             limits: crate::ClientLimits::default(),
             clock: None,
-            protocol: ProtocolPolicy::Http1,
+            protocol: ProtocolPolicy::default(),
             connect_timeout: const {
                 NonZeroDuration::new(crate::socket::DEFAULT_CONNECT_TIMEOUT).unwrap()
             },
-            head_timeout: secs(120),
-            idle_timeout: secs(30),
-            total_timeout: secs(600),
-            continue_timeout: secs(1),
+            head_timeout: defaults::HEAD_TIMEOUT,
+            idle_timeout: defaults::IDLE_TIMEOUT,
+            total_timeout: defaults::TOTAL_TIMEOUT,
+            continue_timeout: defaults::CONTINUE_TIMEOUT,
             tcp_keepalive: crate::socket::DEFAULT_TCP_KEEPALIVE,
-            ping_interval: NonZeroDuration::new(secs(30)).unwrap(),
-            ping_timeout: NonZeroDuration::new(secs(10)).unwrap(),
+            ping_interval: NonZeroDuration::new(defaults::PING_INTERVAL).unwrap(),
+            ping_timeout: NonZeroDuration::new(defaults::PING_TIMEOUT).unwrap(),
             idle_pool: Some(IdlePool {
-                timeout: NonZeroDuration::new(secs(60)).unwrap(),
-                max_per_host: NonZeroUsize::new(8).unwrap(),
+                timeout: NonZeroDuration::new(defaults::IDLE_RETENTION).unwrap(),
+                max_per_host: NonZeroUsize::new(defaults::IDLE_PER_HOST).unwrap(),
             }),
-            max_connections_per_host: 64,
+            max_connections_per_host: defaults::PER_HOST,
             addresses: HashMap::new(),
             connector: Arc::new(Direct::default()),
             resolver: None,
-            redirects: Redirect::Manual,
-            replay: Replay::Never,
-            scheme_policy: SchemePolicy::Any,
+            redirects: Redirect::default(),
+            replay: Replay::default(),
+            scheme_policy: SchemePolicy::default(),
             wire_limit: WireBytes(DEFAULT_REPRESENTATION_LIMIT),
             decode: true,
             decoded_limit: DecodedBytes(DEFAULT_REPRESENTATION_LIMIT),

@@ -131,24 +131,23 @@ pub(super) fn reader(
 }
 
 // Bound history per decoder independently of the response byte budget.
-const ZSTD_WINDOW_LOG: u8 = 24;
+const ZSTD_LIMITS: DecodeLimits =
+    match DecodeLimits::DEFAULT.with_max_window_log(crate::limits::ZSTD_WINDOW_LOG) {
+        Ok(limits) => limits,
+        Err(_) => panic!("invalid decoder window"),
+    };
 
 fn decoder(coding: ContentCoding, input: BufReader<Reader>) -> Result<Reader> {
     let decoded: Reader = match coding {
         ContentCoding::Gzip => Box::new(gzip::Gzip::new(input)),
         ContentCoding::Br => Box::new(Brotli(BrotliDecoder::new(input))),
-        ContentCoding::Zstd => {
-            let limits = DecodeLimits::default()
-                .with_max_window_log(ZSTD_WINDOW_LOG)
-                .map_err(|_| Error::invariant())?;
-            Box::new(Zstd {
-                input,
-                session: Decompressor::new(DecoderConfig::default().with_limits(limits))
-                    .into_session(),
-                flush: false,
-                finished: false,
-            })
-        }
+        ContentCoding::Zstd => Box::new(Zstd {
+            input,
+            session: Decompressor::new(DecoderConfig::default().with_limits(ZSTD_LIMITS))
+                .into_session(),
+            flush: false,
+            finished: false,
+        }),
         ContentCoding::Identity => return Err(Error::invariant()),
     };
     Ok(decoded)
@@ -358,7 +357,7 @@ impl AsyncRead for Bounded {
         out: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         let s = self.get_mut();
-        if s.turns == 16 {
+        if s.turns == crate::limits::DECODE_TURNS {
             s.turns = 0;
             cx.waker().wake_by_ref();
             return Poll::Pending;
@@ -405,6 +404,40 @@ mod tests {
             error.kind(),
             ErrorKind::Local(crate::LocalKind::DecoderAllocation)
         );
+    }
+
+    #[test]
+    fn settings_yield_wakes_decoder() {
+        struct Wake(AtomicUsize);
+        impl std::task::Wake for Wake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let wake = Arc::new(Wake(AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(wake.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut source = bounded(Box::new(Cursor::new(Vec::<u8>::new())), WireBytes(0));
+        let mut read = || Pin::new(&mut source).poll_read(&mut cx, &mut [0]);
+        for _ in 0..crate::limits::DECODE_TURNS {
+            assert!(matches!(read(), Poll::Ready(Ok(0))));
+        }
+        assert!(read().is_pending());
+        assert_eq!(wake.0.load(Ordering::Relaxed), 1);
+        assert!(read().is_ready());
+    }
+
+    #[test]
+    fn settings_zstd_window() {
+        let mib = (1usize << crate::limits::ZSTD_WINDOW_LOG) >> 20;
+        assert!(include_str!("../README.md").contains(&format!("windows up to {mib} MiB")));
+        let frame = vec![0x28u8, 0xb5, 0x2f, 0xfd, 0, 0x70, 1, 0, 0];
+        let mut body = reader(
+            &mut map(&["zstd"]),
+            Box::new(Cursor::new(frame)),
+            connection(),
+        );
+        assert_eq!(block_on(body.read_to_end(&mut Vec::new())).unwrap(), 0);
     }
 
     #[test]

@@ -210,7 +210,7 @@ impl<T> Drop for Waiting<'_, T> {
 
 /// How many pieces of work can run at a time. Whoever finds no place free gets one in the order
 /// of asking.
-pub(crate) struct Places(PlacesLock<Queue>);
+pub(crate) struct Places(PlacesLock<Queue>, pub(crate) usize);
 
 struct Queue {
     free: usize,
@@ -223,10 +223,13 @@ pub(crate) struct Place(Option<Arc<Places>>);
 
 impl Places {
     pub(crate) fn new(count: usize) -> Arc<Self> {
-        Arc::new(Self(PlacesLock::new(Queue {
-            free: count,
-            waiting: VecDeque::new(),
-        })))
+        Arc::new(Self(
+            PlacesLock::new(Queue {
+                free: count,
+                waiting: VecDeque::new(),
+            }),
+            count,
+        ))
     }
 
     /// A place, if one is free.

@@ -67,20 +67,6 @@ Some of these already have one well-used definition. The missing piece is an inv
 
 Use a time tuning module with named choices, separate OS constraints and derived platform steps. Keep independent policy decisions independent. For instance thread retry and socket sampling happen to agree, and the server's 1 ms `PAUSE` deliberately differs from `PACE` for partial records. Use the existing HTTP named-time and limits-owner lint pattern, with exceptions for unit conversions and arithmetic identities. Extend the family settings checks to generated or checked prose and test independent OS boundary expectations. Give the scripted tests a supplied pace or express the trace in units of it.
 
-## SET-004 - The client's defaults have several owners
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Defaults have several owners.** `client.rs` supplies 120, 30, 600 and 1 second for the head, idle, total and continue timers, 30 and 10 seconds for pings, 60 seconds and 8 entries for idle retention and 64 per origin. `limits.rs` owns body limits, the total connection count, other protocol limits and scheduling intervals. Socket tuning owns connect and keepalive. The four policy enums have derived defaults and `Config::default` names the same four variants again. They agree today. Move client choices to the existing limits module, consume the enum defaults, and continue using socket defaults from their owner. Apply the chosen-number rules used for HTTP core in `brokkr.toml` to client production modules, including indirect calls like `secs(120)`. Test equality of the enum defaults with the effective config.
-
-## SET-005 - The transport's chosen numbers have no complete list
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`src/limits.rs` collects many client limits. `socket/tuning.rs` owns connection timeout, stagger and default DNS places. Other choices sit in `socket/connect.rs` (three port attempts), `socket/unix.rs` (16 immediate read retries), `socket/reactor.rs` (1 ms Windows timer), `tls/roots.rs` (16 concurrent loads), `ClientLimits::default` (100 response fields, 32 streams, 8 MiB connection window, 32 MiB buffered bodies, 256 connections) and `src/client.rs::Config::default` (timeouts, idle pool and per-host counts). Port retries have a useful injection seam for outcomes but the test repeats the count. The Unix read loop makes up to 17 interrupted calls before yielding, while TCP uses poll_stream on the first interruption and straumr-time's at_once uses 64 attempts with a different terminal meaning. These policies need named rationales. A common literal alone does not establish common intent. In particular H1_READ_AHEAD expressly has its own meaning, and DNS and trust jobs have independent resource pools.
-
-Use an always driver-enabled tuning module and a high-level section under the high-level feature. Keep the public settings and checked constructors as the interface. Give fixed implementation choices names and reasons, including why any are platform-specific. Use a nonzero port attempt count because the loop decrements before trying. Use `Limits::new().max_headers()` if the 100 is meant to track the core's HEADERS as interim already does, otherwise name the independent client choice. Add HTTP client equivalents of the tuning-owner and named-value rules in brokkr.toml described in docs/lints.md, scoped to production with explicit protocol and OS exceptions. Test interrupt and retry boundaries with injected results. Do not turn every scratch buffer into a public setting.
-
 ## SET-006 - The process service's settings share values that have nothing to do with each other
 
 *Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
@@ -185,30 +171,6 @@ Put chosen verification limits in the trust inventory, keep the public associate
 
 `types.rs` hardcodes ChunkSize::MAX and asserts equality with MAX_PACKET minus OVERHEAD. `Client::read_chunk/write_chunk` recompute that room, with different peer constraints. `limits.rs` already owns the constants. Derive the maximum there. `api.rs::transfer_limits` correctly delegates to the same calculations as the transfers.
 
-## SET-020 - The policies of the decoder are numbers in its code
-
-*Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-**Decoder policy.** `decode.rs` owns window log 24 and a literal 16 polls before yielding, away from `limits.rs` and its decoder buffer. The README's 16 MiB agrees. The oversized-window tests use the same 32 MiB fixture and would also pass with a smaller permitted window. A bad edit to the log becomes an invariant failure only on the first nonempty zstd response. Locked mzstd 0.2.20 offers `DecodeLimits::DEFAULT` and const `with_max_window_log`. Validate the fixed limit at compile time, name the yield budget separately, check the guide and test the exact accepted boundary, next larger window and a no-output stream yielding and waking. Extend the tuning-owner lint to the client.
-
-## SET-021 - The refill threshold is computed in the test too
-
-*Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-**Refill policy.** `Session::read_room` and `small_http1_body_reads_refill_in_blocks` both compute half the pipe capped at `READ_BLOCK`. The test duplicates the rounding choice. Give the threshold one named owner in limits and check independent examples for a one-byte pipe, odd size and both sides of the block cap. Keep the existing end-to-end buffered-count assertions.
-
-## SET-022 - One number limits several kinds of work of the pump
-
-*Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-**Unrelated work limits move together.** `PUMP_STEPS_PER_POLL` controls pump steps, the deadline judgement cadence across polls, shutdown retries and empty upload chunks per reader poll. Changing one changes all, and the upload allowance multiplies across streams and steps. Keep the deliberate pump cadence relationship explicit. Give empty chunks and shutdown their own budgets or debit one shared work allowance. Test bounded polls with many ready streams and pending timers. A lint can limit references to the respective owners.
-
-## SET-023 - One interval governs four waits of the pool
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Several waits share a tuning decision implicitly.** `OFFER_TIME` is described as the lifetime of a place on a connection. It also determines when a dial gets help in `Dial::help`, how long a turn stays open in `Gate::duty`, and how long the leader waits for room in `Pool::admit`. Changing one changes all four. Keep a single explicit scheduling policy if they must move together, document that coupling and the relation to `HANDOVER_TIME`, and pass the policy to both pool and session. Exercise with paused time and a non-default interval. The current clocks already make these waits testable without sleeping. Whether the four should be equal is a design decision a lint cannot make.
-
 ## SET-024 - The memory of short waits uses the lifetime of a mark
 
 *Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
@@ -284,30 +246,6 @@ The 64 and 1,024 copies in rustdoc, the handbook and the guides already have cov
 *Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
 
 **Copies beyond the owner lint.** Commit 75be4664 removed literal caps from ParseLimit variant docs and added a checked example. The literal "64 extensions" remains in `cert/build.rs`, both CSR creation and reading docs, and the CRL and OCSP readers. `structure_tests.rs`, `cert/build/tests.rs` and `csr.rs` build fixtures with 64 and 65, and the policy test above repeats 256 and 257 in counts and slices. A changed cap requires editing each of these. Link prose to the relevant variant and size boundary fixtures from its max, as `sct/tests.rs` does with MAX_SCTS. Keep a single independent contract assertion per published number. The guide needs readable numbers outside Rust. Keep the settings and tls-evidence checks described by `docs/lints.md` and add a text check for stray numeric cap prose. The existing `tls-trust-limits-owner` checks declarations, skips tests and cannot catch these copies.
-
-## SET-036 - The table of the client's defaults checks some lines against themselves
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**The default inventory tests some descriptions against themselves.** `client/defaults.rs::actual` discards `connector` and `dns`, prints "direct" and reads `DEFAULT_LOOKUPS` regardless of which pool was installed. It checks absence of explicit resolver and clock, then writes their fallback descriptions by hand. A private DNS pool with the same permit count would still pass. Make the direct choice inspectable, check pool identity and capacity against the default pool, and test the fallback behavior through the driver. Retain the exhaustive field destructuring. The table and rustdoc comparisons are useful for the numeric fields.
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`src/client/defaults.rs` exhaustively compares Config and ClientLimits rustdoc and the HTTP client defaults table. Its DNS row reads DEFAULT_LOOKUPS while discarding the actual pool. Its direct connector row is a literal. Neither would detect replacing the default pool or connector. The separate timeout table, socket/options.rs rustdoc, DnsPool prose and README repeat portions of those defaults outside that test. The README repeats the root limit too. I found agreement on 10 s, 250 ms, 60 s and both counts of 16. Keepalive rounding, the 32,767 s cap and Windows interval belong to `straumr-time/src/tcp.rs`. The 32,767 and one-second expectations in tests/keepalive.rs are useful independent observations across the socket2 boundary. The Windows unsupported-family number in socket/connect.rs tests likewise checks an OS contract owned in straumr-time.
-
-Keep independent OS assertions. For project choices expose immutable pool capacity and test default sharing by identity without counting available permits. Exercise the default connector with a loopback peer. Extend the documentation comparison to DialOptions and the separate table or link repeated prose to the checked table. Rustdoc, external guides and feature-specific builds require some duplication. A generated inventory or tests can hold those copies together.
-
-## SET-037 - The wait of a full Unix socket is described with a number of the time crate
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-The Unix Look timer likewise intentionally uses system time. Its tenth-of-a-second description duplicates straumr-time's SAMPLE. Link to the owner or check the prose against it. Provide an internal controllable due signal for deterministic pending-write tests alongside the real OS checks.
-
-## SET-038 - Some copies of the client's defaults are in no check
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Other published copies escape that comparison.** The test reads only "HTTP client defaults" in `docs/timeouts-and-errors.md`. The earlier setting table repeats the durations. `IdlePool::max_per_host` and that table give `EXCESS_TIME` in prose. `docs/proxy-discovery.md` repeats `KNOWN_PATHS` and `KNOWN_PATH_BYTES` as 256 and 1,024. Those agree today. Include those rows in a checked inventory or refer to one table. Document that a path key includes the runtime, so the same path on two runtimes consumes two places. A two-home test at the capacity boundary can hold that detail.
 
 ## SET-039 - The guide on WebSocket is checked in part
 

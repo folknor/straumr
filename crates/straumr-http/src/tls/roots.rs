@@ -19,10 +19,7 @@ use std::{
 };
 use straumr_tls::{RootsError, tls::RootCertStore};
 
-/// How many loads there can be at a time in the process. Nothing ends one that hangs, and a
-/// program can make a policy for each of its clients. If all of them hang, others wait.
-const LOADS: usize = 16;
-static PLACES: LazyLock<Arc<Places>> = LazyLock::new(|| Places::new(LOADS));
+static PLACES: LazyLock<Arc<Places>> = LazyLock::new(|| Places::new(crate::socket::tuning::LOADS));
 
 /// One load, for everybody who came before it was over. `None` if nothing came of it, not even
 /// a failure to load: its caller gave up before it began, there was no thread, or it panicked.

@@ -210,7 +210,7 @@ fn small_http1_body_reads_refill_in_blocks() {
         p.push(&vec![b'x'; n]);
         p.run();
         let (_, mut reader) = call.answer().unwrap();
-        let refill = (limit / 2).min(READ_BLOCK);
+        let refill = crate::limits::refill(limit);
         for taken in 1..=refill {
             assert_eq!(take(&mut reader, 1).unwrap(), b"x");
             p.run();

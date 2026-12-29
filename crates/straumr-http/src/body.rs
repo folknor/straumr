@@ -415,7 +415,7 @@ impl Body {
         // its deadlines and drive the other requests.
         let mut stream = Box::pin(stream);
         let chunks = futures_lite::stream::poll_fn(move |cx| {
-            for _ in 0..crate::limits::PUMP_STEPS_PER_POLL {
+            for _ in 0..crate::limits::EMPTY_CHUNKS {
                 match stream.as_mut().poll_next(cx) {
                     Poll::Ready(Some(Ok(bytes))) if bytes.is_empty() => {}
                     next => return next,
@@ -435,7 +435,7 @@ mod stream_tests {
 
     #[test]
     fn empty_upload_chunks_yield_without_ending_the_body() {
-        let count = crate::limits::PUMP_STEPS_PER_POLL;
+        let count = crate::limits::EMPTY_CHUNKS;
         let empty = std::iter::repeat_with(|| Ok(Bytes::new())).take(count);
         let data = [Ok(Bytes::from_static(b"a")), Ok(Bytes::from_static(b"b"))];
         let chunks = futures_lite::stream::iter(empty.chain(data));

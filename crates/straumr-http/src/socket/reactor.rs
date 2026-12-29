@@ -6,7 +6,7 @@ use std::{
     pin::{Pin, pin},
     sync::Arc,
     task::{Context, Poll, Waker},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 /// Sees to it that the reactor learns of a wait for a socket.
@@ -39,7 +39,7 @@ impl Rearm {
             // real-time: the reactor has to go on also while the client's clock is paused.
             let begin = Instant::now();
             // real-time: as above.
-            let mut timer = async_io::Timer::interval_at(begin, Duration::from_millis(1));
+            let mut timer = async_io::Timer::interval_at(begin, super::tuning::REARM);
             let mut cx = Context::from_waker(Waker::noop());
             let _begun = futures_lite::Stream::poll_next(Pin::new(&mut timer), &mut cx);
             self.0 = Some(timer);

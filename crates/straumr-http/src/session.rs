@@ -1133,7 +1133,7 @@ impl<E: Engine> Session<E> {
         // Small application reads must not turn into equally small socket
         // reads. Wait for half the pipe or a full block, whichever is less.
         // Only a nonempty pipe can be held back, so its reader can progress.
-        if room < (limit / 2).min(READ_BLOCK) {
+        if room < crate::limits::refill(limit) {
             return 0;
         }
         room.min(READ_BLOCK)
@@ -1559,7 +1559,7 @@ async fn goodbye(
         // It can fail only by not closing, which its drop does as well. An interruption is no
         // attempt.
         let mut closed = plain(Pin::new(&mut *io).poll_close(cx));
-        for _ in 1..PUMP_STEPS_PER_POLL {
+        for _ in 1..crate::limits::SHUTDOWN_STEPS {
             if !interrupted(&closed) || alarm.cutoff().expired() {
                 break;
             }
@@ -1587,7 +1587,7 @@ async fn farewell<E: Engine>(
     let (mut writing, mut flushed, mut reading) = (true, false, true);
     let mut left = FAREWELL_BYTES;
     std::future::poll_fn(|cx| {
-        for _ in 0..PUMP_STEPS_PER_POLL {
+        for _ in 0..crate::limits::SHUTDOWN_STEPS {
             if alarm.cutoff().expired() {
                 return Poll::Ready(());
             }

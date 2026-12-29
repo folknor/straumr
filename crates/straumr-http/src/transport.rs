@@ -397,6 +397,11 @@ pub struct Routed {
 /// to the deadline. A connector around another one calls that one's
 /// [`connect`](Self::connect) with the target it was given.
 pub trait Connector: Send + Sync {
+    #[cfg(test)]
+    fn concrete_type(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
+
     /// Validate settings independent of the target without blocking.
     fn check(&self) -> Result<()> {
         Ok(())

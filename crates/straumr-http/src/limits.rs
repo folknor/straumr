@@ -1,6 +1,27 @@
 //! Defaults and bounds for the HTTP client driver.
 use crate::{LimitKind, ResumeError};
 
+pub(crate) const HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+pub(crate) const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+pub(crate) const CONTINUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const IDLE_RETENTION: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const IDLE_PER_HOST: usize = 8;
+pub(crate) const PER_HOST: usize = 64;
+
+// The upload allowance is per reader. Closing and flushing share a per-poll
+// fairness budget even when no stream remains to drive the pump.
+pub(crate) const EMPTY_CHUNKS: usize = 32;
+pub(crate) const SHUTDOWN_STEPS: usize = 32;
+pub(crate) const DECODE_TURNS: u8 = 16;
+pub(crate) const ZSTD_WINDOW_LOG: u8 = 24;
+
+pub(crate) fn refill(pipe: usize) -> usize {
+    (pipe / 2).min(READ_BLOCK)
+}
+
 /// Socket read buffer and maximum HTTP/1 refill threshold.
 pub(crate) const READ_BLOCK: usize = 16 * 1024;
 /// Scratch space per upload.
@@ -14,6 +35,10 @@ pub(crate) const CHUNK: usize = 16 * 1024;
 pub(crate) const BLOCKING_READER_BUFFER: usize = 32 * 1024;
 pub(crate) const DECODE_BUFFER: usize = 8 * 1024;
 pub(crate) const PUMP_STEPS_PER_POLL: usize = 32;
+/// One scheduling turn for gate admission, dial help, waiting for room
+/// and accepting a stream offer. Keeping these equal lets each layer give
+/// a stalled caller the same chance before another caller takes over.
+/// HANDOVER_TIME bounds the entire succession of such turns.
 /// How long a place on a connection is kept for the caller it is offered to. One
 /// that is polled takes it long before that.
 pub(crate) const OFFER_TIME: std::time::Duration = std::time::Duration::from_millis(50);
@@ -203,7 +228,7 @@ impl Default for ClientLimits {
             url_bytes: MAX_URL_BYTES,
             request_field_bytes: MAX_REQUEST_FIELD_BYTES,
             h1_response_head_bytes: MAX_H1_RESPONSE_HEAD_BYTES,
-            h1_response_fields: 100,
+            h1_response_fields: straumr_http_core::Limits::new().max_headers(),
             interim: straumr_http_core::Limits::new().max_interim(),
             h2_response_header_list_size: MAX_H2_RESPONSE_HEADER_LIST_SIZE,
             h1_read_ahead: H1_READ_AHEAD,
@@ -221,6 +246,18 @@ impl Default for ClientLimits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_refill() {
+        for (pipe, expected) in [
+            (1, 0),
+            (7, 3),
+            (2 * READ_BLOCK - 1, READ_BLOCK - 1),
+            (2 * READ_BLOCK + 2, READ_BLOCK),
+        ] {
+            assert_eq!(refill(pipe), expected);
+        }
+    }
 
     #[test]
     fn budget_probes_eof_and_distinguishes_resume_failures() {

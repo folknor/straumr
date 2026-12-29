@@ -12,15 +12,11 @@ use std::{
 };
 use straumr_time::{lasting, poll_again, sockets::Look};
 
-/// How often an interrupted read is made again at once. After that it is left to the next
-/// poll, so that timers have their turn.
-const READS: usize = 16;
-
 /// A Unix socket on the async-io reactor, for output as well that finds no room.
 ///
 /// Linux tells nobody who waits for room that the write side was shut down, or that the peer
 /// has shut down reading and keeps the socket. A write that waits for the reactor alone waits
-/// for ever then, unless a timeout ends it. One to this looks again every tenth of a second,
+/// for ever then, unless a timeout ends it. One to this looks again at intervals of [`straumr_time::sockets::SAMPLE`],
 /// and fails with [`BrokenPipe`](ErrorKind::BrokenPipe).
 ///
 /// The connector `Unix` uses it on the blocking driver. In a connector of your own,
@@ -64,15 +60,27 @@ impl AsyncRead for AsyncIoUnixStream {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        let mut left = READS;
-        loop {
-            match self.socket.get_ref().read(buf) {
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    ready!(self.socket.poll_readable(cx)).map_err(unwatched)?;
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted && left > 0 => left -= 1,
-                read => return poll_again(Poll::Ready(read), cx),
+        read_ready(
+            cx,
+            || self.socket.get_ref().read(buf),
+            |cx| self.socket.poll_readable(cx),
+        )
+    }
+}
+
+fn read_ready(
+    cx: &mut Context<'_>,
+    mut read: impl FnMut() -> io::Result<usize>,
+    mut readable: impl FnMut(&mut Context<'_>) -> Poll<io::Result<()>>,
+) -> Poll<io::Result<usize>> {
+    let mut left = super::tuning::READS;
+    loop {
+        match read() {
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                ready!(readable(cx)).map_err(unwatched)?;
             }
+            Err(e) if e.kind() == ErrorKind::Interrupted && left > 0 => left -= 1,
+            read => return poll_again(Poll::Ready(read), cx),
         }
     }
 }
@@ -83,19 +91,8 @@ impl AsyncWrite for AsyncIoUnixStream {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if data.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        loop {
-            match self.socket.get_ref().write(data) {
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                written => return poll_again(Poll::Ready(written), cx),
-            }
-            match self.socket.poll_writable(cx) {
-                Poll::Ready(room) => room.map_err(unwatched)?,
-                Poll::Pending => ready!(self.look.poll_due(cx)),
-            }
-        }
+        let Self { socket, look } = &mut *self;
+        write_ready(socket, cx, data, |cx| look.poll_due(cx))
     }
     /// Nothing is kept here.
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -106,6 +103,27 @@ impl AsyncWrite for AsyncIoUnixStream {
             Poll::Ready(self.socket.get_ref().shutdown(Shutdown::Write)),
             cx,
         )
+    }
+}
+
+fn write_ready(
+    socket: &Async<UnixStream>,
+    cx: &mut Context<'_>,
+    data: &[u8],
+    mut due: impl FnMut(&mut Context<'_>) -> Poll<()>,
+) -> Poll<io::Result<usize>> {
+    if data.is_empty() {
+        return Poll::Ready(Ok(0));
+    }
+    loop {
+        match socket.get_ref().write(data) {
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            written => return poll_again(Poll::Ready(written), cx),
+        }
+        match socket.poll_writable(cx) {
+            Poll::Ready(room) => room.map_err(unwatched)?,
+            Poll::Pending => ready!(due(cx)),
+        }
     }
 }
 
@@ -126,6 +144,36 @@ mod tests {
         future::{block_on, poll_fn, poll_once, zip},
     };
     use straumr_test_support::{patience, watched};
+
+    #[test]
+    fn settings_unix_retries() {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut calls = 0;
+        assert!(
+            read_ready(
+                &mut cx,
+                || {
+                    calls += 1;
+                    Err(ErrorKind::Interrupted.into())
+                },
+                |_| unreachable!()
+            )
+            .is_pending()
+        );
+        assert_eq!(calls, super::super::tuning::READS + 1);
+        let (near, _peer, _) = block_on(full());
+        let mut looks = 0;
+        let result = write_ready(&near.socket, &mut cx, b"x", |_| {
+            looks += 1;
+            if looks == 1 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+        assert!(result.is_pending());
+        assert_eq!(looks, 2);
+    }
 
     /// With no room left.
     async fn full() -> (AsyncIoUnixStream, Async<UnixStream>, usize) {

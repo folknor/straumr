@@ -57,8 +57,7 @@ fn actual() -> Vec<Row> {
         idle_pool,
         max_connections_per_host,
         addresses,
-        // Nothing tells one connector from another.
-        connector: _,
+        connector,
         resolver,
         redirects,
         replay,
@@ -83,10 +82,17 @@ fn actual() -> Vec<Row> {
         h2_connection_window,
         attempt_delay,
         // The permits of a pool cannot be counted while others use it.
-        dns: _,
+        dns,
         buffered_body,
         connections,
     } = limits;
+    assert_eq!(connector.concrete_type(), std::any::type_name::<Direct>());
+    assert!(dns.shares_with(&crate::socket::DnsPool::default()));
+    assert_eq!(dns.capacity(), crate::socket::tuning::DEFAULT_LOOKUPS);
+    assert_eq!(protocol, ProtocolPolicy::default());
+    assert_eq!(redirects, Redirect::default());
+    assert_eq!(replay, Replay::default());
+    assert_eq!(scheme_policy, SchemePolicy::default());
     assert!(clock.is_none() && resolver.is_none() && user_agent.is_none());
     assert!(addresses.is_empty());
     let protocol = match protocol {
@@ -180,10 +186,7 @@ fn actual() -> Vec<Row> {
             bytes(h2_connection_window.into()),
         ),
         ("limits.attempt_delay", time(attempt_delay)),
-        (
-            "limits.dns",
-            format!("{} shared permits", crate::socket::tuning::DEFAULT_LOOKUPS),
-        ),
+        ("limits.dns", format!("{} shared permits", dns.capacity())),
         ("limits.buffered_body", bytes(buffered_body.0)),
         (
             "limits.connections",
@@ -237,4 +240,64 @@ fn documented_defaults_are_those_of_the_code() {
     let limits = include_str!("../limits.rs");
     fields.extend(rustdoc(limits, "ClientLimits", "limits."));
     assert_eq!(fields, actual);
+}
+
+#[test]
+fn settings_tables() {
+    use crate::limits::{EXCESS_TIME, KNOWN_PATH_BYTES, KNOWN_PATHS};
+    let cfg = Config::default();
+    let dial = crate::socket::DialOptions::default();
+    assert!(dial.dns.shares_with(&cfg.limits.dns));
+    assert_eq!(
+        rustdoc(include_str!("../socket/options.rs"), "DialOptions", ""),
+        vec![
+            ("resolver".into(), "none".into()),
+            (
+                "dns".into(),
+                format!("the {} that are shared", dial.dns.capacity())
+            ),
+            ("attempt_delay".into(), time(dial.attempt_delay)),
+            ("keepalive".into(), time(dial.keepalive)),
+        ]
+    );
+    let table = DOCUMENT
+        .split_once("### `straumr-http`")
+        .unwrap()
+        .1
+        .split_once("While the body")
+        .unwrap()
+        .0;
+    for (key, value) in actual() {
+        if matches!(
+            key.as_str(),
+            "head_timeout"
+                | "idle_timeout"
+                | "connect_timeout"
+                | "total_timeout"
+                | "continue_timeout"
+                | "tcp_keepalive"
+                | "limits.attempt_delay"
+        ) {
+            assert!(table.contains(&format!("| `{key}` | {value} |")));
+        }
+    }
+    assert!(table.contains(&format!(
+        "| `ping_interval` / `ping_timeout` | {} / {} |",
+        time(cfg.ping_interval.get()),
+        time(cfg.ping_timeout.get())
+    )));
+    assert!(table.contains(&format!(
+        "(`IdlePool::timeout`) | {} |",
+        time(cfg.idle_pool.unwrap().timeout.get())
+    )));
+    assert_eq!(EXCESS_TIME, Duration::from_secs(1));
+    assert!(table.contains("at most one second"));
+    assert!(include_str!("../client.rs").contains("stays for a second"));
+    let guide = include_str!("../../../../docs/proxy-discovery.md");
+    assert!(guide.contains(&format!("{KNOWN_PATHS} paths of an origin")));
+    assert!(guide.contains(&format!("than {} bytes", count(KNOWN_PATH_BYTES as u64))));
+    let readme = include_str!("../../README.md");
+    assert!(readme.contains(&format!("default {} lookups", dial.dns.capacity())));
+    assert!(readme.contains(&format!("and {} loads", crate::socket::tuning::LOADS)));
+    assert!(readme.contains(&format!("all {} loads hang", crate::socket::tuning::LOADS)));
 }

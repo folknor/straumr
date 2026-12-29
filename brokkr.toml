@@ -1782,3 +1782,14 @@ message = "declare the constant in crates/straumr-ws/src/tuning.rs"
 
 [program.autobahn-suite]
 command = ["python3", "crates/straumr-ws/autobahn/all.py"]
+
+[[textlint]]
+name = "http-client-tuning-owner"
+pattern = '^\s*(?:pub(?:\([^)]*\))? )?const \w+: (?:u8|u16|u32|u64|usize|(?:\w+::)*Duration) =|\b(?:Duration::from_(?:secs|millis|micros)|secs|with_capacity|NonZeroUsize::new)\(\d|\bmax_connections_per_host: \d'
+except = ['const CLEARING: u64 = 0;']
+require_live_paths = true
+paths = ["crates/straumr-http/src/**/*.rs"]
+exclude = ["crates/straumr-http/src/limits.rs","crates/straumr-http/src/socket/tuning.rs"]
+region = "code"
+test_code = "skip"
+message = "name client defaults in limits.rs and driver budgets in socket/tuning.rs"
