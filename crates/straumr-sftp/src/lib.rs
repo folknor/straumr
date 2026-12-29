@@ -28,7 +28,7 @@ mod types;
 mod windows_pipe;
 
 pub use change::{DroppedChange, DroppedChanges, Mutation, Outcome, Placement, WriteProgress};
-pub use client::FileEvidence;
+pub use client::{FileEvidence, RemoteFile};
 pub use driver::blocking::Sftp;
 pub use error::{
     Capability, Change, Error, Expired, Failure, InternalFault, InvalidConfig, IoCause, Limit,
@@ -53,6 +53,6 @@ pub use straumr_time::{Clock, Sleep};
 pub use text::ForeignText;
 pub use types::{
     ChangePolicy, ChunkSize, DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload,
-    Leftover, Length, LimitNegotiation, Publication, RemoteFile, SessionOptions, SessionTimeout,
+    Leftover, Length, LimitNegotiation, Publication, SessionOptions, SessionTimeout,
     TransferLimits, TransferWindow, UploadCheckpoint, UploadMode, UploadOptions,
 };

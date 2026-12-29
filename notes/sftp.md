@@ -29,21 +29,7 @@ place is said in the hygiene accounts.
 
 # Transfers
 
-## SFT-029 - The driver of a connection and the operations on it are one module
-
-*Design hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/src/`, those of tests to `crates/straumr-sftp/`.*
-
-`client.rs` combines startup and SSH verdicts, deadline accounting, transport polling, final process diagnostics, cancellation settlement, handle operations, checkpoint rules and shutdown. Split off a connection driver holding Session and Transport, progress, opening versus running phase, and the terminal reason with delivery state. Move the process-specific verdict lookup behind the driver interface. The generic client currently takes a concrete lock around ProcessFailure even for a scripted transport. Preserve the difference between a known broken writer, a session still draining replies, a terminal error waiting for last words and one already told. `Option<End>`, told, reported and idle_left currently encode these across start, end_with, ended, deliver, close and abort.
-
-Keep one operation coordinator over that driver. It owns begin, settlement, admission, cleanup and delivery. Move positional file methods and RemoteFile ownership out of client.rs and types.rs into a file module. Put transfer options, plans and checkpoints beside their algorithms. Keep `shared_methods!` as the public façade. The two driver macros and the special close_file implementations currently enforce begin/deliver by convention. Give a call an explicit lifetime token whose completion delivers its entries and whose drop leaves them for settlement. Retain synchronous takeover of a close before the Tokio future is first polled. Named file wrappers in both drivers can share checkpoint positioning and error context while retaining their distinct blocking and Tokio adapters.
-
 # What is kept of changes
-
-## SFT-034 - The ledger of changes relies on calls in the right order
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**Correctness of the change ledger depends on a calling convention.** Both dispatch macros must pair `begin` with `deliver` exactly once, except cancellation. `begin_close` is special, and `Changes::delivered` infers ownership from an ID watermark plus a dropped-file exception. The sweep depends on no live caller using the entries. A write can reopen a final entry only if `write_on` also rewinds `settled`. Missing IDs are silently ignored by `conclude`, `write_on` and `send_one`, and `Entry::conclude` ignores a duplicate OnceLock set. These are internal assumptions, not demonstrated missing answers. Make a call own its entries via a guard whose completion and drop have distinct transitions. Put queued, waiting and final transitions behind one checked API and return an internal fault for impossible transitions. Model-test cancellation at each suspension, out-of-order replies, a reopened write and file drops during unrelated work. The tests in `tests/suite/changes/closes.rs` give concrete schedules to preserve.
 
 # Local files
 

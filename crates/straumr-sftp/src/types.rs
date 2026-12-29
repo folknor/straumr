@@ -7,10 +7,10 @@ use straumr_crypto::rng::{EntropySource, OsRng};
 use straumr_time::Clock;
 
 use crate::RemotePath;
-use crate::change::{CreationCell, DroppedFile, DroppedFiles};
+use crate::change::CreationCell;
 use crate::error::{Error, Result, Setting, SettingFault};
 use crate::limits::{self, MAX_TIMEOUT};
-use crate::model::{AttrPatch, Attrs, Handle, Mode, OpenOptions, RemoteName};
+use crate::model::{AttrPatch, Attrs, Mode, RemoteName};
 
 /// A session timeout, positive and at most one day. One that ends past what the
 /// clock can represent ends at its last instant.
@@ -601,40 +601,6 @@ impl LimitNegotiation {
         match self {
             Self::Reported(limits) => *limits,
             Self::Absent | Self::OtherVersion | Self::Declined(_) => crate::Limits::default(),
-        }
-    }
-}
-
-/// An open remote file. It belongs to the session that opened it.
-///
-/// Use `close_file` to receive the server's close status. A file that is dropped
-/// is closed by the next operation of its session that asks the server something,
-/// or by the session's `close`. If it was open for writing and the server refuses
-/// to close it, or the session ends before, `take_dropped_changes` tells of it,
-/// or else `close` fails with [`Error::Unsettled`]: some servers store the last of
-/// the data only then. A file that is still held when the session closes is not
-/// in that account.
-#[derive(Debug)]
-#[must_use = "dropping this file schedules it for cleanup"]
-pub struct RemoteFile {
-    pub(crate) handle: Handle,
-    pub(crate) dropped_files: Option<std::sync::Weak<DroppedFiles>>,
-    pub(crate) path: RemotePath,
-    pub(crate) options: OpenOptions,
-}
-
-impl Drop for RemoteFile {
-    fn drop(&mut self) {
-        if let Some(queue) = self
-            .dropped_files
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-        {
-            queue.lock().push(DroppedFile {
-                handle: self.handle.clone(),
-                path: self.path.clone(),
-                writes: self.options.writes(),
-            });
         }
     }
 }

@@ -20,7 +20,7 @@ impl<T: Transport> Client<T> {
         self.settle().await?;
         match self.call(request).await? {
             (op, Ok(name)) => {
-                let session = Some(self.session.id());
+                let session = Some(self.connection.session.id());
                 RemotePath::from_server(name).map_err(|_| {
                     let violation = Violation::BadPath(op);
                     Error::Protocol { violation, session }.into()

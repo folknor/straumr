@@ -398,6 +398,7 @@ impl Entry {
         if let Purpose::Creation(cell) = &self.purpose
             && matches!(fate, Fate::Done)
         {
+            // Cloned checkpoints share one monotonic fact. Reaffirming it is idempotent.
             cell.get_or_init(|| ());
         }
         self.state = State::Final(fate);
@@ -511,8 +512,6 @@ impl Entry {
 #[derive(Debug, Default)]
 pub(crate) struct Changes {
     next: u64,
-    /// Entries from here on belong to the running call.
-    mark: u64,
     /// All entries before this one are final.
     settled: u64,
     /// By number, in ascending order.
@@ -550,16 +549,19 @@ fn compact<T>(
     (before - entries.len()) as u64
 }
 
+/// Only the borrowing call can relinquish these receipts. Cancellation
+/// drops this token and leaves them available for settlement.
+pub(crate) struct Receipts(u64);
+
 impl Changes {
     /// A call begins, so all there is belongs to dropped ones.
-    pub(crate) fn begin(&mut self) {
-        self.mark = self.next;
+    pub(crate) fn begin(&mut self) -> Receipts {
         self.sweep();
+        Receipts(self.next)
     }
 
     /// The running call returns, and its caller learns the rest from that.
-    pub(crate) fn delivered(&mut self) {
-        let mark = self.mark;
+    pub(crate) fn delivered(&mut self, Receipts(mark): Receipts) {
         // A file can be dropped while a call runs that has nothing to do with it.
         self.entries
             .retain(|entry| entry.id < mark || entry.is_of_dropped_file());
@@ -668,22 +670,37 @@ impl Changes {
         self.entries.get(self.position(id)?)
     }
 
-    /// The change `id` has ended.
-    pub(crate) fn conclude(&mut self, id: u64, fate: Fate) {
-        let Some(at) = self.position(id) else { return };
-        let entry = &mut self.entries[at];
-        entry.conclude(fate);
-        if entry.is_of_dropped_file() && !entry.is_listed() {
-            self.entries.remove(at);
+    /// Select and conclude one waiting entry in the same borrow. Even an
+    /// out-of-order reply cannot finalize a missing or already final entry.
+    pub(crate) fn resolve(
+        &mut self,
+        mut answer: impl FnMut(Ticket<Answer>, &Mutation) -> Option<Fate>,
+    ) -> Option<(Option<Step>, Fate)> {
+        let first = self.first_open();
+        for at in first..self.entries.len() {
+            let entry = &mut self.entries[at];
+            if let State::Waiting(ticket) = entry.state
+                && let Some(fate) = answer(ticket, &entry.change)
+            {
+                let step = entry.step();
+                entry.conclude(fate.clone());
+                if entry.is_of_dropped_file() && !entry.is_listed() {
+                    self.entries.remove(at);
+                }
+                return Some((step, fate));
+            }
         }
+        None
     }
 
     /// The next part of the write `id` is asked for.
-    pub(crate) fn write_on(&mut self, id: u64, upto: u64, ticket: Ticket<Answer>) {
-        if let Some(at) = self.position(id) {
-            self.entries[at].write_on(upto, ticket);
-            self.settled = self.settled.min(id);
-        }
+    pub(crate) fn write_on(&mut self, id: u64, upto: u64, ticket: Ticket<Answer>) -> Result<()> {
+        let at = self
+            .position(id)
+            .ok_or(crate::Error::Internal(crate::InternalFault::MissingEntry))?;
+        self.entries[at].write_on(upto, ticket);
+        self.settled = self.settled.min(id);
+        Ok(())
     }
 
     /// The close `id` was sent, if it was still waiting for its turn.
@@ -692,9 +709,10 @@ impl Changes {
         id: u64,
         send: impl FnOnce(&Handle) -> Result<Ticket<Answer>>,
     ) -> Result<()> {
-        if let Some(at) = self.position(id)
-            && let State::Queued(handle) = &self.entries[at].state
-        {
+        let at = self
+            .position(id)
+            .ok_or(crate::Error::Internal(crate::InternalFault::MissingEntry))?;
+        if let State::Queued(handle) = &self.entries[at].state {
             let ticket = send(handle)?;
             self.entries[at].state = State::Waiting(ticket);
         }
@@ -852,9 +870,16 @@ mod tests {
     }
 
     #[test]
+    fn a_close_requires_a_receipt() {
+        assert!(matches!(
+            Changes::default().send_one(0, |_| unreachable!()),
+            Err(crate::Error::Internal(crate::InternalFault::MissingEntry))
+        ));
+    }
+    #[test]
     fn a_running_call_keeps_all_of_its_own() {
         let mut changes = Changes::default();
-        changes.begin();
+        let receipts = changes.begin();
         let push = |changes: &mut Changes| {
             let change = Mutation::RemoveDir { path: path("/d") };
             changes.push(change, Purpose::Report, State::Final(Fate::Done))
@@ -864,7 +889,7 @@ mod tests {
             push(&mut changes);
         }
         assert!(changes.get(first).is_some());
-        changes.delivered();
+        changes.delivered(receipts);
         assert!(changes.get(first).is_none());
         assert_eq!(changes.take(), DroppedChanges::default());
     }

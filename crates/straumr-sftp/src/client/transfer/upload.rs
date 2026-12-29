@@ -180,10 +180,10 @@ impl<T: Transport> Client<T> {
             ended: false,
             acknowledged,
             stop: Stop::Running,
-            seen: self.session.completed(),
+            seen: self.connection.session.completed(),
         };
         let result = self.send_data(handle, source, &mut writes).await;
-        match writes.refusal(&mut self.session)? {
+        match writes.refusal(&mut self.connection.session)? {
             // What ended the session is told by the next call.
             Some(status) if result.is_ok() || ended(&result) => {
                 return Err(refused(Op::Write, status, path));
@@ -227,7 +227,7 @@ impl<T: Transport> Client<T> {
     ) -> Res<()> {
         let mut buf = vec![0; self.write_chunk()];
         loop {
-            writes.absorb(&mut self.session);
+            writes.absorb(&mut self.connection.session);
             if writes.can_queue() {
                 let Some(filled) = self.fill(source, &mut buf, writes).await? else {
                     continue;

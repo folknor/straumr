@@ -145,7 +145,7 @@ impl<T: Transport> Client<T> {
         if leftover != Leftover::None {
             straumr_diagnostics::report!(straumr_diagnostics::Event::SftpUploadTemporaryRetained {
                 upload: atomic.id,
-                session: self.session.id(),
+                session: self.connection.session.id(),
                 confirmed: leftover == Leftover::Present
             });
         }
@@ -198,7 +198,7 @@ impl<T: Transport> Client<T> {
             .call()
             .extension()
         {
-            self.session.require_extension(extension)?;
+            self.connection.session.require_extension(extension)?;
         }
         self.check_sync(options)?;
         let temporary = path.temporary(|dest| {
@@ -208,7 +208,7 @@ impl<T: Transport> Client<T> {
                 .inspect_err(|_| {
                     straumr_diagnostics::report!(
                         straumr_diagnostics::Event::SftpUploadEntropyUnavailable {
-                            session: self.session.id()
+                            session: self.connection.session.id()
                         }
                     );
                 })

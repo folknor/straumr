@@ -436,9 +436,9 @@ impl<T: AsyncWrite + Unpin> Sink for Async<T> {
 
 macro_rules! wait {
     ($client:expr, $method:ident($($argument:expr),*)) => {{
-        $client.begin();
-        let result = $client.$method($($argument),*).await;
-        $client.deliver(result)
+        let operation=$client.begin();
+        let result = operation.client.$method($($argument),*).await;
+        operation.deliver(result)
     }};
 }
 
@@ -475,7 +475,7 @@ impl Sftp {
     /// Snapshot the bounded tail of process stderr collected so far. It may
     /// contain server-controlled text. An external stderr file yields empty text.
     pub fn messages(&self) -> crate::ForeignText {
-        let Some(process) = &self.client.transport.process else {
+        let Some(process) = &self.client.connection.transport.process else {
             return crate::ForeignText::default();
         };
         let state = process.stderr.lock();
@@ -752,10 +752,11 @@ impl Sftp {
         &mut self,
         file: crate::RemoteFile,
     ) -> impl Future<Output = Result<()>> + Send + use<'_> {
-        let id = self.client.begin_close(file);
+        let operation = self.client.begin();
+        let id = operation.client.begin_close(file);
         async move {
-            let result = self.client.finish_close(id).await;
-            self.client.deliver(result)
+            let result = operation.client.finish_close(id).await;
+            operation.deliver(result)
         }
     }
 

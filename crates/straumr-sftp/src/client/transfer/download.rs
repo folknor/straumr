@@ -177,7 +177,7 @@ impl<T: Transport> Client<T> {
             if gap {
                 return Err(self.ended().await);
             }
-            self.session.recycle(data);
+            self.connection.session.recycle(data);
             reads.window = crate::limits::ramp(reads.window, reads.maximum_window);
         }
         if end.is_some() && options.changes == crate::ChangePolicy::Verify {

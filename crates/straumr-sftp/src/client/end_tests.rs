@@ -140,7 +140,7 @@ fn a_drop_after_a_known_end_does_not_replace_it() {
         };
         let told = told(|| {
             let mut client = open(script, None).unwrap().unwrap();
-            client.transport.broken = broken;
+            client.connection.transport.broken = broken;
             drop(client);
         });
         assert_eq!(told, (true, vec![end]));

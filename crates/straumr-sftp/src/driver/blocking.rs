@@ -825,11 +825,11 @@ fn run<F: Future>(operation: F) -> std::result::Result<F::Output, Error> {
 
 macro_rules! block {
     ($client:expr, $method:ident($($argument:expr),*)) => {{
-        $client.begin();
-        let result: Res<_> = run($client.$method($($argument),*))
+        let operation=$client.begin();
+        let result: Res<_> = run(operation.client.$method($($argument),*))
             .map_err(Into::into)
             .and_then(|result| result);
-        $client.deliver(result)
+        operation.deliver(result)
     }};
 }
 
@@ -845,7 +845,7 @@ impl Sftp {
     /// Snapshot the bounded tail of process stderr collected so far. It may
     /// contain server-controlled text. An external stderr file yields empty text.
     pub fn messages(&self) -> crate::ForeignText {
-        let Some(process) = &self.client.transport.process else {
+        let Some(process) = &self.client.connection.transport.process else {
             return crate::ForeignText::default();
         };
         let state = process.stderr.lock();
@@ -1061,11 +1061,12 @@ impl Sftp {
     /// Close an open file. For a file that was written, an error here can
     /// be the only sign that the data was not stored.
     pub fn close_file(&mut self, file: crate::RemoteFile) -> Result<()> {
-        let id = self.client.begin_close(file);
-        let result: Res<()> = run(self.client.finish_close(id))
+        let operation = self.client.begin();
+        let id = operation.client.begin_close(file);
+        let result: Res<()> = run(operation.client.finish_close(id))
             .map_err(Into::into)
             .and_then(|result| result);
-        self.client.deliver(result)
+        operation.deliver(result)
     }
 
     /// Download into a regular local file, from the start or from `checkpoint`.
