@@ -191,9 +191,10 @@ impl<'a, I> Blocks<'a, I> {
         };
         let mut joining = Joining::new(w.patience());
         let (owed, follows) = (&mut self.owed, self.follows);
-        let found = poll_fn(|cx| {
+        let live = &mut *w;
+        let found = poll_fn(move |cx| {
             let mut n = first;
-            let mut read = |out: &mut [u8]| joining.poll(source, || w.alive(), cx, out);
+            let mut read = |out: &mut [u8]| joining.poll(source, || live.alive(), cx, out);
             while !owed.is_done() && n.get() < buf.len() {
                 let end = n.get() + owed.cap(buf.len() - n.get());
                 let at = match read(&mut buf[n.get()..end]) {
