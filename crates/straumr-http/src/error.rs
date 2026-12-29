@@ -471,7 +471,7 @@ impl From<Unbuilt> for Error {
         // As of a call that failed before it had a connection.
         let evidence = Evidence::unsent();
         Self {
-            evidence: Some(Box::new(evidence)),
+            call: Some(CallRecord::new(evidence)),
             ..error
         }
     }
@@ -486,6 +486,63 @@ enum Spent {
     /// A deadline that somebody else gave, which was this one. The connector that
     /// was given it can have got it from another, which gave it a part of its own.
     Deadline(Deadline),
+}
+
+#[derive(Clone, Copy)]
+enum Failure {
+    ConnectTimeout(Option<Spent>),
+    TotalTimeout,
+    Other(ErrorKind),
+}
+impl Failure {
+    fn new(kind: ErrorKind) -> Self {
+        match kind {
+            ErrorKind::ConnectTimeout => Self::ConnectTimeout(None),
+            ErrorKind::TotalTimeout => Self::TotalTimeout,
+            _ => Self::Other(kind),
+        }
+    }
+    fn kind(self) -> ErrorKind {
+        match self {
+            Self::ConnectTimeout(_) => ErrorKind::ConnectTimeout,
+            Self::TotalTimeout => ErrorKind::TotalTimeout,
+            Self::Other(kind) => kind,
+        }
+    }
+    fn spent(&mut self, limit: Spent) {
+        if let Self::ConnectTimeout(owner) = self {
+            *owner = Some(limit);
+        }
+    }
+    fn shared(self) -> bool {
+        match self {
+            Self::Other(_) => true,
+            Self::ConnectTimeout(owner) => owner == Some(Spent::Connector),
+            Self::TotalTimeout => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Provenance {
+    Ordinary,
+    ResponseRead,
+}
+
+#[derive(Clone)]
+struct CallRecord {
+    origin: Option<Arc<url::Origin>>,
+    evidence: Evidence,
+    lost: Option<Arc<Vec<Error>>>,
+}
+impl CallRecord {
+    fn new(evidence: Evidence) -> Box<Self> {
+        Box::new(Self {
+            origin: None,
+            evidence,
+            lost: None,
+        })
+    }
 }
 
 /// What an error of ours holds of somebody else's. The last copy can go in the task of a
@@ -523,22 +580,15 @@ enum Known {
 /// resolver or a body's reader can hold anything.
 #[derive(Clone)]
 pub struct Error {
-    kind: ErrorKind,
+    failure: Failure,
     source: Option<Cause>,
     /// It can have a cause that a signer or a verifier of the caller's gave.
     known: Option<Held<Known>>,
-    origin: Option<Arc<url::Origin>>,
     connect_stage: Option<ConnectStage>,
-    /// Whose limit ended the attempt, if that is known. Only for a connect
-    /// timeout.
-    limit: Option<Spent>,
-    /// In a box, since every result of this crate has room for an error.
-    evidence: Option<Box<Evidence>>,
-    /// What became of earlier attempts at the same requests. `None` for none.
-    lost: Option<Arc<Vec<Self>>>,
-    /// A response gives it as a reader, in an `io::Error`. Only [`Self::into_read`]
-    /// says so, and only of the copy that is the payload there.
-    read: bool,
+    // Attached only for the current call. A foreign connector's context
+    // cannot supply a stream, origin or lost attempts to this one.
+    call: Option<Box<CallRecord>>,
+    provenance: Provenance,
 }
 /// What the HTTP client observed while consuming the request body.
 #[non_exhaustive]
@@ -566,15 +616,12 @@ impl Error {
     /// failure of one.
     pub fn new(kind: ErrorKind) -> Self {
         Self {
-            kind,
+            failure: Failure::new(kind),
             source: None,
             known: None,
-            origin: None,
             connect_stage: None,
-            limit: None,
-            evidence: None,
-            lost: None,
-            read: false,
+            call: None,
+            provenance: Provenance::Ordinary,
         }
     }
 
@@ -659,33 +706,33 @@ impl Error {
     /// this attempt. Any other says nothing about them, since each has its own
     /// deadline.
     pub fn of_own_limit(mut self) -> Self {
-        self.limit = Some(Spent::Connector);
+        self.failure.spent(Spent::Connector);
         self
     }
 
     /// Whether it answers for the requests that waited for the same dial. What
     /// is about the time of one request does not, and neither does what may be.
     pub(crate) fn is_shared(&self) -> bool {
-        match self.kind {
-            ErrorKind::TotalTimeout => false,
-            ErrorKind::ConnectTimeout => self.limit == Some(Spent::Connector),
-            _ => true,
-        }
+        self.failure.shared()
     }
 
     /// The total timeout is over, and this is what was found with it. It is the
     /// cause, unless it is known to be about the same `end`.
     pub(crate) fn behind_total(self, end: Deadline) -> Self {
-        if self.kind == ErrorKind::ConnectTimeout && self.limit == Some(Spent::Deadline(end)) {
+        if matches!(self.failure,Failure::ConnectTimeout(Some(Spent::Deadline(deadline))) if deadline==end)
+        {
             return Self {
-                kind: ErrorKind::TotalTimeout,
+                failure: Failure::TotalTimeout,
                 ..self
             };
         }
         Self {
             known: self.known.clone(),
             connect_stage: self.connect_stage,
-            evidence: self.evidence.clone(),
+            call: self
+                .call
+                .as_ref()
+                .map(|call| CallRecord::new(call.evidence)),
             ..Self::caused(ErrorKind::TotalTimeout, Arc::new(self), true)
         }
     }
@@ -740,7 +787,7 @@ impl Error {
             _ => Self::caused(ErrorKind::Transport, error, false),
         };
         if cut_off {
-            broken.kind = ErrorKind::Truncated;
+            broken.failure = Failure::Other(ErrorKind::Truncated);
         }
         broken
     }
@@ -793,7 +840,7 @@ impl Error {
     /// [`TotalTimeout`](ErrorKind::TotalTimeout) with this one's source, and
     /// otherwise this error is the source.
     pub fn of_deadline(mut self, end: Deadline) -> Self {
-        self.limit = Some(Spent::Deadline(end));
+        self.failure.spent(Spent::Deadline(end));
         self
     }
 
@@ -801,17 +848,15 @@ impl Error {
     /// routing can fail before we have a dial whose number would replace that
     /// request's connection. Only our dial or exchange can supply the evidence.
     pub(crate) fn connector_failure(mut self) -> Self {
-        self.evidence = None;
-        self.origin = None;
-        self.lost = None;
-        self.read = false;
+        self.call = None;
+        self.provenance = Provenance::Ordinary;
         self.timed_out_in(Some(ConnectStage::Connector))
     }
 
     /// Where the request was when it ran out of time, unless the error knows.
     pub(crate) fn timed_out_in(mut self, stage: Option<ConnectStage>) -> Self {
         if matches!(
-            self.kind,
+            self.kind(),
             ErrorKind::ConnectTimeout | ErrorKind::TotalTimeout
         ) {
             self.connect_stage = self.connect_stage.or(stage);
@@ -827,20 +872,20 @@ impl Error {
     }
 
     pub fn kind(&self) -> ErrorKind {
-        self.kind
+        self.failure.kind()
     }
 
     /// Whether one of the client's own time limits ended the request. An
     /// address that the system gave up on is [`ErrorKind::Connect`] and not
     /// one of these.
     pub fn is_timeout(&self) -> bool {
-        self.kind.classification().timeout
+        self.kind().classification().timeout
     }
 
     /// The failure in the words of the diagnostics. What this client judged by itself comes
     /// first, then what TLS or a dial is known to have said, and last the kind alone.
     pub(crate) fn diagnostic(&self) -> HttpFailure {
-        let event = self.kind.classification().event;
+        let event = self.kind().classification().event;
         let source = self.source.as_ref().map(Cause::error);
         if !matches!(event, EventRule::Fixed(_)) {
             if let Some((peer, error)) = self.tls() {
@@ -855,7 +900,7 @@ impl Error {
         }
         let io = source.and_then(|source| source.downcast_ref::<io::Error>());
         match event {
-            EventRule::Local => match self.kind {
+            EventRule::Local => match self.kind() {
                 ErrorKind::Local(LocalKind::Thread) => {
                     HttpFailure::WorkerRefused(io.map(io::Error::kind))
                 }
@@ -875,7 +920,7 @@ impl Error {
     /// another one.
     pub(crate) fn of_dial(mut self, connection: ClientConnection) -> Self {
         let evidence = Evidence::unsent();
-        self.evidence = Some(Box::new(Evidence {
+        self.call = Some(CallRecord::new(Evidence {
             phase: Phase::Dial(connection),
             ..evidence
         }));
@@ -949,7 +994,7 @@ impl Error {
     /// The failing hop's origin, excluding credentials, path and query. `None` for
     /// a request that could not be made: there was no hop.
     pub fn origin(&self) -> Option<&url::Origin> {
-        self.origin.as_deref()
+        self.call.as_ref()?.origin.as_deref()
     }
 
     /// The same failure without [`Self::origin`], for whoever passes it on to somebody
@@ -958,13 +1003,15 @@ impl Error {
     /// that is the direct [`source`](std::error::Error::source), as a total timeout
     /// has it. What somebody else wrapped or wrote into a cause stays as it is.
     pub fn without_origin(mut self) -> Self {
-        self.origin = None;
+        if let Some(call) = &mut self.call {
+            call.origin = None;
+        }
         if let Some(cause) = &mut self.source
             && let Some(inner) = cause.error().downcast_ref::<Self>()
         {
             cause.error = Contained::new(Arc::new(inner.clone().without_origin()));
         }
-        if let Some(lost) = &mut self.lost {
+        if let Some(lost) = self.call.as_mut().and_then(|call| call.lost.as_mut()) {
             *lost = Arc::new(lost.iter().cloned().map(Self::without_origin).collect());
         }
         self
@@ -972,7 +1019,7 @@ impl Error {
 
     /// The HTTP/2 stream, once assigned. HTTP/1 has no stream identifier.
     pub fn stream(&self) -> Option<StreamId> {
-        match self.evidence.as_ref()?.phase {
+        match self.call.as_ref()?.evidence.phase {
             Phase::Begun { stream, .. } => stream,
             _ => None,
         }
@@ -988,15 +1035,17 @@ impl Error {
         evidence: Evidence,
         lost: Option<Arc<Vec<Self>>>,
     ) -> Self {
-        self.origin = Some(Arc::clone(origin));
         let mut evidence = evidence;
         if matches!(evidence.phase, Phase::Unsent)
-            && let Some(Phase::Dial(connection)) = self.evidence.as_ref().map(|e| e.phase)
+            && let Some(Phase::Dial(connection)) = self.call.as_ref().map(|c| c.evidence.phase)
         {
             evidence.phase = Phase::Dial(connection);
         }
-        self.evidence = Some(Box::new(evidence));
-        self.lost = lost;
+        self.call = Some(Box::new(CallRecord {
+            origin: Some(Arc::clone(origin)),
+            evidence,
+            lost,
+        }));
         self
     }
 
@@ -1020,7 +1069,7 @@ impl Error {
     /// complete request can still have been refused: see [`Self::unprocessed`]. The
     /// [attempts that were lost](Self::lost_attempts) count too.
     pub fn dispatch(&self) -> Option<Dispatch> {
-        self.evidence.as_ref().map(|known| known.dispatch)
+        self.call.as_ref().map(|known| known.evidence.dispatch)
     }
 
     /// Whether it is certain that nobody acted on the HTTP request: it could not be
@@ -1038,9 +1087,9 @@ impl Error {
     /// about those before it. If the client [made the request again](crate::Replay), it
     /// is true only if it is certain of every attempt.
     pub fn unprocessed(&self) -> bool {
-        self.evidence
+        self.call
             .as_ref()
-            .is_some_and(|known| known.unprocessed)
+            .is_some_and(|known| known.evidence.unprocessed)
     }
 
     /// Whether an earlier request had begun on the connection when this one did. `None`
@@ -1054,7 +1103,7 @@ impl Error {
     /// [`Replay::StaleConnection`](crate::Replay::StaleConnection) does make that
     /// difference. For a new connection there is [`Self::connection_ended_without_input`].
     pub fn connection_reused(&self) -> Option<bool> {
-        self.evidence.as_ref()?.reused()
+        self.call.as_ref()?.evidence.reused()
     }
 
     /// Whether the connection of the request is known to have ended without having given HTTP
@@ -1074,9 +1123,9 @@ impl Error {
     /// errors than a socket, see [`Transport::io`](crate::Transport::io). After a redirect or a lost
     /// attempt it is about the last request.
     pub fn connection_ended_without_input(&self) -> bool {
-        self.evidence
+        self.call
             .as_ref()
-            .is_some_and(|known| known.ended_without_input)
+            .is_some_and(|known| known.evidence.ended_without_input)
     }
 
     /// The last `GOAWAY` that is known to have come on the HTTP/2 connection of the
@@ -1091,7 +1140,7 @@ impl Error {
     /// [`NO_ERROR`](h2::ErrorCode::NO_ERROR) announces an ordinary end. `None` also
     /// means that it is not known. After a redirect it is about the last request.
     pub fn peer_goaway(&self) -> Option<PeerGoAway> {
-        self.evidence.as_ref()?.goaway
+        self.call.as_ref()?.evidence.goaway
     }
 
     /// The connection that the request was given a place on, whether or not it
@@ -1100,12 +1149,14 @@ impl Error {
     /// connection of the process has its number. `None` if there was none, or if that is not
     /// known. After a redirect it is that of the last request.
     pub fn connection(&self) -> Option<ClientConnection> {
-        self.evidence.as_ref()?.connection()
+        self.call.as_ref()?.evidence.connection()
     }
 
     /// Whether an earlier hop already returned a redirect that was followed.
     pub fn redirected(&self) -> bool {
-        self.evidence.as_ref().is_some_and(|known| known.redirected)
+        self.call
+            .as_ref()
+            .is_some_and(|known| known.evidence.redirected)
     }
 
     /// The failures behind which this client made a request of the call again, for
@@ -1116,14 +1167,21 @@ impl Error {
     /// one. An attempt is here once the client has decided to make the next, also if
     /// that then got no connection.
     pub fn lost_attempts(&self) -> &[Self] {
-        self.lost.as_deref().map_or(&[], Vec::as_slice)
+        self.call
+            .as_ref()
+            .and_then(|call| call.lost.as_deref())
+            .map_or(&[], Vec::as_slice)
     }
 }
 
 #[test]
 fn debug_bounds_lost_attempts() {
     let mut error = Error::new(ErrorKind::ConnectionClosed);
-    error.lost = Some(Arc::new(vec![error.clone(); 1000]));
+    error.call = Some(Box::new(CallRecord {
+        origin: None,
+        evidence: Evidence::unsent(),
+        lost: Some(Arc::new(vec![error.clone(); 1000])),
+    }));
     assert_eq!(error.lost_attempts().len(), 1000);
     for text in [format!("{error:?}"), format!("{error:#?}")] {
         assert!(text.len() < 512 && text.contains("996"));
@@ -1133,18 +1191,19 @@ fn debug_bounds_lost_attempts() {
 impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut out = f.debug_struct("Error");
-        out.field("kind", &self.kind);
+        out.field("kind", &self.kind());
         if let Some(stage) = &self.connect_stage {
             out.field("connect_stage", stage);
         }
         if let Some(tls) = &self.tls() {
             out.field("tls", tls);
         }
-        if let Some(evidence) = &self.evidence {
+        if let Some(call) = &self.call {
+            let evidence = &call.evidence;
             out.field("evidence", evidence);
         }
-        if let Some(lost) = &self.lost {
-            let attempts = lost.iter().take(4).map(|error| &error.kind);
+        if let Some(lost) = self.call.as_ref().and_then(|call| call.lost.as_ref()) {
+            let attempts = lost.iter().take(4).map(|error| error.kind());
             out.field(
                 "lost_attempts",
                 &std::fmt::from_fn(|f| f.debug_list().entries(attempts.clone()).finish()),
@@ -1268,8 +1327,8 @@ impl fmt::Display for ErrorKind {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.kind.fmt(f)?;
-        match (self.kind, self.connect_stage) {
+        self.kind().fmt(f)?;
+        match (self.kind(), self.connect_stage) {
             (
                 ErrorKind::Connect
                 | ErrorKind::ConnectTimeout
@@ -1280,7 +1339,7 @@ impl fmt::Display for Error {
             _ => Ok(()),
         }?;
         // Where the kind says that the connection ended, which can have come of it.
-        match (self.kind, self.peer_goaway()) {
+        match (self.kind(), self.peer_goaway()) {
             (
                 ErrorKind::ConnectionClosed
                 | ErrorKind::Transport
@@ -1362,13 +1421,13 @@ where
 impl From<Error> for io::Error {
     fn from(mut error: Error) -> Self {
         use io::ErrorKind as Io;
-        error.read = false;
+        error.provenance = Provenance::Ordinary;
         let below = || {
             let source = error.source.as_ref()?.error();
             let dial = source.downcast_ref::<DialError>().and_then(DialError::io);
             Some(dial.or_else(|| source.downcast_ref())?.kind())
         };
-        let kind = error.kind.classification().terminal.unwrap_or_else(|| {
+        let kind = error.kind().classification().terminal.unwrap_or_else(|| {
             match below().unwrap_or(Io::Other) {
                 Io::TimedOut | Io::WouldBlock | Io::Interrupted => Io::ConnectionAborted,
                 kind => kind,
@@ -1384,7 +1443,7 @@ impl Error {
         let mut error = io::Error::from(self);
         let payload = error.get_mut().and_then(|e| e.downcast_mut::<Self>());
         if let Some(error) = payload {
-            error.read = true;
+            error.provenance = Provenance::ResponseRead;
         }
         error
     }
@@ -1399,7 +1458,7 @@ impl Error {
         let payload = error.get_ref().and_then(|e| e.downcast_ref::<Self>());
         match payload.filter(|error| ours(error)) {
             Some(own) => Self {
-                read: false,
+                provenance: Provenance::Ordinary,
                 ..own.clone()
             },
             None => Self::with_source(ErrorKind::Io, error),
@@ -1424,7 +1483,7 @@ impl Error {
 /// write what it read yourself.
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
-        Self::recover(e, |error| error.read)
+        Self::recover(e, |error| error.provenance == Provenance::ResponseRead)
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;

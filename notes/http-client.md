@@ -29,25 +29,11 @@ place is said in the hygiene accounts.
 
 # Time and errors of a call
 
-## CLI-016 - Which timeout owns a result is worked out in several ways
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-For result precedence, `too_late/in_time` and `within_total` in client.rs both promote late failures via `Error::behind_total` and reject late successes. They differ for an existing TotalTimeout. The latter preserves it, the former can wrap it in another TotalTimeout when the total has expired. A custom connector can return that kind through `transport::held_to`. Separately, `in_time` keeps an actual failure after only the connect limit and `held_to` lets the connector report its own last failure. Those are compatible. Preserve the final connector poll, the single clock sample in `a_result_is_judged_at_one_moment`, and the distinction between a shared dial result and a given caller's expired total in `tests/driver/deadlines.rs`.
-
-Use one call budget with a connect sub-budget and a result classifier taking the sampled instant. Carry the winning limit forward. `Cutoff::cap` already returns provenance, but picks Added on equality. HTTP gives total priority on equality, so encode that explicitly. `Spent::Deadline(end)` currently recovers ownership by comparing absolute ends. `of_own_limit`, `of_deadline`, `is_shared` and `behind_total` should be operations on a typed timeout, with connector-local, caller-connect and total distinct.
-
 ## CLI-018 - The peer and the event of a TLS failure are chosen in several places
 
 *Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
 
 `ErrorKind::of_tls`, `Error::from_tls` and `Error::diagnostic` split peer, certificate, extracted TLS detail and event. `straumr-proxy/src/http.rs::http_kind` delegates kind selection, but `http_error` independently reconstructs the proxy/origin event for an underlying I/O failure, and installs TLS detail separately. They agree on those peers today. Provide a single HTTP failure description for a peer and underlying error, which the proxy can attach to its own typed cause. Keep `DialError::diagnostic` as the existing shared dial owner. Keep truncation and total precedence over nested TLS.
-
-## CLI-020 - An error combines parts that do not belong together
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`Error` combines public kind, a possible dynamic cause, `Known::Told` or TLS, optional stage and spent limit, call evidence and a private read bool. Its fluent setters can combine unrelated kinds and metadata. `connector_failure` has to strip another call's evidence. Make connector failures carry only their own cause, stage, diagnostic detail and timeout provenance. Attach the call context once at the client boundary. Preserve the distinction tested by `error/tests.rs` between an arbitrary io::Error containing an HTTP error and one produced by reading a response. Use a private reader payload or a typed conversion marker, with the public downcast contract explicitly decided. Preserve terminal I/O kinds and sticky failures.
 
 # Settings
 
