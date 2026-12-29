@@ -185,7 +185,7 @@ fn pss_params_must_match_between_tbs_and_outer_algid() {
             .unwrap()
             .pss_params()
             .unwrap()
-            .hash,
+            .hash(),
         straumr_crypto::hash::HashId::Sha384
     );
     assert!(matches!(

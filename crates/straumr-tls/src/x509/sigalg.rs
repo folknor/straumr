@@ -381,15 +381,14 @@ mod tests {
         ] {
             assert_eq!(in_signature(&params), expected, "{params:02x?}");
             // The rule is the same, and it is told of the key that has the parameters.
-            let restricted =
-                expected
-                    .map(PssRestriction::Restricted)
-                    .map_err(|error| match error {
-                        Error::Malformed(Fault::PssParameters(PssField::Signature, rule)) => {
-                            PssField::PublicKey.breaks(rule)
-                        }
-                        error => error,
-                    });
+            let restricted = expected
+                .map(|params| PssRestriction::Restricted(params.minimum()))
+                .map_err(|error| match error {
+                    Error::Malformed(Fault::PssParameters(PssField::Signature, rule)) => {
+                        PssField::PublicKey.breaks(rule)
+                    }
+                    error => error,
+                });
             assert_eq!(in_key(&params), restricted, "{params:02x?}");
         }
     }
