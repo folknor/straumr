@@ -85,8 +85,7 @@ async fn portal_over_unix() {
         |req| async move {
             assert_eq!(headers::cookie(&req.head.view(), "sid"), Some("example"));
             assert_eq!(req.param("path").map(RawPath::as_str), Some("index.html"));
-            files::embedded(
-                &req.head.view(),
+            files::Embedded::new(
                 "text/html",
                 &[files::Asset {
                     data: b"<p>hello</p>",
@@ -94,6 +93,8 @@ async fn portal_over_unix() {
                     etag: "\"page\"",
                 }],
             )
+            .unwrap()
+            .serve(&req.head.view())
         },
     );
     app.route(

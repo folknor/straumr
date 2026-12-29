@@ -2,11 +2,49 @@ use super::*;
 
 #[cfg(feature = "files")]
 #[test]
+fn embedded_rejects_invalid_or_ambiguous_metadata() {
+    use files::{Asset, AssetError::*, Embedded};
+    use straumr_http_core::ContentCoding::{Gzip, Identity};
+    let plain = Asset {
+        data: b"plain",
+        encoding: Identity,
+        etag: "\"plain\"",
+    };
+    for mime in ["", "  ", "text/plain\r\nx: y"] {
+        assert_eq!(
+            Embedded::new(mime, &[plain]).err(),
+            Some(InvalidContentType)
+        );
+    }
+    for etag in ["bare", "W/\"weak\"", "\"bad tag\""] {
+        assert_eq!(
+            Embedded::new("text/plain", &[Asset { etag, ..plain }]).err(),
+            Some(InvalidStrongTag)
+        );
+    }
+    let duplicate = |other| Embedded::new("text/plain", &[plain, other]).err();
+    assert_eq!(
+        duplicate(Asset {
+            etag: "\"other\"",
+            ..plain
+        }),
+        Some(DuplicateCoding)
+    );
+    assert_eq!(
+        duplicate(Asset {
+            encoding: Gzip,
+            ..plain
+        }),
+        Some(DuplicateTag)
+    );
+}
+
+#[cfg(feature = "files")]
+#[test]
 fn validators_before_ranges() {
     use files::*;
     let get = |fields: &str| {
-        embedded(
-            &head(fields).view(),
+        Embedded::new(
             "text/plain",
             &[Asset {
                 data: b"abcdef",
@@ -14,6 +52,8 @@ fn validators_before_ranges() {
                 etag: "\"v1\"",
             }],
         )
+        .unwrap()
+        .serve(&head(fields).view())
         .response()
         .clone()
     };
@@ -72,7 +112,9 @@ fn a_compressed_asset_is_sent_to_a_client_without_accept_encoding() {
     };
     let get = |fields: &str, stored: &[ContentCoding]| {
         let variants: Vec<_> = stored.iter().copied().map(asset).collect();
-        embedded(&head(fields).view(), "text/plain", &variants)
+        Embedded::new("text/plain", &variants)
+            .unwrap()
+            .serve(&head(fields).view())
             .response()
             .clone()
     };
@@ -271,15 +313,18 @@ fn web_contract_file_method_precedes_negotiation() {
             Some(&b"GET, HEAD"[..])
         );
     };
-    check(files::embedded(
-        &h,
-        "text/plain",
-        &[files::Asset {
-            data: b"file",
-            encoding: straumr_http_core::ContentCoding::Identity,
-            etag: "\"file\"",
-        }],
-    ));
+    check(
+        files::Embedded::new(
+            "text/plain",
+            &[files::Asset {
+                data: b"file",
+                encoding: straumr_http_core::ContentCoding::Identity,
+                etag: "\"file\"",
+            }],
+        )
+        .unwrap()
+        .serve(&h),
+    );
     #[cfg(any(unix, windows))]
     {
         let root = straumr_test_support::Scratch::new("file-method");

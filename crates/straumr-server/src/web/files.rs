@@ -30,6 +30,7 @@ fn method_refusal(h: &RequestHead<'_>) -> Option<Reply> {
 struct Meta<'a> {
     len: u64,
     tag: &'a str,
+    parsed: EntityTag<'a>,
     modified: Option<SystemTime>,
     encoding: ContentCoding,
     mime: &'a str,
@@ -55,8 +56,7 @@ impl Meta<'_> {
             }
             r
         };
-        let tag = EntityTag::parse(self.tag.as_bytes());
-        let (mut r, span) = match conditional::plan(h, tag, m, Some(self.len), now) {
+        let (mut r, span) = match conditional::plan(h, Some(self.parsed), m, Some(self.len), now) {
             Plan::NotModified => return (response(crate::FinalStatus::NOT_MODIFIED), None),
             Plan::PreconditionFailed => {
                 return (response(crate::FinalStatus::PRECONDITION_FAILED), None);
@@ -100,40 +100,98 @@ impl Meta<'_> {
 }
 /// Supply a distinct, quoted strong entity tag for each immutable variant.
 /// Supported codings include identity, gzip, br and zstd.
+#[derive(Clone, Copy)]
 pub struct Asset {
     pub data: &'static [u8],
     pub encoding: ContentCoding,
     pub etag: &'static str,
 }
-/// Serves the variant that the client likes best, by [`ranked`]. If it accepts none
-/// of them, that is a 406. A client that sends no `Accept-Encoding` gets the identity variant,
-/// or if there is none a compressed one, with gzip before br and zstd.
-pub fn embedded(h: &RequestHead<'_>, mime: &str, variants: &[Asset]) -> Reply {
-    if let Some(reply) = method_refusal(h) {
-        return reply;
+/// Invalid metadata for an embedded resource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssetError {
+    InvalidContentType,
+    InvalidStrongTag,
+    DuplicateCoding,
+    DuplicateTag,
+}
+impl std::fmt::Display for AssetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidContentType => "invalid embedded Content-Type field",
+            Self::InvalidStrongTag => "expected a quoted strong entity tag",
+            Self::DuplicateCoding => "duplicate embedded content coding",
+            Self::DuplicateTag => "embedded variants share an entity tag",
+        })
     }
-    let Some(asset) = ranked(h).find_map(|coding| variants.iter().find(|a| a.encoding == coding))
-    else {
-        return unavailable();
-    };
-    let meta = Meta {
-        len: asset.data.len() as u64,
-        tag: asset.etag,
-        modified: None,
-        encoding: asset.encoding,
-        mime,
-    };
-    // An asset has no modification time, so no date is compared with one.
-    let (r, span) = meta.plan(h, Some(UNIX_EPOCH));
-    match span {
-        None => r.into(),
-        Some(ByteRange { start: s, count: n }) => {
-            #[expect(
-                clippy::expect_used,
-                reason = "the range was cut to the length of the asset, which is a `usize`"
-            )]
-            let [start, end] = [s, s + n].map(|at| usize::try_from(at).expect("within the asset"));
-            r.body(&asset.data[start..end]).into()
+}
+impl std::error::Error for AssetError {}
+
+/// Immutable representations of one resource. The publisher must change
+/// a tag whenever the bytes it identifies change.
+pub struct Embedded<'a> {
+    mime: &'a str,
+    variants: Vec<(Asset, EntityTag<'static>)>,
+}
+impl<'a> Embedded<'a> {
+    /// Check the field value, codings and validators once before serving.
+    pub fn new(mime: &'a str, assets: &[Asset]) -> Result<Self, AssetError> {
+        if mime.trim().is_empty() || !straumr_http_core::grammar::is_field_value(mime.as_bytes()) {
+            return Err(AssetError::InvalidContentType);
+        }
+        let mut set = Self {
+            mime,
+            variants: Vec::new(),
+        };
+        for &asset in assets {
+            let tag = EntityTag::parse(asset.etag.as_bytes())
+                .filter(|_| !asset.etag.starts_with("W/"))
+                .ok_or(AssetError::InvalidStrongTag)?;
+            for (other, parsed) in &set.variants {
+                if other.encoding == asset.encoding {
+                    return Err(AssetError::DuplicateCoding);
+                }
+                if *parsed == tag {
+                    return Err(AssetError::DuplicateTag);
+                }
+            }
+            set.variants.push((asset, tag));
+        }
+        Ok(set)
+    }
+
+    /// Serves the variant that the client likes best, by [`ranked`]. If it accepts none
+    /// of them, that is a 406. A client that sends no `Accept-Encoding` gets the identity variant,
+    /// or if there is none a compressed one, with gzip before br and zstd.
+    pub fn serve(&self, h: &RequestHead<'_>) -> Reply {
+        if let Some(reply) = method_refusal(h) {
+            return reply;
+        }
+        let Some((asset, parsed)) =
+            ranked(h).find_map(|coding| self.variants.iter().find(|(a, _)| a.encoding == coding))
+        else {
+            return unavailable();
+        };
+        let meta = Meta {
+            len: asset.data.len() as u64,
+            tag: asset.etag,
+            parsed: *parsed,
+            modified: None,
+            encoding: asset.encoding,
+            mime: self.mime,
+        };
+        // An asset has no modification time, so no date is compared with one.
+        let (r, span) = meta.plan(h, Some(UNIX_EPOCH));
+        match span {
+            None => r.into(),
+            Some(ByteRange { start: s, count: n }) => {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "the range was cut to the length of the asset, which is a `usize`"
+                )]
+                let [start, end] =
+                    [s, s + n].map(|at| usize::try_from(at).expect("within the asset"));
+                r.body(&asset.data[start..end]).into()
+            }
         }
     }
 }
@@ -516,6 +574,7 @@ mod disk {
             let (r, span) = Meta {
                 len: meta.len(),
                 tag: &tag,
+                parsed: EntityTag::parse(tag.as_bytes()).ok_or(io::ErrorKind::InvalidData)?,
                 modified,
                 encoding,
                 mime,

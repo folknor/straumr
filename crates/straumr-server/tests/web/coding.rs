@@ -570,7 +570,7 @@ fn a_trickle_that_never_pauses_comes_out() {
 #[cfg(all(feature = "files", feature = "compression"))]
 #[test]
 fn coding_aliases_exclusions_and_ties_agree() {
-    use files::{Asset, embedded};
+    use files::{Asset, Embedded};
     use straumr_http_core::ContentCoding::*;
     let mut variants = [
         Asset {
@@ -614,7 +614,11 @@ fn coding_aliases_exclusions_and_ties_agree() {
             .compress(&h.view()),
         );
         for _ in 0..2 {
-            check(embedded(&h.view(), "text/plain", &variants));
+            check(
+                Embedded::new("text/plain", &variants)
+                    .unwrap()
+                    .serve(&h.view()),
+            );
             variants.reverse();
         }
     }

@@ -169,7 +169,7 @@ fn main() -> io::Result<()> {
   keeps an encoder until it ends: 250 KiB for gzip, and more than a MiB for zstd. For
   another encoder there are
   `Reply::filter_body` and `web::coding::ranked`. A client that sends no
-  `accept-encoding` gets the plain form, and only what `files::embedded` has in no
+  `accept-encoding` gets the plain form, and only what `files::Embedded` has in no
   plain form is sent to it compressed.
 
 ### Routes of a module, and layers for some of them

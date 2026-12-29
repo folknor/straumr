@@ -580,18 +580,6 @@ Separate singleton field access from cookie and authorization helpers in `header
 
 `compress/deflate.rs` builds DIST_CODE with one mapping for distances below the split and a shifted mapping above it. `dist_code` repeats that mapping with an additional mask. They agree for valid distances. Use one const slot function for construction and lookup and verify the entire legal distance domain against the base/extra rows at compile time. Pair each base with its extra width. Construct `Seq` from a checked match so its distance and cached code cannot disagree and its biased length is encoded once. Keep the packed representation in the hot loop. `Deflater::RETAINED` also repeats allocation sizes from `new`. Derive the fixed buffer charges from their types and the sequence charge from actual capacity in the pool.
 
-## SRV-073 - The tag of an embedded file is checked by nobody
-
-*Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-**Embedded configuration is trusted at use.** `files.rs::Asset` asks for distinct quoted strong tags in prose. `embedded` takes the first matching coding and `Meta::plan` writes the supplied tag while separately parsing it into an Option. A field-safe but malformed tag can therefore be sent while comparisons see no tag. Weak and repeated tags and repeated codings are representable. Build a validated asset set once, including MIME field validation, unique codings and strong, distinct tags. Require that set for serving. Constructor tests should refuse each conflict before dispatch. Whether bytes actually correspond to the declared coding needs publication tests.
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`files::Asset` asks for a distinct quoted strong tag per variant in a comment. It accepts any static string. `Meta::plan` emits the string and separately parses it to an option for comparison. Thus a field-safe unquoted string can be emitted as an ETag while conditions see no parsed tag. Weak tags also fit the strong-only API. `embedded` takes the first variant of a given coding, so duplicate codings are order-dependent. Reversing the distinct variants in `tests/web/coding.rs` does not exercise this.
-
-Build a checked asset set keyed by coding. Require a parsed strong tag for each, reject duplicate codings and reused strong tags across different representations at construction. Retain the original wire bytes for emission. Let disk publications produce weak tags through their own constructor. A type can ensure syntax, strength and uniqueness within the set. The publisher still owns the relationship of a tag to bytes over time.
-
 ## SRV-074 - The root of a directory is opened by other rules than what is in it
 
 *Hygiene hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
