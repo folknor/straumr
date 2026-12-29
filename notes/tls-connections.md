@@ -49,20 +49,6 @@ Generate the known identity and exhaustive placement match from one registry. Gi
 
 A key share is repeatedly a pair of a wire group and bytes. `codec/offer.rs::KeyExchange` exposes two vectors after checking their relationship. `crypto/kex/tls13.rs` stores group tags beside `Reserved` and `Sent` values that already imply a group, and returns a pair of vectors from the server. Keep unknown wire groups through ordering checks, then select a supported group with its associated share or a typed request for a missing share. Derive the local tag from the key. Use separate client and server share types and an opaque shared input consumable by the schedule. `ClientExchange::retry(&mut self, Option<Group>)` currently relies on the caller's round to forbid a second retry. Make the first exchange consumable into a retry exchange.
 
-## HND-045 - What a group means is spread over many mappings
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-`groups.rs` has `ALL`, `from_wire`, `to_wire`, a separate reverse search in `from_codepoint`, names and several classification matches. Wire constants live in `codec/primitives.rs`. `crypto/kex/ecdhe.rs::Curve::of` recognizes the three classical exchanges. `crypto/kex/tls13.rs::Reserved::new` and `answer` each recognize the two hybrid codes and choose their classical component. `NamedGroup::signing_curve` supplies the planner's curve mapping and `conn/peer.rs::admits_signing_curve` supplies the reverse for the engines.
-
-They agree on the five local groups. The peer relation includes P-521, which has a wire name but no local exchange. Retain that asymmetry. A hybrid containing P-384 is also distinct from a listed plain P-384 signing curve. Use one registry row per known group with a wire code, name, optional local exchange description, allowed versions and optional certificate curve. Generate both conversions and the complete local list, with compile-time uniqueness as in 80782dea. Match exhaustively on the exchange description in both KEX roles. Keep role preference and default sharing as policy. `groups.rs::codepoints_and_names_round_trip` cannot catch a new variant omitted from the very list it iterates.
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`groups.rs::NamedGroup::{ALL,from_wire,to_wire,in_tls12,is_hybrid,signing_curve}`, `crypto/kex/ecdhe.rs::Curve::of`, `crypto/kex/tls13.rs::{Reserved::new,answer}`, and `conn/peer.rs::admits_signing_curve` encode overlapping mappings. TLS 1.2 adoption filters by `in_tls12`, then `Ephemerals::try_generate` filters by `Curve::of`. Server key exchange uses the latter and can report `UnsupportedGroup`. They agree for the implemented groups. P-521 is a real distinction here. A peer can name it for certificate signing even though no local P-521 exchange is offered. Keep a wire-to-signing-curve relation wider than the supported exchange set.
-
-Hybrid component order is separately expressed by `Reserved::share`, `ClientExchange::agree`, `answer` and the two combination helpers. The X25519 hybrid puts the KEM first and the P-384 hybrid puts the curve first throughout. Use one closed exchange description per supported group with a typed layout for each direction and the combined input. Generate both wire mappings and require exhaustive client and server operations over the supported kind as in 80782dea. Leave preference, private profile and default first shares as policy. Keep the independent share layout checks in `conn/tests/key_shares.rs` and the OpenSSL scenarios outside the registry.
-
 # Handshake messages and keys
 
 ## HND-053 - A TLS 1.2 suite and a TLS 1.3 suite have one type

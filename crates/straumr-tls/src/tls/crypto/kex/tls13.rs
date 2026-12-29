@@ -46,6 +46,35 @@ fn exchange(group: Group) -> Result<Exchange, Error> {
         .ok_or(Error::Internal(crate::tls::InternalFault::UnsupportedGroup))
 }
 
+/// Both shares and the input to HKDF use the same component order.
+#[derive(Clone, Copy)]
+enum Layout {
+    X768,
+    P1024,
+}
+impl Layout {
+    fn ordered<'a>(self, dh: &'a [u8], kem: &'a [u8]) -> [&'a [u8]; 2] {
+        match self {
+            Self::X768 => [kem, dh],
+            Self::P1024 => [dh, kem],
+        }
+    }
+    fn split<const D: usize, const K: usize>(
+        self,
+        peer: &[u8],
+        message: HandshakeMessage,
+    ) -> Result<([u8; D], [u8; K]), Error> {
+        match self {
+            Self::X768 => split::<K, D>(peer, message).map(|(k, d)| (d, k)),
+            Self::P1024 => split(peer, message),
+        }
+    }
+    fn combine(self, dh: &[u8], kem: &[u8]) -> EcdheSecret {
+        let [first, second] = self.ordered(dh, kem);
+        joined(first, second)
+    }
+}
+
 impl Reserved {
     fn new(group: Group, rng: &mut (impl RngCore + CryptoRng)) -> Result<Self, Error> {
         Ok(match exchange(group)? {
@@ -66,12 +95,12 @@ impl Reserved {
             Self::Ecdhe(key) => (key.share(), Sent::Ecdhe(key)),
             Self::X25519MlKem768(key, seed) => {
                 let (dk, ek) = MlKem768DecapsKey::from_seeds(*seed);
-                let share = [&ek.to_bytes()[..], &key.share()].concat();
+                let share = Layout::X768.ordered(&key.share(), &ek.to_bytes()).concat();
                 (share, Sent::X25519MlKem768(key, Box::new(dk)))
             }
             Self::P384MlKem1024(key, seed) => {
                 let (dk, ek) = MlKem1024DecapsKey::from_seeds(*seed);
-                let share = [&key.share()[..], &ek.to_bytes()].concat();
+                let share = Layout::P1024.ordered(&key.share(), &ek.to_bytes()).concat();
                 (share, Sent::P384MlKem1024(key, Box::new(dk)))
             }
         }
@@ -167,13 +196,15 @@ impl ClientExchange {
         match key {
             Sent::Ecdhe(key) => key.agree(peer, FROM),
             Sent::X25519MlKem768(key, dk) => {
-                let (ct, x) = split::<{ MlKem768Ciphertext::BYTES }, 32>(peer, FROM)?;
+                let (x, ct) =
+                    Layout::X768.split::<32, { MlKem768Ciphertext::BYTES }>(peer, FROM)?;
                 let dh = key.agree_x25519(&x, FROM)?;
                 let kem = dk.decapsulate(&MlKem768Ciphertext::from_bytes(ct));
                 Ok(x_combined(&dh, &kem))
             }
             Sent::P384MlKem1024(key, dk) => {
-                let (p, ct) = split::<P384_POINT, { MlKem1024Ciphertext::BYTES }>(peer, FROM)?;
+                let (p, ct) = Layout::P1024
+                    .split::<P384_POINT, { MlKem1024Ciphertext::BYTES }>(peer, FROM)?;
                 let dh = key.agree_p384(&p, FROM)?;
                 // Fixed-length decapsulation is infallible, including implicit rejection.
                 let kem = dk.decapsulate(&MlKem1024Ciphertext::from_bytes(ct));
@@ -207,22 +238,23 @@ fn answer(
             Ok((key.share(), dh))
         }
         Exchange::Kem768ThenX => {
-            let (ek, x) = split::<{ MlKem768EncapsKey::BYTES }, 32>(peer, FROM)?;
+            let (x, ek) = Layout::X768.split::<32, { MlKem768EncapsKey::BYTES }>(peer, FROM)?;
             let ek = MlKem768EncapsKey::from_bytes_validated(ek).map_err(|_| bad_key())?;
             let key = EcdheKey::generate(Curve::X25519, rng)?;
             let dh = key.agree_x25519(&x, FROM)?;
             let (ct, kem) = ek.try_encapsulate(rng).map_err(Error::Entropy)?;
-            let share = [&ct.to_bytes()[..], &key.share()].concat();
+            let share = Layout::X768.ordered(&key.share(), &ct.to_bytes()).concat();
             Ok((share, x_combined(&dh, &kem)))
         }
         Exchange::P384ThenKem1024 => {
-            let (p, ek) = split::<P384_POINT, { MlKem1024EncapsKey::BYTES }>(peer, FROM)?;
+            let (p, ek) =
+                Layout::P1024.split::<P384_POINT, { MlKem1024EncapsKey::BYTES }>(peer, FROM)?;
             // RFC 10024 §4.2 requires the FIPS 203 §7.2 encapsulation key check.
             let ek = MlKem1024EncapsKey::from_bytes_validated(ek).map_err(|_| bad_key())?;
             let key = EcdheKey::generate(P384, rng)?;
             let dh = key.agree_p384(&p, FROM)?;
             let (ct, kem) = ek.try_encapsulate(rng).map_err(Error::Entropy)?;
-            let share = [&key.share()[..], &ct.to_bytes()].concat();
+            let share = Layout::P1024.ordered(&key.share(), &ct.to_bytes()).concat();
             Ok((share, p_combined(&dh, &kem)))
         }
     }
@@ -245,14 +277,14 @@ fn x_combined(
     dh: &SharedSecret<straumr_crypto::ec::X25519PublicKey, 32>,
     kem: &SharedSecret<MlKem768EncapsKey, 32>,
 ) -> EcdheSecret {
-    joined(&kem[..], dh)
+    Layout::X768.combine(dh, &kem[..])
 }
 
 fn p_combined(
     dh: &super::ecdhe::P384Secret,
     kem: &SharedSecret<MlKem1024EncapsKey, 32>,
 ) -> EcdheSecret {
-    joined(dh.as_bytes(), &kem[..])
+    Layout::P1024.combine(dh.as_bytes(), &kem[..])
 }
 
 fn joined(first: &[u8], second: &[u8]) -> EcdheSecret {

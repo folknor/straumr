@@ -187,13 +187,9 @@ pub(super) fn admits_signing_curve(
     groups: &[NamedGroup],
     curve: straumr_crypto::ec::CurveId,
 ) -> bool {
-    use straumr_crypto::ec::CurveId;
-    let named = match curve {
-        CurveId::P256 => NamedGroup::SECP256R1,
-        CurveId::P384 => NamedGroup::SECP384R1,
-        CurveId::P521 => NamedGroup::SECP521R1,
-    };
-    groups.contains(&named)
+    groups
+        .iter()
+        .any(|&group| crate::tls::groups::signing_curve(group) == Some(curve))
 }
 
 /// Who a client is, as far as the policy of the server wants to know. An anonymous one is only

@@ -6,6 +6,31 @@
 use super::codec::NamedGroup as Wire;
 use alloc::vec::Vec;
 
+use crate::tls::crypto::kex::ecdhe::Curve;
+use straumr_crypto::ec::CurveId;
+
+/// Local exchange, including the component order of RFC 10024.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Exchange {
+    Classical(Curve),
+    Kem768ThenX,
+    P384ThenKem1024,
+}
+
+// Local rows are in preference order. P-521 is peer certificate vocabulary only.
+macro_rules! group_rows {
+ ($apply:ident)=>{$apply!{
+ X25519MlKem768 X25519MLKEM768 0x11ec "X25519MLKEM768" (Exchange::Kem768ThenX) (None),
+ Secp384r1MlKem1024 SECP384R1MLKEM1024 0x11ed "SecP384r1MLKEM1024" (Exchange::P384ThenKem1024) (None),
+ Secp384r1 SECP384R1 0x0018 "secp384r1" (Exchange::Classical(Curve::Nist(CurveId::P384))) (Some(CurveId::P384)),
+ X25519 X25519 0x001d "x25519" (Exchange::Classical(Curve::X25519)) (None),
+ Secp256r1 SECP256R1 0x0017 "secp256r1" (Exchange::Classical(Curve::Nist(CurveId::P256))) (Some(CurveId::P256));
+ SECP521R1 0x0019 P521
+ }};
+}
+pub(crate) use group_rows;
+macro_rules! groups{
+ ($($id:ident $wire:ident $code:literal $name:literal ($exchange:expr) ($sign:expr)),+; $peer:ident $number:literal $curve:ident)=>{
 /// A key-exchange group of TLS 1.3 or, but for the hybrids, of TLS 1.2.
 ///
 /// `#[non_exhaustive]`: new groups (further PQ hybrids above all) keep
@@ -14,18 +39,25 @@ use alloc::vec::Vec;
 /// [`NamedGroup::codepoint`].
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
-pub enum NamedGroup {
-    /// secp256r1 (NIST P-256).
-    Secp256r1,
-    /// secp384r1 (NIST P-384).
-    Secp384r1,
-    /// X25519 (RFC 7748).
-    X25519,
-    /// X25519MLKEM768 PQ-hybrid (RFC 10024).
-    X25519MlKem768,
-    /// SecP384r1MLKEM1024 (RFC 10024), in the private profile only.
-    Secp384r1MlKem1024,
+pub enum NamedGroup {$(#[doc=$name] $id,)+}
+impl NamedGroup {
+ /// All the implemented exchanges in preference order. Role defaults are separate.
+ pub const ALL:[Self;[$(Self::$id),+].len()]=[$(Self::$id),+];
+ /// The IANA group name.
+ pub const fn name(self)->&'static str{match self{$(Self::$id=>$name,)+}}
+ pub(crate) const fn exchange(self)->Exchange{match self{$(Self::$id=>$exchange,)+}}
+ pub(crate) const fn signing_curve(self)->Option<CurveId>{match self{$(Self::$id=>$sign,)+}}
+ pub(crate) const fn to_wire(self)->Wire{match self{$(Self::$id=>Wire::$wire,)+}}
+ pub(crate) const fn from_wire(group:Wire)->Option<Self>{Self::from_codepoint(group.codepoint())}
+ /// The locally implemented group with this code point.
+ #[deny(unreachable_patterns)]
+ pub const fn from_codepoint(code:u16)->Option<Self>{match code{$($code=>Some(Self::$id),)+ $number=>None,_=>None}}
 }
+pub(crate) fn signing_curve(group:Wire)->Option<CurveId>{
+ if group==Wire::$peer{Some(CurveId::$curve)}else{NamedGroup::from_wire(group).and_then(NamedGroup::signing_curve)}
+}
+};}
+group_rows!(groups);
 
 /// Each private policy starts with exactly one hybrid. Narrowing a policy
 /// cannot switch to the other one or permit a fallback.
@@ -53,18 +85,6 @@ impl PrivateExchange {
 }
 
 impl NamedGroup {
-    /// Every group this crate implements, the ones we would rather use first.
-    /// Neither role uses all of them because they are listed here: the profiles of
-    /// [`ClientPolicy`](super::ClientPolicy) and [`ServerPolicy`](super::ServerPolicy) say
-    /// which they have.
-    pub const ALL: [Self; 5] = [
-        Self::X25519MlKem768,
-        Self::Secp384r1MlKem1024,
-        Self::Secp384r1,
-        Self::X25519,
-        Self::Secp256r1,
-    ];
-
     /// What a client offers by default, best first.
     ///
     /// P-256 is here for TLS 1.2, where this list also limits the curves of
@@ -88,10 +108,7 @@ impl NamedGroup {
 
     /// Whether the secret rests on ML-KEM as well as on a curve.
     pub(crate) const fn is_hybrid(self) -> bool {
-        match self {
-            Self::X25519MlKem768 | Self::Secp384r1MlKem1024 => true,
-            Self::Secp384r1 | Self::X25519 | Self::Secp256r1 => false,
-        }
+        !matches!(self.exchange(), Exchange::Classical(_))
     }
 
     /// Whether the secret rests on a 256-bit curve and nothing else.
@@ -113,31 +130,7 @@ impl NamedGroup {
 
     /// Whether TLS 1.2 has the group.
     pub(crate) const fn in_tls12(self) -> bool {
-        match self {
-            Self::X25519MlKem768 | Self::Secp384r1MlKem1024 => false,
-            Self::Secp384r1 | Self::X25519 | Self::Secp256r1 => true,
-        }
-    }
-
-    /// The curve that a certificate can have if this group is in the list of a
-    /// TLS 1.2 client (RFC 8422 section 5.3).
-    pub(crate) const fn signing_curve(self) -> Option<straumr_crypto::ec::CurveId> {
-        match self {
-            Self::Secp256r1 => Some(straumr_crypto::ec::CurveId::P256),
-            Self::Secp384r1 => Some(straumr_crypto::ec::CurveId::P384),
-            Self::X25519 | Self::X25519MlKem768 | Self::Secp384r1MlKem1024 => None,
-        }
-    }
-
-    /// The IANA group name.
-    pub fn name(self) -> &'static str {
-        match self {
-            NamedGroup::Secp256r1 => "secp256r1",
-            NamedGroup::Secp384r1 => "secp384r1",
-            NamedGroup::X25519 => "x25519",
-            NamedGroup::X25519MlKem768 => "X25519MLKEM768",
-            NamedGroup::Secp384r1MlKem1024 => "SecP384r1MLKEM1024",
-        }
+        matches!(self.exchange(), Exchange::Classical(_))
     }
 
     /// The group with the given IANA registry name, compared without
@@ -153,38 +146,6 @@ impl NamedGroup {
     /// `0x11ec` for X25519MLKEM768, ...).
     pub fn codepoint(self) -> u16 {
         self.to_wire().codepoint()
-    }
-
-    /// The group with the given IANA codepoint, when it is one the engines
-    /// implement.
-    pub fn from_codepoint(codepoint: u16) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|group| group.codepoint() == codepoint)
-    }
-
-    /// The group behind an internal wire codepoint, when it is one the
-    /// engines implement.
-    pub(crate) const fn from_wire(g: Wire) -> Option<Self> {
-        match g {
-            Wire::SECP256R1 => Some(NamedGroup::Secp256r1),
-            Wire::SECP384R1 => Some(NamedGroup::Secp384r1),
-            Wire::X25519 => Some(NamedGroup::X25519),
-            Wire::X25519MLKEM768 => Some(NamedGroup::X25519MlKem768),
-            Wire::SECP384R1MLKEM1024 => Some(NamedGroup::Secp384r1MlKem1024),
-            _ => None,
-        }
-    }
-
-    /// Convert to the internal wire codepoint.
-    pub(crate) const fn to_wire(self) -> Wire {
-        match self {
-            NamedGroup::Secp256r1 => Wire::SECP256R1,
-            NamedGroup::Secp384r1 => Wire::SECP384R1,
-            NamedGroup::X25519 => Wire::X25519,
-            NamedGroup::X25519MlKem768 => Wire::X25519MLKEM768,
-            NamedGroup::Secp384r1MlKem1024 => Wire::SECP384R1MLKEM1024,
-        }
     }
 }
 

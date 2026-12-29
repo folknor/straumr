@@ -90,23 +90,11 @@ pub(crate) fn legacy_suite_name(codepoint: u16) -> &'static str {
     }
 }
 
-u16_id!(
-    /// A named (EC)DHE group.
-    NamedGroup {
-        /// secp256r1 (NIST P-256).
-        SECP256R1 = 0x0017,
-        /// secp384r1 (NIST P-384).
-        SECP384R1 = 0x0018,
-        /// P-521 certificate curve. This does not enable P-521 key exchange.
-        SECP521R1 = 0x0019,
-        /// x25519.
-        X25519 = 0x001d,
-        /// X25519MLKEM768 (RFC 10024 §7.1).
-        X25519MLKEM768 = 0x11ec,
-        /// SecP384r1MLKEM1024 (RFC 10024 §7.3).
-        SECP384R1MLKEM1024 = 0x11ed,
-    }
-);
+macro_rules! wire_groups{
+ ($($id:ident $wire:ident $code:literal $name:literal $exchange:tt $sign:tt),+; $peer:ident $number:literal $curve:ident)=>{
+ u16_id!(NamedGroup{$($wire=$code,)+ $peer=$number});
+ };}
+crate::tls::groups::group_rows!(wire_groups);
 
 /// A TLS signature scheme code point (RFC 8446 §4.2.3).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
