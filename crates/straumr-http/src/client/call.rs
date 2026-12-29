@@ -68,21 +68,21 @@ impl Client {
             Route::Configured(addr) => (
                 addr,
                 Arc::clone(&cfg.connector),
-                cfg.connector.route(host, &deadline),
+                cfg.connector.router(host.routing_origin()),
             ),
             Route::Localhost => (None, Arc::new(Tcp), None),
             Route::Loopback(addr) => (Some(addr.socket()), Arc::new(Tcp), None),
         };
-        let mut partition = RoutePartition::Shared;
+        let mut way = Way::Recorded(RoutePartition::Shared);
         // The first checkout tells the pool what the connector said.
-        let mut asked = None;
         if let Some(routing) = routing {
             call.stage = Some(ConnectStage::Pool);
-            let path = host.url().path().into();
+            let view = host.route_path();
+            let path = view.url().path().into();
             let recalled = self
                 .pool
                 .recall(&origin, preferred, path, home, after, &deadline);
-            asked = match in_time(total, &deadline, recalled)? {
+            let asked = match in_time(total, &deadline, recalled)? {
                 Recalled::Reused(place) => {
                     call.stage = None;
                     return Ok(Acquisition {
@@ -91,14 +91,16 @@ impl Client {
                         connect_end: end,
                     });
                 }
-                Recalled::Ask(asked) => Some(asked),
+                Recalled::Ask(asked) => asked,
             };
             call.stage = Some(ConnectStage::Connector);
-            let routed = home.run(held_to(&deadline, routing)).await;
+            let routed = home
+                .run(held_to(&deadline, routing.route(&view, &deadline)))
+                .await;
             // An answer that came in time goes to the pool, which judges the time after it.
             let routed = routed.or_else(|error| in_time(total, &deadline, Err(error)))?;
             connector = routed.connector;
-            partition = RoutePartition::Chosen(routed.route);
+            way = Way::Answer(asked, routed.route);
         }
         // Once more if the dial was ended for this caller while nobody polled it.
         let (stream, ticket) = loop {
@@ -107,10 +109,7 @@ impl Client {
             let checkout = self.pool.checkout(
                 &origin,
                 preferred,
-                Way {
-                    partition: partition.clone(),
-                    asked: asked.take(),
-                },
+                way.take_answer(),
                 home,
                 after,
                 &deadline,

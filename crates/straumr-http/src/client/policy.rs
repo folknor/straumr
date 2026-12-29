@@ -170,12 +170,12 @@ impl RequestPolicy {
         cfg: &Config,
         left_origin: bool,
     ) -> std::result::Result<Admitted, AdmissionFailure> {
-        request.url.set_fragment(None);
+        let sanitized = OriginHost::sanitize(&mut request.url);
         let scheme = http_scheme(&request.url);
         if !well_formed(&request.url, scheme) {
             return Err(AdmissionFailure::Request(InvalidRequest::Target));
         }
-        if !request.url.username().is_empty() || request.url.password().is_some() {
+        if sanitized.is_err() {
             return Err(AdmissionFailure::Request(InvalidRequest::UrlCredentials));
         }
         if request.method == Method::CONNECT {
@@ -197,7 +197,7 @@ impl RequestPolicy {
             return Err(AdmissionFailure::Request(InvalidRequest::Scheme));
         }
         let host = OriginHost::from_url(request.url.clone())
-            .ok_or_else(|| AdmissionFailure::Request(InvalidRequest::Host))?;
+            .map_err(|_| AdmissionFailure::Request(InvalidRequest::Host))?;
         let route = Self::route(&host, cfg)?;
         if let Some(upload) = request.upload.take() {
             upload

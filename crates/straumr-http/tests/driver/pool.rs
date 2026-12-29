@@ -272,9 +272,9 @@ struct ByPath {
     ways: [RouteId; 2],
     lookups: Arc<AtomicUsize>,
 }
-impl Connector for ByPath {
-    fn route<'a>(&'a self, origin: &'a OriginHost, _: &'a Cutoff) -> Option<Routing<'a>> {
-        Some(Box::pin(async move {
+impl Router for ByPath {
+    fn route<'a>(&'a self, origin: &'a RoutePath, _: &'a Cutoff) -> Routing<'a> {
+        Box::pin(async move {
             self.lookups.fetch_add(1, Ordering::SeqCst);
             let first = origin.url().path_segments().unwrap().next();
             let way = match first {
@@ -283,11 +283,13 @@ impl Connector for ByPath {
                 Some("stuck") => std::future::pending().await,
                 _ => return Err(Error::new(ErrorKind::Proxy)),
             };
-            Ok(Routed {
-                route: self.ways[way].clone(),
-                connector: Arc::new(Tcp),
-            })
-        }))
+            Ok(Routed::new(self.ways[way].clone(), Arc::new(Tcp)))
+        })
+    }
+}
+impl Connector for ByPath {
+    fn router(&self, _: RouteOrigin<'_>) -> Option<&dyn Router> {
+        Some(self)
     }
     fn connect(&self, _: Target) -> Connect<'_> {
         unreachable!("the way is known")

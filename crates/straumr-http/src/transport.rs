@@ -119,17 +119,41 @@ struct Endpoint {
     authority: straumr_http_core::grammar::OwnedAuthority,
 }
 
+/// The part of an origin that failed admission. No URL text is retained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvalidOrigin {
+    Scheme,
+    Credentials,
+    Authority,
+    Target,
+    Url(url::ParseError),
+    Identity,
+}
+impl std::fmt::Display for InvalidOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invalid HTTP origin ({self:?})")
+    }
+}
+impl std::error::Error for InvalidOrigin {}
+
 impl OriginHost {
     /// Build the connector's URL from an HTTP scheme, a host with optional
-    /// port and a path with optional query. Returns `None` for invalid parts
+    /// port and a path with optional query. Returns an error for invalid parts
     /// or if URL normalization changes the host's identity. The connector
     /// sees a normalized path, so keep the original target for the wire.
-    pub fn from_parts(scheme: Scheme, authority: &str, target: &str) -> Option<Self> {
-        let endpoint = straumr_http_core::Authority::parse(authority)?.endpoint();
+    pub fn from_parts(
+        scheme: Scheme,
+        authority: &str,
+        target: &str,
+    ) -> std::result::Result<Self, InvalidOrigin> {
+        let endpoint = straumr_http_core::Authority::parse(authority)
+            .ok_or(InvalidOrigin::Authority)?
+            .endpoint();
         if endpoint.empty_port() {
-            return None;
+            return Err(InvalidOrigin::Authority);
         }
-        let target = straumr_http_core::grammar::PathAndQuery::parse(target)?;
+        let target =
+            straumr_http_core::grammar::PathAndQuery::parse(target).ok_or(InvalidOrigin::Target)?;
         // A leading // in the path must never replace the authority.
         // budget: caller: the supplied authority and request target
         let url = Url::parse(&format!(
@@ -137,32 +161,51 @@ impl OriginHost {
             scheme.as_str(),
             target.as_str()
         ))
-        .ok()?;
+        .map_err(InvalidOrigin::Url)?;
         let origin = Self::from_url(url)?;
         (endpoint
             .host
             .eq_ignore_ascii_case(&origin.authority().endpoint().host)
             && origin.port() == endpoint.port().unwrap_or(scheme.transport().default_port()))
         .then_some(origin)
+        .ok_or(InvalidOrigin::Identity)
     }
 
     /// Bind the authority to this immutable URL before routing. All sessions
     /// and connector attempts for this hop share the same parsed endpoint.
-    /// Returns `None` for schemes other than HTTP and HTTPS or invalid hosts.
-    pub fn from_url(url: Url) -> Option<Self> {
-        let scheme = http_scheme(&url)?;
+    /// Returns an error for schemes other than HTTP and HTTPS or invalid hosts.
+    pub fn from_url(mut url: Url) -> std::result::Result<Self, InvalidOrigin> {
+        Self::sanitize(&mut url)?;
+        let scheme = http_scheme(&url).ok_or(InvalidOrigin::Scheme)?;
         let port = url.port().unwrap_or(scheme.transport().default_port());
         let text = &url[url::Position::BeforeHost..url::Position::AfterPort];
-        let authority = straumr_http_core::grammar::OwnedAuthority::parse(text.to_owned())?;
+        let authority = straumr_http_core::grammar::OwnedAuthority::parse(text.to_owned())
+            .ok_or(InvalidOrigin::Authority)?;
         if !authority.view().endpoint().host.is_web_host() {
-            return None;
+            return Err(InvalidOrigin::Authority);
         }
-        Some(Self(Arc::new(Endpoint {
+        Ok(Self(Arc::new(Endpoint {
             scheme,
             port,
             url,
             authority,
         })))
+    }
+
+    pub(crate) fn sanitize(url: &mut Url) -> std::result::Result<(), InvalidOrigin> {
+        url.set_fragment(None);
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(InvalidOrigin::Credentials);
+        }
+        Ok(())
+    }
+    pub fn routing_origin(&self) -> RouteOrigin<'_> {
+        RouteOrigin(self)
+    }
+    pub(crate) fn route_path(&self) -> RoutePath {
+        let mut url = self.url().clone();
+        url.set_query(None);
+        RoutePath(url)
     }
 
     /// `http` or `https`, as [`Self::from_url`] admits no other.
@@ -358,7 +401,7 @@ pub struct TransportParts {
     pub plain: bool,
 }
 pub type Connect<'a> = Pin<Box<dyn Future<Output = Result<Transport>> + Send + 'a>>;
-/// See [`Connector::route`].
+/// See [`Connector::router`].
 pub type Routing<'a> = Pin<Box<dyn Future<Output = Result<Routed>> + Send + 'a>>;
 
 /// Which of several ways to an origin a request goes. Two requests can share a connection if
@@ -414,14 +457,54 @@ impl WeakRouteId {
     }
 }
 
-/// The way of one request, from [`Connector::route`].
+/// Only the scheme, host and port can determine whether routing applies.
+#[derive(Clone, Copy)]
+pub struct RouteOrigin<'a>(&'a OriginHost);
+impl RouteOrigin<'_> {
+    pub fn url(self) -> Url {
+        let mut url = self.0.url().clone();
+        url.set_query(None);
+        url.set_path("/");
+        url
+    }
+}
+
+/// The exact lookup view retained by the pool, without a query or fragment.
+pub struct RoutePath(Url);
+impl RoutePath {
+    pub fn url(&self) -> &Url {
+        &self.0
+    }
+}
+
+/// Resolve an uncached path to a dial bound to its route identity.
+pub trait Router: Send + Sync {
+    fn route<'a>(&'a self, path: &'a RoutePath, deadline: &'a Cutoff) -> Routing<'a>;
+}
+
+/// A selected route can only dial, never initiate another lookup.
 #[derive(Clone)]
 pub struct Routed {
-    pub route: RouteId,
-    /// Opens connections that go this way and no other. Only its [`connect`](Connector::connect)
-    /// is called, for the request that asked and as often as that needs a new one, each time with
-    /// the target of that dial. It can be a while after the question.
-    pub connector: Arc<dyn Connector>,
+    pub(crate) route: RouteId,
+    pub(crate) connector: Arc<dyn Connector>,
+}
+struct Selected(Arc<dyn Connector>);
+impl Connector for Selected {
+    fn connect(&self, target: Target) -> Connect<'_> {
+        self.0.connect(target)
+    }
+}
+impl Routed {
+    pub fn new(route: RouteId, connector: Arc<dyn Connector>) -> Self {
+        Self {
+            route,
+            connector: Arc::new(Selected(connector)),
+        }
+    }
+    /// Apply a connector's stream adapter without changing the route identity.
+    pub fn wrap(self, wrap: impl FnOnce(Arc<dyn Connector>) -> Arc<dyn Connector>) -> Self {
+        Self::new(self.route, wrap(self.connector))
+    }
 }
 /// Establish a ready origin stream. A TLS connector authenticates the URL
 /// host even if the physical address is overridden. Proxy setup, including
@@ -441,22 +524,10 @@ pub trait Connector: Send + Sync {
         Ok(())
     }
 
-    /// Which way a request goes, where that depends on more than its origin, such as on its
-    /// path. A connection is then used again only for requests that go the same way. `None`: all
-    /// requests to this origin can share their connections, and [`connect`](Self::connect) finds
-    /// the way of each new one.
-    ///
-    /// The client calls this for each request, before it looks for a pooled connection, so
-    /// whether there is an answer has to be the same for all URLs of an origin and each time. It
-    /// polls the future only if it has no connection that it knows to be right for the path of
-    /// the URL: it remembers the routes of a number of paths, each until it has not been used for
-    /// [`IdlePool::timeout`](crate::IdlePool::timeout). So the route may depend on the path, and
-    /// not on the query. The rules for the deadline are those of [`connect`](Self::connect).
-    ///
-    /// A connector around another one passes the question on. The [`Routed::connector`] that
-    /// it gets is not its own: if it does anything itself in its `connect`, it has to put the
-    /// same around that one.
-    fn route<'a>(&'a self, _origin: &'a OriginHost, _deadline: &'a Cutoff) -> Option<Routing<'a>> {
+    /// Select routing once per request from its origin alone. None permits reuse
+    /// across paths. The router sees a path only when the pool cannot reuse a
+    /// remembered connection. Wrappers can preserve identity with [Routed::wrap].
+    fn router(&self, _origin: RouteOrigin<'_>) -> Option<&dyn Router> {
         None
     }
 
@@ -856,10 +927,26 @@ mod tests {
             ("host", "/%xy"),
             ("xn--a", "/"),
         ] {
-            assert!(OriginHost::from_parts(Scheme::Https, authority, target).is_none());
+            assert!(OriginHost::from_parts(Scheme::Https, authority, target).is_err());
         }
         let origin = OriginHost::from_parts(Scheme::Https, "A.test:8443", "//b.test/?q").unwrap();
         assert_eq!(origin.url().as_str(), "https://a.test:8443//b.test/?q");
+    }
+
+    #[test]
+    fn route_inputs_are_exactly_the_remembered_scope() {
+        let host = |url: &str| OriginHost::from_url(Url::parse(url).unwrap());
+        assert!(matches!(
+            host("https://u:p@example.test/"),
+            Err(InvalidOrigin::Credentials)
+        ));
+        let a = host("https://example.test/a?one#fragment").unwrap();
+        let b = host("https://example.test/a?two").unwrap();
+        let c = host("https://example.test/b").unwrap();
+        assert_eq!(a.url().as_str(), "https://example.test/a?one");
+        assert_eq!(a.route_path().url(), b.route_path().url());
+        assert_ne!(a.route_path().url(), c.route_path().url());
+        assert_eq!(a.routing_origin().url(), c.routing_origin().url());
     }
 
     #[test]

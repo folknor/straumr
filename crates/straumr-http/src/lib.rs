@@ -133,7 +133,8 @@ driver_items! {
     pub use transport::Unix;
     pub use transport::{
         Connect, Connector, Direct, Duplex, ForwardExchange, ForwardProxy, ForwardRequest,
-        Hop, Negotiation, OriginHost, OriginPlan, OriginSession, TlsOffer, TransportParts, PreparedForward, Protocol, RouteId, RouteRequirement, Routed,
+        Hop, InvalidOrigin, Negotiation, OriginHost, OriginPlan, OriginSession, PreparedForward,
+        Protocol, RouteId, RouteOrigin, RoutePath, RouteRequirement, Routed, Router, TlsOffer, TransportParts,
         Routing, Target, Tcp, Transport, TransportFailure, TransportRoute, WeakRouteId,
     };
     pub use url::Url;

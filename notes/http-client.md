@@ -37,12 +37,6 @@ ClientSetting now identifies refused limits and InvalidSetting retains the proto
 
 # Pool and dials
 
-## CLI-036 - Routes, scheduling and transports of the pool are one piece
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Separate route memory from pool scheduling.** Extract the bounded cache with its lookup and forgetting protocol, keeping origin eviction and cache changes atomic under the pool lock. Group gate and waiting references with the route they coordinate. Preserve shared per-origin capacity and global slots. Make route selection produce one typed demand consumed by recall, checkout and admission. Leave transport polling outside the pool.
-
 # Sessions
 
 # Offloaded work
@@ -52,22 +46,6 @@ ClientSetting now identifies refused limits and InvalidSetting retains the proto
 A factory can still carry a second client policy, rejected by check_factory, and a disabled policy can hold unused settings. Restrict policy selection to built-in sources and carry a parsed ReferenceName through the TLS boundary. Preserve rooted lookup names, bracketed authorities, the factory name comparison and ALPN subset check.
 
 # Addresses and transports
-
-## CLI-067 - A route is chosen with more than its cache key
-
-*Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-`Connector::route` receives an `OriginHost` containing the whole URL. The client in `client.rs` calls it, then can reuse a recalled route using the origin and `host.url().path()` without polling the returned future. The trait requires query independence and a stable choice of whether routing applies across the origin. Neither follows from the input. A connector can quite naturally read the query or decide to return None for only some paths. The built-in proxy takes only the path in `Target::from_url`.
-
-Split the interface into a routing mode decided from an origin alone, and a lookup taking that origin plus the exact path used for recall. Construct both the cache key and the lookup view from one value. Keep the request URL available for forwarding and the actual request. Let a chosen route carry a dial-only object bound to its identity. Today `Routed` has two independently public fields, and its full `Connector` still has `route` and `check` methods the client promises never to call there. Keep the existing pointer identity and weak lifetime of `RouteId`. They already express a useful fact that a string would lose.
-
-*Hygiene hunt, `http-transport`; paths relative to `crates/straumr-http/`.*
-
-`Connector::route` relies on each wrapper to forward route selection, rewrap the returned connector and preserve identity. The route decision gets the entire OriginHost URL even though the cache contract excludes query-dependent routes. The high-level request policy strips fragments and rejects userinfo. Public `OriginHost::from_url` itself retains both, whereas from_parts excludes them. Give route selection a view containing only cache-key inputs, centralize URL admission, and provide a wrapping combinator that maps both initial and routed connectors. Test differing queries on one path, distinct paths, wrappers and direct construction with userinfo and fragments. RouteId's Arc identity and weak lifetime already have structural support.
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`Connector::route` gets a full OriginHost while the remembered key is origin, HomeId and path. The contract excludes query dependence and requires consistent routing mode per origin. Make the routing input a path view without query and put mode selection at origin scope. The full target still belongs to connect. `Way { partition, asked }` allows Shared with an answer and `Asked` carries no origin. Bind an outstanding lookup to origin, home and path, consume it with the routed answer, and distinguish already recorded routes for the Elsewhere loop. Keep the weak route identity and out-of-order answer rules.
 
 ## CLI-071 - The connector layer needs the whole client
 

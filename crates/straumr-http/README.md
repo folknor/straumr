@@ -203,7 +203,8 @@ check settings at construction. Invalid settings return an error.
   stream that reaches the origin, or `Forward` with a `ForwardProxy` for a proxy that takes
   requests in absolute form. That one stays with the connection and gives a `ForwardRequest` (and its
   `ForwardExchange`) for each request.
-  If the way to an origin depends on the path of a request, implement `Connector::route`. Requests
+  If the way to an origin depends on the path of a request, return a `Router` from
+  `Connector::router`. It sees only the origin and path, without a query or fragment. Requests
   with the same `RouteId` share their connections, and the client remembers the ids of recent paths.
 
 ## Errors

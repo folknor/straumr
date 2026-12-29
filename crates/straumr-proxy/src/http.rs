@@ -14,8 +14,8 @@ use crate::{
 use straumr_diagnostics::{Event, ProxyOriginTlsFailure, ProxyRoute, TlsCause, report};
 use straumr_http::{
     Connect, ConnectStage, Connector, Duplex, Error as HttpError, ErrorKind, Hop, LocalKind,
-    Negotiation, OriginHost, OriginPlan, OriginSession, RouteId, Routed, Routing, TlsPeer,
-    Transport, WeakRouteId,
+    Negotiation, OriginPlan, OriginSession, RouteId, Routed, Routing, TlsPeer, Transport,
+    WeakRouteId,
 };
 use straumr_time::Cutoff;
 use straumr_time::Deadline;
@@ -199,7 +199,7 @@ impl HttpConnector {
             routes,
             left: own.left(),
         });
-        Ok(Routed { route, connector })
+        Ok(Routed::new(route, connector))
     }
     async fn transport(
         &self,
@@ -325,23 +325,28 @@ impl Connector for HttpConnector {
     }
     /// Of a script, for plain HTTP alone: it does not see the path of a request with TLS. The
     /// requests that it gives the same list of proxies share their connections.
-    fn route<'a>(&'a self, origin: &'a OriginHost, deadline: &'a Cutoff) -> Option<Routing<'a>> {
-        let url = origin.url();
-        if !self.routes.resolver().path_dependent(url) {
-            return None;
-        }
-        // The client polls this only where it knows no connection for the path, which is
-        // seldom, and the lookup is a future of some kilobytes. So nothing is made before that.
-        Some(Box::pin(async move {
-            let target = Target::from_url(url)
-                .map_err(|e| connector_error(ConnectError::without_route(e), deadline.end()))?;
-            Box::pin(self.find(target, deadline)).await
-        }))
+    fn router(&self, origin: straumr_http::RouteOrigin<'_>) -> Option<&dyn straumr_http::Router> {
+        self.routes
+            .resolver()
+            .path_dependent(&origin.url())
+            .then_some(self)
     }
     /// Every step of `open` ends at the deadline by itself. Ended from outside
     /// it would leave no error to report, nor to say what took so long.
     fn connect(&self, target: straumr_http::Target) -> Connect<'_> {
         Box::pin(self.open(target, None))
+    }
+}
+impl straumr_http::Router for HttpConnector {
+    fn route<'a>(&'a self, path: &'a straumr_http::RoutePath, deadline: &'a Cutoff) -> Routing<'a> {
+        let url = path.url();
+        // The client polls this only where it knows no connection for the path, which is
+        // seldom, and the lookup is a future of some kilobytes. So nothing is made before that.
+        Box::pin(async move {
+            let target = Target::from_url(url)
+                .map_err(|e| connector_error(ConnectError::without_route(e), deadline.end()))?;
+            Box::pin(self.find(target, deadline)).await
+        })
     }
 }
 /// A failure while opening the connection, before any request on it, with the
@@ -453,10 +458,8 @@ mod tests {
     fn only_plain_http_is_pooled_by_path() {
         let connector = HttpConnector::new(ProxyConnector::new(crate::Resolver::pac_script("")));
         let ask = |connector: &HttpConnector, url: &str| {
-            let origin = OriginHost::from_url(url.parse().unwrap()).unwrap();
-            let clock = Arc::clone(straumr_time::SystemClock::shared());
-            let deadline = Cutoff::after(clock, Duration::MAX);
-            connector.route(&origin, &deadline).is_some()
+            let origin = straumr_http::OriginHost::from_url(url.parse().unwrap()).unwrap();
+            connector.router(origin.routing_origin()).is_some()
         };
         assert_eq!(
             ask(&connector, "HTTP://host/path"),

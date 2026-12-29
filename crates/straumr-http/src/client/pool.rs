@@ -49,33 +49,23 @@ pub(super) enum RoutePartition {
     Chosen(RouteId),
 }
 
-/// The way that the connector has found for a path. It holds for later requests until it was not
-/// used for as long as an idle connection stays. While they come, and any connection goes that
-/// way, the connector is not asked again.
-///
-/// An entry that is of no more use stays for its number, until its place is needed.
-struct Known {
-    route: WeakRouteId,
-    /// Of the question that this is the answer to, in the order of the pool. The answer to an
-    /// earlier one can come later, and does not replace this.
-    lookup: Stamp,
-    /// The last use in the same order, which holds across runtimes, and on the clock of its own.
-    used: Stamp,
-    at: Instant,
-}
-type PathKey = (session::HomeId, Arc<str>);
+mod memory;
+use memory::{Asked, Known, PathKey};
 
-/// A question to the connector, whose answer can be told to the pool.
-pub(super) struct Asked {
-    path: PathKey,
-    lookup: Stamp,
+/// A fresh answer can only belong to a selected route. An Elsewhere
+/// checkout reuses the decision without recording it a second time.
+pub(super) enum Way {
+    Recorded(RoutePartition),
+    Answer(Asked, RouteId),
 }
-
-/// Which connections a caller can use, and the question that this is the answer to, if the pool
-/// has not heard of that.
-pub(super) struct Way {
-    pub partition: RoutePartition,
-    pub asked: Option<Asked>,
+impl Way {
+    pub(super) fn take_answer(&mut self) -> Self {
+        let partition = match self {
+            Self::Recorded(p) => p.clone(),
+            Self::Answer(_, id) => RoutePartition::Chosen(id.clone()),
+        };
+        std::mem::replace(self, Self::Recorded(partition))
+    }
 }
 pub(super) enum Recalled {
     Reused(Reservation),
@@ -137,14 +127,19 @@ struct Connection {
     entry: Box<dyn Pooled>,
 }
 
+#[derive(Default)]
+struct Schedule {
+    gate: Weak<Gate>,
+    waiting: Weak<Waiting>,
+}
+
 struct Origin {
     last_checkout: Stamp,
     idle_room: Arc<AtomicUsize>,
     connections: Vec<Connection>,
     /// The pool never owns the failure of a dial: its cause can itself own a client or a
     /// response. A gate that has one leaves this map first.
-    gates: HashMap<RouteKey, Weak<Gate>>,
-    waiting: HashMap<RouteKey, Weak<Waiting>>,
+    routes: HashMap<RouteKey, Schedule>,
     paths: HashMap<PathKey, Known>,
     pending: Arc<AtomicUsize>,
 }
@@ -165,34 +160,36 @@ impl Origin {
             last_checkout: number,
             idle_room: Arc::new(AtomicUsize::new(max_idle)),
             connections: Vec::new(),
-            gates: HashMap::new(),
-            waiting: HashMap::new(),
+            routes: HashMap::new(),
             paths: HashMap::new(),
             pending: Arc::default(),
         }
     }
 
+    fn schedule(&mut self, route: &RouteKey) -> &mut Schedule {
+        if !self.routes.contains_key(route) {
+            self.routes.retain(|_, entry| {
+                entry.gate.strong_count() > 0 || entry.waiting.strong_count() > 0
+            });
+        }
+        self.routes.entry(route.clone()).or_default()
+    }
     fn gate(&mut self, route: &RouteKey) -> Arc<Gate> {
-        // It has failed while it is still here if nobody is left to see to it.
-        let gate = self.gates.get(route).and_then(Weak::upgrade);
-        if let Some(gate) = gate.filter(|gate| !gate.failed()) {
+        let schedule = self.schedule(route);
+        if let Some(gate) = schedule.gate.upgrade().filter(|gate| !gate.failed()) {
             return gate;
         }
-        // A cancelled checkout need not take the pool lock.
-        self.gates.retain(|_, gate| gate.strong_count() > 0);
         let gate = Arc::<Gate>::default();
-        self.gates.insert(route.clone(), Arc::downgrade(&gate));
+        schedule.gate = Arc::downgrade(&gate);
         gate
     }
-
-    /// The connections of the route have it too.
     fn waiting(&mut self, route: &RouteKey, turn: Duration) -> Arc<Waiting> {
-        if let Some(waiting) = self.waiting.get(route).and_then(Weak::upgrade) {
+        let schedule = self.schedule(route);
+        if let Some(waiting) = schedule.waiting.upgrade() {
             return waiting;
         }
-        self.waiting.retain(|_, w| w.strong_count() > 0);
         let waiting = Arc::new(Waiting::new(turn));
-        self.waiting.insert(route.clone(), Arc::downgrade(&waiting));
+        schedule.waiting = Arc::downgrade(&waiting);
         waiting
     }
 
@@ -233,9 +230,9 @@ impl Origin {
     fn evictable(&self) -> bool {
         self.dialing() == 0
             && !self
-                .gates
+                .routes
                 .values()
-                .any(|gate| gate.upgrade().is_some_and(|gate| gate.in_use()))
+                .any(|entry| entry.gate.upgrade().is_some_and(|gate| gate.in_use()))
             && !self.connections.iter().any(|c| c.entry.busy())
     }
 
@@ -423,7 +420,11 @@ impl DialTicket {
         {
             let mut origins = self.lease.pool.lock();
             if let Some(origin) = origins.get_mut(&self.lease.key) {
-                origin.gates.retain(|_, gate| !spot.is_at(gate));
+                for entry in origin.routes.values_mut() {
+                    if spot.is_at(&entry.gate) {
+                        entry.gate = Weak::new();
+                    }
+                }
             }
             waiting = spot.fail(error.clone());
         }
@@ -466,111 +467,6 @@ impl Pool {
     /// The number of a loss that is found just now.
     pub fn lost(&self) -> Stamp {
         self.count.issue()
-    }
-
-    fn forget(&self, lookup: Stamp) {
-        self.forgotten.fetch_max(lookup.get(), SeqCst);
-    }
-
-    /// A place on a connection that is known to go the way of `path`. If there is none, the
-    /// connector has to be asked, also if the way itself is known: the route of a new connection is
-    /// always a new answer. Whoever can wait leaves alone what is offered to others, as in
-    /// [`Self::enter`].
-    pub fn recall(
-        &self,
-        key: &url::Origin,
-        preferred: Protocol,
-        path: Arc<str>,
-        home: &Home,
-        after: Option<Stamp>,
-        deadline: &Cutoff,
-    ) -> Result<Recalled> {
-        // As in `checkout`.
-        let now = straumr_time::now(deadline.clock().as_ref());
-        if deadline.end().passed(now) {
-            return Err(Error::timeout(ConnectStage::Pool, deadline.end()));
-        }
-        let path = (home.id(), path);
-        let mut origins = self.lock();
-        let number = self.number(&mut origins);
-        // None admits any age.
-        let ask = |path| {
-            Ok(Recalled::Ask(Asked {
-                path,
-                lookup: number,
-            }))
-        };
-        let Some(origin) = origins.get_mut(key) else {
-            return ask(path);
-        };
-        origin.last_checkout = number;
-        let known = origin.paths.get(&path).filter(|known| {
-            let idle = now.saturating_duration_since(known.at);
-            self.idle_time.is_some_and(|time| idle < time)
-        });
-        let Some(route) = known.and_then(|known| known.route.upgrade()) else {
-            return ask(path);
-        };
-        let route = Wanted {
-            key: RouteKey(RoutePartition::Chosen(route), home.id()),
-            preferred,
-            after,
-        };
-        let claim = if preferred == Protocol::Http2 && !origin.fell_back(&route) {
-            Claim::Newcomer
-        } else {
-            Claim::Any
-        };
-        let Some(place) = origin.reserve(&route, now, claim) else {
-            return ask(path);
-        };
-        if let Some(known) = origin.paths.get_mut(&path) {
-            (known.used, known.at) = (number, now);
-        }
-        Ok(Recalled::Reused(place))
-    }
-
-    /// The answer to the question, unless there is that of a later one. One that began before
-    /// something was forgotten may be older than that.
-    fn learn(&self, origin: &mut Origin, asked: Asked, route: &RouteId, used: Stamp, now: Instant) {
-        let Asked { path, lookup } = asked;
-        if self.idle_time.is_none() || path.1.len() > KNOWN_PATH_BYTES {
-            return;
-        }
-        let last = match origin.paths.get(&path) {
-            Some(known) => known.lookup.get(),
-            None => self.forgotten.load(SeqCst),
-        };
-        if lookup.get() <= last {
-            return;
-        }
-        if origin.paths.len() >= KNOWN_PATHS && !origin.paths.contains_key(&path) {
-            let oldest = origin.paths.iter().min_by_key(|(_, known)| known.used);
-            let oldest = oldest.map(|(path, _)| path.clone());
-            if let Some(known) = oldest.and_then(|path| origin.paths.remove(&path)) {
-                self.forget(known.lookup);
-            }
-        }
-        let known = Known {
-            route: route.downgrade(),
-            lookup,
-            used,
-            at: now,
-        };
-        origin.paths.insert(path, known);
-    }
-
-    /// The answer to a request that has no more time to use it. It came in time, so it counts.
-    fn hear(&self, key: &url::Origin, way: &RoutePartition, asked: Option<Asked>, now: Instant) {
-        let (Some(asked), RoutePartition::Chosen(way)) = (asked, way) else {
-            return;
-        };
-        let mut origins = self.lock();
-        let used = self.number(&mut origins);
-        match origins.get_mut(key) {
-            Some(origin) => self.learn(origin, asked, way, used, now),
-            None => self.forget(asked.lookup),
-        }
     }
 
     /// The gate is for callers that may have to wait for each other's dial.
@@ -800,7 +696,15 @@ impl Pool {
         after: Option<Stamp>,
         deadline: &Cutoff,
     ) -> Result<Checkout> {
-        let Way { partition, asked } = way;
+        let (partition, asked) = match way {
+            Way::Recorded(partition) => (partition, None),
+            Way::Answer(asked, route) => {
+                if asked.origin != **key || asked.path.0 != home.id() {
+                    return Err(Error::invariant());
+                }
+                (RoutePartition::Chosen(route), Some(asked))
+            }
+        };
         let timeout = || Error::timeout(ConnectStage::Pool, deadline.end());
         // The clock is the caller's own code, so it is not asked with the
         // lock held.

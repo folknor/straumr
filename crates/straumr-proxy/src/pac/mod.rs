@@ -269,7 +269,7 @@ pub(crate) fn location(raw: &str, backend: Backend) -> Option<url::Url> {
                 return None;
             }
             #[cfg(feature = "http-connector")]
-            straumr_http::OriginHost::from_url(url.clone())?;
+            straumr_http::OriginHost::from_url(url.clone()).ok()?;
             Some(url)
         }
         _ => None,
