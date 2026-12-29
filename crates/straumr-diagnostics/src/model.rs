@@ -33,7 +33,7 @@ impl HelperInvocation {
 #[non_exhaustive]
 pub enum ProcessOwner {
     /// The SFTP session with this number, which mostly speaks through `ssh`.
-    SftpSession(SessionId),
+    SftpSession(crate::SessionId),
     /// Reading proxy settings, by a program such as `gsettings`.
     ProxyHelper(HelperInvocation),
 }
