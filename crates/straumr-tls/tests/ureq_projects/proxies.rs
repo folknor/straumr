@@ -4,8 +4,8 @@ use super::*;
 #[test]
 fn ureq_tells_what_failed_below_the_tunnel() {
     for (origin, make) in [
-        (false, agent as Make),
-        (true, agent),
+        (false, custom as Make),
+        (true, custom),
         (false, own_agent),
         (true, own_agent),
     ] {
@@ -32,7 +32,7 @@ fn ureq_tells_what_failed_below_the_tunnel() {
                 }
             });
             let proxy = ureq::Proxy::new(&url).unwrap();
-            let client = make(config().proxy(Some(proxy)).build(), trusting(roots));
+            let client = make(config().proxy(Some(proxy)), trusting(roots));
             let error = client.get("https://localhost/").call().unwrap_err();
             task.join().unwrap();
             assert_eq!(forged(UreqFailure::of(&error)), forgery, "{error:?}");
@@ -44,7 +44,7 @@ fn ureq_tells_what_failed_below_the_tunnel() {
 #[test]
 fn ureq_projects_proxy_connect() {
     for (make, per_request) in [
-        (agent as Make, false),
+        (custom as Make, false),
         (own_agent, false),
         (own_agent, true),
     ] {
@@ -61,11 +61,11 @@ fn ureq_projects_proxy_connect() {
         let proxy = Some(proxy("http", &url));
         let (tls, seen) = observed(trusting(roots));
         let request = if per_request {
-            let client = make(config().build(), tls);
+            let client = make(config(), tls);
             let request = client.get("https://localhost/tunnel");
             request.config().proxy(proxy).build()
         } else {
-            make(config().proxy(proxy).build(), tls).get("https://localhost/tunnel")
+            make(config().proxy(proxy), tls).get("https://localhost/tunnel")
         };
         assert_eq!(
             request.call().unwrap().body_mut().read_to_string().unwrap(),
@@ -84,11 +84,15 @@ fn ureq_projects_proxy_connect() {
     }
 }
 
-type Make = fn(ureq::config::Config, TlsConnector) -> Agent;
+type Builder = ConfigBuilder<ureq::typestate::AgentScope>;
+type Make = fn(Builder, TlsConnector) -> Agent;
 
-/// The agent that the connector makes itself.
-fn own_agent(config: ureq::config::Config, tls: TlsConnector) -> Agent {
-    tls.agent(config)
+fn custom(config: Builder, tls: TlsConnector) -> Agent {
+    agent(config.build(), tls)
+}
+
+fn own_agent(config: Builder, tls: TlsConnector) -> Agent {
+    tls.agent(straumr_tls::UreqRouting::Builder, config)
 }
 
 /// The proxy of this scheme at the address in `url`.
@@ -123,7 +127,10 @@ fn ureq_goes_through_a_proxy_over_tls() {
     roots.add_der(der).unwrap();
     let url = url.replace("localhost", "127.0.0.1");
     let (tls, seen) = observed(trusting(roots));
-    let client = tls.agent(config().proxy(Some(proxy("https", &url))).build());
+    let client = tls.agent(
+        straumr_tls::UreqRouting::Proxy(proxy("https", &url)),
+        config(),
+    );
     let response = client.get("https://localhost/tunnel").call().unwrap();
     assert_eq!(response.status(), 200);
     task.join().unwrap();
@@ -140,7 +147,7 @@ fn ureq_goes_through_a_proxy_over_tls() {
 /// The TLS of a forwarded request is that with the proxy, and serves whatever server is next.
 #[test]
 fn ureq_forwards_plain_requests_over_the_tls_of_the_proxy() {
-    for make in [agent as Make, own_agent] {
+    for make in [custom as Make, own_agent] {
         let (url, roots, _, task) = peer(|listener, cfg| {
             let mut proxy = secure(accept(listener), cfg).unwrap();
             for (origin, body) in [("one.test", "one"), ("two.test:8080", "two")] {
@@ -153,7 +160,7 @@ fn ureq_forwards_plain_requests_over_the_tls_of_the_proxy() {
             proxy.close().unwrap();
         });
         let (tls, seen) = observed(trusting(roots));
-        let client = make(config().proxy(Some(proxy("https", &url))).build(), tls);
+        let client = make(config().proxy(Some(proxy("https", &url))), tls);
         for (url, body) in [
             ("http://one.test/one", "one"),
             ("http://two.test:8080/two", "two"),
@@ -175,7 +182,10 @@ fn ureq_forwards_plain_requests_over_the_tls_of_the_proxy() {
 fn ureq_forwards_nothing_to_a_proxy_that_is_not_trusted() {
     let (url, _, _, task) = peer(reject_peer);
     let (tls, seen) = observed(trusting_a_stranger());
-    let client = tls.agent(config().proxy(Some(proxy("https", &url))).build());
+    let client = tls.agent(
+        straumr_tls::UreqRouting::Proxy(proxy("https", &url)),
+        config(),
+    );
     let error = client.get("http://origin.test/").call().unwrap_err();
     task.join().unwrap();
     let refusal = tls_error(&error).and_then(TlsError::certificate);
@@ -202,7 +212,7 @@ fn ureq_tunnels_a_plain_request_where_it_is_told_to() {
         .build()
         .unwrap();
     let (tls, seen) = observed(trusting(roots));
-    let client = tls.agent(config().proxy(Some(proxy)).build());
+    let client = tls.agent(straumr_tls::UreqRouting::Proxy(proxy), config());
     let mut response = client.get("http://origin.test/tunnel").call().unwrap();
     assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
     task.join().unwrap();
@@ -230,7 +240,7 @@ fn ureq_names_the_address_to_a_proxy_that_is_to_look_up_nothing() {
         .build()
         .unwrap();
     let family = config().ip_family(ureq::config::IpFamily::Ipv4Only);
-    let client = trusting(roots).agent(family.proxy(Some(proxy)).build());
+    let client = trusting(roots).agent(straumr_tls::UreqRouting::Proxy(proxy), family);
     let error = client.get("https://localhost:8443/").call().unwrap_err();
     task.join().unwrap();
     assert!(matches!(error, Error::ConnectProxyFailed(_)), "{error:?}");
@@ -278,7 +288,10 @@ fn ureq_goes_through_a_socks_proxy() {
             socket.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
             serve_tunnel(secure(socket, cfg).unwrap());
         });
-        let client = trusting(roots).agent(config().proxy(Some(proxy(scheme, &url))).build());
+        let client = trusting(roots).agent(
+            straumr_tls::UreqRouting::Proxy(proxy(scheme, &url)),
+            config(),
+        );
         let response = client.get("https://localhost/tunnel").call().unwrap();
         assert_eq!(response.status(), 200);
         task.join().unwrap();
@@ -315,7 +328,7 @@ fn ureq_goes_past_the_proxy_where_it_is_told_to() {
             .build()
             .unwrap();
         let (url, roots, _, task) = peer(ok_peer);
-        let client = trusting(roots).agent(config().proxy(Some(proxy)).build());
+        let client = trusting(roots).agent(straumr_tls::UreqRouting::Proxy(proxy), config());
         assert_eq!(client.get(&url).call().unwrap().status(), 200);
         task.join().unwrap();
         // And with the request as a server gets it, not a proxy.
@@ -337,7 +350,7 @@ fn ureq_asks_no_proxy_for_a_host_that_cannot_be_verified() {
     for scheme in ["http", "https", "socks5", "socks5h"] {
         let (unused, address) = unvisited();
         let proxy = proxy(scheme, &format!("http://{address}"));
-        let client = trusting_a_stranger().agent(config().proxy(Some(proxy)).build());
+        let client = trusting_a_stranger().agent(straumr_tls::UreqRouting::Proxy(proxy), config());
         for url in ["https://1.2.3/", "https://0x7f000001/"] {
             let error = client.get(url).call().unwrap_err();
             assert!(
@@ -357,7 +370,7 @@ fn ureq_tells_that_the_proxy_could_not_be_reached() {
     let (unused, target) = unvisited();
     for scheme in ["http", "https", "socks5", "socks5h"] {
         let proxy = proxy(scheme, &format!("http://{address}"));
-        let client = trusting_a_stranger().agent(config().proxy(Some(proxy)).build());
+        let client = trusting_a_stranger().agent(straumr_tls::UreqRouting::Proxy(proxy), config());
         for url in [format!("https://{target}/"), format!("http://{target}/")] {
             let error = client.get(&url).call().unwrap_err();
             assert!(
@@ -384,7 +397,10 @@ fn ureq_tells_what_a_proxy_answers_from_a_failure_of_the_connection() {
             read_head(&mut socket);
             socket.write_all(answer).unwrap();
         });
-        let client = trusting(roots).agent(config().proxy(Some(proxy("http", &url))).build());
+        let client = trusting(roots).agent(
+            straumr_tls::UreqRouting::Proxy(proxy("http", &url)),
+            config(),
+        );
         let error = client.get("https://localhost/").call().unwrap_err();
         task.join().unwrap();
         assert!(UreqFailure::of(&error).is_none(), "{error:?}");
@@ -403,7 +419,10 @@ fn ureq_tells_what_a_proxy_answers_from_a_failure_of_the_connection() {
             socks5_request(&mut socket);
             socket.write_all(answer).unwrap();
         });
-        let client = trusting(roots).agent(config().proxy(Some(proxy("socks5h", &url))).build());
+        let client = trusting(roots).agent(
+            straumr_tls::UreqRouting::Proxy(proxy("socks5h", &url)),
+            config(),
+        );
         let error = client.get("https://localhost/").call().unwrap_err();
         task.join().unwrap();
         assert!(
@@ -421,7 +440,8 @@ fn ureq_tells_what_becomes_of_a_forwarded_request() {
     let ask = |scheme, as_error, serve: fn(&TcpListener, &ServerConfig)| {
         let (url, roots, _, task) = peer(serve);
         let config = config().http_status_as_error(as_error);
-        let client = trusting(roots).agent(config.proxy(Some(proxy(scheme, &url))).build());
+        let client =
+            trusting(roots).agent(straumr_tls::UreqRouting::Proxy(proxy(scheme, &url)), config);
         let result = client.get("http://origin.test/").call();
         task.join().unwrap();
         result
@@ -489,7 +509,10 @@ fn ureq_connect_times_out_inside_the_tunnel() {
     let limited = config()
         .timeout_connect(Some(DEADLINE))
         .timeout_global(Some(guard));
-    let client = trusting(roots).agent(limited.proxy(Some(proxy("http", &url))).build());
+    let client = trusting(roots).agent(
+        straumr_tls::UreqRouting::Proxy(proxy("http", &url)),
+        limited,
+    );
     let error = client.get("https://localhost/").call().unwrap_err();
     task.join().unwrap();
     assert!(
@@ -511,7 +534,10 @@ fn ureq_shutdown_ends_the_wait_for_a_proxy() {
             Err(error) => assert_eq!(error.kind(), io::ErrorKind::ConnectionReset),
         }
     });
-    let client = trusting(roots).agent(config().proxy(Some(proxy("http", &url))).build());
+    let client = trusting(roots).agent(
+        straumr_tls::UreqRouting::Proxy(proxy("http", &url)),
+        config(),
+    );
     let stopper = client.clone();
     let stop = thread::spawn(move || {
         waits.recv_timeout(patience()).unwrap();

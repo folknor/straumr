@@ -79,7 +79,7 @@ pub use stream::{Awaited, SignerPause, SignerWait, TlsStream, transport_error};
 mod connector;
 mod roots;
 #[cfg(feature = "ureq")]
-pub use connector::{Secured, TlsConnector, UreqFailure};
+pub use connector::{Secured, TlsConnector, UreqFailure, UreqRouting};
 pub use roots::{
     CertSha256, InvalidFingerprint, PemRoots, PemRootsError, RootsError, SkippedPem, SpkiSha256,
 };

@@ -24,16 +24,13 @@ use common::{accept_until, tunnel};
 static PAYLOAD: &[u8] = &[b'x'; 96 * 1024];
 
 fn ureq_agent(roots: RootCertStore) -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
-        .proxy(None)
-        .timeout_global(Some(patience()))
-        .build();
+    let config = ureq::Agent::config_builder().timeout_global(Some(patience()));
     let tls = tls::ClientConfig::builder(
         tls::ClientPolicy::public(),
         tls::Trust::roots(roots).unwrap(),
     );
     let tls = TlsConnector::new(&tls.build().unwrap()).unwrap();
-    tls.agent(config)
+    tls.agent(straumr_tls::UreqRouting::Direct, config)
 }
 
 fn app() -> App {

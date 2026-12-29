@@ -989,7 +989,7 @@ fn ureq_projects_errors_and_trust() {
     assert!(matches!(UreqFailure::of(&error), Some(UreqFailure::Io(_))));
 
     // An agent of the connector's own says that it was the connection, or the lookup.
-    let client = trusting_a_stranger().agent(config().build());
+    let client = trusting_a_stranger().agent(straumr_tls::UreqRouting::Direct, config());
     let url = format!("https://{addr}/");
     let error = client.get(&url).call().unwrap_err();
     assert!(
@@ -998,7 +998,7 @@ fn ureq_projects_errors_and_trust() {
         "{error:?}"
     );
     let family = config().ip_family(ureq::config::IpFamily::Ipv6Only);
-    let elsewhere = trusting_a_stranger().agent(family.build());
+    let elsewhere = trusting_a_stranger().agent(straumr_tls::UreqRouting::Direct, family);
     let error = elsewhere.get(&url).call().unwrap_err();
     assert!(
         matches!(UreqFailure::of(&error), Some(UreqFailure::Lookup(None))),

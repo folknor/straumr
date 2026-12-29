@@ -195,18 +195,16 @@ use ureq::Agent;
 fn agent() -> Result<Agent, ConfigError> {
     let trust = Trust::roots(RootCertStore::mozilla())?;
     let config = ClientConfig::builder(ClientPolicy::public(), trust).build()?;
-    // ureq takes a proxy from the environment here. Set `.proxy(None)` for none, and
-    // choose the proxy yourself in a program that can run under CGI.
     let settings = Agent::config_builder()
         // Without a deadline a silent peer can stall the TLS handshake indefinitely.
-        .timeout_global(Some(std::time::Duration::from_secs(10)))
-        .build();
-    Ok(TlsConnector::new(&config)?.agent(settings))
+        .timeout_global(Some(std::time::Duration::from_secs(10)));
+    Ok(TlsConnector::new(&config)?.agent(straumr_tls::UreqRouting::Direct, settings))
 }
 ```
 
-The agent uses the HTTP, HTTPS or SOCKS proxy of its `ureq` configuration. By
-default `ureq` looks for one in the environment. Set `.proxy(None)` if you never want one.
+Choose `UreqRouting::Direct` for no agent proxy, `UreqRouting::Proxy(proxy)`
+for a supplied proxy, or `UreqRouting::Builder` to accept the builder's settings,
+including ureq's environment discovery by default.
 An HTTP or HTTPS proxy is asked to forward a request for an `http` URL, so its refusal is an
 ordinary response. For `https` URLs it is asked for a tunnel, and for `http` URLs too if you build
 the proxy with `force_tunnel(true)` of `ureq::ProxyBuilder`.

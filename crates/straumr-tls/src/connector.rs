@@ -17,6 +17,16 @@ mod failure;
 use failure::Failure;
 pub use failure::UreqFailure;
 
+/// Agent-wide routing. A per-request proxy can still override this.
+pub enum UreqRouting {
+    /// Override even a proxy already on the builder.
+    Direct,
+    /// Use this proxy and its exceptions.
+    Proxy(ureq::Proxy),
+    /// Accept the builder's selection, including ambient discovery by default.
+    Builder,
+}
+
 /// TLS for ureq, as the last of a chain of connectors.
 ///
 /// Everything about it is in the [`ClientConfig`]: whom it trusts, what it offers, its clock.
@@ -82,12 +92,10 @@ impl TlsConnector {
     /// use straumr_tls::{TlsConnector, tls::{ClientConfig, ClientPolicy, RootCertStore, Trust}};
     /// let trust = Trust::roots(RootCertStore::mozilla())?;
     /// let config = ClientConfig::builder(ClientPolicy::public(), trust).build()?;
-    /// // ureq takes a proxy from the environment here, see `agent`.
     /// let settings = ureq::Agent::config_builder()
     ///     // Bound the handshake too. By default ureq has no global deadline.
-    ///     .timeout_global(Some(std::time::Duration::from_secs(10)))
-    ///     .build();
-    /// let agent = TlsConnector::new(&config)?.agent(settings);
+    ///     .timeout_global(Some(std::time::Duration::from_secs(10)));
+    /// let agent = TlsConnector::new(&config)?.agent(straumr_tls::UreqRouting::Direct, settings);
     /// # }
     /// # Ok::<(), straumr_tls::tls::ConfigError>(())
     /// ```
@@ -107,11 +115,11 @@ impl TlsConnector {
     }
 
     /// Builds a ureq agent with the default resolver, that goes to the server directly or
-    /// through the proxy in `config`, or in the configuration of a request. An `https` URL
+    /// through the proxy selected by `routing`, or in the configuration of a request. An `https` URL
     /// whose host cannot be verified as a name or an address fails before it is looked up or a
     /// proxy hears of it.
     ///
-    /// ureq looks for a proxy in the environment, and with its `win-system-proxy` in the
+    /// With [`UreqRouting::Builder`], ureq looks for a proxy in the environment, and with its `win-system-proxy` in the
     /// settings of Windows, unless the configuration is built with one or with `proxy(None)`
     /// for none. SOCKS proxies work too. TLS to an HTTPS proxy is that of this connector, and so
     /// has to satisfy the same [`ClientConfig`].
@@ -135,10 +143,17 @@ impl TlsConnector {
     /// comes to this connector, and [`UreqFailure`] knows less about a lookup or a dial that
     /// failed. A proxy is used only if the chain has a connector for it: without one, ureq may
     /// go to the server directly.
-    // A proxy from the environment is honoured and not refused. ureq says that one is, but not
-    // from which variable, nor whether the caller asked for it. Leaving it out would go
-    // around a proxy that the host needs, and refusing it would fail for whoever has one.
-    pub fn agent(self, config: ureq::config::Config) -> Agent {
+    pub fn agent(
+        self,
+        routing: UreqRouting,
+        builder: ureq::config::ConfigBuilder<ureq::typestate::AgentScope>,
+    ) -> Agent {
+        let config = match routing {
+            UreqRouting::Direct => builder.proxy(None),
+            UreqRouting::Proxy(proxy) => builder.proxy(Some(proxy)),
+            UreqRouting::Builder => builder,
+        }
+        .build();
         // Whichever has a connection first is the way, and the rest pass it on.
         let way =
             ().chain(SocksConnector::default())
@@ -359,9 +374,9 @@ mod tests {
     #[test]
     fn a_host_that_cannot_be_verified_is_not_looked_up() {
         let connector = TlsConnector::new(&trusting_a_stranger().build().unwrap()).unwrap();
-        let config = Agent::config_builder().proxy(None).build();
+        let agent = connector.agent(UreqRouting::Direct, Agent::config_builder());
         for url in ["https://1.2.3/", "https://0x7f000001/"] {
-            let error = connector.clone().agent(config.clone()).get(url).call();
+            let error = agent.get(url).call();
             let error = error.unwrap_err();
             let failure = UreqFailure::of(&error);
             assert!(matches!(failure, Some(UreqFailure::ServerName)), "{url}");

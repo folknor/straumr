@@ -213,12 +213,13 @@ can be shown, so put no secret there. Which copies of a login are wiped is in
 
 ### `ureq` reads the variables by its own rule
 
-`TlsConnector::agent` of `straumr-tls` builds an agent for `ureq`, whose default
-configuration takes a proxy from the same variables. `ureq` reads them itself, and one
+`TlsConnector::agent` requires an explicit choice of `UreqRouting::Direct`,
+`UreqRouting::Proxy(proxy)` or `UreqRouting::Builder`. Only the last accepts
+the builder's default selection from the same variables. `ureq` reads them itself, and one
 program that uses both can get two answers:
 
 - It keeps one proxy for every target, whatever the scheme: the first that it can read of
-  `ALL_PROXY`, `HTTPS_PROXY` and `HTTP_PROXY`.
+  `ALL_PROXY`, `all_proxy`, `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY` and `http_proxy`.
 - A value that it cannot read is skipped, as if it were not set. If no other variable has a
   proxy, the request can go to the server directly.
 - `HTTP_PROXY` counts under CGI too, where the client that sent the request chooses it with a
@@ -243,6 +244,7 @@ built with `win-system-proxy`.
 
 | Variables | Target | `straumr-proxy` | `ureq` |
 | --- | --- | --- | --- |
+| `HTTP_PROXY=` | `http://example.com` | direct | direct |
 | `HTTP_PROXY=http://one.test:8080` | `https://example.com` | direct | `http://one.test:8080` |
 | `HTTPS_PROXY=http://one.test:8080` | `http://example.com` | direct | `http://one.test:8080` |
 | `HTTP_PROXY=http://one.test:8080`, `HTTPS_PROXY=http://two.test:8080` | `http://example.com` | `http://one.test:8080` | `http://two.test:8080` |

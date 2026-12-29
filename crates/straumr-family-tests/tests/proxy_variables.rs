@@ -126,7 +126,25 @@ fn by_ureq(target: &str) -> String {
 /// differs may be dropped from it.
 #[test]
 fn the_guide_says_what_each_reader_makes_of_the_variables() {
-    let rows = rows(GUIDE);
+    #[allow(unused_mut)]
+    let mut rows = rows(GUIDE);
+    // Command represents one value per exact name. Unix can also
+    // represent both spellings, while Windows folds them together.
+    #[cfg(unix)]
+    for (upper, expected) in [
+        ("http://upper.test:80", "http://upper.test:80"),
+        ("", "http://lower.test:80"),
+    ] {
+        rows.push(Row {
+            variables: vec![
+                ("HTTP_PROXY", upper),
+                ("http_proxy", "http://lower.test:80"),
+            ],
+            target: "http://example.com",
+            ours: expected,
+            ureq: expected,
+        });
+    }
     const TEST: &str = "the_guide_says_what_each_reader_makes_of_the_variables";
     if let Some(id) = child::case(TEST) {
         assert!(child::enter(TEST, &id));
@@ -151,10 +169,10 @@ fn asks_the_proxy_of_the_environment(test: &str, name: &str, others: &[(&str, &s
         let tls = ClientConfig::builder(ClientPolicy::public(), trust)
             .build()
             .unwrap();
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(patience()))
-            .build();
-        let agent = TlsConnector::new(&tls).unwrap().agent(config);
+        let config = ureq::Agent::config_builder().timeout_global(Some(patience()));
+        let agent = TlsConnector::new(&tls)
+            .unwrap()
+            .agent(straumr_tls::UreqRouting::Builder, config);
         let error = agent.get("http://origin.test/").call().unwrap_err();
         assert!(matches!(error, ureq::Error::StatusCode(403)), "{error:?}");
         let error = agent.get("https://origin.test/").call().unwrap_err();

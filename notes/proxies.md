@@ -27,18 +27,6 @@ place is said in the hygiene accounts.
 
 # Choosing a proxy
 
-## PXY-001 - Applications with ureq get another proxy than the rest of the family
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Two readers already disagree in one application.** `resolver.rs` takes the first occurrence, drops CGI header variables, prefers a nonblank uppercase variable on Unix, selects by scheme, preserves invalid slots and applies implicit loopback bypass. `straumr-tls/src/connector.rs::TlsConnector::agent` accepts a ureq config whose defaults have already selected one proxy. With just HTTP_PROXY set, HTTPS goes direct in an environment-only resolver and through that proxy in ureq. Invalid values, CGI, loopback and suffix matching differ too. The dependency boundary matters. TLS cannot import the proxy crate that uses TLS, and ureq does not say how its proxy was chosen. Put an explicit routing choice in the adapter API before ureq constructs defaults. Share the environment policy below both crates or do the integration above them, refusing unrepresentable per-target choices. Keep the independent subprocess comparison in `straumr-family-tests/tests/proxy_variables.rs`, which already runs the guide's table. Add empty, duplicate and mixed-case rows where the OS can represent them.
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`TlsConnector::agent` consumes a ureq configuration. ureq's `Proxy::try_from_env` tries ALL, HTTPS, HTTP, uppercase before lowercase within each pair, and skips unreadable or invalid entries. Its `NoProxy` takes the first readable uppercase or lowercase value. `straumr-proxy/src/resolver.rs` and its tests implement scheme selection, CGI handling and bypass rules separately. With only HTTP_PROXY an HTTPS target can use that proxy through ureq and go direct through the workspace resolver. An invalid HTTPS_PROXY can produce a refusal in one and a fallback in the other. The guide's comparison is useful but omits the lowercase order in its ureq list.
-
-This boundary is real. The external configuration can already have resolved a proxy by the time TLS sees it, and the workspace proxy stack depends on TLS. Put any common integration above both. Require an explicit choice of ureq discovery, supplied proxy or direct operation where the agent is assembled. Exercise the guide's examples plus conflicting case and empty values in isolated child processes using the locked dependency, without contacting external hosts. The connector doctest allows ambient discovery while `examples/https_get.rs` disables it. Make those examples agree or label both choices clearly.
-
 ## PXY-003 - What a valid script location is differs by place, and known faults come out late
 
 Static inspection and execution now share location admission and portable inline size checks. A resolver can require clean static inspection. Live snapshots still carry raw strings until the script stage. Compile those inputs at refresh into redacted checked values while preserving the order of discovery, named script and manual routing. Keep lease syntax and redirect checks separate.
