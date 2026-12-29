@@ -255,12 +255,6 @@ Attempts currently mixes three axes.
 * The wait mechanism is blocking plus bounded, or implicit pollable via Default. In blocking/handshake, By::new and connect_by take adjacent alone and bounded booleans. The actual choices are an ordinary punctual opening, a deadline that overrides socket waits, and a best-effort opening over arbitrary I/O. The returned socket's with_bounded_reads is selected again by the outer wrapper. Pass a policy carrying the capability and derive the opening bound and installed probe from it. Preserve BoundedIo::bounded as a per-call question for generic streams.
 * Evidence about waits is spread across write_pending, write_timeout, stuck, cut, begun, asked and shutdown: Option<Poll<io::Result<()>>>. A previously stuck exchange and the latest write result can coexist. Model the persistent exchange token separately from the latest completion. Use straumr_time::Way instead of write: bool in Driver::limit and blocking::bound. Return a named limit with an explicit last-attempt policy instead of (Millis, bool). Keep the close-wins-ties rule and shutdown's exceptional last attempt visible.
 
-## WSK-044 - Whether reads are bounded is said twice
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**Bounded reading is asserted twice.** Blocking `connect_with` and `connect_until` pass true to `connect_by` for the opening and separately map its result through `with_bounded_reads`. `accept_by` and blocking dial also install the latter by hand. `connect_over` deliberately omits both. These paths currently agree. `By::new` also accepts adjacent booleans for excluding the stream timeout and trusting its bounds. Use a typed opening mode and a bounded constructor that carries the capability through handoff. Preserve the dynamic check after `get_mut`. Exercise failed writes before and after upgrade for every constructor.
-
 ## WSK-046 - The unit of the budget for a poll differs by phase
 
 *Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*

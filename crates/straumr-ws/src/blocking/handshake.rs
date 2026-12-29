@@ -4,6 +4,32 @@ use crate::opening::{self, OpeningIo, RefusingIo, Unopened};
 use std::task::Context;
 use straumr_time::{Cutoff, Way, is_news_of_loss, over};
 
+/// A punctual opening may additionally override the stream's own timeouts.
+/// The same probe follows the stream after the HTTP switch.
+enum Mode<S> {
+    BestEffort,
+    Punctual(fn(&S) -> bool),
+    Override(fn(&S) -> bool),
+}
+
+impl<S> Mode<S> {
+    fn probe(&self) -> Option<fn(&S) -> bool> {
+        match self {
+            Self::BestEffort => None,
+            Self::Punctual(probe) | Self::Override(probe) => Some(*probe),
+        }
+    }
+
+    fn upgraded(&self, stream: S, connection: Connection) -> WebSocket<S>
+    where
+        S: Read + Write,
+    {
+        let mut socket = WebSocket::from_upgraded(stream, &[], connection);
+        socket.bounded = self.probe();
+        socket
+    }
+}
+
 /// A stream that has until `end` for everything together.
 ///
 /// That is on the clock of the system, and nobody can give another. A [`TimedSocket`] waits in the
@@ -15,22 +41,18 @@ struct By<'a, S> {
     end: Deadline,
     /// That of the whole opening, where `end` was capped.
     whole: Deadline,
-    /// Its own timeouts are left out.
-    alone: bool,
-    /// Whether the stream ends a call at `end`.
-    bounded: bool,
+    mode: &'a Mode<S>,
     read: Operation,
     write: Operation,
 }
 
 impl<'a, S> By<'a, S> {
-    fn new(stream: &'a mut S, end: Deadline, alone: bool, bounded: bool) -> Self {
+    fn new(stream: &'a mut S, end: Deadline, mode: &'a Mode<S>) -> Self {
         Self {
             stream,
             end,
             whole: end,
-            alone,
-            bounded,
+            mode,
             read: Operation::default(),
             write: Operation::default(),
         }
@@ -48,7 +70,7 @@ impl<'a, S> By<'a, S> {
                 end: self.end,
                 clock: Arc::clone(SystemClock::shared()),
                 last_look: false,
-                alone: self.alone,
+                alone: matches!(self.mode, Mode::Override(_)),
             };
             let operation = match way {
                 Way::Read => &mut self.read,
@@ -91,7 +113,7 @@ impl<S: Read + Write> OpeningIo for By<'_, S> {
     }
 
     fn bounded(&self) -> bool {
-        self.bounded
+        self.mode.probe().is_some_and(|probe| probe(self.stream))
     }
 
     fn in_time(&self) -> io::Result<()> {
@@ -190,7 +212,7 @@ pub fn accept_with<S: Punctual>(
     stream: S,
     policy: &AcceptPolicy,
 ) -> Result<(WebSocket<S>, ServerHandshake), Error> {
-    accept_by(stream, policy, by_default(), false)
+    accept_by(stream, policy, by_default(), Mode::Punctual(S::bounded))
 }
 
 fn by_default() -> Deadline {
@@ -232,16 +254,16 @@ pub fn accept_until<S: Punctual>(
     policy: &AcceptPolicy,
     deadline: Deadline,
 ) -> Result<(WebSocket<S>, ServerHandshake), Error> {
-    accept_by(stream, policy, deadline, true)
+    accept_by(stream, policy, deadline, Mode::Override(S::bounded))
 }
 
 fn accept_by<S: Punctual>(
     mut stream: S,
     policy: &AcceptPolicy,
     end: Deadline,
-    alone: bool,
+    mode: Mode<S>,
 ) -> Result<(WebSocket<S>, ServerHandshake), Error> {
-    let mut opening = By::new(&mut stream, end, alone, true);
+    let mut opening = By::new(&mut stream, end, &mode);
     let connection = straumr_diagnostics::next_connection_id();
     let accepted = match complete(opening::accept(&mut opening, policy, connection)) {
         Ok(accepted) => {
@@ -260,21 +282,20 @@ fn accept_by<S: Punctual>(
             return Err(Error::Request(refused));
         }
     };
-    let ws = WebSocket::from_upgraded(stream, &[], accepted.connection).with_bounded_reads();
+    let ws = mode.upgraded(stream, accepted.connection);
     Ok((ws, accepted.handshake))
 }
 
 fn by<S, T>(
     stream: &mut S,
     end: Deadline,
-    alone: bool,
-    bounded: bool,
+    mode: &Mode<S>,
     handshake: impl FnOnce(&mut By<'_, S>) -> Result<T, Error>,
 ) -> Result<T, Error>
 where
     S: Read + Write,
 {
-    let mut opening = By::new(stream, end, alone, bounded);
+    let mut opening = By::new(stream, end, mode);
     let value = handshake(&mut opening)?;
     // The time can run out behind the last read or write.
     opening.in_time()?;
@@ -359,8 +380,14 @@ pub fn connect_with<S: Punctual>(
     path: &str,
     handshake: &ClientHandshake,
 ) -> Result<(WebSocket<S>, Option<String>), Error> {
-    connect_by(stream, host, path, handshake, by_default(), false, true)
-        .map(|(ws, protocol)| (ws.with_bounded_reads(), protocol))
+    connect_by(
+        stream,
+        host,
+        path,
+        handshake,
+        by_default(),
+        Mode::Punctual(S::bounded),
+    )
 }
 
 /// As [`connect_with`], with one absolute deadline for all of it, on the terms of
@@ -380,8 +407,14 @@ pub fn connect_until<S: Punctual>(
     handshake: &ClientHandshake,
     deadline: Deadline,
 ) -> Result<(WebSocket<S>, Option<String>), Error> {
-    connect_by(stream, host, path, handshake, deadline, true, true)
-        .map(|(ws, protocol)| (ws.with_bounded_reads(), protocol))
+    connect_by(
+        stream,
+        host,
+        path,
+        handshake,
+        deadline,
+        Mode::Override(S::bounded),
+    )
 }
 
 /// As [`connect_with`] over any stream, also one that is not [`Punctual`]: one that keeps a
@@ -427,7 +460,7 @@ pub fn connect_over<S: Read + Write>(
     handshake: &ClientHandshake,
     deadline: Deadline,
 ) -> Result<(WebSocket<S>, Option<String>), Error> {
-    connect_by(stream, host, path, handshake, deadline, false, false)
+    connect_by(stream, host, path, handshake, deadline, Mode::BestEffort)
 }
 
 fn connect_by<S: Read + Write>(
@@ -436,13 +469,12 @@ fn connect_by<S: Read + Write>(
     path: &str,
     handshake: &ClientHandshake,
     end: Deadline,
-    alone: bool,
-    bounded: bool,
+    mode: Mode<S>,
 ) -> Result<(WebSocket<S>, Option<String>), Error> {
-    let (connection, protocol) = by(&mut stream, end, alone, bounded, |opening| {
+    let (connection, protocol) = by(&mut stream, end, &mode, |opening| {
         complete(opening::connect(opening, host, path, handshake))
     })?;
-    let ws = WebSocket::from_upgraded(stream, &[], connection);
+    let ws = mode.upgraded(stream, connection);
     Ok((ws, protocol))
 }
 
@@ -500,7 +532,18 @@ mod tests {
                         slow: Duration::ZERO,
                     };
                     let end = Deadline::NEVER;
-                    let opened = connect_by(stream, "a", "/", &handshake, end, false, bounded);
+                    let opened = connect_by(
+                        stream,
+                        "a",
+                        "/",
+                        &handshake,
+                        end,
+                        if bounded {
+                            Mode::Punctual(|_| true)
+                        } else {
+                            Mode::BestEffort
+                        },
+                    );
                     let error = opened.map(drop).unwrap_err();
                     // This one says that the time is over, and not that anything was lost.
                     let looks = bounded && kind != WouldBlock;
@@ -539,7 +582,7 @@ mod tests {
                 slow,
             };
             let end = Deadline::after(Instant::now(), whole);
-            let opened = connect_by(stream, "a", "/", &handshake, end, true, true);
+            let opened = connect_by(stream, "a", "/", &handshake, end, Mode::Override(|_| true));
             let error = opened.map(drop).unwrap_err();
             if whole == SHORT {
                 assert!(error.is_timeout(), "{error:?}");
@@ -559,25 +602,43 @@ mod tests {
         let late = |opening: &mut By<'_, TimedSocket>| {
             straumr_test_support::eventually("the end of the time", || opening.in_time().is_err());
         };
-        let error = by(&mut socket, deadline, true, true, |opening| {
-            late(opening);
-            // Whatever room there is, the peer hears nothing of it any more.
-            let written = opening.call(Way::Write, |stream| stream.write(b"late"));
-            assert!(matches!(written, Poll::Ready(Err(e)) if is_timeout(&e)));
-            Ok(())
-        });
+        let error = by(
+            &mut socket,
+            deadline,
+            &Mode::Override(|_| true),
+            |opening| {
+                late(opening);
+                // Whatever room there is, the peer hears nothing of it any more.
+                let written = opening.call(Way::Write, |stream| stream.write(b"late"));
+                assert!(matches!(written, Poll::Ready(Err(e)) if is_timeout(&e)));
+                Ok(())
+            },
+        );
         assert!(error.unwrap_err().is_timeout());
         // A failure of its own is not replaced.
-        let error = by::<_, ()>(&mut socket, deadline, true, true, |opening| {
-            late(opening);
-            Err(Error::Closed)
-        });
+        let error = by::<_, ()>(
+            &mut socket,
+            deadline,
+            &Mode::Override(|_| true),
+            |opening| {
+                late(opening);
+                Err(Error::Closed)
+            },
+        );
         assert!(matches!(error, Err(Error::Closed)));
         let hour = Deadline::after(Instant::now(), Duration::from_secs(3600));
-        assert_eq!(by(&mut socket, hour, true, true, |_| Ok(1)).unwrap(), 1);
+        assert_eq!(
+            by(&mut socket, hour, &Mode::Override(|_| true), |_| Ok(1)).unwrap(),
+            1
+        );
         // Nothing comes, and the socket itself would wait for ever.
         let soon = Instant::now() + Duration::from_millis(20);
-        let error = accept_by(socket, &AcceptPolicy::new(), Deadline::at(soon), false);
+        let error = accept_by(
+            socket,
+            &AcceptPolicy::new(),
+            Deadline::at(soon),
+            Mode::Punctual(BoundedIo::bounded),
+        );
         assert!(error.unwrap_err().is_timeout());
         assert!(Instant::now() >= soon);
     }
