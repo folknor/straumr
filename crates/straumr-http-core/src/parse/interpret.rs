@@ -135,61 +135,64 @@ fn scan_fields(head: &[u8], fields: &[Field], message: Message) -> Result<FieldF
         Message::Response { .. } => Some(crate::tuning::EMPTY_CODINGS),
     };
     let tunnel = message.response() == Some(ResponseKind::HandOff(crate::HandOff::Tunnel));
-    // The lengths of the seven names below: most fields are ruled out before
-    // any compare.
-    const LENGTHS: u32 =
-        (1 << 4) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 14) | (1 << 16) | (1 << 17);
+    use crate::fields::Role;
     for field in fields {
         let name = field.name.get(head);
-        if name.len() > 17 || LENGTHS & (1 << name.len()) == 0 {
-            continue;
-        }
         let value = field.value.get(head);
-        if !tunnel && name.eq_ignore_ascii_case(b"content-length") {
-            add_content_length(&mut facts.content_length, value)?;
-        } else if !tunnel && name.eq_ignore_ascii_case(b"transfer-encoding") {
-            if facts.transfer == Transfer::Absent {
-                facts.transfer = Transfer::Empty;
+        match Role::of(name) {
+            Role::Length if !tunnel => {
+                add_content_length(&mut facts.content_length, value)?;
             }
-            let mut chunked_params = false;
-            transfer_codings(value, &mut empty_codings, |coding, params| {
-                let chunked = coding.eq_ignore_ascii_case(b"chunked");
-                facts.transfer = facts.transfer.observe(chunked);
-                chunked_params |= chunked && params;
-            })?;
-            if chunked_params {
-                return Err(PeerError::InvalidTransferEncoding);
-            }
-        } else if name.eq_ignore_ascii_case(b"connection")
-            || (message.proxy() && name.eq_ignore_ascii_case(b"proxy-connection"))
-        {
-            let proxy = name.len() == b"proxy-connection".len();
-            for token in list_elements(value) {
-                if token.eq_ignore_ascii_case(b"close") {
-                    facts.close |= !proxy;
-                    facts.proxy_close |= proxy;
-                } else if token.eq_ignore_ascii_case(b"keep-alive") {
-                    facts.keep_alive = true;
-                } else if !proxy && token.eq_ignore_ascii_case(b"upgrade") {
-                    facts.upgrade_token = true;
+            Role::Transfer if !tunnel => {
+                if facts.transfer == Transfer::Absent {
+                    facts.transfer = Transfer::Empty;
+                }
+                let mut chunked_params = false;
+                transfer_codings(value, &mut empty_codings, |coding, params| {
+                    let chunked = coding.eq_ignore_ascii_case(b"chunked");
+                    facts.transfer = facts.transfer.observe(chunked);
+                    chunked_params |= chunked && params;
+                })?;
+                if chunked_params {
+                    return Err(PeerError::InvalidTransferEncoding);
                 }
             }
-        } else if name.eq_ignore_ascii_case(b"upgrade") {
-            facts.upgrade_offer |= list_elements(value).any(is_upgrade_protocol);
-        } else if name.eq_ignore_ascii_case(b"host") {
-            facts.host = match facts.host {
-                HostField::Absent => HostField::One(field.value),
-                _ => HostField::Duplicate,
-            };
-        } else if name.eq_ignore_ascii_case(b"expect") {
-            // RFC 9110 section 10.1.1: the expectation is case-insensitive.
-            for e in list_elements(value) {
-                if crate::fields::is_continue(e) {
-                    facts.expectations.continue_requested = true;
-                } else {
-                    facts.expectations.other = true;
+            role @ (Role::Connection | Role::ProxyConnection) => {
+                let proxy = role == Role::ProxyConnection;
+                if proxy && !message.proxy() {
+                    continue;
+                }
+                for token in list_elements(value) {
+                    if token.eq_ignore_ascii_case(b"close") {
+                        facts.close |= !proxy;
+                        facts.proxy_close |= proxy;
+                    } else if token.eq_ignore_ascii_case(b"keep-alive") {
+                        facts.keep_alive = true;
+                    } else if !proxy && token.eq_ignore_ascii_case(b"upgrade") {
+                        facts.upgrade_token = true;
+                    }
                 }
             }
+            Role::Upgrade => {
+                facts.upgrade_offer |= list_elements(value).any(is_upgrade_protocol);
+            }
+            Role::Host => {
+                facts.host = match facts.host {
+                    HostField::Absent => HostField::One(field.value),
+                    _ => HostField::Duplicate,
+                };
+            }
+            Role::Expect => {
+                // RFC 9110 section 10.1.1: the expectation is case-insensitive.
+                for e in list_elements(value) {
+                    if crate::fields::is_continue(e) {
+                        facts.expectations.continue_requested = true;
+                    } else {
+                        facts.expectations.other = true;
+                    }
+                }
+            }
+            Role::Other | Role::Length | Role::Transfer => {}
         }
     }
     Ok(facts)

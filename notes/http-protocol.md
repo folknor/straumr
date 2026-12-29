@@ -59,16 +59,6 @@ Give core one exhaustive coding definition with token, aliases and a typed codin
 
 `src/router.rs::is_path` used by pattern parsing and `App::rewrite`, and `straumr-http-core/src/raw.rs::OwnedRequestHead::set_path` spell leading slash, absence of query and target character validation independently. `App::rewrite` and `set_path` also separately recognize origin and absolute forms. They agree. Core should expose a checked request path and a target-form capability. Keep checking intermediate rewrites before the next callback and final installation against the head's size limits. The empty-to-root convention belongs to App. The repeated checks serve different purposes, the definitions of validity should be one.
 
-## MSG-010 - Which field names have a special role is listed in several places, one of them a mask of lengths
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`parse/interpret.rs::scan_fields` has seven field names, a hand-built bit mask of their lengths and a separate upper bound of 17. The seven lengths match today. A new branch can compile and never run if its length misses the mask. Proxy handling also infers which name matched from its length. Generate the filter and dispatch from a field enum or remove the prefilter. Test every declared spelling in mixed case against the unfiltered classifier, including the proxy-only case. An exhaustive match then makes adding a recognized name require a decision.
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`parse/interpret.rs::scan_fields` has a hand-written length mask, maximum 17, string comparisons and a second length check to tell Proxy-Connection from Connection. The mask currently covers the recognized names. A new comparison can compile while its length is silently skipped. `fields.rs::ReservedHeader::for_name` and the web RequestBuilder independently identify Content-Length and Transfer-Encoding as framing. `check_request_field`, `interpret_request` via scan_fields and `raw::validate` recognize Host and check uniqueness. A static field-name classification in `fields.rs` should generate the length dispatch and return a known role or Other. Project the overlapping properties independently. Transfer-Encoding is both framing and hop-by-hop. Keep the existing shared HOP_BY_HOP and trailer predicates as one decision each, and keep the independent validation of foreign storage.
-
 # Heads of HTTP/1.1
 
 ## MSG-014 - A response is parsed without knowing its request

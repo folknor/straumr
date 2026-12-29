@@ -94,11 +94,11 @@ impl RequestBuilder {
     /// `transfer-encoding`, and otherwise [`UsageError::InvalidRequest`] with
     /// the parser's reason.
     pub fn body(mut self, body: impl Into<Vec<u8>>) -> Result<Request, UsageError> {
-        let reserved = ["content-length", "transfer-encoding"];
+        use straumr_http_core::fields::ReservedHeader;
         if self
             .fields
             .iter()
-            .any(|(name, _)| reserved.iter().any(|r| name.eq_ignore_ascii_case(r)))
+            .any(|(name, _)| ReservedHeader::for_name(name) == Some(ReservedHeader::Framing))
         {
             return Err(UsageError::ReservedHeader);
         }

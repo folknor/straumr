@@ -26,21 +26,59 @@ pub enum ReservedHeader {
     ProxyCredential,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    Length,
+    Transfer,
+    Connection,
+    ProxyConnection,
+    Upgrade,
+    Host,
+    Expect,
+    Other,
+}
+impl Role {
+    pub(crate) fn of(name: &[u8]) -> Self {
+        match name {
+            n if n.eq_ignore_ascii_case(b"content-length") => Self::Length,
+            n if n.eq_ignore_ascii_case(b"transfer-encoding") => Self::Transfer,
+            n if n.eq_ignore_ascii_case(b"connection") => Self::Connection,
+            n if n.eq_ignore_ascii_case(b"proxy-connection") => Self::ProxyConnection,
+            n if n.eq_ignore_ascii_case(b"upgrade") => Self::Upgrade,
+            n if n.eq_ignore_ascii_case(b"host") => Self::Host,
+            n if n.eq_ignore_ascii_case(b"expect") => Self::Expect,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[test]
+fn field_roles_ignore_case() {
+    for (name, role) in [
+        ("Content-Length", Role::Length),
+        ("Transfer-Encoding", Role::Transfer),
+        ("Connection", Role::Connection),
+        ("Proxy-Connection", Role::ProxyConnection),
+        ("Upgrade", Role::Upgrade),
+        ("Host", Role::Host),
+        ("Expect", Role::Expect),
+        ("ExpectS", Role::Other),
+    ] {
+        assert_eq!(Role::of(name.as_bytes()), role);
+    }
+}
+
 impl ReservedHeader {
     pub fn classify(name: &http::HeaderName) -> Option<Self> {
         Self::for_name(name.as_str())
     }
 
     pub fn for_name(name: &str) -> Option<Self> {
-        match name {
-            _ if name.eq_ignore_ascii_case("host") => Some(Self::Routing),
-            _ if name.eq_ignore_ascii_case("expect") => Some(Self::Expectation),
+        match Role::of(name.as_bytes()) {
+            Role::Host => Some(Self::Routing),
+            Role::Expect => Some(Self::Expectation),
             _ if name.eq_ignore_ascii_case("proxy-authorization") => Some(Self::ProxyCredential),
-            _ if name.eq_ignore_ascii_case("content-length")
-                || name.eq_ignore_ascii_case("transfer-encoding") =>
-            {
-                Some(Self::Framing)
-            }
+            Role::Length | Role::Transfer => Some(Self::Framing),
             _ if is_standard_hop_by_hop(name.as_bytes()) => Some(Self::HopByHop),
             _ => None,
         }
