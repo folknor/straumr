@@ -73,12 +73,6 @@ In `cipher/poly1305.rs`, `State::block` takes a full array and a boolean indicat
 
 `chacha20.rs::ietf_fits` computes the available blocks for an arbitrary starting counter. `chacha20poly1305.rs` fixes block zero in `poly_key`, declares `MAX_PLAINTEXT_LEN`, starts `stitched_body` at one, advances by sixteen, and reconstructs the tail counter in both `encrypt_inner` and `decrypt_inner`. The rollback closure and bench-only `ChaChaPoly1305Parts::chacha20` also use one. These agree. The standalone stream's range check remains appropriate. Give the stream a checked counter range with capacity and whole-block splitting, then give the AEAD one payload start and derive its bound and continuations from that range. Keep the test of the last legal block independent.
 
-## ALG-008 - What completes a GCM tag and lets plaintext be kept has several owners
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`Gcm::ghash` plus `tag`, `seal_fused` and `open_fused` all finish the ciphertext field, incorporate the length block and combine with the mask. The fused routes consume a tail where the fallback consumes the entire field. `open_fused`, fallback `decrypt_j0` and ChaCha `decrypt_inner` each implement the full-tag verdict. They agree. Put GCM field completion on the accumulator and the comparison on the tag, then require successful verification to commit the pending prefix. Keep the two-pass option of authenticating before any transform. The independent serial GHASH and two-pass test references should stay independent.
-
 ## ALG-009 - Which accelerated GCM runs is inferred in several places
 
 *Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
@@ -94,18 +88,6 @@ Put a plan in GCM with a two-pass case that can still use hardware AES and hardw
 Move `Rollback`, tag verification and the pending-open result together under `cipher/aead`. Leave CBC and raw block processing outside that contract. Group GCM orchestration with GHASH and its fused backends. Today the x86 fused implementation reaches into AES schedules, GHASH table internals and `wide_x86`, while AES itself describes the resulting mode to benches. The mode is the natural parent of those joint operations. Keep the AES primitive independently usable. PBES2 currently constructs `Gcm::new(Aes256::new(...))` directly in both directions. It can use the same typed AEAD import and expansion as TLS while retaining its own envelope formatting and CBC branch.
 
 Split the large inline ChaCha and Poly1305 architecture modules into files along their existing kernel boundaries. Put the stitched operation with the AEAD. `OneTimeKey` currently lives in the AEAD module and Poly1305 consumes it, while the AEAD imports Poly1305's backend and IFMA stitch state. Keep minting authority with the block-zero derivation. Expose only the typed operation needed to start and finish a stitched pass. Preserve the no-clone, consuming key contract.
-
-## ALG-011 - A length error of an AEAD does not say which length
-
-*Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**A length error loses its subject.** `cipher/gcm/mod.rs` combines the AAD and payload checks into AeadError::InputTooLong. ChaCha reports the same variant for payload. Display in `cipher/mod.rs` says only that a mode limit was exceeded. Even a preserved TLS RecordSeal cause cannot identify which field failed. Carry a field discriminator and algorithm limit in local errors, without bytes or key material. Keep authentication refusal uniform. Test each length predicate independently with numeric inputs and verify the local error chain. A public enum with exhaustive matches can enforce handling.
-
-## ALG-012 - Sealing, vector tests and tag checks share an error type that is wider than each needs
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-The main public errors already support branching. Narrow the remaining mismatches. `Aead::seal` cannot report a tag mismatch, and `InvalidNonceLength` exists only for a test adapter. Use a length failure for seal, compose it into the open error, and keep variable-nonce failures with the vector adapter. Keep the public authentication refusal uniform. The current `TagMismatch` unit struct is used by ChaCha while GCM constructs the enum variant directly. Give both the same verification result.
 
 # Digests, key derivation and CPU paths
 

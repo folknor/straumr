@@ -16,8 +16,7 @@ mod fused_arm;
 mod fused_x86;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use super::aes::with_schedule;
-use super::{AeadError, AeadTag, Nonce96, aes::AesKey, ghash::Ghash};
-use crate::ct::ConstantTimeEq;
+use super::{AeadError, AeadLengthError, AeadTag, Nonce96, aes::AesKey, ghash::Ghash};
 use crate::zeroize::ZeroizeOnDrop;
 #[cfg(all(straumr_probe, target_arch = "x86_64"))]
 pub use fused_x86::{GcmBlocks, gcm_at_every_level};
@@ -32,6 +31,13 @@ impl GcmCounter {
         let low = (self.0 as u32).wrapping_add(blocks as u32);
         Self((self.0 & !0xffff_ffff) | u128::from(low))
     }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VectorError {
+    InvalidNonceLength,
+    Operation(AeadError),
 }
 
 /// AES-GCM with a fixed AES schedule and its derived hash key.
@@ -67,11 +73,18 @@ impl Gcm {
         }
     }
 
-    fn ghash(&self, aad: &[u8], ct: &[u8]) -> u128 {
-        let x = self.ghash.update(0, aad);
-        let x = self.ghash.update(x, ct);
-        // Length block: [len(aad)]₆₄ ‖ [len(ct)]₆₄, in bits.
-        self.ghash.mul_h(x ^ Self::len_block(aad.len(), ct.len()))
+    /// Finish the ciphertext field after zero or more fused blocks.
+    fn finish_tag(
+        &self,
+        mask: u128,
+        x: u128,
+        tail: &[u8],
+        aad_len: usize,
+        total: usize,
+    ) -> [u8; 16] {
+        let x = self.ghash.update(x, tail);
+        let digest = self.ghash.mul_h(x ^ Self::len_block(aad_len, total));
+        (mask ^ digest).to_be_bytes()
     }
 
     /// XORs the GCTR keystream (counter increments only its low 32 bits) into
@@ -102,7 +115,13 @@ impl Gcm {
 
     /// Computes the authentication tag `E_K(J0) ⊕ GHASH(aad, ct)`.
     fn tag(&self, j0: u128, aad: &[u8], ct: &[u8]) -> [u8; 16] {
-        (self.tag_mask(j0) ^ self.ghash(aad, ct)).to_be_bytes()
+        self.finish_tag(
+            self.tag_mask(j0),
+            self.ghash.update(0, aad),
+            ct,
+            aad.len(),
+            ct.len(),
+        )
     }
 
     /// Single-pass AES-CTR ⊕ GHASH ("stitched") implementation of the GCM
@@ -188,13 +207,10 @@ impl Gcm {
         let ctr0 = GcmCounter(j0).advance(1);
         let (x, fused) = self.fused_bulk(ctr0, aad, buffer, true)?;
         // The counter after `fused/16` blocks; GCM `inc32` wraps modulo 2³².
+        let total = buffer.len();
         let tail = &mut buffer[fused..];
         self.gctr(ctr0.advance(fused / 16), tail);
-        let x = self.ghash.update(x, tail);
-        let x = self
-            .ghash
-            .mul_h(x ^ Self::len_block(aad.len(), buffer.len()));
-        Some((self.tag_mask(j0) ^ x).to_be_bytes())
+        Some(self.finish_tag(self.tag_mask(j0), x, tail, aad.len(), total))
     }
 
     /// Fused open. The stitched bulk decrypts while it hashes, so the bulk
@@ -219,14 +235,10 @@ impl Gcm {
         let (x, fused) = self.fused_bulk(ctr0, aad, buffer, false)?;
         let (bulk, tail) = buffer.split_at_mut(fused);
         let rollback = super::Rollback::new(bulk, |b| self.gctr(ctr0, b));
-        let x = self.ghash.update(x, tail);
-        let x = self.ghash.mul_h(x ^ Self::len_block(aad.len(), total_len));
-        let expected = (mask ^ x).to_be_bytes();
-        // The accept/reject verdict is the public outcome of decryption.
-        if !expected[..].ct_eq(&tag.0).declassify() {
-            return Some(Err(AeadError::TagMismatch));
+        let expected = self.finish_tag(mask, x, tail, aad.len(), total_len);
+        if let Err(mismatch) = rollback.verify(tag, &expected) {
+            return Some(Err(mismatch.into()));
         }
-        rollback.commit();
         self.gctr(ctr0.advance(fused / 16), tail);
         Some(Ok(()))
     }
@@ -239,22 +251,25 @@ impl Gcm {
     pub const MAX_PLAINTEXT_LEN: u64 = (1u64 << 36) - 32;
 
     #[cfg(test)]
-    fn validate_nonce(nonce: &[u8]) -> Result<(), AeadError> {
+    fn validate_nonce(nonce: &[u8]) -> Result<(), VectorError> {
         if nonce.is_empty() || nonce.len() as u64 > Self::MAX_AAD_LEN {
-            return Err(AeadError::InvalidNonceLength);
+            return Err(VectorError::InvalidNonceLength);
         }
         Ok(())
     }
 
-    fn validate_lengths(aad_len: u64, payload_len: u64) -> Result<(), AeadError> {
-        if aad_len > Self::MAX_AAD_LEN || payload_len > Self::MAX_PLAINTEXT_LEN {
-            return Err(AeadError::InputTooLong);
+    fn validate_lengths(aad_len: u64, payload_len: u64) -> Result<(), AeadLengthError> {
+        if aad_len > Self::MAX_AAD_LEN {
+            return Err(AeadLengthError::AssociatedData(Self::MAX_AAD_LEN));
+        }
+        if payload_len > Self::MAX_PLAINTEXT_LEN {
+            return Err(AeadLengthError::Payload(Self::MAX_PLAINTEXT_LEN));
         }
         Ok(())
     }
 
     /// Encrypts `buffer` in place and returns the 16-byte authentication tag,
-    /// binding the optional `aad`. [`AeadError::InputTooLong`] if the payload
+    /// binding the optional `aad`. [`AeadLengthError`] if the payload
     /// exceeds `2^39 − 256` bits or the associated data `2^64 − 1` bits, with
     /// `buffer` untouched.
     pub fn try_encrypt(
@@ -262,7 +277,7 @@ impl Gcm {
         nonce: Nonce96,
         aad: &[u8],
         buffer: &mut [u8],
-    ) -> Result<AeadTag, AeadError> {
+    ) -> Result<AeadTag, AeadLengthError> {
         self.encrypt_j0(Self::j0_96(nonce), aad, buffer)
     }
 
@@ -274,12 +289,18 @@ impl Gcm {
         nonce: &[u8],
         aad: &[u8],
         buffer: &mut [u8],
-    ) -> Result<AeadTag, AeadError> {
+    ) -> Result<AeadTag, VectorError> {
         Self::validate_nonce(nonce)?;
         self.encrypt_j0(self.j0(nonce), aad, buffer)
+            .map_err(|e| VectorError::Operation(e.into()))
     }
 
-    fn encrypt_j0(&self, j0: u128, aad: &[u8], buffer: &mut [u8]) -> Result<AeadTag, AeadError> {
+    fn encrypt_j0(
+        &self,
+        j0: u128,
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<AeadTag, AeadLengthError> {
         Self::validate_lengths(aad.len() as u64, buffer.len() as u64)?;
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if let Some(tag) = self.seal_fused(j0, aad, buffer) {
@@ -310,7 +331,7 @@ impl Gcm {
     /// `MAP_SHARED` mapping, an `io_uring`/DMA region). Decrypt into private
     /// memory and copy out after `Ok`.
     ///
-    /// Oversized inputs return [`AeadError::InputTooLong`] before any
+    /// Oversized inputs return [`AeadLengthError`] before any
     /// bytes are modified.
     pub fn try_decrypt(
         &self,
@@ -331,9 +352,10 @@ impl Gcm {
         aad: &[u8],
         buffer: &mut [u8],
         tag: &AeadTag,
-    ) -> Result<(), AeadError> {
+    ) -> Result<(), VectorError> {
         Self::validate_nonce(nonce)?;
         self.decrypt_j0(self.j0(nonce), aad, buffer, tag)
+            .map_err(VectorError::Operation)
     }
 
     fn decrypt_j0(
@@ -350,10 +372,7 @@ impl Gcm {
         }
         // GHASH is computed over the ciphertext, which is still in `buffer`.
         let expected = self.tag(j0, aad, buffer);
-        // The accept/reject verdict is the public outcome of decryption.
-        if !expected[..].ct_eq(&tag.0).declassify() {
-            return Err(AeadError::TagMismatch);
-        }
+        tag.verify(&expected)?;
         self.gctr(GcmCounter(j0).advance(1), buffer);
         Ok(())
     }
@@ -380,7 +399,17 @@ mod tests {
         assert_eq!(Gcm::validate_lengths(aad, payload), Ok(()));
         assert_eq!(Gcm::validate_lengths(0, 0), Ok(()));
         for (a, p) in [(aad + 1, 0), (0, payload + 1), (u64::MAX, 0), (0, u64::MAX)] {
-            assert_eq!(Gcm::validate_lengths(a, p), Err(AeadError::InputTooLong));
+            let expected = if a > aad {
+                AeadLengthError::AssociatedData(aad)
+            } else {
+                AeadLengthError::Payload(payload)
+            };
+            assert_eq!(Gcm::validate_lengths(a, p), Err(expected));
+            let open = AeadError::from(expected);
+            assert_eq!(
+                core::error::Error::source(&open).unwrap().downcast_ref(),
+                Some(&expected)
+            );
         }
     }
 
@@ -936,12 +965,12 @@ mod tests {
         let mut buf = *b"twelve bytes";
         assert_eq!(
             g.encrypt_with_variable_nonce(&[], b"", &mut buf),
-            Err(AeadError::InvalidNonceLength)
+            Err(VectorError::InvalidNonceLength)
         );
         assert_eq!(&buf, b"twelve bytes", "buffer untouched on error");
         assert_eq!(
             g.decrypt_with_variable_nonce(&[], b"", &mut buf, &AeadTag([0; 16])),
-            Err(AeadError::InvalidNonceLength)
+            Err(VectorError::InvalidNonceLength)
         );
         assert_eq!(&buf, b"twelve bytes");
 
@@ -960,7 +989,7 @@ mod tests {
         bad.0[3] ^= 1;
         assert_eq!(
             g.decrypt_with_variable_nonce(&nonce, b"aad", &mut a, &bad),
-            Err(AeadError::TagMismatch)
+            Err(VectorError::Operation(AeadError::TagMismatch))
         );
         assert_eq!(a, ciphertext, "variable nonce restored ciphertext");
         assert_eq!(

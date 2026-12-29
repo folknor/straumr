@@ -173,7 +173,7 @@ fn local_failures_keep_their_alerts() {
         (Error::Internal(I::RecordLength), 22),
         (
             Error::Internal(I::RecordSeal(
-                straumr_crypto::cipher::AeadError::InputTooLong,
+                straumr_crypto::cipher::AeadLengthError::Payload(0),
             )),
             22,
         ),
@@ -283,10 +283,12 @@ fn a_limit_says_which_it_is() {
 
 #[test]
 fn a_failed_seal_keeps_its_cause() {
-    use straumr_crypto::cipher::AeadError;
-    let error = Error::Internal(super::InternalFault::RecordSeal(AeadError::InputTooLong));
+    use straumr_crypto::cipher::AeadLengthError;
+    let error = Error::Internal(super::InternalFault::RecordSeal(AeadLengthError::Payload(
+        0,
+    )));
     let cause = core::error::Error::source(&error).unwrap();
-    assert_eq!(cause.downcast_ref(), Some(&AeadError::InputTooLong));
+    assert_eq!(cause.downcast_ref(), Some(&AeadLengthError::Payload(0)));
 }
 
 #[test]

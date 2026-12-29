@@ -194,7 +194,7 @@ pub enum Error {
     /// The outer envelope or its parameters failed DER or PEM decoding.
     Der(crate::der::Error),
     /// GCM could not encrypt the supplied plaintext.
-    Encryption(crate::cipher::AeadError),
+    Encryption(crate::cipher::AeadLengthError),
     /// PBKDF2 could not derive the encryption key.
     Kdf(crate::kdf::Pbkdf2Error),
     /// A field has the wrong size or a value outside its supported range.

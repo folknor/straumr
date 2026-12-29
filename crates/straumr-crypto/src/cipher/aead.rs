@@ -4,7 +4,7 @@
 //! nonce, associated data and a detached tag. Which cipher object and which
 //! kernel serve it is not part of the interface.
 
-use super::{AeadError, AeadTag, Aes128, Aes256, ChaCha20Poly1305, Gcm, Nonce96};
+use super::{AeadError, AeadLengthError, AeadTag, Aes128, Aes256, ChaCha20Poly1305, Gcm, Nonce96};
 use crate::zeroize::Zeroizing;
 
 /// An exact-length key import was given the wrong number of bytes.
@@ -133,14 +133,14 @@ impl Aead {
     /// [`Nonce96`] for what a repeat gives away.
     ///
     /// # Errors
-    /// [`AeadError::InputTooLong`] and nothing else, if `buffer` or `aad` is
+    /// [`AeadLengthError`] and nothing else, if `buffer` or `aad` is
     /// longer than the algorithm allows. `buffer` is unchanged then.
     pub fn seal(
         &self,
         nonce: Nonce96,
         aad: &[u8],
         buffer: &mut [u8],
-    ) -> Result<AeadTag, AeadError> {
+    ) -> Result<AeadTag, AeadLengthError> {
         match &self.0 {
             Cipher::AesGcm(gcm) => gcm.try_encrypt(nonce, aad, buffer),
             Cipher::ChaCha20Poly1305(chacha) => chacha.try_encrypt(nonce, aad, buffer),
@@ -158,7 +158,7 @@ impl Aead {
     ///
     /// # Errors
     /// [`AeadError::TagMismatch`] if the tag is wrong and
-    /// [`AeadError::InputTooLong`] if `buffer` or `aad` is longer than the
+    /// [`AeadLengthError`] if `buffer` or `aad` is longer than the
     /// algorithm allows. With either, `buffer` holds what it was given.
     pub fn open(
         &self,
@@ -210,7 +210,7 @@ mod tests {
     /// refused comes back as it was, and opens with the right tag.
     #[test]
     fn each_algorithm_is_its_cipher_and_a_refused_message_is_restored() {
-        type Seal<'a> = &'a dyn Fn(Nonce96, &[u8], &mut [u8]) -> Result<AeadTag, AeadError>;
+        type Seal<'a> = &'a dyn Fn(Nonce96, &[u8], &mut [u8]) -> Result<AeadTag, AeadLengthError>;
         let bytes: [u8; 32] = core::array::from_fn(|i| u8::try_from(i * 7 + 1).unwrap());
         let half = Zeroizing::new(*bytes.first_chunk::<16>().unwrap());
         let whole = Zeroizing::new(bytes);

@@ -18,10 +18,9 @@ use super::chacha20::{Interleave, simd512::xor_pass};
 #[cfg(target_arch = "x86_64")]
 use super::poly1305::ifma::Stitch;
 use super::poly1305::{Backend, Poly1305};
-use super::{AeadError, AeadTag, Nonce96, TagMismatch};
+use super::{AeadError, AeadLengthError, AeadTag, Nonce96, TagMismatch};
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::{self, Avx512Ifma};
-use crate::ct::ConstantTimeEq;
 use crate::zeroize::Zeroizing;
 
 /// One 16-block ChaCha batch feeds eight 128-byte MAC groups.
@@ -166,23 +165,23 @@ impl ChaCha20Poly1305 {
     /// catastrophic.
     pub const MAX_PLAINTEXT_LEN: u64 = (u32::MAX as u64) * 64;
 
-    /// [`AeadError::InputTooLong`] past [`Self::MAX_PLAINTEXT_LEN`].
-    fn check_len(len: u64) -> Result<(), AeadError> {
+    /// [`AeadLengthError`] past [`Self::MAX_PLAINTEXT_LEN`].
+    fn check_len(len: u64) -> Result<(), AeadLengthError> {
         if len > Self::MAX_PLAINTEXT_LEN {
-            return Err(AeadError::InputTooLong);
+            return Err(AeadLengthError::Payload(Self::MAX_PLAINTEXT_LEN));
         }
         Ok(())
     }
 
     /// Encrypts `buffer` in place and returns the 16-byte tag, binding `aad`.
-    /// [`AeadError::InputTooLong`] if `buffer.len()` exceeds
+    /// [`AeadLengthError`] if `buffer.len()` exceeds
     /// [`Self::MAX_PLAINTEXT_LEN`], with `buffer` untouched.
     pub fn try_encrypt(
         &self,
         nonce: Nonce96,
         aad: &[u8],
         buffer: &mut [u8],
-    ) -> Result<AeadTag, AeadError> {
+    ) -> Result<AeadTag, AeadLengthError> {
         Self::check_len(buffer.len() as u64)?;
         Ok(AeadTag(self.encrypt_inner(&nonce.0, aad, buffer)))
     }
@@ -206,7 +205,7 @@ impl ChaCha20Poly1305 {
     /// The tag is checked in constant time; on mismatch the buffer is left as
     /// ciphertext and [`AeadError::TagMismatch`] is returned.
     ///
-    /// Oversized inputs return [`AeadError::InputTooLong`] before any
+    /// Oversized inputs return [`AeadLengthError`] before any
     /// bytes are modified.
     pub fn try_decrypt(
         &self,
@@ -216,7 +215,7 @@ impl ChaCha20Poly1305 {
         tag: &AeadTag,
     ) -> Result<(), AeadError> {
         Self::check_len(buffer.len() as u64)?;
-        Ok(self.decrypt_inner(&nonce.0, aad, buffer, &tag.0)?)
+        Ok(self.decrypt_inner(&nonce.0, aad, buffer, tag)?)
     }
 
     fn decrypt_inner(
@@ -224,7 +223,7 @@ impl ChaCha20Poly1305 {
         nonce: &[u8; 12],
         aad: &[u8],
         buffer: &mut [u8],
-        tag: &[u8; 16],
+        tag: &AeadTag,
     ) -> Result<(), TagMismatch> {
         let mut mac = self.mac_with_aad(self.poly_key(nonce), aad);
         // The stitched loop decrypts its prefix while authenticating it. A
@@ -241,11 +240,7 @@ impl ChaCha20Poly1305 {
         let rollback = super::Rollback::new(prefix, |p| self.cipher.apply_keystream(nonce, 1, p));
         mac.update(rest);
         let expected = Self::finish_tag(mac, aad.len(), total_len);
-        // The accept/reject verdict is the public outcome of decryption.
-        if !expected.ct_eq(tag).declassify() {
-            return Err(TagMismatch);
-        }
-        rollback.commit();
+        rollback.verify(tag, &expected)?;
         self.cipher
             .apply_keystream(nonce, 1 + (done / 64) as u32, rest);
         Ok(())
@@ -471,7 +466,7 @@ only one tip for the future, sunscreen would be it.",
         assert_eq!(ChaCha20Poly1305::check_len(cap), Ok(()));
         assert_eq!(
             ChaCha20Poly1305::check_len(cap + 1),
-            Err(AeadError::InputTooLong)
+            Err(AeadLengthError::Payload(cap))
         );
     }
 

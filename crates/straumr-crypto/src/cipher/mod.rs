@@ -64,8 +64,7 @@ pub(crate) fn selected_kernels() -> [(&'static str, &'static str); 6] {
     ]
 }
 
-/// Undoes an in-place transform of `region` unless [`commit`](Self::commit)
-/// is called: the one rule every stitched AEAD open follows.
+/// Undoes the in-place transform unless [`verify`](Self::verify) succeeds.
 ///
 /// A stitched open decrypts while it authenticates, so before the verdict
 /// the region holds unauthenticated plaintext. The open arms this guard on
@@ -95,9 +94,11 @@ impl<'a, F: FnMut(&mut [u8])> Rollback<'a, F> {
         }
     }
 
-    /// The tag matched: keep the transformed bytes.
-    pub(crate) fn commit(mut self) {
+    /// Only a verified tag can disarm restoration.
+    fn verify(mut self, tag: &AeadTag, expected: &[u8; AeadTag::LEN]) -> Result<(), TagMismatch> {
+        tag.verify(expected)?;
         self.armed = false;
+        Ok(())
     }
 }
 
@@ -127,7 +128,12 @@ pub(crate) struct TagMismatch;
 /// layer counts records and refuses to pass the last sequence number, and
 /// PBES2 derives a key from a fresh random salt for every envelope.
 #[derive(Clone, Copy)]
-pub struct Nonce96(pub [u8; 12]);
+pub struct Nonce96(pub [u8; Self::LEN]);
+
+impl Nonce96 {
+    /// The encoded nonce length in bytes.
+    pub const LEN: usize = 12;
+}
 
 /// A full-width authentication tag for AES-GCM and ChaCha20-Poly1305.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,33 +142,70 @@ pub struct AeadTag(pub [u8; Self::LEN]);
 impl AeadTag {
     /// The encoded tag length in bytes.
     pub const LEN: usize = 16;
+
+    fn verify(&self, expected: &[u8; Self::LEN]) -> Result<(), TagMismatch> {
+        use crate::ct::ConstantTimeEq;
+        if expected.ct_eq(&self.0).declassify() {
+            Ok(())
+        } else {
+            Err(TagMismatch)
+        }
+    }
 }
 
-/// A length or authentication error from a fallible AEAD operation.
+/// A public mode limit in bytes. No contents or key material are included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AeadLengthError {
+    /// The associated data exceeds this many bytes.
+    AssociatedData(u64),
+    /// The plaintext or ciphertext exceeds this many bytes.
+    Payload(u64),
+}
+
+impl core::fmt::Display for AeadLengthError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (field, limit) = match self {
+            Self::AssociatedData(limit) => ("associated data", limit),
+            Self::Payload(limit) => ("payload", limit),
+        };
+        write!(f, "AEAD {field} exceeds {limit} bytes")
+    }
+}
+
+impl core::error::Error for AeadLengthError {}
+
+/// Opening failed before the transform or during authentication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AeadError {
-    /// The nonce is outside the range accepted by the GCM vector harness.
-    #[cfg(test)]
-    InvalidNonceLength,
-    /// The plaintext / ciphertext or associated data exceeds the mode's
-    /// standardised maximum (e.g. GCM's `2^39 − 256` bits).
-    InputTooLong,
-    /// The authentication tag did not verify; the ciphertext is inauthentic.
+    /// A public mode limit was exceeded.
+    InputTooLong(AeadLengthError),
+    /// The authentication tag did not verify.
     TagMismatch,
 }
 
 impl core::fmt::Display for AeadError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            #[cfg(test)]
-            AeadError::InvalidNonceLength => f.write_str("AEAD nonce length not supported"),
-            AeadError::InputTooLong => f.write_str("AEAD input exceeds the mode's length limit"),
-            AeadError::TagMismatch => f.write_str("AEAD authentication tag mismatch"),
+            Self::InputTooLong(cause) => cause.fmt(f),
+            Self::TagMismatch => f.write_str("AEAD authentication tag mismatch"),
         }
     }
 }
 
-impl core::error::Error for AeadError where Self: Send + Sync + 'static {}
+impl core::error::Error for AeadError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::InputTooLong(cause) => Some(cause),
+            Self::TagMismatch => None,
+        }
+    }
+}
+
+impl From<AeadLengthError> for AeadError {
+    fn from(cause: AeadLengthError) -> Self {
+        Self::InputTooLong(cause)
+    }
+}
 
 impl From<TagMismatch> for AeadError {
     fn from(_: TagMismatch) -> Self {
@@ -181,7 +224,7 @@ pub(crate) struct CounterOverflow;
 
 #[cfg(test)]
 mod rollback_tests {
-    use super::Rollback;
+    use super::{AeadTag, Rollback, TagMismatch};
 
     fn flip(b: &mut [u8]) {
         for x in b {
@@ -201,7 +244,16 @@ mod rollback_tests {
         assert_eq!(buf, orig, "dropped guard restores");
 
         flip(&mut buf);
-        Rollback::new(&mut buf, flip).commit();
+        let tag = AeadTag([1; 16]);
+        assert_eq!(
+            Rollback::new(&mut buf, flip).verify(&tag, &[2; 16]),
+            Err(TagMismatch)
+        );
+        assert_eq!(buf, orig, "mismatch restores");
+        flip(&mut buf);
+        Rollback::new(&mut buf, flip)
+            .verify(&tag, &[1; 16])
+            .unwrap();
         assert_ne!(buf, orig, "committed guard keeps the transform");
         flip(&mut buf);
 

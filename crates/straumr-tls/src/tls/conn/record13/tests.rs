@@ -23,9 +23,9 @@ fn breaks(core: &mut ConnectionCore, rule: RecordRule) {
 #[test]
 fn a_record_that_was_not_built_is_the_first_failure() {
     use crate::tls::InternalFault as I;
-    use straumr_crypto::cipher::AeadError;
+    use straumr_crypto::cipher::AeadLengthError;
     let length = Error::Internal(I::RecordLength);
-    let seal = Error::Internal(I::RecordSeal(AeadError::InputTooLong));
+    let seal = Error::Internal(I::RecordSeal(AeadLengthError::Payload(0)));
     let long = alloc::vec![0; MAX_PLAINTEXT_FRAGMENT + 1];
     for seal_first in [false, true] {
         let mut core = application_core(&TrafficSecret::aes128([7; 32]));

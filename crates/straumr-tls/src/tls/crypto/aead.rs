@@ -159,7 +159,7 @@ impl RecordCrypter {
             .seal(Nonce96(nonce), &header, &mut out[inner_start..]);
         #[cfg(test)]
         let sealed = if self.fail_seals {
-            Err(straumr_crypto::cipher::AeadError::InputTooLong)
+            Err(straumr_crypto::cipher::AeadLengthError::Payload(0))
         } else {
             sealed
         };
@@ -253,7 +253,7 @@ mod tests {
     /// seal costs its own. Neither leaves anything behind, the plaintext least of all.
     #[test]
     fn a_record_that_is_not_built_leaves_no_trace() {
-        use straumr_crypto::cipher::AeadError;
+        use straumr_crypto::cipher::AeadLengthError;
         let secret = TrafficSecret::aes128([0x77; 32]);
         let mut writer = secret.crypter();
         let mut out = alloc::vec![1, 2, 3];
@@ -275,7 +275,7 @@ mod tests {
         assert_eq!(
             writer.encrypt_into(ct, b"secret", &mut out),
             Err(Error::Internal(InternalFault::RecordSeal(
-                AeadError::InputTooLong
+                AeadLengthError::Payload(0)
             )))
         );
         assert_eq!((writer.seq(), &out[..]), (8, &[1, 2, 3][..]));

@@ -7,6 +7,7 @@ use straumr_base::Known;
 pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
     straumr_base::plain!(error;
         crate::cipher::AeadError,
+        crate::cipher::AeadLengthError,
         crate::cipher::KeyLengthError,
         crate::der::Error,
         crate::der::InvalidOidArcs,

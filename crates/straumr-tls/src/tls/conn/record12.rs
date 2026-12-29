@@ -491,8 +491,8 @@ mod tests {
     #[test]
     fn a_kept_write_failure_is_the_first() {
         use crate::tls::{InternalFault as I, TlsLimit};
-        use straumr_crypto::cipher::AeadError;
-        let seal = Err(Error::Internal(I::RecordSeal(AeadError::InputTooLong)));
+        use straumr_crypto::cipher::AeadLengthError;
+        let seal = Err(Error::Internal(I::RecordSeal(AeadLengthError::Payload(0))));
         let length = Err(Error::Internal(I::RecordLength));
         let long = alloc::vec![0; MAX_PLAINTEXT_FRAGMENT + 1];
         let data = ContentType::ApplicationData;

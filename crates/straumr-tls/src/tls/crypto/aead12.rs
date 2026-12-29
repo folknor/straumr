@@ -295,7 +295,7 @@ impl RecordCrypter12 {
         let sealed = self.aead.seal(Nonce96(nonce), aad, &mut out[start..]);
         #[cfg(test)]
         let sealed = if self.fail_seals {
-            Err(straumr_crypto::cipher::AeadError::InputTooLong)
+            Err(straumr_crypto::cipher::AeadLengthError::Payload(0))
         } else {
             sealed
         };
@@ -903,7 +903,7 @@ mod tests {
     /// and nothing of the plaintext does.
     #[test]
     fn a_failed_seal_leaves_no_trace() {
-        use straumr_crypto::cipher::AeadError;
+        use straumr_crypto::cipher::AeadLengthError;
         for (alg, key, iv) in [
             (AeadAlgorithm::Aes128Gcm, &[7; 16][..], &[0; 4][..]),
             (AeadAlgorithm::ChaCha20Poly1305, &[7; 32], &[0; 12]),
@@ -915,7 +915,7 @@ mod tests {
             assert_eq!(
                 writer.encrypt_into(ContentType::ApplicationData, b"secret", &mut out),
                 Err(Error::Internal(InternalFault::RecordSeal(
-                    AeadError::InputTooLong
+                    AeadLengthError::Payload(0)
                 )))
             );
             assert_eq!((writer.seq(), &out[..]), (7, &[1, 2, 3][..]));

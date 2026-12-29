@@ -226,7 +226,7 @@ pub enum InternalFault {
     /// A record we built is longer than TLS allows.
     RecordLength,
     /// The cipher did not seal a record we built. The cause is the `source()`.
-    RecordSeal(straumr_crypto::cipher::AeadError),
+    RecordSeal(straumr_crypto::cipher::AeadLengthError),
 }
 
 /// A bound that ended a call or the connection, in [`Error::Limit`]. Most are this
