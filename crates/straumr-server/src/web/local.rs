@@ -253,7 +253,7 @@ mod tests {
     fn an_inconclusive_probe_preserves_the_system_error() {
         let code = rustix::io::Errno::IO.raw_os_error();
         assert_eq!(
-            super::stale(io::Error::from_raw_os_error(code))
+            super::stale(Err(io::Error::from_raw_os_error(code)))
                 .unwrap_err()
                 .raw_os_error(),
             Some(code)
