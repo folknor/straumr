@@ -464,17 +464,24 @@ fn first_refusals(
     for fault in [SERIAL, ISSUER, DATE, SUBJECT, KEY] {
         assert_eq!(verify(&[fault], &own, &modern), Ok(()));
     }
+    use crate::x509::Unverified::{Failed, Unchecked};
     for policy in [&modern, &nothing] {
         let both = [MISMATCH, PARAMETERS];
         assert_eq!(
             verify(&both, &other, policy),
-            Err(Error::Malformed(Fault::SignatureAlgorithms))
+            Err(Unchecked(Error::Malformed(Fault::SignatureAlgorithms)))
         );
-        assert_eq!(verify(&[PARAMETERS], &other, policy), Err(parameters));
+        assert_eq!(
+            verify(&[PARAMETERS], &other, policy),
+            Err(Unchecked(parameters))
+        );
     }
-    let refused = Err(Error::DisallowedAlgorithm);
+    let refused = Err(Unchecked(Error::DisallowedAlgorithm));
     assert_eq!(verify(&[], &other, &nothing), refused);
-    assert!(matches!(verify(&[], &other, &modern), Err(Error::Rsa(_))));
+    assert!(matches!(
+        verify(&[], &other, &modern),
+        Err(Failed(Error::Rsa(_)))
+    ));
 }
 
 /// Both dates are read before it is asked whether there is an issuer, and only then in which
