@@ -75,6 +75,12 @@ enum Reason {
     Local(Error),
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Progress {
+    replies: u64,
+    written: u64,
+}
+
 pub(crate) struct Client<T: Transport> {
     session: Session,
     pub(crate) transport: T,
@@ -102,7 +108,7 @@ pub(crate) struct Client<T: Transport> {
     /// startup only the connect deadline applies.
     idle_left: Option<Duration>,
     /// Replies completed and bytes written when progress was last looked for.
-    counted: (u64, u64),
+    counted: Progress,
 }
 
 /// A wait of the driver. However it ends, dropped futures included, no timer
@@ -159,7 +165,7 @@ impl<T: Transport> Client<T> {
             ssh,
             deadline,
             idle_left: None,
-            counted: (0, 0),
+            counted: Progress::default(),
             options,
         };
         let mut result = client.handshake().await;
@@ -326,7 +332,10 @@ impl<T: Transport> Client<T> {
     /// Take `spent` from the idle time that is left, or give all of it back if
     /// there was progress since this was last asked, in whatever wait that was.
     fn account(&mut self, spent: Duration) {
-        let now = (self.session.completed(), self.transport.bytes_written());
+        let now = Progress {
+            replies: self.session.completed(),
+            written: self.transport.bytes_written(),
+        };
         let progress = std::mem::replace(&mut self.counted, now) != now;
         if let Some(left) = &mut self.idle_left {
             *left = if progress {

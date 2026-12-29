@@ -39,7 +39,7 @@ fn reaped_without_another_thread() {
         if let Some(collector) = collector.filter(|_| given) {
             let stderr = std::os::fd::OwnedFd::from(stderr).into();
             let stderr = ChildPipe::new(stderr, &Arc::new(wake)).unwrap();
-            give(&collector, stderr);
+            give(&collector, stderr).unwrap();
         }
         pipes.process = Some(Process {
             child,
@@ -95,7 +95,7 @@ fn pipes_of(stderr: Option<std::os::fd::OwnedFd>) -> (Pipes, io::PipeReader) {
     pipes.wake = Some(writer);
     if let Some(stderr) = stderr {
         let stderr = ChildPipe::new(stderr.into(), &Arc::new(wake.try_clone().unwrap())).unwrap();
-        give(&pipes.start_collector(&tail).unwrap(), stderr);
+        give(&pipes.start_collector(&tail).unwrap(), stderr).unwrap();
     }
     let mut command = straumr_test_support::require_peer("cat");
     command.stdin(std::process::Stdio::piped());
@@ -145,7 +145,7 @@ fn end_of_input(pipes: &Pipes, wake: io::PipeReader) {
     let process = pipes.process.as_ref().unwrap().child.id();
     let wake = Arc::new(wake);
     pipes.shared.lock().finish = true;
-    give(&writer, (io::sink(), Some(ProcessEnd { process, wake })));
+    give(&writer, (io::sink(), Some(ProcessEnd { process, wake }))).unwrap();
     straumr_test_support::eventually("the writer to wait", || pipes.shared.lock().end_is_told);
 }
 
@@ -226,4 +226,50 @@ fn an_earlier_stderr_error_survives_a_broken_input_pipe() {
     pipes.shared.fail(Some(write), |_| {});
     let first = pipes.known_failure().io.unwrap();
     assert_eq!(first.operation, PipeOp::ReadStderr);
+}
+
+#[test]
+fn lost_workers_publish_failure_and_preserve_possible_bytes() {
+    struct Broken(bool);
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("read")
+        }
+    }
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            panic!("write")
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Drop for Broken {
+        fn drop(&mut self) {
+            if self.0 {
+                panic!("drop")
+            }
+        }
+    }
+    let read = Shared::default();
+    read.guarded(PipeOp::ReadOutput, || read.read_loop(Broken(false)));
+    assert!(read.lock().read_ended);
+    assert!(read.lock().news);
+    for destructor in [false, true] {
+        let writer = Shared::default();
+        writer.lock().finish = true;
+        if !destructor {
+            writer.lock().outgoing.push(1);
+        }
+        writer.guarded(PipeOp::WriteInput, || {
+            writer.write_loop(Broken(destructor), None)
+        });
+        let state = writer.lock();
+        assert!(state.news && state.writer_gone && state.write_failed && state.failure.is_some());
+        assert_eq!(state.position().confirmed, 0);
+        assert_eq!(state.position().possible, u64::from(!destructor));
+    }
+    let (send, receive) = mpsc::sync_channel(1);
+    drop(receive);
+    assert!(give(&send, ()).is_err());
 }

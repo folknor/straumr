@@ -377,7 +377,7 @@ Split `ssh.rs` into the public configuration, local resolution and environment s
 
 *Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
 
-**Worker disappearance can masquerade as a timeout.** Blocking `spawn` discards the ThreadHandle and `give` drops send errors. A panic in a supplied Read, Write, flush or writer destructor can skip the state update and notification. A failed interrupt can leave calls blocked. Tokio keeps handles for abort but never inspects task results. Add an exit guard that publishes unexpected worker loss and wakes the waiter even during unwind, distinguish normal cancellation, and return failed handoffs. Test with panicking reader, writer and destructor fixtures and a closed worker channel. Do not wait on a potentially stuck worker in Drop.
+The blocking reader and writer publish loss during unwind and setup reports a closed handoff. The blocking stderr collector and interrupt callback and Tokio background tasks still lack explicit unexpected-exit reporting. Distinguish cancellation from worker loss and wake waiters without joining a potentially stuck worker in Drop.
 
 ## SFT-068 - One delay between looks serves several purposes
 
@@ -398,12 +398,6 @@ Split `ssh.rs` into the public configuration, local resolution and environment s
 Blocking `State` spreads writer lifetime across `output_stopped`, `write_failed`, `finish`, `writer_gone`, `writing` and `stop`. Failure is published before drop and can coexist with a still-live writer. Preserve that fact. Separate output admission (accepting, draining, stopped), the in-flight write claim, the recorded failure, and worker lifetime. Move `end_is_told` to the exit watch. It says whether a watcher is responsible for the next notification. It says nothing about actual exit.
 
 Tokio `write: Option<_>`, `unflushed` and `finished` stand for writable clean or dirty, shutting down, shut down, failed and aborted. A failed write after an earlier short write can leave `unflushed` true with no writer. Nothing can flush it. A writer enum should own the stream only in the states that can use it. Preserve the ability to repoll a pending shutdown.
-
-## SFT-072 - Bytes that were queued, offered and sent are one count
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-Distinguish accepted bytes, an in-flight upper bound, and bytes handed to a queue. Blocking `hand_over` advances `Session::consume_output` on enqueue, `is_mute` retracts to completed writes and `stop_output` retracts to completed plus claimed bytes. Tokio consumes on an actual successful write. This is a genuine implementation difference. Give the blocking writer a method returning a typed snapshot of confirmed and possible byte positions. Have the session accept the appropriate bound explicitly. Idle progress uses confirmed bytes. Uncertain mutation outcomes need the possible bound. `Client::account` also keeps message count and accepted byte count in a bare pair of u64s. Name both.
 
 ## SFT-073 - The outcome of a process is a set of options
 

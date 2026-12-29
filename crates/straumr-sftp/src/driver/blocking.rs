@@ -83,6 +83,15 @@ struct State {
     news: bool,
 }
 
+impl State {
+    fn position(&self) -> crate::session::WriterPosition {
+        crate::session::WriterPosition {
+            confirmed: self.written,
+            possible: self.written + self.writing as u64,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     /// The number of the session.
@@ -127,7 +136,7 @@ impl Shared {
     fn is_mute(&self, session: &mut Session) -> bool {
         let state = self.lock();
         if state.write_failed {
-            session.retract_sent(state.written);
+            session.retract_sent(state.position());
         }
         state.write_failed
     }
@@ -179,6 +188,33 @@ impl Shared {
             }
         }
         None
+    }
+
+    // A caller-supplied adapter can panic even when being dropped. End the wait
+    // before discarding its panic payload, whose destructor can itself block.
+    fn guarded(&self, operation: PipeOp, run: impl FnOnce()) {
+        struct Exit<'a>(&'a Shared, PipeOp);
+        impl Drop for Exit<'_> {
+            fn drop(&mut self) {
+                if !std::thread::panicking() || self.0.lock().stop {
+                    return;
+                }
+                let failure = PipeFailure::untold(self.1, io::Error::other("SFTP worker panicked"));
+                self.0.fail(Some(failure), |state| {
+                    state.read_ended = true;
+                    if self.1 == PipeOp::WriteInput {
+                        // A panicking write might already have delivered its slice.
+                        state.write_failed = true;
+                        state.writer_gone = true;
+                        state.end_is_told = false;
+                    }
+                });
+            }
+        }
+        straumr_base::panics::contain(|| {
+            let _exit = Exit(self, operation);
+            run();
+        });
     }
 
     fn read_loop(&self, mut from: impl Read) {
@@ -535,9 +571,11 @@ impl Pipes {
     ) -> Result<IoThreads<R, W>> {
         let (reader, writer) = (Arc::clone(&self.shared), Arc::clone(&self.shared));
         Ok((
-            worker(READ_THREAD, move |read: R| reader.read_loop(read))?,
+            worker(READ_THREAD, move |read: R| {
+                reader.guarded(PipeOp::ReadOutput, || reader.read_loop(read))
+            })?,
             worker(WRITE_THREAD, move |(write, end): (W, _)| {
-                writer.write_loop(write, end);
+                writer.guarded(PipeOp::WriteInput, || writer.write_loop(write, end));
             })?,
         ))
     }
@@ -675,7 +713,7 @@ impl Pipes {
         self.shared.changed.notify_all();
         if let Some(interrupt) = self.interrupt.take() {
             // This is the caller's code and may block, so nobody waits for it.
-            give(&interrupt, ());
+            let _stopped = give(&interrupt, ());
         }
         let Process {
             child,
@@ -746,7 +784,7 @@ impl Transport for Pipes {
     fn stop_output(&mut self, session: &mut Session) {
         let mut state = self.shared.lock();
         state.output_stopped = true;
-        session.retract_sent(state.written + state.writing as u64);
+        session.retract_sent(state.position());
         drop(state);
         self.shared.changed.notify_all();
     }
@@ -774,7 +812,7 @@ impl Transport for Pipes {
     }
 
     fn bytes_written(&self) -> u64 {
-        self.shared.lock().written
+        self.shared.lock().position().confirmed
     }
 
     fn known_failure(&mut self) -> Failure {
@@ -837,8 +875,14 @@ fn worker<T: Send + 'static>(
 
 /// Hand something to a thread that waits for it. There is room, and the thread is
 /// there until it has got all it is to have, or its sender is gone.
-fn give<T>(worker: &SyncSender<T>, given: T) {
-    drop(worker.send(given));
+fn give<T>(worker: &SyncSender<T>, given: T) -> Result<()> {
+    worker.send(given).map_err(|lost| {
+        straumr_base::panics::discard(lost.0);
+        crate::process::pipes_error(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "SFTP worker exited before handoff",
+        ))
+    })
 }
 
 fn spawn(name: &'static str, body: impl FnOnce() + Send + 'static) -> Result<()> {
@@ -1040,10 +1084,10 @@ impl Sftp {
         #[cfg(windows)]
         let stderr = stderr.map(crate::windows_pipe::ProcessStderr::from_child);
         if let (Some(collector), Some(stderr)) = (collector, stderr) {
-            give(&collector, stderr);
+            give(&collector, stderr)?;
         }
-        give(&reader, stdout);
-        give(&writer, (stdin, end));
+        give(&reader, stdout)?;
+        give(&writer, (stdin, end))?;
         Self::start(pipes, options, deadline, Some(tail))
     }
 
@@ -1077,8 +1121,8 @@ impl Sftp {
             // interrupt.
             drop(pipes.stop());
         })?;
-        give(&reader, read);
-        give(&writer, (write, None));
+        give(&reader, read)?;
+        give(&writer, (write, None))?;
         Self::start(pipes, options, deadline, None)
     }
 

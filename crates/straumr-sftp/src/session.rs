@@ -19,6 +19,13 @@ use crate::proto::{
 };
 use std::fmt;
 
+/// The writer can have handed the peer up to one more slice than it confirmed.
+#[derive(Clone, Copy)]
+pub(crate) struct WriterPosition {
+    pub(crate) confirmed: u64,
+    pub(crate) possible: u64,
+}
+
 /// Names one request and its response type.
 #[derive(Debug)]
 pub struct Ticket<R> {
@@ -688,8 +695,8 @@ impl Session {
 
     /// Say that no more than the first `count` bytes of all output can have
     /// reached the server, whatever was handed over.
-    pub(crate) fn retract_sent(&mut self, count: u64) {
-        self.sent = self.sent.min(count);
+    pub(crate) fn retract_sent(&mut self, writer: WriterPosition) {
+        self.sent = self.sent.min(writer.possible);
     }
 
     /// Whether the driver was handed the last byte of a request. Without that
