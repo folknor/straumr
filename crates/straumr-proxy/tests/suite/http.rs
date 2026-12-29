@@ -211,7 +211,7 @@ fn origin_certificates_and_address_overrides() {
 #[cfg(feature = "system-trust")]
 #[test]
 fn system_trust_refuses_a_private_origin() {
-    straumr_test_support::on_test_machine("system_trust_refuses_a_private_origin", || {
+    straumr_test_support::on_test_machine("http::system_trust_refuses_a_private_origin", || {
         let (https, log, _) = https_origin();
         let (addr, _) = proxy(Rules::default());
         let trust = straumr_test_support::test_trust!([]);

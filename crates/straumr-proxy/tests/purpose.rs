@@ -18,8 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_diagnostics::{
-    ClientConnection, ClientPurpose, Event, EventSubject, HttpFailure, ProxyOriginTlsFailure,
-    set_observer,
+    ClientConnection, ClientPurpose, Event, EventSubject, HttpFailure, set_observer,
 };
 use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::{
@@ -201,8 +200,8 @@ fn a_refused_server_of_a_script() {
         })
         .collect();
     let [
-        (script, HttpFailure::OriginTls(_), judgement),
-        (request, HttpFailure::PacTls(_), same),
+        (script, HttpFailure::OriginTls(origin), judgement),
+        (request, HttpFailure::PacTls(pac), same),
     ] = dials[..]
     else {
         panic!("{events:?}")
@@ -211,13 +210,13 @@ fn a_refused_server_of_a_script() {
     assert_ne!(script.id, request.id);
     numbered(&[script], ClientPurpose::PacScript);
     numbered(&[request], ClientPurpose::Application);
-    assert!(events.iter().any(|event| {
-        matches!(
-            event,
-            Event::ProxyOriginTlsFailed { route, cause: ProxyOriginTlsFailure::Failed(_) }
-                if route.connection == script && event.judgement() == Some(judgement)
-        )
-    }));
+    // PAC uses the direct HTTP connector. Only the proxy connector reports routes.
+    assert_eq!(origin, pac);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::ProxyOriginTlsFailed { .. }))
+    );
     assert!(events.iter().all(|event| event.handshake().is_none()));
     // Each of the two errors that the application gets says it too.
     assert_eq!(error.connection(), Some(request));
@@ -243,18 +242,25 @@ fn a_script_that_nobody_serves() {
     );
     let events = told(1, is_failure);
     let failed = events.iter().find_map(|event| match *event {
-        Event::ProxyRouteFailed { route, .. } => {
-            is_about(event, route.connection);
-            assert_eq!(route.proxy, None);
-            Some(route.connection)
+        Event::HttpDialFailed {
+            connection,
+            cause: HttpFailure::Unreachable(std::io::ErrorKind::ConnectionRefused),
+            ..
+        } => {
+            is_about(event, connection);
+            Some(connection)
         }
         _ => None,
     });
-    let failed = failed.unwrap();
-    numbered(&[failed], ClientPurpose::PacScript);
-    assert!(events.iter().any(
-        |event| matches!(event, Event::HttpDialFailed { connection, .. } if *connection == failed)
-    ));
+    numbered(
+        &[failed.unwrap_or_else(|| panic!("{events:?}"))],
+        ClientPurpose::PacScript,
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::ProxyRouteFailed { .. }))
+    );
 }
 
 /// It works for a lookup, whose events are gathered as those of a fetch are, and is the

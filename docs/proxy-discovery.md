@@ -107,9 +107,13 @@ policy for the origin that gives no session is only in the error, since nothing 
 `ProxyForward407` reports whether the transport took the whole request and
 whether the exchange rejected a login, even with `refusals_as_responses()`.
 
-No event names a host. A `ProxyRoute` in one has the `connection` that is opened, by whose number
-the events of whatever goes over it can be found too. Its `purpose` tells the
-[fetch of a PAC script](timeouts-and-errors.md#process-wide-diagnostics-straumr-diagnostics) from what the application opens. The route also says which place a route has in the list that the
+No event names a host. The `purpose` on an HTTP connection distinguishes a
+[fetch of a PAC script](timeouts-and-errors.md#process-wide-diagnostics-straumr-diagnostics)
+from an application request. Fetching the script uses the direct HTTP connector,
+so failures appear in HTTP diagnostics without a proxy route event.
+
+A `ProxyRoute` carries the `connection` number used to correlate events on it.
+The route also says which place it has in the list that the
 resolver gave for that connection, how long the list is, and the scheme of the proxy, or none for
 a direct route. Lists can differ from target to target, so the same place can be another proxy.
 What else is told of the settings:

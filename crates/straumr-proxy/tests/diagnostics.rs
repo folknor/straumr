@@ -849,7 +849,7 @@ fn a_logger_can_ask_for_what_was_refused_a_thread() {
     }
     set_observer(|event| {
         // The one that keeps the time is refused as well, now and then.
-        if !matches!(event, Event::ThreadStartFailed { role, .. } if role != straumr_diagnostics::ThreadRole::Aside) {
+        if !matches!(event, Event::TimerFallback) && !matches!(event, Event::ThreadStartFailed { role, .. } if role != straumr_diagnostics::ThreadRole::Aside) {
             EVENTS.lock().unwrap().push(event);
         }
         reentry::observe(event);

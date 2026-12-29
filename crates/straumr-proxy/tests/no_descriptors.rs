@@ -10,9 +10,23 @@ use straumr_proxy::{PacScript, Target};
 /// would be kept.
 #[test]
 fn a_host_without_descriptors_tells_no_script_that_a_name_is_missing() {
-    let text = "function FindProxyForURL() {
-        try { return '' + isResolvableEx('localhost'); } catch (e) { return 'no answer'; } }";
-    let script = PacScript::new(text, Duration::from_secs(20)).unwrap();
+    // Localhost and its subdomains are answered without consulting the system.
+    // Use a real hosts-file entry so the second lookup proves recovery without DNS.
+    let hosts = std::fs::read_to_string("/etc/hosts").unwrap();
+    let name = hosts
+        .lines()
+        .flat_map(|line| line.split('#').next().unwrap().split_whitespace().skip(1))
+        .find(|name| {
+            !name.eq_ignore_ascii_case("localhost")
+                && !name.to_ascii_lowercase().ends_with(".localhost")
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        .expect("a local name other than localhost");
+    let text = format!(
+        "function FindProxyForURL() {{
+        try {{ return '' + isResolvableEx('{name}'); }} catch (e) {{ return 'no answer'; }} }}"
+    );
+    let script = PacScript::new(&text, Duration::from_secs(20)).unwrap();
     let ask = |url| script.find_proxy(&Target::parse(url).unwrap()).unwrap();
     let before = getrlimit(Resource::Nofile);
     let none = Rlimit {

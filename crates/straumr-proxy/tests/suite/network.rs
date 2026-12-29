@@ -379,7 +379,7 @@ fn time_that_runs_out_is_judged_by_what_the_network_said() {
                 let RouteTaken::Proxy(proxy) = tunnel.route() else {
                     panic!("{case}: no proxy");
                 };
-                assert!(next && format!("{proxy:?}").contains("b.test"), "{case}");
+                assert!(next && proxy.host() == "b.test", "{case}");
                 assert!(matches!(tunnel.earlier()[0].error, Error::Timeout { .. }));
             }
             Err(e) => {
