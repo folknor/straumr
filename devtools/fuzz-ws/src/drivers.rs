@@ -297,14 +297,14 @@ pub fn open(
     opened.unwrap().0
 }
 
-pub fn route(url: &str) {
-    // With `dial` enabled, parsing already builds the connector origin.
-    // Even a name like `xn--a` must fail here, never first at dial time.
-    let parsed = straumr_ws::WsUrl::parse(url).unwrap();
-    let dialer = local(parsed.host(), None, true);
-    let result = blocking::dial(url, &straumr_ws::ClientHandshake::template(), &dialer);
-    if let Err(straumr_ws::DialError::Url(error)) = result.map_err(|e| e.reason) {
-        panic!("{url} parsed before: {error}");
+pub fn route(url: &str, host: &str) -> Result<(), straumr_ws::UrlError> {
+    let dialer = local(host, None, true);
+    match blocking::dial(url, &straumr_ws::ClientHandshake::template(), &dialer) {
+        Err(e) => match e.reason {
+            straumr_ws::DialError::Url(error) => Err(error),
+            _ => Ok(()),
+        },
+        Ok(_) => Ok(()),
     }
 }
 

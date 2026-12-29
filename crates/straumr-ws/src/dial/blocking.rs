@@ -584,6 +584,7 @@ impl AsyncWrite for Yields {
 #[test]
 fn unlimited_waits_have_one_representation() {
     let mut stream = stream(Yields(0, Off::Silent));
+    stream.set_write_timeout(None);
     let before = format!("{stream:?}");
     stream.set_read_timeout(Some(Duration::MAX));
     stream.set_write_timeout(Some(Duration::MAX));

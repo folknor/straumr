@@ -766,7 +766,7 @@ fn guide_websocket() {
     contains_once(refusal, &format!("{} at most", bytes(drain.bytes)));
     let _ = (
         AcceptPolicy::with_write_timeout,
-        ClientHandshake::with_write_timeout,
+        straumr_ws::ClientOptions::with_write_timeout,
         Connection::with_write_timeout,
     );
     assert_eq!(
@@ -778,7 +778,7 @@ fn guide_websocket() {
     contains_once(
         GUIDE,
         &format!(
-            "A server reads a request of {} (`AcceptPolicy::try_with_max_request_head`), and so much does a client send (`ClientHandshake::try_with_max_request_head`). For the answer a client has {}, with all informational responses in front of it (`ClientHandshake::try_with_max_response_head`)",
+            "A server reads a request of {} (`AcceptPolicy::try_with_max_request_head`), and so much does a client send (`ClientOptions::try_with_max_request_head`). For the answer a client has {}, with all informational responses in front of it (`ClientOptions::try_with_max_response_head`)",
             bytes(policy.max_request_head()),
             bytes(client.max_response_head())
         ),
@@ -825,7 +825,7 @@ fn guide_websocket() {
                         ),
                     ),
                     (
-                        "`with_write_timeout` on `AcceptPolicy`, `ClientHandshake` or `Connection`",
+                        "`with_write_timeout` on `AcceptPolicy`, `ClientOptions` or `Connection`",
                         "off".into(),
                     ),
                     (

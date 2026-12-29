@@ -8,13 +8,8 @@ use crate::drivers;
 /// What a URL gives back parses to the same URL, and can be asked for.
 fn url(data: &[u8], marks: &mut Marks) {
     let text = String::from_utf8_lossy(data);
-    let u = match WsUrl::parse(&text) {
-        Ok(u) => u,
-        Err(straumr_ws::UrlError::Connector) => {
-            drivers::refused(&text);
-            return marks.reached("connector");
-        }
-        Err(_) => return,
+    let Ok(u) = WsUrl::parse(&text) else {
+        return;
     };
     let scheme = if u.scheme() == straumr_ws::Scheme::Wss {
         "wss"
@@ -23,7 +18,12 @@ fn url(data: &[u8], marks: &mut Marks) {
     };
     let again = format!("{scheme}://{}{}", u.authority(), u.target());
     assert_eq!(WsUrl::parse(&again), Ok(u.clone()), "{again}");
-    drivers::route(&again);
+    // Only dialing needs an origin that the HTTP connector can represent.
+    if let Err(error) = drivers::route(&again, u.host()) {
+        assert!(matches!(error, straumr_ws::UrlError::Connector), "{error}");
+        drivers::refused(&again);
+        marks.reached("connector");
+    }
     let mut request = Vec::new();
     ClientHandshake::with_nonce([0; 16])
         .write_request(u.authority(), u.target(), &mut request)
