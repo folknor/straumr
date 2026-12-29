@@ -20,7 +20,8 @@ include = [
 # the server's `tls` and `web` family, WebSocket dial, `system-trust`, and
 # ureq. brokkr has no `all_features` key, so the features are listed, and
 # this is a virtual workspace, so `packages` names every member to make
-# `--features` legal. The workspace script verifies the inventory against Cargo manifests.
+# `--features` legal. Refresh all four explicit package and feature lists with
+# brokkr lock run -- python3 -IB scripts/check_workspace.py --write-lanes.
 #
 # `parallel` runs the prebuilt test binaries concurrently under one budget of
 # tests in flight, instead of cargo running them one after another; without

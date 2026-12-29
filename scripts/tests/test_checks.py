@@ -253,6 +253,18 @@ class Checks(unittest.TestCase):
         lane["rustflags"].pop()
         self.assertTrue(list(workspace.bench_errors(config)))
 
+    def test_inventory_projection(self):
+        source = (release.ROOT / "brokkr.toml").read_text(encoding="utf-8")
+        projected = workspace.project_lanes(source, {"alpha", "beta"}, {"beta/optional"})
+        self.assertEqual(workspace.project_lanes(projected, {"beta", "alpha"}, {"beta/optional"}), projected)
+        config = tomllib.loads(projected)
+        full = [lane for lane in config["check"] + config["lint_sweep"] if lane["name"] in workspace.FULL_SWEEPS]
+        self.assertEqual(len(full), 4)
+        for lane in full:
+            self.assertEqual(lane["packages"], ["alpha", "beta"])
+            self.assertEqual(lane["features"], ["beta/optional"])
+        self.assertFalse(list(workspace.lane_errors(config)))
+
     def test_lane_contract(self):
         for label, key in (("all", "rustflags"), ("doctests", "doc_only"),
                            ("windows-all", "target"), ("macos-all", "env")):

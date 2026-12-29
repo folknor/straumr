@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Check the package and feature inventory of the sweeps against Cargo manifests."""
 
+import json
 import os
+import tomllib
 from pathlib import Path
 import re
 import sys
@@ -297,6 +299,31 @@ def bench_errors(config):
             yield "bench masks must resolve on every architecture"
 
 
+def project_lanes(source, packages, features):
+    """Rewrite only the explicit arrays, retaining lane-specific policy."""
+    config = tomllib.loads(source)
+    for name in FULL_SWEEPS:
+        (lane,) = (row for row in config["check"] + config["lint_sweep"] if row["name"] == name)
+        for field, values in (("packages", packages), ("features", features)):
+            entries = sorted(values)
+            lane[field] = entries
+            lines = []
+            for value in entries:
+                item = json.dumps(value) + ","
+                if field == "features" and lines and len(lines[-1]) + len(item) < 96:
+                    lines[-1] += " " + item
+                else:
+                    lines.append("    " + item)
+            pattern = rf'(^name = "{re.escape(name)}"\n(?:(?!^\[).)*?^{field} = )\[.*?^\]'
+            source, replaced = re.subn(pattern, lambda m: m[1] + "[\n" + "\n".join(lines) + "\n]",
+                                       source, flags=re.M | re.S)
+            if replaced != 1:
+                raise ValueError(f"expected one {field} array for {name}")
+    if tomllib.loads(source) != config:
+        raise ValueError("lane generation changed unrelated settings")
+    return source
+
+
 def lane_errors(config):
     native = {"all", "doctests", "proxy-without-pac"}
     targets = {"windows-all": "x86_64-pc-windows-msvc", "macos-all": "aarch64-apple-darwin"}
@@ -420,6 +447,15 @@ def main():
                 if (entry.startswith("dep:") or "/" in entry) and dependency in development - normal:
                     errors.append(f"{name}/{feature}: uses dev-only dependency {dependency}")
 
+    if sys.argv[1:] == ["--write-lanes"]:
+        path = ROOT / "brokkr.toml"
+        source = path.read_text(encoding="utf-8")
+        if tomllib.loads(source) != config:
+            raise ValueError("brokkr.toml changed during inventory discovery")
+        projected = project_lanes(source, packages, features)
+        if projected != source:
+            path.write_text(projected, encoding="utf-8")
+        config = tomllib.loads(projected)
     errors.extend(lane_errors(config))
     sweeps = [entry for entry in config["check"] + config["lint_sweep"]
               if entry["name"] in (*FULL_SWEEPS, ALONE_SWEEP)

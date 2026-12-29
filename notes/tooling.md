@@ -183,10 +183,6 @@ Move private-default checks beside their crate's constructors. `tests/settings.r
 
 # Gate, lints and CI
 
-## KIT-056 - The gate's lists are repeated, and checked in parts
-
-The four explicit package and feature lists in brokkr.toml are still maintained by hand. The checker compares them with Cargo and now verifies test selection, native flags and cross-target settings. Generate the repeated lists from the checked inventory while preserving package-local unification and the distinct default and minimal builds.
-
 ## KIT-060 - That a test was skipped is known from its output
 
 The Rust writer, captured protocol witness and JUnit reader now check the skip channel. Optional skips are reported without reasons and required skips fail. The full CI archives still include unbounded child output and the original JUnit output. Bound and redact those artifacts after validation, including on failed stages.
