@@ -46,7 +46,15 @@ fn trusting(roots: RootCertStore) -> TlsConnector {
     TlsConnector::new(&config.build().unwrap()).unwrap()
 }
 
-fn agent(config: ureq::config::Config, tls: TlsConnector) -> Agent {
+fn agent(config: ConfigBuilder<ureq::typestate::AgentScope>, tls: TlsConnector) -> Agent {
+    tls.agent(
+        straumr_tls::UreqRouting::Direct,
+        config.ip_family(ureq::config::IpFamily::Ipv4Only),
+    )
+}
+
+// Deliberately bypass the named resolver and dial stages and SOCKS.
+fn connect_and_tcp(config: ureq::config::Config, tls: TlsConnector) -> Agent {
     Agent::with_parts(
         config,
         ().chain(ConnectProxyConnector::default())
@@ -198,7 +206,7 @@ fn ureq_projects_json_and_status() {
         .unwrap();
         tls.close().unwrap();
     });
-    let client = agent(config().build(), trusting(roots));
+    let client = agent(config(), trusting(roots));
     // The TLS crate disables ureq default features. Serialize via serde_json.
     let mut response = client
         .post(format!("{url}/v1/heartbeat"))
@@ -248,8 +256,7 @@ fn ureq_projects_form_and_header_limit() {
             .https_only(true)
             .accept_encoding("identity")
             .user_agent("ureq-project-test")
-            .max_response_header_size(512)
-            .build(),
+            .max_response_header_size(512),
         trusting(roots),
     );
     let mut response = client
@@ -316,9 +323,7 @@ fn ureq_projects_streams() {
         tls.close().unwrap();
     });
     let client = agent(
-        config()
-            .timeout_await_100(Some(Duration::from_secs(1)))
-            .build(),
+        config().timeout_await_100(Some(Duration::from_secs(1))),
         trusting(roots),
     );
     let mut upload = Cursor::new(CHUNK)
@@ -368,10 +373,7 @@ fn ureq_projects_upload_without_a_100() {
         tls.write_all(OK).unwrap();
         tls.close().unwrap();
     });
-    let client = agent(
-        config().timeout_await_100(Some(DEADLINE)).build(),
-        trusting(roots),
-    );
+    let client = agent(config().timeout_await_100(Some(DEADLINE)), trusting(roots));
     let mut response = client
         .post(url)
         .header("expect", "100-continue")
@@ -562,7 +564,7 @@ fn ureq_projects_gzip() {
         tls.write_all(GZIP).unwrap();
         tls.close().unwrap();
     });
-    let client = agent(config().build(), trusting(roots));
+    let client = agent(config(), trusting(roots));
     let response = client.get(&url).call().unwrap();
     let mut bytes = Vec::new();
     response
@@ -600,8 +602,7 @@ fn ureq_projects_redirects_and_pooling() {
             let client = agent(
                 config()
                     .max_redirects(if follow { 3 } else { 0 })
-                    .max_idle_connections(if reuse { 1 } else { 0 })
-                    .build(),
+                    .max_idle_connections(if reuse { 1 } else { 0 }),
                 tls,
             );
             let mut response = client.get(format!("{url}/start")).call().unwrap();
@@ -633,7 +634,7 @@ fn ureq_does_not_pool_a_stream_with_unread_plaintext() {
         ok_peer(listener, cfg);
     });
     let (tls, seen) = observed(trusting(roots));
-    let client = agent(config().input_buffer_size(OK.len()).build(), tls);
+    let client = agent(config().input_buffer_size(OK.len()), tls);
     for _ in 0..2 {
         let mut response = client.get(&url).call().unwrap();
         assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
@@ -750,7 +751,7 @@ fn ureq_does_not_take_a_cut_behind_a_100_for_the_end_of_a_body() {
         tls.read_exact(&mut body).unwrap();
         assert_eq!(&body, b"body");
     });
-    let config = config().timeout_await_100(Some(patience())).build();
+    let config = config().timeout_await_100(Some(patience()));
     let request = agent(config, trusting(roots))
         .post(&url)
         .header("expect", "100-continue");
@@ -798,7 +799,7 @@ fn ureq_tells_a_cut_from_a_forgery_at_every_point() {
                     forge(tls.get_mut());
                 }
             });
-            let response = agent(config().build(), trusting(roots)).get(&url).call();
+            let response = agent(config(), trusting(roots)).get(&url).call();
             assert_eq!(response.is_ok(), whole, "{response:?}");
             let error = match response {
                 Err(error) => error,
@@ -839,7 +840,7 @@ fn ureq_failures_of_others_are_not_the_connections() {
         read_head(&mut tls);
         assert!(tls.read(&mut [0; 1]).is_err());
     });
-    let client = agent(config().build(), trusting(roots));
+    let client = agent(config(), trusting(roots));
     let mut body = Failing;
     let error = client
         .post(&url)
@@ -873,7 +874,7 @@ fn ureq_failures_of_others_are_not_the_connections() {
             tls.write_all(answer).unwrap();
             tls.close().unwrap();
         });
-        let client = agent(config().build(), trusting(roots));
+        let client = agent(config(), trusting(roots));
         let mut response = client.get(&url).call().unwrap();
         let body = response.body_mut().with_config().read_to_string();
         task.join().unwrap();
@@ -899,7 +900,7 @@ fn ureq_reports_a_retry_on_another_port() {
         ok_peer(listener, &classic.build().unwrap());
     });
     let (tls, seen) = observed(trusting(roots));
-    let response = agent(config().build(), tls).get(&url).call().unwrap();
+    let response = agent(config(), tls).get(&url).call().unwrap();
     assert_eq!(response.status(), 200);
     task.join().unwrap();
     assert_eq!(
@@ -949,10 +950,7 @@ fn ureq_projects_errors_and_trust() {
         } else {
             (url, trusting_a_stranger(), CertificateReason::SelfSigned)
         };
-        let error = agent(config().build(), connector)
-            .get(url)
-            .call()
-            .unwrap_err();
+        let error = agent(config(), connector).get(url).call().unwrap_err();
         let error = tls_error(&error).expect("a refusal");
         assert_eq!(error.certificate().unwrap().reason(), &expected);
         task.join().unwrap();
@@ -967,7 +965,7 @@ fn ureq_projects_errors_and_trust() {
     .unwrap();
     let insecure = TlsConnector::new(&insecure).unwrap();
     assert_eq!(
-        agent(config().build(), insecure)
+        agent(config(), insecure)
             .get(url.replace("localhost", "127.0.0.1"))
             .call()
             .unwrap()
@@ -978,7 +976,7 @@ fn ureq_projects_errors_and_trust() {
 
     let closed = ClosedPort::new();
     let addr = closed.address();
-    let error = agent(config().build(), trusting_a_stranger())
+    let error = connect_and_tcp(config().build(), trusting_a_stranger())
         .get(format!("https://{addr}/"))
         .call()
         .unwrap_err();
@@ -1024,7 +1022,7 @@ fn ureq_projects_linux_roots_with_extra() {
         };
         let (url, _, _, task) = peer(reject_peer);
         let system = straumr_test_support::test_trust!([]);
-        let error = agent(config().build(), trusted(&system))
+        let error = agent(config(), trusted(&system))
             .get(url)
             .call()
             .unwrap_err();
@@ -1037,10 +1035,7 @@ fn ureq_projects_linux_roots_with_extra() {
 
         let (url, _, der, task) = peer(ok_peer);
         let system = straumr_test_support::test_trust!([der]);
-        let mut response = agent(config().build(), trusted(&system))
-            .get(url)
-            .call()
-            .unwrap();
+        let mut response = agent(config(), trusted(&system)).get(url).call().unwrap();
         assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
         task.join().unwrap();
     });
@@ -1171,7 +1166,7 @@ fn ureq_observer_panic_reaches_the_request() {
     });
     let connector = trusting(roots).on_handshake(|_| panic!("observer stopped"));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = agent(config().build(), connector).get(&url).call();
+        let _ = agent(config(), connector).get(&url).call();
     }));
     assert_eq!(
         result.unwrap_err().downcast_ref::<&str>(),

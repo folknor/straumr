@@ -88,7 +88,7 @@ type Builder = ConfigBuilder<ureq::typestate::AgentScope>;
 type Make = fn(Builder, TlsConnector) -> Agent;
 
 fn custom(config: Builder, tls: TlsConnector) -> Agent {
-    agent(config.build(), tls)
+    connect_and_tcp(config.build(), tls)
 }
 
 fn own_agent(config: Builder, tls: TlsConnector) -> Agent {

@@ -55,12 +55,6 @@ Keep selector transition and same-read ownership tests in `connection/opening_te
 
 **Keep tests around contracts.** `structure_tests.rs` already exercises common framing across containers. Keep those independent wire cases, the raw CSR attribute tests, OCSP issuer-hash vectors, SCT millisecond and duplicate-log tests, and mixed ML-DSA issuance. Move codec cases beside their families. Add a cross-view suite covering partial inspection, structural checks, strict reading, local issuance and external assembly with explicit expected differences. Include simultaneous list faults, multiple CNs, unknown and partially understood critical values, and multiple responder candidates with exhausted work. Test reported failure stages as well as acceptance. Keep independent expected values even where the registry generates exhaustive dispatch. A round trip through two consumers of the same declaration cannot check the declaration itself.
 
-## TST-058 - Tests of the connector build chains that nobody ships
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`tests/ureq_projects.rs::agent`, `tests/system.rs::http::get` and the public agent assemble different chains. The first omits SOCKS and the named wrappers, the second uses TCP alone. Custom-chain tests are valuable, but tests intended to cover the shipped agent should call it. Name the custom fixtures for the missing stages and check both paths for the documented lookup and dial distinction. Keep the ignored public-host test separate from local trust tests, since its two domains, internet access and HTML assumption are host dependencies.
-
 ## TST-065 - The stream tests should run the same events through both drivers
 
 *Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*

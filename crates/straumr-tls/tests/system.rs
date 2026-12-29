@@ -1,8 +1,5 @@
 //! SystemTrust in real handshakes. The same tests run on every platform.
 #![cfg(feature = "system-trust")]
-#[cfg(feature = "ureq")]
-#[path = "ureq_projects/loopback.rs"]
-mod loopback;
 use std::{
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
@@ -134,14 +131,7 @@ mod http {
         TlsConnector, UreqFailure,
         tls::{CertificateVerifier, ClientConfigBuilder, PeerCertificates, VerifierError},
     };
-    use ureq::{
-        Agent,
-        unversioned::{
-            resolver::{DefaultResolver, Resolver},
-            transport::{Connector, TcpConnector},
-        },
-    };
-
+    use ureq::Agent;
     fn trusting(trust: &SystemTrust) -> ClientConfigBuilder {
         ClientConfig::builder(ClientPolicy::public(), Trust::system(trust))
     }
@@ -149,19 +139,11 @@ mod http {
         TlsConnector::new(&config.build().unwrap()).unwrap()
     }
     fn get(connector: TlsConnector, url: &str) -> Result<String, ureq::Error> {
-        get_with(connector, url, loopback::Loopback)
-    }
-    fn get_with(
-        connector: TlsConnector,
-        url: &str,
-        resolver: impl Resolver,
-    ) -> Result<String, ureq::Error> {
         let config = Agent::config_builder()
-            .proxy(None)
-            .timeout_global(Some(system_limit()))
-            .build();
-        let chain = ().chain(TcpConnector::default()).chain(connector);
-        Agent::with_parts(config, chain, resolver)
+            .ip_family(ureq::config::IpFamily::Ipv4Only)
+            .timeout_global(Some(system_limit()));
+        connector
+            .agent(straumr_tls::UreqRouting::Direct, config)
             .get(url)
             .call()?
             .body_mut()
@@ -260,11 +242,12 @@ mod http {
     fn system_public_hosts() {
         let trust = SystemTrust::new().unwrap(); // machine trust
         for host in ["example.com", "www.rust-lang.org"] {
-            let body = get_with(
-                connector(trusting(&trust)),
-                &format!("https://{host}/"),
-                DefaultResolver::default(),
-            );
+            let config = Agent::config_builder().timeout_global(Some(system_limit()));
+            let body = connector(trusting(&trust))
+                .agent(straumr_tls::UreqRouting::Direct, config)
+                .get(format!("https://{host}/"))
+                .call()
+                .and_then(|mut response| response.body_mut().read_to_string());
             assert!(body.unwrap().contains('<'), "{host}");
         }
     }
