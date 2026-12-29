@@ -164,7 +164,8 @@ fn an_installed_root_already_in_the_store_is_usable_once() {
     std::fs::write(&bundle, &root).unwrap();
     let report = store.add_native_roots_from(Some(&bundle), Some(&[]));
     assert!(report.skipped.is_empty());
-    assert_eq!(report.into_result().unwrap(), 0);
+    assert_eq!(report.outcome().unwrap(), 0);
+    assert_eq!((report.accepted, report.rolled_back), (1, 0));
     assert_eq!(store.len(), 1);
 
     // A different certificate with the very same subject still counts.
@@ -366,7 +367,7 @@ fn root_file_limits() {
             .unwrap();
         assert!(matches!(
             read_root_file(&path, limit),
-            Err(SkipReason::TooLarge)
+            Err(SkipReason::TooLarge {limit: cap, observed}) if cap == limit && observed == limit + 1
         ));
     }
     let sources = Sources::with_overrides(Some(&path), Some(&[]));
@@ -415,7 +416,13 @@ fn named_directory_missing_rolls_back_bundle() {
         env: false,
     };
     let mut store = RootCertStore::new();
-    let error = load(&mut store, &sources).into_result().unwrap_err();
+    let report = load(&mut store, &sources);
+    assert_eq!(
+        (report.accepted, report.loaded, report.rolled_back),
+        (0, 0, 1)
+    );
+    assert!(report.outcome().is_err());
+    let error = report.into_result().unwrap_err();
     assert_eq!(store.len(), 0);
     assert_eq!(error.kind(), ErrorKind::NotFound);
     // The path is the setting's value, which the caller has.
@@ -668,4 +675,19 @@ fn an_empty_directory_holds_no_usable_root() {
             "{cause:?}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_substituted_fifo_is_refused_at_open() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    let dir = straumr_test_support::Scratch::new("root-fifo");
+    let path = dir.path().join("root");
+    std::fs::write(&path, b"regular").unwrap();
+    let result = read_with(&path, HASHED_ROOT_BYTES, |file| {
+        std::fs::remove_file(file)?;
+        mkfifoat(CWD, file, Mode::RUSR | Mode::WUSR)?;
+        open_root(file)
+    });
+    assert!(matches!(result, Err(SkipReason::NotAFile)));
 }

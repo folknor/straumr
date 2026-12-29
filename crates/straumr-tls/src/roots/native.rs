@@ -1,3 +1,4 @@
+use super::Certificates;
 use super::{NativeRoots, RootCertStore, RootSetting, RootsError, SkipReason, Skipped};
 use crate::x509::limits::{HASHED_ROOT_BYTES, ROOT_BUNDLE_BYTES};
 use alloc::{borrow::Cow, sync::Arc, vec::Vec};
@@ -6,7 +7,6 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
 };
-use straumr_crypto::der::{PemBlock, PemLabel, pem_blocks};
 
 pub(super) const HAS_KNOWN_LOCATIONS: bool = cfg!(unix);
 pub(super) const ENV_FILE: &str = "SSL_CERT_FILE";
@@ -139,6 +139,7 @@ fn load_sources(store: &mut RootCertStore, sources: &Sources) -> NativeRoots {
         };
         skip(&mut out, path, reason);
         out.source_error = Some(RootsError::Unreadable { setting, source });
+        out.rolled_back = core::mem::take(&mut out.accepted);
         out.loaded = 0;
         out
     };
@@ -167,8 +168,18 @@ fn load_sources(store: &mut RootCertStore, sources: &Sources) -> NativeRoots {
         // A listing that breaks off is no listing. The number of entries has
         // no cap: whoever can fill a directory of roots can add a root to it,
         // which is worse, and dropping some of many would hide roots.
-        let listed: std::io::Result<Vec<PathBuf>> = std::fs::read_dir(dir)
-            .and_then(|entries| entries.map(|entry| Ok(entry?.path())).collect());
+        let listed: std::io::Result<Vec<PathBuf>> = std::fs::read_dir(dir).and_then(|entries| {
+            entries
+                .filter_map(|entry| match entry {
+                    Ok(entry) => entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(hashed)
+                        .then(|| Ok(entry.path())),
+                    Err(error) => Some(Err(error)),
+                })
+                .collect()
+        });
         let mut names = match listed {
             Ok(names) => names,
             Err(e) if sources.explicit_dirs => {
@@ -181,7 +192,6 @@ fn load_sources(store: &mut RootCertStore, sources: &Sources) -> NativeRoots {
             }
         };
         out.sources.push(dir.clone());
-        names.retain(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(hashed));
         if sources.explicit_dirs && names.is_empty() {
             skip(&mut out, dir, SkipReason::NoHashedFiles);
         }
@@ -199,27 +209,50 @@ fn load_sources(store: &mut RootCertStore, sources: &Sources) -> NativeRoots {
 
 /// Bound reads even if a file grows after the metadata check.
 fn read_root_file(path: &Path, limit: u64) -> Result<Vec<u8>, SkipReason> {
+    read_with(path, limit, open_root)
+}
+
+fn open_root(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Hash directories normally use symlinks. Follow them, but never
+        // wait for a FIFO writer if the target changes before open.
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
+    }
+    options.open(path)
+}
+
+fn read_with(
+    path: &Path,
+    limit: u64,
+    open: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
+) -> Result<Vec<u8>, SkipReason> {
     use std::io::Read;
     let io = |e| SkipReason::Io(Arc::new(e));
-    // Opening a named pipe would block, so look first. The path can change
-    // before it is opened, so look at the handle again. A pipe put there in
-    // between still blocks. That is left as it is: whoever can do it can put a
-    // root of their own there as well.
     if !std::fs::metadata(path).map_err(io)?.is_file() {
         return Err(SkipReason::NotAFile);
     }
-    let file = std::fs::File::open(path).map_err(io)?;
+    let file = open(path).map_err(io)?;
     let metadata = file.metadata().map_err(io)?;
     if !metadata.is_file() {
         return Err(SkipReason::NotAFile);
     }
     if metadata.len() > limit {
-        return Err(SkipReason::TooLarge);
+        return Err(SkipReason::TooLarge {
+            limit,
+            observed: metadata.len(),
+        });
     }
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes).map_err(io)?;
     if bytes.len() as u64 > limit {
-        return Err(SkipReason::TooLarge);
+        return Err(SkipReason::TooLarge {
+            limit,
+            observed: bytes.len() as u64,
+        });
     }
     Ok(bytes)
 }
@@ -263,7 +296,7 @@ fn add_file(store: &mut RootCertStore, out: &mut NativeRoots, path: &Path, bytes
     let mut add = |der: &[u8]| -> Result<(), crate::tls::StoreError> {
         let before = store.len();
         store.admit(der, super::imposed_names)?;
-        out.usable = true;
+        out.accepted += 1;
         out.loaded += store.len() - before;
         Ok(())
     };
@@ -277,21 +310,16 @@ fn add_file(store: &mut RootCertStore, out: &mut NativeRoots, path: &Path, bytes
     // The text between the certificates can be in any encoding. A character that
     // is replaced here inside a block makes that block malformed.
     let decoded = alloc::string::String::from_utf8_lossy(bytes);
-    let mut index = 0;
-    // A CRL or a key in a bundle is no business of ours.
-    for block in pem_blocks(&decoded).filter(PemBlock::is_certificate) {
-        // OpenSSL's TRUSTED CERTIFICATE carries trust settings this
-        // store cannot honour, so it is refused.
-        let result = block
-            .decode_as(PemLabel::Certificate)
+    let mut blocks = Certificates::new(&decoded);
+    for (index, decoded) in blocks.by_ref() {
+        let result = decoded
             .map_err(SkipReason::Pem)
             .and_then(|der| add(&der).map_err(SkipReason::Refused));
         if let Err(reason) = result {
             skip(Some(index), reason);
         }
-        index += 1;
     }
-    if index == 0 {
+    if blocks.no_certificate().is_some() {
         // Nothing is replaced in what is text to begin with.
         let reason = match decoded {
             Cow::Borrowed(_) => SkipReason::NoCertificate,

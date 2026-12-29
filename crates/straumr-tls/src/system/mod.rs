@@ -154,8 +154,8 @@ impl SystemTrust {
             roots.add_anchor(anchor);
         }
         let report = installed(&mut roots);
-        let skipped = report.skipped.clone();
-        report.into_result()?;
+        report.outcome()?;
+        let skipped = report.skipped;
         Ok(Self(Backend::BuiltIn { roots, skipped }))
     }
 

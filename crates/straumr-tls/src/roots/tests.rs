@@ -29,6 +29,22 @@ fn a_text_of_roots_is_added_with_a_report() {
     assert_eq!((report.accepted, report.loaded, store.len()), (3, 2, 2));
     let indices: alloc::vec::Vec<_> = report.skipped.iter().map(|s| s.index).collect();
     assert_eq!(indices, [1, 2, 3]);
+    #[cfg(any(feature = "native-roots", feature = "system-trust"))]
+    {
+        let scratch = straumr_test_support::Scratch::new("mixed-pem");
+        let file = scratch.path().join("bundle");
+        std::fs::write(&file, &text).unwrap();
+        let mut native = super::RootCertStore::new();
+        let installed = native.add_native_roots_from(Some(&file), Some(&[]));
+        assert_eq!((installed.accepted, installed.outcome().unwrap()), (3, 2));
+        assert!(
+            installed
+                .skipped
+                .iter()
+                .map(|skip| skip.index)
+                .eq(indices.iter().copied().map(Some))
+        );
+    }
     for (skipped, alone) in report.skipped.iter().zip([&bad, &trusted, &cut]) {
         assert_eq!(Err(skipped.reason.clone()), store.add_pem(alone));
     }
@@ -192,8 +208,12 @@ fn bundled_roots_have_the_constraints_of_mozilla() {
 fn a_bundled_root_that_is_left_out_is_reported() {
     let good = webpki_root_certs::TLS_SERVER_ROOT_CERTS[0].as_ref();
     let bad: &'static [u8] = &[0x30, 0];
-    let mut store = super::RootCertStore::new();
-    let report = store.add_bundle([bad, good, good].into_iter());
+    let cache = std::sync::OnceLock::new();
+    let (store, report) = super::RootCertStore::cached_bundle(&cache, |roots| {
+        roots.add_bundle([bad, good, good].into_iter())
+    });
+    let later = super::RootCertStore::cached_bundle(&cache, |_| panic!("already loaded"));
+    assert!(core::ptr::eq(report, &later.1));
     assert_eq!((report.loaded, store.len()), (1, 1));
     let [skipped] = &report.skipped[..] else {
         panic!("{report:?}");

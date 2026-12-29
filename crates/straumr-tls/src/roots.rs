@@ -100,6 +100,45 @@ fn imposed_names(fingerprint: &[u8; 32]) -> Option<crate::x509::NameConstraints>
     })
 }
 
+/// Only certificate blocks consume an index, even when decoding fails.
+struct Certificates<'a> {
+    blocks: der::PemBlocks<'a>,
+    count: usize,
+    other: Option<PemError>,
+}
+
+impl<'a> Certificates<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            blocks: pem_blocks(text),
+            count: 0,
+            other: None,
+        }
+    }
+
+    fn no_certificate(&self) -> Option<PemError> {
+        (self.count == 0).then(|| self.other.unwrap_or(PemError::NoBlock))
+    }
+}
+
+impl Iterator for Certificates<'_> {
+    type Item = (usize, Result<alloc::vec::Vec<u8>, PemError>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        for block in self.blocks.by_ref() {
+            if block.is_certificate() {
+                let index = self.count;
+                self.count += 1;
+                return Some((index, block.decode_as(PemLabel::Certificate)));
+            }
+            if self.count == 0 && self.other.is_none() {
+                self.other = block.decode_as(PemLabel::Certificate).err();
+            }
+        }
+        None
+    }
+}
+
 impl RootCertStore {
     /// Adds every certificate in a PEM text, as [`add_pem`](Self::add_pem) adds one: the CAs of
     /// an organisation, say. Blocks of other kinds, such as keys and CRLs, are passed over.
@@ -116,28 +155,18 @@ impl RootCertStore {
     pub fn add_all_pem(&mut self, pem: &str) -> Result<PemRoots, PemRootsError> {
         let before = self.len();
         let (mut accepted, mut skipped) = (0, alloc::vec::Vec::new());
-        // What there is instead, if there is no certificate.
-        let mut other = None;
-        let mut index = 0;
-        for block in pem_blocks(pem) {
-            if !block.is_certificate() {
-                other = other.or_else(|| block.decode_as(PemLabel::Certificate).err());
-                continue;
-            }
-            let added = block
-                .decode_as(PemLabel::Certificate)
+        let mut blocks = Certificates::new(pem);
+        for (index, decoded) in blocks.by_ref() {
+            let added = decoded
                 .map_err(|cause| StoreError::Certificate(der::Error::from(cause).into()))
                 .and_then(|der| self.add_der(der));
             match added {
                 Ok(()) => accepted += 1,
                 Err(reason) => skipped.push(SkippedPem { index, reason }),
             }
-            index += 1;
         }
-        if index == 0 {
-            return Err(PemRootsError::NoCertificate(
-                other.unwrap_or(PemError::NoBlock),
-            ));
+        if let Some(reason) = blocks.no_certificate() {
+            return Err(PemRootsError::NoCertificate(reason));
         }
         if accepted == 0 {
             return Err(PemRootsError::Refused(skipped));
@@ -159,22 +188,42 @@ impl RootCertStore {
     /// application has turned that on.
     #[cfg(feature = "webpki-roots")]
     pub fn mozilla() -> Self {
-        static MOZILLA: std::sync::OnceLock<RootCertStore> = std::sync::OnceLock::new();
-        let mut skipped = 0;
-        let store = MOZILLA
-            .get_or_init(|| {
-                let mut roots = Self::new();
-                skipped = roots.add_webpki_roots().skipped.len();
-                roots
-            })
-            .clone();
-        // Not in there: a logger of the application may want these roots itself.
-        if skipped != 0 {
+        Self::bundled().0.clone()
+    }
+
+    /// Results of loading the shared Mozilla bundle, available even if the
+    /// application started observing diagnostics after initialization.
+    #[cfg(feature = "webpki-roots")]
+    pub fn mozilla_report() -> &'static WebpkiRoots {
+        &Self::bundled().1
+    }
+
+    #[cfg(feature = "webpki-roots")]
+    fn bundled() -> &'static (Self, WebpkiRoots) {
+        static MOZILLA: std::sync::OnceLock<(RootCertStore, WebpkiRoots)> =
+            std::sync::OnceLock::new();
+        Self::cached_bundle(&MOZILLA, Self::add_webpki_roots)
+    }
+
+    #[cfg(feature = "webpki-roots")]
+    fn cached_bundle(
+        cache: &std::sync::OnceLock<(Self, WebpkiRoots)>,
+        load: impl FnOnce(&mut Self) -> WebpkiRoots,
+    ) -> &(Self, WebpkiRoots) {
+        let mut initialized = false;
+        let pair = cache.get_or_init(|| {
+            let mut roots = Self::new();
+            let report = load(&mut roots);
+            initialized = true;
+            (roots, report)
+        });
+        // Outside initialization so an application logger may request the roots.
+        if initialized && !pair.1.skipped.is_empty() {
             straumr_diagnostics::report!(straumr_diagnostics::Event::TlsBundledRootsSkipped {
-                count: skipped
+                count: pair.1.skipped.len()
             });
         }
-        store
+        pair
     }
 
     /// The installed root bundle, without the compiled-in roots. Fails where
@@ -415,11 +464,14 @@ impl core::fmt::Display for SkippedRoot {
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
+#[must_use = "check outcome() even when zero new roots were added"]
 pub struct NativeRoots {
     /// Roots newly added to the store.
     pub loaded: usize,
-    /// A source yielded a usable certificate, possibly one already in the store.
-    usable: bool,
+    /// Committed certificate occurrences including duplicates. Zero on rollback.
+    pub accepted: usize,
+    /// Usable occurrences discarded after a named source failed.
+    pub rolled_back: usize,
     /// Files and directories that were read, whether or not they held roots.
     pub sources: alloc::vec::Vec<std::path::PathBuf>,
     /// What was left out, and why.
@@ -453,7 +505,7 @@ pub enum SkipReason {
     /// An explicitly named directory has no OpenSSL hash names.
     NoHashedFiles,
     /// The file exceeds the limit for its source.
-    TooLarge,
+    TooLarge { limit: u64, observed: u64 },
     /// It is neither PEM nor DER.
     UnknownFormat,
     /// It holds no certificate.
@@ -487,7 +539,7 @@ impl SkipReason {
             Self::Io(_) => "Io",
             Self::NotAFile => "NotAFile",
             Self::NoHashedFiles => "NoHashedFiles",
-            Self::TooLarge => "TooLarge",
+            Self::TooLarge { .. } => "TooLarge",
             Self::UnknownFormat => "UnknownFormat",
             Self::NoCertificate => "NoCertificate",
             Self::Pem(_) => "Pem",
@@ -503,7 +555,9 @@ impl core::fmt::Display for SkipReason {
             Self::Io(_) => "it cannot be read",
             Self::NotAFile => "expected a regular root file",
             Self::NoHashedFiles => "no hashed root files in directory (run c_rehash)",
-            Self::TooLarge => "root file is too large",
+            Self::TooLarge { limit, observed } => {
+                return write!(f, "root file has at least {observed} bytes, limit {limit}");
+            }
             Self::UnknownFormat => "neither PEM nor DER",
             Self::NoCertificate => "no certificate in file",
             Self::Pem(_) => "the PEM block cannot be used",
@@ -682,19 +736,23 @@ impl NativeRoots {
         self.outcome().map_err(std::io::Error::from)
     }
 
-    fn outcome(self) -> Result<usize, RootsError> {
-        let error = if let Some(error) = self.source_error {
-            error
-        } else if self.usable {
+    /// Checks this load using the same rule as the native store constructor.
+    /// Returns newly inserted roots. A duplicate-only load succeeds with zero.
+    /// The report remains available on either outcome.
+    pub fn outcome(&self) -> Result<usize, RootsError> {
+        let error = if let Some(error) = &self.source_error {
+            error.clone()
+        } else if self.accepted != 0 {
             return Ok(self.loaded);
         } else if self.sources.is_empty() && self.skipped.is_empty() {
             RootsError::NotInstalled
         } else {
             let reason = self
                 .skipped
-                .into_iter()
-                .map(|s| s.reason)
-                .min_by_key(|reason| !matches!(reason, SkipReason::Io(_)));
+                .iter()
+                .map(|s| &s.reason)
+                .min_by_key(|reason| !matches!(reason, SkipReason::Io(_)))
+                .cloned();
             RootsError::Unusable(reason)
         };
         Err(error)

@@ -461,27 +461,9 @@ Require a grant origin at admission, with one exhaustive projection to imposed c
 
 **Refresh has no retention policy of its own.** `CrlStore` explicitly has no cap. Same DER is deduplicated, successive versions of a list accumulate until the application calls `retain`. Every lookup considers the configured lists for that issuer. The signature budget does not limit stored bytes or the number of entries considered before a signature is attempted. Root additions, distrust sets and private anchor sets likewise grow with distinct application inputs. These are application-owned collections. A peer's single CRL is a separate borrowed overlay. For refreshers provide a checked snapshot replacement with submitted count and byte limits, explicit coverage review and retention of the previous snapshot on failure. Test repeated refresh, refusal and clone isolation. The library cannot infer safe retirement from age or a supplied CRL number alone.
 
-## CERT-071 - The public report of installed roots hides whether the load worked
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-In `roots.rs`, `NativeRoots::usable` is private, `outcome` is private and `into_result` is crate-only. Both reporting methods return the report even on failure. A consumer of `add_native_roots_from`, the explicit path API recommended to privileged programs, cannot ask whether the load met the same rule as `native()`. A file containing only an already installed certificate and an empty default directory can both yield zero additions, no skips and no source error. The former succeeds and the latter fails. A nonempty old store proves nothing about this load. The tests for an already installed root and an empty directory can tell because they have private access.
-
-Give callers a checked result carrying the report on both branches and the accepted count including duplicates, as `PemRoots` already does. Make ignoring the result conspicuous with `must_use`. Have all entry points use the same decision. Exercise duplicate-only, empty, mixed and rolled-back loads in an external API test. On rollback clear the accepted state or keep it explicitly separate from committed results. Today `fail` resets `loaded` and leaves `usable` set when an earlier file worked. Only the ordering in `outcome` keeps the error dominant.
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-`NativeRoots` exposes mutable loaded count, sources, skips and optional source error, while `usable` and `outcome` are private. A successful duplicate-only load and an unusable load can both report zero new roots. For example, take the same file with one good certificate and one broken block, then replace the good certificate with unrelated text after that broken block. With the good certificate already in the store, the same path, loaded count, skipped block and source error can be observed in both cases. Only the private usability bit differs. Also, the rollback closure clears loaded and can leave usable set, relying on error precedence.
-
-Return a public typed outcome with the report. Distinguish a committed load with accepted and inserted counts, no usable entries, and a named-source rollback. Keep attempted paths and skips on failure, separate from the path-free error. Let `SystemTrust::built_in` move out skips on success instead of cloning the entire list before consuming the report. Retain the distinction between optional discovery in `configured` and explicitly requested native trust. The rollback and duplicate tests in `roots/native/tests.rs` are good starting cases for the public view.
-
 ## CERT-072 - A load of roots does not say which source failed
 
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`roots/native.rs::load_sources` knows the path, the source setting and often a block number. On failure `RootsError::Unreadable` keeps only the setting and I/O error. With three explicit directories the caller cannot tell which one failed. `NativeRoots::outcome` chooses one reason, preferring I/O, and drops even the setting for `Unusable`. `SkipReason::TooLarge` names neither the applicable limit nor the observed size. `SystemTrust::built_in` clones the whole skip list before checking success and discards it on error. The ordinary constructors and `configured()` leave no way to inspect the original load afterward. Repeating a load can read different files.
-
-Keep a structured source identifier, directory ordinal, block position, limit and the report on errors. Make the decision borrow the report so success can move the skips into `SystemTrust`. Test a failure in the second directory after a successful bundle, and both size limits. Preserve the original I/O cause and assert that ordinary formatting identifies the source without quoting private path components.
+The load report keeps skipped paths and block positions, size refusals give the observed bytes and limit, and system trust moves out the skips. Errors returned without the report still need a source ordinal and access to details without printing private paths. Preserve the original I/O cause.
 
 ## CERT-073 - Counts alone hide a partial load and a rollback
 
@@ -490,12 +472,6 @@ Keep a structured source identifier, directory ordinal, block position, limit an
 `native::load` reports the same `TlsInstalledRootsSkipped { count }` for a completed load with one bad block and a load aborted by one missing file. The count excludes otherwise usable entries discarded on rollback. The tests in `roots/native/tests.rs::aborted_load_reports_all_skips_once` pin that meaning. A readable but unusable explicitly chosen file can be masked by one good default directory. The first readable default bundle ends the file search even when it contributes nothing. These are actual selection rules. A caller asking only for `configured()` may see success and one warning with no indication of which source contributed trust.
 
 Give each load a bounded summary with outcome, source class, usable count and skip categories. Allow an explicit source to be required to supply a usable certificate. Keep the present aggregate rule available by name. Test a malformed explicit file with a usable directory and two readable default bundles where only the second has a usable certificate. Check event contents with `straumr_test_support::observed`.
-
-## CERT-074 - Refused bundled roots are told once and then forgotten
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`RootCertStore::mozilla` records the skipped count only in the thread initializing its `OnceLock`. If nobody listens then, later calls cannot recover it from the cache. `add_webpki_roots` returns details but emits no such event. The first-call rule is documented and the current expected refusal list is empty. Cache the immutable report with the store, expose it separately and keep the warning once per initialization. Test with the existing synthetic bad bundle. Include `TlsBundledRootsSkipped` and `TlsKeyLogFailed` in the process diagnostics guide alongside the installed-root and key-log enablement events. A documentation check can compare event names with the guide.
 
 ## CERT-075 - When and from where roots are read depends on who asks
 
@@ -519,31 +495,11 @@ Represent search order, source origin and whether a source is required together.
 
 ## CERT-077 - The limits on root files do not bound a load
 
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`load_sources` collects every directory entry into a full path before filtering and sorting. It retains every skip, copies the path for each failed PEM block and accumulates distinct anchors across every file. Repeated directories repeat all work and reporting. The 16 MiB and 1 MiB caps bound individual reads only. Even one bundle with many refused blocks repeats a long path many times. `SystemTrust::built_in` additionally clones those skips. The comment rejecting a directory cap explains why silently dropping excess roots would be wrong.
-
-Filter while enumerating, still propagating every iteration error. Share source paths, count all failures and retain bounded samples. Give the whole transaction limits for entries examined, bytes, roots and retained detail in `x509/limits.rs`. Reject and roll back on exhaustion. Test at and beyond each limit with small injected budgets, including irrelevant names, repeated directories and a listing that fails midway. Extend the existing trust limits lint and evidence table.
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-The installed-root reader bounds bytes per file but collects every directory entry into a vector before filtering hash names. Filter successful entries as they arrive, preserving enumeration errors and sorting the retained names. This reduces memory for unrelated entries without changing which files are tried or how a named-directory error rolls back the load.
+Directory entries are now filtered during enumeration, with errors preserved. Individual files are bounded. The transaction still needs aggregate limits on entries examined, bytes, roots and retained failure details. Roll back on exhaustion. Count every refusal even when retaining bounded samples, and test with small injected limits.
 
 ## CERT-078 - A root file can be exchanged for one that blocks
 
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`read_root_file` checks metadata before opening and again on the handle. Its comment acknowledges that a FIFO substituted between the two can still block open indefinitely. A stalled filesystem can also hold up the entire load. The key-log opener already uses nonblocking open on Unix. Use a root-specific open adapter that preserves legitimate hashed symlinks, checks the handle and can be substituted in tests. Exercise a changed file type with a bounded test harness. A byte limit cannot enforce host filesystem latency. Bound outstanding blocking work at the driver.
-
-## CERT-079 - Two loops read the certificates of a PEM text
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`roots.rs::add_all_pem` and `roots/native.rs::add_file` both find certificate blocks, number only those blocks, decode them and record each refusal. The first retains the first other-label error when there is no certificate and converts decode errors to store errors. The second filters other labels up front, distinguishes lossy text and reports PEM errors directly. Explicit additions and installed grants also have deliberately different name constraints. Extract one indexed certificate iterator with an explicit no-certificate summary. Leave grant policy and reporting at the boundary. Run the same mixed, cut, trusted, duplicate and unrelated-block fixtures through both, checking common positions and intentional differences.
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-`roots.rs::add_all_pem` and `roots/native.rs::add_file` independently select certificate blocks, count only those, advance the index even on decode failure and continue after a refusal. They agree. Both use the crypto PEM parser. Factor the certificate-only numbered results out once, retaining the first other-block explanation for manual input. Native input still needs path attribution, binary detection, lossy text recovery and a distinct PEM cause. Manual input still grants manual trust. Share the enumeration without routing installed certificates through the manual API.
+Unix root opens now use nonblocking mode while following legitimate symlinks and checking the handle. A slow filesystem can still stall the synchronous caller. Bound outstanding blocking work in the driver.
 
 ## CERT-080 - Selection, decoding and granting of roots are one piece
 

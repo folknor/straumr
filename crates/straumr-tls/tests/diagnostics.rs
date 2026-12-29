@@ -204,3 +204,47 @@ fn installed_roots_that_cannot_be_read_are_told_with_their_number() {
     assert_eq!(count, 2);
     assert_eq!(told, [Event::TlsInstalledRootsSkipped { count }]);
 }
+
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+#[test]
+fn installed_roots_report_duplicates_and_rollback() {
+    let scratch = straumr_test_support::Scratch::new("installed-roots");
+    let bundle = scratch.path().join("bundle.pem");
+    let pem = Certificate::loopback_server(&dates::validity(), &[])
+        .unwrap()
+        .0
+        .to_pem();
+    let mut store = straumr_tls::tls::RootCertStore::new();
+    store.add_pem(&pem).unwrap();
+    std::fs::write(&bundle, "").unwrap();
+    assert!(
+        store
+            .add_native_roots_from(Some(&bundle), Some(&[]))
+            .outcome()
+            .is_err()
+    );
+    std::fs::write(&bundle, &pem).unwrap();
+    let duplicate = store.add_native_roots_from(Some(&bundle), Some(&[]));
+    assert_eq!((duplicate.accepted, duplicate.outcome().unwrap()), (1, 0));
+    std::fs::write(
+        &bundle,
+        format!("{pem}-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"),
+    )
+    .unwrap();
+    let mixed = store.add_native_roots_from(Some(&bundle), Some(&[]));
+    assert_eq!(
+        (
+            mixed.accepted,
+            mixed.skipped.len(),
+            mixed.outcome().unwrap()
+        ),
+        (1, 1, 0)
+    );
+    let failed =
+        store.add_native_roots_from(Some(&bundle), Some(&[scratch.path().join("missing")]));
+    assert!(failed.outcome().is_err());
+    assert_eq!(
+        (failed.loaded, failed.accepted, failed.rolled_back),
+        (0, 0, 1)
+    );
+}
