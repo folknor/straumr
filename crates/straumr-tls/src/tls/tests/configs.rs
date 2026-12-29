@@ -1018,7 +1018,7 @@ fn a_refusal_of_the_offer_says_what_was_offered() {
         };
         assert_eq!(refusal.offer(), config.offer());
         assert_eq!(refusal.after_retry(), None);
-        let said = format!("{error}");
+        let said = format!("{error:#}");
         assert!(said.contains("handshake_failure (40)"), "{said}");
         for version in config.offer().versions() {
             assert!(said.contains(&format!("{version}")), "{said}");

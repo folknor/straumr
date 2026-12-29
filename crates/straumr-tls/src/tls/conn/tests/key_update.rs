@@ -105,20 +105,21 @@ fn key_update_requests_in_one_drain_get_one_reply() {
 /// sending its next Application Data record"), and only once.
 #[test]
 fn deferred_key_update_reply_precedes_next_application_record() {
-    use crate::tls::codec::KeyUpdate;
+    use crate::tls::conn::engine::{Inbound, Incoming, RecordLayer};
     let (mut client, mut server) = connected_pair(b"ku-before-data");
-    // Hand the client two requests straight to the state machine, so no
-    // processing drain flushes the reply. (Its read key rotates twice;
-    // this test only reads in the other direction.)
+    // Stop after each encrypted update, before the drain flushes the reply.
+    let at = Inbound {
+        certificate: None,
+        handshake: true,
+        complete: true,
+    };
     for _ in 0..2 {
-        client
-            .handle_handshake_for_test(
-                &KeyUpdate {
-                    request_update: true,
-                }
-                .encode(),
-            )
-            .unwrap();
+        server.emit_key_update_for_test().unwrap();
+        client.read_tls(&server.write_tls());
+        assert!(matches!(
+            client.records.next_message(at),
+            Ok(Some(Incoming::KeyUpdated))
+        ));
     }
     assert!(client.write_tls().is_empty(), "the reply is deferred");
     client.send_application_data(b"data").unwrap();

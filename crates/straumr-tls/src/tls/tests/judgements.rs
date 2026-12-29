@@ -445,7 +445,8 @@ fn a_long_chain_of_junk_does_not_hide_the_end() {
     let ca = CaFixture::new(b"told-junk-ca");
     let (leaf, key) = ca.issue(b"told-junk", HOST, 2, &validity());
     let mut chain = vec![leaf];
-    chain.extend(vec![vec![0x30, 0]; JUNK]);
+    // Repeated certificates share a search entry. Exercise distinct truncated inputs.
+    chain.extend((0..JUNK).map(|n| vec![0x30, 2, u8::try_from(n).unwrap()]));
     let stranger: fn() -> RootCertStore = || CaFixture::new(b"told-junk-stranger").roots();
     let server = server_builder(V13, V13, vec![chain[0].clone()], key.clone())
         .identity(Identity::unchecked(chain.clone(), key))
