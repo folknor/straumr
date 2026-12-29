@@ -172,12 +172,6 @@ For Host use absent or one span and a recorded duplicate failure if precedence r
 
 `grammar::is_host_value` finds bracket and port boundaries, `HostPort::parse` splits them again and `check_target` locates a nonempty CONNECT port by searching back for a colon and excluding a closing bracket. The syntax and endpoint checks have different purposes. The boundary of the port is one fact. Use the wire authority above for all three.
 
-## MSG-024 - A header that is not text reads like one that is missing
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-Both `parse/request.rs` and `parse/response.rs` implement header_str with a first-value lookup and UTF-8 conversion through `.ok()`. Missing and present non-UTF-8 fields read alike. The byte accessor preserves the distinction and the convenience behavior is documented. Give both views a shared fallible text lookup returning Result<Option<&str>, Utf8Error>. Test absent, empty, non-text and repeated values. No need to put the bytes into an error.
-
 # Writing and state of HTTP/1.1
 
 ## MSG-025 - Two writers of CONNECT each decide what is allowed

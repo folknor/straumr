@@ -744,7 +744,7 @@ fn trailers_that_may_not_be_sent_are_dropped() {
         panic!("no request");
     };
     assert_eq!(
-        request.unwrap().head.view().header_str("vary"),
+        request.unwrap().head.view().header_str("vary").unwrap(),
         Some("accept")
     );
     assert!(

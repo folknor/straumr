@@ -849,7 +849,7 @@ fn each_queued_response_starts_with_a_fresh_scanner_and_interim_budget() {
         };
         assert_eq!(head.reason(), expected);
         if expected == "B" {
-            assert_eq!(head.header_str("x"), Some("a   b"));
+            assert_eq!(head.header_str("x").unwrap(), Some("a   b"));
         }
         assert!(matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)));
         assert!(!conn.can_send(), "close on the last queued request");

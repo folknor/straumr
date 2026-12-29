@@ -220,21 +220,25 @@ impl<'a> RequestHead<'a> {
         find_header(self.head, self.fields, name)
     }
 
-    /// Like [`header`](Self::header), but only when the value is UTF-8.
+    /// The first field as UTF-8, or `Ok(None)` when absent.
+    ///
+    /// # Errors
+    /// Reports invalid UTF-8 in the first value, even if a later value is text.
     ///
     /// # Examples
     ///
     /// ```
     /// # use straumr_http_core::{ServerConn, ServerEvent};
     /// # let mut conn = ServerConn::new();
-    /// # let _ = conn.feed(b"GET /x HTTP/1.1\r\nHost: a\r\nX: \xff\r\n\r\n");
+    /// # let _ = conn.feed(b"GET /x HTTP/1.1\r\nHost: a\r\nX: \xff\r\nX: text\r\nEmpty:\r\n\r\n");
     /// # let ServerEvent::Request(req) = conn.poll().unwrap() else { panic!() };
-    /// assert_eq!(req.header_str("host"), Some("a"));
-    /// assert_eq!(req.header_str("x"), None);
+    /// assert_eq!(req.header_str("host"), Ok(Some("a")));
+    /// assert!(req.header_str("x").is_err());
+    /// assert_eq!(req.header_str("empty"), Ok(Some("")));
+    /// assert_eq!(req.header_str("absent"), Ok(None));
     /// ```
-    #[must_use]
-    pub fn header_str(&self, name: &str) -> Option<&'a str> {
-        self.header(name).and_then(|v| std::str::from_utf8(v).ok())
+    pub fn header_str(&self, name: &str) -> Result<Option<&'a str>, std::str::Utf8Error> {
+        crate::headers::header_text(self.header(name))
     }
 
     /// The values of every field named `name` (ASCII case-insensitive), in

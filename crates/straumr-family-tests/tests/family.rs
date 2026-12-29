@@ -51,7 +51,7 @@ fn app() -> App {
         |request| async move {
             assert_eq!(request.head.view().content_length(), None);
             assert_eq!(
-                request.head.view().header_str("transfer-encoding"),
+                request.head.view().header_str("transfer-encoding").unwrap(),
                 Some("chunked")
             );
             let data = request

@@ -575,7 +575,7 @@ mod tests {
         assert_eq!(h.path(), "/a");
         assert_eq!(h.query(), Some("b=c"));
         assert_eq!(h.host(), Some("example.com"));
-        assert_eq!(h.header_str("accept"), Some("*/*"));
+        assert_eq!(h.header_str("accept").unwrap(), Some("*/*"));
         assert_eq!(h.framing(), crate::BodyFraming::None);
         assert_eq!(m.scheme, Some(Scheme::Https));
         assert_eq!(m.method, Kind::Get);
@@ -641,7 +641,10 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(m.head.view().header_str("cookie"), Some("a=1; b=2"));
+        assert_eq!(
+            m.head.view().header_str("cookie").unwrap(),
+            Some("a=1; b=2")
+        );
     }
 
     #[test]

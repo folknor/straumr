@@ -132,7 +132,10 @@ impl<'a> ResponseHead<'a> {
         find_header(self.head, self.fields, name)
     }
 
-    /// Like [`header`](Self::header), but only when the value is UTF-8.
+    /// The first field as UTF-8, or `Ok(None)` when absent.
+    ///
+    /// # Errors
+    /// Reports invalid UTF-8 in the first value, even if a later value is text.
     ///
     /// # Examples
     ///
@@ -142,11 +145,10 @@ impl<'a> ResponseHead<'a> {
     /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
     /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nServer: x\r\nContent-Length: 0\r\n\r\n");
     /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
-    /// assert_eq!(resp.header_str("server"), Some("x"));
+    /// assert_eq!(resp.header_str("server"), Ok(Some("x")));
     /// ```
-    #[must_use]
-    pub fn header_str(&self, name: &str) -> Option<&'a str> {
-        self.header(name).and_then(|v| std::str::from_utf8(v).ok())
+    pub fn header_str(&self, name: &str) -> Result<Option<&'a str>, std::str::Utf8Error> {
+        crate::headers::header_text(self.header(name))
     }
 
     /// The values of every field named `name`, in arrival order. Each

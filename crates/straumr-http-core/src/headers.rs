@@ -324,6 +324,10 @@ impl fmt::Debug for ListElements<'_, '_> {
     }
 }
 
+pub(crate) fn header_text(value: Option<&[u8]>) -> Result<Option<&str>, std::str::Utf8Error> {
+    value.map(std::str::from_utf8).transpose()
+}
+
 pub(crate) fn find_header<'a>(head: &'a [u8], fields: &[Field], name: &str) -> Option<&'a [u8]> {
     fields
         .iter()
