@@ -179,10 +179,10 @@ fn test_attack_slow_head_oversized_refused_431() {
             break;
         }
     }
-    assert_eq!(
+    assert!(matches!(
         result.unwrap_err(),
-        straumr_ws::HeadReadError::Rejected(RequestRefusal::HeadTooLarge)
-    );
+        straumr_ws::HeadReadError::Rejected(RequestRefusal::HeadTooLarge(_))
+    ));
 }
 
 #[test]
@@ -321,18 +321,18 @@ fn test_attack_header_flood_refused() {
     );
     // Offers are ignored, so only the head's budget bounds them.
     let offers = "Sec-WebSocket-Extensions: e\r\n".repeat(1000);
-    assert_eq!(
+    assert!(matches!(
         accept(&request(&offers)).unwrap_err(),
-        RequestRefusal::HeadTooLarge
-    );
+        RequestRefusal::HeadTooLarge(_)
+    ));
     let huge = format!(
         "X-Pad: {}\r\n",
         "a".repeat(AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD)
     );
-    assert_eq!(
+    assert!(matches!(
         accept(&request(&huge)).unwrap_err(),
-        RequestRefusal::HeadTooLarge
-    );
+        RequestRefusal::HeadTooLarge(_)
+    ));
 }
 
 // T-6: unmasked client data (proxy cache poisoning).

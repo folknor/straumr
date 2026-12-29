@@ -270,7 +270,7 @@ mod tests {
         }
         assert_eq!(
             ClientHandshake::with_nonce([0; 16]).with_protocols(&["a b"]),
-            Err(ConfigError::InvalidProtocol)
+            Err(ConfigError::InvalidProtocol(0))
         );
         assert!(out.is_empty());
     }

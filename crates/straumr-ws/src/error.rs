@@ -359,7 +359,7 @@ pub enum RequestRefusal {
     /// the ceiling of straumr-http-core for one that
     /// [`ServerHandshake::from_request`](crate::ServerHandshake::from_request) puts together.
     /// Answered with 431.
-    HeadTooLarge,
+    HeadTooLarge(straumr_http_core::OverLimit),
     /// Missing, repeated or invalid `Host` authority.
     InvalidHost,
     /// More than one `Origin` field, or one that is not visible ASCII.
@@ -394,7 +394,7 @@ impl fmt::Display for RequestRefusal {
             Self::MalformedHead => {
                 f.write_str("the HTTP version, target form or extension offer is not acceptable")
             }
-            Self::HeadTooLarge => f.write_str("the HTTP head exceeds the opening byte budget"),
+            Self::HeadTooLarge(limit) => limit.fmt(f),
             Self::InvalidHost => f.write_str("missing, repeated, or invalid Host"),
             Self::InvalidOrigin => f.write_str("repeated or invalid Origin"),
             Self::MissingUpgrade => f.write_str("missing `Upgrade: websocket`"),
@@ -454,7 +454,9 @@ impl RequestRefusal {
             Self::HttpHead(error) if crate::head::exceeds_budget(*error) => {
                 straumr_http_core::RefusalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE
             }
-            Self::HeadTooLarge => straumr_http_core::RefusalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            Self::HeadTooLarge(_) => {
+                straumr_http_core::RefusalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE
+            }
             Self::Policy(PolicyRefusal::Origin | PolicyRefusal::Host) => {
                 straumr_http_core::RefusalStatus::FORBIDDEN
             }
@@ -516,7 +518,7 @@ pub enum ResponseRejected {
     /// [`ClientHandshake::max_response_head`](crate::ClientHandshake::max_response_head), or one that
     /// [`ClientHandshake::verify`](crate::ClientHandshake::verify) puts together has more than
     /// straumr-http-core allows. Too many fields are an [`HttpHead`](Self::HttpHead).
-    HeadTooLarge,
+    HeadTooLarge(straumr_http_core::OverLimit),
     /// The combined `Upgrade` value is not exactly `websocket` (ignoring case).
     MissingUpgrade,
     /// No `Connection` field listing `upgrade`.
@@ -537,7 +539,7 @@ impl fmt::Display for ResponseRejected {
             Self::AllocationFailed => f.write_str("cannot allocate opening storage"),
             Self::HttpHead(error) => error.fmt(f),
             Self::MalformedHead => f.write_str("the response is not HTTP/1.1"),
-            Self::HeadTooLarge => f.write_str("the HTTP head exceeds the opening byte budget"),
+            Self::HeadTooLarge(limit) => limit.fmt(f),
             Self::MissingUpgrade => f.write_str("missing `Upgrade: websocket`"),
             Self::MissingConnectionUpgrade => f.write_str("missing `Connection: upgrade`"),
             Self::AcceptMismatch => {
@@ -560,9 +562,9 @@ impl core::error::Error for ResponseRejected where Self: Send + Sync + 'static {
 pub enum ConfigError {
     /// Request budget outside the supported interval.
     Limit(crate::InvalidLimit),
-    /// Invalid request host, empty Host allowlist or invalid entry.
+    /// Invalid request host, or empty Host allowlist.
     InvalidHost,
-    /// Invalid Origin header or origin allowlist entry.
+    /// Invalid Origin header.
     InvalidOrigin,
     /// The request target is not a path and optional query.
     InvalidTarget,
@@ -581,9 +583,26 @@ pub enum ConfigError {
         /// Configured byte ceiling.
         limit: usize,
     },
-    /// Invalid, duplicate or excessive protocols, or an empty required list.
-    InvalidProtocol,
-    /// An extra handshake header has a reserved name or invalid syntax.
+    /// The required protocol list is empty.
+    EmptyProtocols,
+    /// Zero-based index of a malformed protocol token.
+    InvalidProtocol(usize),
+    /// Zero-based index of the first repeated token.
+    DuplicateProtocol(usize),
+    /// Number of protocols offered and maximum accepted.
+    TooManyProtocols {
+        /// Entries supplied.
+        count: usize,
+        /// Supported maximum.
+        limit: usize,
+    },
+    /// Zero-based index of a bad Host allowlist entry.
+    HostEntry(usize),
+    /// Zero-based index of a bad Origin allowlist entry.
+    OriginEntry(usize),
+    /// An extra header would override a managed field.
+    ReservedHeader,
+    /// An extra handshake header has invalid syntax.
     InvalidExtraHeader,
 }
 
@@ -600,8 +619,16 @@ impl fmt::Display for ConfigError {
             Self::InvalidHost => f.write_str("invalid configured host"),
             Self::InvalidOrigin => f.write_str("invalid configured origin"),
             Self::InvalidTarget => f.write_str("invalid request target"),
-            Self::InvalidProtocol => f.write_str("invalid configured subprotocol list"),
-            Self::InvalidExtraHeader => f.write_str("reserved or malformed extra handshake header"),
+            Self::EmptyProtocols => f.write_str("required subprotocol list is empty"),
+            Self::InvalidProtocol(i) => write!(f, "invalid subprotocol token at index {i}"),
+            Self::DuplicateProtocol(i) => write!(f, "duplicate subprotocol at index {i}"),
+            Self::TooManyProtocols { count, limit } => {
+                write!(f, "offered {count} subprotocols, maximum {limit}")
+            }
+            Self::HostEntry(i) => write!(f, "invalid host at index {i}"),
+            Self::OriginEntry(i) => write!(f, "invalid origin at index {i}"),
+            Self::ReservedHeader => f.write_str("reserved handshake header"),
+            Self::InvalidExtraHeader => f.write_str("malformed extra handshake header"),
         }
     }
 }
@@ -915,7 +942,7 @@ pub(crate) fn explanation(error: Error) -> Option<Error> {
 pub(crate) fn unverified(why: &ResponseRejected) -> &'static str {
     match why {
         ResponseRejected::AllocationFailed => "cannot allocate opening storage",
-        ResponseRejected::HeadTooLarge => TOO_LARGE,
+        ResponseRejected::HeadTooLarge(_) => TOO_LARGE,
         ResponseRejected::HttpHead(error) if crate::head::exceeds_budget(*error) => TOO_LARGE,
         _ => "the server's answer breaks the rules",
     }
@@ -1034,7 +1061,7 @@ mod tests {
             Error::from(WsError::OutputFull),
             Error::from(RequestRefusal::NotGet),
             Error::from(ResponseRejected::AcceptMismatch),
-            Error::from(ResponseRejected::HeadTooLarge),
+            Error::from(ResponseRejected::HeadTooLarge(crate::head::test_limit())),
             Error::from(ConfigError::InvalidHost),
         ] {
             let source = std::error::Error::source(&error).unwrap().to_string();
@@ -1046,7 +1073,10 @@ mod tests {
     fn a_limit_of_this_end_is_no_fault_of_the_server() {
         use straumr_http_core::PeerError;
         let says = |why| Error::from(why).to_string();
-        assert_eq!(says(ResponseRejected::HeadTooLarge), TOO_LARGE);
+        assert_eq!(
+            says(ResponseRejected::HeadTooLarge(crate::head::test_limit())),
+            TOO_LARGE
+        );
         let mut scan = straumr_http_core::UpgradeHeadScan::default();
         let many = [&b"GET / HTTP/1.1\r\n"[..], &b"a:\r\n".repeat(1 << 17)].concat();
         let many = scan.request(&many, many.len() + 1).unwrap_err();
@@ -1100,7 +1130,7 @@ mod tests {
 fn subprotocol_errors_identify_the_handshake_stage() {
     let offer = RequestRefusal::InvalidProtocol.to_string();
     let selection = ResponseRejected::InvalidProtocol.to_string();
-    let config = ConfigError::InvalidProtocol.to_string();
+    let config = ConfigError::InvalidProtocol(0).to_string();
     assert_ne!(offer, selection);
     assert_ne!(offer, config);
     assert_ne!(selection, config);

@@ -360,8 +360,10 @@ fn test_interim_responses_precede_the_answer() {
         }
     });
     fails(&format!("ws://{addr}/"), &request(), &Dialer::new(), |e| {
-        let large = ResponseRejected::HeadTooLarge;
-        assert!(matches!(e, DialError::Response(e) if *e == large), "{e:?}");
+        assert!(
+            matches!(e, DialError::Response(ResponseRejected::HeadTooLarge(_))),
+            "{e:?}"
+        );
     });
 }
 

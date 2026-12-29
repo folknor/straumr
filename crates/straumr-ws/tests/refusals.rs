@@ -31,8 +31,10 @@ fn requests() -> [(Vec<u8>, &'static [u8], RequestRefusal); 2] {
         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: http://b\r\n\r\n"
         .to_vec();
     foreign.resize(20 * 1024, 0);
+    let limit = straumr_ws::ServerHandshake::from_head(&large).unwrap_err();
+    assert!(matches!(limit, RequestRefusal::HeadTooLarge(_)));
     [
-        (large, TOO_LARGE, RequestRefusal::HeadTooLarge),
+        (large, TOO_LARGE, limit),
         (
             foreign,
             FORBIDDEN,

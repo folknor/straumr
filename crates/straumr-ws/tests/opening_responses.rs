@@ -444,14 +444,14 @@ fn test_opening_response_budget_is_cumulative() {
     large.extend_from_slice(b"\r\n\r\n");
     assert!(reader.read(&large).unwrap().is_none());
     large.extend_from_slice(SWITCH);
-    assert_eq!(
+    assert!(matches!(
         handshake.verify_head(&large),
-        Err(ResponseRejected::HeadTooLarge)
-    );
-    assert_eq!(
+        Err(ResponseRejected::HeadTooLarge(_))
+    ));
+    assert!(matches!(
         reader.read(&large),
-        Err(HeadReadError::Rejected(ResponseRejected::HeadTooLarge))
-    );
+        Err(HeadReadError::Rejected(ResponseRejected::HeadTooLarge(_)))
+    ));
     let raised = ClientHandshake::with_nonce(*b"the sample nonce")
         .try_with_max_response_head(large.len())
         .unwrap();
@@ -462,10 +462,10 @@ fn test_opening_response_budget_is_cumulative() {
     let interim = &large[..large.len() - SWITCH.len()];
     assert!(reader.read(interim).unwrap().is_none());
     let small = handshake.try_with_max_response_head(1000).unwrap();
-    assert_eq!(
+    assert!(matches!(
         small.reader().read(&large),
-        Err(HeadReadError::Rejected(ResponseRejected::HeadTooLarge))
-    );
+        Err(HeadReadError::Rejected(ResponseRejected::HeadTooLarge(_)))
+    ));
 }
 
 /// The refusal of a website, with its policy and cookies, is a refusal.
@@ -490,7 +490,7 @@ fn a_large_refusal_is_read_up_to_the_budget() {
         let error = connect(refusal(most + 1));
         assert!(matches!(
             error,
-            Error::Response(ResponseRejected::HeadTooLarge)
+            Error::Response(ResponseRejected::HeadTooLarge(_))
         ));
         assert_eq!(
             error.to_string(),
@@ -529,7 +529,7 @@ fn a_server_reads_a_large_request_if_it_is_told_to() {
     let (server, client) = accept(AcceptPolicy::new());
     assert!(matches!(
         server,
-        Err(Error::Request(RequestRefusal::HeadTooLarge))
+        Err(Error::Request(RequestRefusal::HeadTooLarge(_)))
     ));
     assert!(matches!(client, Err(Error::Refused(r)) if r.status() == 431));
 }
@@ -668,7 +668,7 @@ fn client_opening_terminal_results_and_budget() {
     wire.resize(MOST - INTERIM.len(), b'a');
     assert!(matches!(
         large.feed(&wire),
-        Err(Error::Response(ResponseRejected::HeadTooLarge))
+        Err(Error::Response(ResponseRejected::HeadTooLarge(_)))
     ));
     let mut valid = new();
     let mut wire = SWITCH.to_vec();

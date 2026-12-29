@@ -147,7 +147,7 @@ impl OriginPolicy {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::InvalidOrigin`] for an entry that is not such an
+    /// [`ConfigError::OriginEntry`] for an entry that is not such an
     /// origin; nothing is built.
     ///
     /// # Examples
@@ -157,19 +157,19 @@ impl OriginPolicy {
     ///
     /// assert!(OriginPolicy::allow(&["https://a.example", "http://[::1]:8080"]).is_ok());
     /// for bad in ["https://a.example/", "a.example", "null", "ftp://a.example", "https://u@a.example"] {
-    ///     assert_eq!(OriginPolicy::allow(&[bad]), Err(ConfigError::InvalidOrigin), "{bad}");
+    ///     assert_eq!(OriginPolicy::allow(&[bad]), Err(ConfigError::OriginEntry(0)), "{bad}");
     /// }
     /// ```
     pub fn allow(origins: &[&str]) -> Result<Self, ConfigError> {
         // budget: caller
         let mut list = Vec::with_capacity(origins.len());
-        for entry in origins {
+        for (index, entry) in origins.iter().enumerate() {
             if entry.trim() != *entry {
-                return Err(ConfigError::InvalidOrigin);
+                return Err(ConfigError::OriginEntry(index));
             }
             list.push(
                 WebOrigin::parse(entry)
-                    .ok_or(ConfigError::InvalidOrigin)?
+                    .ok_or(ConfigError::OriginEntry(index))?
                     .into_owned(),
             );
         }
@@ -388,7 +388,7 @@ impl<'a> Decision<'a> {
     /// decision.write_response_with(&[("x-served-by", b"edge-1")], &mut out)?;
     /// assert!(out.ends_with(b"x-served-by: edge-1\r\n\r\n"));
     /// let bad = decision.write_response_with(&[("Upgrade", b"h2c")], &mut out);
-    /// assert_eq!(bad, Err(ConfigError::InvalidExtraHeader));
+    /// assert_eq!(bad, Err(ConfigError::ReservedHeader));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn write_response_with(
@@ -634,7 +634,7 @@ impl AcceptPolicy {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::InvalidProtocol`] for a repeated entry or a non-token.
+    /// [`ConfigError::InvalidProtocol`] for a non-token, [`ConfigError::DuplicateProtocol`] for a repeated entry.
     ///
     /// # Examples
     ///
@@ -642,7 +642,7 @@ impl AcceptPolicy {
     /// use straumr_ws::{AcceptPolicy, ConfigError};
     ///
     /// assert!(AcceptPolicy::new().with_protocols(&["chat"]).is_ok());
-    /// assert_eq!(AcceptPolicy::new().with_protocols(&["a b"]), Err(ConfigError::InvalidProtocol));
+    /// assert_eq!(AcceptPolicy::new().with_protocols(&["a b"]), Err(ConfigError::InvalidProtocol(0)));
     /// ```
     pub fn with_protocols(mut self, preference: &[&str]) -> Result<Self, ConfigError> {
         self.protocols = Subprotocol::list(preference)?.into();
@@ -661,10 +661,10 @@ impl AcceptPolicy {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::InvalidProtocol`] for an empty list, duplicate or invalid token.
+    /// [`ConfigError::EmptyProtocols`] for an empty list, [`ConfigError::DuplicateProtocol`] for a duplicate or [`ConfigError::InvalidProtocol`] for an invalid token.
     pub fn with_required_protocols(self, preference: &[&str]) -> Result<Self, ConfigError> {
         if preference.is_empty() {
-            return Err(ConfigError::InvalidProtocol);
+            return Err(ConfigError::EmptyProtocols);
         }
         let mut policy = self.with_protocols(preference)?;
         policy.require_protocol = true;
@@ -734,7 +734,7 @@ impl AcceptPolicy {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::InvalidHost`] for an empty list or an entry that is not an
+    /// [`ConfigError::InvalidHost`] for an empty list or [`ConfigError::HostEntry`] for an entry that is not an
     /// authority (userinfo, an empty or invalid port, a path).
     ///
     /// # Examples
@@ -746,7 +746,7 @@ impl AcceptPolicy {
     /// assert_eq!(p.hosts().count(), 2);
     /// assert_eq!(p.with_hosts(&[]), Err(ConfigError::InvalidHost));
     /// for bad in ["u@chat.example", "chat.example:", "chat.example:65536", "chat.example/x", ""] {
-    ///     assert_eq!(AcceptPolicy::new().with_hosts(&[bad]), Err(ConfigError::InvalidHost));
+    ///     assert_eq!(AcceptPolicy::new().with_hosts(&[bad]), Err(ConfigError::HostEntry(0)));
     /// }
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
@@ -756,10 +756,10 @@ impl AcceptPolicy {
         }
         // budget: caller
         let mut list = Vec::with_capacity(hosts.len());
-        for entry in hosts {
+        for (index, entry) in hosts.iter().enumerate() {
             match straumr_http_core::grammar::OwnedAuthority::parse(entry.to_string()) {
                 Some(host) if !host.view().endpoint().empty_port() => list.push(host),
-                _ => return Err(ConfigError::InvalidHost),
+                _ => return Err(ConfigError::HostEntry(index)),
             }
         }
         self.hosts = list.into();
@@ -1005,7 +1005,7 @@ mod tests {
         ));
         assert_eq!(
             OriginPolicy::allow(&["not an origin"]),
-            Err(ConfigError::InvalidOrigin)
+            Err(ConfigError::OriginEntry(0))
         );
     }
 
@@ -1135,7 +1135,7 @@ mod tests {
             RequestRefusal::MissingUpgrade,
             RequestRefusal::Policy(PolicyRefusal::Origin),
             RequestRefusal::UnsupportedVersion,
-            RequestRefusal::HeadTooLarge,
+            RequestRefusal::HeadTooLarge(crate::head::test_limit()),
             RequestRefusal::InvalidKey,
         ] {
             let mut out = Vec::new();
@@ -1153,7 +1153,7 @@ mod tests {
     fn test_origin_allow_entry_with_whitespace_refused() {
         assert_eq!(
             OriginPolicy::allow(&[" https://a.example"]),
-            Err(ConfigError::InvalidOrigin)
+            Err(ConfigError::OriginEntry(0))
         );
     }
 }

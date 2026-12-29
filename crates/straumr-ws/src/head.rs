@@ -136,14 +136,16 @@ pub(crate) fn request_error(error: PeerError) -> RequestRefusal {
         | PeerError::UnsupportedTransferEncoding
         | PeerError::TransferEncodingInHttp10 => RequestRefusal::UnexpectedBody,
         _ if matches!(error.limit(), Some(LimitKind::Body)) => RequestRefusal::UnexpectedBody,
-        _ if too_large(error) => RequestRefusal::HeadTooLarge,
+        PeerError::OverLimit(limit) if too_large(error) => RequestRefusal::HeadTooLarge(limit),
         _ => RequestRefusal::HttpHead(error),
     }
 }
 
 pub(crate) fn response_error(error: PeerError) -> ResponseRejected {
-    if too_large(error) {
-        ResponseRejected::HeadTooLarge
+    if let PeerError::OverLimit(limit) = error
+        && too_large(error)
+    {
+        ResponseRejected::HeadTooLarge(limit)
     } else {
         ResponseRejected::HttpHead(error)
     }
@@ -300,4 +302,13 @@ mod tests {
             assert!(!text.contains("private-value"));
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_limit() -> straumr_http_core::OverLimit {
+    let mut scanner = straumr_http_core::UpgradeHeadScan::default();
+    let PeerError::OverLimit(limit) = scanner.request(&[b'a'; 256], 256).unwrap_err() else {
+        panic!("expected head byte limit")
+    };
+    limit
 }

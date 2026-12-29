@@ -220,7 +220,7 @@ mod tests {
         for cause in [
             RequestRefusal::UnsupportedVersion,
             RequestRefusal::MalformedHead,
-            RequestRefusal::HeadTooLarge,
+            RequestRefusal::HeadTooLarge(crate::head::test_limit()),
             RequestRefusal::Policy(crate::PolicyRefusal::Origin),
         ] {
             let mut raw = Vec::new();

@@ -27,12 +27,6 @@ place is said in the hygiene accounts.
 
 # Openings
 
-## WSK-013 - Errors of the opening's settings leave out what was wrong
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Errors omit useful configuration context.** Empty required list, duplicate, invalid token and excessive client offer all yield InvalidProtocol. Bad host and origin lists lack an entry index. check_extra merges reserved names and rejected syntax. `head::request_error` and response_error collapse byte, start-line and field-line limits into HeadTooLarge while a field-count limit retains the HTTP error. Preserve reason, index, budget and observed length where available, with stable broad classifications for status and diagnostics. Follow InvalidLimit's existing model. Assert classification and printable context without including field contents, tokens or host names.
-
 ## WSK-017 - Policy, reading and driving of an opening are mixed
 
 *Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*

@@ -299,7 +299,7 @@ impl<K> ClientRequest<K> {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::InvalidProtocol`] for a non-token, duplicate or excessive offer.
+    /// [`ConfigError::InvalidProtocol`] for a non-token, [`ConfigError::DuplicateProtocol`] for a duplicate, or [`ConfigError::TooManyProtocols`] for an excessive offer.
     ///
     /// # Examples
     ///
@@ -369,7 +369,7 @@ impl<K> ClientRequest<K> {
     /// assert!(out.ends_with(b"authorization: Bearer t0k3n\r\n\r\n"));
     ///
     /// let bad = ClientHandshake::with_nonce([0; 16]).with_header("Sec-WebSocket-Key", b"x");
-    /// assert_eq!(bad, Err(ConfigError::InvalidExtraHeader));
+    /// assert_eq!(bad, Err(ConfigError::ReservedHeader));
     /// # Ok::<(), ConfigError>(())
     /// ```
     pub fn with_header(mut self, name: &str, value: &[u8]) -> Result<Self, ConfigError> {
@@ -477,7 +477,7 @@ impl<K> ClientRequest<K> {
                 tokens[index] = protocol.as_str();
             }
             upgrade_tokens(out, fields::PROTOCOL_FIELD, &tokens[..self.protocols.len()])
-                .map_err(|_| ConfigError::InvalidProtocol)?;
+                .map_err(|_| ConfigError::InvalidProtocol(0))?;
         }
         for ExtraHeader { name, value } in &self.headers {
             upgrade_field(out, name, value).map_err(|_| ConfigError::InvalidExtraHeader)?;

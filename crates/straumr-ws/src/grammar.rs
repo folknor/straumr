@@ -85,7 +85,10 @@ fn reserved(name: &str) -> bool {
 /// Checks an extra header: a token name that is not reserved, and a field
 /// value with no control bytes.
 pub(crate) fn check_extra(name: &str, value: &[u8]) -> Result<(), ConfigError> {
-    if reserved(name) || straumr_http_core::fields::validate_field(name, value).is_err() {
+    if reserved(name) {
+        return Err(ConfigError::ReservedHeader);
+    }
+    if straumr_http_core::fields::validate_field(name, value).is_err() {
         return Err(ConfigError::InvalidExtraHeader);
     }
     Ok(())
@@ -130,13 +133,19 @@ impl<'a> Offers<'a> {
     }
 
     pub(crate) fn insert(&mut self, token: &'a [u8]) -> Result<(), ConfigError> {
-        if !is_token(token) || self.tokens().contains(&token) {
-            return Err(ConfigError::InvalidProtocol);
+        if !is_token(token) {
+            return Err(ConfigError::InvalidProtocol(self.len));
+        }
+        if self.tokens().contains(&token) {
+            return Err(ConfigError::DuplicateProtocol(self.len));
         }
         *self
             .tokens
             .get_mut(self.len)
-            .ok_or(ConfigError::InvalidProtocol)? = token;
+            .ok_or(ConfigError::TooManyProtocols {
+                count: self.len + 1,
+                limit: crate::tuning::MAX_PROTOCOLS,
+            })? = token;
         self.len += 1;
         Ok(())
     }
@@ -152,6 +161,12 @@ pub(crate) struct Subprotocol(String);
 impl Subprotocol {
     pub(crate) fn offer(tokens: &[&str]) -> Result<Vec<Self>, ConfigError> {
         // budget: fixed: insert into the bounded stack array
+        if tokens.len() > crate::tuning::MAX_PROTOCOLS {
+            return Err(ConfigError::TooManyProtocols {
+                count: tokens.len(),
+                limit: crate::tuning::MAX_PROTOCOLS,
+            });
+        }
         let mut offers = Offers::new();
         for token in tokens {
             offers.insert(token.as_bytes())?;
@@ -168,9 +183,14 @@ impl Subprotocol {
         let mut seen = std::collections::HashSet::new();
         tokens
             .iter()
-            .map(|&token| {
-                if !is_token(token.as_bytes()) || !seen.insert(token) {
-                    return Err(ConfigError::InvalidProtocol);
+            .enumerate()
+            .map(|(index, &token)| {
+                if !is_token(token.as_bytes()) {
+                    return Err(ConfigError::InvalidProtocol(index));
+                }
+                // budget: caller: one entry per configured protocol
+                if !seen.insert(token) {
+                    return Err(ConfigError::DuplicateProtocol(index));
                 }
                 Ok(Self(token.to_owned()))
             })

@@ -32,11 +32,11 @@ fn configured_protocol_lists_match_wire_constraints() {
     let policy = AcceptPolicy::new();
     assert_eq!(
         policy.clone().with_required_protocols(&[]),
-        Err(ConfigError::InvalidProtocol)
+        Err(ConfigError::EmptyProtocols)
     );
     assert_eq!(
         policy.with_protocols(&["chat", "chat"]),
-        Err(ConfigError::InvalidProtocol)
+        Err(ConfigError::DuplicateProtocol(1))
     );
     let names: Vec<_> = (0..=ServerHandshake::MAX_PROTOCOLS)
         .map(|i| format!("v{i}"))
@@ -53,7 +53,10 @@ fn configured_protocol_lists_match_wire_constraints() {
     assert!(AcceptPolicy::new().with_protocols(&tokens).is_ok());
     assert_eq!(
         client.with_protocols(&tokens).unwrap_err(),
-        ConfigError::InvalidProtocol
+        ConfigError::TooManyProtocols {
+            count: tokens.len(),
+            limit: ServerHandshake::MAX_PROTOCOLS
+        }
     );
 }
 
@@ -99,7 +102,7 @@ fn the_request_budget_can_be_set() {
     wire.resize(40_000 - 4, b'p');
     wire.extend_from_slice(b"\r\n\r\n");
     let policy = |most| AcceptPolicy::new().try_with_max_request_head(most).unwrap();
-    let too_large = HeadReadError::Rejected(RequestRefusal::HeadTooLarge);
+
     assert!(
         Acceptor::with_policy(policy(40_000))
             .accept(&wire)
@@ -107,8 +110,17 @@ fn the_request_budget_can_be_set() {
             .is_some()
     );
     for small in [policy(39_999), AcceptPolicy::new()] {
+        let budget = small.max_request_head();
         let refused = Acceptor::with_policy(small).accept(&wire).unwrap_err();
-        assert_eq!(refused, too_large);
+        let HeadReadError::Rejected(RequestRefusal::HeadTooLarge(limit)) = refused else {
+            panic!("expected size refusal")
+        };
+        assert_eq!(limit.max(), budget as u64);
+        assert!(
+            RequestRefusal::HeadTooLarge(limit)
+                .to_string()
+                .contains(&budget.to_string())
+        );
     }
     let mut reader = HeadReader::new().try_with_max_request_head(40_000).unwrap();
     for _ in 0..2 {
@@ -341,16 +353,16 @@ fn test_empty_lines_before_the_opening_are_skipped_and_counted() {
         ));
     }
     let over = [&b"\r\n".repeat(room + 1), RFC_REQUEST].concat();
-    assert_eq!(
+    assert!(matches!(
         ServerHandshake::from_head(&over),
-        Err(RequestRefusal::HeadTooLarge)
-    );
+        Err(RequestRefusal::HeadTooLarge(_))
+    ));
     // A peer that sends nothing else is not waited for without end.
     let lines = b"\r\n".repeat(AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD / 2);
-    assert_eq!(
+    assert!(matches!(
         ServerHandshake::from_head(&lines),
-        Err(RequestRefusal::HeadTooLarge)
-    );
+        Err(RequestRefusal::HeadTooLarge(_))
+    ));
     // A client's peer may send none.
     let client = ClientHandshake::with_nonce(*b"the sample nonce");
     assert_eq!(
@@ -367,11 +379,11 @@ fn test_empty_lines_before_the_opening_are_skipped_and_counted() {
 fn test_head_over_budget_refused_431() {
     let mut big = b"GET / HTTP/1.1\r\nHost: a\r\nX-Pad: ".to_vec();
     big.resize(AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD, b'p');
-    assert_eq!(
+    assert!(matches!(
         ServerHandshake::from_head(&big),
-        Err(RequestRefusal::HeadTooLarge)
-    );
-    assert_eq!(RequestRefusal::HeadTooLarge.status(), 431);
+        Err(RequestRefusal::HeadTooLarge(_))
+    ));
+    assert_eq!(ServerHandshake::from_head(&big).unwrap_err().status(), 431);
     big.truncate(AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD - 1);
     assert_eq!(ServerHandshake::from_head(&big), Ok(None));
 }
@@ -399,7 +411,9 @@ connection: upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\n\r\n"
         b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
     );
     out.clear();
-    RequestRefusal::HeadTooLarge.write_response(&mut out);
+    ServerHandshake::from_head(&vec![b'a'; AcceptPolicy::DEFAULT_MAX_REQUEST_HEAD])
+        .unwrap_err()
+        .write_response(&mut out);
     assert!(out.starts_with(b"HTTP/1.1 431 Request Header Fields Too Large\r\n"));
 }
 
@@ -711,7 +725,7 @@ fn protocol_contract_unique_nonempty_offers() {
     let client = ClientHandshake::with_nonce([3; 16]);
     assert_eq!(
         ClientHandshake::with_nonce([3; 16]).with_protocols(&["a", "b", "a"]),
-        Err(ConfigError::InvalidProtocol)
+        Err(ConfigError::DuplicateProtocol(2))
     );
     let mut wire = Vec::new();
     client
@@ -849,7 +863,11 @@ fn test_extra_headers_reserved_and_bad_values_refused() {
         let h = straumr_ws::ClientHandshake::with_nonce([0; 16]).with_header(name, value);
         assert_eq!(
             h,
-            Err(straumr_ws::ConfigError::InvalidExtraHeader),
+            Err(if matches!(name, "bad name" | "x-ok") {
+                ConfigError::InvalidExtraHeader
+            } else {
+                ConfigError::ReservedHeader
+            }),
             "{name}"
         );
     }
@@ -863,7 +881,7 @@ fn test_extra_headers_reserved_and_bad_values_refused() {
     let decision = AcceptPolicy::new().check(&server).unwrap();
     assert_eq!(
         decision.write_response_with(&[("Sec-WebSocket-Accept", b"x")], &mut out),
-        Err(straumr_ws::ConfigError::InvalidExtraHeader)
+        Err(ConfigError::ReservedHeader)
     );
     assert!(out.is_empty());
     decision
@@ -1188,4 +1206,30 @@ fn test_accepted_request_preserves_server_preference() {
         .unwrap();
     assert_eq!(accepted.handshake.protocols().next(), Some("a"));
     assert_eq!(accepted.handshake.selected_protocol(), Some("b"));
+}
+
+#[test]
+fn test_configuration_entries_are_indexed_and_redacted() {
+    let errors = [
+        AcceptPolicy::new()
+            .with_hosts(&["a", "private host"])
+            .unwrap_err(),
+        straumr_ws::OriginPolicy::allow(&["https://a", "private origin"]).unwrap_err(),
+        AcceptPolicy::new()
+            .with_protocols(&["a", "private token"])
+            .unwrap_err(),
+    ];
+    assert_eq!(
+        errors,
+        [
+            ConfigError::HostEntry(1),
+            ConfigError::OriginEntry(1),
+            ConfigError::InvalidProtocol(1)
+        ]
+    );
+    for error in errors {
+        let text = error.to_string();
+        assert!(text.contains("index 1"));
+        assert!(!text.contains("private"));
+    }
 }
