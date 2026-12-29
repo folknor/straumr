@@ -54,7 +54,7 @@ struct Seat {
     /// since.
     absent: bool,
     /// Only connections that came into the pool after this are of use to it.
-    after: u64,
+    after: Option<Stamp>,
 }
 
 struct Offer {
@@ -79,7 +79,7 @@ impl Table {
     }
 
     /// Brings the offers of a connection in line with its free places.
-    fn align(&mut self, cap: &Weak<dyn Room>, opened: u64, free: usize) -> Calls {
+    fn align(&mut self, cap: &Weak<dyn Room>, opened: Stamp, free: usize) -> Calls {
         let mut held = self.trim(cap, free);
         let mut calls = Calls::default();
         if held == free {
@@ -87,7 +87,7 @@ impl Table {
         }
         for (&waiter, seat) in &mut self.waiters {
             if seat.absent
-                || seat.after >= opened
+                || !opened.newer_than(seat.after)
                 || self.offers.iter().any(|offer| offer.waiter == waiter)
             {
                 continue;
@@ -155,9 +155,8 @@ impl Waiting {
         self.0.lock()
     }
 
-    /// The caller can use connections that came into the pool after `after`. Zero is
-    /// before all of them.
-    pub(crate) fn join(self: Arc<Self>, after: u64) -> Waiter {
+    /// The caller can use connections that came into the pool after `after`. None admits any age.
+    pub(crate) fn join(self: Arc<Self>, after: Option<Stamp>) -> Waiter {
         let mut table = self.lock();
         table.last += 1;
         let id = table.last;
@@ -173,7 +172,7 @@ impl Waiting {
     /// The connection has `free` places. Its capacity is locked here and in all
     /// that follows with a `cap`, so that the number is right. `opened` is when the
     /// connection came into the pool.
-    pub(super) fn offer(&self, cap: &Weak<dyn Room>, opened: u64, free: usize) -> Calls {
+    pub(super) fn offer(&self, cap: &Weak<dyn Room>, opened: Stamp, free: usize) -> Calls {
         self.lock().align(cap, opened, free)
     }
 
@@ -218,7 +217,7 @@ impl Waiting {
     pub(super) fn withdraw(
         &self,
         cap: &Weak<dyn Room>,
-        opened: u64,
+        opened: Stamp,
         free: usize,
         waiter: u64,
     ) -> Calls {
@@ -233,7 +232,7 @@ impl Waiting {
     pub(super) fn lapse(
         &self,
         cap: &Weak<dyn Room>,
-        opened: u64,
+        opened: Stamp,
         free: usize,
         now: Instant,
     ) -> (Calls, Deadline) {
@@ -343,12 +342,12 @@ impl Drop for Waiter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::atomic::AtomicUsize;
 
     struct Route {
         room: Arc<AtomicUsize>,
         waiting: Arc<Waiting>,
-        count: Arc<AtomicU64>,
+        count: Arc<Sequence>,
     }
     impl Route {
         fn new(permits: usize) -> Self {
@@ -359,7 +358,7 @@ mod tests {
             }
         }
         fn join(&self) -> Waiter {
-            Arc::clone(&self.waiting).join(0)
+            Arc::clone(&self.waiting).join(None)
         }
         fn open(&self) -> (Entry, Reservation, Line) {
             let opened = Entry::open(connection(), Protocol::Http1, 1, None, None);
@@ -463,7 +462,7 @@ mod tests {
         let after = lost.capacity().retired().unwrap();
         lost.capacity().drain(Retirement::PeerClosed);
         assert_eq!(lost.capacity().retired(), Some(after), "once and for all");
-        let again = Arc::clone(&route.waiting).join(after);
+        let again = Arc::clone(&route.waiting).join(Some(after));
         let (new, other, _new_line) = route.open();
         let any = route.join();
         drop(busy);
@@ -474,7 +473,7 @@ mod tests {
         drop(any);
         assert_eq!(route.offers(), [again.id]);
         // Alone it is offered no other from before either.
-        let _late = Arc::clone(&route.waiting).join(u64::MAX);
+        let _late = Arc::clone(&route.waiting).join(Some(route.count.issue()));
         drop(again);
         assert!(route.offers().is_empty());
     }

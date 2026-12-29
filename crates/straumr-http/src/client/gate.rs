@@ -66,7 +66,7 @@ struct Finished {
     transport: Transport,
     ticket: DialTicket,
     /// When it was finished, in the order of the pool.
-    number: u64,
+    number: Stamp,
     end: Deadline,
 }
 
@@ -290,11 +290,11 @@ impl Spot {
     /// With the turn. Takes down a finished dial that this caller cannot use, so that its
     /// room is there for a new one. Call it without the lock of the pool. This is where the
     /// end is judged, as of `now`: what is left is this caller's as long as it has the turn.
-    pub fn sort_out(&self, after: u64, now: Instant) {
+    pub fn sort_out(&self, after: Option<Stamp>, now: Instant) {
         let mut state = self.gate.0.lock();
         let useless = state
             .finished
-            .take_if(|finished| finished.number <= after || finished.end.passed(now));
+            .take_if(|finished| !finished.number.newer_than(after) || finished.end.passed(now));
         drop(state);
         discard(useless);
     }
@@ -310,7 +310,7 @@ impl Spot {
     }
 
     /// The attendant leaves its caller's dial to the next in line.
-    pub fn finish(self, transport: Transport, ticket: DialTicket, number: u64, end: Deadline) {
+    pub fn finish(self, transport: Transport, ticket: DialTicket, number: Stamp, end: Deadline) {
         let finished = Finished {
             transport,
             ticket,

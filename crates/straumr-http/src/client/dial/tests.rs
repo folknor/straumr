@@ -140,9 +140,9 @@ impl Scene {
         Self { steps, client }
     }
     fn caller(&self) -> Caller {
-        self.at("a.test", 0, Duration::MAX)
+        self.at("a.test", None, Duration::MAX)
     }
-    fn at(&self, host: &'static str, after: u64, total: Duration) -> Caller {
+    fn at(&self, host: &'static str, after: Option<Stamp>, total: Duration) -> Caller {
         let client = self.client.clone();
         Box::pin(async move {
             let home = Home::current(Driver::Tokio).unwrap();
@@ -163,7 +163,7 @@ impl Scene {
             client
                 .acquire(&host, &total, &home, route, after, &mut call)
                 .await
-                .map(|(place, pooled, _)| (place, pooled))
+                .map(|got| (got.place, got.source == ReservationSource::Inventory))
                 .map_err(|error| error.timed_out_in(call.stage()))
         })
     }
@@ -247,7 +247,7 @@ fn a_wake_during_the_last_poll_is_heard() {
                 Protocol::Http2,
                 RoutePartition::Shared.into(),
                 &home,
-                0,
+                None,
                 &end,
             )
         };
@@ -294,7 +294,7 @@ fn a_wake_during_the_last_poll_is_heard() {
 async fn a_total_timeout_says_how_far_the_dial_came_without_its_caller() {
     let scene = Scene::with(&[Ends::Connects], |cfg| cfg.limits.connections = 1);
     scene.go();
-    drop(scene.at("b.test", 0, Duration::MAX).await.unwrap());
+    drop(scene.at("b.test", None, Duration::MAX).await.unwrap());
     let mut request = Request::get("http://a.test/").unwrap();
     request.timeout = Some(Duration::from_secs(1));
     let mut first = Box::pin(scene.client.send(request));
@@ -368,7 +368,7 @@ async fn who_loses_its_turn_keeps_its_order() {
 async fn a_wait_for_a_slot_goes_on_without_its_caller() {
     let scene = Scene::with(&[Ends::Connects], |cfg| cfg.limits.connections = 1);
     scene.go();
-    drop(scene.at("b.test", 0, Duration::MAX).await.unwrap());
+    drop(scene.at("b.test", None, Duration::MAX).await.unwrap());
     let _first = scene.parked().await;
     assert_eq!(scene.dials(), 1);
     let second = scene.parked().await;
@@ -380,7 +380,7 @@ async fn a_wait_for_a_slot_goes_on_without_its_caller() {
 #[tokio::test(start_paused = true)]
 async fn a_dial_ends_with_the_time_of_its_caller_though_nobody_polls_that() {
     let scene = Scene::new(&[Ends::Connects]);
-    let mut first = scene.at("a.test", 0, Duration::from_secs(1));
+    let mut first = scene.at("a.test", None, Duration::from_secs(1));
     assert!(poll_once(&mut first).await.is_none());
     let mut second = scene.parked().await;
     // Before the time of the first is up, and then past it.
@@ -482,7 +482,7 @@ async fn what_nobody_takes_over_is_not_kept() {
     let mut second = scene.parked().await;
     scene.go();
     paused::pass(OFFER_TIME * 4).await;
-    let other = || scene.at("b.test", 0, Duration::MAX);
+    let other = || scene.at("b.test", None, Duration::MAX);
     let full = ErrorKind::PoolFull(crate::PoolLimit::Connections);
     assert_eq!(kind(other().await), full);
     paused::pass(HANDOVER_TIME).await;
@@ -507,7 +507,7 @@ async fn a_second_attempt_takes_over_nothing_from_before_the_loss() {
         if !lost_before {
             after = scene.client.pool.lost();
         }
-        let mut again = scene.at("a.test", after, Duration::MAX);
+        let mut again = scene.at("a.test", Some(after), Duration::MAX);
         assert_eq!(poll_once(&mut again).await.is_some(), lost_before);
         assert_eq!(scene.dials(), if lost_before { 1 } else { 2 });
     }
@@ -558,7 +558,7 @@ async fn an_origin_stays_while_anybody_waits_there() {
     let parked = [scene.parked().await, scene.parked().await];
     drop(first);
     paused::pass(OFFER_TIME * 4).await;
-    let other = || scene.at("b.test", 0, Duration::MAX);
+    let other = || scene.at("b.test", None, Duration::MAX);
     let full = ErrorKind::PoolFull(crate::PoolLimit::Origins);
     assert_eq!(kind(other().await), full);
     drop(parked);
@@ -579,7 +579,7 @@ fn a_runtime_that_is_gone_strands_nobody() {
     let end = Cutoff::after(clock.handle(), Duration::MAX);
     let checkout = || {
         let shared = RoutePartition::Shared;
-        Box::pin(pool.checkout(&key, Protocol::Http2, shared.into(), &home, 0, &end))
+        Box::pin(pool.checkout(&key, Protocol::Http2, shared.into(), &home, None, &end))
     };
     let Ok(Checkout::Dial(ticket)) = block_on(checkout()) else {
         panic!()

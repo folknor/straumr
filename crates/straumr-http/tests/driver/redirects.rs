@@ -183,10 +183,7 @@ fn driver_a_redirect_that_cannot_be_followed_is_the_response() {
                 "http://u:p@localhost/" => InvalidRequest::UrlCredentials,
                 _ => InvalidRequest::Scheme,
             };
-            RedirectRefusal::Inadmissible {
-                kind: ErrorKind::Invalid,
-                invalid: Some(invalid),
-            }
+            RedirectRefusal::Inadmissible(AdmissionFailure::Request(invalid))
         };
         assert_eq!(response.redirect_refused, Some(reason), "{location}");
         assert_eq!(response.text().unwrap(), "stay");

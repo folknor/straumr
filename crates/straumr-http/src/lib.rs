@@ -126,7 +126,7 @@ driver_items! {
     #[cfg(feature = "blocking")]
     pub use client::{BlockingClient, BlockingResponse};
     pub use client::{
-        Client, Config, IdlePool, ProtocolPolicy, Redirect, RedirectRefusal, Replay,
+        AdmissionFailure, Client, Config, IdlePool, ProtocolPolicy, Redirect, RedirectRefusal, Replay,
         ReservedHeader, Response, SchemePolicy,
     };
     pub use http::{self, HeaderMap, Method, StatusCode};

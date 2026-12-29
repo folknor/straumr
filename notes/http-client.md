@@ -45,14 +45,6 @@ Split call overrides (total, replay and redirect policy) from immutable hop meta
 
 **Retry state is copied before eligibility is known.** `Admitted::sent` asks for a replay body even in manual mode. `Request::again` clones the URL and header map before discovering that a stream cannot replay. `Sent`, `Admitted::again` and the redirect literal each list the state that survives. Keep a shared immutable request description and acquire replayable body state before copying fields. Existing policy and replay tests can be supplemented with allocation counts for a pooled one-shot upload and a manual request. A compiler cannot tell whether a particular clone was useful.
 
-## CLI-003 - A call, a hop and an attempt share variables
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`Client::follow` uses `after == 0` both for unrestricted pool age and for the one replay still being available. Reset on redirect, advancement on loss, the pooled flag from `acquire`, the probe flag and the optional clone in `again` jointly enforce the contract. `acquire` returns an anonymous `(Reservation, bool, Deadline)`. Its bool means taken from inventory. `Progress::begun` records actual earlier use on the wire, a different fact. A transport handed over before its first reservation goes through `ticket.connected` and returns false. Do not replace one fact with the other.
-
-Use `Attempt::Initial` and `Attempt::Replacement { lost, newer_than }`, and a named acquisition with origin of reservation and connect end. Only an initial pooled attempt with an eligible body should produce a replay candidate. A successful redirect constructs a fresh initial attempt under the same call budget. Keep the floor derivable from the replacement and impossible to use as a replay counter.
-
 ## CLI-004 - The evidence of what was processed is folded in several places
 
 *Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
@@ -119,12 +111,6 @@ In `src/error.rs::Error::diagnostic` the initial match returns for Limit, Trunca
 
 `ErrorKind::of_tls`, `Error::from_tls` and `Error::diagnostic` split peer, certificate, extracted TLS detail and event. `straumr-proxy/src/http.rs::http_kind` delegates kind selection, but `http_error` independently reconstructs the proxy/origin event for an underlying I/O failure, and installs TLS detail separately. They agree on those peers today. Provide a single HTTP failure description for a peer and underlying error, which the proxy can attach to its own typed cause. Keep `DialError::diagnostic` as the existing shared dial owner. Keep truncation and total precedence over nested TLS.
 
-## CLI-019 - A refused redirect finds its reason by a downcast
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`Error::invalid` and admission use typed sources, yet `RedirectPolicy::next` reconstructs an admission failure by downcasting only InvalidRequest. A ReservedHeader would leave Invalid with no reason. Initial admission already excludes reserved headers, so I found no normal redirect that introduces one. Make admission return a closed refusal enum covering request rule, reserved field and limit. Convert that directly to a public error or a redirect refusal. This makes adding a new reason a compile-time obligation.
-
 ## CLI-020 - An error combines parts that do not belong together
 
 *Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
@@ -176,36 +162,6 @@ Make Unix construction fallible and retain a prepared address. Require absolute 
 Expose an explicit startup mode that prepares required trust before returning a ready client, keeping disabled and lazy policies explicit. Use the existing preload mechanism and one TLS-owned source snapshot, with intentional reload by constructing a new policy. Test the root feature matrix, a failed source repaired between attempts, shared clones and independent policies. The existing tests inject loads at Configured and exercise cancellation well. Keep live host trust tests separate under the test-environment guard.
 
 # Pool and dials
-
-## CLI-029 - The order of openings and losses has several writers and conventions
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**The pool's sequence has multiple writers and two conventions.** `Pool::number` returns the old value, recall adds one for lookup, `Pool::lost` returns the incremented value and `session/pipe.rs::number` independently increments the same Arc for entry and retirement. Handing over a successful dial also calls `lost`. These depend on one ordering for replay, LRU and forgotten lookups. Zero has sentinel meaning. Give the shared counter a single allocator and a typed stamp, distinguish absence explicitly and define exhaustion there. Test interleaved checkout, loss, lookup, publication and handover with a stationary clock. Ban direct increments outside that type. No observed ordering failure is needed to remove these copies.
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`Pool::number` returns the old atomic value, `recall` adds one for lookup, `Pool::lost` and session's `number` return the incremented value. Recency and event order work on their respective scales today. Separate lookup, recency and connection events with constructors on the sequencer.
-
-*Design hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`client/pool.rs` filters connections in `of` with `opened > route.after`. `session/waiting.rs::Table::align` skips offers with `seat.after >= opened`. `client/gate.rs::sort_out` discards a completed dial with `finished.number <= after`. They agree, including equality. These are independent paths for immediate checkout, a later offer and handover. A disagreement could make the waiter wake for a place it cannot take.
-
-Issuance is split too. `pipe::number` supplies `Entry::join` and `Shared::retire`. `Pool::lost` repeats the increment and is also called for a successfully finished dial in `hand_over`. `Pool::number` returns the pre-increment value for other bookkeeping and lookup code sometimes adds one. I found no ordering error in the three eligibility paths. Give the pool a sequence owner that issues typed stamps and a restriction of any age or strictly after a given stamp. All three paths should ask that restriction. Preserve the instant of retirement under the capacity lock and the single stamp shared by requests lost together.
-
-## CLI-030 - Whether a connection is new enough is asked in three ways
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-Three expressions agree on strict order. `Origin::of` requires `opened > after`, `session/waiting.rs::Table::align` skips `seat.after >= opened`, and `client/gate.rs::Spot::sort_out` discards a finished dial with `number <= after`. They independently encode the boundary for inventory, offers and unclaimed transports. The events differ. An installed connection is dated by `Entry::join`, a completed handoff by `DialTicket::hand_over`, and a loss by session retirement or `Client::follow` when no retirement was recorded. Handoff calls the misleadingly named `Pool::lost` just to get a stamp.
-
-Give these events a shared sequencer and a typed eligibility predicate used at all three sites. Preserve the stricter check before handoff even though installation will assign a later stamp. Keep the sequence independent of runtime clocks. The paused-time tests in `client/dial/tests.rs`, `client/pool/tests.rs`, `session/waiting.rs` and the late observer in `tests/replay.rs` exercise distinct paths. Add equality at the boundary for each.
-
-## CLI-031 - What forgets a route can touch another origin
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`forgotten` is a pool-wide high-water mark. Eviction in one origin can suppress learning an older outstanding answer for an unrelated absent path. This is conservative and can cause another lookup. Document the trade in the cache owner and test cross-origin eviction.
 
 ## CLI-033 - The safety of a lock depends on the order of declarations
 

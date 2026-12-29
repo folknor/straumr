@@ -8,10 +8,7 @@ use crate::{
 use futures_util::task::AtomicWaker;
 use std::{
     collections::VecDeque,
-    sync::{
-        Weak,
-        atomic::{AtomicU64, AtomicUsize},
-    },
+    sync::{Weak, atomic::AtomicUsize},
 };
 use straumr_base::{RankedGuard, panics::CallerWaker};
 
@@ -75,7 +72,7 @@ struct Shared {
     /// with one connection have the same, whenever their callers run. `None`
     /// also if it was over before it was in the pool, where nobody else had a
     /// place on it.
-    retired: Option<u64>,
+    retired: Option<Stamp>,
     /// See [`Error::connection_ended_without_input`]. The pump sets it once it has seen that end,
     /// and never while it still looks. An exchange has it from here as it has the `goaway`.
     ended_without_input: bool,
@@ -92,12 +89,9 @@ struct Site {
     /// The connection itself, for the offers there.
     cap: Weak<dyn Room>,
     /// When it came into the pool, in the order of `count`.
-    opened: u64,
+    opened: Stamp,
     /// The pool's, for what comes in and what goes.
-    count: Arc<AtomicU64>,
-}
-fn number(count: &AtomicU64) -> u64 {
-    count.fetch_add(1, SeqCst) + 1
+    count: Arc<Sequence>,
 }
 impl Site {
     /// Whether the connection, which is idle, has a permit to stay so, or gets one now.
@@ -230,7 +224,7 @@ impl Shared {
         if self.state == ConnState::Open
             && let Some(site) = &self.site
         {
-            self.retired = Some(number(&site.count));
+            self.retired = Some(site.count.issue());
         }
     }
     fn idle(&self) -> bool {
@@ -316,7 +310,7 @@ impl Capacity {
         self.shared.lock()
     }
     #[cfg(test)]
-    pub(super) fn retired(&self) -> Option<u64> {
+    pub(super) fn retired(&self) -> Option<Stamp> {
         self.lock().retired
     }
     #[cfg(test)]
@@ -776,10 +770,10 @@ impl Entry {
         &self,
         idle_room: Arc<AtomicUsize>,
         waiting: Arc<Waiting>,
-        count: &Arc<AtomicU64>,
-    ) -> u64 {
+        count: &Arc<Sequence>,
+    ) -> Stamp {
         let mut shared = self.cap.lock();
-        let opened = number(count);
+        let opened = count.issue();
         let cap: Weak<Capacity> = Arc::downgrade(&self.cap);
         shared.site = Some(Site {
             idle_room,
@@ -1098,7 +1092,7 @@ struct Record {
     /// The last `GOAWAY` on the connection when this was done with the wire.
     goaway: Option<PeerGoAway>,
     /// When the pool lost the connection, if it had by then.
-    retired: Option<u64>,
+    retired: Option<Stamp>,
     /// The connection had ended by then without a word.
     ended_without_input: bool,
 }
@@ -1126,7 +1120,7 @@ pub(crate) struct Loss {
     /// Nobody acted on it, whatever became of the redirects before it.
     pub unprocessed: bool,
     /// When the pool lost the connection, if it has.
-    pub retired: Option<u64>,
+    pub retired: Option<Stamp>,
 }
 impl Progress {
     fn lock(&self) -> RankedGuard<'_, Record> {

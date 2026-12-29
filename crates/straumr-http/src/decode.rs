@@ -33,9 +33,12 @@ pub(super) enum Plan {
 }
 
 impl Plan {
-    pub(super) fn prepare(req: &mut Request, enabled: bool) -> Result<Self> {
+    pub(super) fn prepare(
+        req: &mut Request,
+        enabled: bool,
+    ) -> std::result::Result<Self, AdmissionFailure> {
         if let Some(pin) = req.resume.take() {
-            pin.validate(req)?;
+            pin.validate(req).map_err(AdmissionFailure::Request)?;
             return Ok(Self::Resume(pin));
         }
         let headers = &mut req.headers;
@@ -55,7 +58,7 @@ impl Plan {
         if missing {
             headers
                 .try_insert(ACCEPT_ENCODING, HeaderValue::from_static(offer))
-                .map_err(|_| Error::limit(LimitKind::HeaderMap))?;
+                .map_err(|_| AdmissionFailure::Limit(LimitKind::HeaderMap))?;
         }
         Ok(plan)
     }

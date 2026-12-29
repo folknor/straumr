@@ -27,6 +27,8 @@ use straumr_time::{Asked, LAST_ANSWER_TIME, ask_past_loss};
 mod home;
 mod http1;
 mod http2;
+mod order;
+pub(crate) use order::{Sequence, Stamp};
 mod slots;
 mod waiting;
 

@@ -27,7 +27,7 @@ pub(super) struct Pool {
     /// those that are lost, all in the order in which it happened. A clock could
     /// not tell: it may stand still between two of them, and requests from two
     /// runtimes need not share one.
-    count: Arc<AtomicU64>,
+    count: Arc<session::Sequence>,
     slots: Arc<Slots>,
     max_origins: usize,
     max_connections_per_host: usize,
@@ -36,6 +36,9 @@ pub(super) struct Pool {
     /// than the caller it was opened for.
     idle_time: Option<Duration>,
     /// The highest [`Known::lookup`] of all that were forgotten, or zero.
+    /// Pool-wide to bound storage even after origins are evicted. Forgetting
+    /// one origin can make an older answer for another uncached path unusable.
+    /// The next caller then asks again.
     forgotten: AtomicU64,
 }
 
@@ -56,9 +59,9 @@ struct Known {
     route: WeakRouteId,
     /// Of the question that this is the answer to, in the order of the pool. The answer to an
     /// earlier one can come later, and does not replace this.
-    lookup: u64,
+    lookup: Stamp,
     /// The last use in the same order, which holds across runtimes, and on the clock of its own.
-    used: u64,
+    used: Stamp,
     at: Instant,
 }
 type PathKey = (session::HomeId, Arc<str>);
@@ -66,7 +69,7 @@ type PathKey = (session::HomeId, Arc<str>);
 /// A question to the connector, whose answer can be told to the pool.
 pub(super) struct Asked {
     path: PathKey,
-    lookup: u64,
+    lookup: Stamp,
 }
 
 /// Which connections a caller can use, and the question that this is the answer to, if the pool
@@ -91,8 +94,8 @@ struct Wanted {
     key: RouteKey,
     /// What a dial asks for. A connection is used whatever it speaks.
     preferred: Protocol,
-    /// Only those that came into the pool after this. Zero is before all of them.
-    after: u64,
+    /// Only those that came into the pool after this. None admits any age.
+    after: Option<Stamp>,
 }
 
 /// All that the pool asks of a connection. As a trait object it ends what the compiler looks
@@ -131,12 +134,12 @@ struct Connection {
     route: RouteKey,
     protocol: Protocol,
     /// When it came into the pool.
-    opened: u64,
+    opened: Stamp,
     entry: Box<dyn Pooled>,
 }
 
 struct Origin {
-    last_checkout: u64,
+    last_checkout: Stamp,
     idle_room: Arc<AtomicUsize>,
     connections: Vec<Connection>,
     /// The pool never owns the failure of a dial: its cause can itself own a client or a
@@ -158,7 +161,7 @@ impl Drop for PendingDial {
 }
 
 impl Origin {
-    fn new(number: u64, max_idle: usize) -> Self {
+    fn new(number: Stamp, max_idle: usize) -> Self {
         Self {
             last_checkout: number,
             idle_room: Arc::new(AtomicUsize::new(max_idle)),
@@ -205,7 +208,7 @@ impl Origin {
     fn of(&self, route: &Wanted) -> impl Iterator<Item = &Connection> {
         self.connections
             .iter()
-            .filter(|c| c.route == route.key && c.opened > route.after)
+            .filter(|c| c.route == route.key && c.opened.newer_than(route.after))
     }
 
     fn reserve(&self, route: &Wanted, now: Instant, claim: Claim<'_>) -> Option<Reservation> {
@@ -334,7 +337,7 @@ impl DialTicket {
         let Some(spot) = self.spot.take() else {
             return discard(transport);
         };
-        let number = self.pool.lost();
+        let number = self.pool.count.issue();
         spot.finish(transport, self, number, end);
     }
 
@@ -446,17 +449,17 @@ impl Pool {
     }
 
     /// The lock is held, so the order of the numbers is that of the events.
-    fn number(&self, _: &mut RankedGuard<'_, Origins>) -> u64 {
-        self.count.fetch_add(1, SeqCst)
+    fn number(&self, _: &mut RankedGuard<'_, Origins>) -> Stamp {
+        self.count.issue()
     }
 
     /// The number of a loss that is found just now.
-    pub fn lost(&self) -> u64 {
-        self.count.fetch_add(1, SeqCst) + 1
+    pub fn lost(&self) -> Stamp {
+        self.count.issue()
     }
 
-    fn forget(&self, lookup: u64) {
-        self.forgotten.fetch_max(lookup, SeqCst);
+    fn forget(&self, lookup: Stamp) {
+        self.forgotten.fetch_max(lookup.get(), SeqCst);
     }
 
     /// A place on a connection that is known to go the way of `path`. If there is none, the
@@ -469,7 +472,7 @@ impl Pool {
         preferred: Protocol,
         path: Arc<str>,
         home: &Home,
-        after: u64,
+        after: Option<Stamp>,
         deadline: &Cutoff,
     ) -> Result<Recalled> {
         // As in `checkout`.
@@ -480,11 +483,11 @@ impl Pool {
         let path = (home.id(), path);
         let mut origins = self.lock();
         let number = self.number(&mut origins);
-        // Zero is before all of them.
+        // None admits any age.
         let ask = |path| {
             Ok(Recalled::Ask(Asked {
                 path,
-                lookup: number + 1,
+                lookup: number,
             }))
         };
         let Some(origin) = origins.get_mut(key) else {
@@ -519,16 +522,16 @@ impl Pool {
 
     /// The answer to the question, unless there is that of a later one. One that began before
     /// something was forgotten may be older than that.
-    fn learn(&self, origin: &mut Origin, asked: Asked, route: &RouteId, used: u64, now: Instant) {
+    fn learn(&self, origin: &mut Origin, asked: Asked, route: &RouteId, used: Stamp, now: Instant) {
         let Asked { path, lookup } = asked;
         if self.idle_time.is_none() || path.1.len() > KNOWN_PATH_BYTES {
             return;
         }
         let last = match origin.paths.get(&path) {
-            Some(known) => known.lookup,
+            Some(known) => known.lookup.get(),
             None => self.forgotten.load(SeqCst),
         };
-        if lookup <= last {
+        if lookup.get() <= last {
             return;
         }
         if origin.paths.len() >= KNOWN_PATHS && !origin.paths.contains_key(&path) {
@@ -585,7 +588,9 @@ impl Pool {
                 .map(|(k, _)| Arc::clone(k));
             let Some(victim) = victim else {
                 // Without a place for this answer, no earlier one may pass for the last.
-                self.forget(asked.map_or(0, |asked| asked.lookup));
+                if let Some(asked) = asked {
+                    self.forget(asked.lookup);
+                }
                 return Err(full(PoolLimit::Origins));
             };
             // Dropping the connections makes room at once.
@@ -595,7 +600,9 @@ impl Pool {
                 return Err(Error::invariant());
             };
             let lookups = removed.paths.values().map(|known| known.lookup);
-            self.forget(lookups.max().unwrap_or_default());
+            if let Some(last) = lookups.max() {
+                self.forget(last);
+            }
             *evicted = Some(removed.connections.len());
             for connection in removed.connections {
                 connection.entry.retire(Retirement::EvictedForOriginLimit);
@@ -759,14 +766,14 @@ impl Pool {
     /// `preferred` is what a dial will ask for. An open connection is used whatever it
     /// speaks, but only if it came into the pool after `after`. With the time at
     /// which a connection was lost ([`session::Loss::retired`]) that leaves out all
-    /// that have been idle since before then and can be as dead. Zero takes any.
+    /// that have been idle since before then and can be as dead. None takes any.
     pub async fn checkout(
         self: &Arc<Self>,
         key: &Arc<url::Origin>,
         preferred: Protocol,
         way: Way,
         home: &Home,
-        after: u64,
+        after: Option<Stamp>,
         deadline: &Cutoff,
     ) -> Result<Checkout> {
         let Way { partition, asked } = way;

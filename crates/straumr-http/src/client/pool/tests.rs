@@ -43,7 +43,7 @@ async fn checkout_observes_idle_expiry_before_the_pump_runs() {
     let home = home();
     let clock = straumr_test_support::HandClock::new();
     let end = Cutoff::after(clock.handle(), Duration::MAX);
-    let checkout = || pool.test_checkout(&a, Protocol::Http1, Shared, &home, 0, &end);
+    let checkout = || pool.test_checkout(&a, Protocol::Http1, Shared, &home, None, &end);
     let Checkout::Dial(ticket) = checkout().await.unwrap() else {
         panic!()
     };
@@ -73,7 +73,7 @@ async fn an_idle_connection_arms_no_new_timer() {
     let home = home();
     let clock = straumr_test_support::HandClock::new();
     let end = Cutoff::after(clock.handle(), Duration::MAX);
-    let checkout = || pool.test_checkout(&a, Protocol::Http1, Shared, &home, 0, &end);
+    let checkout = || pool.test_checkout(&a, Protocol::Http1, Shared, &home, None, &end);
     let Checkout::Dial(ticket) = checkout().await.unwrap() else {
         panic!()
     };
@@ -117,7 +117,7 @@ async fn idle_limit_retires_excess_without_another_checkout() {
     let mut connections = Vec::new();
     for route in two_ways().map(Chosen) {
         let Checkout::Dial(ticket) = pool
-            .test_checkout(&a, Protocol::Http1, route, &home, 0, &end)
+            .test_checkout(&a, Protocol::Http1, route, &home, None, &end)
             .await
             .unwrap()
         else {
@@ -161,7 +161,7 @@ async fn pending_dial_counts_against_host_and_global_limits_until_cancelled() {
     let home = home();
     let end = deadline();
     let dial = pool
-        .test_checkout(&a, Protocol::Http1, Shared, &home, 0, &end)
+        .test_checkout(&a, Protocol::Http1, Shared, &home, None, &end)
         .await
         .unwrap();
     for (k, limit) in [
@@ -169,7 +169,7 @@ async fn pending_dial_counts_against_host_and_global_limits_until_cancelled() {
         (&b, PoolLimit::Connections),
     ] {
         assert_eq!(
-            pool.test_checkout(k, Protocol::Http1, Shared, &home, 0, &end)
+            pool.test_checkout(k, Protocol::Http1, Shared, &home, None, &end)
                 .await
                 .err()
                 .unwrap()
@@ -179,7 +179,7 @@ async fn pending_dial_counts_against_host_and_global_limits_until_cancelled() {
     }
     drop(dial);
     assert!(matches!(
-        pool.test_checkout(&a, Protocol::Http1, Shared, &home, 0, &end)
+        pool.test_checkout(&a, Protocol::Http1, Shared, &home, None, &end)
             .await,
         Ok(Checkout::Dial(..))
     ));
@@ -194,15 +194,15 @@ async fn origin_limit_evicts_only_the_oldest_eligible_origin() {
     let home = home();
     let end = deadline();
     let first = pool
-        .test_checkout(&a, Protocol::Http1, Shared, &home, 0, &end)
+        .test_checkout(&a, Protocol::Http1, Shared, &home, None, &end)
         .await
         .unwrap();
     let second = pool
-        .test_checkout(&b, Protocol::Http1, Shared, &home, 0, &end)
+        .test_checkout(&b, Protocol::Http1, Shared, &home, None, &end)
         .await
         .unwrap();
     assert_eq!(
-        pool.test_checkout(&c, Protocol::Http1, Shared, &home, 0, &end)
+        pool.test_checkout(&c, Protocol::Http1, Shared, &home, None, &end)
             .await
             .err()
             .unwrap()
@@ -211,12 +211,12 @@ async fn origin_limit_evicts_only_the_oldest_eligible_origin() {
     );
     drop((first, second));
     drop(
-        pool.test_checkout(&a, Protocol::Http1, Shared, &home, 0, &end)
+        pool.test_checkout(&a, Protocol::Http1, Shared, &home, None, &end)
             .await
             .unwrap(),
     );
     drop(
-        pool.test_checkout(&c, Protocol::Http1, Shared, &home, 0, &end)
+        pool.test_checkout(&c, Protocol::Http1, Shared, &home, None, &end)
             .await
             .unwrap(),
     );
@@ -236,18 +236,18 @@ async fn h2_waiters_share_only_overlapping_failures_in_their_partition() {
     let [way, other] = two_ways();
     let path = || Chosen(way.clone());
     let Checkout::Dial(ticket) = pool
-        .test_checkout(&a, Protocol::Http2, path(), &home, 0, &end)
+        .test_checkout(&a, Protocol::Http2, path(), &home, None, &end)
         .await
         .unwrap()
     else {
         panic!()
     };
     let mut waiter =
-        std::pin::pin!(pool.test_checkout(&a, Protocol::Http2, path(), &home, 0, &end));
+        std::pin::pin!(pool.test_checkout(&a, Protocol::Http2, path(), &home, None, &end));
     assert!(poll_once(&mut waiter).await.is_none());
     let expired = end.within(Duration::ZERO);
     assert_eq!(
-        pool.test_checkout(&a, Protocol::Http2, path(), &home, 0, &expired)
+        pool.test_checkout(&a, Protocol::Http2, path(), &home, None, &expired)
             .await
             .err()
             .unwrap()
@@ -257,12 +257,12 @@ async fn h2_waiters_share_only_overlapping_failures_in_their_partition() {
     ticket.failed(Error::new(ErrorKind::Connect));
     assert_eq!(waiter.await.err().unwrap().kind(), ErrorKind::Connect);
     assert!(matches!(
-        pool.test_checkout(&a, Protocol::Http2, Chosen(other), &home, 0, &end)
+        pool.test_checkout(&a, Protocol::Http2, Chosen(other), &home, None, &end)
             .await,
         Ok(Checkout::Dial(..))
     ));
     assert!(matches!(
-        pool.test_checkout(&a, Protocol::Http2, path(), &home, 0, &end)
+        pool.test_checkout(&a, Protocol::Http2, path(), &home, None, &end)
             .await,
         Ok(Checkout::Dial(..))
     ));
@@ -276,7 +276,7 @@ async fn h2_waiters_keep_the_failure_of_their_own_dial() {
     let end = deadline();
     let [one, two] = two_ways();
     let checkout = |way: &RouteId| {
-        pool.test_checkout(&a, Protocol::Http2, Chosen(way.clone()), &home, 0, &end)
+        pool.test_checkout(&a, Protocol::Http2, Chosen(way.clone()), &home, None, &end)
     };
     let Checkout::Dial(first) = checkout(&one).await.unwrap() else {
         panic!()
@@ -305,7 +305,7 @@ async fn an_http1_fallback_does_not_split_a_dial_on_another_route() {
     let end = deadline();
     let [one, two] = two_ways();
     let checkout = |way: &RouteId| {
-        pool.test_checkout(&a, Protocol::Http2, Chosen(way.clone()), &home, 0, &end)
+        pool.test_checkout(&a, Protocol::Http2, Chosen(way.clone()), &home, None, &end)
     };
     let Checkout::Dial(first) = checkout(&one).await.unwrap() else {
         panic!()
@@ -333,7 +333,7 @@ async fn after_an_http1_fallback_everybody_dials_at_once() {
     let a = key("a.test");
     let home = home();
     let end = deadline();
-    let checkout = || Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, 0, &end));
+    let checkout = || Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, None, &end));
     let Checkout::Dial(first) = checkout().await.unwrap() else {
         panic!()
     };
@@ -362,7 +362,7 @@ async fn after_an_http1_fallback_nobody_waits_for_a_turn() {
     let a = key("a.test");
     let home = home();
     let end = deadline();
-    let checkout = || Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, 0, &end));
+    let checkout = || Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, None, &end));
     let Checkout::Dial(first) = checkout().await.unwrap() else {
         panic!()
     };
@@ -371,7 +371,7 @@ async fn after_an_http1_fallback_nobody_waits_for_a_turn() {
     let waiter = tokio::spawn({
         let (pool, a, home, end) = (Arc::clone(&pool), Arc::clone(&a), home.clone(), end.clone());
         async move {
-            pool.test_checkout(&a, Protocol::Http2, Shared, &home, 0, &end)
+            pool.test_checkout(&a, Protocol::Http2, Shared, &home, None, &end)
                 .await
         }
     });
@@ -395,7 +395,7 @@ async fn who_finds_a_place_at_once_never_waits() {
     let a = key("a.test");
     let home = home();
     let end = deadline();
-    let checkout = || pool.test_checkout(&a, Protocol::Http2, Shared, &home, 0, &end);
+    let checkout = || pool.test_checkout(&a, Protocol::Http2, Shared, &home, None, &end);
     let Checkout::Dial(first) = checkout().await.unwrap() else {
         panic!()
     };
@@ -421,7 +421,7 @@ async fn a_place_that_comes_free_is_used_beside_a_dial() {
     let a = key("a.test");
     let home = home();
     let end = deadline();
-    let checkout = || Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, 0, &end));
+    let checkout = || Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, None, &end));
     let Checkout::Dial(first) = checkout().await.unwrap() else {
         panic!()
     };
@@ -468,7 +468,7 @@ async fn callers_that_come_back_take_turns_with_those_that_wait() {
         let home = home();
         let end = Cutoff::after(Driver::Tokio.clock(), Duration::MAX);
         let Checkout::Dial(first) = pool
-            .test_checkout(&a, Protocol::Http2, Shared, &home, 0, &end)
+            .test_checkout(&a, Protocol::Http2, Shared, &home, None, &end)
             .await
             .unwrap()
         else {
@@ -483,14 +483,14 @@ async fn callers_that_come_back_take_turns_with_those_that_wait() {
             .connected(transport, &settings(&cfg), end.clock())
             .unwrap();
         let Checkout::Reused(other) = pool
-            .test_checkout(&a, Protocol::Http2, Shared, &home, 0, &end)
+            .test_checkout(&a, Protocol::Http2, Shared, &home, None, &end)
             .await
             .unwrap()
         else {
             panic!()
         };
         let Checkout::Dial(stalled) = pool
-            .test_checkout(&a, Protocol::Http2, Shared, &home, 0, &end)
+            .test_checkout(&a, Protocol::Http2, Shared, &home, None, &end)
             .await
             .unwrap()
         else {
@@ -504,7 +504,7 @@ async fn callers_that_come_back_take_turns_with_those_that_wait() {
             callers.spawn(async move {
                 loop {
                     let place = pool
-                        .test_checkout(&a, Protocol::Http2, Shared, &home, 0, &end)
+                        .test_checkout(&a, Protocol::Http2, Shared, &home, None, &end)
                         .await;
                     let place = match place.unwrap() {
                         Checkout::Reused(place) => place,
@@ -559,7 +559,7 @@ async fn h2_waiters_wake_as_places_come_free_during_a_dial() {
     let a = key("a.test");
     let home = home();
     let end = deadline();
-    let checkout = || Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, 0, &end));
+    let checkout = || Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, None, &end));
     let Checkout::Dial(first) = checkout().await.unwrap() else {
         panic!()
     };
@@ -621,20 +621,20 @@ async fn a_second_attempt_waits_only_for_connections_after_the_loss() {
                 .unwrap()
         };
         // It lies idle, and its protocol says nothing of what comes later.
-        let old = connected(checkout(0).await.unwrap(), protocol);
+        let old = connected(checkout(None).await.unwrap(), protocol);
         drop(old);
         let after = pool.lost();
-        let mut first = checkout(after);
+        let mut first = checkout(Some(after));
         let dial = poll_once(&mut first).await.expect("nothing to wait for");
-        let mut second = checkout(after);
+        let mut second = checkout(Some(after));
         assert!(poll_once(&mut second).await.is_none());
         let held = connected(dial.unwrap(), Protocol::Http2);
         // There is no place for it, so it dials, and that hangs.
         let stalled = second.await.unwrap();
         assert!(matches!(stalled, Checkout::Dial(_)));
-        let mut third = checkout(after);
+        let mut third = checkout(Some(after));
         assert!(poll_once(&mut third).await.is_none());
-        let Checkout::Reused(before) = checkout(0).await.unwrap() else {
+        let Checkout::Reused(before) = checkout(None).await.unwrap() else {
             panic!()
         };
         tokio::spawn(async move { drop(before) });
@@ -672,7 +672,14 @@ async fn a_connection_over_the_idle_limit_is_there_for_callers_that_wait() {
         let end = deadline();
         let [idle, way] = two_ways();
         let checkout = |way: &RouteId| {
-            Box::pin(pool.test_checkout(&a, Protocol::Http2, Chosen(way.clone()), &home, 0, &end))
+            Box::pin(pool.test_checkout(
+                &a,
+                Protocol::Http2,
+                Chosen(way.clone()),
+                &home,
+                None,
+                &end,
+            ))
         };
         let mut held = Vec::new();
         let mut peers = Vec::new();
@@ -764,7 +771,7 @@ async fn an_excess_connection_is_the_first_to_give_way() {
             let mut held = Vec::new();
             for _ in 0..=usize::from(excess) {
                 let route = Chosen(RouteId::new());
-                let checkout = pool.test_checkout(host, Protocol::Http1, route, &home, 0, &end);
+                let checkout = pool.test_checkout(host, Protocol::Http1, route, &home, None, &end);
                 let Checkout::Dial(ticket) = checkout.await.unwrap() else {
                     panic!()
                 };
@@ -786,7 +793,7 @@ async fn an_excess_connection_is_the_first_to_give_way() {
         let mut dials = Vec::new();
         for _ in 0..if same_host { 1 } else { 2 } {
             let route = Chosen(RouteId::new());
-            let checkout = pool.test_checkout(wanted, Protocol::Http1, route, &home, 0, &end);
+            let checkout = pool.test_checkout(wanted, Protocol::Http1, route, &home, None, &end);
             dials.push(checkout.await.unwrap());
         }
         assert_eq!(left(&pool), [1, 1, if same_host { 2 } else { 1 }, 1]);
@@ -819,7 +826,7 @@ async fn callers_that_are_parked_cost_the_last_no_more_than_their_turns() {
     let end = Cutoff::after(Driver::Tokio.clock(), Duration::from_secs(60));
     let [idle, way] = two_ways();
     let checkout = |way: &RouteId| {
-        Box::pin(pool.test_checkout(&a, Protocol::Http2, Chosen(way.clone()), &home, 0, &end))
+        Box::pin(pool.test_checkout(&a, Protocol::Http2, Chosen(way.clone()), &home, None, &end))
     };
     let mut held = Vec::new();
     let mut peers = Vec::new();
@@ -869,7 +876,7 @@ async fn a_new_connection_over_the_idle_limit_is_there_for_who_waits() {
     let end = deadline();
     let [idle, way] = two_ways();
     let checkout = |way: &RouteId| {
-        Box::pin(pool.test_checkout(&a, Protocol::Http2, Chosen(way.clone()), &home, 0, &end))
+        Box::pin(pool.test_checkout(&a, Protocol::Http2, Chosen(way.clone()), &home, None, &end))
     };
     let connected = |dial| {
         let Checkout::Dial(ticket) = dial else {
@@ -903,14 +910,14 @@ async fn h2_waiter_uses_checked_in_capacity() {
     let home = home();
     let end = deadline();
     let Checkout::Dial(ticket) = pool
-        .test_checkout(&a, Protocol::Http2, Shared, &home, 0, &end)
+        .test_checkout(&a, Protocol::Http2, Shared, &home, None, &end)
         .await
         .unwrap()
     else {
         panic!()
     };
     let mut waiter =
-        std::pin::pin!(pool.test_checkout(&a, Protocol::Http2, Shared, &home, 0, &end));
+        std::pin::pin!(pool.test_checkout(&a, Protocol::Http2, Shared, &home, None, &end));
     assert!(poll_once(&mut waiter).await.is_none());
     let transport = Transport::origin(futures_lite::io::Cursor::new(Vec::new()), Protocol::Http2);
     let reservation = ticket
@@ -929,7 +936,7 @@ async fn an_unasked_h2_connection_is_shared_but_its_dial_is_not() {
     let a = key("a.test");
     let home = home();
     let end = deadline();
-    let checkout = || Box::pin(pool.test_checkout(&a, Protocol::Http1, Shared, &home, 0, &end));
+    let checkout = || Box::pin(pool.test_checkout(&a, Protocol::Http1, Shared, &home, None, &end));
     let Checkout::Dial(first) = checkout().await.unwrap() else {
         panic!()
     };
@@ -954,7 +961,7 @@ async fn h2_requests_dial_at_once_when_reuse_is_disabled() {
     let a = key("a.test");
     let home = home();
     let end = deadline();
-    let checkout = || Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, 0, &end));
+    let checkout = || Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, None, &end));
     let Checkout::Dial(first) = checkout().await.unwrap() else {
         panic!()
     };
@@ -984,13 +991,13 @@ fn a_parked_runtime_cannot_hold_up_another_runtimes_dial() {
     });
     let (here, end) = one.block_on(async { (home(), deadline()) });
     let first = one
-        .block_on(pool.test_checkout(&a, Protocol::Http2, Shared, &here, 0, &end))
+        .block_on(pool.test_checkout(&a, Protocol::Http2, Shared, &here, None, &end))
         .unwrap();
     two.block_on(async {
         let there = home();
         let end = deadline();
         let other =
-            poll_once(pool.test_checkout(&a, Protocol::Http2, Shared, &there, 0, &end)).await;
+            poll_once(pool.test_checkout(&a, Protocol::Http2, Shared, &there, None, &end)).await;
         assert!(matches!(other, Some(Ok(Checkout::Dial(_)))));
     });
     drop(first);
@@ -1016,7 +1023,7 @@ fn a_connection_is_not_shared_between_runtimes() {
     );
     one.block_on(async {
         let Checkout::Dial(ticket) = pool
-            .test_checkout(&a, Protocol::Http1, Shared, &here, 0, &end)
+            .test_checkout(&a, Protocol::Http1, Shared, &here, None, &end)
             .await
             .unwrap()
         else {
@@ -1032,7 +1039,7 @@ fn a_connection_is_not_shared_between_runtimes() {
         Protocol::Http1,
         Shared,
         &there,
-        0,
+        None,
         &late
     )));
     two.block_on(async {
@@ -1060,7 +1067,7 @@ async fn a_slot_goes_to_the_caller_that_made_room_for_it() {
         let home = home();
         let end = deadline();
         let Checkout::Dial(ticket) = pool
-            .test_checkout(&a, Protocol::Http1, Shared, &home, 0, &end)
+            .test_checkout(&a, Protocol::Http1, Shared, &home, None, &end)
             .await
             .unwrap()
         else {
@@ -1075,7 +1082,7 @@ async fn a_slot_goes_to_the_caller_that_made_room_for_it() {
             Protocol::Http1,
             Shared,
             &home,
-            0,
+            None,
             &end
         )));
         assert!(poll_once(&mut first).await.is_none());
@@ -1085,7 +1092,7 @@ async fn a_slot_goes_to_the_caller_that_made_room_for_it() {
                 tokio::task::yield_now().await;
             }
             let second =
-                poll_once(pool.test_checkout(c, Protocol::Http1, Shared, &home, 0, &end)).await;
+                poll_once(pool.test_checkout(c, Protocol::Http1, Shared, &home, None, &end)).await;
             let refused = second.expect("a wait nothing can end").err();
             assert_eq!(
                 refused.unwrap().kind(),
@@ -1115,7 +1122,7 @@ async fn a_cancelled_dial_gives_up_its_slot_before_the_gate() {
     let home = home();
     let end = deadline();
     let Checkout::Dial(ticket) = pool
-        .test_checkout(&a, Protocol::Http2, Shared, &home, 0, &end)
+        .test_checkout(&a, Protocol::Http2, Shared, &home, None, &end)
         .await
         .unwrap()
     else {
@@ -1129,7 +1136,7 @@ async fn a_cancelled_dial_gives_up_its_slot_before_the_gate() {
         Protocol::Http2,
         Shared,
         &home,
-        0,
+        None,
         &end,
     )));
     assert!(poll_once(&mut first).await.is_none(), "waits for the slot");
@@ -1137,7 +1144,7 @@ async fn a_cancelled_dial_gives_up_its_slot_before_the_gate() {
         slots: Arc::clone(&pool.slots),
         room: std::sync::OnceLock::new(),
     });
-    let mut second = Box::pin(pool.test_checkout(&b, Protocol::Http2, Shared, &home, 0, &end));
+    let mut second = Box::pin(pool.test_checkout(&b, Protocol::Http2, Shared, &home, None, &end));
     let waker = Arc::clone(&behind).into();
     let polled = second.as_mut().poll(&mut Context::from_waker(&waker));
     assert!(polled.is_pending(), "waits for the gate");
@@ -1158,7 +1165,7 @@ async fn a_waker_that_panics_at_the_gate_keeps_nobody_out() {
     }
     let pool = Pool::new(&Config::default(), ClientPurpose::Application);
     let (a, home, end) = (key("a.test"), home(), deadline());
-    let checkout = || Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, 0, &end));
+    let checkout = || Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, None, &end));
     let dial = checkout().await.unwrap();
     let (mut second, mut third) = (checkout(), checkout());
     let (waker, worst) = crate::testing::Worst::new();
@@ -1185,7 +1192,7 @@ async fn a_panic_with_the_pool_costs_nobody_else_a_connection() {
     cfg.limits.connections = 1;
     let pool = Pool::new(&cfg, ClientPurpose::Application);
     let (a, home, end) = (key("a.test"), home(), deadline());
-    let checkout = || pool.test_checkout(&a, Protocol::Http1, Shared, &home, 0, &end);
+    let checkout = || pool.test_checkout(&a, Protocol::Http1, Shared, &home, None, &end);
     let Checkout::Dial(ticket) = checkout().await.unwrap() else {
         panic!()
     };
@@ -1228,7 +1235,7 @@ async fn a_dial_error_drops_with_the_gate_open_as_soon_as_nobody_waits() {
                     return false;
                 }
                 let home = home();
-                let route = Wanted { key: RouteKey(Shared, home.id()), preferred: Protocol::Http2, after: 0 };
+                let route = Wanted { key: RouteKey(Shared, home.id()), preferred: Protocol::Http2, after: None };
                 let entered = self.pool.enter(&self.key, route, None, &home, Instant::now(), &mut None);
                 matches!(entered, Ok(Entered::Ahead(Checkout::Dial(ticket))) if ticket.slot.granted())
             });
@@ -1250,14 +1257,15 @@ async fn a_dial_error_drops_with_the_gate_open_as_soon_as_nobody_waits() {
         let open = Arc::default();
         let next = if replaced { &a } else { &b };
         let Checkout::Dial(ticket) = pool
-            .test_checkout(&a, Protocol::Http2, Shared, &home, 0, &end)
+            .test_checkout(&a, Protocol::Http2, Shared, &home, None, &end)
             .await
             .unwrap()
         else {
             panic!()
         };
         let error = Error::with_source(ErrorKind::Connect, late(Arc::clone(&a), Arc::clone(&open)));
-        let mut waiter = Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, 0, &end));
+        let mut waiter =
+            Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, None, &end));
         assert!(poll_once(&mut waiter).await.is_none());
         ticket.failed(error);
         assert!(open.get().is_none(), "the waiter still needs the error");
@@ -1267,7 +1275,7 @@ async fn a_dial_error_drops_with_the_gate_open_as_soon_as_nobody_waits() {
         // No subsequent failure or eviction should be needed to free it.
         assert_eq!(open.get(), Some(&true));
         let Checkout::Dial(ticket) = pool
-            .test_checkout(next, Protocol::Http2, Shared, &home, 0, &end)
+            .test_checkout(next, Protocol::Http2, Shared, &home, None, &end)
             .await
             .unwrap()
         else {
@@ -1299,7 +1307,7 @@ async fn checkin_reuses_only_matching_partitions_and_releases_idle_capacity() {
         let [way, _] = two_ways();
         let path = || Chosen(way.clone());
         let Checkout::Dial(ticket) = pool
-            .test_checkout(&a, Protocol::Http1, path(), &home, 0, &end)
+            .test_checkout(&a, Protocol::Http1, path(), &home, None, &end)
             .await
             .unwrap()
         else {
@@ -1312,7 +1320,7 @@ async fn checkin_reuses_only_matching_partitions_and_releases_idle_capacity() {
             .unwrap();
         let other = if same_host { &a } else { &b };
         let err = pool
-            .test_checkout(other, Protocol::Http1, Shared, &home, 0, &end)
+            .test_checkout(other, Protocol::Http1, Shared, &home, None, &end)
             .await
             .err()
             .unwrap();
@@ -1328,7 +1336,7 @@ async fn checkin_reuses_only_matching_partitions_and_releases_idle_capacity() {
         );
         drop(reservation);
         let Checkout::Reused(reused) = pool
-            .test_checkout(&a, Protocol::Http1, path(), &home, 0, &end)
+            .test_checkout(&a, Protocol::Http1, path(), &home, None, &end)
             .await
             .unwrap()
         else {
@@ -1336,7 +1344,7 @@ async fn checkin_reuses_only_matching_partitions_and_releases_idle_capacity() {
         };
         drop(reused);
         assert!(matches!(
-            pool.test_checkout(other, Protocol::Http1, Shared, &home, 0, &end)
+            pool.test_checkout(other, Protocol::Http1, Shared, &home, None, &end)
                 .await,
             Ok(Checkout::Dial(..))
         ));
@@ -1364,7 +1372,7 @@ impl Ways {
             cfg,
         }
     }
-    fn recall(&self, path: &str, after: u64) -> Recalled {
+    fn recall(&self, path: &str, after: Option<Stamp>) -> Recalled {
         let (key, home, end) = (&self.key, &self.home, &self.end);
         let recalled = self
             .pool
@@ -1372,13 +1380,13 @@ impl Ways {
         recalled.unwrap()
     }
     fn ask(&self, path: &str) -> Asked {
-        let Recalled::Ask(asked) = self.recall(path, 0) else {
+        let Recalled::Ask(asked) = self.recall(path, None) else {
             panic!("it is known")
         };
         asked
     }
     fn is_known(&self, path: &str) -> bool {
-        matches!(self.recall(path, 0), Recalled::Reused(_))
+        matches!(self.recall(path, None), Recalled::Reused(_))
     }
     fn learn(&self, asked: Asked, way: &RouteId) {
         let mut origins = self.pool.lock();
@@ -1389,9 +1397,14 @@ impl Ways {
     /// A connection that goes this way, and is idle from then on.
     async fn open(&self, way: &RouteId) {
         let route = Chosen(way.clone());
-        let checkout =
-            self.pool
-                .test_checkout(&self.key, Protocol::Http1, route, &self.home, 0, &self.end);
+        let checkout = self.pool.test_checkout(
+            &self.key,
+            Protocol::Http1,
+            route,
+            &self.home,
+            None,
+            &self.end,
+        );
         let Checkout::Dial(ticket) = checkout.await.unwrap() else {
             panic!()
         };
@@ -1426,14 +1439,17 @@ async fn a_path_goes_the_way_that_was_found_for_it() {
     assert!(!ways.is_known("/c"));
     // Nor does whoever comes back from a connection that was lost after all of them.
     let after = ways.pool.lost();
-    assert!(matches!(ways.recall("/a", after), Recalled::Ask(_)));
+    assert!(matches!(ways.recall("/a", Some(after)), Recalled::Ask(_)));
     // The way is known for as long as anybody has it.
-    let Recalled::Reused(held) = ways.recall("/a", 0) else {
+    let Recalled::Reused(held) = ways.recall("/a", None) else {
         panic!()
     };
     drop(one);
     assert!(ways.known_way("/a").is_some());
-    assert!(matches!(ways.recall("/a", 0), Recalled::Ask(_)), "in use");
+    assert!(
+        matches!(ways.recall("/a", None), Recalled::Ask(_)),
+        "in use"
+    );
     drop(held);
     ways.pool
         .lock()
@@ -1476,7 +1492,7 @@ async fn an_answer_counts_without_a_connection_for_it() {
         let (key, home, end) = (&ways.key, &ways.home, &ways.end);
         let checkout = ways
             .pool
-            .test_checkout(key, Protocol::Http1, way, home, 0, end);
+            .test_checkout(key, Protocol::Http1, way, home, None, end);
         checkout.await.err().map(|e| e.kind())
     };
     let [one, two] = two_ways();
@@ -1487,7 +1503,7 @@ async fn an_answer_counts_without_a_connection_for_it() {
     let first = ways.ask("/a");
     ways.open(&one).await;
     ways.learn(first, &one);
-    let Recalled::Reused(busy) = ways.recall("/a", 0) else {
+    let Recalled::Reused(busy) = ways.recall("/a", None) else {
         panic!()
     };
     let (old, new) = (ways.ask("/a"), ways.ask("/a"));
@@ -1506,7 +1522,7 @@ async fn an_answer_counts_without_a_connection_for_it() {
     let late = ways.end.within(Duration::ZERO);
     let late = ways
         .pool
-        .test_checkout(&ways.key, Protocol::Http1, way, &ways.home, 0, &late);
+        .test_checkout(&ways.key, Protocol::Http1, way, &ways.home, None, &late);
     assert_eq!(late.await.err().unwrap().kind(), ErrorKind::ConnectTimeout);
     assert!(ways.known_way("/a") == Some(one.clone()));
 
@@ -1515,9 +1531,9 @@ async fn an_answer_counts_without_a_connection_for_it() {
     cfg.limits.origins = 1;
     let ways = Ways::new(cfg);
     let other = key("b.test");
-    let dial = ways
-        .pool
-        .test_checkout(&other, Protocol::Http1, Shared, &ways.home, 0, &ways.end);
+    let dial =
+        ways.pool
+            .test_checkout(&other, Protocol::Http1, Shared, &ways.home, None, &ways.end);
     let dial = dial.await.unwrap();
     let (old, new) = (ways.ask("/a"), ways.ask("/a"));
     let full = Some(ErrorKind::PoolFull(PoolLimit::Origins));
@@ -1541,9 +1557,14 @@ async fn an_answer_that_is_older_than_what_was_forgotten_is_not_kept() {
         ways.learn(ways.ask("/a"), &two);
         if whole_origin {
             let other = key("b.test");
-            let dial =
-                ways.pool
-                    .test_checkout(&other, Protocol::Http1, Shared, &ways.home, 0, &ways.end);
+            let dial = ways.pool.test_checkout(
+                &other,
+                Protocol::Http1,
+                Shared,
+                &ways.home,
+                None,
+                &ways.end,
+            );
             drop(dial.await.unwrap());
             ways.open(&one).await;
         } else {
@@ -1619,7 +1640,7 @@ impl Pool {
         preferred: Protocol,
         way: impl Into<Way>,
         home: &'a Home,
-        after: u64,
+        after: Option<Stamp>,
         deadline: &'a Cutoff,
     ) -> impl Future<Output = Result<Checkout>> + 'a {
         self.checkout(key, preferred, way.into(), home, after, deadline)
@@ -1627,11 +1648,32 @@ impl Pool {
 }
 #[test]
 fn observing_the_pending_count_does_not_occupy_a_dial() {
-    let mut origin = Origin::new(1, 1);
+    let mut origin = Origin::new(session::Sequence::default().issue(), 1);
     let observer = Arc::clone(&origin.pending);
     let dial = origin.begin_dial();
     assert_eq!(origin.dialing(), 1);
     drop(dial);
     assert_eq!(origin.dialing(), 0);
     assert_eq!(observer.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn eviction_in_another_origin_can_require_a_fresh_lookup() {
+    let ways = Ways::new(Config::default());
+    let other = Ways {
+        key: key("b.test"),
+        pool: ways.pool.clone(),
+        ..Ways::new(Config::default())
+    };
+    let [one, two] = two_ways();
+    ways.open(&one).await;
+    other.open(&two).await;
+    let old = ways.ask("/unseen");
+    for i in 0..=KNOWN_PATHS {
+        other.learn(other.ask(&format!("/{i}")), &two);
+    }
+    ways.learn(old, &one);
+    assert!(ways.known_way("/unseen").is_none());
+    ways.learn(ways.ask("/unseen"), &one);
+    assert!(ways.known_way("/unseen") == Some(one));
 }

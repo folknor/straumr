@@ -10,14 +10,14 @@ use super::*;
 use crate::limits::{BodyBudget, BodyFailure, CHUNK, DEFAULT_REPRESENTATION_LIMIT, OFFER_TIME};
 use crate::{
     body::Reader,
-    session::{self, Claim, Entry, Home, Reservation, Slot, Slots, Waiter, Waiting},
+    session::{self, Claim, Entry, Home, Reservation, Slot, Slots, Stamp, Waiter, Waiting},
     transport::held_to,
 };
 use dial::{Dialed, Dialing};
 #[cfg(feature = "blocking")]
 use futures_lite::future::block_on;
 use futures_lite::{AsyncRead, AsyncReadExt};
-pub use policy::ReservedHeader;
+pub use policy::{AdmissionFailure, ReservedHeader};
 use policy::{RedirectPolicy, RedirectStep, RequestPolicy, Route, repeats};
 use pool::{Checkout, Pool, Recalled, RoutePartition, Way};
 use std::{
@@ -60,12 +60,7 @@ pub enum RedirectRefusal {
     /// This client sends no request like the one asked for: its URL has
     /// credentials or a scheme that [`Config::scheme_policy`] refuses, or it is
     /// over a limit.
-    Inadmissible {
-        /// Admission failure, including the specific limit when exceeded.
-        kind: ErrorKind,
-        /// The request rule that failed, when applicable.
-        invalid: Option<InvalidRequest>,
-    },
+    Inadmissible(AdmissionFailure),
 }
 
 /// Whether the client makes a request again by itself. Redirects are a matter of
@@ -508,6 +503,30 @@ struct Hop {
     lost: Vec<Error>,
 }
 
+struct Acquisition {
+    place: Reservation,
+    source: ReservationSource,
+    connect_end: Deadline,
+}
+#[derive(PartialEq, Eq)]
+enum ReservationSource {
+    Inventory,
+    Dial,
+}
+
+enum Attempt {
+    Initial,
+    Replacement { newer_than: Stamp },
+}
+impl Attempt {
+    fn floor(&self) -> Option<Stamp> {
+        match self {
+            Self::Initial => None,
+            Self::Replacement { newer_than } => Some(*newer_than),
+        }
+    }
+}
+
 /// Only the caller waiting for a connection needs a stage. A response keeps
 /// the hop alone to attribute later body errors.
 struct Connecting {
@@ -645,9 +664,9 @@ impl Client {
         total: &Cutoff,
         home: &Home,
         route: Route,
-        after: u64,
+        after: Option<Stamp>,
         call: &mut Connecting,
-    ) -> Result<(Reservation, bool, Deadline)> {
+    ) -> Result<Acquisition> {
         let cfg = &self.cfg;
         let origin = Arc::clone(&call.hop.origin);
         let deadline = total.within(cfg.connect_timeout.get());
@@ -670,7 +689,11 @@ impl Client {
             asked = match in_time(total, &deadline, recalled)? {
                 Recalled::Reused(place) => {
                     call.stage = None;
-                    return Ok((place, true, end));
+                    return Ok(Acquisition {
+                        place: place,
+                        source: ReservationSource::Inventory,
+                        connect_end: end,
+                    });
                 }
                 Recalled::Ask(asked) => Some(asked),
             };
@@ -700,7 +723,11 @@ impl Client {
             let ticket = match checkout {
                 Checkout::Reused(r) => {
                     call.stage = None;
-                    return Ok((r, true, end));
+                    return Ok(Acquisition {
+                        place: r,
+                        source: ReservationSource::Inventory,
+                        connect_end: end,
+                    });
                 }
                 Checkout::Dialed(stream, ticket) => break (stream, ticket),
                 Checkout::Dial(ticket) => ticket,
@@ -748,7 +775,11 @@ impl Client {
         let reservation = in_time(total, &deadline, connected)?;
         call.stage = None;
         call.dial = None;
-        Ok((reservation, false, end))
+        Ok(Acquisition {
+            place: reservation,
+            source: ReservationSource::Dial,
+            connect_end: end,
+        })
     }
 
     /// Send a request and wait for the head of its response.
@@ -825,8 +856,7 @@ impl Client {
         let cfg = &self.cfg;
         let mut redirects = RedirectPolicy::new(req.redirects.unwrap_or(cfg.redirects));
         let replay = req.replay.unwrap_or(cfg.replay);
-        // When the first attempt at this hop was lost. Zero is before anything.
-        let mut after = 0;
+        let mut attempt = Attempt::Initial;
         let mut admitted = RequestPolicy::admit(req, cfg, false)?;
         loop {
             let request = &mut admitted.request;
@@ -846,15 +876,29 @@ impl Client {
                 return Err(Error::new(ErrorKind::TotalTimeout));
             }
             let sent = admitted.sent();
-            let (reserve, pooled, connect_end) = self
-                .acquire(&admitted.host, total, home, admitted.route, after, call)
+            let Acquisition {
+                place: reserve,
+                source,
+                connect_end,
+            } = self
+                .acquire(
+                    &admitted.host,
+                    total,
+                    home,
+                    admitted.route,
+                    attempt.floor(),
+                    call,
+                )
                 .await?;
             let hop = &mut call.hop;
             let progress = reserve.progress();
             hop.progress = Some(Arc::clone(&progress));
             // A redirect can use the verified empty body, but stale retries
             // require bytes supplied by the caller, even at length zero.
-            let again = (pooled && !probe && after == 0 && replay == Replay::StaleConnection)
+            let again = (source == ReservationSource::Inventory
+                && !probe
+                && matches!(attempt, Attempt::Initial)
+                && replay == Replay::StaleConnection)
                 .then(|| admitted.again())
                 .flatten();
             // The pool gave out a connection on the same time as `total`.
@@ -876,7 +920,9 @@ impl Client {
                         failure: error.diagnostic()
                     });
                     hop.lose(error);
-                    after = loss.retired.unwrap_or_else(|| self.pool.lost());
+                    attempt = Attempt::Replacement {
+                        newer_than: loss.retired.unwrap_or_else(|| self.pool.lost()),
+                    };
                     admitted = next;
                     continue;
                 }
@@ -900,7 +946,7 @@ impl Client {
                     admitted = next;
                     hop.origin = Arc::new(origin);
                     hop.earlier.extend(hop.progress.take());
-                    after = 0;
+                    attempt = Attempt::Initial;
                     continue;
                 }
             };
