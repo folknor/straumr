@@ -412,7 +412,10 @@ impl Run<'_> {
             Came::Ready(_) => {}
             Came::Later => {
                 assert_eq!(before.output, None, "it waits after a failure");
-                assert!(world.call.output_vain > 0, "it had room");
+                if world.call.output_vain == 0 {
+                    assert!(!self.blocking(), "a blocking write had room");
+                    assert_eq!(world.call.writes, SHARE, "writer yielded before its share");
+                }
             }
             Came::Failed(error) => {
                 if let Some(over) = &before.output {
@@ -500,6 +503,7 @@ impl Run<'_> {
         let world = self.world.borrow();
         let call = &world.call;
         let steps = if handshake { SHARE } else { 1 };
+        assert!(call.writes <= SHARE, "{} writes", call.writes);
         assert!(call.reads <= SHARE, "{} reads", call.reads);
         assert!(
             call.input_vain <= steps * (SHARE + 1),

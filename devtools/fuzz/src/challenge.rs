@@ -746,8 +746,13 @@ pub const TARGETS: &[Target] = &[Target {
     seeds: || {
         vec![
             Seed::new(
-                "NTLM, with a last token",
+                "NTLM, with a last token but no configured login",
                 b"\xa7Basic realm=x\nNTLM\n\nNTLM TlRMTVNTUAAC\n\nntlm YQ==",
+                &["exchange", "token", "last token"],
+            ),
+            Seed::new(
+                "NTLM, with a last token",
+                b"\xafBasic realm=x\nNTLM\n\nNTLM TlRMTVNTUAAC\n\nntlm YQ==",
                 &["exchange", "token", "last token", "accepted"],
             ),
             Seed::new(

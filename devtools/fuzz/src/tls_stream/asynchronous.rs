@@ -122,7 +122,10 @@ fn shake_hands(run: &mut Run<'_>, conn: Connection) -> Option<Stream> {
             let world = run.world.borrow();
             let call = &world.call;
             if call.input_vain + call.output_vain == 0 {
-                assert!(call.reads + call.flushes >= SHARE, "less than its share");
+                assert!(
+                    call.writes == SHARE || call.reads + call.flushes >= SHARE,
+                    "less than its share"
+                );
                 if call.writes + call.flushes == 0 {
                     assert_eq!(call.reads, SHARE);
                     run.marks.reached("turn of a handshake");
@@ -282,6 +285,13 @@ impl Tasks<'_> {
         let waker = Waker::from(Arc::clone(&self.halves[half].flag));
         let mut cx = Context::from_waker(&waker);
         let (pending, changed) = self.once(&mut cx, &doing);
+        if pending && half == WRITER && self.run.world.borrow().call.output_vain == 0 {
+            assert!(
+                self.halves[half].flag.0.load(Ordering::Relaxed),
+                "writer yielded without a wake"
+            );
+            self.run.marks.reached("turn of a writer");
+        }
         self.run.owes(self.stream.output_owed());
         if !self.run.world.borrow().panicked {
             self.run.poll_limits(false);
