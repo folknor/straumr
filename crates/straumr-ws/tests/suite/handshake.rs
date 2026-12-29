@@ -1236,7 +1236,18 @@ fn test_configuration_entries_are_indexed_and_redacted() {
 
 #[test]
 fn test_server_opening_borrows_large_suffix_only_from_final_chunk() {
-    let mut opening = straumr_ws::ServerOpening::new(AcceptPolicy::new());
+    let mut strict = straumr_ws::ServerOpening::new(AcceptPolicy::new());
+    for bytes in [RFC_REQUEST, &[][..]] {
+        assert!(matches!(
+            strict.feed(bytes),
+            Err(straumr_ws::HeadReadError::Rejected(RequestRefusal::Policy(
+                straumr_ws::PolicyRefusal::Origin
+            )))
+        ));
+    }
+    let policy = AcceptPolicy::new()
+        .with_origins(straumr_ws::OriginPolicy::allow(&["http://example.com"]).unwrap());
+    let mut opening = straumr_ws::ServerOpening::new(policy);
     let (last, head) = RFC_REQUEST.split_last().unwrap();
     for byte in head {
         assert!(opening.feed(std::slice::from_ref(byte)).unwrap().is_none());
