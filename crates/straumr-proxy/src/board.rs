@@ -5,6 +5,7 @@
 //! be parked for as long as its owner likes, and holds up nobody. A semaphore or an
 //! asynchronous mutex wakes one waiter, and as long as that one does not come, all others sleep
 //! beside what is free.
+use std::collections::BTreeMap;
 use std::{ops::ControlFlow, task::Context, task::Waker};
 use straumr_base::{
     Rank, Ranked,
@@ -17,7 +18,7 @@ pub(crate) struct Board<T, R: Rank>(Ranked<Posted<T>, R>);
 struct Posted<T> {
     state: T,
     /// Each with the number of its [`Watch`], as two can have the same waker.
-    watchers: Vec<(u64, Waker)>,
+    watchers: BTreeMap<u64, Option<Waker>>,
     /// The last number given out.
     last: u64,
 }
@@ -26,7 +27,7 @@ impl<T, R: Rank> Board<T, R> {
     pub const fn new(state: T) -> Self {
         Self(Ranked::new(Posted {
             state,
-            watchers: Vec::new(),
+            watchers: BTreeMap::new(),
             last: 0,
         }))
     }
@@ -42,7 +43,7 @@ impl<T, R: Rank> Board<T, R> {
         let result = change(&mut posted.state);
         let watchers = std::mem::take(&mut posted.watchers);
         drop(posted);
-        wake_all(watchers.into_iter().map(|(_, waker)| waker));
+        wake_all(watchers.into_values().flatten());
         result
     }
 
@@ -75,37 +76,37 @@ impl<T, R: Rank> Watch<'_, T, R> {
         cx: &Context<'_>,
         look: impl FnOnce(&mut T) -> ControlFlow<B, C>,
     ) -> ControlFlow<B, C> {
-        // Wakers are code of others, which does not run under the lock.
-        let waker = waker_of(cx);
+        // Retire the old task before taking a turn. Its destructor may
+        // synchronously ask for the same turn. Clone only on the waiting path.
+        if self.number.is_some() {
+            let old = self.leave(&mut self.board.0.lock());
+            discard(old);
+        }
         let mut posted = self.board.0.lock();
         let found = look(&mut posted.state);
-        let before = if found.is_break() {
-            let before = self.leave(&mut posted);
-            [Some(waker), before]
-        } else {
-            let number = *self.number.get_or_insert_with(|| {
-                posted.last += 1;
-                posted.last
-            });
-            let mut watchers = posted.watchers.iter_mut();
-            let before = match watchers.find(|(of, _)| *of == number) {
-                Some((_, last)) => Some(std::mem::replace(last, waker)),
-                None => {
-                    posted.watchers.push((number, waker));
-                    None
-                }
-            };
-            [before, None]
-        };
+        if found.is_break() {
+            return found;
+        }
+        posted.last += 1;
+        let number = posted.last;
+        self.number = Some(number);
+        // Reserve a slot across the foreign clone. If a change drains it
+        // meanwhile we owe ourselves a wake.
+        posted.watchers.insert(number, None);
         drop(posted);
-        before.into_iter().for_each(discard);
+        let waker = waker_of(cx);
+        let mut posted = self.board.0.lock();
+        if let Some(slot) = posted.watchers.get_mut(&number) {
+            *slot = Some(waker);
+        } else {
+            drop(posted);
+            straumr_base::panics::wake(waker);
+        }
         found
     }
 
     fn leave(&mut self, posted: &mut Posted<T>) -> Option<Waker> {
-        let number = self.number.take()?;
-        let at = posted.watchers.iter().position(|(of, _)| *of == number)?;
-        Some(posted.watchers.swap_remove(at).1)
+        posted.watchers.remove(&self.number.take()?).flatten()
     }
 }
 
@@ -191,6 +192,30 @@ mod tests {
         assert_eq!(count.take(), 0);
         drop(board);
         assert_eq!(Arc::strong_count(&count), 2);
+    }
+
+    #[test]
+    fn a_replaced_task_is_released_before_taking_the_turn() {
+        struct Check(Arc<Board<bool, Admission>>, Arc<AtomicUsize>);
+        impl Wake for Check {
+            fn wake(self: Arc<Self>) {}
+        }
+        impl Drop for Check {
+            fn drop(&mut self) {
+                if self.0.with(|free| *free) {
+                    self.1.fetch_add(1, SeqCst);
+                }
+            }
+        }
+        let board = Arc::new(Board::new(false));
+        let seen = Arc::new(AtomicUsize::new(0));
+        let mut watch = board.watch();
+        let old = Arc::new(Check(board.clone(), seen.clone())).into();
+        assert!(!wait(&mut watch, &old));
+        drop(old);
+        board.with(|free| *free = true);
+        assert!(wait(&mut watch, Waker::noop()));
+        assert_eq!(seen.load(SeqCst), 1);
     }
 
     /// Its waker comes back when it is woken and when it is dropped.

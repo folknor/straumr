@@ -310,12 +310,6 @@ Give discarded foreign errors a shared operation that isolates ambient state. Ex
 
 The split WebSocket in `crates/straumr-ws/src/tokio/split.rs` wakes the other half with `wake_all`, which contains panics but does not run inside `straumr_time::apart`, so a waker that polls inline does so within the ambient state of the poll that wakes it.
 
-## WAIT-063 - A waker whose drop looks up a proxy can wait for itself
-
-*Found while lookups got threads of their own, 2026-12-29; read, not run.*
-
-`Watch::look` in `crates/straumr-proxy/src/board.rs` drops the waker of the last poll and the clone of the present one after `look` has taken the place and the turn, and before the work has a thread. An executor whose waker makes a synchronous lookup of the same script or settings when a clone of it is dropped then waits for the turn that only this thread can pass on. An ordinary `Arc<impl Wake>` runs code there only where the last reference to a former task goes. Dropping such wakers after the thread has started would end it.
-
 ## WAIT-027 - To wake a sleeper takes the lock that its caller may hold
 
 *Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
