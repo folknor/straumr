@@ -1,6 +1,6 @@
 //! A dial under way, which its caller drives as long as it is polled.
 use super::{gate::Gate, pool::DialTicket, *};
-use crate::{LocalKind, client::pool::HANDOVER_TIME, locks::DialLock};
+use crate::{LocalKind, locks::DialLock, socket::tuning::HANDOVER_TIME};
 use std::{
     any::Any,
     panic::AssertUnwindSafe,
@@ -245,6 +245,7 @@ impl Dial {
         drop(state);
         let mut helping = Helping(Some(self));
         // Catch only the connector poll. Its panic belongs to the caller.
+        // panic: Keep the payload in Contained until the caller takes it.
         let polled = std::panic::catch_unwind(AssertUnwindSafe(|| self.poll_work(&mut job)));
         let outcome = match polled {
             Ok(polled) => {

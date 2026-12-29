@@ -15,7 +15,7 @@ use straumr_time::Deadline;
 /// in a `select!` for one, must not keep the others from a connection. So nobody waits for
 /// what only the polls of another caller can bring about. The [`Attendant`], a task on the
 /// runtime of the route, sees to that for as long as somebody waits:
-/// - A turn that is not taken within [`OFFER_TIME`](super::pool::OFFER_TIME) goes to the next. Its caller gets its
+/// - A turn that is not taken within [`OFFER_TIME`](crate::socket::tuning::OFFER_TIME) goes to the next. Its caller gets its
 ///   old place in the order back as soon as it is polled again.
 /// - A dial that could go on, and that its caller does not poll for that long, is polled by
 ///   the attendant. If it ends well there, it is [`Finished`], and whoever has the turn next

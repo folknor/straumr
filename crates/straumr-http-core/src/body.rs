@@ -161,6 +161,7 @@ impl Decoder {
         self.state == State::Done
     }
 
+    #[cfg(feature = "client")]
     pub(crate) fn read_bound(&self) -> usize {
         match self.state {
             State::Length { remaining } | State::ChunkData { remaining } => {

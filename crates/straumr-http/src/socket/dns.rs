@@ -391,7 +391,7 @@ mod tests {
         let cause = std::error::Error::source(&error).unwrap();
         assert!(matches!(
             cause.downcast_ref::<DialError>(),
-            Some(DialError::Local(error)) if error.get_ref().is_some_and(|cause| cause.is::<crate::TransportFailure>())
+            Some(DialError::Local(error)) if error.get_ref().is_some_and(<dyn std::error::Error + Send + Sync>::is::<crate::TransportFailure>)
         ));
         assert!(format!("{error:?}").contains("LookupPending"));
     }

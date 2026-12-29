@@ -65,7 +65,7 @@ proptest! {
         let mut headers = HeaderMap::new();
         headers.insert("range",text.parse().unwrap());
         headers.insert("retry-after",text.parse().unwrap());
-        let _ = retry_after(&headers,std::time::UNIX_EPOCH);
+        let _result = retry_after(&headers,std::time::UNIX_EPOCH);
         if let Ok(offset) = resume::parse_acknowledgement(straumr_http::StatusCode::PERMANENT_REDIRECT,&headers,n) { prop_assert!(offset.next_offset()<=n); }
         let value = serde_json::json!({"nextExpectedRanges":[text]});
         if let Ok(offset) = resume::next_expected(&value,n) { prop_assert!(offset.start<n); }

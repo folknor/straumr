@@ -266,9 +266,7 @@ impl Table {
         if let Some((first, count)) = static_names(name) {
             for index in first..first + count {
                 if STATIC.get(index - 1).is_some_and(|&(_, v)| v == value) {
-                    return Some(Hit::Exact(
-                        NonZeroUsize::new(index).expect("one-based index"),
-                    ));
+                    return Some(Hit::Exact(NonZeroUsize::new(index)?));
                 }
             }
             by_name = Some(first);
@@ -279,9 +277,7 @@ impl Table {
                 && n == name
             {
                 if v == value {
-                    return Some(Hit::Exact(
-                        NonZeroUsize::new(index).expect("one-based index"),
-                    ));
+                    return Some(Hit::Exact(NonZeroUsize::new(index)?));
                 }
                 by_name = by_name.or(Some(index));
             }

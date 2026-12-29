@@ -3,8 +3,8 @@ use super::*;
 use crate::{
     body::Reader,
     client::Settings,
-    client::pool::OFFER_TIME,
     limits::{EXCESS_TIME, OUTPUT_HIGH_WATER, READ_BLOCK, UPLOAD_BLOCK},
+    socket::tuning::OFFER_TIME,
 };
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{
@@ -25,14 +25,7 @@ use straumr_diagnostics::{HttpConnectionEnd, HttpFailure, HttpRetirement as Reti
 use straumr_http_core::h2::{conn::PeerGoAway, frame::StreamId};
 use straumr_time::{Asked, LAST_ANSWER_TIME, ask_past_loss};
 
-// One poll's worth of work also bounds the interval between deadline
-// checks when a transport repeatedly yields partway through a poll.
-pub(crate) const PUMP_STEPS_PER_POLL: usize = 32;
-/// The time that a connection has to close its transport, and before that to tell the
-/// peer why it failed if it did. In that case it reads meanwhile, but no more than
-/// this, so that the system does not throw the reason away with a reset.
-pub(crate) const FAREWELL_TIME: std::time::Duration = std::time::Duration::from_secs(1);
-pub(crate) const FAREWELL_BYTES: usize = 1024 * 1024;
+use crate::socket::tuning::{FAREWELL_BYTES, FAREWELL_TIME, PUMP_STEPS_PER_POLL};
 mod home;
 mod http1;
 mod http2;

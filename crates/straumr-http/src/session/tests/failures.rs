@@ -254,7 +254,7 @@ fn every_end_has_the_last_goaway_before_it() {
     drop(answer);
     assert_eq!(known(&call), Some(11));
     // A redirect that led to no connection has none of the one before.
-    let behind = crate::client::History::after_redirect(call.pipe.progress.clone());
+    let behind = crate::client::History::after_redirect(std::sync::Arc::clone(&call.pipe.progress));
     assert_eq!(behind.peer_goaway(), None);
 }
 

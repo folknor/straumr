@@ -497,7 +497,7 @@ mod tests {
             }
         }
         let wake = Arc::new(Wake(AtomicUsize::new(0)));
-        let waker = std::task::Waker::from(wake.clone());
+        let waker = std::task::Waker::from(std::sync::Arc::clone(&wake));
         let mut cx = Context::from_waker(&waker);
         let mut source = bounded(Box::new(Cursor::new(Vec::<u8>::new())), WireBytes(0));
         let mut read = || Pin::new(&mut source).poll_read(&mut cx, &mut [0]);

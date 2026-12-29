@@ -183,6 +183,9 @@ check settings at construction. Invalid settings return an error.
 - **Redirects and schemes**: Redirects default to `Redirect::Manual`.
   `Redirect::Follow` strips credentials and custom headers across origins; a
   redirect that cannot be followed is returned with `Response::redirect_refused`.
+  A redirect that preserves the body requires a byte source. A reader is
+  single-use even when its declared length is zero. Across origins the
+  preserved body must also be empty.
   Use `SchemePolicy::HttpsOnly` or `SchemePolicy::HttpsOrLoopback` to restrict
   cleartext HTTP.
 - **Reserved headers**: The client owns framing, hop-by-hop headers, `Host`,

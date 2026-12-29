@@ -46,7 +46,6 @@ impl Representation {
 
 /// A size update has a five-bit prefix, and seven bits in each byte after it.
 pub(crate) const MAX_TABLE_SIZE: u32 = 31 + ((1 << (7 * MAX_CONTINUATION)) - 1);
-pub(crate) const MAX_STRING: usize = 127 + ((1 << (7 * MAX_CONTINUATION)) - 1);
 
 /// Reads an integer with an `n`-bit prefix from `input[*pos..]`, advancing
 /// `pos`. The bits above the prefix in the first byte are the caller's.

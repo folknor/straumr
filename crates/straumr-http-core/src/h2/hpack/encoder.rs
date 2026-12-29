@@ -130,7 +130,7 @@ impl Encoder {
     ) -> Result<(), super::HpackError> {
         let mut checked = Vec::new();
         for field in fields {
-            if field.name.len().max(field.value.len()) > int::MAX_STRING {
+            if field.name.len().max(field.value.len()) > crate::tuning::MAX_STRING {
                 return Err(super::HpackError::IntegerOverflow);
             }
             checked.push(field);

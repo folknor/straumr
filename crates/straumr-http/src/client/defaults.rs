@@ -116,8 +116,8 @@ fn documented_defaults_are_those_of_the_code() {
 #[test]
 fn settings_tables() {
     use crate::{
-        client::pool::{KNOWN_PATH_BYTES, KNOWN_PATHS},
         limits::EXCESS_TIME,
+        socket::tuning::{KNOWN_PATH_BYTES, KNOWN_PATHS},
     };
     let cfg = Config::default();
     let dial = crate::socket::DialOptions::default();

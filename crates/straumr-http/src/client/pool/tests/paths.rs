@@ -272,7 +272,7 @@ async fn eviction_in_another_origin_can_require_a_fresh_lookup() {
     let ways = Ways::new(Config::default());
     let other = Ways {
         key: key("b.test"),
-        pool: ways.pool.clone(),
+        pool: std::sync::Arc::clone(&ways.pool),
         ..Ways::new(Config::default())
     };
     let [one, two] = two_ways();

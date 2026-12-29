@@ -419,8 +419,9 @@ After a redirect `dispatch()` is the furthest that any request of the call came,
 and at least `MaybeSent`. A dial that failed for several requests says nothing of any of them.
 
 Under `Replay::StaleConnection` the client can try each request once more within the same
-total timeout, including each redirect it follows. The body must be replayable and the
-connection must have come from the pool. The failure must be `ConnectionClosed`, `Transport`,
+total timeout, including each redirect it follows. The connection must have come from the pool.
+Only a byte source can be replayed. This also applies when a redirect preserves
+the body. Checking that a zero-length reader is empty still consumes the reader. The failure must be `ConnectionClosed`, `Transport`,
 `Truncated`, `GoAway` or `PingTimeout`. Even part of an answer to this request rules it out.
 The method must be idempotent or the attempt known to be unprocessed. That last fact comes
 from the record of this attempt alone. After a redirect the call as a whole has already

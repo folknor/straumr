@@ -394,7 +394,7 @@ fn test_settings_rules() {
         );
         assert_eq!(e.code(), code);
         let id = SettingId::new(id);
-        assert_eq!(SettingValues::default().set(id, value), Err(e.clone()));
+        assert_eq!(SettingValues::default().set(id, value), Err(e));
         assert_eq!(
             settings_frame(&[(id, value)], 16_384, &mut Vec::new()),
             Err(e)

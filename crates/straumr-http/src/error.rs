@@ -222,14 +222,14 @@ pub enum ErrorKind {
     /// if it failed.
     ConnectionClosed,
     /// The connection broke. An HTTP/2 server can have said before why it goes
-    /// away: see [`Error::peer_goaway`].
+    /// away: see `Error::peer_goaway`.
     Transport,
     /// The peer broke the rules of HTTP. The source says how, also when this side
     /// reset the stream for it.
     Protocol,
     /// The connection ended before the answer did, or before it began. Over TLS
     /// that is an end without the `close_notify` as well. An HTTP/2 server can have
-    /// said why it goes away: see [`Error::peer_goaway`].
+    /// said why it goes away: see `Error::peer_goaway`.
     Truncated,
     /// The reader of the request's body failed, and its error is the source, or
     /// it did not have the declared length, which is a

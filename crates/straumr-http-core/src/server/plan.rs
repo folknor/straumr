@@ -243,7 +243,7 @@ impl ServerConn {
                         exchange.response = ResponsePhase::Streaming { token, encoder }
                     }
                     RequestPhase::Closed(close) => {
-                        self.state = RequestPhase::Finishing(*close, token, encoder)
+                        self.state = RequestPhase::Finishing(*close, token, encoder);
                     }
                     _ => unreachable!("a handoff has no streaming body"),
                 }

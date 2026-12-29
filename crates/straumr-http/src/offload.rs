@@ -49,6 +49,7 @@ pub(crate) async fn run<T: Send + 'static>(
         // Whoever gathers has them by the time that it has the outcome.
         let events = events.forward();
         let all = Together::begin();
+        // panic: Settlement failure replaces the result in the guarded promise.
         let outcome = match catch_unwind(AssertUnwindSafe(|| settle(outcome.as_ref().ok()))) {
             Ok(()) => outcome,
             Err(panic) => {
@@ -73,6 +74,7 @@ pub(crate) async fn run<T: Send + 'static>(
     let mut result: Contained<thread::Result<T>> = done.take().await?;
     // Leave a harmless payload in the containment guard.
     let outcome = mem::replace(&mut *result, Err(Box::new(())));
+    // panic: Resume the worker panic on the awaiting task.
     Ok(outcome.unwrap_or_else(|panic| resume_unwind(panic)))
 }
 

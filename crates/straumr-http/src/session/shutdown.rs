@@ -2,7 +2,7 @@
 use super::*;
 use straumr_diagnostics::HttpShutdown as Outcome;
 
-const SHUTDOWN_STEPS: usize = 32;
+use crate::socket::tuning::SHUTDOWN_STEPS;
 
 pub(super) enum Shutdown {
     Skip,

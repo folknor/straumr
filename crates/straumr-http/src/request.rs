@@ -355,6 +355,41 @@ pub fn retry_after(
     ))
 }
 
+/// The parser or serializer failure retained by [`Error::construction`].
+/// Explicitly inspecting a serializer's error can reveal input data.
+#[non_exhaustive]
+pub enum ConstructionError {
+    Url(url::ParseError),
+    Json(serde_json::Error),
+    Query(serde_urlencoded::ser::Error),
+    Form(serde_urlencoded::ser::Error),
+}
+
+impl ConstructionError {
+    pub(crate) fn rule(&self) -> InvalidRequest {
+        match self {
+            Self::Url(_) => InvalidRequest::Url,
+            Self::Json(_) => InvalidRequest::Json,
+            Self::Query(_) => InvalidRequest::Query,
+            Self::Form(_) => InvalidRequest::Form,
+        }
+    }
+}
+impl std::fmt::Display for ConstructionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Url(category) => write!(f, "{} ({category})", self.rule()),
+            Self::Json(error) => write!(f, "{} ({:?})", self.rule(), error.classify()),
+            Self::Query(_) | Self::Form(_) => std::fmt::Display::fmt(&self.rule(), f),
+        }
+    }
+}
+impl std::fmt::Debug for ConstructionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,39 +443,5 @@ mod tests {
         }
         fields.insert(RETRY_AFTER, HeaderValue::from_bytes(&[255]).unwrap());
         assert_eq!(delay(&fields), Err(RetryAfterError::Invalid));
-    }
-}
-
-/// The parser or serializer failure retained by [`Error::construction`].
-/// Explicitly inspecting a serializer's error can reveal input data.
-#[non_exhaustive]
-pub enum ConstructionError {
-    Url(url::ParseError),
-    Json(serde_json::Error),
-    Query(serde_urlencoded::ser::Error),
-    Form(serde_urlencoded::ser::Error),
-}
-impl ConstructionError {
-    pub(crate) fn rule(&self) -> InvalidRequest {
-        match self {
-            Self::Url(_) => InvalidRequest::Url,
-            Self::Json(_) => InvalidRequest::Json,
-            Self::Query(_) => InvalidRequest::Query,
-            Self::Form(_) => InvalidRequest::Form,
-        }
-    }
-}
-impl std::fmt::Display for ConstructionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Url(category) => write!(f, "{} ({category})", self.rule()),
-            Self::Json(error) => write!(f, "{} ({:?})", self.rule(), error.classify()),
-            Self::Query(_) | Self::Form(_) => std::fmt::Display::fmt(&self.rule(), f),
-        }
-    }
-}
-impl std::fmt::Debug for ConstructionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
     }
 }

@@ -106,6 +106,7 @@ enum Identity {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct ClientId(u32);
 impl ClientId {
+    const FIRST: Self = Self(1);
     fn checked(stream: StreamId) -> Self {
         assert!(stream.is_client_initiated());
         Self(stream.value())
@@ -1646,7 +1647,7 @@ impl<R: Role> Connection<R> {
             last_writable: None,
             error: None,
             pending_priority: BTreeMap::new(),
-            next_stream: Some(ClientId(1)),
+            next_stream: Some(ClientId::FIRST),
             bdp: None,
             windows: Windows {
                 stream_window: config.stream_window,

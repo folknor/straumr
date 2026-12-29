@@ -23,7 +23,7 @@ fn a_request_is_sent_with_its_last_byte_also_when_its_exchange_is_over() {
     w.work.session.written(1, w.now);
     assert_eq!(evidence(&call).dispatch, Dispatch::Sent);
     assert!(w.work.session.departed.is_empty());
-    let behind = crate::client::History::after_redirect(call.pipe.progress.clone());
+    let behind = crate::client::History::after_redirect(std::sync::Arc::clone(&call.pipe.progress));
     assert_eq!(
         (behind.stream(), behind.dispatch()),
         (None, Some(Dispatch::Sent))

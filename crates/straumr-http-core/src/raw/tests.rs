@@ -7,20 +7,24 @@ fn parts(head: OwnedRequestHead) -> (Vec<u8>, Vec<FieldSpan>, HeadFacts) {
 
 // Exercise foreign offsets independently, then import via the wire parser.
 fn import(
-    bytes: Vec<u8>,
-    fields: Vec<FieldSpan>,
+    bytes: &[u8],
+    fields: &[FieldSpan],
     facts: HeadFacts,
 ) -> Result<OwnedRequestHead, UsageError> {
-    validate(&bytes, &fields, &facts.info).map_err(UsageError::InvalidHead)?;
+    validate(bytes, fields, &facts.info).map_err(UsageError::InvalidHead)?;
+    Ok(reparse(bytes, fields))
+}
+
+fn reparse(bytes: &[u8], fields: &[FieldSpan]) -> OwnedRequestHead {
     let mut slots = vec![FieldSpan::default(); fields.len()];
     let Parsed::Complete { head, len } =
-        parse_request_head(&bytes, &Limits::ceilings(), &mut slots).unwrap()
+        parse_request_head(bytes, &Limits::ceilings(), &mut slots).unwrap()
     else {
         panic!()
     };
     assert_eq!(len, bytes.len());
     assert_eq!(head.view().raw().fields(), fields);
-    Ok(head.view().to_owned())
+    head.view().to_owned()
 }
 
 #[test]
@@ -29,7 +33,7 @@ fn changed_length_is_interpreted_from_the_bytes() {
         owned_parts(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\n");
     bytes[fields[1].value.start as usize] = b'7';
     assert_eq!(
-        import(bytes, fields, facts)
+        import(&bytes, &fields, facts)
             .unwrap()
             .view()
             .content_length(),
@@ -105,7 +109,7 @@ fn test_owned_head_view_equals_original() {
     assert!(view.header_all("via").eq(req.header_all("via")));
     assert_eq!(format!("{owned:?}"), format!("{req:?}"));
     let (b, f, facts) = owned_parts(input);
-    let rebuilt = import(b, f, facts).unwrap();
+    let rebuilt = import(&b, &f, facts).unwrap();
     assert_eq!(rebuilt, owned);
 }
 
@@ -131,7 +135,7 @@ fn a_head_is_rebuilt_from_reused_vectors() {
 fn connect_with_a_star_in_the_host_is_authority_form() {
     let (bytes, fields, facts) =
         owned_parts(b"CONNECT *example:443 HTTP/1.1\r\nHost: proxy\r\n\r\n");
-    let owned = import(bytes, fields, facts).unwrap();
+    let owned = import(&bytes, &fields, facts).unwrap();
     assert_eq!(owned.view().target_form(), crate::TargetForm::Authority);
     assert_eq!(owned.view().host(), Some("*example:443"));
 }
@@ -149,7 +153,7 @@ fn copied_target_spans_must_still_describe_the_same_parts() {
     ] {
         let wire = format!("GET {target} HTTP/1.1\r\nHost: h\r\n\r\n");
         let (bytes, fields, _) = owned_parts(wire.as_bytes());
-        let rebuilt = import(bytes, fields, facts);
+        let rebuilt = import(&bytes, &fields, facts);
         if let Some(host) = expected_host {
             assert_eq!(rebuilt.unwrap().view().host(), Some(host));
         } else {
@@ -172,7 +176,7 @@ fn copied_host_must_still_be_unique_valid_and_at_its_recorded_span() {
         let (_, fields, facts) = owned_parts(wire.as_bytes());
         let bytes = wire.replace(original, changed).into_bytes();
         assert_eq!(
-            import(bytes, fields, facts),
+            import(&bytes, &fields, facts),
             Err(UsageError::InvalidHead(InvalidHead::HostSpan))
         );
     }
@@ -188,7 +192,7 @@ fn test_from_parts_accepts_every_valid_copy() {
         b"POST /x HTTP/1.1\r\nHost: \r\nTransfer-Encoding: chunked\r\n\r\n",
     ] {
         let (b, f, facts) = owned_parts(input);
-        assert!(import(b, f, facts).is_ok(), "{input:?}");
+        assert!(import(&b, &f, facts).is_ok(), "{input:?}");
     }
 }
 
@@ -198,7 +202,7 @@ fn test_from_parts_refuses_every_tampered_part() {
     let input = b"GET /a HTTP/1.1\r\nHost: h\r\nX-Two: v\r\n\r\n";
     let (bytes, fields, facts) = owned_parts(input);
     let refused = |b: Vec<u8>, f: Vec<FieldSpan>, facts: HeadFacts| {
-        matches!(import(b, f, facts), Err(UsageError::InvalidHead(_)))
+        matches!(import(&b, &f, facts), Err(UsageError::InvalidHead(_)))
     };
     // Bytes changed under the spans.
     let tamper_byte = |i: usize, b: u8| {
@@ -207,7 +211,7 @@ fn test_from_parts_refuses_every_tampered_part() {
         v
     };
     assert_eq!(
-        import(tamper_byte(0, b'P'), fields.clone(), facts),
+        import(&tamper_byte(0, b'P'), &fields, facts),
         Err(UsageError::InvalidHead(InvalidHead::MethodMismatch))
     );
     assert!(refused(tamper_byte(3, b'_'), fields.clone(), facts)); // SP after method
@@ -310,7 +314,7 @@ fn test_from_parts_refuses_every_tampered_part() {
         tamper_facts(&|i| i.authority = Some(Span { start: 0, end: 3 }))
     ));
     // The untouched parts are still accepted.
-    assert!(import(bytes, fields, facts).is_ok());
+    assert!(import(&bytes, &fields, facts).is_ok());
 }
 
 fn build(target: &str, fields: &[(&str, &[u8])]) -> Result<OwnedRequestHead, PeerError> {
@@ -330,7 +334,7 @@ fn a_built_head_is_the_one_the_wire_gives() {
     let wire = b"POST http://b/p?q HTTP/1.1\r\nHost: a:80\r\nConnection: upgrade\r\nUpgrade: websocket\r\nX-Obs: \xff \tx\r\nContent-Length: 3\r\n\r\n";
     let (bytes, spans, facts) = owned_parts(wire);
     let built = build("http://b/p?q", &fields).unwrap();
-    assert_eq!(built, import(bytes, spans, facts).unwrap());
+    assert_eq!(built, import(&bytes, &spans, facts).unwrap());
     assert_eq!(built.view().header("x-obs"), Some(&b"\xff \tx"[..]));
 }
 
@@ -353,7 +357,7 @@ fn a_path_is_replaced_and_nothing_else() {
         let fields = "X-A: 1\r\nHost:  h:80 \r\nX-Empty:\r\nCookie: s=1\r\n\r\n";
         let wire = format!("{method} {target} HTTP/{version}\r\n{fields}");
         let (bytes, fields, facts) = owned_parts(wire.as_bytes());
-        import(bytes, fields, facts).unwrap()
+        import(&bytes, &fields, facts).unwrap()
     };
     for version in ["1.0", "1.1"] {
         for (before, path, after) in [
@@ -372,7 +376,7 @@ fn a_path_is_replaced_and_nothing_else() {
             assert_eq!(changed, head("GET", after, version), "{before}");
             assert_eq!(changed.view().path(), path);
             let (bytes, fields, facts) = parts(changed);
-            assert!(import(bytes, fields, facts).is_ok());
+            assert!(import(&bytes, &fields, facts).is_ok());
         }
         for (method, target, path) in [
             ("GET", "/a", ""),
@@ -395,7 +399,7 @@ fn a_path_is_replaced_and_nothing_else() {
 
 fn received(wire: &str) -> OwnedRequestHead {
     let (bytes, fields, facts) = owned_parts(wire.as_bytes());
-    import(bytes, fields, facts).unwrap()
+    import(&bytes, &fields, facts).unwrap()
 }
 
 /// It is the head that the wire would have given with the other fields, and the
@@ -478,7 +482,7 @@ fn fields_are_replaced_and_nothing_else() {
             assert_eq!(changed, head(after), "{start} {before:?}");
             assert_eq!(changed.block.bytes.capacity(), changed.block.bytes.len());
             let (bytes, fields, facts) = parts(changed);
-            assert!(import(bytes, fields, facts).is_ok());
+            assert!(import(&bytes, &fields, facts).is_ok());
         }
     }
 }

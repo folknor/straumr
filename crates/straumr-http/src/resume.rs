@@ -299,7 +299,13 @@ mod tests {
                 let pin = req.upload.take().unwrap();
                 pin.validate(&req).unwrap();
                 match edit {
-                    0 => req.body = Body::bytes(vec![0; req.body.length().unwrap() as usize]),
+                    0 => {
+                        req.body = Body::bytes(vec![
+                            0;
+                            usize::try_from(req.body.length().unwrap())
+                                .unwrap()
+                        ]);
+                    }
                     1 => req.url.set_path("/other"),
                     2 => req.method = Method::POST,
                     3 => req.redirects = None,

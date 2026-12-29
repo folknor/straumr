@@ -118,7 +118,7 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
         let error = cfg.validate().unwrap_err();
         std::error::Error::source(&error)
             .and_then(|e| e.downcast_ref::<InvalidSetting>())
-            .map(|setting| setting.setting())
+            .map(straumr_http::InvalidSetting::setting)
     };
     // A pin that no URL can ask for would not be noticed.
     for (host, valid) in [

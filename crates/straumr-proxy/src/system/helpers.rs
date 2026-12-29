@@ -163,7 +163,7 @@ mod tests {
         };
         assert!(snapshot(".:relative").unavailable());
         let environment = snapshot(":/absolute:.");
-        let mut cmd = std::process::Command::new("gsettings");
+        let mut cmd = std::process::Command::new("/absolute/gsettings");
         environment.apply(&mut cmd).unwrap();
         let vars = cmd.get_envs().collect::<std::collections::BTreeMap<_, _>>();
         assert_eq!(vars.len(), 2);

@@ -44,7 +44,7 @@ pub(super) struct Bdp {
     next_at: Option<Instant>,
 }
 
-const STABLE_SAMPLES: u32 = 2;
+use crate::tuning::STABLE_SAMPLES;
 impl Bdp {
     pub(super) const fn new(window: u32) -> Self {
         Self {

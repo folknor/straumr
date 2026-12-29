@@ -74,7 +74,10 @@ impl Request {
     #[must_use]
     pub fn new(method: Method, target: &str) -> Self {
         let checked = check_target(crate::method::Kind::from(&method), target.as_bytes());
-        let form = checked.as_ref().ok().map(|t| t.form());
+        let form = checked
+            .as_ref()
+            .ok()
+            .map(super::super::parse::interpret::CheckedTarget::form);
         let error = checked.err().map(|_| UsageError::InvalidTarget);
         Self {
             method,

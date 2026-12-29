@@ -485,7 +485,7 @@ fn overflowing_list_size_exceeds_even_the_largest_budget() {
 #[test]
 fn shared_integer_boundaries() {
     assert!(TableSize::new(MAX_TABLE_SIZE as usize + 1).is_none());
-    for (width, max) in [(5, MAX_TABLE_SIZE as usize), (7, int::MAX_STRING)] {
+    for (width, max) in [(5, MAX_TABLE_SIZE as usize), (7, crate::tuning::MAX_STRING)] {
         for value in [max, max + 1] {
             let mut bytes = Vec::new();
             int::encode(value, width, 0, &mut bytes);

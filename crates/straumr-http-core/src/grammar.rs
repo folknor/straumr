@@ -574,8 +574,10 @@ pub(crate) fn is_h2c(protocol: &[u8]) -> bool {
 #[derive(Clone, Copy)]
 pub(crate) struct Protocol<'a>(&'a [u8]);
 
+#[derive(Clone, Copy)]
 pub(crate) enum Selection {
     Send,
+    #[cfg(any(feature = "client", test))]
     Receive,
 }
 
@@ -602,7 +604,7 @@ impl<'a> Protocol<'a> {
         chosen.eq_ignore_ascii_case(name)
             && match (version, offered) {
                 (None, _) => true,
-                (Some(_), None) => matches!(direction, Selection::Receive),
+                (Some(_), None) => !matches!(direction, Selection::Send),
                 (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
             }
     }

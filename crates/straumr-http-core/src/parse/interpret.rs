@@ -405,7 +405,7 @@ pub(crate) fn interpret_request(
     Ok(RequestInfo {
         method,
         start_line: whole.end,
-        head_end: head.len() as u32,
+        head_end: u32::try_from(head.len()).map_err(|_| limits.over_head())?,
         method_span: Span::new(0, sp1),
         target: target_span,
         target_form: target.form(),
@@ -501,7 +501,7 @@ pub(crate) fn interpret_response(
     Ok(ResponseInfo {
         status,
         start_line: whole.end,
-        head_end: head.len() as u32,
+        head_end: u32::try_from(head.len()).map_err(|_| limits.over_head())?,
         reason: Span::new(reason_start, line.len()),
         version,
         framing,

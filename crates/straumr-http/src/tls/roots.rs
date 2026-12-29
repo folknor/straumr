@@ -139,6 +139,7 @@ impl Configured {
                     // Worker diagnostics are gathered until permits and the shared result
                     // have settled, even if the initiating future has been dropped.
                     let work = move || {
+                        // panic: Report the failure before resuming on the worker.
                         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load));
                         let failure = match &outcome {
                             Ok(result) => result
@@ -152,6 +153,7 @@ impl Configured {
                             retry,
                             failure
                         });
+                        // panic: The offload promise carries the payload to the caller.
                         outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
                     };
                     let outcome = offload::run(place, work, settle).await.inspect_err(|e| {

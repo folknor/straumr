@@ -137,3 +137,9 @@ impl RefusalDrain {
         bytes: 1024 * 1024,
     };
 }
+
+/// Unchanged window samples before increasing the interval.
+pub(crate) const STABLE_SAMPLES: u32 = 2;
+
+/// HPACK strings use a seven-bit length prefix.
+pub(crate) const MAX_STRING: usize = 127 + ((1 << (7 * MAX_CONTINUATION)) - 1);

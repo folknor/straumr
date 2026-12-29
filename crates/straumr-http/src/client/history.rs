@@ -95,7 +95,7 @@ fn delayed_writes_and_lost_attempts_survive_a_long_chain() {
     let delayed = progress();
     let mut history = History {
         origin: Arc::new(url::Origin::new_opaque()),
-        progress: Some(delayed.clone()),
+        progress: Some(std::sync::Arc::clone(&delayed)),
         earlier: Redirects::default(),
         lost: None,
     };

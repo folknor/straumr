@@ -75,19 +75,22 @@ async fn check(driver: Driver) {
             .unwrap()
             .into_std()
             .unwrap();
-        let (_peer, _) = listener.accept().unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
         if keepalive == IDLE {
-            use std::io::Read;
-            socket
-                .set_read_timeout(Some(Duration::from_millis(50)))
-                .unwrap();
-            let start = std::time::Instant::now();
-            let err = (&socket).read(&mut [0]).unwrap_err();
-            assert!(matches!(
-                err.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-            ));
-            assert!(start.elapsed() >= Duration::from_millis(10));
+            use std::io::{Read, Write};
+            std::thread::scope(|scope| {
+                let start = std::time::Instant::now();
+                let writer = scope.spawn(move || {
+                    // real-time: a blocking socket must wait for the peer's first byte.
+                    std::thread::sleep(Duration::from_millis(50));
+                    peer.write_all(b"x").unwrap();
+                });
+                let mut byte = [0];
+                (&socket).read_exact(&mut byte).unwrap();
+                assert_eq!(byte, *b"x");
+                assert!(start.elapsed() >= Duration::from_millis(10));
+                writer.join().unwrap();
+            });
         }
         let on = socket2::SockRef::from(&socket).keepalive().unwrap();
         assert_eq!(on, set.is_some());

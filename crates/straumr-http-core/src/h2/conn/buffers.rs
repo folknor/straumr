@@ -54,8 +54,9 @@ impl OutputQueue {
     }
     pub(super) fn discard_unstarted(&mut self) {
         self.units.clear();
-        self.bytes
-            .truncate(self.head + (self.required.0 - self.consumed.0) as usize);
+        // The required prefix is part of the pending buffer.
+        let keep = usize::try_from(self.required.0 - self.consumed.0).expect("buffered prefix");
+        self.bytes.truncate(self.head + keep);
     }
     pub(super) fn shrink(&mut self, limit: usize) {
         if self.units.is_empty() && self.units.capacity() * size_of::<OutputEnd>() > limit {
