@@ -605,8 +605,15 @@ mod tests {
                 .collect();
             let name = DistinguishedName::common_name("many").to_name().unwrap();
             let signer = CertSigner::Ecdsa(&key);
-            let csr =
-                CertificationRequest::from_der(sign(&signer, &name, &exts, &mut OsRng).unwrap());
+            let csr = CertificationRequest::from_der(
+                sign(
+                    &signer,
+                    &name,
+                    &exts,
+                    &mut crate::test_util::drbg(b"csr", b"sign"),
+                )
+                .unwrap(),
+            );
             let count = csr.map(|csr| csr.extension_requests().len());
             // Nobody signs what is refused, and for the same reason.
             let created = CertificationRequest::create_with_extensions(&signer, &name, &exts);
@@ -671,7 +678,13 @@ mod tests {
         for first in [subject_alt_name(&[dns("a.example")]).unwrap(), foreign] {
             let exts = [first, second.clone()];
             // The signature is good, and no reason to go on.
-            let der = sign(&signer, &name, &exts, &mut OsRng).unwrap();
+            let der = sign(
+                &signer,
+                &name,
+                &exts,
+                &mut crate::test_util::drbg(b"csr", b"sign"),
+            )
+            .unwrap();
             assert_eq!(
                 CertificationRequest::from_der(der),
                 Err(Error::Malformed(Fault::Extensions(
@@ -798,7 +811,13 @@ mod tests {
             let exts = core::slice::from_ref(&ext);
             let created = CertificationRequest::create_with_extensions(&signer, &subject, exts);
             assert_eq!(created.is_ok(), signed, "{ext:02x?}");
-            let der = sign(&signer, &subject, exts, &mut OsRng).unwrap();
+            let der = sign(
+                &signer,
+                &subject,
+                exts,
+                &mut crate::test_util::drbg(b"csr", b"sign"),
+            )
+            .unwrap();
             let csr = CertificationRequest::from_der(der).unwrap();
             assert_eq!(csr.requested_alt_names().err(), read, "{ext:02x?}");
             assert_eq!(
@@ -819,8 +838,16 @@ mod tests {
         );
         let names = names_from_strings(&hosts, true).unwrap();
         let exts = [extension::subject_alt_name(&names).unwrap()];
-        let csr = CertificationRequest::from_der(sign(&signer, &blank, &exts, &mut OsRng).unwrap())
-            .unwrap();
+        let csr = CertificationRequest::from_der(
+            sign(
+                &signer,
+                &blank,
+                &exts,
+                &mut crate::test_util::drbg(b"csr", b"sign"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
         assert_eq!(*csr.subject(), blank);
         assert_eq!(
             issue(&signer, &csr).err(),

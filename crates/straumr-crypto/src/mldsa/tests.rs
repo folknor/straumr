@@ -1,7 +1,7 @@
 use super::*;
 use crate::der::{encode_integer, encode_octet_string, encode_sequence, encode_tlv};
 use crate::hash::sha256;
-use crate::rng::OsRng;
+use crate::test_util::drbg;
 use std::fs;
 use straumr_test_support::Scratch;
 use straumr_test_support::from_hex;
@@ -22,9 +22,11 @@ fn sizes_and_round_trips() {
             ),
             sizes
         );
-        let sk = PrivateKey::try_generate(set, &mut OsRng).unwrap();
+        let sk = PrivateKey::try_generate(set, &mut drbg(b"mldsa", b"generate")).unwrap();
         let pk = sk.public_key();
-        let sig = sk.try_sign(&mut OsRng, b"Message").unwrap();
+        let sig = sk
+            .try_sign(&mut drbg(b"mldsa", b"sign"), b"Message")
+            .unwrap();
         assert_eq!(pk.verify(b"Message", &sig), Ok(()));
         assert_eq!(pk.verify(b"message", &sig), Err(Error::Verification));
         assert_eq!(
@@ -319,7 +321,10 @@ fn openssl() {
         let generated = run(8192, &["genpkey", "-algorithm", name, "-outform", "DER"]);
         let imported = PrivateKey::from_pkcs8_der(&generated).unwrap();
         assert_eq!(imported.parameter_set(), set);
-        for key in [PrivateKey::try_generate(set, &mut OsRng).unwrap(), imported] {
+        for key in [
+            PrivateKey::try_generate(set, &mut drbg(b"mldsa", b"generate")).unwrap(),
+            imported,
+        ] {
             let pk = key.public_key();
             write("sk", &key.to_pkcs8_der());
             write("pk", &pk.to_spki_der());
@@ -337,7 +342,7 @@ fn openssl() {
             ];
             let theirs = run(set.signature_len(), &args);
             pk.verify(msg, &theirs).unwrap();
-            let ours = key.try_sign(&mut OsRng, msg).unwrap();
+            let ours = key.try_sign(&mut drbg(b"mldsa", b"sign"), msg).unwrap();
             write("sig", &ours);
             run(
                 128,
@@ -371,7 +376,7 @@ fn small_stack() {
         .stack_size(256 * 1024)
         .spawn(|| {
             let key = PrivateKey::from_seed(SETS[2], &[0; 32]);
-            let sig = key.try_sign(&mut OsRng, b"").unwrap();
+            let sig = key.try_sign(&mut drbg(b"mldsa", b"sign"), b"").unwrap();
             key.public_key().verify(b"", &sig).unwrap();
         })
         .unwrap()
@@ -385,7 +390,7 @@ fn decoder_mutations() {
     for &set in SETS {
         let sk = PrivateKey::from_seed(set, &[0; 32]);
         let pk = sk.public_key();
-        let sig = sk.try_sign(&mut OsRng, b"").unwrap();
+        let sig = sk.try_sign(&mut drbg(b"mldsa", b"sign"), b"").unwrap();
         let der = both(&sk, sk.expanded_bytes());
         let spki = pk.to_spki_der();
         for end in 0..der.len() {

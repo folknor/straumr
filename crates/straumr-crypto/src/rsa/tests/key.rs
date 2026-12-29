@@ -207,9 +207,9 @@ fn raw_private_roundtrips_against_raw_public() {
     }
     m[0] = 0x01; // below n
     let c = raw_public(pk, &m).unwrap();
-    assert_eq!(raw_private(&key, &c).unwrap(), m);
+    assert_eq!(raw_private(&[0x5a; 16], &key, &c).unwrap(), m);
     // Raw "private encryption" (the signing primitive) the other way.
-    let s = raw_private(&key, &m).unwrap();
+    let s = raw_private(&[0x5a; 16], &key, &m).unwrap();
     assert_eq!(s.len(), k);
     assert_eq!(raw_public(pk, &s).unwrap(), m);
     // Matches the plain full-width exponentiation.
@@ -220,31 +220,37 @@ fn raw_private_roundtrips_against_raw_public() {
         .to_be_bytes(k);
     assert_eq!(s, expect);
     // Repeated calls (fresh blinders) agree.
-    assert_eq!(raw_private(&key, &m).unwrap(), s);
+    assert_eq!(raw_private(&[0x5a; 16], &key, &m).unwrap(), s);
 
     // Short input is a left-padded integer; zero maps to zero.
-    let short = raw_private(&key, &[0x02]).unwrap();
+    let short = raw_private(&[0x5a; 16], &key, &[0x02]).unwrap();
     let mut padded = vec![0u8; k];
     padded[k - 1] = 0x02;
-    assert_eq!(short, raw_private(&key, &padded).unwrap());
-    assert_eq!(raw_private(&key, &[]).unwrap(), vec![0u8; k]);
+    assert_eq!(short, raw_private(&[0x5a; 16], &key, &padded).unwrap());
+    assert_eq!(raw_private(&[0x5a; 16], &key, &[]).unwrap(), vec![0u8; k]);
     assert_eq!(raw_public(pk, &[0, 0]).unwrap(), vec![0u8; k]);
 
     // Out of range: n itself, n − 1 is the largest accepted value.
     let n_be = key.public.n.to_be_bytes(k);
-    assert_eq!(raw_private(&key, &n_be), Err(Error::MessageTooLong));
+    assert_eq!(
+        raw_private(&[0x5a; 16], &key, &n_be),
+        Err(Error::MessageTooLong)
+    );
     assert_eq!(raw_public(pk, &n_be), Err(Error::MessageTooLong));
     assert_eq!(
-        raw_private(&key, &vec![0xff; k]),
+        raw_private(&[0x5a; 16], &key, &vec![0xff; k]),
         Err(Error::MessageTooLong)
     );
     let n_minus_1 = key.public.n.sub(&BoxedUint::from_u64(1)).to_be_bytes(k);
-    let r = raw_private(&key, &n_minus_1).unwrap();
+    let r = raw_private(&[0x5a; 16], &key, &n_minus_1).unwrap();
     assert_eq!(raw_public(pk, &r).unwrap(), n_minus_1);
     // Wider than the modulus, even with a leading zero.
     let mut wide = vec![0u8; k + 1];
     wide[k] = 1;
-    assert_eq!(raw_private(&key, &wide), Err(Error::InvalidLength));
+    assert_eq!(
+        raw_private(&[0x5a; 16], &key, &wide),
+        Err(Error::InvalidLength)
+    );
     assert_eq!(raw_public(pk, &wide), Err(Error::InvalidLength));
 }
 
@@ -253,7 +259,10 @@ fn raw_private_roundtrips_against_raw_public() {
 #[test]
 fn raw_private_releases_nothing_on_a_fault() {
     let broken = wrong_on_both_paths();
-    assert_eq!(raw_private(&broken, &[0x42; 64]), Err(Error::SelfCheck));
+    assert_eq!(
+        raw_private(&[0x5a; 16], &broken, &[0x42; 64]),
+        Err(Error::SelfCheck)
+    );
 }
 
 /// The types say that a key can be shared, outlives a panic and wipes itself. Nothing here
@@ -285,9 +294,9 @@ fn raw_round_trips_across_sizes() {
                 *b = (i as u8).wrapping_mul(31).wrapping_add(j);
             }
             let c = raw_public(pk, &msg).unwrap();
-            let back = without_a_fault(|| raw_private(&key, &c)).unwrap();
+            let back = without_a_fault(|| raw_private(&[0x5a; 16], &key, &c)).unwrap();
             assert_eq!(back, msg, "bits={bits} j={j}");
-            let s = without_a_fault(|| raw_private(&key, &msg)).unwrap();
+            let s = without_a_fault(|| raw_private(&[0x5a; 16], &key, &msg)).unwrap();
             assert_eq!(raw_public(pk, &s).unwrap(), msg, "bits={bits} j={j}");
         }
     }
@@ -369,7 +378,7 @@ fn pss_refuses_a_value_above_the_encoded_message() {
         let mut em = raw_public(pk, &sig).unwrap();
         assert_eq!((em.len(), em[0]), (129, 0));
         em[0] = 1;
-        let sig = raw_private(&key, &em).ok()?;
+        let sig = raw_private(&[0x5a; 16], &key, &em).ok()?;
         Some(spec.verify(pk, b"m", &sig))
     });
     assert_eq!(verdict, Some(Err(Error::Verification)));

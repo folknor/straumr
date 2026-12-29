@@ -44,20 +44,6 @@ place is said in the hygiene accounts.
 * Keep literal known-answer fixtures independent of generated identity rows. Generate coverage obligations for every row, including round trips through OID lookup, and require an independent expected primitive or fixture for each. A self-round-trip alone can preserve a swapped association.
 * For batching, test counts on both sides of four and eight, mixed remainders and repeated squeezes against scalar streams. For KDF boundaries, keep output untouched on rejection and preserve TLS exporter's length-before-label outcome. These are observable properties that should survive the proposed ownership changes.
 
-## TST-025 - Tests draw from the system's randomness and cannot be repeated
-
-*Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Ambient entropy in repeatable tests.** `mldsa/tests.rs` uses `OsRng` for round trips, the small-stack test and the ignored mutation sweep, even when the seed is fixed. `rsa/tests/fixtures.rs::raw_private` internally requests system salt. Its callers cannot select the source. Use the existing test DRBG or scripted draws at the test boundary, and accept an RNG or salt in the fixture. Keep explicitly named OS integration tests, including a real signing convenience-path check. A test-only owner rule can restrict direct OS draws to such cases. Production `rsa/key.rs::sign_pkcs1v15` already delegates to an injectable form.
-
-*Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*
-
-`jose.rs` uses `sign` and direct `OsRng` draws in tests of key suitability and signature profiles. An unavailable system source can decide those tests before the intended assertion. Use the existing deterministic test generator through `sign_with_rng` and the lower-level signing calls. Keep an explicit OS integration test such as `rng/mod.rs::os_rng_fills_and_varies` and a failing-source forwarding test. Restrict OS draws in tests to named integration cases. Production `sign` delegates to the injectable method, and production OS access already has one owner. The RNG contract assigns event reporting to higher layers.
-
-*Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Reproducibility.** `../../tests/pki.rs::key` generates fresh P-256 fixtures. `pki_alternate_paths_and_mutations` draws another 1024 bytes from OsRng and reports only the byte index on a failed assertion. Neither the certificate nor the selected bit is reproducible from that report. Use deterministic fixture generation and the shared fixed stream for choices, reporting case and bit. Reserve real entropy for explicit system-source coverage. The direct OsRng arguments in CSR tests with ECDSA currently draw nothing, whereas RSA signing in `crl/tests.rs` really does ask for blinding randomness. Pass test sources explicitly. A test-only lint can catch direct OsRng use, while a failing/counting source is needed to catch indirect calls.
-
 ## TST-032 - Tests of public keys do not follow the contracts
 
 *Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*

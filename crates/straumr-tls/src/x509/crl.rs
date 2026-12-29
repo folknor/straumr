@@ -299,8 +299,18 @@ impl CrlBuilder {
     /// Signs the accumulated CRL with `signer`, producing a
     /// [`CertificateRevocationList`].
     pub fn sign(self, signer: &CertSigner<'_>) -> Result<CertificateRevocationList, CrlError> {
+        // system source: `sign_with_rng` takes another
+        self.sign_with_rng(signer, &mut straumr_crypto::rng::OsRng)
+    }
+
+    /// Signs the list with a caller-supplied source for signing and blinding.
+    pub fn sign_with_rng(
+        self,
+        signer: &CertSigner<'_>,
+        rng: &mut (impl straumr_crypto::rng::RngCore + straumr_crypto::rng::CryptoRng),
+    ) -> Result<CertificateRevocationList, CrlError> {
         let prepared = self.prepare(signer.algorithm())?;
-        let sig = signer.sign(prepared.tbs())?;
+        let sig = signer.sign_with_rng(prepared.tbs(), rng)?;
         prepared.finish(&sig)
     }
 

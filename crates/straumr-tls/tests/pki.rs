@@ -11,7 +11,7 @@ use straumr_crypto::{
     hash::HashId,
     jose::{Ps256Signer, Ps256Verifier},
     keys::AnyPublicKey,
-    rng::{OsRng, RngCore},
+    rng::HmacDrbg,
 };
 #[cfg(feature = "webpki-roots")]
 use straumr_tls::tls::{ClientConfig, ClientPolicy, Trust};
@@ -31,8 +31,11 @@ use dates::validity;
 fn now() -> Time {
     Time::from_unix(straumr_test_support::UnixValidity::CHECK_AT)
 }
-fn key() -> EcdsaPrivateKey {
-    EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap()
+fn rng(label: &[u8]) -> HmacDrbg<straumr_crypto::hash::Sha256> {
+    HmacDrbg::new(label, b"pki", &[]).unwrap()
+}
+fn key(label: &[u8]) -> EcdsaPrivateKey {
+    EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng(label)).unwrap()
 }
 
 #[test]
@@ -100,7 +103,10 @@ fn pki_ps256_and_thumbprints() {
         Ps256Signer::from_pem(&rsa.to_pkcs8_pem()),
         Ps256Signer::from_pkcs8_der(&rsa.to_pkcs8_der()),
     ] {
-        let sig = signer.unwrap().sign(b"header.assertion").unwrap();
+        let sig = signer
+            .unwrap()
+            .sign_with_rng(b"header.assertion", &mut rng(b"assertion"))
+            .unwrap();
         PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
             .verify(rsa.public_key(), b"header.assertion", &sig)
             .unwrap();
@@ -127,7 +133,9 @@ fn pki_ps256_and_thumbprints() {
             HashId::Sha256,
         )),
     );
-    let signature = signer.sign(b"header.assertion").unwrap();
+    let signature = signer
+        .sign_with_rng(b"header.assertion", &mut rng(b"assertion"))
+        .unwrap();
     for cert in [own, own_pss] {
         assert!(cert.subject_public_key_matches(&public).unwrap());
         let verifier = Ps256Verifier::new(cert.subject_public_key().unwrap()).unwrap();
@@ -151,7 +159,7 @@ fn pki_openssl_accepts_generated_rsa_keys() {
     use straumr_crypto::rsa::RsaPrivateKey;
     let scratch = straumr_test_support::Scratch::new("rsa-keygen");
     for bits in [2048, 2049, 3072] {
-        let key = RsaPrivateKey::try_generate(bits, &mut OsRng).unwrap();
+        let key = RsaPrivateKey::try_generate(bits, &mut rng(&bits.to_le_bytes())).unwrap();
         assert_eq!(key.modulus().bit_len(), bits);
         let Some(openssl) = &openssl else {
             continue;
@@ -180,8 +188,8 @@ struct Graph {
 }
 impl Graph {
     fn new() -> Self {
-        let ca = key();
-        let issuer = key();
+        let ca = key(b"ca");
+        let issuer = key(b"issuer");
         let root = Certificate::self_signed_with_extensions(
             &CertSigner::Ecdsa(&ca),
             &Name::common_name("Root"),
@@ -198,7 +206,7 @@ impl Graph {
             &CertSigner::Ecdsa(&issuer),
             &Name::common_name("Issuer"),
             &Name::common_name("unused"),
-            &CertSigner::Ecdsa(&key()).public_key(),
+            &CertSigner::Ecdsa(&key(b"leaf")).public_key(),
             &validity(),
             3,
             &[
@@ -476,14 +484,15 @@ fn pki_alternate_paths_and_mutations() {
     // One random bit in a signed certificate. Any accepted mutation would
     // need the original signature to authenticate the changed encoding.
     let mut random = [0u8; 1024];
-    OsRng.try_fill_bytes(&mut random).unwrap();
-    for bytes in random.as_chunks::<4>().0 {
+    straumr_test_support::random::fill(0x504b_4921, &mut random);
+    for (case, bytes) in random.as_chunks::<4>().0.iter().enumerate() {
         let n = u32::from_le_bytes(*bytes) as usize;
         let index = n % leaf.len();
-        chain[0][index] ^= 1 << ((n >> 20) % 8);
+        let bit = (n >> 20) % 8;
+        chain[0][index] ^= 1 << bit;
         assert!(
             policy.verify_server_chain(&chain, host, &now()).is_err(),
-            "byte {index}"
+            "case {case}, byte {index}, bit {bit}"
         );
         chain[0][index] = leaf[index];
         assert!(Certificate::parse_der(&leaf[..index]).is_err());

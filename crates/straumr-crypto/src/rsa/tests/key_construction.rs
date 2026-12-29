@@ -141,7 +141,7 @@ fn generate_accepts_odd_and_small_sizes() {
         let m = [0x5au8; 20];
         let c = raw_public(pk, &m).unwrap();
         assert_eq!(c.len(), bits.div_ceil(8));
-        let back = raw_private(&key, &c).unwrap();
+        let back = raw_private(&[0x5a; 16], &key, &c).unwrap();
         assert_eq!(&back[back.len() - m.len()..], &m);
         assert!(back[..back.len() - m.len()].iter().all(|&b| b == 0));
         // SHA-256 DigestInfo is 51 octets, so PKCS#1 v1.5 needs k ≥ 62.
@@ -151,7 +151,7 @@ fn generate_accepts_odd_and_small_sizes() {
         }
 
         let rebuilt = from_parts(crt_parts(&key)).expect("own parts must rebuild");
-        assert_eq!(raw_private(&rebuilt, &c).unwrap(), back);
+        assert_eq!(raw_private(&[0x5a; 16], &rebuilt, &c).unwrap(), back);
     }
 }
 
@@ -328,8 +328,8 @@ fn from_crt_components_rejects_inconsistent_parts() {
     swapped[7] = inv_mod_boxed(p, q).unwrap();
     let k2 = from_parts(swapped).expect("p/q swapped consistently");
     assert_eq!(
-        raw_private(&k2, &[7; 32]).unwrap(),
-        raw_private(&key, &[7; 32]).unwrap()
+        raw_private(&[0x5a; 16], &k2, &[7; 32]).unwrap(),
+        raw_private(&[0x5a; 16], &key, &[7; 32]).unwrap()
     );
     // The good parts themselves pass (so each case above failed for its
     // own reason).
@@ -394,5 +394,5 @@ fn keygen_roundtrip_rsa2048() {
     let m = BoxedUint::from_u64(0x0123_4567_89ab_cdef).to_be_bytes(256);
     let c = raw_public(key.public_key(), &m).unwrap();
     assert_ne!(c, m);
-    assert_eq!(raw_private(&key, &c).unwrap(), m);
+    assert_eq!(raw_private(&[0x5a; 16], &key, &c).unwrap(), m);
 }

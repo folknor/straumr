@@ -62,7 +62,7 @@ mod tests {
         let sign_em = |em: &[u8]| -> Vec<u8> {
             assert_eq!(em.len(), k);
             assert_eq!(em[0], 0x00, "EM must be < n");
-            crate::rsa::fixtures::raw_private(&key, em).unwrap()
+            crate::rsa::fixtures::raw_private(&[0x5a; 16], &key, em).unwrap()
         };
 
         // Canonical: 00 01 FF...FF 00 T - must verify (proves the harness).

@@ -169,11 +169,14 @@ pub(super) fn three_prime_key(seed: &[u8]) -> RsaPrivateKey {
 ///   "ciphertext / message representative out of range").
 /// * [`Error::SelfCheck`] - the full-width result failed verification (a persistent fault, or a key whose
 ///   `e`, `d` and primes are not consistent); nothing is released.
-/// * [`Error::Entropy`] - there is no salt or no blinder.
-pub(super) fn raw_private(key: &RsaPrivateKey, input: &[u8]) -> Result<Vec<u8>, Error> {
+/// * [`Error::Entropy`] - there is no blinder.
+pub(super) fn raw_private(
+    salt: &[u8; 16],
+    key: &RsaPrivateKey,
+    input: &[u8],
+) -> Result<Vec<u8>, Error> {
     let c = raw_input(key.public.k, &key.public.n, input)?;
-    let salt = crate::rsa::private_op::salt_from(&mut crate::rng::OsRng).map_err(Error::Entropy)?;
-    let m = raw_private_checked(key, &c, &salt)?;
+    let m = raw_private_checked(key, &c, salt)?;
     Ok(m.to_be_bytes(key.public.k))
 }
 

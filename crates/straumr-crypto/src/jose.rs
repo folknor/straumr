@@ -125,6 +125,30 @@ mod tests {
         p384_key, rsa_key_with_a_composite_factor, rsa_test_key_a, rsa_test_key_b,
     };
 
+    fn rng() -> impl RngCore + CryptoRng {
+        crate::test_util::drbg(b"jose", b"ps256")
+    }
+
+    #[test]
+    fn ps256_signs_with_system_entropy_and_forwards_source_failure() {
+        use crate::rng::RngError;
+        struct Dry;
+        impl CryptoRng for Dry {}
+        impl RngCore for Dry {
+            fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), RngError> {
+                Err(RngError::Unavailable)
+            }
+        }
+        let key = rsa_test_key_a();
+        let verifier = Ps256Verifier::new(AnyPublicKey::Rsa(key.public_key().clone())).unwrap();
+        let signer = Ps256Signer::new(key).unwrap();
+        assert_eq!(
+            signer.sign_with_rng(b"m", &mut Dry),
+            Err(Error::Entropy(RngError::Unavailable))
+        );
+        verifier.verify(b"m", &signer.sign(b"m").unwrap()).unwrap();
+    }
+
     fn small() -> RsaPrivateKey {
         let pem = include_str!("../testdata/rsa512_selfsigned_key.pem");
         RsaPrivateKey::from_pkcs8_pem_with_policy(pem, &RsaPolicy::LEGACY).unwrap()
@@ -143,7 +167,10 @@ mod tests {
         assert_eq!(Ps256Signer::new(open).err(), Some(Error::Exponent));
         // That a factor is not prime is found out by signing.
         let composite = Ps256Signer::new(rsa_key_with_a_composite_factor()).unwrap();
-        assert_eq!(composite.sign(b"m"), Err(Error::SelfCheck));
+        assert_eq!(
+            composite.sign_with_rng(b"m", &mut rng()),
+            Err(Error::SelfCheck)
+        );
         assert_eq!(
             Ps256Signer::new(good.clone())
                 .unwrap()
@@ -222,19 +249,23 @@ mod tests {
     fn only_ps256_verifies() {
         let key = rsa_test_key_a();
         let verifier = Ps256Verifier::new(AnyPublicKey::Rsa(key.public_key().clone())).unwrap();
-        let good = Ps256Signer::new(key.clone()).unwrap().sign(b"m").unwrap();
+        let good = Ps256Signer::new(key.clone())
+            .unwrap()
+            .sign_with_rng(b"m", &mut rng())
+            .unwrap();
         assert_eq!(verifier.verify(b"m", &good), Ok(()));
         assert_eq!(verifier.verify(b"n", &good), Err(Error::Verification));
         assert_eq!(verifier.verify(b"m", &good[1..]), Err(Error::InvalidLength));
         let short = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(20));
         let mask = PssSpec::<Mgf1Scheme<Sha256, Sha384>>::new(PssSalt::Digest);
         for other in [
-            short.sign(&key, b"m", &mut OsRng).unwrap(),
-            mask.sign(&key, b"m", &mut OsRng).unwrap(),
-            key.sign_pkcs1v15::<Sha256>(b"m").unwrap(),
+            short.sign(&key, b"m", &mut rng()).unwrap(),
+            mask.sign(&key, b"m", &mut rng()).unwrap(),
+            key.sign_pkcs1v15_with_rng::<Sha256, _>(b"m", &mut rng())
+                .unwrap(),
             Ps256Signer::new(rsa_test_key_b())
                 .unwrap()
-                .sign(b"m")
+                .sign_with_rng(b"m", &mut rng())
                 .unwrap(),
         ] {
             assert_eq!(verifier.verify(b"m", &other), Err(Error::Verification));
