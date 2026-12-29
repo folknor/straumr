@@ -7,8 +7,9 @@
 
 use proptest::prelude::*;
 use straumr_http_core::{
-    ClientConn, ClientEvent, FieldSpan, Limits, Method, ParseError, Parsed, PeerError, Request,
-    RequestHead, ResponseHead, ServerConn, ServerEvent, parse_request_head, parse_response_head,
+    BodyFraming, ClientConn, ClientEvent, FieldSpan, Limits, Method, ParseError, Parsed, PeerError,
+    Persistence, Request, ResponseHead, ServerConn, ServerEvent, Span, Status, Version,
+    parse_request_head, parse_response_head,
 };
 
 /// Pieces that make near-HTTP requests: valid parts, and the bytes and
@@ -125,48 +126,46 @@ fn small_limits() -> impl Strategy<Value = Limits> {
     ]
 }
 
-/// Everything a request view says, for comparison.
-fn request_facts(r: &RequestHead<'_>) -> String {
-    let raw = r.raw();
-    format!(
-        "{} {} {:?} {:?} {:?} {:?} {:?} {:?} {} {} {} {:?} {:?} {:?} {:?}",
-        r.method_str(),
-        r.target(),
-        r.target_form(),
-        r.version(),
-        r.framing(),
-        r.content_length(),
-        r.host(),
-        r.persistence(),
-        r.is_upgrade(),
-        r.expects_continue(),
-        r.has_unknown_expectation(),
-        r.headers().collect::<Vec<_>>(),
-        raw.bytes(),
-        raw.fields(),
-        (raw.start_line(), raw.method(), raw.target(), raw.version()),
-    )
+#[path = "support/request_facts.rs"]
+mod facts;
+use facts::{RequestFacts, request_facts};
+
+#[derive(Debug, PartialEq, Eq)]
+struct ResponseFacts {
+    status: Status,
+    reason: String,
+    version: Version,
+    framing: BodyFraming,
+    length: Option<u64>,
+    persistence: Persistence,
+    headers: Vec<(String, Vec<u8>)>,
+    bytes: Vec<u8>,
+    fields: Vec<FieldSpan>,
+    start: Span,
+    version_span: Span,
+    status_span: Span,
 }
 
-fn response_facts(r: &ResponseHead<'_>) -> String {
+fn response_facts(r: &ResponseHead<'_>) -> ResponseFacts {
     let raw = r.raw();
-    format!(
-        "{} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
-        r.status(),
-        r.reason(),
-        r.version(),
-        r.framing(),
-        r.content_length(),
-        r.persistence(),
-        r.headers().collect::<Vec<_>>(),
-        raw.bytes(),
-        raw.fields(),
-        (raw.start_line(), raw.version(), raw.status()),
-    )
+    ResponseFacts {
+        status: r.status(),
+        reason: r.reason().into(),
+        version: r.version(),
+        framing: r.framing(),
+        length: r.content_length(),
+        persistence: r.persistence(),
+        headers: r.headers().map(|(n, v)| (n.into(), v.to_vec())).collect(),
+        bytes: raw.bytes().to_vec(),
+        fields: raw.fields().to_vec(),
+        start: raw.start_line(),
+        version_span: raw.version(),
+        status_span: raw.status(),
+    }
 }
 
 /// What the server connection makes of `input`, fed whole.
-fn server_outcome(input: &[u8], limits: Limits) -> Result<Option<String>, PeerError> {
+fn server_outcome(input: &[u8], limits: Limits) -> Result<Option<RequestFacts>, PeerError> {
     let mut conn = ServerConn::with_limits(limits);
     let taken = conn.feed(input);
     assert_eq!(taken, input.len(), "test inputs fit the buffer");
@@ -185,7 +184,7 @@ fn fault(error: ParseError) -> PeerError {
     }
 }
 
-fn stateless_request(input: &[u8], limits: Limits) -> Result<Option<String>, PeerError> {
+fn stateless_request(input: &[u8], limits: Limits) -> Result<Option<RequestFacts>, PeerError> {
     let mut fields = [FieldSpan::default(); 64];
     match parse_request_head(input, &limits, &mut fields).map_err(fault)? {
         Parsed::Complete { head, len } => {

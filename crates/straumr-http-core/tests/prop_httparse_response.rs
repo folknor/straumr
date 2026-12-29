@@ -139,12 +139,9 @@ fn theirs(input: &[u8]) -> Theirs {
     }
 }
 
-fn trim_trailing_ows(mut v: &[u8]) -> &[u8] {
-    while let [rest @ .., b' ' | b'\t'] = v {
-        v = rest;
-    }
-    v
-}
+#[path = "support/differential.rs"]
+mod differential;
+use differential::{mutate, op, single_mutations, trim_trailing_ows};
 
 /// Whether the status line says `HTTP/1.2` to `HTTP/1.9`.
 fn has_later_minor_version(input: &[u8]) -> bool {
@@ -257,63 +254,6 @@ const SEEDS: &[&[u8]] = &[
 
 const INTERESTING: &[u8] = b"\r\n \t:;,=\"\\\x00\x01\x0b\x7f\x80\xffaZ0159+%/?*-#@[]";
 
-#[derive(Clone, Debug)]
-enum Op {
-    Insert(usize, u8),
-    Replace(usize, u8),
-    Remove(usize),
-}
-
-fn op() -> impl Strategy<Value = Op> {
-    let byte = prop_oneof![
-        3 => proptest::sample::select(INTERESTING),
-        1 => any::<u8>(),
-    ];
-    prop_oneof![
-        (any::<usize>(), byte.clone()).prop_map(|(p, b)| Op::Insert(p, b)),
-        (any::<usize>(), byte).prop_map(|(p, b)| Op::Replace(p, b)),
-        any::<usize>().prop_map(Op::Remove),
-    ]
-}
-
-fn mutate(seed: &[u8], ops: &[Op]) -> Vec<u8> {
-    let mut v = seed.to_vec();
-    for op in ops {
-        match *op {
-            Op::Insert(p, b) => v.insert(p % (v.len() + 1), b),
-            Op::Replace(p, b) if !v.is_empty() => {
-                let i = p % v.len();
-                v[i] = b;
-            }
-            Op::Remove(p) if !v.is_empty() => {
-                let _ = v.remove(p % v.len());
-            }
-            _ => {}
-        }
-    }
-    v
-}
-
-/// Every single-byte mutation of every seed: each interesting byte inserted
-/// and substituted at each position, and each byte removed.
-fn single_mutations() -> Vec<Vec<u8>> {
-    let mut all = Vec::new();
-    for seed in SEEDS {
-        for pos in 0..=seed.len() {
-            for &b in INTERESTING {
-                all.push(mutate(seed, &[Op::Insert(pos, b)]));
-                if pos < seed.len() {
-                    all.push(mutate(seed, &[Op::Replace(pos, b)]));
-                }
-            }
-            if pos < seed.len() {
-                all.push(mutate(seed, &[Op::Remove(pos)]));
-            }
-        }
-    }
-    all
-}
-
 #[test]
 fn test_seeds_are_accepted_identically_by_both() {
     for seed in SEEDS {
@@ -349,7 +289,7 @@ fn test_client_conn_and_stateless_parser_agree_on_every_mutation() {
     // protocol (RFC 9110 section 7.8), which the stateless parser leaves to
     // its caller.
     let mut failures = Vec::new();
-    for input in single_mutations() {
+    for input in single_mutations(SEEDS, INTERESTING) {
         let same = match (ours(&input), client(&input)) {
             (Ours::Head(a), Ours::Head(b)) => a == b,
             (Ours::Head(a), Ours::Refused(PeerError::UnexpectedUpgrade)) => a.status == 101,
@@ -373,7 +313,7 @@ fn test_client_conn_and_stateless_parser_agree_on_every_mutation() {
 fn test_every_single_byte_mutation_agrees_or_is_a_documented_refusal() {
     let mut failures = Vec::new();
     let mut tally: BTreeMap<String, usize> = BTreeMap::new();
-    for input in single_mutations() {
+    for input in single_mutations(SEEDS, INTERESTING) {
         match compare(&input) {
             Ok(outcome) => {
                 let key = match outcome {
@@ -408,7 +348,7 @@ fn test_stricter_refusals_are_counted_by_variant() {
     // published "where this crate is stricter than httparse" numbers for
     // responses.
     let mut tally: BTreeMap<String, usize> = BTreeMap::new();
-    for input in single_mutations() {
+    for input in single_mutations(SEEDS, INTERESTING) {
         if let Ok(Outcome::Stricter(e)) = compare(&input) {
             *tally.entry(format!("{e:?}")).or_default() += 1;
         }
@@ -628,12 +568,12 @@ fn near_http() -> impl Strategy<Value = Vec<u8>> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(8192))]
+    #![proptest_config(ProptestConfig::with_cases(differential::CASES))]
 
     #[test]
     fn prop_mutated_responses_agree_with_httparse(
         seed in proptest::sample::select(SEEDS),
-        ops in proptest::collection::vec(op(), 1..5),
+        ops in proptest::collection::vec(op(INTERESTING), 1..5),
     ) {
         let input = mutate(seed, &ops);
         let outcome = compare(&input);

@@ -414,24 +414,32 @@ fn scan(msg: &[u8], kind: HeadKind) -> Result<(HeadScanner, usize), PeerError> {
 
 #[test]
 fn test_scanner_resumes_without_rescanning() {
-    let mut msg = b"GET / HTTP/1.1\r\nHost: ".to_vec();
-    msg.extend_from_slice(&[b'a'; 4096]);
-    msg.extend_from_slice(b"\r\n\r\n");
-    let mut s = HeadScanner::new();
-    SEARCH_BYTES.with(|count| count.set(0));
-    for end in 1..msg.len() {
-        assert!(matches!(
-            s.advance(&msg[..end], &Limits::new(), HeadKind::Head, true),
-            Ok(Scan::Partial)
-        ));
-        // Only the newly arrived byte can enter the LF search.
-        SEARCH_BYTES.with(|count| assert_eq!(count.get(), end));
+    for size in [1, 31, 512, 4096] {
+        let mut msg = b"GET / HTTP/1.1\r\nHost: ".to_vec();
+        msg.resize(msg.len() + size, b'a');
+        msg.extend_from_slice(b"\r\n\r\n");
+        for step in [1, 2, 17, 256] {
+            let mut s = HeadScanner::new();
+            SEARCH_BYTES.set(0);
+            for end in (1..msg.len()).step_by(step) {
+                assert!(matches!(
+                    s.advance(&msg[..end], &Limits::new(), HeadKind::Head, true),
+                    Ok(Scan::Partial)
+                ));
+                // At most one last search per line can see the rest of a chunk.
+                assert!(SEARCH_BYTES.get() <= end + 2 * (step - 1));
+                if step == 1 {
+                    assert_eq!(SEARCH_BYTES.get(), end);
+                }
+            }
+            assert!(matches!(
+                s.advance(&msg, &Limits::new(), HeadKind::Head, true),
+                Ok(Scan::Done(n)) if n == msg.len()
+            ));
+            assert_eq!(s.fields.len(), 1);
+            assert!(SEARCH_BYTES.get() <= msg.len() + 2 * (step - 1));
+        }
     }
-    assert!(matches!(
-        s.advance(&msg, &Limits::new(), HeadKind::Head, true),
-        Ok(Scan::Done(n)) if n == msg.len()
-    ));
-    assert_eq!(s.fields.len(), 1);
 }
 
 #[test]

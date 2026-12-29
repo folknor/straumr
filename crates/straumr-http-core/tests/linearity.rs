@@ -1,3 +1,6 @@
+//! This checks equivalence at the connection boundary. The scanner's
+//! test_scanner_resumes_without_rescanning counts the actual LF searches.
+
 use straumr_http_core::{Limits, ServerConn, ServerEvent};
 
 fn head(size: usize) -> Vec<u8> {

@@ -18,10 +18,44 @@ fn ready(request: &[u8]) -> ServerConn {
     }
 }
 
-/// What the next poll says after the response (the follow-up state).
-fn after(conn: &mut ServerConn) -> String {
-    let persistence = conn.persistence();
-    format!("{:?} {persistence:?}", conn.poll())
+#[path = "support/request_facts.rs"]
+mod facts;
+use facts::{RequestFacts, request_facts};
+
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    Request(Box<RequestFacts>),
+    Body(Vec<u8>),
+    Trailers(Vec<(String, Vec<u8>)>),
+    RequestEnd,
+    NeedInput,
+    AwaitingResponse,
+    Upgraded,
+    Closed,
+}
+
+fn after(
+    conn: &mut ServerConn,
+) -> (
+    straumr_http_core::Persistence,
+    Result<Next, straumr_http_core::PeerError>,
+) {
+    (
+        conn.persistence(),
+        conn.poll().map(|event| match event {
+            ServerEvent::Request(head) => Next::Request(Box::new(request_facts(&head))),
+            ServerEvent::Body(data) => Next::Body(data.to_vec()),
+            ServerEvent::Trailers(fields) => {
+                Next::Trailers(fields.map(|(n, v)| (n.into(), v.to_vec())).collect())
+            }
+            ServerEvent::RequestEnd => Next::RequestEnd,
+            ServerEvent::NeedInput => Next::NeedInput,
+            ServerEvent::AwaitingResponse => Next::AwaitingResponse,
+            ServerEvent::Upgraded => Next::Upgraded,
+            ServerEvent::Closed => Next::Closed,
+            _ => panic!("unhandled server event"),
+        }),
+    )
 }
 
 fn response(status: u16, body: &[u8], kind: u8) -> Response {

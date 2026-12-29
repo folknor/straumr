@@ -235,18 +235,6 @@ The first additional cases I would require are a deferred last read with no empt
 
 # HTTP
 
-## TST-069 - The linearity test would pass with repeated rescanning
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-The linearity test compares header results and checks there are over 200. Its assertions would also pass for repeated full rescanning. Keep it as a split-equivalence test and measure work with a test-only examined-byte counter if it is to guarantee linearity. A deterministic bound across sizes and splits is enforceable without wall time.
-
-## TST-070 - Tests of heads compare printed text
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`tests/head_only.rs::after` compares formatted poll results and persistence. Redacted events can display alike when their data differ. `tests/prop_stateless.rs::request_facts` and response_facts build positional strings from many accessors, including raw bytes. The latter comparisons depend on formatting choices even where the values are available. Use owned comparable observations with named fields and explicit event variants. Keep formatting assertions in redaction and error-text tests. Exhaustive conversion forces a decision on new event variants.
-
 ## TST-071 - The reference parser is independent, and its numbers are compared in one direction
 
 *Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
@@ -254,14 +242,6 @@ The linearity test compares header results and checks there are over 200. Its as
 `crates/straumr-test-http1/src/reference.rs` deliberately duplicates the body default, field count, digit count, forbidden trailer vocabulary and grammar. The differential tests and fuzz targets share this file. Calling production parsing functions from the oracle would defeat the comparison. The current defaults agree. `tests/trailers.rs` enumerates the reference list against both writers and the reader. That direction alone cannot catch every new production-only exclusion.
 
 Keep the oracle independent. In a separate test compare MAX_BODY and MAX_FIELDS to the actual default getters for both heads and trailers. Exercise the digit boundary on each implementation. Check the forbidden list in both directions through a test-only inventory of the production union. Keep explicit contract examples in `limits/tests.rs` and `tests/rfc_cases.rs` where a changed default should fail. Derive ordinary near-limit fixture sizes from getters where the number is incidental, such as the near-16-KiB head in `tests/prop_roundtrip.rs`.
-
-## TST-072 - Two differential suites have copies of one harness
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`tests/prop_httparse.rs` and `tests/prop_httparse_response.rs` repeat trim_trailing_ows, the edit operation generator with the same 3-to-1 sampling choice, mutate and the 8192-case budget. The line shapes and allowed disagreements do differ. Move the common machinery into a test module parameterized by the side's corpus. Keep the two verdicts explicit. Share a named case profile across the other 8192-case suites only if their budgets are meant to change together. Test the common edits with fixed inputs. A duplicate-definition lint can enforce the module boundary.
-
-`crates/straumr-test-http1` exports the harness to the integration tests and the fuzzers, which each consume a subset. A public item of a library is never reported as dead, so a helper stays after its last consumer goes. Check the consumers, fuzz imports included, before deleting anything.
 
 ## TST-073 - Decisions of HTTP/1.1 to test at their boundaries
 
