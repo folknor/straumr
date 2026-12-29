@@ -120,7 +120,8 @@ fn a_hello_has_room_for_every_accepted_alpn_list() {
             .build()
             .unwrap();
             let mut client = Connection::client(&config).unwrap();
-            let cookie = alloc::vec![7; MAX_HRR_COOKIE_LEN.max()];
+            // The limit covers the extension body, including its u16 length.
+            let cookie = alloc::vec![7; MAX_HRR_COOKIE_LEN.max() - 2];
             let retry = crate::tls::pair::synthetic_cookie_only_hrr_record(&cookie);
             client.pop();
             client.feed(&retry).unwrap();
