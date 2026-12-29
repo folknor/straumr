@@ -721,7 +721,12 @@ impl Server {
         listen.ready()?.serve(move |slot, origin| {
             let mut driver =
                 Driver::new(config.clone(), origin.start, Some(slot), Whose::default());
-            match Transport::open(&driver.io, slot, config.admission.handshake_timeout, false) {
+            match Transport::open(
+                &driver.io,
+                slot,
+                config.admission.handshake_timeout,
+                crate::exchange::Protocols::Http1,
+            ) {
                 Ok(stream) => {
                     driver.transport = Some(stream);
                     let mut stream = driver.transport.as_ref().expect("installed above");

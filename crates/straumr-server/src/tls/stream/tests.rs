@@ -362,7 +362,7 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
         });
         let socket = blocking::Socket::new(near).unwrap();
         let mut stream = Channel::accept(
-            acceptor.connection(false),
+            acceptor.connection(crate::exchange::Protocols::Http1),
             Arc::new(socket.release()),
             None,
             Deadline::after(Instant::now(), LOOK_TIME),
@@ -451,7 +451,7 @@ fn a_stream_goes_by_the_clock_of_whoever_drives_it() {
             });
             let socket = blocking::Socket::new(listener.accept().unwrap().0).unwrap();
             let mut stream = Channel::accept(
-                acceptor.connection(false),
+                acceptor.connection(crate::exchange::Protocols::Http1),
                 Arc::new(socket.release()),
                 None,
                 Deadline::NEVER,

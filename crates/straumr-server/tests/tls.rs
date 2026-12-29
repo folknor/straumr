@@ -74,7 +74,11 @@ fn describe(info: Option<&Info>) -> String {
             ""
         },
         info.server_name.as_deref().unwrap_or("-"),
-        String::from_utf8_lossy(info.alpn.as_deref().unwrap_or(b"-")),
+        String::from_utf8_lossy(
+            info.alpn
+                .map(straumr_server::tls::Protocol::alpn)
+                .unwrap_or(b"-")
+        ),
         info.client_certificates
             .as_ref()
             .map_or(0, |chain| chain.as_slice().len()),

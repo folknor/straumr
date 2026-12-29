@@ -1512,8 +1512,8 @@ pub(crate) fn drive<W: Wire>(
     #[cfg(feature = "tls")]
     let (encrypted, chosen) = {
         let tls = info.tls.as_deref();
-        let alpn = tls.and_then(|tls| tls.alpn.as_deref());
-        (tls.is_some(), alpn == Some(crate::exchange::ALPN_H2))
+        let alpn = tls.and_then(|tls| tls.alpn);
+        (tls.is_some(), alpn == Some(crate::tls::Protocol::Http2))
     };
     #[cfg(not(feature = "tls"))]
     let (encrypted, chosen) = (false, false);

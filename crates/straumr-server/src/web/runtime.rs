@@ -368,7 +368,7 @@ struct Handshake {
     budget: Duration,
     /// Whether to offer HTTP/2.
     #[cfg(feature = "tls")]
-    http2: bool,
+    protocols: crate::exchange::Protocols,
 }
 impl Handshake {
     #[cfg(feature = "tls")]
@@ -377,9 +377,9 @@ impl Handshake {
         socket: TcpStream,
         acceptor: crate::tls::Acceptor,
     ) -> Result<Ready<crate::tls::AsyncStream>, Failed> {
-        let http2 = self.http2;
+        let protocols = self.protocols;
         let opening = async {
-            let opened = acceptor.accept_any(socket, http2).await;
+            let opened = acceptor.accept_any(socket, protocols).await;
             opened.map_err(Failed::wire)
         };
         let (mut stream, info) = self.within(opening).await?;
@@ -1328,7 +1328,7 @@ impl Server {
                 clock: Arc::clone(&clock),
                 budget: self.admission.handshake_timeout,
                 #[cfg(feature = "tls")]
-                http2: cfg.http2.is_some(),
+                protocols: crate::exchange::Protocols::web(cfg.http2),
             };
             let accept = Arc::clone(&accept);
             let threads = Threads::clone(&threads);
@@ -1462,8 +1462,8 @@ impl Server {
         // The application's, whose drop may panic. A server that has drained says so last, and
         // nothing can drop it from here on.
         drop((accept, threads, config, self, clock, hall));
-        let report=term.finish(over);
-        result.map(|()|report)
+        let report = term.finish(over);
+        result.map(|()| report)
     }
 }
 /// Attribution stays with the future even if cancelled before its first poll.
@@ -1598,7 +1598,11 @@ impl Local {
             _file: file,
         })
     }
-    pub async fn serve(self, server: Server, stop: impl Future<Output = ()>) -> io::Result<crate::DrainReport> {
+    pub async fn serve(
+        self,
+        server: Server,
+        stop: impl Future<Output = ()>,
+    ) -> io::Result<crate::DrainReport> {
         // Retire the path with the listener, before draining active requests.
         server.serve([Listener::Local(self)], stop).await
     }

@@ -174,16 +174,6 @@ Have the shared upload pump accept a read outcome with its wait origin and retur
 
 # TLS of the listener
 
-## SRV-030 - Which protocols are offered and chosen is listed in several places
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`tls.rs::Acceptor::under` lists the default protocols in order. `prepare` separately supplies the empty-list default and makes the restricted configuration. `exchange.rs::check_listener_alpn` lists what is recognised and requires HTTP/1.1. `Acceptor::connection` picks a configuration using a bool passed by the public accept methods, callback listener, `blocking/transport.rs::Socket::open` and Tokio's Handshake. `web/drive.rs::drive` recognises h2 again by comparing raw bytes, then checks driver and configuration support.
-
-The recognised sets agree for listener-produced Info. Empty configuration means HTTP/1.1 alone, whereas the convenience constructors prefer h2. Those are different defaults by construction. The driver check for independently supplied connection metadata is necessary. The fragile part is that every value other than h2 goes down the HTTP/1 path there, while an unknown configured name is rejected. `Info` is non-exhaustive but its fields, including alpn, are publicly mutable on an owned clone. This is a difference in the representable inputs, not evidence of an unknown protocol negotiated by these listeners.
-
-Put a closed HTTP protocol enum and ordered offer policy next to `tls::Offers`. One mapping from the TLS constants should supply parsing, encoding and selection. Derive the restricted offer without reordering the configured list. Distinguish absent negotiation from a recognised selection. Let a driver supply its capability explicitly and check the typed selection again at dispatch. Keep cleartext prior knowledge separate. Preserve the ordering, disabled-driver and rotation tests in `../tests/tls.rs`, `../tests/tls/identities.rs` and `tls.rs`.
-
 ## SRV-031 - An identity refuses with errors of a whole configuration
 
 *Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*

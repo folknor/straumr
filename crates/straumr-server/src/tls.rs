@@ -272,6 +272,50 @@ impl Identity {
 }
 
 /// What the handshake settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    Http2,
+    Http11,
+}
+impl Protocol {
+    const PREFERRED: [Self; 2] = [Self::Http2, Self::Http11];
+    pub const fn alpn(self) -> &'static [u8] {
+        match self {
+            Self::Http2 => straumr_tls::ALPN_H2,
+            Self::Http11 => straumr_tls::ALPN_HTTP_11,
+        }
+    }
+    fn parse(name: &[u8]) -> Result<Self, crate::InvalidSetting> {
+        Self::PREFERRED
+            .into_iter()
+            .find(|p| p.alpn() == name)
+            .ok_or(crate::InvalidSetting::UnknownProtocol)
+    }
+    fn restricted(configured: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, crate::InvalidSetting> {
+        let mut http1 = configured.is_empty();
+        for name in configured {
+            http1 |= Self::parse(name)? == Self::Http11;
+        }
+        if !http1 {
+            return Err(crate::InvalidSetting::Http11Missing);
+        }
+        Ok(vec![Self::Http11.alpn().to_vec()])
+    }
+}
+
+use crate::exchange::Protocols;
+
+#[test]
+fn alpn_names_are_closed_and_round_trip() {
+    for protocol in Protocol::PREFERRED {
+        assert_eq!(Protocol::parse(protocol.alpn()), Ok(protocol));
+    }
+    assert_eq!(
+        Protocol::parse(b"http/1.0"),
+        Err(crate::InvalidSetting::UnknownProtocol)
+    );
+}
+
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct Info {
@@ -279,7 +323,7 @@ pub struct Info {
     /// before relying on it: a client may send two different names.
     pub server_name: Option<String>,
     /// `h2` or `http/1.1`, or nothing if the client did not offer ALPN.
-    pub alpn: Option<Vec<u8>>,
+    pub alpn: Option<Protocol>,
     /// The protocol version, the cipher suite, the group of the key exchange and
     /// whether this server asked for another key share, which costs a round trip.
     pub handshake: HandshakeInfo,
@@ -303,14 +347,14 @@ impl std::fmt::Debug for Info {
 }
 
 impl Info {
-    /// Fails only for a handshake that is not complete.
+    /// Require a completed handshake and a recognized selection, if any.
     fn new(conn: &Connection) -> io::Result<Arc<Self>> {
         let handshake = conn
             .handshake_info()
             .ok_or_else(|| io::Error::other("the TLS handshake is not complete"))?;
         Ok(Arc::new(Self {
             server_name: conn.peer_server_name().map(str::to_owned),
-            alpn: conn.alpn_selected().map(<[u8]>::to_vec),
+            alpn: conn.alpn_selected().map(Protocol::parse).transpose()?,
             handshake,
             client_certificates: conn.peer_certificates().cloned(),
         }))
@@ -420,10 +464,8 @@ impl Acceptor {
     }
 
     fn under(policy: ServerPolicy, identity: Identity) -> io::Result<Self> {
-        let config = ServerConfig::builder(policy, identity.0).alpn(vec![
-            crate::exchange::ALPN_H2.to_vec(),
-            straumr_tls::ALPN_HTTP_11.to_vec(),
-        ]);
+        let config = ServerConfig::builder(policy, identity.0)
+            .alpn(Protocol::PREFERRED.map(|p| p.alpn().to_vec()).to_vec());
         Self::with_config(&config.build().map_err(invalid)?)
     }
 
@@ -548,11 +590,15 @@ impl Acceptor {
     }
 
     /// For a driver that speaks HTTP/2 or does not.
-    pub(crate) fn connection(&self, http2: bool) -> Connection {
+    pub(crate) fn connection(&self, protocols: Protocols) -> Connection {
         // Building the connection must not hold up a change.
         let offers = self.offers();
         offers.look();
-        Connection::server(if http2 { &offers.all } else { &offers.http1 })
+        Connection::server(match protocols {
+            Protocols::Http1 => &offers.http1,
+            #[cfg(any(feature = "web", feature = "tokio"))]
+            Protocols::Both => &offers.all,
+        })
     }
 
     /// Perform the handshake on a socket within `budget`. The stream makes it
@@ -578,7 +624,12 @@ impl Acceptor {
     ) -> io::Result<Stream> {
         let end = crate::time::Deadline::after(straumr_time::now(clock.as_ref()), budget);
         let socket = crate::blocking::Socket::new(socket)?.release();
-        Stream::accept(self.connection(false), Arc::new(socket), end, clock)
+        Stream::accept(
+            self.connection(Protocols::Http1),
+            Arc::new(socket),
+            end,
+            clock,
+        )
     }
 
     /// Perform the handshake on any Tokio stream. Put a timeout around it. Only
@@ -593,7 +644,7 @@ impl Acceptor {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        self.accept_any(io, false).await
+        self.accept_any(io, Protocols::Http1).await
     }
 
     /// As [`accept_async`](Self::accept_async), and offer HTTP/2 too, unless the
@@ -608,19 +659,19 @@ impl Acceptor {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        self.accept_any(io, true).await
+        self.accept_any(io, Protocols::Both).await
     }
 
     #[cfg(feature = "tokio")]
     pub(crate) async fn accept_any<S>(
         &self,
         io: S,
-        http2: bool,
+        protocols: Protocols,
     ) -> io::Result<(straumr_tls::TlsStream<S>, Arc<Info>)>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        let stream = straumr_tls::TlsStream::new_async(io, self.connection(http2)).await?;
+        let stream = straumr_tls::TlsStream::new_async(io, self.connection(protocols)).await?;
         let info = Info::new(stream.connection())?;
         Ok((stream, info))
     }
@@ -635,12 +686,11 @@ impl Offers {
 /// `since` is what is served before.
 fn prepare(config: &ServerConfig, since: Option<&Offers>) -> io::Result<Arc<Offers>> {
     config.check_automatic_signing().map_err(invalid)?;
-    let http1 = vec![straumr_tls::ALPN_HTTP_11.to_vec()];
+    let http1 = Protocol::restricted(config.alpn_protocols())?;
     let http1 = config.with_alpn(http1).map_err(invalid)?;
     let all = if config.alpn_protocols().is_empty() {
         http1.clone()
     } else {
-        crate::exchange::check_listener_alpn(config.alpn_protocols())?;
         config.clone()
     };
     let own = leaf(config);
@@ -896,7 +946,7 @@ mod tests {
             if let Some(identity) = identity {
                 config = config.identity(identity.clone().into());
             }
-            let mut near = acceptor.connection(false);
+            let mut near = acceptor.connection(Protocols::Http1);
             let mut far = Connection::client(&config.build().unwrap()).unwrap();
             for _ in 0..4 {
                 near.feed(&far.pop()).unwrap();

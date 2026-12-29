@@ -555,7 +555,7 @@ impl Transport {
         conn: &Conn,
         slot: &Arc<Slot>,
         _handshake: Duration,
-        _http2: bool,
+        _http2: crate::exchange::Protocols,
     ) -> Result<Self, Failed> {
         #[cfg(feature = "tls")]
         if let endpoint::Security::Tls(acceptor) = slot.socket().security() {
@@ -685,7 +685,12 @@ impl Socket<Transport> {
         web: &crate::web::Config,
     ) -> Result<Self, Failed> {
         let io = Conn::new(web.transport.clone(), start, Some(slot), Whose::default());
-        let stream = Transport::open(&io, slot, admission.handshake_timeout, web.http2.is_some())?;
+        let stream = Transport::open(
+            &io,
+            slot,
+            admission.handshake_timeout,
+            crate::exchange::Protocols::web(web.http2),
+        )?;
         Ok(Self {
             stream,
             io,
