@@ -250,10 +250,6 @@ Split `rsa/private_op.rs` into factor preparation and recombination, blinding st
 
 # Private keys and their envelopes
 
-## ALG-063 - Raw envelope inputs
-
-Give password and plaintext DER distinct borrowed types in the raw PBES2 encrypt and decrypt APIs. Keep password debug output redacted.
-
 ## ALG-064 - Refusals of the parameters of an envelope lose what was refused
 
 *Hygiene hunt, `crypto-keys`; paths relative to `crates/straumr-crypto/src/`.*

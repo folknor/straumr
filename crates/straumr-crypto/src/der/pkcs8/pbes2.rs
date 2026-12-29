@@ -386,6 +386,20 @@ fn payload(bytes: &[u8], extra: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
     Ok(buf)
 }
 
+/// Borrowed plaintext octets for encryption. No parsing is implied.
+#[derive(Clone, Copy)]
+pub struct Plaintext<'a>(pub &'a [u8]);
+
+/// Password bytes, never printed.
+#[derive(Clone, Copy)]
+pub struct Password<'a>(pub &'a [u8]);
+
+impl core::fmt::Debug for Password<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Password([redacted])")
+    }
+}
+
 // ---- Public API ---------------------------------------------------------
 
 /// Encrypts `pkcs8_der` with `password`. Generates random salt + IV.
@@ -395,8 +409,8 @@ fn payload(bytes: &[u8], extra: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
 /// at least [`Pbes2Params::MIN_ITERATIONS`], and otherwise what
 /// [`Pbes2Limits::DEFAULT`] lets [`decrypt`] read.
 pub fn encrypt(
-    pkcs8_der: &[u8],
-    password: &[u8],
+    Plaintext(pkcs8_der): Plaintext<'_>,
+    Password(password): Password<'_>,
     params: &Pbes2Params,
     rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<Vec<u8>, Error> {
@@ -461,7 +475,7 @@ pub fn encrypt(
 /// From a CBC envelope, `Ok` says only that the padding was valid. A wrong
 /// password or a changed envelope can give it too, with other octets than were
 /// encrypted.
-pub fn decrypt(encrypted_pkcs8_der: &[u8], password: &[u8]) -> Result<SecretBytes, Error> {
+pub fn decrypt(encrypted_pkcs8_der: &[u8], password: Password<'_>) -> Result<SecretBytes, Error> {
     decrypt_with_limits(encrypted_pkcs8_der, password, &Pbes2Limits::DEFAULT)
 }
 
@@ -474,7 +488,7 @@ pub fn decrypt(encrypted_pkcs8_der: &[u8], password: &[u8]) -> Result<SecretByte
 /// `Ok` can come with a wrong password and other octets than were encrypted.
 pub fn decrypt_with_limits(
     encrypted_pkcs8_der: &[u8],
-    password: &[u8],
+    Password(password): Password<'_>,
     limits: &Pbes2Limits,
 ) -> Result<SecretBytes, Error> {
     open_envelope(encrypted_pkcs8_der, password, limits).map(|(plain, _)| plain)
@@ -571,8 +585,8 @@ pub(crate) fn decrypt_private_key<T>(
 /// PEM-wrapped variant of [`encrypt`] using the RFC 7468 §11
 /// `ENCRYPTED PRIVATE KEY` label, with the same errors.
 pub fn encrypt_pem(
-    pkcs8_der: &[u8],
-    password: &[u8],
+    pkcs8_der: Plaintext<'_>,
+    password: Password<'_>,
     params: &Pbes2Params,
     rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<String, Error> {
@@ -585,14 +599,14 @@ pub fn encrypt_pem(
 /// PEM-wrapped variant of [`decrypt`]. What comes out is not looked at here
 /// either, and from a CBC envelope `Ok` can come with a wrong password and other
 /// octets than were encrypted.
-pub fn decrypt_pem(pem: &str, password: &[u8]) -> Result<SecretBytes, Error> {
+pub fn decrypt_pem(pem: &str, password: Password<'_>) -> Result<SecretBytes, Error> {
     decrypt_pem_with_limits(pem, password, &Pbes2Limits::DEFAULT)
 }
 
 /// Open one encrypted PEM block under caller-selected limits.
 pub fn decrypt_pem_with_limits(
     pem: &str,
-    password: &[u8],
+    password: Password<'_>,
     limits: &Pbes2Limits,
 ) -> Result<SecretBytes, Error> {
     // It can be a key in the open under the wrong label.

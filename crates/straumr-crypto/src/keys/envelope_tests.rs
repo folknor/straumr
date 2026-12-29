@@ -440,7 +440,13 @@ fn encryption_hides_only_a_broken_envelope() {
                 (&[&foreign], Err(kind.not_its_own())),
             ] {
                 let plain = sample.wrapped(V2, tail);
-                let sealed = pbes2::encrypt(&plain, b"p", &params, &mut rng).unwrap();
+                let sealed = pbes2::encrypt(
+                    pbes2::Plaintext(&plain),
+                    pbes2::Password(b"p"),
+                    &params,
+                    &mut rng,
+                )
+                .unwrap();
                 use crate::der::pkcs8::PARSES;
                 PARSES.set(0);
                 assert_eq!(read_any(&sealed), expected, "{kind:?} {cipher:?}");
@@ -497,8 +503,14 @@ fn every_type_of_key_is_written_in_every_form() {
                 Ok(&sealed_pem)
             );
 
-            assert_eq!(*pbes2::decrypt(&sealed, b"p").unwrap(), *der);
-            assert_eq!(*pbes2::decrypt_pem(&sealed_pem, b"p").unwrap(), *der);
+            assert_eq!(
+                *pbes2::decrypt(&sealed, pbes2::Password(b"p")).unwrap(),
+                *der
+            );
+            assert_eq!(
+                *pbes2::decrypt_pem(&sealed_pem, pbes2::Password(b"p")).unwrap(),
+                *der
+            );
             let required = PrivateKeyReadOptions::authenticated(b"p");
             for plain in [required.read_der(&der), required.read_pem(&pem)] {
                 assert_eq!(plain.unwrap_err(), PrivateKeyError::EncryptionRequired);
@@ -588,6 +600,6 @@ fn a_private_key_leaves_only_in_a_guarded_buffer() {
         )+};
     }
     lent!(MlKem768DecapsKey, MlKem1024DecapsKey);
-    let _: fn(&[u8], &[u8]) -> Sealed<SecretBytes> = pbes2::decrypt;
-    let _: fn(&str, &[u8]) -> Sealed<SecretBytes> = pbes2::decrypt_pem;
+    let _: fn(&[u8], pbes2::Password<'_>) -> Sealed<SecretBytes> = pbes2::decrypt;
+    let _: fn(&str, pbes2::Password<'_>) -> Sealed<SecretBytes> = pbes2::decrypt_pem;
 }

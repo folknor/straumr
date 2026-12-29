@@ -381,7 +381,7 @@ const LIMITS: Pbes2Limits = match Pbes2Limits::new(1, 1, 4096, true) {
 
 /// What is in the envelope, if this password opens it.
 fn unsealed(der: &[u8], password: &[u8]) -> Option<Vec<u8>> {
-    let plain = pbes2::decrypt_with_limits(der, password, &LIMITS).ok()?;
+    let plain = pbes2::decrypt_with_limits(der, pbes2::Password(password), &LIMITS).ok()?;
     Some(plain.to_vec())
 }
 
@@ -473,12 +473,12 @@ fn encrypted_keys(data: &[u8], marks: &mut Marks) {
 
     // These have limits of their own, by which many of the envelopes ask for too little. One
     // that asks for too much for a run of the fuzzer has not come this far.
-    let Ok(by_default) = pbes2::decrypt(data, PASSWORD) else {
+    let Ok(by_default) = pbes2::decrypt(data, pbes2::Password(PASSWORD)) else {
         return;
     };
     assert_eq!(*by_default, plain);
     let pem = pem_encode("ENCRYPTED PRIVATE KEY", data);
-    let by_pem = pbes2::decrypt_pem(&pem, PASSWORD).unwrap();
+    let by_pem = pbes2::decrypt_pem(&pem, pbes2::Password(PASSWORD)).unwrap();
     assert_eq!(*by_pem, plain);
     let again = AnyPrivateKey::from_pem(&pem, options).ok();
     assert_eq!(again.as_ref().map(pkcs8), expected);

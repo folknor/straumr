@@ -67,8 +67,8 @@ fn containers_preserve_the_set_and_the_strict_public_field() {
         };
         let mut encrypt = |der: &[u8]| {
             pbes2::encrypt_pem(
-                der,
-                b"password",
+                pbes2::Plaintext(der),
+                pbes2::Password(b"password"),
                 &pbes2::Pbes2Params::new(
                     pbes2::Prf::Sha256,
                     10_000,
@@ -103,7 +103,7 @@ fn registry_checks_the_set_even_without_policy() {
             .permit(id)
             .with_min_rsa_bits(u32::MAX);
         for (other, operation) in SETS {
-            let alg = SignatureAlgorithmIdentifier::from_oid(other.oid());
+            let alg = SignatureAlgorithmIdentifier::from_oid(other.oid()).unwrap();
             let only = SignaturePolicy::empty().permit(operation);
             for usage in [Use::Chain, Use::Handshake] {
                 assert_eq!(only.admit_key(usage, &public).is_ok(), set == other);

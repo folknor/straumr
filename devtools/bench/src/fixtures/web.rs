@@ -541,7 +541,12 @@ fn encrypted_key(out: &Path, name: &str) -> Result<u64, Failure> {
     )
     .unwrap();
     let mut rng = drbg(&format!("straumr-bench/pki/keys/{name}"));
-    let encrypted = pbes2::encrypt(&plain, PASSWORD.as_bytes(), &params, &mut rng)
-        .map_err(failed("key encryption"))?;
+    let encrypted = pbes2::encrypt(
+        pbes2::Plaintext(&plain),
+        pbes2::Password(PASSWORD.as_bytes()),
+        &params,
+        &mut rng,
+    )
+    .map_err(failed("key encryption"))?;
     write(&out.join("pki/keys"), &format!("{name}.p8e"), &encrypted)
 }

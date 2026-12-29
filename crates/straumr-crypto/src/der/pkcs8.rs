@@ -119,7 +119,12 @@ macro_rules! pkcs8_writers {
                 params: &$crate::der::pkcs8::pbes2::Pbes2Params,
                 rng: &mut (impl $crate::rng::RngCore + $crate::rng::CryptoRng),
             ) -> Result<alloc::vec::Vec<u8>, $crate::der::pkcs8::pbes2::Error> {
-                $crate::der::pkcs8::pbes2::encrypt(&self.to_pkcs8_der(), password, params, rng)
+                $crate::der::pkcs8::pbes2::encrypt(
+                    $crate::der::pkcs8::pbes2::Plaintext(&self.to_pkcs8_der()),
+                    $crate::der::pkcs8::pbes2::Password(password),
+                    params,
+                    rng,
+                )
             }
 
             /// [`to_pkcs8_der_encrypted`](Self::to_pkcs8_der_encrypted) as a PEM document
@@ -130,7 +135,12 @@ macro_rules! pkcs8_writers {
                 params: &$crate::der::pkcs8::pbes2::Pbes2Params,
                 rng: &mut (impl $crate::rng::RngCore + $crate::rng::CryptoRng),
             ) -> Result<alloc::string::String, $crate::der::pkcs8::pbes2::Error> {
-                $crate::der::pkcs8::pbes2::encrypt_pem(&self.to_pkcs8_der(), password, params, rng)
+                $crate::der::pkcs8::pbes2::encrypt_pem(
+                    $crate::der::pkcs8::pbes2::Plaintext(&self.to_pkcs8_der()),
+                    $crate::der::pkcs8::pbes2::Password(password),
+                    params,
+                    rng,
+                )
             }
         }
     };

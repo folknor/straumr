@@ -37,8 +37,8 @@ fn encrypt_reports_partial_entropy_failure() {
         for successes in [0, 1] {
             assert_eq!(
                 encrypt(
-                    &synthetic_pkcs8(),
-                    b"pass",
+                    Plaintext(&synthetic_pkcs8()),
+                    Password(b"pass"),
                     &params,
                     &mut FailsAfter(successes)
                 ),
@@ -77,10 +77,16 @@ fn encrypt_rejects_weak_parameters_without_drawing_randomness() {
     }
     // The rejected calls left the RNG stream untouched.
     let params = test_params(CipherChoice::Aes256Gcm);
-    let after = encrypt(&inner, b"pass", &params, &mut rng).unwrap();
-    let fresh = encrypt(&inner, b"pass", &params, &mut test_rng(b"seed")).unwrap();
+    let after = encrypt(Plaintext(&inner), Password(b"pass"), &params, &mut rng).unwrap();
+    let fresh = encrypt(
+        Plaintext(&inner),
+        Password(b"pass"),
+        &params,
+        &mut test_rng(b"seed"),
+    )
+    .unwrap();
     assert_eq!(after, fresh);
-    assert_eq!(*decrypt(&after, b"pass").unwrap(), inner);
+    assert_eq!(*decrypt(&after, Password(b"pass")).unwrap(), inner);
 }
 
 #[test]
@@ -174,8 +180,8 @@ fn roundtrip_aes256_gcm() {
     let mut rng = test_rng(b"gcm-roundtrip");
     let inner = synthetic_pkcs8();
     let params = test_params(CipherChoice::Aes256Gcm);
-    let blob = encrypt(&inner, b"swordfish", &params, &mut rng).unwrap();
-    let out = decrypt(&blob, b"swordfish").unwrap();
+    let blob = encrypt(Plaintext(&inner), Password(b"swordfish"), &params, &mut rng).unwrap();
+    let out = decrypt(&blob, Password(b"swordfish")).unwrap();
     assert_eq!(*out, inner);
 }
 
@@ -184,8 +190,8 @@ fn roundtrip_aes256_cbc() {
     let mut rng = test_rng(b"cbc-roundtrip");
     let inner = synthetic_pkcs8();
     let params = test_params(CipherChoice::Aes256Cbc);
-    let blob = encrypt(&inner, b"swordfish", &params, &mut rng).unwrap();
-    let out = decrypt(&blob, b"swordfish").unwrap();
+    let blob = encrypt(Plaintext(&inner), Password(b"swordfish"), &params, &mut rng).unwrap();
+    let out = decrypt(&blob, Password(b"swordfish")).unwrap();
     assert_eq!(*out, inner);
 }
 
@@ -202,8 +208,8 @@ fn roundtrip_aes256_cbc_aligned_input() {
         16,
     )
     .unwrap();
-    let blob = encrypt(&inner, b"hunter2", &params, &mut rng).unwrap();
-    let out = decrypt(&blob, b"hunter2").unwrap();
+    let blob = encrypt(Plaintext(&inner), Password(b"hunter2"), &params, &mut rng).unwrap();
+    let out = decrypt(&blob, Password(b"hunter2")).unwrap();
     assert_eq!(*out, inner);
 }
 
@@ -212,8 +218,11 @@ fn wrong_password_rejected_gcm() {
     let mut rng = test_rng(b"wrong-pw-gcm");
     let inner = synthetic_pkcs8();
     let params = test_params(CipherChoice::Aes256Gcm);
-    let blob = encrypt(&inner, b"correct", &params, &mut rng).unwrap();
-    assert_eq!(decrypt(&blob, b"wrong").map(|_| ()), Err(Error::Decryption));
+    let blob = encrypt(Plaintext(&inner), Password(b"correct"), &params, &mut rng).unwrap();
+    assert_eq!(
+        decrypt(&blob, Password(b"wrong")).map(|_| ()),
+        Err(Error::Decryption)
+    );
 }
 
 #[test]
@@ -221,10 +230,13 @@ fn invalid_padding_rejected_cbc() {
     let mut rng = test_rng(b"wrong-pw-cbc");
     let inner = synthetic_pkcs8();
     let params = test_params(CipherChoice::Aes256Cbc);
-    let blob = encrypt(&inner, b"correct", &params, &mut rng).unwrap();
+    let blob = encrypt(Plaintext(&inner), Password(b"correct"), &params, &mut rng).unwrap();
     // This password yields garbled bytes with invalid padding. Not every wrong
     // one does.
-    assert_eq!(decrypt(&blob, b"wrong").map(|_| ()), Err(Error::Decryption));
+    assert_eq!(
+        decrypt(&blob, Password(b"wrong")).map(|_| ()),
+        Err(Error::Decryption)
+    );
 }
 
 /// CBC has no tag, so about one wrong password in 256 finds padding that is valid.
@@ -234,15 +246,15 @@ fn a_wrong_password_can_open_a_cbc_envelope() {
     let inner = synthetic_pkcs8();
     let params = test_params(CipherChoice::Aes256Cbc);
     let mut rng = test_rng(b"false-friend");
-    let blob = encrypt(&inner, b"correct", &params, &mut rng).unwrap();
+    let blob = encrypt(Plaintext(&inner), Password(b"correct"), &params, &mut rng).unwrap();
     // Found by trying "0", "1" and so on.
     let wrong = b"254";
     let limits = Pbes2Limits::DEFAULT;
     let pem = pem_encode(PEM_LABEL, &blob);
     for opened in [
-        decrypt(&blob, wrong),
-        decrypt_with_limits(&blob, wrong, &limits),
-        decrypt_pem(&pem, wrong),
+        decrypt(&blob, Password(wrong)),
+        decrypt_with_limits(&blob, Password(wrong), &limits),
+        decrypt_pem(&pem, Password(wrong)),
     ] {
         assert_ne!(*opened.unwrap(), inner);
     }
@@ -295,14 +307,17 @@ fn tampered_ciphertext_rejected_gcm() {
     let mut rng = test_rng(b"tamper-ct-gcm");
     let inner = synthetic_pkcs8();
     let params = test_params(CipherChoice::Aes256Gcm);
-    let mut blob = encrypt(&inner, b"pass", &params, &mut rng).unwrap();
+    let mut blob = encrypt(Plaintext(&inner), Password(b"pass"), &params, &mut rng).unwrap();
     // Flip a byte in the OCTET STRING payload. The OCTET STRING is the
     // last TLV in the outer SEQUENCE; the final byte is part of the
     // GCM tag, so flipping it tests the auth check directly. Flip a
     // few bytes earlier to also exercise the ciphertext path.
     let n = blob.len();
     blob[n - 20] ^= 0x01;
-    assert_eq!(decrypt(&blob, b"pass").map(|_| ()), Err(Error::Decryption));
+    assert_eq!(
+        decrypt(&blob, Password(b"pass")).map(|_| ()),
+        Err(Error::Decryption)
+    );
 }
 
 #[test]
@@ -310,7 +325,7 @@ fn tampered_iv_rejected_gcm() {
     let mut rng = test_rng(b"tamper-iv-gcm");
     let inner = synthetic_pkcs8();
     let params = test_params(CipherChoice::Aes256Gcm);
-    let blob = encrypt(&inner, b"pass", &params, &mut rng).unwrap();
+    let blob = encrypt(Plaintext(&inner), Password(b"pass"), &params, &mut rng).unwrap();
     // Re-decode the outer DER and flip a byte inside the GCM nonce
     // OCTET STRING. Easier: re-parse to locate it.
     // Quick-and-dirty: scan for the nonce OCTET STRING pattern (the
@@ -328,7 +343,7 @@ fn tampered_iv_rejected_gcm() {
         idx += 1;
     }
     assert_eq!(
-        decrypt(&tampered, b"pass").map(|_| ()),
+        decrypt(&tampered, Password(b"pass")).map(|_| ()),
         Err(Error::Decryption)
     );
 }
@@ -339,16 +354,19 @@ fn tampered_iv_rejected_gcm() {
 #[test]
 fn the_iteration_floor_of_reading_is_exact() {
     let floor = iteration_envelope(Pbes2Limits::DEFAULT.min_iterations);
-    assert_eq!(decrypt(&floor, b"x").map(|_| ()), Err(Error::Decryption));
+    assert_eq!(
+        decrypt(&floor, Password(b"x")).map(|_| ()),
+        Err(Error::Decryption)
+    );
     let (blob, expected) = weak_iteration_envelope();
-    assert_eq!(decrypt(&blob, b"x").map(|_| ()), Err(expected));
+    assert_eq!(decrypt(&blob, Password(b"x")).map(|_| ()), Err(expected));
     let lenient = Pbes2Limits {
         min_iterations: 1,
         ..Pbes2Limits::DEFAULT
     };
     // Past the parameter checks, the garbage ciphertext fails instead.
     assert_eq!(
-        decrypt_with_limits(&blob, b"x", &lenient).map(|_| ()),
+        decrypt_with_limits(&blob, Password(b"x"), &lenient).map(|_| ()),
         Err(Error::Decryption)
     );
     let gcm_only = Pbes2Limits {
@@ -356,7 +374,7 @@ fn the_iteration_floor_of_reading_is_exact() {
         ..lenient
     };
     assert_eq!(
-        decrypt_with_limits(&blob, b"x", &gcm_only).map(|_| ()),
+        decrypt_with_limits(&blob, Password(b"x"), &gcm_only).map(|_| ()),
         Err(Error::UnsupportedAlgorithm)
     );
 }
@@ -381,15 +399,15 @@ fn enforce_pbkdf2_salt_limits() {
         envelope(&kdf_params, cipher_algid, &[0; 16])
     };
     assert_eq!(
-        decrypt(&build(&[]), b"x").map(|_| ()),
+        decrypt(&build(&[]), Password(b"x")).map(|_| ()),
         Err(Error::WeakKdfParameters)
     );
     assert_eq!(
-        decrypt(&build(&[0; 7]), b"x").map(|_| ()),
+        decrypt(&build(&[0; 7]), Password(b"x")).map(|_| ()),
         Err(Error::WeakKdfParameters)
     );
     assert_eq!(
-        decrypt(&build(&[0; Pbes2Params::MAX_SALT_LEN + 1]), b"x").map(|_| ()),
+        decrypt(&build(&[0; Pbes2Params::MAX_SALT_LEN + 1]), Password(b"x")).map(|_| ()),
         Err(Error::ExcessiveKdfParameters)
     );
     let legacy = Pbes2Limits {
@@ -397,11 +415,11 @@ fn enforce_pbkdf2_salt_limits() {
         ..Pbes2Limits::DEFAULT
     };
     assert_eq!(
-        decrypt_with_limits(&build(&[0; 7]), b"x", &legacy).map(|_| ()),
+        decrypt_with_limits(&build(&[0; 7]), Password(b"x"), &legacy).map(|_| ()),
         Err(Error::Decryption)
     );
     assert_eq!(
-        decrypt(&build(&[7u8; 16]), b"x").map(|_| ()),
+        decrypt(&build(&[7u8; 16]), Password(b"x")).map(|_| ()),
         Err(Error::Decryption)
     );
 }
@@ -415,7 +433,7 @@ fn reject_pbkdf2_iterations_above_ceiling() {
     for iterations in [limits.max_iterations + 1, 2_100_000_000] {
         let blob = iteration_envelope(iterations);
         assert_eq!(
-            decrypt(&blob, b"x").map(|_| ()),
+            decrypt(&blob, Password(b"x")).map(|_| ()),
             Err(Error::IterationsOutOfRange {
                 iterations,
                 min: limits.min_iterations,
@@ -454,19 +472,19 @@ fn gcm_icvlen_default_is_12_and_unsupported() {
         envelope(&kdf_params, cipher_algid, &[0; 32])
     };
     assert_eq!(
-        decrypt(&build(None), b"x").map(|_| ()),
+        decrypt(&build(None), Password(b"x")).map(|_| ()),
         Err(Error::UnsupportedAlgorithm),
         "absent aes-ICVlen is DEFAULT 12"
     );
     assert_eq!(
-        decrypt(&build(Some(12)), b"x").map(|_| ()),
+        decrypt(&build(Some(12)), Password(b"x")).map(|_| ()),
         Err(Error::UnsupportedAlgorithm),
         "explicit 12-byte ICV"
     );
     // Explicit 16 passes the parameter checks; the garbage ciphertext
     // then fails authentication instead.
     assert_eq!(
-        decrypt(&build(Some(16)), b"x").map(|_| ()),
+        decrypt(&build(Some(16)), Password(b"x")).map(|_| ()),
         Err(Error::Decryption)
     );
 }
@@ -504,7 +522,7 @@ fn reject_unsupported_prf() {
         );
         let cipher_algid = encode_aes256_cbc_algid(&[0; 16]);
         let blob = envelope(&kdf_params, cipher_algid, &[0; 16]);
-        assert_eq!(decrypt(&blob, b"x").map(|_| ()), Err(refused));
+        assert_eq!(decrypt(&blob, Password(b"x")).map(|_| ()), Err(refused));
     }
 }
 
@@ -517,7 +535,7 @@ fn reject_pbes1_outer_oid() {
     let ct = alloc::vec![0u8; 16];
     let blob = encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat());
     assert_eq!(
-        decrypt(&blob, b"x").map(|_| ()),
+        decrypt(&blob, Password(b"x")).map(|_| ()),
         Err(Error::UnsupportedAlgorithm)
     );
 }
@@ -540,7 +558,7 @@ fn reject_unsupported_cipher() {
     let cipher_algid = algorithm_identifier_with(aes128_cbc, &encode_octet_string(&iv));
     let blob = envelope(&kdf_params, cipher_algid, &[0; 16]);
     assert_eq!(
-        decrypt(&blob, b"x").map(|_| ()),
+        decrypt(&blob, Password(b"x")).map(|_| ()),
         Err(Error::UnsupportedAlgorithm)
     );
 }
@@ -550,20 +568,20 @@ fn pem_roundtrip() {
     let mut rng = test_rng(b"pem-roundtrip");
     let inner = synthetic_pkcs8();
     let params = test_params(CipherChoice::Aes256Gcm);
-    let pem = encrypt_pem(&inner, b"pass", &params, &mut rng).unwrap();
+    let pem = encrypt_pem(Plaintext(&inner), Password(b"pass"), &params, &mut rng).unwrap();
     assert!(pem.starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----\n"));
     assert!(
         pem.trim_end()
             .ends_with("-----END ENCRYPTED PRIVATE KEY-----")
     );
-    let out = decrypt_pem(&pem, b"pass").unwrap();
+    let out = decrypt_pem(&pem, Password(b"pass")).unwrap();
     assert_eq!(*out, inner);
 }
 
 #[test]
 fn only_outer_decoding_errors_have_a_der_source() {
     use core::error::Error as _;
-    let error = decrypt(&[0x30], b"x").err().unwrap();
+    let error = decrypt(&[0x30], Password(b"x")).err().unwrap();
     assert_eq!(
         error.source().unwrap().downcast_ref(),
         Some(&crate::der::Error::Truncated)
@@ -577,7 +595,7 @@ fn rejects_bad_pem() {
     use crate::der::PemError;
     // Not a PEM at all.
     assert_eq!(
-        decrypt_pem("not pem", b"x").map(|_| ()),
+        decrypt_pem("not pem", Password(b"x")).map(|_| ()),
         Err(Error::Der(PemError::NoBlock.into()))
     );
     // Wrong label.
@@ -585,7 +603,7 @@ fn rejects_bad_pem() {
     let found = Some(PemLabel::PrivateKey);
     let other = PemError::OtherLabel { found };
     assert_eq!(
-        decrypt_pem(pem, b"x").map(|_| ()),
+        decrypt_pem(pem, Password(b"x")).map(|_| ()),
         Err(Error::Der(other.into()))
     );
 }
@@ -693,7 +711,10 @@ fn overlong_key_length_is_bad_encoding() {
     );
     let cipher_algid = encode_aes256_cbc_algid(&[0; 16]);
     let blob = envelope(&kdf_params, cipher_algid, &[0; 16]);
-    assert_eq!(decrypt(&blob, b"x").map(|_| ()), Err(Error::BadEncoding));
+    assert_eq!(
+        decrypt(&blob, Password(b"x")).map(|_| ()),
+        Err(Error::BadEncoding)
+    );
 }
 
 /// Round-trip with an iteration count whose minimal encoding carries a
@@ -704,7 +725,7 @@ fn roundtrip_iterations_with_high_bit_encoding() {
     let mut rng = test_rng(b"high-bit-iter");
     let inner = synthetic_pkcs8();
     let params = Pbes2Params::new(Prf::Sha256, 40_000, CipherChoice::Aes256Gcm, 16).unwrap();
-    let blob = encrypt(&inner, b"swordfish", &params, &mut rng).unwrap();
-    let out = decrypt(&blob, b"swordfish").unwrap();
+    let blob = encrypt(Plaintext(&inner), Password(b"swordfish"), &params, &mut rng).unwrap();
+    let out = decrypt(&blob, Password(b"swordfish")).unwrap();
     assert_eq!(*out, inner);
 }

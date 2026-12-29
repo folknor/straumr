@@ -768,7 +768,13 @@ mod tests {
         for cipher in [CipherChoice::Aes256Cbc, CipherChoice::Aes256Gcm] {
             let params = pbes2::test_params(cipher);
             // It decrypts, and there is no key in it.
-            let envelope = pbes2::encrypt(b"not a key", b"p", &params, &mut r).unwrap();
+            let envelope = pbes2::encrypt(
+                pbes2::Plaintext(b"not a key"),
+                pbes2::Password(b"p"),
+                &params,
+                &mut r,
+            )
+            .unwrap();
             assert!(matches!(
                 read(&envelope),
                 Err(PrivateKeyError::Decryption(pbes2::Error::Decryption))
