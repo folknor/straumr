@@ -235,7 +235,7 @@ impl TrafficSecrets {
         records: usize,
     ) -> Result<impl ExactSizeIterator<Item = usize> + use<>, Error> {
         // The same for every key: an update keeps the AEAD.
-        let cap = self.installed()?.aead().write_records_per_key();
+        let cap = crate::tls::limits::write_records_per_key(self.installed()?.aead());
         let first = if self.reply_pending {
             0
         } else {

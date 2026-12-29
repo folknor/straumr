@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use straumr_crypto::{
     algorithm_oid as id,
-    cipher::{Aead, AeadAlgorithm, AeadKey, Nonce96},
+    cipher::{Aead, AeadKey, Nonce96},
     der::{
         AlgorithmIdentifier, algorithm_identifier, algorithm_identifier_with, encode_integer,
         encode_octet_string, encode_sequence, pem_encode,
@@ -511,18 +511,16 @@ fn encrypted_keys(data: &[u8], marks: &mut Marks) {
 fn seal(plain: &[u8], iterations: u32, rng: &mut Rng) -> Vec<u8> {
     let salt: Vec<u8> = (0..8 + rng.below(9)).map(|_| rng.byte()).collect();
     let nonce = [(); 12].map(|()| rng.byte());
-    let mut key = AeadKey::zeroed(AeadAlgorithm::Aes256Gcm);
+    let mut key = straumr_crypto::Zeroizing::new([0; 32]);
     let hash = if rng.below(2) == 0 {
-        pbkdf2::<Sha256>(PASSWORD, Salt(&salt), iterations, key.bytes_mut())
-            .expect("some iterations");
+        pbkdf2::<Sha256>(PASSWORD, Salt(&salt), iterations, &mut key[..]).expect("some iterations");
         id::HMAC_WITH_SHA256
     } else {
-        pbkdf2::<Sha512>(PASSWORD, Salt(&salt), iterations, key.bytes_mut())
-            .expect("some iterations");
+        pbkdf2::<Sha512>(PASSWORD, Salt(&salt), iterations, &mut key[..]).expect("some iterations");
         id::HMAC_WITH_SHA512
     };
     let mut sealed = plain.to_vec();
-    let tag = Aead::new(&key)
+    let tag = Aead::new(&AeadKey::aes_256_gcm(key))
         .seal(Nonce96(nonce), &[], &mut sealed)
         .expect("a short key");
     sealed.extend(tag.0);

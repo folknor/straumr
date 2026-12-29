@@ -42,7 +42,6 @@
 
 use super::prf;
 use super::schedule::HashAlg;
-use super::suite::AeadAlg;
 use crate::tls::codec::{RECORD_HEADER_LEN, RecordHeader, encode_header};
 use crate::tls::limits::{MAX_READ_KEY_RECORDS, write_key_records};
 use crate::tls::{
@@ -50,15 +49,16 @@ use crate::tls::{
     RecordRule,
 };
 use alloc::vec::Vec;
+use straumr_crypto::cipher::AeadAlgorithm;
 use straumr_crypto::cipher::{Aead, AeadKey, AeadTag, Nonce96};
 
 /// `SecurityParameters.fixed_iv_length`: the per-direction IV bytes the
 /// `key_block` yields - 4 (the GCM salt, RFC 5288 §3) or 12 (the ChaCha20
 /// write IV, RFC 7905 §2).
-pub(crate) fn fixed_iv_len(alg: AeadAlg) -> usize {
+pub(crate) fn fixed_iv_len(alg: AeadAlgorithm) -> usize {
     match alg {
-        AeadAlg::Aes128Gcm | AeadAlg::Aes256Gcm => 4,
-        AeadAlg::ChaCha20Poly1305 => 12,
+        AeadAlgorithm::Aes128Gcm | AeadAlgorithm::Aes256Gcm => 4,
+        AeadAlgorithm::ChaCha20Poly1305 => 12,
     }
 }
 
@@ -81,7 +81,7 @@ enum NonceScheme {
 pub(crate) struct RecordCrypter12 {
     aead: Aead,
     /// Per-key record cap for the negotiated AEAD
-    /// ([`AeadAlg::write_records_per_key`], shared with TLS 1.3).
+    /// ([`crate::tls::limits::write_records_per_key`], shared with TLS 1.3).
     /// TLS 1.2 has no `KeyUpdate`, so a connection that reaches it must be
     /// torn down rather than rekeyed.
     max_records: u64,
@@ -100,19 +100,19 @@ impl RecordCrypter12 {
     /// Builds one direction's crypter. The write IV must match the key's
     /// algorithm (4 bytes for GCM or 12 for ChaCha20-Poly1305).
     pub(crate) fn new(key: AeadKey, write_iv: &[u8]) -> Self {
-        let alg = AeadAlg::of(key.algorithm());
+        let alg = key.algorithm();
         assert_eq!(
             write_iv.len(),
             fixed_iv_len(alg),
             "TLS 1.2 write IV length does not match the suite's fixed_iv_length"
         );
         let nonce = match alg {
-            AeadAlg::Aes128Gcm | AeadAlg::Aes256Gcm => {
+            AeadAlgorithm::Aes128Gcm | AeadAlgorithm::Aes256Gcm => {
                 let mut salt = [0u8; 4];
                 salt.copy_from_slice(write_iv);
                 NonceScheme::Explicit { salt }
             }
-            AeadAlg::ChaCha20Poly1305 => {
+            AeadAlgorithm::ChaCha20Poly1305 => {
                 let mut iv = [0u8; 12];
                 iv.copy_from_slice(write_iv);
                 NonceScheme::Xor { iv }
@@ -123,7 +123,7 @@ impl RecordCrypter12 {
         drop(key);
         RecordCrypter12 {
             aead,
-            max_records: alg.write_records_per_key().max(),
+            max_records: crate::tls::limits::write_records_per_key(alg).max(),
             nonce,
             seq: 0,
             #[cfg(test)]
@@ -143,22 +143,20 @@ impl RecordCrypter12 {
     /// in that order.
     pub(crate) fn derive_pair(
         hash: HashAlg,
-        alg: AeadAlg,
+        alg: AeadAlgorithm,
         master: &[u8; 48],
         server_random: &[u8; 32],
         client_random: &[u8; 32],
     ) -> (Self, Self) {
-        let mut client_key = AeadKey::zeroed(alg.algorithm());
-        let mut server_key = AeadKey::zeroed(alg.algorithm());
-        let key_len = client_key.bytes_mut().len();
+        let key_len = alg.key_len();
         let iv_len = fixed_iv_len(alg);
         let mut kb = straumr_crypto::Zeroizing::new(alloc::vec![0u8; 2 * key_len + 2 * iv_len]);
         prf::key_block(hash, master, server_random, client_random, &mut kb);
         let (c_key, rest) = kb.split_at(key_len);
         let (s_key, rest) = rest.split_at(key_len);
         let (c_iv, s_iv) = rest.split_at(iv_len);
-        client_key.bytes_mut().copy_from_slice(c_key);
-        server_key.bytes_mut().copy_from_slice(s_key);
+        let client_key = alg.import_key(c_key).expect("split at key length");
+        let server_key = alg.import_key(s_key).expect("split at key length");
         let client = Self::new(client_key, c_iv);
         let server = Self::new(server_key, s_iv);
         (client, server)
@@ -454,13 +452,11 @@ mod tests {
     /// Builds a pair of `RecordCrypter12` instances for one direction's worth
     /// of round-trip testing (encrypter writes, decrypter reads, using the
     /// same key/IV). Sequence counters move in lockstep.
-    fn test_key(alg: AeadAlg, bytes: &[u8]) -> AeadKey {
-        let mut key = AeadKey::zeroed(alg.algorithm());
-        key.bytes_mut().copy_from_slice(bytes);
-        key
+    fn test_key(alg: AeadAlgorithm, bytes: &[u8]) -> AeadKey {
+        alg.import_key(bytes).unwrap()
     }
 
-    fn pair(alg: AeadAlg, key: &[u8], iv: &[u8]) -> (RecordCrypter12, RecordCrypter12) {
+    fn pair(alg: AeadAlgorithm, key: &[u8], iv: &[u8]) -> (RecordCrypter12, RecordCrypter12) {
         (
             RecordCrypter12::new(test_key(alg, key), iv),
             RecordCrypter12::new(test_key(alg, key), iv),
@@ -474,7 +470,7 @@ mod tests {
     }
 
     /// The per-direction IV the key block yields for `alg`, as test filler.
-    fn iv_for(alg: AeadAlg) -> Vec<u8> {
+    fn iv_for(alg: AeadAlgorithm) -> Vec<u8> {
         (0xa1..).take(fixed_iv_len(alg)).collect()
     }
 
@@ -486,9 +482,9 @@ mod tests {
         let payload = (0..100u8).collect::<Vec<u8>>();
 
         for (alg, key_len) in [
-            (AeadAlg::Aes128Gcm, 16usize),
-            (AeadAlg::Aes256Gcm, 32),
-            (AeadAlg::ChaCha20Poly1305, 32),
+            (AeadAlgorithm::Aes128Gcm, 16usize),
+            (AeadAlgorithm::Aes256Gcm, 32),
+            (AeadAlgorithm::ChaCha20Poly1305, 32),
         ] {
             let key: Vec<u8> = (0..u8::try_from(key_len).unwrap()).collect();
             let (mut enc, mut dec) = pair(alg, &key, &iv_for(alg));
@@ -510,8 +506,8 @@ mod tests {
     fn tampering_is_rejected() {
         let payload = alloc::vec![0x42u8; 100];
 
-        for alg in [AeadAlg::Aes128Gcm, AeadAlg::ChaCha20Poly1305] {
-            let key = alloc::vec![0x33u8; if alg == AeadAlg::Aes128Gcm { 16 } else { 32 }];
+        for alg in [AeadAlgorithm::Aes128Gcm, AeadAlgorithm::ChaCha20Poly1305] {
+            let key = alloc::vec![0x33u8; if alg == AeadAlgorithm::Aes128Gcm { 16 } else { 32 }];
             let iv = iv_for(alg);
             // The first fragment byte: the explicit nonce for GCM, the
             // ciphertext for ChaCha20. Then a body byte, then the tag.
@@ -534,9 +530,9 @@ mod tests {
     fn a_refused_record_keeps_its_bytes_and_its_number() {
         let ct = ContentType::ApplicationData;
         for (alg, key_len) in [
-            (AeadAlg::Aes128Gcm, 16),
-            (AeadAlg::Aes256Gcm, 32),
-            (AeadAlg::ChaCha20Poly1305, 32),
+            (AeadAlgorithm::Aes128Gcm, 16),
+            (AeadAlgorithm::Aes256Gcm, 32),
+            (AeadAlgorithm::ChaCha20Poly1305, 32),
         ] {
             for len in [0, 40, 5000, crate::tls::codec::MAX_PLAINTEXT_FRAGMENT] {
                 let payload = alloc::vec![0x5a; len];
@@ -566,7 +562,7 @@ mod tests {
     fn explicit_nonce_matches_seq_counter() {
         let payload = alloc::vec![0u8; 4];
         let key = [0u8; 16];
-        let mut enc = RecordCrypter12::new(test_key(AeadAlg::Aes128Gcm, &key), &[0; 4]);
+        let mut enc = RecordCrypter12::new(test_key(AeadAlgorithm::Aes128Gcm, &key), &[0; 4]);
 
         // Emit a few records and check each explicit nonce.
         for expected_seq in 0u64..5 {
@@ -590,10 +586,10 @@ mod tests {
             0x0f, 0x1e, 0x2d, 0x3c, 0x4b, 0x5a, 0x69, 0x78, 0x87, 0x96, 0xa5, 0xb4,
         ];
         let payload = b"RFC 7905 nonce construction";
-        let aead = Aead::new(&test_key(AeadAlg::ChaCha20Poly1305, &key));
+        let aead = Aead::new(&test_key(AeadAlgorithm::ChaCha20Poly1305, &key));
 
         // TLS: records 0, 1, 2 under one crypter.
-        let mut enc = RecordCrypter12::new(test_key(AeadAlg::ChaCha20Poly1305, &key), &iv);
+        let mut enc = RecordCrypter12::new(test_key(AeadAlgorithm::ChaCha20Poly1305, &key), &iv);
         for seq in 0u64..3 {
             let wire = enc.encrypt(ContentType::ApplicationData, payload).unwrap();
             assert_eq!(wire.len(), payload.len() + 16, "no explicit nonce");
@@ -634,7 +630,7 @@ mod tests {
         );
         let (mut client, mut server) = RecordCrypter12::derive_pair(
             HashAlg::Sha256,
-            AeadAlg::ChaCha20Poly1305,
+            AeadAlgorithm::ChaCha20Poly1305,
             &master,
             &server_random,
             &client_random,
@@ -679,7 +675,7 @@ mod tests {
         // construction is deterministic in the sequence number.
         let (mut client, mut server) = RecordCrypter12::derive_pair(
             HashAlg::Sha256,
-            AeadAlg::ChaCha20Poly1305,
+            AeadAlgorithm::ChaCha20Poly1305,
             &master,
             &server_random,
             &client_random,
@@ -725,9 +721,9 @@ mod tests {
         let sr = [0x01u8; 32];
         let cr = [0x02u8; 32];
         for (hash, alg, key_len) in [
-            (HashAlg::Sha256, AeadAlg::Aes128Gcm, 16usize),
-            (HashAlg::Sha384, AeadAlg::Aes256Gcm, 32),
-            (HashAlg::Sha256, AeadAlg::ChaCha20Poly1305, 32),
+            (HashAlg::Sha256, AeadAlgorithm::Aes128Gcm, 16usize),
+            (HashAlg::Sha384, AeadAlgorithm::Aes256Gcm, 32),
+            (HashAlg::Sha256, AeadAlgorithm::ChaCha20Poly1305, 32),
         ] {
             let iv_len = fixed_iv_len(alg);
             let mut kb = straumr_crypto::Zeroizing::new(alloc::vec![0u8; 2 * key_len + 2 * iv_len]);
@@ -769,7 +765,8 @@ mod tests {
     }
 
     /// AES-GCM's per-key cap, shared with TLS 1.3.
-    const MAX_RECORDS_GCM: u64 = AeadAlg::Aes128Gcm.write_records_per_key().max();
+    const MAX_RECORDS_GCM: u64 =
+        crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max();
 
     const WRITE_FULL: Error = Error::Limit(crate::tls::TlsLimit::WriteKeyRecords);
     const READ_FULL: Error = Error::Limit(crate::tls::TlsLimit::ReadKeyRecords);
@@ -782,12 +779,12 @@ mod tests {
     #[test]
     fn per_aead_record_caps_and_the_closing_alert_exception() {
         assert_eq!(
-            AeadAlg::Aes256Gcm.write_records_per_key().max(),
+            crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes256Gcm).max(),
             MAX_RECORDS_GCM
         );
         let key = [0x11u8; 32];
 
-        let mut gcm = RecordCrypter12::new(test_key(AeadAlg::Aes256Gcm, &key), &[0; 4]);
+        let mut gcm = RecordCrypter12::new(test_key(AeadAlgorithm::Aes256Gcm, &key), &[0; 4]);
         gcm.set_seq_for_test(MAX_RECORDS_GCM - 2);
         assert!(gcm.encrypt(ContentType::ApplicationData, &[0u8; 8]).is_ok());
         assert!(matches!(
@@ -804,7 +801,8 @@ mod tests {
             Err(WRITE_FULL)
         ));
         // The alert is read in its slot.
-        let mut gcm_reader = RecordCrypter12::new(test_key(AeadAlg::Aes256Gcm, &key), &[0; 4]);
+        let mut gcm_reader =
+            RecordCrypter12::new(test_key(AeadAlgorithm::Aes256Gcm, &key), &[0; 4]);
         gcm_reader.set_seq_for_test(MAX_RECORDS_GCM - 1);
         assert!(
             gcm_reader
@@ -814,7 +812,8 @@ mod tests {
 
         // ChaCha20-Poly1305 has no such limit: the old shared 2^23 cap does
         // not apply to it.
-        let mut chacha = RecordCrypter12::new(test_key(AeadAlg::ChaCha20Poly1305, &key), &[0; 12]);
+        let mut chacha =
+            RecordCrypter12::new(test_key(AeadAlgorithm::ChaCha20Poly1305, &key), &[0; 12]);
         chacha.set_seq_for_test((1 << 23) + 1);
         assert!(
             chacha
@@ -833,7 +832,7 @@ mod tests {
     fn capacity_and_terminal_alert_slot() {
         let ct = ContentType::ApplicationData;
         let alert = ContentType::Alert;
-        let (mut writer, mut reader) = pair(AeadAlg::Aes128Gcm, &[1; 16], &[0; 4]);
+        let (mut writer, mut reader) = pair(AeadAlgorithm::Aes128Gcm, &[1; 16], &[0; 4]);
         writer.set_seq_for_test(MAX_RECORDS_GCM - 2);
         assert_eq!(writer.check_application_capacity(2), Err(WRITE_FULL));
         writer.check_application_capacity(1).unwrap();
@@ -862,7 +861,7 @@ mod tests {
             ContentType::Handshake,
             ContentType::ChangeCipherSpec,
         ] {
-            let (mut w, mut r) = pair(AeadAlg::ChaCha20Poly1305, &[7; 32], &[0; 12]);
+            let (mut w, mut r) = pair(AeadAlgorithm::ChaCha20Poly1305, &[7; 32], &[0; 12]);
             w.set_seq_for_test(u64::MAX - 1);
             r.set_seq_for_test(u64::MAX - 1);
             let mut wire = Vec::new();
@@ -883,7 +882,7 @@ mod tests {
 
     #[test]
     fn overflow_does_not_advance_either_direction() {
-        let (mut writer, mut reader) = pair(AeadAlg::Aes128Gcm, &[7; 16], &[0; 4]);
+        let (mut writer, mut reader) = pair(AeadAlgorithm::Aes128Gcm, &[7; 16], &[0; 4]);
         let ct = ContentType::ApplicationData;
         let mut bytes = alloc::vec![0; crate::tls::codec::MAX_PLAINTEXT_FRAGMENT + 1];
         let ours = Err(Error::Internal(InternalFault::RecordLength));
@@ -906,8 +905,8 @@ mod tests {
     fn a_failed_seal_leaves_no_trace() {
         use straumr_crypto::cipher::AeadError;
         for (alg, key, iv) in [
-            (AeadAlg::Aes128Gcm, &[7; 16][..], &[0; 4][..]),
-            (AeadAlg::ChaCha20Poly1305, &[7; 32], &[0; 12]),
+            (AeadAlgorithm::Aes128Gcm, &[7; 16][..], &[0; 4][..]),
+            (AeadAlgorithm::ChaCha20Poly1305, &[7; 32], &[0; 12]),
         ] {
             let (mut writer, _) = pair(alg, key, iv);
             writer.set_seq_for_test(7);
@@ -928,13 +927,14 @@ mod tests {
     #[test]
     fn short_fragment_rejected() {
         let key = [0u8; 32];
-        let mut gcm = RecordCrypter12::new(test_key(AeadAlg::Aes256Gcm, &key), &[0; 4]);
+        let mut gcm = RecordCrypter12::new(test_key(AeadAlgorithm::Aes256Gcm, &key), &[0; 4]);
         let short = [0u8; 23];
         assert_eq!(
             gcm.decrypt(&header(ContentType::ApplicationData, &short), &short),
             Err(RecordRule::ShortProtected.into())
         );
-        let mut chacha = RecordCrypter12::new(test_key(AeadAlg::ChaCha20Poly1305, &key), &[0; 12]);
+        let mut chacha =
+            RecordCrypter12::new(test_key(AeadAlgorithm::ChaCha20Poly1305, &key), &[0; 12]);
         let short = [0u8; 15];
         assert_eq!(
             chacha.decrypt(&header(ContentType::ApplicationData, &short), &short),
@@ -954,6 +954,6 @@ mod tests {
     #[should_panic(expected = "fixed_iv_length")]
     fn wrong_iv_length_panics() {
         let key = [0u8; 32];
-        let _ = RecordCrypter12::new(test_key(AeadAlg::ChaCha20Poly1305, &key), &[0; 4]);
+        let _ = RecordCrypter12::new(test_key(AeadAlgorithm::ChaCha20Poly1305, &key), &[0; 4]);
     }
 }

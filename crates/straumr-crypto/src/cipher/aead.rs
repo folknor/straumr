@@ -7,75 +7,108 @@
 use super::{AeadError, AeadTag, Aes128, Aes256, ChaCha20Poly1305, Gcm, Nonce96};
 use crate::zeroize::Zeroizing;
 
-/// The algorithms of [`Aead`]. The length of a key does not identify one:
-/// AES-256-GCM and ChaCha20-Poly1305 both take 32 bytes.
-///
-/// It is closed, so that a caller who assigns limits or identifiers to the
-/// algorithms has to decide about a new one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AeadAlgorithm {
-    /// AES-128 in GCM.
-    Aes128Gcm,
-    /// AES-256 in GCM.
-    Aes256Gcm,
-    /// ChaCha20-Poly1305 (RFC 8439).
-    ChaCha20Poly1305,
+/// An exact-length key import was given the wrong number of bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyLengthError {
+    /// Required size in bytes.
+    pub expected: usize,
+    /// Supplied size in bytes.
+    pub actual: usize,
 }
 
-/// An unexpanded key together with its algorithm, wiped when it is dropped.
+impl core::fmt::Display for KeyLengthError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "expected {} AEAD key bytes, got {}",
+            self.expected, self.actual
+        )
+    }
+}
+
+impl core::error::Error for KeyLengthError {}
+
+/// A complete unexpanded key, wiped on drop.
 pub struct AeadKey(KeyBytes);
 
-enum KeyBytes {
-    Aes128(Zeroizing<[u8; 16]>),
-    Aes256(Zeroizing<[u8; 32]>),
-    ChaCha20Poly1305(Zeroizing<[u8; 32]>),
+macro_rules! algorithms {
+    ($($alg:ident, $ctor:ident, $n:literal, |$key:ident| $expand:expr;)+) => {
+        /// The closed set of authenticated ciphers. Equal lengths need not mean equal algorithms.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum AeadAlgorithm {
+            $(#[doc = stringify!($alg)] $alg,)+
+        }
+
+        enum KeyBytes {
+            $($alg(Zeroizing<[u8; $n]>),)+
+        }
+
+        impl AeadAlgorithm {
+            /// All algorithms supported by this crate.
+            pub const ALL: &'static [Self] = &[$(Self::$alg,)+];
+
+            /// Required key length in bytes.
+            pub const fn key_len(self) -> usize {
+                match self { $(Self::$alg => $n,)+ }
+            }
+
+            /// Copies a complete key or rejects the length before copying.
+            pub fn import_key(self, bytes: &[u8]) -> Result<AeadKey, KeyLengthError> {
+                if bytes.len() != self.key_len() {
+                    return Err(KeyLengthError { expected: self.key_len(), actual: bytes.len() });
+                }
+                self.derive_key(|out| {
+                    out.copy_from_slice(bytes);
+                    Ok(())
+                })
+            }
+
+            /// Derives directly into guarded storage. The producer must fill
+            /// the entire destination before returning success. On error the
+            /// buffer is wiped and no key is returned.
+            pub fn derive_key<E>(self, fill: impl FnOnce(&mut [u8]) -> Result<(), E>) -> Result<AeadKey, E> {
+                match self {
+                    $(Self::$alg => {
+                        let mut bytes = Zeroizing::new([0; $n]);
+                        fill(&mut bytes[..])?;
+                        Ok(AeadKey::$ctor(bytes))
+                    },)+
+                }
+            }
+        }
+
+        impl AeadKey {
+            $(
+                #[doc = concat!("A whole key for ", stringify!($alg), ".")]
+                pub fn $ctor(key: Zeroizing<[u8; $n]>) -> Self {
+                    Self(KeyBytes::$alg(key))
+                }
+            )+
+
+            /// Algorithm this key belongs to.
+            pub fn algorithm(&self) -> AeadAlgorithm {
+                match &self.0 { $(KeyBytes::$alg(_) => AeadAlgorithm::$alg,)+ }
+            }
+
+            /// Borrows the secret bytes without allowing mutation.
+            pub fn as_bytes(&self) -> &[u8] {
+                match &self.0 { $(KeyBytes::$alg(bytes) => &bytes[..],)+ }
+            }
+        }
+
+        impl Aead {
+            /// Expands a complete key. Both keys wipe their storage on drop.
+            pub fn new(key: &AeadKey) -> Self {
+                Self(match &key.0 { $(KeyBytes::$alg($key) => $expand,)+ })
+            }
+        }
+    };
 }
 
-impl AeadKey {
-    /// For [`AeadAlgorithm::Aes128Gcm`].
-    pub fn aes_128_gcm(key: Zeroizing<[u8; 16]>) -> Self {
-        Self(KeyBytes::Aes128(key))
-    }
-
-    /// For [`AeadAlgorithm::Aes256Gcm`].
-    pub fn aes_256_gcm(key: Zeroizing<[u8; 32]>) -> Self {
-        Self(KeyBytes::Aes256(key))
-    }
-
-    /// For [`AeadAlgorithm::ChaCha20Poly1305`].
-    pub fn chacha20_poly1305(key: Zeroizing<[u8; 32]>) -> Self {
-        Self(KeyBytes::ChaCha20Poly1305(key))
-    }
-
-    /// A key of zeros, to derive or copy the real one into through
-    /// [`bytes_mut`](Self::bytes_mut).
-    ///
-    /// Nothing notices a key that was never filled, and one of zeros protects
-    /// nothing.
-    pub fn zeroed(algorithm: AeadAlgorithm) -> Self {
-        Self(match algorithm {
-            AeadAlgorithm::Aes128Gcm => KeyBytes::Aes128(Zeroizing::new([0; 16])),
-            AeadAlgorithm::Aes256Gcm => KeyBytes::Aes256(Zeroizing::new([0; 32])),
-            AeadAlgorithm::ChaCha20Poly1305 => KeyBytes::ChaCha20Poly1305(Zeroizing::new([0; 32])),
-        })
-    }
-
-    /// The whole key, as long as its algorithm wants it.
-    pub fn bytes_mut(&mut self) -> &mut [u8] {
-        match &mut self.0 {
-            KeyBytes::Aes128(key) => &mut key[..],
-            KeyBytes::Aes256(key) | KeyBytes::ChaCha20Poly1305(key) => &mut key[..],
-        }
-    }
-
-    /// The algorithm the key was made for.
-    pub fn algorithm(&self) -> AeadAlgorithm {
-        match &self.0 {
-            KeyBytes::Aes128(_) => AeadAlgorithm::Aes128Gcm,
-            KeyBytes::Aes256(_) => AeadAlgorithm::Aes256Gcm,
-            KeyBytes::ChaCha20Poly1305(_) => AeadAlgorithm::ChaCha20Poly1305,
-        }
-    }
+algorithms! {
+    Aes128Gcm, aes_128_gcm, 16, |k| Cipher::AesGcm(Gcm::new(Aes128::new(k)));
+    Aes256Gcm, aes_256_gcm, 32, |k| Cipher::AesGcm(Gcm::new(Aes256::new(k)));
+    ChaCha20Poly1305, chacha20_poly1305, 32, |k| Cipher::ChaCha20Poly1305(ChaCha20Poly1305::new(k));
 }
 
 /// An expanded key, ready to seal and open messages in place.
@@ -94,16 +127,6 @@ enum Cipher {
 }
 
 impl Aead {
-    /// Expands `key`, which stays the caller's to drop. The expanded key is
-    /// wiped with the `Aead`.
-    pub fn new(key: &AeadKey) -> Self {
-        Self(match &key.0 {
-            KeyBytes::Aes128(key) => Cipher::AesGcm(Gcm::new(Aes128::new(key))),
-            KeyBytes::Aes256(key) => Cipher::AesGcm(Gcm::new(Aes256::new(key))),
-            KeyBytes::ChaCha20Poly1305(key) => Cipher::ChaCha20Poly1305(ChaCha20Poly1305::new(key)),
-        })
-    }
-
     /// Encrypts `buffer` in place and returns the tag over it and `aad`.
     ///
     /// `nonce` must never have sealed another message under this key: see
@@ -159,7 +182,7 @@ mod tests {
     /// The constructors of whole keys name the algorithm that they say.
     #[test]
     fn a_whole_key_is_for_the_algorithm_it_names() {
-        for (mut key, algorithm, bytes) in [
+        for (key, algorithm, bytes) in [
             (
                 AeadKey::aes_128_gcm([1; 16].into()),
                 AeadAlgorithm::Aes128Gcm,
@@ -177,7 +200,7 @@ mod tests {
             ),
         ] {
             assert_eq!(key.algorithm(), algorithm);
-            assert_eq!(key.bytes_mut(), bytes);
+            assert_eq!(key.as_bytes(), bytes);
         }
     }
 
@@ -208,9 +231,26 @@ mod tests {
         let nonce = Nonce96([9; 12]);
         let aad = b"header";
         for (algorithm, key_len, reference) in cases {
-            let mut key = AeadKey::zeroed(algorithm);
-            assert_eq!(key.bytes_mut().len(), key_len);
-            key.bytes_mut().copy_from_slice(&bytes[..key_len]);
+            assert_eq!(algorithm.key_len(), key_len);
+            let key = algorithm.import_key(&bytes[..key_len]).unwrap();
+            for actual in [key_len - 1, key_len + 1] {
+                assert_eq!(
+                    algorithm.import_key(&[0; 33][..actual]).err(),
+                    Some(KeyLengthError {
+                        expected: key_len,
+                        actual
+                    })
+                );
+            }
+            assert_eq!(
+                algorithm
+                    .derive_key(|out| {
+                        out[0] = 1;
+                        Err("incomplete")
+                    })
+                    .err(),
+                Some("incomplete")
+            );
             assert_eq!(key.algorithm(), algorithm);
             let aead = Aead::new(&key);
 

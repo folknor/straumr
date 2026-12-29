@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 
 use straumr_crypto::{
-    cipher::{Aead, AeadAlgorithm, AeadKey, AeadTag, Nonce96},
+    cipher::{Aead, AeadAlgorithm, AeadTag, Nonce96},
     ec::{CurveId, EcPublicKey, EcdsaPrivateKey, EcdsaSignature},
     hash::{Digest, HmacKey, HmacSha256, Sha256, Sha384},
 };
@@ -179,13 +179,6 @@ impl Suite {
         };
         Some(Self { tls13, hash, aead })
     }
-
-    fn key_len(self) -> usize {
-        match self.aead {
-            AeadAlgorithm::Aes128Gcm => 16,
-            AeadAlgorithm::Aes256Gcm | AeadAlgorithm::ChaCha20Poly1305 => 32,
-        }
-    }
 }
 
 /// The key of one direction, with the number of the next record.
@@ -198,8 +191,7 @@ pub struct RecordKey {
 
 impl RecordKey {
     fn new(suite: Suite, key: &[u8], iv: &[u8]) -> Self {
-        let mut expanded = AeadKey::zeroed(suite.aead);
-        expanded.bytes_mut().copy_from_slice(key);
+        let expanded = suite.aead.import_key(key).unwrap();
         Self {
             aead: Aead::new(&expanded),
             iv: iv.to_vec(),
@@ -209,13 +201,13 @@ impl RecordKey {
     }
 
     pub fn tls13(suite: Suite, secret: &[u8]) -> Self {
-        let key = suite.hash.expand_label(secret, "key", suite.key_len());
+        let key = suite.hash.expand_label(secret, "key", suite.aead.key_len());
         Self::new(suite, &key, &suite.hash.expand_label(secret, "iv", 12))
     }
 
     /// Of the client or of the server, by the key block of RFC 5246 section 6.3.
     pub fn tls12(suite: Suite, master: &[u8], randoms: &Randoms, client: bool) -> Self {
-        let key = suite.key_len();
+        let key = suite.aead.key_len();
         // RFC 5288 has the rest of the nonce in the record, RFC 7905 has none there.
         let iv = if suite.aead == AeadAlgorithm::ChaCha20Poly1305 {
             12

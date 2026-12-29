@@ -39,12 +39,11 @@ be read and written to a file but not changed.
 ## Sealing a message
 
 ```rust
-use straumr_crypto::cipher::{Aead, AeadAlgorithm, AeadError, AeadKey, Nonce96};
+use straumr_crypto::cipher::{Aead, AeadAlgorithm, AeadError, Nonce96};
 use straumr_crypto::rng::{OsRng, RngCore, RngError};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut key = AeadKey::zeroed(AeadAlgorithm::Aes256Gcm);
-    OsRng.try_fill_bytes(key.bytes_mut())?;
+    let key = AeadAlgorithm::Aes256Gcm.derive_key(|out| OsRng.try_fill_bytes(out))?;
     let aead = Aead::new(&key);
 
     let mut message = *b"attack at dawn";

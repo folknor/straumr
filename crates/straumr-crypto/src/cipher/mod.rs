@@ -24,7 +24,7 @@ pub(crate) use gcm::Gcm;
 pub use gcm::{GcmBlocks, gcm_at_every_level};
 // What other crates use: the operation on the types below, and the question
 // that follows. The ciphers themselves are for this crate alone.
-pub use aead::{Aead, AeadAlgorithm, AeadKey};
+pub use aead::{Aead, AeadAlgorithm, AeadKey, KeyLengthError};
 
 /// Whether AES-GCM with a key expanded now would run on the CPU's AES and
 /// carry-less multiply instructions, asked of the dispatcher that picks each

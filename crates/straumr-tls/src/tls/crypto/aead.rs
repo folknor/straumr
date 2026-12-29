@@ -33,7 +33,7 @@ pub(crate) struct RecordCrypter {
     iv: [u8; 12],
     seq: u64,
     /// The write-side per-key ceiling for this AEAD
-    /// ([`AeadAlg::write_records_per_key`](super::suite::AeadAlg::write_records_per_key)).
+    /// ([`crate::tls::limits::write_records_per_key`]).
     max_write: Bound<u64>,
     #[cfg(test)]
     fail_seals: bool,
@@ -50,7 +50,7 @@ impl RecordCrypter {
             aead,
             iv: *iv,
             seq: 0,
-            max_write: secret.aead().write_records_per_key(),
+            max_write: crate::tls::limits::write_records_per_key(secret.aead()),
             #[cfg(test)]
             fail_seals: false,
         }
@@ -240,9 +240,9 @@ impl Drop for RecordCrypter {
 
 #[cfg(test)]
 mod tests {
-    use super::super::suite::AeadAlg;
     use super::*;
     use crate::tls::TlsLimit;
+    use straumr_crypto::cipher::AeadAlgorithm;
     use straumr_test_support::from_hex;
     use straumr_test_support::from_hex_vec;
 
@@ -366,9 +366,9 @@ mod tests {
     #[test]
     fn a_refused_record_keeps_its_bytes_and_its_number() {
         for alg in [
-            AeadAlg::Aes128Gcm,
-            AeadAlg::Aes256Gcm,
-            AeadAlg::ChaCha20Poly1305,
+            AeadAlgorithm::Aes128Gcm,
+            AeadAlgorithm::Aes256Gcm,
+            AeadAlgorithm::ChaCha20Poly1305,
         ] {
             for len in [0, 40, 5000, crate::tls::codec::MAX_PLAINTEXT_FRAGMENT] {
                 let content = alloc::vec![0x5a; len];
@@ -435,7 +435,7 @@ mod tests {
         let aead = Aead::new(&key);
 
         // A peer that never rekeyed: its record five past our write cap.
-        let cap = secret.aead().write_records_per_key().max();
+        let cap = crate::tls::limits::write_records_per_key(secret.aead()).max();
         let seq: u64 = cap + 5;
         let mut nonce = *iv;
         for (i, b) in seq.to_be_bytes().iter().enumerate() {
@@ -474,10 +474,16 @@ mod tests {
     /// shared policy cannot pass through the derived boundary tests.
     #[test]
     fn per_key_ceilings_are_the_rfc_values() {
-        assert_eq!(AeadAlg::Aes128Gcm.write_records_per_key().max(), 23_726_566);
-        assert_eq!(AeadAlg::Aes256Gcm.write_records_per_key().max(), 23_726_566);
         assert_eq!(
-            AeadAlg::ChaCha20Poly1305.write_records_per_key().max(),
+            crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max(),
+            23_726_566
+        );
+        assert_eq!(
+            crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes256Gcm).max(),
+            23_726_566
+        );
+        assert_eq!(
+            crate::tls::limits::write_records_per_key(AeadAlgorithm::ChaCha20Poly1305).max(),
             u64::MAX
         );
     }
@@ -486,7 +492,7 @@ mod tests {
     /// `u64::MAX - 1` goes out, the next stops at the wrap guard.
     #[test]
     fn chacha_write_runs_to_the_sequence_wrap() {
-        let secret = TrafficSecret::of(AeadAlg::ChaCha20Poly1305, [0x42; 32]);
+        let secret = TrafficSecret::of(AeadAlgorithm::ChaCha20Poly1305, [0x42; 32]);
         let mut w = secret.crypter();
         w.set_seq_for_test(23_726_566);
         assert!(w.encrypt(ContentType::ApplicationData, b"x").is_ok());

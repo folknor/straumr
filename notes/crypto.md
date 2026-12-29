@@ -27,34 +27,6 @@ place is said in the hygiene accounts.
 
 # Authenticated encryption
 
-## ALG-001 - An unfinished AEAD key is already a key that is accepted
-
-*Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**An unfinished AEAD key is already an accepted key.** `cipher/aead.rs::AeadKey::zeroed` returns the same type accepted by Aead::new. TLS 1.2 in `tls/crypto/aead12.rs` even constructs one to ask its mutable slice for the key length before splitting the key block. The observed caller fills both keys. The API documents that omission goes unnoticed. Give the algorithm a length query and accept exact-size material or a derivation returning a complete typed array. Keep scratch storage distinct from an expandable key. Compile-fail tests can forbid expanding a scratch buffer and unit tests can reject wrong lengths. No type proves the provenance of caller-supplied bytes.
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`cipher/aead.rs` gets the most important distinction right. An AES-256 key and a ChaCha key remain different variants even though their arrays have the same size. But `AeadKey::zeroed` already returns a key acceptable to `Aead::new`. The caller can fill part of `bytes_mut()`, expand, change the bytes and expand again. In TLS 1.2 `RecordCrypter12::derive_pair` needs two live dummy keys just to discover the length and split a buffer. TLS 1.3 `key_iv` instead chooses the array size and whole-key constructor itself.
-
-Give `AeadAlgorithm` a derived key length and an exact-length import operation, with a typed length error for dynamic input. For derivation, let it create private zeroizing storage and run a fallible producer over the exact destination. Publish the key only on success. A callback cannot prove that every byte was written. For the common split-buffer case use exact slice conversion, and for HKDF let the expansion operation own the fill. Retain explicit whole-key construction for known arrays. This distinguishes intentional all-zero material from an unfinished operation. It also removes the need for mutable access to a finished key.
-
-## ALG-002 - Which key, primitive and size belong to an AEAD is written down several times, also in TLS
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`cipher/aead.rs` spells this out in `AeadAlgorithm`, `KeyBytes`, the three whole-key constructors, `zeroed`, `bytes_mut`, `algorithm` and `Aead::new`. The AES schedule rows in `cipher/aes/mod.rs` own the corresponding AES input sizes. TLS `crypto/suite.rs` repeats the identity in `AeadAlg::{algorithm,of}`. TLS `crypto/schedule.rs::key_iv` chooses the constructor and expansion width again. TLS 1.2 already asks the key for its width. The mappings agree. The two tests in `cipher/aead.rs` and TLS suite mapping tests catch today's permutations, including the two 32-byte variants.
-
-Generate the key variants, exact storage, constructors, introspection and expansion from one crypto declaration using the primitive key types. Keep the two operational cipher variants where the AES schedules converge. Use the crypto identity directly in TLS with TLS-owned functions for record limits and nonce rules. If a proper subset becomes necessary, define one checked projection to that subset. TLS 1.3 should supply the label and context to a destination of the selected size.
-
-*Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**Algorithm inventory is repeated across a crate boundary and again in a safety assertion.** `crypto/suite.rs::AeadAlg` mirrors the crypto crate's `AeadAlgorithm` with two exhaustive matches. The dependency direction explains why TLS record budgets live in TLS. It does not require a second enum for the same set. `limits.rs` then lists three variants again to check the update cadence. Exhaustive conversions and `a_suite_and_its_algorithm_name_each_other` check today's mapping, but adding a variant need not update that local array. Use the crypto identifier with a TLS-owned exhaustive budget function and iterate actual supported suites in the assertion, or generate the TLS subset and its enumeration together if it must be narrower. Keep independent mapping tests. The separate CPU-dependent ranking in `ranked` is deliberate and already takes a capability flag for tests.
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`crypto/suite.rs::AeadAlg::{algorithm,of}` are hand-maintained inverses checked by `a_suite_and_its_algorithm_name_each_other`. Generate both from one mapping or use the crypto algorithm directly with exhaustive TLS-specific properties.
-
 ## ALG-003 - Sealing and opening are told apart by booleans, and a kernel returns a bare count to resume from
 
 *Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*

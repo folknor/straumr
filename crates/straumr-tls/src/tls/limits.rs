@@ -47,12 +47,12 @@
 //! below the looser layer it backs up, and keep a real handshake well inside
 //! all of them.
 
-use super::crypto::AeadAlg;
 use super::{Error, TlsLimit};
 use crate::x509::limits::VERIFY_LIMITS;
 use core::num::NonZeroU32;
 use core::ops::Sub;
 use core::time::Duration;
+use straumr_crypto::cipher::AeadAlgorithm;
 
 /// The most of something, and the name that a refusal over it has. The two are joined here
 /// alone: a site asks one of the checks and passes on what it says. None of them counts
@@ -119,7 +119,7 @@ pub(crate) const MAX_CHACHA20_WRITE_RECORDS: Bound<u64> = write_key_records(u64:
 /// Write-side record count at which the TLS 1.3 engines initiate a `KeyUpdate`.
 ///
 /// This is a rekey *cadence*, the same for every suite, not a safety bound: that is
-/// [`AeadAlg::write_records_per_key`]. A `KeyUpdate` is cheap, so
+/// [`write_records_per_key`]. A `KeyUpdate` is cheap, so
 /// rotating well before it costs nothing. It is not derived from the
 /// ceiling, which would move ChaCha20-Poly1305's rotation out to sequence
 /// exhaustion.
@@ -360,18 +360,21 @@ pub(crate) const VERIFIER_REFUSALS_QUIET: Duration = Duration::from_secs(60);
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 pub(crate) const IDLE_THREAD: Duration = Duration::from_secs(5);
 
-// An update comes before the key is used up, whatever the suite, and not before every record.
+/// The write budget shared by TLS 1.2 and 1.3 for one traffic key.
+pub(crate) const fn write_records_per_key(algorithm: AeadAlgorithm) -> Bound<u64> {
+    match algorithm {
+        AeadAlgorithm::Aes128Gcm | AeadAlgorithm::Aes256Gcm => MAX_AES_GCM_WRITE_RECORDS,
+        AeadAlgorithm::ChaCha20Poly1305 => MAX_CHACHA20_WRITE_RECORDS,
+    }
+}
+
+// An update comes before the key is used up, whatever the suite.
 const _: () = {
-    let mut suites = [
-        AeadAlg::Aes128Gcm,
-        AeadAlg::Aes256Gcm,
-        AeadAlg::ChaCha20Poly1305,
-    ]
-    .as_slice();
-    while let [aead, rest @ ..] = suites {
-        assert!(0 < KEY_UPDATE_SOFT_LIMIT);
-        assert!(KEY_UPDATE_SOFT_LIMIT < aead.write_records_per_key().max());
-        suites = rest;
+    let mut algorithms = AeadAlgorithm::ALL;
+    assert!(0 < KEY_UPDATE_SOFT_LIMIT);
+    while let [aead, rest @ ..] = algorithms {
+        assert!(KEY_UPDATE_SOFT_LIMIT < write_records_per_key(*aead).max());
+        algorithms = rest;
     }
 };
 // Checks that nobody waits for are refused before all the threads are taken by them.

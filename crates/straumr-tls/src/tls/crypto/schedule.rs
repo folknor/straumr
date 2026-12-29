@@ -33,11 +33,11 @@
 //! signature scheme. This personalizes the SHA-256 HMAC-DRBG for signing.
 
 use super::aead::RecordCrypter;
-use super::suite::{AeadAlg, SupportedCipherSuite};
+use super::suite::SupportedCipherSuite;
 use crate::tls::{Error, ExporterFault};
 use alloc::vec::Vec;
 use straumr_crypto::Zeroizing;
-use straumr_crypto::cipher::AeadKey;
+use straumr_crypto::cipher::{AeadAlgorithm, AeadKey};
 use straumr_crypto::hash::{Digest, HashId, Hmac, HmacKey, IdentifiedDigest};
 use straumr_crypto::kdf::{Prk, Salt, hkdf_expand, hkdf_extract};
 
@@ -299,12 +299,12 @@ impl HashAlg {
 #[derive(Clone)]
 pub(crate) struct TrafficSecret {
     secret: Secret,
-    aead: AeadAlg,
+    aead: AeadAlgorithm,
 }
 
 impl TrafficSecret {
     #[cfg(test)]
-    pub(crate) fn of(aead: AeadAlg, secret: impl Into<Secret>) -> Self {
+    pub(crate) fn of(aead: AeadAlgorithm, secret: impl Into<Secret>) -> Self {
         let secret = secret.into();
         Self { secret, aead }
     }
@@ -312,14 +312,14 @@ impl TrafficSecret {
     /// For TLS_AES_128_GCM_SHA256.
     #[cfg(test)]
     pub(crate) fn aes128(secret: [u8; 32]) -> Self {
-        Self::of(AeadAlg::Aes128Gcm, secret)
+        Self::of(AeadAlgorithm::Aes128Gcm, secret)
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
         self.secret.as_slice()
     }
 
-    pub(crate) fn aead(&self) -> AeadAlg {
+    pub(crate) fn aead(&self) -> AeadAlgorithm {
         self.aead
     }
 
@@ -340,17 +340,14 @@ impl TrafficSecret {
     /// The AEAD key and the IV (RFC 8446 §7.3).
     pub(super) fn key_iv(&self) -> (AeadKey, Zeroizing<[u8; 12]>) {
         with_secret!(&self.secret, |D, secret| {
-            let key = match self.aead {
-                AeadAlg::Aes128Gcm => {
-                    AeadKey::aes_128_gcm(expand_label::<D, 16>(secret, Label::KEY, None))
-                }
-                AeadAlg::Aes256Gcm => {
-                    AeadKey::aes_256_gcm(expand_label::<D, 32>(secret, Label::KEY, None))
-                }
-                AeadAlg::ChaCha20Poly1305 => {
-                    AeadKey::chacha20_poly1305(expand_label::<D, 32>(secret, Label::KEY, None))
-                }
-            };
+            let key = self
+                .aead
+                .derive_key(|out| {
+                    let length = u16::try_from(out.len()).expect("AEAD key fits HkdfLabel");
+                    let info = Label::KEY.info(length.to_be_bytes(), None);
+                    hkdf_expand(&Prk::<D>::from_output(secret.clone()), &info, out)
+                })
+                .expect("AEAD key fits HKDF output");
             (key, expand_label::<D, 12>(secret, Label::IV, None))
         })
     }
@@ -388,7 +385,7 @@ impl TrafficSecret {
 /// Built at the `ServerHello` boundary (when the suite is known); each method
 /// advances the secret chain or derives a leaf secret.
 pub(crate) struct KeySchedule {
-    aead: AeadAlg,
+    aead: AeadAlgorithm,
     /// The current chaining secret (early → handshake → master).
     secret: Secret,
 }
@@ -493,14 +490,13 @@ pub(crate) fn tls_exporter(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use straumr_crypto::cipher::AeadAlgorithm;
     use straumr_test_support::from_hex;
 
     #[test]
     fn finished_rejects_wrong_contents_and_length() {
         for alg in [HashAlg::Sha256, HashAlg::Sha384] {
             let secret = alg.hash(b"handshake traffic");
-            let traffic_secret = TrafficSecret::of(AeadAlg::Aes128Gcm, secret);
+            let traffic_secret = TrafficSecret::of(AeadAlgorithm::Aes128Gcm, secret);
             let transcript = alg.hash(b"handshake transcript");
             let expected = traffic_secret.finished_verify_data(&transcript);
             let expected = expected.as_slice();
@@ -555,19 +551,19 @@ mod tests {
         );
 
         // Server handshake key/iv (AES-128 → 16-byte key).
-        let (mut skey, siv) = shts.key_iv();
+        let (skey, siv) = shts.key_iv();
         assert_eq!(skey.algorithm(), AeadAlgorithm::Aes128Gcm);
         assert_eq!(
-            skey.bytes_mut(),
+            skey.as_bytes(),
             from_hex::<16>("3fce516009c21727d0f2e4e86ee403bc")
         );
         assert_eq!(*siv, from_hex::<12>("5d313eb2671276ee13000b30"));
 
         // Client handshake key/iv.
-        let (mut ckey, civ) = chts.key_iv();
+        let (ckey, civ) = chts.key_iv();
         assert_eq!(ckey.algorithm(), AeadAlgorithm::Aes128Gcm);
         assert_eq!(
-            ckey.bytes_mut(),
+            ckey.as_bytes(),
             from_hex::<16>("dbfaa693d1762c5b666af5d950258d01")
         );
         assert_eq!(*civ, from_hex::<12>("5bd3c71b836e0b76bb73265f"));

@@ -4,53 +4,8 @@
 use super::schedule::HashAlg;
 use crate::tls::ProtocolVersion;
 use crate::tls::codec::{CipherSuite, legacy_suite_name};
-use crate::tls::limits::{Bound, MAX_AES_GCM_WRITE_RECORDS, MAX_CHACHA20_WRITE_RECORDS};
 use alloc::vec::Vec;
 use straumr_crypto::cipher::AeadAlgorithm;
-
-/// The record-protection AEAD of a cipher suite. The key length alone does not
-/// identify it - AES-256-GCM and ChaCha20-Poly1305 both take a 32-byte key - so
-/// the AEAD is named explicitly.
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub(crate) enum AeadAlg {
-    /// AES-128 in GCM.
-    Aes128Gcm,
-    /// AES-256 in GCM.
-    Aes256Gcm,
-    /// ChaCha20-Poly1305.
-    ChaCha20Poly1305,
-}
-
-impl AeadAlg {
-    /// What computes it.
-    pub(crate) const fn algorithm(self) -> AeadAlgorithm {
-        match self {
-            Self::Aes128Gcm => AeadAlgorithm::Aes128Gcm,
-            Self::Aes256Gcm => AeadAlgorithm::Aes256Gcm,
-            Self::ChaCha20Poly1305 => AeadAlgorithm::ChaCha20Poly1305,
-        }
-    }
-
-    /// The AEAD of a suite that a key is for.
-    ///
-    /// Every algorithm belongs to a suite today. One that does not has to make
-    /// this return an `Option`, and not some other algorithm's limits.
-    pub(crate) const fn of(algorithm: AeadAlgorithm) -> Self {
-        match algorithm {
-            AeadAlgorithm::Aes128Gcm => Self::Aes128Gcm,
-            AeadAlgorithm::Aes256Gcm => Self::Aes256Gcm,
-            AeadAlgorithm::ChaCha20Poly1305 => Self::ChaCha20Poly1305,
-        }
-    }
-
-    /// The most records one key may protect on the write side, for TLS 1.2 and 1.3 alike.
-    pub(crate) const fn write_records_per_key(self) -> Bound<u64> {
-        match self {
-            Self::Aes128Gcm | Self::Aes256Gcm => MAX_AES_GCM_WRITE_RECORDS,
-            Self::ChaCha20Poly1305 => MAX_CHACHA20_WRITE_RECORDS,
-        }
-    }
-}
 
 /// The TLS 1.2 suite's authentication family.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -68,7 +23,7 @@ pub(crate) struct SuiteParams {
     /// The handshake/HKDF hash.
     pub(crate) hash: HashAlg,
     /// The record-protection AEAD.
-    pub(crate) aead: AeadAlg,
+    pub(crate) aead: AeadAlgorithm,
     /// The TLS 1.2 authentication family, when fixed by the suite.
     pub(crate) sig_kind: Option<SigKind>,
     /// The IANA suite name.
@@ -121,7 +76,7 @@ macro_rules! implemented_suites {
                 id: SupportedCipherSuite::$variant,
                 suite: CipherSuite::$wire,
                 hash: HashAlg::$hash,
-                aead: AeadAlg::$aead,
+                aead: AeadAlgorithm::$aead,
                 sig_kind: $sig,
                 name: $name,
             },)+
@@ -196,10 +151,10 @@ fn ranked(version: ProtocolVersion, aes_gcm_accelerated: bool) -> Vec<SuiteParam
         .filter(|params| params.version() == version)
         .collect();
     suites.sort_by_key(|params| match params.aead {
-        AeadAlg::Aes128Gcm => 1,
-        AeadAlg::Aes256Gcm => 2,
-        AeadAlg::ChaCha20Poly1305 if aes_gcm_accelerated => 3,
-        AeadAlg::ChaCha20Poly1305 => 0,
+        AeadAlgorithm::Aes128Gcm => 1,
+        AeadAlgorithm::Aes256Gcm => 2,
+        AeadAlgorithm::ChaCha20Poly1305 if aes_gcm_accelerated => 3,
+        AeadAlgorithm::ChaCha20Poly1305 => 0,
     });
     suites
 }
@@ -208,17 +163,22 @@ fn ranked(version: ProtocolVersion, aes_gcm_accelerated: bool) -> Vec<SuiteParam
 mod tests {
     use super::*;
 
-    /// Written out, since two of them take keys of the same length: exchanged
-    /// in both directions, they would run under each other's limits.
     #[test]
-    fn a_suite_and_its_algorithm_name_each_other() {
-        for (alg, algorithm) in [
-            (AeadAlg::Aes128Gcm, AeadAlgorithm::Aes128Gcm),
-            (AeadAlg::Aes256Gcm, AeadAlgorithm::Aes256Gcm),
-            (AeadAlg::ChaCha20Poly1305, AeadAlgorithm::ChaCha20Poly1305),
-        ] {
-            assert!(alg.algorithm() == algorithm);
-            assert!(AeadAlg::of(algorithm) == alg);
+    fn each_suite_uses_its_named_cipher() {
+        use SupportedCipherSuite::*;
+        for &suite in SupportedCipherSuite::ALL {
+            let expected = match suite {
+                Aes128GcmSha256 | EcdheEcdsaAes128GcmSha256 | EcdheRsaAes128GcmSha256 => {
+                    AeadAlgorithm::Aes128Gcm
+                }
+                Aes256GcmSha384 | EcdheEcdsaAes256GcmSha384 | EcdheRsaAes256GcmSha384 => {
+                    AeadAlgorithm::Aes256Gcm
+                }
+                ChaCha20Poly1305Sha256
+                | EcdheEcdsaChaCha20Poly1305Sha256
+                | EcdheRsaChaCha20Poly1305Sha256 => AeadAlgorithm::ChaCha20Poly1305,
+            };
+            assert_eq!(suite.params().aead, expected);
         }
     }
 

@@ -19,7 +19,7 @@ pub(crate) use schedule::{KeySchedule, Secret, TrafficSecret, tls_exporter};
 pub(crate) use sign::{certificate_verify_content, verify_signature};
 pub use suite::SupportedCipherSuite;
 pub(crate) use suite::{
-    AeadAlg, SigKind, SuiteParams, default_suites, lookup as lookup_suite, lookup_tls12,
+    SigKind, SuiteParams, default_suites, lookup as lookup_suite, lookup_tls12,
 };
 
 #[cfg(test)]

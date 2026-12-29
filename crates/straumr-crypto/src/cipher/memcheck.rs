@@ -19,9 +19,13 @@ fn authenticated() {
                 AeadAlgorithm::Aes256Gcm,
                 AeadAlgorithm::ChaCha20Poly1305,
             ] {
-                let mut key = AeadKey::zeroed(algorithm);
-                key.bytes_mut().fill(0x42);
-                hide(key.bytes_mut());
+                let key = algorithm
+                    .derive_key(|bytes| {
+                        bytes.fill(0x42);
+                        hide(bytes);
+                        Ok::<_, core::convert::Infallible>(())
+                    })
+                    .unwrap();
                 let aead = Aead::new(&key);
                 for len in LENGTHS {
                     let mut sealed = vec![7; len];

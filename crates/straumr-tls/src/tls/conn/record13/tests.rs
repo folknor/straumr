@@ -1,6 +1,6 @@
 use super::*;
-use crate::tls::crypto::AeadAlg;
 use crate::tls::{FormRule, HandshakeField, ProtocolFault};
+use straumr_crypto::cipher::AeadAlgorithm;
 
 const FULL: Error = Error::Limit(TlsLimit::WriteKeyRecords);
 /// The one before a change to a handshake key. Which it is shows only in the error.
@@ -72,7 +72,9 @@ fn a_failed_fragment_stops_the_flight() {
 fn a_write_that_no_key_carries_is_refused_before_the_queue() {
     let mut core = application_core(&TrafficSecret::aes128([8; 32]));
     core.traffic.as_mut().unwrap().sent = MAX_SENT_KEY_UPDATES.max();
-    core.set_write_seq_for_test(AeadAlg::Aes128Gcm.write_records_per_key().max());
+    core.set_write_seq_for_test(
+        crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max(),
+    );
     core.io
         .outbuf
         .resize(crate::tls::limits::MAX_PENDING_OUTPUT, 0);
@@ -349,7 +351,9 @@ fn write_side_cap_latches_instead_of_silently_dropping() {
     let mut c = crypter(&secret);
     // Park the counter one record below the cap: the first record still
     // goes out, the second cannot be protected.
-    c.set_seq_for_test(AeadAlg::Aes128Gcm.write_records_per_key().max() - 1);
+    c.set_seq_for_test(
+        crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max() - 1,
+    );
     core.set_write(c);
 
     core.emit_record(ContentType::ApplicationData, b"last one through");
@@ -698,7 +702,9 @@ fn sealed_output_plans_multiple_updates_and_the_final_key() {
     let mut core = application_core(&TrafficSecret::aes128([16; 32]));
     let traffic = core.traffic.as_mut().unwrap();
     let interval = usize::try_from(KEY_UPDATE_SOFT_LIMIT).unwrap();
-    let hard = usize::try_from(AeadAlg::Aes128Gcm.write_records_per_key().max()).unwrap();
+    let hard =
+        usize::try_from(crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max())
+            .unwrap();
     let seq = KEY_UPDATE_SOFT_LIMIT - 1;
     traffic.sent = MAX_SENT_KEY_UPDATES.max() - 2;
     let count = 1 + interval + hard;
@@ -746,7 +752,7 @@ fn sealed_output_includes_a_key_update_even_between_fragments() {
 fn sealed_output_at_the_last_key_refuses_a_whole_write() {
     let mut core = application_core(&TrafficSecret::aes128([18; 32]));
     core.traffic.as_mut().unwrap().sent = MAX_SENT_KEY_UPDATES.max();
-    let seq = AeadAlg::Aes128Gcm.write_records_per_key().max() - 1;
+    let seq = crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max() - 1;
     core.set_write_seq_for_test(seq);
     let data = alloc::vec![0; MAX_PLAINTEXT_FRAGMENT + 1];
     assert_eq!(core.send_application_data(&data), Err(FULL));

@@ -482,14 +482,15 @@ pub fn gcm_at_every_level(what: &str, checks: usize, suite: impl Fn(&GcmBlocks))
 /// and opened these messages there.
 #[test]
 fn a_long_message_takes_the_stitched_kernel_of_each_level() {
-    use crate::cipher::{Aead, AeadAlgorithm, AeadKey, Nonce96};
+    use crate::cipher::{Aead, AeadAlgorithm, Nonce96};
 
     let ran = crate::cpu::levels::at_every_level("stitched gcm", || {
         let blocks = GcmBlocks::default();
         for algorithm in [AeadAlgorithm::Aes128Gcm, AeadAlgorithm::Aes256Gcm] {
             for len in [16384, 16385] {
-                let mut key = AeadKey::zeroed(algorithm);
-                key.bytes_mut().fill(1);
+                let key = algorithm
+                    .import_key(&[1; 32][..algorithm.key_len()])
+                    .unwrap();
                 let (nonce, plain) = (Nonce96([2; 12]), alloc::vec![42; len]);
                 let mut buffer = plain.clone();
                 // Two keys, as the two ends of a connection have.
@@ -514,11 +515,11 @@ fn a_long_message_takes_the_stitched_kernel_of_each_level() {
 
 #[test]
 fn one_run_even_without_a_whole_block() {
-    use crate::cipher::{Aead, AeadAlgorithm, AeadKey, Nonce96};
+    use crate::cipher::{Aead, AeadAlgorithm, Nonce96};
 
     crate::cpu::levels::at_every_level("short gcm", || {
         let blocks = GcmBlocks::default();
-        let aead = Aead::new(&AeadKey::zeroed(AeadAlgorithm::Aes128Gcm));
+        let aead = Aead::new(&AeadAlgorithm::Aes128Gcm.import_key(&[0; 16]).unwrap());
         for len in [0u8, 1, 15] {
             let nonce = Nonce96([len; 12]);
             let mut buf = alloc::vec![42; usize::from(len)];
@@ -536,13 +537,13 @@ fn one_run_even_without_a_whole_block() {
 /// and within another one, and is over after a panic.
 #[test]
 fn an_observation_sees_what_did_not_happen() {
-    use crate::cipher::{Aead, AeadAlgorithm, AeadKey, Nonce96};
+    use crate::cipher::{Aead, AeadAlgorithm, Nonce96};
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     let blocks = GcmBlocks::default();
     let fails = |f: &dyn Fn()| catch_unwind(AssertUnwindSafe(f)).is_err();
     let seal = |len: usize| {
-        let key = AeadKey::zeroed(AeadAlgorithm::Aes128Gcm);
+        let key = AeadAlgorithm::Aes128Gcm.import_key(&[0; 16]).unwrap();
         Aead::new(&key)
             .seal(Nonce96([2; 12]), b"", &mut alloc::vec![0; len])
             .unwrap();

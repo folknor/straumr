@@ -480,11 +480,10 @@ impl RecordLayer for Records12 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls::crypto::AeadAlg;
     use straumr_crypto::cipher::{AeadAlgorithm, AeadKey};
 
     fn key() -> Box<RecordCrypter12> {
-        RecordCrypter12::new(AeadKey::zeroed(AeadAlgorithm::Aes128Gcm), &[0; 4]).into()
+        RecordCrypter12::new(AeadKey::aes_128_gcm([0; 16].into()), &[0; 4]).into()
     }
 
     /// A failed write is returned to whoever asked for it, and what fails without anybody to
@@ -518,7 +517,9 @@ mod tests {
 
         // The queue is asked before the key. TLS 1.3 has it the other way round.
         let mut write = key();
-        write.set_seq_for_test(AeadAlg::Aes128Gcm.write_records_per_key().max());
+        write.set_seq_for_test(
+            crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max(),
+        );
         let mut records = Records12::of_client();
         records.write = Some(write);
         let full = crate::tls::limits::MAX_PENDING_OUTPUT;
@@ -537,7 +538,9 @@ mod tests {
     #[test]
     fn close_notify_at_write_cap_latches_error() {
         let mut write = key();
-        write.set_seq_for_test(AeadAlg::Aes128Gcm.write_records_per_key().max());
+        write.set_seq_for_test(
+            crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max(),
+        );
         let mut records = Records12::of_client();
         records.write = Some(write);
 
