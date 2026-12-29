@@ -76,7 +76,7 @@ fn inputs() -> Vec<(&'static str, Failure)> {
         ),
         crl(
             "rfc5280::crl::entry-unknown-critical-extension",
-            CrlError::UnsupportedEntryExtension(unknown()),
+            CrlError::UnsupportedEntryExtension(0, unknown()),
         ),
         root("rfc5280::nc::invalid-ipv4-address", 0, mask()),
         root("rfc5280::nc::invalid-ipv6-address", 0, mask()),

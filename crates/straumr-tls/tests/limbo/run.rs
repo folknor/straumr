@@ -210,7 +210,7 @@ impl Failure {
                 StoreError::UnsupportedCritical(extension)
                 | StoreError::Crl(
                     CrlError::UnsupportedExtension(extension)
-                    | CrlError::UnsupportedEntryExtension(extension),
+                    | CrlError::UnsupportedEntryExtension(_, extension),
                 ),
             ) => shown(extension),
             _ => String::new(),
