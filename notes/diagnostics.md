@@ -38,12 +38,6 @@ place is said in the hygiene accounts.
 * Give diagnostics opaque ConnectionId, ServerId, SessionId, JudgementId and SearchId over NonZeroU64, with allocation and read-only access to the number. Keep one connection namespace across clients, servers, proxy routes and WebSocket upgrades. Keep purpose on the client context. Use Option at the boundaries where identity really can be absent. For instance server/src/web/runtime.rs request_timeout can know the connection and listener without having a server. Give it a smaller connection reference. ws/src/conn.rs numbered can take an optional inherited ID. A transferred ID and a request for a fresh one should be distinguishable.
 * Give Trail a SearchContext containing the two IDs. Have tell take a SearchDetail enum without either number and attach its own context. Keep deduplication and the omission limit there. Give chain position, OCSP entry and configured CRL index separate types. In particular TlsPeerRefused currently accepts two Option<usize> from different collections. Keep both when both are known.
 
-## DIAG-017 - Fallbacks of the proxy search are told without where and why
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Fallback discards the useful evidence.** `Inner::detected` collapses native unreachable into None, `Inner::system` discards the named cause on NextSource, and `fetch::search` reports a bare candidate failure even for a host or lease read before any candidate. `ProxyDiscoveryUnavailable`, `ProxyPacFallback` and `ProxyWpadCandidateFailed` lack source, stage and candidate ordinal. Missing engine is Debug while an empty search is Warn, even though both can lead to the same direct decision. Cached absence repeats the warning on every lookup. Emit a typed redacted decision giving origin, search stage, optional ordinal, cause class, cache generation and fallback action. Distinguish a normal empty search from degraded discovery, deduplicate per generation and assert event levels and counts for cached and fresh results. Do not include URLs, paths, credentials or hostnames.
-
 # What an event says
 
 ## DIAG-026 - The model of events, their levels and their delivery are one module

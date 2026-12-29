@@ -280,12 +280,18 @@ fn the_first_candidate_that_is_not_absent_decides() {
         let (judged, events) = gather(|| search(candidates, &budget, &runtime));
         // The HTTP client has its own to tell of the same.
         let mut events = events.to_vec();
-        events.retain(|event| matches!(event, Event::ProxyWpadCandidateFailed));
+        events.retain(|event| matches!(event, Event::ProxyDiscovery { .. }));
         assert_eq!(verdict(&judged.loaded), expected);
         if matches!(expected, "absent" | "script") {
             assert!(events.is_empty());
         } else {
-            assert_eq!(events, [Event::ProxyWpadCandidateFailed]);
+            assert!(matches!(
+                events[..],
+                [Event::ProxyDiscovery {
+                    action: straumr_diagnostics::DiscoveryAction::Fail,
+                    ..
+                }]
+            ));
         }
     }
 }

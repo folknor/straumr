@@ -187,6 +187,7 @@ impl Named {
 }
 #[derive(Clone)]
 struct Snapshot {
+    generation: crate::pac::Generation,
     settings: SystemSettings,
     named: Option<std::result::Result<Named, crate::Origin>>,
 }
@@ -197,7 +198,11 @@ impl Snapshot {
             PacSource::Text(text) => Ok(Named::text(text)),
             PacSource::Unreadable => Err(settings.origin),
         });
-        Self { settings, named }
+        Self {
+            settings,
+            named,
+            generation: Default::default(),
+        }
     }
 }
 enum Kind {
@@ -593,7 +598,7 @@ impl Resolver {
             Kind::Pac(named) => inner
                 .named(named, target, runner, &mut time)
                 .await?
-                .map_err(|(source, why)| {
+                .map_err(|(source, why, _)| {
                     source.failure(crate::PacFailureCause::Unreachable(why))
                 })?,
             Kind::System(s) if s.bypass.matches(target) => vec![Route::Direct],
@@ -769,23 +774,32 @@ impl Inner {
         target: &Target,
         runner: &Runner,
         time: &mut Allowance,
-    ) -> Result<std::result::Result<Vec<Route>, (crate::PacDiscovery, crate::PacUnreachable)>> {
+    ) -> Result<
+        std::result::Result<
+            Vec<Route>,
+            (
+                crate::PacDiscovery,
+                crate::PacUnreachable,
+                crate::pac::Generation,
+            ),
+        >,
+    > {
         let source = named.checked()?;
         match self.ask(source, target, runner, time).await? {
             Pac::Routes(routes) => Ok(Ok(routes)),
-            Pac::Unreachable(why) => Ok(Err((source.discovery(), why))),
+            Pac::Unreachable(why, generation) => Ok(Err((source.discovery(), why, generation))),
             #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
-            Pac::Absent => Err(Error::Internal(crate::Invariant::NamedSearch)),
+            Pac::Absent(_) => Err(Error::Internal(crate::Invariant::NamedSearch)),
         }
     }
-    /// The routes of the script of this network, or `None` if it has none.
+    /// Preserve why the network supplied no routes until the fallback is known.
     async fn detected(
         &self,
         settings: &SystemSettings,
         target: &Target,
         runner: &Runner,
         time: &mut Allowance,
-    ) -> Result<Option<Vec<Route>>> {
+    ) -> Result<Pac> {
         #[cfg(target_os = "macos")]
         let source = match &settings.apple_discovery {
             None => Source::Detect,
@@ -799,36 +813,49 @@ impl Inner {
             let _ = settings;
             Source::Detect
         };
-        match self.ask(&source, target, runner, time).await? {
-            Pac::Routes(routes) => Ok(Some(routes)),
-            Pac::Unreachable(_) => Ok(None),
-            #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
-            Pac::Absent => Ok(None),
-        }
+        self.ask(&source, target, runner, time).await
     }
     async fn system(
         &self,
-        Snapshot { settings: s, named }: Snapshot,
+        Snapshot {
+            settings: s,
+            named,
+            generation,
+        }: Snapshot,
         target: &Target,
         failure: PacFailure,
         runner: &Runner,
         time: &mut Allowance,
     ) -> Result<Vec<Route>> {
+        use straumr_diagnostics::{
+            DiscoveryAction as Action, DiscoveryCause as Why, DiscoveryStage as Stage,
+        };
+        let origin = Some(s.origin.into());
         if s.auto_detect {
-            // Without an engine there is no discovery, which is the same as
-            // finding nothing.
+            let action = if named.is_some() {
+                Action::TryNamed
+            } else {
+                Action::UseManualSettings
+            };
             match self.detected(&s, target, runner, time).await {
-                Ok(Some(routes)) => return Ok(routes),
+                Ok(Pac::Routes(routes)) => return Ok(routes),
                 Err(Error::MissingEngine) => {
-                    straumr_diagnostics::report!(
-                        straumr_diagnostics::Event::ProxyDiscoveryEngineMissing,
-                    );
+                    generation.tell(origin, Stage::Automatic, None, Why::MissingEngine, action)
                 }
-                Ok(None) => {
-                    straumr_diagnostics::report!(
-                        straumr_diagnostics::Event::ProxyDiscoveryUnavailable,
-                    );
-                }
+                Ok(Pac::Unreachable(why, load)) => load.tell(
+                    origin,
+                    Stage::Automatic,
+                    None,
+                    crate::pac::unreachable_cause(&why),
+                    action,
+                ),
+                #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
+                Ok(Pac::Absent(load)) => match load.missed {
+                    Some((stage, index)) => {
+                        load.tell(origin, stage, Some(index), Why::Unreachable, action)
+                    }
+                    None => load.tell(origin, Stage::Automatic, None, Why::Empty, action),
+                },
                 Err(e) => return Err(e),
             }
         }
@@ -841,12 +868,16 @@ impl Inner {
             })?;
             match self.named(&named, target, runner, time).await? {
                 Ok(routes) => return Ok(routes),
-                Err((source, why)) if failure == PacFailure::Error => {
+                Err((source, why, _)) if failure == PacFailure::Error => {
                     return Err(source.failure(crate::PacFailureCause::Unreachable(why)));
                 }
-                Err(_) => {
-                    straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPacFallback);
-                }
+                Err((_, why, load)) => load.tell(
+                    origin,
+                    Stage::Named,
+                    None,
+                    crate::pac::unreachable_cause(&why),
+                    Action::UseManualSettings,
+                ),
             }
         }
         // The environment bypass was already applied, including its

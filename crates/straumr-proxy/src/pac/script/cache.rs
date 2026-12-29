@@ -16,6 +16,7 @@ use straumr_time::Cutoff;
 
 /// What became of a source, and at which candidate if it was searched for.
 struct Judged {
+    generation: crate::pac::Generation,
     retention: Retention,
     discovery: crate::PacDiscovery,
     loaded: Loaded,
@@ -217,6 +218,7 @@ impl Cache {
         let entry = self.entry(&Source::Detect).unwrap();
         let mut time = Allowance::new(Arc::clone(&self.runtime.clock), Duration::MAX);
         let loaded = move |_: &Cutoff| Judged {
+            generation: Default::default(),
             retention: Retention::Keep,
             discovery: crate::PacDiscovery::Wpad(None),
             loaded: failure.map_or(Loaded::Absent, Loaded::failed),
@@ -271,9 +273,11 @@ impl Cache {
                     other => other,
                 }),
             #[cfg(any(test, not(any(windows, target_os = "macos"))))]
-            Loaded::Absent => Ok(Pac::Absent),
+            Loaded::Absent => Ok(Pac::Absent(judged.generation.clone())),
             #[cfg(any(test, not(any(windows, target_os = "macos"))))]
-            Loaded::Unreachable(why) => Ok(Pac::Unreachable(why.clone())),
+            Loaded::Unreachable(why) => {
+                Ok(Pac::Unreachable(why.clone(), judged.generation.clone()))
+            }
             Loaded::Failed(why) => Err(judged.discovery.failure(Arc::clone(why))),
         }
     }
@@ -304,6 +308,7 @@ fn load_source(
         }
     };
     Judged {
+        generation: Default::default(),
         retention: Retention::Keep,
         discovery: source.discovery(),
         loaded,

@@ -213,7 +213,7 @@ mod held {
 mod tests {
     use super::*;
     use crate::Event::{
-        self, EntropyUnavailable as One, ProxyPacFallback as Three, RsaBlindingCacheBusy as Two,
+        self, EntropyUnavailable as One, RsaBlindingCacheBusy as Two, TimerFallback as Three,
     };
     use std::{
         panic::{AssertUnwindSafe, catch_unwind},

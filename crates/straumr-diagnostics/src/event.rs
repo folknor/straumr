@@ -218,10 +218,17 @@ events! {
         /// Among the entries that are not empty, from 0.
         index: usize,
     },
-    /// The settings ask for automatic discovery, and nothing here can evaluate a
-    /// PAC script. No network was asked.
-    ProxyDiscoveryEngineMissing,
-    ProxyDiscoveryUnavailable,
+    /// Once per cached outcome. An independent WPAD load knows its search
+    /// stage but may serve several settings sources.
+    ProxyDiscovery {
+        generation: std::num::NonZeroU64,
+        origin: Option<ProxySettingsOrigin>,
+        stage: DiscoveryStage,
+        /// Zero-based within the source, absent before a candidate exists.
+        candidate: Option<usize>,
+        cause: DiscoveryCause,
+        action: DiscoveryAction,
+    },
     /// A program that knows proxy settings said that it failed, and that was taken for
     /// having nothing to say. What comes after it decides, which can be to go direct.
     ProxyHelperFailed {
@@ -276,7 +283,6 @@ events! {
         /// counts for requests with about as much time for each route, or less.
         added_up: bool,
     },
-    ProxyPacFallback,
     /// A PAC script was told less than it asked for, or was refused something. If it gave
     /// routes all the same, they can be others than it would give otherwise: many scripts
     /// take a name that cannot be looked up for one outside, and say `DIRECT`. Told once
@@ -342,7 +348,6 @@ events! {
         handshake: TlsHandshake,
     },
     ProxySspiCleanupFailed { operation:SspiCleanup, status:i32, },
-    ProxyWpadCandidateFailed,
     /// No qualified host name was available for a domain search.
     ProxyWpadHostUnknown,
     /// Another thread was at work with the same RSA key, so this operation made a blinding

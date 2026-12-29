@@ -52,10 +52,10 @@ pub(super) fn judge(outcome: Outcome, source: &Source) -> Result<Pac> {
                 _ => NativeErrorDomain::Other,
             };
             if !matches!(source, Source::Text(_)) && unreachable(domain, code) {
-                return Ok(Pac::Unreachable(crate::PacUnreachable::CfNetwork {
-                    domain,
-                    code,
-                }));
+                return Ok(Pac::Unreachable(
+                    crate::PacUnreachable::CfNetwork { domain, code },
+                    Default::default(),
+                ));
             }
             NativePacFailure::CfNetwork { domain, code }
         }
@@ -167,7 +167,7 @@ mod tests {
                 };
                 match judge(failed, &source) {
                     // The code is told either way.
-                    Ok(Pac::Unreachable(why)) => {
+                    Ok(Pac::Unreachable(why, _)) => {
                         assert!(expected, "{source:?} {domain} {code}");
                         assert!(matches!(
                             why,

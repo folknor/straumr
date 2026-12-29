@@ -73,9 +73,7 @@ pub fn observed<T>(work: impl FnOnce() -> T) -> (T, Vec<Event>) {
 mod tests {
     use super::*;
     use straumr_diagnostics::{
-        Event::{
-            EntropyUnavailable as One, ProxyPacFallback as Three, RsaBlindingCacheBusy as Two,
-        },
+        Event::{EntropyUnavailable as One, RsaBlindingCacheBusy as Two, TimerFallback as Three},
         report,
     };
 

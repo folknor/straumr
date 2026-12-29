@@ -578,7 +578,7 @@ mod tests {
         ] {
             let (said, answer) = ask(&script, "http://a.example/", BUDGET);
             assert!(
-                matches!(answer, Ok(Pac::Unreachable(_))),
+                matches!(answer, Ok(Pac::Unreachable(..))),
                 "{script}: {said}"
             );
         }

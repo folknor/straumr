@@ -87,6 +87,7 @@ fn a_foreign_error_is_dropped_without_the_lock() {
         let mut time = Allowance::new(clock.handle(), SCRIPT_TIME);
         let discovery = source.discovery();
         let load = move |_: &Cutoff| Judged {
+            generation: Default::default(),
             retention: Retention::Keep,
             discovery,
             loaded,
@@ -454,6 +455,7 @@ fn a_failure_in_a_hurry_is_not_kept() {
         let mut time = Allowance::new(clock.handle(), SCRIPT_TIME);
         let discovery = source.discovery();
         let load = move |_: &Cutoff| Judged {
+            generation: Default::default(),
             discovery,
             retention: Says::Time.retention(budget),
             loaded: Loaded::failed(Cause::Fetch(Fetch::Deadline)),
@@ -731,6 +733,7 @@ fn a_network_change_detaches_pending_and_completed_loads() {
             let mut time = Allowance::new(clock.handle(), Duration::MAX);
             let discovery = source.discovery();
             block_on(flight.join(&Runner::Caller, &mut time, move |_| Judged {
+                generation: Default::default(),
                 discovery,
                 loaded: Loaded::Absent,
                 retention: Retention::Keep,

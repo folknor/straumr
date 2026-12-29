@@ -114,7 +114,11 @@ impl Event {
         use EventSubject::{Connection, Judgement, Server, SftpSession};
         use Level::{Debug, Error, Warn};
         match self {
-            Self::HttpRootLoad { .. } | Self::HttpRootJoined { .. } => parts(None,(Debug,None)),
+            Self::HttpRootLoad { .. } | Self::HttpRootJoined { .. } => parts(None, (Debug, None)),
+            Self::ProxyDiscovery {
+                cause: crate::DiscoveryCause::Empty,
+                ..
+            } => parts(None, (Debug, None)),
             Self::ThreadStartFailed {
                 role: crate::ThreadRole::Http(id),
                 ..
@@ -354,10 +358,9 @@ impl Event {
             }
             | Self::EntropyUnavailable
             | Self::ProxyBypassEntrySkipped { .. }
-            | Self::ProxyDiscoveryUnavailable
+            | Self::ProxyDiscovery { .. }
             | Self::ProxyHelperFailed { .. }
             | Self::ProxyHelperMissing { .. }
-            | Self::ProxyPacFallback
             | Self::ProxyPacShortage { .. }
             | Self::ProxyPacWorkerQuarantined { .. }
             | Self::ProxySspiCleanupFailed { .. }
@@ -377,10 +380,8 @@ impl Event {
             }
             Self::HttpInvariant { .. } | Self::RsaFault { .. } => parts(None, (Error, None)),
             Self::HttpOriginEvicted { .. }
-            | Self::ProxyDiscoveryEngineMissing
             | Self::ProxySettingsRead { .. }
             | Self::ProxyWpadHostUnknown
-            | Self::ProxyWpadCandidateFailed
             | Self::RsaBlindingCacheBusy => parts(None, (Debug, None)),
             Self::ServerIdentityAges { generation, .. } => parts(
                 Some(Other(EventSubject::Identity(generation))),

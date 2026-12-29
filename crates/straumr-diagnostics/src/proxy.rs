@@ -302,3 +302,44 @@ pub enum ProxyOriginTlsFailure {
     Timeout,
     Failed(TlsCause),
 }
+
+/// What the resolver was trying when a script did not supply routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DiscoveryStage {
+    Automatic,
+    Named,
+    Hostname,
+    Domain,
+    LeaseRead,
+    LeaseFetch,
+    GuessFetch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DiscoveryCause {
+    Empty,
+    MissingEngine,
+    WinHttp,
+    CfNetwork,
+    Unreachable,
+    Input,
+    Location,
+    Deadline,
+    File,
+    Status(u16),
+    Redirect,
+    Content,
+    Http,
+    Evaluation,
+    Native,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DiscoveryAction {
+    TryNamed,
+    UseManualSettings,
+    Fail,
+}

@@ -15,6 +15,73 @@ mod wpad;
 #[cfg(feature = "pac")]
 pub use script::{PacInputs, PacNameFailure, PacScript};
 
+use straumr_diagnostics::{DiscoveryAction, DiscoveryCause, DiscoveryStage, ProxySettingsOrigin};
+
+/// Clones of the same cache result share one notice. Never hold a lock
+/// across delivery, since a listener may repeat this lookup.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Generation {
+    told: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) missed: Option<(DiscoveryStage, usize)>,
+}
+impl Generation {
+    pub(crate) fn tell(
+        &self,
+        origin: Option<ProxySettingsOrigin>,
+        stage: DiscoveryStage,
+        candidate: Option<usize>,
+        cause: DiscoveryCause,
+        action: DiscoveryAction,
+    ) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        if !self.told.swap(true, Ordering::Relaxed) {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyDiscovery {
+                generation: straumr_diagnostics::allocate(&LAST),
+                origin,
+                stage,
+                candidate,
+                cause,
+                action
+            });
+        }
+    }
+}
+
+pub(crate) fn unreachable_cause(why: &crate::PacUnreachable) -> DiscoveryCause {
+    match why {
+        #[cfg(feature = "pac")]
+        crate::PacUnreachable::Http(_) => DiscoveryCause::Unreachable,
+        crate::PacUnreachable::WinHttp(_) => DiscoveryCause::WinHttp,
+        crate::PacUnreachable::CfNetwork { .. } => DiscoveryCause::CfNetwork,
+    }
+}
+
+#[test]
+fn a_cached_search_reports_once_and_a_fresh_one_again() {
+    use straumr_diagnostics::{Level, gather};
+    let first = Generation::default();
+    let (_, events) = gather(|| {
+        for (generation, why) in [
+            (first.clone(), DiscoveryCause::Empty),
+            (first, DiscoveryCause::Empty),
+            (Generation::default(), DiscoveryCause::MissingEngine),
+        ] {
+            generation.tell(
+                Some(ProxySettingsOrigin::Application),
+                DiscoveryStage::Automatic,
+                None,
+                why,
+                DiscoveryAction::UseManualSettings,
+            );
+        }
+    });
+    let events = events.to_vec();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].level(), Level::Debug);
+    assert_eq!(events[1].level(), Level::Warn);
+}
+
 /// What came of asking a script.
 #[derive(Debug)]
 #[cfg_attr(
@@ -28,10 +95,10 @@ pub(crate) enum Pac {
     Routes(Vec<Route>),
     /// A search of this crate's own that came to no script.
     #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
-    Absent,
+    Absent(Generation),
     /// There is no way to the server of the script. Where the engine of the system
     /// searches, that is also how it says that there is none on this network.
-    Unreachable(crate::PacUnreachable),
+    Unreachable(crate::PacUnreachable, Generation),
 }
 
 /// Read what `FindProxyForURL` returned. An empty answer means direct. Entries

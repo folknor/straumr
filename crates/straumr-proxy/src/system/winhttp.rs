@@ -256,9 +256,10 @@ impl Session {
             | ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT
             | ERROR_WINHTTP_NAME_NOT_RESOLVED
             | ERROR_WINHTTP_CANNOT_CONNECT
-            | ERROR_WINHTTP_CONNECTION_ERROR => {
-                Ok(Pac::Unreachable(crate::PacUnreachable::WinHttp(code)))
-            }
+            | ERROR_WINHTTP_CONNECTION_ERROR => Ok(Pac::Unreachable(
+                crate::PacUnreachable::WinHttp(code),
+                Default::default(),
+            )),
             // ERROR_WINHTTP_TIMEOUT and ERROR_WINHTTP_LOGIN_FAILURE among them.
             code => Err(source.native_failure(crate::NativePacFailure::WinHttp(code))),
         };
