@@ -766,11 +766,17 @@ fn an_end_waits_for_an_answer_that_is_interrupted() {
 fn a_reader_goes_on_while_nothing_is_taken() {
     let (tasks, mut s) = (Tasks::new(), open(TLS13));
     room(&mut s, 0);
-    for _ in 0..1000 {
+    ask(s.get_mut());
+    assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
+    let owed = s.backlog();
+    for _ in 1..1000 {
         ask(s.get_mut());
-        assert!(tasks.read(&mut s).is_ready());
+        assert!(matches!(tasks.read(&mut s), Poll::Ready(Ok(()))));
+        assert_eq!(s.backlog(), owed, "the answers pile up");
     }
-    assert!(s.backlog() < 64, "the answers pile up");
+    room(&mut s, usize::MAX);
+    Write::flush(&mut s).unwrap();
+    assert_eq!(s.get_ref().peer.peer_key_updates(), 1);
 }
 
 #[test]

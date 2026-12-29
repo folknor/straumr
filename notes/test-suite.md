@@ -216,12 +216,6 @@ One low-cost cleanup is to retire the test-only `Verifier::new` policy shortcut 
 
 **Keep tests around contracts.** `structure_tests.rs` already exercises common framing across containers. Keep those independent wire cases, the raw CSR attribute tests, OCSP issuer-hash vectors, SCT millisecond and duplicate-log tests, and mixed ML-DSA issuance. Move codec cases beside their families. Add a cross-view suite covering partial inspection, structural checks, strict reading, local issuance and external assembly with explicit expected differences. Include simultaneous list faults, multiple CNs, unknown and partially understood critical values, and multiple responder candidates with exhausted work. Test reported failure stages as well as acceptance. Keep independent expected values even where the registry generates exhaustive dispatch. A round trip through two consumers of the same declaration cannot check the declaration itself.
 
-## TST-054 - Tests of the key log print secrets and check too little
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`tls/conn/tests/keylog.rs` includes whole lines, the full log and both secrets in failure messages. Equality assertions also print operands. These are loopback test secrets. The production sink deliberately emits only error kinds. Use a test comparator that reports label, side, lengths and mismatch position only. Test its panic text against markers. The TLS 1.3 test checks that expected labels occur twice but allows additional labels and compares only secret values, without checking that both client randoms agree. Assert the exact label set, client random and encoded widths. Retain independent expected NSS spellings as format evidence. Remove the stale `Arc::try_unwrap` comment, since both tests use the guard.
-
 ## TST-058 - Tests of the connector build chains that nobody ships
 
 *Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
@@ -235,12 +229,6 @@ One low-cost cleanup is to retire the test-only `Verifier::new` policy shortcut 
 * `src/stream/tests/sides/handshake.rs::finish` loops 10,000 times with a 1 ms sleep outside the shared patience setting. `a_server_that_goes_on_is_held_back_until_the_client_has_signed` takes 50 unchanged observations after half the threshold as evidence of backpressure. A delayed verifier can satisfy that condition. Use wake-driven polling with `patience()` and signal the exact no-more-room transition. Keep the bound on bytes and verify the pending read count is stable across controlled polls. A lint can flag sleeps in bounded test loops even with a real-time marker.
 * `crew.rs::a_reserved_thread_outlasts_its_time_and_an_idle_one_ends` spins up to five times 20 ms and sleeps three times 20 ms. The worker can still be unscheduled when the sleep ends. Inject the idle timeout notification and acknowledge the retirement decision before giving the reserved hand work. Keep a separate real `recv_timeout` smoke test guarded by shared patience.
 * `Checks::take` reads `Instant::now` while holding the load lock. `Refusals::add` already accepts an instant, but the event test asserts it ran in under a minute. Pass an instant into the accounting operation, sampling outside the lock if a caller clock is used. Test the emitted events at the exact boundary with synthetic time. Preserve monotonic accounting if samples arrive out of order.
-
-## TST-064 - Two tests of key updates leave room for several answers
-
-*Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*
-
-The blocking and async key-update backlog tests use a slack of 64 bytes in `tests.rs` and `tests/sides.rs`. This permits multiple small answers under the byte threshold. Capture the size after one answer and assert no further growth under the same transport conditions. Keep the peer's update count as an independent check.
 
 ## TST-065 - The stream tests should run the same events through both drivers
 

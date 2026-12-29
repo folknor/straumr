@@ -1,22 +1,74 @@
 use super::*;
 use crate::test_dates::validity;
 
-/// SSLKEYLOGFILE plumbing for TLS 1.3: a client + server pair share a
-/// `Vec<u8>`-backed [`crate::tls::WriterKeyLog`] and the buffer ends up
-/// containing every standard label twice (once from each peer), with
-/// matching secret bytes on each pair of lines.
+use crate::tls::WriterKeyLog;
+use alloc::{collections::BTreeMap, sync::Arc};
+
+fn same(label: &str, field: &str, client: &str, server: &str) {
+    let mismatch = client.bytes().zip(server.bytes()).position(|(a, b)| a != b);
+    if mismatch.is_some() || client.len() != server.len() {
+        panic!(
+            "{label} {field}: client length {}, server length {}, first difference at {}",
+            client.len(),
+            server.len(),
+            mismatch.unwrap_or(client.len().min(server.len()))
+        );
+    }
+}
+
+fn check_logs(client: &[u8], server: &[u8], labels: &[&str], width: usize) {
+    let read = |side: &str, log| {
+        let mut entries = BTreeMap::new();
+        for line in core::str::from_utf8(log).unwrap().lines() {
+            let mut fields = line.split_ascii_whitespace();
+            let Some(label) = fields.next().filter(|label| labels.contains(label)) else {
+                panic!("{side}: missing or unexpected label");
+            };
+            let mut field = |name, length| {
+                let value = fields.next().unwrap_or_default();
+                assert_eq!(value.len(), length, "{side} {label} {name}");
+                assert!(
+                    value.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "{side} {label} {name}"
+                );
+                value
+            };
+            let random = field("client random", 64);
+            let secret = field("secret", width);
+            assert!(fields.next().is_none(), "{side} {label}: extra fields");
+            assert!(
+                entries.insert(label, (random, secret)).is_none(),
+                "{side}: duplicate {label}"
+            );
+        }
+        assert_eq!(entries.len(), labels.len(), "{side} label count");
+        entries
+    };
+    let client = read("client", client);
+    let server = read("server", server);
+    let random = client[labels[0]].0;
+    for &label in labels {
+        same(label, "client random", random, client[label].0);
+        same(label, "server random", random, server[label].0);
+        same(label, "secret", client[label].1, server[label].1);
+    }
+}
+
+#[test]
+fn keylog_mismatch_omits_the_values() {
+    let panic = std::panic::catch_unwind(|| same("KNOWN", "secret", "marker-one", "marker-two"))
+        .unwrap_err();
+    let text = panic.downcast_ref::<alloc::string::String>().unwrap();
+    assert!(text.contains("KNOWN secret") && text.contains("difference at 7"));
+    assert!(!text.contains("marker"));
+}
+
 #[test]
 fn keylog_tls13_loopback_agrees() {
-    use crate::tls::WriterKeyLog;
-    use alloc::collections::BTreeMap;
-    use alloc::string::ToString;
-    use alloc::sync::Arc;
-
     let (mut server_config, cert_der) = rsa_server();
-    let buf: Vec<u8> = Vec::new();
-    let sink = Arc::new(WriterKeyLog::new(buf));
-    // Inject the same sink on both sides.
-    server_config.options().key_log = Some(std::sync::Arc::<WriterKeyLog<_>>::clone(&sink));
+    let clients = Arc::new(WriterKeyLog::new(Vec::new()));
+    let servers = Arc::new(WriterKeyLog::new(Vec::new()));
+    server_config.options().key_log = Some(servers.clone());
 
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
@@ -24,7 +76,7 @@ fn keylog_tls13_loopback_agrees() {
     let mut crng = crate::test_util::drbg(b"kl-client", b"nonce");
     let srng = crate::test_util::drbg(b"kl-server", b"nonce");
     let mut client_config = ClientConfig::trusting(roots);
-    client_config.options().key_log = Some(std::sync::Arc::<WriterKeyLog<_>>::clone(&sink));
+    client_config.options().key_log = Some(clients.clone());
     let mut client = ClientConnection::new_with_offer(
         client_config,
         loopback(),
@@ -36,20 +88,6 @@ fn keylog_tls13_loopback_agrees() {
 
     drive_pair(&mut client, &mut server);
 
-    // Drain the shared buffer. We have to dance with `Arc::try_unwrap`:
-    // both endpoints hold a clone, so two refs remain even after we
-    // drop the connections. Drop them first.
-    drop(client);
-    drop(server);
-    let log_text: alloc::string::String = {
-        // One Arc<WriterKeyLog<Vec<u8>>> remains here (the test owns
-        // it), so we can lock and read.
-        let buf = sink.writer_lock_for_test();
-        core::str::from_utf8(&buf).unwrap().to_string()
-    };
-
-    // We expect each label to appear exactly twice, and the (label,
-    // secret) pair to agree between the two appearances.
     let want_labels = [
         "CLIENT_HANDSHAKE_TRAFFIC_SECRET",
         "SERVER_HANDSHAKE_TRAFFIC_SECRET",
@@ -57,40 +95,16 @@ fn keylog_tls13_loopback_agrees() {
         "SERVER_TRAFFIC_SECRET_0",
         "EXPORTER_SECRET",
     ];
-    let mut per_label: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for line in log_text.lines() {
-        let parts: Vec<&str> = line.split_ascii_whitespace().collect();
-        assert_eq!(parts.len(), 3, "malformed keylog line: {line}");
-        // <label> <cr_hex> <secret_hex>
-        assert_eq!(parts[1].len(), 64, "client_random hex len wrong: {line}");
-        per_label.entry(parts[0]).or_default().push(parts[2]);
-    }
-    for label in want_labels {
-        let entries = per_label
-            .get(label)
-            .unwrap_or_else(|| panic!("missing label {label} in keylog:\n{log_text}"));
-        assert_eq!(
-            entries.len(),
-            2,
-            "expected {label} to appear twice, got {}",
-            entries.len()
-        );
-        assert_eq!(
-            entries[0], entries[1],
-            "client/server disagree on {label}: {} vs {}",
-            entries[0], entries[1]
-        );
-    }
+    check_logs(
+        &clients.writer_lock_for_test(),
+        &servers.writer_lock_for_test(),
+        &want_labels,
+        64,
+    );
 }
 
-/// SSLKEYLOGFILE plumbing for TLS 1.2: client + server pair share a
-/// sink; the buffer contains exactly two `CLIENT_RANDOM <cr> <master>`
-/// lines (one per peer) whose master secrets match.
 #[test]
 fn keylog_tls12_loopback_agrees() {
-    use crate::tls::WriterKeyLog;
-    use alloc::sync::Arc;
-
     let mut crng = crate::test_util::drbg(b"kl12-client", b"nonce");
     let srng = crate::test_util::drbg(b"kl12-server", b"nonce");
 
@@ -113,17 +127,17 @@ fn keylog_tls12_loopback_agrees() {
     .unwrap();
     let cert_der = cert.to_der().to_vec();
 
-    let buf: Vec<u8> = Vec::new();
-    let sink = Arc::new(WriterKeyLog::new(buf));
+    let clients = Arc::new(WriterKeyLog::new(Vec::new()));
+    let servers = Arc::new(WriterKeyLog::new(Vec::new()));
 
     let mut server_config = ServerConfig12::with_ecdsa(alloc::vec![cert_der.clone()], key);
-    server_config.options().key_log = Some(std::sync::Arc::<WriterKeyLog<_>>::clone(&sink));
+    server_config.options().key_log = Some(servers.clone());
 
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
     let mut client_config = ClientConfig12::trusting(roots);
-    client_config.options().key_log = Some(std::sync::Arc::<WriterKeyLog<_>>::clone(&sink));
+    client_config.options().key_log = Some(clients.clone());
 
     let mut client =
         ClientConnection12::new(client_config, host("kl12.example"), &mut crng).unwrap();
@@ -131,31 +145,10 @@ fn keylog_tls12_loopback_agrees() {
 
     drive_pair(&mut client, &mut server);
 
-    drop(client);
-    drop(server);
-    let log_text: alloc::string::String = {
-        let buf = sink.writer_lock_for_test();
-        core::str::from_utf8(&buf).unwrap().into()
-    };
-
-    let lines: Vec<&str> = log_text.lines().collect();
-    assert_eq!(
-        lines.len(),
-        2,
-        "expected 2 CLIENT_RANDOM lines, got {lines:?}"
-    );
-    for line in &lines {
-        let parts: Vec<&str> = line.split_ascii_whitespace().collect();
-        assert_eq!(parts.len(), 3, "malformed CLIENT_RANDOM line: {line}");
-        assert_eq!(parts[0], "CLIENT_RANDOM");
-        assert_eq!(parts[1].len(), 64);
-        assert_eq!(parts[2].len(), 96); // 48-byte master_secret
-    }
-    // Both peers must report the same master.
-    let secret0 = lines[0].split_ascii_whitespace().nth(2).unwrap();
-    let secret1 = lines[1].split_ascii_whitespace().nth(2).unwrap();
-    assert_eq!(
-        secret0, secret1,
-        "client/server disagree on TLS 1.2 master_secret"
+    check_logs(
+        &clients.writer_lock_for_test(),
+        &servers.writer_lock_for_test(),
+        &["CLIENT_RANDOM"],
+        96,
     );
 }

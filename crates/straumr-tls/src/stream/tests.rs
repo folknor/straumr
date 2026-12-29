@@ -1466,12 +1466,14 @@ fn input_can_be_read_past_blocked_output() {
         ErrorKind::WouldBlock
     );
     // There is one answer to all of these, so what is owed stays as it is.
+    ask(stream.get_mut());
+    assert_eq!(stream.read_past_output(&mut out).unwrap(), 1);
     let owed = stream.backlog();
-    for _ in 0..1000 {
+    for _ in 1..1000 {
         ask(stream.get_mut());
         assert_eq!(stream.read_past_output(&mut out).unwrap(), 1);
+        assert_eq!(stream.backlog(), owed, "the answers pile up");
     }
-    assert!(stream.backlog() < owed + 64, "the answers pile up");
     stream.get_mut().room = usize::MAX;
     stream.flush().unwrap();
     // The peer goes on, and data has the newest key.
