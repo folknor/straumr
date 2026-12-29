@@ -389,7 +389,7 @@ impl RootCertStore {
             .get(name_der)
             .into_iter()
             .flatten()
-            .filter_map(|&index| self.anchors.list.get(index))
+            .map(|&index| &self.anchors.list[index])
     }
 }
 
@@ -552,6 +552,17 @@ mod tests {
         assert_eq!((shared.len(), store.len()), (1, 2));
         let subject = first.subject_der().unwrap();
         assert_eq!(store.anchors_with_subject(subject).count(), 2);
+        for snapshot in [&store, &shared] {
+            let entries = &snapshot.anchors;
+            let mut names = BTreeMap::<_, Vec<_>>::new();
+            let mut fingerprints = BTreeMap::new();
+            for (i, root) in entries.list.iter().enumerate() {
+                names.entry(root.subject_der.clone()).or_default().push(i);
+                assert!(fingerprints.insert(root.cert_sha256, i).is_none());
+            }
+            assert_eq!(entries.by_subject, names);
+            assert_eq!(entries.by_fingerprint, fingerprints);
+        }
 
         let mut damaged = first.to_der().to_vec();
         damaged.push(0);

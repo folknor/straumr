@@ -52,9 +52,14 @@ use crate::x509::{CertificateRevocationList, KeyUsage, KeyUsageBit};
 /// Use [`Self::refresh`] for checked, bounded replacement or [`Self::retain`] to retire old lists.
 #[derive(Clone, Default)]
 pub struct CrlStore {
-    crls: Arc<Vec<StoredCrl>>,
+    entries: Arc<Entries>,
+}
+
+#[derive(Clone, Default)]
+struct Entries {
+    crls: Vec<StoredCrl>,
     /// Indices into `crls` by the [`name_key`] of the issuer, in insertion order.
-    by_issuer: Arc<BTreeMap<Vec<u8>, Vec<usize>>>,
+    by_issuer: BTreeMap<Vec<u8>, Vec<usize>>,
 }
 
 #[derive(Clone)]
@@ -149,7 +154,7 @@ impl<'a> Lists<'a> {
             return Ok(Coverage::NotRequested);
         }
         let issuer = name_key(name_der);
-        let own = configured.by_issuer.get(&issuer);
+        let own = configured.entries.by_issuer.get(&issuer);
         let stapled = stapled.filter(|stored| stored.issuer == issuer);
         if own.is_none() && stapled.is_none() {
             return Ok(Coverage::NotRequested);
@@ -157,10 +162,12 @@ impl<'a> Lists<'a> {
         if !usage.permits(KeyUsageBit::CrlSign) {
             return Err(CertificateReason::MissingKeyUsage(KeyUsageBit::CrlSign));
         }
-        let own = own
-            .into_iter()
-            .flatten()
-            .map(|&index| (TlsCrl::Configured(index), &configured.crls[index].crl));
+        let own = own.into_iter().flatten().map(|&index| {
+            (
+                TlsCrl::Configured(index),
+                &configured.entries.crls[index].crl,
+            )
+        });
         let stapled = stapled.map(|stored| (TlsCrl::Stapled, &stored.crl));
         Ok(Coverage::Lists(own.chain(stapled)))
     }
@@ -287,7 +294,7 @@ impl CrlStore {
     /// [`retain`](Self::retain) keeps that order. A diagnostic about a list names its place
     /// in here.
     pub fn iter(&self) -> impl Iterator<Item = &CertificateRevocationList> {
-        self.crls.iter().map(|stored| &stored.crl)
+        self.entries.crls.iter().map(|stored| &stored.crl)
     }
 
     /// Keeps the lists selected by the application and rebuilds the issuer index.
@@ -298,7 +305,7 @@ impl CrlStore {
     /// and keep an expired list that has no successor: it fails closed.
     pub fn retain(&mut self, mut keep: impl FnMut(&CertificateRevocationList) -> bool) {
         let mut retained = Self::new();
-        for stored in self.crls.iter() {
+        for stored in self.entries.crls.iter() {
             // No two of them are the same.
             if keep(&stored.crl) {
                 retained.push(stored.clone());
@@ -313,19 +320,25 @@ impl CrlStore {
     /// would only pay with very many lists of one issuer, and those are a burden to every
     /// verification, which goes through them for each certificate of that issuer.
     fn has(&self, stored: &StoredCrl) -> bool {
-        let same_issuer = self.by_issuer.get(&stored.issuer).into_iter().flatten();
+        let same_issuer = self
+            .entries
+            .by_issuer
+            .get(&stored.issuer)
+            .into_iter()
+            .flatten();
         same_issuer
-            .map(|&index| &self.crls[index].crl)
+            .map(|&index| &self.entries.crls[index].crl)
             .any(|crl| crl.to_der() == stored.crl.to_der())
     }
 
     /// Adds one that is not there.
     fn push(&mut self, stored: StoredCrl) {
-        Arc::make_mut(&mut self.by_issuer)
+        let Entries { crls, by_issuer } = Arc::make_mut(&mut self.entries);
+        by_issuer
             .entry(stored.issuer.clone())
             .or_default()
-            .push(self.crls.len());
-        Arc::make_mut(&mut self.crls).push(stored);
+            .push(crls.len());
+        crls.push(stored);
     }
 
     /// Adds a CRL from its PEM encoding (RFC 7468 `X509 CRL` label).
@@ -368,12 +381,12 @@ impl CrlStore {
 
     /// The number of CRLs held.
     pub fn len(&self) -> usize {
-        self.crls.len()
+        self.entries.crls.len()
     }
 
     /// Whether the store is empty.
     pub fn is_empty(&self) -> bool {
-        self.crls.is_empty()
+        self.entries.crls.is_empty()
     }
 }
 
@@ -511,6 +524,19 @@ mod tests {
             store
         };
         let (first, second, third) = (list(&ours, 2090), list(&ours, 2091), list(&other, 2092));
+        let original = configured(&[&first, &third, &second, &first]);
+        let mut retained = original.clone();
+        retained.retain(|list| list != &first);
+        for store in [original, retained] {
+            let mut model = BTreeMap::<_, Vec<_>>::new();
+            for (index, list) in store.iter().enumerate() {
+                model
+                    .entry(name_key(list.issuer().to_der()))
+                    .or_default()
+                    .push(index);
+            }
+            assert_eq!(model, store.entries.by_issuer);
+        }
         let (own, stapled) = (TlsCrl::Configured, TlsCrl::Stapled);
         for (lists, staple, expected) in [
             (&[][..], &first, &[(stapled, &first)][..]),

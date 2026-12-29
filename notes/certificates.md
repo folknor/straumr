@@ -385,12 +385,6 @@ A related issue in `store.rs` is `grant_again(fingerprint, limited: bool)`. An u
 
 Require a grant origin at admission, with one exhaustive projection to imposed constraints. Keep the extra root's self-issued check and retain the store's single merge rule in `grant_again`. An admission result such as `Inserted`, `AlreadyGranted` or `Relaxed` would let reports distinguish a change of authority from a duplicate. Today a caller inspecting only `loaded` cannot tell. The closure API also admits hypothetical different nonempty constraints for one fingerprint while the merge only distinguishes presence. The actual single table avoids this ambiguity today.
 
-## CERT-069 - The indexes of the stores keep to different rules
-
-*Hygiene hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/tls/pki/`.*
-
-**Indexes have different consistency conventions.** `store.rs` groups anchors and both indexes under one Arc, but `anchors_with_subject` silently drops an invalid index via `filter_map`. `crls.rs` has two independently copy-on-write Arcs, with `push` updating the issuer index before appending the record. `retain` already builds a replacement before swapping. No concurrent writer or observed broken index was found. Group the CRL records and index under one private owner and give both stores one insertion operation each. Check index completeness, membership and order against a linear model after clone, add, duplicate and retain. Do not turn an internal lookup inconsistency into an ordinary unknown issuer without any diagnostic.
-
 ## CERT-073 - Counts alone hide a partial load and a rollback
 
 *Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
