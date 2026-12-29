@@ -51,7 +51,8 @@ fn startup_inspection_is_redacted_and_only_reads_on_request() {
     assert!(issues.contains(&ZeroTimeout("timeout")));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     for _ in 0..2 {
-        let live = c.validate_with_settings();
+        let (live, read) = c.validate_with_settings();
+        read.unwrap();
         assert!(issues.iter().all(|issue| live.contains(issue)));
         assert!(live.contains(&InvalidPacLocation));
         assert!(live.contains(&Unreadable {
@@ -78,7 +79,8 @@ fn shadowed_settings_never_run_and_bad_slots_remain_target_specific() {
         .pac_failure(PacFailure::Error)
         .pac_auto_logon(true)
         .build();
-    let issues = r.validate_with_settings();
+    let (issues, read) = r.validate_with_settings();
+    read.unwrap();
     assert!(matches!(issues[0],InvalidVariable(name) if name.name()=="HTTPS_PROXY"));
     for name in [
         "settings",
@@ -104,7 +106,9 @@ fn shadowed_settings_never_run_and_bad_slots_remain_target_specific() {
         .settings(SettingsSource::reader(|_| panic!("replaced")))
         .settings(SettingsSource::Disabled)
         .build();
-    assert!(disabled.validate_with_settings().is_empty());
+    let (issues, read) = disabled.validate_with_settings();
+    read.unwrap();
+    assert!(issues.is_empty());
 }
 
 #[test]
@@ -144,15 +148,27 @@ fn unconditional_and_conditional_settings() {
         !cfg!(any(feature = "pac", windows, target_os = "macos"))
     );
     assert!(!format!("{r:?}").contains("secret"));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
     let live = Resolver::builder()
         .environment([] as [(&str, &str); 0])
-        .settings(SettingsSource::reader(|_| {
+        .settings(SettingsSource::reader(move |_| {
+            if count.fetch_add(1, Ordering::SeqCst) != 0 {
+                return Ok(None);
+            }
             Err(Error::Invalid(InvalidInput::LoginHost))
         }))
         .refresh(Duration::ZERO)
         .settings_failure_ttl(Duration::ZERO)
         .build();
-    assert_eq!(live.validate_with_settings(), [SettingsReadFailed]);
+    let (issues, read) = live.validate_with_settings();
+    assert!(issues.is_empty());
+    assert!(
+        matches!(read, Err(Error::SystemRead(e)) if matches!(&*e, Error::Invalid(InvalidInput::LoginHost)))
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    live.validate_with_settings().1.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
 #[test]

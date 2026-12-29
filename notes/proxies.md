@@ -103,12 +103,6 @@ Separate explicit list matching from the implicit policy of the route source. Co
 
 Replace `Table.explicit`, `Table.invalid` and the parallel `ProxySlot::Unreadable` with a typed table origin and slots of Unset, Set(nonempty proxies) or Invalid(problem). `Resolver::select` currently relies on `expect("invalid slot")`. `environment` discards both UTF-8 and proxy parse causes, `SystemSettings::store` and WinInet discard endpoint errors, and `SystemSettings::unreadable` encodes an unknown desktop mode as a bad fallback proxy. The latter causes inspection to blame a field that may never have been present. Preserve whole-source errors and selected-field errors separately. Keep malformed slots target-specific.
 
-## PXY-009 - A check at startup loses why the settings could not be read
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**Startup checks lose the read error.** `validate_with_settings` turns every `settings()` error into `SettingsReadFailed`. A second call to learn why can run a different read, especially for immediately retried shortages. `tests/config.rs::unconditional_and_conditional_settings` pins the loss. Return the read error alongside the issues from that same read or preserve the origin and typed failure from `resolver/news.rs`. Test with a counting reader whose second answer differs.
-
 ## PXY-010 - Fields, options and problems are named by text
 
 *Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*

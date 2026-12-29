@@ -11,7 +11,6 @@ pub enum ConfigIssue {
     SkippedBypass { source: &'static str, count: usize },
     SkippedSystemBypass { origin: Origin, count: usize },
     Unreadable { origin: Origin, field: &'static str },
-    SettingsReadFailed,
     EmptyRoutes,
     InvalidPacLocation,
     MissingPacEngine,
@@ -292,15 +291,16 @@ impl Resolver {
     /// Also inspect one settings snapshot using the shared cache. This may
     /// run desktop helpers or the supplied reader and block on other readers.
     /// It never fetches a script or inspects a shadowed source.
-    pub fn validate_with_settings(&self) -> Vec<ConfigIssue> {
+    /// The second result preserves the error from this read, alongside all static issues.
+    pub fn validate_with_settings(&self) -> (Vec<ConfigIssue>, Result<()>) {
         let mut issues = self.validate();
         if matches!(&self.0.kind,Kind::System(s) if s.given().is_none()) {
             match self.settings() {
                 Ok(Some(s)) => settings(&s, &mut issues),
                 Ok(None) => {}
-                Err(_) => issues.push(ConfigIssue::SettingsReadFailed),
+                Err(error) => return (issues, Err(error)),
             }
         }
-        issues
+        (issues, Ok(()))
     }
 }

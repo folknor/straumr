@@ -373,8 +373,9 @@ impl ProxyConnector {
         self.check_timeout(self.resolver.validate())
     }
     /// Also check one system settings snapshot. May block and run helpers.
-    pub fn validate_with_settings(&self) -> Vec<crate::ConfigIssue> {
-        self.check_timeout(self.resolver.validate_with_settings())
+    pub fn validate_with_settings(&self) -> (Vec<crate::ConfigIssue>, Result<()>) {
+        let (issues, read) = self.resolver.validate_with_settings();
+        (self.check_timeout(issues), read)
     }
     fn check_timeout(&self, mut issues: Vec<crate::ConfigIssue>) -> Vec<crate::ConfigIssue> {
         if self.timeout.is_zero() {

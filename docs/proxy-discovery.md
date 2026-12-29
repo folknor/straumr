@@ -76,7 +76,8 @@ still take precedence. Fixed settings skip the read cache and can still select P
 Call `ProxyConnector::validate()` for a list of `ConfigIssue` values. It checks
 the resolver snapshot and connector timeout without running a reader. Use
 `validate_with_settings()` at startup to include a settings read through the
-shared cache. This can block and start desktop helpers. Both methods are also
+shared cache. It returns `(issues, read_result)` so the cause of a failed read
+is available without repeating it. This can block and start desktop helpers. Both methods are also
 available on `Resolver`. Neither fetches a script, tests a socket or runs login
 or TLS callbacks. PAC locations are checked for URL syntax and supported schemes.
 Native engines decide which locations they can load.
