@@ -127,7 +127,7 @@ fn generation() {
     check("rsa::memcheck::generation", || {
         at_every_level("RSA key generation", || {
             let e = BoxedUint::from_u64(65537);
-            let key = generate(512, &e, &mut rng()).unwrap();
+            let key = generate(512, &e, &mut rng(), &super::RsaPolicy::LEGACY).unwrap();
             assert_eq!(key.public.n.bit_len(), 512);
             assert!(
                 [&key.crt.p.value, &key.crt.q.value, &key.d]

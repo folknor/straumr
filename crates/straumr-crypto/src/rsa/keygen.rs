@@ -7,13 +7,14 @@
 //!
 //! The searches for a prime, for a Miller-Rabin base and for a pair of primes are
 //! bounded, so that a source that is stuck does not keep them going for ever. One
-//! that is used up is [`RngError::RetryLimitExceeded`]. That is no test of the
+//! that is used up gives [`Error::Search`]. That is no test of the
 //! source: a predictable one gives a key like any other.
 
 use super::private_op::check;
-use super::{Error, RsaPolicy, RsaPrivateKey};
+use super::{Error, RsaPolicy, RsaPrivateKey, Search};
 use crate::bignum::BoxedUint;
 use crate::bignum::inverse::invert_public_exponent;
+use crate::bignum::prime::DrawError;
 use crate::bignum::prime::{TrialDivision, miller_rabin};
 use crate::ct::{Choice, ConstantTimeLess};
 use crate::rng::{CryptoRng, RngCore, RngError};
@@ -37,9 +38,8 @@ impl RsaPrivateKey {
     ///
     /// # Errors
     /// * [`Error::ModulusBits`] for another size.
-    /// * [`Error::Entropy`] if `rng` fails, or, as
-    ///   [`RngError::RetryLimitExceeded`], if a search was given up. With a random
-    ///   source that is too unlikely to happen.
+    /// * [`Error::Entropy`] if the source fails.
+    /// * [`Error::Search`] if a bounded search fails.
     /// * [`Error::SelfCheck`] if the finished key does not pass its check.
     ///
     /// ```no_run
@@ -54,7 +54,7 @@ impl RsaPrivateKey {
                 policy: GENERATED,
             });
         }
-        generate(bits, &BoxedUint::from_u64(65537), rng)
+        generate(bits, &BoxedUint::from_u64(65537), rng, &GENERATED)
     }
 }
 
@@ -64,6 +64,7 @@ pub(super) fn generate<R: RngCore + CryptoRng>(
     bits: usize,
     e: &BoxedUint,
     rng: &mut R,
+    policy: &RsaPolicy,
 ) -> Result<RsaPrivateKey, Error> {
     let one = BoxedUint::from_u64(1);
     let table = TrialDivision::new();
@@ -76,8 +77,8 @@ pub(super) fn generate<R: RngCore + CryptoRng>(
     too_close[(q_bits - 100) / 64] = 1 << ((q_bits - 100) % 64);
     let too_close = BoxedUint::from_slice(&too_close);
     for _ in 0..PAIRS {
-        let p = random_prime(rng, p_bits, &table).map_err(Error::Entropy)?;
-        let q = random_prime(rng, q_bits, &table).map_err(Error::Entropy)?;
+        let p = random_prime(rng, p_bits, &table)?;
+        let q = random_prime(rng, q_bits, &table)?;
         // FIPS 186-5 A.1.3: |p − q| > 2^(bits/2 − 100), or the modulus can be
         // factored with Fermat's method. Primes of different sizes are always
         // further apart. Between two of the same size a random source gets here
@@ -88,7 +89,7 @@ pub(super) fn generate<R: RngCore + CryptoRng>(
         // larger steers no branch.
         let diff = BoxedUint::conditional_select(&q.sub(&p), &p.sub(&q), p.ct_lt(&q));
         if (!too_close.ct_lt(&diff)).declassify() {
-            return Err(Error::Entropy(RngError::RetryLimitExceeded));
+            return Err(Error::Search(Search::Pair));
         }
         let phi = p.sub(&one).mul(&q.sub(&one));
         // That `e` has no inverse shows in another pair being drawn, and the
@@ -98,7 +99,7 @@ pub(super) fn generate<R: RngCore + CryptoRng>(
             let mut n = p.mul(&q);
             n.declassify();
             let key = RsaPrivateKey::assemble(
-                super::key::CheckedPublicParts::new(n, e.clone(), &GENERATED)?,
+                super::key::CheckedPublicParts::new(n, e.clone(), policy)?,
                 d,
                 super::Factors {
                     p,
@@ -111,7 +112,7 @@ pub(super) fn generate<R: RngCore + CryptoRng>(
             return Ok(key);
         }
     }
-    Err(Error::Entropy(RngError::RetryLimitExceeded))
+    Err(Error::Search(Search::Pair))
 }
 
 /// A random prime of exactly `bits` bits, more than 32, with its top two bits set.
@@ -119,13 +120,13 @@ pub(super) fn random_prime(
     rng: &mut impl RngCore,
     bits: usize,
     table: &TrialDivision,
-) -> Result<BoxedUint, RngError> {
+) -> Result<BoxedUint, Error> {
     // A smaller number can be a prime of the table, which would refuse it.
     assert!(bits > 32, "random_prime: more than 32 bits");
     for _ in 0..WINDOWS {
         // The start is the prime less a small number, and its residues determine
         // it. Both are wiped when the window ends, however it does.
-        let start = window_start(rng, bits)?;
+        let start = window_start(rng, bits).map_err(Error::Entropy)?;
         let residues = Zeroizing::new(table.residues(&start));
         for delta in (0..WINDOW).step_by(2) {
             if !table.passes(&residues, delta) {
@@ -134,12 +135,15 @@ pub(super) fn random_prime(
             let Some(candidate) = offset(&start, delta, bits) else {
                 break;
             };
-            if miller_rabin(&candidate, rng, ROUNDS)? {
+            if miller_rabin(&candidate, rng, ROUNDS).map_err(|error| match error {
+                DrawError::Source(cause) => Error::Entropy(cause),
+                DrawError::Exhausted => Error::Search(Search::Witness),
+            })? {
                 return Ok(candidate);
             }
         }
     }
-    Err(RngError::RetryLimitExceeded)
+    Err(Error::Search(Search::Prime))
 }
 
 /// A random odd number of exactly `bits` bits, with the second highest set too.
@@ -286,14 +290,24 @@ mod tests {
     }
 
     /// A source that gives the same bytes for ever ends in an error: two equal
-    /// primes, or bases that are never in range.
+    /// primes, bases outside the range, or a window that cannot advance.
     #[test]
     fn a_stuck_source_gives_no_key() {
-        let expected = Some(Error::Entropy(RngError::RetryLimitExceeded));
         for byte in [0, 0x5a, 0xff] {
             let mut source = Source::new(0, Then::Repeat(byte));
-            let key = generate(512, &BoxedUint::from_u64(65537), &mut source);
-            assert_eq!(key.err(), expected, "{byte:#x}");
+            let key = generate(
+                512,
+                &BoxedUint::from_u64(65537),
+                &mut source,
+                &RsaPolicy::LEGACY,
+            );
+            let stage = match byte {
+                0 => Search::Witness,
+                0x5a => Search::Pair,
+                // An all-ones window cannot advance without overflowing.
+                _ => Search::Prime,
+            };
+            assert_eq!(key.err(), Some(Error::Search(stage)), "{byte:#x}");
         }
     }
 

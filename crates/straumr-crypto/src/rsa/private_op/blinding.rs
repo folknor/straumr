@@ -362,9 +362,7 @@ fn find_blinder<T>(mut candidate: impl FnMut(u32) -> Option<T>) -> Result<T, cra
             return Ok(r);
         }
     }
-    Err(crate::rsa::Error::Entropy(
-        crate::rng::RngError::RetryLimitExceeded,
-    ))
+    Err(crate::rsa::Error::Search(crate::rsa::Search::Blinder))
 }
 
 /// The per-operation multiplier index `t ∈ 0..16` of the cached blinding
@@ -392,8 +390,6 @@ fn blinder_search_stops_after_repeated_rejection() {
     assert_eq!(find_blinder(|i| (i == last).then_some(i)).unwrap(), last);
     assert_eq!(
         result.err(),
-        Some(crate::rsa::Error::Entropy(
-            crate::rng::RngError::RetryLimitExceeded
-        ))
+        Some(crate::rsa::Error::Search(crate::rsa::Search::Blinder))
     );
 }

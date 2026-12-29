@@ -96,6 +96,15 @@ impl Default for RsaPolicy {
     }
 }
 
+/// The local search that did not produce a usable result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Search {
+    Prime,
+    Pair,
+    Witness,
+    Blinder,
+}
+
 /// Errors produced by RSA operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -115,7 +124,9 @@ pub enum Error {
     Exponent,
     /// More factors than permitted by the private key policy.
     PrimeCount { observed: usize, max: usize },
-    /// The random source failed, or what it gave was no use.
+    /// No suitable value was found within the operation's bounds.
+    Search(Search),
+    /// The random source failed.
     Entropy(crate::rng::RngError),
     /// The message (or encoded digest) is too long for the modulus.
     MessageTooLong,
@@ -140,6 +151,7 @@ impl core::fmt::Display for Error {
             Error::Der(_) => "the RSA key cannot be read",
             Error::UnexpectedAlgorithm => "the algorithm of the private key is not rsaEncryption",
             Error::Entropy(_) => "no usable randomness for the RSA operation",
+            Error::Search(stage) => return write!(f, "RSA search failed at {stage:?}"),
             Error::MessageTooLong => "message too long for RSA modulus",
             Error::InvalidLength => "signature length mismatch",
             Error::Verification => "RSA signature verification failed",

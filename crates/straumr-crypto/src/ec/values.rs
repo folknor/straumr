@@ -132,7 +132,12 @@ impl<C: CurveParams<L>, const L: usize> SecretScalar<C, L> {
 
     /// A uniformly random one.
     pub(super) fn try_generate<R: RngCore + CryptoRng>(rng: &mut R) -> Result<Self, RngError> {
-        crate::bignum::prime::draw(C::N_BITS, rng, Self::from_be_bytes)
+        use crate::bignum::prime::DrawError;
+        crate::bignum::prime::draw(C::N_BITS, rng, Self::from_be_bytes).map_err(|error| match error
+        {
+            DrawError::Source(e) => e,
+            DrawError::Exhausted => RngError::RetryLimitExceeded,
+        })
     }
 
     /// The public key of this private one, and with it the only product that is released.

@@ -239,7 +239,10 @@ impl CertSigner<'_> {
             CertSigner::RsaPss(k, hash) => {
                 straumr_crypto::with_digest!(*hash, D => sign_pss_deterministic::<D>(k, tbs, rng))
             }
-            Self::MlDsa(k) => k.try_sign(rng, tbs).map_err(Error::Entropy),
+            Self::MlDsa(k) => k.try_sign(rng, tbs).map_err(|cause| match cause {
+                straumr_crypto::mldsa::Error::Entropy(e) => Error::Entropy(e),
+                other => Error::MlDsa(other),
+            }),
             CertSigner::Ecdsa(k) => Ok(k.sign_natural(tbs).map_err(Error::Entropy)?.to_der()),
         }
     }

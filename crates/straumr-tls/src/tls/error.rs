@@ -470,6 +470,8 @@ pub enum Error {
     Exporter(ExporterFault),
     /// Our RSA signer failed before it could produce a signature.
     RsaSigning(straumr_crypto::rsa::Error),
+    /// ML-DSA signing failed after the random draw.
+    MlDsaSigning(straumr_crypto::mldsa::Error),
     /// A bound on what this side takes, keeps or may protect was reached, and which. The rest
     /// of what is wrong with a message has other variants.
     Limit(TlsLimit),
@@ -589,6 +591,7 @@ impl core::fmt::Display for Error {
         match self {
             Error::Internal(fault) => fault.fmt(f),
             Error::Exporter(fault) => fault.fmt(f),
+            Error::MlDsaSigning(_)=> f.write_str("could not sign the TLS handshake with our ML-DSA key"),
             Error::RsaSigning(_) => f.write_str("could not sign the TLS handshake with our RSA key"),
             Error::Limit(limit) => limit.fmt(f),
             Error::Protocol(fault) => fault.fmt(f),
@@ -667,6 +670,7 @@ where
             Self::Certificate(refusal) => refusal.source(),
             Self::VerifierUnavailable(cause) => cause.source(),
             Self::SignerFailed(failure) => failure.source(),
+            Self::MlDsaSigning(cause) => Some(cause),
             Self::RsaSigning(cause) => Some(cause),
             Self::Internal(InternalFault::RecordSeal(cause)) => Some(cause),
             Self::Entropy(cause) => Some(cause),
@@ -806,7 +810,9 @@ impl Error {
             Self::VerifierUnavailable(_) => TlsFailure::VerifierUnavailable,
             Self::NoVerificationTime => TlsFailure::NoTime,
             Self::Entropy(_) => TlsFailure::Entropy,
-            Self::RsaSigning(_) | Self::SignerFailed(_) => TlsFailure::Signer,
+            Self::RsaSigning(_) | Self::MlDsaSigning(_) | Self::SignerFailed(_) => {
+                TlsFailure::Signer
+            }
             Self::OwnSignatureInvalid => TlsFailure::OwnSignature,
             Self::MissingServerName
             | Self::UnsupportedKeyType
@@ -846,7 +852,7 @@ impl Error {
             },
             Self::Limit(limit) => limit.alert(),
             Self::Exporter(_) => A::IllegalParameter,
-            Self::RsaSigning(_) => A::HandshakeFailure,
+            Self::RsaSigning(_) | Self::MlDsaSigning(_) => A::HandshakeFailure,
             Self::Protocol(fault) => fault.alert(),
             Self::NotTls => A::UnexpectedMessage,
             Self::BadRecordMac => A::BadRecordMac,

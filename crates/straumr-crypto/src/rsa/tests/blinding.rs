@@ -199,7 +199,7 @@ fn a_refresh_that_fails_leaves_no_walk() {
     let c = BoxedUint::from_u64(7);
     let sig = key.sign_pkcs1v15::<Sha256>(b"m").unwrap();
     key.blinding.cache.discard();
-    let failure = || Error::Entropy(crate::rng::RngError::RetryLimitExceeded);
+    let failure = || Error::Search(crate::rsa::Search::Blinder);
     let result = blinding_pair(&key, crate::bignum::Digit::low(0), || Err(failure()));
     assert_eq!(result.err(), Some(failure()));
     assert!(key.blinding.cache.is_empty());

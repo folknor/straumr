@@ -73,18 +73,6 @@ Move the trait to an engine module, implement adapters beside their engines and 
 
 **EC container errors.** `ec/key.rs::parse_sec1` maps an unexpected version, disagreement between inner and outer curve names and absence of both names to `Malformed`. Its display names only the encoding. `ec/x25519.rs` similarly merges a wrong private field width and a mismatching companion public key into `InvalidKey`. Carry a field and rule for structural import failures, preserving DER causes. Use table tests for each container form and verify that higher-level key readers retain those reasons. Keep verification failures coarse.
 
-# RSA and big integers
-
-## ALG-046 - An exhausted search is reported as a failure of the random source
-
-*Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-**RSA search exhaustion loses the operation.** The close-pair early return, exhausted pair loop and exhausted prime windows in `rsa/keygen.rs`, bounded draws in `bignum/prime.rs` and exhausted blinder search all reach the caller as entropy retry exhaustion. In particular the close-pair branch deliberately stops immediately. Preserve the underlying RNG cause for source failures and attach a coarse operation to local refusals. Keep private values and detailed attempt histories out of errors. Enforce through distinct conversion functions at the operation boundaries and scripted RNG tests. Which distinctions are suitable to expose externally requires review.
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-`mldsa/sign.rs::retry` and challenge exhaustion in `sign_mu` share `RngError::RetryLimitExceeded` with a failure that can arrive from `try_fill_bytes`. The former occur after a successful draw. `rsa/keygen.rs` also wraps exhausted searches and source failures as `Error::Entropy`. Carry the source error separately from algorithm search exhaustion, with a local stage enum. Keep individual candidate verdicts private. `mldsa/tests.rs::a_signature_takes_one_draw` illustrates the distinction.
-
 # ML-KEM and ML-DSA
 
 ## ALG-054 - The seeds of ML-KEM can be swapped, and TLS restates how they are kept

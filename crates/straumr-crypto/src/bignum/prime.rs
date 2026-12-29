@@ -11,6 +11,12 @@ use super::uint::{
 use super::{BoxedMontModulus, BoxedUint, SecretExponent};
 use crate::ct::{Choice, ConstantTimeEq, ConstantTimeLess};
 use crate::rng::{RngCore, RngError};
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum DrawError {
+    Source(RngError),
+    Exhausted,
+}
+
 use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
 
@@ -147,7 +153,7 @@ pub(crate) fn miller_rabin<R: RngCore>(
     n: &BoxedUint,
     rng: &mut R,
     rounds: usize,
-) -> Result<bool, RngError> {
+) -> Result<bool, DrawError> {
     let one = BoxedUint::from_u64(1);
     let n_minus_1 = n.sub(&one);
     let (d, s) = split_pow2(&n_minus_1);
@@ -191,7 +197,7 @@ pub(crate) fn miller_rabin<R: RngCore>(
 ///
 /// For an `n` of any size that matters about half the draws or more are in range, and
 /// the sampler gives up at its retry limit.
-fn random_base<R: RngCore>(n_minus_1: &BoxedUint, rng: &mut R) -> Result<BoxedUint, RngError> {
+fn random_base<R: RngCore>(n_minus_1: &BoxedUint, rng: &mut R) -> Result<BoxedUint, DrawError> {
     uniform_below(2, n_minus_1, rng)
 }
 
@@ -204,7 +210,7 @@ pub(crate) fn uniform_below<R: RngCore>(
     low: u64,
     upper: &BoxedUint,
     rng: &mut R,
-) -> Result<BoxedUint, RngError> {
+) -> Result<BoxedUint, DrawError> {
     let lower = BoxedUint::from_u64(low);
     draw(upper.public_bit_len(), rng, |bytes| {
         let base = BoxedUint::from_be_bytes(bytes);
@@ -225,10 +231,10 @@ pub(crate) fn draw<T, R: RngCore>(
     bits: usize,
     rng: &mut R,
     accept: impl Fn(&[u8]) -> Option<T>,
-) -> Result<T, RngError> {
+) -> Result<T, DrawError> {
     let mut bytes = Zeroizing::new(alloc::vec![0u8; bits.div_ceil(8)]);
     for _ in 0..DRAW_LIMIT {
-        rng.try_fill_bytes(&mut bytes)?;
+        rng.try_fill_bytes(&mut bytes).map_err(DrawError::Source)?;
         if !bits.is_multiple_of(8) {
             bytes[0] &= (1 << (bits % 8)) - 1;
         }
@@ -236,7 +242,7 @@ pub(crate) fn draw<T, R: RngCore>(
             return Ok(accepted);
         }
     }
-    Err(RngError::RetryLimitExceeded)
+    Err(DrawError::Exhausted)
 }
 
 /// Whether `n` is prime, for tests: exact for the small numbers that key generation
@@ -305,7 +311,7 @@ mod tests {
                 if success {
                     Ok(())
                 } else {
-                    Err(RngError::RetryLimitExceeded)
+                    Err(DrawError::Exhausted)
                 }
             );
         }

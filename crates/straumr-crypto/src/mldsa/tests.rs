@@ -234,7 +234,7 @@ fn entropy_failure() {
     ));
     assert_eq!(
         PrivateKey::from_seed(SETS[0], &[0; 32]).try_sign(&mut Fail, b""),
-        Err(RngError::Unavailable)
+        Err(Error::Entropy(RngError::Unavailable))
     );
 }
 

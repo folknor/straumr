@@ -12,29 +12,29 @@ fn columns(l: usize) -> u16 {
 }
 fn retry<T>(
     l: usize,
-    mut attempt: impl FnMut(u16) -> Result<Option<T>, RngError>,
-) -> Result<T, RngError> {
+    mut attempt: impl FnMut(u16) -> Result<Option<T>, Error>,
+) -> Result<T, Error> {
     let l = columns(l);
     for i in 0..ATTEMPTS {
         if let Some(result) = attempt(i * l)? {
             return Ok(result);
         }
     }
-    Err(RngError::RetryLimitExceeded)
+    Err(Error::Search(Search::Candidate))
 }
 
 impl PrivateKey {
     /// Signs a message using pure ML-DSA with empty context. Always hedged. The
     /// signature is not verified before it is returned.
-    /// Returns the entropy error or [RngError::RetryLimitExceeded] on
+    /// Returns the entropy error or [`Error::Search`] on
     /// candidate or challenge sampler exhaustion.
     pub fn try_sign<R: RngCore + CryptoRng>(
         &self,
         rng: &mut R,
         msg: &[u8],
-    ) -> Result<Vec<u8>, RngError> {
+    ) -> Result<Vec<u8>, Error> {
         let mut rnd = Zeroizing::new([0; 32]);
-        rng.try_fill_bytes(&mut rnd[..])?;
+        rng.try_fill_bytes(&mut rnd[..]).map_err(Error::Entropy)?;
         let mu = self
             .public_key()
             .representative(&[], msg)
@@ -42,7 +42,7 @@ impl PrivateKey {
         self.sign_mu(&mu, &rnd)
     }
 
-    pub(super) fn sign_mu(&self, mu: &[u8; 64], rnd: &[u8; 32]) -> Result<Vec<u8>, RngError> {
+    pub(super) fn sign_mu(&self, mu: &[u8; 64], rnd: &[u8; 32]) -> Result<Vec<u8>, Error> {
         let key = &self.0;
         let set = key.public.set;
         let p = set.params();
@@ -81,7 +81,7 @@ impl PrivateKey {
             }
             h.finalize_into(digest);
             if sample::challenge(digest, p.tau, &mut tmp) {
-                return Err(RngError::RetryLimitExceeded);
+                return Err(Error::Search(Search::Challenge));
             }
             c.transform(&tmp);
 
@@ -230,7 +230,7 @@ fn last_attempt() {
                 if accept {
                     Ok(820 * l)
                 } else {
-                    Err(RngError::RetryLimitExceeded)
+                    Err(Error::Search(Search::Candidate))
                 }
             );
         }

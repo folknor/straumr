@@ -34,10 +34,19 @@ mod params;
 pub use params::ParameterSet;
 use params::*;
 
-/// Errors from importing keys or verifying signatures.
+/// A bounded ML-DSA signing search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Search {
+    Candidate,
+    Challenge,
+}
+
+/// Errors from ML-DSA key import, signing and verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
+    Entropy(RngError),
+    Search(Search),
     /// The encoding of a key is not valid DER, or not that of RFC 9881.
     Der(crate::der::Error),
     /// The algorithm that a PKCS#8 structure or a `SubjectPublicKeyInfo` names is no
@@ -55,6 +64,9 @@ pub enum Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
+            Self::Entropy(_) => "ML-DSA signing randomness unavailable",
+            Self::Search(Search::Candidate) => "ML-DSA signing attempts exhausted",
+            Self::Search(Search::Challenge) => "ML-DSA challenge sampling exhausted",
             Self::Der(_) => "the ML-DSA key cannot be read",
             Self::UnexpectedAlgorithm => "the algorithm of the key is not ML-DSA",
             Self::InvalidKey => "invalid ML-DSA key",
@@ -70,6 +82,8 @@ where
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Der(cause) => Some(cause),
+            Self::Entropy(cause) => Some(cause),
+            Self::Search(_) => None,
             Self::UnexpectedAlgorithm
             | Self::InvalidKey
             | Self::MalformedSignature

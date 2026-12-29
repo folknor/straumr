@@ -233,6 +233,8 @@ impl AnyPublicKey {
                 Error::Der(cause) => PublicKeyError::Der(cause),
                 Error::InvalidKey
                 | Error::UnexpectedAlgorithm
+                | Error::Entropy(_)
+                | Error::Search(_)
                 | Error::MalformedSignature
                 | Error::Verification => PublicKeyError::MlDsa(error),
             })?;
