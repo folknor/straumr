@@ -11,7 +11,14 @@ fn a_key_of_another_kind_is_refused_by_the_verification() {
     let rsa = rsa_test_key_a();
     let signer = CertSigner::Rsa(&rsa);
     let name = DistinguishedName::common_name("namesake");
-    let cert = Certificate::self_signed(&rsa, &name, &validity(), 1, true).unwrap();
+    let cert = Certificate::self_signed(
+        &rsa,
+        &name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
     let other = AnyPublicKey::Ecdsa(crate::test_util::p384_key(b"namesake").public_key());
     let x25519 = straumr_crypto::ec::X25519PublicKey::from_bytes([9; 32]);
     let modern = SignaturePolicy::modern();
@@ -268,7 +275,7 @@ fn rejects_a_key_without_a_permitted_algorithm() {
         &DistinguishedName::common_name("rsa.example"),
         &validity(),
         1,
-        true,
+        crate::x509::DeclaredRole::Ca { path_len: None },
     )
     .unwrap();
 
@@ -329,7 +336,7 @@ fn rsa_encryption_ca_issuing_pss_sha384_chain_validates() {
         &ca_name,
         &validity(),
         1,
-        true,
+        crate::x509::DeclaredRole::Ca { path_len: None },
         &[],
     )
     .unwrap();
@@ -339,24 +346,28 @@ fn rsa_encryption_ca_issuing_pss_sha384_chain_validates() {
     ));
     let int = Certificate::issue_general(
         &CertSigner::RsaPss(&ca_key, straumr_crypto::hash::HashId::Sha384),
-        &ca_name,
-        &int_name,
-        &AnyPublicKey::Rsa(int_key.public_key().clone()),
-        &validity(),
-        2,
-        true,
-        &[],
+        crate::x509::Issue {
+            issuer: &ca_name,
+            subject: &int_name,
+            subject_key: &AnyPublicKey::Rsa(int_key.public_key().clone()),
+            validity: &validity(),
+            serial: 2,
+            role: crate::x509::DeclaredRole::Ca { path_len: None },
+            dns_names: &[],
+        },
     )
     .unwrap();
     let leaf = Certificate::issue_general(
         &CertSigner::RsaPss(&int_key, straumr_crypto::hash::HashId::Sha512),
-        &int_name,
-        &leaf_name,
-        &AnyPublicKey::Ecdsa(leaf_key.public_key()),
-        &validity(),
-        3,
-        false,
-        &["pss.example"],
+        crate::x509::Issue {
+            issuer: &int_name,
+            subject: &leaf_name,
+            subject_key: &AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            validity: &validity(),
+            serial: 3,
+            role: crate::x509::DeclaredRole::EndEntity,
+            dns_names: &["pss.example"],
+        },
     )
     .unwrap();
     let mut store = RootCertStore::new();
@@ -433,8 +444,15 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
     let int_name = DistinguishedName::common_name("pss-int");
     let leaf_name = DistinguishedName::common_name("pss-leaf");
 
-    let root =
-        Certificate::self_signed_general(&ca_signer, &ca_name, &validity(), 1, true, &[]).unwrap();
+    let root = Certificate::self_signed_general(
+        &ca_signer,
+        &ca_name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
+    )
+    .unwrap();
     // The CA certifies itself as a PSS-restricted key, and the
     // certificate's own signature is `id-RSASSA-PSS`.
     assert!(matches!(
@@ -447,24 +465,28 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
     );
     let int = Certificate::issue_general(
         &ca_signer,
-        &ca_name,
-        &int_name,
-        &int_signer.public_key(),
-        &validity(),
-        2,
-        true,
-        &[],
+        crate::x509::Issue {
+            issuer: &ca_name,
+            subject: &int_name,
+            subject_key: &int_signer.public_key(),
+            validity: &validity(),
+            serial: 2,
+            role: crate::x509::DeclaredRole::Ca { path_len: None },
+            dns_names: &[],
+        },
     )
     .unwrap();
     let leaf = Certificate::issue_general(
         &int_signer,
-        &int_name,
-        &leaf_name,
-        &AnyPublicKey::Ecdsa(leaf_key.public_key()),
-        &validity(),
-        3,
-        false,
-        &["pss.example"],
+        crate::x509::Issue {
+            issuer: &int_name,
+            subject: &leaf_name,
+            subject_key: &AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            validity: &validity(),
+            serial: 3,
+            role: crate::x509::DeclaredRole::EndEntity,
+            dns_names: &["pss.example"],
+        },
     )
     .unwrap();
 
@@ -510,13 +532,15 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
     // chain is refused (RFC 4055 §1.2).
     let leaf_v15 = Certificate::issue_general(
         &CertSigner::Rsa(&ca_key),
-        &ca_name,
-        &leaf_name,
-        &AnyPublicKey::Ecdsa(leaf_key.public_key()),
-        &validity(),
-        4,
-        false,
-        &["pss.example"],
+        crate::x509::Issue {
+            issuer: &ca_name,
+            subject: &leaf_name,
+            subject_key: &AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            validity: &validity(),
+            serial: 4,
+            role: crate::x509::DeclaredRole::EndEntity,
+            dns_names: &["pss.example"],
+        },
     )
     .unwrap();
     assert_eq!(
@@ -544,24 +568,28 @@ fn pss_restricted_ca_chain_validates_under_modern_policy() {
     );
     let leaf_direct = Certificate::issue_general(
         &ca_signer,
-        &ca_name,
-        &leaf_name,
-        &AnyPublicKey::Ecdsa(leaf_key.public_key()),
-        &validity(),
-        5,
-        false,
-        &["pss.example"],
+        crate::x509::Issue {
+            issuer: &ca_name,
+            subject: &leaf_name,
+            subject_key: &AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            validity: &validity(),
+            serial: 5,
+            role: crate::x509::DeclaredRole::EndEntity,
+            dns_names: &["pss.example"],
+        },
     )
     .unwrap();
     let root_sha384 = Certificate::issue_general(
         &ca_signer,
-        &ca_name,
-        &ca_name,
-        &ca_sha384,
-        &validity(),
-        6,
-        true,
-        &[],
+        crate::x509::Issue {
+            issuer: &ca_name,
+            subject: &ca_name,
+            subject_key: &ca_sha384,
+            validity: &validity(),
+            serial: 6,
+            role: crate::x509::DeclaredRole::Ca { path_len: None },
+            dns_names: &[],
+        },
     )
     .unwrap();
     let mut store_384 = RootCertStore::new();

@@ -226,8 +226,12 @@ fn subject_alt_name_accessors_by_form() {
             .eq(directory.iter().map(Name::to_der))
     );
     // No SAN at all: empty everything, zero mask.
-    let bare =
-        forge_cert_with_version_and_exts(2, &[extension::basic_constraints(false, None).unwrap()]);
+    let bare = forge_cert_with_version_and_exts(
+        2,
+        &[extension::basic_constraints(
+            crate::x509::DeclaredRole::EndEntity,
+        )],
+    );
     assert!(bare.subject_alt_emails().unwrap().is_empty());
     assert!(bare.subject_alt_uris().unwrap().is_empty());
     assert!(bare.subject_alt_directory_names().unwrap().is_empty());

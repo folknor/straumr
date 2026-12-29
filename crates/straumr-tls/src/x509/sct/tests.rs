@@ -78,7 +78,14 @@ fn issue_issuer_and_leaf() -> (Certificate, Certificate) {
     let ca_b = ca_key.clone();
     let ca_name = DistinguishedName::common_name("CT Issuer");
     let leaf_name = DistinguishedName::common_name("ct.example");
-    let issuer = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
+    let issuer = Certificate::self_signed(
+        &ca_key,
+        &ca_name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
     let leaf = Certificate::issue_with_extensions(
         &CertSigner::Rsa(&ca_b),
         &ca_name,
@@ -87,7 +94,7 @@ fn issue_issuer_and_leaf() -> (Certificate, Certificate) {
         &validity(),
         2,
         &[
-            extension::basic_constraints(false, None).unwrap(),
+            extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
             extension::subject_alt_name(&[GeneralName::Dns("ct.example".into())]).unwrap(),
         ],
     )
@@ -528,7 +535,7 @@ fn duplicate_log_id_counts_once() {
     // Build the precert TBS the log will sign: the SCT-bearing leaf's TBS
     // with the SCT extension stripped, which equals the SCT-free leaf's.
     let base_exts = [
-        extension::basic_constraints(false, None).unwrap(),
+        extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
         extension::subject_alt_name(&[GeneralName::Dns("ct.example".into())]).unwrap(),
     ];
     let bare = Certificate::issue_with_extensions(
@@ -555,7 +562,7 @@ fn duplicate_log_id_counts_once() {
     let embed = |scts: &[Sct]| {
         let list = serialize_sct_list(scts).unwrap();
         let mut exts = vec![
-            extension::basic_constraints(false, None).unwrap(),
+            extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
             extension::subject_alt_name(&[GeneralName::Dns("ct.example".into())]).unwrap(),
         ];
         exts.push(extension::sct_list(&list));
@@ -664,7 +671,7 @@ fn embedded_precert_sct_accepts_and_rejects() {
         &validity(),
         2,
         &[
-            extension::basic_constraints(false, None).unwrap(),
+            extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
             extension::subject_alt_name(&[GeneralName::Dns("ct.example".into())]).unwrap(),
             extension::sct_list(&list),
         ],
@@ -691,7 +698,7 @@ fn embedded_precert_sct_accepts_and_rejects() {
             &DistinguishedName::common_name("Wrong"),
             &validity(),
             9,
-            true,
+            crate::x509::DeclaredRole::Ca { path_len: None },
         )
         .unwrap()
     };
@@ -729,7 +736,7 @@ fn precert_reconstruction_strips_poison_and_sct() {
         &validity(),
         2,
         &[
-            extension::basic_constraints(false, None).unwrap(),
+            extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
             extension::ct_poison(),
             extension::subject_alt_name(&[GeneralName::Dns("leaf".into())]).unwrap(),
             extension::sct_list(&[0x00, 0x00]),
@@ -745,7 +752,7 @@ fn precert_reconstruction_strips_poison_and_sct() {
         &validity(),
         2,
         &[
-            extension::basic_constraints(false, None).unwrap(),
+            extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
             extension::subject_alt_name(&[GeneralName::Dns("leaf".into())]).unwrap(),
         ],
     )

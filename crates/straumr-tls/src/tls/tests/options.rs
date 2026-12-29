@@ -50,7 +50,7 @@ pub(super) fn self_signed(signer: &CertSigner, validity: &Validity) -> Vec<u8> {
         &DistinguishedName::common_name(HOST),
         validity,
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &[HOST],
     )
     .unwrap()
@@ -227,7 +227,7 @@ impl CaFixture {
             &ca_name,
             &validity(),
             1,
-            true,
+            crate::x509::DeclaredRole::Ca { path_len: None },
             &[],
         )
         .unwrap()
@@ -264,13 +264,15 @@ impl CaFixture {
     ) -> Vec<u8> {
         Certificate::issue_general(
             &CertSigner::Ecdsa(&self.ca_key),
-            &self.ca_name,
-            &DistinguishedName::common_name(name),
-            key,
-            validity,
-            serial,
-            false,
-            &[name],
+            crate::x509::Issue {
+                issuer: &self.ca_name,
+                subject: &DistinguishedName::common_name(name),
+                subject_key: key,
+                validity: validity,
+                serial: serial,
+                role: crate::x509::DeclaredRole::EndEntity,
+                dns_names: &[name],
+            },
         )
         .unwrap()
         .to_der()

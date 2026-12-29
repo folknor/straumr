@@ -36,7 +36,8 @@ fn builders_refuse_missing_or_conflicting_fields() {
     let any = &PolicyOid::ANY;
     for (result, fault) in [
         (
-            basic_constraints(false, Some(0)),
+            declared_status(false, Some(0))
+                .map(|_| basic_constraints(crate::x509::DeclaredRole::EndEntity)),
             Fault::PathLengthWithoutCa,
         ),
         (key_usage(KeyUsageBits::empty()), Fault::KeyUsageEmpty),
@@ -136,7 +137,7 @@ fn ia5_fields_require_printable_ascii() {
 
 #[test]
 fn basic_constraints_ca_false() {
-    let ext = basic_constraints(false, None).unwrap();
+    let ext = basic_constraints(crate::x509::DeclaredRole::EndEntity);
     assert!(ext.critical);
     assert_eq!(ext.oid, oid::BASIC_CONSTRAINTS);
     // The value is just an empty SEQUENCE.
@@ -145,7 +146,7 @@ fn basic_constraints_ca_false() {
 
 #[test]
 fn basic_constraints_ca_with_path_len() {
-    let ext = basic_constraints(true, Some(2)).unwrap();
+    let ext = basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(2) });
     assert!(ext.critical);
     // Parse: SEQUENCE { BOOLEAN TRUE, INTEGER 2 }
     let mut r = Reader::new(&ext.value);
@@ -159,7 +160,9 @@ fn basic_constraints_ca_with_path_len() {
 #[test]
 fn basic_constraints_ca_path_len_high_bit() {
     // 0xff requires the encode_integer leading-zero padding.
-    let ext = basic_constraints(true, Some(0xff)).unwrap();
+    let ext = basic_constraints(crate::x509::DeclaredRole::Ca {
+        path_len: Some(0xff),
+    });
     let mut r = Reader::new(&ext.value);
     let mut seq = r.read_sequence().unwrap();
     let _ = seq.read_boolean().unwrap();
@@ -378,7 +381,7 @@ fn crldp_single_url() {
 
 #[test]
 fn encode_extensions_field_wraps_explicit() {
-    let exts = vec![basic_constraints(false, None).unwrap()];
+    let exts = vec![basic_constraints(crate::x509::DeclaredRole::EndEntity)];
     let der = encode_extensions_field(&exts);
     // [3] EXPLICIT SEQUENCE { Extension }
     assert_eq!(der[0], tag::context(3));

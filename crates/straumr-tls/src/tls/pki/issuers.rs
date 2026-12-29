@@ -211,7 +211,13 @@ mod tests {
             .to_vec()
         }
         fn ca(&self, subject: &Self) -> Vec<u8> {
-            self.issue(subject, 2, &[basic_constraints(true, None).unwrap()])
+            self.issue(
+                subject,
+                2,
+                &[basic_constraints(crate::x509::DeclaredRole::Ca {
+                    path_len: None,
+                })],
+            )
         }
         fn root(&self) -> Vec<u8> {
             self.ca(self)
@@ -221,7 +227,7 @@ mod tests {
                 subject,
                 7,
                 &[
-                    basic_constraints(false, None).unwrap(),
+                    basic_constraints(crate::x509::DeclaredRole::EndEntity),
                     subject_alt_name(&[San::Dns("leaf.example".into())]).unwrap(),
                 ],
             )
@@ -327,7 +333,13 @@ mod tests {
             assert!(strictly(&[root.root()], &sent).is_err());
         }
         // The same key in another certificate.
-        let reissued = weak.issue(&weak, 3, &[basic_constraints(true, None).unwrap()]);
+        let reissued = weak.issue(
+            &weak,
+            3,
+            &[basic_constraints(crate::x509::DeclaredRole::Ca {
+                path_len: None,
+            })],
+        );
         let sent = [weak.leaf(&leaf)];
         assert_eq!(below(&reissued, &[weak.root()], &sent), issuer(None));
         assert_eq!(
@@ -405,7 +417,15 @@ mod tests {
 
         // Reissues of one root, the last of them private.
         let again: Vec<_> = (1..=257)
-            .map(|serial| weak.issue(&weak, serial, &[basic_constraints(true, None).unwrap()]))
+            .map(|serial| {
+                weak.issue(
+                    &weak,
+                    serial,
+                    &[basic_constraints(crate::x509::DeclaredRole::Ca {
+                        path_len: None,
+                    })],
+                )
+            })
             .collect();
         let private = IssuerPolicy::only_private_p256([crate::CertSha256(
             straumr_crypto::hash::sha256(again.last().unwrap()),
@@ -420,11 +440,19 @@ mod tests {
         let (ca, leaf) = (party("ca", P384), party("leaf", P256));
         let (narrow, wide) = (party("narrow", P384), party("wide", P384));
         let elsewhere = [
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             name_constraints(&[San::Dns("elsewhere.example".into())], &[]).unwrap(),
         ];
         let roots = [narrow.issue(&narrow, 1, &elsewhere), wide.root()];
-        let reissue = |serial| narrow.issue(&ca, serial, &[basic_constraints(true, None).unwrap()]);
+        let reissue = |serial| {
+            narrow.issue(
+                &ca,
+                serial,
+                &[basic_constraints(crate::x509::DeclaredRole::Ca {
+                    path_len: None,
+                })],
+            )
+        };
         let mut sent = vec![
             ca.leaf(&leaf),
             narrow.ca(&named("ca", "weak twin", P256)),
@@ -488,15 +516,20 @@ mod tests {
         let (ca, leaf) = (party("ca", P384), party("leaf", P384));
         let (narrow, wide) = (party("narrow", P384), party("wide", P384));
         let elsewhere = [
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             name_constraints(&[San::Dns("elsewhere.example".into())], &[]).unwrap(),
         ];
         let roots = [narrow.issue(&narrow, 1, &elsewhere), wide.root()];
         let mut sent = vec![ca.leaf(&leaf), wide.ca(&ca)];
-        sent.extend(
-            (10..42)
-                .map(|serial| narrow.issue(&ca, serial, &[basic_constraints(true, None).unwrap()])),
-        );
+        sent.extend((10..42).map(|serial| {
+            narrow.issue(
+                &ca,
+                serial,
+                &[basic_constraints(crate::x509::DeclaredRole::Ca {
+                    path_len: None,
+                })],
+            )
+        }));
         assert_eq!(strictly(&roots, &sent), Ok(()));
         for root in &roots {
             let private = IssuerPolicy::only_private_p256([crate::CertSha256(
@@ -514,7 +547,13 @@ mod tests {
         let strong = party("strong root", P384);
         let mut roots: Vec<_> = (1..=200)
             .map(|serial| {
-                namesake.issue(&namesake, serial, &[basic_constraints(true, None).unwrap()])
+                namesake.issue(
+                    &namesake,
+                    serial,
+                    &[basic_constraints(crate::x509::DeclaredRole::Ca {
+                        path_len: None,
+                    })],
+                )
             })
             .collect();
         roots.push(strong.root());
@@ -550,7 +589,15 @@ mod tests {
         );
         // One of two ways below the same root is revoked, the leaf below any of
         // more than can be tried.
-        let again = |serial| weak.issue(&ca, serial, &[basic_constraints(true, None).unwrap()]);
+        let again = |serial| {
+            weak.issue(
+                &ca,
+                serial,
+                &[basic_constraints(crate::x509::DeclaredRole::Ca {
+                    path_len: None,
+                })],
+            )
+        };
         let mut crls = CrlStore::new();
         crls.add_der(weak.crl(Some(10))).unwrap();
         let sent = [ca.leaf(&leaf), again(10), again(11)];
@@ -575,7 +622,7 @@ mod tests {
         // Paths that were tried are not tried again. The issuer is found if there
         // is work left to look for it, and otherwise what was found stays.
         let elsewhere = [
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             name_constraints(&[San::Dns("elsewhere.example".into())], &[]).unwrap(),
         ];
         let roots = [strong.issue(&strong, 1, &elsewhere), weak.root()];
@@ -588,7 +635,13 @@ mod tests {
         ] {
             let mut sent = vec![ca.leaf(&leaf)];
             sent.extend((10..10 + tried).map(|serial| {
-                strong.issue(&ca, serial, &[basic_constraints(true, None).unwrap()])
+                strong.issue(
+                    &ca,
+                    serial,
+                    &[basic_constraints(crate::x509::DeclaredRole::Ca {
+                        path_len: None,
+                    })],
+                )
             }));
             sent.push(weak.ca(&ca));
             assert_eq!(why(judge(&strict(&roots), &sent)), expected, "{tried}");

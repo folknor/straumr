@@ -74,13 +74,15 @@ fn pss_signature_params_select_the_verifier() {
     ] {
         let leaf = Certificate::issue_general(
             &CertSigner::RsaPss(&ca_key, hash),
-            &ca_name,
-            &leaf_name,
-            &leaf_pub,
-            &validity(),
-            1,
-            false,
-            &["pss.example"],
+            crate::x509::Issue {
+                issuer: &ca_name,
+                subject: &leaf_name,
+                subject_key: &leaf_pub,
+                validity: &validity(),
+                serial: 1,
+                role: crate::x509::DeclaredRole::EndEntity,
+                dns_names: &["pss.example"],
+            },
         )
         .unwrap();
         let alg = leaf.signature_algorithm().unwrap();

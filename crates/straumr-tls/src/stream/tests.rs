@@ -594,7 +594,7 @@ fn watched(fault: Fault, at_server: bool, blocks: bool, watch: &Arc<Watch>) -> (
         &DistinguishedName::common_name("localhost"),
         &valid,
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["localhost"],
     )
     .unwrap();

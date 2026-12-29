@@ -133,7 +133,7 @@ impl Authority {
         let name = name(common).with_organizational_unit("Public Root Authorities");
         let public = key.public();
         let extensions = [
-            extension::basic_constraints(true, None).map_err(failed("fixture extension"))?,
+            extension::basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: None }),
             ca_key_usage(),
             extension::subject_key_identifier(&public).map_err(failed("key identifier"))?,
         ];
@@ -155,7 +155,7 @@ impl Authority {
         let name = name(common);
         let public = key.public();
         let extensions = [
-            extension::basic_constraints(true, Some(0)).map_err(failed("fixture extension"))?,
+            extension::basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: Some(0) }),
             ca_key_usage(),
             extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH, oid::ID_KP_CLIENT_AUTH])
                 .map_err(failed("fixture extension"))?,
@@ -182,7 +182,7 @@ impl Authority {
         let public = key.public();
         let names: Vec<_> = names.iter().cloned().map(GeneralName::Dns).collect();
         let extensions = [
-            extension::basic_constraints(false, None).map_err(failed("fixture extension"))?,
+            extension::basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
             extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE)
                 .map_err(failed("fixture extension"))?,
             extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH, oid::ID_KP_CLIENT_AUTH])
@@ -215,7 +215,7 @@ impl Authority {
     fn responder(&self, key: &Key, serial: u64) -> Result<Certificate, Failure> {
         let public = key.public();
         let extensions = [
-            extension::basic_constraints(false, None).map_err(failed("fixture extension"))?,
+            extension::basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
             extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE)
                 .map_err(failed("fixture extension"))?,
             extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING])

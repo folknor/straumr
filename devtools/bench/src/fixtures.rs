@@ -298,14 +298,14 @@ fn ca_key_usage() -> Extension {
 
 fn ca_extensions() -> Vec<Extension> {
     vec![
-        extension::basic_constraints(true, None).expect("valid fixture extension"),
+        extension::basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: None }),
         ca_key_usage(),
     ]
 }
 
 fn leaf_extensions() -> Vec<Extension> {
     vec![
-        extension::basic_constraints(false, None).expect("valid fixture extension"),
+        extension::basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
         extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE).expect("valid fixture extension"),
         extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).expect("valid fixture extension"),
         extension::subject_alt_name(&[GeneralName::Dns(HOST.to_owned())])
@@ -350,7 +350,7 @@ fn intermediate(
 
 fn client_extensions() -> Vec<Extension> {
     vec![
-        extension::basic_constraints(false, None).expect("valid fixture extension"),
+        extension::basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
         extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE).expect("valid fixture extension"),
         extension::extended_key_usage(&[oid::ID_KP_CLIENT_AUTH]).expect("valid fixture extension"),
     ]

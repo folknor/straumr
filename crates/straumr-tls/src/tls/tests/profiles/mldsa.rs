@@ -338,7 +338,7 @@ fn mldsa_issuers_and_delegated_responders_use_chain_permissions() {
                 &issuer,
                 20,
                 &[
-                    extension::basic_constraints(false, None).unwrap(),
+                    extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
                     extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]).unwrap(),
                 ],
             );

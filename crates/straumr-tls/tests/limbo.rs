@@ -182,7 +182,9 @@ impl Fixture {
             &dates::validity(),
             1,
             &[
-                extension::basic_constraints(true, None).unwrap(),
+                extension::basic_constraints(straumr_tls::x509::DeclaredRole::Ca {
+                    path_len: None,
+                }),
                 extension::key_usage(KeyUsageBits::KEY_CERT_SIGN).unwrap(),
             ],
         );

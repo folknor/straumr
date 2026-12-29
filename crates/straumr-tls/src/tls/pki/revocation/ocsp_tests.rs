@@ -91,7 +91,7 @@ fn mldsa_direct_ocsp_authority_belongs_to_the_certificate() {
             &validity(),
             1,
             &[
-                extension::basic_constraints(true, None).unwrap(),
+                extension::basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
                 extension::key_usage(usage).unwrap(),
             ],
         )
@@ -101,13 +101,15 @@ fn mldsa_direct_ocsp_authority_belongs_to_the_certificate() {
     let allowed = authority(Ku::KEY_CERT_SIGN | Ku::DIGITAL_SIGNATURE);
     let leaf = Certificate::issue_general(
         &signer,
-        &name,
-        &DistinguishedName::common_name("leaf"),
-        &signer.public_key(),
-        &validity(),
-        2,
-        false,
-        &[],
+        crate::x509::Issue {
+            issuer: &name,
+            subject: &DistinguishedName::common_name("leaf"),
+            subject_key: &signer.public_key(),
+            validity: &validity(),
+            serial: 2,
+            role: crate::x509::DeclaredRole::EndEntity,
+            dns_names: &[],
+        },
     )
     .unwrap();
     let chain = [leaf.to_der().to_vec()];
@@ -207,20 +209,22 @@ fn mldsa_delegation_checks_both_certificates() {
             &validity(),
             1,
             &[
-                extension::basic_constraints(true, None).unwrap(),
+                extension::basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
                 extension::key_usage(ca_usage).unwrap(),
             ],
         )
         .unwrap();
         let leaf = Certificate::issue_general(
             &signer,
-            &name,
-            &DistinguishedName::common_name("leaf"),
-            &signer.public_key(),
-            &validity(),
-            2,
-            false,
-            &[],
+            crate::x509::Issue {
+                issuer: &name,
+                subject: &DistinguishedName::common_name("leaf"),
+                subject_key: &signer.public_key(),
+                validity: &validity(),
+                serial: 2,
+                role: crate::x509::DeclaredRole::EndEntity,
+                dns_names: &[],
+            },
         )
         .unwrap();
         let cert = Certificate::issue_with_extensions(
@@ -267,10 +271,22 @@ fn pki() -> Pki {
     let bogus_name = DistinguishedName::common_name("Bogus CA");
     let leaf_name = DistinguishedName::common_name("leaf.example");
 
-    let root =
-        Certificate::self_signed(&rsa_test_key_a(), &root_name, &validity(), 1, true).unwrap();
-    let bogus =
-        Certificate::self_signed(&rsa_test_key_b(), &bogus_name, &validity(), 1, true).unwrap();
+    let root = Certificate::self_signed(
+        &rsa_test_key_a(),
+        &root_name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
+    let bogus = Certificate::self_signed(
+        &rsa_test_key_b(),
+        &bogus_name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
     // The leaf reuses key B (only the *issuer* identity matters here).
     let leaf = Certificate::issue_with_extensions(
         &CertSigner::Rsa(&root_key),
@@ -280,7 +296,7 @@ fn pki() -> Pki {
         &validity(),
         7,
         &[
-            extension::basic_constraints(false, None).unwrap(),
+            extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
             extension::subject_alt_name(&[crate::x509::GeneralName::Dns("leaf.example".into())])
                 .unwrap(),
         ],
@@ -379,7 +395,9 @@ fn staple_against_in_chain_intermediate() {
         &AnyPublicKey::Rsa(int_key.public_key().clone()),
         &validity(),
         2,
-        &[extension::basic_constraints(true, None).unwrap()],
+        &[extension::basic_constraints(
+            crate::x509::DeclaredRole::Ca { path_len: None },
+        )],
     )
     .unwrap();
     let leaf = Certificate::issue_with_extensions(
@@ -390,7 +408,7 @@ fn staple_against_in_chain_intermediate() {
         &validity(),
         9,
         &[
-            extension::basic_constraints(false, None).unwrap(),
+            extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
             extension::subject_alt_name(&[crate::x509::GeneralName::Dns("leaf.example".into())])
                 .unwrap(),
         ],
@@ -432,7 +450,7 @@ fn distrusted_delegated_responder_is_refused() {
         &validity(),
         11,
         &[
-            extension::basic_constraints(false, None).unwrap(),
+            extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
             extension::extended_key_usage(&[crate::x509::oid::ID_KP_OCSP_SIGNING]).unwrap(),
         ],
     )
@@ -521,7 +539,7 @@ fn a_staple_spends_the_allowance_of_the_search() {
         &validity(),
         21,
         &[
-            extension::basic_constraints(false, None).unwrap(),
+            extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
             extension::extended_key_usage(&[crate::x509::oid::ID_KP_OCSP_SIGNING]).unwrap(),
         ],
     )
@@ -619,7 +637,7 @@ fn delegated_responder_revocation_follows_crls_unless_nocheck() {
     let root_name = DistinguishedName::common_name("Stapling Root");
     let responder_with = |serial: u64, more: &[Extension]| {
         let mut exts = vec![
-            extension::basic_constraints(false, None).unwrap(),
+            extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
             extension::extended_key_usage(&[crate::x509::oid::ID_KP_OCSP_SIGNING]).unwrap(),
         ];
         exts.extend_from_slice(more);

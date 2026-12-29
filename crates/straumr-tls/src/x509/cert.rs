@@ -9,7 +9,8 @@ use alloc::vec::Vec;
 
 use super::extension::{ExtendedKeyUsage, KeyPurpose, KeyUsage};
 
-pub use build::PreparedCertificate;
+pub(crate) use build::HostInput;
+pub use build::{Issue, PreparedCertificate};
 #[cfg(test)]
 pub(crate) use build::{build_tbs_raw, legacy_extensions};
 pub(super) use build::{check_extensions, names_from_strings};

@@ -290,7 +290,11 @@ fn some_extension(rng: &mut Rng) -> Option<Extension> {
         }
         5 | 6 => policy_constraints(first, second),
         7 => Ok(inhibit_any_policy(first.unwrap_or(3))),
-        8 => basic_constraints(first.is_some() || second.is_some(), first),
+        8 => Ok(basic_constraints(if first.is_some() || second.is_some() {
+            straumr_tls::x509::DeclaredRole::Ca { path_len: first }
+        } else {
+            straumr_tls::x509::DeclaredRole::EndEntity
+        })),
         9 => {
             let some = |rng: &mut Rng| -> Vec<_> {
                 let count = rng.below(3);
@@ -395,7 +399,10 @@ impl Party {
 /// What an authority has, and these.
 fn issuing(more: &[Extension]) -> Vec<Extension> {
     let signs = key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN);
-    let mut all = vec![basic_constraints(true, None).unwrap(), signs.unwrap()];
+    let mut all = vec![
+        basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: None }),
+        signs.unwrap(),
+    ];
     all.extend_from_slice(more);
     all
 }
@@ -403,7 +410,7 @@ fn issuing(more: &[Extension]) -> Vec<Extension> {
 /// What a server has, and these. Its names are among them.
 fn serving(more: &[Extension]) -> Vec<Extension> {
     let mut all = vec![
-        basic_constraints(false, None).unwrap(),
+        basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
         key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
         extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
     ];
@@ -617,7 +624,7 @@ fn pinned(issuer: &Party, server: &Party, issues: bool) -> Vec<u8> {
     let extensions = if issues {
         let both = KeyUsageBits::DIGITAL_SIGNATURE | KeyUsageBits::KEY_CERT_SIGN;
         vec![
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(both).unwrap(),
             host(),
         ]

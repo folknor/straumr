@@ -11,7 +11,7 @@ use crate::x509::fault::{TimeField, TimeRule};
 #[test]
 fn tbs_certificate_is_parsed_to_the_end() {
     let exts = [
-        extension::basic_constraints(true, None).unwrap(),
+        extension::basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
         extension::subject_alt_name(&[GeneralName::Dns("spliced.example".into())]).unwrap(),
     ];
     // `[4] { NULL }` - a constructed context tag no TBSCertificate
@@ -162,7 +162,7 @@ fn serial_with_21_octet_magnitude_is_rejected() {
     body.extend_from_slice(&name.to_der());
     body.extend_from_slice(&spki);
     body.extend_from_slice(&extension::encode_extensions_field(&[
-        extension::basic_constraints(false, None).unwrap(),
+        extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
     ]));
     let tbs = encode_sequence(&body);
     let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
@@ -197,7 +197,7 @@ fn serial_with_20_octet_magnitude_and_leading_zero_is_accepted() {
     body.extend_from_slice(&name.to_der());
     body.extend_from_slice(&spki);
     body.extend_from_slice(&extension::encode_extensions_field(&[
-        extension::basic_constraints(false, None).unwrap(),
+        extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
     ]));
     let tbs = encode_sequence(&body);
     let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
@@ -234,7 +234,7 @@ fn negative_serial_is_rejected() {
     body.extend_from_slice(&name.to_der());
     body.extend_from_slice(&spki);
     body.extend_from_slice(&extension::encode_extensions_field(&[
-        extension::basic_constraints(false, None).unwrap(),
+        extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
     ]));
     let tbs = encode_sequence(&body);
     let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
@@ -263,7 +263,7 @@ fn inspection_order_does_not_hide_readable_fields() {
     );
     assert_eq!(fresh.subject(), broken.subject());
 
-    let ext = extension::basic_constraints(false, None).unwrap();
+    let ext = extension::basic_constraints(crate::x509::DeclaredRole::EndEntity);
     for entries in [vec![ext.clone()], vec![ext.clone(), ext]] {
         let cert = forge_cert_with_version_and_exts(2, &entries);
         let other = Certificate::from_der(cert.to_der().to_vec()).unwrap();

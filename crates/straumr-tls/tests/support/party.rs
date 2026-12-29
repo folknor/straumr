@@ -65,13 +65,19 @@ impl Party {
     fn certify(&self, subject: &Self, serial: u64, is_ca: bool, names: &[&str]) -> Vec<u8> {
         Certificate::issue_general(
             &self.signer(),
-            &self.name,
-            &subject.name,
-            &subject.signer().public_key(),
-            &validity(),
-            serial,
-            is_ca,
-            names,
+            straumr_tls::x509::Issue {
+                issuer: &self.name,
+                subject: &subject.name,
+                subject_key: &subject.signer().public_key(),
+                validity: &validity(),
+                serial: serial,
+                role: if is_ca {
+                    straumr_tls::x509::DeclaredRole::Ca { path_len: None }
+                } else {
+                    straumr_tls::x509::DeclaredRole::EndEntity
+                },
+                dns_names: names,
+            },
         )
         .unwrap()
         .to_der()

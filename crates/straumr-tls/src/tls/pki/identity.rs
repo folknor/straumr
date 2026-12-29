@@ -100,7 +100,7 @@ mod tests {
             &DistinguishedName::common_name("ignored"),
             &validity(),
             1,
-            false,
+            crate::x509::DeclaredRole::EndEntity,
             &["example.com", "*.svc.example.com"],
         )
         .unwrap();
@@ -130,7 +130,7 @@ mod tests {
             &DistinguishedName::common_name("host.example"),
             &validity(),
             2,
-            false,
+            crate::x509::DeclaredRole::EndEntity,
         )
         .unwrap();
         for host in ["HOST.example", "wrong.example"] {
@@ -160,7 +160,7 @@ mod tests {
         let rsa_key = rsa_test_key_a();
         let signer = CertSigner::Rsa(&rsa_key);
         let exts = [
-            basic_constraints(false, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::EndEntity),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             // SAN present, but with no dNSName at all.
             subject_alt_name(&[GeneralName::Ip([203, 0, 113, 5].into())]).unwrap(),
@@ -198,7 +198,7 @@ mod tests {
 
         // Same for an rfc822Name-only SAN: present ⇒ CN ignored.
         let email_exts = [
-            basic_constraints(false, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::EndEntity),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             subject_alt_name(&[GeneralName::Email("ops@bank.example".into())]).unwrap(),
         ];
@@ -269,7 +269,7 @@ mod tests {
             &validity(),
             1,
             &[
-                basic_constraints(false, None).unwrap(),
+                basic_constraints(crate::x509::DeclaredRole::EndEntity),
                 key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
                 subject_alt_name(&[
                     GeneralName::Ip([10, 0, 0, 1].into()),
@@ -393,7 +393,7 @@ mod tests {
             &DistinguishedName::common_name("10.1"),
             &validity(),
             3,
-            false,
+            crate::x509::DeclaredRole::EndEntity,
         )
         .unwrap();
         assert!(ReferenceName::parse("10.1").is_err());

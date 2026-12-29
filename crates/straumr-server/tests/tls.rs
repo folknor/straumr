@@ -966,7 +966,7 @@ fn client_certificates_reach_the_handler() {
         &DistinguishedName::common_name("client"),
         &straumr_test_tls::validity(),
         1,
-        false,
+        straumr_tls::x509::DeclaredRole::EndEntity,
         &["client"],
     )
     .unwrap();

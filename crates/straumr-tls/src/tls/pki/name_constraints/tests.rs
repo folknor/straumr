@@ -54,7 +54,7 @@ fn build_nc_chain(
     let root_name = DistinguishedName::common_name("nc-forms-root");
 
     let mut root_exts: alloc::vec::Vec<Extension> = alloc::vec![
-        basic_constraints(true, None).unwrap(),
+        basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
         key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
     ];
     root_exts.extend(root_nc);
@@ -68,7 +68,7 @@ fn build_nc_chain(
     .unwrap();
 
     let mut int_exts: alloc::vec::Vec<Extension> = alloc::vec![
-        basic_constraints(true, Some(0)).unwrap(),
+        basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
         key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
     ];
     int_exts.extend(int_nc);
@@ -88,7 +88,7 @@ fn build_nc_chain(
     .unwrap();
 
     let mut leaf_exts = alloc::vec![
-        basic_constraints(false, None).unwrap(),
+        basic_constraints(crate::x509::DeclaredRole::EndEntity),
         key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
         extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
     ];

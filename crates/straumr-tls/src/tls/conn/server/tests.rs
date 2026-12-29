@@ -54,7 +54,14 @@ fn test_server_config() -> ServerConfig {
     let key = rsa_test_key_a();
     let name = DistinguishedName::common_name("straumr test server");
     let validity = validity();
-    let cert = Certificate::self_signed(&key, &name, &validity, 1, false).unwrap();
+    let cert = Certificate::self_signed(
+        &key,
+        &name,
+        &validity,
+        1,
+        crate::x509::DeclaredRole::EndEntity,
+    )
+    .unwrap();
     let boxed = key.clone();
     ServerConfig::with_rsa(alloc::vec![cert.to_der().to_vec()], boxed)
 }
@@ -746,7 +753,7 @@ fn tls13_mtls_rejects_expired_client_cert() {
         &name,
         &validity,
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["expired-client"],
     )
     .unwrap();
@@ -783,7 +790,7 @@ fn tls13_mtls_accepts_valid_client_cert() {
         &name,
         &validity,
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["valid-client"],
     )
     .unwrap();

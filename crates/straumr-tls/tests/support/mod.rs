@@ -72,7 +72,7 @@ pub fn identity(kind: &str) -> (SigningKey, Certificate, String, RootCertStore) 
         &DistinguishedName::common_name("localhost"),
         &dates::validity(),
         1,
-        false,
+        straumr_tls::x509::DeclaredRole::EndEntity,
         &["localhost"],
     )
     .unwrap();

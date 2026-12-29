@@ -669,10 +669,17 @@ mod tests {
     fn leaf_of(signer: &CertSigner<'_>) -> Vec<u8> {
         let validity = crate::test_dates::validity();
         let name = DistinguishedName::common_name("id.example");
-        Certificate::self_signed_general(signer, &name, &validity, 1, false, &["id.example"])
-            .unwrap()
-            .to_der()
-            .to_vec()
+        Certificate::self_signed_general(
+            signer,
+            &name,
+            &validity,
+            1,
+            crate::x509::DeclaredRole::EndEntity,
+            &["id.example"],
+        )
+        .unwrap()
+        .to_der()
+        .to_vec()
     }
 
     #[test]

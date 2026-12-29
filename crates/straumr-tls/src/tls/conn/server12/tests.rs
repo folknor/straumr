@@ -15,7 +15,14 @@ fn test_rsa_server_config() -> ServerConfig12 {
     let key = rsa_test_key_a();
     let name = DistinguishedName::common_name("test.example");
     let validity = validity();
-    let cert = Certificate::self_signed(&key, &name, &validity, 1, false).unwrap();
+    let cert = Certificate::self_signed(
+        &key,
+        &name,
+        &validity,
+        1,
+        crate::x509::DeclaredRole::EndEntity,
+    )
+    .unwrap();
     let boxed = key.clone();
     ServerConfig12::with_rsa(alloc::vec![cert.to_der().to_vec()], boxed)
 }
@@ -558,7 +565,7 @@ fn tls12_mtls_rejects_expired_client_cert() {
         &name,
         &validity,
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["expired-client"],
     )
     .unwrap();
@@ -598,7 +605,7 @@ fn tls12_mtls_accepts_valid_client_cert() {
         &name,
         &validity,
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["valid-client"],
     )
     .unwrap();

@@ -55,7 +55,7 @@ fn a_serial_of_zero_is_for_anchors_only() {
         rsa_test_key_b().public_key(),
         &validity(),
         2,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap();
     for (serial, own, small_key) in [
@@ -105,7 +105,14 @@ fn two_cert_chain_to_root() {
     let ca_name = DistinguishedName::common_name("straumr Root");
     let leaf_name = DistinguishedName::common_name("leaf.example");
 
-    let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
+    let root = Certificate::self_signed(
+        &ca_key,
+        &ca_name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
     let leaf = Certificate::issue(
         &ca_key,
         &ca_name,
@@ -113,7 +120,7 @@ fn two_cert_chain_to_root() {
         leaf_key.public_key(),
         &validity(),
         2,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap();
 
@@ -154,13 +161,26 @@ fn platform_and_builtin_leaf_profiles_agree() {
     let signer = CertSigner::Rsa(&key);
     let issuer = DistinguishedName::common_name("profile issuer");
     let subject = DistinguishedName::common_name("leaf.example");
-    let root = Certificate::self_signed(&key, &issuer, &validity(), 1, true).unwrap();
+    let root = Certificate::self_signed(
+        &key,
+        &issuer,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
     let mut roots = RootCertStore::new();
     roots.add_der(root.to_der().to_vec()).unwrap();
 
     for (extension, accepted) in [
-        (basic_constraints(false, None).unwrap(), true),
-        (basic_constraints(true, None).unwrap(), false),
+        (
+            basic_constraints(crate::x509::DeclaredRole::EndEntity),
+            true,
+        ),
+        (
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
+            false,
+        ),
         (
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE | KeyUsageBits::KEY_CERT_SIGN).unwrap(),
             false,
@@ -243,7 +263,11 @@ fn external_leaf_pin_and_ca_leaf_require_the_exact_fingerprint() {
                 &validity(),
                 serial,
                 &[
-                    basic_constraints(ca, None).unwrap(),
+                    basic_constraints(if ca {
+                        crate::x509::DeclaredRole::Ca { path_len: None }
+                    } else {
+                        crate::x509::DeclaredRole::EndEntity
+                    }),
                     subject_alt_name(&[GeneralName::Dns("leaf.example".into())]).unwrap(),
                 ],
             )
@@ -310,7 +334,11 @@ fn an_issuing_certificate_of_another_issuer_is_no_pin() {
             &validity(),
             2,
             &[
-                basic_constraints(ca, None).unwrap(),
+                basic_constraints(if ca {
+                    crate::x509::DeclaredRole::Ca { path_len: None }
+                } else {
+                    crate::x509::DeclaredRole::EndEntity
+                }),
                 key_usage(usage).unwrap(),
             ],
         )
@@ -342,10 +370,17 @@ fn an_issuing_certificate_of_another_issuer_is_no_pin() {
         assert_eq!(Certificate::from_der(der.clone()).unwrap().version(), Ok(1));
         der
     };
-    let root_der = Certificate::self_signed_general(&above, &root, &validity(), 1, true, &[])
-        .unwrap()
-        .to_der()
-        .to_vec();
+    let root_der = Certificate::self_signed_general(
+        &above,
+        &root,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
+    )
+    .unwrap()
+    .to_der()
+    .to_vec();
     let child = Certificate::issue_with_extensions(
         &own,
         &subject,
@@ -353,7 +388,7 @@ fn an_issuing_certificate_of_another_issuer_is_no_pin() {
         &above.public_key(),
         &validity(),
         3,
-        &[basic_constraints(false, None).unwrap()],
+        &[basic_constraints(crate::x509::DeclaredRole::EndEntity)],
     )
     .unwrap()
     .to_der()
@@ -419,7 +454,14 @@ fn an_issuing_certificate_of_another_issuer_is_no_pin() {
 fn rejects_untrusted_and_empty() {
     let ca_key = rsa_test_key_a();
     let ca_name = DistinguishedName::common_name("Untrusted Root");
-    let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
+    let root = Certificate::self_signed(
+        &ca_key,
+        &ca_name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
 
     // Empty store -> no anchor.
     let empty = RootCertStore::new();
@@ -457,7 +499,14 @@ fn rejects_broken_signature() {
     let ca_name = DistinguishedName::common_name("straumr Root");
     let leaf_name = DistinguishedName::common_name("leaf.example");
 
-    let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
+    let root = Certificate::self_signed(
+        &ca_key,
+        &ca_name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
     // Leaf "signed" by the leaf's own key, not the CA -> chain to root fails.
     let bogus = Certificate::issue(
         &leaf_key,
@@ -466,7 +515,7 @@ fn rejects_broken_signature() {
         leaf_key.public_key(),
         &validity(),
         3,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap();
 
@@ -499,7 +548,14 @@ fn rejects_non_ca_as_intermediate() {
     let ca_name = DistinguishedName::common_name("straumr Root");
     let leaf_name = DistinguishedName::common_name("leaf.example");
 
-    let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
+    let root = Certificate::self_signed(
+        &ca_key,
+        &ca_name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
     // The "intermediate" is signed by the root but is itself marked as
     // a non-CA (is_ca = false). It still issues a leaf - a forged path.
     let bad_int = Certificate::issue(
@@ -509,7 +565,7 @@ fn rejects_non_ca_as_intermediate() {
         leaf_key.public_key(),
         &validity(),
         2,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap();
     let leaf = Certificate::issue(
@@ -519,7 +575,7 @@ fn rejects_non_ca_as_intermediate() {
         leaf_key.public_key(),
         &validity(),
         3,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap();
 
@@ -547,7 +603,14 @@ fn rejects_expired_certificate() {
         Time::utc(2020, 1, 1, 0, 0, 0),
         Time::utc(2021, 1, 1, 0, 0, 0),
     );
-    let cert = Certificate::self_signed(&ca_key, &name, &past, 1, true).unwrap();
+    let cert = Certificate::self_signed(
+        &ca_key,
+        &name,
+        &past,
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
 
     let mut store = RootCertStore::new();
     store.add_der(cert.to_der().to_vec()).unwrap();
@@ -609,14 +672,14 @@ fn build_chain_with_int_eku(
         &validity(),
         1,
         &[
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         ],
     )
     .unwrap();
 
     let mut int_exts: alloc::vec::Vec<Extension> = alloc::vec![
-        basic_constraints(true, Some(0)).unwrap(),
+        basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
         key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
     ];
     if !int_ekus.is_empty() {
@@ -642,7 +705,7 @@ fn build_chain_with_int_eku(
         &validity(),
         3,
         &[
-            basic_constraints(false, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::EndEntity),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
             subject_alt_name(&[GeneralName::Dns("eku-leaf".into())]).unwrap(),
@@ -825,7 +888,7 @@ fn distrust_ec_key_in_either_point_encoding() {
         &name,
         &validity(),
         2,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["compressed.example"],
     )
     .unwrap();
@@ -864,7 +927,7 @@ fn distrust_cert_fingerprint_applies_to_a_root_in_the_store() {
     let root_name = DistinguishedName::common_name("distrust-root");
     let int_name = DistinguishedName::common_name("distrust-int");
     let ca_exts = [
-        basic_constraints(true, None).unwrap(),
+        basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
         key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
     ];
     // Two root certificates for the same name and key (a re-issue):
@@ -902,7 +965,7 @@ fn distrust_cert_fingerprint_applies_to_a_root_in_the_store() {
         &validity(),
         3,
         &[
-            basic_constraints(false, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::EndEntity),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
         ],
     )

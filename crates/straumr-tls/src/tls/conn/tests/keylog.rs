@@ -121,7 +121,7 @@ fn keylog_tls12_loopback_agrees() {
         &DistinguishedName::common_name("kl12.example"),
         &validity,
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["kl12.example"],
     )
     .unwrap();

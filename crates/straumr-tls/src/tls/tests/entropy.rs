@@ -166,7 +166,7 @@ fn server_drives_handshake_from_injected_entropy_source() {
         &name,
         &validity,
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["rng.example"],
     )
     .unwrap();

@@ -53,7 +53,11 @@ fn root(name: &str, key: &EcdsaPrivateKey, ca: bool, usage: Ku) -> Certificate {
         name,
         key,
         &[
-            basic_constraints(ca, None).unwrap(),
+            basic_constraints(if ca {
+                crate::x509::DeclaredRole::Ca { path_len: None }
+            } else {
+                crate::x509::DeclaredRole::EndEntity
+            }),
             key_usage(usage).unwrap(),
         ],
     )
@@ -105,7 +109,9 @@ fn system_extra_roots_are_checked() {
         &CertSigner::Ecdsa(&key()).public_key(),
         &validity(),
         2,
-        &[basic_constraints(true, None).unwrap()],
+        &[basic_constraints(crate::x509::DeclaredRole::Ca {
+            path_len: None,
+        })],
     )
     .unwrap();
     assert!(parse(&issued).is_err());
@@ -141,7 +147,11 @@ fn system_extra_roots_are_what_a_store_takes() {
         };
         let make = |signer: &CertSigner<'_>, usage, more: Option<Extension>| {
             let mut extensions = vec![
-                basic_constraints(ca, None).unwrap(),
+                basic_constraints(if ca {
+                    crate::x509::DeclaredRole::Ca { path_len: None }
+                } else {
+                    crate::x509::DeclaredRole::EndEntity
+                }),
                 key_usage(usage).unwrap(),
             ];
             extensions.extend(more);
@@ -379,7 +389,10 @@ impl Pki {
         let (ca, issuer) = (key(), key());
         let (ca_name, issuer_name) = names();
         let usage = key_usage(Ku::KEY_CERT_SIGN | Ku::CRL_SIGN).unwrap();
-        let mut extensions = vec![basic_constraints(true, path_len).unwrap(), usage];
+        let mut extensions = vec![
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: path_len }),
+            usage,
+        ];
         extensions.extend(limit);
         let root = root_with(&ca_name, &ca, &extensions);
         let middle = Certificate::issue_with_extensions(
@@ -390,7 +403,7 @@ impl Pki {
             &validity(),
             2,
             &[
-                basic_constraints(true, None).unwrap(),
+                basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
                 key_usage(Ku::KEY_CERT_SIGN | Ku::CRL_SIGN).unwrap(),
             ],
         )
@@ -414,7 +427,7 @@ impl Pki {
             valid,
             serial,
             &[
-                basic_constraints(false, None).unwrap(),
+                basic_constraints(crate::x509::DeclaredRole::EndEntity),
                 key_usage(Ku::DIGITAL_SIGNATURE).unwrap(),
                 extended_key_usage(&[purpose]).unwrap(),
                 subject_alt_name(&[
@@ -584,7 +597,7 @@ fn system_private_root() {
         &now,
         1,
         &[
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(Ku::KEY_CERT_SIGN).unwrap(),
         ],
     )
@@ -610,7 +623,7 @@ fn system_host_name_with_an_underscore() {
             &current(),
             4,
             &[
-                basic_constraints(false, None).unwrap(),
+                basic_constraints(crate::x509::DeclaredRole::EndEntity),
                 key_usage(Ku::DIGITAL_SIGNATURE).unwrap(),
                 extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
                 subject_alt_name(&[San::Dns(san.into())]).unwrap(),
@@ -687,7 +700,7 @@ fn own_ca(key: &EcdsaPrivateKey) -> Certificate {
         &current(),
         1,
         &[
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(Ku::DIGITAL_SIGNATURE | Ku::KEY_CERT_SIGN).unwrap(),
             extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
             subject_alt_name(&[San::Dns("localhost".into())]).unwrap(),

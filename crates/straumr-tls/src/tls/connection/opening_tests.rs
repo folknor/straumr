@@ -27,7 +27,15 @@ pub(in crate::tls) fn server(versions: &[ProtocolVersion]) -> Connection {
     let validity = validity();
     let name = DistinguishedName::common_name("opening.example");
     let signer = CertSigner::Ecdsa(&key);
-    let cert = Certificate::self_signed_general(&signer, &name, &validity, 1, false, &[]).unwrap();
+    let cert = Certificate::self_signed_general(
+        &signer,
+        &name,
+        &validity,
+        1,
+        crate::x509::DeclaredRole::EndEntity,
+        &[],
+    )
+    .unwrap();
     let identity = Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap();
     let config = ServerConfig::builder(ServerPolicy::public().versions(versions), identity);
     Connection::server(&config.build().unwrap())

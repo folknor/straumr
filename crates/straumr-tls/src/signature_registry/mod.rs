@@ -880,8 +880,15 @@ mod tests {
         ];
 
         for (signer, id, permitted) in &cases {
-            let cert =
-                Certificate::self_signed_general(signer, &name, &validity, 1, false, &[]).unwrap();
+            let cert = Certificate::self_signed_general(
+                signer,
+                &name,
+                &validity,
+                1,
+                crate::x509::DeclaredRole::EndEntity,
+                &[],
+            )
+            .unwrap();
             let subject = cert.subject_public_key().unwrap();
             // The subject key the certificate carries is the signer's key.
             assert_eq!(

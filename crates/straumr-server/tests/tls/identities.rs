@@ -303,16 +303,25 @@ fn new_crls_count_for_clients_that_come_later() {
     let (ca_key, client_key) = (key(), key());
     let ca_signer = CertSigner::Ecdsa(&ca_key);
     let ca_name = DistinguishedName::common_name("client CA");
-    let ca = Certificate::self_signed_general(&ca_signer, &ca_name, &validity, 1, true, &[]);
-    let leaf = Certificate::issue_general(
+    let ca = Certificate::self_signed_general(
         &ca_signer,
         &ca_name,
-        &DistinguishedName::common_name("client"),
-        &AnyPublicKey::Ecdsa(client_key.public_key()),
         &validity,
-        2,
-        false,
-        &["client"],
+        1,
+        straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+        &[],
+    );
+    let leaf = Certificate::issue_general(
+        &ca_signer,
+        straumr_tls::x509::Issue {
+            issuer: &ca_name,
+            subject: &DistinguishedName::common_name("client"),
+            subject_key: &AnyPublicKey::Ecdsa(client_key.public_key()),
+            validity: &validity,
+            serial: 2,
+            role: straumr_tls::x509::DeclaredRole::EndEntity,
+            dns_names: &["client"],
+        },
     );
     let own = straumr_tls::tls::Identity::new(
         vec![leaf.unwrap().to_der().to_vec()],

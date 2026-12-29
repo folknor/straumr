@@ -10,8 +10,16 @@ fn issuance_counts_the_sign_pad_and_keeps_wide_serials() {
     let signer = CertSigner::Ecdsa(&key);
     let name = DistinguishedName::common_name("issuer");
     let dates = Validity::new(Time::from_unix(0), Time::from_unix(1000));
-    let issue =
-        |serial| Certificate::self_signed_general(&signer, &name, &dates, serial, false, &[]);
+    let issue = |serial| {
+        Certificate::self_signed_general(
+            &signer,
+            &name,
+            &dates,
+            serial,
+            crate::x509::DeclaredRole::EndEntity,
+            &[],
+        )
+    };
     for bytes in [&[0x80; 16][..], &[0xff; 19], &[0x7f; 20]] {
         let number = SerialNumber::from_magnitude(bytes);
         let cert = issue(number.clone()).unwrap();
@@ -72,7 +80,13 @@ fn an_authority_has_a_subject() {
             .map(|_| ())
     };
     let usage = |bits| extension::key_usage(bits).unwrap();
-    let basic = |ca, limit| extension::basic_constraints(ca, limit).unwrap();
+    let basic = |ca, limit| {
+        extension::basic_constraints(if ca {
+            crate::x509::DeclaredRole::Ca { path_len: limit }
+        } else {
+            crate::x509::DeclaredRole::EndEntity
+        })
+    };
     for (extra, signs) in [
         (alloc::vec![], false),
         (alloc::vec![basic(false, None)], false),
@@ -119,14 +133,38 @@ fn an_authority_has_a_subject() {
     let request = CertificationRequest::create(&signer, &empty, &hosts).unwrap();
     for is_ca in [false, true] {
         for issued in [
-            Certificate::issue_general(&signer, &ca, &empty, &public, &validity, 1, is_ca, &hosts),
+            Certificate::issue_general(
+                &signer,
+                crate::x509::Issue {
+                    issuer: &ca,
+                    subject: &empty,
+                    subject_key: &public,
+                    validity: &validity,
+                    serial: 1,
+                    role: if is_ca {
+                        crate::x509::DeclaredRole::Ca { path_len: None }
+                    } else {
+                        crate::x509::DeclaredRole::EndEntity
+                    },
+                    dns_names: &hosts,
+                },
+            ),
             Certificate::issue_from_csr(
                 &signer,
                 &ca,
-                &request.verify_self_signed().unwrap(),
+                request
+                    .verify_self_signed()
+                    .unwrap()
+                    .review(if is_ca {
+                        crate::x509::DeclaredRole::Ca { path_len: None }
+                    } else {
+                        crate::x509::DeclaredRole::EndEntity
+                    })
+                    .unwrap()
+                    .authorize(|_| true)
+                    .unwrap(),
                 &validity,
                 1,
-                is_ca,
             ),
         ] {
             assert_eq!(
@@ -424,13 +462,15 @@ fn a_san_names_somebody() {
     let general = |host: &str| {
         Certificate::issue_general(
             &signer,
-            &cn("ca"),
-            &cn("leaf"),
-            &public,
-            &validity,
-            1,
-            false,
-            &[host],
+            crate::x509::Issue {
+                issuer: &cn("ca"),
+                subject: &cn("leaf"),
+                subject_key: &public,
+                validity: &validity,
+                serial: 1,
+                role: crate::x509::DeclaredRole::EndEntity,
+                dns_names: &[host],
+            },
         )
     };
     assert!(general("10.0.0.1").is_ok());
@@ -755,7 +795,15 @@ fn what_a_ca_issues_has_its_exact_name() {
     let until = Time::utc(2034, 1, 1, 0, 0, 0);
     let validity = Validity::new(from, until);
     let written = Name::from_der(&der).unwrap();
-    let root = Certificate::self_signed_general(&ca, &written, &validity, 1, true, &[]).unwrap();
+    let root = Certificate::self_signed_general(
+        &ca,
+        &written,
+        &validity,
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
+    )
+    .unwrap();
     let extended = Certificate::self_signed_with_extensions(
         &ca,
         &written,
@@ -786,14 +834,31 @@ fn what_a_ca_issues_has_its_exact_name() {
     .unwrap();
     let signature = ca.sign(prepared.tbs()).unwrap();
     let issued = [
-        Certificate::issue_general(&ca, &name, &host, &public, &validity, 2, false, &sans).unwrap(),
+        Certificate::issue_general(
+            &ca,
+            crate::x509::Issue {
+                issuer: &name,
+                subject: &host,
+                subject_key: &public,
+                validity: &validity,
+                serial: 2,
+                role: crate::x509::DeclaredRole::EndEntity,
+                dns_names: &sans,
+            },
+        )
+        .unwrap(),
         Certificate::issue_from_csr(
             &ca,
             &name,
-            &request.verify_self_signed().unwrap(),
+            request
+                .verify_self_signed()
+                .unwrap()
+                .review(crate::x509::DeclaredRole::EndEntity)
+                .unwrap()
+                .authorize(|_| true)
+                .unwrap(),
             &validity,
             3,
-            false,
         )
         .unwrap(),
         prepared.finish(&signature).unwrap(),
@@ -844,8 +909,19 @@ fn what_a_ca_issues_has_its_exact_name() {
 
     // The same words written anew are another name, and nobody finds the CA.
     let anew = DistinguishedName::common_name("ca").with_organizational_unit("South");
-    let astray =
-        Certificate::issue_general(&ca, &anew, &host, &public, &validity, 6, false, &sans).unwrap();
+    let astray = Certificate::issue_general(
+        &ca,
+        crate::x509::Issue {
+            issuer: &anew,
+            subject: &host,
+            subject_key: &public,
+            validity: &validity,
+            serial: 6,
+            role: crate::x509::DeclaredRole::EndEntity,
+            dns_names: &sans,
+        },
+    )
+    .unwrap();
     let chain = [astray.to_der().to_vec()];
     assert!(policy.verify_server_path(&chain, &now).is_err());
 }
@@ -875,15 +951,53 @@ fn what_is_prepared_is_what_is_issued() {
         for (prepared, issued) in [
             (
                 Certificate::prepare_general(
-                    algorithm, &ca, &subject, &public, &validity, 7, false, &hosts,
+                    algorithm,
+                    crate::x509::Issue {
+                        issuer: &ca,
+                        subject: &subject,
+                        subject_key: &public,
+                        validity: &validity,
+                        serial: 7,
+                        role: crate::x509::DeclaredRole::EndEntity,
+                        dns_names: &hosts,
+                    },
                 ),
                 Certificate::issue_general(
-                    &signer, &ca, &subject, &public, &validity, 7, false, &hosts,
+                    &signer,
+                    crate::x509::Issue {
+                        issuer: &ca,
+                        subject: &subject,
+                        subject_key: &public,
+                        validity: &validity,
+                        serial: 7,
+                        role: crate::x509::DeclaredRole::EndEntity,
+                        dns_names: &hosts,
+                    },
                 ),
             ),
             (
-                Certificate::prepare_from_csr(algorithm, &ca, &proof, &validity, 7, false),
-                Certificate::issue_from_csr(&signer, &ca, &proof, &validity, 7, false),
+                Certificate::prepare_from_csr(
+                    algorithm,
+                    &ca,
+                    proof
+                        .review(crate::x509::DeclaredRole::EndEntity)
+                        .unwrap()
+                        .authorize(|_| true)
+                        .unwrap(),
+                    &validity,
+                    7,
+                ),
+                Certificate::issue_from_csr(
+                    &signer,
+                    &ca,
+                    proof
+                        .review(crate::x509::DeclaredRole::EndEntity)
+                        .unwrap()
+                        .authorize(|_| true)
+                        .unwrap(),
+                    &validity,
+                    7,
+                ),
             ),
         ] {
             let prepared = prepared.unwrap();
@@ -912,21 +1026,28 @@ fn a_san_in_place_of_the_subject_is_critical() {
             Certificate::issue_from_csr(
                 &signer,
                 &ca,
-                &request.verify_self_signed().unwrap(),
+                request
+                    .verify_self_signed()
+                    .unwrap()
+                    .review(crate::x509::DeclaredRole::EndEntity)
+                    .unwrap()
+                    .authorize(|_| true)
+                    .unwrap(),
                 &validity,
                 1,
-                false,
             )
             .unwrap(),
             Certificate::issue_general(
                 &signer,
-                &ca,
-                &subject,
-                &public,
-                &validity,
-                1,
-                false,
-                &["host.example"],
+                crate::x509::Issue {
+                    issuer: &ca,
+                    subject: &subject,
+                    subject_key: &public,
+                    validity: &validity,
+                    serial: 1,
+                    role: crate::x509::DeclaredRole::EndEntity,
+                    dns_names: &["host.example"],
+                },
             )
             .unwrap(),
         ] {
@@ -942,10 +1063,14 @@ fn a_san_in_place_of_the_subject_is_critical() {
         Certificate::issue_from_csr(
             &signer,
             &ca,
-            &bare.verify_self_signed().unwrap(),
+            bare.verify_self_signed()
+                .unwrap()
+                .review(crate::x509::DeclaredRole::EndEntity)
+                .unwrap()
+                .authorize(|_| true)
+                .unwrap(),
             &validity,
-            1,
-            false
+            1
         )
         .err(),
         Some(Error::Malformed(Fault::EmptySubject))

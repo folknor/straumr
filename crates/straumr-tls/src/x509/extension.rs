@@ -371,15 +371,17 @@ impl core::ops::BitOrAssign for KeyUsageBits {
 
 // --- builders ---------------------------------------------------------------
 
-/// `basicConstraints` (RFC 5280 §4.2.1.9). Always marked critical, as
-/// recommended for CA certificates and required by RFC 5280 when `cA=TRUE`.
-///
-/// # Errors
-///
-/// A path length requires a CA.
-pub fn basic_constraints(is_ca: bool, path_len: Option<u32>) -> Result<Extension, Error> {
+/// The role granted by an issuer. An end entity has no path length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeclaredRole {
+    EndEntity,
+    Ca { path_len: Option<u32> },
+}
+
+/// A critical basicConstraints extension.
+pub fn basic_constraints(role: DeclaredRole) -> Extension {
     let mut body = Vec::new();
-    if let CaStatus::Ca { path_len } = declared_status(is_ca, path_len)? {
+    if let DeclaredRole::Ca { path_len } = role {
         body.extend_from_slice(&encode_boolean(true));
         if let Some(n) = path_len {
             // pathLenConstraint is INTEGER. Encode as the minimal big-endian
@@ -389,11 +391,11 @@ pub fn basic_constraints(is_ca: bool, path_len: Option<u32>) -> Result<Extension
             body.extend_from_slice(&encode_integer(&be));
         }
     }
-    Ok(Extension {
+    Extension {
         oid: OidBuf::from_static(oid::BASIC_CONSTRAINTS),
         critical: true,
         value: encode_sequence(&body),
-    })
+    }
 }
 
 /// `keyUsage` (RFC 5280 §4.2.1.3). Always critical per the RFC's SHOULD.

@@ -6,8 +6,8 @@ use super::parse::check_tbs_for_signing;
 use super::{Certificate, SubjectAltNames};
 use crate::x509::fault::{ExtensionsField, NameField};
 use crate::x509::{
-    CertSigner, Error, Extension, Fault, GeneralName, Name, SerialNumber, SignatureAlgId, ToName,
-    Validity, VerifiedRequest,
+    AuthorizedRequest, CertSigner, DeclaredRole, Error, Extension, Fault, GeneralName, Name,
+    SerialNumber, SignatureAlgId, ToName, Validity,
 };
 use crate::x509::{extension, oid};
 #[cfg(test)]
@@ -16,6 +16,22 @@ use straumr_crypto::der::{encode_context, encode_integer, encode_sequence};
 use straumr_crypto::keys::{AnyPrivateKey, AnyPublicKey};
 use straumr_crypto::rsa::{RsaPrivateKey, RsaPublicKey};
 
+pub(crate) enum HostInput {
+    Concrete,
+    Patterns,
+}
+
+/// Fields for issuing a certificate with the default extension plan.
+pub struct Issue<'a, S> {
+    pub issuer: &'a dyn ToName,
+    pub subject: &'a dyn ToName,
+    pub subject_key: &'a AnyPublicKey,
+    pub validity: &'a Validity,
+    pub serial: S,
+    pub role: DeclaredRole,
+    pub dns_names: &'a [&'a str],
+}
+
 /// The names of a certificate or request from strings: addresses, and DNS names
 /// as [`ReferenceName`](crate::ident::ReferenceName) maps them. What is neither
 /// is [`Fault::HostName`]. Loopback identities accept only concrete hosts.
@@ -23,7 +39,7 @@ use straumr_crypto::rsa::{RsaPrivateKey, RsaPublicKey};
 /// label.
 pub(in crate::x509) fn names_from_strings(
     names: impl IntoIterator<Item = impl AsRef<str>>,
-    allow_wildcards: bool,
+    mode: HostInput,
 ) -> Result<Vec<GeneralName>, Error> {
     use crate::ident::ReferenceName;
 
@@ -32,7 +48,7 @@ pub(in crate::x509) fn names_from_strings(
     for (index, host) in names.into_iter().enumerate() {
         crate::x509::ParseLimit::Hosts.check(index + 1)?;
         let host = host.as_ref();
-        let wildcard = allow_wildcards && host.starts_with("*.");
+        let wildcard = matches!(mode, HostInput::Patterns) && host.starts_with("*.");
         let value = if wildcard { &host[2..] } else { host };
         let name = ReferenceName::parse(value).map_err(|_| Error::Malformed(Fault::HostName))?;
         if !seen.insert((wildcard, name.clone())) {
@@ -67,7 +83,7 @@ fn normalized_certificate_names() {
         "*.EXAMPLE.org.",
     ];
     assert_eq!(
-        names_from_strings(&hosts, true).unwrap(),
+        names_from_strings(&hosts, crate::x509::HostInput::Patterns).unwrap(),
         [
             GeneralName::Dns("xn--bcher-kva.example".into()),
             GeneralName::Ip(core::net::Ipv6Addr::LOCALHOST.into()),
@@ -76,14 +92,29 @@ fn normalized_certificate_names() {
     );
     let repeated = core::iter::repeat_n("host.example", 4096);
     assert_eq!(
-        names_from_strings(repeated.clone(), false).unwrap().len(),
+        names_from_strings(repeated.clone(), crate::x509::HostInput::Concrete)
+            .unwrap()
+            .len(),
         1
     );
     assert_eq!(
-        names_from_strings(repeated.chain(["host.example"]), false),
+        names_from_strings(
+            repeated.chain(["host.example"]),
+            crate::x509::HostInput::Concrete
+        ),
         Err(Error::LimitExceeded(crate::x509::ParseLimit::Hosts))
     );
-    let refused = |names: &[&str], wildcards| names_from_strings(names, wildcards).err();
+    let refused = |names: &[&str], wildcards| {
+        names_from_strings(
+            names,
+            if wildcards {
+                crate::x509::HostInput::Patterns
+            } else {
+                crate::x509::HostInput::Concrete
+            },
+        )
+        .err()
+    };
     assert_eq!(
         refused(&hosts, false),
         Some(Error::Malformed(Fault::HostName))
@@ -102,22 +133,25 @@ fn wildcard_counts_towards_the_normalized_dns_length() {
     assert_eq!(pattern.len(), 253);
     let rooted = alloc::format!("{pattern}.");
     assert_eq!(
-        names_from_strings(&[&rooted], true).unwrap(),
+        names_from_strings(&[&rooted], crate::x509::HostInput::Patterns).unwrap(),
         [GeneralName::Dns(pattern)]
     );
     // One more byte still fits the last label and the suffix alone.
     let longer = alloc::format!("{suffix}b");
-    assert!(names_from_strings(&[&longer], true).is_ok());
+    assert!(names_from_strings(&[&longer], crate::x509::HostInput::Patterns).is_ok());
     assert_eq!(
-        names_from_strings(&[&alloc::format!("*.{longer}")], true),
+        names_from_strings(
+            &[&alloc::format!("*.{longer}")],
+            crate::x509::HostInput::Patterns
+        ),
         Err(Error::Malformed(Fault::HostName))
     );
 }
 
 /// A critical basicConstraints and, if there are `names`, a non-critical
 /// subjectAltName.
-fn basic_extensions(is_ca: bool, names: &[GeneralName]) -> Result<Vec<Extension>, Error> {
-    let mut extensions = alloc::vec![extension::basic_constraints(is_ca, None)?];
+fn basic_extensions(role: DeclaredRole, names: &[GeneralName]) -> Result<Vec<Extension>, Error> {
+    let mut extensions = alloc::vec![extension::basic_constraints(role)];
     if !names.is_empty() {
         extensions.push(extension::subject_alt_name(names)?);
     }
@@ -127,7 +161,16 @@ fn basic_extensions(is_ca: bool, names: &[GeneralName]) -> Result<Vec<Extension>
 /// [`basic_extensions`] for names given as strings.
 #[cfg(test)]
 pub(crate) fn legacy_extensions(is_ca: bool, sans: &[&str]) -> Vec<Extension> {
-    basic_extensions(is_ca, &names_from_strings(sans, true).unwrap()).unwrap()
+    let role = if is_ca {
+        DeclaredRole::Ca { path_len: None }
+    } else {
+        DeclaredRole::EndEntity
+    };
+    basic_extensions(
+        role,
+        &names_from_strings(sans, crate::x509::HostInput::Patterns).unwrap(),
+    )
+    .unwrap()
 }
 
 struct SigningWindow(Vec<u8>);
@@ -250,10 +293,10 @@ pub(in crate::x509) fn check_extensions(
 /// nothing else names it (RFC 5280 §4.2.1.6).
 fn default_extensions(
     subject: &Name,
-    is_ca: bool,
+    role: DeclaredRole,
     names: &[GeneralName],
 ) -> Result<Vec<Extension>, Error> {
-    let mut extensions = basic_extensions(is_ca, names)?;
+    let mut extensions = basic_extensions(role, names)?;
     if subject.is_empty() {
         for extension in &mut extensions {
             extension.critical |= extension.oid == oid::SUBJECT_ALT_NAME;
@@ -360,7 +403,7 @@ impl Certificate {
         subject_key: &RsaPublicKey,
         validity: &Validity,
         serial: impl Into<SerialNumber>,
-        is_ca: bool,
+        role: DeclaredRole,
     ) -> Result<Certificate, Error> {
         Self::issue_with_sans(
             issuer_key,
@@ -369,7 +412,7 @@ impl Certificate {
             subject_key,
             validity,
             serial,
-            is_ca,
+            role,
             &[],
         )
     }
@@ -385,18 +428,20 @@ impl Certificate {
         subject_key: &RsaPublicKey,
         validity: &Validity,
         serial: impl Into<SerialNumber>,
-        is_ca: bool,
+        role: DeclaredRole,
         dns_names: &[&str],
     ) -> Result<Certificate, Error> {
         Self::issue_general(
             &CertSigner::Rsa(issuer_key),
-            issuer,
-            subject,
-            &AnyPublicKey::Rsa(subject_key.clone()),
-            validity,
-            serial,
-            is_ca,
-            dns_names,
+            crate::x509::Issue {
+                issuer: issuer,
+                subject: subject,
+                subject_key: &AnyPublicKey::Rsa(subject_key.clone()),
+                validity: validity,
+                serial: serial,
+                role: role,
+                dns_names: dns_names,
+            },
         )
     }
 
@@ -406,10 +451,10 @@ impl Certificate {
         subject: &dyn ToName,
         validity: &Validity,
         serial: impl Into<SerialNumber>,
-        is_ca: bool,
+        role: DeclaredRole,
     ) -> Result<Certificate, Error> {
         let name = subject.to_field(NameField::Subject)?;
-        Self::issue(key, &name, &name, key.public_key(), validity, serial, is_ca)
+        Self::issue(key, &name, &name, key.public_key(), validity, serial, role)
     }
 
     /// Issues a self-signed certificate carrying a `subjectAltName` with the
@@ -420,7 +465,7 @@ impl Certificate {
         subject: &dyn ToName,
         validity: &Validity,
         serial: impl Into<SerialNumber>,
-        is_ca: bool,
+        role: DeclaredRole,
         dns_names: &[&str],
     ) -> Result<Certificate, Error> {
         let signer = CertSigner::try_from(key)?;
@@ -428,13 +473,15 @@ impl Certificate {
         let name = subject.to_field(NameField::Subject)?;
         Self::issue_general(
             &signer,
-            &name,
-            &name,
-            &subject_key,
-            validity,
-            serial,
-            is_ca,
-            dns_names,
+            crate::x509::Issue {
+                issuer: &name,
+                subject: &name,
+                subject_key: &subject_key,
+                validity: validity,
+                serial: serial,
+                role: role,
+                dns_names: dns_names,
+            },
         )
     }
 
@@ -442,45 +489,33 @@ impl Certificate {
     /// `subject` to `subject_key`. This is the general form behind the RSA-only
     /// [`issue`](Self::issue): the subject key may be any [`AnyPublicKey`] and
     /// the CA key any [`CertSigner`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn issue_general(
+    pub fn issue_general<S: Into<SerialNumber>>(
         signer: &CertSigner,
-        issuer: &dyn ToName,
-        subject: &dyn ToName,
-        subject_key: &AnyPublicKey,
-        validity: &Validity,
-        serial: impl Into<SerialNumber>,
-        is_ca: bool,
-        dns_names: &[&str],
+        request: Issue<'_, S>,
     ) -> Result<Certificate, Error> {
-        Self::prepare_general(
-            signer.algorithm(),
+        Self::prepare_general(signer.algorithm(), request)?.signed_by(signer)
+    }
+
+    /// Prepare the same grant for signing outside the process.
+    pub fn prepare_general<S: Into<SerialNumber>>(
+        sig_alg: SignatureAlgId,
+        request: Issue<'_, S>,
+    ) -> Result<PreparedCertificate, Error> {
+        let Issue {
             issuer,
             subject,
             subject_key,
             validity,
             serial,
-            is_ca,
+            role,
             dns_names,
-        )?
-        .signed_by(signer)
-    }
-
-    /// [`issue_general`](Self::issue_general) in two phases, as [`prepare`](Self::prepare)
-    /// is: the same certificate, for a CA key in a device or a random source of your own.
-    #[allow(clippy::too_many_arguments)]
-    pub fn prepare_general(
-        sig_alg: SignatureAlgId,
-        issuer: &dyn ToName,
-        subject: &dyn ToName,
-        subject_key: &AnyPublicKey,
-        validity: &Validity,
-        serial: impl Into<SerialNumber>,
-        is_ca: bool,
-        dns_names: &[&str],
-    ) -> Result<PreparedCertificate, Error> {
+        } = request;
         let subject = subject.to_field(NameField::Subject)?;
-        let exts = default_extensions(&subject, is_ca, &names_from_strings(dns_names, true)?)?;
+        let exts = default_extensions(
+            &subject,
+            role,
+            &names_from_strings(dns_names, HostInput::Patterns)?,
+        )?;
         Self::prepare(
             sig_alg,
             issuer,
@@ -496,7 +531,7 @@ impl Certificate {
     ///
     /// This is the broadest entry point - every other `issue_*` helper is
     /// the same with default extensions ([`issue_general`](Self::issue_general)
-    /// makes them from `is_ca` and `dns_names`) or a thin RSA-only convenience.
+    /// makes them from `role` and `dns_names`) or a thin RSA-only convenience.
     ///
     /// Nothing is signed, here as in the others and in [`prepare`](Self::prepare),
     /// that [`parse_der`](Self::parse_der) refuses for anything but what an
@@ -603,60 +638,52 @@ impl Certificate {
         subject: &dyn ToName,
         validity: &Validity,
         serial: impl Into<SerialNumber>,
-        is_ca: bool,
+        role: DeclaredRole,
         dns_names: &[&str],
     ) -> Result<Certificate, Error> {
         let (key, name) = (signer.public_key(), subject.to_field(NameField::Subject)?);
         Self::issue_general(
-            signer, &name, &name, &key, validity, serial, is_ca, dns_names,
+            signer,
+            crate::x509::Issue {
+                issuer: &name,
+                subject: &name,
+                subject_key: &key,
+                validity: validity,
+                serial: serial,
+                role: role,
+                dns_names: dns_names,
+            },
         )
     }
 
-    /// Issues a certificate from a verified PKCS#10 [`CertificationRequest`](crate::x509::CertificationRequest).
-    ///
-    /// The proof establishes possession of the key. The new certificate takes its
-    /// complete subject, public key, and every entry of the `subjectAltName` from
-    /// the request. The caller must authorize all of that: every one of the
-    /// [`Name::attributes`] of [`CertificationRequest::subject`](crate::x509::CertificationRequest::subject) and of the
-    /// [`requested_alt_names`](crate::x509::CertificationRequest::requested_alt_names). It fails
-    /// if that list cannot be given, as for an `otherName`.
-    ///
-    /// The other extensions are not the requester's: `basicConstraints` says what
-    /// `is_ca` does, without a path length, and nothing else that is requested is
-    /// taken over, a restriction of a CA included. The `subjectAltName` is critical
-    /// if the subject is empty and only then. To issue with other extensions, use
-    /// [`issue_with_extensions`](Self::issue_with_extensions).
+    /// Issue the exact subject, key, names and role approved by the application.
+    /// No other requested extensions are copied.
     pub fn issue_from_csr(
         signer: &CertSigner,
         issuer: &dyn ToName,
-        proof: &VerifiedRequest<'_>,
+        approved: AuthorizedRequest<'_>,
         validity: &Validity,
         serial: impl Into<SerialNumber>,
-        is_ca: bool,
     ) -> Result<Certificate, Error> {
-        Self::prepare_from_csr(signer.algorithm(), issuer, proof, validity, serial, is_ca)?
+        Self::prepare_from_csr(signer.algorithm(), issuer, approved, validity, serial)?
             .signed_by(signer)
     }
 
-    /// [`issue_from_csr`](Self::issue_from_csr) in two phases, as
-    /// [`prepare`](Self::prepare) is: the same certificate, for a CA key in a device or a
-    /// random source of your own. The caller has the same to authorize.
+    /// Prepare an approved request for external signing.
     pub fn prepare_from_csr(
         sig_alg: SignatureAlgId,
         issuer: &dyn ToName,
-        proof: &VerifiedRequest<'_>,
+        approved: AuthorizedRequest<'_>,
         validity: &Validity,
         serial: impl Into<SerialNumber>,
-        is_ca: bool,
     ) -> Result<PreparedCertificate, Error> {
-        let csr = proof.request();
-        let subject = csr.subject();
-        let extensions = default_extensions(subject, is_ca, &csr.requested_alt_names()?)?;
+        let grant = approved.grant();
+        let extensions = default_extensions(grant.subject(), grant.role(), grant.alt_names())?;
         Self::prepare(
             sig_alg,
             issuer,
-            subject,
-            proof.public_key(),
+            grant.subject(),
+            grant.public_key(),
             validity,
             serial,
             &extensions,

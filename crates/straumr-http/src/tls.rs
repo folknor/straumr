@@ -773,17 +773,26 @@ mod tests {
         // An authority with a P-256 key, and a server below it.
         let (authority, leaf) = (key(CurveId::P256), key(CurveId::P256));
         let signer = CertSigner::Ecdsa(&authority);
-        let root =
-            Certificate::self_signed_general(&signer, &name("ca"), &valid, 1, true, &[]).unwrap();
-        let cert = Certificate::issue_general(
+        let root = Certificate::self_signed_general(
             &signer,
             &name("ca"),
-            &name("a.test"),
-            &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf.public_key()),
             &valid,
-            2,
-            false,
-            &["a.test"],
+            1,
+            straumr_tls::x509::DeclaredRole::Ca { path_len: None },
+            &[],
+        )
+        .unwrap();
+        let cert = Certificate::issue_general(
+            &signer,
+            straumr_tls::x509::Issue {
+                issuer: &name("ca"),
+                subject: &name("a.test"),
+                subject_key: &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf.public_key()),
+                validity: &valid,
+                serial: 2,
+                role: straumr_tls::x509::DeclaredRole::EndEntity,
+                dns_names: &["a.test"],
+            },
         )
         .unwrap();
         let mut roots = RootCertStore::new();

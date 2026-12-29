@@ -17,13 +17,20 @@ fn rsa_client_certificates_under_mtls() {
     let boxed = client_key.clone();
     let name = DistinguishedName::common_name("mtls-rsa-client");
     let validity = validity();
-    let rsae_cert = Certificate::self_signed(&client_key, &name, &validity, 1, false).unwrap();
+    let rsae_cert = Certificate::self_signed(
+        &client_key,
+        &name,
+        &validity,
+        1,
+        crate::x509::DeclaredRole::EndEntity,
+    )
+    .unwrap();
     let pss384_cert = Certificate::self_signed_general(
         &CertSigner::RsaPss(&boxed, straumr_crypto::hash::HashId::Sha384),
         &name,
         &validity,
         2,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["mtls-rsa-client"],
     )
     .unwrap();
@@ -80,7 +87,7 @@ fn mtls_required_round_trip() {
         &client_name,
         &validity,
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["mtls-client"],
     )
     .unwrap();
@@ -147,7 +154,7 @@ fn mtls_rejects_untrusted_client() {
         &DistinguishedName::common_name("trusted-root"),
         &validity(),
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["trusted-root"],
     )
     .unwrap();
@@ -159,7 +166,7 @@ fn mtls_rejects_untrusted_client() {
         &DistinguishedName::common_name("untrusted"),
         &validity(),
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["untrusted"],
     )
     .unwrap();
@@ -248,7 +255,7 @@ fn tls12_mtls_required_roundtrip() {
         &client_name,
         &validity,
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["mtls12-client"],
     )
     .unwrap();
@@ -316,7 +323,7 @@ fn tls12_rsa_client_certificate_verify_falls_back_to_pkcs1() {
         &DistinguishedName::common_name("pkcs1-client"),
         &validity,
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap()
     .to_der()
@@ -368,7 +375,7 @@ fn tls12_mtls_optional_with_cert() {
         &DistinguishedName::common_name("mtls12-opt"),
         &validity,
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["mtls12-opt"],
     )
     .unwrap();
@@ -546,16 +553,22 @@ fn server_rejects_client_cert_verify_under_the_wrong_rsa_pss_family() {
     let boxed = client_key.clone();
     let name = DistinguishedName::common_name("pss-family-client");
     let validity = validity();
-    let rsae_cert = Certificate::self_signed(&client_key, &name, &validity, 1, false)
-        .unwrap()
-        .to_der()
-        .to_vec();
+    let rsae_cert = Certificate::self_signed(
+        &client_key,
+        &name,
+        &validity,
+        1,
+        crate::x509::DeclaredRole::EndEntity,
+    )
+    .unwrap()
+    .to_der()
+    .to_vec();
     let pss_cert = Certificate::self_signed_general(
         &CertSigner::RsaPss(&boxed, straumr_crypto::hash::HashId::Sha256),
         &name,
         &validity,
         2,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &[],
     )
     .unwrap()

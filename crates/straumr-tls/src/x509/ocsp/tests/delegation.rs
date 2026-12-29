@@ -40,7 +40,9 @@ fn delegated_responder_cert_extraction() {
     let responder_key = responder();
     let responder_pub = AnyPublicKey::Ecdsa(responder_key.public_key());
     let responder_dn = DistinguishedName::common_name("OCSP delegated responder");
-    let mut responder_extensions = vec![extension::basic_constraints(false, None).unwrap()];
+    let mut responder_extensions = vec![extension::basic_constraints(
+        crate::x509::DeclaredRole::EndEntity,
+    )];
     responder_extensions.push(Extension {
         oid: oid::EXT_KEY_USAGE.into(),
         critical: false,
@@ -127,7 +129,7 @@ fn delegated_good_response(
     let responder_pub = AnyPublicKey::Ecdsa(responder_key.public_key());
     let responder_dn = DistinguishedName::common_name("OCSP delegated responder");
     let responder_extensions = vec![
-        extension::basic_constraints(false, None).unwrap(),
+        extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
         Extension {
             oid: oid::EXT_KEY_USAGE.into(),
             critical: false,
@@ -237,7 +239,7 @@ fn check_for_cert_rejects_ca_true_delegated_responder() {
     // CA:TRUE - the only difference from the accepted-responder shape - plus
     // the load-bearing id-kp-OCSPSigning EKU.
     let responder_extensions = vec![
-        extension::basic_constraints(true, None).unwrap(),
+        extension::basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
         Extension {
             oid: oid::EXT_KEY_USAGE.into(),
             critical: false,
@@ -290,7 +292,7 @@ fn check_for_cert_rejects_unknown_critical_extension_on_responder() {
     // Same accepted-responder shape as `delegated_good_response`, plus one
     // unknown critical extension (a made-up private-arc OID).
     let responder_extensions = vec![
-        extension::basic_constraints(false, None).unwrap(),
+        extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
         Extension {
             oid: oid::EXT_KEY_USAGE.into(),
             critical: false,
@@ -329,7 +331,7 @@ fn check_for_cert_rejects_unknown_critical_extension_on_responder() {
     // 5280 §4.2 lets a verifier ignore unrecognized non-critical
     // extensions), pinning the rejection above on the critical flag.
     let responder_extensions = vec![
-        extension::basic_constraints(false, None).unwrap(),
+        extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
         Extension {
             oid: oid::EXT_KEY_USAGE.into(),
             critical: false,

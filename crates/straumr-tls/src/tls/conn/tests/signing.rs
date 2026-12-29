@@ -92,7 +92,7 @@ fn tls12_server_polices_the_certificate_verify_scheme() {
             &DistinguishedName::common_name("cv-scheme-client"),
             &validity(),
             1,
-            false,
+            crate::x509::DeclaredRole::EndEntity,
             &["cv-scheme-client"],
         )
         .unwrap()
@@ -192,7 +192,7 @@ fn ecdsa_server(curve: straumr_crypto::ec::CurveId) -> (ServerConfig, Vec<u8>) {
         &name,
         &validity,
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &[LOOPBACK],
     )
     .unwrap();

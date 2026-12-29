@@ -77,7 +77,7 @@ fn spent_signature_budget_preserves_unknown_issuer() {
         &DistinguishedName::common_name("leaf"),
         &validity(),
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap();
     let roots = RootCertStore::new();
@@ -102,7 +102,7 @@ fn signature_cache_preserves_refusal_and_budget() {
         &DistinguishedName::common_name("leaf"),
         &validity(),
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap();
     let key = IssuerKey::new(
@@ -136,8 +136,22 @@ fn signature_cache_preserves_refusal_and_budget() {
 #[test]
 fn untrusted_self_signature_cannot_override_anchor_distrust() {
     let name = DistinguishedName::common_name("namesake");
-    let leaf = Certificate::self_signed(&rsa_test_key_a(), &name, &validity(), 1, false).unwrap();
-    let ca = Certificate::self_signed(&rsa_test_key_b(), &name, &validity(), 2, true).unwrap();
+    let leaf = Certificate::self_signed(
+        &rsa_test_key_a(),
+        &name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::EndEntity,
+    )
+    .unwrap();
+    let ca = Certificate::self_signed(
+        &rsa_test_key_b(),
+        &name,
+        &validity(),
+        2,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
     let mut roots = RootCertStore::new();
     roots.add_der(ca.to_der().to_vec()).unwrap();
     roots.distrust_cert_sha256(crate::CertSha256(ca.sha256_thumbprint()));
@@ -175,7 +189,11 @@ impl Party {
         let mut rng = crate::test_util::drbg(name.as_bytes(), b"n");
         let key = straumr_crypto::ec::EcdsaPrivateKey::try_generate(curve, &mut rng).unwrap();
         let name = DistinguishedName::common_name(name);
-        let mut extensions = alloc::vec![basic_constraints(ca, None).unwrap()];
+        let mut extensions = alloc::vec![basic_constraints(if ca {
+            crate::x509::DeclaredRole::Ca { path_len: None }
+        } else {
+            crate::x509::DeclaredRole::EndEntity
+        })];
         extensions.extend(usage.map(|bits| key_usage(bits).unwrap()));
         let der = Certificate::issue_with_extensions(
             &CertSigner::Ecdsa(issuer.map_or(&key, |i| &i.key)),

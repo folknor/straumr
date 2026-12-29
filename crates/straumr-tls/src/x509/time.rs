@@ -734,7 +734,7 @@ mod tests {
             &DistinguishedName::common_name("epoch"),
             &Validity::new(before(50), Time::from_unix(10)),
             1,
-            false,
+            crate::x509::DeclaredRole::EndEntity,
             &[],
         )
         .unwrap();

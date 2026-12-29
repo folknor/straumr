@@ -33,7 +33,7 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
         &name,
         &validity,
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["ext.example"],
     )
     .unwrap()
@@ -44,7 +44,7 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
         &name,
         &validity,
         2,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["ext.example"],
     )
     .unwrap()

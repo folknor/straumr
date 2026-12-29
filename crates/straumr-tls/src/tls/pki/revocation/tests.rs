@@ -28,7 +28,14 @@ fn crl_revokes_leaf_serial() {
     let leaf_key = rsa_test_key_b();
     let ca_name = DistinguishedName::common_name("CRL Test CA");
 
-    let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
+    let root = Certificate::self_signed(
+        &ca_key,
+        &ca_name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
     let leaf_revoked = Certificate::issue(
         &ca_key,
         &ca_name,
@@ -36,7 +43,7 @@ fn crl_revokes_leaf_serial() {
         leaf_key.public_key(),
         &validity(),
         42,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap();
     let leaf_ok = Certificate::issue(
@@ -46,7 +53,7 @@ fn crl_revokes_leaf_serial() {
         leaf_key.public_key(),
         &validity(),
         43,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap();
 
@@ -122,7 +129,14 @@ fn a_crl_counts_by_its_number() {
     let ca_key = rsa_test_key_a();
     let signer = CertSigner::Rsa(&ca_key);
     let ca_name = DistinguishedName::common_name("CRL Test CA");
-    let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
+    let root = Certificate::self_signed(
+        &ca_key,
+        &ca_name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
     let leaf = |serial: u64| {
         let name = DistinguishedName::common_name("leaf.example");
         let key = rsa_test_key_b();
@@ -133,7 +147,7 @@ fn a_crl_counts_by_its_number() {
             key.public_key(),
             &validity(),
             serial,
-            false,
+            crate::x509::DeclaredRole::EndEntity,
         )
         .unwrap()
         .to_der()
@@ -254,7 +268,14 @@ fn a_crl_counts_however_it_spells_its_issuer() {
     use crate::x509::{CertSigner, CrlBuilder};
     let (ca_key, other_key) = (rsa_test_key_a(), rsa_test_key_b());
     let ca_name = DistinguishedName::common_name("CRL Test CA");
-    let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
+    let root = Certificate::self_signed(
+        &ca_key,
+        &ca_name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
     let leaf = Certificate::issue(
         &ca_key,
         &ca_name,
@@ -262,7 +283,7 @@ fn a_crl_counts_however_it_spells_its_issuer() {
         other_key.public_key(),
         &validity(),
         42,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap();
     let mut store = RootCertStore::new();
@@ -310,7 +331,14 @@ fn an_undated_crl_revokes_and_never_vouches() {
     use crate::x509::{CertSigner, CrlBuilder};
     let (ca_key, other_key) = (rsa_test_key_a(), rsa_test_key_b());
     let ca_name = DistinguishedName::common_name("CRL Test CA");
-    let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
+    let root = Certificate::self_signed(
+        &ca_key,
+        &ca_name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
     let leaf = Certificate::issue(
         &ca_key,
         &ca_name,
@@ -318,7 +346,7 @@ fn an_undated_crl_revokes_and_never_vouches() {
         other_key.public_key(),
         &validity(),
         42,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap();
     let mut store = RootCertStore::new();
@@ -388,7 +416,14 @@ fn expired_crl_fails_closed() {
     let leaf_key = rsa_test_key_b();
     let ca_name = DistinguishedName::common_name("CRL Test CA");
 
-    let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
+    let root = Certificate::self_signed(
+        &ca_key,
+        &ca_name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
     let leaf = Certificate::issue(
         &ca_key,
         &ca_name,
@@ -396,7 +431,7 @@ fn expired_crl_fails_closed() {
         leaf_key.public_key(),
         &validity(),
         7,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap();
 
@@ -464,7 +499,14 @@ fn crl_signed_by_wrong_key_fails_closed() {
     let other_key = rsa_test_key_b();
     let ca_name = DistinguishedName::common_name("CRL Test CA");
 
-    let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
+    let root = Certificate::self_signed(
+        &ca_key,
+        &ca_name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
     let leaf = Certificate::issue(
         &ca_key,
         &ca_name,
@@ -472,7 +514,7 @@ fn crl_signed_by_wrong_key_fails_closed() {
         other_key.public_key(),
         &validity(),
         55,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap();
 
@@ -549,7 +591,7 @@ fn crl_issuer_without_crlsign_fails_closed() {
         &validity(),
         1,
         &[
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         ],
     )
@@ -566,7 +608,7 @@ fn crl_issuer_without_crlsign_fails_closed() {
         &validity(),
         2,
         &[
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(KeyUsageBits::KEY_CERT_SIGN).unwrap(),
         ],
     )
@@ -581,7 +623,7 @@ fn crl_issuer_without_crlsign_fails_closed() {
         &validity(),
         77,
         &[
-            basic_constraints(false, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::EndEntity),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
         ],
@@ -660,7 +702,7 @@ fn crl_with_crlsign_issuer_revokes() {
         &validity(),
         1,
         &[
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         ],
     )
@@ -675,7 +717,7 @@ fn crl_with_crlsign_issuer_revokes() {
         &validity(),
         2,
         &[
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         ],
     )
@@ -690,7 +732,7 @@ fn crl_with_crlsign_issuer_revokes() {
         &validity(),
         77,
         &[
-            basic_constraints(false, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::EndEntity),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
         ],
@@ -750,7 +792,7 @@ fn crl_verification_budget_is_bounded_but_not_tight() {
         &validity(),
         1,
         &[
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         ],
     )
@@ -763,7 +805,7 @@ fn crl_verification_budget_is_bounded_but_not_tight() {
         &validity(),
         77,
         &[
-            basic_constraints(false, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::EndEntity),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
         ],
@@ -880,18 +922,27 @@ fn a_crl_is_signed_with_what_the_policy_permits() {
         (CertSigner::Ecdsa(&p521), true, true, false),
         (CertSigner::Rsa(&rsa), true, true, false),
     ] {
-        let issuer = Certificate::self_signed_general(&signer, &name, &validity(), 1, true, &[]);
+        let issuer = Certificate::self_signed_general(
+            &signer,
+            &name,
+            &validity(),
+            1,
+            crate::x509::DeclaredRole::Ca { path_len: None },
+            &[],
+        );
         let issuer = issuer.unwrap();
         let issuer = Certificate::decode_checked(issuer.to_der()).unwrap();
         let leaf = Certificate::issue_general(
             &signer,
-            &name,
-            &DistinguishedName::common_name("crl.example"),
-            &signer.public_key(),
-            &validity(),
-            7,
-            false,
-            &[],
+            crate::x509::Issue {
+                issuer: &name,
+                subject: &DistinguishedName::common_name("crl.example"),
+                subject_key: &signer.public_key(),
+                validity: &validity(),
+                serial: 7,
+                role: crate::x509::DeclaredRole::EndEntity,
+                dns_names: &[],
+            },
         );
         let leaf = leaf.unwrap();
         let leaf = Certificate::decode_checked(leaf.to_der()).unwrap().fields;
@@ -938,6 +989,16 @@ fn a_crl_is_signed_with_what_the_policy_permits() {
                 let expected = match (counts, revoked) {
                     (true, false) => Ok(()),
                     (true, true) => Err(Fault::at(Reason::Revoked, 0)),
+                    // The same ECDSA digest can be allowed on another curve.
+                    (false, _)
+                        if matches!(signer, CertSigner::Ecdsa(_))
+                            && policy.permits_curve(
+                                crate::signature_registry::Use::Chain,
+                                CurveId::P384,
+                            ) =>
+                    {
+                        Err(unknown_status(Skip::DisallowedKey, 1))
+                    }
                     (false, _) => Err(unknown_status(Skip::DisallowedAlgorithm, 1)),
                 };
                 assert_eq!(said, expected);
@@ -966,7 +1027,14 @@ fn crl_signed_with_sha1_rejected_under_modern_policy() {
     let leaf_key = rsa_test_key_b();
     let ca_name = DistinguishedName::common_name("CRL SHA-1 Test CA");
 
-    let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
+    let root = Certificate::self_signed(
+        &ca_key,
+        &ca_name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
     let leaf = Certificate::issue(
         &ca_key,
         &ca_name,
@@ -974,7 +1042,7 @@ fn crl_signed_with_sha1_rejected_under_modern_policy() {
         leaf_key.public_key(),
         &validity(),
         99,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap();
 

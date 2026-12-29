@@ -61,7 +61,7 @@ fn tls13_server_builder() -> super::super::ServerConfigBuilder {
         &name,
         &validity,
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["tls.example"],
     )
     .unwrap();
@@ -99,7 +99,7 @@ fn auto_server_cfg() -> ServerConfig {
         &name,
         &validity,
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["tls.example"],
     )
     .unwrap();
@@ -151,9 +151,15 @@ fn refragment_handshake_record(rec: &[u8], chunk: usize) -> Vec<u8> {
 fn auto_server_cfg_with_key(signer: &CertSigner<'_>, key: crate::tls::SigningKey) -> ServerConfig {
     let name = DistinguishedName::common_name("tls.example");
     let validity = validity();
-    let cert =
-        Certificate::self_signed_general(signer, &name, &validity, 1, false, &["tls.example"])
-            .unwrap();
+    let cert = Certificate::self_signed_general(
+        signer,
+        &name,
+        &validity,
+        1,
+        crate::x509::DeclaredRole::EndEntity,
+        &["tls.example"],
+    )
+    .unwrap();
     ServerConfig::builder(
         ServerPolicy::public(),
         Identity::new(alloc::vec![cert.to_der().to_vec()], key).unwrap(),
@@ -187,7 +193,7 @@ fn tls12_server_cfg() -> ServerConfig {
         &name,
         &validity,
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["tls.example"],
     )
     .unwrap();
@@ -216,9 +222,8 @@ fn ecdsa_identity(seed: &[u8], cn: &str) -> (EcdsaPrivateKey, Vec<u8>) {
         &CertSigner::Ecdsa(&key),
         &name,
         &validity,
-        1,
-        // This fixture uses a CA certificate trusted by exact fingerprint.
-        true,
+        1, // This fixture uses a CA certificate trusted by exact fingerprint.
+        crate::x509::DeclaredRole::Ca { path_len: None },
         &[cn],
     )
     .unwrap();

@@ -176,8 +176,15 @@ fn mldsa_on_baseline_and_avx2_without_aes() {
 fn issue_with_pss(key: &RsaPrivateKey) -> Vec<u8> {
     let signer = CertSigner::RsaPss(key, HashId::Sha256);
     let name = DistinguishedName::common_name(HOST);
-    let certificate =
-        Certificate::self_signed_general(&signer, &name, &validity(), 1, false, &[HOST]).unwrap();
+    let certificate = Certificate::self_signed_general(
+        &signer,
+        &name,
+        &validity(),
+        1,
+        straumr_tls::x509::DeclaredRole::EndEntity,
+        &[HOST],
+    )
+    .unwrap();
     certificate
         .verify_signature_with(&signer.public_key())
         .unwrap();
@@ -208,13 +215,15 @@ fn no_certificate_is_shown(broken: &RsaPrivateKey) {
     let server_key = Party::p256("broken-server");
     let leaf = Certificate::issue_general(
         &ca.signer(),
-        &DistinguishedName::common_name("broken-ca"),
-        &DistinguishedName::common_name("broken-client"),
-        &AnyPublicKey::Rsa(broken.public_key().clone()),
-        &validity(),
-        3,
-        false,
-        &[],
+        straumr_tls::x509::Issue {
+            issuer: &DistinguishedName::common_name("broken-ca"),
+            subject: &DistinguishedName::common_name("broken-client"),
+            subject_key: &AnyPublicKey::Rsa(broken.public_key().clone()),
+            validity: &validity(),
+            serial: 3,
+            role: straumr_tls::x509::DeclaredRole::EndEntity,
+            dns_names: &[],
+        },
     )
     .unwrap();
     let own = Identity::new(

@@ -24,7 +24,15 @@ fn leaf() -> Vec<u8> {
     let name = DistinguishedName::common_name("signer.example");
     let key = key();
     let signer = CertSigner::Ecdsa(&key);
-    let cert = Certificate::self_signed_general(&signer, &name, &validity, 1, false, &[]).unwrap();
+    let cert = Certificate::self_signed_general(
+        &signer,
+        &name,
+        &validity,
+        1,
+        crate::x509::DeclaredRole::EndEntity,
+        &[],
+    )
+    .unwrap();
     cert.to_der().to_vec()
 }
 

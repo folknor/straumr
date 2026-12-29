@@ -86,14 +86,17 @@ impl<'a> StrictCertificate<'a> {
     }
 }
 
-pub use cert::{CaStatus, Certificate, PreparedCertificate};
+pub(super) use cert::HostInput;
+pub use cert::{CaStatus, Certificate, Issue, PreparedCertificate};
 pub use crl::{
     CertificateRevocationList, CrlBuilder, CrlError, CrlReason, PreparedCrl, RevokedCertificate,
 };
-pub use csr::{CertificationRequest, PreparedRequest, VerifiedRequest};
+pub use csr::{
+    AuthorizedRequest, CertificationRequest, PreparedRequest, RequestReview, VerifiedRequest,
+};
 pub use extension::{
-    ExtendedKeyUsage, Extension, GeneralName, KeyPurpose, KeyUsage, KeyUsageBit, KeyUsageBits,
-    PolicyOid,
+    DeclaredRole, ExtendedKeyUsage, Extension, GeneralName, KeyPurpose, KeyUsage, KeyUsageBit,
+    KeyUsageBits, PolicyOid,
 };
 pub use fault::Fault;
 pub use name::{DistinguishedName, Name, NameAttribute, NameValue, ToName};

@@ -250,7 +250,7 @@ fn tls12_client_presents_no_certificate_the_request_does_not_admit() {
         &DistinguishedName::common_name("unsuitable-client"),
         &validity(),
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["unsuitable-client"],
     )
     .unwrap()

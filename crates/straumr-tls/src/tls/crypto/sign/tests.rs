@@ -369,17 +369,23 @@ fn leaf_spki_form_binds_the_rsa_pss_family() {
     let rsa = crate::test_util::rsa_test_key_a();
     let name = DistinguishedName::common_name("leaf.example");
     let validity = validity();
-    let rsae_leaf =
-        Certificate::self_signed_general(&CertSigner::Rsa(&rsa), &name, &validity, 1, false, &[])
-            .unwrap()
-            .to_der()
-            .to_vec();
+    let rsae_leaf = Certificate::self_signed_general(
+        &CertSigner::Rsa(&rsa),
+        &name,
+        &validity,
+        1,
+        crate::x509::DeclaredRole::EndEntity,
+        &[],
+    )
+    .unwrap()
+    .to_der()
+    .to_vec();
     let pss384_leaf = Certificate::self_signed_general(
         &CertSigner::RsaPss(&rsa, HashId::Sha384),
         &name,
         &validity,
         2,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &[],
     )
     .unwrap()
@@ -389,24 +395,35 @@ fn leaf_spki_form_binds_the_rsa_pss_family() {
     // over the PSS form of the key with absent parameters.
     let pss_any_leaf = Certificate::issue_general(
         &CertSigner::RsaPss(&rsa, HashId::Sha256),
-        &name,
-        &name,
-        &AnyPublicKey::RsaPss(rsa.public_key().clone(), PssRestriction::Unrestricted),
-        &validity,
-        3,
-        false,
-        &[],
+        crate::x509::Issue {
+            issuer: &name,
+            subject: &name,
+            subject_key: &AnyPublicKey::RsaPss(
+                rsa.public_key().clone(),
+                PssRestriction::Unrestricted,
+            ),
+            validity: &validity,
+            serial: 3,
+            role: crate::x509::DeclaredRole::EndEntity,
+            dns_names: &[],
+        },
     )
     .unwrap()
     .to_der()
     .to_vec();
     let mut rng = crate::test_util::drbg(b"leaf-form-ec", b"nonce");
     let ec = straumr_crypto::ec::EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
-    let ec_leaf =
-        Certificate::self_signed_general(&CertSigner::Ecdsa(&ec), &name, &validity, 4, false, &[])
-            .unwrap()
-            .to_der()
-            .to_vec();
+    let ec_leaf = Certificate::self_signed_general(
+        &CertSigner::Ecdsa(&ec),
+        &name,
+        &validity,
+        4,
+        crate::x509::DeclaredRole::EndEntity,
+        &[],
+    )
+    .unwrap()
+    .to_der()
+    .to_vec();
 
     assert_eq!(
         leaf_rsa_form(core::slice::from_ref(&rsae_leaf)),

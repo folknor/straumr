@@ -63,7 +63,7 @@ pub static CLIENT: LazyLock<Party> = LazyLock::new(|| {
         &validity(),
         6,
         &[
-            basic_constraints(false, None).unwrap(),
+            basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             extended_key_usage(&[oid::ID_KP_CLIENT_AUTH]).unwrap(),
         ],

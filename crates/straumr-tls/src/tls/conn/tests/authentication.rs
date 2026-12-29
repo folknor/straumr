@@ -424,7 +424,7 @@ fn rsa_pss_spki_server12_signs_rsa_pss_pss() {
         &name,
         &validity,
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &[LOOPBACK],
     )
     .unwrap();
@@ -743,7 +743,7 @@ fn rsa_pss_server(hash: Option<straumr_crypto::hash::HashId>) -> (ServerConfig, 
             &name,
             &validity,
             1,
-            false,
+            crate::x509::DeclaredRole::EndEntity,
             &[LOOPBACK],
         ),
         // Absent RSASSA-PSS-params: self-issued (PSS-SHA-256, since a
@@ -751,13 +751,18 @@ fn rsa_pss_server(hash: Option<straumr_crypto::hash::HashId>) -> (ServerConfig, 
         // PSS form of the key.
         None => Certificate::issue_general(
             &CertSigner::RsaPss(&boxed, straumr_crypto::hash::HashId::Sha256),
-            &name,
-            &name,
-            &AnyPublicKey::RsaPss(boxed.public_key().clone(), PssRestriction::Unrestricted),
-            &validity,
-            1,
-            false,
-            &[LOOPBACK],
+            crate::x509::Issue {
+                issuer: &name,
+                subject: &name,
+                subject_key: &AnyPublicKey::RsaPss(
+                    boxed.public_key().clone(),
+                    PssRestriction::Unrestricted,
+                ),
+                validity: &validity,
+                serial: 1,
+                role: crate::x509::DeclaredRole::EndEntity,
+                dns_names: &[LOOPBACK],
+            },
         ),
     }
     .unwrap();
@@ -776,18 +781,20 @@ fn ca_signed_p384_leaf() -> (ServerConfig, Vec<u8>, Vec<u8>) {
     let ca_key = rsa_test_key_a();
     let ca_name = DistinguishedName::common_name("Stapling Test CA");
     let validity = validity();
-    let root = Certificate::self_signed(&ca_key, &ca_name, &validity, 1, true).unwrap();
+    let root = Certificate::self_signed(
+        &ca_key,
+        &ca_name,
+        &validity,
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
 
     let leaf_key = crate::test_util::p384_key(b"stapling-leaf");
     let leaf = Certificate::issue_general(
         &CertSigner::Rsa(&ca_key),
-        &ca_name,
-        &DistinguishedName::common_name(LOOPBACK),
-        &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
-        &validity,
-        7, // leaf serial = 7
-        false,
-        &[LOOPBACK],
+        crate::x509::Issue {issuer:&ca_name,subject:&DistinguishedName::common_name(LOOPBACK),subject_key:&straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),validity:&validity,serial:7,role:// leaf serial = 7
+crate::x509::DeclaredRole::EndEntity,dns_names:&[LOOPBACK]},
     )
     .unwrap();
 
@@ -806,19 +813,28 @@ fn ca_signed_ecdsa_leaf_12() -> (ServerConfig12, Vec<u8>, Vec<u8>) {
     let ca_key = rsa_test_key_a();
     let ca_name = DistinguishedName::common_name("Stapling12 Test CA");
     let validity = validity();
-    let root = Certificate::self_signed(&ca_key, &ca_name, &validity, 1, true).unwrap();
+    let root = Certificate::self_signed(
+        &ca_key,
+        &ca_name,
+        &validity,
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
 
     let mut rng = crate::test_util::drbg(b"stapling12-leaf", b"nonce");
     let leaf_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let leaf = Certificate::issue_general(
         &CertSigner::Rsa(&ca_key),
-        &ca_name,
-        &DistinguishedName::common_name(LOOPBACK),
-        &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
-        &validity,
-        7,
-        false,
-        &[LOOPBACK],
+        crate::x509::Issue {
+            issuer: &ca_name,
+            subject: &DistinguishedName::common_name(LOOPBACK),
+            subject_key: &straumr_crypto::keys::AnyPublicKey::Ecdsa(leaf_key.public_key()),
+            validity: &validity,
+            serial: 7,
+            role: crate::x509::DeclaredRole::EndEntity,
+            dns_names: &[LOOPBACK],
+        },
     )
     .unwrap();
     let chain = alloc::vec![leaf.to_der().to_vec(), root.to_der().to_vec()];

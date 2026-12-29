@@ -61,7 +61,7 @@ fn p384_cert(seed: &[u8], name: &str) -> (Vec<u8>, EcdsaPrivateKey) {
         &DistinguishedName::common_name(name),
         &validity(),
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &[name],
     )
     .unwrap();
@@ -136,7 +136,7 @@ fn ecdsa_server12() -> (ServerConfig12, Vec<u8>) {
         &name,
         &validity,
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &[LOOPBACK],
     )
     .unwrap();

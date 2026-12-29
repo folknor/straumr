@@ -37,7 +37,7 @@ impl Ca {
             &dn,
             &validity(),
             1,
-            true,
+            crate::x509::DeclaredRole::Ca { path_len: None },
             &[],
         )
         .unwrap();
@@ -52,7 +52,9 @@ impl Ca {
         self.ca_with(name, serial, &[])
     }
     fn ca_with(&self, name: &str, serial: u64, extra: &[Extension]) -> Self {
-        let mut extensions = vec![extension::basic_constraints(true, None).unwrap()];
+        let mut extensions = vec![extension::basic_constraints(
+            crate::x509::DeclaredRole::Ca { path_len: None },
+        )];
         extensions.extend_from_slice(extra);
         let key = ecdsa_key(name.as_bytes());
         let dn = DistinguishedName::common_name(name);
@@ -76,13 +78,15 @@ impl Ca {
         let key = ecdsa_key(b"stapling leaf");
         let cert = Certificate::issue_general(
             &CertSigner::Ecdsa(&self.key),
-            &self.name,
-            &DistinguishedName::common_name(HOST),
-            &CertSigner::Ecdsa(&key).public_key(),
-            &validity(),
-            serial,
-            false,
-            &[HOST],
+            crate::x509::Issue {
+                issuer: &self.name,
+                subject: &DistinguishedName::common_name(HOST),
+                subject_key: &CertSigner::Ecdsa(&key).public_key(),
+                validity: &validity(),
+                serial: serial,
+                role: crate::x509::DeclaredRole::EndEntity,
+                dns_names: &[HOST],
+            },
         )
         .unwrap();
         (cert, SigningKey::Ecdsa(key))
@@ -561,7 +565,7 @@ fn responder(ca: &Ca, name: &str, key: &EcdsaPrivateKey, serial: u64) -> Certifi
         &validity(),
         serial,
         &[
-            extension::basic_constraints(false, None).unwrap(),
+            extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
             extension::extended_key_usage(&[crate::x509::oid::ID_KP_OCSP_SIGNING]).unwrap(),
         ],
     )

@@ -320,7 +320,9 @@ mod tests {
         let ca = issue(
             ("ca", &key),
             ("ca", &key),
-            &[basic_constraints(true, None).unwrap()],
+            &[basic_constraints(crate::x509::DeclaredRole::Ca {
+                path_len: None,
+            })],
         );
         let chain = vec![ca; super::super::limits::MAX_OWN_CERTIFICATES];
         let parsed = read_chain(&chain);
@@ -339,7 +341,9 @@ mod tests {
             ecdsa(CurveId::P384, b"authority"),
         );
         let (key, middle) = (ecdsa(CurveId::P384, b"leaf"), ecdsa(CurveId::P384, b"mid"));
-        let ca = [basic_constraints(true, None).unwrap()];
+        let ca = [basic_constraints(crate::x509::DeclaredRole::Ca {
+            path_len: None,
+        })];
         let end = legacy_extensions(false, &[]);
         let leaf = |by| issue(by, ("leaf", &key), &end);
 

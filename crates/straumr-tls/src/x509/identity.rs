@@ -27,7 +27,7 @@ impl Certificate {
             key.public_key(),
             validity,
             1,
-            false,
+            crate::x509::DeclaredRole::EndEntity,
             &[host],
         )
         .unwrap()
@@ -115,11 +115,11 @@ fn loopback_profile(
     }
     let address = Ipv4Addr::LOCALHOST.to_string();
     let hosts = core::iter::once(address.as_str()).chain(extra_names.iter().copied());
-    let names = super::cert::names_from_strings(hosts, false)?;
+    let names = super::cert::names_from_strings(hosts, crate::x509::HostInput::Concrete)?;
     Ok((
         DistinguishedName::common_name(&address),
         vec![
-            extension::basic_constraints(false, None)?,
+            extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
             extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE)?,
             extension::extended_key_usage(&[oid::ID_KP_SERVER_AUTH])?,
             extension::subject_alt_name(&names)?,

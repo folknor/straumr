@@ -497,7 +497,7 @@ mod tests {
         let now = Time::fixture();
         let issuing = || {
             alloc::vec![
-                basic_constraints(true, None).unwrap(),
+                basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
                 key_usage(Ku::KEY_CERT_SIGN).unwrap()
             ]
         };
@@ -547,7 +547,7 @@ mod tests {
                     &valid,
                     3,
                     &[
-                        basic_constraints(false, None).unwrap(),
+                        basic_constraints(crate::x509::DeclaredRole::EndEntity),
                         key_usage(Ku::DIGITAL_SIGNATURE).unwrap(),
                         subject_alt_name(&[GeneralName::Dns(host.into())]).unwrap(),
                     ],
@@ -615,7 +615,15 @@ mod tests {
             let name = DistinguishedName::common_name("root");
             let valid = crate::test_dates::validity();
             let signer = CertSigner::Ecdsa(&key);
-            Certificate::self_signed_general(&signer, &name, &valid, serial, true, &[]).unwrap()
+            Certificate::self_signed_general(
+                &signer,
+                &name,
+                &valid,
+                serial,
+                crate::x509::DeclaredRole::Ca { path_len: None },
+                &[],
+            )
+            .unwrap()
         };
         let reads = |work: &mut dyn FnMut()| {
             let before = STRICT_READS.get();

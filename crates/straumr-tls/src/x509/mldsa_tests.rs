@@ -224,16 +224,27 @@ fn mixed_issuance_and_revocation() {
         let ml = CertSigner::MlDsa(&private);
         let policy = SignaturePolicy::private().permit(id);
         for (issuer, subject) in [(&ml, &ec), (&ec, &ml)] {
-            let root =
-                Certificate::self_signed_general(issuer, &ca, &validity(), 1, true, &[]).unwrap();
+            let root = Certificate::self_signed_general(
+                issuer,
+                &ca,
+                &validity(),
+                1,
+                crate::x509::DeclaredRole::Ca { path_len: None },
+                &[],
+            )
+            .unwrap();
             let csr = CertificationRequest::create(subject, &ee, &["host.test"]).unwrap();
             let leaf = Certificate::issue_from_csr(
                 issuer,
                 &ca,
-                &csr.verify_self_signed().unwrap(),
+                csr.verify_self_signed()
+                    .unwrap()
+                    .review(crate::x509::DeclaredRole::EndEntity)
+                    .unwrap()
+                    .authorize(|_| true)
+                    .unwrap(),
                 &validity(),
                 2,
-                false,
             )
             .unwrap();
             let mut roots = RootCertStore::new();
@@ -310,7 +321,7 @@ fn a_signature_bit_cannot_excuse_a_forbidden_bit() {
             &validity(),
             1,
             &[
-                extension::basic_constraints(true, None).unwrap(),
+                extension::basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
                 extension::key_usage(usage).unwrap(),
             ],
         )
@@ -416,7 +427,15 @@ fn external_issuance_binds_the_algorithm_and_the_exact_signed_bytes() {
     let public = signer.public_key();
     let ca = DistinguishedName::common_name("authority");
     let ee = DistinguishedName::common_name("leaf");
-    let root = Certificate::self_signed_general(&signer, &ca, &validity(), 1, true, &[]).unwrap();
+    let root = Certificate::self_signed_general(
+        &signer,
+        &ca,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
+    )
+    .unwrap();
     let mut roots = RootCertStore::new();
     roots.add_der(root.to_der().to_vec()).unwrap();
     let policy = SignaturePolicy::empty()

@@ -538,7 +538,7 @@ fn negotiated_cipher_suite_is_none_before_handshake() {
         &DistinguishedName::common_name("suite.example"),
         &validity,
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["suite.example"],
     )
     .unwrap();

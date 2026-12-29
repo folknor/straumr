@@ -251,7 +251,9 @@ impl Party {
         self.certify(
             subject,
             2,
-            &[extension::basic_constraints(true, None).unwrap()],
+            &[extension::basic_constraints(
+                crate::x509::DeclaredRole::Ca { path_len: None },
+            )],
         )
     }
 
@@ -893,7 +895,7 @@ fn an_ocsp_responder_has_a_key_of_the_profile() {
     let roots = roots_of(&root);
     let cert = |der: Vec<u8>| Certificate::from_der(der).unwrap();
     let purpose = [
-        extension::basic_constraints(false, None).unwrap(),
+        extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
         extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]).unwrap(),
     ];
     let outside = Err(OcspCheckError::KeyPolicy);

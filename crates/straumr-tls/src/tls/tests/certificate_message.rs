@@ -40,7 +40,14 @@ impl LongChain {
             .collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let name = DistinguishedName::common_name("long.example");
-        let long = Certificate::self_signed_general(&signer, &name, &validity(), 1, false, &names);
+        let long = Certificate::self_signed_general(
+            &signer,
+            &name,
+            &validity(),
+            1,
+            crate::x509::DeclaredRole::EndEntity,
+            &names,
+        );
         let long = long.unwrap().to_der().to_vec();
         assert!((90 * 1024..128 * 1024).contains(&long.len()));
         Self {

@@ -47,7 +47,7 @@ fn build_propagation_chain(
         &validity(),
         1,
         &[
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         ],
     )
@@ -65,7 +65,7 @@ fn build_propagation_chain(
         &validity(),
         2,
         &[
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
             name_constraints(&[GeneralName::Dns(".example.com".into())], &[]).unwrap(),
         ],
@@ -83,7 +83,7 @@ fn build_propagation_chain(
         &validity(),
         3,
         &[
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
             subject_alt_name(&[GeneralName::Dns(sub2_san.into())]).unwrap(),
         ],
@@ -100,7 +100,7 @@ fn build_propagation_chain(
         &validity(),
         4,
         &[
-            basic_constraints(false, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::EndEntity),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
             subject_alt_name(&[GeneralName::Dns(leaf_san.into())]).unwrap(),
@@ -227,7 +227,7 @@ fn build_anchor_nc_chain(
     let leaf_name = DistinguishedName::common_name("anchor-nc-leaf");
 
     let mut root_exts: alloc::vec::Vec<Extension> = alloc::vec![
-        basic_constraints(true, None).unwrap(),
+        basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
         key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
     ];
     if let Some(nc) = root_nc {
@@ -251,7 +251,7 @@ fn build_anchor_nc_chain(
         &validity(),
         2,
         &[
-            basic_constraints(true, Some(0)).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
             key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
             subject_alt_name(&[GeneralName::Dns(int_san.into())]).unwrap(),
         ],
@@ -267,7 +267,7 @@ fn build_anchor_nc_chain(
         &validity(),
         3,
         &[
-            basic_constraints(false, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::EndEntity),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
             subject_alt_name(&[GeneralName::Dns(leaf_san.into())]).unwrap(),
@@ -524,7 +524,7 @@ fn nc_self_issued_intermediate_is_skipped() {
     let int_name = DistinguishedName::common_name("si-int");
     let ca_exts = |extra: &[crate::x509::Extension]| {
         let mut v = alloc::vec![
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         ];
         v.extend_from_slice(extra);
@@ -568,7 +568,7 @@ fn nc_self_issued_intermediate_is_skipped() {
         &validity(),
         4,
         &[
-            basic_constraints(false, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::EndEntity),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
             subject_alt_name(&[Dns("host.corp.example".into())]).unwrap(),
@@ -601,7 +601,7 @@ fn nc_self_issued_intermediate_is_skipped() {
         &validity(),
         5,
         &[
-            basic_constraints(false, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::EndEntity),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
             subject_alt_name(&[Dns("host.other.example".into())]).unwrap(),
@@ -646,7 +646,9 @@ fn rollover_and_alternate_issuers_keep_independent_path_state() {
         &root_name,
         &validity(),
         1,
-        &[basic_constraints(true, Some(1)).unwrap()],
+        &[basic_constraints(crate::x509::DeclaredRole::Ca {
+            path_len: Some(1),
+        })],
     )
     .unwrap();
     let mut roots = RootCertStore::new();
@@ -659,13 +661,15 @@ fn rollover_and_alternate_issuers_keep_independent_path_state() {
         &validity(),
         2,
         &[
-            basic_constraints(true, Some(0)).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
             policy_constraints(Some(2), None).unwrap(),
         ],
     )
     .unwrap();
     let issue = |serial, subject: &DistinguishedName, extra: &[crate::x509::Extension]| {
-        let mut exts = alloc::vec![basic_constraints(true, None).unwrap()];
+        let mut exts = alloc::vec![basic_constraints(crate::x509::DeclaredRole::Ca {
+            path_len: None
+        })];
         exts.extend_from_slice(extra);
         Certificate::issue_with_extensions(
             &old,
@@ -693,7 +697,7 @@ fn rollover_and_alternate_issuers_keep_independent_path_state() {
             &CertSigner::Ecdsa(&host).public_key(),
             &validity(),
             5,
-            &[basic_constraints(false, None).unwrap()],
+            &[basic_constraints(crate::x509::DeclaredRole::EndEntity)],
         )
         .unwrap()
         .to_der()

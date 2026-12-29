@@ -23,7 +23,7 @@ fn anchors_at_first_trusted_ca_ignoring_cross_signed_tail() {
         other_key.public_key(),
         &validity(),
         2,
-        true,
+        crate::x509::DeclaredRole::Ca { path_len: None },
     )
     .unwrap();
     // The leaf is issued by the transit CA (signed with other_key, whose
@@ -35,7 +35,7 @@ fn anchors_at_first_trusted_ca_ignoring_cross_signed_tail() {
         other_key.public_key(),
         &validity(),
         3,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap();
     // A cross-signed copy of the root: subject = root_name, but ISSUED BY a
@@ -48,12 +48,19 @@ fn anchors_at_first_trusted_ca_ignoring_cross_signed_tail() {
         root_key.public_key(),
         &validity(),
         4,
-        true,
+        crate::x509::DeclaredRole::Ca { path_len: None },
     )
     .unwrap();
 
     // Trust only the SSL.com root.
-    let real_root = Certificate::self_signed(&root_key, &root_name, &validity(), 1, true).unwrap();
+    let real_root = Certificate::self_signed(
+        &root_key,
+        &root_name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
     let mut store = RootCertStore::new();
     store.add_der(real_root.to_der().to_vec()).unwrap();
 
@@ -98,7 +105,7 @@ fn ignores_expired_root_supplied_above_anchor() {
         int_key.public_key(),
         &validity(),
         2,
-        true,
+        crate::x509::DeclaredRole::Ca { path_len: None },
     )
     .unwrap();
     let leaf = Certificate::issue(
@@ -108,7 +115,7 @@ fn ignores_expired_root_supplied_above_anchor() {
         int_key.public_key(),
         &validity(),
         3,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap();
     // An expired self-signed root with the same name + key as the anchor.
@@ -120,13 +127,20 @@ fn ignores_expired_root_supplied_above_anchor() {
             Time::utc(2021, 1, 1, 0, 0, 0),
         ),
         1,
-        true,
+        crate::x509::DeclaredRole::Ca { path_len: None },
     )
     .unwrap();
 
     // Trust the (valid) root; the chain carries the expired copy above the
     // anchor link.
-    let valid_root = Certificate::self_signed(&root_key, &root_name, &validity(), 1, true).unwrap();
+    let valid_root = Certificate::self_signed(
+        &root_key,
+        &root_name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
     let mut store = RootCertStore::new();
     store.add_der(valid_root.to_der().to_vec()).unwrap();
 
@@ -175,7 +189,7 @@ fn anchors_at_trusted_intermediate() {
         int_key.public_key(),
         &validity(),
         2,
-        true,
+        crate::x509::DeclaredRole::Ca { path_len: None },
     )
     .unwrap();
     let leaf = Certificate::issue(
@@ -185,7 +199,7 @@ fn anchors_at_trusted_intermediate() {
         int_key.public_key(),
         &validity(),
         3,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap();
 
@@ -254,13 +268,13 @@ fn anchor_self_constraints_are_honoured() {
             &validity(),
             2,
             &[
-                basic_constraints(true, None).unwrap(),
+                basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
                 key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
             ],
         )
         .unwrap();
         let leaf_exts = [
-            basic_constraints(false, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::EndEntity),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
             subject_alt_name(&[GeneralName::Dns("leaf.example".into())]).unwrap(),
@@ -305,7 +319,10 @@ fn anchor_self_constraints_are_honoured() {
 
     let ku = key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap();
     // Baseline: no pathLen, no EKU on the root → both chains validate.
-    let (root, int, deep, direct) = build(&[basic_constraints(true, None).unwrap(), ku.clone()]);
+    let (root, int, deep, direct) = build(&[
+        basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
+        ku.clone(),
+    ]);
     assert_eq!(
         check(
             &root,
@@ -316,7 +333,10 @@ fn anchor_self_constraints_are_honoured() {
     assert_eq!(check(&root, alloc::vec![direct.to_der().to_vec()]), Ok(()));
 
     // pathlen:0 on the root → no intermediate may sit below it.
-    let (root, int, deep, direct) = build(&[basic_constraints(true, Some(0)).unwrap(), ku.clone()]);
+    let (root, int, deep, direct) = build(&[
+        basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
+        ku.clone(),
+    ]);
     assert_eq!(
         why(check(
             &root,
@@ -327,8 +347,10 @@ fn anchor_self_constraints_are_honoured() {
     assert_eq!(check(&root, alloc::vec![direct.to_der().to_vec()]), Ok(()));
 
     // pathlen:1 leaves room for exactly that one intermediate.
-    let (root, int, deep, _direct) =
-        build(&[basic_constraints(true, Some(1)).unwrap(), ku.clone()]);
+    let (root, int, deep, _direct) = build(&[
+        basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(1) }),
+        ku.clone(),
+    ]);
     assert_eq!(
         check(
             &root,
@@ -339,7 +361,7 @@ fn anchor_self_constraints_are_honoured() {
 
     // An EKU-scoped root must permit the purpose being validated for.
     let (root, int, deep, _direct) = build(&[
-        basic_constraints(true, None).unwrap(),
+        basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
         ku.clone(),
         extended_key_usage(&[oid::ID_KP_CLIENT_AUTH]).unwrap(),
     ]);
@@ -352,7 +374,7 @@ fn anchor_self_constraints_are_honoured() {
         "clientAuth-only root must not anchor a serverAuth chain"
     );
     let (root, int, deep, _direct) = build(&[
-        basic_constraints(true, None).unwrap(),
+        basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
         ku,
         extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
     ]);
@@ -387,7 +409,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
     let other_pub = straumr_crypto::keys::AnyPublicKey::Ecdsa(other_key.public_key());
     let leaf_exts = |host: &str| {
         [
-            basic_constraints(false, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::EndEntity),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
             subject_alt_name(&[GeneralName::Dns(host.into())]).unwrap(),
@@ -428,7 +450,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
         "sub-ca",
         &other_pub,
         &[
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         ],
     );
@@ -519,7 +541,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
         &validity(),
         11,
         &[
-            basic_constraints(false, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::EndEntity),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
             subject_alt_name(&[
@@ -541,7 +563,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
         &validity(),
         12,
         &[
-            basic_constraints(false, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::EndEntity),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             extended_key_usage(&[oid::ID_KP_SERVER_AUTH, oid::ID_KP_CLIENT_AUTH]).unwrap(),
             subject_alt_name(&[GeneralName::Dns("pinned.example".into())]).unwrap(),
@@ -576,7 +598,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
         &validity(),
         13,
         &[
-            basic_constraints(false, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::EndEntity),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
         ],
     )
@@ -587,7 +609,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
         &validity(),
         14,
         &[
-            basic_constraints(false, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::EndEntity),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
         ],
     )
@@ -636,7 +658,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
         &validity(),
         17,
         &[
-            basic_constraints(false, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::EndEntity),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
             extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
         ],
@@ -689,7 +711,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
         &validity(),
         2,
         &[
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE | KeyUsageBits::CRL_SIGN).unwrap(),
         ],
     )
@@ -762,7 +784,7 @@ fn non_ca_anchor_cannot_issue_other_certificates() {
         &validity(),
         4,
         &[
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         ],
     )
@@ -849,7 +871,9 @@ fn v3_anchor_without_basic_constraints_is_a_pin() {
         &validity(),
         3,
         &[
-            crate::x509::extension::basic_constraints(true, None).unwrap(),
+            crate::x509::extension::basic_constraints(crate::x509::DeclaredRole::Ca {
+                path_len: None,
+            }),
             key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         ],
     )

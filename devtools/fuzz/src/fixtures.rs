@@ -146,7 +146,7 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
         &keys.ca,
         1,
         &[
-            basic_constraints(true, None).unwrap(),
+            basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: None }),
             key_usage(signs).unwrap(),
             ca_key,
         ],
@@ -170,7 +170,7 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
             &keys.leaf,
             2,
             &[
-                basic_constraints(false, None).unwrap(),
+                basic_constraints(straumr_tls::x509::DeclaredRole::EndEntity),
                 key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
                 extended_key_usage(&[oid::ID_KP_SERVER_AUTH, oid::ID_KP_CLIENT_AUTH]).unwrap(),
                 names.clone(),
@@ -189,7 +189,7 @@ pub static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
     let leaf = server(sct_list(&framed(&framed(&vouched))));
 
     let limits = [
-        basic_constraints(true, Some(1)).unwrap(),
+        basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: Some(1) }),
         key_usage(signs).unwrap(),
         name_constraints(
             &[
@@ -306,7 +306,7 @@ pub fn requests() -> [CertificationRequest; 3] {
         ])
         .unwrap(),
         // The CA does not go by these.
-        basic_constraints(true, None).unwrap(),
+        basic_constraints(straumr_tls::x509::DeclaredRole::Ca { path_len: None }),
         key_usage(KeyUsageBits::KEY_CERT_SIGN).unwrap(),
     ];
     [

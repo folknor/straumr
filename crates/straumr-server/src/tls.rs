@@ -815,9 +815,15 @@ mod tests {
         let validity = straumr_test_tls::validity();
         let name = DistinguishedName::common_name("localhost");
         let signer = CertSigner::Ecdsa(&key);
-        let cert =
-            Certificate::self_signed_general(&signer, &name, &validity, 1, false, &["localhost"])
-                .unwrap();
+        let cert = Certificate::self_signed_general(
+            &signer,
+            &name,
+            &validity,
+            1,
+            straumr_tls::x509::DeclaredRole::EndEntity,
+            &["localhost"],
+        )
+        .unwrap();
         Identity::checked(vec![cert.to_der().to_vec()], AnyPrivateKey::Ecdsa(key)).unwrap()
     }
 

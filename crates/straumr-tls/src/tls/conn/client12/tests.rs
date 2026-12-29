@@ -789,7 +789,7 @@ fn p256_identity() -> (Vec<Vec<u8>>, straumr_crypto::ec::EcdsaPrivateKey) {
         &DistinguishedName::common_name(crate::tls::conn::LOOPBACK),
         &validity(),
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &[crate::tls::conn::LOOPBACK],
     )
     .unwrap();

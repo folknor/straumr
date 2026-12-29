@@ -23,7 +23,7 @@ fn issuer_and_leaf() -> (Certificate, Certificate, RsaPrivateKey) {
         &issuer_dn,
         &validity(),
         1,
-        true,
+        crate::x509::DeclaredRole::Ca { path_len: None },
         &[],
     )
     .expect("self-sign issuer");
@@ -31,7 +31,9 @@ fn issuer_and_leaf() -> (Certificate, Certificate, RsaPrivateKey) {
     let leaf_key = rsa_test_key_b();
     let leaf_dn = DistinguishedName::common_name("OCSP test leaf");
     let signer = CertSigner::Rsa(&issuer_key);
-    let leaf_extensions = vec![extension::basic_constraints(false, None).unwrap()];
+    let leaf_extensions = vec![extension::basic_constraints(
+        crate::x509::DeclaredRole::EndEntity,
+    )];
     let leaf = Certificate::issue_with_extensions(
         &signer,
         &issuer_dn,
@@ -473,8 +475,15 @@ fn the_certificate_says_what_its_issuer_is_called() {
     let (issuer, leaf, key) = issuer_and_leaf();
     let signer = CertSigner::Rsa(&key);
     let renamed = DistinguishedName::common_name("OCSP TEST ROOT");
-    let renamed =
-        Certificate::self_signed_general(&signer, &renamed, &validity(), 1, true, &[]).unwrap();
+    let renamed = Certificate::self_signed_general(
+        &signer,
+        &renamed,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
+    )
+    .unwrap();
     let from = Time::utc(2026, 1, 1, 0, 0, 0);
     for by in [&issuer, &renamed] {
         let response = OcspResponseBuilder::good(&leaf, by, from, None)

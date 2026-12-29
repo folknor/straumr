@@ -80,7 +80,14 @@ fn chain() -> Vec<Vec<u8>> {
     let name = DistinguishedName::common_name("localhost");
     let key = key();
     let signer = CertSigner::Rsa(&key);
-    let cert = Certificate::self_signed_general(&signer, &name, &valid, 1, false, &["localhost"]);
+    let cert = Certificate::self_signed_general(
+        &signer,
+        &name,
+        &valid,
+        1,
+        straumr_tls::x509::DeclaredRole::EndEntity,
+        &["localhost"],
+    );
     vec![cert.unwrap().to_der().to_vec()]
 }
 

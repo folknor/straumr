@@ -222,7 +222,9 @@ mod tests {
     }
 
     fn anchor_with(extra: &[Extension]) -> Vec<u8> {
-        let mut extensions = vec![extension::basic_constraints(true, None).unwrap()];
+        let mut extensions = vec![extension::basic_constraints(
+            crate::x509::DeclaredRole::Ca { path_len: None },
+        )];
         extensions.extend_from_slice(extra);
         Certificate::self_signed_with_extensions(
             &CertSigner::Rsa(&rsa_test_key_a()),
@@ -967,7 +969,9 @@ mod tests {
         let ca_b = rsa_test_key_b();
         let root_name = DistinguishedName::common_name("Policy Root");
 
-        let mut int_all = vec![extension::basic_constraints(true, None).unwrap()];
+        let mut int_all = vec![extension::basic_constraints(
+            crate::x509::DeclaredRole::Ca { path_len: None },
+        )];
         int_all.extend_from_slice(int_exts);
         let mut top_down: Vec<Vec<u8>> = Vec::new();
         let mut issuer_name = root_name;
@@ -990,7 +994,7 @@ mod tests {
         }
 
         let mut leaf_all = vec![
-            extension::basic_constraints(false, None).unwrap(),
+            extension::basic_constraints(crate::x509::DeclaredRole::EndEntity),
             extension::subject_alt_name(&[crate::x509::GeneralName::Dns("leaf.example".into())])
                 .unwrap(),
         ];

@@ -325,7 +325,7 @@ fn build_chain_with_nc(
     let leaf_name = DistinguishedName::common_name(leaf_cn);
 
     let root_exts = [
-        basic_constraints(true, None).unwrap(),
+        basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
         key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
     ];
     let root = Certificate::self_signed_with_extensions(
@@ -338,7 +338,7 @@ fn build_chain_with_nc(
     .unwrap();
 
     let int_exts: alloc::vec::Vec<Extension> = alloc::vec![
-        basic_constraints(true, Some(0)).unwrap(),
+        basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
         key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         nc_ext,
     ];
@@ -359,7 +359,7 @@ fn build_chain_with_nc(
     // `verify_hostname`) keys off extension PRESENCE, so emitting an empty
     // SAN would silently turn the CN-fallback tests into no-name tests.
     let mut leaf_exts = alloc::vec![
-        basic_constraints(false, None).unwrap(),
+        basic_constraints(crate::x509::DeclaredRole::EndEntity),
         key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),
         extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
     ];

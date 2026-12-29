@@ -209,7 +209,53 @@ pub struct VerifiedRequest<'a> {
     key: AnyPublicKey,
 }
 
+/// The exact proposed grant. The requester's other extensions are ignored.
+pub struct RequestReview<'a> {
+    subject: &'a Name,
+    key: &'a AnyPublicKey,
+    names: Vec<GeneralName>,
+    role: super::DeclaredRole,
+}
+
+/// An application approved this subject, key, ordered names and role together.
+pub struct AuthorizedRequest<'a>(RequestReview<'a>);
+
+impl<'a> RequestReview<'a> {
+    pub fn subject(&self) -> &'a Name {
+        self.subject
+    }
+    pub fn public_key(&self) -> &'a AnyPublicKey {
+        self.key
+    }
+    pub fn alt_names(&self) -> &[GeneralName] {
+        &self.names
+    }
+    pub fn role(&self) -> super::DeclaredRole {
+        self.role
+    }
+    /// The application must check every requested identity and the proposed authority.
+    pub fn authorize(self, approve: impl FnOnce(&Self) -> bool) -> Option<AuthorizedRequest<'a>> {
+        approve(&self).then_some(AuthorizedRequest(self))
+    }
+}
+
+impl<'a> AuthorizedRequest<'a> {
+    pub(super) fn grant(&self) -> &RequestReview<'a> {
+        &self.0
+    }
+}
+
 impl<'a> VerifiedRequest<'a> {
+    /// Decode all requested names before presenting a proposed grant for approval.
+    pub fn review(&self, role: super::DeclaredRole) -> Result<RequestReview<'_>, Error> {
+        Ok(RequestReview {
+            subject: self.request.subject(),
+            key: &self.key,
+            names: self.request.requested_alt_names()?,
+            role,
+        })
+    }
+
     /// The request whose signature was verified.
     pub fn request(&self) -> &'a CertificationRequest {
         self.request
@@ -248,7 +294,7 @@ impl CertificationRequest {
         let exts = if dns_names.is_empty() {
             Vec::new()
         } else {
-            let names = names_from_strings(dns_names, true)?;
+            let names = names_from_strings(dns_names, crate::x509::HostInput::Patterns)?;
             vec![extension::subject_alt_name(&names)?]
         };
         Self::create_with_extensions_and_rng(signer, subject, &exts, rng)
@@ -588,7 +634,7 @@ mod tests {
         let signer = CertSigner::Ecdsa(&key);
         let subject = DistinguishedName::common_name("ext-csr.example");
         let exts = [
-            basic_constraints(false, None).unwrap(),
+            basic_constraints(crate::x509::DeclaredRole::EndEntity),
             key_usage(KeyUsageBits::DIGITAL_SIGNATURE | KeyUsageBits::KEY_ENCIPHERMENT).unwrap(),
             extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
             subject_alt_name(&[
@@ -612,7 +658,10 @@ mod tests {
         assert_eq!(got[2].oid, oid::EXT_KEY_USAGE);
         assert_eq!(got[3].oid, oid::SUBJECT_ALT_NAME);
         // The expected bytes match the builder output.
-        assert_eq!(got[0], ext::basic_constraints(false, None).unwrap());
+        assert_eq!(
+            got[0],
+            ext::basic_constraints(crate::x509::DeclaredRole::EndEntity)
+        );
     }
 
     /// The bound is ours, a duplicate is a defect, wherever it stands.
@@ -733,10 +782,12 @@ mod tests {
         Certificate::issue_from_csr(
             signer,
             &issuer,
-            &csr.verify_self_signed()?,
+            csr.verify_self_signed()?
+                .review(crate::x509::DeclaredRole::EndEntity)?
+                .authorize(|_| true)
+                .unwrap(),
             &validity,
             7,
-            false,
         )
     }
 
@@ -861,7 +912,7 @@ mod tests {
             CertificationRequest::create(&signer, &blank, &hosts),
             Err(NameField::Subject.breaks(NameRule::Blank))
         );
-        let names = names_from_strings(&hosts, true).unwrap();
+        let names = names_from_strings(&hosts, crate::x509::HostInput::Patterns).unwrap();
         let exts = [extension::subject_alt_name(&names).unwrap()];
         let csr = CertificationRequest::from_der(
             sign(
@@ -1011,7 +1062,7 @@ mod tests {
             Err(ExtensionsField::Request.breaks(ExtensionsRule::Empty))
         );
         let mut repeated = [
-            request(&extension::basic_constraints(false, None).unwrap().to_der()),
+            request(&extension::basic_constraints(crate::x509::DeclaredRole::EndEntity).to_der()),
             request(
                 &extension::subject_alt_name(&[GeneralName::Dns("example".into())])
                     .unwrap()
@@ -1133,10 +1184,14 @@ mod tests {
             let cert = Certificate::issue_from_csr(
                 &ca_signer,
                 &ca_name,
-                &csr.verify_self_signed().unwrap(),
+                csr.verify_self_signed()
+                    .unwrap()
+                    .review(crate::x509::DeclaredRole::EndEntity)
+                    .unwrap()
+                    .authorize(|_| true)
+                    .unwrap(),
                 &validity,
                 7,
-                false,
             )
             .unwrap();
             cert.verify_signature_with(&ca_signer.public_key()).unwrap();
@@ -1193,10 +1248,15 @@ mod tests {
         let cert = Certificate::issue_from_csr(
             &signer,
             &issuer,
-            &request.verify_self_signed().unwrap(),
+            request
+                .verify_self_signed()
+                .unwrap()
+                .review(crate::x509::DeclaredRole::EndEntity)
+                .unwrap()
+                .authorize(|_| true)
+                .unwrap(),
             &validity,
             7,
-            false,
         )
         .unwrap();
         assert_eq!(cert.subject_der().unwrap(), subject);
@@ -1226,13 +1286,31 @@ mod tests {
         let ca_name = DistinguishedName::common_name("Issuing CA");
         let validity = crate::test_dates::validity();
 
+        let proof = csr.verify_self_signed().unwrap();
+        let approves = |grant: &RequestReview<'_>| {
+            grant.subject() == csr.subject()
+                && grant.public_key().to_spki_der() == proof.public_key().to_spki_der()
+                && grant.alt_names() == [dns("leaf.example")]
+                && grant.role() == crate::x509::DeclaredRole::EndEntity
+        };
+        assert!(
+            proof
+                .review(crate::x509::DeclaredRole::Ca { path_len: Some(0) })
+                .unwrap()
+                .authorize(approves)
+                .is_none()
+        );
         let cert = Certificate::issue_from_csr(
             &ca_signer,
             &ca_name,
-            &csr.verify_self_signed().unwrap(),
+            csr.verify_self_signed()
+                .unwrap()
+                .review(crate::x509::DeclaredRole::EndEntity)
+                .unwrap()
+                .authorize(approves)
+                .unwrap(),
             &validity,
             7,
-            false,
         )
         .unwrap();
 

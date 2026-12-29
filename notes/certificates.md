@@ -77,22 +77,6 @@ Certificate clones share one immutable owner including both caches. The offset p
 
 # Issuing
 
-## CERT-027 - The issuing functions take booleans and long lists of arguments
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-Current representation: `issue_general`, `prepare_general`, CSR issuance and RSA conveniences take `is_ca`. `basic_constraints` adds an independent path length. `names_from_strings` takes a wildcard bool.
-
-Proposed contract: A declared role of end entity or CA with optional path limit, excluding read-only `LegacyUnstated`. A host input mode distinguishes concrete hosts from certificate patterns. Group issuer, subject, key, validity, serial and extension plan in an issuance request.
-
-## CERT-028 - A signed request is not separated from the decision to grant it
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-Current representation: `VerifiedRequest` proves possession. `prepare_from_csr` independently reads all requested SANs again and copies them with the whole subject.
-
-Proposed contract: Keep the possession proof. Offer an explicit authorization step over the exact subject, key, ordered SANs and proposed role. Have issuance consume that reviewed selection. Keep ignoring unrelated requested extensions in this convenience path. Avoid implying that a self-signature grants a CA role.
-
 ## CERT-029 - Name constraints to issue are two lists that can be swapped
 
 *Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*

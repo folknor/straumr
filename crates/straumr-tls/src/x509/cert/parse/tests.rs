@@ -37,13 +37,19 @@ fn subject_public_key_matches_across_rsa_forms() {
         &name,
         &validity,
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &[],
     )
     .unwrap();
-    let rsa_cert =
-        Certificate::self_signed_general(&CertSigner::Rsa(&key_a), &name, &validity, 2, false, &[])
-            .unwrap();
+    let rsa_cert = Certificate::self_signed_general(
+        &CertSigner::Rsa(&key_a),
+        &name,
+        &validity,
+        2,
+        crate::x509::DeclaredRole::EndEntity,
+        &[],
+    )
+    .unwrap();
     let a_rsa = AnyPublicKey::Rsa(key_a.public_key().clone());
     let a_pss = AnyPublicKey::RsaPss(
         key_a.public_key().clone(),
@@ -81,7 +87,7 @@ fn subject_public_key_matches_distinguishes_keys() {
         &DistinguishedName::common_name("match.example"),
         &validity(),
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["match.example"],
     )
     .unwrap();
@@ -149,7 +155,14 @@ tvee2FY=\n\
 #[test]
 fn from_pem_rejects_trailing_data() {
     let name = DistinguishedName::common_name("pem trailing data");
-    let cert = Certificate::self_signed(&rsa_test_key_a(), &name, &validity(), 1, true).unwrap();
+    let cert = Certificate::self_signed(
+        &rsa_test_key_a(),
+        &name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
     assert_eq!(Certificate::from_pem(&cert.to_pem()).unwrap(), cert);
     let mut der = cert.to_der().to_vec();
     der.push(0x00);
@@ -164,7 +177,14 @@ fn self_signed_roundtrip_and_verify() {
     // A non-ASCII organization exercises UTF8String encoding.
     let name = DistinguishedName::common_name("straumr test CA").with_organization("Þórsmörk Lab");
 
-    let cert = Certificate::self_signed(&key, &name, &validity(), 1, true).unwrap();
+    let cert = Certificate::self_signed(
+        &key,
+        &name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+    )
+    .unwrap();
 
     let strict = Certificate::parse_der(cert.to_der()).unwrap();
     let lazy = Certificate::from_der(cert.to_der().to_vec()).unwrap();
@@ -206,7 +226,7 @@ fn ca_signs_leaf() {
         leaf_key.public_key(),
         &validity(),
         2,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap();
 
@@ -225,7 +245,7 @@ fn tampered_cert_fails_verification() {
         &DistinguishedName::common_name("x"),
         &validity(),
         1,
-        true,
+        crate::x509::DeclaredRole::Ca { path_len: None },
     )
     .unwrap();
 
@@ -276,7 +296,15 @@ fn ec_self_signed_general() {
     let signer = crate::x509::CertSigner::Ecdsa(&key);
     let name = DistinguishedName::common_name("ec self-signed");
 
-    let cert = Certificate::self_signed_general(&signer, &name, &validity(), 1, true, &[]).unwrap();
+    let cert = Certificate::self_signed_general(
+        &signer,
+        &name,
+        &validity(),
+        1,
+        crate::x509::DeclaredRole::Ca { path_len: None },
+        &[],
+    )
+    .unwrap();
 
     assert_eq!(cert.subject().unwrap(), name.to_name().unwrap());
     assert_eq!(cert.issuer().unwrap(), name.to_name().unwrap());
@@ -598,7 +626,7 @@ fn validity_and_well_formed() {
         &DistinguishedName::common_name("x"),
         &validity(),
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap();
     cert.check_well_formed().unwrap();
@@ -617,7 +645,7 @@ fn subject_alt_name_roundtrip() {
         &DistinguishedName::common_name("ignored-cn"),
         &validity(),
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["example.com", "*.example.com", "localhost"],
     )
     .unwrap();
@@ -642,7 +670,7 @@ fn self_signed_with_sans_accepts_non_rsa_and_rejects_key_agreement() {
         &DistinguishedName::common_name("cn"),
         &validity(),
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
         &["ec.example"],
     )
     .unwrap();
@@ -660,8 +688,8 @@ fn self_signed_with_sans_accepts_non_rsa_and_rejects_key_agreement() {
             &DistinguishedName::common_name("cn"),
             &validity(),
             1,
-            false,
-            &[],
+            crate::x509::DeclaredRole::EndEntity,
+            &[]
         ),
         Err(Error::UnsupportedAlgorithm)
     ));
@@ -736,7 +764,7 @@ fn issue_with_extensions_round_trip() {
     let name = DistinguishedName::common_name("ext-cert");
 
     let exts = [
-        basic_constraints(true, Some(0)).unwrap(),
+        basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
         key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
         extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
     ];
@@ -809,7 +837,7 @@ fn two_phase_external_signing_matches_one_shot() {
     let subject = DistinguishedName::common_name("two-phase-ca");
     let subject_key = signer.public_key();
     let exts = [
-        basic_constraints(true, None).unwrap(),
+        basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None }),
         key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN).unwrap(),
     ];
 
@@ -951,7 +979,7 @@ fn cert_rejects_intra_sequence_trailing_bytes() {
         &DistinguishedName::common_name("trail.example"),
         &validity(),
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap();
 
@@ -1115,7 +1143,7 @@ fn forge_cert_with_version_and_exts(version: u8, exts: &[Extension]) -> Certific
 // steered to opposite trust decisions; reject the malformed shape outright.
 #[test]
 fn v1_cert_with_extensions_is_rejected() {
-    let ext = extension::basic_constraints(true, None).unwrap();
+    let ext = extension::basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None });
     let cert = forge_cert_with_version_and_exts(0, &[ext]);
     // Every accessor that goes by an extension must reject.
     assert!(matches!(
@@ -1138,7 +1166,7 @@ fn v1_cert_with_extensions_is_rejected() {
 
 #[test]
 fn v2_cert_with_extensions_is_rejected() {
-    let ext = extension::basic_constraints(false, None).unwrap();
+    let ext = extension::basic_constraints(crate::x509::DeclaredRole::EndEntity);
     let cert = forge_cert_with_version_and_exts(1, &[ext]);
     assert!(matches!(
         cert.subject_alt_names(),
@@ -1163,7 +1191,7 @@ fn v3_cert_with_extensions_is_accepted() {
     // Same forge path, but with the version tag set to 2 (v3); this must
     // succeed so the prior two tests are not spuriously passing because
     // of an unrelated parse failure.
-    let ext = extension::basic_constraints(true, None).unwrap();
+    let ext = extension::basic_constraints(crate::x509::DeclaredRole::Ca { path_len: None });
     let cert = forge_cert_with_version_and_exts(2, &[ext]);
     cert.check_well_formed().unwrap();
     let bc = cert.ca_status().unwrap();
@@ -1217,8 +1245,8 @@ fn forge_cert_with_splices(
 // confirm every extension-walking accessor returns `Error::Malformed`.
 #[test]
 fn duplicate_extension_oid_is_rejected() {
-    let dup_a = extension::basic_constraints(true, Some(0)).unwrap();
-    let dup_b = extension::basic_constraints(false, None).unwrap();
+    let dup_a = extension::basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) });
+    let dup_b = extension::basic_constraints(crate::x509::DeclaredRole::EndEntity);
     // Version 2 (=v3) so the version check is satisfied and the duplicate
     // detection (not the version gate) is what fires.
     let cert = forge_cert_with_version_and_exts(2, &[dup_a, dup_b]);
@@ -1256,7 +1284,7 @@ fn duplicate_extension_oid_is_rejected() {
 fn distinct_extensions_are_accepted() {
     use crate::x509::extension::KeyUsageBits;
     let exts = [
-        extension::basic_constraints(true, Some(0)).unwrap(),
+        extension::basic_constraints(crate::x509::DeclaredRole::Ca { path_len: Some(0) }),
         extension::key_usage(KeyUsageBits::KEY_CERT_SIGN).unwrap(),
     ];
     let cert = forge_cert_with_version_and_exts(2, &exts);
@@ -1419,7 +1447,9 @@ fn basic_constraints_rejects_explicit_default_false() {
         &name,
         &validity(),
         1,
-        &[extension::basic_constraints(false, None).unwrap()],
+        &[extension::basic_constraints(
+            crate::x509::DeclaredRole::EndEntity,
+        )],
     )
     .unwrap();
     assert_eq!(cert.ca_status().unwrap(), CaStatus::EndEntity);
@@ -1586,7 +1616,7 @@ fn rsa512_certificate_needs_explicit_policy_opt_in() {
         &DistinguishedName::common_name("x"),
         &validity(),
         1,
-        false,
+        crate::x509::DeclaredRole::EndEntity,
     )
     .unwrap()
     .subject_public_key()
