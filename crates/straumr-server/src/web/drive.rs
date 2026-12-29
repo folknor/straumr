@@ -970,11 +970,11 @@ impl Upload {
             let mut most = BLOCK;
             match demand {
                 Err(reply) => return Ok(reply),
-                Ok(Some(Demand { spent, blocks })) => {
+                Ok(Some(Demand { spent, mode })) => {
                     if spent.capacity() > 0 {
                         self.spare = spent;
                     }
-                    if blocks {
+                    if mode == body::ReadMode::Blocking {
                         most = tuning::HANDED_OVER;
                     }
                 }

@@ -628,7 +628,12 @@ impl Routes {
                     let Some(seat) = parallel.seat() else {
                         return NoPlace::Full.into();
                     };
-                    let data = match req.body.receive(leave.holds()).await {
+                    let mode = if leave.holds() {
+                        super::body::ReadMode::Blocking
+                    } else {
+                        super::body::ReadMode::Async
+                    };
+                    let data = match req.body.receive(mode).await {
                         Ok(data) => data,
                         Err(error) => return error.into(),
                     };

@@ -23,6 +23,12 @@ pub(super) struct Piece {
     /// The parser has seen the end of the body behind it.
     pub last: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadMode {
+    Async,
+    Blocking,
+}
+
 /// The wish for the next packet.
 pub(super) struct Demand {
     /// The packet that was emptied, to be filled again. So packets alternate between a few
@@ -31,7 +37,7 @@ pub(super) struct Demand {
     pub spent: Vec<u8>,
     /// Whoever reads has a thread for itself, and sleeps on it until the packet is there. That
     /// is worth more in one go.
-    pub blocks: bool,
+    pub mode: ReadMode,
 }
 pub(super) type Receiver = Pin<Box<async_channel::Receiver<Packet>>>;
 
@@ -49,7 +55,7 @@ impl Feed for Incoming {
         &mut self,
         cx: &mut Context<'_>,
         out: &mut [u8],
-        blocks: bool,
+        mode: ReadMode,
     ) -> Poll<Result<usize, BodyError>> {
         if out.is_empty() {
             return Poll::Ready(Ok(0));
@@ -64,7 +70,7 @@ impl Feed for Incoming {
                 self.current.set_position(0);
                 spent.clear();
                 self.demand
-                    .try_send(Demand { spent, blocks })
+                    .try_send(Demand { spent, mode })
                     .map_err(|_| BodyError::Unavailable)?;
                 self.pending = true;
             }
@@ -88,13 +94,13 @@ fn take(from: &mut Cursor<Vec<u8>>, out: &mut [u8]) -> usize {
 
 /// Where the bytes of a request body come from.
 pub(super) trait Feed: Send {
-    /// As [`AsyncRead::poll_read`]. With `blocks` the caller waits for the
+    /// As [`AsyncRead::poll_read`]. In blocking mode the caller waits for the
     /// result on a thread of its own, so the peer may be waited for right here.
     fn poll_feed(
         &mut self,
         cx: &mut Context<'_>,
         buf: &mut [u8],
-        blocks: bool,
+        mode: ReadMode,
     ) -> Poll<Result<usize, BodyError>>;
     /// Nobody reads it for now, or somebody may again. For a source that shares
     /// what it has room for with those of other requests.
@@ -106,7 +112,7 @@ impl Feed for Cursor<Vec<u8>> {
         &mut self,
         _: &mut Context<'_>,
         buf: &mut [u8],
-        _: bool,
+        _: ReadMode,
     ) -> Poll<Result<usize, BodyError>> {
         Poll::Ready(Ok(take(self, buf)))
     }
@@ -138,6 +144,13 @@ pub trait BodyWatch: Send + 'static {
     fn finish(&mut self) {}
 }
 
+enum Source {
+    Feed(Box<dyn Feed>),
+    Empty,
+    Taken,
+    Refused,
+}
+
 /// Owned futures-io reader, suitable for forwarding directly to straumr-http.
 /// It never blocks the thread that polls it, whichever that is.
 ///
@@ -145,7 +158,7 @@ pub trait BodyWatch: Send + 'static {
 /// the body and has the status for it: see [`BodyError::of`]. The methods here
 /// that read all of it return that itself.
 pub struct Body {
-    source: Option<Box<dyn Feed>>,
+    source: Source,
     /// It goes wherever the body goes, and so do the limits it has met.
     budget: BodyBudget,
     /// All of the body, as declared or as it is there. The head beside it may
@@ -153,7 +166,7 @@ pub struct Body {
     length: Option<u64>,
     pub(super) state: Arc<UploadState>,
     /// Set for good by [`blocking`](Self::blocking).
-    blocks: bool,
+    mode: ReadMode,
     /// A read waits, and is woken when the state is closed, which its source
     /// may know nothing of.
     waits: bool,
@@ -191,11 +204,11 @@ impl Body {
     /// No content was framed. The driver has already marked the exchange read.
     pub(super) fn empty(state: Arc<UploadState>) -> Self {
         Self {
-            source: None,
+            source: Source::Empty,
             budget: BodyBudget::unlimited(),
             length: Some(0),
             state,
-            blocks: false,
+            mode: ReadMode::Async,
             waits: false,
             watchers: Vec::new(),
         }
@@ -204,11 +217,11 @@ impl Body {
     /// Nothing of it may have been read yet.
     pub(super) fn new(source: Box<dyn Feed>, state: Arc<UploadState>) -> Self {
         Self {
-            source: Some(source),
+            source: Source::Feed(source),
             budget: BodyBudget::unlimited(),
             length: state.left(),
             state,
-            blocks: false,
+            mode: ReadMode::Async,
             waits: false,
             watchers: Vec::new(),
         }
@@ -252,7 +265,7 @@ impl Body {
         // as well, and there was nothing to lose.
         if self.state.finished() {
             watcher.finish();
-        } else if self.source.is_some() && !self.state.is_unwanted() {
+        } else if matches!(self.source, Source::Feed(_)) && !self.state.is_unwanted() {
             self.watchers.push(Box::new(watcher));
         }
     }
@@ -301,7 +314,10 @@ impl Body {
     ) -> Poll<Result<usize, BodyError>> {
         // Whoever polled last need not be the one who does now.
         self.stop_waiting();
-        let Some(source) = &mut self.source else {
+        let Source::Feed(source) = &mut self.source else {
+            if matches!(self.source, Source::Taken) && !buf.is_empty() {
+                return Poll::Ready(Err(BodyError::Unavailable));
+            }
             if let Some(error) = self.state.failure() {
                 return Poll::Ready(Err(error.clone()));
             }
@@ -323,7 +339,7 @@ impl Body {
         } else {
             &mut buf[..cap]
         };
-        let polled = source.poll_feed(cx, out, self.blocks);
+        let polled = source.poll_feed(cx, out, self.mode);
         if polled.is_pending() {
             self.waits = true;
             ready!(self.state.poll_closed(Waiting::Reader, cx));
@@ -352,11 +368,11 @@ impl Body {
     #[cfg(any(feature = "json", feature = "form", feature = "multipart"))]
     pub(super) fn take(&mut self) -> Self {
         let spent = Self {
-            source: None,
+            source: Source::Taken,
             budget: BodyBudget::unlimited(),
             length: None,
             state: Arc::default(),
-            blocks: false,
+            mode: ReadMode::Async,
             waits: false,
             watchers: Vec::new(),
         };
@@ -365,12 +381,12 @@ impl Body {
     /// Whether the peer is waited for on the calling thread from here on, and
     /// whether it was before.
     #[cfg(feature = "multipart")]
-    pub(super) fn set_blocks(&mut self, blocks: bool) -> bool {
-        std::mem::replace(&mut self.blocks, blocks)
+    pub(super) fn set_mode(&mut self, mode: ReadMode) -> ReadMode {
+        std::mem::replace(&mut self.mode, mode)
     }
     /// See [`Feed::park`].
     pub(super) fn park(&mut self, on: bool) {
-        if let Some(source) = &mut self.source {
+        if let Source::Feed(source) = &mut self.source {
             source.park(on);
         }
     }
@@ -394,14 +410,16 @@ impl Body {
     pub(super) fn refuse(&mut self) {
         self.stop_waiting();
         self.state.close();
-        self.source = None;
+        if !matches!(self.source, Source::Taken) {
+            self.source = Source::Refused;
+        }
         self.watchers = Vec::new();
     }
     /// Read synchronously, in a synchronous handler or layer, or on a thread
     /// of your own. Never block the task driving a Tokio connection, which
     /// supplies this reader's input.
     pub fn blocking(mut self) -> BlockingBody {
-        self.blocks = true;
+        self.mode = ReadMode::Blocking;
         BlockingBody(self)
     }
     /// Collect only up to the route limit and the caller's independent cap. The
@@ -412,14 +430,21 @@ impl Body {
         self.rest().await
     }
     /// Receive all that is still to come, and keep the body, which has ended
-    /// then. With `blocks` it is waited for on the calling thread.
-    pub(super) async fn receive(&mut self, blocks: bool) -> Result<Vec<u8>, BodyError> {
+    /// then. In blocking mode it is waited for on the calling thread.
+    pub(super) async fn receive(&mut self, mode: ReadMode) -> Result<Vec<u8>, BodyError> {
         self.budget.restrict_collection(BodyLimit(u64::MAX));
-        let before = self.blocks;
-        self.blocks |= blocks;
-        let data = self.rest().await;
-        self.blocks = before;
-        data
+        struct Restore<'a>(&'a mut Body, ReadMode);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.mode = self.1;
+            }
+        }
+        let before = self.mode;
+        if mode == ReadMode::Blocking {
+            self.mode = mode;
+        }
+        let guard = Restore(self, before);
+        guard.0.rest().await
     }
     async fn rest(&mut self) -> Result<Vec<u8>, BodyError> {
         let mut data = Vec::new();
@@ -458,6 +483,35 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
+    fn cancelling_receive_restores_the_read_mode() {
+        struct WaitingFeed;
+        impl Feed for WaitingFeed {
+            fn poll_feed(
+                &mut self,
+                _: &mut Context<'_>,
+                _: &mut [u8],
+                mode: ReadMode,
+            ) -> Poll<Result<usize, BodyError>> {
+                assert_eq!(mode, ReadMode::Blocking);
+                Poll::Pending
+            }
+        }
+        let state = Arc::new(UploadState::wire(
+            BodyFraming::Chunked,
+            Deadline::NEVER,
+            &system(),
+        ));
+        let mut body = Body::new(Box::new(WaitingFeed), state);
+        assert!(
+            block_on(futures_lite::future::poll_once(
+                body.receive(ReadMode::Blocking)
+            ))
+            .is_none()
+        );
+        assert_eq!(body.mode, ReadMode::Async);
+    }
+
+    #[test]
     fn a_watcher_added_after_the_upload_closed_is_dropped_at_once() {
         struct Watch(Arc<()>);
         impl BodyWatch for Watch {
@@ -491,7 +545,7 @@ mod tests {
                 &mut self,
                 _: &mut Context<'_>,
                 out: &mut [u8],
-                _: bool,
+                _: ReadMode,
             ) -> Poll<Result<usize, BodyError>> {
                 out.fill(1);
                 Poll::Ready(Ok(out.len()))

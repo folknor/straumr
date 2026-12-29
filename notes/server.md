@@ -238,12 +238,6 @@ Put a closed HTTP protocol enum and ordered offer policy next to `tls::Offers`. 
 
 `Request::new` accepts an arbitrary owned head and bytes, while `RequestBuilder::body` derives framing. Public `head`, `body` and `params` can then vary independently. `tests/web/body_limits.rs` explicitly exercises differing lengths. Make construction from a framed request and replacement of content different operations. Preserve the original head for history, provide a coherent current view for extraction, and make a layer say whether it has decoded, replaced or consumed the body. Keep budgets tied to actual bytes. Never substitute the original Content-Length for `Body::length`.
 
-## SRV-040 - A body that was taken looks like an ordinary one
-
-*Design hunt, `web-features`; paths relative to `crates/straumr-server/src/web/`.*
-
-`Body::take` leaves a source-less body with an unrelated default upload, unlimited budget and unknown length. `refuse` also leaves no source but preserves the upload. Distinguish taken, refused and readable states. Capture initially empty versus unknown versus initially nonempty independently of the remaining byte count. Replace `blocks` in `Body`, `Demand`, `Feed::poll_feed` and `set_blocks` with a read mode. `Multipart::wait` already scopes restoration with a guard. `Body::receive` restores after an await on its normal return path. Its current collected-route caller owns the request, so this is a fragile contract rather than a demonstrated cancellation failure.
-
 # Replies and bodies
 
 ## SRV-044 - A reply has no single description of its body

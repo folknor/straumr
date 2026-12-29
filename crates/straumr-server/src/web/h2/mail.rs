@@ -567,7 +567,7 @@ impl Feed for Incoming {
         &mut self,
         cx: &mut Context<'_>,
         out: &mut [u8],
-        _: bool,
+        _: crate::web::body::ReadMode,
     ) -> Poll<Result<usize, BodyError>> {
         self.0.poll_data(cx, out)
     }

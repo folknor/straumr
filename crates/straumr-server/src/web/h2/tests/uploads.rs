@@ -1,5 +1,6 @@
 use super::*;
 use crate::exchange::UploadState;
+use crate::web::body::ReadMode;
 
 /// It comes out in order and in full however the parts and the reads fall, and
 /// every byte is told as taken once.
@@ -30,7 +31,7 @@ fn a_body_is_read_in_other_parts_than_it_comes() {
         sent.extend((0..251u8).cycle().skip(from % 251).take(part));
         assert!(mail.deliver(&sent[from..], false));
         if reads > 0
-            && let Poll::Ready(n) = body.poll_feed(&mut cx, &mut out[..reads], false)
+            && let Poll::Ready(n) = body.poll_feed(&mut cx, &mut out[..reads], ReadMode::Async)
         {
             got.extend_from_slice(&out[..n.unwrap()]);
         }
@@ -42,7 +43,7 @@ fn a_body_is_read_in_other_parts_than_it_comes() {
     }
     assert!(mail.deliver(&[], true));
     loop {
-        let Poll::Ready(n) = body.poll_feed(&mut cx, &mut out, false) else {
+        let Poll::Ready(n) = body.poll_feed(&mut cx, &mut out, ReadMode::Async) else {
             panic!("all of it is there");
         };
         let n = n.unwrap();
@@ -68,21 +69,33 @@ fn a_body_that_is_let_go_of_gives_back_the_rest() {
         let mail = Mail::new(1, Arc::default(), state, Arc::clone(&clock), Duration::MAX);
         let mut body = Incoming(Arc::clone(&mail));
         let mut out = [0; 10];
-        assert!(body.poll_feed(&mut cx, &mut out, false).is_pending());
+        assert!(
+            body.poll_feed(&mut cx, &mut out, ReadMode::Async)
+                .is_pending()
+        );
         assert!(mail.look().wanted);
         // Also if the buffer still has what was read, and nothing else.
         assert!(mail.deliver(&[0; 10], false));
-        assert!(body.poll_feed(&mut cx, &mut out, false).is_ready());
+        assert!(
+            body.poll_feed(&mut cx, &mut out, ReadMode::Async)
+                .is_ready()
+        );
         assert!(!mail.look().wanted);
-        assert!(body.poll_feed(&mut cx, &mut out, false).is_pending());
+        assert!(
+            body.poll_feed(&mut cx, &mut out, ReadMode::Async)
+                .is_pending()
+        );
         assert!(mail.look().wanted);
         assert!(mail.deliver(&[1; 50], false));
-        assert!(body.poll_feed(&mut cx, &mut out, false).is_ready());
+        assert!(
+            body.poll_feed(&mut cx, &mut out, ReadMode::Async)
+                .is_ready()
+        );
         // The ten that were read stay in front.
         assert!(mail.deliver(&[2; 50], false));
         if over {
             mail.over();
-            let read = body.poll_feed(&mut cx, &mut out, false);
+            let read = body.poll_feed(&mut cx, &mut out, ReadMode::Async);
             assert!(matches!(read, Poll::Ready(Err(BodyError::Unavailable))));
         }
         drop(body);
@@ -114,7 +127,7 @@ fn a_failed_upload_cannot_park_a_new_reader() {
     let _told = mail.state.fail(error);
     mail.stir();
     assert!(matches!(
-        body.poll_feed(&mut cx, &mut [0], false),
+        body.poll_feed(&mut cx, &mut [0], ReadMode::Async),
         Poll::Ready(Err(BodyError::OverLimit(over))) if over.limit() == crate::LimitKind::Body
     ));
     assert!(!mail.look().wanted);
@@ -134,14 +147,17 @@ fn an_upload_must_make_progress_before_its_deadline() {
         let mail = Mail::new(1, Arc::default(), state, Arc::clone(&clock), pace);
         let mut body = Incoming(Arc::clone(&mail));
         let mut cx = Context::from_waker(Waker::noop());
-        assert!(body.poll_feed(&mut cx, &mut [0], false).is_pending());
+        assert!(
+            body.poll_feed(&mut cx, &mut [0], ReadMode::Async)
+                .is_pending()
+        );
         if answered {
             assert!(mail.state.answer().is_none());
         }
         hand::pass(Duration::from_secs(delay));
         mail.tick(hand::now());
         mail.deliver(&[1; BLOCK], true);
-        let read = body.poll_feed(&mut cx, &mut [0], false);
+        let read = body.poll_feed(&mut cx, &mut [0], ReadMode::Async);
         if answered || delay < 2 {
             assert!(matches!(read, Poll::Ready(Ok(1))));
         } else {
@@ -178,7 +194,7 @@ fn short_reads_return_shared_credit_without_another_poll() {
         assert!(mail.deliver(&buf, false));
         let mut body = Incoming(mail);
         assert!(
-            matches!(body.poll_feed(&mut cx, &mut buf, false), Poll::Ready(Ok(n)) if n == buf.len())
+            matches!(body.poll_feed(&mut cx, &mut buf, ReadMode::Async), Poll::Ready(Ok(n)) if n == buf.len())
         );
         bodies.push(body);
     }
@@ -299,7 +315,7 @@ fn h2_what_is_left_of_a_whole_upload_stays_if_there_is_room() {
         assert!(mail.deliver(&data, true));
         if before > 0 {
             assert!(
-                body.poll_feed(&mut cx, &mut out[..before], false)
+                body.poll_feed(&mut cx, &mut out[..before], ReadMode::Async)
                     .is_ready()
             );
         }
@@ -309,7 +325,7 @@ fn h2_what_is_left_of_a_whole_upload_stays_if_there_is_room() {
         // Nobody has asked for the rest yet.
         assert!(state.failure().is_none() && !state.closed());
         for rest in [&data[before..], &[]] {
-            let read = body.poll_feed(&mut cx, &mut out, false);
+            let read = body.poll_feed(&mut cx, &mut out, ReadMode::Async);
             if gone {
                 assert!(matches!(read, Poll::Ready(Err(BodyError::Io(_)))));
             } else {
@@ -319,7 +335,7 @@ fn h2_what_is_left_of_a_whole_upload_stays_if_there_is_room() {
         assert_eq!(state.failure().is_some(), gone);
         // Unlike this, which ends the body with the work.
         mail.over();
-        let read = body.poll_feed(&mut cx, &mut out, false);
+        let read = body.poll_feed(&mut cx, &mut out, ReadMode::Async);
         assert!(matches!(read, Poll::Ready(Err(BodyError::Unavailable))));
     }
 }

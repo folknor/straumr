@@ -1672,7 +1672,7 @@ impl Feed for Borrowed {
         &mut self,
         cx: &mut Context<'_>,
         buf: &mut [u8],
-        blocks: bool,
+        mode: super::body::ReadMode,
     ) -> Poll<Result<usize, BodyError>> {
         loop {
             if let Some(waiting) = &mut self.waiting {
@@ -1683,7 +1683,7 @@ impl Feed for Borrowed {
                 if let Some(result) = upload.read(buf) {
                     return Poll::Ready(result);
                 }
-                if blocks {
+                if mode == super::body::ReadMode::Blocking {
                     upload.wait(None);
                     continue;
                 }

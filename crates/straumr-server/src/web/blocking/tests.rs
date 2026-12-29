@@ -1,6 +1,7 @@
 use super::*;
 #[cfg(feature = "tls")]
 use crate::clock::system;
+use crate::web::body::ReadMode;
 use straumr_test_support::HandClock;
 
 #[cfg(feature = "tls")]
@@ -285,17 +286,17 @@ fn an_upload_that_has_arrived_takes_no_thread() {
     for part in [b"abc", b"def"] {
         peer.write_all(part).unwrap();
         arrives(&body);
-        let read = body.poll_feed(&mut cx, &mut out, false);
+        let read = body.poll_feed(&mut cx, &mut out, ReadMode::Async);
         assert!(matches!(read, Poll::Ready(Ok(3))));
         assert_eq!(&out[..3], part);
     }
     assert!(matches!(
-        body.poll_feed(&mut cx, &mut out, false),
+        body.poll_feed(&mut cx, &mut out, ReadMode::Async),
         Poll::Ready(Ok(0))
     ));
     let (mut body, _peer) = uploading(6, &Config::default());
     body.threads.set_barren(true);
-    let read = body.poll_feed(&mut cx, &mut out, false);
+    let read = body.poll_feed(&mut cx, &mut out, ReadMode::Async);
     assert!(matches!(read, Poll::Ready(Err(BodyError::NoThread(_)))));
 }
 
@@ -321,7 +322,7 @@ fn an_upload_that_makes_room_for_others_comes_before_a_look() {
         let ended = loop {
             arrives(&body);
             let turn = body.lent.turn();
-            match body.poll_feed(&mut cx, &mut out, false) {
+            match body.poll_feed(&mut cx, &mut out, ReadMode::Async) {
                 Poll::Pending => {
                     assert!(signal.take());
                     let look = body.lent.look(&cx, turn);

@@ -355,13 +355,13 @@ impl Multipart {
     }
     /// Do it on this thread, which waits for the client itself if the body lets it.
     fn wait<T>(&mut self, work: impl AsyncFnOnce(&mut Self) -> T) -> T {
-        struct Blocks<'a>(&'a mut Multipart, bool);
+        struct Blocks<'a>(&'a mut Multipart, super::body::ReadMode);
         impl Drop for Blocks<'_> {
             fn drop(&mut self) {
-                self.0.body.set_blocks(self.1);
+                self.0.body.set_mode(self.1);
             }
         }
-        let before = self.body.set_blocks(true);
+        let before = self.body.set_mode(super::body::ReadMode::Blocking);
         let form = Blocks(self, before);
         block_on(work(form.0))
     }
