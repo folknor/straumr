@@ -558,7 +558,7 @@ fn a_dial_that_fails_closes_only_a_stream_that_works() {
     use Event::{Close, StreamGone};
     type Expected = fn(&DialError) -> bool;
     let refused: Expected = |e| matches!(e, DialError::Refused(_));
-    let broken: Expected = |e| matches!(e, DialError::Io(_));
+    let broken: Expected = |e| matches!(e, DialError::Io(_, _));
     let late: Expected = |e| {
         matches!(
             e,

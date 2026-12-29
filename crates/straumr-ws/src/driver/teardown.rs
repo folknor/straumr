@@ -45,7 +45,7 @@ impl Driver {
         if departed {
             Ok(())
         } else {
-            Err(over(error).into())
+            Err(Error::transport(IoOperation::Shutdown, over(error)))
         }
     }
 
@@ -154,7 +154,7 @@ impl Driver {
         // After a failed write nothing is on its way that a reset could still cost.
         if self.wait_for_peer(now) {
             if let Some(ReadFeedback::Timeout(e)) = turn.read.take() {
-                return Ok(Err(e.into()));
+                return Ok(Err(turn.interrupted(IoOperation::Read, e)));
             }
             return Err(Request::Read(ReadPlan::Discard));
         }
@@ -175,7 +175,7 @@ impl Driver {
                 } else if e.kind() == Interrupted || turn.cut {
                     Err(Request::Shutdown)
                 } else {
-                    Ok(Err(e.into()))
+                    Ok(Err(turn.interrupted(IoOperation::Shutdown, e)))
                 }
             }
             said => Ok(self.said_goodbye(said)),

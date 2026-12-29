@@ -431,7 +431,7 @@ impl<S: Read + Write> WebSocket<S> {
     ) -> Result<(), Error> {
         let read = match read {
             ReadFeedback::Failed(error) if straumr_time::is_recalled(&error) => {
-                return Err(error.into());
+                return Err(turn.interrupted(crate::IoOperation::Read, error));
             }
             other => other,
         };

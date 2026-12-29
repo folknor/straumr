@@ -53,14 +53,4 @@ place is said in the hygiene accounts.
 
 # Drivers
 
-## WSK-048 - What an error lets the caller do is not said
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-Error::is_timeout is a test of two I/O kinds. It covers a resumable blocking operation, an opening with no socket left, and a recalled read that says nothing about silence. A terminal stream timeout is instead wrapped by straumr_time::over, and protocol deadlines are typed WsError values. A timed-out send has already accepted the message. Retrying the send can duplicate it. Expose a typed interruption with a continuation such as retry read, flush accepted output, resume teardown, or opening expired. Preserve the original error and distinguish is_recalled and ended_by. Keep protocol deadlines terminal.
-
-## WSK-051 - An I/O error does not say which operation it was
-
-Error::Io and DialError::Io still omit the transport operation (read, write, flush or shutdown). Preserve the original io::Error for TLS inspection, traversal and redaction.
-
 # Dialing

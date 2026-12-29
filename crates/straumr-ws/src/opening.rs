@@ -13,6 +13,7 @@ use straumr_time::{
     read_until_loss,
 };
 
+use crate::IoOperation;
 use crate::{
     AcceptPolicy, Accepted, Acceptor, ClientOpening, ClientOptions, Connection, Error,
     RequestRefusal,
@@ -89,12 +90,12 @@ pub(crate) trait RefusingIo: OpeningIo {
 pub(crate) enum Unopened {
     /// With the response that is still to be [sent](refuse).
     Refused(RequestRefusal, Vec<u8>),
-    Failed(io::Error),
+    Failed(Error),
 }
 
 impl From<io::Error> for Unopened {
     fn from(error: io::Error) -> Self {
-        Self::Failed(error)
+        Self::Failed(Error::opening(IoOperation::Read, error))
     }
 }
 
@@ -233,7 +234,9 @@ pub(crate) async fn accept(
     };
     match answer {
         Ok(accepted) => {
-            send(io, &accepted.response).await?;
+            send(io, &accepted.response)
+                .await
+                .map_err(|(op, e)| Unopened::Failed(Error::opening(op, e)))?;
             Ok(accepted)
         }
         Err((RequestRefusal::AllocationFailed, _)) => {
@@ -261,7 +264,9 @@ pub(crate) async fn refuse(
 ) {
     let end = io.cap(Duration::MAX);
     let sent = within(end, send(io, response)).await;
-    let sent = sent.filter(|_| !io.expired());
+    let sent = sent
+        .filter(|_| !io.expired())
+        .map(|result| result.map_err(|(_, e)| e));
     let sent = sent.unwrap_or_else(|| Err(io::ErrorKind::TimedOut.into()));
     if told(&sent, connection) {
         let end = io.cap(drain.timeout);
@@ -363,7 +368,7 @@ pub(crate) async fn drive_client(
             (opened.connection, opened.protocol)
         }))
     };
-    let lost = match sent {
+    let (operation, lost) = match sent {
         Ok(()) => {
             let listen = if io.bounded() {
                 Listen::UntilLoss
@@ -372,21 +377,27 @@ pub(crate) async fn drive_client(
             };
             match receive(io, listen, &mut parse).await {
                 Ok((reply, None)) => return reply,
-                Ok((reply, Some(lost))) => return Err(refusal(reply).unwrap_or(lost.into())),
+                Ok((reply, Some(lost))) => {
+                    return Err(refusal(reply).unwrap_or(AnswerError::Io(IoOperation::Write, lost)));
+                }
                 Err(Cut::Failed(error)) => return Err(error.into()),
-                Err(Cut::Lost(lost)) => lost,
+                Err(Cut::Lost(lost)) => (IoOperation::Write, lost),
             }
         }
         // To a blocking stream that is the end of the time, and no failure.
-        Err(e) if io.cutoff().is_none() && is_timeout(&e) => return Err(e.into()),
-        Err(e) if !io.bounded() => return Err(e.into()),
+        Err((op, e)) if io.cutoff().is_none() && is_timeout(&e) => {
+            return Err(AnswerError::Io(op, e));
+        }
+        Err((op, e)) if !io.bounded() => return Err(AnswerError::Io(op, e)),
         Err(e) => e,
     };
     let end = io.cap(LAST_ANSWER_TIME);
     let heard = within(end, receive(io, Listen::PastLoss, &mut parse)).await;
     let explained = match heard.filter(|_| !io.expired()) {
         Some(Ok((reply, _))) => refusal(reply),
-        Some(Err(Cut::Failed(read))) if peer_explained(&read) => Some(AnswerError::Io(read)),
+        Some(Err(Cut::Failed(read))) if peer_explained(&read) => {
+            Some(AnswerError::Io(IoOperation::Read, read))
+        }
         Some(Err(Cut::Failed(read))) => {
             straumr_time::discard_foreign(read);
             None
@@ -400,8 +411,9 @@ pub(crate) async fn drive_client(
     if whole.is_some_and(|end| end.expired()) {
         return Err(AnswerError::Expired);
     }
-    io.in_time()?;
-    Err(lost.into())
+    io.in_time()
+        .map_err(|e| AnswerError::Io(IoOperation::Opening, e))?;
+    Err(AnswerError::Io(operation, lost))
 }
 
 /// What an answer says of a failed write. Even a verified 101 cannot make the stream writable
@@ -412,7 +424,10 @@ fn refusal<T>(reply: Result<T, AnswerError>) -> Option<AnswerError> {
         .filter(|error| matches!(error, AnswerError::Refused(_)))
 }
 
-pub(crate) async fn send(io: &mut impl OpeningIo, mut bytes: &[u8]) -> io::Result<()> {
+pub(crate) async fn send(
+    io: &mut impl OpeningIo,
+    mut bytes: &[u8],
+) -> Result<(), (IoOperation, io::Error)> {
     use io::ErrorKind;
 
     poll_fn(|cx| {
@@ -438,6 +453,16 @@ pub(crate) async fn send(io: &mut impl OpeningIo, mut bytes: &[u8]) -> io::Resul
         }
     })
     .await
+    .map_err(|e| {
+        (
+            if bytes.is_empty() {
+                IoOperation::Flush
+            } else {
+                IoOperation::Write
+            },
+            e,
+        )
+    })
 }
 
 #[test]

@@ -152,13 +152,11 @@ where
     let mut io = TokioIo(&mut stream, deadline.clone(), crate::tuning::TURN);
     let opened = {
         let opening = pin!(opening::accept(&mut io, policy, connection));
-        deadline
-            .race(opening, Unopened::Failed(io::ErrorKind::TimedOut.into()))
-            .await
+        deadline.race(opening, Unopened::Failed(too_late())).await
     };
     let accepted = match opened {
         Ok(accepted) => accepted,
-        Err(Unopened::Failed(error)) => return Err(error.into()),
+        Err(Unopened::Failed(error)) => return Err(error),
         Err(Unopened::Refused(refused, response)) => {
             opening::refuse(
                 &mut io,
@@ -274,7 +272,7 @@ where
 }
 
 fn too_late() -> Error {
-    io::Error::from(io::ErrorKind::TimedOut).into()
+    Error::opening(crate::IoOperation::Opening, io::ErrorKind::TimedOut.into())
 }
 
 #[cfg(test)]

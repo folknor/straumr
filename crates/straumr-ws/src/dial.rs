@@ -483,10 +483,10 @@ fn checked_count(
 fn upgrade_error(peer: Option<TlsPeer>, error: crate::client::AnswerError) -> DialError {
     use crate::client::AnswerError;
     match error {
-        AnswerError::Io(e) => {
+        AnswerError::Io(operation, e) => {
             let error = HttpError::from_stream(peer, e);
             match error.kind() {
-                ErrorKind::Truncated | ErrorKind::Transport => DialError::Io(error),
+                ErrorKind::Truncated | ErrorKind::Transport => DialError::Io(operation, error),
                 _ => error.into(),
             }
         }
@@ -564,7 +564,7 @@ pub enum DialError {
     /// [`crate::ClientHandshake::max_response_head`] or has too many fields.
     Response(ResponseRejected),
     /// The stream broke during the upgrade, or ended.
-    Io(HttpError),
+    Io(crate::IoOperation, HttpError),
     /// The deadline passed during the HTTP upgrade.
     UpgradeTimeout,
     /// The connector timed out before handing over the stream.
@@ -596,7 +596,7 @@ impl DialError {
             | Self::Tls(e)
             | Self::TlsSetup(e)
             | Self::Connector(e)
-            | Self::Io(e) => Some(e),
+            | Self::Io(_, e) => Some(e),
             Self::ConnectorTimeout(error) => Some(error),
             _ => None,
         }
@@ -616,7 +616,7 @@ impl fmt::Debug for DialError {
             Self::Connector(e) => ("Connector", e),
             Self::Refused(e) => ("Refused", e),
             Self::Response(e) => ("Response", e),
-            Self::Io(e) => ("Io", e),
+            Self::Io(_, e) => ("Io", e),
             Self::UpgradeTimeout => return f.write_str("UpgradeTimeout"),
             Self::ConnectorTimeout(error) => ("ConnectorTimeout", error),
         };
@@ -637,7 +637,7 @@ impl fmt::Display for DialError {
             Self::Connector(_) => f.write_str("the connector failed"),
             Self::Refused(r) => core::fmt::Display::fmt(r, f),
             Self::Response(e) => f.write_str(crate::error::unverified(e)),
-            Self::Io(_) => f.write_str("the stream broke during the upgrade"),
+            Self::Io(operation, _) => write!(f, "the stream broke during upgrade {operation:?}"),
             Self::UpgradeTimeout => f.write_str("timed out waiting for the upgrade"),
             Self::ConnectorTimeout(error) => f.write_str(match error.connect_stage() {
                 Some(ConnectStage::Resolve) => "timed out looking up the host",
@@ -660,7 +660,7 @@ where
             Self::Config(e) => Some(e),
             Self::Response(e) => Some(e),
             Self::Connect(e)
-            | Self::Io(e)
+            | Self::Io(_, e)
             | Self::Tls(e)
             | Self::TlsSetup(e)
             | Self::Certificate(e)

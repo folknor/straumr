@@ -85,7 +85,7 @@ fn dialled<T>(result: Result<T, straumr_ws::DialFailure>) -> Result<T, Out> {
         DialError::Refused(refusal) => Out::Refused(refusal.status().as_u16()),
         DialError::Response(_) => Out::Response,
         DialError::UpgradeTimeout | DialError::ConnectorTimeout(_) => Out::Timeout,
-        DialError::Io(error) => broken(error),
+        DialError::Io(_, error) => broken(error),
         error => panic!("{error:?}"),
     })
 }

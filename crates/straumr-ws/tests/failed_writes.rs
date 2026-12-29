@@ -247,7 +247,7 @@ fn connect(fault: Fault<'_>, input: Result<&'static [u8], Fault<'_>>) -> Vec<(Er
 
 fn io_error(error: Error) -> Arc<io::Error> {
     match error {
-        Error::Io(error) => error,
+        Error::Io(error) => error.source,
         other => panic!("{other:?}"),
     }
 }

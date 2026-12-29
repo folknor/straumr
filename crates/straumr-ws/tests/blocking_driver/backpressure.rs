@@ -134,7 +134,13 @@ fn stuck(read_timeout: Duration) -> (WebSocket<BothWays>, Rc<Wire>) {
         read_timeout,
     };
     let mut ws = WebSocket::from_upgraded(stream, &[], Connection::server());
-    assert!(ws.send_text("stuck!").unwrap_err().is_timeout());
+    let error = ws.send_text("stuck!").unwrap_err();
+    assert!(error.is_timeout());
+    assert_eq!(
+        error.interruption(),
+        Some(straumr_ws::Interruption::FlushAccepted)
+    );
+    assert!(matches!(error,Error::Io(e) if e.operation==straumr_ws::IoOperation::Write));
     assert_eq!(wire.late_writes.take(), 1);
     (ws, wire)
 }
@@ -296,6 +302,10 @@ fn test_blocking_recall_is_returned_and_is_no_silence() {
     };
     let recalled = |error: Error| {
         assert!(error.is_timeout());
+        assert_eq!(
+            error.interruption(),
+            Some(straumr_ws::Interruption::RetryRead)
+        );
         assert!(matches!(error, Error::Io(e) if straumr_time::is_recalled(&e)));
     };
     let here = client_frame(1, true, b"here");

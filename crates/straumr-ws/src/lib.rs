@@ -149,8 +149,8 @@ pub use conn::{Connection, Event, Sender, State};
 #[cfg(feature = "dial")]
 pub use dial::{DialError, DialFailure, Dialer, Stage};
 pub use error::{
-    CallRefusal, ConfigError, DriverAborted, Error, HeadReadError, RequestRefusal,
-    ResponseRejected, UrlError, WsError,
+    CallRefusal, ConfigError, DriverAborted, Error, HeadReadError, Interruption, IoFailure,
+    IoOperation, RequestRefusal, ResponseRejected, UrlError, WsError,
 };
 pub use head::{HeadReader, Refusal};
 pub use keepalive::{Keepalive, Millis, Tick};

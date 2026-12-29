@@ -547,7 +547,7 @@ fn an_answer_that_does_not_come() {
             );
         } else {
             assert!(
-                matches!(&dialled, ws::DialError::Io(e)
+                matches!(&dialled, ws::DialError::Io(_,e)
                     if e.kind() == ErrorKind::Truncated && e.connect_stage().is_none()),
                 "{way} {dialled:?}"
             );

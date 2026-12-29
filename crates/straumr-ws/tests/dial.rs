@@ -388,7 +388,9 @@ fn test_bad_switch_and_broken_streams() {
         &request(),
         &Dialer::new(),
         |e| {
-            let DialError::Io(e) = e else { panic!("{e:?}") };
+            let DialError::Io(_, e) = e else {
+                panic!("{e:?}")
+            };
             assert_eq!(e.kind(), straumr_http::ErrorKind::Truncated);
         },
     );
@@ -515,7 +517,7 @@ fn test_an_upgrade_cut_off_over_tls_keeps_its_owner() {
         &request(),
         &Dialer::new().with_connector(Arc::new(straumr_ws::Direct(policy))),
         |e| {
-            assert!(matches!(e, DialError::Io(_)), "{e:?}");
+            assert!(matches!(e, DialError::Io(_, _)), "{e:?}");
             assert_eq!(e.tls(), Some((TlsPeer::Origin, &TlsError::Truncated)));
         },
     );
@@ -630,7 +632,7 @@ fn test_every_dial_sends_a_fresh_nonce() {
         ClientHandshake::with_nonce([7; 16]).key()
     );
     fails(&format!("ws://{addr}/"), &request, &Dialer::new(), |e| {
-        assert!(matches!(e, DialError::Io(_)), "{e:?}");
+        assert!(matches!(e, DialError::Io(_, _)), "{e:?}");
     });
     drop(addr);
     let (a, b) = (sent.recv().unwrap(), sent.recv().unwrap());

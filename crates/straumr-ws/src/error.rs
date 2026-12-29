@@ -780,7 +780,7 @@ pub enum Error {
     /// The stream failed. Every report of one failure holds the same error,
     /// so its cause is there each time. For one of `straumr_tls::TlsStream` ask
     /// `tls::Error::of`, or with the `dial` feature `Error::tls`.
-    Io(Arc<io::Error>),
+    Io(IoFailure),
     /// The connection failed, with its Close frame sent if one could be; or
     /// a call was refused.
     Protocol(WsError),
@@ -953,7 +953,14 @@ const TOO_LARGE: &str = "the server's answer is larger than this client reads";
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(_) => f.write_str("the stream of the WebSocket failed"),
+            Self::Io(e) => f.write_str(match e.operation {
+                IoOperation::Read => "reading the WebSocket stream failed",
+                IoOperation::Write => "writing the WebSocket stream failed",
+                IoOperation::Flush => "flushing the WebSocket stream failed",
+                IoOperation::Shutdown => "ending WebSocket output failed",
+                IoOperation::Opening => "opening the WebSocket stream failed",
+                IoOperation::Other => "the stream of the WebSocket failed",
+            }),
             Self::Protocol(e) if e.close_code().is_none() => {
                 f.write_str("the WebSocket refused the call")
             }
@@ -983,10 +990,106 @@ where
     }
 }
 
+/// The stream operation that reported a failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoOperation {
+    /// Reading frames or an opening head.
+    Read,
+    /// Writing bytes.
+    Write,
+    /// Flushing accepted bytes.
+    Flush,
+    /// Ending the output side.
+    Shutdown,
+    /// Opening deadline or setup outside a stream call.
+    Opening,
+    /// No stream call is known, for example a driver panic.
+    Other,
+}
+
+/// How to continue after an interrupted operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interruption {
+    /// Retry the read. A recalled read supplies no evidence of silence.
+    RetryRead,
+    /// Output was accepted. Flush it without submitting the message again.
+    FlushAccepted,
+    /// Continue the same finish or shutdown call.
+    ResumeTeardown,
+    /// The opening ended without a socket. A new connection is required.
+    OpeningExpired,
+}
+
+/// A shared transport failure. Dereferencing borrows the original I/O error.
+#[derive(Clone)]
+pub struct IoFailure {
+    /// Which operation failed.
+    pub operation: IoOperation,
+    /// The original error including any TLS or transport payload.
+    pub source: Arc<io::Error>,
+    resume: Option<Interruption>,
+}
+impl std::ops::Deref for IoFailure {
+    type Target = io::Error;
+    fn deref(&self) -> &io::Error {
+        &self.source
+    }
+}
+impl fmt::Debug for IoFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IoFailure")
+            .field("operation", &self.operation)
+            .field("cause", &Shown::new(&**self, known))
+            .finish()
+    }
+}
+impl IoFailure {
+    pub(crate) fn new(operation: IoOperation, e: io::Error) -> Self {
+        // budget: fixed: share one cause across all observers
+        Self {
+            operation,
+            source: Arc::new(e),
+            resume: None,
+        }
+    }
+}
+impl Error {
+    pub(crate) fn opening(operation: IoOperation, e: io::Error) -> Self {
+        let resume = is_timeout(&e).then_some(Interruption::OpeningExpired);
+        let mut failure = IoFailure::new(operation, e);
+        failure.resume = resume;
+        Self::Io(failure)
+    }
+    pub(crate) fn transport(operation: IoOperation, e: io::Error) -> Self {
+        Self::Io(IoFailure::new(operation, e))
+    }
+    pub(crate) fn interrupted(operation: IoOperation, e: io::Error, resume: Interruption) -> Self {
+        let mut failure = IoFailure::new(operation, e);
+        failure.resume = Some(resume);
+        Self::Io(failure)
+    }
+    /// How to resume an interrupted blocking call. Protocol deadlines are terminal.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_ws::{Error,Interruption};
+    /// fn resume_output(error:&Error)->bool{
+    ///  error.interruption()==Some(Interruption::FlushAccepted)
+    /// }
+    /// ```
+    #[must_use]
+    pub fn interruption(&self) -> Option<Interruption> {
+        match self {
+            Self::Io(e) => e.resume,
+            _ => None,
+        }
+    }
+}
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
         // budget: fixed: one error
-        Self::Io(Arc::new(e))
+        Self::transport(IoOperation::Other, e)
     }
 }
 

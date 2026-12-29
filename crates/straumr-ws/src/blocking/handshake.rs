@@ -281,10 +281,12 @@ fn accept_by<S: Punctual>(
     let accepted = match complete(opening::accept(&mut opening, policy, connection)) {
         Ok(accepted) => {
             // The time can run out behind the last write.
-            opening.in_time()?;
+            opening
+                .in_time()
+                .map_err(|e| Error::opening(crate::IoOperation::Opening, e))?;
             accepted
         }
-        Err(Unopened::Failed(error)) => return Err(error.into()),
+        Err(Unopened::Failed(error)) => return Err(error),
         Err(Unopened::Refused(refused, response)) => {
             complete(opening::refuse(
                 &mut opening,
@@ -311,7 +313,9 @@ where
     let mut opening = By::new(stream, end, mode);
     let value = handshake(&mut opening)?;
     // The time can run out behind the last read or write.
-    opening.in_time()?;
+    opening
+        .in_time()
+        .map_err(|e| Error::opening(crate::IoOperation::Opening, e))?;
     Ok(value)
 }
 

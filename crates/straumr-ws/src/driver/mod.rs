@@ -3,12 +3,12 @@
 //! Only the connection and its outcomes survive cancellation. The pump owns
 //! the attempts of one call, including which directions would block.
 
-use std::{io, sync::Arc, task::Poll, time::Duration};
+use std::{io, task::Poll, time::Duration};
 
 use straumr_time::{LAST_ANSWER_TIME, is_news_of_loss, over};
 
 use crate::{
-    OwnedCloseFrame,
+    Interruption, IoFailure, IoOperation, OwnedCloseFrame,
     close::CloseCode,
     conn::{Connection, Drain, GiveUp, Polled, State},
     error::{Error, WsError, explanation, is_timeout},
@@ -167,6 +167,7 @@ pub(crate) struct Attempts {
     wait: Wait,
     call: Call,
     pub(crate) latest: LatestWrite,
+    last_output: Option<IoOperation>,
     pub(crate) shutdown: Option<Poll<io::Result<()>>>,
     /// The timeout of a write to a transport that can wait in both directions at
     /// once. For the rest of the call no input is given up for a write.
@@ -187,6 +188,17 @@ pub(crate) struct Attempts {
 }
 
 impl Attempts {
+    pub(crate) fn interrupted(&self, op: IoOperation, e: io::Error) -> Error {
+        let resume = if self.call == Call::Finish {
+            Interruption::ResumeTeardown
+        } else if op == IoOperation::Read {
+            Interruption::RetryRead
+        } else {
+            Interruption::FlushAccepted
+        };
+        Error::interrupted(op, e, resume)
+    }
+
     pub(crate) fn set_bounded(&mut self, bounded: bool) {
         self.wait = Wait::Blocking { bounded };
     }
@@ -236,7 +248,7 @@ enum Delivery {
 
 enum Abandoned {
     /// Shared by everybody who asks.
-    Write(Arc<io::Error>),
+    Write(IoFailure),
     /// It took nothing for the write timeout.
     Stalled,
     Deadline,
@@ -246,7 +258,7 @@ enum Abandoned {
 impl Abandoned {
     fn error(&self) -> Error {
         match self {
-            Self::Write(e) => Error::Io(Arc::clone(e)),
+            Self::Write(e) => Error::Io(e.clone()),
             Self::Stalled => WsError::WriteTimeout.into(),
             Self::Deadline => WsError::CloseTimeout.into(),
             Self::Transport => Error::Closed,
@@ -290,7 +302,7 @@ struct Transport {
     finished: bool,
     /// The stream was lost after the last delivery, with work left for `finish`,
     /// which still has to tell.
-    cut_short: Option<Arc<io::Error>>,
+    cut_short: Option<IoFailure>,
 }
 
 impl Driver {
@@ -330,9 +342,9 @@ impl Driver {
         let teardown = !self.transport.finished && (self.lingers() || self.can_shut_down());
         self.conn.give_up(GiveUp::Transport);
         // budget: fixed: one error
-        let error = Arc::new(io::Error::other(cause));
+        let error = IoFailure::new(IoOperation::Other, io::Error::other(cause));
         if self.write_failure().is_none() {
-            self.output.abandoned = Some(Abandoned::Write(Arc::clone(&error)));
+            self.output.abandoned = Some(Abandoned::Write(error.clone()));
         }
         match self.delivery {
             Delivery::Reading => self.delivery = Delivery::Ended(self.write_failure()),
@@ -414,7 +426,11 @@ impl Driver {
     pub(crate) fn lost(&mut self, now: Duration, turn: &mut Attempts, loss: io::Error) {
         if self.output.abandoned.is_none() {
             // budget: fixed: one error
-            self.abandon(now, turn, Abandoned::Write(Arc::new(over(loss))));
+            self.abandon(
+                now,
+                turn,
+                Abandoned::Write(IoFailure::new(IoOperation::Write, over(loss))),
+            );
         }
     }
 

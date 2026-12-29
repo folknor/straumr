@@ -113,10 +113,14 @@ impl Driver {
                     // The Close has already been delivered. Only finish
                     // is still reading, and it owns this failure.
                     // budget: fixed: one error
-                    self.transport.cut_short = Some(Arc::new(over(e)));
+                    self.transport.cut_short = Some(IoFailure::new(IoOperation::Read, over(e)));
                 } else {
                     // A blocking timeout is a `Timeout`, so this is the end.
-                    self.give_up(now, GiveUp::Transport, over(e).into());
+                    self.give_up(
+                        now,
+                        GiveUp::Transport,
+                        Error::transport(IoOperation::Read, over(e)),
+                    );
                 }
             }
             ReadFeedback::Bytes(_) => {
@@ -274,7 +278,7 @@ impl Driver {
                         && matches!(request, Request::Wait(_))
                         && let Some(ReadFeedback::Timeout(e)) = turn.read.take()
                     {
-                        return Ok(Err(e.into()));
+                        return Ok(Err(turn.interrupted(IoOperation::Read, e)));
                     }
                     return Err(request);
                 }

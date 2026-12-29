@@ -174,21 +174,24 @@ impl From<Preparation> for Error {
 pub(crate) enum AnswerError {
     Refused(crate::Refusal),
     Response(ResponseRejected),
-    Io(std::io::Error),
+    Io(crate::IoOperation, std::io::Error),
     Expired,
 }
 impl From<std::io::Error> for AnswerError {
     fn from(e: std::io::Error) -> Self {
-        Self::Io(e)
+        Self::Io(crate::IoOperation::Read, e)
     }
 }
 impl From<AnswerError> for Error {
     fn from(e: AnswerError) -> Self {
         match e {
-            AnswerError::Io(e) => e.into(),
+            AnswerError::Io(op, e) => Error::opening(op, e),
             AnswerError::Refused(r) => Self::Refused(r),
             AnswerError::Response(e) => Self::Response(e),
-            AnswerError::Expired => std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
+            AnswerError::Expired => Error::opening(
+                crate::IoOperation::Opening,
+                std::io::ErrorKind::TimedOut.into(),
+            ),
         }
     }
 }

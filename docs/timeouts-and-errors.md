@@ -834,7 +834,11 @@ setting that asks.
   had been used. A request that
   was given a pooled connection and never began on it has `connection_reused() == None`, with
   `ErrorKind::ConnectionClosed`.
-- **`straumr-ws`:** On the blocking driver, after `is_timeout()` on `read`,
+- **`straumr-ws`:** On the blocking driver, `Error::interruption()` tells the caller
+  whether to retry a read, flush accepted output, resume teardown or start
+  a new opening. `Error::Io` carries the operation and the original shared
+  error. A recalled read has no bearing on peer silence.
+  After `is_timeout()` on `read`,
   `read_into`, `flush`, `finish`, `shutdown`, or `shutdown_with`, call the same method again. After
   `is_timeout()` on `send`, `send_text`, `send_binary`, `ping`, or `close`, the
   message was already accepted: call `flush()`, not `send` again (which can send

@@ -5,7 +5,12 @@ impl Driver {
     pub(crate) fn wrote(&mut self, now: Duration, turn: &mut Attempts, result: io::Result<usize>) {
         turn.wrote = true;
         match straumr_base::Transfer::Write.count(self.conn.output().len(), result) {
-            Ok(0) => self.write_error(now, turn, io::ErrorKind::WriteZero.into()),
+            Ok(0) => self.write_error(
+                now,
+                turn,
+                IoOperation::Write,
+                io::ErrorKind::WriteZero.into(),
+            ),
             Ok(n) => {
                 if let Err(error) = self.conn.advance_output(n) {
                     if matches!(self.delivery, Delivery::Reading) {
@@ -14,7 +19,7 @@ impl Driver {
                 }
                 self.output.dirty = true;
             }
-            Err(e) => self.write_error(now, turn, e),
+            Err(e) => self.write_error(now, turn, IoOperation::Write, e),
         }
     }
 
@@ -34,12 +39,18 @@ impl Driver {
                 if turn.is_blocking() && e.kind() == io::ErrorKind::WouldBlock {
                     self.output.dirty = true;
                 }
-                self.write_error(now, turn, e);
+                self.write_error(now, turn, IoOperation::Flush, e);
             }
         }
     }
 
-    pub(super) fn write_error(&mut self, now: Duration, turn: &mut Attempts, e: io::Error) {
+    pub(super) fn write_error(
+        &mut self,
+        now: Duration,
+        turn: &mut Attempts,
+        operation: IoOperation,
+        e: io::Error,
+    ) {
         if e.kind() == io::ErrorKind::Interrupted {
             // Retry immediately, but no bytes moved and no flush completed.
             // Repeated interruptions must not keep restarting the write timer.
@@ -53,6 +64,7 @@ impl Driver {
             if self.no_room(now, turn) {
                 return;
             }
+            turn.last_output = Some(operation);
             if turn.cut && turn.call != Call::Reply {
                 // A call that reads looks for input before it takes this for silence.
                 turn.stuck = Some(e);
@@ -62,7 +74,11 @@ impl Driver {
             return;
         }
         // budget: fixed: one error
-        self.abandon(now, turn, Abandoned::Write(Arc::new(over(e))));
+        self.abandon(
+            now,
+            turn,
+            Abandoned::Write(IoFailure::new(operation, over(e))),
+        );
     }
 
     /// The last write or flush found no room. Whether that was once too often, which
@@ -112,7 +128,9 @@ impl Driver {
             return Ok(Err(why.error()));
         }
         if let Some(e) = turn.latest.take_timeout() {
-            return Ok(Err(e.into()));
+            return Ok(Err(
+                turn.interrupted(turn.last_output.unwrap_or(IoOperation::Write), e)
+            ));
         }
         if late || !(self.pending() || turn.call == Call::ExplicitFlush && !turn.flushed) {
             return Ok(Ok(()));
