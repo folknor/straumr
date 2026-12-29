@@ -27,7 +27,7 @@ enum Loaded {
     Absent,
     /// No way to the script.
     #[cfg(any(test, not(any(windows, target_os = "macos"))))]
-    Unreachable(Arc<Cause>),
+    Unreachable(crate::PacUnreachable),
     Failed(Arc<Cause>),
     /// A local resource limit or a shortened deadline says nothing about
     /// the script, so whoever asks next tries again.
@@ -271,7 +271,7 @@ impl Cache {
             #[cfg(any(test, not(any(windows, target_os = "macos"))))]
             Loaded::Absent => Ok(Pac::Absent),
             #[cfg(any(test, not(any(windows, target_os = "macos"))))]
-            Loaded::Unreachable(why) => Ok(Pac::Unreachable(Arc::clone(why))),
+            Loaded::Unreachable(why) => Ok(Pac::Unreachable(why.clone())),
             Loaded::Failed(why) | Loaded::Hurried(why) => {
                 Err(source.failure_at(judged.candidate, Arc::clone(why)))
             }

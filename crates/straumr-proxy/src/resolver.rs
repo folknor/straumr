@@ -441,7 +441,7 @@ impl Resolver {
             Kind::Pac(source) => inner
                 .named(source, target, runner, &mut time)
                 .await?
-                .map_err(|why| source.failure(why))?,
+                .map_err(|why| source.failure(crate::PacFailureCause::Unreachable(why)))?,
             Kind::System(s) if s.bypass.matches(target) => vec![Route::Direct],
             Kind::System(_) => match self.settings_with(runner, &mut time).await? {
                 Some(s) => {
@@ -575,7 +575,7 @@ impl Inner {
         target: &Target,
         runner: &Runner,
         time: &mut Allowance,
-    ) -> Result<std::result::Result<Vec<Route>, Arc<crate::PacFailureCause>>> {
+    ) -> Result<std::result::Result<Vec<Route>, crate::PacUnreachable>> {
         match self.ask(source, target, runner, time).await? {
             Pac::Routes(routes) => Ok(Ok(routes)),
             Pac::Unreachable(why) => Ok(Err(why)),
@@ -629,7 +629,9 @@ impl Inner {
             };
             match self.named(&source, target, runner, time).await? {
                 Ok(routes) => return Ok(routes),
-                Err(why) if failure == PacFailure::Error => return Err(source.failure(why)),
+                Err(why) if failure == PacFailure::Error => {
+                    return Err(source.failure(crate::PacFailureCause::Unreachable(why)));
+                }
                 Err(_) => {
                     straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPacFallback);
                 }

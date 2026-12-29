@@ -31,7 +31,7 @@ pub(crate) enum Pac {
     Absent,
     /// There is no way to the server of the script. Where the engine of the system
     /// searches, that is also how it says that there is none on this network.
-    Unreachable(Arc<PacFailureCause>),
+    Unreachable(crate::PacUnreachable),
 }
 
 /// Read what `FindProxyForURL` returned. An empty answer means direct. Entries
@@ -132,13 +132,6 @@ impl Source {
     #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn native_failure(&self, why: crate::NativePacFailure) -> Error {
         self.failure(crate::PacFailureCause::Native(why))
-    }
-
-    /// The engine of the system says that there is no way to the script.
-    #[cfg(any(windows, target_os = "macos", test))]
-    pub(crate) fn native_unreachable(why: crate::NativePacFailure) -> Pac {
-        let why = crate::PacUnreachable::Native(why);
-        Pac::Unreachable(Arc::new(PacFailureCause::Unreachable(why)))
     }
 
     /// The engine of the system was not asked, for want of a thread.

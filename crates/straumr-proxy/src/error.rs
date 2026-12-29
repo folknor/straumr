@@ -340,15 +340,19 @@ pub enum PacFailureCause {
 }
 
 /// How it is known that a script cannot be reached.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum PacUnreachable {
     /// The request for it got no connection, or that ended without a word.
     #[cfg(feature = "pac")]
-    Http(straumr_http::Error),
-    /// The engine of the system says so. For WinHTTP that covers a server that
-    /// answered with 404.
-    Native(NativePacFailure),
+    Http(Arc<straumr_http::Error>),
+    /// WinHTTP could not find or download the script. This includes HTTP 404.
+    WinHttp(u32),
+    /// A host resolution or connection error from CFNetwork.
+    CfNetwork {
+        domain: NativeErrorDomain,
+        code: isize,
+    },
 }
 
 impl PacFailureCause {
@@ -357,8 +361,9 @@ impl PacFailureCause {
     #[cfg(feature = "pac")]
     pub fn http(&self) -> Option<&straumr_http::Error> {
         match self {
-            Self::Unreachable(PacUnreachable::Http(error))
-            | Self::Fetch(PacFetchFailure::Http(error)) => Some(error),
+            Self::Unreachable(PacUnreachable::Http(error)) => Some(error.as_ref()),
+            #[cfg(feature = "pac")]
+            Self::Fetch(PacFetchFailure::Http(error)) => Some(error),
             _ => None,
         }
     }
@@ -371,8 +376,14 @@ impl fmt::Display for PacFailureCause {
             Self::Unreachable(PacUnreachable::Http(_)) => {
                 f.write_str("the script cannot be reached")
             }
-            Self::Unreachable(PacUnreachable::Native(why)) => {
-                write!(f, "the script cannot be reached: {why}")
+            Self::Unreachable(PacUnreachable::WinHttp(code)) => {
+                write!(f, "the script cannot be reached (WinHTTP code {code})")
+            }
+            Self::Unreachable(PacUnreachable::CfNetwork { domain, code }) => {
+                write!(
+                    f,
+                    "the script cannot be reached (CFNetwork {domain:?} error {code})"
+                )
             }
             Self::Discovery(why) => write!(f, "discovery: {why}"),
             Self::Fetch(why) => write!(f, "fetch: {why}"),
@@ -389,14 +400,16 @@ where
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             #[cfg(feature = "pac")]
-            Self::Unreachable(PacUnreachable::Http(error))
-            | Self::Fetch(PacFetchFailure::Http(error)) => Some(error),
+            Self::Unreachable(PacUnreachable::Http(error)) => Some(error.as_ref()),
+            #[cfg(feature = "pac")]
+            Self::Fetch(PacFetchFailure::Http(error)) => Some(error),
             Self::Discovery(WpadFailure::Hostname(error)) => Some(error),
             Self::Discovery(WpadFailure::Lease(why)) => why.source(),
             Self::Discovery(WpadFailure::Domain { cause, .. })
             | Self::Fetch(PacFetchFailure::File(cause)) => cause.source(),
             Self::Evaluate(why) => why.source(),
-            Self::Native(why) | Self::Unreachable(PacUnreachable::Native(why)) => why.source(),
+            Self::Native(why) => why.source(),
+            Self::Unreachable(_) => None,
             Self::Fetch(_) => None,
         }
     }

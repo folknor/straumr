@@ -61,11 +61,13 @@ pub(super) fn judge(outcome: Outcome, source: &Source) -> Result<Pac> {
                 "kCFErrorDomainCFNetwork" => NativeErrorDomain::CfNetwork,
                 _ => NativeErrorDomain::Other,
             };
-            let failure = NativePacFailure::CfNetwork { domain, code };
             if !matches!(source, Source::Text(_)) && unreachable(domain, code) {
-                return Ok(Source::native_unreachable(failure));
+                return Ok(Pac::Unreachable(crate::PacUnreachable::CfNetwork {
+                    domain,
+                    code,
+                }));
             }
-            failure
+            NativePacFailure::CfNetwork { domain, code }
         }
         Outcome::Silent => NativePacFailure::NoCfNetworkAnswer,
         Outcome::Expired => NativePacFailure::CfNetworkWait,
@@ -178,10 +180,8 @@ mod tests {
                     Ok(Pac::Unreachable(why)) => {
                         assert!(expected, "{source:?} {domain} {code}");
                         assert!(matches!(
-                            *why,
-                            PacFailureCause::Unreachable(crate::PacUnreachable::Native(
-                                NativePacFailure::CfNetwork { code: told, .. }
-                            )) if told == code
+                            why,
+                            crate::PacUnreachable::CfNetwork { code: told, .. } if told == code
                         ));
                     }
                     Err(Error::PacLookup { cause, .. }) => {

@@ -120,7 +120,7 @@ impl From<FetchFailure> for Loaded {
     fn from(failure: FetchFailure) -> Self {
         match failure {
             FetchFailure::Unreachable(error) => {
-                Self::Unreachable(Arc::new(Cause::Unreachable(PacUnreachable::Http(error))))
+                Self::Unreachable(PacUnreachable::Http(Arc::new(error)))
             }
             FetchFailure::Failed(why) => Self::failed(Cause::Fetch(why)),
         }
@@ -303,7 +303,7 @@ mod tests {
         const FAILED: &str = "failed";
         let verdict = |failure: FetchFailure| match &failure.into() {
             Loaded::Unreachable(why) => {
-                assert!(why.http().is_some());
+                assert!(matches!(why, PacUnreachable::Http(_)));
                 "unreachable".into()
             }
             Loaded::Failed(why) if why.says() == Says::Time => "late".into(),

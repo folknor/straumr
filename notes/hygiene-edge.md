@@ -39,22 +39,3 @@ exits and one with a refused host key. Check that the runner has the client and 
 the tests in `scripts/ci_required_tests.py`.
 
 Bench: N/A
-
-## EDGE-092 - `PacUnreachable` takes a native failure that says nothing of a server
-
-*Paths relative to `crates/straumr-proxy/src/`. From reading, not run.*
-
-"Unreachable" is what lets traffic go past a named script. `PacUnreachable::Native` in `error.rs` holds any
-`NativePacFailure`, so also a refused thread, a timeout or a lack of places, none of which proves that. Nothing is wrong
-today: `judge` in `system/native_pac.rs` and the evaluation in `system/winhttp.rs` alone make one, both for codes of the
-system. It takes a later mistake to matter.
-
-Move: a type of its own for the codes that prove it.
-
-Bench: N/A
-
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-`Pac::Unreachable(Arc<PacFailureCause>)` can hold any cause, including evaluation failure.
-
-Keep `PacUnreachable` narrow until formatting the public failure.

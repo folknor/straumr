@@ -176,9 +176,6 @@ fn a_refused_thread_keeps_its_cause() {
             refused(),
         ))),
         lookup(PacFailureCause::Native(native())),
-        lookup(PacFailureCause::Unreachable(PacUnreachable::Native(
-            native(),
-        ))),
     ] {
         let mut last: &(dyn std::error::Error + 'static) = &error;
         while let Some(source) = last.source() {
@@ -232,9 +229,7 @@ fn a_message_does_not_repeat_its_source() {
         Error::SystemRead(std::sync::Arc::new(Error::WinHttpSettings(5))),
         Error::KdeSettings(FileFailure::Read(io::ErrorKind::TimedOut.into())),
         Error::Entropy(straumr_crypto::rng::RngError::Unavailable),
-        lookup(PacFailureCause::Unreachable(PacUnreachable::Native(
-            NativePacFailure::WinHttp(12180),
-        ))),
+        lookup(PacFailureCause::Unreachable(PacUnreachable::WinHttp(12180))),
         lookup(PacFailureCause::Discovery(WpadFailure::Lease(
             SettingsProgramFailure::Spawn(io::ErrorKind::PermissionDenied.into()),
         ))),
