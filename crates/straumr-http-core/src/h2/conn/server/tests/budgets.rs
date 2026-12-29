@@ -121,6 +121,7 @@ fn acknowledgments_that_are_due_are_free() {
         &c.frame(&Frame::Settings(Settings::ack())).take(),
     );
     conn.shutdown();
+    conn.consume_output(usize::MAX);
     let ack = c
         .frame(&Frame::Ping {
             ack: true,

@@ -1512,6 +1512,7 @@ fn drain_discards_whole_exchanges_above_the_cutoff() {
     let mut c = Client::bare();
     run_ok(&mut conn, &c.get(1, "/").take());
     conn.shutdown();
+    conn.consume_output(usize::MAX);
     let _ = c.frame(&Frame::Ping {
         ack: true,
         payload: SHUTDOWN_PING,
@@ -1903,6 +1904,7 @@ fn data_on_its_way_beyond_the_final_goaway_is_no_flood() {
     let mut c = Client::bare();
     run_ok(&mut conn, &c.get(1, "/").take());
     conn.shutdown();
+    conn.consume_output(usize::MAX);
     let _ = c.frame(&Frame::Ping {
         ack: true,
         payload: SHUTDOWN_PING,
