@@ -114,7 +114,7 @@ pub enum ProxyHelperExit {
     Failed,
 }
 impl ProxyHelperQuery {
-    pub fn exit(self, code: Option<i32>) -> ProxyHelperExit {
+    pub const fn exit(self, code: Option<i32>) -> ProxyHelperExit {
         use ProxyHelperExit::*;
         match (self, code) {
             (_, Some(0)) => Success,

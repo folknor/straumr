@@ -203,7 +203,7 @@ impl Event {
                 ..
             } => parts(Some(Other(Connection(connection))), (Warn, None)),
             Self::ProxyHelperFailed { query, code }
-                if query.exit(Some(code)) == ProxyHelperExit::Inactive =>
+                if matches!(query.exit(Some(code)), ProxyHelperExit::Inactive) =>
             {
                 parts(None, (Debug, None))
             }
