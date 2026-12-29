@@ -47,18 +47,25 @@ impl<'a> Presentation<'a> {
         let Some(row) = self.occurrences(der) else {
             return Vec::new();
         };
-        row.responses
-            .iter()
-            .map(|&entry| Staple::read(entry, self.ocsp[entry].as_ref().expect("indexed response")))
-            .collect()
+        self.responses(row).collect()
+    }
+
+    fn responses(&self, row: &Occurrence) -> impl Iterator<Item = Staple> {
+        row.responses.iter().map(move |&entry| {
+            Staple::read(
+                row.first,
+                entry,
+                self.ocsp[entry].as_ref().expect("indexed response"),
+            )
+        })
     }
 
     #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
     pub(super) fn all_staples(&self) -> BTreeMap<usize, Staple> {
-        self.ocsp
-            .iter()
-            .enumerate()
-            .filter_map(|(entry, data)| Some((entry, Staple::read(entry, data.as_ref()?))))
+        self.by_der
+            .values()
+            .flat_map(|row| self.responses(row))
+            .map(|staple| (staple.entry, staple))
             .collect()
     }
 }
@@ -71,6 +78,8 @@ fn duplicates_share_a_position_and_keep_sparse_responses() {
     let row = view.occurrences(&[3]).unwrap();
     assert_eq!(row.first, 0);
     assert_eq!(row.responses, [2]);
+    let responses = view.staples(&[3]);
+    assert_eq!((responses[0].first, responses[0].entry), (0, 2));
     assert!(Presentation::new(&chain[..2], &evidence).is_err());
 }
 

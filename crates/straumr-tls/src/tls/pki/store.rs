@@ -1,7 +1,7 @@
 //! A store of trusted root certificates (trust anchors).
 
 use super::error::{CertificateReason, StoreError};
-use super::search::IssuerKey;
+use super::keys::IssuerKey;
 use crate::tls::pki::profile::CaRole;
 use crate::x509::cert::{CaConstraints, ParsedCert};
 use crate::x509::{Certificate, KeyUsage, NameConstraints};

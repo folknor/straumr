@@ -140,7 +140,7 @@ fn mldsa_direct_ocsp_authority_belongs_to_the_certificate() {
 
     // A successful path stops the search. Exercise a later restricted
     // issuer explicitly against an already populated signature cache.
-    use super::super::search::{IssuerKey, SignatureWork};
+    use super::super::{keys::IssuerKey, search::SignatureWork};
     let mut work = SignatureWork::new(crate::tls::pki::Judgement::begin());
     let issuer = IssuerKey::new(signer.public_key());
     let leaf = Certificate::decode_fields(leaf.to_der()).unwrap();
@@ -152,6 +152,7 @@ fn mldsa_direct_ocsp_authority_belongs_to_the_certificate() {
         policy: &policy,
     };
     let staple = Staple {
+        first: 0,
         entry: 0,
         response: Ok(response),
     };

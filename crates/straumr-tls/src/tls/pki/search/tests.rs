@@ -4,6 +4,7 @@ use crate::{
     tls::pki::test_support::{now, validity},
     x509::DistinguishedName,
 };
+use straumr_crypto::keys::AnyPublicKey;
 use straumr_diagnostics::CertificateRejection;
 
 #[test]
@@ -85,7 +86,9 @@ fn spent_signature_budget_preserves_unknown_issuer() {
     let policy = SignaturePolicy::modern();
     let now = now();
     let verifier = Verifier::new(&roots, &crls, &now, &policy, ChainPurpose::Client);
-    let leaf = verifier.candidate(cert.to_der(), 0).unwrap();
+    let leaf = verifier
+        .candidate(cert.to_der(), CandidateId::Leaf)
+        .unwrap();
     let kind = check_leaf_profile(&leaf.cert, ChainPurpose::Client).unwrap();
     let mut work = Work::new(Judgement::begin());
     work.signatures.budget.0 = 0;
@@ -110,7 +113,14 @@ fn signature_cache_preserves_refusal_and_budget() {
             .key_from_spki(Use::Chain, cert.spki_der().unwrap())
             .unwrap(),
     );
-    let cert = Certificate::decode_checked(cert.to_der()).unwrap().fields;
+    let roots = RootCertStore::new();
+    let crls = CrlStore::new();
+    let policy = SignaturePolicy::modern();
+    let now = now();
+    let verifier = Verifier::new(&roots, &crls, &now, &policy, ChainPurpose::Client);
+    let cert = verifier
+        .candidate(cert.to_der(), CandidateId::Leaf)
+        .unwrap();
     let stranger = IssuerKey::new(AnyPublicKey::Rsa(rsa_test_key_b().public_key().clone()));
     let wrong = crate::x509::Error::Rsa(straumr_crypto::rsa::Error::Verification);
     for (key, policy, fault) in [
@@ -127,7 +137,7 @@ fn signature_cache_preserves_refusal_and_budget() {
     ] {
         let mut work = Work::new(Judgement::begin());
         for _ in 0..2 {
-            assert_eq!(work.signature(0, &cert, key, &policy), Ok(Err(fault)));
+            assert_eq!(work.signature(&cert, key, &policy), Ok(Err(fault)));
             assert_eq!(work.signatures.budget.0, VERIFY_LIMITS.signatures - 1);
         }
     }
@@ -320,4 +330,13 @@ fn signature_budget_stays_exhausted() {
     }
     assert_eq!(budget.charge(), Err(Exhausted));
     assert_eq!(budget.charge(), Err(Exhausted));
+}
+
+#[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
+#[test]
+fn platform_positions_do_not_identify_peer_entries() {
+    assert_ne!(CandidateId::Platform(1), CandidateId::Presented(1));
+    assert_eq!(CandidateId::Platform(1).position(), None);
+    assert_eq!(CandidateId::Presented(1).position(), Some(1));
+    assert_eq!(CandidateId::Leaf.position(), Some(0));
 }

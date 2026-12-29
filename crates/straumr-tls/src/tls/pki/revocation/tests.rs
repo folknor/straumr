@@ -893,7 +893,7 @@ fn crl_verification_budget_is_bounded_but_not_tight() {
 /// good in every other respect, count or do not.
 #[test]
 fn a_crl_is_signed_with_what_the_policy_permits() {
-    use super::super::search::{IssuerKey, SignatureWork};
+    use super::super::{keys::IssuerKey, search::SignatureWork};
     use crate::x509::{CertSigner, CrlBuilder};
     use straumr_crypto::ec::{CurveId, EcdsaPrivateKey};
     let mut rng = crate::test_util::drbg(b"crl-policy", b"n");

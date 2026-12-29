@@ -179,14 +179,14 @@ pub(crate) fn verify_client(
 
 /// The result of a successful chain verification.
 #[derive(Debug)]
-pub(crate) struct VerifiedChain<'a> {
+pub(crate) struct VerifiedLeaf<'a> {
     pub(super) leaf: CertFields<'a>,
     /// The end-entity (leaf) public key - the key whose possession the peer
     /// proves in its `CertificateVerify`.
     pub(crate) leaf_key: AnyPublicKey,
 }
 
-impl VerifiedChain<'_> {
+impl VerifiedLeaf<'_> {
     /// Authenticate the service against the SANs of the selected leaf.
     pub(crate) fn verify_hostname(&self, name: &ReferenceName) -> Result<(), Error> {
         self.leaf.san.verify_hostname(name).map_err(Error::from)

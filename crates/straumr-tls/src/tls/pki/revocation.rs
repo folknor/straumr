@@ -45,6 +45,8 @@ impl SignerFailure for CertificateReason {
 
 /// A response as the peer sent it, for one certificate.
 pub(super) struct Staple {
+    /// The first occurrence of its certificate, even for a later response.
+    pub(super) first: usize,
     /// Position in the peer's chain of the entry that carried it. It names the
     /// response, since one certificate can be sent twice.
     pub(super) entry: usize,
@@ -53,8 +55,9 @@ pub(super) struct Staple {
 }
 
 impl Staple {
-    pub(super) fn read(entry: usize, data: &[u8]) -> Self {
+    pub(super) fn read(first: usize, entry: usize, data: &[u8]) -> Self {
         Self {
+            first,
             entry,
             response: OcspResponse::from_der(data.to_vec()),
         }
@@ -72,7 +75,7 @@ pub(super) struct IssuerView<'a> {
     /// Original issuer SPKI. Use its public key bits for `CertID` even when
     /// the key has other equivalent encodings.
     pub(super) spki: &'a [u8],
-    pub(super) key: &'a super::search::IssuerKey,
+    pub(super) key: &'a super::keys::IssuerKey,
     pub(super) usage: KeyUsage,
 }
 
@@ -154,7 +157,7 @@ pub(super) fn check_staple(
             .check_distrust(
                 responder.der,
                 responder.spki_der(),
-                &super::search::IssuerKey::new(parsed.key),
+                &super::keys::IssuerKey::new(parsed.key),
             )
             .map_err(refused)?;
         if !responder.ocsp_nocheck {
@@ -204,7 +207,6 @@ pub(super) fn check_revocation(
         return Ok(());
     };
     let policy = rules.policy;
-    let (issuer_key, issuer_digest) = (issuer.key.key(), issuer.key.digest());
     let mut skips = super::CrlSkips::default();
     let mut usable = false;
     use straumr_diagnostics::CrlRejection;
@@ -216,7 +218,7 @@ pub(super) fn check_revocation(
         // RFC 5280 §5.1.1.2: the CRL's `signatureAlgorithm` must be one we
         // accept under `policy` - the same whitelist that gates cert-chain
         // signatures.
-        let admitted = match crl.admit_signature(issuer_key, policy) {
+        let admitted = match issuer.key.admit_crl(crl, policy) {
             Ok(admitted) => admitted,
             Err(crate::x509::AdmissionFailure::Policy(reason)) => {
                 skipped(work, reason.into());
@@ -237,7 +239,7 @@ pub(super) fn check_revocation(
             skipped(work, CrlRejection::OutsideValidity);
             continue;
         }
-        if !work.check_crl(id, admitted, issuer_digest)? {
+        if !work.check_crl(id, admitted)? {
             skipped(work, CrlRejection::InvalidSignature);
             continue;
         }

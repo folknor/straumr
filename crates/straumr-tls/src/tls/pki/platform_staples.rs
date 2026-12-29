@@ -40,17 +40,11 @@ impl<'a> StapleChecks<'a> {
     /// revoked, and if the allowance is used up: with more of the same a server could
     /// otherwise hide a revocation that it sent as well. One that establishes nothing is told
     /// and left to the platform. There is no `pair` if what it takes cannot be read.
-    ///
-    /// `position` is where the server sent the certificate first.
-    pub(crate) fn check(
-        &mut self,
-        entry: usize,
-        position: usize,
-        pair: Option<&Pair<'_>>,
-    ) -> Result<(), Fault> {
+    pub(crate) fn check(&mut self, entry: usize, pair: Option<&Pair<'_>>) -> Result<(), Fault> {
         let Some(staple) = self.staples.get(&entry) else {
             return Ok(());
         };
+        let position = staple.first;
         let cause = match (&staple.response, pair) {
             (Err(error), _) => of_response(error),
             (Ok(_), None) => StapleRejection::Certificate,

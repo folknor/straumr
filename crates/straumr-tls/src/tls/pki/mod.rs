@@ -44,6 +44,7 @@ mod error;
 mod identity;
 mod issuers;
 mod judgement;
+mod keys;
 mod name_constraints;
 #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
 mod platform_staples;
