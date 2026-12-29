@@ -55,6 +55,7 @@ const fn canonical() -> Canonical {
     // Symbols in code order: by length, then by code value (which, for a
     // canonical code, is symbol order within a length).
     let mut n = 0usize;
+    let mut next = 0u32;
     let mut len = 1usize;
     while len <= 30 {
         c.offset[len] = n as u16;
@@ -65,6 +66,8 @@ const fn canonical() -> Canonical {
                 if first == u32::MAX {
                     first = CODES[sym];
                 }
+                assert!(len >= 5 && CODES[sym] == next);
+                next += 1;
                 c.sorted[n] = sym as u16;
                 n += 1;
                 c.count[len] += 1;
@@ -72,8 +75,11 @@ const fn canonical() -> Canonical {
             sym += 1;
         }
         c.first[len] = if first == u32::MAX { 0 } else { first };
+        next <<= 1;
         len += 1;
     }
+    assert!(n == LENGTHS.len() && next == 1 << 31);
+    assert!(LENGTHS[256] == 30 && CODES[256] == 0x3fff_ffff);
     c
 }
 

@@ -2,70 +2,97 @@
 //! generated from the RFC's text and checked by the tests in this module's
 //! parent.
 
-/// The 61 static table entries; index 1 is the first.
-pub(crate) const STATIC: [(&[u8], &[u8]); 61] = [
-    (b":authority", b""),
-    (b":method", b"GET"),
-    (b":method", b"POST"),
-    (b":path", b"/"),
-    (b":path", b"/index.html"),
-    (b":scheme", b"http"),
-    (b":scheme", b"https"),
-    (b":status", b"200"),
-    (b":status", b"204"),
-    (b":status", b"206"),
-    (b":status", b"304"),
-    (b":status", b"400"),
-    (b":status", b"404"),
-    (b":status", b"500"),
-    (b"accept-charset", b""),
-    (b"accept-encoding", b"gzip, deflate"),
-    (b"accept-language", b""),
-    (b"accept-ranges", b""),
-    (b"accept", b""),
-    (b"access-control-allow-origin", b""),
-    (b"age", b""),
-    (b"allow", b""),
-    (b"authorization", b""),
-    (b"cache-control", b""),
-    (b"content-disposition", b""),
-    (b"content-encoding", b""),
-    (b"content-language", b""),
-    (b"content-length", b""),
-    (b"content-location", b""),
-    (b"content-range", b""),
-    (b"content-type", b""),
-    (b"cookie", b""),
-    (b"date", b""),
-    (b"etag", b""),
-    (b"expect", b""),
-    (b"expires", b""),
-    (b"from", b""),
-    (b"host", b""),
-    (b"if-match", b""),
-    (b"if-modified-since", b""),
-    (b"if-none-match", b""),
-    (b"if-range", b""),
-    (b"if-unmodified-since", b""),
-    (b"last-modified", b""),
-    (b"link", b""),
-    (b"location", b""),
-    (b"max-forwards", b""),
-    (b"proxy-authenticate", b""),
-    (b"proxy-authorization", b""),
-    (b"range", b""),
-    (b"referer", b""),
-    (b"refresh", b""),
-    (b"retry-after", b""),
-    (b"server", b""),
-    (b"set-cookie", b""),
-    (b"strict-transport-security", b""),
-    (b"transfer-encoding", b""),
-    (b"user-agent", b""),
-    (b"vary", b""),
-    (b"via", b""),
-    (b"www-authenticate", b""),
-];
+// RFC 7541 Appendix A, grouped by name in wire index order.
+macro_rules! static_table {
+    ($($name:literal => [$($value:literal),+]),+ $(,)?) => {
+        pub(crate) const STATIC: [(&[u8], &[u8]); 61] = [
+            $($(($name, $value),)+)+
+        ];
+
+        #[deny(unreachable_patterns)]
+        pub(crate) fn static_names(name: &[u8]) -> Option<(usize, usize)> {
+            match name {
+                $($name => {
+                    const COUNT: usize = [$($value as &[u8]),+].len();
+                    const FIRST: usize = first_index($name);
+                    Some((FIRST, COUNT))
+                },)+
+                _ => None,
+            }
+        }
+    };
+}
+
+const fn first_index(name: &[u8]) -> usize {
+    let mut i = 0;
+    while i < STATIC.len() {
+        let mut n = 0;
+        let candidate = STATIC[i].0;
+        while n < name.len() && n < candidate.len() && name[n] == candidate[n] {
+            n += 1;
+        }
+        if n == name.len() && n == candidate.len() {
+            return i + 1;
+        }
+        i += 1;
+    }
+    panic!("missing static name")
+}
+
+static_table! {
+    b":authority" => [b""],
+    b":method" => [b"GET", b"POST"],
+    b":path" => [b"/", b"/index.html"],
+    b":scheme" => [b"http", b"https"],
+    b":status" => [b"200", b"204", b"206", b"304", b"400", b"404", b"500"],
+    b"accept-charset" => [b""],
+    b"accept-encoding" => [b"gzip, deflate"],
+    b"accept-language" => [b""],
+    b"accept-ranges" => [b""],
+    b"accept" => [b""],
+    b"access-control-allow-origin" => [b""],
+    b"age" => [b""],
+    b"allow" => [b""],
+    b"authorization" => [b""],
+    b"cache-control" => [b""],
+    b"content-disposition" => [b""],
+    b"content-encoding" => [b""],
+    b"content-language" => [b""],
+    b"content-length" => [b""],
+    b"content-location" => [b""],
+    b"content-range" => [b""],
+    b"content-type" => [b""],
+    b"cookie" => [b""],
+    b"date" => [b""],
+    b"etag" => [b""],
+    b"expect" => [b""],
+    b"expires" => [b""],
+    b"from" => [b""],
+    b"host" => [b""],
+    b"if-match" => [b""],
+    b"if-modified-since" => [b""],
+    b"if-none-match" => [b""],
+    b"if-range" => [b""],
+    b"if-unmodified-since" => [b""],
+    b"last-modified" => [b""],
+    b"link" => [b""],
+    b"location" => [b""],
+    b"max-forwards" => [b""],
+    b"proxy-authenticate" => [b""],
+    b"proxy-authorization" => [b""],
+    b"range" => [b""],
+    b"referer" => [b""],
+    b"refresh" => [b""],
+    b"retry-after" => [b""],
+    b"server" => [b""],
+    b"set-cookie" => [b""],
+    b"strict-transport-security" => [b""],
+    b"transfer-encoding" => [b""],
+    b"user-agent" => [b""],
+    b"vary" => [b""],
+    b"via" => [b""],
+    b"www-authenticate" => [b""],
+}
 
 /// The Huffman code of each symbol, aligned to the least significant bit;
 /// symbol 256 is EOS.
@@ -110,63 +137,3 @@ pub(crate) const LENGTHS: [u8; 257] = [
     21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27, 20, 24, 20, 21, 22, 21, 21, 23, 22,
     22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26, 30,
 ];
-
-/// Where `name`'s entries are in `STATIC`: the first index (1-based) and
-/// how many; generated with the table, checked by the tests.
-pub(crate) fn static_names(name: &[u8]) -> Option<(usize, usize)> {
-    Some(match name {
-        b":authority" => (1, 1),
-        b":method" => (2, 2),
-        b":path" => (4, 2),
-        b":scheme" => (6, 2),
-        b":status" => (8, 7),
-        b"accept-charset" => (15, 1),
-        b"accept-encoding" => (16, 1),
-        b"accept-language" => (17, 1),
-        b"accept-ranges" => (18, 1),
-        b"accept" => (19, 1),
-        b"access-control-allow-origin" => (20, 1),
-        b"age" => (21, 1),
-        b"allow" => (22, 1),
-        b"authorization" => (23, 1),
-        b"cache-control" => (24, 1),
-        b"content-disposition" => (25, 1),
-        b"content-encoding" => (26, 1),
-        b"content-language" => (27, 1),
-        b"content-length" => (28, 1),
-        b"content-location" => (29, 1),
-        b"content-range" => (30, 1),
-        b"content-type" => (31, 1),
-        b"cookie" => (32, 1),
-        b"date" => (33, 1),
-        b"etag" => (34, 1),
-        b"expect" => (35, 1),
-        b"expires" => (36, 1),
-        b"from" => (37, 1),
-        b"host" => (38, 1),
-        b"if-match" => (39, 1),
-        b"if-modified-since" => (40, 1),
-        b"if-none-match" => (41, 1),
-        b"if-range" => (42, 1),
-        b"if-unmodified-since" => (43, 1),
-        b"last-modified" => (44, 1),
-        b"link" => (45, 1),
-        b"location" => (46, 1),
-        b"max-forwards" => (47, 1),
-        b"proxy-authenticate" => (48, 1),
-        b"proxy-authorization" => (49, 1),
-        b"range" => (50, 1),
-        b"referer" => (51, 1),
-        b"refresh" => (52, 1),
-        b"retry-after" => (53, 1),
-        b"server" => (54, 1),
-        b"set-cookie" => (55, 1),
-        b"strict-transport-security" => (56, 1),
-        b"transfer-encoding" => (57, 1),
-        b"user-agent" => (58, 1),
-        b"vary" => (59, 1),
-        b"via" => (60, 1),
-        b"www-authenticate" => (61, 1),
-        _ => return None,
-    })
-}

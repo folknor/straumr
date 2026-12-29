@@ -471,12 +471,6 @@ Apply the pattern from 80782dea here. Keep open wire numbers, convert once to Kn
 
 `hpack/table.rs::find` returns Option<(usize, bool)> for exact vs name-only hits. Zero is an absent literal name index and an invalid indexed field. Use a nonzero index and an explicit match kind. In `hpack/decoder.rs`, `(Src, usize)` can denote a complete string or just a retained prefix plus full decoded length. Make completeness explicit so a truncated name cannot be used as a full name. Replace `Encoder.pending`'s pair by a low-water mark and final size with a single observe operation.
 
-## MSG-087 - The static table and the Huffman table are each written twice
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-`hpack/tables.rs::STATIC` and static_names independently specify every static name's index range. `table.rs::test_static_names_match_the_table` ties them together at test time. Generate both from grouped rows with computed offsets and counts. Keep independent RFC vectors. The Huffman CODES and LENGTHS arrays are also parallel. The encoder uses both while canonical builds the long decoder from lengths and each group's first code. Move the canonicality, completeness and EOS assertions from test-only coverage into constant evaluation, or generate codes from lengths and keep the independent reference in tests.
-
 ## MSG-088 - Encoder and decoder each choose tags and prefixes
 
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
