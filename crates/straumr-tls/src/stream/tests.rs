@@ -54,6 +54,7 @@ struct Pipe {
     reads: usize,
     /// The most that one read gives.
     piece: usize,
+    write_piece: usize,
     /// What the flushes say after a close.
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     lost: Vec<ErrorKind>,
@@ -164,6 +165,7 @@ impl Pipe {
             ended: false,
             reads: 0,
             piece: usize::MAX,
+            write_piece: usize::MAX,
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
             lost: Vec::new(),
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
@@ -309,7 +311,7 @@ impl Write for Pipe {
             self.wait(1);
             return Err(self.refusal(self.full));
         }
-        let n = data.len().min(self.room);
+        let n = data.len().min(self.room).min(self.write_piece);
         self.room -= n;
         self.unflushed.extend_from_slice(&data[..n]);
         self.give_way();
@@ -820,6 +822,7 @@ fn what_comes_beside_a_signer_is_bounded() {
         }
     })
     .unwrap();
+    assert_eq!(stream.connection().wire_received(), SIGNER_LISTEN_BYTES);
     assert!(pieces > 100);
     assert!(watch.resumed.load(Ordering::Relaxed) < pieces);
     let mut data = vec![0; EARLY];

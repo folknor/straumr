@@ -220,7 +220,7 @@ impl<S: Read + Write> TlsStream<S> {
                     until.saturating_duration_since(Instant::now())
                 })),
             };
-            let room = if self.listens() { storage.len() } else { 0 };
+            let room = self.signer_room();
             let awaited = match wait(&mut self.io, &signer, &mut storage[..room]) {
                 Ok(awaited) => awaited,
                 // It has not looked yet whether the handshake may go on.
@@ -268,13 +268,7 @@ impl<S: Read + Write> TlsStream<S> {
     /// way, and a failure to send it is reported by the next write or flush. In TLS 1.2 there
     /// is none, and it fails with [`InappropriateState`](Error::InappropriateState).
     pub fn request_key_update(&mut self) -> io::Result<()> {
-        self.call(|s, port| {
-            s.writable()?;
-            s.drain(port)?;
-            s.conn.request_key_update().map_err(Error::into_io)?;
-            drop(s.drain(port));
-            Ok(())
-        })
+        self.call(|s, port| s.submit(port, Connection::request_key_update))
     }
     /// Shut down the write side. Reading remaining peer records is still
     /// possible, also if the transport cannot deliver the goodbye. If TLS itself

@@ -291,14 +291,20 @@ pub(crate) const MAX_OWN_CHAIN: usize = (1 << 24) - (1 << 17);
 /// smallest records `record_size_limit` allows, 63 bytes with 22 around them.
 pub(crate) const REJECTED_EARLY_DATA_BUDGET: usize = 32 * 1024;
 
-/// Times an asynchronous driver reads from a transport that is always ready
-/// before it yields to the executor with a self-wake, so one busy
-/// connection cannot keep timers and other tasks from running. A call that is
-/// interrupted is made again at once this often in a poll, or in a step of the
-/// handshake, and in each direction. Beyond that each further look for room in
-/// the same poll makes one attempt.
+/// Limits on one poll. The search after output loss counts consecutive polls instead.
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
-pub(crate) const ASYNC_POLL_BUDGET: usize = 32;
+pub(crate) mod scheduling {
+    /// Reads on an open connection.
+    pub(crate) const READS: usize = 32;
+    /// Handshake transitions, including waits for a signer.
+    pub(crate) const STEPS: usize = 32;
+    /// Successful writes, even when each takes only a single byte.
+    pub(crate) const WRITES: usize = 32;
+    /// Immediate retries per direction in an open poll or handshake step.
+    pub(crate) const RETRIES: usize = 32;
+    /// Consecutive deferred polls while searching for the peer's last input.
+    pub(crate) const LOSS_POLLS: usize = 32;
+}
 
 /// Largest slice of caller input `Connection::feed` hands the engine at
 /// once, so a large caller buffer never lands whole in the record and

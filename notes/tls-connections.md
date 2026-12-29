@@ -443,34 +443,6 @@ There is no type difference between already charged, exempt, and unaccounted inp
 
 Give the read planner a private `QuietBudget` with methods for room, acceptance and reset on obtaining plaintext. Have it issue a normal read or a signer read with bounded storage. Completing that read produces EOF or a nonempty accepted input, consuming the right to charge it. A signer read can only be made through the listening check. Move the accepted buffer into the verifier job and return a named completion containing connection, reusable storage and result. Use the same completion handler inline. This also removes the obligation to remember that an empty slice passed to the stream means truncation while an empty engine feed is a different operation.
 
-## HND-070 - The threshold for listening beside a signer lets a whole read pass
-
-*Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*
-
-`listens` tests the total before the read. Both `blocking::await_signer` and `asynchronous::await_signer_async` can then offer all of `DRIVER_READ_CHUNK`. The 512 KiB in `HANDSHAKE.md` and the guide is a threshold for starting another read. The last read can take the total up to a chunk minus one byte beyond it. The compile-time sum in `tls/limits.rs` and the upper bound in `tests/sides/handshake.rs` already allow this. The two drivers separately decide how much room that boolean grants.
-
-Have one method return a byte count and document the overshoot next to the published number, or clamp to the remaining room if a strict ceiling is wanted. Test both drivers at one byte below, at and above the threshold, including a connection fed before construction. Extend `scripts/check_tls_evidence.py` to check the qualification as well as the number.
-
-## HND-071 - One number sets the budget of a poll and several other things
-
-*Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*
-
-`ASYNC_POLL_BUDGET` is 32. In `asynchronous.rs` it sets the number of reads per open poll, steps per handshake poll, extra interrupted attempts per direction, and the number of deferred looks **across polls** after lost output. The last use in `look_again` changes when a caller gets the terminal error. It is absent from the constant's description. `tests/sides.rs::ONCE` also translates the retry budget into a count of attempts and handshake tests subtract one to get steps again.
-
-Name the cross-poll policy independently in `tls/limits.rs`. Give steps, reads and retries explicit units even if they share a scheduling default. Exercise unequal small values in tests, checking both the self-wake and the final error. Keep `tls-limits-owner` and add a check that the scheduling constant is used only by the scheduling code.
-
-## HND-072 - Successful short writes have no budget
-
-*Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*
-
-`drive::send_queued` and `tell_peer` both continue as long as a write accepts anything. `Again` charges interruptions only, and `Turn::step` is outside the loop. A transport accepting a byte at a time can do as many calls in one poll as there are queued bytes, including a flight inherited from another driver. This is finite work, but the handshake step count gives no useful bound on those calls. The final alert loop also independently implements partial progress, zero writes and flushing.
-
-Share a queue pump with an explicit mode for best-effort final output. Charge successful calls against a per-poll allowance, preserve the suffix, and arrange a wake for resumable output only. Test a short-writing transport for the number of calls, progress across polls and the original failure on the final attempt. Preserve the independent opportunity to read when writing stalls.
-
-*Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-`Polled::turn`, `Again` and `Turn::step` bound different work even though they share ASYNC_POLL_BUDGET. Successful short writes in `send_queued` and `tell_peer` consume no such budget. With an always-ready transport accepting a byte per call, a poll can perform as many calls as there are queued bytes. This is a scheduling observation from the loops, with no timing measurement. If a bound on calls is desired, account for successful writes separately, preserving the final alert's no-extra-wake rule and the distinction between PutOff and Nothing.
-
 ## HND-073 - The wait for a signer has two results and loose arguments
 
 *Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
@@ -522,18 +494,6 @@ Have the record implementation report a peer-close disposition through the exist
 `tls/connection/mod.rs::feed_engine` discards engine output on a peer alert. `stream.rs::tells_peer` recognizes peer alerts again, also excluding truncation and quiet overflow. `drive::told` checks whether output was usable before the feed. `tells_unsigned` and `drive::unsigned` separately exempt ManualSignatureRequired for drive failures. `Connection::drive_signer` knows when this is manual signing and when a device actually failed. The decisions agree in the ordinary paths. The second peer-alert check has a real job because previously popped ciphertext and a pending flush are invisible to the engine. Simply deleting that check would change behavior.
 
 Have the connection return a failure disposition alongside the typed error on internal feed and drive paths. Distinguish abandoning queued traffic from permitting a final ordered send. Stream-generated failures such as truncation can explicitly choose no send. Consume the disposition for both queues, retaining the independent transport usability check. Today `told` converts to I/O and downcasts to recover policy, and `unsigned` assumes every future drive error except one wants a send. Neither the presence of queued bytes nor the text of a failure establishes that permission.
-
-## HND-079 - When a write counts as accepted is written twice, and an alert is an attempt that is documented as a fact
-
-*Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*
-
-`drive::tell_peer` deliberately discards secondary failures, as tested by `an_alert_that_does_not_arrive_changes_nothing`. The constructor documentation in `src/stream.rs` says the peer is told `internal_error` unconditionally. By contrast, the post-accept drains in `drive::send` and `blocking::request_key_update` discard a result because a permanent failure has already been latched and a retry retains the suffix. The two accepted-output paths spell out that ordering separately.
-
-Document the alert as an attempt. If delivery information is needed, expose a secondary outcome by operation and error kind only, preserving the original error. Give accepted output one helper for the final drain and test both call sites against a partial write, a retry and a permanent failure. A source rule can confine discarded drain results to that helper.
-
-*Design hunt, `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-`drive::send` and `blocking::request_key_update` independently check writability, drain earlier output, submit work to the connection and ignore the return of the subsequent drain once accepted. They agree. A later failure is still latched, and repeating the submission could duplicate work. Put that boundary in one pump operation taking an explicit application write or key update and returning its receipt. Preserve zero-length write behavior and the different contract of `finish`, which records close intent before draining. `a_close_and_a_key_update_are_taken_once` and the accepted-count integration tests are useful constraints.
 
 ## HND-080 - The state of a stream is changed far from where it lives
 

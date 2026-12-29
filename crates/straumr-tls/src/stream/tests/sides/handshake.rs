@@ -94,7 +94,7 @@ fn a_server_that_goes_on_is_held_back_until_the_client_has_signed() {
         .unwrap();
         let taken = all - left;
         assert!(taken >= SIGNER_LISTEN_BYTES / 2, "{taken}");
-        assert!(taken <= SIGNER_LISTEN_BYTES + DRIVER_READ_CHUNK, "{taken}");
+        assert!(taken <= SIGNER_LISTEN_BYTES, "{taken}");
         let mut got = 0;
         let mut cx = Context::from_waker(Waker::noop());
         for _ in 0..10_000 {
@@ -123,7 +123,7 @@ fn a_handshake_gives_others_a_turn() {
     assert!(shaking.as_mut().poll(&mut cx).is_pending());
     assert_eq!(
         pipe.0.borrow().reads,
-        crate::tls::limits::ASYNC_POLL_BUDGET - 1
+        crate::tls::limits::scheduling::STEPS - 1
     );
 }
 

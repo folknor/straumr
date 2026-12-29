@@ -160,17 +160,8 @@ impl<S> TlsStream<S> {
     /// has gone away.
     fn tell_peer<P: Port<S>>(&mut self, port: &mut P) {
         port.last_words();
-        self.wire.refill(&mut self.conn);
-        if self.wire.drained() && !self.flush_owed {
-            return;
-        }
-        while !self.wire.drained() {
-            match port.write(&mut self.io, self.wire.pending()) {
-                Ok(n) if n > 0 => self.wire.advance(n),
-                _ => return,
-            }
-        }
-        drop(port.flush(&mut self.io));
+        // Last words are best effort. Never replace the primary error.
+        drop(self.send_queued(port));
     }
 
     /// Has `feed` give input to the engine, and tells the peer if there is something wrong
@@ -331,16 +322,28 @@ impl<S> TlsStream<S> {
         port: &mut P,
         data: &[u8],
     ) -> Result<usize, Stop<P::Halt>> {
-        self.writable()?;
-        // Earlier output that cannot be delivered fails this call before any of `data` is
-        // taken. So at most one record is queued, and a slow peer holds the writer back.
-        self.drain(port)?;
         let n = data.len().min(DRIVER_WRITE_CHUNK);
-        if n > 0 {
-            self.conn.send(&data[..n]).map_err(Error::into_io)?;
-            drop(self.drain(port));
+        if n == 0 {
+            self.writable()?;
+            self.drain(port)?;
+            return Ok(0);
         }
+        self.submit(port, |conn| conn.send(&data[..n]))?;
         Ok(n)
+    }
+
+    /// A failure before acceptance is returned now. A later one is latched for
+    /// the next call, since submitting the same record twice would duplicate it.
+    pub(super) fn submit<P: Port<S>>(
+        &mut self,
+        port: &mut P,
+        accept: impl FnOnce(&mut Connection) -> Result<(), Error>,
+    ) -> Result<(), Stop<P::Halt>> {
+        self.writable()?;
+        self.drain(port)?;
+        accept(&mut self.conn).map_err(Error::into_io)?;
+        drop(self.drain(port));
+        Ok(())
     }
 
     /// Nothing more is written, and what was goes out with our close_notify behind it.

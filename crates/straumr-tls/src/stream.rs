@@ -87,8 +87,8 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 ///
 /// A constructor that fails leaves no stream to go on with. It gives the
 /// transport's own error as it was, a timeout included. If a signer fails, cannot
-/// be waited for, or signs wrongly, that is an error of TLS, and the peer is told
-/// `internal_error`. A server has not seen the certificate of its client then. With a
+/// be waited for, or signs wrongly, that is an error of TLS, and the driver tries to send
+/// `internal_error` before returning the original error. A server has not seen the certificate of its client then. With a
 /// [`SigningKey::External`](crate::tls::SigningKey::External) nobody has failed, and
 /// nothing is sent.
 ///
@@ -337,10 +337,11 @@ impl<S> TlsStream<S> {
         }
         self.fed(|conn| conn.feed(input))
     }
-    /// Whether to read what the peer sends while a signer works. It can give up
-    /// meanwhile, and then nobody needs the signature any more.
-    fn listens(&self) -> bool {
-        self.conn.wire_received() < SIGNER_LISTEN_BYTES
+    /// Count all previous wire input, including any supplied before the driver started.
+    fn signer_room(&self) -> usize {
+        SIGNER_LISTEN_BYTES
+            .saturating_sub(self.conn.wire_received())
+            .min(DRIVER_READ_CHUNK)
     }
     /// Whether the peer is told of `error`, which came of its input. If it was told
     /// of already or is no doing of TLS's, what is queued is only what was

@@ -597,11 +597,28 @@ fn an_interrupted_flush_is_made_again() {
     assert!(matches!(tasks.flush(&mut s), Poll::Ready(Ok(()))));
 }
 
+#[test]
+fn successful_short_writes_yield_without_repeating_the_record() {
+    use crate::tls::limits::scheduling::WRITES;
+    let (tasks, mut s) = (Tasks::new(), open(TLS13));
+    s.get_mut().write_piece = 1;
+    let data = vec![9; WRITES * 3];
+    assert!(matches!(tasks.write(&mut s, &data), Poll::Ready(Ok(n)) if n == data.len()));
+    assert_eq!(s.get_ref().unflushed.len(), WRITES);
+    tasks.woken();
+    assert!(tasks.flush(&mut s).is_pending());
+    assert!(tasks.woken().1);
+    assert_eq!(s.get_ref().unflushed.len(), WRITES * 2);
+    s.get_mut().write_piece = usize::MAX;
+    assert!(matches!(tasks.flush(&mut s), Poll::Ready(Ok(()))));
+    assert_eq!(s.get_mut().peer.recv(), data);
+}
+
 /// What each call was interrupted since the last look.
 fn cuts(s: &mut TlsStream<Pipe>) -> [usize; 3] {
     core::mem::take(&mut s.get_mut().interrupted)
 }
-const ONCE: usize = crate::tls::limits::ASYNC_POLL_BUDGET + 1;
+const ONCE: usize = crate::tls::limits::scheduling::RETRIES + 1;
 
 /// One poll ends, and asks for the next one.
 #[test]
@@ -809,7 +826,7 @@ fn a_timeout_of_an_asynchronous_transport_ends_the_reads() {
 /// completes is handed out, and nobody is told to come again for it.
 #[test]
 fn an_answer_does_not_wait_for_the_next_poll() {
-    let budget = crate::tls::limits::ASYNC_POLL_BUDGET;
+    let budget = crate::tls::limits::scheduling::READS;
     for over in [0, 1] {
         let (tasks, mut s) = (Tasks::new(), open(TLS13));
         // A header, the content type and a tag are around the data.
