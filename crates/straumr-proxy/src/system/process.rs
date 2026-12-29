@@ -17,12 +17,14 @@ use std::{
 use super::HelperEnvironment;
 use straumr_crypto::Zeroizing;
 use straumr_diagnostics::{
-    Event, ProcessOwner, ProxyHelperQuery,
+    Event, HelperInvocation, ProcessOwner,
     process::{Capacity, Lease, Reaper, is_gone},
     report,
 };
 use straumr_http::Cutoff;
 
+#[cfg(test)]
+use straumr_diagnostics::ProxyHelperQuery;
 static HELPERS: Capacity = Capacity::new(helper::READERS);
 static READERS: async_lock::Semaphore = async_lock::Semaphore::new(helper::READERS);
 
@@ -30,6 +32,7 @@ static READERS: async_lock::Semaphore = async_lock::Semaphore::new(helper::READE
 /// here: the place that it takes stays taken until it has been reaped, or cannot be asked
 /// after any more. Empty if the program is not ours any more.
 struct Running {
+    helper: HelperInvocation,
     child: Option<Child>,
     slot: Lease,
     reaper: Option<Reaper>,
@@ -44,23 +47,24 @@ impl Drop for Running {
             let _stopped = self.reaper.take().expect("one child").stop(
                 child,
                 Some(slot),
-                ProcessOwner::ProxyHelper,
+                ProcessOwner::ProxyHelper(self.helper),
             );
         }
     }
 }
 
-pub(super) type Ended = (Zeroizing<Vec<u8>>, ExitStatus);
+pub(super) type Ended = (Zeroizing<Vec<u8>>, ExitStatus, u32);
 pub(super) type Output = Result<Option<Ended>, Failure>;
 
 #[cfg(any(feature = "pac", not(target_os = "macos")))]
 pub(crate) fn execute(
+    helper: HelperInvocation,
     environment: &HelperEnvironment,
     program: SettingsHelper,
     args: &[&str],
     end: &Cutoff,
 ) -> Output {
-    command(environment, program.command(), args, end)
+    command(helper, environment, program.command(), args, end)
 }
 
 /// It is started on a thread that may be left behind as well: the search for it
@@ -69,7 +73,13 @@ pub(crate) fn execute(
 /// and one that is held up is not killed before it has started.
 ///
 /// The search uses only absolute directories in the captured helper environment.
-fn command(environment: &HelperEnvironment, name: &str, args: &[&str], end: &Cutoff) -> Output {
+fn command(
+    helper: HelperInvocation,
+    environment: &HelperEnvironment,
+    name: &str,
+    args: &[&str],
+    end: &Cutoff,
+) -> Output {
     if end.expired() {
         return Err(Failure::Deadline);
     }
@@ -93,7 +103,7 @@ fn command(environment: &HelperEnvironment, name: &str, args: &[&str], end: &Cut
         .reserve()
         .map_err(|_| Failure::Worker(WorkerFailure::Capacity))?;
     aside(end, &READERS, move |_reader| {
-        supervise(command, slot, &until)
+        supervise(helper, command, slot, &until)
     })
     .unwrap_or_else(|why| Err(why.into()))
 }
@@ -107,20 +117,20 @@ fn command(environment: &HelperEnvironment, name: &str, args: &[&str], end: &Cut
 /// says that one was taken for it, so this reports it. Check this before decoding any
 /// partial output of an unsuccessful program.
 pub(crate) fn classify(
-    query: ProxyHelperQuery,
+    helper: HelperInvocation,
     done: Output,
 ) -> Result<Option<Zeroizing<String>>, Failure> {
-    let Some((out, status)) = done? else {
-        report!(Event::ProxyHelperMissing { query });
+    let Some((out, status, pid)) = done? else {
+        report!(Event::ProxyHelperMissing { helper });
         return Ok(None);
     };
     use straumr_diagnostics::ProxyHelperExit::*;
     let code = status.code();
-    match query.exit(code) {
+    match helper.query.exit(code) {
         Success => {}
         Inactive | WarnedAbsence => {
             let code = code.expect("numbered absence");
-            report!(Event::ProxyHelperFailed { query, code });
+            report!(Event::ProxyHelperFailed { helper, pid, code });
             return Ok(None);
         }
         Vanished | Failed => return Err(Failure::Exit(code)),
@@ -147,7 +157,7 @@ fn unread(why: Unanswered) -> Failure {
 }
 
 /// What the program printed and how it ended. None if there is no such program.
-fn supervise(mut command: Command, slot: Lease, end: &Cutoff) -> Output {
+fn supervise(helper: HelperInvocation, mut command: Command, slot: Lease, end: &Cutoff) -> Output {
     // Held until the program is over and its output is read. Either can take longer than
     // this does.
 
@@ -158,7 +168,9 @@ fn supervise(mut command: Command, slot: Lease, end: &Cutoff) -> Output {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(Failure::Spawn(error)),
     };
+    let pid = child.id();
     let mut running = Running {
+        helper,
         child: Some(child),
         slot: slot.clone(),
         reaper: Some(reaper),
@@ -192,7 +204,7 @@ fn supervise(mut command: Command, slot: Lease, end: &Cutoff) -> Output {
             return Err(Failure::Worker(WorkerFailure::Stopped));
         };
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(Some((out, status))),
+            Ok(Some(status)) => return Ok(Some((out, status, pid))),
             // It can close its output and stay.
             Ok(None) => {
                 // real-time: a process knows no other, and its end is only looked for.
@@ -292,8 +304,9 @@ mod tests {
 
     fn run_at(name: &str, args: &[&str], end: &Cutoff) -> Ran {
         let environment = HelperEnvironment::process();
-        let done = command(&environment, name, args, end);
-        classify(ProxyHelperQuery::GnomeSettings, done)
+        let helper = HelperInvocation::new(ProxyHelperQuery::GnomeSettings);
+        let done = command(helper, &environment, name, args, end);
+        classify(helper, done)
     }
 
     /// Nothing of this process reaches a helper then, the program is found by the
@@ -334,8 +347,9 @@ mod tests {
                 .into(),
             )
             .unwrap();
-            let done = command(&environment, "straumr-helper", &[], &end);
-            classify(ProxyHelperQuery::GnomeSettings, done)
+            let helper = HelperInvocation::new(ProxyHelperQuery::GnomeSettings);
+            let done = command(helper, &environment, "straumr-helper", &[], &end);
+            classify(helper, done)
                 .unwrap()
                 .map(|said| said.trim_end().to_owned())
         };
@@ -351,7 +365,13 @@ mod tests {
         }
         // A program that this process would find.
         let none = HelperEnvironment::pinned(vec![("PATH".into(), at("none").into())]).unwrap();
-        let shell = command(&none, "sh", &["-c", ":"], &end);
+        let shell = command(
+            HelperInvocation::new(ProxyHelperQuery::GnomeSettings),
+            &none,
+            "sh",
+            &["-c", ":"],
+            &end,
+        );
         assert!(matches!(shell, Ok(None)));
     }
 
@@ -381,8 +401,9 @@ mod tests {
         for (script, code) in [("exit 3", Some(3)), ("kill -9 $$", None)] {
             let end = Cutoff::after(Arc::new(SystemClock), long);
             let environment = HelperEnvironment::process();
-            let done = command(&environment, "sh", &["-c", script], &end);
-            let result = classify(ProxyHelperQuery::GnomeSettings, done);
+            let helper = HelperInvocation::new(ProxyHelperQuery::GnomeSettings);
+            let done = command(helper, &environment, "sh", &["-c", script], &end);
+            let result = classify(helper, done);
             assert!(matches!(result, Err(Failure::Exit(c)) if c == code));
         }
         assert!(run("sh", &["-c", "kill -9 $$"], long).is_err());

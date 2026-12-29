@@ -38,12 +38,6 @@ place is said in the hygiene accounts.
 * Give diagnostics opaque ConnectionId, ServerId, SessionId, JudgementId and SearchId over NonZeroU64, with allocation and read-only access to the number. Keep one connection namespace across clients, servers, proxy routes and WebSocket upgrades. Keep purpose on the client context. Use Option at the boundaries where identity really can be absent. For instance server/src/web/runtime.rs request_timeout can know the connection and listener without having a server. Give it a smaller connection reference. ws/src/conn.rs numbered can take an optional inherited ID. A transferred ID and a request for a fresh one should be distinguishable.
 * Give Trail a SearchContext containing the two IDs. Have tell take a SearchDetail enum without either number and attach its own context. Keep deduplication and the omission limit there. Give chain position, OCSP entry and configured CRL index separate types. In particular TlsPeerRefused currently accepts two Option<usize> from different collections. Keep both when both are known.
 
-## DIAG-011 - Events of a helper have its query or its process, never both
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**Process owner is too coarse for a helper.** Proxy system/process.rs `Running::drop` supplies only `ProxyHelper`. Helper exit events know the query but lack the PID, while stop events know the PID but lack the query. A delayed event can even name a recycled PID. Carry the query and an invocation number from launch into both families. Test two overlapping queries. SFTP already carries its session.
-
 ## DIAG-015 - Multiple address races on one connection
 
 The address event now gives position, family and trigger within one race. Distinct

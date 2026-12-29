@@ -94,6 +94,22 @@ pub use ws::{WsCleanup, WsFailure, WsRefusal, WsRole};
 #[doc(hidden)]
 pub const REPORTING: bool = cfg!(feature = "observer");
 
+/// One launch attempt, stable across delayed reap reports and PID reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HelperInvocation {
+    pub query: ProxyHelperQuery,
+    pub number: std::num::NonZeroU64,
+}
+impl HelperInvocation {
+    pub fn new(query: ProxyHelperQuery) -> Self {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self {
+            query,
+            number: allocate(&LAST),
+        }
+    }
+}
+
 /// What a process was started for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -101,7 +117,7 @@ pub enum ProcessOwner {
     /// The SFTP session with this number, which mostly speaks through `ssh`.
     SftpSession(u64),
     /// Reading proxy settings, by a program such as `gsettings`.
-    ProxyHelper,
+    ProxyHelper(HelperInvocation),
 }
 
 /// A step in ending a process.

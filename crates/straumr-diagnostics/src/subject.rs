@@ -225,8 +225,8 @@ impl Event {
                 cause: WsFailure::AllocationFailed,
                 ..
             } => parts(Some(Other(Connection(connection))), (Warn, None)),
-            Self::ProxyHelperFailed { query, code }
-                if matches!(query.exit(Some(code)), ProxyHelperExit::Inactive) =>
+            Self::ProxyHelperFailed { helper, code, .. }
+                if matches!(helper.query.exit(Some(code)), ProxyHelperExit::Inactive) =>
             {
                 parts(None, (Debug, None))
             }
@@ -343,11 +343,11 @@ impl Event {
                 ),
             ),
             Self::ProcessOutlivesKill {
-                owner: ProcessOwner::ProxyHelper,
+                owner: ProcessOwner::ProxyHelper(_),
                 ..
             }
             | Self::ProcessStopFailed {
-                owner: ProcessOwner::ProxyHelper,
+                owner: ProcessOwner::ProxyHelper(_),
                 ..
             }
             | Self::EntropyUnavailable
@@ -591,7 +591,14 @@ mod tests {
         };
         let session = late(ProcessOwner::SftpSession(4));
         assert_eq!(session.subject(), Some(EventSubject::SftpSession(4)));
-        assert_eq!(late(ProcessOwner::ProxyHelper).subject(), None);
+        assert_eq!(
+            late(ProcessOwner::ProxyHelper(crate::HelperInvocation {
+                query: crate::ProxyHelperQuery::GnomeSettings,
+                number: std::num::NonZeroU64::MIN
+            }))
+            .subject(),
+            None
+        );
     }
 
     /// A connection of a server without a number has had its handshake all the same.

@@ -36,6 +36,7 @@ fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
         Some((
             Zeroizing::new(bytes.to_vec()),
             ExitStatus::from_raw(code << 8),
+            1,
         ))
     };
     type Call<'a> = (
@@ -45,7 +46,7 @@ fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
     );
     let query = |calls: Vec<Call<'_>>| {
         let queue = RefCell::new(calls.into_iter());
-        let result = read_with(&end, &env, |program, args, cutoff| {
+        let result = read_with(&end, &env, |_, program, args, cutoff| {
             assert!(std::ptr::eq(cutoff, &end));
             let (expected, arguments, output) = queue.borrow_mut().next().unwrap();
             assert_eq!(program, expected);
@@ -95,7 +96,7 @@ fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
             })
         ));
     }
-    let signal = Some((Zeroizing::new(Vec::new()), ExitStatus::from_raw(9)));
+    let signal = Some((Zeroizing::new(Vec::new()), ExitStatus::from_raw(9), 1));
     assert!(matches!(
         query(vec![(Gsettings, &gnome, signal)]),
         Err(crate::Error::SettingsProgram {

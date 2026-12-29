@@ -505,8 +505,8 @@ pub(crate) fn read(
     env: &DesktopEnvironment,
     helpers: &super::HelperEnvironment,
 ) -> Result<Option<SystemSettings>> {
-    read_with(end, env, |program, args, end| {
-        super::process::execute(helpers, program, args, end)
+    read_with(end, env, |helper, program, args, end| {
+        super::process::execute(helper, helpers, program, args, end)
     })
 }
 
@@ -514,14 +514,28 @@ pub(crate) fn read(
 fn read_with(
     end: &straumr_http::Cutoff,
     env: &DesktopEnvironment,
-    execute: impl Fn(crate::SettingsHelper, &[&str], &straumr_http::Cutoff) -> super::process::Output,
+    execute: impl Fn(
+        straumr_diagnostics::HelperInvocation,
+        crate::SettingsHelper,
+        &[&str],
+        &straumr_http::Cutoff,
+    ) -> super::process::Output,
 ) -> Result<Option<SystemSettings>> {
+    let last = std::cell::Cell::new(None);
     let run = |program, args: &[&str]| {
         let query = match program {
             crate::SettingsHelper::Gsettings => ProxyHelperQuery::GnomeSettings,
             crate::SettingsHelper::Nmcli => ProxyHelperQuery::NetworkManagerSettings,
         };
-        super::process::classify(query, execute(program, args, end))
+        let helper = straumr_diagnostics::HelperInvocation::new(query);
+        let done = execute(helper, program, args, end);
+        last.set(
+            done.as_ref()
+                .ok()
+                .and_then(|out| out.as_ref())
+                .map(|(_, _, pid)| (helper, *pid)),
+        );
+        super::process::classify(helper, done)
             .map_err(|cause| crate::Error::SettingsProgram { program, cause })
     };
     let gnome = || {
@@ -533,7 +547,23 @@ fn read_with(
         let values = read_kde(&env.config_dirs, end).map_err(crate::Error::KdeSettings)?;
         Ok(values.and_then(|values| kde(&values, &env.variables)))
     };
-    let network = || active_proxy(|args| run(crate::SettingsHelper::Nmcli, args));
+    let network = || {
+        let result = active_proxy(|args| run(crate::SettingsHelper::Nmcli, args));
+        if let Err(crate::Error::SettingsProgram {
+            cause: crate::SettingsProgramFailure::Exit(Some(code)),
+            ..
+        }) = &result
+            && let Some((helper, pid)) = last.get()
+            && helper.query.exit(Some(*code)) == straumr_diagnostics::ProxyHelperExit::Vanished
+        {
+            report!(Event::ProxyHelperFailed {
+                helper,
+                pid,
+                code: *code
+            });
+        }
+        result
+    };
     choose(&env.desktop, &gnome, &kioslaverc, &network)
 }
 
@@ -597,7 +627,6 @@ fn active_proxy(
                 },
             ) if query.exit(Some(code)) == straumr_diagnostics::ProxyHelperExit::Vanished => {
                 if attempts >= crate::tuning::NM_ATTEMPTS {
-                    report!(Event::ProxyHelperFailed { query, code });
                     return Err(error);
                 }
                 attempts += 1;

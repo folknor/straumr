@@ -215,13 +215,14 @@ events! {
     /// A program that knows proxy settings said that it failed, and that was taken for
     /// having nothing to say. What comes after it decides, which can be to go direct.
     ProxyHelperFailed {
-        query: ProxyHelperQuery,
+        pid: u32,
+        helper: HelperInvocation,
         /// The exit code. `nmcli` ends with 8 if NetworkManager does not run.
         code: i32,
     },
     /// The program was not found, which was taken for the same.
     ProxyHelperMissing {
-        query: ProxyHelperQuery,
+        helper: HelperInvocation,
     },
     /// A route has opened after others had failed. What the connection is for can still
     /// fail, such as TLS with the origin. A route that came first only because a proxy is

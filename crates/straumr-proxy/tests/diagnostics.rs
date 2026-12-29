@@ -709,11 +709,30 @@ fn shortages_of_a_script(target: &Target, events: impl Fn() -> Vec<Event>) {
     assert_eq!(events(), [short(true)]);
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+fn normalize_helpers(mut events: Vec<Event>) -> Vec<Event> {
+    let mut seen = std::collections::HashSet::new();
+    for event in &mut events {
+        if let Event::ProxyHelperFailed { pid, .. } = event {
+            assert_ne!(*pid, 0);
+            *pid = 1;
+        }
+        if let Event::ProxyHelperMissing { helper } | Event::ProxyHelperFailed { helper, .. } =
+            event
+        {
+            assert!(seen.insert(helper.number));
+            helper.number = std::num::NonZeroU64::MIN;
+        }
+    }
+    events
+}
+
 /// The settings are read as if the programs had nothing to say, and only this tells.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
     use std::os::unix::fs::PermissionsExt;
     use straumr_diagnostics::ProxyHelperQuery::{GnomeSettings, NetworkManagerSettings};
+    let events = || normalize_helpers(events());
     let scratch = straumr_test_support::Scratch::new("helpers");
     let install = |name: &str, script: &str| {
         let program = scratch.path().join(name);
@@ -741,8 +760,20 @@ fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
         assert_eq!(events.pop(), Some(read));
         events
     };
-    let failed = |query, code| Event::ProxyHelperFailed { query, code };
-    let missing = |query| Event::ProxyHelperMissing { query };
+    let failed = |query, code| Event::ProxyHelperFailed {
+        helper: straumr_diagnostics::HelperInvocation {
+            query,
+            number: std::num::NonZeroU64::MIN,
+        },
+        pid: 1,
+        code,
+    };
+    let missing = |query| Event::ProxyHelperMissing {
+        helper: straumr_diagnostics::HelperInvocation {
+            query,
+            number: std::num::NonZeroU64::MIN,
+        },
+    };
     assert_eq!(
         read(),
         [missing(GnomeSettings), missing(NetworkManagerSettings)]
@@ -873,7 +904,12 @@ fn a_reader_of_the_application_can_read_the_system() {
         .settings(SettingsSource::reader(SystemSettings::read))
         .build();
     reentry::check(resolver, &Target::parse("https://example.test").unwrap());
-    let missing = |query| Event::ProxyHelperMissing { query };
+    let missing = |query| Event::ProxyHelperMissing {
+        helper: straumr_diagnostics::HelperInvocation {
+            query,
+            number: std::num::NonZeroU64::MIN,
+        },
+    };
     let read = Event::ProxySettingsRead {
         news: ProxySettingsNews::First,
         origin: None,
@@ -886,7 +922,7 @@ fn a_reader_of_the_application_can_read_the_system() {
         missing(NetworkManagerSettings),
         read,
     ];
-    assert_eq!(*EVENTS.lock().unwrap(), expected);
+    assert_eq!(normalize_helpers(EVENTS.lock().unwrap().clone()), expected);
     straumr_test_support::child::complete(TEST, "alone");
 }
 

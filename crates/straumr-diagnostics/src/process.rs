@@ -585,7 +585,10 @@ mod tests {
     };
     use straumr_test_wait::eventually;
 
-    const HELPER: ProcessOwner = ProcessOwner::ProxyHelper;
+    const HELPER: ProcessOwner = ProcessOwner::ProxyHelper(crate::HelperInvocation {
+        query: crate::ProxyHelperQuery::GnomeSettings,
+        number: std::num::NonZeroU64::MIN,
+    });
     const SESSION: ProcessOwner = ProcessOwner::SftpSession(3);
     const PID: u32 = 7;
 

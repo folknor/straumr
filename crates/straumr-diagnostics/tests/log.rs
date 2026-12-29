@@ -35,7 +35,14 @@ impl log::Log for OneLevel {
 fn each_event_level_can_enable_diagnostics() {
     static LOGGER: OneLevel = OneLevel(Mutex::new(None));
     log::set_logger(&LOGGER).unwrap();
-    let failed = |query, code| Event::ProxyHelperFailed { query, code };
+    let failed = |query, code| Event::ProxyHelperFailed {
+        helper: straumr_diagnostics::HelperInvocation {
+            query,
+            number: std::num::NonZeroU64::MIN,
+        },
+        pid: 1,
+        code,
+    };
     let short = |cause| Event::ProxyPacShortage {
         loading: false,
         cause,
@@ -84,7 +91,10 @@ fn each_event_level_can_enable_diagnostics() {
             log::Level::Warn,
             Event::ProcessOutlivesKill {
                 refused: None,
-                owner: ProcessOwner::ProxyHelper,
+                owner: ProcessOwner::ProxyHelper(straumr_diagnostics::HelperInvocation {
+                    query: straumr_diagnostics::ProxyHelperQuery::GnomeSettings,
+                    number: std::num::NonZeroU64::MIN,
+                }),
                 pid: 7,
                 count: 1,
             },

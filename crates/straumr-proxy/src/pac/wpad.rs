@@ -101,12 +101,12 @@ fn leases(
     helpers: &HelperEnvironment,
 ) -> Result<Vec<String>, WpadFailure> {
     let args = ["-t", "-f", "DHCP4,DHCP6", "device", "show"];
-    let output = execute(helpers, SettingsHelper::Nmcli, &args, end);
+    let helper = straumr_diagnostics::HelperInvocation::new(ProxyHelperQuery::NetworkManagerLease);
+    let output = execute(helper, helpers, SettingsHelper::Nmcli, &args, end);
     // 8 is a NetworkManager that does not run. 1 can be any failure, but it is
     // also what a machine without a message bus gives, which has no lease to
     // read there and never will. Taken for an error it would fail every lookup.
-    let output =
-        classify(ProxyHelperQuery::NetworkManagerLease, output).map_err(WpadFailure::Lease)?;
+    let output = classify(helper, output).map_err(WpadFailure::Lease)?;
     Ok(output.map_or_else(Vec::new, |out| leased(&out)))
 }
 
