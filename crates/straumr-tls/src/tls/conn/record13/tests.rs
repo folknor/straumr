@@ -29,7 +29,7 @@ fn a_record_that_was_not_built_is_the_first_failure() {
     let long = alloc::vec![0; MAX_PLAINTEXT_FRAGMENT + 1];
     for seal_first in [false, true] {
         let mut core = application_core(&TrafficSecret::aes128([7; 32]));
-        core.write.as_mut().unwrap().fail_seals_for_test();
+        core.write.crypter().unwrap().fail_seals_for_test();
         let first = if seal_first {
             assert_eq!(core.send_application_data(b"x"), Err(seal.clone()));
             core.emit_unfragmented_application_data_for_test(&long);
@@ -109,8 +109,9 @@ fn application_core(secret: &TrafficSecret) -> ConnectionCore {
     let mut core = handshake_reader(secret);
     core.set_write(crypter(secret));
     let read = Box::new(secret.clone());
-    core.install_application(&PeerFinished::for_test(()), read.clone(), Some(read))
+    core.install_application(&PeerFinished::for_test(()), read.clone())
         .unwrap();
+    core.open_application_write(read).unwrap();
     core
 }
 
@@ -122,7 +123,7 @@ fn our_application_key_is_installed_once() {
     let state = Err(Error::InappropriateState);
     assert_eq!(core.open_application_write(secret.clone()), state);
     core.set_write(crypter(&secret));
-    core.install_application(&PeerFinished::for_test(()), secret.clone(), None)
+    core.install_application(&PeerFinished::for_test(()), secret.clone())
         .unwrap();
     assert_eq!(core.send_application_data(b"x"), state);
     assert_eq!(core.request_key_update(), state);
@@ -131,7 +132,7 @@ fn our_application_key_is_installed_once() {
     assert_eq!(core.open_application_write(secret.clone()), state);
     assert_eq!(core.write_seq(), Some(1));
     // Nor is there another epoch behind this one.
-    let again = core.install_application(&PeerFinished::for_test(()), secret, None);
+    let again = core.install_application(&PeerFinished::for_test(()), secret);
     assert_eq!(again, state);
 }
 
@@ -714,17 +715,22 @@ fn sealed_output_plans_multiple_updates_and_the_final_key() {
     let seq = KEY_UPDATE_SOFT_LIMIT - 1;
     traffic.sent = MAX_SENT_KEY_UPDATES.max() - 2;
     let count = 1 + interval + hard;
-    let updates = traffic.updates_for_write(seq, count).unwrap();
+    let updates = traffic.updates_for_write(&core.write, seq, count).unwrap();
     assert_eq!(updates.len(), 2);
     assert!(updates.eq([1, 1 + interval]));
     assert!(matches!(
-        traffic.updates_for_write(seq, count + 1),
+        traffic.updates_for_write(&core.write, seq, count + 1),
         Err(FULL)
     ));
     traffic.reply_pending = true;
-    let updates = traffic.updates_for_write(seq, count - 1).unwrap();
+    let updates = traffic
+        .updates_for_write(&core.write, seq, count - 1)
+        .unwrap();
     assert!(updates.eq([0, interval]));
-    assert!(matches!(traffic.updates_for_write(seq, count), Err(FULL)));
+    assert!(matches!(
+        traffic.updates_for_write(&core.write, seq, count),
+        Err(FULL)
+    ));
 }
 
 #[test]

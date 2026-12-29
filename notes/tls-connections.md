@@ -120,14 +120,6 @@ Hybrid component order is separately expressed by `Reserved::share`, `ClientExch
 
 **Let the state describe its next input.** The four `Side::on_message` matches, `certificate_due`, `hears`, `unsigned` and the manually paired `Received::require(kind, due)` encode parts of the same turn. A new state can compile with the generic message limit and the default permission to hear a message. Give each state an exhaustive input description with its allowed kinds, diagnostic expectation, certificate bound and signing suspension. Project reassembly policy and diagnostics from it. Keep state-specific precedence, including TLS 1.2 HelloRequest, optional status, a first CertificateRequest, and the saved certificate bound on cancellation. A complete message and the first byte of a forbidden message both matter.
 
-# Records
-
-## HND-065 - The two directions of protection share their keys through options
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**Make the two directions of record protection own their keys.** In `record13.rs` the read crypter lives in `ReadEpoch`, the write crypter in an option on `ConnectionCore`, application secrets in another optional structure, and the server's active write secret spends time in `server::Flown`. `install_application` takes an optional write secret and checks only that some writer exists. Model read and write epochs separately, with each application direction owning its secret and live crypter. Keep the request/reply state between them. A client awaiting an external signature can already read application records and follow updates while withholding delivery. A server can already have switched its writer while waiting for proof. Neither state is captured by one established flag. Preserve `Engine::take_received_into` as a delivery gate and the sequence continuity tested in `record13/tests.rs`.
-
 # Key logs
 
 ## HND-089 - Windows codes of the key log are plain numbers, and a test can pass without its subject

@@ -126,16 +126,14 @@ impl Established {
         Ok(Self::new(server, Exporter::Tls13(exporter)))
     }
 
-    /// A TLS 1.3 server, whose flight went out first. `read` and `write` are the application
-    /// secrets of the client and its own.
+    /// A TLS 1.3 server, whose flight went out first. Its writer is already active.
     pub(super) fn server13(
         records: &mut ConnectionCore,
         read: Box<TrafficSecret>,
-        write: Box<TrafficSecret>,
         exporter: Box<Secret>,
         client: PeerFinished<ClientIdentity>,
     ) -> Result<Self, Error> {
-        records.install_application(&client, read, Some(write))?;
+        records.install_application(&client, read)?;
         Ok(Self::new(client, Exporter::Tls13(exporter)))
     }
 

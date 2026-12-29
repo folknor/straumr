@@ -67,6 +67,7 @@ enum ReadEpoch {
     /// acknowledged: the largest `TLSInnerPlaintext` (content + type byte +
     /// padding) a record may carry. It survives `KeyUpdate`.
     Application {
+        secret: Box<TrafficSecret>,
         crypter: RecordCrypter,
         inbound_limit: Option<RecordSizeLimit>,
     },
@@ -171,17 +172,44 @@ impl ReadEpoch {
     }
 }
 
-/// The application traffic secrets of one connection and the `KeyUpdate`
-/// machinery over them, the same for both roles (RFC 8446 §§4.6.3, 7.2).
-/// `read` is the peer's `*_application_traffic_secret_N`, `write` ours; each
-/// `KeyUpdate` steps one of them. Created when the read side reaches the
-/// application epoch ([`ConnectionCore::install_application`]).
-pub(crate) struct TrafficSecrets {
-    read: Box<TrafficSecret>,
-    /// `None` at a client whose own Finished is not out: it reads in the application epoch
-    /// already and still writes under its handshake key, so there is no application data and no
-    /// `KeyUpdate` of ours. If the handshake is given up then, that is for good.
-    write: Option<Box<TrafficSecret>>,
+enum WriteEpoch {
+    Plaintext,
+    Handshake(RecordCrypter),
+    Application {
+        secret: Box<TrafficSecret>,
+        crypter: RecordCrypter,
+    },
+}
+impl WriteEpoch {
+    fn application(secret: Box<TrafficSecret>) -> Self {
+        Self::Application {
+            crypter: secret.crypter(),
+            secret,
+        }
+    }
+    fn installed(&self) -> Result<&TrafficSecret, Error> {
+        match self {
+            Self::Application { secret, .. } => Ok(secret),
+            _ => Err(Error::InappropriateState),
+        }
+    }
+    fn seq(&self) -> Option<u64> {
+        match self {
+            Self::Plaintext => None,
+            Self::Handshake(c) | Self::Application { crypter: c, .. } => Some(c.seq()),
+        }
+    }
+    fn crypter(&mut self) -> Option<&mut RecordCrypter> {
+        match self {
+            Self::Plaintext => None,
+            Self::Handshake(c) | Self::Application { crypter: c, .. } => Some(c),
+        }
+    }
+}
+
+/// Update accounting begins when we can receive updates, even before our Finished.
+#[derive(Default)]
+pub(crate) struct UpdateState {
     /// Length of the current run of back-to-back `KeyUpdate`s from the
     /// peer (see `MAX_CONSECUTIVE_KEY_UPDATES`); reset by any other record
     /// under the key an update retires.
@@ -209,36 +237,19 @@ pub(crate) struct TrafficSecrets {
     asked: bool,
 }
 
-impl TrafficSecrets {
-    fn new(read: Box<TrafficSecret>, write: Option<Box<TrafficSecret>>) -> Self {
-        TrafficSecrets {
-            read,
-            write,
-            consecutive: 0,
-            received: 0,
-            sent: 0,
-            reply_pending: false,
-            replies_wait: false,
-            asked: false,
-        }
-    }
-
-    /// `InappropriateState` until our Finished is out, and for good without one.
-    fn installed(&self) -> Result<&TrafficSecret, Error> {
-        self.write.as_deref().ok_or(Error::InappropriateState)
-    }
-
+impl UpdateState {
     /// Indices of the application fragments that need a KeyUpdate first.
     /// Use the same schedule to size the write and to emit it. A reply
     /// starts a fresh key immediately, otherwise the current one runs to
     /// the soft limit. The last permitted key runs to its hard limit.
     fn updates_for_write(
         &mut self,
+        epoch: &WriteEpoch,
         seq: u64,
         records: usize,
     ) -> Result<impl ExactSizeIterator<Item = usize> + use<>, Error> {
         // The same for every key: an update keeps the AEAD.
-        let cap = crate::tls::limits::write_records_per_key(self.installed()?.aead());
+        let cap = crate::tls::limits::write_records_per_key(epoch.installed()?.aead());
         let first = if self.reply_pending {
             0
         } else {
@@ -269,7 +280,7 @@ impl TrafficSecrets {
 
     /// Whether an answer is owed that does not wait for application data.
     fn reply_is_due(&self) -> bool {
-        self.write.is_some() && self.reply_pending && !self.replies_wait
+        self.reply_pending && !self.replies_wait
     }
 }
 
@@ -278,10 +289,10 @@ pub(crate) struct ConnectionCore {
     pub(super) io: RecordBuffers,
     role: Role,
     read: ReadEpoch,
-    write: Option<RecordCrypter>,
-    /// The application traffic secrets, once the read side reached the
+    write: WriteEpoch,
+    /// The update counters, once the read side reached the
     /// application epoch.
-    traffic: Option<TrafficSecrets>,
+    traffic: Option<UpdateState>,
     sent_close_notify: bool,
     /// The peer's `close_notify` was processed: nothing it sends afterwards
     /// is read (RFC 8446 §6.1). Lets callers tell a graceful shutdown from
@@ -334,7 +345,7 @@ impl ConnectionCore {
             io: RecordBuffers::default(),
             role,
             read,
-            write: None,
+            write: WriteEpoch::Plaintext,
             traffic: None,
             sent_close_notify: false,
             received_close_notify: false,
@@ -347,7 +358,7 @@ impl ConnectionCore {
     /// `None` while the record layer is still in the clear. Drives the
     /// automatic `KeyUpdate` before the per-key cap (RFC 8446 §5.5).
     pub(crate) fn write_seq(&self) -> Option<u64> {
-        self.write.as_ref().map(RecordCrypter::seq)
+        self.write.seq()
     }
 
     /// The current handshake's RFC 8449 limits (peer, local).
@@ -360,9 +371,9 @@ impl ConnectionCore {
         (self.peer_record_size_limit, inbound)
     }
 
-    /// The application traffic secrets, once installed.
+    /// The update counters, once installed.
     #[cfg(test)]
-    pub(crate) fn traffic(&self) -> Option<&TrafficSecrets> {
+    pub(crate) fn traffic(&self) -> Option<&UpdateState> {
         self.traffic.as_ref()
     }
 
@@ -440,28 +451,30 @@ impl ConnectionCore {
     /// application epoch: `read` opens the peer's next record, application
     /// plaintext is taken in from now on, no `change_cipher_spec` is (RFC 8446
     /// §5), and `KeyUpdate`s are followed. Our negotiated RFC 8449 limit is carried
-    /// across. The write side is not touched. The one
-    /// of a server is there since its own Finished, with a sequence number that
-    /// carries on, and `write` is the secret it is under. A client gets to it in
-    /// [`open_application_write`](Self::open_application_write).
+    /// across. The server keeps its live application writer and sequence number.
+    /// The client still owes its Finished under the handshake writer.
     pub(super) fn install_application<P>(
         &mut self,
         _finished: &PeerFinished<P>,
         read: Box<TrafficSecret>,
-        write: Option<Box<TrafficSecret>>,
     ) -> Result<(), Error> {
         self.require_handshake_boundary(HandshakeMessage::Finished)?;
         let ReadEpoch::Handshake { inbound_limit, .. } = self.read else {
             return Err(Error::InappropriateState);
         };
-        if self.write.is_none() {
+        if !matches!(
+            (self.role, &self.write),
+            (Role::Client, WriteEpoch::Handshake(_))
+                | (Role::Server, WriteEpoch::Application { .. })
+        ) {
             return Err(Error::InappropriateState);
         }
         self.read = ReadEpoch::Application {
             crypter: read.crypter(),
+            secret: read,
             inbound_limit,
         };
-        self.traffic = Some(TrafficSecrets::new(read, write));
+        self.traffic = Some(UpdateState::default());
         Ok(())
     }
 
@@ -475,12 +488,10 @@ impl ConnectionCore {
         &mut self,
         secret: Box<TrafficSecret>,
     ) -> Result<(), Error> {
-        let traffic = self.traffic.as_mut().ok_or(Error::InappropriateState)?;
-        if traffic.write.is_some() {
+        if self.traffic.is_none() {
             return Err(Error::InappropriateState);
         }
-        self.write = Some(secret.crypter());
-        traffic.write = Some(secret);
+        self.finish_write(secret)?;
         self.discharge_key_update_reply()?;
         self.check_write_error()
     }
@@ -499,11 +510,7 @@ impl ConnectionCore {
     /// Whether data of the peer has a reader: the handshake is complete, or can
     /// still be.
     fn delivers(&self) -> bool {
-        !self.sent_close_notify
-            || self
-                .traffic
-                .as_ref()
-                .is_some_and(|traffic| traffic.write.is_some())
+        !self.sent_close_notify || (self.traffic.is_some() && self.write.installed().is_ok())
     }
 
     /// Whether the "skip rejected early data" window is still open (test and
@@ -519,7 +526,7 @@ impl ConnectionCore {
     /// Test hook: fast-forward the write-side record sequence counter.
     #[cfg(test)]
     pub(crate) fn set_write_seq_for_test(&mut self, seq: u64) {
-        if let Some(c) = self.write.as_mut() {
+        if let Some(c) = self.write.crypter() {
             c.set_seq_for_test(seq);
         }
     }
@@ -570,7 +577,15 @@ impl ConnectionCore {
     }
 
     pub(crate) fn set_write(&mut self, crypter: RecordCrypter) {
-        self.write = Some(crypter);
+        self.write = WriteEpoch::Handshake(crypter);
+    }
+
+    pub(super) fn finish_write(&mut self, secret: Box<TrafficSecret>) -> Result<(), Error> {
+        if !matches!(self.write, WriteEpoch::Handshake(_)) {
+            return Err(Error::InappropriateState);
+        }
+        self.write = WriteEpoch::application(secret);
+        Ok(())
     }
 
     /// Drains any received application plaintext.
@@ -603,10 +618,8 @@ impl ConnectionCore {
     /// ended, unless our own Finished is still to come or replies wait for our next
     /// application record, which the answer then precedes.
     pub(super) fn discharge_key_update_reply(&mut self) -> Result<(), Error> {
-        if self
-            .traffic
-            .as_ref()
-            .is_some_and(TrafficSecrets::reply_is_due)
+        if self.traffic.as_ref().is_some_and(UpdateState::reply_is_due)
+            && self.write.installed().is_ok()
         {
             self.reply_to_key_update()
         } else {
@@ -644,7 +657,7 @@ impl ConnectionCore {
     /// new key is installed only once the message is queued.
     fn emit_key_update(&mut self, request_peer_update: bool) -> Result<(), Error> {
         let traffic = self.traffic.as_mut().ok_or(Error::InappropriateState)?;
-        traffic.installed()?;
+        self.write.installed()?;
         MAX_SENT_KEY_UPDATES.check_next(traffic.sent)?;
         self.check_write_error()?;
         let ku = KeyUpdate {
@@ -653,9 +666,8 @@ impl ConnectionCore {
         self.emit_record(ContentType::Handshake, &ku.encode());
         self.check_write_error()?;
         let traffic = self.traffic.as_mut().ok_or(Error::InappropriateState)?;
-        let next = Box::new(traffic.installed()?.next());
-        self.write = Some(next.crypter());
-        traffic.write = Some(next);
+        let next = Box::new(self.write.installed()?.next());
+        self.write = WriteEpoch::application(next);
         traffic.sent += 1;
         if request_peer_update {
             traffic.asked = true;
@@ -713,18 +725,22 @@ impl ConnectionCore {
         }
         MAX_CONSECUTIVE_KEY_UPDATES.check(traffic.consecutive)?;
         traffic.received = traffic.received.saturating_add(1);
-        let next = Box::new(traffic.read.next());
-        let crypter = next.crypter();
+
         if !self.io.hs_pending.is_empty() {
             return Err(RecordRule::BehindMessage(HandshakeMessage::KeyUpdate).into());
         }
-        let ReadEpoch::Application { crypter: read, .. } = &mut self.read else {
+        let ReadEpoch::Application {
+            crypter: read,
+            secret,
+            ..
+        } = &mut self.read
+        else {
             return Err(Error::Internal(
                 crate::tls::InternalFault::MissingApplicationEpoch,
             ));
         };
-        *read = crypter;
-        traffic.read = next;
+        **secret = secret.next();
+        *read = secret.crypter();
         // Owe the peer our own KeyUpdate (not_requested - RFC 9846 §4.7.3
         // permits only one round of request). A half-closed sender has no
         // next application record: accept the peer's new read epoch
@@ -747,7 +763,7 @@ impl ConnectionCore {
     /// below 64, so the cap is never zero.
     fn outbound_fragment_cap(&self) -> usize {
         match self.peer_record_size_limit {
-            Some(limit) if self.write.is_some() => {
+            Some(limit) if !matches!(self.write, WriteEpoch::Plaintext) => {
                 limit.send_cap(crate::tls::version::Version::Tls13)
             }
             _ => MAX_PLAINTEXT_FRAGMENT,
@@ -791,7 +807,7 @@ impl ConnectionCore {
     /// Frames exactly one record carrying all of `payload`; the caller has
     /// already bounded it (see [`Self::emit_record`]).
     fn emit_one_record(&mut self, ct: ContentType, payload: &[u8]) {
-        match &mut self.write {
+        match self.write.crypter() {
             Some(crypter) => match self
                 .io
                 .output
@@ -1061,7 +1077,7 @@ impl RecordLayer for ConnectionCore {
     }
 
     fn key_updates(&self) -> KeyUpdates {
-        let updates = |traffic: &TrafficSecrets| KeyUpdates {
+        let updates = |traffic: &UpdateState| KeyUpdates {
             received: traffic.received,
             sent: traffic.sent,
         };
@@ -1073,7 +1089,7 @@ impl RecordLayer for ConnectionCore {
     /// both the record budget and the output queue for the whole write,
     /// including all required key updates, before emitting its first byte.
     fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        let open = |traffic: &TrafficSecrets| traffic.write.is_some();
+        let open = |_: &UpdateState| self.write.installed().is_ok();
         if self.sent_close_notify
             || self.reply_required()
             || !self.traffic.as_ref().is_some_and(open)
@@ -1084,7 +1100,9 @@ impl RecordLayer for ConnectionCore {
         let chunks = fragments(data, self.outbound_fragment_cap());
         let seq = self.write_seq().ok_or(Error::InappropriateState)?;
         let traffic = self.traffic.as_mut().ok_or(Error::InappropriateState)?;
-        let mut updates = traffic.updates_for_write(seq, chunks.len())?.peekable();
+        let mut updates = traffic
+            .updates_for_write(&self.write, seq, chunks.len())?
+            .peekable();
         const OVERHEAD: usize = crate::tls::limits::unpadded_wire(0);
         let wire_bytes = data
             .len()

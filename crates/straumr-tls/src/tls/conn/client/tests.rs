@@ -1276,7 +1276,7 @@ fn awaiting_signature(seed: &[u8]) -> (ClientConnection, Direction) {
         .unwrap();
     let server = PeerFinished::for_test(VerifiedServer::for_test());
     let read = Box::new(TrafficSecret::aes128(SERVER_APPLICATION));
-    records.install_application(&server, read, None).unwrap();
+    records.install_application(&server, read).unwrap();
     let identity = client.side.config.common.identity.clone().unwrap();
     client.pass_hello(|keyed| {
         ClientState::Signature(Box::new(UnsignedFlight {

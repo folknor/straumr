@@ -222,8 +222,6 @@ pub(crate) struct Flown {
     transcript: Transcript,
     handshake: Box<TrafficSecret>,
     read: Box<TrafficSecret>,
-    /// Our Finished already installed the key from it.
-    write: Box<TrafficSecret>,
     exporter: Box<Secret>,
 }
 
@@ -419,12 +417,10 @@ impl<R: RngCore + CryptoRng> Side for Server13<R> {
                     mut transcript,
                     handshake,
                     read,
-                    write,
                     exporter,
                 } = *flown;
                 let client = PeerFinished::tls13(client, &handshake, &mut transcript, message)?;
-                Established::server13(cx.records, read, write, exporter, client)
-                    .map(Progress::Complete)
+                Established::server13(cx.records, read, exporter, client).map(Progress::Complete)
             }
         }
     }
@@ -842,7 +838,7 @@ impl Signing {
         let exporter = Box::new(secrets.exporter);
         let read = Box::new(secrets.client);
         let write = Box::new(secrets.server);
-        cx.records.set_write(write.crypter());
+        cx.records.finish_write(write)?;
         #[cfg(test)]
         {
             cx.side.server_secret = Some(keys.server.clone());
@@ -851,7 +847,6 @@ impl Signing {
             transcript,
             handshake,
             read,
-            write,
             exporter,
         });
         // mTLS: expect Certificate next instead of Finished.

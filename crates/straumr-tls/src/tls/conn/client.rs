@@ -843,7 +843,7 @@ fn on_finished(
     let read = Box::new(secrets.server);
     // The server writes under its application key from here on, whether or
     // not our own flight has to wait.
-    cx.records.install_application(&server, read, None)?;
+    cx.records.install_application(&server, read)?;
 
     let mut tail = Tail {
         transcript,
