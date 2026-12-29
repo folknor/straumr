@@ -10,10 +10,11 @@ which reports a bug in the HTTP client.
 
 ## Features
 
-Event dispatch compiles away without `observer`. The common thread launcher stays
-beside the events reporting its failures. Only users of child supervision need
-the operating system error numbers and process queues.
+The default build provides event types, subjects, levels and bounded formatting.
+It compiles out dispatch and excludes the thread launcher and process supervisor.
 
+- `threads` enables the shared thread launcher. Thread roles and startup
+  failure events remain available in the model for all builds.
 - `process` enables shared child supervision for SFTP and proxy discovery, including
   the Unix `rustix` dependency for error numbers. The shared owner keeps one
   admission limit and one reaper across both crates.

@@ -61,20 +61,10 @@ const fn parts(
     }
 }
 
-const IDENTITY: Level = Level::Warn;
-const JUDGEMENT: Level = Level::Debug;
+pub(crate) const IDENTITY: Level = Level::Warn;
+pub(crate) const JUDGEMENT: Level = Level::Debug;
 
 impl Event {
-    #[doc(hidden)]
-    pub fn identity_enabled() -> bool {
-        crate::enabled_for(IDENTITY)
-    }
-
-    #[doc(hidden)]
-    pub fn judgement_enabled() -> bool {
-        crate::enabled_for(JUDGEMENT)
-    }
-
     /// What this is about, if it is about one thing that has a number: the narrowest, so a
     /// connection and not its server. `None` too if that is not known, as for an unnumbered connection served by the application.
     pub const fn subject(self) -> Option<EventSubject> {

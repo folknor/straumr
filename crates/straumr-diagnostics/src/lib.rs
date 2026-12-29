@@ -47,6 +47,7 @@ mod gather;
 mod http;
 #[cfg(any(feature = "observer", feature = "process", test))]
 mod locks;
+mod model;
 #[doc(hidden)]
 #[cfg(any(feature = "process", test))]
 pub mod process;
@@ -54,6 +55,7 @@ mod proxy;
 mod server;
 mod sftp;
 mod subject;
+#[cfg(any(feature = "threads", test))]
 mod thread;
 pub use certificate::CertificateFault;
 mod tls;
@@ -69,6 +71,7 @@ pub use http::{
     HttpFailure, HttpLimit, HttpProtocol, HttpRetiredProtocol, HttpRetirement, SocketFailure,
     SocketOperation,
 };
+pub use model::{HelperInvocation, Level, ProcessOwner, ProcessStopOp, ThreadRole};
 pub use proxy::{
     DiscoveryAction, DiscoveryCause, DiscoveryStage, ForwardDispatch, ForwardLogin, HttpStatusCode,
     ProxyBypassList, ProxyHelperExit, ProxyHelperQuery, ProxyLookupFailure, ProxyOriginTlsFailure,
@@ -84,7 +87,7 @@ pub use sftp::{SftpEnd, SftpPipeOp, SftpTimeout};
 #[doc(hidden)]
 pub use straumr_base::nothing_locked;
 pub use subject::EventSubject;
-pub use thread::ThreadRole;
+#[cfg(any(feature = "threads", test))]
 #[doc(hidden)]
 pub use thread::{NamedThread, ThreadHandle};
 pub use tls::{
@@ -101,51 +104,6 @@ pub use ws::{WsCleanup, WsFailure, WsRefusal, WsRole};
 #[doc(hidden)]
 pub const REPORTING: bool = cfg!(feature = "observer");
 
-/// One launch attempt, stable across delayed reap reports and PID reuse.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HelperInvocation {
-    pub query: ProxyHelperQuery,
-    pub number: std::num::NonZeroU64,
-}
-impl HelperInvocation {
-    pub fn new(query: ProxyHelperQuery) -> Self {
-        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        Self {
-            query,
-            number: allocate(&LAST),
-        }
-    }
-}
-
-/// What a process was started for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ProcessOwner {
-    /// The SFTP session with this number, which mostly speaks through `ssh`.
-    SftpSession(SessionId),
-    /// Reading proxy settings, by a program such as `gsettings`.
-    ProxyHelper(HelperInvocation),
-}
-
-/// A step in ending a process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ProcessStopOp {
-    /// Killing it.
-    Kill,
-    /// Finding out that it has ended.
-    Reap,
-}
-
-impl std::fmt::Display for ProcessStopOp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Kill => "killing the process",
-            Self::Reap => "reaping the process",
-        })
-    }
-}
-
 mod event;
 pub use event::{Event, HttpShutdown};
 
@@ -155,23 +113,26 @@ pub use event::{Event, HttpShutdown};
 /// component, and an observer can select by the event itself.
 pub const LOG_TARGET: &str = "straumr";
 
-macro_rules! levels {
-    ($($level:ident),+) => {
-        /// Severity of a diagnostic.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum Level { $($level),+ }
-
-        impl Level {
-            const ALL: &'static [Self] = &[$(Self::$level),+];
-
-            #[cfg(feature = "log")]
-            const fn of_log(self) -> log::Level {
-                match self { $(Self::$level => log::Level::$level),+ }
-            }
+#[cfg(feature = "log")]
+impl Level {
+    const fn of_log(self) -> log::Level {
+        match self {
+            Self::Debug => log::Level::Debug,
+            Self::Warn => log::Level::Warn,
+            Self::Error => log::Level::Error,
         }
-    };
+    }
 }
-levels!(Debug, Warn, Error);
+impl Event {
+    #[doc(hidden)]
+    pub fn identity_enabled() -> bool {
+        enabled_for(subject::IDENTITY)
+    }
+    #[doc(hidden)]
+    pub fn judgement_enabled() -> bool {
+        enabled_for(subject::JUDGEMENT)
+    }
+}
 
 /// Reports an event without evaluating its payload in builds without diagnostics.
 #[cfg(feature = "observer")]

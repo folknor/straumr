@@ -14,7 +14,8 @@ exclude = ["/tests"]
 all-features = true
 
 [features]
-process = ["dep:rustix"]
+threads = []
+process = ["threads", "dep:rustix"]
 observer = []
 log = ["observer", "dep:log"]
 
