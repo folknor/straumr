@@ -210,6 +210,11 @@ pub struct ClientLimits {
     /// every connection under the pool lock when admitting a new dial.
     /// Default: 256 total, with 64 per host by default.
     pub connections: usize,
+    /// Callers that can join shared dial queues across this client. This includes the
+    /// caller claiming the next turn until it starts dialing. Zero refuses new shared
+    /// dials. Existing available connections remain usable.
+    /// Default: 1,024.
+    pub pending_dials: usize,
 }
 
 impl Default for ClientLimits {
@@ -229,6 +234,7 @@ impl Default for ClientLimits {
             h2_connection_window: 1 << 23,
             buffered_body: BufferedBytes(32 * 1024 * 1024),
             connections: 256,
+            pending_dials: 1024,
         }
     }
 }

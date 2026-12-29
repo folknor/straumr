@@ -94,18 +94,6 @@ Lifecycle tests now run without observer support and the disabled sink avoids co
 
 # Queues without a bound
 
-## WAIT-055 - Any number of callers can wait for a place on a route
-
-*Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*
-
-`client/pool.rs::enter` joins `Waiting` when callers share a dial and find no place. Each caller adds a seat and can retain a waker. Lapse marks it absent, leaving it registered until drop. The connection and stream caps bound offers, not seats. `Table::align` can scan all seats and search the offers vector for each while the connection capacity and waiting locks are held. A slow dial with many live callers increases both storage and time inside the locks. This queue is distinct from the bounded slot queue.
-
-Give the pool an explicit waiting budget with a typed pool refusal and index offers by waiter. Test a held dial with more callers than the budget, lapse, cancellation and FIFO reassignment using the supplied clock. Count registrations and visits under load in a deterministic test.
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Waiters have no client-side count bound.** A pending shared dial can have one gate queue entry and one waiting registration per live waiting request. Connection, origin and stream ceilings count other things. A caller can keep adding requests during a slow dial, and the time limits can be off. Cancellation releases spots, so this is live demand, not evidence of a permanent leak. Offer bounded pending admission with a distinct PoolLimit and a permit owned by the waiting future. Test saturation and reclamation on drop, timeout and shared failure. The current Config advice to use an application semaphore describes an external bound only.
-
 ## WAIT-056 - Reads of bodies queue without a limit in an executor of the process
 
 *Hygiene hunt, `http-session`; paths relative to `crates/straumr-http/src/`.*

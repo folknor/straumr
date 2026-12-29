@@ -2,7 +2,7 @@
 use super::pipe::Room;
 use super::*;
 use crate::locks::WaitingLock;
-use std::sync::Weak;
+use std::sync::{Weak, atomic::AtomicUsize};
 use straumr_base::{
     RankedGuard, nothing_locked,
     wakers::{CallerWaker, handoff},
@@ -52,7 +52,7 @@ struct Table {
     waiters: BTreeMap<WaiterId, Seat>,
     /// At most one for each of them, and for each connection no more than it has
     /// places free.
-    offers: Vec<Offer>,
+    offers: BTreeMap<WaiterId, Offer>,
     /// The last to have the turn to dial. It can be waiting because of an offer to another. It
     /// is woken when anybody leaves, since that can be what it waits for.
     first: Option<WaiterId>,
@@ -81,7 +81,7 @@ impl Table {
     /// it and has not looked since, so it needs no other wake.
     fn trim(&mut self, cap: &Weak<dyn Room>, free: usize) -> usize {
         let mut held = 0;
-        self.offers.retain(|offer| {
+        self.offers.retain(|_, offer| {
             let own = offer.cap.ptr_eq(cap);
             held += usize::from(own);
             !own || held <= free
@@ -97,17 +97,17 @@ impl Table {
             return calls;
         }
         for (&waiter, seat) in &mut self.waiters {
-            if seat.absent
-                || !opened.newer_than(seat.after)
-                || self.offers.iter().any(|offer| offer.waiter == waiter)
-            {
+            if seat.absent || !opened.newer_than(seat.after) || self.offers.contains_key(&waiter) {
                 continue;
             }
-            self.offers.push(Offer {
+            self.offers.insert(
                 waiter,
-                cap: Weak::clone(cap),
-                end: None,
-            });
+                Offer {
+                    waiter,
+                    cap: Weak::clone(cap),
+                    end: None,
+                },
+            );
             calls.offered = true;
             calls.wakers.extend(seat.waker.take());
             held += 1;
@@ -119,7 +119,7 @@ impl Table {
     }
 
     fn offer_to(&self, waiter: WaiterId) -> Option<&Offer> {
-        self.offers.iter().find(|offer| offer.waiter == waiter)
+        self.offers.get(&waiter)
     }
 }
 
@@ -129,6 +129,15 @@ impl Table {
 pub(crate) struct Waiter {
     waiting: Arc<Waiting>,
     id: WaiterId,
+    // Returned after removing the registration, including on cancellation.
+    _permit: Permit,
+}
+
+struct Permit(Arc<AtomicUsize>);
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, SeqCst);
+    }
 }
 
 /// Who asks for a place, and so which of the free ones are there for it.
@@ -174,7 +183,19 @@ impl Waiting {
     }
 
     /// The caller can use connections that came into the pool after `after`. None admits any age.
-    pub(crate) fn join(self: Arc<Self>, after: Option<Stamp>) -> Waiter {
+    #[cfg(test)]
+    fn join(self: Arc<Self>, after: Option<Stamp>) -> Waiter {
+        self.admit(after, &Arc::new(AtomicUsize::new(1))).unwrap()
+    }
+
+    pub(crate) fn admit(
+        self: Arc<Self>,
+        after: Option<Stamp>,
+        free: &Arc<AtomicUsize>,
+    ) -> Option<Waiter> {
+        free.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+            .ok()?;
+        let permit = Permit(Arc::clone(free));
         let mut table = self.lock();
         table.last = table
             .last
@@ -187,7 +208,11 @@ impl Waiting {
         };
         table.waiters.insert(id, seat);
         drop(table);
-        Waiter { waiting: self, id }
+        Some(Waiter {
+            waiting: self,
+            id,
+            _permit: permit,
+        })
     }
 
     /// The connection has `free` places. Its capacity is locked here and in all
@@ -218,13 +243,13 @@ impl Waiting {
         let here = |offer: &Offer| offer.cap.ptr_eq(cap);
         let others = table
             .offers
-            .iter()
+            .values()
             .filter(|offer| here(offer) && Some(offer.waiter) != own);
         let there = others.count() < free;
         if there && own.is_some() {
             table
                 .offers
-                .retain(|offer| Some(offer.waiter) != own || !here(offer));
+                .retain(|_, offer| Some(offer.waiter) != own || !here(offer));
         }
         there
     }
@@ -246,7 +271,7 @@ impl Waiting {
         let mut table = self.lock();
         table
             .offers
-            .retain(|offer| offer.waiter != waiter || !offer.cap.ptr_eq(cap));
+            .retain(|_, offer| offer.waiter != waiter || !offer.cap.ptr_eq(cap));
         table.align(cap, opened, free)
     }
 
@@ -262,7 +287,7 @@ impl Waiting {
         let Table {
             waiters, offers, ..
         } = &mut *table;
-        offers.retain(|offer| {
+        offers.retain(|_, offer| {
             let over = offer.cap.ptr_eq(cap) && offer.end.is_some_and(|end| end.passed(now));
             if over && let Some(seat) = waiters.get_mut(&offer.waiter) {
                 seat.absent = true;
@@ -271,7 +296,7 @@ impl Waiting {
         });
         let calls = table.align(cap, opened, free);
         let mut next = Deadline::NEVER;
-        for offer in &mut table.offers {
+        for offer in table.offers.values_mut() {
             if offer.cap.ptr_eq(cap) {
                 let end = offer
                     .end
@@ -324,7 +349,7 @@ impl Waiter {
             return cap.withdraw(self.id);
         }
         let mut table = self.waiting.lock();
-        table.offers.retain(|offer| offer.waiter != self.id);
+        table.offers.remove(&self.id);
         Calls::default()
     }
 
@@ -438,7 +463,7 @@ mod tests {
     impl Route {
         fn offers(&self) -> Vec<WaiterId> {
             let table = self.waiting.lock();
-            table.offers.iter().map(|offer| offer.waiter).collect()
+            table.offers.keys().copied().collect()
         }
     }
     fn look(entry: &Entry, waiter: &Waiter) -> Option<Reservation> {

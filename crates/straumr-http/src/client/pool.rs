@@ -27,6 +27,7 @@ pub(super) struct Pool {
     count: Arc<session::Sequence>,
     slots: Arc<Slots>,
     turn: Duration,
+    pending: Arc<AtomicUsize>,
     max_origins: usize,
     max_connections_per_host: usize,
     max_idle: usize,
@@ -440,6 +441,7 @@ impl Pool {
             count: Arc::default(),
             slots: Slots::new(cfg.limits.connections, purpose),
             turn: OFFER_TIME,
+            pending: Arc::new(AtomicUsize::new(cfg.limits.pending_dials)),
             max_origins: cfg.limits.origins,
             max_connections_per_host: cfg.max_connections_per_host,
             max_idle: cfg.idle_pool.map_or(0, |p| p.max_per_host.get()),
@@ -641,7 +643,12 @@ impl Pool {
             if shares && place.is_none() {
                 // Only now, or a pump would offer places to a caller that waits for nothing,
                 // and arm a timer for each.
-                let joined = waiter.insert(origin.waiting(&route.key, self.turn).join(route.after));
+                let joined = waiter.insert(
+                    origin
+                        .waiting(&route.key, self.turn)
+                        .admit(route.after, &self.pending)
+                        .ok_or_else(|| full(PoolLimit::PendingDials))?,
+                );
                 place = origin.reserve(&route, now, Claim::Waiter(joined));
             }
             if let Some(reservation) = place {

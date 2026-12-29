@@ -225,6 +225,34 @@ async fn origin_limit_evicts_only_the_oldest_eligible_origin() {
     assert!(!origins.contains_key(&b));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_held_dial_has_bounded_waiters_and_cancellation_reclaims_admission() {
+    let mut cfg = Config::default();
+    cfg.limits.pending_dials = 1;
+    let pool = Pool::new(&cfg, ClientPurpose::Application);
+    let a = key("a.test");
+    let home = home();
+    let end = deadline();
+    let [way, _] = two_ways();
+    let checkout =
+        || pool.test_checkout(&a, Protocol::Http2, Chosen(way.clone()), &home, None, &end);
+    let Checkout::Dial(ticket) = checkout().await.unwrap() else {
+        panic!()
+    };
+    let mut waiter = Box::pin(checkout());
+    assert!(poll_once(&mut waiter).await.is_none());
+    assert_eq!(
+        checkout().await.err().unwrap().kind(),
+        ErrorKind::PoolFull(PoolLimit::PendingDials)
+    );
+    drop(waiter);
+    let mut next = Box::pin(checkout());
+    assert!(poll_once(&mut next).await.is_none());
+    ticket.failed(Error::new(ErrorKind::Connect));
+    assert_eq!(next.await.err().unwrap().kind(), ErrorKind::Connect);
+    assert_eq!(pool.pending.load(SeqCst), 1);
+}
+
 /// The time stands still, so all of it happens at one instant.
 #[tokio::test(start_paused = true)]
 async fn h2_waiters_share_only_overlapping_failures_in_their_partition() {

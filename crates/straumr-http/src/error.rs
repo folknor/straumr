@@ -44,6 +44,8 @@ impl ConnectStage {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PoolLimit {
+    /// All shared dial registrations are in use.
+    PendingDials,
     /// [`ClientLimits::origins`](crate::ClientLimits::origins), with all of
     /// them in use.
     Origins,
@@ -1319,6 +1321,7 @@ impl fmt::Display for ErrorKind {
             Self::HeadTimeout => "no response came within the head timeout",
             Self::PingTimeout => "the server did not answer an HTTP/2 ping in time",
             Self::PoolFull(limit) => match limit {
+                PoolLimit::PendingDials => "the shared dial queues are full",
                 PoolLimit::Origins => "the pool has connections to too many origins",
                 PoolLimit::ConnectionsPerHost => "the pool has no free connection for the origin",
                 PoolLimit::Connections => "the pool has too many connections",

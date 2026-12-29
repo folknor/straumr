@@ -81,6 +81,7 @@ fn actual() -> Vec<Row> {
         h2_connection_window,
         buffered_body,
         connections,
+        pending_dials,
     } = limits;
     let crate::DialOptions {
         resolver,
@@ -191,6 +192,7 @@ fn actual() -> Vec<Row> {
             "limits.connections",
             format!("{connections} total, with {per_host} per host by default"),
         ),
+        ("limits.pending_dials", count(pending_dials as u64)),
         ("dial.resolver", "none".to_owned()),
         (
             "dial.dns",

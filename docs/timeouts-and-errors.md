@@ -409,6 +409,7 @@ Pass `Duration::MAX` to remove it.
 | `limits.h2_connection_window` | 8 MiB |
 | `limits.buffered_body` | 32 MiB |
 | `limits.connections` | 256 total, with 64 per host by default |
+| `limits.pending_dials` | 1,024 |
 | `dial.resolver` | none |
 | `dial.dns` | the 16 that are shared |
 | `dial.attempt_delay` | 250 ms |

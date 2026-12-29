@@ -191,7 +191,8 @@ pub struct Config {
     /// the very caller that asks, or one that is waiting for it. A wait for that
     /// might end with nothing but the timeout. What a request does wait for ends by
     /// itself: a dial that it can share, a place that is offered to somebody else for
-    /// a moment, and a connection that is closing. To have requests wait in line, put
+    /// a moment, and a connection that is closing. Shared dial queues are bounded
+    /// by [`ClientLimits::pending_dials`]. To have requests wait in line, put
     /// a semaphore in front of the client with as many permits as may be under way,
     /// and hold one until the body was read. The refused attempt has sent nothing,
     /// but a redirect or an attempt before it can have: see
@@ -291,6 +292,7 @@ impl Config {
             h2_connection_window: _,
             buffered_body: _,
             connections: _,
+            pending_dials: _,
         } = limits;
         use ClientSetting::*;
         for (id, valid) in [
