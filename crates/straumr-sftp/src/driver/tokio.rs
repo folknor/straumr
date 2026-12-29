@@ -114,6 +114,14 @@ impl Process {
     }
 }
 
+type Output = Pin<Box<dyn AsyncWrite + Send>>;
+enum Writer {
+    Open { stream: Output, dirty: bool },
+    Closing(Output),
+    Finished,
+    Stopped,
+}
+
 struct Pipes {
     /// The number of the session.
     session: u64,
@@ -121,15 +129,12 @@ struct Pipes {
     /// Both are dropped when the session ends, which closes them, and the writer
     /// as soon as it fails.
     read: Option<Pin<Box<dyn AsyncRead + Send>>>,
-    write: Option<Pin<Box<dyn AsyncWrite + Send>>>,
+    write: Writer,
     process: Option<Process>,
     buf: Vec<u8>,
     written: u64,
     /// What `written` was when `poll_step` last returned.
     reported: u64,
-    unflushed: bool,
-    /// All output is flushed, and the rest is closing.
-    finished: bool,
     failure: Option<PipeFailure>,
 }
 
@@ -137,7 +142,10 @@ impl Pipes {
     /// Try one write so the caller can check its deadline between short writes.
     /// Ready when all is written and flushed, or cannot be.
     fn poll_output(&mut self, cx: &mut Context<'_>, session: &mut Session) -> Poll<()> {
-        if let Some(write) = &mut self.write
+        if let Writer::Open {
+            stream: write,
+            dirty,
+        } = &mut self.write
             && !session.output().is_empty()
         {
             let output = session.output();
@@ -147,7 +155,7 @@ impl Pipes {
                 Ok(count) => {
                     session.advance_output(count);
                     self.written += count as u64;
-                    self.unflushed = true;
+                    *dirty = true;
                     if !session.output().is_empty() {
                         // Neither a ready writer nor a pending local source has
                         // promised to wake us for the rest of this output.
@@ -162,12 +170,15 @@ impl Pipes {
                         PipeOp::WriteInput,
                         error,
                     ));
-                    self.write = None;
+                    self.write = Writer::Stopped;
                 }
             }
         }
-        if let Some(write) = &mut self.write
-            && self.unflushed
+        if let Writer::Open {
+            stream: write,
+            dirty,
+        } = &mut self.write
+            && *dirty
         {
             if let Err(error) = ready!(poll_again(write.as_mut().poll_flush(cx), cx)) {
                 self.failure.get_or_insert(PipeFailure::new(
@@ -175,9 +186,10 @@ impl Pipes {
                     PipeOp::FlushInput,
                     error,
                 ));
-                self.write = None;
+                self.write = Writer::Stopped;
+            } else {
+                *dirty = false;
             }
-            self.unflushed = false;
         }
         Poll::Ready(())
     }
@@ -285,11 +297,11 @@ impl Transport for Pipes {
     }
 
     fn stop_output(&mut self, _: &mut Session) {
-        self.write = None;
+        self.write = Writer::Stopped;
     }
 
     fn is_broken(&self) -> bool {
-        self.write.is_none()
+        matches!(self.write, Writer::Stopped | Writer::Finished)
     }
 
     fn take_end(&mut self, session: &mut Session) -> Option<TransportEnd> {
@@ -331,21 +343,22 @@ impl Transport for Pipes {
             return Poll::Ready(Ok(crate::transport::Close::Expired));
         }
         ready!(self.poll_output(cx, session));
-        if self.write.is_none() && !self.finished {
-            return Poll::Ready(Err(TransportEnd::Ended));
-        }
-        self.finished = true;
-        if let Some(write) = &mut self.write {
+        self.write = match std::mem::replace(&mut self.write, Writer::Stopped) {
+            Writer::Stopped => return Poll::Ready(Err(TransportEnd::Ended)),
+            Writer::Open { stream, .. } => Writer::Closing(stream),
+            other => other,
+        };
+        if let Writer::Closing(write) = &mut self.write {
             if let Err(error) = ready!(poll_again(write.as_mut().poll_shutdown(cx), cx)) {
                 self.failure.get_or_insert(PipeFailure::new(
                     self.session,
                     PipeOp::ShutdownInput,
                     error,
                 ));
-                self.write = None;
+                self.write = Writer::Stopped;
                 return Poll::Ready(Err(TransportEnd::Ended));
             }
-            self.write = None;
+            self.write = Writer::Finished;
         }
         if let Some(process) = &mut self.process {
             ready!(process.poll_end(cx, ProcessFailure::has_ended));
@@ -362,13 +375,13 @@ impl Pipes {
     /// Whether nothing can be sent any more and nothing is unanswered.
     fn is_over(&self, session: &Session) -> bool {
         // Output that `poll_close` has closed has not failed.
-        self.is_broken() && !self.finished && !session.awaits_reply()
+        matches!(self.write, Writer::Stopped) && !session.awaits_reply()
     }
 
     fn stop(&mut self) -> Option<StopFailure> {
         self.timer.disarm();
         self.read = None;
-        self.write = None;
+        self.write = Writer::Stopped;
         let mut process = self.process.take()?;
         process.stop_collecting();
         if crate::process::retire(&process.stderr) == crate::process::Disposition::Relinquish {
@@ -685,13 +698,14 @@ impl Sftp {
             session,
             timer,
             read: Some(read),
-            write: Some(write),
+            write: Writer::Open {
+                stream: write,
+                dirty: false,
+            },
             process,
             buf: vec![0; crate::limits::IO_BUFFER],
             written: 0,
             reported: 0,
-            unflushed: false,
-            finished: false,
             failure: None,
         };
         let client = Client::start(pipes, options, deadline).await?;

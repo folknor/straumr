@@ -41,7 +41,7 @@ mod polled {
     use ::tokio::io::{AsyncRead, ReadBuf};
     use ::tokio::time::Sleep;
 
-    use crate::process::Backoff;
+    use crate::process::StderrPoll;
 
     /// A reader that says `WouldBlock` and cannot say when to ask again. So it is
     /// asked after a while.
@@ -50,7 +50,7 @@ mod polled {
     /// in a loop has to yield.
     pub(in crate::driver::tokio) struct Polled<R> {
         reader: R,
-        backoff: Backoff,
+        backoff: StderrPoll,
         pause: Option<Pin<Box<Sleep>>>,
     }
 
@@ -58,7 +58,7 @@ mod polled {
         pub(in crate::driver::tokio) fn new(reader: R) -> Self {
             Self {
                 reader,
-                backoff: Backoff::default(),
+                backoff: StderrPoll::default(),
                 pause: None,
             }
         }
@@ -80,17 +80,16 @@ mod polled {
                     this.pause = None;
                 }
                 let result = this.reader.read(buf.initialize_unfilled());
-                if matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
+                if let Some(delay) = this.backoff.delay(&result) {
                     #[expect(
                         clippy::disallowed_methods,
                         reason = "Windows pipe readiness follows runtime time independently of session limits."
                     )]
                     // real-time: how often to ask goes by the runtime, and no clock of a session tells of input.
-                    let pause = ::tokio::time::sleep(this.backoff.next());
+                    let pause = ::tokio::time::sleep(delay);
                     this.pause = Some(Box::pin(pause));
                     continue;
                 }
-                this.backoff = Backoff::default();
                 return Poll::Ready(result.map(|count| buf.advance(count)));
             }
         }

@@ -370,6 +370,26 @@ impl Backoff {
     }
 }
 
+/// A temporarily empty pipe backs off. An interruption says nothing about
+/// readiness and must not restart the delay.
+#[cfg(any(windows, all(feature = "tokio", test)))]
+#[derive(Default)]
+pub(crate) struct StderrPoll(Backoff);
+
+#[cfg(any(windows, all(feature = "tokio", test)))]
+impl StderrPoll {
+    pub(crate) fn delay(&mut self, read: &io::Result<usize>) -> Option<Duration> {
+        match read.as_ref().err().map(io::Error::kind) {
+            Some(io::ErrorKind::WouldBlock) => Some(self.0.next()),
+            Some(io::ErrorKind::Interrupted) => None,
+            _ => {
+                self.0 = Backoff::default();
+                None
+            }
+        }
+    }
+}
+
 /// There is a thread that waits for the end of a process that was killed. Asked before one is
 /// started, so that ending a session needs no thread.
 pub(crate) fn reaper() -> crate::Result<Reaper> {

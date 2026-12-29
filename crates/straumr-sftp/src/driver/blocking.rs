@@ -54,6 +54,14 @@ const WRITE_THREAD: &str = "write";
 const STDERR_THREAD: &str = "stderr";
 const INTERRUPT_THREAD: &str = "intr";
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    #[default]
+    Accepting,
+    Draining,
+    Stopped,
+}
+
 /// What the threads and the caller share. No I/O happens under the lock.
 #[derive(Default)]
 struct State {
@@ -66,11 +74,8 @@ struct State {
     written: u64,
     /// Offered in the one write whose result is still unknown.
     writing: usize,
-    /// No more writes, even from the writer's current batch.
-    output_stopped: bool,
+    admission: Admission,
     write_failed: bool,
-    /// Finish writing, then close the pipe.
-    finish: bool,
     writer_gone: bool,
     /// Whoever waits for the end of the process need not ask. As long as this is set a thread
     /// waits for it, and takes this back, which is news, when it does not any more, for
@@ -254,7 +259,7 @@ impl Shared {
         loop {
             let mut state = self.lock();
             let more = loop {
-                if state.stop || state.output_stopped {
+                if state.stop || state.admission == Admission::Stopped {
                     break false;
                 }
                 if !state.outgoing.is_empty() {
@@ -262,7 +267,7 @@ impl Shared {
                     std::mem::swap(&mut state.outgoing, &mut buffer);
                     break true;
                 }
-                if state.finish {
+                if state.admission == Admission::Draining {
                     break false;
                 }
                 state = self.wait(state);
@@ -307,7 +312,7 @@ impl Shared {
             // beyond this slice can be sent if the session ends meanwhile.
             {
                 let mut state = self.lock();
-                if state.stop || state.output_stopped {
+                if state.stop || state.admission == Admission::Stopped {
                     return Ok(());
                 }
                 state.writing = part.len();
@@ -326,9 +331,12 @@ impl Shared {
                 state.written += count as u64;
             });
         }
-        self.attempt(|state| state.stop || state.output_stopped, || to.flush())
-            .unwrap_or(Ok(()))
-            .map_err(|error| PipeFailure::untold(PipeOp::FlushInput, error))
+        self.attempt(
+            |state| state.stop || state.admission == Admission::Stopped,
+            || to.flush(),
+        )
+        .unwrap_or(Ok(()))
+        .map_err(|error| PipeFailure::untold(PipeOp::FlushInput, error))
     }
 
     /// Collect the child's stderr into `tail` until it ends, which is news, or the session
@@ -353,21 +361,17 @@ impl Shared {
     #[cfg(windows)]
     fn collect(&self, mut stderr: Stderr, tail: &KnownLock<ProcessFailure>) {
         let mut buf = [0; crate::limits::STDERR_BUFFER];
-        let mut backoff = crate::process::Backoff::default();
+        let mut backoff = crate::process::StderrPoll::default();
         while let Some(read) = self.attempt(|state| state.stop, || stderr.read(&mut buf)) {
-            if read
-                .as_ref()
-                .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
-            {
+            if let Some(delay) = backoff.delay(&read) {
                 let state = self.lock();
                 if state.stop {
                     return;
                 }
                 // real-time: the pipe tells nobody that it has something.
-                drop(self.changed.wait_timeout(state, backoff.next()));
+                drop(self.changed.wait_timeout(state, delay));
                 continue;
             }
-            backoff = crate::process::Backoff::default();
             if crate::process::record(tail, &buf, read) {
                 return self.tell(|_| {});
             }
@@ -375,138 +379,8 @@ impl Shared {
     }
 }
 
-/// A pipe to the child whose calls end with the session.
-///
-/// Killing the child closes its ends, but not those of a descendant, such as the
-/// `ssh` that a shell script runs. A blocked call would last as long as that one
-/// does. So the pipe is non-blocking, and waiting is done in poll(2) on the pipe
-/// and on `wake`, whose only writer `Pipes::stop` drops.
-#[cfg(unix)]
-struct ChildPipe<T> {
-    pipe: T,
-    wake: Arc<io::PipeReader>,
-}
-
-#[cfg(unix)]
-impl<T: std::os::fd::AsFd> ChildPipe<T> {
-    fn new(pipe: T, wake: &Arc<io::PipeReader>) -> io::Result<Self> {
-        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-        let flags = fcntl_getfl(&pipe)?;
-        fcntl_setfl(&pipe, flags | OFlags::NONBLOCK)?;
-        Ok(Self {
-            pipe,
-            wake: Arc::clone(wake),
-        })
-    }
-
-    /// Repeat a call that would block, each time the pipe is ready for `wanted`.
-    /// `None` if the session stopped meanwhile.
-    fn call<R>(
-        &mut self,
-        wanted: rustix::event::PollFlags,
-        mut call: impl FnMut(&mut T) -> io::Result<R>,
-    ) -> io::Result<Option<R>> {
-        use rustix::event::{PollFd, PollFlags, poll};
-        let mut broken = false;
-        loop {
-            match call(&mut self.pipe) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                result => return result.map(Some),
-            }
-            // It would wake poll again at once: end instead of spinning.
-            if broken {
-                return Err(io::Error::other("the pipe failed without saying why"));
-            }
-            let mut fds = [
-                PollFd::new(&self.pipe, wanted),
-                PollFd::new(&*self.wake, PollFlags::IN),
-            ];
-            match poll(&mut fds, None) {
-                Ok(_) => {}
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(error) => return Err(error.into()),
-            }
-            if !fds[1].revents().is_empty() {
-                return Ok(None);
-            }
-            // An empty pipe whose other end closed may report only that. The
-            // call says which it is.
-            broken = fds[0]
-                .revents()
-                .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL);
-        }
-    }
-}
-
-#[cfg(unix)]
-impl<T: Read + std::os::fd::AsFd> Read for ChildPipe<T> {
-    /// Nothing, as at the end of the pipe, once the session has stopped.
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let count = self.call(rustix::event::PollFlags::IN, |pipe| pipe.read(buf))?;
-        Ok(count.unwrap_or(0))
-    }
-}
-
-#[cfg(unix)]
-impl<T: Write + std::os::fd::AsFd> Write for ChildPipe<T> {
-    /// Interrupted once the session has stopped. The writer looks at that before
-    /// it tries again.
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let count = self.call(rustix::event::PollFlags::OUT, |pipe| pipe.write(buf))?;
-        count.ok_or_else(|| io::ErrorKind::Interrupted.into())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.pipe.flush()
-    }
-}
-
-/// Waits for the end of the process on the thread of the writer.
-#[cfg(target_os = "linux")]
-struct ProcessEnd<P = u32> {
-    /// Its number, and then a descriptor that is open only while a session ends.
-    process: P,
-    /// As in [`ChildPipe`].
-    wake: Arc<io::PipeReader>,
-}
-
-#[cfg(target_os = "linux")]
-impl ProcessEnd {
-    fn open(self) -> Option<ProcessEnd<std::os::fd::OwnedFd>> {
-        Some(ProcessEnd {
-            process: crate::process::end_of(self.process)?,
-            wake: self.wake,
-        })
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl ProcessEnd<std::os::fd::OwnedFd> {
-    /// Until the process has ended or the session has stopped, or this cannot be waited for.
-    fn wait(self) {
-        use rustix::event::{PollFd, PollFlags, poll};
-        let mut fds = [
-            PollFd::new(&self.process, PollFlags::IN),
-            PollFd::new(&*self.wake, PollFlags::IN),
-        ];
-        while poll(&mut fds, None) == Err(rustix::io::Errno::INTR) {}
-    }
-}
-
-/// Nothing tells of the end of a process here that a stop could end the wait for.
-#[cfg(not(target_os = "linux"))]
-enum ProcessEnd {}
-
-#[cfg(not(target_os = "linux"))]
-impl ProcessEnd {
-    fn open(self) -> Option<Self> {
-        match self {}
-    }
-
-    fn wait(self) {
-        match self {}
-    }
-}
+mod pipes;
+use pipes::*;
 
 type Interrupt = Box<dyn FnOnce() + Send>;
 
@@ -658,7 +532,9 @@ impl Pipes {
                 return Ok(crate::transport::Close::Expired);
             }
             self.shared.hand_over(&mut state, session);
-            state.finish |= session.output().is_empty();
+            if session.output().is_empty() && state.admission == Admission::Accepting {
+                state.admission = Admission::Draining;
+            }
             let gone = state.writer_gone;
             drop(state);
             self.shared.changed.notify_all();
@@ -789,7 +665,7 @@ impl Transport for Pipes {
 
     fn stop_output(&mut self, session: &mut Session) {
         let mut state = self.shared.lock();
-        state.output_stopped = true;
+        state.admission = Admission::Stopped;
         session.retract_sent(state.position());
         drop(state);
         self.shared.changed.notify_all();

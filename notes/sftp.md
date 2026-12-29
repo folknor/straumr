@@ -203,25 +203,11 @@ Keep the builder permissive if useful, but grant checked host, user, nonzero por
 
 The blocking reader and writer publish loss during unwind and setup reports a closed handoff. The blocking stderr collector and interrupt callback and Tokio background tasks still lack explicit unexpected-exit reporting. Distinguish cancellation from worker loss and wake waiters without joining a potentially stuck worker in Drop.
 
-## SFT-068 - One delay between looks serves several purposes
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**One backoff serves different purposes.** REAP_BACKOFF_* drives live child observation and both Windows stderr adapters. Blocking waits in real time, Tokio on runtime time, independent of the injected session clock. A paused runtime can delay stderr or exit detection until the session budget expires. Windows blocking also wakes on unrelated Shared changes. The post-kill reaper in straumr-diagnostics has a separate 1 ms to 1 s schedule for a different lifetime. Keep that distinction. Name the two live uses, provide a shared retry transition with an injectable wait source, and test reset, saturation and interruption in both adapters. The paused Tokio stderr test hardcodes timing bands around 15 ms and 1 ms. The family test parses the source spelling of REAP_BACKOFF_MAX with include_str! to relate it to HEIR_PAUSE. Replace that textual dependency with a behavioral handshake or a crate-local bound test. Document which waits actually use timers. SessionOptions currently describes polling on every platform even though Linux normally waits on a descriptor.
-
 ## SFT-069 - The stderr of a caller has no limit
 
 *Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
 
 **External stderr is an explicit unbounded output channel.** Both from_command_with_stderr methods let the child write raw bytes directly to a supplied file, without a quota, rotation, write error reporting or a stop guarantee for descendants. A pipe without a reader stalls the child. Keep that choice explicit and caller-owned, offer a bounded collected sink with a separate sink failure event, and test full and closed sinks and surviving writers. The file belongs in the application's log area or a test's Scratch. The library cannot enforce retention on an inherited handle.
-
-## SFT-071 - The writer of a pipe is a set of flags
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-Blocking `State` spreads writer lifetime across `output_stopped`, `write_failed`, `finish`, `writer_gone`, `writing` and `stop`. Failure is published before drop and can coexist with a still-live writer. Preserve that fact. Separate output admission (accepting, draining, stopped), the in-flight write claim, the recorded failure, and worker lifetime. Move `end_is_told` to the exit watch. It says whether a watcher is responsible for the next notification. It says nothing about actual exit.
-
-Tokio `write: Option<_>`, `unflushed` and `finished` stand for writable clean or dirty, shutting down, shut down, failed and aborted. A failed write after an earlier short write can leave `unflushed` true with no writer. Nothing can flush it. A writer enum should own the stream only in the states that can use it. Preserve the ability to repoll a pending shutdown.
 
 ## SFT-074 - Failures of the setup say neither the stage nor the pipe
 
@@ -238,12 +224,6 @@ Tokio `write: Option<_>`, `unflushed` and `finished` stand for writable clean or
 *Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
 
 `Error::TimedOut` permits a deadline with a duration and an idle or connect limit without one. Use `Expired::Connect(SessionTimeout) | Idle(SessionTimeout) | Deadline` and project the diagnostic timeout from it. `Client::end_with`, `opening_error` and `timed_out` currently assemble the fields at different stages. The conversion of an opening deadline to Connect is deliberate. Make the active phase explicit instead of using absence of idle time to recognize opening during abort.
-
-## SFT-079 - The drivers hold the mechanics of each system
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-Extract blocking worker coordination, Unix interruptible pipes and exit watching from `driver/blocking.rs`. The file currently also owns the public facade, single-poll executor, clock setup, process startup, transfer adapters and fault injection. Tokio already separates child and stderr tasks. Move `windows_pipe.rs` beside shared process I/O. Let its readiness adapter own the distinction between data, empty-for-now and EOF. Blocking `Shared::collect` and Tokio `stderr::Polled::poll_read` both use WouldBlock to advance the same reaping backoff. They differ on Interrupted. Blocking retries inside `attempt` without resetting the backoff, Tokio resets it before `collect` retries. Give stderr polling its own shared transition and let the backends supply the wait. The same numeric backoff for child exit and empty stderr can remain a tuning choice.
 
 ## SFT-080 - Errors are far from the facts that they report
 

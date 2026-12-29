@@ -144,7 +144,7 @@ fn end_of_input(pipes: &Pipes, wake: io::PipeReader) {
     let (_, writer) = pipes.start_io::<io::Empty, io::Sink>().unwrap();
     let process = pipes.process.as_ref().unwrap().child.id();
     let wake = Arc::new(wake);
-    pipes.shared.lock().finish = true;
+    pipes.shared.lock().admission = Admission::Draining;
     give(&writer, (io::sink(), Some(ProcessEnd { process, wake }))).unwrap();
     straumr_test_support::eventually("the writer to wait", || pipes.shared.lock().end_is_told);
 }
@@ -191,7 +191,7 @@ fn the_writer_of_a_session_goes_on_to_wait_for_the_process() {
         command.args(["-c", version]);
         let sftp = Sftp::from_command(command, SessionOptions::default()).unwrap();
         let shared = Arc::clone(&sftp.client.transport.shared);
-        shared.lock().finish = true;
+        shared.lock().admission = Admission::Draining;
         shared.changed.notify_all();
         straumr_test_support::eventually("the writer to wait", || shared.lock().end_is_told);
         drop(sftp);
@@ -257,7 +257,7 @@ fn lost_workers_publish_failure_and_preserve_possible_bytes() {
     assert!(read.lock().news);
     for destructor in [false, true] {
         let writer = Shared::default();
-        writer.lock().finish = true;
+        writer.lock().admission = Admission::Draining;
         if !destructor {
             writer.lock().outgoing.push(1);
         }
