@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     FileFailure, PacFetchFailure, TlsPolicy,
-    aside::{aside, bounded::read_within},
+    work::aside::{aside, bounded::read_within},
 };
 use std::{sync::Arc, time::Duration};
 use straumr_time::Cutoff;

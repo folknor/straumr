@@ -31,14 +31,6 @@ place is said in the hygiene accounts.
 
 # Scripts and search
 
-## PXY-036 - The modules of discovery depend on each other in circles
-
-*Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-Move the POSIX projection beside the shared environment snapshot. Group native conversion separately from settings interpretation.
-
-Group Board, admission, Flight and aside under work. Move network beside connector attempts. Separate tuning by the subsystem enforcing each limit, retaining compile-time cross-capacity assertions.
-
 # Logins
 
 # Connecting through a proxy

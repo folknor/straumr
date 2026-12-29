@@ -452,7 +452,7 @@ fn entries_that_cannot_be_read(events: impl Fn() -> Vec<Event>) {
 
 /// In place of any other, for a comparison.
 const ONE: ClientConnection = ClientConnection {
-    id: std::num::NonZeroU64::MIN,
+    id: straumr_diagnostics::ConnectionId::inherited(1).unwrap(),
     purpose: ClientPurpose::Application,
 };
 

@@ -1,11 +1,11 @@
 //! The programs that Unix systems keep their settings behind.
 use crate::{
     SettingsHelper, SettingsProgramFailure as Failure, WorkerFailure,
-    aside::{
+    tuning::helper,
+    work::aside::{
         Unanswered, aside,
         bounded::{Unread, read_output, read_within},
     },
-    tuning::helper,
 };
 use std::{
     io,

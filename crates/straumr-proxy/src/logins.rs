@@ -2,9 +2,9 @@
 use crate::{
     Credentials, Error, Proxy, Result,
     auth::{LoginVerdict, Nonces},
-    board::Board,
     locks::LoginsLock,
     proxy::ProxyAddress,
+    work::board::Board,
 };
 use std::{
     ops::ControlFlow::{Break, Continue},
@@ -163,15 +163,15 @@ impl Logins {
         if let Some((_, entry)) = list.iter().find(|(k, _)| *k == key) {
             return Ok(Some(std::sync::Arc::<_>::clone(entry)));
         }
-        if list.len() >= crate::tuning::LOGIN_SWEEP {
+        if list.len() >= crate::tuning::login::LOGIN_SWEEP {
             // That a proxy wants Digest is worth keeping too, since Basic goes out
             // to one that is not known.
             list.retain_mut(|(_, e)| Entry::is_needed(e, now) || e.nonces.wants_digest());
         }
-        if list.len() >= crate::tuning::LOGIN_CAPACITY {
+        if list.len() >= crate::tuning::login::LOGIN_CAPACITY {
             list.retain_mut(|(_, e)| Entry::is_needed(e, now));
         }
-        if list.len() >= crate::tuning::LOGIN_CAPACITY {
+        if list.len() >= crate::tuning::login::LOGIN_CAPACITY {
             return Err(Error::LoginCapacity);
         }
         let entry = Arc::new(Entry {
@@ -491,7 +491,7 @@ impl Drop for Permit {
             // slow origin, and must not hold up every other connection.
             let paused = (login.state == State::Unknown).then(|| {
                 login.doubts = login.doubts.saturating_add(1);
-                let wait = crate::tuning::login_delay(login.doubts, self.max_backoff);
+                let wait = crate::tuning::login::login_delay(login.doubts, self.max_backoff);
                 login.not_before = now.map(|now| Deadline::after(now, wait));
                 wait
             });
@@ -520,7 +520,7 @@ pub(crate) fn test_route() -> straumr_diagnostics::ProxyRoute {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tuning::{LOGIN_BACKOFF, LOGIN_CAPACITY, LOGIN_SWEEP};
+    use crate::tuning::login::{LOGIN_BACKOFF, LOGIN_CAPACITY, LOGIN_SWEEP};
     use futures_lite::future::{block_on, poll_once};
 
     fn system() -> Logins {

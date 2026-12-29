@@ -52,7 +52,7 @@ fn with_proxy(events: &[Event]) -> Vec<(ProxyRoute, TlsHandshake)> {
         let &Event::ProxyTlsEstablished { route, handshake } = event else {
             panic!("{event:?}")
         };
-        let subject = EventSubject::Connection(route.connection.id.get());
+        let subject = EventSubject::Connection(route.connection.id);
         assert_eq!(event.subject(), Some(subject));
         assert_eq!(event.level(), Level::Debug);
         (route, handshake)

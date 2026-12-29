@@ -8,18 +8,6 @@ pub(super) fn locks(options: &str) -> bool {
         .any(|option| option.contains('i'))
 }
 
-// The file is read again on refresh and can then name different variables.
-// Keep the resolver's snapshot, wiping the values when it is dropped.
-pub(super) type KdeEnvironment = BTreeMap<String, Zeroizing<Vec<u8>>>;
-
-#[cfg(any(test, all(unix, not(target_os = "macos"))))]
-pub(super) fn kde_variables(vars: crate::input::EnvironmentSnapshot) -> KdeEnvironment {
-    vars.into_vars()
-        .into_iter()
-        .filter_map(|(key, value)| Some((key.into_string().ok()?, value)))
-        .collect()
-}
-
 /// By key in lower case, each with whether it is locked. One can hold a login.
 pub(super) type KdeValues = BTreeMap<String, (Zeroizing<String>, bool)>;
 

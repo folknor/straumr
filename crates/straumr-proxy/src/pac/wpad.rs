@@ -2,13 +2,13 @@
 //! this machine is in.
 use crate::{
     FileFailure, HostFile, SettingsHelper, WpadCandidate, WpadFailure,
-    aside::{aside, bounded::read_within},
     host::fits_dns,
     system::{
         HelperEnvironment,
         process::{classify, execute},
     },
     tuning::files,
+    work::aside::{aside, bounded::read_within},
 };
 use std::io;
 use straumr_diagnostics::ProxyHelperQuery;

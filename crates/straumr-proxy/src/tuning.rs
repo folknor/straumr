@@ -24,29 +24,30 @@ pub(crate) const VARIABLE_BYTES: usize = {
     max
 };
 
-pub(crate) const HEAD_BYTES: usize = 16 << 10;
-pub(crate) const HANDSHAKE_BYTES: usize = 128 << 10;
-pub(crate) const LOGIN_REQUESTS: usize = 6;
-pub(crate) const HANDSHAKE_READ_SIZE: usize = 4096;
+pub(crate) mod handshake {
+    pub(crate) const HEAD_BYTES: usize = 16 << 10;
+    pub(crate) const HANDSHAKE_BYTES: usize = 128 << 10;
+    pub(crate) const LOGIN_REQUESTS: usize = 6;
+    pub(crate) const HANDSHAKE_READ_SIZE: usize = 4096;
+}
 
 // PAC answers also come from native engines without the portable engine.
 pub(crate) const PAC_ROUTES: usize = 32;
 pub(crate) const PAC_PLACE_BYTES: usize = 300;
 
-pub(crate) const GLOB_POLL: u64 = 1 << 16;
-pub(crate) const GLOB_FIRST: usize = 1 << 8;
-/// Both window sizes grow to fit twice the literal being sought.
-pub(crate) const GLOB_WIDEST: usize = 1 << 16;
-const _: () = assert!(GLOB_FIRST <= GLOB_WIDEST);
+pub(crate) mod glob {
+    pub(crate) const GLOB_POLL: u64 = 1 << 16;
+    pub(crate) const GLOB_FIRST: usize = 1 << 8;
+    /// Both window sizes grow to fit twice the literal being sought.
+    pub(crate) const GLOB_WIDEST: usize = 1 << 16;
+    const _: () = assert!(GLOB_FIRST <= GLOB_WIDEST);
+}
 
 pub(crate) const SETTINGS_FAILURE_TTL: Duration = Duration::from_secs(30);
 pub(crate) const SETTINGS_REFRESH: Duration = Duration::from_secs(60);
 pub(crate) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
-/// Shared history expires independently of any one reader's mark lifetime.
-pub(crate) const SHORT_GAP: Duration = Duration::from_secs(300);
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
 pub(crate) const NM_ATTEMPTS: usize = 2;
-pub(crate) const DOWN_TTL: Duration = Duration::from_secs(300);
 pub(crate) const SOCKS_ADDRESSES: usize = 4;
 #[cfg(any(
     all(unix, any(test, not(target_os = "macos"))),
@@ -76,62 +77,70 @@ pub(crate) mod helper {
     pub(crate) const READERS: usize = super::BLOCKING_READERS;
 }
 
-/// Initial allocation only. The header grows with its fields.
-pub(crate) const DIGEST_HEADER_BYTES: usize = 512;
-pub(crate) const LOGIN_SWEEP: usize = 64;
-pub(crate) const LOGIN_CAPACITY: usize = 1024;
-pub(crate) const LOGIN_BACKOFF: Duration = Duration::from_secs(64);
+pub(crate) mod login {
+    use std::time::Duration;
+    /// Initial allocation only. The header grows with its fields.
+    pub(crate) const DIGEST_HEADER_BYTES: usize = 512;
+    pub(crate) const LOGIN_SWEEP: usize = 64;
+    pub(crate) const LOGIN_CAPACITY: usize = 1024;
+    pub(crate) const LOGIN_BACKOFF: Duration = Duration::from_secs(64);
 
-/// The first doubt costs two seconds, then twice as much each time.
-/// Even without a maximum, a login is slowed, never shut out for good.
-pub(crate) fn login_delay(doubts: u32, maximum: Duration) -> Duration {
-    maximum.min(Duration::from_secs(1 << doubts.min(63)))
-}
+    /// The first doubt costs two seconds, then twice as much each time.
+    /// Even without a maximum, a login is slowed, never shut out for good.
+    pub(crate) fn login_delay(doubts: u32, maximum: Duration) -> Duration {
+        maximum.min(Duration::from_secs(1 << doubts.min(63)))
+    }
 
-#[test]
-fn login_delays_double_within_both_limits() {
-    for (doubts, seconds) in [(1, 2), (2, 4), (3, 8), (63, 1 << 63), (u32::MAX, 1 << 63)] {
-        assert_eq!(
-            login_delay(doubts, Duration::MAX),
-            Duration::from_secs(seconds)
-        );
-        for cap in [Duration::ZERO, Duration::from_millis(500)] {
-            assert_eq!(login_delay(doubts, cap), cap);
+    #[test]
+    fn login_delays_double_within_both_limits() {
+        for (doubts, seconds) in [(1, 2), (2, 4), (3, 8), (63, 1 << 63), (u32::MAX, 1 << 63)] {
+            assert_eq!(
+                login_delay(doubts, Duration::MAX),
+                Duration::from_secs(seconds)
+            );
+            for cap in [Duration::ZERO, Duration::from_millis(500)] {
+                assert_eq!(login_delay(doubts, cap), cap);
+            }
         }
     }
 }
-
-/// A proxy that is silent for this long is down, whoever's limit ended the wait. A lost SYN
-/// is sent again after a second, so less than that would not tell a proxy that is gone from
-/// one lost packet. It is well below what each of two or three proxies gets of a connect
-/// timeout of 5 seconds. Shorter waits add up to it, see `BUDGETS`.
-pub(crate) const FAIR_WAIT: Duration = Duration::from_millis(1500);
-/// The fair wait begins a class of its own so that budgets below it
-/// cannot contribute to that class.
-/// Exclusive upper bounds of the classes of requests for which waits below `FAIR_WAIT` add up, by the
-/// time that a request has for each of its routes. Finer means that who has a little more
-/// time is less often bound by what others found out with less. Coarser means that the
-/// requests of one client, which differ by what came before the proxy, learn together.
-pub(crate) const BUDGETS: [Duration; 9] = [
-    Duration::from_millis(125),
-    Duration::from_millis(250),
-    Duration::from_millis(500),
-    Duration::from_millis(750),
-    Duration::from_millis(1000),
-    Duration::from_millis(1250),
-    FAIR_WAIT,
-    Duration::from_millis(2000),
-    Duration::from_millis(3000),
-];
-const _: () = {
-    let mut i = 1;
-    while i < BUDGETS.len() {
-        assert!(BUDGETS[i - 1].as_nanos() < BUDGETS[i].as_nanos());
-        i += 1;
-    }
-};
-/// Of proxies, and again of what is known of them for single targets.
-pub(crate) const DOWN_CAPACITY: usize = 1024;
+pub(crate) mod health {
+    use std::time::Duration;
+    /// Shared history expires independently of any one reader's mark lifetime.
+    pub(crate) const SHORT_GAP: Duration = Duration::from_secs(300);
+    pub(crate) const DOWN_TTL: Duration = Duration::from_secs(300);
+    /// A proxy that is silent for this long is down, whoever's limit ended the wait. A lost SYN
+    /// is sent again after a second, so less than that would not tell a proxy that is gone from
+    /// one lost packet. It is well below what each of two or three proxies gets of a connect
+    /// timeout of 5 seconds. Shorter waits add up to it, see `BUDGETS`.
+    pub(crate) const FAIR_WAIT: Duration = Duration::from_millis(1500);
+    /// The fair wait begins a class of its own so that budgets below it
+    /// cannot contribute to that class.
+    /// Exclusive upper bounds of the classes of requests for which waits below `FAIR_WAIT` add up, by the
+    /// time that a request has for each of its routes. Finer means that who has a little more
+    /// time is less often bound by what others found out with less. Coarser means that the
+    /// requests of one client, which differ by what came before the proxy, learn together.
+    pub(crate) const BUDGETS: [Duration; 9] = [
+        Duration::from_millis(125),
+        Duration::from_millis(250),
+        Duration::from_millis(500),
+        Duration::from_millis(750),
+        Duration::from_millis(1000),
+        Duration::from_millis(1250),
+        FAIR_WAIT,
+        Duration::from_millis(2000),
+        Duration::from_millis(3000),
+    ];
+    const _: () = {
+        let mut i = 1;
+        while i < BUDGETS.len() {
+            assert!(BUDGETS[i - 1].as_nanos() < BUDGETS[i].as_nanos());
+            i += 1;
+        }
+    };
+    /// Of proxies, and again of what is known of them for single targets.
+    pub(crate) const DOWN_CAPACITY: usize = 1024;
+}
 pub(crate) const LOOKUP_CAPACITY: usize = 16;
 // Each independent reader pool can lose a full wave to abandoned reads
 // and still serve new lookups. KDE and host files have separate pools.
@@ -258,14 +267,14 @@ impl Default for PacTuning {
 #[test]
 fn guide_proxy_resource_limits() {
     assert_eq!(CONNECT_MARGIN, Duration::from_secs(1));
-    assert_eq!(DOWN_CAPACITY, 1024);
-    assert_eq!(FAIR_WAIT, Duration::from_millis(1500));
+    assert_eq!(health::DOWN_CAPACITY, 1024);
+    assert_eq!(health::FAIR_WAIT, Duration::from_millis(1500));
     assert_eq!(SOCKS_ADDRESSES, 4);
     assert_eq!(LOOKUP_CAPACITY, 16);
     assert_eq!(LOOKUP_PLACES, 4);
     assert_eq!(BLOCKING_READERS, 64);
-    assert_eq!(LOGIN_CAPACITY, 1024);
-    assert_eq!(LOGIN_SWEEP, 64);
+    assert_eq!(login::LOGIN_CAPACITY, 1024);
+    assert_eq!(login::LOGIN_SWEEP, 64);
     #[cfg(target_os = "macos")]
     assert_eq!(CF_EVALUATIONS, 256);
     #[cfg(any(feature = "pac", all(unix, not(target_os = "macos"))))]

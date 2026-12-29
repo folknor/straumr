@@ -274,7 +274,7 @@ impl Session {
             ha2.as_bytes(),
         ]);
         let algorithm = self.algorithm.name;
-        let mut value = SecretBuf::with_capacity(crate::tuning::DIGEST_HEADER_BYTES);
+        let mut value = SecretBuf::with_capacity(crate::tuning::login::DIGEST_HEADER_BYTES);
         self.write_user(&mut value, login)?;
         write!(
             value,

@@ -33,7 +33,7 @@ mod wininet;
 
 pub(crate) use helpers::HelperEnvironment;
 #[cfg(all(unix, not(target_os = "macos")))]
-pub(crate) use posix::{DesktopEnvironment, read as read_posix};
+pub(crate) use posix::read as read_posix;
 
 /// Where the selected proxy settings came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,7 +200,7 @@ impl SystemSettings {
         {
             let snapshot = crate::input::EnvironmentSnapshot::process();
             let helpers = HelperEnvironment::session(&snapshot);
-            let vars = posix::DesktopEnvironment::from_snapshot(snapshot);
+            let vars = crate::input::DesktopEnvironment::from_snapshot(snapshot);
             posix::read(end, &vars, &helpers)
         }
         #[cfg(not(any(windows, unix)))]
@@ -348,7 +348,7 @@ fn native_read(
 ) -> Result<Option<SystemSettings>> {
     use crate::{
         NativeSettingsFailure as Failure,
-        aside::{Unanswered, aside},
+        work::aside::{Unanswered, aside},
     };
     static READS: async_lock::Semaphore =
         async_lock::Semaphore::new(crate::tuning::SETTINGS_READERS);

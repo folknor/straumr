@@ -89,7 +89,7 @@ fn numbered(connections: &[ClientConnection], purpose: ClientPurpose) {
 }
 fn is_about(event: &Event, connection: ClientConnection) {
     assert_eq!(event.client_connection(), Some(connection), "{event:?}");
-    let subject = EventSubject::Connection(connection.id.get());
+    let subject = EventSubject::Connection(connection.id);
     assert_eq!(event.subject(), Some(subject), "{event:?}");
 }
 

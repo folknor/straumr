@@ -1102,7 +1102,7 @@ impl ResolverBuilder {
                 SettingsSource::Desktop => {
                     #[cfg(all(unix, not(target_os = "macos")))]
                     {
-                        let desktop = crate::system::DesktopEnvironment::from_snapshot(vars);
+                        let desktop = crate::input::DesktopEnvironment::from_snapshot(vars);
                         self.options.desktop_issues = desktop.issues.clone();
                         let helpers = self.options.helpers.clone();
                         live(Arc::new(move |end| {

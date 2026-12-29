@@ -1,5 +1,5 @@
 //! Blocking and polling drivers for the sans-IO handshake.
-use crate::{Error, Handshake, Result, Step, tuning::HANDSHAKE_READ_SIZE};
+use crate::{Error, Handshake, Result, Step, tuning::handshake::HANDSHAKE_READ_SIZE};
 use std::{
     io::{self, Read, Write},
     task::{Poll, ready},

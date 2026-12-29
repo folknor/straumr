@@ -293,7 +293,7 @@ fn a_busy_reader_does_not_poison_the_settings_cache() {
 #[cfg(unix)]
 #[test]
 fn lookups_do_not_pile_up_behind_readers_that_hang() {
-    use crate::{FileFailure as Failure, WorkerFailure, aside::aside};
+    use crate::{FileFailure as Failure, WorkerFailure, work::aside::aside};
     use std::sync::{
         atomic::{AtomicUsize, Ordering::SeqCst},
         mpsc,

@@ -7,10 +7,10 @@ use super::{
 };
 use crate::{
     Error, NativePacFailure, NativeSettingsFailure, Result, Route, Scheme, Target,
-    aside::{Unanswered, aside},
     pac::{Pac, Source},
     proxy::Vocabulary,
     secret::SecretText,
+    work::aside::{Unanswered, aside},
 };
 use std::{ffi::c_void, ptr};
 use straumr_crypto::Zeroizing;

@@ -17,7 +17,7 @@ use crate::{
     Proxy, Route, Target,
     locks::DownLock,
     proxy::ProxyAddress,
-    tuning::{BUDGETS, DOWN_CAPACITY, FAIR_WAIT, SHORT_GAP},
+    tuning::health::{BUDGETS, DOWN_CAPACITY, FAIR_WAIT, SHORT_GAP},
 };
 use std::{
     collections::HashMap,

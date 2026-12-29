@@ -1,9 +1,9 @@
 //! The parts of a route lookup that block: where they run, what time they
 //! have, and how callers share one result.
 use crate::{
-    board::Board,
     locks::{Admission, Outcome, OwnedLock},
     tuning::{LOOKUP_CAPACITY, LOOKUP_PLACES},
+    work::board::Board,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
@@ -1051,3 +1051,7 @@ fn unpolled_callers_hold_their_ticket_until_drop() {
 }
 
 pub(crate) mod grant;
+
+#[cfg(any(unix, windows, feature = "pac"))]
+pub(crate) mod aside;
+pub(crate) mod board;

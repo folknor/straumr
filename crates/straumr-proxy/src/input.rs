@@ -69,3 +69,113 @@ impl EnvironmentSnapshot {
         find(name).or_else(|| find(&name.to_ascii_lowercase()))
     }
 }
+
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+mod desktop {
+    use super::*;
+    use std::collections::BTreeMap;
+    // The file is read again on refresh and can then name different variables.
+    // Keep the resolver's snapshot, wiping the values when it is dropped.
+    pub(crate) type KdeEnvironment = BTreeMap<String, Zeroizing<Vec<u8>>>;
+
+    #[cfg(any(test, all(unix, not(target_os = "macos"))))]
+    pub(crate) fn kde_variables(vars: crate::input::EnvironmentSnapshot) -> KdeEnvironment {
+        vars.into_vars()
+            .into_iter()
+            .filter_map(|(key, value)| Some((key.into_string().ok()?, value)))
+            .collect()
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[derive(Default)]
+    pub(crate) struct DesktopEnvironment {
+        pub(crate) desktop: String,
+        pub(crate) variables: KdeEnvironment,
+        /// Where KDE keeps its files, the least important directory first.
+        pub(crate) config_dirs: Vec<(crate::DesktopRoot, std::path::PathBuf)>,
+        pub(crate) issues: Vec<crate::DesktopIssue>,
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    impl DesktopEnvironment {
+        #[cfg(test)]
+        pub(crate) fn from_vars(
+            vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+        ) -> Self {
+            use crate::input::{EnvironmentSnapshot, hold_variables};
+            let vars = hold_variables(vars.into_iter());
+            Self::from_snapshot(EnvironmentSnapshot::new(vars, false))
+        }
+
+        pub(crate) fn from_snapshot(vars: crate::input::EnvironmentSnapshot) -> Self {
+            use crate::{DesktopIssue as Issue, DesktopRoot as Root};
+            use std::path::PathBuf;
+            let get = |key| vars.get(key);
+            let mut issues = Vec::new();
+            let desktop = match get("XDG_CURRENT_DESKTOP").map(|s| s.to_str()) {
+                Some(None) => {
+                    issues.push(Issue::InvalidDesktopEncoding);
+                    String::new()
+                }
+                Some(Some(name)) => name.to_owned(),
+                None => String::new(),
+            };
+            let mut config_dirs = Vec::new();
+            if desktop.is_empty() || names_kde(&desktop) {
+                if let Some(shared) = get("XDG_CONFIG_DIRS").filter(|dirs| !dirs.is_empty()) {
+                    for (i, path) in std::env::split_paths(shared).enumerate() {
+                        if path.is_absolute() {
+                            config_dirs.push((Root::Shared(i), path));
+                        } else {
+                            issues.push(Issue::Relative(Root::Shared(i)));
+                        }
+                    }
+                    config_dirs.reverse();
+                } else {
+                    config_dirs.push((Root::DefaultShared, PathBuf::from("/etc/xdg")));
+                }
+                let mut absolute = |key, kind| {
+                    let path = PathBuf::from(get(key).filter(|s| !s.is_empty())?);
+                    if path.is_absolute() {
+                        Some((kind, path))
+                    } else {
+                        issues.push(Issue::Relative(kind));
+                        None
+                    }
+                };
+                let user = absolute("XDG_CONFIG_HOME", Root::ConfigHome).or_else(|| {
+                    absolute("HOME", Root::Home).map(|(root, h)| (root, h.join(".config")))
+                });
+                if let Some(user) = user {
+                    config_dirs.push(user);
+                } else {
+                    issues.push(Issue::MissingUserRoot);
+                }
+            } else if !desktop
+                .split(':')
+                .any(|name| name.eq_ignore_ascii_case("GNOME") || name.eq_ignore_ascii_case("MATE"))
+            {
+                issues.push(Issue::UnknownDesktop);
+            }
+            let variables = if desktop.is_empty() || names_kde(&desktop) {
+                kde_variables(vars)
+            } else {
+                KdeEnvironment::new()
+            };
+            Self {
+                desktop,
+                issues,
+                config_dirs,
+                variables,
+            }
+        }
+    }
+
+    pub(crate) fn names_kde(desktop: &str) -> bool {
+        desktop
+            .split(':')
+            .any(|name| name.eq_ignore_ascii_case("KDE"))
+    }
+}
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+pub(crate) use desktop::*;

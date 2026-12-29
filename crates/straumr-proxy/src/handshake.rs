@@ -6,7 +6,7 @@ use crate::{
     Error, Proxy, Result, Target,
     auth::{LoginProvider, LoginVerdict, Nonces},
     secret::SecretBuf,
-    tuning::{HANDSHAKE_BYTES, HEAD_BYTES, LOGIN_REQUESTS},
+    tuning::handshake::{HANDSHAKE_BYTES, HEAD_BYTES, LOGIN_REQUESTS},
 };
 use std::{fmt, num::NonZeroUsize, sync::Arc};
 use straumr_crypto::rng::EntropySource;

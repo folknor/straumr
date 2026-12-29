@@ -4,9 +4,9 @@ use crate::locks::{ReachedLock, RefusalLock, WaitLock, WaitingLock};
 use crate::{
     ConnectStep, DialStep, DialTarget, Error, Found, Network, NetworkStream, Proxy, Result, Target,
     TimeLimit,
+    connector::network::{Addresses, Dial, Lookup, LookupPurpose, Means, News, Term},
     down::{DownList, Reader, Wait},
     forward::Mode,
-    network::{Addresses, Dial, Lookup, LookupPurpose, Means, News, Term},
     socket::DialError,
 };
 use std::{

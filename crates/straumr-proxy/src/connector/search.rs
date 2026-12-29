@@ -19,8 +19,8 @@ use super::{
 };
 use crate::{
     ConnectError, ConnectStep, Error, FailedRoute, Proxy, Route, Target,
+    connector::network::Means,
     down::{Mark, Reader},
-    network::Means,
     route::Way,
 };
 use std::{

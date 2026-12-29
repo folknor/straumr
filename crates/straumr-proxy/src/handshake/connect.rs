@@ -8,7 +8,7 @@ use crate::{
     },
     handshake::Phase,
     secret::SecretBuf,
-    tuning::HANDSHAKE_READ_SIZE,
+    tuning::handshake::HANDSHAKE_READ_SIZE,
 };
 use std::sync::Arc;
 use straumr_crypto::rng::EntropySource;

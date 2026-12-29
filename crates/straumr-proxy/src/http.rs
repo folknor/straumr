@@ -1,13 +1,13 @@
 //! Routing and authentication for the HTTP client.
 use crate::{
     ConnectError, ConnectStep, DialStep, Error, ProxyConnector, Target, TimeLimit, TlsPolicy,
+    connector::network::Means,
     connector::{Opened, Plan},
     forward::{
         Mode, Watched,
         adapter::{Call, Forwarding},
     },
     locks::WaysLock,
-    network::Means,
     proxy::Route,
     unclaimed::Unclaimed,
 };

@@ -3,8 +3,8 @@
 use super::{BUDGET, RUNTIME, Refused, Runtime, fell_short, limits, spend};
 use crate::{
     WorkerFailure,
-    aside::Completion,
-    aside::{Unanswered, Underway, begin},
+    work::aside::Completion,
+    work::aside::{Unanswered, Underway, begin},
 };
 use std::{
     cell::RefCell,

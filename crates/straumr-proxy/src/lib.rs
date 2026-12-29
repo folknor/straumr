@@ -3,10 +3,7 @@
 
 #[cfg(any(unix, windows, feature = "pac"))]
 mod answer;
-#[cfg(any(unix, windows, feature = "pac"))]
-mod aside;
 mod auth;
-mod board;
 mod bypass;
 mod connector;
 mod down;
@@ -21,7 +18,6 @@ mod http;
 mod input;
 mod locks;
 mod logins;
-mod network;
 mod pac;
 mod proxy;
 mod routing;
@@ -51,6 +47,10 @@ pub use crate::auth::{
 #[cfg(windows)]
 pub use crate::auth::{Sspi, SspiFailure, SspiOperation};
 pub use crate::bypass::{Bypass, BypassProblem, Dialect, SkippedBypass};
+pub use crate::connector::network::{
+    Coverage, Dial, Dialling, Found, Looking, Lookup, LookupPurpose, Network, NetworkStream,
+    StreamKind, SystemNetwork,
+};
 pub use crate::connector::{BlockingTunnel, ConnectorSettings, ProxyConnector, Tunnel};
 pub use crate::drive::{Progress, drive};
 pub use crate::error::{
@@ -63,10 +63,6 @@ pub use crate::error::{
 pub use crate::handshake::{Handshake, HandshakeBudget, Limits, Observation, Reply, Step};
 #[cfg(feature = "http-connector")]
 pub use crate::http::HttpConnector;
-pub use crate::network::{
-    Coverage, Dial, Dialling, Found, Looking, Lookup, LookupPurpose, Network, NetworkStream,
-    StreamKind, SystemNetwork,
-};
 pub use crate::pac::{PacAnswer, PacRejection, decode_pac_result, parse_pac_result};
 #[cfg(feature = "pac")]
 pub use crate::pac::{PacInputs, PacNameFailure, PacScript};

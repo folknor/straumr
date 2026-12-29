@@ -8,7 +8,6 @@ use crate::{
     forward::{Forward, Mode},
     host::bare,
     logins::{Logins, Permit},
-    network::Means,
     socket::Driver,
     unclaimed::Unclaimed,
     work::grant::Helped,
@@ -23,6 +22,8 @@ use std::{
 use straumr_http::{DialContext, DialOptions};
 use straumr_time::{Clock, Cutoff, Socks5Reply, SocksReply};
 
+pub(crate) mod network;
+use network::Means;
 mod attempt;
 mod destinations;
 mod dial;
@@ -321,10 +322,10 @@ impl ProxyConnector {
                 .saturating_sub(crate::tuning::CONNECT_MARGIN),
             keepalive: straumr_http::socket::DEFAULT_TCP_KEEPALIVE,
             limits: Limits::default(),
-            down_ttl: crate::tuning::DOWN_TTL,
+            down_ttl: crate::tuning::health::DOWN_TTL,
             socks_addresses: std::num::NonZeroUsize::new(crate::tuning::SOCKS_ADDRESSES)
                 .expect("positive address limit"),
-            login_backoff: crate::tuning::LOGIN_BACKOFF,
+            login_backoff: crate::tuning::login::LOGIN_BACKOFF,
             proxy_tls: TlsPolicy::default(),
             origin_tls: TlsPolicy::default(),
             provider: None,
