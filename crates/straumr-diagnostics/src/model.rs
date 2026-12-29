@@ -1,5 +1,5 @@
 //! Vocabulary shared by event components. No dispatch or runtime dependencies.
-use crate::{ProxyHelperQuery, allocate};
+use crate::{ProxyHelperQuery, SessionId, allocate};
 
 /// Severity of a diagnostic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
