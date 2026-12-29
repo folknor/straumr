@@ -375,12 +375,6 @@ Use registration barriers, a controllable keeper and sample timer, and wake-coun
 
 The first additional cases I would require are a deferred last read with no empty observation, two transports cut in one direction with the earlier error returned, equal ends carrying different marks within and across exchange steps, and a discarded loss whose destructor speaks inside an enclosing poll. Include a compile-fail check that a read plan cannot produce a room error. Keep the existing full-range finite-time, no-clock-read-when-off, pause-at-expiry, nested scope, and stopped-process cases as independent oracles. These are proposed checks only.
 
-## TST-068 - A test asks for more than an allocator promises
-
-*Hygiene hunt, `shared`; in its paths `B` is `crates/straumr-base/src` and `D` is `crates/straumr-diagnostics/src`.*
-
-**A test checks allocator behavior beyond the encoding result.** B/base64.rs `another_implementation_writes_the_same` requires String capacity to equal length. The implementation asks for that much capacity. The allocation contract permits more. Check encoded length and content there and use a separate allocation-count check if no growth is the real requirement. This avoids a false failure on an allocator or library that rounds up.
-
 # HTTP
 
 ## TST-069 - The linearity test would pass with repeated rescanning

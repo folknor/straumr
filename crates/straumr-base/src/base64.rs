@@ -168,10 +168,7 @@ mod tests {
                 let data = &data[start..end];
                 let text = encode(data);
                 assert_eq!(text, STANDARD.encode(data));
-                assert_eq!(
-                    (text.len(), text.capacity()),
-                    (encoded_len(data), text.len())
-                );
+                assert_eq!(text.len(), encoded_len(data));
                 assert_eq!(decoded(text.as_bytes()).unwrap(), data);
             }
         }
