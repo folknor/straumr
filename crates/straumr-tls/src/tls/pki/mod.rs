@@ -74,6 +74,7 @@ pub(crate) use store::TrustAnchor;
 pub use verify::CertificatePolicy;
 #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
 pub(crate) use verify::supplied_path;
+pub(crate) use verify::{ServerIdentityCheck, Stapled, Trust, verify_client, verify_server};
 pub(crate) use verify::{decode_peer, is_self_signed, platform_leaf, verification_time};
 
 /// The bound on the one certificate at `index` of a chain.

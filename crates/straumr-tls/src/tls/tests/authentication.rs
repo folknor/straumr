@@ -199,13 +199,13 @@ fn platform_verifier_hostname_exemption() {
             &self,
             peer: &crate::tls::PeerCertificates<'_>,
         ) -> Result<(), crate::tls::VerifierError> {
-            assert!(peer.name_exempt && peer.peer_is_server);
+            assert!(peer.name_exempt() && peer.peer_is_server());
             assert_eq!(
                 peer.verification,
                 crate::tls::CertificateVerification::Unchecked
             );
             assert_eq!(
-                peer.server_name,
+                peer.server_name(),
                 crate::tls::ReferenceName::parse("mail_internal.example")
                     .ok()
                     .as_ref()

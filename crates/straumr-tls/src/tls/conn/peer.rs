@@ -16,131 +16,22 @@ use crate::tls::codec::handshake12::{ServerKeyExchange, signed_message};
 use crate::tls::codec::{
     CertificateFormat, CertificateList, CertificateVerify, NamedGroup, SignatureScheme, hs_type,
 };
-use crate::tls::config::{ChainStatus, NameCheck};
+use crate::tls::config::{ChainStatus, PeerRole};
 use crate::tls::crypto::prf::Label;
 use crate::tls::crypto::sign::key_fits_ecdhe_ecdsa;
 use crate::tls::crypto::{SigKind, Transcript, certificate_verify_content, verify_signature};
 use crate::tls::opts::{ClientCommon, ServerCommon};
-use crate::tls::pki::search::{ChainPurpose, Verifier};
-use crate::tls::pki::{
-    CertificateReason, CrlStore, Fault, IssuerPolicy, Judgement, RootCertStore, StapledCrl,
-    decode_peer,
-};
+use crate::tls::pki::{CertificateReason, Fault, Judgement, RootCertStore, decode_peer};
+use crate::tls::pki::{ServerIdentityCheck, Stapled, Trust, verify_client, verify_server};
 use crate::tls::{
     CertChain, CertificateMessageLimit, ClientAuth, Due, Error, ExtensionRule, HandshakeField,
     HandshakeMessage, ProtocolFault, ProtocolVersion, VerifierError,
 };
-use crate::x509::Time;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use straumr_crypto::keys::AnyPublicKey;
 use straumr_diagnostics::TlsRole;
-
-/// What a chain is checked against.
-#[derive(Clone, Copy)]
-pub(crate) struct Trust<'a> {
-    pub(crate) roots: &'a RootCertStore,
-    /// The configured CRLs, without any the peer stapled.
-    pub(crate) crls: &'a CrlStore,
-    /// The one that whoever judges was given, and never what it has in common with
-    /// another. Fewer signatures are not always stricter: a list that revokes would no
-    /// longer count if its own were left out.
-    pub(crate) policy: &'a SignaturePolicy,
-    pub(crate) issuers: &'a IssuerPolicy,
-}
-
-/// What a server stapled to its certificates, unjudged.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Stapled<'a> {
-    /// The OCSP responses, by position in the chain. A certificate past the
-    /// end has none.
-    pub(crate) ocsp: &'a [Option<Vec<u8>>],
-    /// The CRL, which counts beside the configured ones. Only what the peer
-    /// sent, as it sent it: every judgement reads it and holds it beside its
-    /// own, so none can miss that it cannot be read.
-    pub(crate) crl: Option<&'a [u8]>,
-}
-
-impl<'a> Stapled<'a> {
-    /// The OCSP response that came with the certificate at `index`.
-    pub(crate) fn ocsp(&self, index: usize) -> Option<&'a [u8]> {
-        self.ocsp.get(index)?.as_deref()
-    }
-}
-
-impl core::fmt::Debug for Stapled<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Stapled")
-            .field(
-                "ocsp",
-                &self
-                    .ocsp
-                    .iter()
-                    .map(|response| response.as_ref().map(Vec::len))
-                    .collect::<Vec<_>>(),
-            )
-            .field("crl", &self.crl.map(<[u8]>::len))
-            .finish()
-    }
-}
-
-#[test]
-fn stapled_debug_shows_lengths_by_certificate() {
-    let responses = [Some(alloc::vec![123, 234]), None, Some(alloc::vec![98])];
-    let stapled = Stapled {
-        ocsp: &responses,
-        crl: Some(&[90, 91, 92]),
-    };
-    assert_eq!(
-        alloc::format!("{stapled:?}"),
-        "Stapled { ocsp: [Some(2), None, Some(1)], crl: Some(3) }"
-    );
-}
-
-/// Validates a server's chain for [`ChainPurpose::Server`] with the OCSP
-/// responses stapled to it and matches its leaf against `name` unless `check`
-/// exempts it, all at `time`: the one sequence live handshakes and a
-/// verifier's own policy share. Returns the leaf key.
-///
-/// Every response on a certificate of the path has to vouch for it, on an
-/// intermediate as on the leaf: both `revoked` and `unknown` are refused, and
-/// so is one that cannot be verified. It is checked against the issuer within
-/// the validated path, never the certificate sent next. A path a response
-/// refuses gives way to another that holds, as with a CRL. Responses on
-/// certificates off the path are not judged.
-///
-/// A stapled CRL must be one [`CrlStore::add_der`] takes, whatever it covers
-/// and whether or not the path needs it: what the server offered as evidence is
-/// never dropped unread. Once read it counts like a configured one. A refusal
-/// is reported last, since any other fault says more about the certificate.
-pub(crate) fn verify_server(
-    trust: &Trust<'_>,
-    chain: &crate::tls::CertChain,
-    stapled: Stapled<'_>,
-    name: &crate::tls::ReferenceName,
-    check: NameCheck,
-    time: &Time,
-    judgement: Judgement,
-) -> Result<AnyPublicKey, Error> {
-    let (crl, unreadable) = match stapled.crl.map(StapledCrl::from_der) {
-        None => (None, None),
-        Some(Ok(crl)) => (Some(crl), None),
-        Some(Err(refusal)) => (None, Some(refusal)),
-    };
-    let path = Verifier::of(trust, time, ChainPurpose::Server, judgement)
-        .with_staples(stapled.ocsp)
-        .with_stapled_crl(crl.as_ref())
-        .verify(chain.as_slice())?;
-    match check {
-        NameCheck::Required => path.verify_hostname(name)?,
-        NameCheck::Exempt => {}
-    }
-    if let Some(refusal) = unreadable {
-        return Err(Fault::from(CertificateReason::StapledCrl(refusal)).into());
-    }
-    Ok(path.leaf_key)
-}
 
 /// The certificates that the peer sent, at the side that is `role`. The list alone can be
 /// refused, for its length, and that is a judgement like any other. A list that breaks the
@@ -587,10 +478,9 @@ fn server_verdict(
         };
         verify_server(
             &trust,
-            chain,
+            chain.as_slice(),
             stapled,
-            name.ok_or(Error::MissingServerName)?,
-            common.name_check,
+            ServerIdentityCheck::Named(name.ok_or(Error::MissingServerName)?, common.name_check),
             now.as_ref().map_err(Clone::clone)?,
             judgement,
         )?
@@ -602,10 +492,8 @@ fn server_verdict(
         &common.peer_verifier,
         &crate::tls::PeerCertificates {
             chain,
-            server_name: name,
+            role: PeerRole::Server(name, common.name_check),
             verification: common.server_verification(),
-            name_exempt: common.name_check == NameCheck::Exempt,
-            peer_is_server: true,
             stapled,
             verification_time: now.as_ref().ok(),
             judgement,
@@ -649,29 +537,14 @@ fn client_verdict(
         &common.peer_verifier,
         &crate::tls::PeerCertificates {
             chain,
-            server_name: None,
+            role: PeerRole::Client,
             verification: crate::tls::CertificateVerification::Chain,
-            name_exempt: false,
-            peer_is_server: false,
             stapled: Stapled::default(),
             verification_time: Some(&now),
             judgement,
         },
     )?;
     Ok(key)
-}
-
-/// Validates a client's chain for [`ChainPurpose::Client`] (a leaf carrying
-/// `extKeyUsage` must list `id-kp-clientAuth`) and returns the leaf key.
-pub(crate) fn verify_client(
-    trust: &Trust<'_>,
-    chain: &[Vec<u8>],
-    time: &Time,
-    judgement: Judgement,
-) -> Result<AnyPublicKey, Error> {
-    Verifier::of(trust, time, ChainPurpose::Client, judgement)
-        .verify(chain)
-        .map(|path| path.leaf_key)
 }
 
 /// The key of the peer's leaf, which is held to the well-formedness every mode

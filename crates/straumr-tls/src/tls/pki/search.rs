@@ -35,7 +35,7 @@ pub(in crate::tls) use crate::x509::cert::ChainPurpose;
 use crate::x509::cert::{CaConstraints, CertFields, ParsedCert};
 use crate::{
     signature_registry::{SignaturePolicy, SignatureRefusal, Use},
-    tls::{Error, conn::peer::Trust},
+    tls::{Error, pki::Trust},
     x509::{
         CaStatus, Certificate, KeyUsageBit, NameConstraints, Time,
         cert::{CaRole, anchor_allows_path},

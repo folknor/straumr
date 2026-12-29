@@ -25,13 +25,13 @@ impl crate::tls::CertificateVerifier for TestPlatform {
         &self,
         peer: &crate::tls::PeerCertificates<'_>,
     ) -> Result<(), crate::tls::VerifierError> {
-        assert!(peer.peer_is_server && !peer.name_exempt);
+        assert!(peer.peer_is_server() && !peer.name_exempt());
         assert_eq!(
             peer.verification,
             crate::tls::CertificateVerification::Unchecked
         );
         assert_eq!(
-            peer.server_name,
+            peer.server_name(),
             crate::tls::ReferenceName::parse("tls.example")
                 .ok()
                 .as_ref()

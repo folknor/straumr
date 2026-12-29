@@ -639,13 +639,17 @@ pub enum CertificateVerification {
 #[derive(Clone, Copy, Debug)]
 pub struct PeerCertificates<'a> {
     pub(crate) chain: &'a super::CertChain,
-    pub(crate) server_name: Option<&'a super::ReferenceName>,
+    pub(crate) role: PeerRole<'a>,
     pub(crate) verification: CertificateVerification,
-    pub(crate) name_exempt: bool,
-    pub(crate) peer_is_server: bool,
-    pub(crate) stapled: super::conn::peer::Stapled<'a>,
+    pub(crate) stapled: super::pki::Stapled<'a>,
     pub(crate) verification_time: Option<&'a Time>,
     pub(crate) judgement: super::pki::Judgement,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PeerRole<'a> {
+    Client,
+    Server(Option<&'a super::ReferenceName>, NameCheck),
 }
 
 impl<'a> PeerCertificates<'a> {
@@ -657,7 +661,10 @@ impl<'a> PeerCertificates<'a> {
     /// The client's normalized reference identity. Absent on the server
     /// and on clients with verification disabled and no name configured.
     pub fn server_name(&self) -> Option<&'a super::ReferenceName> {
-        self.server_name
+        match self.role {
+            PeerRole::Client => None,
+            PeerRole::Server(name, _) => name,
+        }
     }
 
     /// What the built-in verification established before this call.
@@ -672,13 +679,13 @@ impl<'a> PeerCertificates<'a> {
     /// about whether the name matches. Always `false` for client
     /// certificates and with verification disabled.
     pub fn name_exempt(&self) -> bool {
-        self.name_exempt
+        matches!(self.role, PeerRole::Server(_, NameCheck::Exempt))
     }
 
     /// `true` when this is a server's chain (we are the client), `false`
     /// for a client certificate a server checks (mTLS).
     pub fn peer_is_server(&self) -> bool {
-        self.peer_is_server
+        matches!(self.role, PeerRole::Server(..))
     }
 
     /// The DER `OCSPResponse` the server stapled (RFC 6066 §8) on the
@@ -749,24 +756,18 @@ impl<'a> PeerCertificates<'a> {
         &self,
         policy: &super::CertificatePolicy,
     ) -> Result<(), super::Error> {
-        if !self.peer_is_server {
+        let PeerRole::Server(name, check) = self.role else {
             return Err(super::Error::InappropriateState);
-        }
-        let name = self.server_name.ok_or(super::Error::MissingServerName)?;
+        };
+        let name = name.ok_or(super::Error::MissingServerName)?;
         let time = self
             .verification_time
             .ok_or(super::Error::NoVerificationTime)?;
-        let check = if self.name_exempt {
-            NameCheck::Exempt
-        } else {
-            NameCheck::Required
-        };
-        let verdict = super::conn::peer::verify_server(
+        let verdict = super::pki::verify_server(
             &policy.trust(),
-            self.chain,
+            self.chain.as_slice(),
             self.stapled,
-            name,
-            check,
+            super::pki::ServerIdentityCheck::Named(name, check),
             time,
             self.judgement,
         );
@@ -784,14 +785,14 @@ impl<'a> PeerCertificates<'a> {
         &self,
         policy: &super::CertificatePolicy,
     ) -> Result<(), super::Error> {
-        if self.peer_is_server {
+        if self.peer_is_server() {
             return Err(super::Error::InappropriateState);
         }
         let time = self
             .verification_time
             .ok_or(super::Error::NoVerificationTime)?;
         let (trust, chain) = (policy.trust(), self.chain.as_slice());
-        let verdict = super::conn::peer::verify_client(&trust, chain, time, self.judgement);
+        let verdict = super::pki::verify_client(&trust, chain, time, self.judgement);
         self.judgement.mark(verdict.map(|_| ()))
     }
 }

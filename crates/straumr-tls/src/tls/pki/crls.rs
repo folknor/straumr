@@ -25,7 +25,7 @@
 //!     cause that, and it already decides whom it trusts.
 //!   * A CRL the store refuses is not in it and requests nothing. Whoever
 //!     adds one must act on the refusal, as the check of a server does for
-//!     a stapled CRL (`tls::conn::peer::verify_server`).
+//!     a stapled CRL (`tls::pki::verify_server`).
 //!
 //! The checks run at chain-validation time, where the issuer key is known
 //! (`tls::pki::revocation::check_revocation`).

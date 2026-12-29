@@ -221,12 +221,13 @@ fn a_system_is_asked_about_servers_only_that_it_can_judge() {
     };
     // Everything is wrong, and then one thing less each time.
     let mut wrong = peer(&long, &name, false, &[], None);
-    wrong.peer_is_server = false;
-    wrong.server_name = None;
+    wrong.role = crate::tls::config::PeerRole::Client;
     says(&wrong, Error::InappropriateState);
-    wrong.peer_is_server = true;
+    wrong.role =
+        crate::tls::config::PeerRole::Server(None, crate::tls::config::NameCheck::Required);
     says(&wrong, Error::MissingServerName);
-    wrong.server_name = Some(&name);
+    wrong.role =
+        crate::tls::config::PeerRole::Server(Some(&name), crate::tls::config::NameCheck::Required);
     says(&wrong, Error::NoVerificationTime);
     let before = Time::utc(1969, 12, 31, 23, 59, 59);
     let never = Time::from_unix(u64::MAX);
@@ -431,11 +432,16 @@ fn peer<'a>(
 ) -> crate::tls::PeerCertificates<'a> {
     crate::tls::PeerCertificates {
         chain,
-        server_name: Some(name),
+        role: crate::tls::config::PeerRole::Server(
+            Some(name),
+            if exempt {
+                crate::tls::config::NameCheck::Exempt
+            } else {
+                crate::tls::config::NameCheck::Required
+            },
+        ),
         verification: crate::tls::CertificateVerification::Unchecked,
-        name_exempt: exempt,
-        peer_is_server: true,
-        stapled: crate::tls::conn::peer::Stapled { ocsp, crl: None },
+        stapled: crate::tls::pki::Stapled { ocsp, crl: None },
         verification_time: time,
         judgement: crate::tls::pki::Judgement::begin(),
     }

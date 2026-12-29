@@ -195,12 +195,6 @@ Put the check and precedence in a PKI limits function over an exact count and an
 
 Use a shared checked path collector that charges counts and lengths before reserving or copying, across all simple chains. Compare borrowed encodings where only identity or position is needed. Share the numerical checks with `tls/pki/mod.rs::check_chain_size`, keeping separate allowances, position mapping and error precedence. The peer count is checked up front while the platform loop can return a size error before reaching the count limit. Feed a mock collector oversized lengths and multiple chains and assert which copies were attempted. The existing `system_counts_all_simple_chains_together` checks the finished path.
 
-## CERT-050 - Verification for an offline caller goes through the handshake
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-**Move verification inward.** `pki/verify.rs` imports `tls::conn::peer::{Trust, verify_client}`, `search.rs` imports the handshake's trust view, and the handshake imports the search engine. Standalone client verification therefore goes out to the handshake and straight back into PKI. Standalone server verification uses a local closure while handshake server verification owns CRL parsing, path checking, name checking and deferred CRL refusal. Move the borrowed trust view and both verification entry points into PKI. Represent the request as client, server path only, or server with a reference identity and explicit name requirement. Adapt `PeerCertificates` at the boundary instead of carrying `peer_is_server`, optional name and `name_exempt` independently. Keep clock sampling, callbacks, proof of possession and final role-specific diagnostics in the handshake. Preserve the order of path, name and unreadable-stapled-CRL failures.
-
 ## CERT-051 - Search, preparation and evaluation of a path are one piece
 
 *Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*

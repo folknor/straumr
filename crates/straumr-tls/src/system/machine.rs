@@ -3,7 +3,7 @@
 //! Whatever Windows and macOS have in common before a system call is here, so that neither
 //! can leave out a check or do it in another order.
 use super::{Extra, PlatformError, PlatformOperation};
-use crate::tls::conn::peer::Stapled;
+use crate::tls::pki::Stapled;
 use crate::tls::pki::{Judgement, TrustAnchor, check_chain_size};
 use crate::tls::{
     CertChain, CertificateError, Error, PeerCertificates, ReferenceName, VerifierError,
@@ -26,16 +26,16 @@ pub(crate) struct Server<'a> {
 impl<'a> Server<'a> {
     /// The faults of the configuration and the clock come first, and are none of the server.
     pub(crate) fn of(peer: &PeerCertificates<'a>) -> Result<Self, VerifierError> {
-        if !peer.peer_is_server {
+        if !peer.peer_is_server() {
             return Err(Error::InappropriateState.into());
         }
-        let name = peer.server_name.ok_or(Error::MissingServerName)?;
+        let name = peer.server_name().ok_or(Error::MissingServerName)?;
         let time = CheckedTime::new(peer.verification_time.ok_or(Error::NoVerificationTime)?)?;
         check_chain_size(peer.chain.as_slice()).map_err(CertificateError::from)?;
         Ok(Self {
             chain: peer.chain,
             name,
-            name_exempt: peer.name_exempt,
+            name_exempt: peer.name_exempt(),
             time,
             stapled: peer.stapled,
             judgement: peer.judgement,

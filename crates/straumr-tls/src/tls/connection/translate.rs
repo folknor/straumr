@@ -67,9 +67,9 @@ impl CertificateVerifier for Platform {
             PlatformVerifier::Opaque(verifier) => {
                 // Not reached without one: `Connection::client` refuses a configuration that
                 // needs a name and has none. It is never the fault of the certificate.
-                let name = peer.server_name.ok_or(Error::MissingServerName)?;
+                let name = peer.server_name().ok_or(Error::MissingServerName)?;
                 // Nobody tells what a verifier of the caller's trusts.
-                super::super::pki::platform_leaf(leaf, name, check(peer.name_exempt), false)?;
+                super::super::pki::platform_leaf(leaf, name, check(peer.name_exempt()), false)?;
                 verifier.verify(peer).map_err(explained)
             }
             #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]

@@ -216,10 +216,10 @@ fn hostname_exemption_forgives_the_name_alone() {
             ) -> Result<(), crate::tls::VerifierError> {
                 assert_eq!(peer.verification, CertificateVerification::Chain);
                 assert_eq!(
-                    peer.server_name,
+                    peer.server_name(),
                     crate::tls::ReferenceName::parse(HOST).ok().as_ref()
                 );
-                assert!(peer.name_exempt);
+                assert!(peer.name_exempt());
                 Err(AlertDescription::AccessDenied.into())
             }
         }
@@ -344,9 +344,9 @@ impl crate::tls::CertificateVerifier for Recorder {
     ) -> Result<(), crate::tls::VerifierError> {
         self.seen.lock().unwrap().push((
             peer.chain.as_slice().to_vec(),
-            peer.server_name.cloned(),
+            peer.server_name().cloned(),
             peer.verification,
-            peer.peer_is_server,
+            peer.peer_is_server(),
         ));
         Ok(self.verdict?)
     }
