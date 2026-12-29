@@ -24,7 +24,6 @@ struct Key {
     login: Credentials,
 }
 /// Decided here, from memory.
-const REMEMBERED: Error = Error::AuthenticationRejected { remembered: true };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum State {
@@ -112,7 +111,7 @@ impl Entry {
     /// The state of the login, unless its credentials are not to be sent.
     fn usable(&self, login: &Login) -> Result<State> {
         if login.state == State::Refused || self.nonces.is_exhausted() {
-            return Err(REMEMBERED);
+            return Err(Error::REMEMBERED);
         }
         Ok(login.state)
     }

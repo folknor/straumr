@@ -151,6 +151,11 @@ pub enum Error {
     MissingEngine,
 }
 impl Error {
+    pub(crate) const REFUSED: Self = Self::AuthenticationRejected { remembered: false };
+    pub(crate) const REMEMBERED: Self = Self::AuthenticationRejected { remembered: true };
+    pub(crate) const PROVIDER_FAILED: &'static str = "the login provider failed";
+    pub(crate) const PROVIDER_DENIED: &'static str = "the login provider refused the login";
+
     /// The TLS error behind this one, and whose TLS it is. `None` also if the
     /// connection under it failed, and for an [`Error::Io`], since the stream it
     /// comes from can be anybody's. For [`Error::PacLookup`] it is
@@ -1312,18 +1317,18 @@ impl fmt::Display for Error {
                 f.write_str("the TLS settings for the origin cannot be used")
             }
             Self::OriginTls(_) => f.write_str("TLS to the origin failed"),
-            Self::LoginProvider(_) => f.write_str("the login provider failed"),
+            Self::LoginProvider(_) => f.write_str(Self::PROVIDER_FAILED),
             Self::Entropy(_) => f.write_str("there are no random numbers for the login"),
             Self::AuthenticationRequired => f.write_str("the proxy requires authentication"),
             Self::DigestCountExhausted => f.write_str("the Digest nonce count is exhausted"),
             Self::LoginCapacity => f.write_str("proxy login capacity exhausted"),
             Self::AuthenticationRejected { remembered: false } => {
-                f.write_str("the proxy refused the credentials")
+                f.write_str("the proxy refused the login")
             }
             Self::AuthenticationRejected { remembered: true } => {
                 f.write_str("these credentials were refused before, and are not sent again")
             }
-            Self::LoginDenied(_) => f.write_str("the login provider refused the login"),
+            Self::LoginDenied(_) => f.write_str(Self::PROVIDER_DENIED),
             Self::Refused { status } => {
                 write!(f, "the proxy refused the tunnel with HTTP {status}")
             }

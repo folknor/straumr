@@ -98,13 +98,13 @@ impl fmt::Display for LoginError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AuthenticationRequired => f.write_str("there is no login for the proxy"),
-            Self::AuthenticationRejected => f.write_str("the proxy refused the login"),
-            Self::Denied(_) => f.write_str("the login provider refused the login"),
+            Self::AuthenticationRejected => fmt::Display::fmt(&crate::Error::REFUSED, f),
+            Self::Denied(_) => f.write_str(crate::Error::PROVIDER_DENIED),
             Self::Invalid(what) => write!(f, "invalid {what}"),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
             Self::Protocol(what) => write!(f, "proxy protocol error: {what}"),
             Self::Entropy(_) => f.write_str("no random numbers for the login"),
-            Self::Other(_) => f.write_str("the login provider failed"),
+            Self::Other(_) => f.write_str(crate::Error::PROVIDER_FAILED),
         }
     }
 }
@@ -151,9 +151,7 @@ impl From<LoginError> for crate::Error {
     fn from(error: LoginError) -> Self {
         match error {
             LoginError::AuthenticationRequired => Self::AuthenticationRequired,
-            LoginError::AuthenticationRejected => {
-                Self::AuthenticationRejected { remembered: false }
-            }
+            LoginError::AuthenticationRejected => Self::REFUSED,
             LoginError::Denied(error) => Self::LoginDenied(error),
             LoginError::Invalid(what) => Self::Invalid(what),
             LoginError::Unsupported(what) => Self::Unsupported(what),
@@ -257,6 +255,19 @@ pub(crate) fn windows_account(user: &str) -> (&str, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_refusal_and_provider_causes_survive_conversion() {
+        for cause in [
+            LoginError::AuthenticationRejected,
+            LoginError::denied("private"),
+            LoginError::other("private"),
+        ] {
+            let message = cause.to_string();
+            assert!(!message.contains("private"));
+            assert_eq!(crate::Error::from(cause).to_string(), message);
+        }
+    }
 
     #[test]
     fn the_first_message_of_ntlm_is_found_in_what_wraps_it() {

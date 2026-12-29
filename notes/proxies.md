@@ -318,12 +318,6 @@ The reply decision is also split. `Attempt::judge` handles custom and provider r
 
 Have `auth` produce a prepared authorization with its provenance, header and nonce observation together. Give it a single reply operation returning a typed finding about the login and a possible continuation. Let CONNECT consume continuations within its request budget and let forwarding report the result without replay. Keep the final check for a concurrent Digest offer. `Connect::before_write` can rebuild an untouched head, and `Forwarded::before_write` cannot replace one already owned by HTTP. That difference is justified and is exercised by `a_concurrent_digest_challenge_stops_prepared_basic_heads`.
 
-## PXY-038 - Fresh and remembered refusals are flags and texts at many places
-
-*Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-**The refusal flags and wording are rebuilt at the edges.** `auth/attempt.rs` and `forward.rs` each define `REFUSED`. SOCKS and the conversion from `LoginError` spell out the same false flag. `logins.rs::REMEMBERED` and `ProxyConnector::check` both spell out true. The two Display implementations in `auth/mod.rs` and `error.rs` duplicate provider failure and denial, and describe rejection as refusal of "the login" versus "the credentials". An exchange may use a system identity. Use named fresh and remembered constructors and shared formatting for the same cause, keeping provider-specific context. Enforce through exhaustive conversion tests and a rule against constructing the flag elsewhere.
-
 ## PXY-039 - The names of the authentication fields have several owners
 
 *Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
@@ -395,12 +389,6 @@ In `connector/search.rs`, `Running.index` is resolver position and `Running.orde
 *Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
 
 `Reach` derives Ord and `ProgressMark::advance` takes max, though TlsAnswered and ProxyReady are mutually exclusive branches. ProxyReady sorts higher and permits failover where TlsAnswered forbids it. Model admissible transitions explicitly with a sticky peer-replied fact. Keep the per-connection notification reset on reconnect separate from attempt-wide progress. `Leg::read` marks the first byte before callbacks and `AttemptProgress::answered` also updates memory. Removing the early mark would lose evidence while another thread is judging the attempt.
-
-## PXY-062 - Whether a forwarded request was complete is decided twice
-
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-proxy/src/forward.rs response decides whole by comparing asked with Dispatch::Sent. proxy/src/http.rs response repeats the comparison for ProxyForward407.complete and infers rejection from the returned Error. They agree today. http/src/error.rs defines the three dispatch states. Have the forwarding turn produce a typed assessment alongside the result using the dispatch evidence and LoginVerdict it already handles. The outer adapter can release the turn, report that assessment and apply the caller's refusal policy in that order. Keep the status check for returning a 407 response distinct from credential judgement.
 
 ## PXY-063 - The connector decides, schedules and dials in one place
 

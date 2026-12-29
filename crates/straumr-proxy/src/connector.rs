@@ -466,7 +466,7 @@ impl ProxyConnector {
         let Some(refused) = refused else {
             return Ok(());
         };
-        let error = Error::AuthenticationRejected { remembered: true };
+        let error = Error::REMEMBERED;
         let route = RouteTaken::from(&routes[refused]);
         Err(ConnectError::new(error, Some(route), Arc::default()))
     }

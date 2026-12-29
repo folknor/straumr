@@ -29,8 +29,6 @@ pub(crate) enum Plan {
     Basic,
 }
 
-const REFUSED: Error = Error::AuthenticationRejected { remembered: false };
-
 impl Attempt {
     pub fn initial(
         proxy: &Proxy,
@@ -106,7 +104,7 @@ impl Attempt {
     ) -> (LoginVerdict, Result<Plan>) {
         let unknown = LoginVerdict::Unknown;
         match self {
-            Self::Custom => return (unknown, Err(REFUSED)),
+            Self::Custom => return (unknown, Err(Error::REFUSED)),
             Self::Exchange {
                 scheme, exchange, ..
             } => {
@@ -121,8 +119,10 @@ impl Attempt {
                 // Another bare challenge means the last token was refused.
                 return match token {
                     Some(token) => (unknown, Ok(Plan::Step(Some(token)))),
-                    None if self.sends_credentials() => (LoginVerdict::Refused, Err(REFUSED)),
-                    None => (unknown, Err(REFUSED)),
+                    None if self.sends_credentials() => {
+                        (LoginVerdict::Refused, Err(Error::REFUSED))
+                    }
+                    None => (unknown, Err(Error::REFUSED)),
                 };
             }
             Self::Anonymous(Some(selected)) => {
@@ -145,7 +145,7 @@ impl Attempt {
         );
         let plan = match (verdict, next) {
             (_, Some(next)) => Ok(Plan::Digest(next)),
-            (LoginVerdict::Refused | LoginVerdict::Exhausted, None) => Err(REFUSED),
+            (LoginVerdict::Refused | LoginVerdict::Exhausted, None) => Err(Error::REFUSED),
             _ if matches!(self, Self::Anonymous(_)) && offers.basic() => Ok(Plan::Basic),
             _ => Err(Error::AuthenticationRequired),
         };
@@ -181,7 +181,7 @@ impl Attempt {
                 },
             ) => {
                 let nothing = if token.is_some() {
-                    REFUSED
+                    Error::REFUSED
                 } else {
                     Error::AuthenticationRequired
                 };

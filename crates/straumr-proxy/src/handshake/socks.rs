@@ -213,7 +213,7 @@ impl Socks5 {
             State::Login => {
                 if code != 0 {
                     self.news.is(LoginVerdict::Refused);
-                    return Err(Error::AuthenticationRejected { remembered: false });
+                    return Err(Error::REFUSED);
                 }
                 self.news.is(LoginVerdict::Accepted);
                 self.connect()

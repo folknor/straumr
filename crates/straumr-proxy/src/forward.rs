@@ -218,6 +218,13 @@ impl Admitted {
 }
 
 #[cfg(feature = "http-connector")]
+pub(crate) struct Assessment {
+    pub complete: bool,
+    pub rejected: bool,
+    pub result: Result<()>,
+}
+
+#[cfg(feature = "http-connector")]
 impl Forwarded {
     pub fn before_write(&mut self) -> Result<()> {
         if let Some(permit) = &self.turn.permit {
@@ -236,13 +243,17 @@ impl Forwarded {
         status: straumr_http_core::Status,
         fields: &[&[u8]],
         asked: straumr_http::Dispatch,
-    ) -> Result<()> {
+    ) -> Assessment {
         use straumr_http::Dispatch;
         use straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED as REQUIRED;
-        const REFUSED: Error = Error::AuthenticationRejected { remembered: false };
         // A proxy that did not wait for the whole request says nothing about the
         // login in it.
         let whole = asked == Dispatch::Sent;
+        let assessed = |rejected, result| Assessment {
+            complete: whole,
+            rejected,
+            result,
+        };
         use crate::auth::{Challenges, LoginVerdict, Sent};
         let Self { turn, used } = self;
         let Admitted {
@@ -255,9 +266,9 @@ impl Forwarded {
             let sent = whole && !matches!(used, Used::Nothing(_));
             // Application-supplied authorization has no cached login.
             return match (status, sent) {
-                (REQUIRED, true) => Err(REFUSED),
-                (REQUIRED, false) => Err(Error::AuthenticationRequired),
-                _ => Ok(()),
+                (REQUIRED, true) => assessed(true, Err(Error::REFUSED)),
+                (REQUIRED, false) => assessed(false, Err(Error::AuthenticationRequired)),
+                _ => assessed(false, Ok(())),
             };
         };
         // With only a part of the request out, whether it had the password is not
@@ -282,15 +293,20 @@ impl Forwarded {
         let (verdict, next) = LoginVerdict::judge(status, sent, &offers, &nonces, &seen);
         permit.record(verdict);
         match (status, verdict) {
-            (REQUIRED, LoginVerdict::Refused | LoginVerdict::Exhausted) => Err(REFUSED),
+            (REQUIRED, LoginVerdict::Refused | LoginVerdict::Exhausted) => {
+                assessed(true, Err(Error::REFUSED))
+            }
             (REQUIRED, _)
                 if next.is_none() && offers.basic() && matches!(used, Used::Nothing(_)) =>
             {
                 let unusable = proxy.basic_authorization().err();
-                Err(unusable.unwrap_or(Error::AuthenticationRequired))
+                assessed(
+                    false,
+                    Err(unusable.unwrap_or(Error::AuthenticationRequired)),
+                )
             }
-            (REQUIRED, _) => Err(Error::AuthenticationRequired),
-            _ => Ok(()),
+            (REQUIRED, _) => assessed(false, Err(Error::AuthenticationRequired)),
+            _ => assessed(false, Ok(())),
         }
     }
 }
@@ -360,19 +376,25 @@ mod tests {
                 login
             };
             assert!(matches!(
-                anonymous().await.response(
-                    straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED,
-                    &[b"Basic, NTLM !"],
-                    straumr_http::Dispatch::Sent
-                ),
+                anonymous()
+                    .await
+                    .response(
+                        straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED,
+                        &[b"Basic, NTLM !"],
+                        straumr_http::Dispatch::Sent
+                    )
+                    .result,
                 Err(Error::AuthenticationRequired)
             ));
             assert!(matches!(
-                anonymous().await.response(
-                    straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED,
-                    &[b"NTLM !", b"Basic"],
-                    straumr_http::Dispatch::Sent
-                ),
+                anonymous()
+                    .await
+                    .response(
+                        straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED,
+                        &[b"NTLM !", b"Basic"],
+                        straumr_http::Dispatch::Sent
+                    )
+                    .result,
                 Err(Error::Invalid(crate::InvalidInput::BasicCredentials))
             ));
         });

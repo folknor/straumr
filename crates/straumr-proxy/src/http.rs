@@ -443,15 +443,15 @@ impl ForwardExchange for Prepared {
         let Self { login, call } = *self;
         let login = login.ok_or_else(|| call.ended())?;
         // The turn is over before the observer is called.
-        let verdict = login.response(status, challenges, asked);
+        let assessment = login.response(status, challenges, asked);
         if status == straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED {
             report!(Event::ProxyForward407 {
                 route: call.way.place,
-                complete: asked == Dispatch::Sent,
-                rejected: matches!(&verdict, Err(Error::AuthenticationRejected { .. })),
+                complete: assessment.complete,
+                rejected: assessment.rejected,
             });
         }
-        match call.report(verdict) {
+        match call.report(assessment.result) {
             Err(_)
                 if call.refusals
                     && status == straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED =>
