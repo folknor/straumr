@@ -18,7 +18,7 @@ use super::p256_field as field;
 use super::p256_gtable::{P256_GEN_TABLE, P256_GEN_TOP};
 use crate::bignum::safegcd::SafegcdModulus;
 use crate::bignum::{MontModulus, Uint};
-#[cfg(test)]
+#[cfg(any(test, straumr_bench))]
 use crate::ct::ConstantTimeEq;
 use crate::ct::barrier::{eq_mask, mask_from_bit};
 use crate::ct::{Choice, ConditionallySelectable};
@@ -913,6 +913,72 @@ fn wnaf(k: &Fe, w: u32) -> [i8; 257] {
         i += 1;
     }
     naf
+}
+
+/// Fixed public operands for the arithmetic throughput instrument.
+#[cfg(any(test, straumr_bench))]
+pub struct P256Work {
+    curve: P256,
+    first: Point,
+    second: Point,
+}
+
+#[cfg(any(test, straumr_bench))]
+impl P256Work {
+    /// Cross-check addition, doubling and the fixed-base path outside the window.
+    pub fn checked() -> Option<Self> {
+        let curve = P256::new();
+        let first = curve.mul_generator(&Fe::from_u64(7));
+        let second = curve.double(&first);
+        let (x, y) = curve.to_affine(&curve.point_add(&first, &second))?;
+        let (u, v) = curve.to_affine(&curve.mul_generator(&Fe::from_u64(21)))?;
+        if !x.ct_eq(&u).declassify()
+            || !y.ct_eq(&v).declassify()
+            || !curve.mul(&x, &x).ct_eq(&curve.sqr(&x)).declassify()
+        {
+            return None;
+        }
+        Some(Self {
+            curve,
+            first,
+            second,
+        })
+    }
+
+    /// The barrier on the input prevents hoisting repeated public operations.
+    pub fn multiply(&self) {
+        std::hint::black_box(
+            self.curve
+                .mul(std::hint::black_box(&self.first.x), &self.second.y),
+        );
+    }
+
+    /// One field squaring.
+    pub fn square(&self) {
+        std::hint::black_box(self.curve.sqr(std::hint::black_box(&self.first.x)));
+    }
+
+    /// One complete projective point addition.
+    pub fn add(&self) {
+        std::hint::black_box(
+            self.curve
+                .point_add(std::hint::black_box(&self.first), &self.second),
+        );
+    }
+
+    /// One complete projective point doubling.
+    pub fn double(&self) {
+        std::hint::black_box(self.curve.double(std::hint::black_box(&self.first)));
+    }
+}
+
+#[test]
+fn public_arithmetic_operands_agree() {
+    let work = P256Work::checked().unwrap();
+    work.multiply();
+    work.square();
+    work.add();
+    work.double();
 }
 
 #[cfg(test)]

@@ -36,16 +36,6 @@ Move: a load generator that resets a share of its streams before the response, a
 
 Bench: NONE - that bench is what is missing.
 
-## TOOL-033 - Nothing measures the arithmetic of P-256
-
-*From `tls-pubkey` and `tooling`; paths relative to the repository.*
-
-The timing tests of the cryptography are gone, since `brokkr bench` replaced them. Two of them measured what no bench
-does: the field and the group operations of P-256. ECDSA, ECDH and RSA signing have benches of their own now,
-`signature` and `key-agreement`. If somebody works on that code, `devtools/bench/src/crypto.rs` is the place for one.
-
-Bench: PARTLY - `brokkr bench signature --key ecdsa-p256 --op sign,verify,keygen` (kv.us_per_op) and `brokkr bench key-agreement --group p256` (wall): whole operations. A single field or group operation is not measured by itself.
-
 ## TOOL-053 - What the fuzz targets of transports that fail do not reach
 
 *Paths relative to the repository.*

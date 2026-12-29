@@ -54,6 +54,7 @@ pub fn run(name: &str, args: &mut Args, report: &mut Report, markers: &Markers) 
         "tls-negotiation" => negotiation::run(args, report, markers),
         "signature" => signature::signature(args, report, markers),
         "key-agreement" => signature::agreement(args, report, markers),
+        "p256-arithmetic" => arithmetic(args, report, markers),
         "digest" => digest(args, report, markers),
         "chacha20poly1305" => parts::run(args, report, markers),
         "mlkem" => mlkem(args, report, markers),
@@ -73,6 +74,48 @@ fn put_kernels(report: &mut Report) {
     }
     #[cfg(not(straumr_bench))]
     let _unused = report;
+}
+
+#[cfg(not(straumr_bench))]
+fn arithmetic(_: &mut Args, _: &mut Report, _: &Markers) -> Outcome {
+    Err("this build is without straumr_bench".to_owned())
+}
+
+#[cfg(straumr_bench)]
+fn arithmetic(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
+    use straumr_crypto::bench::P256Work;
+    let part = args.choice("part", &["multiply", "square", "add", "double"])?;
+    let count = args.bounded("count", 1, u64::from(u32::MAX))?;
+    args.finish()?;
+    let mut phases = Phases::start(markers);
+    let work = P256Work::checked().ok_or("P-256 arithmetic check failed")?;
+    put_kernels(report);
+    macro_rules! measure {
+        ($operation:ident) => {{
+            phases.open_window();
+            for _ in 0..count {
+                work.$operation();
+            }
+            phases.close_window();
+        }};
+    }
+    match part.as_str() {
+        "multiply" => measure!(multiply),
+        "square" => measure!(square),
+        "add" => measure!(add),
+        "double" => measure!(double),
+        _ => return Err("unknown P-256 operation".to_owned()),
+    }
+    phases.finish(report);
+    report.put("part", part);
+    report.put("count", count);
+    Ok(())
+}
+
+#[cfg(all(test, straumr_bench))]
+#[test]
+fn peer_public_arithmetic_agrees() {
+    assert!(straumr_crypto::bench::P256Work::checked().is_some());
 }
 
 fn to_usize(name: &str, value: u64) -> Result<usize, Failure> {

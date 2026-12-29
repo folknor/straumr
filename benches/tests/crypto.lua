@@ -343,6 +343,18 @@ test("tls-negotiation refuses settings that cannot go together", function()
     end
 end)
 
+test("p256-arithmetic verifies operation and count", function()
+    for _, case in ipairs({ { "add", 100, "completed" }, { "double", 100, "failed" }, { "add", 99, "failed" } }) do
+        local r = run {
+            bench = "p256-arithmetic", params = { "--part", "add", "--count", "100" },
+            calls = { { stderr = with_phases({ "part=" .. case[1], "count=" .. case[2] }) } },
+        }
+        assert(r.outcome == case[3], tostring(r.reason))
+        local f = flags(r.calls[1].argv)
+        assert(f.part == "add" and f.count == "100", "wrong argv")
+    end
+end)
+
 -- signature and key-agreement
 
 local RSA = project_root .. "/devtools/bench/fixtures/rsa/"

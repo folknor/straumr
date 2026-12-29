@@ -16,6 +16,8 @@ mod key;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod memcheck;
 mod p256;
+#[cfg(straumr_bench)]
+pub use p256::P256Work;
 mod p256_field;
 mod p256_gtable;
 mod parameters;
