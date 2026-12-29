@@ -9,7 +9,7 @@ license.workspace = true
 
 [dependencies]
 straumr-base.workspace = true
-straumr-time.workspace = true
+straumr-time = { workspace = true, features = ["stream"] }
 
 [lints]
 workspace = true

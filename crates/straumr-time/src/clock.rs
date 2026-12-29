@@ -226,8 +226,13 @@ impl Cutoff {
         if self.end == Deadline::NEVER {
             return self.clone();
         }
+        self.share_at(now(&*self.clock), count)
+    }
+
+    /// Divide at a reading from this cutoff's clock, shared with the route planner.
+    pub fn share_at(&self, reading: Instant, count: std::num::NonZeroU32) -> Self {
         Self {
-            end: self.end.share(now(&*self.clock), count),
+            end: self.end.share(reading, count),
             clock: Arc::clone(&self.clock),
         }
     }

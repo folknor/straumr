@@ -48,6 +48,9 @@ one too.
 
 ## Stream timeouts
 
+The `stream` feature adds the shared stream protocol. Every adapter uses the same
+thread-local poll observations and blocking bounds, including across forwarding layers.
+
 A blocking stream signals "try again" with `WouldBlock`, or `TimedOut` from a
 read. A stream that a timeout has ended must not: `over` wraps `TimedOut` and
 `WouldBlock` as `ConnectionAborted` with the original error as its source, and
@@ -84,17 +87,19 @@ whatever it does within a call, is a `BoundedIo`.
 ## Features
 
 With no features enabled, `straumr-time` depends on `straumr-base` and
-`straumr-diagnostics` directly. On Unix, diagnostics also uses `rustix`.
+`straumr-diagnostics` directly.
 
-- `tokio` -- adds `TokioClock`, a `Clock` backed by a Tokio runtime.
+- `stream` adds stream coordination, timeout errors and loss observation.
+- `tokio` adds `TokioClock`. It requires a running runtime with timers enabled.
+  `try_current` checks this at construction. Keep the runtime alive through all sleeps.
 - `tcp` -- enables the internal TCP keepalive and socket error helpers shared by
   diallers and listeners.
-- `socket` -- enables `tcp` and adds `TimedSocket`, a `TcpStream` (or the standard library's `UnixStream` on
+- `socket` -- enables `stream` and adds `TimedSocket`, a `TcpStream` (or the standard library's `UnixStream` on
   Unix) for blocking code whose timeouts hold across signals and leave the socket usable
   after a timeout. Keep `SO_RCVLOWAT` at one and leave nonblocking mode alone on all
   duplicates until handoff. The safe socket APIs here cannot inspect that threshold or
   prevent another owner from changing these options.
-- `tokio` and `socket` together, on Unix -- add `straumr_time::UnixStream` around Tokio's. A
+- `tokio-socket` enables `tokio`, `socket` and Tokio networking. On Unix it adds `straumr_time::UnixStream` around Tokio's. A
   write that waits for room finds out that there will never be any, also without a timeout,
   which Linux tells nobody.
 

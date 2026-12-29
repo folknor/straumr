@@ -53,9 +53,8 @@ impl Share {
 
 impl Plan {
     pub fn share(&self, now: Instant, count: usize) -> Self {
-        let share = Share::at(self.end.end(), now, count);
         Self {
-            end: Cutoff::from_engine(Arc::clone(self.end.clock()), share.end),
+            end: self.end.share_at(now, divisor(count)),
             shared_out: self.shared_out || count > 1,
             ..*self
         }

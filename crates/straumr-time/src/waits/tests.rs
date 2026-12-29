@@ -826,7 +826,7 @@ fn a_teardown_call_is_bounded_or_refused_before_work() {
             let ran = Cell::new(false);
             let result = Operation::default().within(Some(bound(Duration::ZERO)), || {
                 ran.set(true);
-                expired_bound().is_some()
+                exchange::expired_bound().is_some()
             });
             self.0
                 .send(match result {

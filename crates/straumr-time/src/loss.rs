@@ -1,12 +1,17 @@
 //! Who ends the wait for input once a stream can send nothing any more.
-use crate::{Asked, ask};
+use crate::{Asked, ask, is_news_of_loss};
+use crate::{
+    apart,
+    context::observation::{Listener, Restore, Scope, replace},
+    discard_foreign,
+};
+#[cfg(test)]
+use crate::{news_of_loss, repoll};
 use std::{
-    cell::Cell,
     io,
     task::{Context, Poll},
     time::Duration,
 };
-use straumr_base::panics::discard;
 
 /// How long a client waits for an answer once it can send nothing any more. The peer can have
 /// said why, in a refusal or a goodbye that is still on its way. But the failure is known
@@ -14,55 +19,6 @@ use straumr_base::panics::discard;
 ///
 /// Whoever waits decides what the time runs from and whether anything starts it over.
 pub const LAST_ANSWER_TIME: Duration = crate::tuning::LAST_ANSWER_TIME;
-
-/// What is known in the call of [`read_past_loss`] that runs in this thread.
-#[derive(Default)]
-enum Scope {
-    /// There is none.
-    #[default]
-    Closed,
-    Open(Listener),
-}
-
-#[derive(Default)]
-struct Listener {
-    /// The caller has heard of the loss before.
-    known: bool,
-    /// The first loss that was said.
-    heard: Option<io::Error>,
-}
-
-thread_local! {
-    /// Beside the result, as with [`ask`](crate::ask), so that it passes through every stream
-    /// that only hands a read on.
-    static SCOPE: Cell<Scope> = const { Cell::new(Scope::Closed) };
-}
-
-/// Gives the one before. None, and no change, if this thread is about to end and its variables
-/// are gone. There is no scope then.
-fn replace(scope: Scope) -> Option<Scope> {
-    SCOPE.try_with(|now| now.replace(scope)).ok()
-}
-
-/// Puts back what was there, also after a panic.
-struct Restore(Scope);
-impl Restore {
-    fn after(scope: Scope) -> Self {
-        Self(replace(scope).unwrap_or_default())
-    }
-}
-impl Drop for Restore {
-    fn drop(&mut self) {
-        // If a panic cut the call short, what is left there is an error that the transport made.
-        // Its drop has no part in the call around this one.
-        if let Some(Scope::Open(Listener {
-            heard: Some(error), ..
-        })) = replace(std::mem::take(&mut self.0))
-        {
-            apart(|| discard(error));
-        }
-    }
-}
 
 /// Makes a read for a caller that has a limit of its own for how long it waits, also after the
 /// output of the stream was lost. Beside what came of `read` it gives the error of the output, if
@@ -191,27 +147,6 @@ pub(crate) fn is_news() -> bool {
     look(|listener| !listener.known && listener.heard.is_some())
 }
 
-/// For a blocking stream that has [said](say_loss) a loss and would now wait for input: what to
-/// return in place of that, if the caller reads only [until a loss](read_until_loss). It is a
-/// [`WouldBlock`](io::ErrorKind::WouldBlock) that [`is_news_of_loss`] knows, so every layer in
-/// between hands it on, and the read can be made again. What was read is never given up for it.
-///
-/// A transport that has waited gives [`TransportWaits::news_of_loss`](crate::TransportWaits::news_of_loss),
-/// so that the timeout of the read goes on.
-#[must_use]
-pub fn news_of_loss() -> Option<io::Error> {
-    is_news().then(|| crate::waits::news(None))
-}
-
-/// Whether a read was given up only to tell of a loss. It says nothing about the input, nor that
-/// any time has passed.
-#[must_use]
-pub fn is_news_of_loss(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<crate::waits::News>)
-}
-
 /// For a stream that is read and has lost its output for good: tells a caller of
 /// [`read_past_loss`], whatever the read comes to. The first one that is said counts. `error` is
 /// not asked for if nobody listens.
@@ -231,50 +166,10 @@ pub fn say_loss(error: impl FnOnce() -> io::Error) {
     }
 }
 
-/// Does something in the middle of a poll that has nothing to do with the stream that is polled,
-/// such as a call of a waker or a poll of another connection. Whoever polls through
-/// [`ask`](crate::ask) or [`read_past_loss`] hears nothing of it, and it does not find itself in
-/// their call. Blocking operation bounds and transport suspensions
-/// remain in effect throughout this synchronous call.
-///
-/// ```
-/// use straumr_time::{Asked, apart, ask, come_again};
-/// use std::task::{Context, Poll, Waker};
-///
-/// let mut cx = Context::from_waker(Waker::noop());
-/// let asked = ask(&mut cx, |cx| {
-///     assert!(apart(|| come_again::<()>(cx)).is_pending());
-///     Poll::<()>::Pending
-/// });
-/// assert_eq!(asked, Asked::Nothing);
-/// ```
-pub fn apart<T>(work: impl FnOnce() -> T) -> T {
-    let _mark = crate::ask::unmarked();
-    let _scope = Restore::after(Scope::Closed);
-    work()
-}
-
-/// Enter unrelated application code without leaking a surrounding poll's
-/// suspension or read-loss listener. A synchronous panic goes to its caller.
-#[track_caller]
-pub fn foreign<T>(work: impl FnOnce() -> T) -> T {
-    straumr_base::nothing_locked();
-    apart(work)
-}
-
-/// Request another poll. The executor may run a task inline.
-pub fn repoll(waker: &std::task::Waker) {
-    foreign(|| waker.wake_by_ref());
-}
-
-/// Cleanup of a discarded foreign value cannot replace the operation's outcome.
-pub fn discard_foreign<T>(value: T) {
-    foreign(|| straumr_base::panics::discard(value));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::{
         io::ErrorKind::{self, BrokenPipe, ConnectionReset, WriteZero},
         panic::{AssertUnwindSafe, catch_unwind},

@@ -4,13 +4,22 @@
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "stream")]
 mod ask;
+#[cfg(feature = "stream")]
+pub use context::apart;
 mod clock;
+mod context;
+pub use context::{discard_foreign, foreign, repoll};
 mod locks;
+#[cfg(feature = "stream")]
 mod loss;
+#[cfg(feature = "stream")]
 mod over;
 mod sleeper;
+#[cfg(feature = "stream")]
 mod socks;
+#[cfg(feature = "stream")]
 pub use socks::{Socks4Reply, Socks5Reply, SocksReply};
 #[cfg(feature = "socket")]
 mod socket;
@@ -23,11 +32,14 @@ mod system;
 pub mod tcp;
 mod timer;
 mod tuning;
-#[cfg(all(unix, feature = "socket", feature = "tokio"))]
+#[cfg(all(unix, feature = "tokio-socket"))]
 mod unix;
+#[cfg(feature = "stream")]
 mod waits;
 #[doc(hidden)]
+#[cfg(feature = "stream")]
 pub use ask::put_off;
+#[cfg(feature = "stream")]
 pub use ask::{Asked, ask, come_again};
 #[cfg(feature = "tokio")]
 pub use clock::TokioClock;
@@ -35,25 +47,28 @@ pub use clock::{
     Alarm, Arm, Clock, Cutoff, CutoffSource, Sleep, WallClock, keeps_system_time, now, same_time,
     unix,
 };
+#[cfg(feature = "stream")]
 pub use loss::{
-    LAST_ANSWER_TIME, apart, ask_past_loss, discard_foreign, foreign, is_news_of_loss,
-    news_of_loss, read_past_loss, read_until_loss, repoll, say_loss, simultaneous_loss,
+    LAST_ANSWER_TIME, ask_past_loss, read_past_loss, read_until_loss, say_loss, simultaneous_loss,
     waits_past_loss,
 };
 #[doc(hidden)]
+#[cfg(feature = "stream")]
 pub use over::known;
+#[cfg(feature = "stream")]
 pub use over::{ended_by, lasting, over, poll_again, poll_stream, terminal_timeout};
 pub use sleeper::{Alone, SleepOutcome, Sleeper, Watched};
 #[cfg(feature = "socket")]
 pub use socket::{HandoffError, Prepared, Socket, TimedSocket};
 pub use system::SystemClock;
 pub use timer::{BlockingClock, SystemWake, Timer, TimerWait};
-#[cfg(all(unix, feature = "socket", feature = "tokio"))]
+#[cfg(all(unix, feature = "tokio-socket"))]
 pub use unix::UnixStream;
+#[cfg(feature = "stream")]
 pub use waits::{
     Bound, BoundedIo, Cut, Exchanged, Operation, Opportunity, Step, TransportTimeout,
-    TransportWaits, Until, Watch, Way, WritePolicy, exchange, is_recalled, recalled,
-    without_waiting,
+    TransportWaits, Until, Watch, Way, WritePolicy, exchange, is_news_of_loss, is_recalled,
+    news_of_loss, recalled, without_waiting,
 };
 
 /// The longest step in waiting for a deadline. Some timers refuse or overflow

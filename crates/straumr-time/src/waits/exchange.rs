@@ -1,0 +1,174 @@
+//! Drive one exchange using the scopes of the forwarding stream.
+use super::*;
+/// What came of one step of an [`exchange`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step<T> {
+    /// The exchange is over.
+    Done(T),
+    /// Something moved. The next step follows at once.
+    Again,
+    /// The step was interrupted before it could tell whether anything moved.
+    Interrupted,
+    /// There is no input, and the output finds no room.
+    Blocked,
+}
+
+/// How an [`exchange`] ended.
+#[derive(Debug)]
+pub enum Exchanged<T> {
+    /// As the step said.
+    Done(T),
+    /// The time of the read has passed and the last look found no input, or nobody may
+    /// wait here: because of a [`without_waiting`] around this, or because the
+    /// transport does not say how, see [`TransportWaits::no_input`]. The error is the `WouldBlock`
+    /// of that read, and [`Operation::cut`] knows it if a bound was the first to end.
+    NotNow(io::Error),
+    /// The error is not from a transport that can do this. No step was made.
+    Unable,
+    /// The wait itself failed, for good.
+    Failed(io::Error),
+}
+
+pub(super) fn expired_bound() -> Option<Mark> {
+    let mut index = 0;
+    loop {
+        let (bound, mark) = BOUNDS
+            .try_with(|all| {
+                let all = all.borrow();
+                all.get(index)
+                    .map(|active| (active.bound.clone(), active.call))
+            })
+            .ok()??;
+        if let Some(bound) = bound
+            && bound.cutoff.expired()
+        {
+            return Some(Mark {
+                call: mark,
+                saved: None,
+            });
+        }
+        index += 1;
+    }
+}
+
+/// Goes on in both directions at once, with the transport that found no room and
+/// said `error` of it. It is for a stream whose own output is stuck in the
+/// middle of a message: a read that simply went on would not notice when there is room,
+/// and the peer may say nothing until it has the rest.
+///
+/// Each `step` is made as in [`without_waiting`]. It offers some output, unless it is told
+/// that this is the last look, and then reads. If both directions are blocked, this waits
+/// between the steps, where no stream above the transport is in the way, until there may be
+/// input or room. That lasts until the first of the ends that the reads of the transport
+/// had when they found nothing. For reads with one timeout it is that of the first read,
+/// and nothing that moves puts it off. Then comes one more step, the last look, which only
+/// reads, so that nothing that came during a write is missed. A deferred last
+/// look gets one retry before returning [`NotNow`](Exchanged::NotNow).
+///
+/// A step should do a bounded amount of work, since the time is looked at between the
+/// steps. It has to leave the transport where it is.
+///
+/// ```
+/// # #[cfg(feature = "socket")]
+/// # fn main() -> std::io::Result<()> {
+/// use std::{io::{self, Read, Write}, net::{TcpListener, TcpStream}, time::Duration};
+/// use straumr_time::{Exchanged, Step, TimedSocket, exchange};
+///
+/// let listener = TcpListener::bind("127.0.0.1:0")?;
+/// let mut socket = TimedSocket::new(TcpStream::connect(listener.local_addr()?)?)?;
+/// let mut peer = listener.accept()?.0;
+/// socket.set_write_timeout(Some(Duration::from_millis(20)));
+/// let no_room = io::copy(&mut io::repeat(0), &mut socket).unwrap_err();
+///
+/// // No read timeout is set, and the peer says nothing. But it reads.
+/// std::thread::spawn(move || io::copy(&mut peer, &mut io::sink()));
+/// let end = exchange(&no_room, |last| {
+///     if !last {
+///         match socket.write(b"!") {
+///             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+///             written => return Step::Done(written),
+///         }
+///     }
+///     match socket.read(&mut [0]) {
+///         Err(error) if error.kind() == io::ErrorKind::WouldBlock => Step::Blocked,
+///         read => Step::Done(read),
+///     }
+/// });
+/// assert!(matches!(end, Exchanged::Done(Ok(1))));
+/// # Ok(())
+/// # }
+/// # #[cfg(not(feature = "socket"))]
+/// # fn main() {}
+/// ```
+pub fn exchange<T>(error: &io::Error, mut step: impl FnMut(bool) -> Step<T>) -> Exchanged<T> {
+    let Some(waits) = transport(error) else {
+        return Exchanged::Unable;
+    };
+    let mut last = false;
+    let mut retried = false;
+    let mut outer = None;
+    let mut observed = None;
+    let mut vain = Vain::new(PACE);
+    loop {
+        let Some((made, silence)) = scoped(waits, Kind::Exchange(None), || step(last)) else {
+            return Exchanged::Unable;
+        };
+        let found = silence.is_some();
+        if let Some(silence) = silence {
+            drop(silence.merge(&mut observed));
+        }
+        let watch = observed.as_ref().map(|s| &s.watch);
+        let end = observed.as_ref().map_or(Deadline::NEVER, |s| s.end);
+        let mark = outer
+            .clone()
+            .or_else(|| observed.as_ref().and_then(|s| s.mark.clone()));
+        match made {
+            Step::Done(done) => return Exchanged::Done(done),
+            Step::Again | Step::Interrupted if last && retried => {
+                return Exchanged::NotNow(nothing(mark));
+            }
+            Step::Again | Step::Interrupted if last => retried = true,
+            Step::Again => vain.moved(),
+            Step::Interrupted => {}
+            Step::Blocked if last => return Exchanged::NotNow(nothing(mark)),
+            Step::Blocked if !found => return Exchanged::NotNow(nothing(None)),
+            Step::Blocked => {
+                let left = || {
+                    watch
+                        .as_ref()
+                        .map_or(Duration::MAX, |watch| watch.left(end))
+                };
+                if let Some(watch) = &watch {
+                    let length = left();
+                    if length.is_zero() {
+                        last = true;
+                        continue;
+                    }
+                    if vain.failed() {
+                        watch.pause(PACE.min(length));
+                        // What came meanwhile is found by a step, and not waited for.
+                        last = left().is_zero();
+                        continue;
+                    }
+                    let start = watch.now();
+                    match watch.wait(end) {
+                        Ok(ready) => {
+                            vain.waited(ready, watch.now().saturating_duration_since(start));
+                        }
+                        Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                        Err(error) => return Exchanged::Failed(error),
+                    }
+                }
+            }
+        }
+        // Before the first silent read there is no transport clock. Consult
+        // each enclosing bound on its own clock, outside the thread-local borrow.
+        if watch.is_none() && !last {
+            outer = expired_bound();
+            last = outer.is_some();
+        }
+        last |= watch
+            .as_ref()
+            .is_some_and(|watch| watch.left(end).is_zero());
+    }
+}

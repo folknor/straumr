@@ -2,9 +2,11 @@
 use std::time::Duration;
 pub(crate) const MAX_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 pub(crate) const SAMPLE: Duration = Duration::from_millis(100);
+#[cfg(feature = "stream")]
 pub(crate) const LAST_ANSWER_TIME: Duration = Duration::from_secs(1);
 pub(crate) const THREAD_RETRY: Duration = Duration::from_millis(100);
 pub(crate) const FALLBACK_POLL: Duration = Duration::from_millis(1);
+#[cfg(feature = "stream")]
 pub(crate) const PACE: Duration = Duration::from_millis(10);
 #[cfg(feature = "socket")]
 pub(crate) const ATTEMPTS: usize = 64;
@@ -12,6 +14,7 @@ pub(crate) const ATTEMPTS: usize = 64;
 pub(crate) const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 
 /// Two consecutive immediate readiness misses trigger a pause.
+#[cfg(feature = "stream")]
 pub(crate) const MISSES: u8 = 2;
 #[cfg(feature = "socket")]
 pub(crate) const WAIT_STEP: Duration = if cfg!(windows) { SAMPLE } else { MAX_WAIT };

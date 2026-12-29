@@ -1,4 +1,9 @@
+mod exchange;
+mod plan;
+mod scope;
 use crate::{Clock, Cutoff, Deadline};
+pub use exchange::{Exchanged, Step, exchange};
+use scope::scoped;
 use std::{
     cell::RefCell,
     fmt,
@@ -522,44 +527,20 @@ impl TransportWaits {
             }
             all.len()
         });
-        until.end = until.own.timeout;
-        until.bar = until.own.given;
-        let mut first: Option<(Deadline, std::num::NonZeroU64)> = None;
+        let mut plan = plan::Plan::new(until);
         for at in 0..bounds.unwrap_or(0) {
-            // The clock is somebody else's, and is read outside of the borrow.
+            // Projection can call a foreign clock. No borrow spans that call.
             let active = BOUNDS.try_with(|all| {
                 let all = all.borrow();
                 let active = all.get(at)?;
                 Some((active.bound.clone()?, active.call))
             });
-            let Ok(Some((bound, mark))) = active else {
-                continue;
-            };
-            if bound.transport == TransportTimeout::Ignore {
-                until.end = Deadline::NEVER;
-            }
-            // One without an end leaves no mark, since nothing can have ended by it.
-            if bound.cutoff.end() == Deadline::NEVER {
-                continue;
-            }
-            let end = bound.cutoff.project(clock).end();
-            if bound.write == WritePolicy::HardStop {
-                until.bar = until.bar.min(end);
-            }
-            if first.as_ref().is_none_or(|(first, _)| end < *first) {
-                first = Some((end, mark));
+            if let Ok(Some((bound, mark))) = active {
+                let end = bound.cutoff.project(clock).end();
+                plan.add(end, mark, bound.transport, bound.write);
             }
         }
-        if let Some((end, mark)) = first
-            && end < until.end
-        {
-            (until.end, until.mark) = (end, Some(until.marked(mark)));
-        }
-        // No bound leaves this one out.
-        if until.own.given <= until.end {
-            (until.end, until.mark) = (until.own.given, None);
-        }
-        until
+        plan.finish()
     }
 
     /// [`no_room`](Self::no_room) of a write or a flush that has waited, or would have.
@@ -757,43 +738,6 @@ fn marked(error: &io::Error) -> Option<&Mark> {
     }
 }
 
-/// Takes the entry of its scope away, after a panic too.
-struct Scope;
-
-impl Drop for Scope {
-    fn drop(&mut self) {
-        // A watch is somebody else's, and is dropped outside of the borrow.
-        let entry = SUSPENDED.try_with(|all| all.borrow_mut().pop());
-        drop(entry);
-    }
-}
-
-/// What `work` gives, and the silence that it left. None, with `work` not done, if there
-/// are no scopes any more.
-fn scoped<T>(
-    waits: &Arc<()>,
-    scope: Kind,
-    work: impl FnOnce() -> T,
-) -> Option<(T, Option<Silence>)> {
-    let entry = Entry {
-        waits: Arc::clone(waits),
-        scope,
-    };
-    SUSPENDED
-        .try_with(|all| all.borrow_mut().push(entry))
-        .ok()?;
-    let _scope = Scope;
-    let done = work();
-    let silence = SUSPENDED.try_with(|all| match all.borrow_mut().last_mut() {
-        Some(Entry {
-            scope: Kind::Exchange(silence),
-            ..
-        }) => silence.take(),
-        _ => None,
-    });
-    Some((done, silence.ok().flatten()))
-}
-
 fn transport(error: &io::Error) -> Option<&Arc<()>> {
     let NoRoom(waits, _) = error.get_ref()?.downcast_ref()?;
     Some(waits)
@@ -854,177 +798,25 @@ pub fn without_waiting<T>(error: &io::Error, work: impl FnOnce() -> T) -> Option
     scoped(transport(error)?, Kind::Still(marked(error).cloned()), work).map(|(done, _)| done)
 }
 
-/// What came of one step of an [`exchange`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Step<T> {
-    /// The exchange is over.
-    Done(T),
-    /// Something moved. The next step follows at once.
-    Again,
-    /// The step was interrupted before it could tell whether anything moved.
-    Interrupted,
-    /// There is no input, and the output finds no room.
-    Blocked,
+/// For a blocking stream that has [said](crate::say_loss) a loss and would now wait for input: what to
+/// return in place of that, if the caller reads only [until a loss](crate::read_until_loss). It is a
+/// [`WouldBlock`](io::ErrorKind::WouldBlock) that [`is_news_of_loss`] knows, so every layer in
+/// between hands it on, and the read can be made again. What was read is never given up for it.
+///
+/// A transport that has waited gives [`TransportWaits::news_of_loss`](crate::TransportWaits::news_of_loss),
+/// so that the timeout of the read goes on.
+#[must_use]
+pub fn news_of_loss() -> Option<io::Error> {
+    crate::loss::is_news().then(|| news(None))
 }
 
-/// How an [`exchange`] ended.
-#[derive(Debug)]
-pub enum Exchanged<T> {
-    /// As the step said.
-    Done(T),
-    /// The time of the read has passed and the last look found no input, or nobody may
-    /// wait here: because of a [`without_waiting`] around this, or because the
-    /// transport does not say how, see [`TransportWaits::no_input`]. The error is the `WouldBlock`
-    /// of that read, and [`Operation::cut`] knows it if a bound was the first to end.
-    NotNow(io::Error),
-    /// The error is not from a transport that can do this. No step was made.
-    Unable,
-    /// The wait itself failed, for good.
-    Failed(io::Error),
-}
-
-fn expired_bound() -> Option<Mark> {
-    let mut index = 0;
-    loop {
-        let (bound, mark) = BOUNDS
-            .try_with(|all| {
-                let all = all.borrow();
-                all.get(index)
-                    .map(|active| (active.bound.clone(), active.call))
-            })
-            .ok()??;
-        if let Some(bound) = bound
-            && bound.cutoff.expired()
-        {
-            return Some(Mark {
-                call: mark,
-                saved: None,
-            });
-        }
-        index += 1;
-    }
-}
-
-/// Goes on in both directions at once, with the transport that found no room and
-/// said `error` of it. It is for a stream whose own output is stuck in the
-/// middle of a message: a read that simply went on would not notice when there is room,
-/// and the peer may say nothing until it has the rest.
-///
-/// Each `step` is made as in [`without_waiting`]. It offers some output, unless it is told
-/// that this is the last look, and then reads. If both directions are blocked, this waits
-/// between the steps, where no stream above the transport is in the way, until there may be
-/// input or room. That lasts until the first of the ends that the reads of the transport
-/// had when they found nothing. For reads with one timeout it is that of the first read,
-/// and nothing that moves puts it off. Then comes one more step, the last look, which only
-/// reads, so that nothing that came during a write is missed. A deferred last
-/// look gets one retry before returning [`NotNow`](Exchanged::NotNow).
-///
-/// A step should do a bounded amount of work, since the time is looked at between the
-/// steps. It has to leave the transport where it is.
-///
-/// ```
-/// # #[cfg(feature = "socket")]
-/// # fn main() -> std::io::Result<()> {
-/// use std::{io::{self, Read, Write}, net::{TcpListener, TcpStream}, time::Duration};
-/// use straumr_time::{Exchanged, Step, TimedSocket, exchange};
-///
-/// let listener = TcpListener::bind("127.0.0.1:0")?;
-/// let mut socket = TimedSocket::new(TcpStream::connect(listener.local_addr()?)?)?;
-/// let mut peer = listener.accept()?.0;
-/// socket.set_write_timeout(Some(Duration::from_millis(20)));
-/// let no_room = io::copy(&mut io::repeat(0), &mut socket).unwrap_err();
-///
-/// // No read timeout is set, and the peer says nothing. But it reads.
-/// std::thread::spawn(move || io::copy(&mut peer, &mut io::sink()));
-/// let end = exchange(&no_room, |last| {
-///     if !last {
-///         match socket.write(b"!") {
-///             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-///             written => return Step::Done(written),
-///         }
-///     }
-///     match socket.read(&mut [0]) {
-///         Err(error) if error.kind() == io::ErrorKind::WouldBlock => Step::Blocked,
-///         read => Step::Done(read),
-///     }
-/// });
-/// assert!(matches!(end, Exchanged::Done(Ok(1))));
-/// # Ok(())
-/// # }
-/// # #[cfg(not(feature = "socket"))]
-/// # fn main() {}
-/// ```
-pub fn exchange<T>(error: &io::Error, mut step: impl FnMut(bool) -> Step<T>) -> Exchanged<T> {
-    let Some(waits) = transport(error) else {
-        return Exchanged::Unable;
-    };
-    let mut last = false;
-    let mut retried = false;
-    let mut outer = None;
-    let mut observed = None;
-    let mut vain = Vain::new(PACE);
-    loop {
-        let Some((made, silence)) = scoped(waits, Kind::Exchange(None), || step(last)) else {
-            return Exchanged::Unable;
-        };
-        let found = silence.is_some();
-        if let Some(silence) = silence {
-            drop(silence.merge(&mut observed));
-        }
-        let watch = observed.as_ref().map(|s| &s.watch);
-        let end = observed.as_ref().map_or(Deadline::NEVER, |s| s.end);
-        let mark = outer
-            .clone()
-            .or_else(|| observed.as_ref().and_then(|s| s.mark.clone()));
-        match made {
-            Step::Done(done) => return Exchanged::Done(done),
-            Step::Again | Step::Interrupted if last && retried => {
-                return Exchanged::NotNow(nothing(mark));
-            }
-            Step::Again | Step::Interrupted if last => retried = true,
-            Step::Again => vain.moved(),
-            Step::Interrupted => {}
-            Step::Blocked if last => return Exchanged::NotNow(nothing(mark)),
-            Step::Blocked if !found => return Exchanged::NotNow(nothing(None)),
-            Step::Blocked => {
-                let left = || {
-                    watch
-                        .as_ref()
-                        .map_or(Duration::MAX, |watch| watch.left(end))
-                };
-                if let Some(watch) = &watch {
-                    let length = left();
-                    if length.is_zero() {
-                        last = true;
-                        continue;
-                    }
-                    if vain.failed() {
-                        watch.pause(PACE.min(length));
-                        // What came meanwhile is found by a step, and not waited for.
-                        last = left().is_zero();
-                        continue;
-                    }
-                    let start = watch.now();
-                    match watch.wait(end) {
-                        Ok(ready) => {
-                            vain.waited(ready, watch.now().saturating_duration_since(start));
-                        }
-                        Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                        Err(error) => return Exchanged::Failed(error),
-                    }
-                }
-            }
-        }
-        // Before the first silent read there is no transport clock. Consult
-        // each enclosing bound on its own clock, outside the thread-local borrow.
-        if watch.is_none() && !last {
-            outer = expired_bound();
-            last = outer.is_some();
-        }
-        last |= watch
-            .as_ref()
-            .is_some_and(|watch| watch.left(end).is_zero());
-    }
+/// Whether a read was given up only to tell of a loss. It says nothing about the input, nor that
+/// any time has passed.
+#[must_use]
+pub fn is_news_of_loss(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<crate::waits::News>)
 }
 
 #[cfg(test)]

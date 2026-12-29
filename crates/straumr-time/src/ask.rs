@@ -1,14 +1,5 @@
 //! Whether a stream that gave `Pending` has nothing, or has only put its caller off.
-use std::{
-    cell::Cell,
-    task::{Context, Poll},
-};
-
-thread_local! {
-    /// Whether the poll that runs in this thread was put off. A mark beside the result passes
-    /// through every stream that only hands a poll on, whoever wrote it.
-    static PUT_OFF: Cell<bool> = const { Cell::new(false) };
-}
+use std::task::{Context, Poll};
 
 /// What [`ask`] heard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,19 +36,7 @@ pub fn come_again<T>(cx: &Context<'_>) -> Poll<T> {
 /// [`come_again`] for a stream whose task is sure to be woken already, once its poll is over.
 #[doc(hidden)]
 pub fn put_off() {
-    PUT_OFF.set(true);
-}
-
-/// Puts the mark back as it was, also if the poll panics and somebody around it goes on.
-pub(crate) struct Restore(bool);
-impl Drop for Restore {
-    fn drop(&mut self) {
-        PUT_OFF.set(self.0);
-    }
-}
-/// Begins without a mark, for as long as this is kept.
-pub(crate) fn unmarked() -> Restore {
-    Restore(PUT_OFF.replace(false))
+    crate::context::put_off();
 }
 
 /// Polls a stream and tells apart the two things that `Pending` can mean.
@@ -72,11 +51,11 @@ pub(crate) fn unmarked() -> Restore {
 /// read, does that within an `ask` of its own, or [`apart`](crate::apart) if it is nothing to
 /// this stream.
 pub fn ask<T>(cx: &mut Context<'_>, poll: impl FnOnce(&mut Context<'_>) -> Poll<T>) -> Asked<T> {
-    let _around = unmarked();
+    let _around = crate::context::unmarked();
     if let Poll::Ready(ready) = poll(cx) {
         return Asked::Ready(ready);
     }
-    if PUT_OFF.get() {
+    if crate::context::was_put_off() {
         return Asked::PutOff;
     }
     // Without any budget nobody can tell whether Tokio has looked or has held the task back. If

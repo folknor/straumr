@@ -21,13 +21,13 @@ webpki-roots = ["straumr-tls/webpki-roots"]
 native-roots = ["straumr-tls/native-roots"]
 system-trust = ["straumr-tls/system-trust"]
 blocking = ["dep:straumr-http-core", "dep:straumr-time", "dep:futures-lite", "dep:async-io", "dep:async-net", "dep:blocking", "dep:socket2", "dep:rustix", "dep:errno"]
-tokio = ["dep:straumr-http-core", "dep:straumr-time", "straumr-time/tokio","dep:futures-lite", "dep:socket2", "dep:rustix", "dep:errno", "dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
+tokio = ["dep:straumr-http-core", "dep:straumr-time", "straumr-time/tokio-socket","dep:futures-lite", "dep:socket2", "dep:rustix", "dep:errno", "dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
 
 [dependencies]
 straumr-base.workspace = true
 straumr-crypto.workspace = true
 straumr-diagnostics = { workspace = true, features = ["threads"] }
-straumr-time = { workspace = true, optional = true, features = ["socket"] }
+straumr-time = { workspace = true, optional = true, features = ["socket", "tcp"] }
 straumr-tls = { workspace = true, features = ["futures-io"] }
 straumr-http-core = { workspace = true, optional = true, features = ["client"] }
 async-io = { workspace = true, optional = true }

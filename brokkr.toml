@@ -57,7 +57,7 @@ packages = [
 features = [
     "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
-    "straumr-diagnostics/observer", "straumr-diagnostics/log",
+    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process",
     "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",
@@ -71,7 +71,7 @@ features = [
     "straumr-server/stub",
     "straumr-sftp/tokio",
     "straumr-test-support/tokio", "straumr-test-support/observer", "straumr-test-wait/tokio",
-    "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
+    "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio", "straumr-time/stream", "straumr-time/tokio-socket",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
@@ -118,7 +118,7 @@ packages = [
 features = [
     "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
-    "straumr-diagnostics/observer", "straumr-diagnostics/log",
+    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process",
     "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",
@@ -132,7 +132,7 @@ features = [
     "straumr-server/stub",
     "straumr-sftp/tokio",
     "straumr-test-support/tokio", "straumr-test-support/observer", "straumr-test-wait/tokio",
-    "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
+    "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio", "straumr-time/stream", "straumr-time/tokio-socket",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
@@ -746,7 +746,7 @@ packages = [
 features = [
     "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
-    "straumr-diagnostics/observer", "straumr-diagnostics/log",
+    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process",
     "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",
@@ -760,7 +760,7 @@ features = [
     "straumr-server/stub",
     "straumr-sftp/tokio",
     "straumr-test-support/tokio", "straumr-test-support/observer", "straumr-test-wait/tokio",
-    "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
+    "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio", "straumr-time/stream", "straumr-time/tokio-socket",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
@@ -814,7 +814,7 @@ packages = [
 features = [
     "straumr-bench/pac", "straumr-bench/observer",
     "straumr-crypto/legacy-digests",
-    "straumr-diagnostics/observer", "straumr-diagnostics/log",
+    "straumr-diagnostics/observer", "straumr-diagnostics/log", "straumr-diagnostics/process",
     "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",
@@ -828,7 +828,7 @@ features = [
     "straumr-server/stub",
     "straumr-sftp/tokio",
     "straumr-test-support/tokio", "straumr-test-support/observer", "straumr-test-wait/tokio",
-    "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio",
+    "straumr-time/socket", "straumr-time/tcp", "straumr-time/tokio", "straumr-time/stream", "straumr-time/tokio-socket",
     "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
@@ -1047,7 +1047,7 @@ pattern = '\.\s*wake_by_ref\s*\(\s*\)'
 except = ['self\.wake_by_ref\(\)']
 require_live_paths = true
 paths = ["crates/straumr-time/src/**/*.rs", "crates/straumr-tls/src/stream/asynchronous.rs", "crates/straumr-ws/src/tokio*.rs", "crates/straumr-ws/src/tokio/**/*.rs"]
-exclude = ["crates/straumr-time/src/loss.rs"]
+exclude = ["crates/straumr-time/src/context.rs"]
 region = "code"
 test_code = "skip"
 message = "use straumr_time::repoll for executor callbacks"
