@@ -39,7 +39,7 @@ fn a_moved_clock_ends_every_blocking_wait_for_a_reply() {
             matches!(
                 error,
                 Error::TimedOut {
-                    limit: Timeout::Connect,
+                    limit: straumr_sftp::Expired::Connect(_),
                     ..
                 }
             ),
@@ -56,7 +56,7 @@ fn a_moved_clock_ends_every_blocking_wait_for_a_reply() {
             clock.run_out(deadline.min(5 * SECOND), || true);
             let error = sftp.stat(remote("/a")).unwrap_err();
             assert!(
-                matches!(error, Error::TimedOut { limit, .. } if limit == expected),
+                matches!(error, Error::TimedOut { limit, .. } if limit.kind() == expected),
                 "{error}"
             );
             assert_eq!(clock.sleeps(), 0);
@@ -109,7 +109,7 @@ fn a_session_can_begin_at_the_end_of_the_clock() {
         assert!(matches!(
             sftp.stat(remote("/a")),
             Err(Error::TimedOut {
-                limit: Timeout::Idle,
+                limit: straumr_sftp::Expired::Idle(_),
                 ..
             })
         ));
@@ -178,7 +178,7 @@ fn a_blocking_wait_is_judged_again_before_what_woke_it_counts() {
         matches!(
             error,
             Error::TimedOut {
-                limit: Timeout::Deadline,
+                limit: straumr_sftp::Expired::Deadline,
                 ..
             }
         ),
@@ -201,7 +201,7 @@ fn no_local_file_is_opened_once_the_deadline_has_passed() {
     assert!(matches!(
         upload(),
         Err(Error::TimedOut {
-            limit: Timeout::Deadline,
+            limit: straumr_sftp::Expired::Deadline,
             ..
         })
     ));
@@ -263,7 +263,7 @@ fn clocks_with_sleeps_of_every_kind_end_a_blocking_wait() {
             matches!(
                 error,
                 Error::TimedOut {
-                    limit: Timeout::Connect,
+                    limit: straumr_sftp::Expired::Connect(_),
                     ..
                 }
             ),

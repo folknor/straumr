@@ -21,16 +21,11 @@ fn a_timeout_has_what_was_said_by_then() {
     assert!(started.elapsed() < Duration::from_secs(10));
     for error in [blocking, on_tokio] {
         let shown = error.to_string();
-        let Error::TimedOut {
-            limit,
-            failure,
-            duration,
-        } = error
-        else {
+        let Error::TimedOut { limit, failure } = error else {
             panic!("{error}");
         };
-        assert_eq!(limit, Timeout::Connect);
-        assert!(duration.is_some());
+        assert_eq!(limit.kind(), Timeout::Connect);
+        assert!(limit.duration().is_some());
         assert_eq!(failure.message, "waiting for the token");
         assert_eq!(failure.exit_code(), None);
         assert!(shown.contains("waiting for the token"), "{shown}");

@@ -79,7 +79,7 @@ async fn session_events() {
     assert!(matches!(
         open(read).await,
         Err(Error::TimedOut {
-            limit: Timeout::Connect,
+            limit: straumr_sftp::Expired::Connect(_),
             ..
         })
     ));
@@ -120,7 +120,9 @@ async fn session_events() {
                 match error {
                     Error::Closed(_) => assert_eq!(reason, SftpEnd::Transport),
                     Error::Protocol { .. } => assert_eq!(reason, SftpEnd::Protocol),
-                    Error::TimedOut { limit, .. } => assert_eq!(reason, SftpEnd::TimedOut(limit)),
+                    Error::TimedOut { limit, .. } => {
+                        assert_eq!(reason, SftpEnd::TimedOut(limit.kind()))
+                    }
                     other => panic!("{other:?}"),
                 }
                 assert!(matches!(client.stat(&path).await, Err(Error::Disconnected)));

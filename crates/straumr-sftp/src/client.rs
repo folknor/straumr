@@ -31,7 +31,7 @@ use crate::change::{
     Changes, CreationCell, DroppedChanges, DroppedFiles, Fate, Mutation, State, Step as AtomicStep,
 };
 use crate::error::{
-    Capability, Change, Error, Failure, Fault, Limit, LocalOp, Op, Res, Result, Timeout, Violation,
+    Capability, Change, Error, Expired, Failure, Fault, Limit, LocalOp, Op, Res, Result, Violation,
 };
 use crate::limits::{MAX_OUTSTANDING, OVERHEAD, UNSTATED_LIMIT};
 use crate::login::Verdict;
@@ -50,7 +50,7 @@ fn end_reason(error: &Error) -> SftpEnd {
         Error::Connect(_) => SftpEnd::Connect,
         Error::HostKey(_) => SftpEnd::HostKey,
         Error::Authentication(_) => SftpEnd::Authentication,
-        Error::TimedOut { limit, .. } => SftpEnd::TimedOut(*limit),
+        Error::TimedOut { limit, .. } => SftpEnd::TimedOut(limit.kind()),
         Error::Closed(_) => SftpEnd::Transport,
         Error::Protocol { .. } => SftpEnd::Protocol,
         _ => SftpEnd::Local,
@@ -83,7 +83,7 @@ enum LocalResult<R> {
 
 struct Bound {
     until: Deadline,
-    winner: Timeout,
+    winner: Expired,
 }
 
 /// A probe is a separate request. This keeps a valid final prefix deliverable
@@ -106,7 +106,7 @@ impl ReadRange {
 
 enum Reason {
     Transport(TransportEnd),
-    Timeout(Timeout),
+    Timeout(Expired),
     Local(Error),
 }
 
@@ -130,6 +130,11 @@ pub enum FileEvidence {
     Unsupported(Status),
     /// The server returned a generic failure for FSTAT.
     Failed(Status),
+}
+
+enum Phase {
+    Opening,
+    Running { idle_left: Duration },
 }
 
 pub(crate) struct Client<T: Transport> {
@@ -156,7 +161,7 @@ pub(crate) struct Client<T: Transport> {
     /// What is left of the idle timeout since the last progress. Only
     /// [`Client::account`] changes it once the session has started. During
     /// startup only the connect deadline applies.
-    idle_left: Option<Duration>,
+    phase: Phase,
     /// Replies completed and bytes written when progress was last looked for.
     counted: Progress,
 }
@@ -213,7 +218,7 @@ impl<T: Transport> Client<T> {
             told: false,
             reported: false,
             deadline,
-            idle_left: None,
+            phase: Phase::Opening,
             counted: Progress::default(),
             options,
         };
@@ -226,7 +231,9 @@ impl<T: Transport> Client<T> {
         match result {
             Ok(()) => {
                 client.deadline = Deadline::NEVER;
-                client.idle_left = Some(client.options.idle_timeout.get());
+                client.phase = Phase::Running {
+                    idle_left: client.options.idle_timeout.get(),
+                };
                 report!(Event::SftpStarted {
                     session: client.session.id()
                 });
@@ -244,8 +251,7 @@ impl<T: Transport> Client<T> {
     fn opening_error(&self, error: Error) -> Error {
         match error {
             Error::TimedOut { failure, .. } => Error::TimedOut {
-                limit: Timeout::Connect,
-                duration: Some(self.options.connect_timeout.get()),
+                limit: Expired::Connect(self.options.connect_timeout),
                 failure,
             },
             // After the server has spoken SFTP, its messages can no longer be
@@ -378,12 +384,12 @@ impl<T: Transport> Client<T> {
         if self.deadline < phase {
             Bound {
                 until: self.deadline,
-                winner: Timeout::Deadline,
+                winner: Expired::Deadline,
             }
         } else {
             Bound {
                 until: phase,
-                winner: Timeout::Idle,
+                winner: Expired::Idle(self.options.idle_timeout),
             }
         }
     }
@@ -396,7 +402,7 @@ impl<T: Transport> Client<T> {
             written: self.transport.bytes_written(),
         };
         let progress = std::mem::replace(&mut self.counted, now) != now;
-        if let Some(left) = &mut self.idle_left {
+        if let Phase::Running { idle_left: left } = &mut self.phase {
             *left = if progress {
                 self.options.idle_timeout.get()
             } else {
@@ -422,11 +428,11 @@ impl<T: Transport> Client<T> {
         let Bound {
             until: deadline,
             winner,
-        } = match self.idle_left {
-            Some(left) => self.bounded_deadline(started, left),
-            None => Bound {
+        } = match self.phase {
+            Phase::Running { idle_left: left } => self.bounded_deadline(started, left),
+            Phase::Opening => Bound {
                 until: self.deadline,
-                winner: Timeout::Deadline,
+                winner: Expired::Deadline,
             },
         };
         let result = {
@@ -485,7 +491,6 @@ impl<T: Transport> Client<T> {
             }
             Reason::Timeout(limit) => End::Finished(Error::TimedOut {
                 limit,
-                duration: (limit == Timeout::Idle).then(|| self.options.idle_timeout.get()),
                 failure: self.transport.known_failure(),
             }),
             Reason::Transport(TransportEnd::Session(error)) => {
@@ -499,7 +504,7 @@ impl<T: Transport> Client<T> {
         });
         // Opening has its own deadline and can still learn the SSH verdict from
         // the last words. Start tells of it, or the drop of a start that was given up.
-        if self.idle_left.is_some()
+        if matches!(self.phase, Phase::Running { .. })
             && let Some(end) = &self.end
         {
             let reason = match end {
@@ -837,10 +842,10 @@ impl<T: Transport> Client<T> {
         match result {
             Ok(local) => Ok(local),
             Err(Over::Late) if self.is_usable() => {
-                Err(self.fail(Reason::Timeout(Timeout::Deadline)).await)
+                Err(self.fail(Reason::Timeout(Expired::Deadline)).await)
             }
             // The session ended over something else, which is still to be told.
-            Err(Over::Late) => Err(timed_out(Timeout::Deadline, self.session.id()).into()),
+            Err(Over::Late) => Err(timed_out(Expired::Deadline, self.session.id()).into()),
             Err(Over::Ended) => Err(self.ended().await),
             // Take the replies that still come. The end follows them, or the
             // idle timeout.
@@ -864,7 +869,7 @@ impl<T: Transport> Client<T> {
     /// An operation that begins too late leaves no trace.
     async fn check_deadline(&mut self) -> Res<()> {
         if self.deadline != Deadline::NEVER && self.deadline.passed(self.transport.now()) {
-            return Err(self.fail(Reason::Timeout(Timeout::Deadline)).await);
+            return Err(self.fail(Reason::Timeout(Expired::Deadline)).await);
         }
         Ok(())
     }
@@ -1350,7 +1355,7 @@ impl<T: Transport> Client<T> {
         self.die();
         self.transport.abort();
         let reason = match &self.end {
-            Some(End::Finished(error)) if self.idle_left.is_none() => {
+            Some(End::Finished(error)) if matches!(self.phase, Phase::Opening) => {
                 end_reason(&self.opening_error(error.clone()))
             }
             Some(End::Finished(error)) => end_reason(error),
@@ -1364,10 +1369,9 @@ impl<T: Transport> Client<T> {
 /// The handle of a file that the server says it has opened is always there.
 const NO_HANDLE: Error = Error::Internal(crate::InternalFault::MissingHandle);
 
-fn timed_out(limit: Timeout, session: u64) -> Error {
+fn timed_out(limit: Expired, session: u64) -> Error {
     Error::TimedOut {
         limit,
-        duration: None,
         failure: Failure::of(session),
     }
 }

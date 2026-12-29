@@ -585,6 +585,35 @@ where
 /// The result of an SFTP operation.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The budget that expired, with the configured length where there is one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expired {
+    /// Opening a session.
+    Connect(crate::SessionTimeout),
+    /// No transport progress.
+    Idle(crate::SessionTimeout),
+    /// Absolute deadline.
+    Deadline,
+}
+
+impl Expired {
+    /// Classification used by diagnostics.
+    pub fn kind(self) -> Timeout {
+        match self {
+            Self::Connect(_) => Timeout::Connect,
+            Self::Idle(_) => Timeout::Idle,
+            Self::Deadline => Timeout::Deadline,
+        }
+    }
+    /// Configured length, absent for an absolute deadline.
+    pub fn duration(self) -> Option<std::time::Duration> {
+        match self {
+            Self::Connect(t) | Self::Idle(t) => Some(t.get()),
+            Self::Deadline => None,
+        }
+    }
+}
+
 /// What is known about a connection that failed.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
@@ -940,9 +969,7 @@ pub enum Error {
     /// A time limit expired.
     TimedOut {
         /// Which one.
-        limit: Timeout,
-        /// Configured clock length, or None for an absolute deadline.
-        duration: Option<std::time::Duration>,
+        limit: Expired,
         /// What was known by then. Nothing more was waited for.
         failure: Failure,
     },
@@ -1273,13 +1300,9 @@ impl fmt::Display for Error {
             Error::Connect(failure) => write!(f, "cannot open an SFTP session: {failure}"),
             Error::HostKey(failure) => write!(f, "host key verification failed: {failure}"),
             Error::Authentication(failure) => write!(f, "authentication failed: {failure}"),
-            Error::TimedOut {
-                limit,
-                duration,
-                failure,
-            } => {
-                write!(f, "timed out: {limit}")?;
-                if let Some(length) = duration {
+            Error::TimedOut { limit, failure } => {
+                write!(f, "timed out: {}", limit.kind())?;
+                if let Some(length) = limit.duration() {
                     write!(f, " ({length:?})")?;
                 }
                 if failure.is_silent() {

@@ -299,7 +299,7 @@ fn a_change_that_begins_too_late_leaves_no_trace() {
                 matches!(
                     result,
                     Err(Error::TimedOut {
-                        limit: Timeout::Deadline,
+                        limit: straumr_sftp::Expired::Deadline,
                         ..
                     })
                 ),

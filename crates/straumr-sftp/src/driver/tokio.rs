@@ -794,7 +794,7 @@ impl std::fmt::Debug for Sftp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Error, RemotePath, Timeout};
+    use crate::{Error, RemotePath};
     use ::tokio::io::AsyncWriteExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use straumr_test_support::HandClock;
@@ -824,7 +824,7 @@ mod tests {
             matches!(
                 result,
                 Err(Error::TimedOut {
-                    limit: Timeout::Connect,
+                    limit: crate::Expired::Connect(_),
                     ..
                 })
             ),
@@ -884,7 +884,7 @@ mod tests {
         assert!(matches!(
             result,
             Err(Error::TimedOut {
-                limit: Timeout::Deadline,
+                limit: crate::Expired::Deadline,
                 ..
             })
         ));

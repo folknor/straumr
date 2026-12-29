@@ -29,7 +29,7 @@ use straumr_sftp::proto::kinds::{CLOSE, EXTENDED, FSTAT, OPEN, STAT, WRITE};
 use straumr_sftp::tokio::{Sftp, local_file_at_rest};
 use straumr_sftp::{
     DownloadCheckpoint, DownloadOptions, Error, Leftover, Publication, SessionOptions, SshConfig,
-    Timeout, UploadCheckpoint, UploadOptions,
+    UploadCheckpoint, UploadOptions,
 };
 use straumr_test_support::{eventually_async, paused};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf};

@@ -9,7 +9,7 @@ mod paths;
 mod uploads;
 
 use straumr_sftp::proto::StatusCode;
-use straumr_sftp::{Change, Extension, Limit, PathFault, PipeOp, RemoteName, RemotePath, Timeout};
+use straumr_sftp::{Change, Extension, Limit, PathFault, PipeOp, RemoteName, RemotePath};
 
 use std::io::{self, Read, Write};
 use std::sync::mpsc;
@@ -119,7 +119,7 @@ fn a_server_that_says_nothing_hits_the_connect_timeout() {
             matches!(
                 error,
                 Error::TimedOut {
-                    limit: Timeout::Connect,
+                    limit: straumr_sftp::Expired::Connect(_),
                     ..
                 }
             ),
@@ -162,7 +162,7 @@ fn a_trickle_of_bytes_is_not_progress() {
     assert!(matches!(
         sftp.stat(common::remote("/a")),
         Err(Error::TimedOut {
-            limit: Timeout::Idle,
+            limit: straumr_sftp::Expired::Idle(_),
             ..
         })
     ));
@@ -191,7 +191,7 @@ fn the_deadline_holds_against_a_busy_server() {
         matches!(
             error,
             Error::TimedOut {
-                limit: Timeout::Deadline,
+                limit: straumr_sftp::Expired::Deadline,
                 ..
             }
         ),

@@ -219,12 +219,6 @@ The blocking reader and writer publish loss during unwind and setup reports a cl
 
 `Error::WorkerSpawn` uses arbitrary static names, including the separate reaper literal. Give it a worker role and derive the existing thread names, including the stderr name used by instrumentation. `Error::Pipes` conflates missing handles, wake-pipe creation, nonblocking setup and Tokio stream registration. Both drivers manufacture Other errors with prose for missing pipes. Unix `ChildPipe::call` also turns terminal readiness followed by WouldBlock into prose. `transport::checked_read/checked_write` describe impossible counts only in strings. Give setup errors a stage and stream, and contract failures a typed cause with offered and returned counts. Keep OS errors as sources. The current tests for over-reported counts and a failed Tokio registration can assert the precise reason.
 
-## SFT-076 - A timeout can be a deadline with a duration
-
-*Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-`Error::TimedOut` permits a deadline with a duration and an idle or connect limit without one. Use `Expired::Connect(SessionTimeout) | Idle(SessionTimeout) | Deadline` and project the diagnostic timeout from it. `Client::end_with`, `opening_error` and `timed_out` currently assemble the fields at different stages. The conversion of an opening deadline to Connect is deliberate. Make the active phase explicit instead of using absence of idle time to recognize opening during abort.
-
 ## SFT-080 - Errors are far from the facts that they report
 
 *Design hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*

@@ -165,7 +165,7 @@ async fn give_up<T: std::fmt::Debug>(
                 .await
                 .expect("woken by the clock"),
             Err(Error::TimedOut {
-                limit: Timeout::Deadline,
+                limit: straumr_sftp::Expired::Deadline,
                 ..
             })
         ));

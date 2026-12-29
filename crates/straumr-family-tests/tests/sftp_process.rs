@@ -131,13 +131,13 @@ fn given_up(role: Role, time: Duration) -> [Error; 2] {
         ..patient()
     };
     timed_refusals(role, &options).map(|(error, took)| {
-        let Error::TimedOut {
-            limit, duration, ..
-        } = &error
-        else {
+        let Error::TimedOut { limit, .. } = &error else {
             panic!("{error}");
         };
-        assert_eq!((*limit, *duration), (Timeout::Connect, Some(time)));
+        assert_eq!(
+            (limit.kind(), limit.duration()),
+            (Timeout::Connect, Some(time))
+        );
         assert!(took < time + patience().min(DAY / 2), "{took:?}");
         error
     })
@@ -324,7 +324,7 @@ fn is_idle(error: &Error) {
     let Error::TimedOut { limit, .. } = error else {
         panic!("{error}");
     };
-    assert_eq!(*limit, Timeout::Idle);
+    assert_eq!(limit.kind(), Timeout::Idle);
 }
 
 #[test]

@@ -3,7 +3,7 @@ pub(crate) mod blocking;
 pub mod tokio;
 
 use crate::ssh::SshLaunch;
-use crate::{Error, Failure, SessionTimeout, Timeout};
+use crate::{Error, Expired, Failure, SessionTimeout};
 use std::process::Command;
 
 enum Launch {
@@ -37,8 +37,7 @@ impl Launch {
 
 fn connect_expired(session: u64, timeout: SessionTimeout) -> Error {
     Error::TimedOut {
-        limit: Timeout::Connect,
-        duration: Some(timeout.get()),
+        limit: Expired::Connect(timeout),
         failure: Failure::of(session),
     }
 }

@@ -132,7 +132,7 @@ fn a_deadline_days_away_is_met_when_it_comes() {
             matches!(
                 error,
                 Error::TimedOut {
-                    limit: straumr_sftp::Timeout::Deadline,
+                    limit: straumr_sftp::Expired::Deadline,
                     ..
                 }
             ),
@@ -186,7 +186,7 @@ fn a_moved_clock_wakes_an_upload_that_waits_for_its_source() {
             matches!(
                 error,
                 Error::TimedOut {
-                    limit: Timeout::Deadline,
+                    limit: straumr_sftp::Expired::Deadline,
                     ..
                 }
             ),
@@ -212,7 +212,7 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
             matches!(
                 error,
                 Error::TimedOut {
-                    limit: Timeout::Connect,
+                    limit: straumr_sftp::Expired::Connect(_),
                     ..
                 }
             ),
@@ -229,7 +229,7 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
             matches!(
                 error,
                 Error::TimedOut {
-                    limit: Timeout::Idle,
+                    limit: straumr_sftp::Expired::Idle(_),
                     ..
                 }
             ),
@@ -311,7 +311,7 @@ fn time_that_runs_out_while_the_source_is_asked_is_noticed_at_once() {
         assert!(matches!(
             result.await,
             Err(Error::TimedOut {
-                limit: Timeout::Deadline,
+                limit: straumr_sftp::Expired::Deadline,
                 ..
             })
         ));
@@ -336,7 +336,7 @@ fn without_a_clock_a_session_runs_on_the_time_of_its_runtime() {
             matches!(
                 error,
                 Error::TimedOut {
-                    limit: Timeout::Idle,
+                    limit: straumr_sftp::Expired::Idle(_),
                     ..
                 }
             ),
@@ -363,7 +363,7 @@ fn dropped_operations_add_up_to_the_idle_timeout() {
             matches!(
                 error,
                 Error::TimedOut {
-                    limit: Timeout::Idle,
+                    limit: straumr_sftp::Expired::Idle(_),
                     ..
                 }
             ),
@@ -396,7 +396,7 @@ fn dropped_operations_add_up_to_the_idle_timeout() {
             matches!(
                 error,
                 Error::TimedOut {
-                    limit: Timeout::Idle,
+                    limit: straumr_sftp::Expired::Idle(_),
                     ..
                 }
             ),
@@ -464,7 +464,7 @@ fn a_dropped_operation_leaves_no_sleep_and_its_time_is_spent() {
         assert!(matches!(
             polled,
             Poll::Ready(Err(Error::TimedOut {
-                limit: Timeout::Idle,
+                limit: straumr_sftp::Expired::Idle(_),
                 ..
             }))
         ));
@@ -493,7 +493,7 @@ fn connecting_respects_the_connect_timeout_after_sending_init() {
         assert!(matches!(
             sftp.stat(common::remote("/a")).await,
             Err(Error::TimedOut {
-                limit: Timeout::Idle,
+                limit: straumr_sftp::Expired::Idle(_),
                 ..
             })
         ));

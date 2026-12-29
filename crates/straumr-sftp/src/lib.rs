@@ -31,9 +31,9 @@ pub use change::{DroppedChange, DroppedChanges, Mutation, Outcome, Placement, Wr
 pub use client::FileEvidence;
 pub use driver::blocking::Sftp;
 pub use error::{
-    Capability, Change, Error, Failure, InternalFault, InvalidConfig, IoCause, Limit, LocalOp, Op,
-    PathFault, PipeFailure, PipeOp, RequiredBy, Result, Setting, SettingFault, StopFailure, StopOp,
-    Timeout, Violation,
+    Capability, Change, Error, Expired, Failure, InternalFault, InvalidConfig, IoCause, Limit,
+    LocalOp, Op, PathFault, PipeFailure, PipeOp, RequiredBy, Result, Setting, SettingFault,
+    StopFailure, StopOp, Timeout, Violation,
 };
 pub use local::LocalPath;
 pub use login::LoginMarks;
