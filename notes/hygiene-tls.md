@@ -28,21 +28,6 @@ Since then the cryptography has become `straumr-crypto`. Where an entry gives pa
 
 ---
 
-## TLS-053 - Some codes of macOS are still only typed by hand
-
-*From `tls-trust`; paths relative to `crates/straumr-tls/src/system/`.*
-
-A test on macOS compares eight codes for trust and certificates in `macos_decide.rs` with the headers of the SDK. The
-operational codes there have no such check. Neither have the keys that `SecTrustCopyExceptions` uses ("SHA1Digest",
-"SSLHostname" and so on), which Apple does not document. If a release of macOS renames one, the exemption of the name
-starts to refuse and an unknown issuer loses its reason. Both fail closed, and only the workflow for macOS would show it.
-
-Bench: N/A
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`macos_decide::status_codes_match_security_headers` checks eight copied values with xcrun and SecBase.h. It omits the operational table and the numeric settings domains. It assumes a particular SDK header path, decimal spelling and assignment on one line. Header reformatting alone can fail it. Use a symbol/value table covering the operational entries and named domains, check the relevant declarations on macOS and require the test in `scripts/ci_required_tests.py`. Pin native behavior for the private plist keys separately. A header check cannot validate private layout.
-
 ## TLS-133 - Established connections retain the server configuration
 
 Identity and engine now share their signing key, including the RSA blinding cache.

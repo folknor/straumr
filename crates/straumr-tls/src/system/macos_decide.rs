@@ -10,10 +10,14 @@ use straumr_diagnostics::TlsSystemVerdict;
 const ITEM_NOT_FOUND: i32 = -25300;
 const NO_TRUST_SETTINGS: i32 = -25263;
 
+const USER: u32 = 0;
+const ADMIN: u32 = 1;
+const SYSTEM: u32 = 2;
+
 // Application anchors take precedence over keychain policy. Leave the
 // decision to macOS on any trust setting or query failure in any domain.
 fn may_supply_anchor(mut settings: impl FnMut(u32) -> i32) -> bool {
-    [0, 1, 2]
+    [USER, ADMIN, SYSTEM]
         .into_iter()
         .all(|domain| matches!(settings(domain), ITEM_NOT_FOUND | NO_TRUST_SETTINGS))
 }
@@ -83,9 +87,22 @@ fn status_codes_match_security_headers() {
         .unwrap();
     assert!(sdk.status.success());
     let root = core::str::from_utf8(&sdk.stdout).unwrap().trim();
-    let header = std::path::Path::new(root)
-        .join("System/Library/Frameworks/Security.framework/Headers/SecBase.h");
-    let declarations = std::fs::read_to_string(header).unwrap();
+    let framework = std::path::Path::new(root).join("System/Library/Frameworks/Security.framework");
+    let headers = [
+        framework.join("Headers"),
+        framework.join("Versions/A/Headers"),
+    ]
+    .into_iter()
+    .find(|dir| dir.join("SecBase.h").is_file())
+    .unwrap();
+    let read = |name: &str| {
+        let text = std::fs::read_to_string(headers.join(name)).unwrap();
+        text.lines()
+            .map(|line| line.split("//").next().unwrap())
+            .flat_map(str::split_whitespace)
+            .collect::<alloc::string::String>()
+    };
+    let declarations = read("SecBase.h");
     let decisions = [
         ("errSecItemNotFound", ITEM_NOT_FOUND as isize),
         ("errSecNoTrustSettings", NO_TRUST_SETTINGS as isize),
@@ -96,16 +113,38 @@ fn status_codes_match_security_headers() {
         ("errSecCreateChainFailed", CREATE_CHAIN_FAILED),
         ("errSecHostNameMismatch", HOST_NAME_MISMATCH),
     ];
-    for (symbol, value) in decisions {
-        let expected = alloc::format!("{value}");
+    for (symbol, value) in decisions.into_iter().chain(OPERATIONAL.iter().copied()) {
+        // Apple declares this one in base/SecBasePriv.h, outside the public SDK.
+        // The portable operational-failure test pins its numeric classification.
+        if symbol == "errSecInternal" {
+            assert_eq!(value, -26276);
+            continue;
+        }
+        let expected = alloc::format!("{symbol}={value}");
         assert!(
-            declarations.lines().any(|line| {
-                let Some((name, rhs)) = line.split_once('=') else {
-                    return false;
-                };
-                name.trim() == symbol && rhs.split(',').next().unwrap().trim() == expected
-            }),
-            "{symbol} = {value} missing from SecBase.h"
+            declarations
+                .split_once(&expected)
+                .is_some_and(|(_, rest)| rest.starts_with([',', '}'])),
+            "{expected} missing from SecBase.h"
+        );
+    }
+    // The SDK may spell the subsequent enum values implicitly.
+    let domains = read("SecTrustSettings.h");
+    let (_, members) = domains
+        .split_once("kSecTrustSettingsDomainUser=0,")
+        .unwrap();
+    assert_eq!(USER, 0);
+    let mut members = members.split([',', '}']);
+    for (name, value) in [("Admin", ADMIN), ("System", SYSTEM)] {
+        let member = members.next().unwrap();
+        let symbol = alloc::format!("kSecTrustSettingsDomain{name}");
+        let declared = member.strip_prefix(&symbol).unwrap();
+        let implicit = if name == "Admin" { USER + 1 } else { ADMIN + 1 };
+        assert_eq!(
+            declared
+                .strip_prefix('=')
+                .map_or(implicit, |s| s.parse().unwrap()),
+            value
         );
     }
 }
@@ -151,18 +190,18 @@ pub(super) fn only_the_name(faults: &Faults, leaf: &[u8]) -> bool {
 /// Security.framework gives a result without details and then errSecInternal.
 /// Not here is errSecInternalError (-67671), with which it starts to look for the
 /// fault of a path it has judged, and which can be left over.
-const OPERATIONAL: &[isize] = &[
-    -4,      // errSecUnimplemented
-    -34,     // errSecDiskFull
-    -36,     // errSecIO
-    -50,     // errSecParam
-    -108,    // errSecAllocate
-    -2_070,  // errSecInternalComponent
-    -4_960,  // errSecCoreFoundationUnknown
-    -25_291, // errSecNotAvailable
-    -25_308, // errSecInteractionNotAllowed
-    -26_276, // errSecInternal
-    -34_018, // errSecMissingEntitlement
+const OPERATIONAL: &[(&str, isize)] = &[
+    ("errSecUnimplemented", -4),
+    ("errSecDiskFull", -34),
+    ("errSecIO", -36),
+    ("errSecParam", -50),
+    ("errSecAllocate", -108),
+    ("errSecInternalComponent", -2_070),
+    ("errSecCoreFoundationUnknown", -4_960),
+    ("errSecNotAvailable", -25_291),
+    ("errSecInteractionNotAllowed", -25_308),
+    ("errSecInternal", -26_276),
+    ("errSecMissingEntitlement", -34_018),
 ];
 
 /// What `SecTrustEvaluateWithError` said.
@@ -202,7 +241,7 @@ pub(super) fn verdict(
     let Evaluation::Not(code) = last else {
         return Ok(());
     };
-    if let Some(code) = code.filter(|code| OPERATIONAL.contains(code)) {
+    if let Some(code) = code.filter(|code| OPERATIONAL.iter().any(|(_, value)| value == code)) {
         return Err(PlatformError::failed(
             PlatformOperation::SecTrustEvaluateWithError,
             i64::try_from(code).ok(),
