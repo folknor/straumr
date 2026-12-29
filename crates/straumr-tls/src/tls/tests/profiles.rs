@@ -914,8 +914,8 @@ fn an_ocsp_responder_has_a_key_of_the_profile() {
                 P384 => Ok(()),
                 P256 if !strict => Ok(()),
                 P521 | Rsa if policy != Private => Ok(()),
-                P256 | P521 | Rsa => outside.clone(),
-                X25519Key | MlDsa(_) => outside.clone(),
+                P256 | P521 | X25519Key => outside.clone(),
+                Rsa | MlDsa(_) => Err(OcspCheckError::SignaturePolicy),
                 // Its certificate has no key that can be read.
                 Ed25519 => Err(OcspCheckError::X509(
                     crate::x509::Error::UnsupportedAlgorithm,

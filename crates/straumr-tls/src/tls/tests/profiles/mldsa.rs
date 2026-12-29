@@ -352,7 +352,12 @@ fn mldsa_issuers_and_delegated_responders_use_chain_permissions() {
                 .unwrap();
             let c = client(client_policy.clone(), &roots).build().unwrap();
             let result = meet(&c, &s, TLSv1_3).0;
-            let outside = Reason::OcspResponse(OcspRefusal::Check(OcspCheckError::KeyPolicy));
+            // A permitted ECDSA algorithm with an excluded curve is a key refusal.
+            let reason = match kind {
+                P256 | P521 if schemes.contains(&0x0503) => OcspCheckError::KeyPolicy,
+                _ => OcspCheckError::SignaturePolicy,
+            };
+            let outside = Reason::OcspResponse(OcspRefusal::Check(reason));
             assert_eq!(
                 result,
                 if permitted {
