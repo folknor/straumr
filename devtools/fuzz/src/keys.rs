@@ -196,6 +196,12 @@ pub fn public_keys(data: &[u8], marks: &mut Marks) {
     if let Ok(algorithm) = SignatureAlgorithmIdentifier::from_der(data) {
         let frame = AlgorithmIdentifier::from_der(data).expect("it checks less");
         assert_eq!(algorithm.oid(), frame.oid());
+        assert_eq!(
+            straumr_crypto::der::DerElement::from_der(data)
+                .unwrap()
+                .encoded(),
+            data
+        );
         marks.reached("algorithm");
     }
     if let Ok(signature) = EcdsaSignature::from_der(data, CurveId::P256) {

@@ -74,6 +74,11 @@ impl NonceLayout {
     }
 
     fn bind(self, iv: &[u8]) -> NonceScheme {
+        assert_eq!(
+            iv.len(),
+            self.fixed_iv_len(),
+            "TLS 1.2 write IV length does not match the suite's fixed_iv_length"
+        );
         match self {
             Self::Explicit => {
                 let mut salt = [0; 4];

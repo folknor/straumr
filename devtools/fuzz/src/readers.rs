@@ -22,6 +22,7 @@ enum Evidence {
 
 const READERS: &[(&str, Evidence)] = &[
     // Keys in the open, and what goes with them.
+    ("DerElement::from_der", Mark("keys", "algorithm")),
     ("AlgorithmIdentifier::from_der", Mark("keys", "algorithm")),
     (
         "SignatureAlgorithmIdentifier::from_der",
@@ -128,6 +129,7 @@ const READERS: &[(&str, Evidence)] = &[
     // Private keys with a password.
     ("decrypt_with_limits", Mark("pbes2", "opened")),
     ("decrypt", Mark("pbes2", "default")),
+    ("decrypt_pem_with_limits", Through("decrypt_pem")),
     ("decrypt_pem", Mark("pbes2", "default")),
     (
         "EcdsaPrivateKey::from_pkcs8_der_encrypted",
@@ -142,7 +144,15 @@ const READERS: &[(&str, Evidence)] = &[
         Mark("pbes2", "rsa"),
     ),
     // Certificates, and what is signed like one.
+    (
+        "Certificate::from_der_with_budget",
+        Through("Certificate::from_der"),
+    ),
     ("Certificate::from_der", Mark("x509", "read")),
+    (
+        "Certificate::from_pem_with_budget",
+        Through("Certificate::from_pem"),
+    ),
     ("Certificate::from_pem", Mark("x509", "read")),
     ("Certificate::parse_der", Mark("x509", "read")),
     ("Name::from_der", Mark("x509", "read")),
@@ -150,14 +160,39 @@ const READERS: &[(&str, Evidence)] = &[
     ("RootCertStore::add_der", Mark("x509", "anchor")),
     ("RootCertStore::add_pem", Mark("x509", "anchor")),
     ("RootCertStore::add_all_pem", Mark("x509", "anchor")),
+    (
+        "CertificationRequest::from_der_with_budget",
+        Through("CertificationRequest::from_der"),
+    ),
     ("CertificationRequest::from_der", Mark("csr", "read")),
+    (
+        "CertificationRequest::from_pem_with_budget",
+        Through("CertificationRequest::from_pem"),
+    ),
     ("CertificationRequest::from_pem", Mark("csr", "read")),
     ("Certificate::issue_from_csr", Mark("csr", "issued")),
+    (
+        "CertificateRevocationList::from_der_with_budget",
+        Through("CertificateRevocationList::from_der"),
+    ),
     ("CertificateRevocationList::from_der", Mark("crl", "read")),
+    (
+        "CertificateRevocationList::from_pem_with_budget",
+        Through("CertificateRevocationList::from_pem"),
+    ),
     ("CertificateRevocationList::from_pem", Mark("crl", "read")),
     ("CrlStore::add_der", Mark("crl", "stored")),
+    ("CrlStore::add_all_pem", Mark("crl", "stored")),
     ("CrlStore::add_pem", Mark("crl", "stored")),
+    (
+        "OcspResponse::from_der_with_budget",
+        Through("OcspResponse::from_der"),
+    ),
     ("OcspResponse::from_der", Mark("ocsp", "read")),
+    (
+        "OcspResponse::from_pem_with_budget",
+        Through("OcspResponse::from_pem"),
+    ),
     ("OcspResponse::from_pem", Mark("ocsp", "read")),
     ("parse_sct_list", Mark("sct", "valid")),
     ("sct_list_from_extension", Mark("sct", "valid")),

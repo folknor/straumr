@@ -455,6 +455,10 @@ fn crl(data: &[u8], marks: &mut Marks) {
     // The same list counts once.
     assert!(stored && store.add_pem(&pem).is_ok());
     assert_eq!(store.len(), 1);
+    let bundle = store.add_all_pem(&pem).unwrap();
+    assert_eq!((bundle.accepted, bundle.loaded), (1, 0));
+    assert!(bundle.skipped.is_empty());
+    assert_eq!(store.len(), 1);
     marks.reached("stored");
 
     assert_eq!(
