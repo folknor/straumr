@@ -424,7 +424,7 @@ impl TokioClock {
             let _entered = runtime.enter();
             Self::register(|| {
                 // A stopped driver can construct a sleep but fail at registration.
-                let mut timer = pin!(tokio::time::sleep(Duration::from_secs(1)));
+                let mut timer = pin!(tokio::time::sleep(crate::MAX_WAIT));
                 let _probe = timer
                     .as_mut()
                     .poll(&mut Context::from_waker(std::task::Waker::noop()));
