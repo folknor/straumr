@@ -128,14 +128,6 @@ Give `Auth` transitions ownership of the state they consume. `Plan::Start` requi
 
 # Connecting through a proxy
 
-## PXY-049 - Whether a route tunnels is asked of the application twice
-
-*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-`ProxyConnector::open` calls `provider_for` inside `Mode::tunnels` when there are remembered winners and the other forward conditions allow it. `via_proxy` calls it again and `Mode::prepare` recomputes the mode. The predicate is shared, but its input is a fresh call to `LoginProvider::wants` and potentially `uses_credentials`. A stateful provider can make ordering apply a tunnel preference to a connection that forwards, or ignore one for a tunnel. A lookup of winners can also cause calls for routes never attempted. Within the attempt, `Selected` already keeps admission and handshake together. Extend that lifetime through ordering, with lazy per-candidate selection reused on first execution. Keep provider policy enforcement on direct `Ntlm::start` and `Sspi::start` calls. Those are legitimate independent entry points.
-
-`ProxyConnector::check` and `via_proxy` separately decide that a provider using another identity can defer the configured password gate. They agree. The former also simulates the original-index boundary after a refusal with `refused` and `i > last`. `Search::failed` retains lower indices in waiting and running, even if health put them later. The common ordering rule agrees for unique indices. Give a route plan an admission requirement and give the ordered candidates a single operation for restricting them to predecessors. Preflight can use both without acquiring a turn or simulating live races. A new call to connect after check deserves its own selection.
-
 ## PXY-050 - Whether a second CONNECT fits on the connection is tracked twice
 
 *Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
@@ -153,12 +145,6 @@ Expose the core's accumulated disposition at the final head, distinguishing a co
 *Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
 
 `Search::begin` uses `Deadline::share` for the ordinary turn and `Plan::share` for a new attempt after a decisive failure. `Search::end_early` recomputes that latter division for existing attempts with `now + left / count` and a special case for NEVER. The latter two agree on the divisor and unlimited case, with different sampling times. Use one share calculation yielding the deadline and remainder at an explicit instant. Keep the ordinary turn's waiting count and `ProxyConnector::reader`'s initial health comparison share distinct.
-
-## PXY-055 - Positions, starts and choices of routes are plain numbers
-
-*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-In `connector/search.rs`, `Running.index` is resolver position and `Running.order` is start order. Both are usize, as are `decided`, the keys of `tried`, elements of `waiting` and indices into `running`. A comparison in the wrong space changes which route can win or which failure is returned. Use distinct resolver and attempt IDs and carry the candidate with its mode and diagnostic place. Replace `Tunnels.through: &[bool]` parallel to routes and the `(routes, order)` argument with an ordered view of those candidates. Derive `Way.route` and `Way.place` together.
 
 ## PXY-056 - Three outcomes of reaching a proxy are pairs and flags
 

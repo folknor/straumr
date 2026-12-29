@@ -36,11 +36,9 @@ impl Fixture {
     fn order(&self, hosts: &str, to: Option<&str>, reader: Reader) -> String {
         let routes = routes(hosts);
         // Without a target every proxy would forward the request.
-        let tunnels = Tunnels {
-            to: &target(to.unwrap_or("o")),
-            through: &vec![to.is_some(); routes.len()],
-        };
-        let order = self.list.order(&routes, &tunnels, reader);
+        let to_target = target(to.unwrap_or("o"));
+        let tunnels = Tunnels::new(&to_target, &routes, |_, _| to.is_some());
+        let order = self.list.order(&tunnels, reader);
         let names: Vec<_> = hosts.split(' ').collect();
         let names: Vec<_> = order.iter().map(|i| names[*i]).collect();
         names.join(" ")
@@ -380,18 +378,17 @@ fn a_winner_goes_first_for_its_target() {
     assert_eq!(f.order("p s q", Some("o"), reader), "s q p");
     f.list.answered(&proxy("p"));
     // The same host on another port is another target.
-    let tunnels = Tunnels {
-        to: &Target::new("x", "o", 26).unwrap(),
-        through: &[true; 2],
-    };
-    assert_eq!(f.list.order(&routes("p q"), &tunnels, reader), [0, 1]);
+    let other = Target::new("x", "o", 26).unwrap();
+    let pair = routes("p q");
+    let tunnels = Tunnels::new(&other, &pair, |_, _| true);
+    assert_eq!(f.list.order(&tunnels, reader), [0, 1]);
     // Neither one that would forward the request has won or lost anything.
     for through in [[true, false], [false, true]] {
         let to = &target("o");
         let through = &through;
         let order = f
             .list
-            .order(&routes("p q"), &Tunnels { to, through }, reader);
+            .order(&Tunnels::new(to, &pair, |i, _| through[i]), reader);
         assert_eq!(order, [0, 1]);
     }
 

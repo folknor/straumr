@@ -52,11 +52,16 @@ struct Over {
     _rest: Rest<Result<Reached, Judged>>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct Position(usize);
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct Start(usize);
+
 struct Running {
     /// Which one it was to begin.
-    order: usize,
+    order: Start,
     /// Of its route.
-    index: usize,
+    index: Position,
     begun: Instant,
     attempt: Arc<Attempt>,
     /// `None` for a direct connection.
@@ -152,15 +157,16 @@ pub(super) struct Search<'a> {
     reader: Reader,
     routes: &'a [Route],
     /// Indexes of those that have not begun, in the order in which they will.
-    waiting: Vec<usize>,
+    waiting: Vec<Position>,
+    choices: Vec<super::Choice>,
     /// In the order in which they began.
     running: Vec<Running>,
     begun: usize,
     /// Each with its [`Running::order`].
-    tried: Vec<(usize, FailedRoute)>,
+    tried: Vec<(Start, FailedRoute)>,
     /// Of those, the one whose failure is the verdict: the last that failed for good, other
     /// than by a timeout after another. None behind it in the resolver's order is left.
-    decided: Option<usize>,
+    decided: Option<Start>,
     unanswered: Vec<(&'a Proxy, ProxyRoute, Duration)>,
 }
 
@@ -171,7 +177,7 @@ impl<'a> Search<'a> {
         means: &'a Means,
         plan: &'a Plan,
         reader: Reader,
-        (routes, order): (&'a [Route], Vec<usize>),
+        (routes, order, choices): (&'a [Route], Vec<usize>, Vec<super::Choice>),
     ) -> Self {
         Self {
             connector,
@@ -180,7 +186,8 @@ impl<'a> Search<'a> {
             plan,
             reader,
             routes,
-            waiting: order,
+            waiting: order.into_iter().map(Position).collect(),
+            choices,
             running: Vec::new(),
             begun: 0,
             tried: Vec::new(),
@@ -243,8 +250,8 @@ impl<'a> Search<'a> {
         Err(ConnectError::new(failed.error, Some(failed.route), others))
     }
 
-    fn place(&self, index: usize) -> ProxyRoute {
-        place(self.means.context.connection(), self.routes, index)
+    fn place(&self, index: Position) -> ProxyRoute {
+        place(self.means.context.connection(), self.routes, index.0)
     }
 
     fn now(&self) -> Instant {
@@ -291,7 +298,7 @@ impl<'a> Search<'a> {
         // All that the work needs is its own: others can have it while nobody polls this.
         let (connector, means) = (self.connector.clone(), self.means.clone());
         let target = self.target.clone();
-        let (proxy, work) = match &self.routes[index] {
+        let (proxy, work) = match &self.routes[index.0] {
             Route::Direct => {
                 let work = job::Running::new(|_| async move {
                     let work = connector.direct(&current, &target, &means);
@@ -315,15 +322,16 @@ impl<'a> Search<'a> {
                     self.reader,
                 ));
                 let progress = Arc::clone(&seen);
+                let choice = self.choices[index.0].clone();
                 let work = job::Running::new(|own| async move {
-                    let work = connector.via_proxy(&means, mode, &progress, own);
+                    let work = connector.via_proxy(&means, mode, choice, &progress, own);
                     current.run(work).await
                 });
                 (Some(seen), work)
             }
         };
         self.running.push(Running {
-            order: self.begun,
+            order: Start(self.begun),
             index,
             begun,
             attempt,
@@ -347,7 +355,7 @@ impl<'a> Search<'a> {
         for running in std::mem::take(&mut self.running) {
             self.forgive(&running);
         }
-        let route = &self.routes[index];
+        let route = &self.routes[index.0];
         // So it is worth to go this way first.
         if let (None, Route::Proxy(proxy)) = (&forward, route) {
             let took = now.saturating_duration_since(winner.begun);
@@ -505,12 +513,13 @@ impl<'a> Search<'a> {
             && seen.asked_for_tunnel()
         {
             seen.down.failed_for(self.target, &seen.proxy);
-            if let (Some(waited), Route::Proxy(proxy)) = (unanswered, &self.routes[running.index]) {
+            if let (Some(waited), Route::Proxy(proxy)) = (unanswered, &self.routes[running.index.0])
+            {
                 self.unanswered.push((proxy, place, waited));
             }
         }
         self.forgive(running);
-        let route = (&self.routes[running.index]).into();
+        let route = (&self.routes[running.index.0]).into();
         self.tried
             .push((running.order, FailedRoute { route, error }));
     }

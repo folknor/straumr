@@ -242,7 +242,29 @@ impl Known {
 /// request, and what is known of a tunnel says nothing about that.
 pub(crate) struct Tunnels<'a> {
     pub to: &'a Target,
-    pub through: &'a [bool],
+    routes: &'a [Route],
+    through: Vec<bool>,
+}
+impl<'a> Tunnels<'a> {
+    pub fn new(
+        to: &'a Target,
+        routes: &'a [Route],
+        through: impl Fn(usize, &Proxy) -> bool,
+    ) -> Self {
+        let through = routes
+            .iter()
+            .enumerate()
+            .map(|(i, route)| match route {
+                Route::Direct => false,
+                Route::Proxy(p) => through(i, p),
+            })
+            .collect();
+        Self {
+            to,
+            routes,
+            through,
+        }
+    }
 }
 
 impl DownList {
@@ -373,8 +395,9 @@ impl DownList {
 
     /// Indexes of `routes` in the order in which to try them. Nothing here ever moves a
     /// proxy behind a direct route.
-    pub fn order(&self, routes: &[Route], target: &Tunnels<'_>, reader: Reader) -> Vec<usize> {
+    pub fn order(&self, target: &Tunnels<'_>, reader: Reader) -> Vec<usize> {
         let now = straumr_time::now(self.clock.as_ref());
+        let routes = target.routes;
         let mut order: Vec<_> = (0..routes.len()).collect();
         let known = self.known.lock();
         if known.proxies.is_empty() && known.rivals.is_empty() {

@@ -39,6 +39,20 @@ use tunnel::Inner;
 pub use tunnel::{BlockingTunnel, Tunnel};
 use verdict::Reach;
 
+/// Ordering, admission and execution share the provider's first answer.
+#[derive(Clone, Default)]
+struct Choice(Arc<OnceLock<Option<crate::auth::Selected>>>);
+impl Choice {
+    fn select(&self, connector: &ProxyConnector, proxy: &Proxy) -> Option<crate::auth::Selected> {
+        self.0
+            .get_or_init(|| crate::auth::provider_for(proxy, connector.provider.clone()))
+            .clone()
+    }
+}
+fn needs_password_gate(provider: Option<&crate::auth::Selected>) -> bool {
+    provider.is_none_or(|selected| selected.configured)
+}
+
 type Observer = dyn Fn(&Target, &ConnectError) + Send + Sync;
 type Connected<T> = std::result::Result<T, ConnectError>;
 /// Both lists keep the one clock they were made with. An attempt can be on
@@ -442,11 +456,8 @@ impl ProxyConnector {
         let lookup = self.resolver.lookup_async(target).await;
         let routes = lookup.map_err(ConnectError::without_route)?;
         let reader = self.reader(end.left(), &routes);
-        let tunnels = Tunnels {
-            to: target,
-            through: &vec![true; routes.len()],
-        };
-        let order = self.shared.down.order(&routes, &tunnels, reader);
+        let tunnels = Tunnels::new(target, &routes, |_, _| true);
+        let order = self.shared.down.order(&tunnels, reader);
         let mut refused = None;
         for i in order {
             // As in `open`, a refusal leaves those that come before in the list.
@@ -456,8 +467,9 @@ impl ProxyConnector {
             match &routes[i] {
                 Route::Proxy(p)
                     if self.shared.logins.refused(p)
-                        && crate::auth::provider_for(p, self.provider.clone())
-                            .is_none_or(|selected| selected.configured) =>
+                        && needs_password_gate(
+                            crate::auth::provider_for(p, self.provider.clone()).as_ref(),
+                        ) =>
                 {
                     refused = Some(i);
                 }
@@ -645,24 +657,24 @@ impl ProxyConnector {
             None => target.clone(),
         };
         let down = &self.shared.down;
-        // A login provider is the application's, so it is asked only if that can matter. It
-        // can say something else later. So this is good for the order alone, and what is
-        // learned goes by what a proxy was asked for in the end.
         let reader = self.reader(plan.end.left(), routes);
         let ordered = down.has_winners(&asked, reader);
-        let through = routes.iter().map(|route| match route {
-            Route::Proxy(proxy) if ordered => plan.mode.tunnels(proxy, || {
-                crate::auth::provider_for(proxy, self.provider.clone()).is_some()
-            }),
-            _ => false,
+        let choices: Vec<_> = routes.iter().map(|_| Choice::default()).collect();
+        let tunnels = Tunnels::new(&asked, routes, |i, proxy| {
+            ordered
+                && plan
+                    .mode
+                    .tunnels(proxy, || choices[i].select(self, proxy).is_some())
         });
-        let tunnels = Tunnels {
-            to: &asked,
-            through: &through.collect::<Vec<_>>(),
-        };
-        let order = down.order(routes, &tunnels, reader);
-        let routes = (routes, order);
-        let search = Search::new(self, &asked, &means, &plan, reader, routes);
+        let order = down.order(&tunnels, reader);
+        let search = Search::new(
+            self,
+            &asked,
+            &means,
+            &plan,
+            reader,
+            (routes, order, choices),
+        );
         search.run().await
     }
 
@@ -699,6 +711,7 @@ impl ProxyConnector {
         &self,
         means: &Means,
         mode: Mode,
+        choice: Choice,
         seen: &AttemptProgress,
         own: Weak<dyn Helped>,
     ) -> Result<Reached> {
@@ -706,7 +719,7 @@ impl ProxyConnector {
         let (proxy, target) = (&seen.proxy, &seen.target);
         let admit = || self.admit(seen.place, proxy, Some(Weak::clone(&own)));
         attempt.start(ConnectStep::Login)?;
-        let provider = crate::auth::provider_for(proxy, self.provider.clone());
+        let provider = choice.select(self, proxy);
         if let Some(forward) = mode.prepare(self, proxy, provider.as_ref()).await? {
             let io = self.reach(means, seen).await?;
             return Ok((io, Some(forward)));
@@ -751,7 +764,7 @@ impl ProxyConnector {
         };
         // A provider that logs in as somebody else needs none, unless the proxy wants
         // something that only the credentials can answer.
-        let mut permit = if provider.as_ref().is_some_and(|s| !s.configured) {
+        let mut permit = if !needs_password_gate(provider.as_ref()) {
             None
         } else {
             admit().await?
@@ -762,7 +775,7 @@ impl ProxyConnector {
                 Ok(history) => history,
                 // Only an independent provider can defer admission. A later
                 // request for the configured identity still needs a permit.
-                Err(Error::LoginCapacity) if provider.as_ref().is_some_and(|s| !s.configured) => {
+                Err(Error::LoginCapacity) if !needs_password_gate(provider.as_ref()) => {
                     Arc::default()
                 }
                 Err(error) => return Err(error),
@@ -892,6 +905,36 @@ impl ProxyConnector {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ordering_and_admission_share_a_provider_decision() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        struct Alternating(AtomicUsize);
+        impl LoginProvider for Alternating {
+            fn wants(&self, _: &Proxy) -> bool {
+                self.0.fetch_add(1, SeqCst) == 0
+            }
+            fn uses_credentials(&self, _: &Proxy) -> bool {
+                false
+            }
+            fn start(
+                &self,
+                _: crate::LoginScheme,
+                _: &Proxy,
+            ) -> std::result::Result<Box<dyn crate::Exchange>, crate::LoginError> {
+                unreachable!()
+            }
+        }
+        let provider = Arc::new(Alternating(AtomicUsize::new(0)));
+        let connector = ProxyConnector::new(Resolver::direct()).with_login(provider.clone());
+        let proxy = Proxy::parse("p.test").unwrap();
+        let choice = Choice::default();
+        assert!(Mode::Forward.tunnels(&proxy, || choice.select(&connector, &proxy).is_some()));
+        assert!(!needs_password_gate(
+            choice.clone().select(&connector, &proxy).as_ref()
+        ));
+        assert_eq!(provider.0.load(SeqCst), 1);
+        assert!(Choice::default().select(&connector, &proxy).is_none());
+    }
     use super::*;
     use std::time::Instant;
 
