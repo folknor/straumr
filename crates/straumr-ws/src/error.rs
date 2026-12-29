@@ -698,11 +698,11 @@ impl Error {
     /// The TLS error that the stream itself reported, for a stream that runs TLS.
     /// Whose TLS that is only the stream knows: a dialled one says so in
     /// `tls_peer`, such as the proxy's for `ws` through an `https` proxy.
-    #[cfg(feature = "dial")]
+    #[cfg(feature = "tls")]
     #[must_use]
-    pub fn tls(&self) -> Option<&straumr_http::straumr_tls::tls::Error> {
+    pub fn tls(&self) -> Option<&straumr_tls::tls::Error> {
         match self {
-            Self::Io(e) => straumr_http::straumr_tls::tls::Error::of(e),
+            Self::Io(e) => straumr_tls::tls::Error::of(e),
             _ => None,
         }
     }

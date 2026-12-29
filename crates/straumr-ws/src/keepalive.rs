@@ -6,7 +6,7 @@
 use core::{ops::Add, time::Duration};
 
 /// A point on the caller's monotonic clock, in milliseconds. Only
-/// differences matter; the origin is the caller's. Arithmetic saturates.
+/// differences matter; the origin is the caller's. Arithmetic saturates. Adding a duration rounds it up to whole milliseconds.
 ///
 /// # Examples
 ///
@@ -34,6 +34,11 @@ impl Millis {
         Self(u64::try_from(since_origin.as_millis()).unwrap_or(u64::MAX))
     }
 
+    /// Round a wait's start or a finite delay up, so rounding cannot shorten it.
+    pub(crate) fn ceiling(duration: Duration) -> Self {
+        Self(u64::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX))
+    }
+
     /// The milliseconds.
     ///
     /// # Examples
@@ -51,7 +56,7 @@ impl Add<Duration> for Millis {
     type Output = Self;
 
     fn add(self, d: Duration) -> Self {
-        let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let ms = Self::ceiling(d).0;
         Self(self.0.saturating_add(ms))
     }
 }
@@ -61,9 +66,9 @@ impl Add<Duration> for Millis {
 /// | Setting | Default | Effect when due |
 /// |---|---|---|
 /// | [`ping_interval`](Self::with_ping_interval) | off | no byte arrived for this long: queue one Ping carrying the time, if there is room |
-/// | [`idle_timeout`](Self::with_idle_timeout) | off | no byte arrived for this long: fail with [`IdleTimeout`](crate::WsError::IdleTimeout), Close 1001 queued |
+/// | [`idle_timeout`](Self::with_idle_timeout) | off | no byte arrived for this long: fail with [`IdleTimeout`](crate::WsError::IdleTimeout), attempt Close 1001 if still open |
 /// | [`close_timeout`](Self::with_close_timeout) | [`DEFAULT_CLOSE_TIMEOUT`](Self::DEFAULT_CLOSE_TIMEOUT) | this end sent Close and the peer did not answer: fail with [`CloseTimeout`](crate::WsError::CloseTimeout), nothing more sent |
-/// | [`message_timeout`](Self::with_message_timeout) | [`DEFAULT_MESSAGE_TIMEOUT`](Self::DEFAULT_MESSAGE_TIMEOUT) | a data message, or a frame header or control frame, stayed incomplete this long: fail with [`MessageTimeout`](crate::WsError::MessageTimeout), Close 1008 queued |
+/// | [`message_timeout`](Self::with_message_timeout) | [`DEFAULT_MESSAGE_TIMEOUT`](Self::DEFAULT_MESSAGE_TIMEOUT) | a data message, or a frame header or control frame, stayed incomplete this long: fail with [`MessageTimeout`](crate::WsError::MessageTimeout), attempt Close 1008 if still open |
 ///
 /// The write timeout is no part of this, so that a change of these settings leaves it as it
 /// is: see [`Connection::with_write_timeout`](crate::Connection::with_write_timeout).
@@ -272,4 +277,8 @@ pub enum Tick {
     Nothing,
     /// A keepalive Ping was queued: write the output.
     PingQueued,
+    /// Output had no room. Wait for input before trying again.
+    PingFull,
+    /// The attempt failed locally. The connection remains usable.
+    PingFailed(crate::WsError),
 }

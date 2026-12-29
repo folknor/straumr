@@ -8,7 +8,7 @@ use crate::{
     AcceptKey, ConfigError, Connection, InvalidLimit, Keepalive, Limits, WsError, accept_key,
     conn::{memory::WipedVec, settings::ConnectionSettings},
     grammar::{self, Subprotocol, check_extra},
-    keys::opening_nonce,
+    keys::{EncodedNonce, Nonce, opening_nonce},
 };
 
 /// The client side of the opening handshake: the request to send and the
@@ -38,7 +38,7 @@ use crate::{
 /// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClientHandshake {
-    pub(super) opening: Option<([u8; 24], AcceptKey)>,
+    pub(super) opening: Option<(EncodedNonce, AcceptKey)>,
     pub(super) protocols: Vec<Subprotocol>,
     origin: Option<ClientOrigin>,
     headers: Vec<ExtraHeader>,
@@ -114,7 +114,7 @@ impl ClientHandshake {
     ///
     /// See [`ClientHandshake`].
     #[must_use]
-    pub fn with_nonce(nonce: [u8; 16]) -> Self {
+    pub fn with_nonce(nonce: Nonce) -> Self {
         let key = straumr_base::base64::encode_array(&nonce);
         Self {
             opening: Some((key, accept_key(&key))),

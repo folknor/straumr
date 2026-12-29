@@ -309,6 +309,27 @@ fn test_memory_per_connection_matches_formula() {
         assert_eq!(FAILURES.load(Relaxed), before + 1);
     }
 
+    // A doubled output allocation fails, but the additional frame still fits.
+    let mut conn = Connection::server();
+    conn.send_binary(&[0; 300]).unwrap();
+    GLOBAL.fail_above(400);
+    let result = conn.send_ping(b"ok");
+    GLOBAL.fail_above(usize::MAX);
+    result.unwrap();
+    assert_eq!(conn.output().len(), 308);
+
+    let mut conn =
+        Connection::server().with_keepalive(straumr_ws::Keepalive::new().with_ping_interval(
+            straumr_ws::NonZeroDuration::new(std::time::Duration::from_millis(1)).unwrap(),
+        ));
+    conn.on_time(Millis(0)).unwrap();
+    GLOBAL.fail_above(0);
+    let tick = conn.on_time(Millis(1));
+    GLOBAL.fail_above(usize::MAX);
+    assert_eq!(tick, Ok(Tick::PingFailed(WsError::AllocationFailed)));
+    assert!(conn.is_open());
+    assert_eq!(conn.next_deadline(), None);
+
     // Every other way to send is refused alike, and can be tried again.
     let prepared = PreparedMessage::text("abc");
     type Send = fn(&mut Connection, &PreparedMessage) -> Result<(), WsError>;

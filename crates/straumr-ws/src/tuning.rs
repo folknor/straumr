@@ -27,6 +27,8 @@ pub(crate) const HEAD_MOST: usize = 16 * 1024 * 1024;
 /// What one read counts for at least, whatever it brought, so that a stream
 /// that gives a byte at a time, or none, ends the search as well.
 pub(crate) const SEARCH_READ: usize = 1024;
+/// Immediate retries after the last-answer deadline, across driver turns.
+pub(crate) const SEARCH_RETRIES: usize = 64;
 /// Bytes per masking refill from either source (four bytes per key).
 pub(crate) const OS_BATCH: usize = 1024;
 /// Smallest input allocation.

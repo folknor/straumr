@@ -329,7 +329,7 @@ fn a_stream_that_never_says_ends_too() {
             }
             assert!(looks < 1000);
         }
-        assert_eq!(looks, 500 + TURN);
+        assert_eq!(looks, 500 + 64);
     }
 }
 

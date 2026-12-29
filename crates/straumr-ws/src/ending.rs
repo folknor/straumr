@@ -13,7 +13,7 @@ use crate::{
     error::{Error, WsError, is_timeout, said_by_peer},
     keepalive::Millis,
     message::Message,
-    tuning::{SEARCH_READ, TURN},
+    tuning::{SEARCH_READ, SEARCH_RETRIES},
 };
 
 /// At the last representable instant all finite timers are due, even
@@ -375,10 +375,9 @@ impl Driver {
         }
         self.answer_end.get_or_insert_with(|| {
             // Rounded up, or a part of a millisecond would be missing.
-            let part = Duration::from_nanos(999_999);
-            Millis::from_duration(now.saturating_add(part)) + LAST_ANSWER_TIME
+            Millis::ceiling(now) + LAST_ANSWER_TIME
         });
-        turn.quiet() && self.answer_due(now) || self.unheard >= TURN
+        turn.quiet() && self.answer_due(now) || self.unheard >= SEARCH_RETRIES
     }
 
     fn answer_due(&self, now: Duration) -> bool {

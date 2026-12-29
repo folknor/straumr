@@ -7,12 +7,18 @@ use core::time::Duration;
 
 use crate::{Connection, Keepalive, Limits};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ConnectionSettings {
     pub(crate) limits: Limits,
     pub(crate) keepalive: Keepalive,
     /// None is off.
     pub(crate) write_timeout: Option<Duration>,
+}
+
+impl Default for ConnectionSettings {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ConnectionSettings {
@@ -28,6 +34,6 @@ impl ConnectionSettings {
         connection
             .with_limits(self.limits)
             .with_keepalive(self.keepalive)
-            .with_write_timeout(self.write_timeout.unwrap_or(Duration::MAX))
+            .write_limit(self.write_timeout)
     }
 }

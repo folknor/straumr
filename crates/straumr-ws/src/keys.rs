@@ -17,6 +17,12 @@ use straumr_crypto::{
 
 use crate::{WsError, tuning::OS_BATCH};
 
+pub(crate) type Nonce = [u8; 16];
+pub(crate) type EncodedNonce = [u8; size_of::<Nonce>().div_ceil(3) * 4];
+type Mask = [u8; 4];
+const WIDTH: usize = size_of::<Mask>();
+const _: () = assert!(OS_BATCH > 0 && OS_BATCH.is_multiple_of(WIDTH));
+
 /// The GUID RFC 6455 section 1.3 appends to the client's key.
 const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -43,7 +49,7 @@ impl AcceptKey {
     /// ```
     #[must_use]
     pub fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.0).unwrap_or("")
+        core::str::from_utf8(&self.0).expect("Base64 is ASCII")
     }
 
     /// The value as bytes.
@@ -95,7 +101,7 @@ pub fn accept_key(key: &[u8]) -> AcceptKey {
 /// Whether this is the Base64 of 16 bytes, in the one form there is of it.
 pub(crate) fn is_opening_key(key: &[u8]) -> bool {
     let mut bytes = 0_usize;
-    base64::decode(key.iter().copied(), |_| bytes += 1).is_ok() && bytes == 16
+    base64::decode(key.iter().copied(), |_| bytes += 1).is_ok() && bytes == size_of::<Nonce>()
 }
 
 fn fill_entropy(source: &dyn EntropySource, dest: &mut [u8]) -> Result<(), RngError> {
@@ -105,8 +111,8 @@ fn fill_entropy(source: &dyn EntropySource, dest: &mut [u8]) -> Result<(), RngEr
     })
 }
 
-pub(crate) fn opening_nonce(source: &dyn EntropySource) -> Result<[u8; 16], WsError> {
-    let mut nonce = [0; 16];
+pub(crate) fn opening_nonce(source: &dyn EntropySource) -> Result<Nonce, WsError> {
+    let mut nonce = Nonce::default();
     fill_entropy(source, &mut nonce).map_err(WsError::RandomUnavailable)?;
     Ok(nonce)
 }
@@ -147,9 +153,9 @@ impl MaskGen {
     }
 
     /// The next key, or an error when the source fails on a refill.
-    pub(crate) fn next_key(&mut self) -> Result<[u8; 4], RngError> {
+    pub(crate) fn next_key(&mut self) -> Result<Mask, RngError> {
         let Self { pool, used, source } = self;
-        if *used + 4 > pool.len() {
+        if *used + WIDTH > pool.len() {
             if pool.len() < OS_BATCH {
                 // budget: fixed: `OS_BATCH`
                 pool.resize(OS_BATCH, 0);
@@ -161,22 +167,16 @@ impl MaskGen {
                 return Err(error);
             }
         }
-        let k = take4(pool, *used);
-        // Each key is used once: clear it from the batch.
-        if let Some(spent) = pool.get_mut(*used..*used + 4) {
-            spent.zeroize();
-        }
-        *used += 4;
-        Ok(k)
+        let spent: &mut Mask = pool
+            .get_mut(*used..*used + WIDTH)
+            .expect("a successful refill supplies a whole mask")
+            .try_into()
+            .expect("one mask");
+        let key = *spent;
+        spent.zeroize();
+        *used += WIDTH;
+        Ok(key)
     }
-}
-
-fn take4(pool: &[u8], at: usize) -> [u8; 4] {
-    let mut k = [0u8; 4];
-    if let Some(src) = pool.get(at..at + 4) {
-        k.copy_from_slice(src);
-    }
-    k
 }
 
 #[cfg(test)]

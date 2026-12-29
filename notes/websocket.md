@@ -227,12 +227,6 @@ Keep a raw header inspection API. Give the engine a checked header with a data s
 
 **Masking and reserves.** `OutputQueue::frame_size` and `write_fragments` infer masking by comparing the role. `next_mask` matches the endpoint, `send_prepared` separately excludes clients, and receive matches role and mask presence. Present answers agree. Give the endpoint a directional wire format for sizing and emission and a peer-format check. `CONTROL_MAX` belongs to framing because input compaction also uses it. `AUTOMATIC` in send uses MAX_HEADER_LEN to mean the entire largest keepalive Ping. This works because the timestamp in `tick` is eight bytes and a masked short header is six, coincidentally the 14-byte maximum header. Derive that term from the actual Ping payload and frame size. Keep the partial Pong, latest Pong and final Close terms explicit. The reservations test checks the resulting numbers.
 
-## WSK-023 - Whether a whole message may be sent is checked in three places
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-**Admission of whole data.** `Connection::can_send`, `Writer::send_message` and `send_prepared` separately combine open phase and no unfinished fragment. `send_fragment` owns the transition and completion count. All agree on their common preconditions. Have a single outgoing message state plan a whole send, start or continuation and commit only after the queue succeeds. Keep prepared role and size checks and their error precedence. `can_send` should project the shared state check, without promising room. Manual controls remain legal during fragmentation.
-
 ## WSK-024 - Which errors close with which code, and how they are reported, is listed twice
 
 *Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
@@ -267,18 +261,6 @@ Define a closed engine failure kind with exhaustive projections to reporting sta
 
 **Config and prepared data are bounded by their callers.** PreparedMessage::encode allocates for the entire encoded input then converts the Vec to Arc storage. The supplied Limits governs fragment size. Queue room is checked only in send_prepared. Where callers expect bounded preparation, expose a fallible constructor with an explicit encoded-byte ceiling checked before allocation. Verify exact-size, over-budget and empty payloads. The current is_empty can never report true. Fragments starts with Some(data) even for empty data and always emits at least a header. The doctest records this. Rename len to encoded_len and use payload_len for application emptiness. This is evidence of a constant predicate, not proof that no external consumer calls it.
 
-## WSK-027 - How buffers grow and shrink has no names
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Some growth choices have no names.** `Reader::spare` and `OutputQueue::advance` compact around half-full, `poll_message` moves a buffer when at least MOVE_MIN and roughly half used, and `memory::room`, `detach` and `OutputQueue::make_room` each decide how far to grow and when to stop doubling. Only some inputs are listed in tuning. In particular reassembly and detach retry the exact required size when a speculative reservation fails, while output and input promotion fail immediately. A larger preferred allocation can therefore decide whether a smaller operation succeeds. Give each buffer a documented growth policy with a common fallible reserve operation taking required and preferred sizes. Test with the allocator in `tests/memory.rs` set between them. Keep distinct policies for retention, compaction and transfer. A blanket ban on division by two would be unhelpful.
-
-## WSK-028 - Widths of nonces and masks are written several times
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Opening key widths and batch invariants.** keys.rs uses 16 for nonce creation and decoded size, client/request.rs also spells 16 and the encoded width 24. The mask batch comes from tuning but extraction, offset increments and wiping repeat four. take4 returns a zero array on an impossible range and the wipe silently skips the same range. AcceptKey::as_str also returns an empty string for an impossible conversion. Use fixed-size nonce and mask types and a checked chunk cursor. Add a const assertion for a positive whole number of keys per batch and derive the encoded width from the nonce type. Express invariant failures explicitly. No current out-of-range extraction was established.
-
 ## WSK-029 - One assignment is overwritten at once
 
 *Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
@@ -303,13 +285,7 @@ Define a closed engine failure kind with exhaustive projections to reporting sta
 
 ## WSK-032 - A keepalive that could not be sent looks as if none was due
 
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**A due Ping can disappear as Nothing.** `conn/timers.rs::tick` marks ping_sent before queue_ping. `conn/send.rs` returns false for insufficient room and for any raw_control error, including allocation and mask-source failure. The tick then has the same outcome as no deadline, and no new Ping is due until activity or reset. The adjacent Tick documentation says nothing was due. The full-output test intentionally requires the deadline to move forward. Keep that behavior, return a typed skipped outcome with reason and report operational failures with the connection number. Test full output, allocation failure and injected source failure separately. The generic EntropyUnavailable event has no subject, as reports.rs and diagnostics' subject mapping show. It cannot identify the affected live connection.
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-`OutputQueue::queue_ping` returns false for either room check, allocation failure or unavailable randomness. `Writer::queue_ping` also folds in phase refusal. `tick` sets `ping_sent` before trying, then returns `Tick::Nothing` on all these paths. With no new input, no further Ping is scheduled. The full-queue behavior is deliberate in `tests/keepalive.rs`. Preserve that scheduling rule, call the state "attempted", and expose queued, skipped for capacity, or failed with cause. The entropy report alone cannot tell a sans-IO caller what happened to this attempt.
+A failed Ping is visible to the caller of on_time, but the drivers still need a nonterminal diagnostic with the connection number for allocation and mask failures. EntropyUnavailable alone has no subject.
 
 ## WSK-033 - When the engine wakes is projected in one place and decided in another
 
@@ -321,39 +297,11 @@ Have the reader publish one progress snapshot with separate message and frame ge
 
 ## WSK-034 - Milliseconds are rounded in several ways
 
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**Millisecond conversion has several owners.** `Millis::from_duration` and `Add<Duration>` both truncate and saturate. `conn/timers.rs::ceil_millis` rounds configured delays up. `Driver::unanswered` separately rounds the start up by adding 999,999 ns then adds a truncated duration. Today's whole-second `LAST_ANSWER_TIME` agrees. A fractional delay would lose its fraction here. Provide named elapsed and delay conversions on Millis, route addition and deadline creation through them, and test submillisecond starts, fractional delays, overflow and off. Keep the off decision ahead of rounding. The last-instant probe in `ending::elapsed` also knows how `straumr_time::Deadline` saturates and assumes a microsecond advances the platform clock. Move that decision beside Deadline and keep the last-instant test in `tests/async_driver/timers.rs`.
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-conn/timers::ceil_millis uses integer ceiling division. Driver::unanswered adds 999999 ns then floors and uses Millis + LAST_ANSWER_TIME. These agree for the current whole-second interval. Millis::add and from_duration both truncate, while Timeout rounds configured delays up. A future fractional last-answer interval would lose its fraction. Give the shared clock named sample and deadline constructors. Keep floor for observations and ceiling for the start of a protected wait. Test sub-millisecond starts, saturated finite time and off separately.
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-Rounding has multiple owners. `ceil_millis` rounds configured delays and write and close starts up. `Millis::from_duration` floors observations, including `record_input` and `before_read`. `ending.rs::unanswered` adds 999999 ns to round up, then uses `Millis + Duration`, which floors the added delay. With a 1 ms interval a start at 1.5 ms supplies 1 ms for receive activity and 2 ms for close. Their resulting dates are 2 and 3 ms. This is a difference in precision policy, independent of the positive-delay test. Give points, delays and rounded observations separate constructors with explicit semantics. `ClockMillis` also encodes both points and delays as value plus one, so MAX round-trips as MAX minus one. The saturated absolute close test exercises a different representation. Cover both ends of the range and fractional starts.
-
-## WSK-035 - The last instant is stored one millisecond early
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Two representations of time at the upper edge.** ClockMillis stores one plus the count with saturation, so the maximum Millis round-trips as maximum minus one. ceil_millis can produce the maximum and other clock fields store unshifted Millis. This is a one-millisecond discrepancy at the representational limit. Use Option<Millis> for optional timestamps or specify a single maximum consistently and test the final two values. Keep the intentional distinction between rounding up finite delays and flooring elapsed time.
+The last-instant probe in ending::elapsed still assumes a microsecond advances the platform clock. Share the saturation decision with straumr_time::Deadline and retain the last-instant test in tests/async_driver/timers.rs.
 
 ## WSK-036 - Points, intervals and deadlines have one type
 
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-Millis is a point, a rounded interval and a deadline. Duration in the pumps can be a delay or an elapsed timestamp. ClockMillis in conn/timers even packs both starts and delays with the same offset. Introduce distinct elapsed samples and finite delays with named floor and ceiling conversions, and a shared driver clock pairing origin with Arc<dyn Clock>. It should translate to straumr_time::Deadline and handle the last representable instant. Keep Duration::MAX as off at configuration boundaries, distinct from ending::elapsed returning MAX to make every finite timer due. Keepalive already uses NonZeroDuration for ping and limit for off. Retain those constraints.
-
-## WSK-037 - Off takes a detour, and two spellings of it survive
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Write timeout makes a round trip through the off sentinel.** Both handshake builders call `straumr_time::limit`, `ConnectionSettings::apply` restores Duration::MAX for None, and `Connection::with_write_timeout` calls limit again. The settings struct also has derived Default alongside an independently populated const new. Use one const constructor, implement Default through it and pass an already normalized delay to the clock. Test off, zero and a submillisecond interval through each constructor. The clock itself takes caller time and does not require a wall clock.
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**Two ways of saying unbounded survive storage.** `dial/blocking.rs::Stream` stores Some(Duration::MAX) and None differently, prints them differently and collapses them only in `until`. Normalize with `straumr_time::limit` at the setters, as Keepalive does, and test equivalent debug state and waits. The options also have two independent all-off initializers in production and the local stream test. A constructor from the transport metadata would keep new fields in step.
+The drivers still store their own clock and origin. Share the translation of elapsed samples to Deadline, keeping Duration::MAX as off at configuration boundaries and as an overdue sample in ending::elapsed.
 
 ## WSK-038 - A running timer can be set in two ways
 
@@ -415,12 +363,6 @@ Attempts currently mixes three axes.
 
 **Bounded reading is asserted twice.** Blocking `connect_with` and `connect_until` pass true to `connect_by` for the opening and separately map its result through `with_bounded_reads`. `accept_by` and blocking dial also install the latter by hand. `connect_over` deliberately omits both. These paths currently agree. `By::new` also accepts adjacent booleans for excluding the stream timeout and trusting its bounds. Use a typed opening mode and a bounded constructor that carries the capability through handoff. Preserve the dynamic check after `get_mut`. Exercise failed writes before and after upgrade for every constructor.
 
-## WSK-045 - One number for fairness also ends the search for a last answer
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-**One scheduling value also decides when an answer is lost.** `TURN` limits work in `tokio::Turn::spend`, `opening::permit` and `dial/blocking.rs::attempt`. In `ending.rs::unanswered` it also decides how many interrupted or yielding reads after expiry end the search for an explanation. Tuning fairness changes which error can reach a caller. Give the search its own named allowance and specify its interaction with the blocking adapter's immediate retries. Vary the poll budget in tests while holding the same input and search allowance fixed. The existing `a_stream_that_never_says_ends_too` derives its expectation from TURN and thus accepts both changing together.
-
 ## WSK-046 - The unit of the budget for a poll differs by phase
 
 *Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
@@ -448,16 +390,6 @@ Error::is_timeout is a test of two I/O kinds. It covers a resumable blocking ope
 *Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
 
 Driver::abort fabricates io::Error::other("a poll of the connection panicked"). Shared::reserve on a retired parked core gives a bare Other. A caller on the surviving half cannot reliably distinguish retirement from an arbitrary stream error. Add a driver-aborted outcome, shared by immediate and deferred paths. Preserve the original unwind, a held peer Close and the first real failure. tests/async_driver/panics.rs exercises exactly these ordering constraints.
-
-## WSK-050 - The TLS cause of an error needs a feature that it does not depend on
-
-*Hygiene hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-Also, `Error::tls` is gated on dial and names TLS through HTTP, while the tls-only build can operate on TlsStream and already recognizes TLS in `known`. Gate the accessor on tls and check a tls-only consumer.
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-Error::tls is gated by dial and names TLS through straumr_http. Cargo.toml already supplies straumr-tls under tls alone, and error::known already takes advantage of that. A caller using the blocking TLS integration without dial loses the typed convenience accessor. Own this projection under tls using straumr_tls directly. Keep peer attribution on the dialled transport. Generic I/O alone cannot establish it.
 
 ## WSK-051 - An I/O error does not say which operation it was
 

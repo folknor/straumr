@@ -222,8 +222,14 @@ fn room(
         if target > budget / 2 { budget } else { target }
     }
     .max(wanted);
+    replacement(wanted, target)
+}
+
+/// A speculative growth policy must never decide whether the required bytes fit.
+pub(super) fn replacement(wanted: usize, target: usize) -> Result<Vec<u8>, WsError> {
+    debug_assert!(wanted <= target);
     let mut fresh = Vec::new();
-    // budget: max_message
+    // budget: caller: bounded by the respective queue, window or message limit
     if fresh.try_reserve_exact(target).is_err() {
         fresh
             .try_reserve_exact(wanted)

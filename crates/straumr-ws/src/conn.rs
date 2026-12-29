@@ -402,7 +402,7 @@ impl Connection {
     /// ```
     #[must_use]
     pub fn can_send(&self) -> bool {
-        self.is_open() && self.writer.sending.is_none()
+        self.writer.check_whole().is_ok()
     }
 
     /// Frees every buffer that holds no pending bytes: the input buffer when

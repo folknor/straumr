@@ -2,48 +2,29 @@
 
 use super::{Connection, GiveUp, State, recv::Reader};
 use crate::{Keepalive, Millis, Tick, WsError};
-use core::{num::NonZeroU64, time::Duration};
-
-/// Milliseconds stored offset by one so optional clock values fit in a
-/// word. Values above the representable range saturate at its endpoint.
-#[derive(Clone, Copy, Debug)]
-struct ClockMillis(NonZeroU64);
-
-impl ClockMillis {
-    fn new(time: Millis) -> Self {
-        Self(NonZeroU64::new(time.0.saturating_add(1)).expect("offset is nonzero"))
-    }
-
-    fn millis(self) -> Millis {
-        Millis(self.0.get() - 1)
-    }
-}
+use core::time::Duration;
 
 /// A configured delay in milliseconds.
 #[derive(Clone, Copy, Debug)]
 enum Timeout {
     Off,
-    After(ClockMillis),
+    After(u64),
 }
 
 impl Timeout {
     fn from_duration(duration: Option<Duration>) -> Self {
         match duration {
             None => Self::Off,
-            Some(duration) => Self::After(ClockMillis::new(ceil_millis(duration))),
+            Some(duration) => Self::After(Millis::ceiling(duration).0),
         }
     }
 
     fn deadline(self, start: Millis) -> Option<Millis> {
         match self {
             Self::Off => None,
-            Self::After(delay) => Some(Millis(start.0.saturating_add(delay.millis().0))),
+            Self::After(delay) => Some(Millis(start.0.saturating_add(delay))),
         }
     }
-}
-
-fn ceil_millis(duration: Duration) -> Millis {
-    Millis(u64::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX))
 }
 
 /// Once armed, the absolute deadline replaces the configured delay. It
@@ -64,14 +45,14 @@ pub(super) struct Clock {
     message: Timeout,
     write: Timeout,
     /// When the transport first had no room for output, with none taken since.
-    stuck: Option<ClockMillis>,
+    stuck: Option<Millis>,
     /// That was seen with nothing queued: it is a flush that waits.
     flush_waits: bool,
     /// When new input bytes were last noticed: by a driver as it reads them,
     /// otherwise by the tick after them. The start, before there were any.
-    last_rx: Option<ClockMillis>,
-    /// Whether a keepalive Ping went out since the last input.
-    ping_sent: bool,
+    last_rx: Option<Millis>,
+    /// Whether a keepalive Ping was attempted since the last input.
+    ping_attempted: bool,
     /// The message in progress, keyed by the messages received before it.
     message_timer: ProgressTimer,
     /// An incomplete frame header or control frame, keyed by the frames
@@ -94,7 +75,7 @@ impl Default for Clock {
             stuck: None,
             flush_waits: false,
             last_rx: None,
-            ping_sent: false,
+            ping_attempted: false,
             message_timer: ProgressTimer::default(),
             partial_timer: ProgressTimer::default(),
             now: Millis(0),
@@ -109,7 +90,7 @@ impl Clock {
         if let CloseTimer::Waiting(delay) = self.close {
             // Round the start up and observations down so a fraction of a
             // millisecond at the transition cannot shorten the wait.
-            if let Some(at) = delay.deadline(ceil_millis(now).max(self.now)) {
+            if let Some(at) = delay.deadline(Millis::ceiling(now).max(self.now)) {
                 self.close = CloseTimer::Running(at);
             }
         }
@@ -133,9 +114,7 @@ impl Clock {
 
     /// When output that has no room at `now` has waited too long.
     fn write_end(&self, now: Duration) -> Option<Millis> {
-        let since = self
-            .stuck
-            .map_or_else(|| ceil_millis(now), ClockMillis::millis);
+        let since = self.stuck.unwrap_or_else(|| Millis::ceiling(now));
         self.write.deadline(since)
     }
 
@@ -158,7 +137,7 @@ impl Clock {
 /// the tick and the deadline cannot disagree on when a unit started.
 #[derive(Clone, Copy, Debug, Default)]
 struct ProgressTimer {
-    started: Option<ClockMillis>,
+    started: Option<Millis>,
     seq: u64,
 }
 
@@ -175,20 +154,20 @@ impl ProgressTimer {
             self.started = None;
             return false;
         }
-        self.start(seq, ClockMillis::new(now));
+        self.start(seq, now);
         due(self.started, limit).is_some_and(|d| d <= now)
     }
 
     /// Counts from `at` in place of an earlier start.
-    fn restart(&mut self, at: ClockMillis) {
+    fn restart(&mut self, at: Millis) {
         if let Some(started) = &mut self.started
-            && started.millis() < at.millis()
+            && *started < at
         {
             *started = at;
         }
     }
 
-    fn start(&mut self, seq: u64, at: ClockMillis) {
+    fn start(&mut self, seq: u64, at: Millis) {
         if self.starts_over(seq) {
             self.started = Some(at);
             self.seq = seq;
@@ -202,7 +181,7 @@ impl ProgressTimer {
             return None;
         }
         let since = match self.started {
-            Some(started) if !self.starts_over(seq) => started.millis(),
+            Some(started) if !self.starts_over(seq) => started,
             _ => now,
         };
         limit.deadline(since)
@@ -210,8 +189,8 @@ impl ProgressTimer {
 }
 
 /// The deadline of an armed timer.
-fn due(at: Option<ClockMillis>, timeout: Timeout) -> Option<Millis> {
-    timeout.deadline(at?.millis())
+fn due(at: Option<Millis>, timeout: Timeout) -> Option<Millis> {
+    timeout.deadline(at?)
 }
 
 impl Connection {
@@ -253,9 +232,9 @@ impl Connection {
         clock.set(keepalive);
         // What was seen after `now` was read counts from when it was seen.
         clock.now = clock.now.max(now);
-        let now = ClockMillis::new(clock.now);
+        let now = clock.now;
         clock.last_rx = Some(now);
-        clock.ping_sent = false;
+        clock.ping_attempted = false;
         // The new baseline already accounts for bytes fed since the last tick.
         self.reader.arrived = false;
         clock.message_timer.restart(now);
@@ -286,8 +265,12 @@ impl Connection {
     ///
     /// See [`output_blocked`](Self::output_blocked).
     #[must_use]
-    pub fn with_write_timeout(mut self, timeout: Duration) -> Self {
-        self.clock.write = Timeout::from_duration(straumr_time::limit(timeout));
+    pub fn with_write_timeout(self, timeout: Duration) -> Self {
+        self.write_limit(straumr_time::limit(timeout))
+    }
+
+    pub(super) fn write_limit(mut self, timeout: Option<Duration>) -> Self {
+        self.clock.write = Timeout::from_duration(timeout);
         self
     }
 
@@ -363,7 +346,7 @@ impl Connection {
             crate::reports::Report::WriteTimeout.send(self.id());
             return true;
         }
-        let begun = ClockMillis::new(ceil_millis(begun));
+        let begun = Millis::ceiling(begun);
         self.clock.stuck.get_or_insert(begun);
         self.clock.flush_waits |= self.buffered_output() == 0;
         false
@@ -405,9 +388,9 @@ impl Connection {
     ///
     /// # Errors
     ///
-    /// [`WsError::IdleTimeout`] (Close 1001 queued),
+    /// [`WsError::IdleTimeout`] (attempt Close 1001 if still open),
     /// [`WsError::CloseTimeout`] (nothing more sent; close the transport),
-    /// [`WsError::MessageTimeout`] (Close 1008 queued). Each is returned
+    /// [`WsError::MessageTimeout`] (attempt Close 1008 if still open). Each is returned
     /// once; the connection is then [`State::Closed`] and later ticks
     /// return `Ok(Tick::Nothing)`.
     ///
@@ -451,8 +434,8 @@ impl Connection {
             self.reader.arrived = false;
             let now = Millis::from_duration(elapsed).max(self.clock.now);
             self.clock.now = now;
-            self.clock.last_rx = Some(ClockMillis::new(now));
-            self.clock.ping_sent = false;
+            self.clock.last_rx = Some(now);
+            self.clock.ping_attempted = false;
         }
     }
 
@@ -490,16 +473,18 @@ impl Connection {
             clock.start_ending(elapsed);
             return Err(writer.fail(WsError::MessageTimeout));
         }
-        if !clock.ping_sent
+        if !clock.ping_attempted
             && writer.phase.state() == State::Open
             && is_due(clock.last_rx, clock.ping)
         {
-            // Marked as sent even when the output is full, so the deadline
+            // Marked as attempted even when the output is full, so the deadline
             // moves on instead of firing on every tick.
-            clock.ping_sent = true;
-            if writer.queue_ping(&now.as_u64().to_be_bytes()) {
-                return Ok(Tick::PingQueued);
-            }
+            clock.ping_attempted = true;
+            return Ok(match writer.queue_ping(&now.as_u64().to_be_bytes()) {
+                Ok(true) => Tick::PingQueued,
+                Ok(false) => Tick::PingFull,
+                Err(error) => Tick::PingFailed(error),
+            });
         }
         Ok(Tick::Nothing)
     }
@@ -512,11 +497,11 @@ impl Connection {
     /// busy with what was ahead of them, and a peer that nobody reads from
     /// may have had no room to send the rest.
     pub(crate) fn before_read(&mut self, elapsed: Duration) {
-        let at = ClockMillis::new(Millis::from_duration(elapsed).max(self.clock.now));
+        let at = Millis::from_duration(elapsed).max(self.clock.now);
         self.start_progress(at);
     }
 
-    fn start_progress(&mut self, at: ClockMillis) {
+    fn start_progress(&mut self, at: Millis) {
         let reader = &self.reader;
         if reader.in_message() {
             self.clock.message_timer.start(reader.messages_in, at);
@@ -586,7 +571,7 @@ impl Connection {
         if self.state() == State::Closed {
             return [close, write].into_iter().flatten().min();
         }
-        let ping = if !c.ping_sent && self.is_open() {
+        let ping = if !c.ping_attempted && self.is_open() {
             due(c.last_rx, c.ping)
         } else {
             None
@@ -629,8 +614,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn finite_waits_round_up_and_preserve_both_last_instants() {
+        let part = Duration::from_nanos(1);
+        assert_eq!(Millis::from_duration(part), Millis(0));
+        assert_eq!(Millis::ceiling(part) + part, Millis(2));
+        assert_eq!(Timeout::from_duration(None).deadline(Millis(0)), None);
+        for at in [Millis(u64::MAX - 1), Millis(u64::MAX)] {
+            assert_eq!(due(Some(at), Timeout::After(0)), Some(at));
+            assert_eq!(at + part, Millis(u64::MAX));
+        }
+    }
+
+    #[test]
     fn test_progress_timer_deadline_matches_observe() {
-        let limit = Timeout::After(ClockMillis::new(Millis(10)));
+        let limit = Timeout::After(10);
         let mut t = ProgressTimer::default();
         // Inactive: nothing armed, and observing clears it.
         assert_eq!(t.deadline(false, 0, Millis(5), limit), None);

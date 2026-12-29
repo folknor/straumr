@@ -559,6 +559,24 @@ fn a_deferred_pong_never_follows_the_last_close() {
 }
 
 #[test]
+fn ping_mask_failure_is_visible_and_does_not_spin() {
+    let mut conn =
+        client_with_one_batch().with_keepalive(crate::Keepalive::new().with_ping_interval(
+            crate::NonZeroDuration::new(core::time::Duration::from_millis(1)).unwrap(),
+        ));
+    conn.release_memory();
+    conn.on_time(Millis(0)).unwrap();
+    assert_eq!(
+        conn.on_time(Millis(1)),
+        Ok(Tick::PingFailed(WsError::RandomUnavailable(RngError::Os(
+            9
+        ))))
+    );
+    assert!(conn.is_open());
+    assert_eq!(conn.next_deadline(), None);
+}
+
+#[test]
 fn protocol_contract_automatic_mask_failure_is_terminal() {
     for opcode in [0x89, 0x88] {
         #[cfg(feature = "tokio")]

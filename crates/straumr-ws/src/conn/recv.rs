@@ -100,11 +100,12 @@ impl Reader {
                 return &mut [];
             }
             // budget: input_buffer
-            let mut fresh = Vec::new();
-            if fresh.try_reserve_exact(target).is_err() {
+            let minimum = unread.saturating_add(1).min(target);
+            let Ok(mut fresh) = super::memory::replacement(minimum, target) else {
                 self.allocation_failed = true;
                 return &mut [];
-            }
+            };
+            let target = target.min(fresh.capacity());
             fresh.extend_from_slice(self.input.get(self.pos..self.filled).unwrap_or(&[]));
             // budget: input_buffer: within the capacity just allocated
             fresh.resize(target, 0);
@@ -132,11 +133,11 @@ impl Reader {
             } else if len < cap {
                 let grown = len.saturating_mul(2).clamp(INPUT_MIN.min(cap), cap);
                 // budget: input_buffer
-                let mut fresh = Vec::new();
-                if fresh.try_reserve_exact(grown).is_err() {
+                let Ok(fresh) = super::memory::replacement(len + 1, grown) else {
                     self.allocation_failed = true;
                     return &mut [];
-                }
+                };
+                let grown = fresh.capacity().min(grown);
                 self.input.move_to(fresh);
                 // budget: input_buffer: within the capacity just allocated
                 self.input.fill_to(grown);

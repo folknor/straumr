@@ -238,7 +238,7 @@ fn test_keepalive_ping_refused_by_full_output_moves_deadline_on() {
     conn.send_binary(&[0; 98]).unwrap();
     assert_eq!(conn.buffered_output(), 100);
     assert_eq!(conn.on_time(Millis(0)), Ok(Tick::Nothing));
-    assert_eq!(conn.on_time(Millis(30_000)), Ok(Tick::Nothing));
+    assert_eq!(conn.on_time(Millis(30_000)), Ok(Tick::PingFull));
     assert_eq!(conn.next_deadline(), Some(Millis(75_000)));
 }
 

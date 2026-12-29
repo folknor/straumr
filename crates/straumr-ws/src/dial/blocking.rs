@@ -218,7 +218,7 @@ impl Stream {
     /// See [`Stream`].
     // None means: no limit, as on the sockets of the standard library
     pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
-        self.read_timeout = timeout;
+        self.read_timeout = timeout.and_then(straumr_time::limit);
     }
 
     /// The same for one write or flush, which is then
@@ -230,7 +230,7 @@ impl Stream {
     /// See [`Stream`].
     // None means: no limit, as on the sockets of the standard library
     pub fn set_write_timeout(&mut self, timeout: Option<Duration>) {
-        self.write_timeout = timeout;
+        self.write_timeout = timeout.and_then(straumr_time::limit);
     }
 
     /// Ends the stream: a TLS close, then that of the socket, within the
@@ -559,6 +559,16 @@ impl AsyncWrite for Yields {
     fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Pending
     }
+}
+
+#[test]
+fn unlimited_waits_have_one_representation() {
+    let mut stream = stream(Yields(0, Off::Silent));
+    let before = format!("{stream:?}");
+    stream.set_read_timeout(Some(Duration::MAX));
+    stream.set_write_timeout(Some(Duration::MAX));
+    assert_eq!(format!("{stream:?}"), before);
+    assert_eq!((stream.read_timeout, stream.write_timeout), (None, None));
 }
 
 /// A stream that gives up its turn has said nothing yet, and one that does

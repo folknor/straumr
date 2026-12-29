@@ -23,7 +23,9 @@ pub(super) const CONTROL_MAX: usize =
 /// caller queued: a Pong partly written, a keepalive Ping, and the latest
 /// Pong. They are not counted against the caller's budget, so an item that
 /// fits an empty queue fits whatever the connection queued by itself since.
-pub(crate) const AUTOMATIC: usize = CONTROL_MAX + MAX_HEADER_LEN + CONTROL_MAX;
+pub(crate) const AUTOMATIC: usize = CONTROL_MAX + KEEPALIVE_FRAME + CONTROL_MAX;
+const PING_BYTES: usize = size_of::<u64>();
+const KEEPALIVE_FRAME: usize = header_len(PING_BYTES as u64, true) + PING_BYTES;
 /// Output allowed above `max_output`: the automatic frames, then a Close, so
 /// a full queue can still answer and close.
 pub(crate) const CONTROL_HEADROOM: u64 = (AUTOMATIC + CONTROL_MAX) as u64;
@@ -142,17 +144,15 @@ impl OutputQueue {
 
     /// Queues the keepalive's Ping, if there is room for it in the budget and
     /// among the automatic frames.
-    fn queue_ping(&mut self, payload: &[u8]) -> bool {
+    fn queue_ping(&mut self, payload: &[u8]) -> Result<bool, WsError> {
         let size = self.frame_size(payload.len());
         let total = (self.pending() as u64).saturating_add(size as u64);
         if total > self.limits.max_output() || self.automatic(self.out.len()) + size > AUTOMATIC {
-            return false;
+            return Ok(false);
         }
-        if self.raw_control(Opcode::Ping, payload).is_err() {
-            return false;
-        }
+        self.raw_control(Opcode::Ping, payload)?;
         self.pong_at = None;
-        true
+        Ok(true)
     }
 
     fn control(&mut self, opcode: Opcode, payload: &[u8]) -> Result<(), WsError> {
@@ -216,11 +216,8 @@ impl OutputQueue {
             let target = target.max(wanted);
             // budget: max_output: every caller checked what it adds against
             // it, plus `CONTROL_HEADROOM` for the automatic Pong and Close.
-            let mut fresh = Vec::new();
-            fresh
-                .try_reserve_exact(target)
-                .map_err(|_| WsError::AllocationFailed)?;
-            self.out.move_to(fresh);
+            self.out
+                .move_to(super::memory::replacement(wanted, target)?);
         }
         Ok(())
     }
@@ -399,8 +396,9 @@ impl Writer {
         }
     }
 
-    pub(super) fn queue_ping(&mut self, payload: &[u8]) -> bool {
-        self.check_can_send().is_ok() && self.queue.queue_ping(payload)
+    pub(super) fn queue_ping(&mut self, payload: &[u8]) -> Result<bool, WsError> {
+        self.check_can_send()?;
+        self.queue.queue_ping(payload)
     }
 
     pub(super) fn queue_pong(&mut self, payload: &[u8]) -> Result<(), WsError> {
@@ -425,11 +423,16 @@ impl Writer {
         self.phase.close(by);
     }
 
-    fn send_message(&mut self, kind: MessageKind, data: &[u8]) -> Result<(), WsError> {
+    pub(super) fn check_whole(&self) -> Result<(), WsError> {
         self.check_can_send()?;
         if let Some(kind) = self.sending {
             return Err(WsError::Refused(CallRefusal::FragmentInProgress { kind }));
         }
+        Ok(())
+    }
+
+    fn send_message(&mut self, kind: MessageKind, data: &[u8]) -> Result<(), WsError> {
+        self.check_whole()?;
         self.queue
             .write_fragments(kind.opcode(), data, true)
             .map_err(unsent)?;
@@ -491,10 +494,7 @@ impl Writer {
         if self.queue.endpoint.role() == Role::Client {
             return Err(WsError::Refused(CallRefusal::ClientCannotSendPrepared));
         }
-        self.check_can_send()?;
-        if let Some(kind) = self.sending {
-            return Err(WsError::Refused(CallRefusal::FragmentInProgress { kind }));
-        }
+        self.check_whole()?;
         if message.largest_frame() > self.queue.limits.send_frame() {
             return Err(WsError::Refused(CallRefusal::PreparedFrameTooLarge));
         }
