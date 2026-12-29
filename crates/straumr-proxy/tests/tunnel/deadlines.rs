@@ -172,7 +172,7 @@ fn a_route_without_time_is_neither_dialled_nor_blamed() {
     second.set_nonblocking(true).unwrap();
     let second_addr = second.local_addr().unwrap();
     let (third, log) = proxy(Rules::default());
-    let routes = [first, second_addr, third].map(|a| format!("http://{a}"));
+    let routes = [first, second_addr, third.address()].map(|a| format!("http://{a}"));
     let c = through_on(&clock, &[&routes[0], &routes[1], &routes[2]]);
     let e = why(c.connect_blocking(&at(origin)));
     assert!(matches!(e, Error::Timeout { .. }), "{e:?}");

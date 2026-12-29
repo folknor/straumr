@@ -151,6 +151,8 @@ pub struct Rules {
     /// The exact `Proxy-Authorization` value, or `user\0password` for SOCKS.
     pub login: Option<String>,
     pub tls: Option<ServerConfig>,
+    /// The client is testing rejection of this proxy's certificate.
+    pub rejects_certificate: bool,
     pub door: Arc<Door>,
 }
 
@@ -165,26 +167,106 @@ pub struct Door {
     pub knocks: AtomicUsize,
 }
 
+#[derive(Default)]
+struct Peers {
+    stopping: AtomicBool,
+    failures: Mutex<Vec<(&'static str, io::ErrorKind)>>,
+}
+
+impl Peers {
+    fn record(&self, operation: &'static str, error: &io::Error) {
+        use io::ErrorKind::{
+            BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected, UnexpectedEof,
+        };
+        // Clients drop tunnels without a TLS goodbye and abandon attempts on a deadline.
+        if matches!(
+            error.kind(),
+            BrokenPipe | ConnectionAborted | ConnectionReset | NotConnected | UnexpectedEof
+        ) {
+            return;
+        }
+        // Never include the handshake bytes or credentials in a failure.
+        self.failures
+            .lock()
+            .unwrap()
+            .push((operation, error.kind()));
+    }
+}
+
+pub struct LoopbackProxy {
+    server: Option<straumr_test_support::Server>,
+    peers: Arc<Peers>,
+}
+
+impl LoopbackProxy {
+    pub fn address(&self) -> SocketAddr {
+        self.server.as_ref().unwrap().address()
+    }
+
+    pub fn port(&self) -> u16 {
+        self.address().port()
+    }
+}
+
+impl std::fmt::Display for LoopbackProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.address().fmt(f)
+    }
+}
+
+impl Drop for LoopbackProxy {
+    fn drop(&mut self) {
+        // An idle pooled client can outlive the test on its runtime.
+        self.peers.stopping.store(true, SeqCst);
+        drop(self.server.take());
+        let failures = self.peers.failures.lock().unwrap();
+        if !failures.is_empty() {
+            if thread::panicking() {
+                eprintln!("proxy peer failures: {failures:?}");
+            } else {
+                panic!("proxy peer failures: {failures:?}");
+            }
+        }
+    }
+}
+
 /// A proxy that speaks HTTP and SOCKS 4, 4a and 5, by the first byte. The log
 /// holds what clients sent to open tunnels.
-pub fn proxy(rules: Rules) -> (SocketAddr, Log) {
+pub fn proxy(rules: Rules) -> (LoopbackProxy, Log) {
+    use straumr_proxy::straumr_tls::tls::{AlertDescription, Error};
     let log = Log::default();
-    let seen = std::sync::Arc::<_>::clone(&log);
-    let addr = serve(move |s| {
+    let seen = Arc::clone(&log);
+    let peers = Arc::new(Peers::default());
+    let workers = Arc::clone(&peers);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = straumr_test_support::Server::concurrent(listener, move |s| {
         rules.door.knocks.fetch_add(1, SeqCst);
         if rules.door.shut.load(SeqCst) {
             return;
         }
-        drop(match &rules.tls {
-            None => {
-                let mut client = s.try_clone().unwrap();
-                tunnel(&mut client, &rules, &seen).map(|up| splice(s, up))
-            }
-            Some(config) => TlsStream::new(s, Connection::server(config))
-                .and_then(|mut tls| tunnel(&mut tls, &rules, &seen).map(|up| relay(tls, up))),
-        });
+        match &rules.tls {
+            None => relay(s, &rules, &seen, &workers),
+            Some(config) => match TlsStream::new(s, Connection::server(config)) {
+                Ok(tls) => relay(tls, &rules, &seen, &workers),
+                Err(error)
+                    if rules.rejects_certificate
+                        && matches!(
+                            Error::of(&error),
+                            Some(Error::AlertReceived(
+                                AlertDescription::UnknownCa | AlertDescription::BadCertificate
+                            ))
+                        ) => {}
+                Err(error) => workers.record("proxy TLS", &error),
+            },
+        }
     });
-    (addr, log)
+    (
+        LoopbackProxy {
+            server: Some(server),
+            peers,
+        },
+        log,
+    )
 }
 /// The servers here listen on 127.0.0.1. Windows puts `::1` first for
 /// `localhost` and takes two seconds to find that nobody is there, more than
@@ -192,12 +274,12 @@ pub fn proxy(rules: Rules) -> (SocketAddr, Log) {
 fn dial(host: &str, port: u16) -> io::Result<Peer> {
     if host == "localhost" {
         let up = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
-        return Ok(Peer::new(up, None));
+        return Ok(Peer::new(up, straumr_test_support::patience()));
     }
     let mut last = io::ErrorKind::NotFound.into();
     for addr in (host, port).to_socket_addrs()? {
         match TcpStream::connect(addr) {
-            Ok(up) => return Ok(Peer::new(up, None)),
+            Ok(up) => return Ok(Peer::new(up, straumr_test_support::patience())),
             Err(e) => last = e,
         }
     }
@@ -209,30 +291,22 @@ fn take<const N: usize>(io: &mut impl Read, log: &mut Vec<u8>) -> io::Result<[u8
     log.extend_from_slice(&buf);
     Ok(buf)
 }
-#[expect(
-    clippy::unwrap_in_result,
-    reason = "The fixture sends ASCII strings and invalid UTF-8 must fail the fixture"
-)]
 fn until_nul(io: &mut impl Read, log: &mut Vec<u8>) -> io::Result<String> {
     let mut out = Vec::new();
     loop {
         match take::<1>(io, log)? {
-            [0] => return Ok(String::from_utf8(out).unwrap()),
+            [0] => return String::from_utf8(out).map_err(|_| io::ErrorKind::InvalidData.into()),
             [b] => out.push(b),
         }
     }
 }
-#[expect(
-    clippy::unwrap_in_result,
-    reason = "The fixture sends ASCII credentials and invalid UTF-8 must fail the fixture"
-)]
 fn counted(io: &mut impl Read, log: &mut Vec<u8>) -> io::Result<String> {
     let [n] = take(io, log)?;
     let mut out = Vec::new();
     for _ in 0..n {
         out.push(take::<1>(io, log)?[0]);
     }
-    Ok(String::from_utf8(out).unwrap())
+    String::from_utf8(out).map_err(|_| io::ErrorKind::InvalidData.into())
 }
 /// What one client sent. It is in the log before the client gets the last
 /// answer, so whoever has that answer can look.
@@ -252,7 +326,7 @@ impl Sent<'_> {
         io.flush()
     }
 }
-fn tunnel(io: &mut (impl Read + Write), rules: &Rules, log: &Log) -> io::Result<Peer> {
+fn tunnel(io: &mut (impl Read + Write), rules: &Rules, log: &Log) -> io::Result<Option<Peer>> {
     let mut sent = Sent {
         bytes: Vec::new(),
         log: Some(log),
@@ -262,13 +336,12 @@ fn tunnel(io: &mut (impl Read + Write), rules: &Rules, log: &Log) -> io::Result<
     sent.keep();
     result
 }
-#[expect(
-    clippy::unwrap_in_result,
-    reason = "The test peer expects the recorded handshake to be ASCII"
-)]
-fn negotiate(io: &mut (impl Read + Write), rules: &Rules, sent: &mut Sent<'_>) -> io::Result<Peer> {
+fn negotiate(
+    io: &mut (impl Read + Write),
+    rules: &Rules,
+    sent: &mut Sent<'_>,
+) -> io::Result<Option<Peer>> {
     let log = &mut sent.bytes;
-    let refuse = || Err(io::Error::other("refused"));
     match take(io, log)? {
         [4] => {
             let [_, p0, p1, a, b, c, d] = take(io, log)?;
@@ -280,10 +353,10 @@ fn negotiate(io: &mut (impl Read + Write), rules: &Rules, sent: &mut Sent<'_>) -
             };
             let Ok(up) = dial(&host, u16::from_be_bytes([p0, p1])) else {
                 sent.answer(io, &[0, 91, 0, 0, 0, 0, 0, 0])?;
-                return refuse();
+                return Ok(None);
             };
             sent.answer(io, &[0, 90, 1, 2, 3, 4, 5, 6])?;
-            Ok(up)
+            Ok(Some(up))
         }
         [5] => {
             let [n] = take(io, log)?;
@@ -294,14 +367,14 @@ fn negotiate(io: &mut (impl Read + Write), rules: &Rules, sent: &mut Sent<'_>) -
             if let Some(login) = &rules.login {
                 if !offered.contains(&2) {
                     sent.answer(io, &[5, 0xff])?;
-                    return refuse();
+                    return Ok(None);
                 }
                 io.write_all(&[5, 2])?;
                 take::<1>(io, log)?;
                 let given = format!("{}\0{}", counted(io, log)?, counted(io, log)?);
                 if given != *login {
                     sent.answer(io, &[1, 1])?;
-                    return refuse();
+                    return Ok(None);
                 }
                 io.write_all(&[1, 0])?;
             } else {
@@ -316,14 +389,16 @@ fn negotiate(io: &mut (impl Read + Write), rules: &Rules, sent: &mut Sent<'_>) -
             let port = u16::from_be_bytes(take(io, log)?);
             let Ok(up) = dial(&host, port) else {
                 sent.answer(io, &[5, 5, 0, 1, 0, 0, 0, 0, 0, 0])?;
-                return refuse();
+                return Ok(None);
             };
             sent.answer(io, &[5, 0, 0, 3, 4, b'n', b'a', b'm', b'e', 0, 1])?;
-            Ok(up)
+            Ok(Some(up))
         }
         _ => {
-            log.extend(head_so_far(io));
-            let text = String::from_utf8(log.clone()).unwrap();
+            while !log.ends_with(b"\r\n\r\n") {
+                take::<1>(io, log)?;
+            }
+            let text = std::str::from_utf8(log).map_err(|_| io::ErrorKind::InvalidData)?;
             if let Some(login) = &rules.login
                 && !text.contains(&format!("\r\nProxy-Authorization: {login}\r\n"))
             {
@@ -332,63 +407,144 @@ fn negotiate(io: &mut (impl Read + Write), rules: &Rules, sent: &mut Sent<'_>) -
                     b"HTTP/1.1 407 No\r\nProxy-Authenticate: Basic realm=\"x\"\r\n\
                     Content-Length: 2\r\n\r\nno",
                 )?;
-                return refuse();
+                return Ok(None);
             }
             let place = text.split(' ').nth(1).unwrap_or_default();
             let (host, port) = place.rsplit_once(':').unwrap_or((place, "0"));
             let host = host.trim_matches(['[', ']']);
             let Ok(up) = dial(host, port.parse().unwrap_or(0)) else {
                 sent.answer(io, b"HTTP/1.1 502 Bad Gateway\r\n\r\n")?;
-                return refuse();
+                return Ok(None);
             };
             sent.answer(
                 io,
                 b"HTTP/1.1 200 Connection established\r\nX-Proxy: yes\r\n\r\n",
             )?;
-            Ok(up)
+            Ok(Some(up))
         }
     }
 }
-fn splice(client: Peer, up: Peer) {
-    let copy = |mut from: Peer, mut to: Peer| {
-        drop(io::copy(&mut from, &mut to));
-        drop(to.shutdown(Shutdown::Write));
-    };
-    let pair = (client.try_clone().unwrap(), up.try_clone().unwrap());
-    thread::spawn(move || copy(pair.0, pair.1));
-    copy(up, client);
+
+trait RelayEnd: Read + Write {
+    fn poll_reads(&mut self, tick: Duration);
+    fn finish(&mut self) -> io::Result<()>;
 }
-/// One thread for both ways, since a TLS session cannot be split.
-fn relay(mut tls: TlsStream<Peer>, mut up: Peer) {
-    let tick = Some(Duration::from_millis(5));
-    tls.get_mut().set_read_timeout(tick);
-    up.set_read_timeout(tick);
+
+impl RelayEnd for Peer {
+    fn poll_reads(&mut self, tick: Duration) {
+        self.set_read_timeout(Some(tick));
+    }
+    fn finish(&mut self) -> io::Result<()> {
+        self.shutdown(Shutdown::Write)
+    }
+}
+
+impl RelayEnd for TlsStream<Peer> {
+    fn poll_reads(&mut self, tick: Duration) {
+        self.get_mut().set_read_timeout(Some(tick));
+    }
+    fn finish(&mut self) -> io::Result<()> {
+        self.close()
+    }
+}
+
+/// Keep both halves on the handler thread, including for TLS which cannot be split.
+fn relay(mut client: impl RelayEnd, rules: &Rules, log: &Log, peers: &Peers) {
+    let mut up = match tunnel(&mut client, rules, log) {
+        Ok(Some(up)) => up,
+        Ok(None) => return, // The proxy answered with a refusal.
+        Err(error) => return peers.record("negotiate tunnel", &error),
+    };
+    let tick = Duration::from_millis(5);
+    client.poll_reads(tick);
+    up.set_read_timeout(Some(tick));
+    pump(&mut client, &mut up, peers);
+}
+
+fn pump(client: &mut impl RelayEnd, up: &mut impl RelayEnd, peers: &Peers) {
     let mut buf = [0; 16384];
-    let idle = |e: &io::Error| {
-        matches!(
-            e.kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-        )
-    };
-    loop {
-        match tls.read(&mut buf) {
-            Ok(0) => return,
-            Ok(n) => up.write_all(&buf[..n]).unwrap(),
-            Err(e) if idle(&e) => {}
-            Err(_) => return,
+    let mut sending = true;
+    let mut receiving = true;
+    while (sending || receiving) && !peers.stopping.load(SeqCst) {
+        if sending {
+            sending = transfer(
+                client,
+                up,
+                &mut buf,
+                peers,
+                ["read client", "write origin", "shutdown origin"],
+            );
         }
-        match up.read(&mut buf) {
-            Ok(0) => {
-                drop(tls.close());
-                return;
-            }
-            Ok(n) => {
-                if tls.write_all(&buf[..n]).is_err() {
-                    return;
-                }
-            }
-            Err(e) if idle(&e) => {}
-            Err(_) => return,
+        if receiving {
+            receiving = transfer(
+                up,
+                client,
+                &mut buf,
+                peers,
+                ["read origin", "write client", "shutdown client"],
+            );
         }
     }
+}
+
+/// EOF ends just this direction. Pass the half-close on so the other side
+/// can still send its last reply.
+fn transfer(
+    from: &mut impl Read,
+    to: &mut impl RelayEnd,
+    buf: &mut [u8],
+    peers: &Peers,
+    [read, write, shutdown]: [&'static str; 3],
+) -> bool {
+    match from.read(buf) {
+        Ok(0) => {}
+        Ok(n) => match to.write_all(&buf[..n]) {
+            Ok(()) => return true,
+            Err(error) => peers.record(write, &error),
+        },
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+            ) =>
+        {
+            return true;
+        }
+        Err(error) => peers.record(read, &error),
+    }
+    if let Err(error) = to.finish() {
+        peers.record(shutdown, &error);
+    }
+    false
+}
+
+/// Called from the tunnel suite alone, since this module is shared by several suites.
+pub fn relay_failures() -> Vec<(&'static str, io::ErrorKind)> {
+    struct Failing(io::ErrorKind);
+    impl Read for Failing {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            buf[0] = 1;
+            Ok(1)
+        }
+    }
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(self.0.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl RelayEnd for Failing {
+        fn poll_reads(&mut self, _: Duration) {}
+        fn finish(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let peers = Peers::default();
+    let mut client = Failing(io::ErrorKind::PermissionDenied);
+    let mut origin = Failing(io::ErrorKind::WriteZero);
+    pump(&mut client, &mut origin, &peers);
+    peers.failures.into_inner().unwrap()
 }

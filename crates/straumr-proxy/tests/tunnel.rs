@@ -228,6 +228,7 @@ fn proxy_certificates() {
     let (_, other) = identity(&[]);
     let (addr, log) = proxy(Rules {
         tls: Some(server),
+        rejects_certificate: true,
         ..Rules::default()
     });
     let name = format!("https://u:p@localhost:{}", addr.port());
@@ -347,14 +348,19 @@ fn a_proxy_that_is_down_goes_last_but_not_behind_direct() {
         };
         let door = Arc::clone(&rules.door);
         let (addr, log) = proxy(rules);
-        (format!("https://localhost:{}", addr.port()), door, log)
+        (
+            format!("https://localhost:{}", addr.port()),
+            door,
+            addr,
+            log,
+        )
     });
     let c = through(&[&first.0, &second.0, "direct"]).with_proxy_tls(policy);
     // How often each was asked, and how often each opened a tunnel.
     let connect = |asked: [usize; 2], opened: [usize; 2]| {
         talk(&mut c.connect_blocking(&at(origin)).unwrap());
         let both = [&first, &second];
-        assert_eq!(both.map(|(_, door, _)| door.knocks.load(SeqCst)), asked);
+        assert_eq!(both.map(|(_, door, ..)| door.knocks.load(SeqCst)), asked);
         assert_eq!(both.map(|(.., log)| log.lock().unwrap().len()), opened);
     };
     first.1.shut.store(true, SeqCst);
@@ -436,21 +442,70 @@ fn a_proxy_that_fails_tls_after_answering_is_final() {
         assert!(expected, "{reply:?} {e:?}");
     }
 }
+
+#[test]
+#[should_panic(expected = "negotiate tunnel")]
+fn an_unexpected_peer_error_reaches_the_test_thread() {
+    let (server, _) = proxy(Rules::default());
+    let mut client = Peer::connect(server.address(), straumr_test_support::patience());
+    client.write_all(b"CONNECT \xff HTTP/1.1\r\n\r\n").unwrap();
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn a_relay_keeps_the_operation_and_error_kind_in_both_directions() {
+    use std::io::ErrorKind;
+    assert_eq!(
+        relay_failures(),
+        [
+            ("write origin", ErrorKind::WriteZero),
+            ("write client", ErrorKind::PermissionDenied),
+        ]
+    );
+}
+
+fn handshake_for_updates(
+    s: &mut Peer,
+    conn: &mut straumr_proxy::straumr_tls::tls::Connection,
+) -> bool {
+    use straumr_proxy::straumr_tls::tls::Step;
+    let mut buf = [0; 16384];
+    loop {
+        match conn.drive().unwrap() {
+            Step::Complete => return true,
+            Step::WantWrite => s.write_all(&conn.pop()).unwrap(),
+            Step::WantRead => {
+                let n = s.read(&mut buf).unwrap();
+                if n == 0 {
+                    return false;
+                }
+                conn.feed(&buf[..n]).unwrap();
+            }
+            _ => panic!("unexpected handshake step for an in-process key"),
+        }
+    }
+}
+
+#[test]
+fn the_key_update_peer_stops_if_the_client_leaves_before_hello() {
+    let (server, _) = identity(&[]);
+    let mut conn = straumr_proxy::straumr_tls::tls::Connection::server(&server);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let limit = straumr_test_support::patience();
+    let client = Peer::connect(listener.local_addr().unwrap(), limit);
+    let mut peer = Peer::accept(&listener, limit);
+    drop(client);
+    assert!(!handshake_for_updates(&mut peer, &mut conn));
+}
+
 #[test]
 fn tls_traffic_without_data_comes_to_an_end() {
-    use straumr_proxy::straumr_tls::tls::{Connection, Step};
     let (server, policy) = identity(&[]);
     let addr = serve(move |mut s| {
-        let mut conn = Connection::server(&server);
-        let mut buf = [0; 16384];
-        while !conn.is_handshake_complete() {
-            match conn.drive().unwrap() {
-                Step::WantWrite => s.write_all(&conn.pop()).unwrap(),
-                _ => {
-                    let n = s.read(&mut buf).unwrap();
-                    conn.feed(&buf[..n]).unwrap();
-                }
-            }
+        let mut conn = straumr_proxy::straumr_tls::tls::Connection::server(&server);
+        if !handshake_for_updates(&mut s, &mut conn) {
+            return;
         }
         // Valid key updates for ever, and never an answer to CONNECT.
         loop {

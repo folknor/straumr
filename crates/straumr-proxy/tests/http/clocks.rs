@@ -54,7 +54,7 @@ fn a_silent_proxy_leaves_time_on_the_clients_clock() {
     let clock = ahead();
     let begun = clock.time();
     let second = Duration::from_secs(1);
-    let routes = [silent(&clock, second), live]
+    let routes = [silent(&clock, second), live.address()]
         .map(|a| Route::Proxy(Proxy::parse(&format!("http://{a}")).unwrap()))
         .to_vec();
     let c = BlockingClient::new(Config {

@@ -198,7 +198,10 @@ fn the_proxy_and_the_origin_are_told_apart() {
         told.retain(|event| event.handshake().is_some());
         told
     };
-    let told = run(outer, format!("https://localhost:{}/", origin.port()));
+    let told = run(
+        outer.address(),
+        format!("https://localhost:{}/", origin.port()),
+    );
     let [
         Event::ProxyTlsEstablished { route, handshake },
         Event::HttpTlsEstablished {
