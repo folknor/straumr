@@ -543,7 +543,7 @@ mod tests {
         records.io.write_tls();
         assert_eq!(
             records.send_application_data(b"x"),
-            Err(Error::Limit(TlsLimit::WriteKeyRecords))
+            Err(Error::Limit(TlsLimit::WriteKeyRecords(23_726_565)))
         );
     }
 
@@ -556,7 +556,9 @@ mod tests {
         let mut records = Records12::of_client();
         records.write = Some(write);
 
-        let full = Err(Error::Limit(crate::tls::TlsLimit::WriteKeyRecords));
+        let full = Err(Error::Limit(crate::tls::TlsLimit::WriteKeyRecords(
+            23_726_565,
+        )));
         for _ in 0..2 {
             assert_eq!(records.send_close_notify(), full);
             assert_eq!(records.check_write_error(), full);

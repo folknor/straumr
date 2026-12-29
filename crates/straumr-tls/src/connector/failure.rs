@@ -287,7 +287,7 @@ mod tests {
             (Error::BadRecordMac, true),
             (Error::NotTls, true),
             (Error::Limit(TlsLimit::QuietBytes), true),
-            (Error::Limit(TlsLimit::CertificateMessage), true),
+            (Error::Limit(TlsLimit::CertificateMessage(1024)), true),
             (Error::Limit(TlsLimit::HandshakeMessage), true),
             (
                 Error::Internal(crate::tls::InternalFault::RecordLength),
@@ -303,7 +303,7 @@ mod tests {
                 Error::VerifierUnavailable(crate::tls::VerifierUnavailable::new("busy")),
                 false,
             ),
-            (Error::Limit(TlsLimit::WriteKeyRecords), false),
+            (Error::Limit(TlsLimit::WriteKeyRecords(23_726_566)), false),
         ] {
             let stream = Failure::Stream(error.clone().into_io());
             told(stream.into(), |failure| match failure {

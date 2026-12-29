@@ -1418,7 +1418,7 @@ fn a_goodbye_that_cannot_be_sealed_ends_input_too() {
         let reads = s.get_ref().reads;
         s.ask_goodbye();
         s.conn.forget();
-        let limit = Error::Limit(TlsLimit::WriteKeyRecords);
+        let limit = Error::Limit(TlsLimit::WriteKeyRecords(23_726_566));
         let error = s.end_output(Failure::Own(limit.clone()));
         assert_eq!(Error::of(&error), Some(&limit));
         let mut byte = [0];

@@ -12,7 +12,7 @@ use crate::x509::{CertSigner, Certificate, DistinguishedName};
 use ProtocolVersion::{TLSv1_2, TLSv1_3};
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 
-const TOO_LONG: Error = Error::Limit(TlsLimit::CertificateMessage);
+const TOO_LONG: Error = Error::Limit(TlsLimit::CertificateMessage(128 * 1024));
 
 fn limit(kib: usize) -> CertificateMessageLimit {
     CertificateMessageLimit::new(kib * 1024).unwrap()
@@ -78,7 +78,14 @@ fn a_chain_over_the_default_takes_the_setting() {
                 (None, Some(256), (Err(TOO_LONG), hears(46))),
                 (Some(256), None, (hears(46), Err(TOO_LONG))),
                 // Less than the default is a limit too.
-                (Some(1), Some(1), (Err(TOO_LONG), hears(46))),
+                (
+                    Some(1),
+                    Some(1),
+                    (
+                        Err(Error::Limit(TlsLimit::CertificateMessage(1024))),
+                        hears(46),
+                    ),
+                ),
             ] {
                 let mut auth = ClientAuth::new(roots_of(&theirs.chain[0]), true).unwrap();
                 if let Some(kib) = at_server {

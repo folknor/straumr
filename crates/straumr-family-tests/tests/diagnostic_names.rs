@@ -9,7 +9,7 @@ fn variants<'a>(source: &'a str, name: &str) -> BTreeSet<&'a str> {
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with("//"))
-        .map(|line| line.strip_suffix(',').unwrap())
+        .map(|line| line.strip_suffix(',').unwrap().split('(').next().unwrap())
         .collect()
 }
 
@@ -26,6 +26,7 @@ fn check(driver: &str, source: &str, model: &str, target: &str) {
         .filter_map(|line| line.strip_prefix("Self::"))
         .map(|line| {
             let (from, to) = line.split_once(" => ").unwrap();
+            let from = from.strip_suffix("(_)").unwrap_or(from);
             assert_eq!(to, format!("{target}::{from},"));
             from
         })

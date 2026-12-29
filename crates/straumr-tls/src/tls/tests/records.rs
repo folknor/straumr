@@ -102,7 +102,9 @@ fn sealed_output_reports_a_close_that_could_not_be_queued() {
     for _ in 0..2 {
         assert_eq!(
             server.close_notify(),
-            Err(Error::Limit(crate::tls::TlsLimit::WriteKeyRecords))
+            Err(Error::Limit(crate::tls::TlsLimit::WriteKeyRecords(
+                23_726_566
+            )))
         );
         assert!(server.write_tls().is_empty());
     }

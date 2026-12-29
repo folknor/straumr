@@ -244,7 +244,7 @@ mod tests {
     use straumr_test_support::from_hex;
     use straumr_test_support::from_hex_vec;
 
-    const WRITE_FULL: Error = Error::Limit(TlsLimit::WriteKeyRecords);
+    const WRITE_FULL: Error = Error::Limit(TlsLimit::WriteKeyRecords(23_726_566));
     const READ_FULL: Error = Error::Limit(TlsLimit::ReadKeyRecords);
 
     /// A record that is too long costs no sequence number, and one that the cipher does not
@@ -500,7 +500,7 @@ mod tests {
         assert!(w.encrypt(ContentType::ApplicationData, b"x").is_ok());
         assert!(matches!(
             w.encrypt(ContentType::ApplicationData, b"x"),
-            Err(WRITE_FULL)
+            Err(Error::Limit(TlsLimit::WriteKeyRecords(u64::MAX)))
         ));
     }
 

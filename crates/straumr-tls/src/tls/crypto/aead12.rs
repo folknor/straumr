@@ -814,7 +814,8 @@ mod tests {
     const MAX_RECORDS_GCM: u64 =
         crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max();
 
-    const WRITE_FULL: Error = Error::Limit(crate::tls::TlsLimit::WriteKeyRecords);
+    const WRITE_FULL: Error =
+        Error::Limit(crate::tls::TlsLimit::WriteKeyRecords(MAX_RECORDS_GCM - 1));
     const READ_FULL: Error = Error::Limit(crate::tls::TlsLimit::ReadKeyRecords);
 
     /// The per-key record cap is the AEAD's own bound: 2^24.5 for AES-GCM,
@@ -917,7 +918,12 @@ mod tests {
             r.decrypt_in_place(&h, &mut wire[RECORD_HEADER_LEN..])
                 .unwrap();
             let n = wire.len();
-            assert_eq!(w.encrypt_into(ty, &[1, 0], &mut wire), Err(WRITE_FULL));
+            assert_eq!(
+                w.encrypt_into(ty, &[1, 0], &mut wire),
+                Err(Error::Limit(crate::tls::TlsLimit::WriteKeyRecords(
+                    u64::MAX
+                )))
+            );
             assert_eq!(wire.len(), n);
             assert_eq!(
                 r.decrypt_in_place(&h, &mut wire[RECORD_HEADER_LEN..]),

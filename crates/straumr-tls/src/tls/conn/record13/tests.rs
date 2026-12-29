@@ -2,7 +2,7 @@ use super::*;
 use crate::tls::{FormRule, HandshakeField, ProtocolFault};
 use straumr_crypto::cipher::AeadAlgorithm;
 
-const FULL: Error = Error::Limit(TlsLimit::WriteKeyRecords);
+const FULL: Error = Error::Limit(TlsLimit::WriteKeyRecords(23_726_566));
 /// The one before a change to a handshake key. Which it is shows only in the error.
 const HELLO: HandshakeMessage = HandshakeMessage::ServerHello;
 

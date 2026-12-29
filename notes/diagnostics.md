@@ -72,14 +72,6 @@ and rejected self-connections inside one address attempt are not counted.
 
 # What an error keeps
 
-## DIAG-039 - An error of a TLS limit has no number
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`Bound::accept` returns only the tag. `TlsLimit::Display` reconstructs most fixed maxima, but `CertificateMessage` cannot recover the configured bound, `WriteKeyRecords` cannot recover the selected bound, and both early-data variants omit even the fixed budget. `error/tests.rs::a_limit_says_which_it_is` explicitly expects no number for these. `straumr-diagnostics/src/tls.rs` points readers back to TLS for the sizes.
-
-Keep the stable tag for aggregation and carry the actual maximum with the error from the bound or budget owner. Include the measured amount where available without overflowing a counter. Test two configured certificate limits, both early-data cases and different record limits. Keep independent numeric expectations for published defaults where intentional.
-
 ## DIAG-041 - Errors in lists of X.509 have no position
 
 *Hygiene hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*

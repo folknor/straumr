@@ -452,12 +452,17 @@ mod tests {
                 TlsLimit::HandshakeMessage,
             ),
             (certificate, None, general, TlsLimit::HandshakeMessage),
-            (certificate, limit(1024), 1024, TlsLimit::CertificateMessage),
+            (
+                certificate,
+                limit(1024),
+                1024,
+                TlsLimit::CertificateMessage(1024),
+            ),
             (
                 certificate,
                 limit(4 * general),
                 4 * general,
-                TlsLimit::CertificateMessage,
+                TlsLimit::CertificateMessage(4 * general),
             ),
         ] {
             let mut whole = message(most, 7);
@@ -490,7 +495,7 @@ mod tests {
         let mut buffer = HandshakeReassembly::default();
         buffer.push(&message(1025, 1)[..1000]);
         assert_eq!(buffer.pop(None), Ok(None));
-        let over = Err(Error::Limit(TlsLimit::CertificateMessage));
+        let over = Err(Error::Limit(TlsLimit::CertificateMessage(1024)));
         assert_eq!(buffer.pop(limit), over);
         // A complete one is no exception.
         buffer.push(&[1; 25]);

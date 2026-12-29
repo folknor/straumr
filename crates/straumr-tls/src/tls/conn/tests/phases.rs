@@ -175,7 +175,10 @@ fn nothing_begins_while_a_server_waits_for_its_signature() {
 #[test]
 fn a_goodbye_keeps_the_limit_of_the_certificate_that_was_due() {
     for (length, expected) in [
-        (1021u16, Some(Error::Limit(TlsLimit::CertificateMessage))),
+        (
+            1021u16,
+            Some(Error::Limit(TlsLimit::CertificateMessage(1024))),
+        ),
         (1020, None),
     ] {
         let (mut client, mut server) = mutual12(b"goodbye-limit");

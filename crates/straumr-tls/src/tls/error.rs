@@ -222,7 +222,7 @@ pub enum TlsLimit {
     /// or, at a server,
     /// [`ClientAuth::max_certificate_message`](super::ClientAuth::max_certificate_message)
     /// permits. A long chain with much stapled to it can be. Maps to `certificate_unknown`.
-    CertificateMessage,
+    CertificateMessage(usize),
     /// Any other handshake message says that it is longer than 128 KiB, its header included. Maps
     /// to `decode_error`.
     HandshakeMessage,
@@ -254,7 +254,7 @@ pub enum TlsLimit {
     UnreadPlaintext,
     /// The write key may not protect as many records as the call needs, and no `KeyUpdate` can
     /// help. A smaller write, or the `close_notify`, can still fit.
-    WriteKeyRecords,
+    WriteKeyRecords(u64),
     /// The sequence number for the records of the peer cannot go on without wrapping. Maps to
     /// `internal_error`.
     ReadKeyRecords,
@@ -271,7 +271,7 @@ impl TlsLimit {
             | Self::Extensions
             | Self::HandshakeMessage => A::DecodeError,
             // Nothing is wrong with the message, and nothing is known of the certificates.
-            Self::CertificateMessage => A::CertificateUnknown,
+            Self::CertificateMessage(_) => A::CertificateUnknown,
             Self::RetryCookie
             | Self::QuietMessages
             | Self::EmptyApplicationRecords
@@ -280,7 +280,7 @@ impl TlsLimit {
             Self::EarlyDataSkipAfterRetry => A::UnexpectedMessage,
             Self::QuietBytes
             | Self::UnreadPlaintext
-            | Self::WriteKeyRecords
+            | Self::WriteKeyRecords(_)
             | Self::ReadKeyRecords
             | Self::SentKeyUpdates => A::InternalError,
         }
@@ -291,7 +291,7 @@ impl TlsLimit {
             Self::ClientHello => TlsFailureLimit::ClientHello,
             Self::VersionSelection => TlsFailureLimit::VersionSelection,
             Self::Extensions => TlsFailureLimit::Extensions,
-            Self::CertificateMessage => TlsFailureLimit::CertificateMessage,
+            Self::CertificateMessage(_) => TlsFailureLimit::CertificateMessage,
             Self::HandshakeMessage => TlsFailureLimit::HandshakeMessage,
             Self::RetryCookie => TlsFailureLimit::RetryCookie,
             Self::EarlyDataSkip => TlsFailureLimit::EarlyDataSkip,
@@ -301,7 +301,7 @@ impl TlsLimit {
             Self::ConsecutiveKeyUpdates => TlsFailureLimit::ConsecutiveKeyUpdates,
             Self::QuietBytes => TlsFailureLimit::QuietBytes,
             Self::UnreadPlaintext => TlsFailureLimit::UnreadPlaintext,
-            Self::WriteKeyRecords => TlsFailureLimit::WriteKeyRecords,
+            Self::WriteKeyRecords(_) => TlsFailureLimit::WriteKeyRecords,
             Self::ReadKeyRecords => TlsFailureLimit::ReadKeyRecords,
             Self::SentKeyUpdates => TlsFailureLimit::SentKeyUpdates,
         }
@@ -327,8 +327,9 @@ impl core::fmt::Display for TlsLimit {
                 "the peer sent a list of more than {} TLS extensions",
                 l::MAX_EXTENSIONS.max()
             ),
-            Self::CertificateMessage => f.write_str(
-                "the peer's certificate message, with its chain, is longer than max_certificate_message permits",
+            Self::CertificateMessage(max) => write!(
+                f,
+                "the peer's certificate message, with its chain, is longer than the {max} bytes allowed by max_certificate_message",
             ),
             Self::HandshakeMessage => write!(
                 f,
@@ -340,11 +341,15 @@ impl core::fmt::Display for TlsLimit {
                 "the body of the HelloRetryRequest's cookie extension is longer than the {} bytes accepted here",
                 l::MAX_HRR_COOKIE_LEN.max()
             ),
-            Self::EarlyDataSkip => f.write_str(
-                "more bytes in records that do not open than are skipped for declined early data",
+            Self::EarlyDataSkip => write!(
+                f,
+                "more bytes in records that do not open than are skipped for declined early data, a budget of {} bytes",
+                l::REJECTED_EARLY_DATA_BUDGET,
             ),
-            Self::EarlyDataSkipAfterRetry => f.write_str(
-                "more bytes before the second ClientHello than are skipped for declined early data",
+            Self::EarlyDataSkipAfterRetry => write!(
+                f,
+                "more bytes before the second ClientHello than are skipped for declined early data, a budget of {} bytes",
+                l::REJECTED_EARLY_DATA_BUDGET,
             ),
             Self::QuietMessages => write!(
                 f,
@@ -371,8 +376,11 @@ impl core::fmt::Display for TlsLimit {
                 "more than {} bytes of received plaintext would wait to be collected",
                 l::MAX_PENDING_PLAINTEXT.max()
             ),
-            Self::WriteKeyRecords => {
-                f.write_str("the TLS write key may not protect as many records as this needs")
+            Self::WriteKeyRecords(max) => {
+                write!(
+                    f,
+                    "the TLS write key may protect at most {max} records for this operation"
+                )
             }
             Self::ReadKeyRecords => write!(
                 f,

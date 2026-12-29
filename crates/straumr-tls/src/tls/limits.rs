@@ -104,7 +104,7 @@ impl<T: Copy + PartialOrd> Bound<T> {
 
 /// The records that a write key may protect, which its AEAD decides.
 pub(crate) const fn write_key_records(max: u64) -> Bound<u64> {
-    Bound::new(max, TlsLimit::WriteKeyRecords)
+    Bound::new(max, TlsLimit::WriteKeyRecords(max))
 }
 
 /// The most full-size records that one AES-GCM key may protect: 2^24.5 (RFC 8446 §5.5, and
@@ -244,7 +244,7 @@ pub(crate) const MAX_CERTIFICATE_MESSAGE: usize = 512 * 1024;
 
 /// The bound that a [`CertificateMessageLimit`](super::CertificateMessageLimit) stands for.
 pub(crate) const fn certificate_message(max: usize) -> Bound<usize> {
-    Bound::new(max, TlsLimit::CertificateMessage)
+    Bound::new(max, TlsLimit::CertificateMessage(max))
 }
 
 /// ClientHello including its four-byte handshake header, in every engine.

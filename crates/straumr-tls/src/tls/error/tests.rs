@@ -210,11 +210,11 @@ fn a_limit_says_which_it_is() {
         (L::VersionSelection, 50, true, "version", Some("65536")),
         (L::Extensions, 50, true, "extensions", Some("64")),
         (
-            L::CertificateMessage,
+            L::CertificateMessage(2048),
             46,
             true,
             "max_certificate_message",
-            None,
+            Some("2048"),
         ),
         (
             L::HandshakeMessage,
@@ -224,13 +224,13 @@ fn a_limit_says_which_it_is() {
             Some("131072"),
         ),
         (L::RetryCookie, 47, true, "cookie", Some("8192")),
-        (L::EarlyDataSkip, 20, true, "do not open", None),
+        (L::EarlyDataSkip, 20, true, "do not open", Some("32768")),
         (
             L::EarlyDataSkipAfterRetry,
             10,
             true,
             "second ClientHello",
-            None,
+            Some("32768"),
         ),
         (L::QuietMessages, 47, true, "messages without", Some("1024")),
         (
@@ -249,7 +249,7 @@ fn a_limit_says_which_it_is() {
             "received plaintext",
             Some("4194304"),
         ),
-        (L::WriteKeyRecords, 80, false, "write key", None),
+        (L::WriteKeyRecords(27), 80, false, "write key", Some("27")),
         (
             L::ReadKeyRecords,
             80,

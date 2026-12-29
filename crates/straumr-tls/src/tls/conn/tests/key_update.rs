@@ -439,14 +439,14 @@ fn write_past_the_cap_reports_instead_of_dropping() {
     server.set_write_seq_for_test(u64::MAX);
     let r = server.send_application_data(b"never reaches the wire");
     assert!(
-        matches!(r, Err(Error::Limit(TlsLimit::WriteKeyRecords))),
+        matches!(r, Err(Error::Limit(TlsLimit::WriteKeyRecords(_)))),
         "a record we could not protect must not report success, got {r:?}"
     );
     assert_eq!(server.write_seq_for_test(), Some(u64::MAX));
     assert!(server.write_tls().is_empty());
     assert!(matches!(
         server.request_key_update(),
-        Err(Error::Limit(TlsLimit::WriteKeyRecords))
+        Err(Error::Limit(TlsLimit::WriteKeyRecords(_)))
     ));
     assert!(server.write_tls().is_empty());
 }
