@@ -140,10 +140,10 @@ pub enum OcspCertStatus {
     Unknown,
 }
 
-/// One row of the BasicOCSPResponse `responses` list.
+/// The wire CertID. Unknown hash identifiers remain inspectable.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct OcspSingleResponse {
+pub struct OcspCertId {
     /// OID of the `CertID.hashAlgorithm` (typically `id-sha1`).
     pub hash_alg_oid: OidBuf,
     /// Hash of the certificate's `issuer` **`Name` TLV** - tag and length octets
@@ -162,6 +162,14 @@ pub struct OcspSingleResponse {
     pub issuer_key_hash: Vec<u8>,
     /// Serial number from the response CertID.
     pub serial: SerialNumber,
+}
+
+/// One row of the BasicOCSPResponse `responses` list.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OcspSingleResponse {
+    /// The certificate identified by this row.
+    pub id: OcspCertId,
     /// `CertStatus` mapped to a Rust enum.
     pub status: OcspCertStatus,
     /// `thisUpdate` - the time at which this status is asserted to be
@@ -175,8 +183,8 @@ pub struct OcspSingleResponse {
 impl core::fmt::Debug for OcspSingleResponse {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("OcspSingleResponse")
-            .field("hash", &self.hash_alg_oid)
-            .field("serial", &self.serial)
+            .field("hash", &self.id.hash_alg_oid)
+            .field("serial", &self.id.serial)
             .field("status", &self.status)
             .finish()
     }
@@ -418,8 +426,7 @@ fn read_nonce(value: &[u8]) -> Result<&[u8], Error> {
     let mut value = Reader::new(value);
     let nonce = value.read_octet_string()?;
     value.finish()?;
-    check_response_nonce(nonce)?;
-    Ok(nonce)
+    Ok(ResponseNonce::new(nonce)?.0)
 }
 
 const MIN_RESPONSE_NONCE: usize = 1;
@@ -620,6 +627,42 @@ where
     }
 }
 
+#[derive(Clone, Copy)]
+enum MissingNextUpdate {
+    AtMostSeconds(u64),
+    Unbounded,
+}
+
+#[derive(Clone, Copy)]
+enum ResponderNaming {
+    Key,
+    Name,
+}
+
+#[derive(Clone)]
+struct RequestNonce(Vec<u8>);
+
+impl RequestNonce {
+    fn new(bytes: &[u8]) -> Result<Self, Error> {
+        if !(MIN_REQUEST_NONCE..=MAX_NONCE).contains(&bytes.len()) {
+            return Err(Error::Malformed(Fault::RequestNonceLength));
+        }
+        Ok(Self(bytes.to_vec()))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ResponseNonce<T>(T);
+
+impl<'a> ResponseNonce<&'a [u8]> {
+    fn new(bytes: &'a [u8]) -> Result<Self, Error> {
+        if !(MIN_RESPONSE_NONCE..=MAX_NONCE).contains(&bytes.len()) {
+            return Err(Error::Malformed(Fault::ResponseNonceLength));
+        }
+        Ok(Self(bytes))
+    }
+}
+
 /// Options for [`OcspResponse::check_for_cert_with_options`].
 ///
 /// Provide a verification time for both response freshness and delegated
@@ -632,7 +675,7 @@ where
 ///
 /// # fn check(resp: &OcspResponse, leaf: &Certificate, issuer: &Certificate,
 /// #          policy: &SignaturePolicy, now: &Time, nonce: &[u8]) {
-/// let opts = OcspCheckOptions::new(policy, now).with_nonce(nonce);
+/// let opts = OcspCheckOptions::new(policy, now).with_nonce(nonce).unwrap();
 /// let _status = resp.check_for_cert_with_options(leaf, issuer, &opts).unwrap();
 /// # }
 /// ```
@@ -640,8 +683,8 @@ where
 pub struct OcspCheckOptions<'a> {
     pub(crate) policy: &'a SignaturePolicy,
     pub(crate) now: &'a Time,
-    nonce: Option<&'a [u8]>,
-    max_age: Option<u64>,
+    nonce: Option<ResponseNonce<&'a [u8]>>,
+    max_age: MissingNextUpdate,
 }
 
 impl<'a> OcspCheckOptions<'a> {
@@ -670,16 +713,21 @@ impl<'a> OcspCheckOptions<'a> {
             policy,
             now,
             nonce: None,
-            max_age: Some(Self::DEFAULT_MAX_AGE),
+            max_age: MissingNextUpdate::AtMostSeconds(Self::DEFAULT_MAX_AGE),
         }
     }
 
     /// Requires the response to echo `nonce` byte-for-byte (RFC 6960 §4.4.1).
     /// Use when a fresh `OCSPRequest` is dispatched over a network; a missing
     /// or mismatched nonce fails closed. Stapled-OCSP callers leave this unset.
-    pub fn with_nonce(mut self, nonce: &'a [u8]) -> Self {
-        self.nonce = Some(nonce);
-        self
+    pub fn with_nonce(mut self, nonce: &'a [u8]) -> Result<Self, OcspCheckError> {
+        self.nonce = Some(ResponseNonce::new(nonce).map_err(OcspCheckError::InvalidNonce)?);
+        Ok(self)
+    }
+
+    /// Bind to the nonce actually sent. A request without one cannot establish freshness this way.
+    pub fn with_request(self, request: &'a OcspRequest) -> Result<Self, OcspCheckError> {
+        self.with_nonce(request.nonce().ok_or(OcspCheckError::NonceMissing)?)
     }
 
     /// Caps how old a response with **no `nextUpdate`** may be, in seconds, in
@@ -696,7 +744,7 @@ impl<'a> OcspCheckOptions<'a> {
     /// This only affects responses lacking `nextUpdate`: when the field is
     /// present it remains the responder-stated bound.
     pub fn with_max_age(mut self, max_age: u64) -> Self {
-        self.max_age = Some(max_age);
+        self.max_age = MissingNextUpdate::AtMostSeconds(max_age);
         self
     }
 
@@ -704,7 +752,7 @@ impl<'a> OcspCheckOptions<'a> {
     /// then be replayed for the life of the certificate, see
     /// [`with_max_age`](Self::with_max_age).
     pub fn without_max_age(mut self) -> Self {
-        self.max_age = None;
+        self.max_age = MissingNextUpdate::Unbounded;
         self
     }
 }
@@ -978,7 +1026,7 @@ impl OcspResponse {
         //    and return a fresh-looking cached staple), so both fail closed.
         if let Some(expected_nonce) = opts.nonce {
             match self.nonce().map_err(OcspCheckError::InvalidNonce)? {
-                Some(got) if got == expected_nonce => {}
+                Some(got) if got == expected_nonce.0 => {}
                 Some(_) => return Err(OcspCheckError::NonceMismatch),
                 None => return Err(OcspCheckError::NonceMissing),
             }
@@ -997,15 +1045,15 @@ impl OcspResponse {
         // Rows mostly share an algorithm, so each pair is hashed once.
         let mut hashed = alloc::collections::BTreeMap::new();
         self.rows.iter().filter(move |row| {
-            if row.serial != target.serial {
+            if row.id.serial != target.serial {
                 return false;
             }
             // Unknown wire algorithms cannot match this certificate.
-            let Some(hash) = OcspHash::from_oid(row.hash_alg_oid.as_oid()) else {
+            let Some(hash) = OcspHash::from_oid(row.id.hash_alg_oid.as_oid()) else {
                 return false;
             };
             let digests = hashed.entry(hash).or_insert_with(|| target.digests(hash));
-            row.issuer_name_hash == digests.name && row.issuer_key_hash == digests.key
+            row.id.issuer_name_hash == digests.name && row.id.issuer_key_hash == digests.key
         })
     }
 }
@@ -1019,7 +1067,7 @@ impl OcspResponse {
 /// here since the age policy uses unsigned seconds.
 fn check_current(
     (this_update, next_update): (&Time, Option<&Time>),
-    max_age: Option<u64>,
+    max_age: MissingNextUpdate,
     now: &Time,
 ) -> Result<(), OcspCheckError> {
     let seconds = |time: &Time| time.to_unix_checked().ok_or(OcspCheckError::InvalidTime);
@@ -1027,8 +1075,10 @@ fn check_current(
     let start = seconds(this_update)?;
     let end = match (next_update, max_age) {
         (Some(next), _) => Bound::Excluded(seconds(next)?),
-        (None, Some(max_age)) => Bound::Included(start.saturating_add(max_age)),
-        (None, None) => Bound::Unbounded,
+        (None, MissingNextUpdate::AtMostSeconds(max_age)) => {
+            Bound::Included(start.saturating_add(max_age))
+        }
+        (None, MissingNextUpdate::Unbounded) => Bound::Unbounded,
     };
     if (Window { start, end }).contains(&now) {
         Ok(())
@@ -1130,10 +1180,12 @@ fn read_single_response(reader: &mut Reader<'_>) -> Result<OcspSingleResponse, O
     }
 
     Ok(OcspSingleResponse {
-        hash_alg_oid: hash_alg.oid().into(),
-        issuer_name_hash,
-        issuer_key_hash,
-        serial,
+        id: OcspCertId {
+            hash_alg_oid: hash_alg.oid().into(),
+            issuer_name_hash,
+            issuer_key_hash,
+            serial,
+        },
         status,
         this_update,
         next_update,
@@ -1258,13 +1310,6 @@ impl CertId {
     }
 }
 
-fn check_response_nonce(bytes: &[u8]) -> Result<(), Error> {
-    if !(MIN_RESPONSE_NONCE..=MAX_NONCE).contains(&bytes.len()) {
-        return Err(Error::Malformed(Fault::ResponseNonceLength));
-    }
-    Ok(())
-}
-
 fn nonce_extension(bytes: &[u8]) -> Extension {
     Extension {
         oid: OidBuf::from_static(oid::ID_PKIX_OCSP_NONCE),
@@ -1286,18 +1331,21 @@ pub struct OcspResponseBuilder {
     produced_at: Option<Time>,
     /// The issuer's own `Name` TLV, for a response signed by it.
     issuer_subject_tlv: Vec<u8>,
-    responder_id_by_key: bool,
+    naming: ResponderNaming,
     /// The certificate that is named as the signer in place of the issuer.
     responder: Option<Vec<u8>>,
     #[cfg(test)]
     extra_certs: Vec<Vec<u8>>,
-    nonce: Option<Vec<u8>>,
+    nonce: Option<ResponseNonce<Vec<u8>>>,
 }
 
 impl core::fmt::Debug for OcspResponseBuilder {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("OcspResponseBuilder")
-            .field("nonce_bytes", &self.nonce.as_ref().map(Vec::len))
+            .field(
+                "nonce_bytes",
+                &self.nonce.as_ref().map(|nonce| nonce.0.len()),
+            )
             .field("hash", &self.id.hash)
             .field("delegated", &self.responder.is_some())
             .finish()
@@ -1357,8 +1405,12 @@ impl OcspResponseBuilder {
                 return Err(field.breaks(TimeRule::BeforeEpoch));
             }
         }
-        check_current((&this_update, next_update.as_ref()), None, &this_update)
-            .map_err(|_| Error::Malformed(Fault::OcspWindow))?;
+        check_current(
+            (&this_update, next_update.as_ref()),
+            MissingNextUpdate::Unbounded,
+            &this_update,
+        )
+        .map_err(|_| Error::Malformed(Fault::OcspWindow))?;
         Ok(OcspResponseBuilder {
             id: CertId::new(leaf, issuer)?,
             status,
@@ -1366,7 +1418,7 @@ impl OcspResponseBuilder {
             next_update,
             produced_at: None,
             issuer_subject_tlv: issuer.subject_der()?.to_vec(),
-            responder_id_by_key: true,
+            naming: ResponderNaming::Key,
             responder: None,
             #[cfg(test)]
             extra_certs: Vec::new(),
@@ -1391,7 +1443,7 @@ impl OcspResponseBuilder {
     /// the default `byKey` (SHA-1 of its key bits). The signer is the issuer, or
     /// the responder of [`delegated_responder_cert`](Self::delegated_responder_cert).
     pub fn responder_id_by_name(mut self) -> Self {
-        self.responder_id_by_key = false;
+        self.naming = ResponderNaming::Name;
         self
     }
 
@@ -1423,8 +1475,7 @@ impl OcspResponseBuilder {
     /// Per RFC 9654 §2.1 the nonce body must be 1-128 octets; anything else is
     /// rejected by this setter.
     pub fn nonce(mut self, nonce: &[u8]) -> Result<Self, Error> {
-        check_response_nonce(nonce)?;
-        self.nonce = Some(nonce.to_vec());
+        self.nonce = Some(ResponseNonce(ResponseNonce::new(nonce)?.0.to_vec()));
         Ok(self)
     }
 
@@ -1514,12 +1565,9 @@ impl OcspResponseBuilder {
             Some(cert) => (cert.subject_der()?, cert.subject_public_key_bits()?),
             None => (&self.issuer_subject_tlv[..], &self.id.target.key.0[..]),
         };
-        let responder_id = if self.responder_id_by_key {
-            // byKey [2] EXPLICIT KeyHash - KeyHash ::= OCTET STRING (SHA-1).
-            encode_context(2, &encode_octet_string(&sha1(key_bits)))
-        } else {
-            // byName [1] EXPLICIT Name - the full Name TLV.
-            encode_context(1, name)
+        let responder_id = match self.naming {
+            ResponderNaming::Key => encode_context(2, &encode_octet_string(&sha1(key_bits))),
+            ResponderNaming::Name => encode_context(1, name),
         };
 
         // ResponseData (omit version, accept the default v1).
@@ -1529,7 +1577,7 @@ impl OcspResponseBuilder {
         td.extend_from_slice(&produced_at.to_generalized_time(TimeField::ProducedAt)?);
         td.extend_from_slice(&responses);
         if let Some(bytes) = &self.nonce {
-            let extensions = super::extension::encode_extensions(&[nonce_extension(bytes)]);
+            let extensions = super::extension::encode_extensions(&[nonce_extension(&bytes.0)]);
             td.extend_from_slice(&encode_context(1, &extensions));
         }
         Ok(encode_sequence(&td))
@@ -1625,13 +1673,16 @@ impl PreparedOcsp {
 #[derive(Clone)]
 pub struct OcspRequest {
     der: Vec<u8>,
-    nonce: Option<Vec<u8>>,
+    nonce: Option<RequestNonce>,
 }
 
 impl core::fmt::Debug for OcspRequest {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("OcspRequest")
-            .field("nonce_bytes", &self.nonce.as_ref().map(Vec::len))
+            .field(
+                "nonce_bytes",
+                &self.nonce.as_ref().map(|nonce| nonce.0.len()),
+            )
             .field("der_bytes", &self.der.len())
             .finish()
     }
@@ -1642,13 +1693,16 @@ impl core::fmt::Debug for OcspRequest {
 #[derive(Clone)]
 pub struct OcspRequestBuilder {
     id: CertId,
-    nonce: Option<Vec<u8>>,
+    nonce: Option<RequestNonce>,
 }
 
 impl core::fmt::Debug for OcspRequestBuilder {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("OcspRequestBuilder")
-            .field("nonce_bytes", &self.nonce.as_ref().map(Vec::len))
+            .field(
+                "nonce_bytes",
+                &self.nonce.as_ref().map(|nonce| nonce.0.len()),
+            )
             .field("hash", &self.id.hash)
             .finish()
     }
@@ -1681,10 +1735,7 @@ impl OcspRequestBuilder {
     /// response, preventing replay of a stale-but-still-fresh-looking
     /// stapled response.
     pub fn nonce(mut self, nonce: &[u8]) -> Result<Self, Error> {
-        if !(MIN_REQUEST_NONCE..=MAX_NONCE).contains(&nonce.len()) {
-            return Err(Error::Malformed(Fault::RequestNonceLength));
-        }
-        self.nonce = Some(nonce.to_vec());
+        self.nonce = Some(RequestNonce::new(nonce)?);
         Ok(self)
     }
 
@@ -1693,7 +1744,7 @@ impl OcspRequestBuilder {
     pub fn random_nonce<R: RngCore + CryptoRng>(mut self, rng: &mut R) -> Result<Self, Error> {
         let mut buf = [0u8; RANDOM_NONCE_LEN];
         rng.try_fill_bytes(&mut buf).map_err(Error::Entropy)?;
-        self.nonce = Some(buf.to_vec());
+        self.nonce = Some(RequestNonce::new(&buf)?);
         Ok(self)
     }
 
@@ -1712,7 +1763,7 @@ impl OcspRequestBuilder {
         let mut tbs = Vec::new();
         tbs.extend_from_slice(&request_list);
         if let Some(bytes) = &self.nonce {
-            let extensions = super::extension::encode_extensions(&[nonce_extension(bytes)]);
+            let extensions = super::extension::encode_extensions(&[nonce_extension(&bytes.0)]);
             tbs.extend_from_slice(&encode_context(2, &extensions));
         }
         let tbs_request = encode_sequence(&tbs);
@@ -1738,7 +1789,7 @@ impl OcspRequest {
     /// [`OcspResponse::check_for_cert_with_nonce`] when validating the
     /// matching response.
     pub fn nonce(&self) -> Option<&[u8]> {
-        self.nonce.as_deref()
+        self.nonce.as_ref().map(|nonce| nonce.0.as_slice())
     }
 }
 
@@ -1749,7 +1800,7 @@ mod tests;
 fn debug_omits_payloads() {
     let request = OcspRequest {
         der: alloc::vec![219;4096],
-        nonce: Some(alloc::vec![219;16]),
+        nonce: Some(RequestNonce::new(&[219; 32]).unwrap()),
     };
     let text = alloc::format!("{request:?} {request:#?}");
     assert!(text.len() < 512 && !text.contains("219"));

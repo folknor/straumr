@@ -149,14 +149,6 @@ Proposed contract: An issuance constraint set with named permitted and excluded 
 
 # Signatures, OCSP and SCTs
 
-## CERT-037 - The rows, nonces and ages of OCSP are loose values
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-Current representation: OCSP row hashes are two vectors beside an OID. `responder_id_by_key` is a bool. Request, response and expected nonces are slices. `max_age` is optional seconds.
-
-Proposed contract: A wire CertID, a responder naming enum, request and response nonce types with respective 32-128 and 1-128 byte ranges, and an explicit missing-next-update age policy. Let a request supply the binding directly. Preserve the exclusive stated end and inclusive fallback ceiling in `check_current`.
-
 ## CERT-039 - Reading, building and judging OCSP share a module
 
 *Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*

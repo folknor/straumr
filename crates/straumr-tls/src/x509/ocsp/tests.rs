@@ -179,13 +179,13 @@ fn issuer_name_hash_is_over_full_name_tlv() {
     // The full Name TLV (what subject_der returns) is the conformant input.
     let full_name_tlv = issuer.subject_der().unwrap();
     let expected = sha1(full_name_tlv).to_vec();
-    assert_eq!(single.issuer_name_hash, expected);
+    assert_eq!(single.id.issuer_name_hash, expected);
 
     // And it must NOT equal the hash over the stripped SEQUENCE content -
     // the old (self-consistent but non-interoperable) behavior.
     let mut r = Reader::new(full_name_tlv);
     let content = r.read_tlv(tag::SEQUENCE).unwrap();
-    assert_ne!(single.issuer_name_hash, sha1(content).to_vec());
+    assert_ne!(single.id.issuer_name_hash, sha1(content).to_vec());
 
     // Matching still works end-to-end with the corrected hashing.
     assert_eq!(single.status, OcspCertStatus::Good);
@@ -280,7 +280,7 @@ fn verify_rejects_wrong_key_or_tamper() {
 
     // Tamper a TBS byte, in a hash so that all of it can still be read → signature no
     // longer covers it.
-    let hash = &resp.responses()[0].issuer_name_hash;
+    let hash = &resp.responses()[0].id.issuer_name_hash;
     let mut der = resp.to_der().to_vec();
     let idx = der.windows(hash.len()).position(|w| w == hash).unwrap();
     der[idx] ^= 0x01;
@@ -589,7 +589,9 @@ fn every_matching_row_counts() {
             );
             let status = response.check_for_cert(&leaf, &issuer, &now);
             assert_eq!(status, expected);
-            let bound = OcspCheckOptions::new(&policy, &now).with_nonce(b"asked");
+            let bound = OcspCheckOptions::new(&policy, &now)
+                .with_nonce(b"asked")
+                .unwrap();
             let bound = response.check_for_cert_with_options(&leaf, &issuer, &bound);
             let expected = expected
                 .clone()
@@ -865,7 +867,7 @@ fn identifiers_can_be_of_any_size() {
         let of = |critical| [ext(id.as_oid(), critical)];
         let der = handmade_der(id.as_oid(), &of(false), &of(false));
         let response = OcspResponse::from_der(der).unwrap();
-        assert_eq!(response.responses()[0].hash_alg_oid, id);
+        assert_eq!(response.responses()[0].id.hash_alg_oid, id);
         assert_eq!(
             handmade_response(&of(true), &[]),
             Err(OcspError::UnsupportedSingleExtension(id.as_oid().into()))
@@ -1296,10 +1298,10 @@ fn sha256_certid_path() {
         .sign(&signer)
         .unwrap();
     let single = resp.responses_for(&leaf, &issuer).unwrap().next().unwrap();
-    assert_eq!(single.hash_alg_oid, algorithm_oid::ID_SHA256);
+    assert_eq!(single.id.hash_alg_oid, algorithm_oid::ID_SHA256);
     // 32-byte SHA-256 outputs.
-    assert_eq!(single.issuer_name_hash.len(), 32);
-    assert_eq!(single.issuer_key_hash.len(), 32);
+    assert_eq!(single.id.issuer_name_hash.len(), 32);
+    assert_eq!(single.id.issuer_key_hash.len(), 32);
 }
 
 #[test]

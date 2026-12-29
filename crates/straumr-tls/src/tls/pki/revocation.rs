@@ -177,7 +177,7 @@ impl OcspResponse {
         self.check_for_cert_with_options(
             leaf,
             issuer,
-            &OcspCheckOptions::new(&policy, now).with_nonce(expected_nonce),
+            &OcspCheckOptions::new(&policy, now).with_nonce(expected_nonce)?,
         )
     }
 }

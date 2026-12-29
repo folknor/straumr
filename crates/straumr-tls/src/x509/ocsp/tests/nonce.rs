@@ -107,6 +107,17 @@ fn request_builder_round_trips_nonce() {
         .build()
         .unwrap();
     assert_eq!(req.nonce(), Some(nonce.as_slice()));
+    let policy = crate::signature_registry::SignaturePolicy::modern();
+    let now = Time::fixture();
+    let options = OcspCheckOptions::new(&policy, &now)
+        .with_request(&req)
+        .unwrap();
+    assert_eq!(options.nonce.unwrap().0, nonce.as_slice());
+    assert!(
+        OcspCheckOptions::new(&policy, &now)
+            .with_nonce(&[])
+            .is_err()
+    );
 
     // The DER decodes as a well-formed OCSPRequest carrying our nonce in
     // requestExtensions [2] EXPLICIT Extensions.

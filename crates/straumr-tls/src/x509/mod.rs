@@ -68,9 +68,9 @@ pub use name_constraints::{
     NameConstraints, NameSubtrees,
 };
 pub use ocsp::{
-    OcspCertStatus, OcspCheckOptions, OcspError, OcspErrorStatus, OcspHash, OcspRequest,
-    OcspRequestBuilder, OcspResponse, OcspResponseBuilder, OcspResponseType, OcspSigner,
-    OcspSingleResponse, PreparedOcsp, VerifiedStaple,
+    OcspCertId, OcspCertStatus, OcspCheckOptions, OcspError, OcspErrorStatus, OcspHash,
+    OcspRequest, OcspRequestBuilder, OcspResponse, OcspResponseBuilder, OcspResponseType,
+    OcspSigner, OcspSingleResponse, PreparedOcsp, VerifiedStaple,
 };
 pub use sct::{
     CheckedScts, CtLog, CtLogError, CtScheme, CtTimestamp, ListedSct, LogId, MAX_SCTS, Sct,
