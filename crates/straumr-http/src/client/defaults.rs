@@ -242,7 +242,7 @@ fn rustdoc(source: &str, item: &str, prefix: &str) -> Vec<Row> {
 fn documented_defaults_are_those_of_the_code() {
     let actual = actual();
     assert_eq!(table(), actual);
-    let mut fields = rustdoc(include_str!("../client.rs"), "Config", "");
+    let mut fields = rustdoc(include_str!("config.rs"), "Config", "");
     let limits = include_str!("../limits.rs");
     fields.extend(rustdoc(limits, "ClientLimits", "limits."));
     fields.extend(rustdoc(
@@ -303,7 +303,7 @@ fn settings_tables() {
     )));
     assert_eq!(EXCESS_TIME, Duration::from_secs(1));
     assert!(table.contains("at most one second"));
-    assert!(include_str!("../client.rs").contains("stays for a second"));
+    assert!(include_str!("config.rs").contains("stays for a second"));
     let guide = include_str!("../../../../docs/proxy-discovery.md");
     assert!(guide.contains(&format!("{KNOWN_PATHS} paths of an origin")));
     assert!(guide.contains(&format!("than {} bytes", count(KNOWN_PATH_BYTES as u64))));

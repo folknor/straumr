@@ -1,0 +1,332 @@
+//! The lifetime of a call from admission through its final response head.
+use super::*;
+
+pub(super) struct Acquisition {
+    pub(super) place: Reservation,
+    pub(super) source: ReservationSource,
+    connect_end: Deadline,
+}
+#[derive(PartialEq, Eq)]
+pub(super) enum ReservationSource {
+    Inventory,
+    Dial,
+}
+
+enum Attempt {
+    Initial,
+    Replacement { newer_than: Stamp },
+}
+impl Attempt {
+    fn floor(&self) -> Option<Stamp> {
+        match self {
+            Self::Initial => None,
+            Self::Replacement { newer_than } => Some(*newer_than),
+        }
+    }
+}
+
+/// Only the caller waiting for a connection needs a stage. A response keeps
+/// the hop alone to attribute later body errors.
+pub(super) struct Connecting {
+    pub(super) hop: History,
+    /// What the request does as long as it has no connection. Kept here, so that
+    /// a deadline that ends all of it from outside can say what it ended.
+    pub(super) stage: Option<ConnectStage>,
+    /// Of the last dial, which can go on while the request is not polled.
+    pub(super) connects: Arc<AtomicBool>,
+    /// The connection that is dialled for this request. `None` if none is, and once it has one.
+    pub(super) dial: Option<ClientConnection>,
+}
+
+impl Connecting {
+    pub(super) fn stage(&self) -> Option<ConnectStage> {
+        match self.stage {
+            Some(ConnectStage::Pool) if self.connects.load(SeqCst) => Some(ConnectStage::Connector),
+            stage => stage,
+        }
+    }
+}
+
+impl Client {
+    /// A place on a connection that came into the pool after `after`, and whether it
+    /// did so for somebody else, with the end of the time to connect. See [`Pool::checkout`].
+    pub(super) async fn acquire(
+        &self,
+        host: &OriginHost,
+        total: &Cutoff,
+        home: &Home,
+        route: Route,
+        after: Option<Stamp>,
+        call: &mut Connecting,
+    ) -> Result<Acquisition> {
+        let cfg = &self.cfg;
+        let origin = Arc::clone(&call.hop.origin);
+        let deadline = total.within(cfg.connect_timeout.get());
+        let end = deadline.end();
+        let preferred = cfg.protocol.preferred(host.scheme());
+        let (address, mut connector, routing): (_, Arc<dyn Connector>, _) = match route {
+            Route::Configured(addr) => (
+                addr,
+                Arc::clone(&cfg.connector),
+                cfg.connector.route(host, &deadline),
+            ),
+            Route::Localhost => (None, Arc::new(Tcp), None),
+            Route::Loopback(addr) => (Some(addr.socket()), Arc::new(Tcp), None),
+        };
+        let mut partition = RoutePartition::Shared;
+        // The first checkout tells the pool what the connector said.
+        let mut asked = None;
+        if let Some(routing) = routing {
+            call.stage = Some(ConnectStage::Pool);
+            let path = host.url().path().into();
+            let recalled = self
+                .pool
+                .recall(&origin, preferred, path, home, after, &deadline);
+            asked = match in_time(total, &deadline, recalled)? {
+                Recalled::Reused(place) => {
+                    call.stage = None;
+                    return Ok(Acquisition {
+                        place: place,
+                        source: ReservationSource::Inventory,
+                        connect_end: end,
+                    });
+                }
+                Recalled::Ask(asked) => Some(asked),
+            };
+            call.stage = Some(ConnectStage::Connector);
+            let routed = home.run(held_to(&deadline, routing)).await;
+            // An answer that came in time goes to the pool, which judges the time after it.
+            let routed = routed.or_else(|error| in_time(total, &deadline, Err(error)))?;
+            connector = routed.connector;
+            partition = RoutePartition::Chosen(routed.route);
+        }
+        // Once more if the dial was ended for this caller while nobody polled it.
+        let (stream, ticket) = loop {
+            call.stage = Some(ConnectStage::Pool);
+            call.dial = None;
+            let checkout = self.pool.checkout(
+                &origin,
+                preferred,
+                Way {
+                    partition: partition.clone(),
+                    asked: asked.take(),
+                },
+                home,
+                after,
+                &deadline,
+            );
+            let checkout = in_time(total, &deadline, checkout.await)?;
+            let ticket = match checkout {
+                Checkout::Reused(r) => {
+                    call.stage = None;
+                    return Ok(Acquisition {
+                        place: r,
+                        source: ReservationSource::Inventory,
+                        connect_end: end,
+                    });
+                }
+                Checkout::Dialed(stream, ticket) => break (stream, ticket),
+                Checkout::Dial(ticket) => ticket,
+            };
+            let connection = ticket.connection();
+            call.dial = Some(connection);
+            let target = Target {
+                origin: host.clone(),
+                deadline: deadline.clone(),
+                address,
+                preferred_protocol: preferred,
+                context: DialContext::of(connection, cfg.dial.clone()),
+                driver: self.driver,
+                requirement: RouteRequirement::Any,
+            };
+            let connector = Arc::clone(&connector);
+            let work = async move { target.connect(connector.as_ref()).await };
+            let mut dialing = Dialing::new(ticket, &deadline, work);
+            call.connects = dialing.connects();
+            let dialed = std::future::poll_fn(|cx| dialing.poll(cx));
+            match in_time(total, &deadline, dialed.await)? {
+                Dialed::Here(stream, ticket) => break (stream, ticket),
+                Dialed::Elsewhere => call.connects = Arc::default(),
+            }
+        };
+        call.connects = Arc::default();
+        call.dial = Some(ticket.connection());
+        // If this took too long, the connection is there for another request.
+        let connected = ticket.connected(stream, cfg, total.clock());
+        let reservation = in_time(total, &deadline, connected)?;
+        call.stage = None;
+        call.dial = None;
+        Ok(Acquisition {
+            place: reservation,
+            source: ReservationSource::Dial,
+            connect_end: end,
+        })
+    }
+
+    pub(super) async fn send_until(
+        &self,
+        req: Request,
+        outer: Option<&Cutoff>,
+    ) -> Result<Response> {
+        let mut call = Connecting {
+            hop: History::new(req.url.origin()),
+            stage: None,
+            connects: Arc::default(),
+            dial: None,
+        };
+        // Once for the whole request: what it leaves with a connection is
+        // judged there, on the same time.
+        let home = Home::current(self.driver).map_err(|error| call.hop.failure(error))?;
+        let clock = self.cfg.clock.clone().unwrap_or_else(|| home.clock());
+        let timeout = req.timeout.unwrap_or(self.cfg.total_timeout);
+        let total = match outer {
+            None => Cutoff::after(clock, timeout),
+            // Connections are pooled on the client's clock, and are given the
+            // end of the request without one.
+            Some(outer) if straumr_time::same_time(outer.clock(), &clock) => {
+                outer.project(&clock).within(timeout)
+            }
+            Some(_) => return Err(call.hop.failure(Error::invalid(InvalidRequest::Clock))),
+        };
+        let result = total
+            .race(
+                self.follow(req, &total, &home, &mut call),
+                Error::new(ErrorKind::TotalTimeout),
+            )
+            .await;
+        // A request that fails is no event, whatever its reason and its time limit: this goes to
+        // the one who made it. What it says of a connection or a dial is told as the end of that.
+        within_total(&total, result)
+            .map_err(|error| {
+                let error = match (error.connection(), call.dial) {
+                    (None, Some(dial)) => error.of_dial(dial),
+                    _ => error,
+                };
+                call.hop.failure(error.timed_out_in(call.stage()))
+            })
+            .map(|finish| finish(call.hop))
+    }
+    async fn follow(
+        &self,
+        req: Request,
+        total: &Cutoff,
+        home: &Home,
+        call: &mut Connecting,
+    ) -> Result<impl FnOnce(History) -> Response + use<>> {
+        let cfg = &self.cfg;
+        let mut redirects = RedirectPolicy::new(req.redirects.unwrap_or(cfg.redirects));
+        let replay = req.replay.unwrap_or(cfg.replay);
+        let mut attempt = Attempt::Initial;
+        let mut prepared = RequestPolicy::admit(req, cfg, false)?
+            .prepare_in_time(total)
+            .await?;
+        loop {
+            if total.expired() {
+                return Err(Error::new(ErrorKind::TotalTimeout));
+            }
+            let Acquisition {
+                place: reserve,
+                source,
+                connect_end,
+            } = self
+                .acquire(
+                    &prepared.head.host,
+                    total,
+                    home,
+                    prepared.route,
+                    attempt.floor(),
+                    call,
+                )
+                .await?;
+            let hop = &mut call.hop;
+            let progress = reserve.progress();
+            hop.progress = Some(Arc::clone(&progress));
+            // A redirect can use the verified empty body, but stale retries
+            // require bytes supplied by the caller, even at length zero.
+            let again = (source == ReservationSource::Inventory
+                && matches!(attempt, Attempt::Initial)
+                && replay == Replay::StaleConnection)
+                .then(|| prepared.again())
+                .flatten();
+            // The pool gave out a connection on the same time as `total`.
+            let (submission, mut sent) = prepared.submit(redirects.enabled());
+            let started = reserve
+                .submit(
+                    submission,
+                    session::Deadlines {
+                        connect: connect_end,
+                        total: total.end(),
+                    },
+                )
+                .await;
+            let (mut head, reader) = match started {
+                Ok(answer) => answer,
+                Err(error) => {
+                    let loss = progress.loss();
+                    let repeats = |next: &policy::Hop| {
+                        repeats(error.kind(), loss, &next.head.method) && !total.expired()
+                    };
+                    let Some(next) = again.filter(repeats) else {
+                        return Err(error);
+                    };
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpReplay {
+                        connection: progress.connection(),
+                        failure: error.diagnostic()
+                    });
+                    hop.lose(error);
+                    attempt = Attempt::Replacement {
+                        newer_than: loss.retired.unwrap_or_else(|| self.pool.lost()),
+                    };
+                    prepared = next;
+                    continue;
+                }
+            };
+            let response = sent.response(&head)?;
+            let redirect_refused = match redirects.next(&mut sent, &hop.origin, &mut head, cfg) {
+                RedirectStep::Final => None,
+                // The response says so to its caller, which is why no event does. Of one
+                // that is followed the caller hears nothing.
+                RedirectStep::Refused(reason) => Some(reason),
+                RedirectStep::Follow {
+                    next,
+                    origin,
+                    cross_origin,
+                } => {
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpRedirect {
+                        connection: progress.connection(),
+                        cross_origin
+                    });
+                    drop(reader);
+                    hop.origin = Arc::new(origin);
+                    hop.redirect();
+                    prepared = next.prepare_in_time(total).await?;
+                    attempt = Attempt::Initial;
+                    continue;
+                }
+            };
+            let (reader, budget) = response.open(
+                &mut head,
+                reader,
+                progress.exchange(),
+                sent.decoded_limit,
+                cfg.wire_limit,
+                cfg.limits.buffered_body,
+            );
+            let alarm = total.alarm();
+            return Ok(move |hop| Response {
+                hop,
+                status: head.status.into(),
+                url: sent.head.host.url().clone(),
+                protocol: head.protocol,
+                handshake: head.handshake,
+                headers: head.headers,
+                redirect_refused,
+                body: ResponseBody::Reading(Reading {
+                    reader,
+                    total: alarm,
+                    budget,
+                }),
+            });
+        }
+    }
+}

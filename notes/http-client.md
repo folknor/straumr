@@ -27,12 +27,6 @@ place is said in the hygiene accounts.
 
 # Calls, replay and redirects
 
-## CLI-014 - The call as a state machine lives in one large module
-
-*Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Move the call state machine out of client.rs.** Keep public client handles and the blocking wrappers thin. Give configuration derivation its own module, response reading its own module and call history a home beside replay and redirects. `Client::follow` currently probes readers, builds retry state, acquires, publishes evidence, processes redirect responses and assembles a decoder and budgets. Have an admitted hop produce a session submission and the continuation needed on completion. Let the continuation choose replacement, redirect or final response. Keep `RequestBuilder::step` as the single sticky-error adapter. Its forwarding methods already use Request's operations.
-
 # Time and errors of a call
 
 ## CLI-016 - Which timeout owns a result is worked out in several ways
