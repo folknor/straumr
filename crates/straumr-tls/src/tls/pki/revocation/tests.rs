@@ -743,7 +743,7 @@ fn crl_verification_budget_is_bounded_but_not_tight() {
 
     // Well-formed, fresh, correctly-issuer-named CRLs signed by the WRONG
     // key: each survives every cheap filter and burns one verification.
-    let junk = |serial: u8| {
+    let junk = |serial: usize| {
         let mut b = CrlBuilder::new(
             &root_name,
             Time::utc(2026, 1, 1, 0, 0, 0),
@@ -751,7 +751,7 @@ fn crl_verification_budget_is_bounded_but_not_tight() {
         )
         .unwrap();
         b.revoke(
-            crate::x509::SerialNumber::from_magnitude(&[serial]),
+            crate::x509::SerialNumber::from_magnitude(&serial.to_be_bytes()),
             Time::utc(2026, 1, 2, 0, 0, 0),
             None,
         );
@@ -771,11 +771,15 @@ fn crl_verification_budget_is_bounded_but_not_tight() {
     );
     let real = real.sign(&root_signer).unwrap().to_der().to_vec();
 
-    // Filler up to one below the former per-issuer cap, genuine CRL last: still revoked.
-    let mut crls = CrlStore::new();
-    for i in 0..7 {
-        crls.add_der(junk(u8::try_from(i).unwrap())).unwrap();
+    // The root verifies the leaf directly. Spend the last remaining
+    // signature on the genuine CRL after distinct bad ones.
+    let leaf_signature = 1;
+    let fits = VERIFY_LIMITS.signatures - leaf_signature;
+    let mut flood = CrlStore::new();
+    for serial in 1..fits {
+        flood.add_der(junk(serial)).unwrap();
     }
+    let mut crls = flood.clone();
     crls.add_der(real.clone()).unwrap();
     assert_eq!(
         why(Verifier::new(&store, &crls, &now, &policy(), ChainPurpose::Server).verify(&chain)),
@@ -794,17 +798,12 @@ fn crl_verification_budget_is_bounded_but_not_tight() {
 
     // A pure flood holds no authentic CRL for the issuer, so the status
     // is undetermined; past the budget the work bound decides first.
-    let mut flood = CrlStore::new();
-    for i in 0..32 {
-        flood.add_der(junk(u8::try_from(i).unwrap())).unwrap();
-    }
+    flood.add_der(junk(fits)).unwrap();
     assert_eq!(
         why(Verifier::new(&store, &flood, &now, &policy(), ChainPurpose::Server).verify(&chain)),
         Fault::at(Reason::RevocationUndetermined, 0)
     );
-    for i in 32..64 {
-        flood.add_der(junk(i)).unwrap();
-    }
+    flood.add_der(junk(fits + 1)).unwrap();
     assert_eq!(
         why(Verifier::new(&store, &flood, &now, &policy(), ChainPurpose::Server).verify(&chain)),
         Fault::from(Reason::Limit(PathLimit::Signatures))

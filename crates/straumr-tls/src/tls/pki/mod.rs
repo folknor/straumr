@@ -137,7 +137,7 @@ mod tests {
             check_chain_size(&[]),
             Err(CertificateReason::Missing.into())
         );
-        let mut pool = vec![vec![0]; 64];
+        let mut pool = vec![vec![0]; VERIFY_LIMITS.certificates];
         check_chain_size(&pool).unwrap();
         pool.push(vec![0]);
         assert_eq!(
@@ -145,17 +145,26 @@ mod tests {
             Err(CertificateReason::Limit(PathLimit::CertificateCount).into())
         );
 
-        let mut pool = vec![vec![0; 128 * 1024]; 4];
+        let mut pool = [vec![0; VERIFY_LIMITS.certificate_bytes]];
         check_chain_size(&pool).unwrap();
         pool[0].push(0);
         assert_eq!(
-            check_chain_size(&pool[..1]),
+            check_chain_size(&pool),
             Err(Fault::at(
                 CertificateReason::Limit(PathLimit::CertificateBytes),
                 0
             ))
         );
-        pool[0].pop();
+
+        // The last certificate need not fill its individual allowance.
+        let mut pool: vec::Vec<_> = (0..VERIFY_LIMITS.chain_bytes)
+            .step_by(VERIFY_LIMITS.certificate_bytes)
+            .map(|start| {
+                let remaining = VERIFY_LIMITS.chain_bytes - start;
+                vec![0; remaining.min(VERIFY_LIMITS.certificate_bytes)]
+            })
+            .collect();
+        check_chain_size(&pool).unwrap();
         pool.push(vec![0]);
         assert_eq!(
             check_chain_size(&pool),

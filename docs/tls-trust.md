@@ -435,8 +435,10 @@ still share the signature budget with path validation.
   that breaks the rules of RFC 5280 for its structure: an issuer that is empty or
   cannot be read, extensions without the version that has them, a list of extensions
   that is empty or has one twice, a critical `cRLReason` or `invalidityDate`, or two
-  different signature algorithms. Only an empty list of revoked certificates, which some issuers
-  write where the field should be left out, is taken for no list.
+  different signature algorithms. A CRL is also refused if it lists the same serial
+  number twice or if `nextUpdate` precedes `thisUpdate`. An empty list of revoked
+  certificates, which some issuers write where the field should be left out, is
+  taken for no list.
 - **Decision rule:** an issuer with no matching CRL is not checked. Once any
   CRL names an issuer, at least one usable CRL (signed by the issuer under the
   active policy, current, carrying `cRLNumber`, from an issuer whose key usage

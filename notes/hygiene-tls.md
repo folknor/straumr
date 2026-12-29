@@ -70,18 +70,14 @@ so its `finish` can check the signature, which `PreparedCertificate::finish` can
 
 Bench: N/A
 
-## TLS-125 - `CrlStore` cannot add every list of a PEM text, and the guide leaves out two reasons for refusing one
+## TLS-125 - `CrlStore` cannot add every list of a PEM text
 
 *Paths relative to `crates/straumr-tls/src/tls/pki/`.*
 
 `RootCertStore::add_all_pem` adds every certificate of a text and reports what it left out. `CrlStore` in `crls.rs` has
 `add_pem`, which reads one CRL, so a caller with a bundle of lists has to split it.
 
-`docs/tls-trust.md` ("Accepted CRLs") lists what in the structure of a CRL gets it refused. Two rules of
-`CertificateRevocationList::from_der` are not in it: a serial number that is listed twice, and a `nextUpdate` before
-`thisUpdate`. The rustdoc has both.
-
-Move: `CrlStore::add_all_pem`, with a report like that of the roots, and the two rules in the guide.
+Move: `CrlStore::add_all_pem`, with a report like that of the roots.
 
 Bench: N/A
 
