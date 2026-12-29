@@ -16,6 +16,7 @@ mod memcheck;
 #[cfg(test)]
 #[path = "tests/pkcs1.rs"]
 mod pkcs1;
+mod pkcs1v15;
 mod private_op;
 mod pss;
 mod work;

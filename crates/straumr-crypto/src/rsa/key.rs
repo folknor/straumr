@@ -10,16 +10,11 @@
 
 use alloc::vec::Vec;
 
-use super::emsa;
-use super::private_op::{
-    BlindingCache, RsaCrt, blinding_seed, derive_crt, raw_private_checked, salt_from,
-};
-use super::{Error, Pkcs1Digest, RsaPolicy};
+use super::private_op::{Blinding, RsaCrt, derive_crt, raw_private_checked, salt_from};
+use super::{Error, RsaPolicy};
 use crate::bignum::{BoxedMontModulus, BoxedUint, PublicExponent};
 use crate::ct::{ConstantTimeEq, ConstantTimeLess};
-use crate::rng::{CryptoRng, OsRng, RngCore};
-use crate::zeroize::Zeroizing;
-use core::sync::atomic::{AtomicU32, Ordering};
+use crate::rng::{CryptoRng, RngCore};
 
 /// A runtime-sized RSA public key.
 #[derive(Clone, Debug)]
@@ -63,9 +58,9 @@ pub struct RsaPublicKey {
 /// one that was computed with the primes fails, it is computed again without
 /// the CRT, and `RsaFault` is reported to diagnostics. Signing returns
 /// [`Error::SelfCheck`] if that result fails its check too.
+#[derive(Clone)]
 pub struct RsaPrivateKey {
-    /// HMAC-SHA256 key (derived from `d`) for per-call blinding values.
-    pub(super) blinding_seed: Zeroizing<[u8; 32]>,
+    pub(super) blinding: Blinding,
     /// The public half, `n`, `e`, `k` and the Montgomery context of `n`,
     /// which the private operations work in too.
     pub(super) public: RsaPublicKey,
@@ -79,34 +74,6 @@ pub struct RsaPrivateKey {
     /// per-extra-prime `(dᵢ, tᵢ)` of a multi-prime key). In a `Box` so the
     /// extra `BoxedUint`s don't bloat every `AnyPrivateKey`.
     pub(super) crt: alloc::boxed::Box<RsaCrt>,
-    /// Per-key operation counter, mixed into every blinder so that repeating a
-    /// ciphertext does not repeat the blinded computation. `AtomicU32` (not
-    /// `u64`) because some 32-bit targets (e.g. 32-bit PowerPC and MIPS)
-    /// have no 64-bit atomics.
-    pub(super) blind_counter: AtomicU32,
-    /// The cached blinding pair (see
-    /// [`super::private_op`]); empty on construction and on `Clone`.
-    pub(super) blind_cache: BlindingCache,
-}
-
-// Manual `Clone`: `AtomicU32` is not `Clone`. The clone starts from the
-// original's current counter value.
-impl Clone for RsaPrivateKey {
-    fn clone(&self) -> Self {
-        RsaPrivateKey {
-            public: self.public.clone(),
-            d: self.d.clone(),
-            p: self.p.clone(),
-            q: self.q.clone(),
-            other_primes: self.other_primes.clone(),
-            crt: self.crt.clone(),
-            blinding_seed: self.blinding_seed.clone(),
-            blind_counter: AtomicU32::new(self.blind_counter.load(Ordering::Relaxed)),
-            // An empty blinding cache: the clone's blinders diverge from
-            // the original's through each operation's salt.
-            blind_cache: BlindingCache::new(),
-        }
-    }
 }
 
 // Show only the public key. Derived Debug would expose the private exponent,
@@ -326,27 +293,6 @@ impl RsaPublicKey {
         validate_public_params(&self.n, &self.e, policy)
     }
 
-    /// Whether the modulus is long enough for a PKCS#1 v1.5 signature with `D`. Signing
-    /// with a shorter one is [`Error::MessageTooLong`]. Whether that length is safe is
-    /// another question.
-    pub fn fits_pkcs1v15<D: Pkcs1Digest>(&self) -> bool {
-        emsa::pkcs1_fits::<D>(self.k)
-    }
-
-    /// Verifies a PKCS#1 v1.5 signature over `msg`, hashing with `D`.
-    pub fn verify_pkcs1v15<D: Pkcs1Digest>(&self, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
-        let em = self
-            .recover(sig)?
-            .to_be_bytes(self.k)
-            .map_err(|_| Error::Verification)?;
-        let expected = emsa::pkcs1_encode::<D>(msg, self.k)?;
-        if em.ct_eq(&expected).declassify() {
-            Ok(())
-        } else {
-            Err(Error::Verification)
-        }
-    }
-
     /// The integer that `sig` was made from: RSAVP1 (RFC 8017 §5.2.2), with the length
     /// check that both schemes begin with. Verification has no other way to the public
     /// operation, so none can leave out a check.
@@ -459,15 +405,13 @@ impl RsaPrivateKey {
         };
         let public = RsaPublicKey::from_checked_components(n, e);
         Ok(RsaPrivateKey {
-            blinding_seed: blinding_seed(&d),
+            blinding: Blinding::new(&d),
             public,
             d,
             p,
             q,
             other_primes,
             crt,
-            blind_counter: AtomicU32::new(0),
-            blind_cache: BlindingCache::new(),
         })
     }
 
@@ -506,27 +450,6 @@ impl RsaPrivateKey {
         (&self.p, &self.q)
     }
 
-    /// Signs `msg` with PKCS#1 v1.5, hashing with `D`. This is
-    /// [`sign_pkcs1v15_with_rng`](Self::sign_pkcs1v15_with_rng) with the system's
-    /// randomness.
-    pub fn sign_pkcs1v15<D: Pkcs1Digest>(&self, msg: &[u8]) -> Result<Vec<u8>, Error> {
-        // system source: `sign_pkcs1v15_with_rng` takes another
-        self.sign_pkcs1v15_with_rng::<D, _>(msg, &mut OsRng)
-    }
-
-    /// Signs `msg` with PKCS#1 v1.5, hashing with `D`. `rng` blinds the private
-    /// operation and has no part in the signature, which is the same each time. A
-    /// failing source is [`Error::Entropy`]. It is not asked if the modulus is too
-    /// short.
-    pub fn sign_pkcs1v15_with_rng<D: Pkcs1Digest, R: RngCore + CryptoRng>(
-        &self,
-        msg: &[u8],
-        rng: &mut R,
-    ) -> Result<Vec<u8>, Error> {
-        let em = emsa::pkcs1_encode::<D>(msg, self.public.k)?;
-        self.sign_encoded(em, rng)
-    }
-
     /// The signature over an encoded message: RSASP1 (RFC 8017 §5.2.1), as long as the
     /// modulus. `em` may be shorter than that, as PSS can make it. Its value has to be
     /// below the modulus, which the leading zeros of both encodings see to. `rng`
@@ -534,16 +457,13 @@ impl RsaPrivateKey {
     /// here, so that no way to a signature can do without or name one.
     pub(super) fn sign_encoded(
         &self,
-        mut em: Vec<u8>,
+        em: Vec<u8>,
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<Vec<u8>, Error> {
         let salt = salt_from(rng).map_err(Error::Entropy)?;
         let m = BoxedUint::from_be_bytes(&em);
         let s = raw_private_checked(self, &m, &salt)?;
-        em.resize(self.public.k, 0);
-        s.write_be_bytes(&mut em).map_err(|_| Error::SelfCheck)?;
-        crate::ct::declassify_mut(em.as_mut_slice());
-        Ok(em)
+        s.signature(em, self.public.k)
     }
 }
 

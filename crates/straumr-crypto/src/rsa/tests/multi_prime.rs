@@ -1,6 +1,6 @@
 use super::*;
 use crate::rsa::fixtures::ThreePrime;
-use crate::rsa::private_op::{Blinder, raw_private_crt};
+use crate::rsa::private_op::{Blinder, crt_for_test};
 use straumr_diagnostics::Event;
 use straumr_test_support::observed;
 
@@ -271,7 +271,7 @@ fn corrupted_third_prime_exponent_falls_back_to_correct_signature() {
     let x = BoxedUint::from_u64(0xabcdef);
     let salt = crate::Zeroizing::new([0u8; 16]);
     let pair = Blinder::draw(&key, 0, &salt, &x).unwrap();
-    let faulty = raw_private_crt(&key, &x, &pair);
+    let faulty = crt_for_test(&key, &x, &pair);
     assert_ne!(faulty, key.public.mont.pow(&x, SecretExponent(&c.d)));
     assert_eq!(
         raw_private_checked(&key, &x, &crate::Zeroizing::new([0; 16])).unwrap(),

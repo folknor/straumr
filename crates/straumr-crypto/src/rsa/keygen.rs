@@ -10,16 +10,15 @@
 //! that is used up is [`RngError::RetryLimitExceeded`]. That is no test of the
 //! source: a predictable one gives a key like any other.
 
-use super::private_op::{Blinder, raw_private_crt, salt_from};
+use super::private_op::check;
 use super::{Error, RsaPolicy, RsaPrivateKey};
+use crate::bignum::BoxedUint;
 use crate::bignum::inverse::invert_public_exponent;
 use crate::bignum::prime::{TrialDivision, miller_rabin};
-use crate::bignum::{BoxedUint, PublicExponent};
-use crate::ct::{Choice, ConstantTimeEq, ConstantTimeLess};
+use crate::ct::{Choice, ConstantTimeLess};
 use crate::rng::{CryptoRng, RngCore, RngError};
 use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
 
 const GENERATED: RsaPolicy = RsaPolicy::GENERATION;
 
@@ -104,26 +103,6 @@ pub(super) fn generate<R: RngCore + CryptoRng>(
         }
     }
     Err(Error::Entropy(RngError::RetryLimitExceeded))
-}
-
-/// One private operation on the CRT path alone. Signing goes on without that path if
-/// its result is wrong, so a signature would not tell that it does not work.
-fn check(key: &RsaPrivateKey, rng: &mut impl RngCore) -> Result<(), Error> {
-    let salt = salt_from(rng).map_err(Error::Entropy)?;
-    let c = BoxedUint::from_u64(2);
-    // A number of its own, or a second attempt would derive the same blinder again.
-    let nonce = key.blind_counter.fetch_add(1, Ordering::Relaxed);
-    let m = raw_private_crt(key, &c, &Blinder::draw(key, nonce, &salt, &c)?);
-    let back = key
-        .public
-        .mont
-        .pow_public(&m, PublicExponent(&key.public.e));
-    if (m.ct_lt(&key.public.n) & back.ct_eq(&c)).declassify() {
-        Ok(())
-    } else {
-        straumr_diagnostics::report!(straumr_diagnostics::Event::RsaFault { recovered: false });
-        Err(Error::SelfCheck)
-    }
 }
 
 /// A random prime of exactly `bits` bits, more than 32, with its top two bits set.

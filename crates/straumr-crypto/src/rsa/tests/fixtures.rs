@@ -1,6 +1,6 @@
 //! Test keys, raw primitive checks and generation.
 use super::key::public_exponent_shape;
-use super::private_op::{Blinder, raw_private_checked, raw_private_crt};
+use super::private_op::{Blinder, crt_for_test, raw_private_checked};
 use super::{Error, RsaPolicy, RsaPrivateKey};
 use crate::bignum::prime::TrialDivision;
 use crate::bignum::test_support::inverse_oracle::inv_mod_boxed;
@@ -109,9 +109,9 @@ pub(super) fn key_with_primes<const N: usize>(bits: [usize; N]) -> RsaPrivateKey
 pub(super) fn assert_crt(key: &RsaPrivateKey, c: &BoxedUint) -> BoxedUint {
     let plain = key.public.mont.pow(c, SecretExponent(&key.d));
     for salt in [[0; 16], [7; 16]].map(crate::Zeroizing::new) {
-        let nonce = key.blind_counter.fetch_add(1, Ordering::Relaxed);
+        let nonce = key.blinding.counter.fetch_add(1, Ordering::Relaxed);
         let pair = Blinder::draw(key, nonce, &salt, c).unwrap();
-        assert!(raw_private_crt(key, c, &pair) == plain, "c = {c:?}");
+        assert!(crt_for_test(key, c, &pair) == plain, "c = {c:?}");
     }
     plain
 }

@@ -143,14 +143,14 @@ fn private_key_debug_redacts_secrets() {
 fn corrupted_crt_half_falls_back_to_correct_signature() {
     let mut key = rsa_test_key_a();
     let good = key.sign_pkcs1v15::<Sha256>(b"fault me").unwrap();
-    assert!(key.blind_cache.uses_left() > 0);
+    assert!(key.blinding.cache.uses_left() > 0);
     key.crt.dp = BoxedUint::from_u64(0x1337);
 
     // The first time there is a cached blinding pair. The fault may be in there, so
     // none is left for the next operation.
     for _ in 0..2 {
         assert_eq!(key.sign_pkcs1v15::<Sha256>(b"fault me").unwrap(), good);
-        assert_eq!(key.blind_cache.uses_left(), 0);
+        assert_eq!(key.blinding.cache.uses_left(), 0);
     }
 }
 

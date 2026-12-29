@@ -4,7 +4,7 @@
 //! on what was drawn and on each result.
 //! Reading the parts from DER is not part of this.
 use super::keygen::generate;
-use super::private_op::{Blinder, raw_private_checked, raw_private_full_width, salt_from};
+use super::private_op::{Blinder, full_for_test, raw_private_checked, salt_from};
 use super::*;
 use crate::bignum::BoxedUint;
 use crate::cpu::levels::at_every_level;
@@ -54,7 +54,7 @@ fn assert_derived(key: &RsaPrivateKey) {
     for other in &crt.others {
         assert!(is_secret(&other.d) && is_secret(&other.t));
     }
-    assert!(all_hidden(&key.blinding_seed[..]));
+    assert!(all_hidden(&key.blinding.seed[..]));
 }
 
 fn sign(key: &RsaPrivateKey) {
@@ -105,9 +105,9 @@ fn the_other_private_operations() {
             let salt = salt_from(&mut rng()).unwrap();
             let pair = Blinder::draw(&key, 1, &salt, &c).unwrap();
             assert!(is_secret(&pair.a) && is_secret(&pair.b));
-            assert!(is_secret(&raw_private_full_width(&key, &c, &pair)));
+            assert!(is_secret(&full_for_test(&key, &c, &pair)));
             let work = || raw_private_checked(&key, &c, &salt).unwrap();
-            let m = key.blind_cache.held_during(work);
+            let m = key.blinding.cache.held_during(work);
             assert!(is_secret(&m));
 
             key.crt.dp = secret(&BoxedUint::from_u64(0x1337));

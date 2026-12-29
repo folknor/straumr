@@ -110,12 +110,6 @@ Make the choice an input of private assembly, with separate modes for generated 
 
 `pow_bits` takes a secret exponent and an independent public `usize`. Its contract explicitly ignores bits beyond that bound. `pow_bits_pair` accepts two triples and one bound. `raw_private_crt` constructs both bounds from limb counts. Have the factor context prepare a bounded exponentiation job when the exponent is derived. Pairing two jobs can take the maximum of their public widths. Keep the separate full-storage contract of `pow`, including overwide exponents. Never infer a schedule from a secret's significant bits. The partial-window, overwide and dispatched-versus-portable tests in `bignum/boxed_montgomery/tests.rs` are useful independent checks.
 
-## ALG-041 - An unchecked RSA result has the type of a checked one
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-`rsa/private_op.rs` returns the same integer from `raw_private_crt`, `raw_private_full_width` and `raw_private_checked`. Only the last has passed the release check. Keep candidates private to the checking module and return an opaque checked result with the signature serialization operation. Preserve the fresh retry, cache discard and `Event::RsaFault { recovered }`. Both attempts use the same verification closure today, a good example of one answer checked twice.
-
 ## ALG-046 - An exhausted search is reported as a failure of the random source
 
 *Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
@@ -125,12 +119,6 @@ Make the choice an input of private assembly, with separate modes for generated 
 *Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
 
 `mldsa/sign.rs::retry` and challenge exhaustion in `sign_mu` share `RngError::RetryLimitExceeded` with a failure that can arrive from `try_fill_bytes`. The former occur after a successful draw. `rsa/keygen.rs` also wraps exhausted searches and source failures as `Error::Entropy`. Carry the source error separately from algorithm search exhaustion, with a local stage enum. Keep individual candidate verdicts private. `mldsa/tests.rs::a_signature_takes_one_draw` illustrates the distinction.
-
-## ALG-047 - The state and the steps of an RSA private operation are spread over two files
-
-*Design hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-Split `rsa/private_op.rs` into factor preparation and recombination, blinding state, and the checked operation. The blinding seed, counter and cache currently live on `RsaPrivateKey` in `key.rs`, clone semantics are written there, and the walk, fresh draw and discard behavior live in `private_op.rs`. Give that state one owner including its clone behavior. Preserve the current empty cache on clone and the retry's fresh draw. Keep the checked operation as the sole production caller of candidate-producing functions. Move PKCS#1 v1.5 methods out of key construction to sit alongside the PSS operation layer. Keep `digest_info` responsible for prefix formation.
 
 # ML-KEM and ML-DSA
 

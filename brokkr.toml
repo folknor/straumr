@@ -1880,7 +1880,7 @@ name = "rsa-work-owner"
 pattern = '\bconst (?:ROUNDS|WINDOWS?|PAIRS|REFRESH_INTERVAL|\w+_(?:LIMIT|ATTEMPTS|BOUND)):\s*(?:u32|u64|usize) = \d|for \w+ in 0\.\.\d+[ \{]'
 except = ['const (?:DRAW_LIMIT|DELTA_LIMIT|TRIAL_DIVISION_BOUND):']
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/rsa/keygen.rs","crates/straumr-crypto/src/rsa/private_op.rs","crates/straumr-crypto/src/bignum/prime.rs"]
+paths = ["crates/straumr-crypto/src/rsa/keygen.rs","crates/straumr-crypto/src/rsa/private_op.rs","crates/straumr-crypto/src/rsa/private_op/blinding.rs","crates/straumr-crypto/src/bignum/prime.rs"]
 region = "code"
 test_code = "skip"
 message = "keep RSA work limits in rsa/work.rs and shared sampling choices beside the sampler"

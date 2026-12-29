@@ -1,5 +1,6 @@
 use super::*;
 use crate::rsa::private_op::{Blinder, blinding_pair, derive_blinder};
+use core::sync::atomic::Ordering;
 
 /// With small test factors, sampling a non-unit is frequent. The result
 /// must agree with ordinary exponentiation for every salt, even when
@@ -12,9 +13,9 @@ fn rsa_contract_blinding_retries_non_units() {
             .unwrap();
         let c = uint(2);
         let expected = assert_crt(&key, &c);
-        let before = key.blind_counter.load(Ordering::Relaxed);
+        let before = key.blinding.counter.load(Ordering::Relaxed);
         without_a_fault(|| {
-            key.blind_cache.held_during(|| {
+            key.blinding.cache.held_during(|| {
                 for i in 0..32 {
                     assert_eq!(
                         raw_private_checked(&key, &c, &crate::Zeroizing::new([i; 16])).unwrap(),
@@ -22,7 +23,7 @@ fn rsa_contract_blinding_retries_non_units() {
                     );
                 }
             });
-            assert!(key.blind_counter.load(Ordering::Relaxed) - before > 32);
+            assert!(key.blinding.counter.load(Ordering::Relaxed) - before > 32);
             for i in 0..200 {
                 assert_eq!(
                     raw_private_checked(&key, &c, &crate::Zeroizing::new([i; 16])).unwrap(),
@@ -67,7 +68,7 @@ fn blinding_seed_differs_across_keys() {
     let a = rsa_test_key_a();
     let b = crate::test_util::rsa_test_key_b();
     assert!(
-        *a.blinding_seed != *b.blinding_seed,
+        *a.blinding.seed != *b.blinding.seed,
         "distinct private keys must derive distinct blinding seeds"
     );
 }
@@ -82,7 +83,7 @@ fn blinder_differs_between_operations_on_the_same_ciphertext() {
     let salt = crate::Zeroizing::new([0u8; 16]);
     let r0 = derive_blinder(
         &sk.public.mont,
-        &sk.blinding_seed,
+        &sk.blinding.seed,
         sk.public.k,
         0,
         &salt,
@@ -90,7 +91,7 @@ fn blinder_differs_between_operations_on_the_same_ciphertext() {
     );
     let r1 = derive_blinder(
         &sk.public.mont,
-        &sk.blinding_seed,
+        &sk.blinding.seed,
         sk.public.k,
         1,
         &salt,
@@ -102,7 +103,7 @@ fn blinder_differs_between_operations_on_the_same_ciphertext() {
     let other_salt = crate::Zeroizing::new([0xa5u8; 16]);
     let r0b = derive_blinder(
         &sk.public.mont,
-        &sk.blinding_seed,
+        &sk.blinding.seed,
         sk.public.k,
         0,
         &other_salt,
@@ -115,7 +116,7 @@ fn blinder_differs_between_operations_on_the_same_ciphertext() {
         sk.sign_pkcs1v15::<Sha256>(b"stable").unwrap()
     );
     // The counter advanced across those operations.
-    assert!(sk.blind_counter.load(Ordering::Relaxed) >= 2);
+    assert!(sk.blinding.counter.load(Ordering::Relaxed) >= 2);
 }
 
 /// The cached-blinding CRT path through several refresh cycles: PKCS#1
@@ -128,39 +129,39 @@ fn blinder_differs_between_operations_on_the_same_ciphertext() {
 fn cached_blinding_through_refreshes() {
     use crate::rsa::work::REFRESH_INTERVAL;
     let key = gen_small_key(b"blinding-cache");
-    assert!(key.blind_cache.is_empty());
+    assert!(key.blinding.cache.is_empty());
     let pk = key.public_key();
     let sig0 = key.sign_pkcs1v15::<Sha256>(b"cache").unwrap();
     pk.verify_pkcs1v15::<Sha256>(b"cache", &sig0).unwrap();
-    assert_eq!(key.blind_cache.uses_left(), REFRESH_INTERVAL - 1);
+    assert_eq!(key.blinding.cache.uses_left(), REFRESH_INTERVAL - 1);
     for i in 0..2 * REFRESH_INTERVAL + 5 {
         let sig = without_a_fault(|| key.sign_pkcs1v15::<Sha256>(b"cache")).unwrap();
         assert_eq!(sig, sig0, "signature {i}");
         // The first of each walk leaves one less than the interval, the last none.
         let used = (i + 1) % REFRESH_INTERVAL;
-        assert_eq!(key.blind_cache.uses_left(), REFRESH_INTERVAL - 1 - used);
+        assert_eq!(key.blinding.cache.uses_left(), REFRESH_INTERVAL - 1 - used);
     }
-    let left = key.blind_cache.uses_left();
+    let left = key.blinding.cache.uses_left();
 
     let sign = || key.sign_pkcs1v15::<Sha256>(b"cache").unwrap();
-    let busy = without_a_fault(|| key.blind_cache.held_during(sign));
+    let busy = without_a_fault(|| key.blinding.cache.held_during(sign));
     assert_eq!(busy, sig0);
-    assert_eq!(key.blind_cache.uses_left(), left, "busy cache untouched");
+    assert_eq!(key.blinding.cache.uses_left(), left, "busy cache untouched");
 
     // A panic leaves no walk behind, not even the discarded one that was there, and
     // the cache goes on.
     let clone = key.clone();
-    assert!(clone.blind_cache.is_empty());
+    assert!(clone.blinding.cache.is_empty());
     assert_eq!(clone.sign_pkcs1v15::<Sha256>(b"cache").unwrap(), sig0);
-    clone.blind_cache.discard();
-    assert!(!clone.blind_cache.is_empty());
+    clone.blinding.cache.discard();
+    assert!(!clone.blinding.cache.is_empty());
     let refresh = std::panic::catch_unwind(|| {
         blinding_pair(&clone, crate::bignum::Digit::low(0), || panic!("refresh")).is_ok()
     });
     assert!(refresh.is_err());
-    assert!(clone.blind_cache.is_empty());
+    assert!(clone.blinding.cache.is_empty());
     assert_eq!(clone.sign_pkcs1v15::<Sha256>(b"cache").unwrap(), sig0);
-    assert_eq!(clone.blind_cache.uses_left(), REFRESH_INTERVAL - 1);
+    assert_eq!(clone.blinding.cache.uses_left(), REFRESH_INTERVAL - 1);
 }
 
 /// A fault that is found while another operation makes a walk is about that walk too.
@@ -172,12 +173,12 @@ fn a_discard_during_a_refresh_is_not_lost() {
         b: BoxedUint::from_u64(1),
     };
     blinding_pair(&key, crate::bignum::Digit::low(0), || {
-        key.blind_cache.discard();
+        key.blinding.cache.discard();
         Ok(one())
     })
     .unwrap()
     .unwrap();
-    assert_eq!(key.blind_cache.uses_left(), 0);
+    assert_eq!(key.blinding.cache.uses_left(), 0);
     let mut refreshed = 0;
     for _ in 0..2 {
         blinding_pair(&key, crate::bignum::Digit::low(0), || {
@@ -197,17 +198,17 @@ fn a_refresh_that_fails_leaves_no_walk() {
     let key = gen_small_key(b"blinding-refresh-fails");
     let c = BoxedUint::from_u64(7);
     let sig = key.sign_pkcs1v15::<Sha256>(b"m").unwrap();
-    key.blind_cache.discard();
+    key.blinding.cache.discard();
     let failure = || Error::Entropy(crate::rng::RngError::RetryLimitExceeded);
     let result = blinding_pair(&key, crate::bignum::Digit::low(0), || Err(failure()));
     assert_eq!(result.err(), Some(failure()));
-    assert!(key.blind_cache.is_empty());
+    assert!(key.blinding.cache.is_empty());
 
     let pair = blinding_pair(&key, crate::bignum::Digit::low(0), || {
         Blinder::draw(&key, 9, &crate::Zeroizing::new([1; 16]), &c)
     });
     assert!(pair.unwrap().is_some());
-    assert!(!key.blind_cache.is_empty());
+    assert!(!key.blinding.cache.is_empty());
     assert_eq!(key.sign_pkcs1v15::<Sha256>(b"m").unwrap(), sig);
 }
 
