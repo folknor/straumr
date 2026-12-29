@@ -109,7 +109,7 @@ impl<S> Shared<S> {
         parked.core = Some(core);
         let waiting = self.wakers.signal();
         drop(parked);
-        wake_all(waiting.into_iter().flatten());
+        straumr_time::foreign(|| wake_all(waiting.into_iter().flatten()));
         discard(timer);
     }
 
@@ -137,7 +137,7 @@ impl<S> Shared<S> {
         core.driver.conn.set_keepalive(rules, now);
         let waiting = self.wakers.signal();
         drop(parked);
-        wake_all(waiting.into_iter().flatten());
+        straumr_time::foreign(|| wake_all(waiting.into_iter().flatten()));
     }
 
     fn check_reservation(&self, parked: &Parked<S>, message: &Message) -> Result<(), Error> {
@@ -418,7 +418,7 @@ impl<S> Access<'_, S> {
         }
         if let Err(panic) = caught {
             contain(|| reports.finish());
-            wake_all(other);
+            straumr_time::foreign(|| wake_all(other));
             drop(own);
             drop(replaced);
             discard(result);
@@ -427,11 +427,11 @@ impl<S> Access<'_, S> {
         }
         drop(replaced);
         if result.is_pending() {
-            wake_all(own);
+            straumr_time::foreign(|| wake_all(own));
         } else {
             drop(own);
         }
-        wake_all(other);
+        straumr_time::foreign(|| wake_all(other));
         reports.finish();
         Ok(result)
     }

@@ -238,6 +238,24 @@ pub fn apart<T>(work: impl FnOnce() -> T) -> T {
     work()
 }
 
+/// Enter unrelated application code without leaking a surrounding poll's
+/// suspension or read-loss listener. A synchronous panic goes to its caller.
+#[track_caller]
+pub fn foreign<T>(work: impl FnOnce() -> T) -> T {
+    straumr_base::nothing_locked();
+    apart(work)
+}
+
+/// Request another poll. The executor may run a task inline.
+pub fn repoll(waker: &std::task::Waker) {
+    foreign(|| waker.wake_by_ref());
+}
+
+/// Cleanup of a discarded foreign value cannot replace the operation's outcome.
+pub fn discard_foreign<T>(value: T) {
+    foreign(|| straumr_base::panics::discard(value));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,6 +335,27 @@ mod tests {
         });
         assert_eq!(around, Some(ConnectionReset));
         assert!(!waits_past_loss());
+    }
+
+    #[test]
+    fn a_synchronous_wake_and_discard_are_outside_the_read() {
+        struct Inline;
+        impl std::task::Wake for Inline {
+            fn wake(self: std::sync::Arc<Self>) {
+                say(BrokenPipe);
+            }
+        }
+        impl Drop for Inline {
+            fn drop(&mut self) {
+                say(ConnectionReset);
+            }
+        }
+        let waker = std::task::Waker::from(std::sync::Arc::new(Inline));
+        let ((), loss) = read_past_loss(|| {
+            repoll(&waker);
+            discard_foreign(waker);
+        });
+        assert!(loss.is_none());
     }
 
     #[test]

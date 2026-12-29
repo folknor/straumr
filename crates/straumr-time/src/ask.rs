@@ -38,7 +38,7 @@ pub enum Asked<T> {
 /// ```
 pub fn come_again<T>(cx: &Context<'_>) -> Poll<T> {
     put_off();
-    crate::apart(|| cx.waker().wake_by_ref());
+    crate::repoll(cx.waker());
     Poll::Pending
 }
 
@@ -83,7 +83,7 @@ pub fn ask<T>(cx: &mut Context<'_>, poll: impl FnOnce(&mut Context<'_>) -> Poll<
     // the stream is not Tokio's it may have looked, and does not wake the task then.
     #[cfg(feature = "tokio")]
     if !tokio::task::coop::has_budget_remaining() {
-        crate::apart(|| cx.waker().wake_by_ref());
+        crate::repoll(cx.waker());
         return Asked::PutOff;
     }
     Asked::Nothing

@@ -312,29 +312,19 @@ async fn within<T>(
         return Some(task.await);
     }
     let mut task = std::pin::pin!(task);
-    let mut sleep = None;
+    let mut alarm = alarm_of(clock);
+    alarm.set(end);
     poll_fn(|cx| {
-        // The clock and its sleep, which is polled or dropped.
-        nothing_locked();
-        // The one reading of a poll, since this is around every read and write.
-        let now = straumr_time::now(clock.as_ref());
-        if end.passed(now) {
+        // Check expiry before starting work. A result from that poll wins,
+        // including when the task used the last of its time.
+        if end.passed(straumr_time::now(clock.as_ref())) {
             return Poll::Ready(None);
         }
         if let Poll::Ready(done) = task.as_mut().poll(cx) {
             return Poll::Ready(Some(done));
         }
-        if sleep.is_none() {
-            sleep = end
-                .wake(now)
-                .map(|at| straumr_time::sleep_until(clock.as_ref(), at));
-        }
-        if let Some(waiting) = &mut sleep
-            && waiting.as_mut().poll(cx).is_ready()
-        {
-            // The clock says whether that was the end, or a step on the way there.
-            sleep = None;
-            cx.waker().wake_by_ref();
+        if alarm.poll(cx).is_ready() {
+            return Poll::Ready(None);
         }
         Poll::Pending
     })

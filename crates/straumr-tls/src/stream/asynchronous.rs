@@ -179,12 +179,13 @@ impl<'a, 'cx, W> Polled<'a, 'cx, W> {
                     return Ok(done);
                 }
                 Poll::Ready(Err(e)) if e.kind() == ErrorKind::Interrupted => {
+                    straumr_time::discard_foreign(e);
                     let again = &mut self.writing;
                     if again.now() {
                         continue;
                     }
                     if !self.last_words {
-                        apart(|| both.unwrap_or(self.cx.waker()).wake_by_ref());
+                        straumr_time::repoll(both.unwrap_or(self.cx.waker()));
                     }
                     return Err(Stop::Later(if self.reader {
                         Halt::Nothing
@@ -200,7 +201,7 @@ impl<'a, 'cx, W> Polled<'a, 'cx, W> {
     }
 
     fn come_again(&self) -> Halt {
-        apart(|| self.cx.waker().wake_by_ref());
+        straumr_time::repoll(self.cx.waker());
         Halt::PutOff
     }
 }
@@ -213,6 +214,7 @@ impl<S, W: Wire<S>> Port<S> for Polled<'_, '_, W> {
         loop {
             match ask(self.cx, |cx| W::read(io, cx, buf)) {
                 Asked::Ready(Err(e)) if e.kind() == ErrorKind::Interrupted => {
+                    straumr_time::discard_foreign(e);
                     let again = &mut self.reading;
                     if !again.now() {
                         return Err(Stop::Later(self.come_again()));
@@ -227,7 +229,7 @@ impl<S, W: Wire<S>> Port<S> for Polled<'_, '_, W> {
     fn write(&mut self, io: &mut S, buf: &[u8]) -> Result<usize, Stop<Halt>> {
         if self.writes >= crate::tls::limits::scheduling::WRITES {
             if !self.last_words {
-                apart(|| self.both.as_ref().unwrap_or(self.cx.waker()).wake_by_ref());
+                straumr_time::repoll(self.both.as_ref().unwrap_or(self.cx.waker()));
             }
             return Err(Stop::Later(if self.reader {
                 Halt::Nothing
@@ -357,10 +359,7 @@ impl Task {
     }
     /// It keeps the waker, as whoever wakes [`Both`] may do so again.
     fn notify(&self) {
-        apart(|| {
-            nothing_locked();
-            contain(|| self.waker().wake_by_ref());
-        });
+        contain(|| straumr_time::repoll(self.waker()));
     }
 }
 impl Drop for Task {
@@ -423,7 +422,7 @@ impl Turn {
     fn step(&self, cx: &Context<'_>) -> Poll<()> {
         let taken = self.steps.load(Ordering::Relaxed);
         if taken == crate::tls::limits::scheduling::STEPS {
-            cx.waker().wake_by_ref();
+            straumr_time::repoll(cx.waker());
             return Poll::Pending;
         }
         self.steps.store(taken + 1, Ordering::Relaxed);
@@ -536,7 +535,8 @@ impl<S> TlsStream<S> {
                     storage.resize(room, 0);
                     match W::read(&mut self.io, cx, storage) {
                         Poll::Ready(Err(e)) if e.kind() == ErrorKind::Interrupted => {
-                            cx.waker().wake_by_ref();
+                            straumr_time::discard_foreign(e);
+                            straumr_time::repoll(cx.waker());
                         }
                         Poll::Ready(result) => return Poll::Ready(Some(result)),
                         Poll::Pending => {}

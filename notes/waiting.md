@@ -57,20 +57,6 @@ Have driver APIs carry a cutoff, derive new ends from a clock-bound handle, and 
 
 `Deadline` already has the right ordered representation. It loses information on returning a timeout from `left`, rounding a measured MAX down one nanosecond. `Deadline::after` interprets MAX as off, while `after_finite` accepts the entire measured range. `NonZeroDuration::MAX` excludes zero yet still admits off. Keep an explicit `Timeout::{Off,After(Duration)}` through arithmetic and share, and encode the sentinel only at requested boundaries. Use a separate positive interval where an actual recurrence is required. `tcp::Keepalive` has a third meaning for MAX, leave the OS setting alone. Express that as `Inherit | Set(...)` with the rounded and capped idle value made by the existing constructor. Keep zero's different socket and keepalive meanings.
 
-## WAIT-007 - Sleeps are checked when they are made, not when they are used, and three loops judge a ready one
-
-*Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`checked-clock` routes calls through functions checking `nothing_locked`. The public `Sleep` is a boxed foreign future. The free `sleep_until` checks construction alone and accepts arbitrary instants despite the trait's one-day precondition. `Alarm` checks through its clock read and `Armed::drop`. The WebSocket's `poll_sleep` and the server's `web/runtime.rs::within` implement their own arming, polling and cancellation. A pending future can be dropped from outside its polling closure. The server accepts work ready in a poll that crossed the end, while `Cutoff::race` rejects a late success. The WebSocket needs intermediate wakes and keeps earlier timers for both halves.
-
-Return a checked sleep wrapper that checks poll and drop, and make the bounded arm operation take a deadline and a reading. Share that operation even where race semantics differ. Make the late-result rule explicit per driver. Add checked-lock tests for cancellation, and use the existing leaping and slow clocks to test late success, late failure and intermediate wakes. Restrict raw sleep calls to the clock adapter.
-
-*Design hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`clock::Alarm::poll` treats a ready final sleep as proof, rechecks time for intermediate sleeps and checks the logical end even for Pending. Server `web/runtime.rs::within` treats any ready sleep as a request to poll again and compares the clock before the next task poll. WS `tokio.rs::Core::poll_sleep` compares time after polling, retires both due halves and rearms within a turn budget. These agree on a conforming final sleep, but handle early readiness differently. They also differ on a lagging intermediate sleep. Alarm can retain a pending intermediate arm past its target until the logical end or a wake, whereas WS retires it on observing its target. These are differences in scheduling, with no demonstrated early expiry from a conforming clock.
-
-Extract the one-arm state from Alarm with a bounded target, sleep, and a typed observation of pending, step reached or end reached. Make one owner decide what constitutes proof. Leave server work-first polling, WS sharing and turn accounting, and Cutoff's treatment of late success versus error above it. The server's post-work deadline check and the blocking Timer's use of a system timeout are legitimate separate responsibilities. `Deadline::wake` already owns the maximum horizon.
-
 ## WAIT-008 - That a Tokio runtime has no timers or is not there is found by a panic
 
 *Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
@@ -183,24 +169,6 @@ Share a prepared socket type with explicit blocking handoff and write shutdown, 
 Carry the option and stage through setup, apply the exception only at the eligible operation, and preserve a distinct already-over outcome for callers that need to know. Exercise the code table, a closed peer and injected per-stage failures. An errno alone cannot prove the connection ended. Keep that residual assumption explicit and avoid diagnostics containing addresses.
 
 # Wake-ups and foreign code
-
-## WAIT-026 - Callers' code runs with different protection by path
-
-*Hygiene hunt, `time`; paths relative to `crates/straumr-time/src/`.*
-
-`ask.rs` runs direct wakes inside `apart`, without the explicit lock check described in `docs/lints.md`. The intermediate wake in `Alarm::poll` and fallback wake in `SystemSleep::poll` call the waker directly without `apart`. A waker can run other work inline, as the timer tests demonstrate. If that work calls `put_off` or `say_loss` while a listener is active, the surrounding poll can hear it. The synchronous waker clone and replacement drop in `SystemSleep` likewise check locks but do not isolate poll state. `loss.rs::ask_past_loss` and `over.rs::poll_again` isolate discarded foreign errors with `apart` but use plain drop, so a destructor panic can replace the result.
-
-Centralize synchronous foreign callback entry with both checks, and explicitly distinguish panics that must propagate from discarded cleanup. The text rule `waker-owner` finds `.wake()` and not `wake_by_ref`. Test a reentrant wake, clone or drop that announces a loss or deferral. Include a panicking discarded payload. Preserve the existing rule that no timer lock is held during these calls.
-
-*Hygiene hunt, `tls-streams`; paths relative to `crates/straumr-tls/`.*
-
-`Turn::step` and the interrupted read in `await_signer_async` of `src/stream/asynchronous.rs` wake the running task directly, outside `apart`, the lock check and any containment. The stored wakers of the other side are isolated, so what differs is the task's own wakes. The same distinction applies to discarded transport errors: `straumr_time::poll_again` drops an interrupted error inside `apart`, while `Blocking::uninterrupted`, `Polled::read` and `Polled::output` let the payload drop in the enclosing operation. A foreign destructor can participate in a loss listener that belongs to that operation.
-
-Give discarded foreign errors a shared operation that isolates ambient state. Extend the existing `Looking` test in `tests/sides/loss.rs` to handshake self-wakes and an interrupted error's destructor. The splitter's external lock remains outside the reach of the crate's ranked locks.
-
-*Accounting of 2026-12-29, `ws-drivers`; read, not run.*
-
-The split WebSocket in `crates/straumr-ws/src/tokio/split.rs` wakes the other half with `wake_all`, which contains panics but does not run inside `straumr_time::apart`, so a waker that polls inline does so within the ambient state of the poll that wakes it.
 
 ## WAIT-027 - To wake a sleeper takes the lock that its caller may hold
 

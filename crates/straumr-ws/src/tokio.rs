@@ -137,7 +137,7 @@ use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub use straumr_time::TokioClock;
 #[cfg(unix)]
 pub use straumr_time::UnixStream;
-use straumr_time::{Asked, Clock, Deadline, Sleep, ask, ask_past_loss};
+use straumr_time::{Asked, Clock, Deadline, ask, ask_past_loss};
 use sync_wrapper::SyncWrapper;
 
 use crate::locks::{ParkedLock, SlotsLock};
@@ -267,7 +267,7 @@ struct Timer {
     /// Only reached through `&mut`: the wrapper keeps a [`WebSocket`] `Sync`
     /// without asking that of a clock's sleep, and adds nothing to its size,
     /// which every idle connection pays for.
-    sleep: SyncWrapper<Sleep>,
+    sleep: SyncWrapper<straumr_time::Arm>,
 }
 
 struct Core<S> {
@@ -349,18 +349,19 @@ impl<S> Core<S> {
             ready!(turn.active());
             if self.timer.is_none() {
                 // Can come before `first`.
-                let at = Deadline::at(first)
-                    .wake(straumr_time::now(self.clock.as_ref()))
-                    .unwrap_or(first);
+                let reading = straumr_time::now(self.clock.as_ref());
                 ready!(turn.active());
+                let sleep =
+                    straumr_time::Arm::new(self.clock.as_ref(), Deadline::at(first), reading)
+                        .expect("finite deadline");
                 self.timer = Some(Timer {
-                    at,
-                    sleep: SyncWrapper::new(straumr_time::sleep_until(self.clock.as_ref(), at)),
+                    at: sleep.target(),
+                    sleep: SyncWrapper::new(sleep),
                 });
             }
             ready!(turn.active());
             let timer = self.timer.as_mut().expect("just armed");
-            let pending = timer.sleep.get_mut().as_mut().poll(turn.cx).is_pending();
+            let pending = timer.sleep.get_mut().poll(turn.cx).is_pending();
             ready!(turn.active());
             let now = straumr_time::now(self.clock.as_ref());
             if pending && now < timer.at {
@@ -1235,7 +1236,7 @@ fn observer_can_access_the_other_half_after_a_turn() {
             inspect();
             ::tokio::time::Instant::now().into_std()
         }
-        fn sleep_until(&self, _: Instant) -> Sleep {
+        fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
             inspect();
             struct Alarm;
             impl Drop for Alarm {

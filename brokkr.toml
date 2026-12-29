@@ -1029,6 +1029,17 @@ allow_marker = "// panic:"
 allow_marker_above = 1
 message = "use contain, discard, run_both or to_each of straumr_base::panics, or say with // panic: on the line above what becomes of the panic"
 
+[[textlint]]
+name = "isolated-repoll"
+pattern = '\.\s*wake_by_ref\s*\(\s*\)'
+except = ['self\.wake_by_ref\(\)']
+require_live_paths = true
+paths = ["crates/straumr-time/src/**/*.rs", "crates/straumr-tls/src/stream/asynchronous.rs", "crates/straumr-ws/src/tokio*.rs", "crates/straumr-ws/src/tokio/**/*.rs"]
+exclude = ["crates/straumr-time/src/loss.rs"]
+region = "code"
+test_code = "skip"
+message = "use straumr_time::repoll for executor callbacks"
+
 # `Waker::wake` drops the waker while it unwinds from a panic of it, and if the drop panics as
 # well the process ends. What is excepted wakes a type of our own, or a task of our own.
 [[textlint]]

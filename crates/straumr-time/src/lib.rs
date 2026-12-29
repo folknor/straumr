@@ -30,12 +30,12 @@ pub use ask::{Asked, ask, come_again};
 #[cfg(feature = "tokio")]
 pub use clock::TokioClock;
 pub use clock::{
-    Alarm, Clock, Cutoff, CutoffSource, Sleep, WallClock, keeps_system_time, now, same_time,
-    sleep_until, unix,
+    Alarm, Arm, Clock, Cutoff, CutoffSource, Sleep, WallClock, keeps_system_time, now, same_time,
+    unix,
 };
 pub use loss::{
-    LAST_ANSWER_TIME, apart, ask_past_loss, is_news_of_loss, news_of_loss, read_past_loss,
-    read_until_loss, say_loss, waits_past_loss,
+    LAST_ANSWER_TIME, apart, ask_past_loss, discard_foreign, foreign, is_news_of_loss,
+    news_of_loss, read_past_loss, read_until_loss, repoll, say_loss, waits_past_loss,
 };
 #[doc(hidden)]
 pub use over::known;

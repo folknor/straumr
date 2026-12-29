@@ -8,7 +8,6 @@ use std::{
     task::{Context, Poll, ready},
     time::{Duration, Instant},
 };
-use straumr_base::nothing_locked;
 
 /// A timer of a [`Clock`].
 pub type Sleep = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -42,32 +41,21 @@ pub trait Clock: Send + Sync {
 #[must_use]
 #[track_caller]
 pub fn now(clock: &dyn Clock) -> Instant {
-    nothing_locked();
-    clock.now()
+    crate::foreign(|| clock.now())
 }
 
 /// Ask [`Clock::keeps_system_time`] with the same check as [`now`].
 #[must_use]
 #[track_caller]
 pub fn keeps_system_time(clock: &dyn Clock) -> bool {
-    nothing_locked();
-    clock.keeps_system_time()
-}
-
-/// Make a [`Clock::sleep_until`] with the same check as [`now`].
-/// Poll and drop the returned sleep without a lock as well.
-#[track_caller]
-pub fn sleep_until(clock: &dyn Clock, at: Instant) -> Sleep {
-    nothing_locked();
-    clock.sleep_until(at)
+    crate::foreign(|| clock.keeps_system_time())
 }
 
 /// Read [`WallClock::unix`] with the same check as [`now`].
 #[must_use]
 #[track_caller]
 pub fn unix(clock: &dyn WallClock) -> Option<Duration> {
-    nothing_locked();
-    clock.unix()
+    crate::foreign(|| clock.unix())
 }
 
 /// Whether an instant of one clock is known to be the same time on the other: they are one
@@ -275,18 +263,36 @@ impl Cutoff {
 /// [`MAX_WAIT`](crate::MAX_WAIT) ahead, so it can wake before the end.
 pub struct Alarm {
     cutoff: Cutoff,
-    armed: Option<Armed>,
+    armed: Option<Arm>,
 }
 
-/// The sleep of a clock, which is code of others also as it is dropped.
-struct Armed {
+/// One bounded clock sleep. Readiness proves the target was reached under
+/// [`Clock::sleep_until`]'s contract. A driver can also observe passage by
+/// sampling its clock, even when the sleep has yet to wake.
+pub struct Arm {
     at: Instant,
-    sleep: Sleep,
+    sleep: Option<Sleep>,
 }
-
-impl Drop for Armed {
+impl Arm {
+    /// Arm one step from a reading on this clock. An infinite deadline has no step.
+    pub fn new(clock: &dyn Clock, end: Deadline, reading: Instant) -> Option<Self> {
+        let at = end.wake(reading)?;
+        let sleep = crate::foreign(|| clock.sleep_until(at));
+        Some(Self {
+            at,
+            sleep: Some(sleep),
+        })
+    }
+    pub fn target(&self) -> Instant {
+        self.at
+    }
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        crate::foreign(|| self.sleep.as_mut().expect("armed").as_mut().poll(cx))
+    }
+}
+impl Drop for Arm {
     fn drop(&mut self) {
-        nothing_locked();
+        crate::discard_foreign(self.sleep.take());
     }
 }
 
@@ -316,27 +322,23 @@ impl Alarm {
             self.armed = None;
             return Poll::Ready(());
         }
-        let Armed { at, sleep } = match &mut self.armed {
-            Some(armed) => armed,
-            None => {
-                let Some(at) = end.wake(now) else {
-                    return Poll::Pending;
-                };
-                let sleep = sleep_until(clock.as_ref(), at);
-                self.armed.insert(Armed { at, sleep })
-            }
+        if self.armed.is_none() {
+            self.armed = Arm::new(clock.as_ref(), *end, now);
+        }
+        let Some(arm) = &mut self.armed else {
+            return Poll::Pending;
         };
         // A timer can lag the clock, and even making or polling it can
         // spend the remaining time. Never wait for a late wakeup.
-        if sleep.as_mut().poll(cx).is_ready() {
-            let last = *end == Deadline::at(*at);
+        if arm.poll(cx).is_ready() {
+            let last = *end == Deadline::at(arm.target());
             self.armed = None;
             if last {
                 return Poll::Ready(());
             }
             // One step per poll so immediately ready sleeps cannot starve work.
             if !end.passed(crate::now(clock.as_ref())) {
-                cx.waker().wake_by_ref();
+                crate::repoll(cx.waker());
             }
         }
         if end.passed(crate::now(clock.as_ref())) {

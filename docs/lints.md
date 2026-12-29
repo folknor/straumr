@@ -249,10 +249,12 @@ asks `straumr_base::nothing_locked()` first, unless one of these does so already
   cause of somebody else's.
 - `report!` and `emit` of `straumr-diagnostics` ask even if no observer is set, or the events are
   gathered to be told later. So no event is reported with a lock held.
-- The timers of `straumr-time` and its functions `now`, `unix`, `keeps_system_time` and `sleep_until`
+- The timers of `straumr-time` and its functions `now`, `unix`, `keeps_system_time` and `Arm::new`
   ask before calling an application's clock. Use those functions for direct calls. The text rule
   `checked-clock` looks for bare calls by name, except for known receivers with methods of the
-  same name and the system clock. Poll and drop a sleep with no lock held as well.
+  same name and the system clock. An arm checks polling and destruction too.
+  `isolated-repoll` routes executor wakes in these drivers through `straumr_time::repoll`,
+  which checks the lock and isolates the active poll and lost output.
 
 A lock that is held for code of others on purpose, or that nobody ever locks, stays a plain one, with a
 comment `// unranked:` above that says why. The initialiser of a `OnceLock` or `LazyLock` is not
