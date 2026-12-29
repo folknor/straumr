@@ -43,27 +43,3 @@ certificate may never be asked for), and what clones of one identity under diffe
 arithmetic are in `straumr-server/src/tls/aging.rs`.
 
 Bench: N/A
-
-## SHR-056 - A blocking call through `ProxyConnector` can wait for itself if the observer looks up a proxy
-
-*Paths relative to `crates/`. From reading, not run.*
-
-`Configured::turn` in `straumr-http/src/tls/roots.rs` publishes a load of roots before it has begun.
-`Configured::get` then waits for `self.places.take().await` with the claim in its own future. If that future is not
-polled, nobody can begin the load, and everybody who joined it waits.
-
-It takes a blocking connector with two routes. The first is past its share of the time and has not ended. `Search::run`
-in `straumr-proxy/src/connector/search.rs` has begun the second beside it, an HTTPS proxy whose policy has to load its
-roots while all places for loads are taken. The first then fails, and `ProxyMarkedDown` or `ProxyRouteFailed` is told on
-that thread. The observer does what it is permitted to do, a synchronous lookup, of a script over HTTPS under the same
-policy. That joins the load, which only the thread that sits in the observer could begin. It lasts as long as the lookup
-may, or for ever without a limit. A place for a name lookup that was handed to a waiter which is not polled has the same
-shape.
-
-That the permission to look up is no promise that every lookup ends is settled, and `docs/proxy-discovery.md` ("Events of
-a lookup") names the blocking call too.
-
-Move: decide whether to end it. A load that somebody waits for would have to go on without its first caller, or whoever
-joins could begin it.
-
-Bench: N/A

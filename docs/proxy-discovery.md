@@ -153,9 +153,9 @@ lookup can still wait for:
   one of them. A script that comes over TLS needs the roots of its policy, and a single task that cannot run
   can hold up their load. Name lookups run out of places if tasks that cannot run have been given all of them. The
   lookup can spend all its time on that, or wait for ever without a limit. Hand such an event to another thread.
-- The same goes for the thread of a blocking call of `ProxyConnector`. It can have a second route under
-  way while it tells what became of the first, and that one can be the next in turn to load the roots of a policy or
-  to look up a name. If the script of the lookup needs the same, the lookup waits for its own caller.
+- `ProxyConnector::connect_blocking` gathers diagnostics on its calling thread until the route
+  search has released its claims on root loads and name lookups. A synchronous observer there
+  can start another lookup without waiting on a competing route in the same call.
 - Code of the application that a lookup runs, such as a clock or a certificate verifier, must not wait for the logger.
 
 ## Environment variables and `NO_PROXY`

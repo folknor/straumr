@@ -530,11 +530,17 @@ impl ProxyConnector {
         &self,
         target: &Target,
     ) -> std::result::Result<BlockingTunnel, ConnectError> {
-        let tunnel = future::block_on(self.tunnel(
-            target,
-            Driver::Blocking,
-            crate::StreamKind::BlockingSocket,
-        ))?;
+        // A losing route may own the next lookup permit or root load. Let the
+        // search drop every such claim before a synchronous logger can join it.
+        let (tunnel, events) = straumr_diagnostics::gather(|| {
+            future::block_on(self.tunnel(
+                target,
+                Driver::Blocking,
+                crate::StreamKind::BlockingSocket,
+            ))
+        });
+        events.deliver();
+        let tunnel = tunnel?;
         let way = tunnel.way.clone();
         let blocking = tunnel.into_blocking();
         self.report(target, blocking.map_err(|e| way.failed(Error::Io(e))))
