@@ -1,7 +1,7 @@
 //! GHASH with one backend and one set of powers for the lifetime of a key.
-use super::aes::AesKey;
+use crate::cipher::aes::AesKey;
 #[cfg(target_arch = "x86_64")]
-use super::wide_x86::Tier;
+use crate::cipher::wide_x86::Tier;
 use crate::zeroize::Zeroize;
 #[cfg(target_arch = "x86_64")]
 use alloc::boxed::Box;

@@ -39,7 +39,7 @@ use crate::algorithm_oid;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::cipher::{AeadTag, Aes256, Cbc, Gcm, Nonce96};
+use crate::cipher::{Aead, AeadKey, AeadTag, Aes256, Cbc, Nonce96};
 use crate::der::{
     AlgorithmIdentifier, PemLabel, Reader, algorithm_identifier, algorithm_identifier_with,
     encode_integer, encode_octet_string, encode_sequence, pem_decode_secret, pem_encode,
@@ -451,11 +451,9 @@ pub fn encrypt(
     let cipher_algid = cipher.encode();
     let ciphertext = match cipher {
         CipherParams::Aes256Gcm { nonce } => {
-            let gcm = Gcm::new(Aes256::new(&key));
+            let gcm = Aead::new(&AeadKey::aes_256_gcm(key));
             let mut buf = payload(pkcs8_der, AeadTag::LEN)?;
-            let tag = gcm
-                .try_encrypt(nonce, &[], &mut buf)
-                .map_err(Error::Encryption)?;
+            let tag = gcm.seal(nonce, &[], &mut buf).map_err(Error::Encryption)?;
             buf.extend_from_slice(&tag.0);
             buf
         }
@@ -467,13 +465,13 @@ pub fn encrypt(
                 return Err(Error::BadEncoding);
             };
             buf.extend(core::iter::repeat_n(pad, pad_len));
-            Cbc::new(Aes256::new(&key), &iv)
-                .encrypt(&mut buf)
+            let mut cbc = Cbc::new(Aes256::new(&key), &iv);
+            drop(key);
+            cbc.encrypt(&mut buf)
                 .map_err(|crate::cipher::InvalidLength| Error::BadEncoding)?;
             buf
         }
     };
-    drop(key);
 
     // 4. PBES2-params SEQUENCE.
     let pbes2_params =
@@ -557,9 +555,8 @@ fn open_envelope(
             let tag = AeadTag(tag.try_into().map_err(|_| Error::Decryption)?);
             let mut key = Zeroizing::new([0u8; KEY_LEN]);
             derive_key(password, salt, &kdf, &mut key)?;
-            let gcm = Gcm::new(Aes256::new(&key));
-            drop(key);
-            gcm.try_decrypt(nonce, &[], &mut buf, &tag)
+            let gcm = Aead::new(&AeadKey::aes_256_gcm(key));
+            gcm.open(nonce, &[], &mut buf, &tag)
                 .map_err(|_| Error::Decryption)?;
             Ok((SecretBytes::new(buf), CipherChoice::Aes256Gcm))
         }

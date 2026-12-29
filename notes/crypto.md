@@ -53,14 +53,6 @@ Keep the representation conversion local to each hardware module. The x86 `HTabl
 
 Put a plan in GCM with a two-pass case that can still use hardware AES and hardware variants carrying the proof and table construction they need. Let acceleration reporting, benchmark names and key construction project from that plan. Keep the actual completion check independent. This also removes the need for plain AES schedules used by CBC to know a GCM vector width. Keep the selected plan with the key as `gcm_keeps_key_tier` requires.
 
-## ALG-010 - Authenticated modes, their rollback and their backends are spread over the primitives
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-Move `Rollback`, tag verification and the pending-open result together under `cipher/aead`. Leave CBC and raw block processing outside that contract. Group GCM orchestration with GHASH and its fused backends. Today the x86 fused implementation reaches into AES schedules, GHASH table internals and `wide_x86`, while AES itself describes the resulting mode to benches. The mode is the natural parent of those joint operations. Keep the AES primitive independently usable. PBES2 currently constructs `Gcm::new(Aes256::new(...))` directly in both directions. It can use the same typed AEAD import and expansion as TLS while retaining its own envelope formatting and CBC branch.
-
-Split the large inline ChaCha and Poly1305 architecture modules into files along their existing kernel boundaries. Put the stitched operation with the AEAD. `OneTimeKey` currently lives in the AEAD module and Poly1305 consumes it, while the AEAD imports Poly1305's backend and IFMA stitch state. Keep minting authority with the block-zero derivation. Expose only the typed operation needed to start and finish a stitched pass. Preserve the no-clone, consuming key contract.
-
 # Elliptic curves
 
 ## ALG-028 - Which curves exist, and which engine each has, is enumerated many times

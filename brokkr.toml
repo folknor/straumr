@@ -341,7 +341,7 @@ name = "crypto-token-kernels-import-no-intrinsics"
 pattern = '\b(?:core|std)\s*::\s*arch\b'
 except = ['^use core::arch::x86_64::(?:__m\w+|\{(?:__m\w+(?:, )?)+\});$']
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/cipher/aes/x86_wide.rs", "crates/straumr-crypto/src/cipher/gcm/fused_x86.rs", "crates/straumr-crypto/src/cipher/ghash/clmul_x86.rs", "crates/straumr-crypto/src/cipher/wide_x86.rs"]
+paths = ["crates/straumr-crypto/src/cipher/aes/x86_wide.rs", "crates/straumr-crypto/src/cipher/gcm/fused_x86.rs", "crates/straumr-crypto/src/cipher/gcm/ghash/clmul_x86.rs", "crates/straumr-crypto/src/cipher/wide_x86.rs"]
 region = "code"
 message = "list the intrinsic in src/cpu/ops_*.rs and call it on the token"
 
@@ -1490,6 +1490,15 @@ region = "code"
 test_code = "skip"
 message = "use straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED"
 
+[[textlint]]
+name = "proxy-login-field-names"
+pattern = '(?i)proxy-auth(?:enticate|orization)'
+require_live_paths = true
+paths = ["crates/straumr-proxy/src/handshake/connect.rs", "crates/straumr-http/src/session/http1.rs"]
+region = "string"
+test_code = "skip"
+message = "use the proxy field names in straumr_http_core::fields"
+
 # Readers that look for the blocks of a PEM text themselves come to see different ones: a
 # certificate behind a comment sign, or one key where there are two.
 [[textlint]]
@@ -1860,7 +1869,7 @@ name = "crypto-kernel-tuning-owner"
 pattern = '\bconst (?:W|WINDOW|MAX_TAIL|MIN_LEN|\w+_STRIPES_MIN|\w+_MIN_BLOCKS): usize = [0-9]|\b(?:len|quad_len|pair_len|blocks) (?:>|>=) [0-9]+'
 except = ['16 \* crate::tuning::GCTR_BLOCKS', 'if len >= 512 \{']
 require_live_paths = true
-paths = ["crates/straumr-crypto/src/cipher/cbc.rs","crates/straumr-crypto/src/cipher/gcm/mod.rs","crates/straumr-crypto/src/cipher/chacha20.rs","crates/straumr-crypto/src/cipher/poly1305.rs","crates/straumr-crypto/src/hash/sha512.rs"]
+paths = ["crates/straumr-crypto/src/cipher/cbc.rs","crates/straumr-crypto/src/cipher/gcm/mod.rs","crates/straumr-crypto/src/cipher/chacha20.rs","crates/straumr-crypto/src/cipher/chacha20/*.rs","crates/straumr-crypto/src/cipher/poly1305.rs","crates/straumr-crypto/src/cipher/poly1305/*.rs","crates/straumr-crypto/src/hash/sha512.rs"]
 region = "code"
 test_code = "skip"
 message = "declare independent dispatch thresholds and scratch windows in tuning.rs"

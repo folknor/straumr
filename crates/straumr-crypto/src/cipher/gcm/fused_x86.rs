@@ -13,7 +13,7 @@ use crate::cipher::{
         Schedule,
         x86_wide::{enc_keys, encrypt_n, round_fence},
     },
-    ghash::clmul_x86::{Acc, HTable, ghash_chunk, ghash_run, load_data, load_powers},
+    gcm::ghash::clmul_x86::{Acc, HTable, ghash_chunk, ghash_run, load_data, load_powers},
     wide_x86::*,
 };
 use crate::cpu;

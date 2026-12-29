@@ -18,10 +18,12 @@ mod fused_x86;
 use super::aead::{Direction, Open, Progress, Seal};
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use super::aes::with_schedule;
-use super::{AeadError, AeadLengthError, AeadTag, Nonce96, aes::AesKey, ghash::Ghash};
+use super::{AeadError, AeadLengthError, AeadTag, Nonce96, aes::AesKey};
+mod ghash;
 use crate::zeroize::ZeroizeOnDrop;
 #[cfg(all(straumr_probe, target_arch = "x86_64"))]
 pub use fused_x86::{GcmBlocks, gcm_at_every_level};
+use ghash::Ghash;
 
 /// A GCM counter block whose low word advances without carrying into the nonce.
 #[derive(Clone, Copy)]
@@ -391,7 +393,7 @@ mod tests {
     use super::*;
     use crate::cipher::Aes128;
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    use crate::cipher::ghash::{load_block, soft::gf_mul};
+    use crate::cipher::gcm::ghash::{load_block, soft::gf_mul};
     // Only the x86 wide-kernel tests name it unqualified.
     #[cfg(target_arch = "x86_64")]
     use crate::cipher::Aes256;
@@ -616,7 +618,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn wide_gcm_kernel_counter_wrap() {
-        use crate::cipher::ghash::clmul_x86;
+        use crate::cipher::gcm::ghash::clmul_x86;
         // `aes` is hardware-backed (for its schedule); its single-block path
         // is checked against the portable AES elsewhere.
         fn run(aes: &AesKey, t: Tier) {

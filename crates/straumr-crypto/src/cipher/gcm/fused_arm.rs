@@ -3,7 +3,7 @@
 use super::GcmCounter;
 use crate::cipher::{
     aes::{Schedule, arm::rk},
-    ghash::pmull_arm::{HTable, clmul_halves, ghash_group8, load_rev, reduce},
+    gcm::ghash::pmull_arm::{HTable, clmul_halves, ghash_group8, load_rev, reduce},
 };
 use crate::cpu;
 use core::arch::aarch64::*;
