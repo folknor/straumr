@@ -1,10 +1,10 @@
 //! Field storage and iteration over indexed HTTP heads.
 use crate::{
-    Span, UsageError,
+    UsageError,
     grammar::{ListSplit, is_upgrade_protocol, list_elements},
     parse::scanner::Field,
     redact::{Hidden, Name},
-    wire::write_field,
+    wire::{field_layout, write_field},
 };
 use std::{fmt, slice};
 
@@ -23,36 +23,35 @@ impl FieldBlock {
     }
 
     /// The caller validates the field and any message-specific rules.
-    pub(crate) fn push(
+    pub(crate) fn push(&mut self, name: &str, value: &[u8]) -> Result<(), UsageError> {
+        self.push_with_limit(name, value, usize::MAX)
+    }
+
+    fn push_with_limit(
         &mut self,
         name: &str,
         value: &[u8],
         limit: usize,
     ) -> Result<(), UsageError> {
-        let start = self.bytes.len();
-        let length = name
-            .len()
-            .checked_add(value.len())
-            .and_then(|n| n.checked_add(4))
-            .ok_or(UsageError::HeadersTooLarge)?;
-        // Outgoing messages have no parser budget but still need u32 offsets.
-        if length > limit.min(u32::MAX as usize).saturating_sub(start) {
+        let (field, _) = field_layout(self.bytes.len(), name.len(), value.len(), limit)?;
+        if self.fields.len() >= isize::MAX as usize / size_of::<Field>() {
             return Err(UsageError::HeadersTooLarge);
         }
         write_field(&mut self.bytes, name, value);
-        self.fields.push(Field {
-            name: Span::new(start, start + name.len()),
-            value: Span::new(start + name.len() + 2, self.bytes.len() - 2),
-        });
+        self.fields.push(field);
         Ok(())
     }
 
     /// Adds `connection: upgrade` and the `upgrade` that it names, or neither: one
     /// alone would say something else.
-    pub(crate) fn push_upgrade(&mut self, protocol: &str, limit: usize) -> Result<(), UsageError> {
+    pub(crate) fn push_upgrade(&mut self, protocol: &str) -> Result<(), UsageError> {
+        self.upgrade_with_limit(protocol, usize::MAX)
+    }
+
+    fn upgrade_with_limit(&mut self, protocol: &str, limit: usize) -> Result<(), UsageError> {
         let (bytes, fields) = (self.bytes.len(), self.fields.len());
-        self.push("connection", b"upgrade", limit)?;
-        self.push("upgrade", protocol.as_bytes(), limit)
+        self.push_with_limit("connection", b"upgrade", limit)?;
+        self.push_with_limit("upgrade", protocol.as_bytes(), limit)
             .inspect_err(|_| {
                 self.bytes.truncate(bytes);
                 self.fields.truncate(fields);
@@ -76,14 +75,18 @@ impl FieldBlock {
                 return false;
             }
             let start = field.name.start as usize;
-            let end = field.value.end as usize + 2;
+            let (moved, next) = field_layout(
+                dest,
+                field.name.len() as usize,
+                field.value.len() as usize,
+                self.bytes.len(),
+            )
+            .expect("compacting canonical lines only moves them earlier");
             if dest != start {
-                self.bytes.copy_within(start..end, dest);
-                let name_end = dest + field.name.len() as usize;
-                field.name = Span::new(dest, name_end);
-                field.value = Span::new(name_end + 2, name_end + 2 + field.value.len() as usize);
+                self.bytes.copy_within(start..start + (next - dest), dest);
+                *field = moved;
             }
-            dest += end - start;
+            dest = next;
             true
         });
         self.bytes.truncate(dest);
@@ -135,7 +138,7 @@ impl LowercaseFields {
     /// As [`FieldBlock::push`], with whatever case the name has.
     pub(crate) fn push(&mut self, name: &str, value: &[u8]) -> Result<(), UsageError> {
         let start = self.0.bytes.len();
-        self.0.push(name, value, usize::MAX)?;
+        self.0.push(name, value)?;
         self.0.bytes[start..start + name.len()].make_ascii_lowercase();
         Ok(())
     }
@@ -348,14 +351,14 @@ mod tests {
     fn compact_fields_in_place_without_changing_the_remaining_lines() {
         let mut block = FieldBlock::default();
         for (name, value) in [("a", "1"), ("B", ""), ("A", "2"), ("b", "a:b"), ("a", "3")] {
-            block.push(name, value.as_bytes(), usize::MAX).unwrap();
+            block.push(name, value.as_bytes()).unwrap();
         }
         let storage = (block.bytes.as_ptr(), block.fields.as_ptr());
         block.remove("A");
         assert_eq!(storage, (block.bytes.as_ptr(), block.fields.as_ptr()));
         assert_eq!(block.bytes, b"B: \r\nb: a:b\r\n");
         assert_eq!(block.all("B").collect::<Vec<_>>(), [b"".as_slice(), b"a:b"]);
-        block.push("X", b"\xff", usize::MAX).unwrap();
+        block.push("X", b"\xff").unwrap();
         assert_eq!(block.get("x"), Some(b"\xff".as_slice()));
         block.remove("absent");
         block.remove("b");
@@ -367,8 +370,11 @@ mod tests {
     #[test]
     fn field_limit_covers_the_whole_line_before_writing() {
         let mut block = FieldBlock::default();
-        block.push("x", b"1", 6).unwrap();
-        assert_eq!(block.push("y", b"", 10), Err(UsageError::HeadersTooLarge));
+        block.push_with_limit("x", b"1", 6).unwrap();
+        assert_eq!(
+            block.push_with_limit("y", b"", 10),
+            Err(UsageError::HeadersTooLarge)
+        );
         assert_eq!(block.bytes, b"x: 1\r\n");
         assert_eq!(block.iter().len(), 1);
     }
@@ -377,15 +383,15 @@ mod tests {
     fn an_upgrade_is_both_fields_or_neither() {
         const PAIR: &[u8] = b"connection: upgrade\r\nupgrade: a\r\n";
         let mut block = FieldBlock::default();
-        block.push("x", b"1", usize::MAX).unwrap();
+        block.push("x", b"1").unwrap();
         let before = block.clone();
         for limit in 0..before.bytes.len() + PAIR.len() {
-            let refused = block.push_upgrade("a", limit);
+            let refused = block.upgrade_with_limit("a", limit);
             assert_eq!(refused, Err(UsageError::HeadersTooLarge), "{limit}");
             assert!(block == before, "{limit}");
         }
         let whole = before.bytes.len() + PAIR.len();
-        block.push_upgrade("a", whole).unwrap();
+        block.upgrade_with_limit("a", whole).unwrap();
         assert_eq!(block.bytes, [&before.bytes, PAIR].concat());
         block.remove_upgrade();
         assert!(block == before);

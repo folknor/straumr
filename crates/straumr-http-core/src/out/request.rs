@@ -328,7 +328,7 @@ impl Request {
                     self.error = Some(UsageError::TraceCredential);
                 }
                 Ok(host) => {
-                    self.error = self.fields.push(name, value, usize::MAX).err();
+                    self.error = self.fields.push(name, value).err();
                     self.has_host |= host;
                     if self.expect_continue == Continue::Absent
                         && name.eq_ignore_ascii_case("expect")
@@ -483,7 +483,7 @@ impl Request {
             if let Err(e) = check_upgrade_protocol(protocol.as_bytes()) {
                 self.error = Some(e);
             } else {
-                self.error = self.fields.push_upgrade(protocol, usize::MAX).err();
+                self.error = self.fields.push_upgrade(protocol).err();
             }
         }
         self

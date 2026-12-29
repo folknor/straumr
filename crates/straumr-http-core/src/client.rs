@@ -17,7 +17,7 @@ use crate::{
         scanner::{HeadKind, HeadScanner, Scan, drop_forbidden_trailers},
     },
     wire::{
-        field_line_len, push_framing, push_last_chunk_with_trailers, request_line_len, write_field,
+        field_layout, push_framing, push_last_chunk_with_trailers, request_line_len, write_field,
         write_request_line,
     },
 };
@@ -846,10 +846,7 @@ impl ClientConn {
         let mut len = 0usize;
         for &(name, value) in std::iter::once(&host).chain(fields) {
             has_host |= check_request_field(name, value, has_host)?;
-            len = len
-                .checked_add(field_line_len(name.as_bytes(), value))
-                .filter(|&len| len <= u32::MAX as usize)
-                .ok_or(UsageError::HeadersTooLarge)?;
+            len = field_layout(len, name.len(), value.len(), usize::MAX)?.1;
             expects |= name.eq_ignore_ascii_case("expect") && list_elements(value).any(is_continue);
         }
         let admission = self.admission()?;
@@ -863,7 +860,12 @@ impl ClientConn {
                 crate::InvalidState::NotPipelinable,
             ));
         }
-        out.reserve(request_line_len(METHOD.len(), target.len()) + len + b"\r\n".len());
+        let total = request_line_len(METHOD.len(), target.len())
+            .checked_add(len)
+            .and_then(|n| n.checked_add(b"\r\n".len()))
+            .filter(|&n| n <= out.remaining_capacity())
+            .ok_or(UsageError::HeadersTooLarge)?;
+        out.reserve(total);
         write_request_line(out, METHOD, target);
         for &(name, value) in std::iter::once(&host).chain(fields) {
             write_field(out, name, value);

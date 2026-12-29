@@ -51,6 +51,11 @@ pub trait Output {
     /// Appends `bytes`.
     fn put(&mut self, bytes: &[u8]);
 
+    /// Largest representable append, independent of available memory.
+    fn remaining_capacity(&self) -> usize {
+        isize::MAX as usize
+    }
+
     /// Says that about `additional` more bytes are coming; an
     /// implementation may grow once instead of several times. Optional.
     fn reserve(&mut self, additional: usize) {
@@ -59,6 +64,10 @@ pub trait Output {
 }
 
 impl Output for Vec<u8> {
+    fn remaining_capacity(&self) -> usize {
+        isize::MAX as usize - self.len()
+    }
+
     #[inline]
     fn put(&mut self, bytes: &[u8]) {
         self.extend_from_slice(bytes);
@@ -71,6 +80,10 @@ impl Output for Vec<u8> {
 }
 
 impl<O: Output + ?Sized> Output for &mut O {
+    fn remaining_capacity(&self) -> usize {
+        (**self).remaining_capacity()
+    }
+
     #[inline]
     fn put(&mut self, bytes: &[u8]) {
         (**self).put(bytes);

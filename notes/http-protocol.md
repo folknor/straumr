@@ -236,24 +236,6 @@ Both `parse/request.rs` and `parse/response.rs` implement header_str with a firs
 
 `status.rs` separates FinalStatus (including 101), InterimStatus (102-199) and the dedicated 100 path. `Status::is_informational` correctly includes all three kinds of 1xx. `ClientConn::poll_head` checks hand-off first and then 100 inside informational handling. `straumr-ws/src/client/verify.rs::verify_http` separately excludes 101 before skipping informationals. Both agree. Give Status an exhaustive HTTP/1 disposition returning Continue, Interim(InterimStatus), Switch or ordinary final. Keep the numeric class for callers asking that different question. Use the same projection to derive the subsets.
 
-## MSG-031 - The size of a field line is computed in several places, partly without a check
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-`wire.rs::field_line_len` measures separators using byte strings. `headers.rs::FieldBlock::push` checks the sum plus four, then derives spans with two-byte adjustments. `remove` reconstructs the offsets again. `send_connect` separately checks the aggregate against the u32 ceiling. The helper performs ordinary addition before the caller's checked addition, and the final CONNECT reservation adds the request line and terminator without a checked sum. A u32 offset bound also differs from the maximum Vec byte capacity on 32-bit hosts. This is caller-supplied output sizing, separate from peer input limits.
-
-Have a checked wire layout return the total and relative spans, used for reservation, emission and compaction. Check representability for the chosen sink before mutating it. Test length arithmetic on synthetic lengths at usize, isize and u32 boundaries without allocating those buffers. Property-test measured length and spans after removals against actual emitted bytes.
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`headers.rs::FieldBlock::push/remove` knows four bytes of overhead, two bytes before the value and two after. `wire::field_line_len/write_field_parts` and `ClientConn::send_connect` rely on that exact canonical layout. They agree. Have the canonical writer return the spans it emitted and expose checked sizing from that same layout. This also removes the assumption that any FieldBlock can be compacted in canonical form.
-
-## MSG-032 - A limit is passed on every call and has one value
-
-*Hygiene hunt, `http1`; paths relative to `crates/straumr-http-core/src/`.*
-
-The `limit` parameter on FieldBlock push and push_upgrade has one production value in the tree. Request, Response and LowercaseFields pass usize::MAX, leaving only the u32 clamp. Smaller arguments exercise real failure and atomicity tests in headers.rs. Preserve that injection point. Make the ordinary ceiling a property of the block or give production one constructor and tests a bounded constructor. A signature without a per-call limit enforces this. I found no reason to delete the rollback path.
-
 ## MSG-033 - A response head can say things that do not go together
 
 *Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*

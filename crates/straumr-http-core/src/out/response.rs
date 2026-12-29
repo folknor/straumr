@@ -183,7 +183,7 @@ impl Response {
     pub fn switching_protocols(protocol: &str) -> Self {
         let mut r = Self::new(crate::FinalStatus::SWITCHING_PROTOCOLS);
         r.error = check_upgrade_protocol(protocol.as_bytes())
-            .and_then(|()| r.fields.push_upgrade(protocol, usize::MAX))
+            .and_then(|()| r.fields.push_upgrade(protocol))
             .err()
             .map(Fault::own);
         r
@@ -222,7 +222,7 @@ impl Response {
     pub fn upgrade_required(protocols: &str) -> Self {
         let mut r = Self::new(crate::FinalStatus::UPGRADE_REQUIRED);
         r.error = check_advertised_protocols(protocols.as_bytes())
-            .and_then(|()| r.fields.push_upgrade(protocols, usize::MAX))
+            .and_then(|()| r.fields.push_upgrade(protocols))
             .err()
             .map(Fault::own);
         r
@@ -253,8 +253,8 @@ impl<S: Copy> Response<S> {
     pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
         if self.error.is_none() {
             let value = value.as_ref();
-            let added = check_response_field(name, value)
-                .and_then(|_| self.fields.push(name, value, usize::MAX));
+            let added =
+                check_response_field(name, value).and_then(|_| self.fields.push(name, value));
             if let Err(error) = added {
                 let field = Some(self.fields.count());
                 self.error = Some(Box::new(Fault { error, field }));
