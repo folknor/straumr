@@ -219,12 +219,6 @@ Give each load a bounded summary with outcome, source class, usable count and sk
 
 Directory entries are now filtered during enumeration, with errors preserved. Individual files are bounded. The transaction still needs aggregate limits on entries examined, bytes, roots and retained failure details. Roll back on exhaustion. Count every refusal even when retaining bounded samples, and test with small injected limits.
 
-## CERT-080 - Selection, decoding and granting of roots are one piece
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-Split root discovery, input decoding and store grants. Put the transaction and report finalization together. Keep `roots.rs` focused on source selection and public entry points. Split the Unix private-file opener out of `tls/keylog.rs` alongside Windows. Keep record rendering, writer recovery and filesystem policy independently testable.
-
 # Verifiers of Windows and macOS
 
 ## CERT-082 - macOS does not say why a decision was left to it
