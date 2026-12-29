@@ -316,7 +316,7 @@ impl core::fmt::Debug for AcceptPolicy {
 #[derive(PartialEq, Eq)]
 pub struct Decision<'a> {
     settings: ConnectionSettings,
-    connection: u64,
+    connection: crate::conn::Id,
     accept: &'a AcceptKey,
     protocol: Option<&'a str>,
 }
@@ -912,7 +912,7 @@ impl AcceptPolicy {
         }
         Ok(Decision {
             settings: self.settings,
-            connection: handshake.connection(),
+            connection: handshake.connection,
             accept: handshake.accept_key(),
             protocol,
         })

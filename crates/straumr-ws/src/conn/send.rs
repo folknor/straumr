@@ -53,7 +53,7 @@ fn unsent(error: WsError) -> WsError {
 pub(super) struct OutputQueue {
     endpoint: Endpoint,
     /// The number of the connection.
-    connection: u64,
+    connection: super::Id,
     out: WipedVec,
     out_pos: usize,
     /// Where the last automatic Pong starts in `out`, while it is the last
@@ -176,7 +176,7 @@ impl OutputQueue {
             Endpoint::Client(m) => m
                 .next_key()
                 .inspect_err(|_| {
-                    crate::reports::Report::EntropyUnavailable.send(self.connection);
+                    crate::reports::Report::EntropyUnavailable.send(self.connection.get());
                 })
                 .map(Some)
                 .map_err(WsError::RandomUnavailable),
@@ -243,7 +243,7 @@ impl OutputQueue {
         self.out.truncate(start);
         self.pong_at = None;
         if self.deferred.is_some() {
-            crate::reports::Report::PongSuppressed.send(self.connection);
+            crate::reports::Report::PongSuppressed.send(self.connection.get());
         }
         if self.pong_fits(payload.len()) {
             self.deferred = None;
@@ -346,7 +346,7 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    pub(super) fn new(endpoint: Endpoint, connection: u64) -> Self {
+    pub(super) fn new(endpoint: Endpoint, connection: super::Id) -> Self {
         Self {
             phase: Phase::Open(InputEnd::Reading),
             sending: None,
@@ -366,7 +366,7 @@ impl Writer {
     }
 
     pub(super) fn connection(&self) -> u64 {
-        self.queue.connection
+        self.queue.connection.get()
     }
 
     pub(super) fn role(&self) -> Role {

@@ -154,12 +154,10 @@ pub(crate) enum Polled<T> {
     Closed,
 }
 
-/// The number of a connection, a new one if it has none.
-pub(crate) fn numbered(given: u64) -> u64 {
-    match given {
-        0 => straumr_diagnostics::next_connection_id(),
-        given => given,
-    }
+pub(crate) type Id = core::num::NonZeroU64;
+
+pub(crate) fn fresh_id() -> Id {
+    Id::new(straumr_diagnostics::next_connection_id()).expect("diagnostic IDs start at one")
 }
 
 enum Endpoint {
@@ -237,11 +235,10 @@ impl fmt::Debug for Connection {
 }
 
 impl Connection {
-    /// `id` is zero for a connection that has no number yet.
-    fn with_endpoint(endpoint: Endpoint, id: u64) -> Self {
+    fn with_endpoint(endpoint: Endpoint, id: Id) -> Self {
         Self {
             reader: Reader::default(),
-            writer: Writer::new(endpoint, numbered(id)),
+            writer: Writer::new(endpoint, id),
             clock: Clock::default(),
         }
     }
@@ -256,10 +253,10 @@ impl Connection {
     /// ```
     #[must_use]
     pub fn server() -> Self {
-        Self::numbered_server(0)
+        Self::numbered_server(fresh_id())
     }
 
-    pub(crate) fn numbered_server(id: u64) -> Self {
+    pub(crate) fn numbered_server(id: Id) -> Self {
         Self::with_endpoint(Endpoint::Server, id)
     }
 
@@ -270,13 +267,10 @@ impl Connection {
     ///
     /// [`WsError::RandomUnavailable`] when it cannot supply the first batch.
     pub fn try_client_with_entropy(source: Arc<dyn EntropySource>) -> Result<Self, WsError> {
-        Self::numbered_client(source, 0)
+        Self::numbered_client(source, fresh_id())
     }
 
-    pub(crate) fn numbered_client(
-        source: Arc<dyn EntropySource>,
-        id: u64,
-    ) -> Result<Self, WsError> {
+    pub(crate) fn numbered_client(source: Arc<dyn EntropySource>, id: Id) -> Result<Self, WsError> {
         let masks = MaskGen::from_source(source)?;
         Ok(Self::with_endpoint(Endpoint::Client(masks), id))
     }

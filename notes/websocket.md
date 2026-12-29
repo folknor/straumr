@@ -55,20 +55,6 @@ In `server/policy.rs`, `AcceptPolicy::judge` picks a protocol in server preferen
 
 client/verify finds a member of the offered grammar::Subprotocol list and immediately projects to &str. ClientOpening::feed copies it to String. opening::drive_client, dial::Opened and both drivers then pass Option<String> and public tuples. Carry a SelectedProtocol minted by verification and expose it on a named opening result. Give it redacted Debug. The existing internal Subprotocol derives Debug over the string. Do not expose that representation by accident.
 
-## WSK-006 - A connection number of zero means two things
-
-*Hygiene hunt, `ws-protocol`; paths relative to `crates/straumr-ws/`.*
-
-**Identifiers are allocated at several depths.** Acceptor::with_policy asks diagnostics directly, ServerHandshake::numbered and Connection::with_endpoint normalize zero through conn::numbered, and the stream drivers allocate before calling numbered constructors. The HTTP upgrade path already accepts a caller ID. Pass a nonzero connection identifier through the internal constructors and resolve an optional external number once at each public boundary. Keep the diagnostics allocator as the sole generator. Extend tests/diagnostics.rs to assert continuity through a successful opening and later failure as well as the existing policy cases.
-
-*Design hunt, `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-Replace the zero sentinel in `conn::numbered`, the numbered constructors, `Acceptor`, `ServerHandshake`, `OutputQueue` and `upgrade` with a generated or inherited connection identity. The dialing path already has a typed ID and calls `.get()` to discard it. Keep "no connection" for entropy diagnostics separate from "allocate a number".
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-Dialer::prepare unwraps ClientConnection.id with get(). Both accept adapters obtain u64 from next_connection_id. conn::numbered treats zero as allocate, while reports::deferred::Counts::deliver uses zero for lost attribution. Report::EntropyUnavailable ignores the number altogether. Use a nonzero connection identity from straumr-diagnostics, an explicit fresh-or-provided input at construction, and attributed or aggregated events at reporting. Convert to the existing event representation at the edge. This prevents passing an overflow sentinel back into a constructor as an instruction to mint a new identity.
-
 ## WSK-007 - An opening request that is too large is found late
 
 Client options still allow a configuration that is too large for any destination. Validate the fixed cost before cloning or drawing entropy, including after lowering the request budget. The raw writers now report actual and allowed bytes and the response has a bounded writer.

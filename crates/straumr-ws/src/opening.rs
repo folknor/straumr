@@ -189,7 +189,7 @@ async fn receive<T>(
 pub(crate) async fn accept(
     io: &mut impl OpeningIo,
     policy: &AcceptPolicy,
-    connection: u64,
+    connection: crate::conn::Id,
 ) -> Result<Accepted, Unopened> {
     let mut acceptor = Acceptor::numbered(policy.clone(), connection);
     let mut bytes = crate::conn::memory::WipedVec::default();
@@ -220,9 +220,9 @@ pub(crate) async fn accept(
 
 /// Whether a refusal went out. The refusal is the error that matters, so a failure to say
 /// it is only reported.
-fn told(sent: &io::Result<()>, connection: u64) -> bool {
+fn told(sent: &io::Result<()>, connection: crate::conn::Id) -> bool {
     if let Err(error) = sent {
-        crate::reports::Report::RefusalWriteFailed(error.kind()).send(connection);
+        crate::reports::Report::RefusalWriteFailed(error.kind()).send(connection.get());
     }
     sent.is_ok()
 }
@@ -231,7 +231,7 @@ fn told(sent: &io::Result<()>, connection: u64) -> bool {
 pub(crate) async fn refuse(
     io: &mut impl RefusingIo,
     response: &[u8],
-    connection: u64,
+    connection: crate::conn::Id,
     drain: straumr_http_core::RefusalDrain,
 ) {
     let end = io.cap(Duration::MAX);

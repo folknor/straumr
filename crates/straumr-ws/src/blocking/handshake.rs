@@ -266,7 +266,7 @@ fn accept_by<S: Punctual>(
     mode: Mode<S>,
 ) -> Result<(WebSocket<S>, ServerHandshake), Error> {
     let mut opening = By::new(&mut stream, end, &mode);
-    let connection = straumr_diagnostics::next_connection_id();
+    let connection = crate::conn::fresh_id();
     let accepted = match complete(opening::accept(&mut opening, policy, connection)) {
         Ok(accepted) => {
             // The time can run out behind the last write.

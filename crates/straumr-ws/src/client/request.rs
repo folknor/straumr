@@ -453,13 +453,13 @@ impl ClientHandshake {
         &self,
         source: Arc<dyn EntropySource>,
     ) -> Result<Connection, crate::WsError> {
-        self.numbered_connection(source, 0)
+        self.numbered_connection(source, crate::conn::fresh_id())
     }
 
     pub(crate) fn numbered_connection(
         &self,
         source: Arc<dyn EntropySource>,
-        id: u64,
+        id: crate::conn::Id,
     ) -> Result<Connection, crate::WsError> {
         let connection = Connection::numbered_client(source, id)?;
         Ok(self.settings.apply(connection))

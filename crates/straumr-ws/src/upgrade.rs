@@ -21,7 +21,7 @@ impl AcceptPolicy {
     ///
     /// `connection` is the number that the HTTP server has for the connection, which is
     /// `req.info.id` in straumr-server. The diagnostic events about the WebSocket then have the
-    /// same. Zero is for a server that has none, and gets a new one.
+    /// same. Pass `None` to allocate a new number.
     ///
     /// # Errors
     ///
@@ -35,7 +35,7 @@ impl AcceptPolicy {
     ///
     /// fn route(head: &RequestHead<'_>, connection: u64) -> (Response, Option<Connection>) {
     ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    ///     match policy.upgrade(head, connection) {
+    ///     match policy.upgrade(head, core::num::NonZeroU64::new(connection)) {
     ///         Ok(upgrade) => {
     ///             let (response, connection) = upgrade.into_parts();
     ///             (response, Some(connection))
@@ -47,7 +47,7 @@ impl AcceptPolicy {
     pub fn upgrade(
         &self,
         head: &RequestHead<'_>,
-        connection: u64,
+        connection: Option<core::num::NonZeroU64>,
     ) -> Result<Upgrade, RequestRefusal> {
         let request = ServerHandshake::numbered(head, connection)?;
         let decision = self.check(&request)?;

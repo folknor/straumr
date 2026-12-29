@@ -71,7 +71,9 @@ fn app() -> App {
         "/ws",
         BodyLimit(0),
         |req| async move {
-            match ws::AcceptPolicy::new().upgrade(&req.head.view(), req.info.id) {
+            match ws::AcceptPolicy::new()
+                .upgrade(&req.head.view(), core::num::NonZeroU64::new(req.info.id))
+            {
                 Ok(upgrade) => {
                     let (response, state) = upgrade.into_state();
                     Reply::upgrade(response, state)
@@ -377,7 +379,8 @@ mod asynchronous {
             let mut app = app();
             let method = straumr_http_core::Method::GET;
             app.route(method, "/echo", BodyLimit(0), |req| async move {
-                let accepted = ws::AcceptPolicy::new().upgrade(&req.head.view(), req.info.id);
+                let accepted = ws::AcceptPolicy::new()
+                    .upgrade(&req.head.view(), core::num::NonZeroU64::new(req.info.id));
                 let (response, connection) = accepted.unwrap().into_parts();
                 Reply::takeover_tokio(response, |up| async move {
                     let tls = up.info.tls.as_ref().expect("TLS upgrade metadata");
@@ -503,7 +506,7 @@ fn websocket_request_corpus_agrees_at_the_http_handoff() {
                 assert_eq!(head.view().framing(), request.framing());
                 for view in [head.view(), request] {
                     assert_eq!(
-                        AcceptPolicy::new().upgrade(&view, 0).is_ok(),
+                        AcceptPolicy::new().upgrade(&view, None).is_ok(),
                         valid_ws,
                         "{text:?}"
                     );
@@ -546,7 +549,7 @@ fn websocket_opens_behind_a_request_with_a_stray_empty_line() {
                 }
                 ServerEvent::Request(head) if head.path() == "/ws" => {
                     assert_eq!(head.raw().bytes(), opening.as_bytes());
-                    accepted = Some(ws::AcceptPolicy::new().upgrade(&head, 0).is_ok());
+                    accepted = Some(ws::AcceptPolicy::new().upgrade(&head, None).is_ok());
                 }
                 ServerEvent::RequestEnd => {
                     let answer = Response::new(FinalStatus::NO_CONTENT);

@@ -49,7 +49,7 @@ use crate::{
 #[derive(Clone)]
 pub struct ServerHandshake {
     /// Not a part of what was asked, so two requests can be equal with others.
-    connection: u64,
+    pub(super) connection: crate::conn::Id,
     accept: AcceptKey,
     buf: WipedText,
     target: Range<usize>,
@@ -182,11 +182,14 @@ impl ServerHandshake {
     ///
     /// As [`Self::from_request`]. The wire version must be exactly HTTP/1.1.
     pub fn from_http(request: &RequestHead<'_>) -> Result<Self, RequestRefusal> {
-        Self::numbered(request, 0)
+        Self::numbered(request, None)
     }
 
-    /// On the connection with this number, or a new one if it is zero.
-    pub(crate) fn numbered(request: &RequestHead<'_>, number: u64) -> Result<Self, RequestRefusal> {
+    /// Inherit the HTTP identity or allocate once after parsing a standalone head.
+    pub(crate) fn numbered(
+        request: &RequestHead<'_>,
+        number: Option<crate::conn::Id>,
+    ) -> Result<Self, RequestRefusal> {
         if !head::is_http11(&request.raw()) {
             return Err(RequestRefusal::MalformedHead);
         }
@@ -303,7 +306,7 @@ impl ServerHandshake {
         }
         let offered = start..buf.len();
         Ok(Self {
-            connection: crate::conn::numbered(number),
+            connection: number.unwrap_or_else(crate::conn::fresh_id),
             accept: accept_key(key),
             buf,
             target,
@@ -351,7 +354,7 @@ impl ServerHandshake {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn from_head(bytes: &[u8]) -> Result<Option<(Self, usize)>, RequestRefusal> {
-        HeadReader::new().read_server(bytes, 0)
+        HeadReader::new().read_server(bytes, None)
     }
 
     pub(super) fn authority(&self) -> HostPort<'_> {
@@ -363,7 +366,7 @@ impl ServerHandshake {
     /// gave to [`AcceptPolicy::upgrade`]. Clones have the same.
     #[must_use]
     pub fn connection(&self) -> u64 {
-        self.connection
+        self.connection.get()
     }
 
     /// The `Sec-WebSocket-Accept` value for this request.
@@ -523,14 +526,14 @@ impl HeadReader<RequestRefusal> {
         &mut self,
         bytes: &[u8],
     ) -> Result<Option<(ServerHandshake, usize)>, HeadReadError<RequestRefusal>> {
-        self.read(bytes.len(), |reader| reader.read_server(bytes, 0))
+        self.read(bytes.len(), |reader| reader.read_server(bytes, None))
     }
 
     // One-shot reads and driver-owned, append-only buffers need no misuse check.
     pub(crate) fn read_server(
         &mut self,
         bytes: &[u8],
-        connection: u64,
+        connection: Option<crate::conn::Id>,
     ) -> Result<Option<(ServerHandshake, usize)>, RequestRefusal> {
         let Parsed::Complete { head, len } = self
             .scan

@@ -325,7 +325,7 @@ impl Dialer {
         let context = DialContext::new(self.options.clone());
         let (host, path) = (url.authority(), url.target());
         let client =
-            ClientOpening::numbered(handshake, host, path, source, context.connection().id.get())
+            ClientOpening::numbered(handshake, host, path, source, context.connection().id)
                 .map_err(opening_error)?;
         let target = Target {
             origin,

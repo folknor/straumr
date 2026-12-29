@@ -138,7 +138,7 @@ pub fn accept(bytes: &[u8]) -> Result<Option<Accepted>, RequestRefusal> {
 #[derive(Debug)]
 pub struct Acceptor {
     /// The number of the connection.
-    connection: u64,
+    connection: crate::conn::Id,
     reader: HeadReader<RequestRefusal>,
     terminal: Option<HeadReadError<RequestRefusal>>,
     policy: AcceptPolicy,
@@ -168,10 +168,10 @@ impl Acceptor {
     /// See [`Acceptor`].
     #[must_use]
     pub fn with_policy(policy: AcceptPolicy) -> Self {
-        Self::numbered(policy, straumr_diagnostics::next_connection_id())
+        Self::numbered(policy, crate::conn::fresh_id())
     }
 
-    pub(crate) fn numbered(policy: AcceptPolicy, connection: u64) -> Self {
+    pub(crate) fn numbered(policy: AcceptPolicy, connection: crate::conn::Id) -> Self {
         let mut reader = HeadReader::new();
         reader.max_request = policy.max_request_head();
         Self {
@@ -214,7 +214,9 @@ impl Acceptor {
         let connection = self.connection;
         let result = self
             .reader
-            .read(bytes.len(), |reader| reader.read_server(bytes, connection))
+            .read(bytes.len(), |reader| {
+                reader.read_server(bytes, Some(connection))
+            })
             .and_then(|parsed| self.finish(bytes, parsed).map_err(HeadReadError::Rejected));
         self.terminal = match &result {
             Ok(None) => None,
@@ -225,7 +227,7 @@ impl Acceptor {
     }
 
     fn read_growing(&mut self, bytes: &[u8]) -> Result<Option<Accepted>, RequestRefusal> {
-        let parsed = self.reader.read_server(bytes, self.connection)?;
+        let parsed = self.reader.read_server(bytes, Some(self.connection))?;
         self.finish(bytes, parsed)
     }
 

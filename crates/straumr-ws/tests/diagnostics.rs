@@ -73,7 +73,11 @@ fn each_refusal_of_a_policy_is_told_once() {
     // The HTTP server's own.
     let connection = 77;
     let refused = tells(
-        || strict.upgrade(&head, connection).unwrap_err(),
+        || {
+            strict
+                .upgrade(&head, core::num::NonZeroU64::new(connection))
+                .unwrap_err()
+        },
         |_| vec![Event::WsRefused { connection, cause }],
     );
     assert_eq!(refused, RequestRefusal::Policy(Origin));

@@ -141,16 +141,16 @@ impl ClientOpening {
         target: &str,
         source: Arc<dyn EntropySource>,
     ) -> Result<Self, Error> {
-        Self::numbered(template, authority, target, source, 0)
+        Self::numbered(template, authority, target, source, crate::conn::fresh_id())
     }
 
-    /// For the connection with this number, or a new one if it is zero.
+    /// For the connection with this number.
     pub(crate) fn numbered(
         template: &ClientHandshake,
         authority: &str,
         target: &str,
         source: Arc<dyn EntropySource>,
-        id: u64,
+        id: crate::conn::Id,
     ) -> Result<Self, Error> {
         let handshake = template.renewed(&*source)?;
         Self::prepare(handshake, authority, target, |h| {

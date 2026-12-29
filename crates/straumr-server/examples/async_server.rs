@@ -22,7 +22,7 @@ async fn main() -> io::Result<()> {
         |req| async move {
             match ws::AcceptPolicy::new()
                 .with_endpoint(ws::Endpoint::Known(ws::Transport::Plain))
-                .upgrade(&req.head.view(), req.info.id)
+                .upgrade(&req.head.view(), core::num::NonZeroU64::new(req.info.id))
             {
                 Ok(upgrade) => {
                     let (response, connection) = upgrade.into_parts();

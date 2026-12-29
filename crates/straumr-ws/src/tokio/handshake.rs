@@ -143,7 +143,7 @@ pub async fn accept_until<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let connection = straumr_diagnostics::next_connection_id();
+    let connection = crate::conn::fresh_id();
     // Only this race decides what the caller hears. A refusal that came out of it stands,
     // whatever becomes of the time after that.
     let opened = {
