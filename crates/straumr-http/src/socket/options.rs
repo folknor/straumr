@@ -1,63 +1,9 @@
 //! What a caller has said about lookups and dials, in one piece, so that none of it is
 //! lost on the way to the socket.
 use super::{DEFAULT_ATTEMPT_DELAY, DEFAULT_TCP_KEEPALIVE, DialError, DnsPool, Driver, Socket};
-use super::{DialWait, DialWaitObserver};
+use super::{DialWaitObserver, Resolver};
 use crate::{ClientConnection, ClientPurpose, Cutoff};
-use std::{
-    fmt,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    pin::Pin,
-    sync::Arc,
-    time::Duration,
-};
-
-/// What [`Resolver::resolve`] returns.
-pub type Resolve = Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, DialError>> + Send>>;
-
-/// A name lookup in place of the system's. It is asked for the name of whatever is
-/// dialled from here: the origin of a direct connection, a proxy, and the origin behind a
-/// SOCKS proxy that takes addresses only. It is not asked about a [known host](known_host).
-///
-/// [`DialError::lookup`] makes the error of an I/O error. An empty list is a name that did
-/// not resolve. A resolver does not know the deadline of the request, so
-/// [`Expired`](DialError::Expired) can only mean a limit of its own, and is taken for
-/// [`Silent`](DialError::Silent).
-///
-/// Which error it is decides whether a proxy connector goes on to its next route, and
-/// whether a proxy whose name was asked for counts as down. [`Local`](DialError::Local) does
-/// neither. It is for a failure on this side, such as a queue that is full, and for a name
-/// that nobody may connect to. `Silent` is for a question that got no answer.
-///
-/// Both constructing and polling the returned future run on the caller's
-/// executor. Neither may block. Offload synchronous name service calls.
-pub trait Resolver: Send + Sync {
-    fn resolve(&self, host: &str, port: u16) -> Resolve;
-}
-
-/// The addresses of a host that no lookup is needed for: an address without brackets,
-/// `localhost` and every name below it.
-///
-/// Those names are loopback without asking DNS (RFC 6761 section 6.3), so a resolver or a
-/// network cannot point them elsewhere. Version 4 first: a local server bound only to
-/// 127.0.0.1 is the common case.
-pub fn known_addresses(host: &str) -> Option<Vec<IpAddr>> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Some(vec![ip]);
-    }
-    straumr_http_core::grammar::Host::Name(host)
-        .loopback()
-        .map(|_| vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()])
-}
-
-/// The [known addresses](known_addresses) with a port for dialing.
-pub fn known_host(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
-    Some(
-        known_addresses(host)?
-            .into_iter()
-            .map(|ip| SocketAddr::new(ip, port))
-            .collect(),
-    )
-}
+use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
 
 /// How names are looked up and sockets are opened. A connector is given these with its
 /// target and passes them on to whatever it dials.
@@ -128,46 +74,6 @@ impl DialContext {
 
     pub fn options(&self) -> &DialOptions {
         &self.options
-    }
-
-    /// Resolve a host within the given time. A system call already in
-    /// progress keeps its DNS permit until the worker returns.
-    pub async fn resolve_until(
-        &self,
-        host: &str,
-        port: u16,
-        cutoff: &Cutoff,
-        observer: &DialWaitObserver,
-    ) -> Result<Vec<SocketAddr>, DialError> {
-        cutoff
-            .race(self.resolve(host, port, observer), DialError::Expired)
-            .await
-    }
-
-    /// Untimed lookup for callers that manage their own cancellation.
-    /// The addresses of a host, at least one. `waits` hears nothing for a
-    /// [known host](known_host).
-    pub async fn resolve(
-        &self,
-        host: &str,
-        port: u16,
-        observer: &DialWaitObserver,
-    ) -> Result<Vec<SocketAddr>, DialError> {
-        if let Some(list) = known_host(host, port) {
-            return Ok(list);
-        }
-        let list = if let Some(resolver) = &self.options.resolver {
-            // Before the call, which can already do some of the work.
-            observer.on(DialWait::Resolver);
-            match resolver.resolve(host, port).await {
-                Err(DialError::Expired) => Err(DialError::Silent(DialError::Expired.into())),
-                result => result,
-            }
-        } else {
-            let dns = &self.options.dns;
-            dns.lookup(self.connection, host, port, observer).await
-        }?;
-        super::Addresses::try_from(list).map(super::Addresses::into_vec)
     }
 
     /// At most 256 input addresses, including duplicates. Excess is a local quota error.

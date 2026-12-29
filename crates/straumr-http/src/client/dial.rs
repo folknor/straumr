@@ -1,6 +1,6 @@
 //! A dial under way, which its caller drives as long as it is polled.
 use super::{gate::Gate, pool::DialTicket, *};
-use crate::{LocalKind, limits::HANDOVER_TIME, locks::DialLock};
+use crate::{LocalKind, client::pool::HANDOVER_TIME, locks::DialLock};
 use std::{
     any::Any,
     panic::AssertUnwindSafe,

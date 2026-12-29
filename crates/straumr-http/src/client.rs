@@ -4,10 +4,11 @@ mod dial;
 mod gate;
 mod policy;
 use straumr_http_core::{self as h1, h2};
-mod pool;
+pub(crate) mod pool;
 
 use super::*;
-use crate::limits::{BodyBudget, BodyFailure, CHUNK, DEFAULT_REPRESENTATION_LIMIT, OFFER_TIME};
+use crate::body::budget::{BodyBudget, BodyFailure};
+use crate::limits::{CHUNK, DEFAULT_REPRESENTATION_LIMIT};
 use crate::{
     body::Reader,
     session::{self, Claim, Entry, Home, Reservation, Slot, Slots, Stamp, Waiter, Waiting},
@@ -19,6 +20,7 @@ use futures_lite::future::block_on;
 use futures_lite::{AsyncRead, AsyncReadExt};
 pub use policy::{AdmissionFailure, ReservedHeader};
 use policy::{RedirectPolicy, RedirectStep, RequestPolicy, Route, repeats};
+use pool::OFFER_TIME;
 use pool::{Checkout, Pool, Recalled, RoutePartition, Way};
 use std::{
     collections::HashMap,

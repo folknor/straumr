@@ -31,9 +31,9 @@ place is said in the hygiene accounts.
 
 # Settings
 
-## CLI-025 - A refused setting is a text, and the limits of the core are lost
+## CLI-025 - Separate capacities and flow-control window units
 
-ClientSetting now identifies refused limits and InvalidSetting retains the protocol reason. Driver capacities and window sizes still share primitive integer types. OriginHost constructors still collapse URL and identity failures into None.
+The settings and origin constructors now give typed reasons. Capacity and window units are still interchangeable integers.
 
 # Pool and dials
 
@@ -53,12 +53,6 @@ I would extract a shared outbound transport crate used by HTTP, proxy and WebSoc
 
 Move the HTTP-only scheme type out of HTTP core's H2 connection fields into its existing scheme module. A connector for a plain HTTP/1 Unix socket should not need to reach through the H2 engine for a scheme. Keep the HTTP-only restriction distinct from WebScheme, which also admits WS and WSS.
 
-## CLI-072 - Limits, sockets and transports are not ordered by who owns the state
+## CLI-072 - Compile the complete setting description
 
-*Design hunt, `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-* Split `transport.rs` into endpoint and routing input, negotiation plan, connector execution and forwarding exchange. Move the rules now buried in `Transport::io` onto the stream adapter and the forwarder that depend on them. Keep the route and stream together through teardown. WebSocket `Dialer::establish` already takes care over their drop order.
-* Put `DnsPool`, system lookup, Unix errno interpretation and lookup tests together. They currently span `socket/tuning.rs`, `socket.rs` and `socket/options.rs`. Give the address race its own state and scripted tests. Keep `socket/connect.rs` focused on one address, port retry, self-connection detection and reactor registration. Move public failure and progress vocabulary out of that OS implementation. The existing shared settlement procedure for both reactors is worth retaining.
-* Keep the reactor-specific I/O behavior distinct. The Windows rearm timer in `socket/reactor.rs` and the Unix full-writer recheck in `socket/unix.rs` solve different problems. The Unix implementations already share `straumr_time::sockets::Look`. The TCP write error normalization currently belongs to the outer Socket wrapper. Preserve that when changing dispatch.
-* Keep `tls/roots.rs` separate. Its Claim drop, join of an in-progress attempt, shared failure for waiters and retained success are coherent. Put its Arc in the configured source. A process-wide cache of successful roots would change the existing per-policy reload semantics. The tests for abandoned claims, reentrant logging and independent policies belong with this state.
-* Break up `limits.rs`. Move BodyBudget, BodyFailure and the exact-range precedence test beside body consumption. Give the budget a private ceiling enum for decoded versus collecting instead of an arbitrary `LimitKind` alongside an integer. Move route memory, offer and handover constants to the pool, and pump and farewell work limits to session. Keep public setting definitions, defaults and compilation into validated core settings together. The current exhaustive discard pattern in `Config::derive` forces someone to see a new field but does not require them to assign a unit, constraint or consumer. Use a closed setting description to generate identifiers, paths and unit projections, with explicit exhaustive compilation by group. Keep the documented-default test as an independent check.
+Socket, transport, response-budget and scheduling ownership are separated. The remaining limits work is to bind identifiers, paths and units to the setting declaration and replace the exhaustive discard in Config::derive.

@@ -1,6 +1,6 @@
 //! Callers that are kept and not polled, at each point where others wait for them.
 use super::*;
-use crate::{OriginHost, limits::OFFER_TIME, testing::Bomb};
+use crate::{OriginHost, client::pool::OFFER_TIME, testing::Bomb};
 use futures_lite::future::{block_on, poll_once};
 use std::sync::atomic::AtomicUsize;
 use straumr_base::Lock;

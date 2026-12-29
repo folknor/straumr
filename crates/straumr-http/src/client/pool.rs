@@ -4,17 +4,27 @@ use super::{
     gate::{Gate, Look, Spot},
     *,
 };
-use crate::{
-    RouteId, WeakRouteId,
-    limits::{KNOWN_PATH_BYTES, KNOWN_PATHS},
-    locks::PoolLock,
-};
+use crate::{RouteId, WeakRouteId, locks::PoolLock};
 use std::sync::{
     Weak,
     atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
 };
 use straumr_base::{RankedGuard, panics::discard, wakers::wake_all};
 use straumr_diagnostics::{Event, HttpRetirement as Retirement, report};
+
+/// One scheduling turn for gate admission, dial help, waiting for room
+/// and accepting a stream offer. Keeping these equal lets each layer give
+/// a stalled caller the same chance before another caller takes over.
+/// A completed dial can wait through several such turns up to [`HANDOVER_TIME`].
+pub(crate) const OFFER_TIME: std::time::Duration = std::time::Duration::from_millis(50);
+/// How long a dial that its caller did not see to the end is there for the next one. Nobody
+/// looks after the connection meanwhile. Each caller that is not polled either costs it an
+/// [`OFFER_TIME`].
+pub(crate) const HANDOVER_TIME: std::time::Duration = std::time::Duration::from_secs(1);
+/// The paths of one origin whose route is remembered, and the longest of them. The route of any
+/// other is asked for with each request.
+pub(crate) const KNOWN_PATHS: usize = 256;
+pub(crate) const KNOWN_PATH_BYTES: usize = 1024;
 
 type Origins = HashMap<Arc<url::Origin>, Origin>;
 

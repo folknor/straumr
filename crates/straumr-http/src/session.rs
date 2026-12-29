@@ -3,7 +3,8 @@ use super::*;
 use crate::{
     body::Reader,
     client::Settings,
-    limits::{EXCESS_TIME, OFFER_TIME, OUTPUT_HIGH_WATER, READ_BLOCK, UPLOAD_BLOCK},
+    client::pool::OFFER_TIME,
+    limits::{EXCESS_TIME, OUTPUT_HIGH_WATER, READ_BLOCK, UPLOAD_BLOCK},
 };
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{

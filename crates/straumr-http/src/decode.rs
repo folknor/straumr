@@ -104,7 +104,7 @@ impl ResponsePlan {
         limit: DecodedBytes,
         wire: WireBytes,
         buffered: BufferedBytes,
-    ) -> (Reader, crate::limits::BodyBudget) {
+    ) -> (Reader, crate::body::budget::BodyBudget) {
         let exact = match self.0 {
             Representation::Exact(length) => Some(length),
             _ => None,
@@ -122,7 +122,7 @@ impl ResponsePlan {
         };
         (
             reader,
-            crate::limits::BodyBudget::new(limit, exact, buffered),
+            crate::body::budget::BodyBudget::new(limit, exact, buffered),
         )
     }
 }
@@ -420,7 +420,7 @@ impl AsyncRead for Bounded {
             return Poll::Pending;
         }
         s.turns += 1;
-        let max = crate::limits::probe_size(s.left, out.len());
+        let max = crate::body::budget::probe_size(s.left, out.len());
         let n = ready!(Pin::new(&mut s.source).poll_read(cx, &mut out[..max]))?;
         s.left = s
             .left
@@ -861,7 +861,7 @@ mod tests {
 
         #[test]
         fn expanding_codings_obey_the_decoded_budget(byte in any::<u8>(), len in 256usize..4096, cut in 0usize..4096) {
-            use crate::limits::{BodyBudget, BodyFailure};
+            use crate::body::budget::{BodyBudget, BodyFailure};
 
             let plain = vec![byte; len];
             for coding in advertised_codings() {

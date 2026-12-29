@@ -1,3 +1,4 @@
+pub(crate) mod budget;
 use super::*;
 use crate::error::Unbuilt;
 #[cfg(feature = "blocking")]
