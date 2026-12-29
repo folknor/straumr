@@ -20,6 +20,19 @@ fn connect() -> Sftp {
 }
 
 #[test]
+fn confirmed_answers_survive_an_unsuccessful_child_exit() {
+    let command = common::process(
+        "cat >/dev/null; echo final >&2; exit 7",
+        std::path::Path::new("."),
+    );
+    let session = Sftp::from_command(command, quick()).unwrap();
+    let report = session.close_with_report().unwrap().unwrap();
+    assert_eq!(report.exit_code(), Some(7));
+    assert_eq!(report.capture, straumr_sftp::Capture::Complete);
+    assert_eq!(report.message, "final");
+}
+
+#[test]
 fn the_server_offers_what_we_use() {
     let sftp = connect();
     assert!(

@@ -115,6 +115,21 @@ fn each_event_level_can_enable_diagnostics() {
                 timeout: std::time::Duration::from_secs(5),
             },
         ),
+        (
+            log::Level::Warn,
+            Event::SftpUnsuccessfulExit {
+                session: 1,
+                code: Some(7),
+                signal: None,
+            },
+        ),
+        (
+            log::Level::Warn,
+            Event::SftpWorkerLost {
+                session: 1,
+                role: straumr_diagnostics::ThreadRole::Intr,
+            },
+        ),
         (log::Level::Warn, failed(Query::GnomeSettings, 8)),
         (log::Level::Warn, failed(Query::NetworkManagerLease, 1)),
         (log::Level::Debug, failed(Query::NetworkManagerLease, 8)),

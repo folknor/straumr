@@ -87,7 +87,7 @@ pub fn inherited_stderr(
     let error = start(command, options);
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
     assert!(
-        matches!(error, straumr_sftp::Error::Connect(failure) if failure.message == "final" && failure.exit_code() == Some(7))
+        matches!(error, straumr_sftp::Error::Connect(failure) if failure.message == "final" && failure.exit_code() == Some(7) && failure.capture==straumr_sftp::Capture::Incomplete)
     );
     probe(&marker);
 }

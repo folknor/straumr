@@ -603,6 +603,17 @@ events! {
         /// The number that the system gave the process.
         pid: u32,
     },
+    /// A child exited unsuccessfully after the server answered all requests.
+    SftpUnsuccessfulExit {
+        session: u64,
+        code: Option<i32>,
+        signal: Option<i32>,
+    },
+    /// A background worker went away while it still had work.
+    SftpWorkerLost {
+        session: u64,
+        role: ThreadRole,
+    },
     SftpPipeFailed {
         session: u64,
         op: SftpPipeOp,

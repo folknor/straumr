@@ -845,7 +845,8 @@ impl<T: Transport> Client<T> {
     // Ending.
 
     /// Nobody can ask after this, so what nobody has asked about is told here.
-    pub(crate) async fn close(&mut self) -> Res<()> {
+    pub(crate) async fn close(&mut self) -> Res<Option<Failure>> {
+        let mut report = None;
         let mut result = self.settle_before(None).await;
         if self.is_usable() {
             let start = self.connection.transport.now();
@@ -857,6 +858,22 @@ impl<T: Transport> Client<T> {
             let late = matches!(closed, Ok(crate::transport::Close::Expired));
             if let Err(error) = closed {
                 result = Err(self.fail(Reason::Transport(error)).await);
+            } else {
+                // Exit and EOF are independent. A descendant can hold stderr open
+                // past both deadlines. Never extend the shutdown budget for it.
+                let words = Deadline::after(transport.now(), self.options.last_words_timeout.get())
+                    .min(until);
+                let snapshot = poll_fn(|cx| transport.poll_failure(cx, words)).await;
+                if snapshot.exit.is_some_and(|status| !status.success()) {
+                    report!(Event::SftpUnsuccessfulExit {
+                        session: session.id(),
+                        code: snapshot.exit_code(),
+                        signal: snapshot.signal()
+                    });
+                }
+                if snapshot.capture != crate::Capture::None {
+                    report = Some(snapshot);
+                }
             }
             self.die();
             self.connection.transport.abort();
@@ -872,7 +889,7 @@ impl<T: Transport> Client<T> {
         }
         let dropped = self.take_dropped_changes();
         if !dropped.matters() {
-            return result;
+            return result.map(|()| report);
         }
         Err(match result {
             Ok(()) => Error::Unsettled {

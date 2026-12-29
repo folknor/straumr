@@ -421,6 +421,15 @@ macro_rules! shared_methods {
         /// or undone, not which: ask before closing, after a call that asks the
         /// server something, such as [`Sftp::stat`].
         pub $($async)? fn close(mut self) -> Result<()> {
+            $run!(self.client, close()).map(drop)
+        }
+
+        /// Close with the same settlement rules as [`Sftp::close`], retaining
+        /// the final process observations even on success. Returns None for a
+        /// custom transport or an already ended session. An unsuccessful child
+        /// exit does not invalidate confirmed replies. Stderr collection waits
+        /// at most the last words timeout within the remaining shutdown budget.
+        pub $($async)? fn close_with_report(mut self) -> Result<Option<$crate::Failure>> {
             $run!(self.client, close())
         }
     };

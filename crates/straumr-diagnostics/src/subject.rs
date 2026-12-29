@@ -239,6 +239,9 @@ impl Event {
                 cause: ProxyPacShortage::NamePending,
                 ..
             } => parts(None, (Debug, None)),
+            Self::SftpUnsuccessfulExit { session, .. } | Self::SftpWorkerLost { session, .. } => {
+                parts(Some(Other(SftpSession(session))), (Warn, None))
+            }
             Self::SftpPipeFailed { session, op, .. } => {
                 let level = if op.is_transport() { Debug } else { Warn };
                 parts(Some(Other(SftpSession(session))), (level, None))

@@ -37,12 +37,6 @@ place is said in the hygiene accounts.
 
 # Logins and the process
 
-## SFT-064 - The end of the process and the end of its messages are different things
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**Process completion and diagnostic completion are different.** The two close paths ask only `has_ended`, which includes wait errors, then Client::close aborts collection. A nonzero exit or signal after all answers can disappear without a structured exit event. Unread final stderr and notices may be lost. `poll_failure` instead asks `is_complete` and silently discards whether time ran out. A caller cannot distinguish complete silence, an unfinished stream and a truncated long line discarded by Tail. Preserve the successful-close policy for confirmed requests, carry separate exit and collection outcomes including cutoff and truncation, and expose a bounded event for unusual exits. Test a complete final answer followed by nonzero exit, a delayed collector and an inherited stderr handle. Never wait indefinitely for descendants.
-
 ## SFT-065 - A fallback for watching the process gives no reason
 
 *Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
