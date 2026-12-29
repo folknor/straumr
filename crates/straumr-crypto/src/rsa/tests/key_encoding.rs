@@ -51,7 +51,10 @@ fn rejects_public_exponent_above_256_bits() {
     assert!(big_e.lt(&n), "e must still be below n for this test");
     assert!(matches!(
         RsaPublicKey::try_new(n.clone(), big_e.clone()),
-        Err(Error::Exponent)
+        Err(Error::ExponentBits {
+            bits: 2000,
+            max: 256
+        })
     ));
     // Through the unchecked constructor + encoder, then back through
     // the SPKI and PKCS#1 parsers.
@@ -78,7 +81,10 @@ fn rejects_public_exponent_above_256_bits() {
     };
     assert!(matches!(
         RsaPublicKey::from_pkcs1_der_with_policy(&der, &policy),
-        Err(Error::Exponent)
+        Err(Error::ExponentBits {
+            bits: 256,
+            max: 255
+        })
     ));
 }
 

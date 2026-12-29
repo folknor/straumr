@@ -215,7 +215,10 @@ fn three_prime_pkcs1_der_rejections() {
         (
             "nine primes",
             pkcs1_blob(1, &c, &c.d, &[(&c.r, &d3, &t3); 7], false),
-            Error::PrimeCount,
+            Error::PrimeCount {
+                observed: 9,
+                max: 8,
+            },
         ),
     ];
     for (why, blob, error) in cases {

@@ -109,17 +109,32 @@ fn policy_bounds_primes_and_exponent() {
         max_primes: 2,
         ..RsaPolicy::DEFAULT
     };
-    assert!(RsaPrivateKey::from_pkcs1_der_with_policy(&der, &two).is_err());
+    assert_eq!(
+        RsaPrivateKey::from_pkcs1_der_with_policy(&der, &two).err(),
+        Some(Error::PrimeCount {
+            observed: 3,
+            max: 2
+        })
+    );
     let pk = rsa_test_key_a().public_key().clone();
     let narrow = RsaPolicy {
         max_exponent_bits: 16,
         ..RsaPolicy::DEFAULT
     };
-    assert!(RsaPublicKey::from_pkcs1_der_with_policy(&pk.to_pkcs1_der(), &narrow).is_err());
-    assert!(matches!(
-        RsaPrivateKey::from_pkcs1_der_with_policy(&der, &narrow),
-        Err(Error::Exponent)
-    ));
+    let refusal = Some(Error::ExponentBits { bits: 17, max: 16 });
+    assert_eq!(
+        RsaPublicKey::from_pkcs1_der_with_policy(&pk.to_pkcs1_der(), &narrow).err(),
+        refusal
+    );
+    assert_eq!(
+        RsaPublicKey::try_new_with_policy(pk.modulus().clone(), pk.exponent().clone(), &narrow)
+            .err(),
+        refusal
+    );
+    assert_eq!(
+        RsaPrivateKey::from_pkcs1_der_with_policy(&der, &narrow).err(),
+        refusal
+    );
     RsaPublicKey::from_pkcs1_der(&pk.to_pkcs1_der()).unwrap();
 }
 

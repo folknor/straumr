@@ -142,12 +142,6 @@ Make the choice an input of private assembly, with separate modes for generated 
 
 Have one checked `PssLayout` derive the byte width, DB and digest ranges, mask and exact salt range when specified. Let fitting, encoding and verification use it. Model recovered salt versus exact salt explicitly in the verifier instead of `Option<usize>`. Preserve the check on the recovered integer before narrowing, the input high-bit check before unmasking, and the independent delimiter rules for recovered salt. Existing oversized-salt and leading-octet tests exercise important boundaries. Signing and verification can map a shared layout failure to different public errors.
 
-## ALG-045 - Refusals of a key by policy lose the bounds
-
-*Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Policy refusals lose their bounds.** `rsa/key.rs::check_public_sizes` retains actual bits and policy for modulus failures. An exponent over the policy ceiling becomes the same `Exponent` as an invalid shape. `rsa/codec.rs` reports `PrimeCount` both when policy rules out even two primes and when another factor exceeds the cap. Give size refusals typed observed and permitted bounds, reporting only the first disallowed count when parsing stops early. Keep the early borrowed checks and fail-closed empty policy intersections. Assert matching reasons across constructors and DER readers in `rsa/tests/policy.rs`.
-
 ## ALG-046 - An exhausted search is reported as a failure of the random source
 
 *Hygiene hunt, `crypto-publickey`; paths relative to `crates/straumr-crypto/src/`.*

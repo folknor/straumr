@@ -137,7 +137,10 @@ pub(super) fn check_public_sizes(
         });
     }
     if exponent_bits > policy.max_exponent_bits {
-        return Err(Error::Exponent);
+        return Err(Error::ExponentBits {
+            bits: exponent_bits,
+            max: policy.max_exponent_bits,
+        });
     }
     Ok(())
 }

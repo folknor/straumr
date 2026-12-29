@@ -117,7 +117,10 @@ impl RsaPrivateKey {
         // lengths up front keeps an oversized blob from reaching any
         // bignum arithmetic (see `validate_private_components`).
         if policy.max_primes < 2 {
-            return Err(super::Error::PrimeCount);
+            return Err(super::Error::PrimeCount {
+                observed: 2,
+                max: policy.max_primes,
+            });
         }
         let n_len = n_der.len();
         fn bounded<'a>(
@@ -145,7 +148,10 @@ impl RsaPrivateKey {
             let mut infos = seq.read_sequence()?;
             while !infos.is_empty() {
                 if other_primes.len() + 2 >= policy.max_primes {
-                    return Err(super::Error::PrimeCount);
+                    return Err(super::Error::PrimeCount {
+                        observed: other_primes.len() + 3,
+                        max: policy.max_primes,
+                    });
                 }
                 let mut info = infos.read_sequence()?;
                 let r = BoxedUint::from_be_bytes(bounded(&mut info, n_len)?);

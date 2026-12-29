@@ -67,9 +67,27 @@ fn try_new_rejects_degenerate_exponents() {
         (n.add(&BoxedUint::from_u64(1)), "e=n+1"),
     ];
     for (e, why) in cases {
-        assert!(
-            matches!(RsaPublicKey::try_new(n.clone(), e), Err(Error::Exponent)),
-            "{why} should be rejected as an invalid exponent"
+        let permissive = RsaPolicy {
+            max_exponent_bits: n.bit_len() + 1,
+            ..RsaPolicy::DEFAULT
+        };
+        let expected = if e.bit_len() > 256 {
+            Error::ExponentBits {
+                bits: e.bit_len(),
+                max: 256,
+            }
+        } else {
+            Error::Exponent
+        };
+        assert_eq!(
+            RsaPublicKey::try_new(n.clone(), e.clone()).err(),
+            Some(expected),
+            "{why}"
+        );
+        assert_eq!(
+            RsaPublicKey::try_new_with_policy(n.clone(), e, &permissive).err(),
+            Some(Error::Exponent),
+            "{why}"
         );
     }
     // Sanity: 65537 against a real 2048-bit modulus is accepted.
@@ -274,7 +292,14 @@ fn from_crt_components_rejects_inconsistent_parts() {
             with(1, BoxedUint::from_u64(3)),
             Error::InvalidKey
         ),
-        ("e ≥ n", with(1, n.add(&two)), Error::Exponent),
+        (
+            "e ≥ n",
+            with(1, n.add(&two)),
+            Error::ExponentBits {
+                bits: n.add(&two).bit_len(),
+                max: 256
+            }
+        ),
         // d
         ("d = 0", with(2, BoxedUint::zero(1)), Error::InvalidKey),
         ("d ≥ n", with(2, n.add(&one)), Error::InvalidKey),

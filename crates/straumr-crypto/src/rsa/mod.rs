@@ -108,10 +108,12 @@ pub enum Error {
     ModulusBits { bits: usize, policy: RsaPolicy },
     /// The modulus is even.
     EvenModulus,
-    /// Invalid or oversized public exponent.
+    /// Public exponent exceeds the policy bit limit.
+    ExponentBits { bits: usize, max: usize },
+    /// Invalid public exponent shape or range.
     Exponent,
     /// More factors than permitted by the private key policy.
-    PrimeCount,
+    PrimeCount { observed: usize, max: usize },
     /// The random source failed, or what it gave was no use.
     Entropy(crate::rng::RngError),
     /// The message (or encoded digest) is too long for the modulus.
@@ -149,7 +151,12 @@ impl core::fmt::Display for Error {
             }
             Error::EvenModulus => "even RSA modulus",
             Error::Exponent => "invalid RSA public exponent",
-            Error::PrimeCount => "too many RSA prime factors",
+            Error::PrimeCount { observed, max } => {
+                return write!(f, "RSA key needs at least {observed} factors, limit {max}");
+            }
+            Error::ExponentBits { bits, max } => {
+                return write!(f, "RSA exponent has {bits} bits, limit {max}");
+            }
             Error::InvalidKey => "the components of the RSA key do not fit together",
             Error::SelfCheck => "the result of the RSA private operation failed its check",
             Error::Decryption(_) => "the encrypted RSA key was not decrypted",

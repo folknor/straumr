@@ -161,7 +161,10 @@ fn two_prime_key_respects_prime_count_limit() {
     };
     assert_eq!(
         RsaPrivateKey::from_pkcs8_der_with_policy(&key.to_pkcs8_der(), &policy).err(),
-        Some(Error::PrimeCount)
+        Some(Error::PrimeCount {
+            observed: 2,
+            max: 1
+        })
     );
 }
 
@@ -502,7 +505,10 @@ fn from_pkcs1_der_rejects_oversized_exponent() {
     );
     assert!(matches!(
         RsaPublicKey::from_pkcs1_der(&pkcs1),
-        Err(Error::Exponent)
+        Err(Error::ExponentBits {
+            bits: 2000,
+            max: 256
+        })
     ));
 }
 
