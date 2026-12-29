@@ -27,12 +27,6 @@ place is said in the hygiene accounts.
 
 # Admission and shutdown
 
-## SRV-002 - A wake mechanism that cannot be opened fails differently by system
-
-*Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*
-
-**Failure to open the wake mechanism has different context by host.** `Bell::new` requires eventfd on Linux/Android, a Unix stream pair on other Unix targets and a private TCP pair on Windows. A host without that facility, permission or descriptors refuses startup in `Listen::ready`, even for an otherwise usable listener. Only Windows wraps this as `WakeError`. The first IPv4 bind error there is also discarded if IPv6 fails. Give every backend an operation and preserve the underlying errors, including which families were tried. Test injected failures through `ready` and `Stub::start_on`, extending the present kind-only stub test. The Windows connect and poll each get a fresh `SAMPLE`, a socket sampling interval standing in for a setup budget. Give setup a named budget in tuning and test both phases against a single deadline if the intent is a bound on the pair.
-
 ## SRV-003 - A handler falls back to sampling without a word
 
 *Hygiene hunt, `server-core`; paths relative to `crates/straumr-server/`.*

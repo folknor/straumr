@@ -400,21 +400,32 @@ impl Bell {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn new() -> io::Result<Self> {
         use rustix::event::{EventfdFlags, eventfd};
-        let counter = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?;
+        let counter = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
+            .map_err(|error| WakeError::wrap("open eventfd", error.into()))?;
         Ok(Self(counter, AtomicBool::new(false)))
     }
 
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     pub(crate) fn new() -> io::Result<Self> {
-        let (read, write) = UnixStream::pair()?;
-        read.set_nonblocking(true)?;
-        write.set_nonblocking(true)?;
+        let (read, write) =
+            UnixStream::pair().map_err(|e| WakeError::wrap("open Unix wake sockets", e))?;
+        read.set_nonblocking(true)
+            .map_err(|e| WakeError::wrap("configure Unix wake reader", e))?;
+        write
+            .set_nonblocking(true)
+            .map_err(|e| WakeError::wrap("configure Unix wake writer", e))?;
         Ok(Self(read, AtomicBool::new(false), write))
     }
 
     #[cfg(windows)]
     pub(crate) fn new() -> io::Result<Self> {
-        let (read, write) = wake_pair().map_err(WakeError::wrap)?;
+        let (read, write) = wake_pair().map_err(|error| {
+            if error.get_ref().is_some_and(|e| e.is::<WakeError>()) {
+                error
+            } else {
+                WakeError::wrap("create TCP wake sockets on loopback", error)
+            }
+        })?;
         Ok(Self(read, AtomicBool::new(false), write))
     }
 
@@ -538,47 +549,82 @@ fn a_bell_is_rung_until_it_is_drained() {
     waker.wake();
 }
 
-#[cfg(any(windows, test))]
-pub(crate) struct WakeError(pub(crate) io::Error);
-
-#[cfg(any(windows, test))]
+/// Failure to open the poller's wake mechanism. The final system error
+/// is the source. If both loopback families failed, the first is retained too.
+pub struct WakeError {
+    operation: &'static str,
+    pub(crate) error: io::Error,
+    ipv4: Option<io::Error>,
+}
 impl std::fmt::Debug for WakeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         crate::failure::shown(self).fmt(f)
     }
 }
-
-#[cfg(any(windows, test))]
 impl WakeError {
-    fn wrap(error: io::Error) -> io::Error {
-        io::Error::new(error.kind(), Self(error))
+    pub fn operation(&self) -> &'static str {
+        self.operation
+    }
+    pub fn ipv4_error(&self) -> Option<&io::Error> {
+        self.ipv4.as_ref()
+    }
+    pub(crate) fn wrap(operation: &'static str, error: io::Error) -> io::Error {
+        io::Error::new(
+            error.kind(),
+            Self {
+                operation,
+                error,
+                ipv4: None,
+            },
+        )
     }
 }
-
-#[cfg(any(windows, test))]
 impl std::fmt::Display for WakeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("could not create the server poller's TCP wake sockets on loopback")
+        write!(f, "could not {} for the server poller", self.operation)
+    }
+}
+impl std::error::Error for WakeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
     }
 }
 
 #[cfg(any(windows, test))]
-impl std::error::Error for WakeError
-where
-    Self: Send + Sync + 'static,
-{
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
-    }
+fn wake_listener<T>(mut bind: impl FnMut(std::net::SocketAddr) -> io::Result<T>) -> io::Result<T> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    bind((Ipv4Addr::LOCALHOST, 0).into()).or_else(|ipv4| {
+        bind((Ipv6Addr::LOCALHOST, 0).into()).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                WakeError {
+                    operation: "bind TCP wake sockets on IPv4 and IPv6 loopback",
+                    error,
+                    ipv4: Some(ipv4),
+                },
+            )
+        })
+    })
 }
 
 #[test]
 fn wake_socket_error_names_the_operation_and_keeps_the_system_error() {
-    let original = io::Error::from_raw_os_error(10049);
-    let kind = original.kind();
-    let error = WakeError::wrap(original);
-    assert_eq!(error.kind(), kind);
-    assert!(error.to_string().contains("TCP wake sockets on loopback"));
+    let error = wake_listener::<()>(|addr| {
+        Err(io::Error::from_raw_os_error(if addr.is_ipv4() {
+            10048
+        } else {
+            10049
+        }))
+    })
+    .unwrap_err();
+    let payload = error
+        .get_ref()
+        .unwrap()
+        .downcast_ref::<WakeError>()
+        .unwrap();
+    assert_eq!(payload.ipv4_error().unwrap().raw_os_error(), Some(10048));
+    assert!(error.to_string().contains("IPv4 and IPv6"));
+    assert_eq!(error.kind(), io::Error::from_raw_os_error(10049).kind());
     let source = error.get_ref().unwrap().source().unwrap();
     assert_eq!(
         source.downcast_ref::<io::Error>().unwrap().raw_os_error(),
@@ -603,10 +649,9 @@ fn wake_setup<T>(
 /// while it waits, so nothing in here takes long.
 #[cfg(windows)]
 fn wake_pair() -> io::Result<(std::net::TcpStream, std::net::TcpStream)> {
-    use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
+    use std::net::{TcpListener, TcpStream};
 
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .or_else(|_| TcpListener::bind((Ipv6Addr::LOCALHOST, 0)))?;
+    let listener = wake_listener(TcpListener::bind)?;
     listener.set_nonblocking(true)?;
     let address = listener.local_addr()?;
     let writer = wake_setup(

@@ -109,7 +109,7 @@ pub use reply::{ReplyReceiver, ReplySender, reply_channel};
 #[cfg(any(feature = "tls", feature = "web"))]
 pub(crate) mod taken;
 pub(crate) mod transport;
-pub use endpoint::Socket;
+pub use endpoint::{Socket, WakeError};
 pub use listener::{Server, ShutdownHandle};
 use std::cell::Cell;
 use std::io;

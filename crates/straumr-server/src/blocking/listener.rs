@@ -765,13 +765,16 @@ impl Listen {
     /// Everything that can fail. A server that does not come this far has nothing to report,
     /// neither what goes wrong for it nor its end.
     pub fn ready(self) -> io::Result<Ready> {
+        self.ready_with(Bell::new)
+    }
+    pub(crate) fn ready_with(self, open: impl FnOnce() -> io::Result<Bell>) -> io::Result<Ready> {
         let prepared = || {
             for (source, bound) in self.sources.iter().enumerate() {
                 bound
                     .prepare()
                     .map_err(|e| ListenerError::wrap(self.first + source, "get ready", e))?;
             }
-            Bell::new()
+            open()
         };
         match prepared() {
             Ok(wake) => Ok(Ready {

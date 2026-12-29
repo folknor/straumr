@@ -1059,9 +1059,8 @@ fn copied(error: &(dyn Error + 'static)) -> Option<Box<dyn Error + Send + Sync>>
 
 /// The errors of this crate and of those below it, for [`shown`].
 fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
-    #[cfg(any(windows, test))]
-    if let Some(crate::blocking::endpoint::WakeError(source)) = error.downcast_ref() {
-        return Some(Known::Around("WakeError", source));
+    if let Some(wake) = error.downcast_ref::<crate::blocking::WakeError>() {
+        return Some(Known::Around(wake.operation(), &wake.error));
     }
     #[cfg(feature = "web")]
     if let Some(Kept(source)) = error.downcast_ref() {

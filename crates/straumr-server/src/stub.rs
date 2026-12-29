@@ -647,9 +647,27 @@ fn loopback_addresses() -> [SocketAddr; 2] {
 #[test]
 fn listener_setup_failure_reaches_the_stub_caller() {
     let server = Server::bind(&loopback_addresses()[..], Config::default()).unwrap();
-    let fail = |_| Err(io::ErrorKind::OutOfMemory.into());
-    let result = Stub::start_on(server, Vec::new(), 0, fail);
-    assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::OutOfMemory));
+    let fail = |listener: Listen| {
+        listener.ready_with(|| {
+            Err(crate::blocking::WakeError::wrap(
+                "open test bell",
+                io::ErrorKind::OutOfMemory.into(),
+            ))
+        })
+    };
+    let error = Stub::start_on(server, Vec::new(), 0, fail).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+    let payload = error.get_ref().unwrap();
+    assert!(payload.to_string().contains("open test bell"));
+    assert_eq!(
+        payload
+            .source()
+            .unwrap()
+            .downcast_ref::<io::Error>()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::OutOfMemory
+    );
 }
 
 /// What prevented a call from reaching its reply.
