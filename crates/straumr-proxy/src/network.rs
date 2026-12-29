@@ -287,14 +287,25 @@ pub(crate) struct Report {
     turn: Arc<TermLock<()>>,
     /// Whether that lasts, and each part within the one before. They change with the turn.
     live: Vec<Arc<AtomicBool>>,
-    hear: Arc<dyn Fn(News) + Send + Sync>,
+    sink: Sink,
+}
+
+#[derive(Clone)]
+enum Sink {
+    Attempt(crate::connector::WaitSink),
+    #[cfg(test)]
+    Log(Arc<std::sync::Mutex<Vec<News>>>),
 }
 impl Report {
     fn say(&self, news: News) {
         // Held while it is heard, so that nothing is after the end of the term.
         let _turn = self.turn.lock();
         if self.live.iter().all(|live| live.load(Relaxed)) {
-            (self.hear)(news);
+            match &self.sink {
+                Sink::Attempt(wait) => wait.record(news),
+                #[cfg(test)]
+                Sink::Log(log) => log.lock().unwrap().push(news),
+            }
         }
     }
     fn pass_on(&self, wait: DialWait, end: &Cutoff) {
@@ -319,11 +330,14 @@ impl Report {
 /// How long a [`Report`] and its clones are listened to.
 pub(crate) struct Term(Report);
 impl Term {
-    pub fn new(hear: impl Fn(News) + Send + Sync + 'static) -> Self {
+    pub fn new(wait: crate::connector::WaitSink) -> Self {
+        Self::with_sink(Sink::Attempt(wait))
+    }
+    fn with_sink(sink: Sink) -> Self {
         Self(Report {
             turn: Arc::default(),
             live: vec![Arc::new(true.into())],
-            hear: Arc::new(hear),
+            sink,
         })
     }
     pub fn report(&self) -> Report {
@@ -462,7 +476,7 @@ mod tests {
     fn a_report_ends_with_its_part_of_the_work() {
         let heard = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&heard);
-        let whole = Term::new(move |news| log.lock().unwrap().push(news));
+        let whole = Term::with_sink(Sink::Log(log));
         let part = whole.report().part();
         let left_over = Duration::from_secs(1);
         let resolver = News::Resolver { left: left_over };
@@ -471,7 +485,9 @@ mod tests {
         let (left, ask) = (part.report(), whole.report());
         left.say(here);
         drop(part);
-        left.say(resolver);
+        std::thread::scope(|scope| {
+            scope.spawn(move || left.say(resolver));
+        });
         ask.say(asked);
         let later = whole.report().part().report();
         later.say(resolver);
@@ -492,11 +508,13 @@ mod tests {
                 drop(ends.lock().unwrap().take());
             });
             let end = Cutoff::after(clock.handle(), Duration::from_secs(60));
-            let term = Term::new(|news| panic!("{news:?} after the end"));
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let term = Term::with_sink(Sink::Log(Arc::clone(&heard)));
             let report = term.report();
             *ending.lock().unwrap() = Some(term);
             report.pass_on(wait, &end);
             assert!(ending.lock().unwrap().is_none());
+            assert!(heard.lock().unwrap().is_empty());
         }
     }
 
@@ -510,7 +528,8 @@ mod tests {
         }
         let clock = straumr_test_support::HandClock::new();
         let delay = Duration::from_secs(1);
-        let term = Term::new(|news| panic!("unexpected report {news:?}"));
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let term = Term::with_sink(Sink::Log(Arc::clone(&heard)));
         let ask = Lookup::new(
             DialTarget::Proxy,
             ("proxy.test", 80),
@@ -528,6 +547,7 @@ mod tests {
             futures_lite::future::block_on(lookup),
             Err(DialError::Expired)
         ));
+        assert!(heard.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -100,6 +100,21 @@ struct Waiting {
     beyond: Duration,
 }
 
+#[derive(Clone)]
+pub(crate) struct WaitSink(Arc<Attempt>);
+impl WaitSink {
+    // Called under the term lock. Only update the waiting state with the
+    // supplied sample. Even reading the clock could end this term.
+    pub(crate) fn record(&self, news: News) {
+        match news {
+            News::Here { left } => self.0.here(left),
+            News::Resolver { left } => self.0.begun(left),
+            News::Asked { left } => self.0.peer(true, left),
+            News::Peer { all_tried, left } => self.0.peer(all_tried, left),
+        }
+    }
+}
+
 impl Attempt {
     pub fn new(plan: Plan) -> Self {
         Self {
@@ -224,13 +239,7 @@ impl Attempt {
     }
     /// Has a lookup or a dial say what it waits on while it runs.
     fn term(self: &Arc<Self>) -> Term {
-        let this = Arc::clone(self);
-        Term::new(move |news| match news {
-            News::Here { left } => this.here(left),
-            News::Resolver { left } => this.begun(left),
-            News::Asked { left } => this.peer(true, left),
-            News::Peer { all_tried, left } => this.peer(all_tried, left),
-        })
+        Term::new(WaitSink(Arc::clone(self)))
     }
     /// The addresses of a host. None, unless one is needed, if the network connects by name.
     pub async fn lookup(

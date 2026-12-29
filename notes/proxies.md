@@ -293,12 +293,6 @@ In `pac/wpad.rs`, Candidate pairs a public diagnostic index with an arbitrary St
 
 `aside.rs::Underway` represents not started as Ok(None), worker loss as Gone, and pending in look as Expired even when no clock was consulted. Use Poll for observation and a typed terminal state for completion, skipped start or worker loss. Keep wait expiration separate. `pac/script/names.rs::{harvest,settle,look_up}` need that distinction to retain late work. Keep missing, temporary and local DNS failures distinct. The ordering in `answer.rs` intentionally accepts an already present answer first.
 
-## PXY-035 - The report of a wait calls any closure with its lock held
-
-*Hygiene hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
-
-**The report callback is constrained by convention.** `network.rs::Report::say` invokes a general closure under TermLock. `Term::drop` waits on that same lock. Today's production closure in `connector/attempt.rs::term` only updates the attempt's waiting state. A future closure ending its own term would re-enter the lock. The clock is already sampled outside, and moving the callback blindly would admit late updates. Replace the closure with a closed state transition sharing the liveness guard or a generation-checked update. Enforce with a concrete sink type and tests for late concurrent reports and nested term endings. Board already takes wakers out before waking them.
-
 ## PXY-036 - The modules of discovery depend on each other in circles
 
 *Design hunt, `proxy-discovery`; paths relative to `crates/straumr-proxy/src/`.*
