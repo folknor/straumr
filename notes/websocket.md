@@ -81,20 +81,6 @@ Have the reader publish one progress snapshot with separate message and frame ge
 
 # Drivers
 
-## WSK-043 - What is requested from the transport and what came of it are loose values
-
-*Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*
-
-ending::Step uses the error channel of an outer Result for a normal request. Request::Read combines max and discard, then each pump derives limited again from max.is_some() to return to Driver::read. Discard with a limit has no intended meaning. Exchange is impossible on Tokio, Wait impossible at the blocking pump boundary, and Shutdown impossible in blocking::pump. Driver::offer returns the entire Request type and blocking::both_ways treats everything except Flush as Write. ReadFeedback::Recalled reaches an unreachable arm by contract. Bytes(0) means re-enter the engine after an empty read_buf, whereas an actual zero read is Eof.
-
-Use a Step with Done and Need, an OutputOp with Write and Flush, and a ReadPlan with Frame, Search(nonzero allowance) and Discard. Carry that plan through the completion so the engine charges the right search exactly once. Separate no buffer available from a transport result. Keep recall as a return from the blocking adapter. Represent a blocking exchange and a poll registration as adapter-specific ways to wait on interests. A new kind of output must require an answer in both_ways.
-
-Attempts currently mixes three axes.
-
-* The call's purpose is expressed by finishing, flush_stream, receiving and reply. Some change as the operation proceeds. Model the original operation and the current direction separately.
-* The wait mechanism is blocking plus bounded, or implicit pollable via Default. In blocking/handshake, By::new and connect_by take adjacent alone and bounded booleans. The actual choices are an ordinary punctual opening, a deadline that overrides socket waits, and a best-effort opening over arbitrary I/O. The returned socket's with_bounded_reads is selected again by the outer wrapper. Pass a policy carrying the capability and derive the opening bound and installed probe from it. Preserve BoundedIo::bounded as a per-call question for generic streams.
-* Evidence about waits is spread across write_pending, write_timeout, stuck, cut, begun, asked and shutdown: Option<Poll<io::Result<()>>>. A previously stuck exchange and the latest write result can coexist. Model the persistent exchange token separately from the latest completion. Use straumr_time::Way instead of write: bool in Driver::limit and blocking::bound. Return a named limit with an explicit last-attempt policy instead of (Millis, bool). Keep the close-wins-ties rule and shutdown's exceptional last attempt visible.
-
 ## WSK-048 - What an error lets the caller do is not said
 
 *Design hunt, `ws-drivers`; paths relative to `crates/straumr-ws/`.*

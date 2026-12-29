@@ -161,7 +161,7 @@ use crate::{
     AcceptPolicy, ClientHandshake,
     close::CloseCode,
     conn::{Connection, Polled},
-    ending::{Attempts, Driver, ReadFeedback, Request, Step},
+    ending::{Attempts, Driver, OutputOp, ReadFeedback, ReadPlan, Request, Step, Suspension},
     error::{Error, WsError},
     keepalive::{Keepalive, Millis},
     message::{Message, Received},
@@ -354,7 +354,7 @@ impl<S: Read + Write> WebSocket<S> {
     fn pump<T>(
         &mut self,
         turn: &mut Attempts,
-        step: impl FnMut(&mut Driver, Duration, &mut Attempts) -> Step<T>,
+        step: impl FnMut(&mut Driver, Duration, &mut Attempts) -> Suspension<T>,
     ) -> Result<T, Error> {
         self.pump_to_the_end(turn, step, |_| {
             unreachable!("only `shutdown` ends the stream")
@@ -365,47 +365,43 @@ impl<S: Read + Write> WebSocket<S> {
     fn pump_to_the_end<T>(
         &mut self,
         turn: &mut Attempts,
-        mut step: impl FnMut(&mut Driver, Duration, &mut Attempts) -> Step<T>,
+        mut step: impl FnMut(&mut Driver, Duration, &mut Attempts) -> Suspension<T>,
         mut end_output: impl FnMut(&mut S) -> io::Result<()>,
     ) -> Result<T, Error> {
         let mut calls = Operations::default();
         loop {
             let now = self.elapsed();
-            turn.bounded = self.is_bounded();
-            match step(&mut self.driver, now, turn) {
-                Ok(result) => return result,
-                Err(Request::Write) => {
+            turn.set_bounded(self.is_bounded());
+            match Step::from(step(&mut self.driver, now, turn)) {
+                Step::Done(result) => return result,
+                Step::Need(Request::Output(OutputOp::Write)) => {
                     let result = self.put_out(&mut calls, turn, now, |stream, conn| {
                         stream.write(conn.output())
                     });
                     self.driver.wrote(self.elapsed(), turn, result);
                 }
-                Err(Request::Flush) => {
+                Step::Need(Request::Output(OutputOp::Flush)) => {
                     let result = self.put_out(&mut calls, turn, now, |stream, _| stream.flush());
                     self.driver.flushed(self.elapsed(), turn, result);
                 }
-                Err(Request::Exchange) => self.exchange(&mut calls, turn, now)?,
-                Err(Request::Read {
-                    max,
-                    discard: false,
-                }) => {
-                    let bound = self.bound(&mut calls, turn, now, false);
+                Step::Need(Request::Read(plan @ (ReadPlan::Frame | ReadPlan::Search(_)))) => {
+                    let bound = self.bound(&mut calls, turn, now, straumr_time::Way::Read);
                     let result = calls
                         .read
-                        .within(bound, || self.take_in(turn, max))
+                        .within(bound, || self.take_in(turn, plan.max()))
                         .unwrap_or_else(ReadFeedback::Failed);
                     let result = self.unless_due(&mut calls, result);
-                    self.heard(turn, max.is_some(), result)?;
+                    self.heard(turn, plan, result)?;
                 }
-                Err(Request::Read { discard: true, .. }) => {
-                    let bound = self.bound(&mut calls, turn, now, false);
+                Step::Need(Request::Read(ReadPlan::Discard)) => {
+                    let bound = self.bound(&mut calls, turn, now, straumr_time::Way::Read);
                     let mut chunk = [0; crate::tuning::STACK_READ];
                     let read = calls.read.within_io(bound, || self.stream.read(&mut chunk));
                     let result = self.unless_due(&mut calls, ReadFeedback::of(read));
-                    self.heard(turn, false, result)?;
+                    self.heard(turn, ReadPlan::Discard, result)?;
                 }
-                Err(Request::Shutdown) => {
-                    let bound = self.bound(&mut calls, turn, now, false);
+                Step::Need(Request::Shutdown) => {
+                    let bound = self.bound(&mut calls, turn, now, straumr_time::Way::Read);
                     let bound = bound.map(|bound| Bound {
                         write: straumr_time::WritePolicy::FinalAttempt,
                         ..bound
@@ -417,9 +413,7 @@ impl<S: Read + Write> WebSocket<S> {
                     calls.early = turn.cut && self.too_early(&calls);
                     turn.shutdown = Some(Poll::Ready(result));
                 }
-                Err(Request::Wait(at)) => {
-                    unreachable!("blocking I/O returned without a result before {at:?}")
-                }
+                Step::Need(Request::Wait(_)) => self.exchange(&mut calls, turn, now)?,
             }
         }
     }
@@ -429,13 +423,16 @@ impl<S: Read + Write> WebSocket<S> {
     fn heard(
         &mut self,
         turn: &mut Attempts,
-        limited: bool,
+        plan: ReadPlan,
         read: ReadFeedback,
     ) -> Result<(), Error> {
-        if let ReadFeedback::Recalled(error) = read {
-            return Err(error.into());
-        }
-        self.driver.read(self.elapsed(), turn, limited, read);
+        let read = match read {
+            ReadFeedback::Failed(error) if straumr_time::is_recalled(&error) => {
+                return Err(error.into());
+            }
+            other => other,
+        };
+        self.driver.read(self.elapsed(), turn, plan, read);
         Ok(())
     }
 
@@ -445,14 +442,15 @@ impl<S: Read + Write> WebSocket<S> {
         calls: &mut Operations,
         turn: &Attempts,
         now: Duration,
-        write: bool,
+        way: straumr_time::Way,
     ) -> Option<Bound> {
         let early = std::mem::take(&mut calls.early);
         calls.timer = None;
-        let (timer, close) = self.driver.limit(now, turn, write)?;
+        let limit = self.driver.limit(now, turn, way)?;
+        let timer = limit.at;
         calls.timer = Some(timer);
         let mut at = Duration::from_millis(timer.as_u64());
-        if early && close {
+        if early && limit.write == straumr_time::WritePolicy::HardStop {
             // Nothing is written past this one, so it is not put off.
             // real-time: the stream has a faster clock, and this one may stand still.
             std::thread::sleep(PACE);
@@ -464,11 +462,7 @@ impl<S: Read + Write> WebSocket<S> {
                 Arc::clone(&self.clock),
                 self.start.deadline(at),
             ),
-            write: if !close {
-                straumr_time::WritePolicy::FinalAttempt
-            } else {
-                straumr_time::WritePolicy::HardStop
-            },
+            write: limit.write,
             transport: straumr_time::TransportTimeout::Keep,
         })
     }
@@ -489,7 +483,7 @@ impl<S: Read + Write> WebSocket<S> {
         now: Duration,
         call: impl FnOnce(&mut S, &mut Connection) -> io::Result<T>,
     ) -> io::Result<T> {
-        let bound = self.bound(calls, turn, now, true);
+        let bound = self.bound(calls, turn, now, straumr_time::Way::Write);
         (turn.begun, turn.cut) = (now, false);
         let result = calls
             .write
@@ -525,7 +519,7 @@ impl<S: Read + Write> WebSocket<S> {
         let buf = self.driver.conn.read_buf();
         if buf.is_empty() {
             // Poll the engine for the pending allocation error before any I/O.
-            return ReadFeedback::Bytes(0);
+            return ReadFeedback::NoRoom;
         }
         let size = max.map_or(buf.len(), |limit| limit.min(buf.len()));
         let mut read = || self.stream.read(&mut buf[..size]);
@@ -542,13 +536,16 @@ impl<S: Read + Write> WebSocket<S> {
             // the system. To read onto the stack first, as the Tokio driver does, would save the
             // allocation alone: `Read` wants memory that is initialized, and it would have to be
             // wiped as well.
-            ReadFeedback::Timeout(_) | ReadFeedback::Recalled(_) => {
+            ReadFeedback::Failed(ref e) if straumr_time::is_recalled(e) => {
+                self.driver.conn.release_buffers()
+            }
+            ReadFeedback::Timeout(_) => {
                 self.driver.conn.release_buffers();
             }
             _ => {}
         }
         let failure = match &read {
-            ReadFeedback::Failed(e) => Some(e),
+            ReadFeedback::Failed(e) if !straumr_time::is_recalled(e) => Some(e),
             _ => None,
         };
         if let Some(loss) = straumr_time::simultaneous_loss(loss, failure) {
@@ -566,10 +563,10 @@ impl<S: Read + Write> WebSocket<S> {
         turn: &mut Attempts,
         now: Duration,
     ) -> Result<(), Error> {
-        let Some(no_room) = turn.stuck.take().or_else(|| turn.write_timeout.take()) else {
+        let Some(no_room) = turn.stuck.take().or_else(|| turn.latest.take_timeout()) else {
             unreachable!("an exchange follows a write that timed out")
         };
-        let bound = self.bound(calls, turn, now, false);
+        let bound = self.bound(calls, turn, now, straumr_time::Way::Read);
         let ended = calls
             .read
             .within(bound, || {
@@ -583,8 +580,8 @@ impl<S: Read + Write> WebSocket<S> {
             Exchanged::NotNow(silence) => self.unless_due(calls, ReadFeedback::Timeout(silence)),
             Exchanged::Failed(error) => ReadFeedback::Failed(error),
             Exchanged::Unable => {
-                turn.write_timeout = Some(no_room);
-                let bound = self.bound(calls, turn, now, false);
+                turn.latest = crate::ending::LatestWrite::Timeout(no_room);
+                let bound = self.bound(calls, turn, now, straumr_time::Way::Read);
                 let read = calls
                     .read
                     .within(bound, || self.take_in(turn, None))
@@ -592,13 +589,13 @@ impl<S: Read + Write> WebSocket<S> {
                 let read = self.unless_due(calls, read);
                 if matches!(read, ReadFeedback::Due(_)) {
                     // The output has its next turn, whose time may be what is over.
-                    turn.write_timeout = None;
+                    turn.latest = crate::ending::LatestWrite::Ready;
                 }
-                return self.heard(turn, false, read);
+                return self.heard(turn, ReadPlan::Frame, read);
             }
         };
         turn.stuck = Some(no_room);
-        self.heard(turn, false, read)
+        self.heard(turn, ReadPlan::Frame, read)
     }
 
     /// One operation in each direction. The output comes first, so that a peer that
@@ -612,7 +609,10 @@ impl<S: Read + Write> WebSocket<S> {
         let mut moved = false;
         if !last {
             turn.begun = now;
-            let flush = matches!(offer, Request::Flush);
+            let flush = match offer {
+                OutputOp::Write => false,
+                OutputOp::Flush => true,
+            };
             let result = if flush {
                 self.stream.flush().map(|()| 0)
             } else {
@@ -651,7 +651,8 @@ impl<S: Read + Write> WebSocket<S> {
             ReadFeedback::Timeout(_) => Next::Blocked,
             ReadFeedback::Failed(e) if e.kind() == io::ErrorKind::Interrupted => {
                 let now = self.elapsed();
-                self.driver.read(now, turn, false, ReadFeedback::Failed(e));
+                self.driver
+                    .read(now, turn, ReadPlan::Frame, ReadFeedback::Failed(e));
                 // That can have ended the connection.
                 match self.driver.offer(now) {
                     Some(_) => Next::Interrupted,

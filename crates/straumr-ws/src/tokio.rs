@@ -146,7 +146,7 @@ use crate::{
     AcceptPolicy, ClientHandshake, Limits, Role, State, Stats,
     close::CloseCode,
     conn::{Connection, Polled},
-    ending::{Attempts, Driver, ReadFeedback, Request, Step},
+    ending::{Attempts, Driver, OutputOp, ReadFeedback, ReadPlan, Request, Step, Suspension},
     error::{Error, WsError},
     keepalive::{Keepalive, Millis},
     message::{Message, Received},
@@ -397,15 +397,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     fn pump<T>(
         &mut self,
         turn: &mut Turn<'_, '_>,
-        mut step: impl FnMut(&mut Driver, Duration, &mut Attempts) -> Step<T>,
+        mut step: impl FnMut(&mut Driver, Duration, &mut Attempts) -> Suspension<T>,
     ) -> Poll<Result<T, Error>> {
         let mut attempts = Attempts::default();
         loop {
             let now = self.observe(turn);
             ready!(turn.active());
-            match step(&mut self.driver, now, &mut attempts) {
-                Ok(result) => return Poll::Ready(result),
-                Err(Request::Write) => {
+            match Step::from(step(&mut self.driver, now, &mut attempts)) {
+                Step::Done(result) => return Poll::Ready(result),
+                Step::Need(Request::Output(OutputOp::Write)) => {
                     ready!(turn.spend());
                     attempts.begun = now;
                     let bytes = self.driver.conn.output();
@@ -418,7 +418,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                         }
                     }
                 }
-                Err(Request::Flush) => {
+                Step::Need(Request::Output(OutputOp::Flush)) => {
                     ready!(turn.spend());
                     attempts.begun = now;
                     match Pin::new(&mut self.stream).poll_flush(turn.cx) {
@@ -430,16 +430,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                         }
                     }
                 }
-                Err(Request::Read { max, discard }) => {
-                    let result =
-                        self.poll_fill(turn, &mut attempts, max.unwrap_or(usize::MAX), discard);
+                Step::Need(Request::Read(plan)) => {
+                    let result = self.poll_fill(turn, &mut attempts, plan);
                     let now = self.observe(turn);
-                    self.driver.read(now, &mut attempts, max.is_some(), result);
+                    self.driver.read(now, &mut attempts, plan, result);
                 }
-                Err(Request::Exchange) => {
-                    unreachable!("a write that is polled has no timeout")
-                }
-                Err(Request::Shutdown) => {
+                Step::Need(Request::Shutdown) => {
                     let mut stream = Pin::new(&mut self.stream);
                     let mut result = None;
                     if !self.shut_already {
@@ -464,7 +460,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                     });
                     attempts.shutdown = Some(result);
                 }
-                Err(Request::Wait(at)) => {
+                Step::Need(Request::Wait(at)) => {
                     ready!(self.poll_sleep(at, turn));
                     attempts = Attempts::default();
                 }
@@ -477,7 +473,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
             self.apply_change(turn.wakers);
         }
         if !self.driver.no_room(now, attempts) {
-            attempts.write_pending = true;
+            attempts.latest = crate::ending::LatestWrite::Pending;
         }
     }
 
@@ -486,9 +482,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
         &mut self,
         turn: &mut Turn<'_, '_>,
         attempts: &mut Attempts,
-        read_limit: usize,
-        discard: bool,
+        plan: ReadPlan,
     ) -> ReadFeedback {
+        let discard = matches!(plan, ReadPlan::Discard);
+        let read_limit = plan.max().unwrap_or(usize::MAX);
         if turn.spend().is_pending() {
             return ReadFeedback::Skipped;
         }
@@ -498,7 +495,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
             let bytes = conn.read_buf();
             if bytes.is_empty() {
                 // Poll the engine for the pending allocation error before any I/O.
-                return ReadFeedback::Bytes(0);
+                return ReadFeedback::NoRoom;
             }
             let size = read_limit.min(bytes.len());
             let mut buf = ReadBuf::new(&mut bytes[..size]);

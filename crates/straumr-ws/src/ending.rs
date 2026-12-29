@@ -92,22 +92,55 @@ impl Ending {
 }
 
 /// A request suspends the operation. A completed error belongs to its caller.
-pub(crate) type Step<T> = Result<Result<T, Error>, Request>;
+pub(crate) type Suspension<T> = Result<Result<T, Error>, Request>;
 
-#[derive(Debug)]
-pub(crate) enum Request {
+/// A pump sees an explicit request or completion. Inside the engine
+/// Suspension propagates nested requests with the question mark operator.
+pub(crate) enum Step<T> {
+    Done(Result<T, Error>),
+    Need(Request),
+}
+impl<T> From<Suspension<T>> for Step<T> {
+    fn from(value: Suspension<T>) -> Self {
+        match value {
+            Ok(r) => Self::Done(r),
+            Err(r) => Self::Need(r),
+        }
+    }
+}
+use std::num::NonZeroUsize;
+use straumr_time::{Way, WritePolicy};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Limit {
+    pub at: Millis,
+    pub write: WritePolicy,
+}
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum OutputOp {
     Write,
     Flush,
-    /// A limit is present only during a late search. Discard reads drain
-    /// the stream after protocol delivery and never enter the parser.
-    Read {
-        max: Option<usize>,
-        discard: bool,
-    },
-    /// The output is stuck. Goes on with it and reads, whichever is possible
-    /// first. Only a blocking driver is asked for it.
-    Exchange,
+}
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ReadPlan {
+    Frame,
+    Search(NonZeroUsize),
+    Discard,
+}
+impl ReadPlan {
+    pub(crate) fn max(self) -> Option<usize> {
+        match self {
+            Self::Search(n) => Some(n.get()),
+            Self::Frame | Self::Discard => None,
+        }
+    }
+}
+#[derive(Debug)]
+pub(crate) enum Request {
+    Output(OutputOp),
+    Read(ReadPlan),
     Shutdown,
+    /// Wait for progress. A blocking driver exchanges stalled output
+    /// against an input opportunity. A pollable one registers the wake.
     Wait(Option<Millis>),
 }
 
@@ -119,9 +152,7 @@ pub(crate) enum ReadFeedback {
     Eof,
     Failed(io::Error),
     Timeout(io::Error),
-    /// The stream has ended the read for its caller to look up, and nothing is known of the
-    /// peer. A pump returns it, and the driver never sees it.
-    Recalled(io::Error),
+    NoRoom,
     /// A blocking read was given up to tell of a [loss](Driver::lost), and is made again. A pump
     /// sees to what is left of the stream's timeout.
     News(io::Error),
@@ -142,7 +173,7 @@ impl ReadFeedback {
         match read {
             Ok(0) => Self::Eof,
             Ok(n) => Self::Bytes(n),
-            Err(e) if straumr_time::is_recalled(&e) => Self::Recalled(e),
+            Err(e) if straumr_time::is_recalled(&e) => Self::Failed(e),
             Err(e) if is_news_of_loss(&e) => Self::News(e),
             Err(e) if is_timeout(&e) => Self::Timeout(e),
             Err(e) => Self::Failed(e),
@@ -150,18 +181,46 @@ impl ReadFeedback {
     }
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Call {
+    #[default]
+    Ordinary,
+    ExplicitFlush,
+    Reply,
+    Finish,
+}
+#[derive(Default, Clone, Copy)]
+enum Wait {
+    #[default]
+    Poll,
+    Blocking {
+        bounded: bool,
+    },
+}
+#[derive(Default)]
+pub(crate) enum LatestWrite {
+    #[default]
+    Ready,
+    Pending,
+    Timeout(io::Error),
+}
+impl LatestWrite {
+    pub(crate) fn take_timeout(&mut self) -> Option<io::Error> {
+        if matches!(self, Self::Timeout(_))
+            && let Self::Timeout(e) = std::mem::take(self)
+        {
+            Some(e)
+        } else {
+            None
+        }
+    }
+}
 #[derive(Default)]
 pub(crate) struct Attempts {
-    blocking: bool,
-    /// A blocking read ends by the time of a timer.
-    pub(crate) bounded: bool,
-    /// The call only ends the connection, and nobody gets what is read.
-    finishing: bool,
-    /// An explicit blocking flush also flushes a clean stream.
-    flush_stream: bool,
-    pub(crate) write_pending: bool,
+    wait: Wait,
+    call: Call,
+    pub(crate) latest: LatestWrite,
     pub(crate) shutdown: Option<Poll<io::Result<()>>>,
-    pub(crate) write_timeout: Option<io::Error>,
     /// The timeout of a write to a transport that can wait in both directions at
     /// once. For the rest of the call no input is given up for a write.
     pub(crate) stuck: Option<io::Error>,
@@ -174,30 +233,37 @@ pub(crate) struct Attempts {
     /// A timer ended the wait of the last write or flush, and not the stream.
     pub(crate) cut: bool,
     /// The write is one of a call that reads, whose timers all go on meanwhile.
-    pub(crate) receiving: bool,
+    receiving: bool,
     /// It only sends what it can of a reply, behind a message that is about to be
     /// returned.
-    reply: bool,
+    flushed: bool,
 }
 
 impl Attempts {
+    pub(crate) fn set_bounded(&mut self, bounded: bool) {
+        self.wait = Wait::Blocking { bounded };
+    }
+    fn is_blocking(&self) -> bool {
+        matches!(self.wait, Wait::Blocking { .. })
+    }
+
     pub(crate) fn blocking() -> Self {
         Self {
-            blocking: true,
+            wait: Wait::Blocking { bounded: false },
             ..Self::default()
         }
     }
 
     pub(crate) fn explicit_flush() -> Self {
         Self {
-            flush_stream: true,
+            call: Call::ExplicitFlush,
             ..Self::blocking()
         }
     }
 
     pub(crate) fn reply() -> Self {
         Self {
-            reply: true,
+            call: Call::Reply,
             ..Self::blocking()
         }
     }
@@ -362,7 +428,7 @@ impl Driver {
         self.dirty || self.conn.buffered_output() != 0
     }
 
-    /// Also observes a Close queued via blocking's connection_mut.
+    /// Also observes a Close queued before adoption.
     fn watch(&mut self, now: Duration) -> bool {
         if !self.conn.is_open() {
             self.conn.start_ending(now);
@@ -411,7 +477,7 @@ impl Driver {
         if self.write_failure().is_none() {
             return false;
         }
-        if turn.finishing || turn.blocking && !turn.bounded {
+        if turn.call == Call::Finish || matches!(turn.wait, Wait::Blocking { bounded: false }) {
             return true;
         }
         self.answer_end.get_or_insert_with(|| {
@@ -495,14 +561,14 @@ impl Driver {
             Ok(()) => {
                 self.dirty = false;
                 self.conn.output_flushed();
-                turn.flush_stream = false;
+                turn.flushed = true;
                 // A flush is asked for only once the queue is empty.
                 self.close_out |= self.conn.state() == State::Closing;
             }
             Err(e) => {
                 // Even an explicit flush of a clean queue can find transport
                 // output waiting. Keep the work alongside its write timer.
-                if turn.blocking && e.kind() == io::ErrorKind::WouldBlock {
+                if turn.is_blocking() && e.kind() == io::ErrorKind::WouldBlock {
                     self.dirty = true;
                 }
                 self.write_error(now, turn, e);
@@ -520,15 +586,15 @@ impl Driver {
         // Only this says that the call can be made again. A write that timed
         // out has ended the stream, as on Windows, and a pollable one has no
         // business blocking.
-        if turn.blocking && e.kind() == io::ErrorKind::WouldBlock {
+        if turn.is_blocking() && e.kind() == io::ErrorKind::WouldBlock {
             if self.no_room(now, turn) {
                 return;
             }
-            if turn.cut && !turn.reply {
+            if turn.cut && turn.call != Call::Reply {
                 // A call that reads looks for input before it takes this for silence.
                 turn.stuck = Some(e);
             } else {
-                turn.write_timeout = Some(e);
+                turn.latest = LatestWrite::Timeout(e);
             }
             return;
         }
@@ -550,7 +616,7 @@ impl Driver {
         self.conn.start_ending(now);
         self.abandoned = Some(why);
         // A quiet read before the write cannot settle what came with its failure.
-        if !turn.blocking && turn.quiet() {
+        if !turn.is_blocking() && turn.quiet() {
             turn.read = None;
         }
         if self.conn.state() == State::Closed {
@@ -560,7 +626,7 @@ impl Driver {
 
     /// What there is to send, if anything still may be sent and the driver still
     /// reads for a message.
-    pub(crate) fn offer(&mut self, now: Duration) -> Option<Request> {
+    pub(crate) fn offer(&mut self, now: Duration) -> Option<OutputOp> {
         let offers = !self.watch(now)
             && self.abandoned.is_none()
             && self.pending()
@@ -568,42 +634,38 @@ impl Driver {
         offers.then(|| self.output_request())
     }
 
-    fn output_request(&self) -> Request {
+    fn output_request(&self) -> OutputOp {
         if self.conn.buffered_output() > 0 {
-            Request::Write
+            OutputOp::Write
         } else {
-            Request::Flush
+            OutputOp::Flush
         }
     }
 
     /// Sender entry. Never consumes an outcome belonging to receive.
-    pub(crate) fn drain(&mut self, now: Duration, turn: &mut Attempts) -> Step<()> {
+    pub(crate) fn drain(&mut self, now: Duration, turn: &mut Attempts) -> Suspension<()> {
         let late = self.watch(now);
         if let Some(why) = &self.abandoned {
             return Ok(Err(why.error()));
         }
-        if let Some(e) = turn.write_timeout.take() {
+        if let Some(e) = turn.latest.take_timeout() {
             return Ok(Err(e.into()));
         }
-        if late || !(self.pending() || turn.flush_stream) {
+        if late || !(self.pending() || turn.call == Call::ExplicitFlush && !turn.flushed) {
             return Ok(Ok(()));
         }
         #[cfg(any(feature = "tokio", test))]
-        if turn.write_pending {
+        if matches!(turn.latest, LatestWrite::Pending) {
             return Err(Request::Wait(self.conn.output_deadline()));
         }
-        turn.receiving = turn.reply;
-        Err(self.output_request())
+        turn.receiving = turn.call == Call::Reply;
+        Err(Request::Output(self.output_request()))
     }
 
     /// Until when a blocking call may wait on the stream, and whether past that nothing
     /// more is to be written. `write` is for a write or a flush.
-    pub(crate) fn limit(
-        &self,
-        now: Duration,
-        turn: &Attempts,
-        write: bool,
-    ) -> Option<(Millis, bool)> {
+    pub(crate) fn limit(&self, now: Duration, turn: &Attempts, way: Way) -> Option<Limit> {
+        let write = matches!(way, Way::Write);
         let close = self.conn.close_deadline();
         let timers = if !write || turn.receiving {
             self.next_timer()
@@ -616,7 +678,14 @@ impl Driver {
             None
         };
         let first = [close, timers, room].into_iter().flatten().min()?;
-        Some((first, close == Some(first)))
+        Some(Limit {
+            at: first,
+            write: if close == Some(first) {
+                WritePolicy::HardStop
+            } else {
+                WritePolicy::FinalAttempt
+            },
+        })
     }
 
     /// Idempotent across retry and cancellation, including Sink::poll_close.
@@ -626,7 +695,7 @@ impl Driver {
         turn: &mut Attempts,
         code: CloseCode,
         reason: &str,
-    ) -> Step<()> {
+    ) -> Suspension<()> {
         if self.sendable(now).is_ok()
             && let Err(e) = self.conn.enqueue_at(now, |conn| conn.close(code, reason))
         {
@@ -665,7 +734,7 @@ impl Driver {
         &mut self,
         now: Duration,
         turn: &mut Attempts,
-        limited: bool,
+        plan: ReadPlan,
         result: ReadFeedback,
     ) {
         turn.wrote = false;
@@ -674,7 +743,7 @@ impl Driver {
             turn.read = Some(result);
             return;
         }
-        if limited {
+        if matches!(plan, ReadPlan::Search(_)) {
             self.search.searched(match result {
                 ReadFeedback::Bytes(n) => n,
                 _ => 0,
@@ -693,7 +762,7 @@ impl Driver {
             // meanwhile lies there unread.
             ReadFeedback::Failed(e) if e.kind() == io::ErrorKind::Interrupted => {
                 self.unheard(now);
-                if turn.blocking {
+                if turn.is_blocking() {
                     self.silent(turn.asked);
                 }
             }
@@ -723,8 +792,7 @@ impl Driver {
             }
             ReadFeedback::Bytes(_) => {
                 self.conn.record_input(now);
-                turn.write_timeout = None;
-                turn.write_pending = false;
+                turn.latest = LatestWrite::Ready;
                 turn.read = Some(result);
             }
             #[cfg(any(feature = "tokio", test))]
@@ -732,7 +800,9 @@ impl Driver {
                 self.unheard(now);
                 turn.read = Some(result);
             }
-            ReadFeedback::Recalled(_) => unreachable!("the pump returns it"),
+            ReadFeedback::NoRoom => {
+                turn.read = Some(result);
+            }
             ReadFeedback::News(_) => {}
             ReadFeedback::Due(e) => {
                 self.silent(now);
@@ -768,20 +838,20 @@ impl Driver {
         if matches!(turn.read, Some(ReadFeedback::Skipped)) {
             return Request::Wait(None);
         }
-        let stuck = turn.write_timeout.is_some() || turn.stuck.is_some();
-        if (turn.blocking || !turn.wrote || turn.read.is_some())
+        let stuck = matches!(turn.latest, LatestWrite::Timeout(_)) || turn.stuck.is_some();
+        if (turn.is_blocking() || !turn.wrote || turn.read.is_some())
             && self.pending()
             && self.abandoned.is_none()
-            && !turn.write_pending
+            && !matches!(turn.latest, LatestWrite::Pending)
         {
             // A timeout of the stream is returned to the caller, who may not come back. If
             // the write timeout is over as well, one more attempt has to tell first.
-            if !stuck || (turn.blocking && turn.quiet() && self.conn.write_overdue(now)) {
+            if !stuck || (turn.is_blocking() && turn.quiet() && self.conn.write_overdue(now)) {
                 turn.receiving = true;
-                return self.output_request();
+                return Request::Output(self.output_request());
             }
             if turn.read.is_none() {
-                return Request::Exchange;
+                return Request::Wait(self.next_timer());
             }
         }
         if turn.read.is_some() {
@@ -793,10 +863,14 @@ impl Driver {
                 None
             });
         }
-        Request::Read {
-            max: late.then(|| self.search.remaining()),
-            discard: false,
-        }
+        Request::Read(if late {
+            ReadPlan::Search(
+                NonZeroUsize::new(self.search.remaining())
+                    .expect("exhausted search ends before input"),
+            )
+        } else {
+            ReadPlan::Frame
+        })
     }
 
     pub(crate) fn receive<T>(
@@ -805,9 +879,12 @@ impl Driver {
         turn: &mut Attempts,
         mut poll: impl FnMut(&mut Connection) -> Result<Polled<T>, WsError>,
         wrap_close: impl FnOnce(Option<OwnedCloseFrame>) -> T,
-    ) -> Step<T> {
+    ) -> Suspension<T> {
         let late = self.watch(now);
-        let fresh = matches!(turn.read, Some(ReadFeedback::Bytes(_)));
+        let fresh = matches!(
+            turn.read,
+            Some(ReadFeedback::Bytes(_) | ReadFeedback::NoRoom)
+        );
         if fresh {
             turn.read = None;
         }
@@ -854,13 +931,17 @@ impl Driver {
                         break;
                     }
                     let request = self.input(now, late, turn);
-                    if matches!(request, Request::Read { .. } | Request::Exchange) {
+                    if matches!(request, Request::Read(_))
+                        || (matches!(request, Request::Wait(_))
+                            && turn.is_blocking()
+                            && turn.read.is_none())
+                    {
                         turn.asked = now;
                         if !fresh && !late {
                             self.conn.before_read(now);
                         }
                     }
-                    if turn.blocking
+                    if turn.is_blocking()
                         && matches!(request, Request::Wait(_))
                         && let Some(ReadFeedback::Timeout(e)) = turn.read.take()
                     {
@@ -873,7 +954,11 @@ impl Driver {
         self.deliver(now, turn).map(|result| result.map(wrap_close))
     }
 
-    fn deliver(&mut self, now: Duration, turn: &mut Attempts) -> Step<Option<OwnedCloseFrame>> {
+    fn deliver(
+        &mut self,
+        now: Duration,
+        turn: &mut Attempts,
+    ) -> Suspension<Option<OwnedCloseFrame>> {
         if let Delivery::Ended(error) = &mut self.delivery {
             if let Some(e) = error.take() {
                 return Ok(Err(e));
@@ -891,7 +976,7 @@ impl Driver {
         }
         let failure = match self.drain(now, turn)? {
             Err(e)
-                if turn.blocking
+                if turn.is_blocking()
                     && e.is_timeout()
                     && matches!(self.delivery, Delivery::Last(Ok(_))) =>
             {
@@ -924,10 +1009,10 @@ impl Driver {
         self.conn.transport_end(drain) && !self.dirty && !self.shut
     }
 
-    fn shutdown(&mut self, now: Duration, turn: &mut Attempts) -> Step<()> {
+    fn shutdown(&mut self, now: Duration, turn: &mut Attempts) -> Suspension<()> {
         let late = self.watch(now);
         // Read + Write has no shutdown.
-        if turn.blocking || !self.can_shut_down() {
+        if turn.is_blocking() || !self.can_shut_down() {
             return Ok(Ok(()));
         }
         match turn.shutdown.take() {
@@ -970,8 +1055,8 @@ impl Driver {
     /// The closing handshake, up to its outcome. What it failed with is held in
     /// [`Delivery::Ended`], for [`told`](Self::told). An error returned from here has
     /// settled nothing: the Close was refused, or a blocking stream timed out.
-    fn handshake(&mut self, now: Duration, turn: &mut Attempts) -> Step<()> {
-        turn.finishing = true;
+    fn handshake(&mut self, now: Duration, turn: &mut Attempts) -> Suspension<()> {
+        turn.call = Call::Finish;
         if self.sendable(now).is_ok() {
             if let Err(e) = self
                 .conn
@@ -985,7 +1070,7 @@ impl Driver {
         // after the stream returned WouldBlock on a write or flush. Behind
         // the Close a Pong without room holds back nothing: the peer may
         // have stopped reading because its own Close is already here.
-        if turn.blocking
+        if turn.is_blocking()
             && self.conn.state() == State::Closing
             && !self.close_out
             && self.abandoned.is_none()
@@ -1026,17 +1111,14 @@ impl Driver {
     /// The closing handshake, and for a pollable stream the end of it: unread input is
     /// dropped until EOF or expiry, then the stream is shut down. Whatever failed is told
     /// at last. A blocking caller owns transport teardown.
-    pub(crate) fn finish(&mut self, now: Duration, turn: &mut Attempts) -> Step<()> {
+    pub(crate) fn finish(&mut self, now: Duration, turn: &mut Attempts) -> Suspension<()> {
         if let Err(e) = self.handshake(now, turn)? {
             return Ok(Err(e));
         }
-        if !turn.blocking && self.wait_for_peer(now) {
+        if !turn.is_blocking() && self.wait_for_peer(now) {
             return Err(match turn.read {
                 // More can be there already, and nothing else would wake this call for it.
-                None | Some(ReadFeedback::Bytes(_)) => Request::Read {
-                    max: None,
-                    discard: true,
-                },
+                None | Some(ReadFeedback::Bytes(_)) => Request::Read(ReadPlan::Discard),
                 Some(_) => Request::Wait(self.conn.close_deadline()),
             });
         }
@@ -1049,7 +1131,7 @@ impl Driver {
     /// of a pollable one: a server ends its output first and waits for the peer to do the
     /// same, a client the other way round. Whatever failed is told at last. A timeout of the
     /// stream comes back at once, and another call goes on.
-    pub(crate) fn end(&mut self, now: Duration, turn: &mut Attempts) -> Step<()> {
+    pub(crate) fn end(&mut self, now: Duration, turn: &mut Attempts) -> Suspension<()> {
         if let Err(e) = self.handshake(now, turn)? {
             return Ok(Err(e));
         }
@@ -1070,17 +1152,14 @@ impl Driver {
             if let Some(ReadFeedback::Timeout(e)) = turn.read.take() {
                 return Ok(Err(e.into()));
             }
-            return Err(Request::Read {
-                max: None,
-                discard: true,
-            });
+            return Err(Request::Read(ReadPlan::Discard));
         }
         Ok(self.told())
     }
 
     /// Ends the output of a blocking stream. At the deadline there is one attempt that
     /// does not wait.
-    fn goodbye(&mut self, now: Duration, turn: &mut Attempts) -> Step<()> {
+    fn goodbye(&mut self, now: Duration, turn: &mut Attempts) -> Suspension<()> {
         use io::ErrorKind::{Interrupted, WouldBlock};
         let Some(Poll::Ready(said)) = turn.shutdown.take() else {
             return Err(Request::Shutdown);
