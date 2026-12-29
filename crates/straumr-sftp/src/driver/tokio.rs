@@ -538,6 +538,9 @@ impl Sftp {
     /// As [`Sftp::from_command`], with the standard error of the process going to
     /// `stderr`, such as a log of your own, and not to this session.
     ///
+    /// For bounded collection, use Sftp::from_command and copy the retained
+    /// tail with Failure::write_diagnostics after failure or close_with_report.
+    /// Redirection instead transfers the handle directly to the child.
     /// The process writes to the file itself. Nothing of that is held back, cut
     /// off or kept here, so [`Failure::message`] is empty, and nobody reports a
     /// write that fails. What the process has started can go on writing after the

@@ -173,3 +173,20 @@ fn setup_and_cleanup_retain_separate_causes() {
         io::ErrorKind::BrokenPipe
     );
 }
+
+#[test]
+fn collected_diagnostics_are_bounded_and_report_sink_errors() {
+    let report = failure(&"x".repeat(crate::limits::STDERR_TAIL + 1));
+    let mut out = Vec::new();
+    report.write_diagnostics(&mut out).unwrap();
+    assert_eq!(out.len(), crate::limits::STDERR_TAIL);
+    let mut small = [0; 3];
+    assert_eq!(
+        report.write_diagnostics(&mut small[..]).unwrap_err().kind(),
+        io::ErrorKind::WriteZero
+    );
+    assert_eq!(small, *b"xxx");
+    let (read, write) = io::pipe().unwrap();
+    drop(read);
+    assert!(report.write_diagnostics(write).is_err());
+}

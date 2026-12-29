@@ -652,6 +652,34 @@ fn metadata_omits_ssh_output() {
 }
 
 impl Failure {
+    /// Write the retained stderr tail once, synchronously, without flushing.
+    /// Use a trusted sink. This text may contain server-controlled bytes.
+    /// An error may follow a partial write. The sink controls blocking and has
+    /// no connection to the child or its descendants.
+    pub fn write_diagnostics(&self, mut sink: impl io::Write) -> io::Result<()> {
+        let bytes = self.message.as_bytes();
+        let mut rest = &bytes[..bytes.len().min(crate::limits::STDERR_TAIL)];
+        while !rest.is_empty() {
+            match sink
+                .write(rest)
+                .and_then(|n| crate::transport::checked_write(n, rest.len()))
+            {
+                Ok(count) => rest = &rest[count..],
+                Err(error) => {
+                    if let Some(session) = self.session() {
+                        straumr_diagnostics::report!(straumr_diagnostics::Event::SftpPipeFailed {
+                            session,
+                            op: PipeOp::WriteDiagnostics,
+                            kind: error.kind()
+                        });
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Exit code when the child exited normally.
     pub fn exit_code(&self) -> Option<i32> {
         self.exit?.code()

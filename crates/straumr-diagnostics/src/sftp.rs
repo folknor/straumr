@@ -12,6 +12,8 @@ pub enum SftpPipeOp {
     ShutdownInput,
     /// Reading process stderr.
     ReadStderr,
+    /// Copying the collected diagnostic tail to a caller-owned sink.
+    WriteDiagnostics,
     /// Looking whether the SFTP process has ended, while the session lives.
     Wait,
 }
@@ -21,7 +23,7 @@ impl SftpPipeOp {
     pub const fn is_transport(self) -> bool {
         match self {
             Self::ReadOutput | Self::WriteInput | Self::FlushInput | Self::ShutdownInput => true,
-            Self::ReadStderr | Self::Wait => false,
+            Self::ReadStderr | Self::WriteDiagnostics | Self::Wait => false,
         }
     }
 }
@@ -33,6 +35,7 @@ impl std::fmt::Display for SftpPipeOp {
             Self::WriteInput => "writing SFTP input",
             Self::FlushInput => "flushing SFTP input",
             Self::ShutdownInput => "shutting down SFTP input",
+            Self::WriteDiagnostics => "writing collected process diagnostics",
             Self::ReadStderr => "reading process stderr",
             Self::Wait => "waiting for the SFTP process",
         })

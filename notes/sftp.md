@@ -43,9 +43,3 @@ place is said in the hygiene accounts.
 
 **Fallback is silent and incompletely injectable.** `end_of` collapses Linux version, sandbox refusal and descriptor exhaustion to None. Tokio also ignores fcntl, registration, readiness and signal registration failures. Blocking `ProcessEnd::wait` drops non-interruption poll errors. The result is extra polling with no indication why. Unix Tokio fallback also requests a process-wide child signal facility. The Linux unit tests explicitly require pidfd support even where production would fall back. Return a reason-bearing backend choice, count fallback by reason without logging every retry, and inject unsupported, exhausted and failed registration cases. Keep a real descriptor test in a host lane with that prerequisite recorded in docs/test-environment.md.
 
-## SFT-069 - The stderr of a caller has no limit
-
-*Hygiene hunt, `sftp-drivers`; paths relative to `crates/straumr-sftp/`.*
-
-**External stderr is an explicit unbounded output channel.** Both from_command_with_stderr methods let the child write raw bytes directly to a supplied file, without a quota, rotation, write error reporting or a stop guarantee for descendants. A pipe without a reader stalls the child. Keep that choice explicit and caller-owned, offer a bounded collected sink with a separate sink failure event, and test full and closed sinks and surviving writers. The file belongs in the application's log area or a test's Scratch. The library cannot enforce retention on an inherited handle.
-

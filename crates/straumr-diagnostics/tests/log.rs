@@ -86,6 +86,7 @@ fn each_event_level_can_enable_diagnostics() {
         (log::Level::Debug, pipe(SftpPipeOp::ReadOutput)),
         (log::Level::Debug, pipe(SftpPipeOp::WriteInput)),
         (log::Level::Warn, pipe(SftpPipeOp::ReadStderr)),
+        (log::Level::Warn, pipe(SftpPipeOp::WriteDiagnostics)),
         (log::Level::Warn, pipe(SftpPipeOp::Wait)),
         (
             log::Level::Warn,
