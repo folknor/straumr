@@ -488,9 +488,18 @@ impl LoginProvider for Provider {
         Ok(Box::new(NtlmClient(std::sync::Arc::<_>::clone(&self.0), 0)))
     }
 }
+impl NtlmClient {
+    fn record(&self, token: Option<&[u8]>) {
+        self.0
+            .0
+            .lock()
+            .expect("transcript")
+            .push(token.map(<[u8]>::to_vec));
+    }
+}
 impl Exchange for NtlmClient {
     fn initial(&mut self) -> std::result::Result<straumr_proxy::LoginOutput, LoginError> {
-        self.0.0.lock().expect("transcript").push(None);
+        self.record(None);
         self.1 += 1;
         Ok(straumr_proxy::LoginOutput {
             token: b"type1".to_vec().into(),
@@ -501,11 +510,7 @@ impl Exchange for NtlmClient {
         &mut self,
         token: &[u8],
     ) -> std::result::Result<straumr_proxy::LoginOutput, LoginError> {
-        self.0
-            .0
-            .lock()
-            .expect("transcript")
-            .push(Some(token.to_vec()));
+        self.record(Some(token));
         self.1 += 1;
         Ok(straumr_proxy::LoginOutput {
             token: b"type3".to_vec().into(),
@@ -513,11 +518,7 @@ impl Exchange for NtlmClient {
         })
     }
     fn finish(self: Box<Self>, token: &[u8]) -> std::result::Result<(), LoginError> {
-        self.0
-            .0
-            .lock()
-            .expect("transcript")
-            .push(Some(token.to_vec()));
+        self.record(Some(token));
         Ok(())
     }
 }

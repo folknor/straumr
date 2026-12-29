@@ -52,9 +52,9 @@ impl Policy {
     }
     pub fn unstarted(&mut self, index: Position) {
         if self.decided.is_some() {
-            self.waiting.clear()
+            self.waiting.clear();
         } else {
-            self.waiting.insert(0, index)
+            self.waiting.insert(0, index);
         }
     }
     pub fn stop_at(&mut self, index: Position, order: Start, error: &Error) {

@@ -259,7 +259,7 @@ fn a_tunnel_is_one_also_where_others_forward() {
         let provider = Arc::new(Changing::default());
         let mut connector = ProxyConnector::new_with_clock(routes, two.clock.handle());
         if login {
-            connector = connector.with_login(provider.clone());
+            connector = connector.with_login(Arc::<Changing>::clone(&provider));
         }
         let connector = HttpConnector::new(connector.with_network(network)).forward_http();
         let connect = || {

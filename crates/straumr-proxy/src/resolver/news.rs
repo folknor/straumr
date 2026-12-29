@@ -60,7 +60,7 @@ impl News {
     /// this resolver. The number is for [`Self::deliver`], once the result is there.
     pub(super) fn read(
         &self,
-        events: straumr_diagnostics::PendingEvents,
+        events: &straumr_diagnostics::PendingEvents,
         result: Result<Option<&SystemSettings>, &Error>,
     ) -> u64 {
         let mut known = self.known.lock();
@@ -239,9 +239,9 @@ mod tests {
         let turn = news.reporting.try_lock().unwrap();
         let mut last = 0;
         for _ in 0..1000 {
-            let failure = news.read(Default::default(), Err(&Error::Closed));
+            let failure = news.read(&Default::default(), Err(&Error::Closed));
             news.deliver(failure);
-            last = news.read(Default::default(), Ok(None));
+            last = news.read(&Default::default(), Ok(None));
             news.deliver(last);
         }
         {
@@ -267,19 +267,19 @@ mod tests {
     fn a_read_that_is_not_over_is_not_told_of() {
         let news = News::default();
         let waiting = || news.known.lock().queue.len();
-        let first = news.read(Default::default(), Ok(None));
+        let first = news.read(&Default::default(), Ok(None));
         assert_eq!(waiting(), 1);
-        let second = news.read(Default::default(), Err(&Error::Closed));
+        let second = news.read(&Default::default(), Err(&Error::Closed));
         news.deliver(first);
         assert_eq!(waiting(), 1);
         // The one after it is over sooner, and takes it along.
-        let third = news.read(Default::default(), Ok(None));
+        let third = news.read(&Default::default(), Ok(None));
         news.deliver(third);
         assert_eq!(waiting(), 0);
         news.deliver(second);
         // Somebody else is at it.
         let reporting = news.reporting.try_lock();
-        let fourth = news.read(Default::default(), Err(&Error::Closed));
+        let fourth = news.read(&Default::default(), Err(&Error::Closed));
         news.deliver(fourth);
         assert_eq!(waiting(), 1);
         drop(reporting);

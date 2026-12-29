@@ -158,7 +158,7 @@ impl Allowance {
                 return Poll::Pending;
             }
             let timer = alarm.get_or_insert_with(|| {
-                Cutoff::after(self.clock.clone(), Duration::from_secs(120)).alarm()
+                Cutoff::after(Arc::clone(&self.clock), Duration::from_secs(120)).alarm()
             });
             timer
                 .poll(cx)

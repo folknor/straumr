@@ -199,7 +199,9 @@ mod tests {
     fn a_replaced_task_is_released_before_taking_the_turn() {
         struct Check(Arc<Board<bool, Admission>>, Arc<AtomicUsize>);
         impl Wake for Check {
-            fn wake(self: Arc<Self>) {}
+            fn wake(self: Arc<Self>) {
+                panic!("the replaced waker must only be dropped")
+            }
         }
         impl Drop for Check {
             fn drop(&mut self) {
@@ -211,7 +213,7 @@ mod tests {
         let board = Arc::new(Board::new(false));
         let seen = Arc::new(AtomicUsize::new(0));
         let mut watch = board.watch();
-        let old = Arc::new(Check(board.clone(), seen.clone())).into();
+        let old = Arc::new(Check(Arc::clone(&board), Arc::clone(&seen))).into();
         assert!(!wait(&mut watch, &old));
         drop(old);
         board.with(|free| *free = true);

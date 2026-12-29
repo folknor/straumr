@@ -254,7 +254,7 @@ impl Logins {
                     Admission::Held(holder) => {
                         if let Some(attempt) = holder.attempt.as_ref().and_then(Weak::upgrade) {
                             attempt.serve(Some(Turn {
-                                board: entry.clone(),
+                                board: Arc::<Entry>::clone(&entry),
                                 number: holder.turn,
                             }));
                         }

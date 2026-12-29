@@ -406,7 +406,7 @@ fn both_routes_remember_a_rejected_basic_login() {
     for forward in [false, true] {
         let (fake, heard) = Fake::peers(|| Peer::new(REFUSED));
         let log = Arc::new(Mutex::new(Vec::new()));
-        let seen = log.clone();
+        let seen = Arc::clone(&log);
         let routes = through(&["http://u:p@proxy.test"], &fake).on_failure(move |_, failure| {
             let Error::AuthenticationRejected { remembered } = failure.error() else {
                 panic!("{failure:?}")

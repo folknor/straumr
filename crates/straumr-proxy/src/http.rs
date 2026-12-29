@@ -482,7 +482,7 @@ mod tests {
         let others = others.map(id);
         assert!(others.iter().all(|other| *other != first));
         assert_eq!(connector.ways.0.lock().len(), 4);
-        let secret = connector.ways.0.lock()[3].1.clone();
+        let secret = std::sync::Weak::clone(&connector.ways.0.lock()[3].1);
         assert!(secret.upgrade().is_some());
         drop(others);
         assert!(secret.upgrade().is_none());

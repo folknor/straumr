@@ -102,7 +102,7 @@ pub(crate) fn settings(options: &InternetOptions) -> SystemSettings {
                     *slot = ProxySlot::Invalid(crate::SlotFailure::Endpoint {
                         cause: e.into(),
                         index: Some(index),
-                    })
+                    });
                 }
             }
         }

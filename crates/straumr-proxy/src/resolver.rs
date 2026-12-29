@@ -751,7 +751,7 @@ impl Inner {
             match self.detected(&s, target, runner, time).await {
                 Ok(Pac::Routes(routes)) => return Ok(routes),
                 Err(Error::MissingEngine) => {
-                    generation.tell(origin, Stage::Automatic, None, Why::MissingEngine, action)
+                    generation.tell(origin, Stage::Automatic, None, Why::MissingEngine, action);
                 }
                 Ok(Pac::Unreachable(why, load)) => load.tell(
                     origin,

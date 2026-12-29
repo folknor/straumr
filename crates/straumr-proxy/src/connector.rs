@@ -798,7 +798,8 @@ mod tests {
             }
         }
         let provider = Arc::new(Alternating(AtomicUsize::new(0)));
-        let connector = ProxyConnector::new(Resolver::direct()).with_login(provider.clone());
+        let connector = ProxyConnector::new(Resolver::direct())
+            .with_login(Arc::<Alternating>::clone(&provider));
         let proxy = Proxy::parse("p.test").unwrap();
         let choice = Choice::default();
         assert!(Mode::Forward.tunnels(&proxy, || choice.select(&connector, &proxy).is_some()));

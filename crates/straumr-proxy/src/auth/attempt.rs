@@ -49,6 +49,8 @@ pub(crate) struct Prepared {
     pub seen: Seen,
 }
 
+type FinalToken = (Active, Vec<u8>);
+
 impl Attempt {
     pub fn initial(
         proxy: &Proxy,
@@ -178,7 +180,7 @@ impl Attempt {
         offers: &Challenges,
         nonces: &Nonces,
         seen: &Seen,
-    ) -> Result<(LoginVerdict, Option<(Active, Vec<u8>)>)> {
+    ) -> Result<(LoginVerdict, Option<FinalToken>)> {
         let (verdict, _) = LoginVerdict::judge(status, self.sent(), offers, nonces, seen);
         let finish = match self {
             Self::Exchange(active) => offers.token(active.scheme)?.map(|token| (active, token)),

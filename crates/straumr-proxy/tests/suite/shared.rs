@@ -60,8 +60,7 @@ fn get(connector: HttpConnector, url: &str) -> straumr_http::Result<String> {
     let client = BlockingClient::try_new(Config {
         connector: Arc::new(connector),
         ..Config::default()
-    })
-    .unwrap();
+    })?;
     client.send(Request::get(url)?)?.text()
 }
 

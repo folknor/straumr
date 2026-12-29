@@ -19,6 +19,7 @@ pub(crate) enum Lookup<'a> {
     Script,
     Pac(&'a PacFailureCause),
 }
+#[derive(Clone, Copy)]
 pub(crate) enum RouteFault<'a> {
     Dial(DialTarget, DialStep, &'a DialError),
     Stream(&'a io::Error),

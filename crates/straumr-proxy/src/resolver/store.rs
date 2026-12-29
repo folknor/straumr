@@ -81,7 +81,7 @@ impl Resolver {
         let keep = move |reading: &Reading, events| {
             let result = reading.result.as_ref();
             seen.read(
-                events,
+                &events,
                 result
                     .map(|s| s.as_ref().map(|s| &s.settings))
                     .map_err(|e| &**e),
