@@ -823,6 +823,31 @@ mod tests {
     }
 
     #[test]
+    fn guide_backoff_tracks_consecutive_doubts_and_saturates() {
+        let clock = straumr_test_support::HandClock::new();
+        let logins = Logins::new(clock.handle());
+        let proxy = Proxy::parse("http://u:p@p:1").unwrap();
+        block_on(async {
+            for seconds in [2, 4, 8] {
+                let mut permit = logins.ask(&proxy).await.unwrap().unwrap();
+                send_byte(&mut permit);
+                drop(permit);
+                clock.advance(Duration::from_secs(seconds) - Duration::from_millis(1));
+                assert!(poll_once(logins.ask(&proxy)).await.is_none());
+                clock.advance(Duration::from_millis(1));
+                assert!(poll_once(logins.ask(&proxy)).await.is_some());
+            }
+            let mut permit = logins.ask(&proxy).await.unwrap().unwrap();
+            let entry = Arc::clone(&permit.entry);
+            entry.login.with(|login| login.doubts = u32::MAX);
+            send_byte(&mut permit);
+            drop(permit);
+            assert_eq!(entry.login.with(|login| login.doubts), u32::MAX);
+            assert!(poll_once(logins.ask(&proxy)).await.is_none());
+        });
+    }
+
+    #[test]
     fn new_logins_fail_closed_when_refusals_fill_the_table() {
         let logins = system();
         let proxy = |i| Proxy::parse(&format!("http://u:p{i}@p:1")).unwrap();

@@ -396,8 +396,7 @@ impl Worker {
         let _unwinding = Unwinding(slot);
         let mut stream = Stream {
             link,
-            read: crate::tuning::DEFAULT_TAKEN_OVER_TIMEOUT,
-            write: self.config.transport.write_timeout,
+            timeouts: crate::tuning::StreamTimeouts::upgraded(&self.config.transport),
             told: false,
             read_slice,
             waits: TransportWaits::default(),
@@ -420,7 +419,7 @@ impl Worker {
                     slot.handle(),
                     total,
                     Arc::clone(clock),
-                    (self.session_output, stream.write),
+                    (self.session_output, stream.timeouts.write),
                 );
                 stream.link.stream = stream.link.stream.queue(Arc::clone(&outbox));
                 stream.outbox = Some(Arc::clone(&outbox));
@@ -1761,8 +1760,7 @@ impl Feed for Borrowed {
 /// [`close`](Self::close) first.
 pub struct Stream {
     link: Socket<Transport>,
-    read: Duration,
-    write: Duration,
+    timeouts: crate::tuning::StreamTimeouts,
     told: bool,
     read_slice: Duration,
     waits: TransportWaits,
@@ -1774,7 +1772,7 @@ impl Stream {
     /// no limit. With zero it only looks for input. A parked session's reads wait for nothing to arrive, so this
     /// is not for them.
     pub fn set_read_timeout(&mut self, timeout: Duration) {
-        self.read = timeout;
+        self.timeouts.read = timeout;
     }
     /// Bound every later write and the close, which say
     /// [`ErrorKind::WouldBlock`] after that. A parked session is over instead:
@@ -1783,7 +1781,7 @@ impl Stream {
     /// has this one. The default is the server's
     /// `transport.write_timeout`.
     pub fn set_write_timeout(&mut self, timeout: Duration) {
-        self.write = timeout;
+        self.timeouts.write = timeout;
         if let Some(outbox) = &self.outbox {
             outbox.set_timeout(timeout);
         }
@@ -1808,7 +1806,7 @@ impl Stream {
     /// Output that does not wait, for as long as it may take. `None` is for want of room.
     fn put_out<T>(&self, mut op: impl FnMut() -> io::Result<Option<T>>) -> io::Result<T> {
         self.call().write(
-            self.write,
+            self.timeouts.write,
             || Ok(self.link.io.end()?),
             || Ok(op()?.map_or(Attempt::Later(PollFlags::OUT), Attempt::Done)),
         )
@@ -1819,7 +1817,7 @@ impl Stream {
         outbox: &Outbox,
         mut op: impl FnMut(&mut &Transport, Duration) -> io::Result<T>,
     ) -> io::Result<T> {
-        let end = Deadline::after(self.link.now(), self.write);
+        let end = Deadline::after(self.link.now(), self.timeouts.write);
         let io = &self.link.io;
         let until = std::cell::Cell::new(end);
         let left = || {
@@ -1857,7 +1855,9 @@ impl Read for Stream {
             if !outbox.hear().map_err(|error| over(outbox, error))? {
                 return Err(ErrorKind::WouldBlock.into());
             }
-            let result = self.link.try_read(buf, Deadline::NEVER, self.write);
+            let result = self
+                .link
+                .try_read(buf, Deadline::NEVER, self.timeouts.write);
             // This server's own end of the socket is not the peer's.
             let result = match result {
                 Ok(Some(0)) => outbox.check().map(|()| Some(0)),
@@ -1873,7 +1873,7 @@ impl Read for Stream {
         let mut told = self.told;
         let link = &self.link;
         let read = self.call().read(
-            self.read,
+            self.timeouts.read,
             || {
                 // Asked first: an abort is a stop too, and must not pass for
                 // one that leaves time to say goodbye.
@@ -1920,7 +1920,7 @@ impl Write for Stream {
             });
         }
         self.call().write_some(
-            self.write,
+            self.timeouts.write,
             || Ok(self.link.io.end()?),
             &mut &self.link,
             |link| link.write_at_once(data),

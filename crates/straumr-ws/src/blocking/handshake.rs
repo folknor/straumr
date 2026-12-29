@@ -591,6 +591,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn guide_opening_cap_respects_the_remaining_budget() {
+        let clock = straumr_test_support::HandClock::new();
+        let mut stream = std::io::Cursor::new(Vec::<u8>::new());
+        let mode = Mode::Scripted(clock.handle(), true);
+        let end = Deadline::after(clock.time(), Duration::from_secs(5));
+        clock.advance(Duration::from_secs(2));
+        for limit in [1, 8] {
+            let mut opening = By::new(&mut stream, end, &mode);
+            assert!(opening.cap(Duration::from_secs(limit)).is_none());
+            assert_eq!(
+                opening.end.left(clock.time()),
+                Duration::from_secs(limit.min(3))
+            );
+        }
+    }
+
     /// The read had begun in time. Whichever time it was that ran out meanwhile is told of.
     #[test]
     fn an_answer_that_comes_too_late_after_a_failed_write_is_none() {

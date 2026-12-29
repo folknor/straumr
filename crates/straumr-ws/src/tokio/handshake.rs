@@ -262,6 +262,21 @@ fn too_late() -> Error {
     Error::opening(crate::IoOperation::Opening, io::ErrorKind::TimedOut.into())
 }
 
+#[test]
+fn guide_opening_cap_respects_the_remaining_budget() {
+    let clock = straumr_test_support::HandClock::new();
+    let (mut stream, _other) = ::tokio::io::duplex(1);
+    let end = Cutoff::after(clock.handle(), Duration::from_secs(5));
+    clock.advance(Duration::from_secs(2));
+    for limit in [1, 8] {
+        let mut opening = TokioIo(&mut stream, end.clone(), 1);
+        let capped = opening.cap(Duration::from_secs(limit)).unwrap();
+        let expected = Duration::from_secs(limit.min(3));
+        assert_eq!(capped.left(), expected);
+        assert_eq!(opening.cutoff().unwrap().left(), expected);
+    }
+}
+
 #[cfg(test)]
 #[::tokio::test]
 async fn test_opening_shares_one_turn_across_write_flush_and_read() {

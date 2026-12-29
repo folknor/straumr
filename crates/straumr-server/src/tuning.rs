@@ -57,6 +57,51 @@ pub(crate) const DEFAULT_DISCONNECT_POLL: Duration = Duration::from_millis(5);
 #[cfg(any(feature = "web", feature = "tls"))]
 pub(crate) const DEFAULT_TAKEN_OVER_TIMEOUT: Duration = MAX_WAIT;
 
+#[cfg(any(feature = "web", feature = "tls"))]
+pub(crate) struct StreamTimeouts {
+    pub(crate) read: Duration,
+    pub(crate) write: Duration,
+}
+
+#[cfg(any(feature = "web", feature = "tls"))]
+impl StreamTimeouts {
+    #[cfg(feature = "tls")]
+    pub(crate) fn standalone() -> Self {
+        Self {
+            read: DEFAULT_TAKEN_OVER_TIMEOUT,
+            write: DEFAULT_TAKEN_OVER_TIMEOUT,
+        }
+    }
+
+    #[cfg(feature = "web")]
+    pub(crate) fn upgraded(transport: &crate::TransportConfig) -> Self {
+        Self {
+            read: DEFAULT_TAKEN_OVER_TIMEOUT,
+            write: transport.write_timeout,
+        }
+    }
+}
+
+#[cfg(all(test, feature = "tls"))]
+#[test]
+fn guide_standalone_stream_timeouts() {
+    let limits = StreamTimeouts::standalone();
+    assert_eq!(limits.read, MAX_WAIT);
+    assert_eq!(limits.write, MAX_WAIT);
+}
+
+#[cfg(all(test, feature = "web"))]
+#[test]
+fn guide_upgraded_stream_timeouts() {
+    let transport = crate::TransportConfig {
+        write_timeout: Duration::from_secs(17),
+        ..crate::TransportConfig::default()
+    };
+    let limits = StreamTimeouts::upgraded(&transport);
+    assert_eq!(limits.read, MAX_WAIT);
+    assert_eq!(limits.write, transport.write_timeout);
+}
+
 /// The number of complete calls retained by the stub by default.
 #[cfg(feature = "stub")]
 pub const DEFAULT_RETAINED_CALLS: usize = 64;

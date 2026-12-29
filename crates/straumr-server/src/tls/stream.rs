@@ -363,8 +363,7 @@ pub(crate) struct Channel {
 pub struct Stream {
     channel: Channel,
     waits: TransportWaits,
-    read: Duration,
-    write: Duration,
+    timeouts: crate::tuning::StreamTimeouts,
 }
 
 impl Stream {
@@ -377,8 +376,7 @@ impl Stream {
         Ok(Self {
             channel: Channel::accept(conn, socket, None, end, clock)?,
             waits: TransportWaits::default(),
-            read: crate::tuning::DEFAULT_TAKEN_OVER_TIMEOUT,
-            write: crate::tuning::DEFAULT_TAKEN_OVER_TIMEOUT,
+            timeouts: crate::tuning::StreamTimeouts::standalone(),
         })
     }
 
@@ -396,12 +394,12 @@ impl Stream {
     /// Bound every later read. The default after accepting is a day.
     /// [`Duration::MAX`] is no limit.
     pub fn set_read_timeout(&mut self, timeout: Duration) {
-        self.read = timeout;
+        self.timeouts.read = timeout;
     }
 
     /// Bound every later write and the close.
     pub fn set_write_timeout(&mut self, timeout: Duration) {
-        self.write = timeout;
+        self.timeouts.write = timeout;
     }
 
     /// Send close_notify and shut the write side. Reading remains possible. After a
@@ -409,7 +407,7 @@ impl Stream {
     /// Any other error is final and is returned again, and the write side is shut all the same if
     /// it could be.
     pub fn close(&mut self) -> io::Result<()> {
-        let timeout = self.write;
+        let timeout = self.timeouts.write;
         let (call, channel) = self.call();
         call.write(timeout, no_end, || room(channel.finish_at_once()))
     }
@@ -620,7 +618,7 @@ impl Read for Stream {
         if buf.is_empty() {
             return Ok(0);
         }
-        let timeout = self.read;
+        let timeout = self.timeouts.read;
         let (call, channel) = self.call();
         call.read(timeout, no_end, || {
             let (read, owes) = channel.read_at_once(buf)?;
@@ -638,7 +636,7 @@ impl BoundedIo for Stream {
 
 impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let timeout = self.write;
+        let timeout = self.timeouts.write;
         let (call, channel) = self.call();
         call.write_some(
             timeout,
@@ -649,7 +647,7 @@ impl Write for Stream {
         )
     }
     fn flush(&mut self) -> io::Result<()> {
-        let timeout = self.write;
+        let timeout = self.timeouts.write;
         let (call, channel) = self.call();
         call.write(timeout, no_end, || room(channel.flush_at_once()))
     }

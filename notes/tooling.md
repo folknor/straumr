@@ -137,10 +137,6 @@ One provably redundant branch is the empty-seed guard in `devtools/fuzz-engine/s
 
 # Shared test crates and family tests
 
-## KIT-054 - Private defaults are checked by searching the source
-
-DNS capacity, proxy limits, WebSocket write timers and server worker defaults now have compiled assertions. The guide test still checks source fragments for the server takeover stream bindings, the two WebSocket handshake deadline updates and the proxy login delay call. Replace these with behavioral assertions on actual initialized streams, deadlines and backoff transitions before removing the source checks. Keep checks for the words of the published guide and method documentation.
-
 # Gate, lints and CI
 
 ## KIT-068 - The full gate runs over its runtime budget

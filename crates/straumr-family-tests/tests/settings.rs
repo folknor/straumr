@@ -553,21 +553,6 @@ fn guide_server() {
         tls::Stream::set_read_timeout,
         tls::Stream::set_write_timeout,
     );
-    for (source, binding, times) in [
-        (
-            include_str!("../../straumr-server/src/tls/stream.rs"),
-            "read: crate::tuning::DEFAULT_TAKEN_OVER_TIMEOUT, write: crate::tuning::DEFAULT_TAKEN_OVER_TIMEOUT,",
-            1,
-        ),
-        (
-            include_str!("../../straumr-server/src/web/blocking.rs"),
-            "read: crate::tuning::DEFAULT_TAKEN_OVER_TIMEOUT, write: self.config.transport.write_timeout,",
-            1,
-        ),
-    ] {
-        let flat = source.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert_eq!(flat.matches(binding).count(), times, "{binding}");
-    }
     let workers = 256;
     let _: fn(usize, usize, Duration) -> web::Concurrency = web::Concurrency::with_queue;
     tables(
@@ -771,14 +756,6 @@ fn guide_websocket() {
     let transport = straumr_server::TransportConfig::default();
     assert_eq!(drain.timeout, transport.linger_timeout);
     assert_eq!(drain.bytes, transport.linger_bytes);
-    contains_once(
-        include_str!("../../straumr-ws/src/blocking/handshake.rs"),
-        "self.end = self.whole.min(Deadline::after(Instant::now(), time));",
-    );
-    contains_once(
-        include_str!("../../straumr-ws/src/tokio/handshake.rs"),
-        "self.1 = self.1.within(time);",
-    );
     let refusal = GUIDE
         .lines()
         .find(|line| line.starts_with("| The end of a refused opening,"))
@@ -1039,22 +1016,16 @@ fn guide_proxy() {
 #[test]
 fn guide_proxy_limits() {
     contains_once(
-        include_str!("../../straumr-proxy/src/error.rs"),
+        include_str!("../../straumr-proxy/src/error/worker.rs"),
         "It has more than 1 MiB, or the settings files have together.",
     );
     contains_once(
-        include_str!("../../straumr-proxy/src/error.rs"),
+        include_str!("../../straumr-proxy/src/error/script.rs"),
         "The server has more than 1 MiB.",
     );
     contains_once(
         CONNECTOR,
         "silent counts as that after 1.5 seconds, whoever's limit",
-    );
-    let logins = include_str!("../../straumr-proxy/src/logins.rs");
-    contains_once(logins, "login.doubts = login.doubts.saturating_add(1);");
-    contains_once(
-        logins,
-        "let wait = crate::tuning::login_delay(login.doubts, self.max_backoff);",
     );
     for claim in [
         "16 places per process and 4 per resolver",
