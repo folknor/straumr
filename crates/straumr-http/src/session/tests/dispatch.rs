@@ -104,7 +104,7 @@ fn a_request_given_up_before_it_began_learns_what_became_of_it() {
             p.script.0.lock().unwrap().writes = false;
             p.push(&SETTINGS);
             p.run();
-            assert_eq!(evidence(&call).reused, Some(false), "it has begun");
+            assert_eq!(evidence(&call).reused(), Some(false), "it has begun");
             if timeout {
                 p.pass(total);
                 p.run();
@@ -115,7 +115,7 @@ fn a_request_given_up_before_it_began_learns_what_became_of_it() {
             let place = p.entry.reserve().unwrap();
             let mut other = queued(place, Deadline::NEVER, Body::empty());
             p.run();
-            assert_eq!(evidence(&other).reused, Some(true));
+            assert_eq!(evidence(&other).reused(), Some(true));
             for call in [&call, &other] {
                 assert_eq!(evidence(call).dispatch, Dispatch::MaybeSent, "{how}");
                 assert!(!evidence(call).unprocessed, "{how}");
@@ -338,7 +338,7 @@ fn a_stream_limit_lowered_after_the_reservation_is_a_full_pool() {
     assert!(w.work.session.take(w.now));
     assert_eq!(call.refusal(), ErrorKind::PoolFull(PoolLimit::Streams));
     assert!(evidence(&call).unprocessed);
-    assert_eq!(evidence(&call).reused, None);
+    assert_eq!(evidence(&call).reused(), None);
 }
 
 #[test]

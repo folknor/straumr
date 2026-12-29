@@ -206,7 +206,7 @@ fn readers_that_panic_cost_nobody_an_answer() {
         assert!(p.done);
         for call in &mut calls {
             let error = call.answer().err().unwrap();
-            let begun = evidence(call).reused.is_some();
+            let begun = evidence(call).reused().is_some();
             let first = if begun {
                 &error
             } else {
@@ -224,7 +224,7 @@ fn readers_that_panic_cost_nobody_an_answer() {
     p.run();
     drop(p.pump);
     for mut call in calls {
-        assert!(evidence(&call).reused.is_some());
+        assert!(evidence(&call).reused().is_some());
         assert_eq!(call.refusal(), ErrorKind::Local(LocalKind::Task));
     }
 }

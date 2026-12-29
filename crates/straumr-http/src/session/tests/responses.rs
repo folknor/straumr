@@ -351,6 +351,6 @@ fn each_stream_of_a_broken_connection_ends_for_itself() {
     assert_eq!(late.refusal(), ErrorKind::ConnectionClosed);
     assert!(evidence(&late).unprocessed);
     assert!(!evidence(&second).unprocessed);
-    assert_eq!(evidence(&second).reused, Some(true));
-    assert_eq!(evidence(&first).reused, Some(false));
+    assert_eq!(evidence(&second).reused(), Some(true));
+    assert_eq!(evidence(&first).reused(), Some(false));
 }

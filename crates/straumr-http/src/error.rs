@@ -375,27 +375,55 @@ impl Dispatch {
     }
 }
 
+/// A connection is known before admission, but only a successful begin
+/// supplies reuse evidence and, for HTTP/2, a stream identifier.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Phase {
+    Unsent,
+    Dial(ClientConnection),
+    Reserved(ClientConnection),
+    Begun {
+        connection: ClientConnection,
+        reused: bool,
+        stream: Option<StreamId>,
+    },
+}
+
 /// What is known of the request that an error is about. The client makes it from
 /// what it recorded of that very exchange, and [`Unbuilt`] for a request that
 /// never got to a client.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Evidence {
-    pub connection: Option<ClientConnection>,
+    pub phase: Phase,
     pub dispatch: Dispatch,
     pub unprocessed: bool,
-    pub reused: Option<bool>,
     pub redirected: bool,
     pub goaway: Option<PeerGoAway>,
     pub ended_without_input: bool,
 }
 
 impl Evidence {
+    pub(crate) fn connection(&self) -> Option<ClientConnection> {
+        match self.phase {
+            Phase::Unsent => None,
+            Phase::Dial(connection)
+            | Phase::Reserved(connection)
+            | Phase::Begun { connection, .. } => Some(connection),
+        }
+    }
+    pub(crate) fn reused(&self) -> Option<bool> {
+        if let Phase::Begun { reused, .. } = self.phase {
+            Some(reused)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn unsent() -> Self {
         Self {
-            connection: None,
+            phase: Phase::Unsent,
             dispatch: Dispatch::NotSent,
             unprocessed: true,
-            reused: None,
             redirected: false,
             goaway: None,
             ended_without_input: false,
@@ -499,7 +527,6 @@ pub struct Error {
     /// It can have a cause that a signer or a verifier of the caller's gave.
     known: Option<Held<Known>>,
     origin: Option<Arc<url::Origin>>,
-    stream: Option<StreamId>,
     connect_stage: Option<ConnectStage>,
     /// Whose limit ended the attempt, if that is known. Only for a connect
     /// timeout.
@@ -542,7 +569,6 @@ impl Error {
             source: None,
             known: None,
             origin: None,
-            stream: None,
             connect_stage: None,
             limit: None,
             evidence: None,
@@ -776,7 +802,6 @@ impl Error {
     pub(crate) fn connector_failure(mut self) -> Self {
         self.evidence = None;
         self.origin = None;
-        self.stream = None;
         self.lost = None;
         self.read = false;
         self.timed_out_in(Some(ConnectStage::Connector))
@@ -844,7 +869,7 @@ impl Error {
     pub(crate) fn of_dial(mut self, connection: ClientConnection) -> Self {
         let evidence = Evidence::unsent();
         self.evidence = Some(Box::new(Evidence {
-            connection: Some(connection),
+            phase: Phase::Dial(connection),
             ..evidence
         }));
         self
@@ -940,7 +965,10 @@ impl Error {
 
     /// The HTTP/2 stream, once assigned. HTTP/1 has no stream identifier.
     pub fn stream(&self) -> Option<StreamId> {
-        self.stream
+        match self.evidence.as_ref()?.phase {
+            Phase::Begun { stream, .. } => stream,
+            _ => None,
+        }
     }
 
     /// What this request is known to have come to replaces whatever the error
@@ -950,17 +978,17 @@ impl Error {
     pub(crate) fn of(
         mut self,
         origin: &Arc<url::Origin>,
-        stream: Option<StreamId>,
         evidence: Evidence,
         lost: Option<Arc<Vec<Self>>>,
     ) -> Self {
         self.origin = Some(Arc::clone(origin));
-        self.stream = stream;
-        let connection = evidence.connection.or(self.connection());
-        self.evidence = Some(Box::new(Evidence {
-            connection,
-            ..evidence
-        }));
+        let mut evidence = evidence;
+        if matches!(evidence.phase, Phase::Unsent)
+            && let Some(Phase::Dial(connection)) = self.evidence.as_ref().map(|e| e.phase)
+        {
+            evidence.phase = Phase::Dial(connection);
+        }
+        self.evidence = Some(Box::new(evidence));
         self.lost = lost;
         self
     }
@@ -1019,7 +1047,7 @@ impl Error {
     /// [`Replay::StaleConnection`](crate::Replay::StaleConnection) does make that
     /// difference. For a new connection there is [`Self::connection_ended_without_input`].
     pub fn connection_reused(&self) -> Option<bool> {
-        self.evidence.as_ref()?.reused
+        self.evidence.as_ref()?.reused()
     }
 
     /// Whether the connection of the request is known to have ended without having given HTTP
@@ -1065,7 +1093,7 @@ impl Error {
     /// connection of the process has its number. `None` if there was none, or if that is not
     /// known. After a redirect it is that of the last request.
     pub fn connection(&self) -> Option<ClientConnection> {
-        self.evidence.as_ref()?.connection
+        self.evidence.as_ref()?.connection()
     }
 
     /// Whether an earlier hop already returned a redirect that was followed.
@@ -1104,9 +1132,6 @@ impl fmt::Debug for Error {
         }
         if let Some(tls) = &self.tls() {
             out.field("tls", tls);
-        }
-        if let Some(stream) = &self.stream {
-            out.field("stream", stream);
         }
         if let Some(evidence) = &self.evidence {
             out.field("evidence", evidence);

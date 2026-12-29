@@ -201,7 +201,7 @@ fn every_stream_knows_of_a_loss_that_came_beside_its_answer() {
     assert!(read(reader).1.is_ok());
     assert_eq!(late.refusal(), ErrorKind::ConnectionClosed);
     assert_eq!(evidence(&late).dispatch, Dispatch::NotSent);
-    assert_eq!(evidence(&late).reused, None, "it never began");
+    assert_eq!(evidence(&late).reused(), None, "it never began");
     assert!(p.done);
     assert_eq!(p.output(), sent);
 }

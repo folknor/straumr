@@ -27,10 +27,6 @@ place is said in the hygiene accounts.
 
 # Calls, replay and redirects
 
-## CLI-004 - Encode the phase of exchange evidence
-
-The session now snapshots an attempt, and history folds redirects and losses separately. Evidence still stores independent optional connection, reuse and stream values. Combine them into states for unsent, dial-only and begun exchanges without losing unknown evidence.
-
 ## CLI-014 - The call as a state machine lives in one large module
 
 *Design hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*

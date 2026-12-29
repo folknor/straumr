@@ -409,7 +409,7 @@ fn goaway_and_retirement_belong_to_the_connection_that_sent_the_request() {
     // The roots tests own the process observer. Check the sources of both
     // diagnostics here. The retiring capacity also supplies the pipe's ID.
     assert_eq!(w.work.session.wire.goaway_connection(), connection);
-    assert_eq!(evidence(&call).connection, Some(connection));
+    assert_eq!(evidence(&call).connection(), Some(connection));
     let cap = w.entry.capacity();
     assert!(Arc::ptr_eq(&cap, &w.work.session.cap));
     let end = HttpConnectionEnd::Retired(Retirement::GoAway);

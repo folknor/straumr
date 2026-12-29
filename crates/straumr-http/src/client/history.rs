@@ -57,10 +57,10 @@ impl History {
     }
 
     pub fn failure(&self, error: Error) -> Error {
-        let (stream, mut evidence) = self
+        let mut evidence = self
             .progress
             .as_ref()
-            .map_or_else(|| (None, Evidence::unsent()), |p| p.snapshot());
+            .map_or_else(Evidence::unsent, |p| p.snapshot());
         if let Some(dispatch) = self.earlier.settled {
             evidence.redirect(dispatch);
         }
@@ -70,7 +70,7 @@ impl History {
         for attempt in self.lost_attempts() {
             evidence.loss(attempt);
         }
-        error.of(&self.origin, stream, evidence, self.lost.clone())
+        error.of(&self.origin, evidence, self.lost.clone())
     }
 
     /// Freeze only the failed attempt, excluding earlier redirects and losses.
@@ -79,9 +79,9 @@ impl History {
             .progress
             .take()
             .expect("a lost attempt had a reservation");
-        let (stream, evidence) = progress.snapshot();
+        let evidence = progress.snapshot();
         let lost = self.lost.get_or_insert_with(Arc::default);
-        Arc::make_mut(lost).push(error.of(&self.origin, stream, evidence, None));
+        Arc::make_mut(lost).push(error.of(&self.origin, evidence, None));
     }
 }
 

@@ -2,7 +2,7 @@
 //! response pipe.
 use super::*;
 use crate::{
-    error::Evidence,
+    error::{Evidence, Phase},
     locks::{BinLock, CapacityLock, LastWordLock, PipeLock, ProgressLock, StageLock},
 };
 use futures_util::task::AtomicWaker;
@@ -1228,18 +1228,24 @@ impl Progress {
         self.lock().dispatch
     }
 
-    pub(crate) fn snapshot(&self) -> (Option<StreamId>, Evidence) {
+    pub(crate) fn snapshot(&self) -> Evidence {
         let record = *self.lock();
-        let evidence = Evidence {
-            connection: Some(self.connection()),
+        let connection = self.connection();
+        Evidence {
+            phase: match record.begun {
+                None => Phase::Reserved(connection),
+                Some(begun) => Phase::Begun {
+                    connection,
+                    reused: begun.ordinal > 1,
+                    stream: begun.stream,
+                },
+            },
             dispatch: record.dispatch(),
             unprocessed: record.unprocessed(),
-            reused: record.begun.map(|begun| begun.ordinal > 1),
             redirected: false,
             goaway: record.goaway,
             ended_without_input: record.ended_without_input,
-        };
-        (record.begun.and_then(|begun| begun.stream), evidence)
+        }
     }
 }
 

@@ -233,7 +233,7 @@ fn every_end_has_the_last_goaway_before_it() {
     p.push(&SETTINGS);
     p.run();
     let code = |progress: &Progress| {
-        let (_, evidence) = progress.snapshot();
+        let evidence = progress.snapshot();
         evidence.goaway.map(|goaway| goaway.code.value())
     };
     p.push(&goaway(3, 0));
@@ -428,7 +428,7 @@ fn a_request_that_never_began_learns_of_an_end_without_input() {
 }
 
 fn quiet_end(progress: &Progress) -> bool {
-    progress.snapshot().1.ended_without_input
+    progress.snapshot().ended_without_input
 }
 
 /// A write has failed, and the answer can still come: whoever leaves then does not know.
