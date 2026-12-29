@@ -597,7 +597,7 @@ can name the account, host and key files. Use `error.metadata()` for a log witho
 
 On HTTP/2 a failure of one request is reported like that of a connection, with the
 `id` of the connection, which goes on. A client that cancels a request is
-`Cancelled::PeerDisconnected(ConnectionReset)`, and the payload of the `io::Error`
+`Cancelled::PeerReset(code)`, and the payload of the `io::Error`
 beside that is the `h2::conn::ResetCause::Peer` with the code the client gave. A client
 that breaks the protocol is `FailureCause::Http2`: `Http2Error::Connection` ends the
 connection, `Http2Error::Request` and `Http2Error::Stream` end one request.
@@ -781,7 +781,7 @@ How each crate separates its own time limits from a broken connection:
   expiries are terminal `Error::Protocol(WsError::IdleTimeout | CloseTimeout |
   MessageTimeout | WriteTimeout)`. Dial timeouts are `DialError::ConnectorTimeout` or `DialError::UpgradeTimeout`.
 - **`straumr-server`:** `FailureCause::Timeout` marks a timeout;
-  `FailureCause::Transport` and `FailureCause::Cancelled(Cancelled::PeerDisconnected(_))`
+  `FailureCause::Transport`, `Cancelled::InputEnded`, `Cancelled::PeerReset(_)` and `Cancelled::PeerDisconnected(_)`
   mark a lost client; `Cancelled::ConnectionDeadline` marks `connection_timeout`.
   The server sends `408 Request Timeout` only for its own head and body budgets,
   never for an OS timeout on a dead socket, nor for a timeout that a stream of

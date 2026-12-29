@@ -393,7 +393,14 @@ pub enum Cancelled {
     /// The server was aborted, or its listener was dropped or panicked.
     Forced,
     ConnectionDeadline,
+    /// The input ended while monitoring the client.
+    InputEnded,
+    /// A transport operation reported a departure.
     PeerDisconnected(io::ErrorKind),
+    #[cfg(feature = "web")]
+    PeerReset(straumr_http_core::h2::ErrorCode),
+    #[cfg(feature = "web")]
+    MailboxClosed,
 }
 impl fmt::Display for Cancelled {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -401,7 +408,11 @@ impl fmt::Display for Cancelled {
             Self::DrainExpired => "the server has stopped and waits no longer",
             Self::Forced => "the server was aborted",
             Self::ConnectionDeadline => "the time of the connection is up",
-            Self::PeerDisconnected(_) => "the client has left",
+            #[cfg(feature = "web")]
+            Self::MailboxClosed => "the stream mailbox closed",
+            #[cfg(feature = "web")]
+            Self::PeerReset(_) => "the client reset the stream",
+            Self::InputEnded | Self::PeerDisconnected(_) => "the client has left",
         })
     }
 }
@@ -411,6 +422,11 @@ impl From<Cancelled> for io::Error {
         let kind = match reason {
             Cancelled::ConnectionDeadline => io::ErrorKind::TimedOut,
             Cancelled::PeerDisconnected(kind) => kind,
+            #[cfg(feature = "web")]
+            Cancelled::PeerReset(_) => io::ErrorKind::ConnectionReset,
+            #[cfg(feature = "web")]
+            Cancelled::MailboxClosed => io::ErrorKind::BrokenPipe,
+            Cancelled::InputEnded => io::ErrorKind::ConnectionAborted,
             Cancelled::DrainExpired | Cancelled::Forced => io::ErrorKind::ConnectionAborted,
         };
         Self::new(kind, reason)
@@ -542,9 +558,8 @@ impl FailureCause {
         }
         // The client may cancel a request, with whatever code.
         #[cfg(feature = "web")]
-        if let Some(ResetCause::Peer(_)) = error.get_ref().and_then(|e| e.downcast_ref()) {
-            let kind = io::ErrorKind::ConnectionReset;
-            return Self::Cancelled(Cancelled::PeerDisconnected(kind));
+        if let Some(ResetCause::Peer(code)) = error.get_ref().and_then(|e| e.downcast_ref()) {
+            return Self::Cancelled(Cancelled::PeerReset(*code));
         }
         #[cfg(feature = "web")]
         if let Some(broken) = error.get_ref().and_then(|e| e.downcast_ref::<Http2Error>()) {
@@ -785,6 +800,13 @@ impl Failed {
     pub fn departure(&self) -> Option<io::ErrorKind> {
         match self.cause {
             FailureCause::Cancelled(Cancelled::PeerDisconnected(kind)) => Some(kind),
+            FailureCause::Cancelled(Cancelled::InputEnded) => {
+                Some(io::ErrorKind::ConnectionAborted)
+            }
+            #[cfg(feature = "web")]
+            FailureCause::Cancelled(Cancelled::PeerReset(_)) => {
+                Some(io::ErrorKind::ConnectionReset)
+            }
             FailureCause::Transport if !self.cut_short() => {
                 match crate::time::said(&self.error).kind() {
                     // TLS without a close_notify. Whoever leaves need not send one.
@@ -939,8 +961,8 @@ impl Kept {
     }
     /// Whether the end of the client's input was taken for its departure. A reset or
     /// a write that has failed is something else that happened.
-    pub fn is_departure(&self) -> bool {
-        let gone = Cancelled::PeerDisconnected(io::ErrorKind::ConnectionAborted);
+    pub fn is_input_end(&self) -> bool {
+        let gone = Cancelled::InputEnded;
         crate::time::cancelled(&self.0) == Some(gone)
     }
     pub fn share(&self) -> Arc<io::Error> {

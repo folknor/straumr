@@ -49,7 +49,6 @@ fn a_cancelled_request_ends_alone() {
         let mut client = server.client();
         let call = client.post("/echo");
         client.send(call, b"one", false);
-        let left = Cancelled::PeerDisconnected(io::ErrorKind::ConnectionReset);
         for (n, code) in [ErrorCode::CANCEL, ErrorCode::INTERNAL_ERROR]
             .into_iter()
             .enumerate()
@@ -72,7 +71,7 @@ fn a_cancelled_request_ends_alone() {
                 else {
                     panic!("{event:?}");
                 };
-                assert_eq!(cause, left);
+                assert_eq!(cause, Cancelled::PeerReset(code));
                 assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
                 assert_eq!(payload(&error), Some(ResetCause::Peer(code)));
             }
@@ -88,8 +87,16 @@ fn a_cancelled_request_ends_alone() {
         drop(client);
         reaches(&dropped, 3);
         let events = server.finish();
-        let [(Phase::Handler, FailureCause::Cancelled(Cancelled::PeerDisconnected(_)))] =
-            failures(&events)[..]
+        let [
+            (
+                Phase::Handler,
+                FailureCause::Cancelled(
+                    Cancelled::InputEnded
+                    | Cancelled::PeerDisconnected(_)
+                    | Cancelled::PeerReset(_),
+                ),
+            ),
+        ] = failures(&events)[..]
         else {
             panic!("{events:?}");
         };
@@ -244,7 +251,10 @@ fn whoever_reads_a_body_hears_what_has_ended_the_connection() {
                     let expected = match end {
                         Ends::Time => reason == Cancelled::ConnectionDeadline,
                         Ends::Drain => reason == Cancelled::DrainExpired,
-                        _ => matches!(reason, Cancelled::PeerDisconnected(_)),
+                        _ => matches!(
+                            reason,
+                            Cancelled::InputEnded | Cancelled::PeerDisconnected(_)
+                        ),
                     };
                     expected && cause == FailureCause::Cancelled(reason)
                 }
@@ -609,8 +619,10 @@ fn whoever_writes_a_reply_hears_what_has_ended_it() {
                 Ends::Left if http2 => payload(&error) == Some(ResetCause::Peer(ErrorCode::CANCEL)),
                 // By a look at the client, or by a write.
                 _ => {
-                    matches!(reason, Some(Cancelled::PeerDisconnected(_)))
-                        || error.raw_os_error().is_some()
+                    matches!(
+                        reason,
+                        Some(Cancelled::InputEnded | Cancelled::PeerDisconnected(_))
+                    ) || error.raw_os_error().is_some()
                 }
             };
             assert!(same, "{at}: {error:?}");
@@ -628,7 +640,11 @@ fn whoever_writes_a_reply_hears_what_has_ended_it() {
                 _ => matches!(
                     cause,
                     FailureCause::Transport
-                        | FailureCause::Cancelled(Cancelled::PeerDisconnected(_))
+                        | FailureCause::Cancelled(
+                            Cancelled::InputEnded
+                                | Cancelled::PeerDisconnected(_)
+                                | Cancelled::PeerReset(_)
+                        )
                 ),
             };
             assert!(same, "{at}: {events:?}");
@@ -820,7 +836,11 @@ fn a_failed_upload_is_told_if_its_handler_does_not_come_back() {
             let left = matches!(
                 second,
                 ListenerEvent::Failure {
-                    cause: FailureCause::Cancelled(Cancelled::PeerDisconnected(_)),
+                    cause: FailureCause::Cancelled(
+                        Cancelled::InputEnded
+                            | Cancelled::PeerDisconnected(_)
+                            | Cancelled::PeerReset(_)
+                    ),
                     ..
                 }
             );
@@ -921,7 +941,8 @@ fn an_upload_that_is_cancelled_is_told_once() {
         server.stop();
         client.dismissed();
         let events = server.finish();
-        let [(_, FailureCause::Cancelled(Cancelled::PeerDisconnected(_)))] = failures(&events)[..]
+        let [(_, FailureCause::Cancelled(Cancelled::PeerReset(ErrorCode::CANCEL)))] =
+            failures(&events)[..]
         else {
             panic!("{at:?} {events:?}");
         };

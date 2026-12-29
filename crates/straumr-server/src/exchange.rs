@@ -608,7 +608,7 @@ impl UploadState {
             return None;
         };
         let short = matches!(error, BodyError::Peer(PeerError::UnexpectedEof));
-        let left = self.loss.get().is_some_and(Kept::is_departure);
+        let left = self.loss.get().is_some_and(Kept::is_input_end);
         if short && left {
             return None;
         }
@@ -927,6 +927,28 @@ mod tests {
         },
         task::{Wake, Waker},
     };
+
+    #[test]
+    fn only_a_report_of_input_end_suppresses_a_short_upload() {
+        use crate::Cancelled;
+        for reason in [
+            Cancelled::InputEnded,
+            Cancelled::PeerDisconnected(io::ErrorKind::ConnectionAborted),
+            Cancelled::MailboxClosed,
+            Cancelled::PeerReset(straumr_http_core::h2::ErrorCode::CANCEL),
+            Cancelled::Forced,
+        ] {
+            let state = UploadState::wire(
+                BodyFraming::Chunked,
+                Deadline::NEVER,
+                &crate::clock::system(),
+            );
+            drop(state.fail(BodyError::Peer(PeerError::UnexpectedEof)));
+            state.lose(BodyError::Io(Arc::new(reason.into())));
+            assert_eq!(state.untold().is_none(), reason == Cancelled::InputEnded);
+            assert!(state.untold().is_none());
+        }
+    }
 
     #[test]
     fn an_upload_never_delivers_after_its_budget_or_first_failure() {

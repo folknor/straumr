@@ -121,7 +121,9 @@ impl<'a> Context<'a> {
         );
         // A shutdown waking the probe is local cancellation, not peer EOF.
         self.live()?;
-        result.map_err(|e| self.cancel(Cancelled::PeerDisconnected(e.kind())))
+        result.map_err(|e| {
+            self.cancel(crate::time::cancelled(&e).unwrap_or(Cancelled::PeerDisconnected(e.kind())))
+        })
     }
 
     /// Wait for a worker until an absolute application deadline. Keep the

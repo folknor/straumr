@@ -139,7 +139,7 @@ impl Page<'_> {
 }
 /// Never told to anybody: only the connection knows why the stream is over.
 fn gone() -> Cancelled {
-    Cancelled::PeerDisconnected(io::ErrorKind::ConnectionReset)
+    Cancelled::MailboxClosed
 }
 impl Runs for Page<'_> {
     /// Whoever polls this has other requests to see to.

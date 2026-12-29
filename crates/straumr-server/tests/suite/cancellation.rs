@@ -196,6 +196,7 @@ fn exercise(end: End, claim: bool) {
                 let reason = match end {
                     End::Abort => Cancelled::Forced,
                     End::Deadline => Cancelled::ConnectionDeadline,
+                    End::Fin | End::BufferedFin => Cancelled::InputEnded,
                     _ => Cancelled::PeerDisconnected(expected.1),
                 };
                 assert_eq!(cause, FailureCause::Cancelled(reason));
@@ -550,9 +551,7 @@ fn many_wait_one_after_the_other() {
         for (at, (peer, reply)) in all.into_iter().enumerate() {
             if (at + round) % 3 == 0 {
                 drop(peer);
-                waits.ends_with(Err(Cancelled::PeerDisconnected(
-                    std::io::ErrorKind::ConnectionAborted,
-                )));
+                waits.ends_with(Err(Cancelled::InputEnded));
             } else {
                 reply.send(()).unwrap();
                 waits.ends_with(Ok(Wait::Ready(())));
@@ -586,9 +585,7 @@ fn a_goodbye_behind_other_records_ends_the_wait() {
         let _reply = waits.replies.recv_timeout(patience()).unwrap();
         peer.write_all(&vec![1; more]).unwrap();
         peer.close().unwrap();
-        waits.ends_with(Err(Cancelled::PeerDisconnected(
-            std::io::ErrorKind::ConnectionAborted,
-        )));
+        waits.ends_with(Err(Cancelled::InputEnded));
     }
     waits.server.finish();
 }

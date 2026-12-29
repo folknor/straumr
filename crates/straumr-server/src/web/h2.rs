@@ -38,8 +38,7 @@ use super::{
 };
 use crate::tuning::web::{ENGINE_OUTPUT, KEPT_UPLOADS, OUTPUT, ROUNDS};
 use crate::{
-    BodyError, BodyFraming, Cancelled, FailureCause, Http2Error, InvalidLimit, Method, PeerError,
-    Phase,
+    BodyError, BodyFraming, Cancelled, Http2Error, InvalidLimit, Method, PeerError, Phase,
     exchange::{BLOCK, HeadFailure},
     failure::{Failed, departed},
     goodbye::Goodbye,
@@ -1307,8 +1306,7 @@ impl<'a> Conn<'a> {
             // The error has the code that the client gave.
             ResetCause::Peer(_) => {
                 let kind = io::ErrorKind::ConnectionReset;
-                let left = FailureCause::Cancelled(Cancelled::PeerDisconnected(kind));
-                Failed::new(left, io::Error::new(kind, cause))
+                Failed::wire(io::Error::new(kind, cause))
             }
             _ => Http2Error::Stream(cause).into(),
         };

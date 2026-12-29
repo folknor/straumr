@@ -265,7 +265,7 @@ fn a_kept_error_is_recognised_the_same_whoever_holds_it() {
     }
     // With any code it is the client's doing, and breaks no rule.
     let cancelled = FailureCause::wire(&io::Error::other(cancel));
-    let left = Cancelled::PeerDisconnected(io::ErrorKind::ConnectionReset);
+    let left = Cancelled::PeerReset(straumr_http_core::h2::ErrorCode::CANCEL);
     assert_eq!(cancelled, FailureCause::Cancelled(left));
     assert!(format!("{:?}", shown(&io::Error::other(cancel))).contains("CANCEL"));
 

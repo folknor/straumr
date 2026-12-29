@@ -189,7 +189,10 @@ fn a_handler_finds_that_its_client_has_left() {
                 reply.send(()).unwrap();
             }
             let ended = told.recv_timeout(patience()).unwrap();
-            let left = matches!(ended, Err(Cancelled::PeerDisconnected(_)));
+            let left = matches!(
+                ended,
+                Err(Cancelled::InputEnded | Cancelled::PeerDisconnected(_))
+            );
             assert_eq!((left, ended == Ok(true)), (leaves, !leaves));
         });
         drop(peer);

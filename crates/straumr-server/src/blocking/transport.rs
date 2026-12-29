@@ -639,12 +639,12 @@ impl Conn {
             let (now, outer) = self.budget()?;
             let write = end.min(outer).left(now);
             match stream.try_read(&mut buf, write, &mut reads) {
-                Ok(Some(0)) => return Err(io::ErrorKind::ConnectionAborted.into()),
+                Ok(Some(0)) => return Err(Cancelled::InputEnded.into()),
                 Ok(Some(_)) => self.discarded.set(true),
                 // TLS says the same once it is out of reads.
                 Ok(None) => return Ok(reads == 0 || stream.owes()),
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                    return Err(io::ErrorKind::ConnectionAborted.into());
+                    return Err(Cancelled::InputEnded.into());
                 }
                 Err(e) => return Err(e),
             }

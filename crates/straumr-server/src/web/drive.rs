@@ -55,7 +55,7 @@ use straumr_time::{Clock, Sleeper};
 /// larger than that, a client that has filled the 16 KiB is not seen leaving
 /// until the application has read on, or let go of the body.
 ///
-/// A connection that ends over this reports [`Cancelled::PeerDisconnected`]. A
+/// A connection that ends over this reports [`Cancelled::InputEnded`]. A
 /// read of the request body, or a write, that fails because the client has left
 /// says so itself, as it does without this. A TLS 1.2 client that has said goodbye gets
 /// its answer to that if there is room for it at once.
@@ -579,7 +579,7 @@ impl<S, F> Glance<S> for F where
 }
 /// The peer has ended its input.
 pub(super) fn gone() -> Failed {
-    Cancelled::PeerDisconnected(io::ErrorKind::ConnectionAborted).into()
+    Cancelled::InputEnded.into()
 }
 /// The [`Glance`] at a stream that somebody else has made.
 fn glance<S: Stream>(

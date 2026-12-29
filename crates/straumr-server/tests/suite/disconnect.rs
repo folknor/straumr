@@ -226,11 +226,10 @@ fn has_left(event: &ListenerEvent, phase: Phase, end: End) {
     else {
         panic!("no failure");
     };
-    let kind = match end {
-        End::Reset => ErrorKind::ConnectionReset,
-        _ => ErrorKind::ConnectionAborted,
-    };
-    let left = FailureCause::Cancelled(Cancelled::PeerDisconnected(kind));
+    let left = FailureCause::Cancelled(match end {
+        End::Reset => Cancelled::PeerDisconnected(ErrorKind::ConnectionReset),
+        End::Fin | End::BufferedFin => Cancelled::InputEnded,
+    });
     assert_eq!((*seen, *cause), (phase, left), "{end:?}");
 }
 impl Drop for Served {
@@ -884,7 +883,10 @@ fn the_blocking_drivers_drop_a_quiet_source_as_well() {
                     let events = EventSink::default();
                     let served = web::serve_connection(stream, &app, config, info, events.into());
                     let cause = served.err().unwrap().cause;
-                    let FailureCause::Cancelled(Cancelled::PeerDisconnected(_)) = cause else {
+                    let FailureCause::Cancelled(
+                        Cancelled::InputEnded | Cancelled::PeerDisconnected(_),
+                    ) = cause
+                    else {
                         panic!("{cause:?}");
                     };
                 });
@@ -984,7 +986,7 @@ fn an_end_that_was_read_is_not_read_again() {
     config.silence = BEYOND;
     let (info, events) = (ContextInfo::default(), EventSink::default());
     let ended = web::serve_connection(stream, &app, config, info, events.into());
-    let left = Cancelled::PeerDisconnected(ErrorKind::ConnectionAborted);
+    let left = Cancelled::InputEnded;
     assert_eq!(ended.err().unwrap().cause, FailureCause::Cancelled(left));
     wait(&mut dropped, "the source");
 }
@@ -1064,7 +1066,7 @@ async fn leaves_tls_and_reads_no_answer() {
     };
     let both = async { join_woken!(serving, leaving) };
     let (served, _peer) = both.await;
-    let left = Cancelled::PeerDisconnected(ErrorKind::ConnectionAborted);
+    let left = Cancelled::InputEnded;
     assert_eq!(served.err().unwrap().cause, FailureCause::Cancelled(left));
     dropped.recv().await.unwrap();
 }
@@ -1143,7 +1145,7 @@ fn a_client_that_leaves_tls_ends_its_request() {
             let ListenerEvent::Failure { phase, cause, .. } = support::next(&events) else {
                 panic!("no failure");
             };
-            let left = Cancelled::PeerDisconnected(ErrorKind::ConnectionAborted);
+            let left = Cancelled::InputEnded;
             assert_eq!(
                 (phase, cause),
                 (Phase::Handler, FailureCause::Cancelled(left)),
@@ -1206,7 +1208,7 @@ fn a_client_that_leaves_tls_has_left() {
         let ListenerEvent::Failure { phase, cause, .. } = support::next(&events) else {
             panic!("no failure");
         };
-        let left = Cancelled::PeerDisconnected(ErrorKind::ConnectionAborted);
+        let left = Cancelled::InputEnded;
         assert_eq!(
             (phase, cause),
             (Phase::Response, FailureCause::Cancelled(left))

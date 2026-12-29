@@ -48,14 +48,6 @@ Compare `blocking.rs` (`Driver::drive`, `waits`, `head_error`) with `web/drive.r
 
 Make the outcome of a head read a shared input to the exchange. Give the exchange a synchronous operation that claims the turn and orders the budget checks and reporting through a small driver interface. Return an exhaustive action such as Dispatch, RefuseAndClose, Close or TransferPreface, with terminal failure in the result. Preserve borrowed heads for callbacks. Split the head policy from the parser borrow if necessary. Let the driver perform the read, decorate a reply, or move the extra bytes. Retain tests for malformed input winning over a late clock, a recalled head, and a silent timeout. Run the same decision cases through both adapters.
 
-## SRV-017 - EOF and a real transport error can become the same reason
-
-*Design hunt, `web-drivers`; paths relative to `crates/straumr-server/src/web/`.*
-
-`drive::gone` gives EOF the synthetic reason `PeerDisconnected(ConnectionAborted)`. `../failure::departed` also turns an actual transport error of kind ConnectionAborted into that exact reason. `../failure::Kept::is_departure` reconstructs the synthetic value to tell whether the client ended input. `../exchange::UploadState::untold` uses that answer to suppress a short-upload report. After conversion there is no way to distinguish these origins. A reset is separately encoded as ConnectionReset in `h2::Conn::reset_by_peer` and `h2/job::gone`, the latter for a mailbox that is over for any reason.
-
-Carry the observation as EOF, peer reset with its code, transport loss with its kind, or local cancellation. Give a closed mailbox its own result, as `mail::Over` already begins to do. Derive the public I/O kind at the boundary. Suppression should ask whether the same EOF was already reported. I can establish the collision from the code. I have not established a sequence that loses a distinct operator event. Test the suppression rule directly with a malformed short body and each origin.
-
 ## SRV-018 - When a write half counts as closed differs by adapter
 
 *Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*

@@ -1,4 +1,5 @@
 use super::*;
+use crate::FailureCause;
 
 #[test]
 fn a_connection_that_has_ended_waits_for_room_and_tries_again_if_interrupted() {
