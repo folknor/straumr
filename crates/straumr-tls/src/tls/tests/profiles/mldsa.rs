@@ -331,7 +331,7 @@ fn mldsa_issuers_and_delegated_responders_use_chain_permissions() {
                 .unwrap();
             let c = client(client_policy.clone(), &roots).build().unwrap();
             let result = meet(&c, &s, TLSv1_3).0;
-            let outside = Reason::OcspResponse(OcspRefusal::Check(OcspCheckError::SignaturePolicy));
+            let outside = Reason::OcspResponse(OcspRefusal::Check(OcspCheckError::KeyPolicy));
             assert_eq!(
                 result,
                 if permitted {

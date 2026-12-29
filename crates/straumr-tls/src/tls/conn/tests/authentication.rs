@@ -79,7 +79,7 @@ fn rejects_wrong_hostname() {
 }
 
 #[test]
-fn rejects_expired_certificate() {
+fn rejects_not_yet_valid_certificate() {
     use crate::x509::Time;
     let (server_config, cert_der) = rsa_server();
     let mut roots = RootCertStore::new();
@@ -99,7 +99,7 @@ fn rejects_expired_certificate() {
             pair::run(&mut client, &mut server)
                 .refused_by(End::Client, AlertDescription::CertificateExpired)
         ),
-        Fault::at(Reason::Expired, 0)
+        Fault::at(Reason::NotYetValid, 0)
     );
 }
 

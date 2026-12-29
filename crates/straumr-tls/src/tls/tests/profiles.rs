@@ -882,7 +882,7 @@ fn an_ocsp_responder_has_a_key_of_the_profile() {
         extension::basic_constraints(false, None).unwrap(),
         extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]).unwrap(),
     ];
-    let outside = Err(OcspCheckError::SignaturePolicy);
+    let outside = Err(OcspCheckError::KeyPolicy);
     for policy in [Public, StrictIssuers, NoAuth, NoCurve256, Private] {
         let strict = matches!(policy, NoAuth | NoCurve256 | Private);
         let leaf = Party::new("leaf", if policy == NoAuth { Rsa } else { P384 });
