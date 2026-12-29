@@ -1113,6 +1113,14 @@ pub(crate) struct Progress {
     /// never was so.
     record: ProgressLock<Record>,
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Observation {
+    #[default]
+    Nothing,
+    Partial,
+    Head,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Record {
     /// A bodyless request has no upload even before its head is dispatched.
@@ -1122,10 +1130,9 @@ struct Record {
     /// the connection ends for all that wait in the output until then.
     dispatch: Option<Dispatch>,
     begun: Option<Begun>,
-    /// A response head came, an interim one included.
-    answered: bool,
-    /// Something of an answer came, perhaps not even a whole head.
-    answering: bool,
+    /// A partial input excludes silence. A head, including an interim
+    /// or rejected head, also rules out an unprocessed request.
+    observation: Observation,
     /// The peer gave its word that it did nothing with the request.
     refused: bool,
     /// The last `GOAWAY` on the connection when this was done with the wire.
@@ -1147,7 +1154,8 @@ impl Record {
     }
     /// Nobody acted on the request of this one exchange.
     fn unprocessed(&self) -> bool {
-        !self.answered && (self.refused || self.dispatch() == Dispatch::NotSent)
+        self.observation != Observation::Head
+            && (self.refused || self.dispatch() == Dispatch::NotSent)
     }
 }
 /// What there is to know of an exchange that has failed, for whoever would make
@@ -1155,11 +1163,27 @@ impl Record {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Loss {
     /// Nothing came that belongs to an answer.
-    pub silent: bool,
+    silent: bool,
     /// Nobody acted on it, whatever became of the redirects before it.
-    pub unprocessed: bool,
+    unprocessed: bool,
     /// When the pool lost the connection, if it has.
     pub retired: Option<Stamp>,
+}
+impl Loss {
+    pub(crate) fn silent(self) -> bool {
+        self.silent
+    }
+    pub(crate) fn unprocessed(self) -> bool {
+        self.unprocessed
+    }
+    #[cfg(test)]
+    pub(crate) fn observed(silent: bool, unprocessed: bool) -> Self {
+        Self {
+            silent,
+            unprocessed,
+            retired: None,
+        }
+    }
 }
 impl Progress {
     fn lock(&self) -> RankedGuard<'_, Record> {
@@ -1205,12 +1229,12 @@ impl Progress {
             stream: begun.stream.map(StreamId::value),
         }
     }
-    pub(super) fn answered(&self) {
-        self.lock().answered = true;
+    pub(super) fn observed_head(&self) {
+        self.lock().observation = Observation::Head;
     }
     #[cfg(test)]
     pub(super) fn is_answered(&self) -> bool {
-        self.lock().answered
+        self.lock().observation == Observation::Head
     }
     /// The exchange is done with the wire. What comes there later is not about it.
     fn over(&self, connection: &Shared) {
@@ -1219,13 +1243,16 @@ impl Progress {
         record.retired = connection.retired;
         record.ended_without_input = connection.ended_without_input;
     }
-    pub(super) fn answering(&self) {
-        self.lock().answering = true;
+    pub(super) fn partial_input(&self) {
+        let mut record = self.lock();
+        if record.observation == Observation::Nothing {
+            record.observation = Observation::Partial;
+        }
     }
     pub(crate) fn loss(&self) -> Loss {
         let record = *self.lock();
         Loss {
-            silent: !record.answered && !record.answering,
+            silent: record.observation == Observation::Nothing,
             unprocessed: record.unprocessed(),
             retired: record.retired,
         }
