@@ -13,7 +13,7 @@ use std::time::Duration;
 /// `TlsAnswered` is of proxies with TLS and `ProxyReady` of those without, so an attempt has one
 /// of them at most. A proxy with TLS is `Answered` once that is there. If it became `ProxyReady`,
 /// its first byte would be forgotten, and with it that no other route may be tried.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(super) enum Reach {
     #[default]
     NotStarted,

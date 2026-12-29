@@ -486,7 +486,7 @@ impl ProxyConnector {
 
     /// `left` is for all of `routes`.
     fn reader(&self, left: Duration, routes: &[Route]) -> Reader {
-        let count = u32::try_from(routes.len()).unwrap_or(u32::MAX).max(1);
+        let count = attempt::divisor(routes.len()).get();
         Reader {
             ttl: self.down_ttl,
             share: left / count,

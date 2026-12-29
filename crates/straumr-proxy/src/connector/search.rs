@@ -12,7 +12,7 @@
 //! At most one attempt still has its turn, and it is the one that began last.
 use super::{
     Connected, Opened, ProxyConnector, Reached, Tunnel,
-    attempt::{Attempt, AttemptProgress, Judged, Plan},
+    attempt::{Attempt, AttemptProgress, Judged, Plan, Share},
     job::{self, Rest},
     report::{place, route_failure, selection_failure},
     verdict::{Evidence, Phase, Reach, Standing, told},
@@ -265,28 +265,25 @@ impl<'a> Search<'a> {
 
     /// The next route, unless it is too late for it. Those that run end by themselves then.
     fn begin(&mut self) -> bool {
-        let Some(routes) = std::num::NonZeroUsize::new(self.routes.len()) else {
-            return false;
-        };
+        let begun = self.now();
         // After a verdict no more than a part of the time, so that there is some left
         // to return it in.
         let plan = match self.decided {
-            Some(_) => self.plan.share(routes),
+            Some(_) => self.plan.share(begun, self.routes.len()),
             None => self.plan.whole(),
         };
-        let begun = self.now();
         let end = plan.end.end();
         if end.passed(begun) {
             return false;
         }
-        let count = u32::try_from(self.waiting.len()).unwrap_or(u32::MAX);
+        let count = self.waiting.len();
         let turn = if count > 1 && self.decided.is_none() {
-            let turn = end.share(begun, std::num::NonZeroU32::new(count).unwrap());
+            let turn = Share::at(end, begun, count);
             let mut alarm = plan.end.alarm();
-            alarm.set(turn);
+            alarm.set(turn.end);
             Turn::Within {
                 alarm,
-                beyond: end.left(begun).saturating_sub(turn.left(begun)),
+                beyond: turn.beyond,
             }
         } else {
             Turn::Keeps
@@ -386,10 +383,10 @@ impl<'a> Search<'a> {
         (Tunnel { inner, way }, forward)
     }
 
-    fn failed(&mut self, i: usize, (error, phase, waited): Judged) {
+    fn failed(&mut self, i: usize, Judged(error, phase, waited): Judged) {
         let now = self.now();
         let running = self.running.remove(i);
-        let standing = running.standing(phase, waited);
+        let standing = running.standing(phase, waited.duration());
         // It never came to anything of this route.
         if matches!(error, Error::Timeout { step, .. } if step == ConnectStep::Routes) {
             if self.decided.is_some() {
@@ -440,12 +437,9 @@ impl<'a> Search<'a> {
         if end == Deadline::NEVER {
             return;
         }
-        let count = u32::try_from(self.routes.len()).unwrap_or(u32::MAX);
-        let left = end.left(now);
-        let part = left / count.max(1);
-        let end = now + part;
+        let cut = Share::at(end, now, self.routes.len());
         for running in &mut self.running {
-            running.attempt.end_early(end, left - part);
+            running.attempt.end_early(cut);
             running.turn = Turn::Keeps;
             running.work.ring();
         }
@@ -463,11 +457,11 @@ impl<'a> Search<'a> {
             {
                 // First, so that nobody polls it from here on.
                 let (rest, at_rest) = running.work.give_up();
-                let (_, phase, waited) = running.attempt.given_up(now);
+                let Judged(_, phase, waited) = running.attempt.given_up(now);
                 // If somebody does right now, something has happened there, and nobody can
                 // say yet that it was silence.
                 let evidence = if at_rest {
-                    running.standing(phase, waited).evidence(&error)
+                    running.standing(phase, waited.duration()).evidence(&error)
                 } else {
                     Evidence::Nothing
                 };

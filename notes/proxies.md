@@ -136,33 +136,11 @@ Give `Auth` transitions ownership of the state they consume. `Plan::Start` requi
 
 Expose the core's accumulated disposition at the final head, distinguishing a connection that must close from one that could be reused after draining. This lets CONNECT reject a connection-bound retry or reconnect immediately without tracking the interim sequence. Keep the end check and the tests for interim close, malformed challenge bodies and bytes belonging to the tunnel. In the same area, `Connect::needed` knows the head terminator suffix and keeps a second content-length countdown in `Retry` beside the core decoder. Give the core a conservative read bound for handoff-sensitive users. It can retain the current tiny reads for unknown framing until it can prove a larger safe bound.
 
-## PXY-051 - The share of time for each route is computed in several places
-
-*Hygiene hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-**The same time split has several owners.** `connector::reader`, `connector/attempt.rs::Plan::share`, `connector/search.rs::begin` and `end_early` all convert a route count to a saturated u32. The last manually divides, adds to now and calculates a remainder while the others use a duration, `Cutoff::share` or `Deadline::share`. The finite arithmetic agrees today. The choice of original versus remaining count and the clock sample are meaningful differences. A shared split operation taking an explicit sample and count could return the deadline and remainder together. Preserve an infinite deadline and keep the reader's duration classification separate. Test odd nanosecond budgets, exhausted and unlimited deadlines, and both count policies. A scoped text rule can bar fresh divisions in the search.
-
-*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-`Search::begin` uses `Deadline::share` for the ordinary turn and `Plan::share` for a new attempt after a decisive failure. `Search::end_early` recomputes that latter division for existing attempts with `now + left / count` and a special case for NEVER. The latter two agree on the divisor and unlimited case, with different sampling times. Use one share calculation yielding the deadline and remainder at an explicit instant. Keep the ordinary turn's waiting count and `ProxyConnector::reader`'s initial health comparison share distinct.
-
 ## PXY-056 - Three outcomes of reaching a proxy are pairs and flags
 
 *Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
 
 `Reached` and `Opened` pair a stream with optional forwarding. A forwarded proxy connection is already called a Tunnel, and standalone `tunnel` silently discards the second tuple member. Make forward and connected-to-target outcomes distinct, with the proxy login attached only to the former. Express a socket requirement through the requested handoff type instead of `Means.needs_socket`. Preserve `Unclaimed` until the recipient actually takes responsibility, especially during the origin TLS race.
-
-## PXY-058 - The times in a judgement mean different things
-
-*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-`Judged = (Error, Phase, Duration)` uses the duration for time given in `judge` and elapsed in `given_up`. `Waiting` uses None for a missed start, zero for local allowance and a separate beyond duration for a shortened deadline. `Attempt.last` and `Waiting.beyond` are published under separate locks. Make one cutoff revision carry both values and distinguish a turn observation from terminal elapsed evidence. A driver polling on another thread can currently read between those stores. This is a representation concern, not a demonstrated incorrect verdict. Preserve the second `Attempt::accept` at handover from a helper, where time may have advanced.
-
-## PXY-059 - The order of progress treats two branches as steps
-
-*Design hunt, `proxy-connect`; paths relative to `crates/straumr-proxy/src/`.*
-
-`Reach` derives Ord and `ProgressMark::advance` takes max, though TlsAnswered and ProxyReady are mutually exclusive branches. ProxyReady sorts higher and permits failover where TlsAnswered forbids it. Model admissible transitions explicitly with a sticky peer-replied fact. Keep the per-connection notification reset on reconnect separate from attempt-wide progress. `Leg::read` marks the first byte before callbacks and `AttemptProgress::answered` also updates memory. Removing the early mark would lose evidence while another thread is judging the attempt.
 
 ## PXY-063 - The connector decides, schedules and dials in one place
 
