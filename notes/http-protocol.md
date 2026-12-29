@@ -144,20 +144,6 @@ Return a complete section or an oversized summary. Today HeaderList::iter and ge
 
 Replace `send_data(..., end_stream: bool) -> Result<usize, SendError>` with a typed offer and outcome recording accepted bytes, whether the end was committed and whether to await writability. Zero today covers a blocked nonempty write, a no-op and a successfully queued empty end. For partial writes check the entire offer against the remaining length as today, then debit only the accepted prefix. Split SendError::Body into content forbidden, length exceeded, premature end and continuation expectation without a body. StreamError::BodyLength also loses whether the total exceeded or fell short. Most errors here already have typed causes. These distinctions are currently lost even by walking the source chain.
 
-## MSG-059 - What proves that a peer did nothing is combined in two places
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-`Queued::Reset` and `Event::Reset` pair ResetCause with an independently supplied unprocessed bool. Make a client refusal carry evidence constructed only from a qualifying peer decision and a response history with no head. Preserve the actual GOAWAY that excluded the stream. A local error and a server-side reset should have no way to mint that evidence. The session can still add its independent knowledge of dispatch and redirects.
-
-The RstStream and GoAway arms of `Connection::handle` independently combine s.response.is_none() with R::untouched. Client::untouched checks interim == 0, Server::untouched always returns false. Both paths agree and `only_a_refusal_without_any_head_says_that_nothing_was_done` exercises them. Move this predicate and the qualifying causes to one response-history transition. Keep the session's Record::unprocessed check in `straumr-http/src/session/pipe.rs`. Its dispatch evidence covers unsent work the core never saw.
-
-## MSG-060 - A request over its limit is a status and a receipt in one value
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-`ServerStream::oversized` is both a status restriction and a receipt for a reset debit. `R::charged` translates one into the other. Use an admitted request or a refusal carrying the limit, known method and prior debit. Replace the nested Result in request_block with explicit admit, answer over-limit, and reject-before-admission outcomes. `budget.rs::Paid` is useful as a required return value, but any handler may call Paid::by(Bound::Stream) without consuming a stream transition. Let the operation that consumes a one-time entitlement return the receipt. Keep Ledger as owner of replenishment and spending.
-
 ## MSG-061 - What follows a rejected section is chosen in several places
 
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
@@ -183,16 +169,6 @@ Give a typed rejection disposition the only mapping to code and event sequence. 
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
 
 `Connection::is_idle` does its own parity test, `StreamId::is_client_initiated` supplies parity to request_block and update_priority, and those two compare against last_peer_stream independently. response_block, request_block, late_data, stream_error and the RstStream and WindowUpdate arms combine idle, excluded, recently reset, possibly forgotten, closed and open in different orders. They generally agree on identity. Their actions legitimately vary by frame and role, including client-only forgotten IDs. Put identity classification in a stream index and give each frame an exhaustive match on that result. Preserve decoding of complete field blocks before exclusion so the HPACK table stays synchronized.
-
-## MSG-065 - The first frame and a continuation are checked on two paths
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**Frame ordering checks are duplicated across success and stream failure.** `frame_step` handles `Decoded::StreamError` with first-SETTINGS and continuation checks. `handle` performs their counterparts for ordinary frames. The first branch assumes that a stream error can never be an acceptable continuation or first settings frame. That holds for the current decoder. Give a decoded item one admission step before dispatch, retaining the distinction between frame, stream and connection errors. Extend `stream_errors_cannot_precede_initial_settings` and the continuation interruption tests into a matrix for both roles and both decoded outcomes.
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-The preface and continuation gates are written twice in frame_step's Decoded::StreamError path and handle's normal path. They agree for the stream faults currently emitted. Route both through one sequencing check on the decoded envelope. Carry frame kind with a stream fault. Today stream_error reconstructs WINDOW_UPDATE from ZeroIncrement and treats the remaining idle faults as frame errors. A new recoverable codec error would silently enter that second case.
 
 ## MSG-066 - Stream numbers use zero and out-of-range values as marks
 

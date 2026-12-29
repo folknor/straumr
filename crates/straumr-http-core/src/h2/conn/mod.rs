@@ -1279,13 +1279,22 @@ impl<R: Role> std::fmt::Debug for Connection<R> {
 /// of the connection is a [`Step`] instead, and comes before all that its frame
 /// has queued.
 #[derive(Debug)]
+enum ResetOutcome {
+    Other(ResetCause),
+    Refused,
+    Excluded {
+        code: ErrorCode,
+        last_stream: StreamId,
+    },
+}
+
+#[derive(Debug)]
 enum Queued {
     ResetsSpent,
     Priority(StreamId, PriorityParams),
     Reset {
         stream: StreamId,
-        cause: ResetCause,
-        unprocessed: bool,
+        outcome: ResetOutcome,
     },
     Rejected {
         stream: StreamId,
@@ -1299,15 +1308,20 @@ impl Queued {
         match self {
             Self::ResetsSpent => Event::ResetsSpent,
             Self::Priority(stream, priority) => Event::Priority { stream, priority },
-            Self::Reset {
-                stream,
-                cause,
-                unprocessed,
-            } => Event::Reset {
-                stream,
-                cause,
-                unprocessed,
-            },
+            Self::Reset { stream, outcome } => {
+                let (cause, unprocessed) = match outcome {
+                    ResetOutcome::Other(cause) => (cause, false),
+                    ResetOutcome::Refused => (ResetCause::Peer(ErrorCode::REFUSED_STREAM), true),
+                    ResetOutcome::Excluded { code, last_stream } => {
+                        (ResetCause::GoAway { code, last_stream }, true)
+                    }
+                };
+                Event::Reset {
+                    stream,
+                    cause,
+                    unprocessed,
+                }
+            }
             Self::Rejected { stream, reason } => Event::Rejected { stream, reason },
             Self::GoAway(code) => Event::GoAway { code },
         }
@@ -2127,6 +2141,20 @@ impl<R: Role> Connection<R> {
         Ok(Paid::by(Bound::Stream))
     }
 
+    /// A refusal is evidence only before any response, including interim heads.
+    fn peer_outcome(s: &Stream<R::StreamState>, cause: ResetCause) -> ResetOutcome {
+        if s.response.is_none() && R::untouched(&s.role) {
+            match cause {
+                ResetCause::Peer(ErrorCode::REFUSED_STREAM) => return ResetOutcome::Refused,
+                ResetCause::GoAway { code, last_stream } => {
+                    return ResetOutcome::Excluded { code, last_stream };
+                }
+                _ => {}
+            }
+        }
+        ResetOutcome::Other(cause)
+    }
+
     /// What a reset of an open stream costs the peer.
     fn charge_reset(&mut self, stream: StreamId) -> Paid {
         let s = self.streams.get(&stream.value());
@@ -2159,8 +2187,7 @@ impl<R: Role> Connection<R> {
             if let Some(error) = cause {
                 self.events.push_back(Queued::Reset {
                     stream,
-                    cause: ResetCause::Local(error),
-                    unprocessed: false,
+                    outcome: ResetOutcome::Other(ResetCause::Local(error)),
                 });
             }
         }
@@ -2195,24 +2222,34 @@ impl<R: Role> Connection<R> {
 
     fn frame_step(&mut self, input: &[u8], now: Option<Instant>) -> Result<Option<Step>, Fail> {
         let rest = input.get(self.start..).unwrap_or_default();
-        let (frame, len) = match frame::decode(rest, self.config.max_frame_size) {
-            Ok(Decoded::Incomplete { .. }) => return Ok(None),
-            Ok(Decoded::Frame { frame, len }) => (frame, len),
-            Ok(Decoded::StreamError { stream, error, len }) => {
-                if self.preface == Preface::FirstSettings {
-                    return Err(ConnErrorKind::Protocol(Violation::SettingsFirst));
-                }
-                if self.collecting.is_some() {
-                    return Err(ConnErrorKind::Protocol(Violation::ContinuationExpected));
-                }
-                self.start += len;
-                let (step, _paid) = self.stream_error(stream, error)?;
-                return Ok(Some(step));
+        let decoded =
+            frame::decode(rest, self.config.max_frame_size).map_err(ConnErrorKind::Frame)?;
+        if matches!(decoded, Decoded::Incomplete { .. }) {
+            return Ok(None);
+        }
+        let first = self.preface == Preface::FirstSettings;
+        if first {
+            if !matches!(&decoded,Decoded::Frame{frame:Frame::Settings(s),..} if !s.is_ack()) {
+                return Err(ConnErrorKind::Protocol(Violation::SettingsFirst));
             }
-            Err(e) => return Err(ConnErrorKind::Frame(e)),
+            self.preface = Preface::Complete;
+        }
+        if let Some(b) = &self.collecting
+            && !matches!(&decoded,Decoded::Frame{frame:Frame::Continuation{stream,..},..} if *stream==b.stream)
+        {
+            return Err(ConnErrorKind::Protocol(Violation::ContinuationExpected));
+        }
+        let (handled, len) = match decoded {
+            Decoded::Frame { frame, len } => (self.handle(frame, self.start, now, first)?, len),
+            Decoded::StreamError {
+                kind,
+                stream,
+                error,
+                len,
+            } => (self.stream_error(kind, stream, error)?, len),
+            Decoded::Incomplete { .. } => return Ok(None),
         };
-        let at = self.start;
-        let (step, _paid) = self.handle(frame, at, now)?;
+        let (step, _paid) = handled;
         if matches!(step, Step::Data { .. }) {
             self.pending_consume = len;
         } else {
@@ -2222,17 +2259,19 @@ impl<R: Role> Connection<R> {
     }
 
     /// A frame that breaks a rule of its stream only.
-    fn stream_error(&mut self, stream: StreamId, error: FrameError) -> Handled {
+    fn stream_error(
+        &mut self,
+        kind: frame::FrameType,
+        stream: StreamId,
+        error: FrameError,
+    ) -> Handled {
         if !self.excluded(stream) {
             if self.is_idle(stream.value()) {
                 // PRIORITY can name an idle stream, but RST_STREAM must
                 // not (RFC 9113 section 6.4), so a bad one cannot be
                 // answered on its stream.
-                return Err(if error == FrameError::ZeroIncrement {
-                    ConnErrorKind::Protocol(Violation::IdleStream {
-                        kind: frame::FrameType::WINDOW_UPDATE,
-                        stream,
-                    })
+                return Err(if kind == frame::FrameType::WINDOW_UPDATE {
+                    ConnErrorKind::Protocol(Violation::IdleStream { kind, stream })
                 } else {
                     ConnErrorKind::Frame(error)
                 });
@@ -2248,20 +2287,7 @@ impl<R: Role> Connection<R> {
 
     /// What a frame costs is paid before anything goes out for it.
     #[allow(clippy::too_many_lines)]
-    fn handle(&mut self, f: Frame<'_>, at: usize, now: Option<Instant>) -> Handled {
-        let first = self.preface == Preface::FirstSettings;
-        if first {
-            match f {
-                Frame::Settings(s) if !s.is_ack() => self.preface = Preface::Complete,
-                _ => return Err(ConnErrorKind::Protocol(Violation::SettingsFirst)),
-            }
-        }
-        if let Some(b) = &self.collecting {
-            match f {
-                Frame::Continuation { stream, .. } if stream == b.stream => {}
-                _ => return Err(ConnErrorKind::Protocol(Violation::ContinuationExpected)),
-            }
-        }
+    fn handle(&mut self, f: Frame<'_>, at: usize, now: Option<Instant>, first: bool) -> Handled {
         match f {
             Frame::Data {
                 stream,
@@ -2442,10 +2468,7 @@ impl<R: Role> Connection<R> {
                 self.release_connection(s.held);
                 self.events.push_back(Queued::Reset {
                     stream,
-                    cause: ResetCause::Peer(code),
-                    unprocessed: code == ErrorCode::REFUSED_STREAM
-                        && s.response.is_none()
-                        && R::untouched(&s.role),
+                    outcome: Self::peer_outcome(&s, ResetCause::Peer(code)),
                 });
                 Ok((Step::Nothing, paid))
             }
@@ -2577,8 +2600,10 @@ impl<R: Role> Connection<R> {
                             self.release_connection(s.held);
                             self.events.push_back(Queued::Reset {
                                 stream: StreamId::masked(id),
-                                cause: ResetCause::GoAway { code, last_stream },
-                                unprocessed: s.response.is_none() && R::untouched(&s.role),
+                                outcome: Self::peer_outcome(
+                                    &s,
+                                    ResetCause::GoAway { code, last_stream },
+                                ),
                             });
                         }
                     }

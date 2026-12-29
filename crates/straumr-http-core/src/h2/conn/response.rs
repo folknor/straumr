@@ -160,7 +160,7 @@ impl ResponseHead {
             if matches!(actual, ResponseKind::HandOff(_))
                 || self
                     .kind
-                    .is_some_and(|planned| planned != actual || s.role.unknown_method)
+                    .is_some_and(|planned| planned != actual || s.role.unknown_method())
             {
                 return Err(SendError::Status);
             }

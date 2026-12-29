@@ -314,6 +314,7 @@ fn test_priority_frame_errors_are_stream_errors() {
     assert_eq!(
         decode_one(&wire).unwrap(),
         Decoded::StreamError {
+            kind: FrameType::PRIORITY,
             stream: sid(3),
             error: FrameError::BadLength {
                 kind: FrameType::PRIORITY,
@@ -356,6 +357,7 @@ fn test_window_update_zero() {
     assert_eq!(
         decode_one(&wire).unwrap(),
         Decoded::StreamError {
+            kind: FrameType::WINDOW_UPDATE,
             stream: sid(5),
             error: FrameError::ZeroIncrement,
             len: wire.len()

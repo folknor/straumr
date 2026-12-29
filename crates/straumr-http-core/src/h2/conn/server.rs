@@ -115,12 +115,28 @@ impl OversizedHead {
 pub struct ServerStream {
     priority: PriorityParams,
     /// There is an [`OversizedHead`] in the place of its request.
-    oversized: bool,
-    pub(super) unknown_method: bool,
+    refusal: Option<Refusal>,
     /// An extended CONNECT's :protocol.
     protocol: Option<Box<[u8]>>,
 }
 
+#[derive(Debug)]
+struct Refusal {
+    head: OversizedHead,
+    _debit: Paid,
+}
+impl ServerStream {
+    pub(super) fn unknown_method(&self) -> bool {
+        self.refusal
+            .as_ref()
+            .is_some_and(|r| r.head.method().is_none())
+    }
+}
+enum Admission {
+    Accept(fields::Mapped),
+    Answer(OversizedHead),
+    Reject(Rejection),
+}
 impl sealed::Sealed for Server {
     type StreamState = ServerStream;
     fn untouched(_: &ServerStream) -> bool {
@@ -131,7 +147,7 @@ impl sealed::Sealed for Server {
         1
     }
     fn charged(stream: &ServerStream) -> bool {
-        stream.oversized
+        stream.refusal.is_some()
     }
     fn headers(conn: &mut ServerConn, stream: StreamId, end: bool) -> Handled {
         conn.request_block(stream, end)
@@ -232,22 +248,30 @@ impl Connection<Server> {
                 &self.limits,
             )
         };
-        let mapped = mapped.map_err(|reason| OversizedHead::new(reason, &self.list));
+        let mapped = match mapped {
+            Ok(request) => Admission::Accept(request),
+            Err(reason) => match OversizedHead::new(reason, &self.list) {
+                Ok(head) => Admission::Answer(head),
+                Err(reason) => Admission::Reject(reason),
+            },
+        };
         let (request, paid) = match mapped {
-            Ok(mapped) => {
+            Admission::Accept(mapped) => {
                 s.request_length = mapped.request_length;
                 s.method = mapped.method;
                 s.role.protocol = mapped.protocol;
                 (Ok((mapped.head, mapped.scheme)), self.ledger.work())
             }
-            Err(Ok(head)) => {
+            Admission::Answer(head) => {
                 let paid = self.pay_for_reset();
                 s.method = head.method.as_ref().map_or(Kind::Other, Kind::from);
-                s.role.oversized = true;
-                s.role.unknown_method = head.method.is_none();
-                (Err(head), paid)
+                s.role.refusal = Some(Refusal {
+                    head: head.clone(),
+                    _debit: paid,
+                });
+                (Err(head), Paid::by(Bound::Stream))
             }
-            Err(Err(reason)) => {
+            Admission::Reject(reason) => {
                 self.events.push_back(Queued::Rejected { stream, reason });
                 return self.refuse(stream, ErrorCode::PROTOCOL_ERROR, end_stream);
             }
@@ -329,10 +353,10 @@ impl Connection<Server> {
         }
         // Nobody knows what was asked for, so it is not granted either: no 2xx
         // opens a tunnel, and no 100 asks for the body.
-        if s.role.oversized && status.status.as_u16() < 400 {
+        if s.role.refusal.is_some() && status.status.as_u16() < 400 {
             return Err(SendError::Status);
         }
-        if s.role.unknown_method && !end_stream {
+        if s.role.unknown_method() && !end_stream {
             return Err(SendError::Body);
         }
         let (section, framing) = Section::response(s.method, status, fields, end_stream)?;

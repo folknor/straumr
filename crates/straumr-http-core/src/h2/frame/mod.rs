@@ -628,6 +628,8 @@ pub enum Decoded<'a> {
     /// bytes. (A `PRIORITY` frame of the wrong length, or one naming its own
     /// stream; a `WINDOW_UPDATE` of 0 on a stream.)
     StreamError {
+        /// The received frame type.
+        kind: FrameType,
         /// The stream to reset.
         stream: StreamId,
         /// What was wrong.
@@ -702,6 +704,7 @@ pub fn decode(input: &[u8], max_frame_size: u32) -> Result<Decoded<'_>, FrameErr
     match parse(header, payload) {
         Ok(frame) => Ok(Decoded::Frame { frame, len }),
         Err(Fault::Stream(error)) => Ok(Decoded::StreamError {
+            kind: header.kind,
             stream: header.stream,
             error,
             len,
