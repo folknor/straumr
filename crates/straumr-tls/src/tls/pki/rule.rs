@@ -109,10 +109,11 @@ fn of_der(error: &der::Error) -> model::Der {
 fn of_rsa(error: &rsa::Error) -> C {
     use rsa::Error as Rsa;
     C::Rsa(project!(error, Rsa [
-        UnexpectedAlgorithm EvenModulus Exponent PrimeCount MessageTooLong InvalidLength
+        UnexpectedAlgorithm EvenModulus Exponent MessageTooLong InvalidLength
         Verification InvalidKey SelfCheck
     ]
         Rsa::Der(error) => return C::Der(of_der(error)),
+        Rsa::PrimeCount { .. } => model::Rsa::PrimeCount,
         Rsa::ModulusBits { .. } => model::Rsa::ModulusBits,
         Rsa::Entropy(_) => model::Rsa::Entropy,
         Rsa::Decryption(_) => model::Rsa::Decryption,
