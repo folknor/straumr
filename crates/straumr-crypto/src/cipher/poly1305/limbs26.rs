@@ -1,3 +1,4 @@
+// The limb layout and carry chain follow poly1305-donna via purecrypto (see NOTICE).
 #[inline]
 pub(super) fn multiply(h: [u64; 5], r: [u32; 5], s: [u32; 4]) -> [u32; 5] {
     let [h0, h1, h2, h3, h4] = h;

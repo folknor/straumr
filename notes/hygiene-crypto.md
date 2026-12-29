@@ -27,22 +27,6 @@ The entries were written while this was part of `straumr-tls`. Paths under
 
 ---
 
-## CRY-030 - Where two kernels of `purecrypto` came from is not known
-
-*From `tls-symmetric`; paths relative to `crates/straumr-crypto/`.*
-
-`NOTICE` credits `purecrypto`, and `BearSSL` for the AES circuit whose gate
-order it follows. The Poly1305 arithmetic and the AVX2 SHA-512 kernel came with
-`purecrypto` as well. Their comments named poly1305-donna and OpenSSL before,
-and now describe the arithmetic and the layout. Whether `purecrypto` copied code
-from either, or wrote the same algorithm, was not established. Under the licence
-of OpenSSL that would need a notice.
-
-Move: compare the two files with both projects, at the revision of `purecrypto`
-that `NOTICE` names, and credit or rule out each.
-
-Bench: PARTLY - if other code has to replace them: `brokkr bench digest --algo sha512 --mask haswell` for the AVX2 SHA-512 (check record.child.kernel_sha512), wall, and `brokkr bench chacha20poly1305 --part poly1305 --mask sandybridge,haswell,none --message 64,200,256,384,16384`, kv.ns_per_message, for Poly1305 by itself. Where the code came from is no measurement.
-
 ## CRY-068 - Point formulas written twice
 
 *From `tls-pubkey`; paths relative to `crates/straumr-crypto/`, or its `src/`.*

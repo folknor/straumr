@@ -318,6 +318,11 @@ pub(crate) fn compress512_soft_blocks(state: &mut [u64; 8], data: &[u8]) {
 /// second block's rounds then just read the buffer. An odd last block is
 /// loaded into both lanes and only its first-lane rounds are run.
 ///
+// purecrypto credits the two-block lane layout to OpenSSL. Comparing
+// crypto/sha/asm/sha512-x86_64.pl at 4cb31128b5790819dfeea2739fbde265f71a10a2,
+// the shared part is the layout. OpenSSL interleaves generated instructions
+// with scalar rounds on a moving stack. This Rust kernel indexes a fixed
+// schedule buffer and expresses the rounds separately with intrinsics.
 /// Two builds of the same kernel: AVX2 (`σ` rotations as shift pairs) and
 /// AVX-512VL (`vprorq` rotations and a three-way `vpternlogq` XOR, still on
 /// 256-bit vectors). The shorter schedule is worth about 18% on Zen 5.

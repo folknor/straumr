@@ -1,3 +1,4 @@
+// The limb layout and carry chain follow poly1305-donna via purecrypto (see NOTICE).
 use crate::zeroize::Zeroize;
 
 const M44: u64 = 0x0fff_ffff_ffff;

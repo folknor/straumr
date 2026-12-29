@@ -80,3 +80,11 @@ records with shared byte strings. full.bin holds both suites in the source
 checkout. sample.bin selects short examples from both for the CPU level tests.
 Only SHA-256 digests of RFC 9881 Appendix C key encodings are included
 (https://www.rfc-editor.org/rfc/rfc9881.html, IETF Trust, 2025).
+
+src/cipher/poly1305/{imp,radix26,limbs26}.rs via purecrypto above.
+The limb layouts, product order and carry chains follow poly1305-donna-64.h
+and poly1305-donna-32.h. The Rust code uses arrays, native wide products
+and interleaved evaluation on 64-bit targets.
+https://github.com/floodyberry/poly1305-donna commit e6ad6e091d30d7f4ec2d4f978be1fcfcbce72781
+Andrew Moon. The headers have no copyright line. Public domain option,
+see LICENSES/poly1305-donna. The revision identifies the comparison source.
