@@ -22,6 +22,7 @@ use straumr_diagnostics::{DiscoveryAction, DiscoveryCause, DiscoveryStage, Proxy
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Generation {
     told: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
     pub(crate) missed: Option<(DiscoveryStage, usize)>,
 }
 impl Generation {

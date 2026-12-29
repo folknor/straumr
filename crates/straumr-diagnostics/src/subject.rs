@@ -21,6 +21,8 @@ pub enum EventSubject {
     Identity(std::num::NonZeroU64),
     SocketBinding(std::num::NonZeroU64),
     KeyLog(usize),
+    /// A single invocation, also on late process reports after PID reuse.
+    ProxyHelper(std::num::NonZeroU64),
 }
 
 /// As the events have it. The connection of a client is there once, so what is said of it is said
@@ -236,7 +238,10 @@ impl Event {
             Self::ProxyHelperFailed { helper, code, .. }
                 if matches!(helper.query.exit(Some(code)), ProxyHelperExit::Inactive) =>
             {
-                parts(None, (Debug, None))
+                parts(
+                    Some(Other(EventSubject::ProxyHelper(helper.number))),
+                    (Debug, None),
+                )
             }
             Self::ProxyPacShortage {
                 cause: ProxyPacShortage::NamePending,
@@ -346,19 +351,22 @@ impl Event {
                 (JUDGEMENT, Some(judgement)),
             ),
             Self::ProcessOutlivesKill {
-                owner: ProcessOwner::ProxyHelper(_),
+                owner: ProcessOwner::ProxyHelper(helper),
                 ..
             }
             | Self::ProcessStopFailed {
-                owner: ProcessOwner::ProxyHelper(_),
+                owner: ProcessOwner::ProxyHelper(helper),
                 ..
             }
-            | Self::EntropyUnavailable
+            | Self::ProxyHelperFailed { helper, .. }
+            | Self::ProxyHelperMissing { helper } => parts(
+                Some(Other(EventSubject::ProxyHelper(helper.number))),
+                (Warn, None),
+            ),
+            Self::EntropyUnavailable
             | Self::ProxyClockUnavailable
             | Self::ProxyBypassEntrySkipped { .. }
             | Self::ProxyDiscovery { .. }
-            | Self::ProxyHelperFailed { .. }
-            | Self::ProxyHelperMissing { .. }
             | Self::ProxyPacShortage { .. }
             | Self::ProxyPacWorkerQuarantined { .. }
             | Self::ProxySspiCleanupFailed { .. }
@@ -610,14 +618,21 @@ mod tests {
             session.subject(),
             Some(EventSubject::SftpSession(crate::SessionId::TEST))
         );
+        let first = crate::HelperInvocation::new(crate::ProxyHelperQuery::GnomeSettings);
+        let second = crate::HelperInvocation::new(crate::ProxyHelperQuery::NetworkManagerLease);
+        let exit = |helper| Event::ProxyHelperFailed {
+            helper,
+            pid: 1,
+            code: 8,
+        };
+        let delayed = late(ProcessOwner::ProxyHelper(first));
         assert_eq!(
-            late(ProcessOwner::ProxyHelper(crate::HelperInvocation {
-                query: crate::ProxyHelperQuery::GnomeSettings,
-                number: std::num::NonZeroU64::MIN
-            }))
-            .subject(),
-            None
+            exit(first).subject(),
+            Some(EventSubject::ProxyHelper(first.number))
         );
+        assert_eq!(delayed.subject(), exit(first).subject());
+        assert_ne!(delayed.subject(), exit(second).subject());
+        assert_eq!(exit(second).level(), Level::Debug);
     }
 
     /// A connection of a server without a number has had its handshake all the same.
