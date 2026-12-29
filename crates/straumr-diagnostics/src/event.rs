@@ -668,8 +668,8 @@ events! {
     /// and lists. A handshake judges its peer once. The numbers say nothing else, and those of
     /// a judgement and of a search are never the same.
     TlsCertificateRejected {
-        judgement: u64,
-        search: u64,
+        judgement: JudgementId,
+        search: SearchId,
         /// In the chain as the peer sent it.
         index: usize,
         cause: CertificateRejection,
@@ -677,8 +677,8 @@ events! {
     /// A try to use a revocation list came to nothing. The same list can count for another
     /// issuer of that name, and it may have shown before that a certificate is revoked.
     TlsCrlSkipped {
-        judgement: u64,
-        search: u64,
+        judgement: JudgementId,
+        search: SearchId,
         child_index: Option<usize>,
         /// Zero-based within the search, shared with path rejections.
         issuer: usize,
@@ -688,8 +688,8 @@ events! {
     /// This search had more to tell than it may. Each different detail is told once, and no
     /// more than 32 of them. A [`TlsPeerRefused`](Self::TlsPeerRefused) is never left out for that.
     TlsDetailOmitted {
-        judgement: u64,
-        search: u64,
+        judgement: JudgementId,
+        search: SearchId,
     },
     /// So many files or entries of the system's trust store cannot be used. What
     /// only they vouch for is not trusted.
@@ -714,8 +714,8 @@ events! {
     /// compared. A certificate that is trusted as itself is its own anchor, and there is
     /// nothing below. Other paths may still succeed.
     TlsPathRejected {
-        judgement: u64,
-        search: u64,
+        judgement: JudgementId,
+        search: SearchId,
         child_index: usize,
         anchor: bool,
         /// Zero-based within the search.
@@ -727,7 +727,7 @@ events! {
     /// of the judgement and says the same as the error, whose `CertificateError::judgement`
     /// is this number. It can come after the handshake was given up, and then no error does.
     TlsPeerRefused {
-        judgement: u64,
+        judgement: JudgementId,
         /// Of this side. A client refused a server.
         role: TlsRole,
         cause: CertificateRejection,
@@ -736,17 +736,17 @@ events! {
         /// The certificate that the failed check was about, in the chain as the peer sent it, if
         /// it was one of those. It need not be the one to replace: a signature can fail for the
         /// issuer that was tried.
-        index: Option<usize>,
+        index: Option<ChainIndex>,
         /// The entry of that chain whose stapled OCSP response led to this.
-        ocsp_index: Option<usize>,
+        ocsp_index: Option<OcspIndex>,
     },
     /// Windows or macOS trusts a server by itself, and a try to learn from this stapled OCSP
     /// response whether a certificate of the path is revoked came to nothing. The system has it
     /// too, and what it makes of it decides. The built-in verification would refuse a server for
     /// it. This is a detail too, and `search` is the number of the checks after the verdict.
     TlsStapleSkipped {
-        judgement: u64,
-        search: u64,
+        judgement: JudgementId,
+        search: SearchId,
         /// The entry that the response came with, in the chain as the server sent it.
         index: usize,
         child_index: usize,
@@ -757,7 +757,7 @@ events! {
     /// What Windows or macOS had decided about a peer that is refused. If it had accepted,
     /// a rule of this stack refuses.
     TlsSystemVerdict {
-        judgement: u64,
+        judgement: JudgementId,
         verdict: TlsSystemVerdict,
     },
     /// A handshake found no thread for a verifier that blocks, since too many are at work

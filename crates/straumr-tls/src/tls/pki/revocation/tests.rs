@@ -9,8 +9,12 @@ use straumr_crypto::algorithm_oid;
 use straumr_diagnostics::CrlRejection as Skip;
 
 fn unknown_status(cause: Skip, count: usize) -> Fault {
-    Fault::at(Reason::RevocationUndetermined, 0)
-        .with_skips((0..count).map(|i| (straumr_diagnostics::TlsCrl::Configured(i), cause)))
+    Fault::at(Reason::RevocationUndetermined, 0).with_skips((0..count).map(|i| {
+        (
+            straumr_diagnostics::TlsCrl::Configured(straumr_diagnostics::CrlIndex(i)),
+            cause,
+        )
+    }))
 }
 
 /// A CRL signed by the CA that revokes the leaf serial → chain

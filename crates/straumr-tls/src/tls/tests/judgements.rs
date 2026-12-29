@@ -29,8 +29,8 @@ fn refused_once<'a>(events: &'a [Event], role: TlsRole, error: &Error) -> &'a [E
         role,
         cause: refusal.reason().diagnostic(),
         alert: straumr_diagnostics::TlsAlertCode(refusal.alert().as_u8()),
-        index: refusal.position(),
-        ocsp_index: refusal.ocsp_position(),
+        index: refusal.position().map(straumr_diagnostics::ChainIndex),
+        ocsp_index: refusal.ocsp_position().map(straumr_diagnostics::OcspIndex),
     };
     assert_eq!(*last, expected, "{error:?}");
     for detail in details {
@@ -41,7 +41,7 @@ fn refused_once<'a>(events: &'a [Event], role: TlsRole, error: &Error) -> &'a [E
 }
 
 #[track_caller]
-fn judgement_of(event: &Event) -> u64 {
+fn judgement_of(event: &Event) -> straumr_diagnostics::JudgementId {
     match *event {
         Event::TlsCertificateRejected { judgement, .. }
         | Event::TlsCrlSkipped { judgement, .. }
@@ -351,7 +351,7 @@ fn a_judgement_with_several_searches_keeps_them_apart() {
             Event::TlsCrlSkipped {
                 judgement,
                 search,
-                list: TlsCrl::Configured(0),
+                list: TlsCrl::Configured(straumr_diagnostics::CrlIndex(0)),
                 child_index: Some(0),
                 issuer: 0,
                 cause: CrlRejection::OutsideValidity,
@@ -400,8 +400,14 @@ fn a_skipped_list_can_be_found() {
     let expired = CrlRejection::OutsideValidity;
     let undated = CrlRejection::MissingNextUpdate;
     let own = [
-        (TlsCrl::Configured(0), expired),
-        (TlsCrl::Configured(2), undated),
+        (
+            TlsCrl::Configured(straumr_diagnostics::CrlIndex(0)),
+            expired,
+        ),
+        (
+            TlsCrl::Configured(straumr_diagnostics::CrlIndex(2)),
+            undated,
+        ),
     ];
     let all = [own[0], own[1], (TlsCrl::Stapled, undated)];
     assert_eq!(
@@ -421,7 +427,13 @@ fn a_skipped_list_can_be_found() {
     assert_eq!(ders(&store), [s.crl(9), s.undated_crl(8)]);
     assert_eq!(
         skipped(store, s.crl(9)),
-        (true, vec![(TlsCrl::Configured(1), undated)])
+        (
+            true,
+            vec![(
+                TlsCrl::Configured(straumr_diagnostics::CrlIndex(1)),
+                undated
+            )]
+        )
     );
 }
 

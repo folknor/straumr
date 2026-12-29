@@ -39,6 +39,8 @@
 
 pub mod certificate;
 mod client;
+mod ids;
+pub use ids::{ChainIndex, CrlIndex, JudgementId, OcspIndex, SearchId};
 mod gather;
 mod http;
 mod locks;

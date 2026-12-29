@@ -692,7 +692,7 @@ fn delegated_responder_revocation_follows_crls_unless_nocheck() {
             assert_eq!(
                 why(run(crls, ocsp)),
                 Fault::at(Reason::RevocationUndetermined, 0)
-                    .with_skips([(TlsCrl::Configured(0), cause)])
+                    .with_skips([(TlsCrl::Configured(straumr_diagnostics::CrlIndex(0)), cause)])
             );
         }
     }

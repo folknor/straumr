@@ -164,7 +164,7 @@ impl<'a> Lists<'a> {
         }
         let own = own.into_iter().flatten().map(|&index| {
             (
-                TlsCrl::Configured(index),
+                TlsCrl::Configured(straumr_diagnostics::CrlIndex(index)),
                 &configured.entries.crls[index].crl,
             )
         });
@@ -537,7 +537,10 @@ mod tests {
             }
             assert_eq!(model, store.entries.by_issuer);
         }
-        let (own, stapled) = (TlsCrl::Configured, TlsCrl::Stapled);
+        let (own, stapled) = (
+            |i| TlsCrl::Configured(straumr_diagnostics::CrlIndex(i)),
+            TlsCrl::Stapled,
+        );
         for (lists, staple, expected) in [
             (&[][..], &first, &[(stapled, &first)][..]),
             (&[&third], &first, &[(stapled, &first)]),

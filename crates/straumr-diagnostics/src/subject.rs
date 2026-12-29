@@ -15,7 +15,7 @@ pub enum EventSubject {
     /// An SFTP session.
     SftpSession(u64),
     /// The judgement of a peer's certificate in one handshake.
-    Judgement(u64),
+    Judgement(crate::JudgementId),
     /// A server as a whole, or one of its listeners.
     Server(u64),
     Identity(std::num::NonZeroU64),
@@ -34,10 +34,13 @@ struct Parts {
     about: Option<About>,
     handshake: Option<TlsHandshake>,
     level: Level,
-    judgement: Option<u64>,
+    judgement: Option<crate::JudgementId>,
 }
 
-const fn parts(about: Option<About>, (level, judgement): (Level, Option<u64>)) -> Parts {
+const fn parts(
+    about: Option<About>,
+    (level, judgement): (Level, Option<crate::JudgementId>),
+) -> Parts {
     Parts {
         about,
         handshake: None,
@@ -64,11 +67,10 @@ impl Event {
     /// connection and not its server. `None` too if that is not known, for which some fields
     /// have a zero.
     pub const fn subject(self) -> Option<EventSubject> {
-        use EventSubject::{Connection, Judgement, Server, SftpSession};
+        use EventSubject::{Connection, Server, SftpSession};
         let about = self.parts().about;
         match about {
-            None
-            | Some(About::Other(Connection(0) | SftpSession(0) | Judgement(0) | Server(0))) => None,
+            None | Some(About::Other(Connection(0) | SftpSession(0) | Server(0))) => None,
             Some(About::Other(subject)) => Some(subject),
             Some(About::Client(connection)) => Some(Connection(connection.id.get())),
         }
@@ -104,7 +106,7 @@ impl Event {
     }
 
     /// The certificate judgement reported directly or through a connection failure.
-    pub const fn judgement(self) -> Option<u64> {
+    pub const fn judgement(self) -> Option<crate::JudgementId> {
         self.parts().judgement
     }
 
@@ -343,14 +345,7 @@ impl Event {
             | Self::TlsStapleSkipped { judgement, .. }
             | Self::TlsSystemVerdict { judgement, .. } => parts(
                 Some(Other(Judgement(judgement))),
-                (
-                    JUDGEMENT,
-                    if judgement == 0 {
-                        None
-                    } else {
-                        Some(judgement)
-                    },
-                ),
+                (JUDGEMENT, Some(judgement)),
             ),
             Self::ProcessOutlivesKill {
                 owner: ProcessOwner::ProxyHelper(_),
@@ -396,7 +391,7 @@ impl Event {
 }
 
 impl ProxyRouteFailure {
-    const fn diagnostic(self) -> (Level, Option<u64>) {
+    const fn diagnostic(self) -> (Level, Option<crate::JudgementId>) {
         match self {
             Self::ProxyTls(cause) => cause.diagnostic(),
             Self::Internal => (Level::Error, None),
@@ -447,7 +442,8 @@ mod tests {
     #[test]
     fn a_failed_connection_leads_to_the_judgement_behind_it() {
         let cause = CertificateRejection::Expired;
-        let judgement = Some(7);
+        let id = crate::JudgementId::next();
+        let judgement = Some(id);
         let failure = TlsFailure::Certificate {
             judgement,
             cause,
@@ -473,14 +469,14 @@ mod tests {
         let went = retired(HttpConnectionEnd::Retired(HttpRetirement::GoAway));
         assert_eq!((went.judgement(), went.level()), (None, Level::Debug));
         let refused = Event::TlsPeerRefused {
-            judgement: 7,
+            judgement: id,
             role: TlsRole::Client,
             cause,
             alert: crate::TlsAlertCode(45),
             index: None,
             ocsp_index: None,
         };
-        assert_eq!(refused.subject(), Some(EventSubject::Judgement(7)));
+        assert_eq!(refused.subject(), Some(EventSubject::Judgement(id)));
         assert_eq!(refused.judgement(), judgement);
     }
 
@@ -571,15 +567,16 @@ mod tests {
             check(TlsFailure::Limit(limit), Level::Debug, None);
         }
         check(TlsFailure::Internal, Level::Error, None);
+        let id = crate::JudgementId::next();
         check(
             TlsFailure::Certificate {
-                judgement: Some(4),
+                judgement: Some(id),
                 index: None,
                 ocsp_index: None,
                 cause: CertificateRejection::Expired,
             },
             Level::Debug,
-            Some(4),
+            Some(id),
         );
     }
 

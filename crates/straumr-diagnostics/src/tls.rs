@@ -41,10 +41,10 @@ pub enum TlsFailure {
     Certificate {
         /// The number in [`Event::TlsPeerRefused`](crate::Event::TlsPeerRefused) and in the
         /// details of that judgement. `None` if nobody listened as it began.
-        judgement: Option<u64>,
+        judgement: Option<crate::JudgementId>,
         /// Zero-based peer certificate and response entry on the attempted path.
-        index: Option<usize>,
-        ocsp_index: Option<usize>,
+        index: Option<crate::ChainIndex>,
+        ocsp_index: Option<crate::OcspIndex>,
         cause: CertificateRejection,
     },
     /// The client has to have a certificate, and sent none.
@@ -152,10 +152,10 @@ impl TlsFailure {
     }
 
     /// The number of the judgement that refused the certificate.
-    pub const fn judgement(self) -> Option<u64> {
+    pub const fn judgement(self) -> Option<crate::JudgementId> {
         match self {
             Self::Certificate {
-                judgement: Some(id @ 1..),
+                judgement: Some(id),
                 ..
             } => Some(id),
             _ => None,
@@ -280,11 +280,11 @@ impl TlsCause {
     }
 
     /// As [`TlsFailure::judgement`].
-    pub const fn judgement(self) -> Option<u64> {
+    pub const fn judgement(self) -> Option<crate::JudgementId> {
         self.diagnostic().1
     }
 
-    pub(crate) const fn diagnostic(self) -> (Level, Option<u64>) {
+    pub(crate) const fn diagnostic(self) -> (Level, Option<crate::JudgementId>) {
         match self {
             Self::Tls(failure) => (failure.level(), failure.judgement()),
             Self::Transport(_) | Self::Unknown => (Level::Debug, None),

@@ -206,11 +206,11 @@ impl HttpFailure {
     }
 
     /// As [`TlsFailure::judgement`](crate::TlsFailure::judgement).
-    pub const fn judgement(self) -> Option<u64> {
+    pub const fn judgement(self) -> Option<crate::JudgementId> {
         self.diagnostic().1
     }
 
-    pub(crate) const fn diagnostic(self) -> (Level, Option<u64>) {
+    pub(crate) const fn diagnostic(self) -> (Level, Option<crate::JudgementId>) {
         match self {
             Self::OriginTls(cause) | Self::ProxyTls(cause) | Self::PacTls(cause) => {
                 cause.diagnostic()

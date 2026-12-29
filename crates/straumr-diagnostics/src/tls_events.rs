@@ -13,7 +13,7 @@ pub enum TlsCrl {
     /// One of the application's, by its place in `CrlStore::iter` of the store that the search
     /// had. That is the store of the configuration, or of the `CertificatePolicy` that a
     /// verifier asked.
-    Configured(usize),
+    Configured(crate::CrlIndex),
     /// The one that the server sent.
     Stapled,
 }

@@ -31,14 +31,10 @@ place is said in the hygiene accounts.
 
 ## DIAG-007 - The numbers of connections, servers, sessions and judgements can be swapped
 
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-* diagnostics/src/client.rs gives a ClientConnection a NonZeroU64 and a purpose, but exposes both fields and strips the nonzero guarantee in next_connection_id. ServerConnection in server.rs has two interchangeable u64 fields and a usize. Event in lib.rs takes raw numbers for a server, a WebSocket, a session, a judgement and a search. ProcessOwner repeats the session number. EventSubject tags them only after construction. Even a subject with a zero can be constructed.
-* The distinction matters before reporting. In tls/src/tls/pki/judgement.rs, Judgement wraps Option<u64>, Trail::open is Option<(u64, u64)> and Trail::tell hands two u64s to arbitrary code returning any Event. Nothing ties a detail to this search. In tls/src/tls/refusal.rs the judgement goes back to Option<u64>. In diagnostics/src/subject.rs direct judgement zero becomes None through subject(), while a nested TlsFailure::Certificate with Some(0) gives Some(0) through judgement(). This is a representable disagreement. I saw no ordinary allocator producing that nested case.
-* Give diagnostics opaque ConnectionId, ServerId, SessionId, JudgementId and SearchId over NonZeroU64, with allocation and read-only access to the number. Keep one connection namespace across clients, servers, proxy routes and WebSocket upgrades. Keep purpose on the client context. Use Option at the boundaries where identity really can be absent. For instance server/src/web/runtime.rs request_timeout can know the connection and listener without having a server. Give it a smaller connection reference. ws/src/conn.rs numbered can take an optional inherited ID. A transferred ID and a request for a fresh one should be distinguishable.
-* Give Trail a SearchContext containing the two IDs. Have tell take a SearchDetail enum without either number and attach its own context. Keep deduplication and the omission limit there. Give chain position, OCSP entry and configured CRL index separate types. In particular TlsPeerRefused currently accepts two Option<usize> from different collections. Keep both when both are known.
-
-# What an event says
+Judgement and search IDs, peer and staple positions, and configured CRL indices
+are now distinct. Each trail owns its search context and attaches it to closed
+detail variants before deduplicating. Server, connection and session fields still
+need distinct IDs in the event vocabulary.
 
 ## DIAG-026 - The model of events, their levels and their delivery are one module
 

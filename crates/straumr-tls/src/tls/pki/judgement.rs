@@ -7,19 +7,13 @@
 use crate::tls::Error;
 use crate::x509::limits::DETAILS;
 use alloc::vec::Vec;
-use core::sync::atomic::AtomicU64;
 use straumr_diagnostics::{Event, TlsRole, report};
-
-/// The numbers of judgements and searches, from 1 on.
-fn next_number() -> core::num::NonZeroU64 {
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    straumr_diagnostics::allocate(&LAST)
-}
+use straumr_diagnostics::{JudgementId, SearchId};
 
 /// One judgement of a peer, by the number in all the events about it. There is none if nobody
 /// listens as it begins, and then nothing about it is told or collected.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Judgement(Option<core::num::NonZeroU64>);
+pub(crate) struct Judgement(Option<JudgementId>);
 
 /// Only the outer handshake gets this consuming handle. Searches, rechecks
 /// and platform callbacks receive only the copyable correlation token.
@@ -32,15 +26,15 @@ impl Judgement {
     }
 
     pub(crate) fn begin() -> Self {
-        Self(Event::judgement_enabled().then(next_number))
+        Self(Event::judgement_enabled().then(JudgementId::next))
     }
 
     /// The result of a check, with this number on its refusal.
     pub(crate) fn mark<T>(self, result: Result<T, Error>) -> Result<T, Error> {
         match result {
-            Err(Error::Certificate(refusal)) => Err(Error::Certificate(
-                refusal.of_judgement(self.0.map(core::num::NonZeroU64::get)),
-            )),
+            Err(Error::Certificate(refusal)) => {
+                Err(Error::Certificate(refusal.of_judgement(self.0)))
+            }
             other => other,
         }
     }
@@ -52,12 +46,12 @@ impl Finalizer {
         let result = self.0.mark(result);
         if let (Some(judgement), Err(Error::Certificate(refusal))) = (self.0.0, &result) {
             report!(Event::TlsPeerRefused {
-                judgement: judgement.get(),
+                judgement,
                 role,
                 cause: refusal.reason().diagnostic(),
                 alert: straumr_diagnostics::TlsAlertCode(refusal.alert().as_u8()),
-                index: refusal.position(),
-                ocsp_index: refusal.ocsp_position(),
+                index: refusal.position().map(straumr_diagnostics::ChainIndex),
+                ocsp_index: refusal.ocsp_position().map(straumr_diagnostics::OcspIndex),
             });
         }
         result
@@ -68,18 +62,15 @@ impl Judgement {
     #[cfg(all(feature = "system-trust", any(windows, target_os = "macos", test)))]
     pub(crate) fn system(self, verdict: straumr_diagnostics::TlsSystemVerdict) {
         if let Some(judgement) = self.0 {
-            report!(Event::TlsSystemVerdict {
-                judgement: judgement.get(),
-                verdict
-            });
+            report!(Event::TlsSystemVerdict { judgement, verdict });
         }
     }
 }
 
 #[derive(Clone, Copy)]
 struct SearchContext {
-    judgement: core::num::NonZeroU64,
-    search: core::num::NonZeroU64,
+    judgement: JudgementId,
+    search: SearchId,
 }
 
 use straumr_diagnostics::{CertificateRejection, CrlRejection, TlsCrl};
@@ -123,7 +114,7 @@ impl Trail {
         Self {
             open: judgement.0.map(|judgement| SearchContext {
                 judgement,
-                search: next_number(),
+                search: SearchId::next(),
             }),
             issuers: Vec::new(),
             told: Vec::new(),
@@ -145,8 +136,8 @@ impl Trail {
         let Some(context) = self.open else {
             return;
         };
-        let judgement = context.judgement.get();
-        let search = context.search.get();
+        let judgement = context.judgement;
+        let search = context.search;
         let detail = match detail {
             SearchDetail::CertificateRejected { index, cause } => Event::TlsCertificateRejected {
                 judgement,
@@ -229,10 +220,7 @@ mod tests {
             let told = finish.settle(TlsRole::Server, judgement.mark(checked));
             let error = told.unwrap_err();
             assert_eq!(error, fault.into());
-            assert_eq!(
-                error.certificate().unwrap().judgement(),
-                judgement.0.map(core::num::NonZeroU64::get)
-            );
+            assert_eq!(error.certificate().unwrap().judgement(), judgement.0);
             let other = Error::NoVerificationTime;
             let told = Judgement::handshake()
                 .1
@@ -260,7 +248,7 @@ mod tests {
             (role, cause, alert.0),
             (TlsRole::Server, Cause::Revoked, 44)
         );
-        assert_eq!((index, ocsp_index), (Some(1), Some(2)));
+        assert_eq!((index.unwrap().0, ocsp_index.unwrap().0), (1, 2));
     }
 
     /// A refusal from before says nothing of a judgement that nobody listened to.
@@ -355,6 +343,6 @@ mod tests {
             panic!("{numbers:?}");
         };
         assert_eq!(one, other);
-        assert!(one < first && first < second);
+        assert!(one.get() < first.get() && first < second);
     }
 }

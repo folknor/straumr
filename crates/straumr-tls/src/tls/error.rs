@@ -776,8 +776,8 @@ impl Error {
             },
             Self::Certificate(refusal) => TlsFailure::Certificate {
                 judgement: refusal.judgement(),
-                index: refusal.position(),
-                ocsp_index: refusal.ocsp_position(),
+                index: refusal.position().map(straumr_diagnostics::ChainIndex),
+                ocsp_index: refusal.ocsp_position().map(straumr_diagnostics::OcspIndex),
                 cause: refusal.reason().diagnostic(),
             },
             Self::CertificateRequired => TlsFailure::CertificateRequired,
