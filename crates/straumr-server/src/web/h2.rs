@@ -381,7 +381,11 @@ pub(super) fn serve<L: Link>(
         }
         if let Some(unread) = close {
             let goodbye = Goodbye {
-                excused: failed || excused,
+                purpose: if failed || excused {
+                    crate::goodbye::Purpose::ExcusedCleanup
+                } else {
+                    crate::goodbye::Purpose::Cleanup
+                },
                 ..Goodbye::unread(unread)
             };
             // Its buffer is none that a connection has all along.

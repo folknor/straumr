@@ -505,7 +505,7 @@ impl Outbox {
         // Whoever waits for the queue may write no more.
         self.settled.notify_all();
         if !state.pumping && !state.shut {
-            self.socket.shutdown(Shutdown::Write)?;
+            crate::goodbye::WriteEnd::send(|| self.socket.shutdown(Shutdown::Write))?;
             state.shut = true;
         }
         Ok(())
@@ -779,7 +779,7 @@ impl Pump {
             };
             let sent = offered.and_then(|offer| {
                 if state.queue.is_empty() && state.fin {
-                    outbox.socket.shutdown(Shutdown::Write)?;
+                    crate::goodbye::WriteEnd::send(|| outbox.socket.shutdown(Shutdown::Write))?;
                     state.shut = true;
                 }
                 Ok(offer)

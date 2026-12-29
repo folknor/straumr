@@ -217,7 +217,7 @@ fn only_the_wires_own_wait_expires_the_handshake() {
 
 /// Its reset has come before the shutdown. What could not be written is no such end.
 #[test]
-fn a_peer_that_is_gone_leaves_nothing_to_shut() {
+fn a_peer_that_is_gone_is_reported_to_the_closer() {
     use straumr_test_support::{Peer, eventually, patience};
     let (peer, mut wire) = wire_to(false, |address| Peer::connect_to_reset(address, patience()));
     drop(peer);
@@ -232,13 +232,17 @@ fn a_peer_that_is_gone_leaves_nothing_to_shut() {
     {
         let refused = wire.socket.shutdown(std::net::Shutdown::Write).unwrap_err();
         assert_eq!(refused.kind(), ErrorKind::NotConnected);
-        wire.shut().unwrap();
+        assert_eq!(wire.shut().unwrap_err().kind(), ErrorKind::NotConnected);
     }
     // Windows may say nothing of it, or what has become of the connection, which its callers
     // take for a client that has left.
     #[cfg(not(unix))]
     if let Err(error) = wire.shut() {
-        let gone = [ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted];
+        let gone = [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::NotConnected,
+        ];
         assert!(gone.contains(&error.kind()), "{error:?}");
     }
     assert!(wire.write(b"x").is_err());

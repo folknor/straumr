@@ -1735,7 +1735,7 @@ fn http1<W: Wire>(
             let begun = w
                 .ahead()
                 .is_some_and(|ahead| c.progress_with(ahead.rest()) == Progress::Head);
-            if let Some(goodbye) = exchange.finish(&c, unread, begun, || {
+            if let Some(goodbye) = exchange.finish(&c, unread, begun.into(), || {
                 w.phase(Phase::Head);
                 !w.stopping() && !lost(&mut w) && w.head(true)
             }) {
@@ -1798,7 +1798,15 @@ fn request<W: Wire>(
         reply.answers(&method);
         // What was dropped behind the request was not read either.
         let unread = !state.finished() || lost(&mut w);
-        Exchange::before_reply(c, unread, w.stopping());
+        let unread = Exchange::before_reply(
+            c,
+            if unread {
+                crate::exchange::UploadDisposition::Skipped
+            } else {
+                crate::exchange::UploadDisposition::Complete
+            },
+            w.stopping(),
+        );
         let mut outgoing = Outgoing::default();
         let settle = Settle::new(&state, &whose, w.cut());
         let sent = answer(&mut w, c, &site, &mut reply, unread, &mut outgoing, bufs);

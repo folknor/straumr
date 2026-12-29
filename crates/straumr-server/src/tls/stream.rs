@@ -96,14 +96,7 @@ impl Wire {
         if let Some(outbox) = &self.outbox {
             return outbox.finish();
         }
-        loop {
-            return match self.socket.shutdown(std::net::Shutdown::Write) {
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                // If the socket is connected no more, nothing is left to shut.
-                Err(error) if error.kind() == ErrorKind::NotConnected => Ok(()),
-                result => result,
-            };
-        }
+        crate::goodbye::WriteEnd::send(|| self.socket.shutdown(std::net::Shutdown::Write))
     }
 
     /// One write to the socket, of what goes into one.

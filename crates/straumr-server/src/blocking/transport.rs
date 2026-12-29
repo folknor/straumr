@@ -793,13 +793,12 @@ impl Socket<Transport> {
         })
     }
     /// End the output behind all that is owed. `None` if that takes more room, and then another
-    /// call goes on. If there is nobody any more to tell of the end, nothing is left to end.
+    /// call goes on.
     pub fn finish_at_once(&self) -> io::Result<Option<()>> {
         self.at_once(|stream| match stream {
-            Transport::Plain(socket) => match socket.shutdown(Shutdown::Write) {
-                Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(Some(())),
-                shut => shut.map(Some),
-            },
+            Transport::Plain(socket) => {
+                crate::goodbye::WriteEnd::send(|| socket.shutdown(Shutdown::Write)).map(Some)
+            }
             Transport::Queued(_, outbox, _) => outbox.finish().map(Some),
             #[cfg(feature = "tls")]
             Transport::Tls(stream, _) => stream.borrow_mut().finish_at_once(),

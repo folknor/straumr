@@ -287,6 +287,24 @@ pub(crate) enum Head<'a> {
     Failed(HeadFailure),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UploadDisposition {
+    Complete,
+    Skipped,
+    Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NextInput {
+    Idle,
+    Begun,
+}
+impl From<bool> for NextInput {
+    fn from(begun: bool) -> Self {
+        if begun { Self::Begun } else { Self::Idle }
+    }
+}
+
 pub(crate) enum Turn<H> {
     Dispatch(H),
     Refuse(HeadFailure),
@@ -407,8 +425,8 @@ impl Exchange {
         self.since.filter(|_| conn.progress() == Progress::Idle)
     }
 
-    pub fn before_reply(conn: &mut ServerConn, failed: bool, stopping: bool) -> bool {
-        let unread = failed || conn.progress() == Progress::Body;
+    pub fn before_reply(conn: &mut ServerConn, upload: UploadDisposition, stopping: bool) -> bool {
+        let unread = upload != UploadDisposition::Complete || conn.progress() == Progress::Body;
         if unread || stopping {
             conn.set_keep_alive(false);
         }
@@ -423,7 +441,7 @@ impl Exchange {
         &mut self,
         conn: &ServerConn,
         unread: bool,
-        begun: bool,
+        begun: NextInput,
         transition: impl FnOnce() -> bool,
     ) -> Option<Goodbye> {
         let now = straumr_time::now(self.clock.as_ref());
@@ -432,14 +450,17 @@ impl Exchange {
         if !persistence.is_keep_alive() || conn.is_upgraded() || !transition() {
             return Some(Goodbye {
                 unread: unread || buffered,
-                ends_reply: persistence == Persistence::CloseAfter(CloseReason::UntilClose),
-                excused: false,
+                purpose: if persistence == Persistence::CloseAfter(CloseReason::UntilClose) {
+                    crate::goodbye::Purpose::CompleteReply
+                } else {
+                    crate::goodbye::Purpose::Cleanup
+                },
             });
         }
         let timeouts = self.cfg.head_timeouts;
         let idle = timeouts
             .idle
-            .filter(|_| !begun && conn.progress() == Progress::Idle);
+            .filter(|_| begun == NextInput::Idle && conn.progress() == Progress::Idle);
         self.since = Some(now);
         self.idle = idle.is_some();
         self.deadline = Deadline::after(now, idle.unwrap_or(timeouts.head));

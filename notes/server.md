@@ -35,24 +35,6 @@ place is said in the hygiene accounts.
 
 # Exchanges and failures
 
-## SRV-018 - When a write half counts as closed differs by adapter
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-There are several answers even below the shared `goodbye::close`.
-
-| Site | Result of socket shutdown |
-|---|---|
-| `blocking/endpoint.rs` Family implementations via Socket, and Stream for &Endpoint | Return the raw result |
-| `blocking/transport.rs::Socket::finish_at_once`, plain | NotConnected succeeds |
-| `tls/stream.rs::Wire::shut`, direct socket | Retry Interrupted and count NotConnected as success |
-| `web/outbox.rs`, both direct shutdown sites | Propagate the shutdown error with `?` |
-| `tls/stream.rs::Wire::shut` with an outbox and queued transport finish | Delegate to the outbox |
-
-This matters because `goodbye::close` deliberately excuses a departure after a complete response and propagates failure when EOF itself completes the response. An early conversion to Ok removes that choice. A TLS close also has a separate earlier result for the alert. I have not established that every platform produces the same socket errors after a successful alert. The disagreement is in what the adapters do given that result. `Endpoint::end` asks a separate question about a forced shutdown of both directions and should stay separate.
-
-Have one socket operation return a typed disposition (ended here, already disconnected, error), with one Interrupted policy. Carry it through queued completion. Decide in `goodbye` or the explicit application close contract which dispositions suffice. Keep the TLS alert result separate. `blocking/tests/goodbye.rs::an_end_that_a_reply_needs_fails_as_the_reply_does` covers the distinction with a supplied stream. `tls/stream/tests.rs` covers repeated close and the already gone socket. Exercise the same disposition table below those adapters too.
-
 ## SRV-019 - What ends the budget of a connection, and in which phase, is decided in several places
 
 *Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
@@ -80,12 +62,6 @@ Extract a connection lifetime value with a clock, total end and a drain source, 
 *Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
 
 `Driver::new` accepts both optional Slot and Whose, then `Conn::new` ignores the supplied Whose for a slot. The driver is born without its transport, installed later by Server, and `Context::probe` has to expect it. `drive` is separately passed the stream. Construct an attached connection with its own transport and observer, or a standalone/fixture driver borrowing a stream. Pass an optional monitoring capability to the successful completion context only. This removes the dummy identities and the possibility of probing one stream while driving another.
-
-## SRV-022 - Upload and close state are booleans side by side
-
-*Design hunt, `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`Decision` is a useful sum. Its continuation currently returns `(R, bool)`, where the bool means collection failed. The Respond branch supplies a bool meaning a framed body was skipped. `Exchange::before_reply` combines it with parser progress, and `finish` takes adjacent unread and begun booleans. Name the upload disposition and next-input state. Replace `Goodbye.ends_reply` with a close purpose that distinguishes completing a close-delimited response from cleanup, putting the excuse option only where it applies.
 
 ## SRV-023 - A callback can return a body that it cannot send
 

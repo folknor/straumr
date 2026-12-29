@@ -5,18 +5,51 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How a driver closes a connection. By then everything has gone to the system that it
-/// had to say, except where `ends_reply`.
+/// Preserve the socket's own error through queued and immediate completion.
+/// Only the caller knows whether an already disconnected peer suffices.
+#[derive(Debug)]
+pub(crate) enum WriteEnd {
+    Sent,
+    Disconnected(io::Error),
+}
+impl WriteEnd {
+    pub fn finish(mut shutdown: impl FnMut() -> io::Result<()>) -> io::Result<Self> {
+        loop {
+            match shutdown() {
+                Ok(()) => return Ok(Self::Sent),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotConnected => {
+                    return Ok(Self::Disconnected(e));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Stream and queue boundaries carry the disposition as the original
+    /// io::Error so departure classification also works for supplied streams.
+    pub fn send(shutdown: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+        match Self::finish(shutdown)? {
+            Self::Sent => Ok(()),
+            Self::Disconnected(error) => Err(error),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    #[default]
+    Cleanup,
+    /// A prior report or a stop has settled the result.
+    ExcusedCleanup,
+    /// The end of output delimits a reply of unknown length.
+    CompleteReply,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Goodbye {
-    /// There may be input that nobody has read.
     pub unread: bool,
-    /// Nothing but the end of the connection says that the last reply is whole, as
-    /// for one of unknown length to HTTP/1.0. So that is still a part of it.
-    pub ends_reply: bool,
-    /// Nobody is to hear if it fails: the connection has failed already, which was told, or
-    /// waits for nothing any more.
-    pub excused: bool,
+    pub purpose: Purpose,
 }
 impl Goodbye {
     pub fn unread(unread: bool) -> Self {
@@ -30,7 +63,7 @@ impl Goodbye {
     /// write of it.
     fn time(self, cfg: &TransportConfig) -> Duration {
         let linger = cfg.linger_timeout;
-        let write = if linger.is_zero() || self.ends_reply {
+        let write = if linger.is_zero() || self.purpose == Purpose::CompleteReply {
             cfg.write_timeout
         } else {
             cfg.write_timeout.min(linger)
@@ -91,14 +124,14 @@ pub(crate) async fn close(
     goodbye: Goodbye,
     cfg: &TransportConfig,
 ) -> Result<(), Failed> {
-    wire.enter(if goodbye.ends_reply {
+    wire.enter(if goodbye.purpose == Purpose::CompleteReply {
         Phase::Response
     } else {
         Phase::Linger
     });
     let place = wire.leave_place();
     let time = goodbye.time(cfg);
-    let start = if goodbye.ends_reply {
+    let start = if goodbye.purpose == Purpose::CompleteReply {
         // No other peer gets the place of a connection with a reply under way. If the server
         // has shut the socket, the reply is not whole.
         let ended = wire.finish(time).await;
@@ -116,7 +149,9 @@ pub(crate) async fn close(
         // The time for what is unread starts together with that of the output.
         match wire.finish(time).await {
             Ok(start) => start,
-            Err(_) if goodbye.excused || wire.is_stopping() => return Ok(()),
+            Err(_) if goodbye.purpose == Purpose::ExcusedCleanup || wire.is_stopping() => {
+                return Ok(());
+            }
             Err(error) => return crate::failure::goodbye(Err(error)),
         }
     };
@@ -141,7 +176,7 @@ pub(crate) async fn close(
                 };
                 let over = wire.over(&failed.error);
                 // Last, since a clock that is asked for that can itself stop the server.
-                if goodbye.excused || wire.is_stopping() {
+                if goodbye.purpose == Purpose::ExcusedCleanup || wire.is_stopping() {
                     return Ok(());
                 }
                 if let Some(over) = over {
@@ -273,13 +308,37 @@ mod tests {
     }
     const UNREAD: Goodbye = Goodbye {
         unread: true,
-        ends_reply: false,
-        excused: false,
+        purpose: Purpose::Cleanup,
     };
     const LAST: Goodbye = Goodbye {
-        ends_reply: true,
+        purpose: Purpose::CompleteReply,
         ..UNREAD
     };
+
+    #[test]
+    fn disconnected_only_suffices_for_cleanup() {
+        for purpose in [
+            Purpose::Cleanup,
+            Purpose::ExcusedCleanup,
+            Purpose::CompleteReply,
+        ] {
+            let mut wire = script(Place::Kept);
+            wire.finish = || {
+                let mut calls =
+                    [io::ErrorKind::Interrupted, io::ErrorKind::NotConnected].into_iter();
+                WriteEnd::send(|| Err(calls.next().unwrap().into()))
+            };
+            let (result, told) = run(
+                &mut wire,
+                Goodbye {
+                    purpose,
+                    unread: false,
+                },
+            );
+            assert!(told.is_empty());
+            assert_eq!(result.is_err(), purpose == Purpose::CompleteReply);
+        }
+    }
 
     #[test]
     fn nobody_waits_for_a_client_whose_place_is_gone() {
@@ -324,7 +383,7 @@ mod tests {
     fn what_goes_wrong_is_said_once_or_excused() {
         const DENIED: io::ErrorKind = io::ErrorKind::PermissionDenied;
         let excused = Goodbye {
-            excused: true,
+            purpose: Purpose::ExcusedCleanup,
             ..UNREAD
         };
         // Whether it is heard of the output, and of the rest. A stop can come between them,

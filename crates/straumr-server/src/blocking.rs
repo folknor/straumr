@@ -515,7 +515,7 @@ impl Driver {
         framing: BodyFraming,
         expect: bool,
         complete: F,
-    ) -> Result<(R, bool), Failed>
+    ) -> Result<(R, crate::exchange::UploadDisposition), Failed>
     where
         F: FnOnce(Collected, &Context<'_>) -> Result<R, Cancelled>,
     {
@@ -542,7 +542,14 @@ impl Driver {
         ctx.check()?;
         let response = complete(body, &ctx)?;
         ctx.check()?;
-        Ok((response, failed))
+        Ok((
+            response,
+            if failed {
+                crate::exchange::UploadDisposition::Failed
+            } else {
+                crate::exchange::UploadDisposition::Complete
+            },
+        ))
     }
 
     pub(crate) fn drive<S, H, F, R>(&self, stream: &mut S, handler: &H) -> Result<(), Failed>
@@ -610,7 +617,14 @@ impl Driver {
                 }
             };
             let (response, early) = match decision {
-                Decision::Respond(response) => (R::from(response), framing != BodyFraming::None),
+                Decision::Respond(response) => (
+                    R::from(response),
+                    if framing != BodyFraming::None {
+                        crate::exchange::UploadDisposition::Skipped
+                    } else {
+                        crate::exchange::UploadDisposition::Complete
+                    },
+                ),
                 Decision::ReadBody(complete) => {
                     self.admitted(stream, &mut conn, framing, expect, complete)?
                 }
@@ -625,9 +639,11 @@ impl Driver {
             if response.send(self, stream, &mut conn)?.is_break() {
                 return Ok(());
             }
-            if let Some(goodbye) = exchange.finish(&conn, unread, false, || {
-                self.io.slot().is_none_or(|s| s.transition(true))
-            }) {
+            if let Some(goodbye) =
+                exchange.finish(&conn, unread, crate::exchange::NextInput::Idle, || {
+                    self.io.slot().is_none_or(|s| s.transition(true))
+                })
+            {
                 return self.close(stream, goodbye);
             }
         }

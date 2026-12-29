@@ -105,7 +105,7 @@ impl<S: straumr_time::Socket> Stream for Socket<S> {
         Ok(())
     }
     fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
-        self.0.end_writing()
+        crate::goodbye::WriteEnd::send(|| self.0.end_writing())
     }
     fn steps(&self) -> bool {
         true
@@ -322,7 +322,7 @@ impl Stream for &Endpoint {
         Ok(())
     }
     fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
-        self.shutdown(Shutdown::Write)
+        crate::goodbye::WriteEnd::send(|| self.shutdown(Shutdown::Write))
     }
     fn steps(&self) -> bool {
         true
