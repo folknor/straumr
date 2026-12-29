@@ -118,8 +118,8 @@ enum RequestPhase {
     Active(Exchange),
     /// The method and version still govern the framing of an error response.
     Failed {
-        method: Kind,
-        version: Version,
+        method: Option<Kind>,
+        version: Option<Version>,
     },
     Upgraded(RequestInfo, HandOff),
     Closed(Persistence),
@@ -575,7 +575,7 @@ impl ServerConn {
             Scan::Done(len) => len,
         };
         let info = interpret_request(
-            self.buf.from(start),
+            &self.buf.from(start)[..len],
             self.scanner.start_line(),
             &self.scanner.fields,
             &self.limits,
@@ -632,19 +632,21 @@ impl ServerConn {
 
     fn fail(&mut self, e: PeerError) -> PeerError {
         let (method, version) = match &self.state {
-            RequestPhase::Active(exchange) => (exchange.info.method, exchange.info.version),
+            RequestPhase::Active(exchange) => {
+                (Some(exchange.info.method), Some(exchange.info.version))
+            }
             _ => {
                 let line = Span::new(0, self.scanner.start_line());
                 let line = line.get(self.buf.from(self.buf.pin()));
-                let method =
-                    find_byte(b' ', line).map_or(Kind::Get, |sp| Kind::from_bytes(&line[..sp]));
+                let method = find_byte(b' ', line)
+                    .filter(|&sp| crate::grammar::is_token(&line[..sp]))
+                    .map(|sp| Kind::from_bytes(&line[..sp]));
                 // Without a recognized version, do not assume the client
                 // knows how to read a chunked error response.
                 let version = line
                     .iter()
                     .rposition(|&b| b == b' ')
-                    .and_then(|sp| parse_version(&line[sp + 1..]).ok())
-                    .unwrap_or(Version::Http10);
+                    .and_then(|sp| parse_version(&line[sp + 1..]).ok());
                 (method, version)
             }
         };
@@ -1316,7 +1318,7 @@ impl ServerConn {
         match &self.state {
             RequestPhase::Active(exchange) => exchange.info.method,
             RequestPhase::Upgraded(info, _) => info.method,
-            RequestPhase::Failed { method, .. } => *method,
+            RequestPhase::Failed { method, .. } => method.unwrap_or(Kind::Get),
             _ => Kind::Get,
         }
     }
@@ -1324,7 +1326,9 @@ impl ServerConn {
     fn response_version(&self) -> Result<Version, UsageError> {
         match (&self.state, self.resp) {
             (RequestPhase::Active(exchange), ResponsePhase::Idle) => Ok(exchange.info.version),
-            (RequestPhase::Failed { version, .. }, ResponsePhase::Idle) => Ok(*version),
+            (RequestPhase::Failed { version, .. }, ResponsePhase::Idle) => {
+                Ok(version.unwrap_or(Version::Http10))
+            }
             (RequestPhase::Head | RequestPhase::Preface, _) => {
                 Err(UsageError::InvalidState(crate::InvalidState::NoRequest))
             }

@@ -70,7 +70,7 @@ impl ClientHandshake {
         &self,
         response: &ResponseHead<'_>,
     ) -> Result<Option<OpeningResponse<'_>>, ResponseRejected> {
-        if !crate::head::is_http11(&response.raw()) {
+        if response.raw().wire_minor() != 1 {
             return Err(ResponseRejected::MalformedHead);
         }
         // A server must not send Content-Length with a 1xx (RFC 9110 section

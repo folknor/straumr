@@ -24,14 +24,27 @@ use crate::{
     wire::{field_line_len, write_field},
 };
 
+/// Spans in a validated start line. The reason can be empty.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartLine {
+    Request {
+        method: Span,
+        target: Span,
+        version: Span,
+    },
+    Response {
+        version: Span,
+        status: Span,
+        reason: Span,
+    },
+}
+
 /// The bytes of a head and the spans of its parts, all relative to
 /// [`bytes`](Self::bytes), as returned by [`RequestHead::raw`].
 ///
 /// The bytes run from the first byte of the start line to the end of the blank
 /// line that ends the head. Empty lines a client sent before a request, which
-/// RFC 9112 section 2.2 lets a server skip, are not part of it. Spans for
-/// parts a head does not have are empty: `status` on a request, `method` and
-/// `target` on a response.
+/// RFC 9112 section 2.2 lets a server skip, are not part of it.
 ///
 /// `Debug` shows lengths and spans only, never the bytes, so a raw head in
 /// a log cannot leak a credential.
@@ -46,20 +59,17 @@ use crate::{
 /// let ServerEvent::Request(req) = conn.poll().unwrap() else { panic!() };
 /// let raw = req.raw();
 /// assert_eq!(raw.bytes(), b"GET /a HTTP/1.1\r\nHost: x\r\n\r\n");
-/// assert_eq!(raw.method().get(raw.bytes()), b"GET");
-/// assert_eq!(raw.target().get(raw.bytes()), b"/a");
+/// let straumr_http_core::StartLine::Request {method,target,..}=raw.line() else {panic!()};
+/// assert_eq!(method.get(raw.bytes()), b"GET");
+/// assert_eq!(target.get(raw.bytes()), b"/a");
 /// assert_eq!(raw.version().get(raw.bytes()), b"HTTP/1.1");
-/// assert!(raw.status().is_empty());
 /// assert_eq!(raw.fields().len(), 1);
 /// ```
 #[derive(Clone, Copy)]
 pub struct RawHead<'a> {
     pub(crate) bytes: &'a [u8],
     pub(crate) start_line: Span,
-    pub(crate) method: Span,
-    pub(crate) target: Span,
-    pub(crate) version: Span,
-    pub(crate) status: Span,
+    pub(crate) line: StartLine,
     pub(crate) fields: &'a [FieldSpan],
 }
 
@@ -92,24 +102,16 @@ impl<'a> RawHead<'a> {
         self.start_line
     }
 
-    /// The method (requests; empty for a response).
-    ///
-    /// # Examples
-    ///
-    /// See [`RawHead`].
+    /// Direction-specific components of the start line.
     #[must_use]
-    pub fn method(&self) -> Span {
-        self.method
+    pub fn line(&self) -> StartLine {
+        self.line
     }
 
-    /// The request target (requests; empty for a response).
-    ///
-    /// # Examples
-    ///
-    /// See [`RawHead`].
+    /// The exact minor digit on the wire, before HTTP/1.1 compatibility rules.
     #[must_use]
-    pub fn target(&self) -> Span {
-        self.target
+    pub fn wire_minor(&self) -> u8 {
+        self.version().get(self.bytes)[7] - b'0'
     }
 
     /// The protocol version as received (`HTTP/1.0`, `HTTP/1.1`, or another
@@ -120,14 +122,9 @@ impl<'a> RawHead<'a> {
     /// See [`RawHead`].
     #[must_use]
     pub fn version(&self) -> Span {
-        self.version
-    }
-
-    /// The three status digits (responses; empty for a request).
-    ///
-    #[must_use]
-    pub fn status(&self) -> Span {
-        self.status
+        match self.line {
+            StartLine::Request { version, .. } | StartLine::Response { version, .. } => version,
+        }
     }
 
     /// Every field line's name and value spans, in arrival order.
@@ -168,17 +165,6 @@ struct HeadFacts {
     info: RequestInfo,
 }
 
-/// The length of a validated head inside `bytes`: the line that holds the
-/// last field value (or the start line) ends at the next LF, and the blank
-/// line's CRLF follows it.
-pub(crate) fn head_len(bytes: &[u8], start_line: u32, fields: &[Field]) -> usize {
-    let after = fields.last().map_or(start_line, |f| f.value.end) as usize;
-    match bytes.get(after..).and_then(|rest| find_byte(b'\n', rest)) {
-        Some(lf) => (after + lf + 1 + 2).min(bytes.len()),
-        None => bytes.len(),
-    }
-}
-
 impl<'a> RequestHead<'a> {
     /// The head's bytes and the spans of its parts, for code that works on
     /// offsets (buffer pools, proxies, other engines).
@@ -190,17 +176,18 @@ impl<'a> RequestHead<'a> {
     pub fn raw(&self) -> RawHead<'a> {
         let (head, fields, info) = self.parts();
         let end = info.start_line;
-        let bytes = head.get(..head_len(head, end, fields)).unwrap_or(head);
+        let bytes = &head[..info.head_end as usize];
         RawHead {
             bytes,
             start_line: Span { start: 0, end },
-            method: info.method_span,
-            target: info.target,
-            version: Span {
-                start: info.target.end.saturating_add(1),
-                end,
+            line: StartLine::Request {
+                method: info.method_span,
+                target: info.target,
+                version: Span {
+                    start: info.target.end.saturating_add(1),
+                    end,
+                },
             },
-            status: Span::default(),
             fields,
         }
     }
@@ -385,6 +372,7 @@ impl OwnedRequestHead {
             &mut info.origin.end,
             &mut info.target.end,
             &mut info.start_line,
+            &mut info.head_end,
         ] {
             shift(end);
         }

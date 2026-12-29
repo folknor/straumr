@@ -190,7 +190,7 @@ impl ServerHandshake {
         request: &RequestHead<'_>,
         number: Option<crate::conn::Id>,
     ) -> Result<Self, RequestRefusal> {
-        if !head::is_http11(&request.raw()) {
+        if request.raw().wire_minor() != 1 {
             return Err(RequestRefusal::MalformedHead);
         }
         if request.method() != Method::GET {

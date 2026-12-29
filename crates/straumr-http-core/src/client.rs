@@ -1255,7 +1255,7 @@ impl ClientConn {
                 unreachable!()
             };
             let info = match interpret_response(
-                self.buf.from(start),
+                &self.buf.from(start)[..len],
                 self.scanner.start_line(),
                 &self.scanner.fields,
                 &self.limits,

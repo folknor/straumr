@@ -61,18 +61,6 @@ Make a small copyable `ResponseContext` from the checked request, with method se
 
 `parse/scanner.rs::UpgradeHeadScan::follow` uses length as its only observation of buffer continuity. The append-only contract is on the caller. Equal or longer replacement storage can reuse completed spans and the cached length. A scanner owning its prefix, or an append interface over caller-supplied storage with exclusive access, would express the invariant. Keep the ability to interpret a completed scan for several methods, which the scanner tests explicitly exercise.
 
-## MSG-017 - A head of one direction has empty parts for the other
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`RawHead` uses empty spans for the other direction's start-line parts. `Span::get` also returns empty for an invalid range. Give a validated head a `StartLine::Request { method, target, version }` or `Response { version, status, reason }`. Keep fallible foreign offsets separate. Store the end offset already known at scan completion. `raw::head_len` currently searches for the final field's LF again on raw view and copy paths.
-
-## MSG-020 - The exact minor version is lost, and a failed request gets invented values
-
-*Design hunt, `http1`; paths relative to `crates/straumr-http-core/src/`, those of tests to `crates/straumr-http-core/`.*
-
-`parse_version` maps every nonzero HTTP/1 minor to Http11. `straumr-ws/src/client/verify.rs::verify_http` needs `head::is_http11` on raw bytes. Preserve the exact wire minor beside a projection to HTTP/1.0 or HTTP/1.1 behaviour. Similarly, `ServerConn::fail` substitutes GET and HTTP/1.0 when recovery fails. A partial start-line result should distinguish unknown from observed and centralize the fallback for error replies.
-
 # Writing and state of HTTP/1.1
 
 ## MSG-025 - Two writers of CONNECT each decide what is allowed

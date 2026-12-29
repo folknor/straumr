@@ -250,6 +250,7 @@ pub(crate) struct RequestInfo {
     /// The length of the request line, which the head starts with, without its
     /// CRLF.
     pub(crate) start_line: u32,
+    pub(crate) head_end: u32,
     pub(crate) method_span: Span,
     pub(crate) target: Span,
     pub(crate) target_form: TargetForm,
@@ -404,6 +405,7 @@ pub(crate) fn interpret_request(
     Ok(RequestInfo {
         method,
         start_line: whole.end,
+        head_end: head.len() as u32,
         method_span: Span::new(0, sp1),
         target: target_span,
         target_form: target.form(),
@@ -437,6 +439,7 @@ pub(crate) struct ResponseInfo {
     /// The length of the status line, which the head starts with, without its
     /// CRLF.
     pub(crate) start_line: u32,
+    pub(crate) head_end: u32,
     pub(super) reason: Span,
     pub(crate) version: Version,
     pub(crate) framing: BodyFraming,
@@ -499,6 +502,7 @@ pub(crate) fn interpret_response(
     Ok(ResponseInfo {
         status,
         start_line: whole.end,
+        head_end: head.len() as u32,
         reason: Span::new(reason_start, line.len()),
         version,
         framing,

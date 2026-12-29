@@ -42,8 +42,14 @@ pub fn request_facts(r: &RequestHead<'_>) -> RequestFacts {
         bytes: raw.bytes().to_vec(),
         fields: raw.fields().to_vec(),
         start: raw.start_line(),
-        method_span: raw.method(),
-        target_span: raw.target(),
+        method_span: match raw.line() {
+            straumr_http_core::StartLine::Request { method, .. } => method,
+            _ => panic!(),
+        },
+        target_span: match raw.line() {
+            straumr_http_core::StartLine::Request { target, .. } => target,
+            _ => panic!(),
+        },
         version_span: raw.version(),
     }
 }

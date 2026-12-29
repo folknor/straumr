@@ -9,7 +9,7 @@ use crate::{
     PeerError, Persistence, Span, Version,
     forward::{HopByHop, end_to_end},
     headers::{FieldBlock, find_header, header_values},
-    raw::{Parsed, RawHead, head_len},
+    raw::{Parsed, RawHead, StartLine},
 };
 use std::fmt;
 
@@ -286,24 +286,25 @@ impl<'a> ResponseHead<'a> {
     ///
     /// # Examples
     ///
-    /// See [`RawHead::status`].
+    /// See [`RawHead::line`].
     #[must_use]
     pub fn raw(&self) -> RawHead<'a> {
         let (head, fields, info) = self.parts();
         let end = info.start_line;
-        let bytes = head.get(..head_len(head, end, fields)).unwrap_or(head);
+        let bytes = &head[..info.head_end as usize];
         RawHead {
             bytes,
             start_line: Span { start: 0, end },
-            method: Span::default(),
-            target: Span::default(),
-            version: Span {
-                start: 0,
-                end: end.min(8),
-            },
-            status: Span {
-                start: end.min(9),
-                end: end.min(12),
+            line: StartLine::Response {
+                reason: info.reason,
+                version: Span {
+                    start: 0,
+                    end: end.min(8),
+                },
+                status: Span {
+                    start: end.min(9),
+                    end: end.min(12),
+                },
             },
             fields,
         }
@@ -761,7 +762,10 @@ mod tests {
         assert_eq!(head.view().framing(), crate::BodyFraming::Length(3));
         assert_eq!(&input[len..], b"abc");
         assert_eq!(
-            head.view().raw().status().get(head.view().raw().bytes()),
+            match head.view().raw().line() {
+                StartLine::Response { status, .. } => status.get(head.view().raw().bytes()),
+                _ => panic!(),
+            },
             b"200"
         );
         let mut fields = [FieldSpan::default(); 4];

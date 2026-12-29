@@ -160,7 +160,10 @@ fn response_facts(r: &ResponseHead<'_>) -> ResponseFacts {
         fields: raw.fields().to_vec(),
         start: raw.start_line(),
         version_span: raw.version(),
-        status_span: raw.status(),
+        status_span: match raw.line() {
+            straumr_http_core::StartLine::Response { status, .. } => status,
+            _ => panic!(),
+        },
     }
 }
 
