@@ -32,7 +32,7 @@ impl<S> Mode<S> {
         }
     }
 
-    fn upgraded(&self, stream: S, connection: Connection) -> WebSocket<S>
+    fn upgraded(self, stream: S, connection: Connection) -> WebSocket<S>
     where
         S: Read + Write,
     {
@@ -548,7 +548,7 @@ mod tests {
                 for reply in [REFUSAL, SWITCH, &REFUSAL[..40], b""] {
                     let clock = straumr_test_support::HandClock::new();
                     let stream = Broken {
-                        clock: clock.clone(),
+                        clock: std::sync::Arc::clone(&clock),
                         kind,
                         flush,
                         reply,
@@ -620,7 +620,7 @@ mod tests {
         ] {
             let clock = straumr_test_support::HandClock::new();
             let stream = Broken {
-                clock: clock.clone(),
+                clock: std::sync::Arc::clone(&clock),
                 kind: io::ErrorKind::BrokenPipe,
                 flush: false,
                 reply: REFUSAL,

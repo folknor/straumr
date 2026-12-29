@@ -112,7 +112,7 @@ fn blocking_client(port: u16) -> Result<()> {
         #[expect(clippy::disallowed_methods, reason = "the run ends without its server")]
         stream.set_nodelay(true)?;
         let stream = blocking::TimedSocket::new(stream)?;
-        let handshake = ClientHandshake::try_new()?.with_limits(limits());
+        let handshake = ClientHandshake::template().with_limits(limits());
         Ok(blocking::connect_with(stream, &host, path, &handshake)?.0)
     };
     let cases = count(&open("/count")?.read()?)?;
@@ -129,7 +129,7 @@ async fn tokio_client(port: u16) -> Result<()> {
         let stream = tokio::net::TcpStream::connect(&host).await?;
         #[expect(clippy::disallowed_methods, reason = "the run ends without its server")]
         stream.set_nodelay(true)?;
-        let handshake = ClientHandshake::try_new()?.with_limits(limits());
+        let handshake = ClientHandshake::template().with_limits(limits());
         Ok(ws::connect_with(stream, &host, path, &handshake).await?.0)
     };
     let cases = count(&open("/count").await?.recv().await.ok_or("closed")??)?;

@@ -540,12 +540,12 @@ impl Connection {
         if progress.message != Activity::Idle {
             self.clock
                 .message_timer
-                .start(progress.message_generation, at)
+                .start(progress.message_generation, at);
         }
         if progress.frame == Activity::Waiting {
             self.clock
                 .partial_timer
-                .start(progress.frame_generation, at)
+                .start(progress.frame_generation, at);
         }
     }
 

@@ -23,7 +23,8 @@ fn der_walk(data: &[u8], marks: &mut Marks) {
             // The typed readers take the tag and length too. Compare how much
             // they consume with the generic reader, even with siblings after.
             let mut typed = r.clone();
-            let Ok((tag, body)) = r.read_element().map(|value| value.parts()) else {
+            let Ok((tag, body)) = r.read_element().map(straumr_crypto::der::DerElement::parts)
+            else {
                 break;
             };
             match tag {

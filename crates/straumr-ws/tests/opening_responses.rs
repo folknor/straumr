@@ -1232,7 +1232,7 @@ fn test_request_size_is_checked_before_cloning_or_entropy() {
 fn test_stream_options_draw_nonce_then_masks_each_time() {
     use std::sync::{Arc, Mutex};
     let draws = Arc::new(Mutex::new(Vec::new()));
-    let observed = draws.clone();
+    let observed = std::sync::Arc::clone(&draws);
     let options = ClientHandshake::template().with_entropy(straumr_crypto::rng::entropy_source(
         move |bytes| {
             let mut log = observed.lock().unwrap();

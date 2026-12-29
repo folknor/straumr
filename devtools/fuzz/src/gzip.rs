@@ -203,7 +203,7 @@ fn packed(reply: Reply, head: &RequestHead<'_>) -> io::Result<Sink> {
         min_length: 0,
         ..Compression::default()
     };
-    let reply = reply.compress_with(head, options);
+    let reply = reply.compress_with(head, &options);
     let coding = reply.response().header_value("content-encoding");
     assert_eq!(coding, Some(&b"gzip"[..]));
     let mut sink = Sink::default();

@@ -66,8 +66,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+`ClientHandshake::template()` returns reusable `ClientOptions`. The dialer and
+`connect_with` generate a fresh challenge for each opening. Use
+`ClientHandshake::try_new()` to prepare a single challenge when writing the
+request and verifying the response yourself.
+
 The dialer timeout covers only the opening handshake. After that, a `Keepalive` on the
-`ClientHandshake` sends pings and lets a silent server go while `read` waits, in both
+`ClientOptions` sends pings and lets a silent server go while `read` waits, in both
 drivers, and `with_write_timeout` ends a connection whose peer has stopped reading. Both
 work without any timeout on the stream. On the blocking driver that takes a stream which can be
 interrupted: that of `dial`, a `TimedSocket`, also under a blocking `TlsStream`, or one that a

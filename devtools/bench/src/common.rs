@@ -451,7 +451,8 @@ fn peer_markers_require_a_fifo_and_a_reader() {
 pub struct Iteration(pub PathBuf);
 
 impl Iteration {
-    pub fn create(root: PathBuf) -> Result<Self, Failure> {
+    pub fn create(root: impl AsRef<std::path::Path>) -> Result<Self, Failure> {
+        let root = root.as_ref();
         if !root.is_absolute() {
             return Err("--scratch must be absolute".into());
         }
@@ -494,8 +495,8 @@ fn peer_iteration_owns_only_its_child() {
     let keep = root.path().join("remote");
     write_new(&keep, b"original").unwrap();
     let partial = || -> Outcome {
-        let dir = Iteration::create(root.path().to_owned())?;
-        assert!(Iteration::create(root.path().to_owned()).is_err());
+        let dir = Iteration::create(root.path())?;
+        assert!(Iteration::create(root.path()).is_err());
         write_new(&dir.0.join("local"), b"x").unwrap();
         Err("failed session".into())
     };

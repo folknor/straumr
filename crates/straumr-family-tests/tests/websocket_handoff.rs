@@ -163,8 +163,8 @@ fn websocket_response_corpus_matches_http_client_heads() {
             panic!()
         };
         let n = request.len();
-        tunnel.sent(n);
-        tunnel.flushed();
+        tunnel.sent(n).unwrap();
+        tunnel.flushed().unwrap();
         let error = wire
             .iter()
             .try_for_each(|byte| tunnel.received(std::slice::from_ref(byte)))

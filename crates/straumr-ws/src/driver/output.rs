@@ -12,10 +12,10 @@ impl Driver {
                 io::ErrorKind::WriteZero.into(),
             ),
             Ok(n) => {
-                if let Err(error) = self.conn.advance_output(n) {
-                    if matches!(self.delivery, Delivery::Reading) {
-                        self.hold(now, Err(error));
-                    }
+                if let Err(error) = self.conn.advance_output(n)
+                    && matches!(self.delivery, Delivery::Reading)
+                {
+                    self.hold(now, Err(error));
                 }
                 self.output.dirty = true;
             }

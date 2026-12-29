@@ -461,7 +461,7 @@ fn failed_mask_refill_rolls_back_fragments_and_keeps_pong_replaceable() {
 
     let draws = AtomicUsize::new(0);
     let batch = std::sync::Arc::new(std::sync::OnceLock::new());
-    let first = batch.clone();
+    let first = std::sync::Arc::clone(&batch);
     let source = entropy_source(move |bytes| {
         first.get_or_init(|| bytes.len());
         if draws.fetch_add(1, Ordering::Relaxed) == 1 {

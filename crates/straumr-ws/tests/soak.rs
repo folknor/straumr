@@ -19,12 +19,10 @@
 //! the gate, by `soak_parts.rs`. Keep this the only test in here: the allocator counts for the
 //! whole process.
 
-#[path = "support/soak_settings.rs"]
-mod soak_settings;
 #[path = "support/soak.rs"]
 mod support;
 #[path = "support/test_env.rs"]
-mod test_env;
+pub mod test_env;
 
 use straumr_test_support::Heap;
 use support::{Progress, Seen, Soak, Trend};
@@ -35,8 +33,8 @@ static GLOBAL: Heap = Heap::new();
 #[test]
 #[ignore = "long-running: a soak, see STRAUMR_WS_SOAK_PAIRS and STRAUMR_WS_SOAK_ROUNDS"]
 fn test_soak_memory_bounded_no_growth() {
-    let pairs = usize::try_from(soak_settings::SOAK_PAIRS.read()).unwrap();
-    let rounds = soak_settings::SOAK_ROUNDS.read();
+    let pairs = usize::try_from(test_env::SOAK_PAIRS.read()).unwrap();
+    let rounds = test_env::SOAK_ROUNDS.read();
     let mut trend = Trend::over(rounds);
     let mut seen = Seen::default();
 

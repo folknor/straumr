@@ -22,7 +22,7 @@ use tokio::{
 async fn cycle(stage: &mut &'static str) -> Outcome {
     let mut app = App::default();
     let ready = Arc::new(Notify::new());
-    let started = ready.clone();
+    let started = std::sync::Arc::clone(&ready);
     app.route(Method::GET, "/", BodyLimit(0), |_| async {
         Response::new(FinalStatus::OK)
     });
@@ -30,14 +30,15 @@ async fn cycle(stage: &mut &'static str) -> Outcome {
         started.notify_one();
         std::future::pending::<Response>()
     });
-    let mut cfg = Config::default();
-    // The default lets a handler finish after its client has gone.
-    cfg.on_disconnect = straumr_server::web::OnDisconnect::EndRequest;
-    cfg.http2 = Some(
-        Http2::default()
-            .with_prior_knowledge(true)
-            .reset_budget(0, 0),
-    );
+    let cfg = Config {
+        on_disconnect: straumr_server::web::OnDisconnect::EndRequest,
+        http2: Some(
+            Http2::default()
+                .with_prior_knowledge(true)
+                .reset_budget(0, 0),
+        ),
+        ..Config::default()
+    };
     let (tx, rx) = mpsc::sync_channel(16);
     let (mut io, other) = tokio::io::duplex(65536);
     let serving = runtime::serve_connection(

@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use futures_util::{AsyncRead, AsyncWrite};
+use futures_lite::io::{AsyncRead, AsyncWrite};
 use straumr_http::{
     Connect, Cutoff, Duplex, ForwardProxy, ForwardRequest, OriginHost, Protocol, Target, Transport,
 };

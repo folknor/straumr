@@ -10,6 +10,7 @@ use std::{io, thread};
 
 use straumr_family_tests::sftp_contract::*;
 
+#[derive(Clone, Copy)]
 struct Callback {
     addr: std::net::SocketAddr,
     pause: Duration,

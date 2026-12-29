@@ -18,7 +18,7 @@ fn entropy_failure_is_reported_at_construction() {
     let cause = RngError::Os(42);
     let fail = entropy_source(move |_| Err(cause));
     assert!(matches!(
-        ClientHandshake::try_with_entropy(fail.clone()),
+        ClientHandshake::try_with_entropy(std::sync::Arc::clone(&fail)),
         Err(WsError::RandomUnavailable(error)) if error == cause
     ));
     assert!(matches!(

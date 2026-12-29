@@ -309,7 +309,7 @@ impl<S: Read + Write> WebSocket<S> {
     /// Continues on a stream whose handshake was done elsewhere, such as an
     /// HTTP server's upgrade: `leftover` are the bytes it read past the
     /// head, all of which are taken, and `connection` is
-    /// [`AcceptPolicy::connection`] or
+    /// [`Decision::into_connection`](crate::Decision::into_connection) or
     /// [`ClientHandshake::connection`].
     ///
     /// # Examples
@@ -486,12 +486,12 @@ impl<S: Read + Write> WebSocket<S> {
         let limit = self.driver.limit(now, turn, way)?;
         let timer = limit.at;
         calls.timer = Some(timer);
-        // real-time: the stream may wake while the connection clock stands still.
         let at = paced(
             Duration::from_millis(timer.as_u64()),
             now,
             limit.write,
             early,
+            // real-time: the stream may wake while the connection clock stands still.
             std::thread::sleep,
         );
         Some(Bound {
@@ -575,7 +575,7 @@ impl<S: Read + Write> WebSocket<S> {
             // allocation alone: `Read` wants memory that is initialized, and it would have to be
             // wiped as well.
             ReadFeedback::Failed(ref e) if straumr_time::is_recalled(e) => {
-                self.driver.conn.release_buffers()
+                self.driver.conn.release_buffers();
             }
             ReadFeedback::Timeout(_) => {
                 self.driver.conn.release_buffers();

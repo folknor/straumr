@@ -111,7 +111,7 @@ fn sent(values: &[&[u8]], long: bool) -> (u16, Option<Vec<u8>>) {
             ..Compression::default()
         };
         let reply = Reply::from(Response::new(FinalStatus::OK).body(b"body".repeat(64)));
-        let reply = reply.compress_with(head, options);
+        let reply = reply.compress_with(head, &options);
         let response = reply.response();
         let coding = response
             .header_value("content-encoding")

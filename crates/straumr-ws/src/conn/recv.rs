@@ -692,7 +692,7 @@ impl Connection {
                 .window
                 .hold(rest, &mut self.writer.session.allocation_failed);
             if !self.writer.session.allocation_failed {
-                self.reader.appended(rest.len())
+                self.reader.appended(rest.len());
             }
         }
     }

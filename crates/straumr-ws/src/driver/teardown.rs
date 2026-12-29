@@ -61,13 +61,12 @@ impl Driver {
     /// settled nothing: the Close was refused, or a blocking stream timed out.
     pub(super) fn handshake(&mut self, now: Duration, turn: &mut Attempts) -> Suspension<()> {
         turn.call = Call::Finish;
-        if self.sendable(now).is_ok() {
-            if let Err(e) = self
+        if self.sendable(now).is_ok()
+            && let Err(e) = self
                 .conn
                 .enqueue_at(now, |conn| conn.close(CloseCode::NORMAL, ""))
-            {
-                return Ok(Err(Error::refused(e)));
-            }
+        {
+            return Ok(Err(Error::refused(e)));
         }
         // A blocking read could wait forever for the answer to a Close
         // still waiting to leave. This also holds when finish is retried

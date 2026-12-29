@@ -387,7 +387,7 @@ batches! {
 }
 
 // With fewer seeds a batch would pass without a case.
-const _: () = assert!(model_settings::MODEL_SEEDS.least == BATCHES.len() as u64);
+const _: () = assert!(test_env::MODEL_SEEDS.least == BATCHES.len() as u64);
 
 impl Batch {
     /// Its share of the seeds below `seeds`.
@@ -398,7 +398,7 @@ impl Batch {
 
 #[test]
 fn test_async_model_batches_share_every_seed() {
-    let least = model_settings::MODEL_SEEDS.least;
+    let least = test_env::MODEL_SEEDS.least;
     for seeds in least..=3 * least {
         let mut runs = vec![0; usize::try_from(seeds).unwrap()];
         for batch in BATCHES {
@@ -413,7 +413,7 @@ fn test_async_model_batches_share_every_seed() {
 
 fn run_batch(batch: Batch) {
     static SEEDS: OnceLock<u64> = OnceLock::new();
-    let seeds = *SEEDS.get_or_init(|| model_settings::MODEL_SEEDS.read());
+    let seeds = *SEEDS.get_or_init(|| test_env::MODEL_SEEDS.read());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .start_paused(true)
@@ -428,7 +428,5 @@ fn run_batch(batch: Batch) {
     }
 }
 
-#[path = "support/model_settings.rs"]
-mod model_settings;
 #[path = "support/test_env.rs"]
-mod test_env;
+pub mod test_env;

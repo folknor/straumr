@@ -121,10 +121,10 @@ fn h2(send_continue: bool) -> Result<SocketAddr, Failure> {
                 let spawned = std::thread::Builder::new()
                     .name("peer-h2-conn".into())
                     .spawn(move || {
-                        if let Err(e) = h2_connection(&mut stream, send_continue) {
-                            if !disconnected(&e) {
-                                fatal("an HTTP/2 peer connection failed", &e);
-                            }
+                        if let Err(e) = h2_connection(&mut stream, send_continue)
+                            && !disconnected(&e)
+                        {
+                            fatal("an HTTP/2 peer connection failed", &e);
                         }
                     });
                 if let Err(e) = spawned {

@@ -156,7 +156,10 @@ impl ClientOptions {
         &self,
         fallback: Arc<dyn EntropySource>,
     ) -> Result<ClientHandshake, WsError> {
-        let source = self.source.as_ref().map_or(fallback, |s| s.0.clone());
+        let source = self
+            .source
+            .as_ref()
+            .map_or(fallback, |s| std::sync::Arc::clone(&s.0));
         let nonce = opening_nonce(&*source)?;
         Ok(self.clone().with_entropy(source).prepare(nonce))
     }
@@ -480,7 +483,7 @@ impl<K> ClientRequest<K> {
                 tokens[index] = protocol.as_str();
             }
             upgrade_tokens(out, fields::PROTOCOL_FIELD, &tokens[..self.protocols.len()])
-                .expect("nonempty list of validated tokens and fixed field name");
+                .map_err(|_| ConfigError::InvalidExtraHeader)?;
         }
         for ExtraHeader { name, value } in &self.headers {
             upgrade_field(out, name, value).map_err(|_| ConfigError::InvalidExtraHeader)?;
@@ -523,7 +526,7 @@ impl<K> ClientRequest<K> {
         let source = self.source.as_ref().map_or_else(
             // budget: fixed
             || Arc::new(OsRng) as Arc<dyn EntropySource>,
-            |s| s.0.clone(),
+            |s| std::sync::Arc::clone(&s.0),
         );
         let connection = Connection::numbered_client(source, id)?;
         Ok(self.settings.apply(connection))

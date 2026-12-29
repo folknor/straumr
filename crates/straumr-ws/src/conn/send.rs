@@ -628,11 +628,11 @@ impl Writer {
     /// error's code unless one was sent or the transport is already gone.
     pub(super) fn on_error(&mut self, e: WsError) -> WsError {
         match e.engine_failure() {
-            Some(failure) => self.fail(failure),
+            Some(failure) => self.fail(&failure),
             None => e,
         }
     }
-    fn fail(&mut self, failure: crate::error::EngineFailure) -> WsError {
+    fn fail(&mut self, failure: &crate::error::EngineFailure) -> WsError {
         let e = failure.error;
         // A terminal transition must only report the first failure.
         if matches!(self.session.phase, Phase::Closed { .. }) {

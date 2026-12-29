@@ -242,7 +242,7 @@ static PEERS: LazyLock<(ClientConfig, ServerConfig)> = LazyLock::new(|| {
     let (cert, key) =
         Certificate::loopback_server_with_rng(&validity(), &["localhost"], &mut rng).unwrap();
     let mut roots = RootCertStore::new();
-    roots.add_der(cert.to_der().to_vec()).unwrap();
+    roots.add_der(cert.to_der()).unwrap();
     let id = Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap();
     let exchange = PrivateExchange::Secp384r1MlKem1024;
     let auth = PrivateAuthentication::P384;

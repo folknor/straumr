@@ -106,10 +106,19 @@ pub fn sign(der: &mut Vec<u8>, key: impl Fn(&[u8]) -> &'static EcdsaPrivateKey) 
     let parts = || {
         let mut fields = Reader::only_sequence(der).ok()?;
         let (data, algorithm) = (
-            fields.read_element().map(|value| value.encoded()).ok()?,
-            fields.read_element().map(|value| value.encoded()).ok()?,
+            fields
+                .read_element()
+                .map(straumr_crypto::der::DerElement::encoded)
+                .ok()?,
+            fields
+                .read_element()
+                .map(straumr_crypto::der::DerElement::encoded)
+                .ok()?,
         );
-        let _old = fields.read_element().map(|value| value.encoded()).ok()?;
+        let _old = fields
+            .read_element()
+            .map(straumr_crypto::der::DerElement::encoded)
+            .ok()?;
         let after = fields.remaining();
         let signature = key(after).sign_natural(data).ok()?.to_der();
         Some([data, algorithm, &encode_bit_string(&signature), after].concat())
@@ -122,9 +131,15 @@ pub fn sign(der: &mut Vec<u8>, key: impl Fn(&[u8]) -> &'static EcdsaPrivateKey) 
 /// The OCSP response `der` with what `change` makes of the BasicOCSPResponse in it.
 fn inside(der: &[u8], change: impl FnOnce(&mut Vec<u8>)) -> Option<Vec<u8>> {
     let mut fields = Reader::only_sequence(der).ok()?;
-    let status = fields.read_element().map(|value| value.encoded()).ok()?;
+    let status = fields
+        .read_element()
+        .map(straumr_crypto::der::DerElement::encoded)
+        .ok()?;
     let mut bytes = Reader::only_sequence(fields.read_tlv(tag::context::<0>()).ok()?).ok()?;
-    let kind = bytes.read_element().map(|value| value.encoded()).ok()?;
+    let kind = bytes
+        .read_element()
+        .map(straumr_crypto::der::DerElement::encoded)
+        .ok()?;
     let mut basic = bytes.read_octet_string().ok()?.to_vec();
     change(&mut basic);
     let bytes = encode_sequence(&[kind, &encode_octet_string(&basic)].concat());
@@ -210,7 +225,7 @@ pub fn certificate(data: &[u8], marks: &mut Marks) {
     }
 
     let mut roots = RootCertStore::new();
-    let added = roots.add_der(data.to_vec());
+    let added = roots.add_der(data);
     assert_eq!(added, roots.add_pem(&cert.to_pem()));
     assert_eq!(added.is_ok(), roots.add_all_pem(&cert.to_pem()).is_ok());
     assert_eq!(roots.len(), usize::from(added.is_ok()));
@@ -511,14 +526,18 @@ fn ocsp(data: &[u8], marks: &mut Marks) {
     let issuer = (name.to_der(), ca.spki_der().unwrap());
     let checked = response.check_for_cert_with_issuer_info(leaf, issuer.0, issuer.1, &options);
     assert_eq!(
-        checked.as_ref().map(|staple| staple.status()),
+        checked
+            .as_ref()
+            .map(straumr_tls::x509::VerifiedStaple::status),
         response.check_for_cert(leaf, ca, &now).as_ref()
     );
     let bound = response.check_for_cert_with_nonce(leaf, ca, &now, fixtures::NONCE);
     if bound.is_ok() {
         assert_eq!(
             bound.as_ref(),
-            checked.as_ref().map(|staple| staple.status())
+            checked
+                .as_ref()
+                .map(straumr_tls::x509::VerifiedStaple::status)
         );
         assert_eq!(response.nonce(), Ok(Some(fixtures::NONCE)));
         marks.reached("nonce");

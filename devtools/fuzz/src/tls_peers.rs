@@ -90,7 +90,7 @@ impl Party {
 
 fn roots() -> RootCertStore {
     let mut roots = RootCertStore::new();
-    roots.add_der(CERTIFICATES.ca.to_der().to_vec()).unwrap();
+    roots.add_der(CERTIFICATES.ca.to_der()).unwrap();
     roots
 }
 

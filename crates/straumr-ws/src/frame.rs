@@ -397,6 +397,7 @@ impl Control {
 }
 
 /// The body supplies the wire length both for prepared and queued frames.
+#[derive(Clone, Copy)]
 pub(crate) struct Piece<'a> {
     opcode: Opcode,
     fin: bool,

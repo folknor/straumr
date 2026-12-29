@@ -179,9 +179,9 @@ impl MaskGen {
         }
         let spent: &mut Mask = pool
             .get_mut(*used..*used + WIDTH)
-            .expect("a successful refill supplies a whole mask")
+            .ok_or(RngError::Unavailable)?
             .try_into()
-            .expect("one mask");
+            .map_err(|_| RngError::Unavailable)?;
         let key = *spent;
         spent.zeroize();
         *used += WIDTH;

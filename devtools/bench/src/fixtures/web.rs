@@ -525,7 +525,7 @@ fn encrypted_key(out: &Path, name: &str) -> Result<u64, Failure> {
         CipherChoice::Aes256Cbc,
         16,
     )
-    .unwrap();
+    .map_err(failed("key encryption parameters"))?;
     let mut rng = drbg(&format!("straumr-bench/pki/keys/{name}"));
     let encrypted = pbes2::encrypt(
         pbes2::Plaintext(&plain),

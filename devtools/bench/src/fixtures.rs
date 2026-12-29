@@ -726,7 +726,7 @@ fn stage(
         .canonicalize()
         .map_err(failed("fixture directory"))?;
     let parent = destination.parent().ok_or("fixture output has no parent")?;
-    let staging = crate::common::Iteration::create(parent.to_owned())?;
+    let staging = crate::common::Iteration::create(parent)?;
     let generated = staging.0.join("new");
     fs::create_dir(&generated).map_err(failed("staging"))?;
     let written = generate(&generated, &destination)?;

@@ -746,7 +746,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// Continues on a stream whose handshake was done elsewhere, such as an
     /// HTTP server's upgrade: `leftover` are the bytes it read past the head,
     /// all of which are taken, and `connection` is
-    /// [`AcceptPolicy::connection`] or [`ClientHandshake::connection`]. It
+    /// [`Decision::into_connection`](crate::Decision::into_connection) or [`ClientHandshake::connection`]. It
     /// goes on in the runtime this is called in, whose clock it keeps.
     ///
     /// # Panics

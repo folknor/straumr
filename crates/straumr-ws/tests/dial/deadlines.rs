@@ -246,7 +246,7 @@ fn test_an_upgrade_that_ends_too_late_is_a_timeout() {
         }
     }
     struct Late(Box<dyn straumr_http::Duplex>, Arc<Leap>);
-    impl futures_util::AsyncRead for Late {
+    impl futures_lite::io::AsyncRead for Late {
         fn poll_read(
             mut self: Pin<&mut Self>,
             cx: &mut Context<'_>,
@@ -259,7 +259,7 @@ fn test_an_upgrade_that_ends_too_late_is_a_timeout() {
             read
         }
     }
-    impl futures_util::AsyncWrite for Late {
+    impl futures_lite::io::AsyncWrite for Late {
         fn poll_write(
             mut self: Pin<&mut Self>,
             cx: &mut Context<'_>,

@@ -410,7 +410,11 @@ pub(super) fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
         }
         client_bytes += exchange.client_bytes;
         server_bytes += exchange.server_bytes;
-        retried += u64::from(settled.0.is_some_and(|info| info.retried()));
+        retried += u64::from(
+            settled
+                .0
+                .is_some_and(straumr_tls::tls::HandshakeInfo::retried),
+        );
     }
     phases.close_window();
     report.put("count", count);

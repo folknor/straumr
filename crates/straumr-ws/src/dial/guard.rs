@@ -55,10 +55,10 @@ impl DialIo {
             State::Transferred => unreachable!("only a consumed stream is taken"),
         };
         let result = poll(Pin::new(io));
-        if let Poll::Ready(Err(e)) = &result {
-            if e.kind() != io::ErrorKind::Interrupted {
-                self.failed();
-            }
+        if let Poll::Ready(Err(e)) = &result
+            && e.kind() != io::ErrorKind::Interrupted
+        {
+            self.failed();
         }
         // What the stream calls a timeout is its end.
         result.map_err(over)

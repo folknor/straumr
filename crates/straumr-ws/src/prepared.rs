@@ -149,10 +149,7 @@ impl PreparedMessage {
             .try_reserve_exact(size)
             .map_err(|_| crate::WsError::Refused(crate::CallRefusal::AllocationFailed))?;
         for piece in fragments {
-            piece
-                .header(None)
-                .encode(&mut frames)
-                .expect("data frame payload length fits in 63 bits");
+            piece.header(None).encode(&mut frames)?;
             // budget: capacity
             frames.extend_from_slice(piece.body);
         }
