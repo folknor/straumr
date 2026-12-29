@@ -75,7 +75,7 @@ pub(in crate::system) enum Verdict<'a> {
 }
 
 /// The path Windows chose, and what it thinks of it.
-pub(in crate::system) struct Report {
+pub(in crate::system) struct Report<'a> {
     /// The SSL policy, asked with nothing allowed.
     pub policy: Answer,
     /// Everything found wrong with the path.
@@ -85,7 +85,7 @@ pub(in crate::system) struct Report {
     /// Certificates on the path, leaf and root included.
     pub length: usize,
     /// DER of the last certificate on the path.
-    pub last: Vec<u8>,
+    pub last: &'a [u8],
 }
 
 /// Faults the SSL policy is told not to mind.
@@ -119,7 +119,7 @@ impl Allowed {
 /// An accept comes with the supplied root it took, and with none if Windows trusts the
 /// path by itself.
 pub(in crate::system) fn verdict<'a>(
-    report: &Report,
+    report: &Report<'_>,
     extras: &'a [Extra],
     name_exempt: bool,
     mut again: impl FnMut(Allowed) -> Result<Answer, VerifierError>,

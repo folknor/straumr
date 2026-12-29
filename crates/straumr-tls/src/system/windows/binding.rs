@@ -140,7 +140,7 @@ fn check<'a>(server: &Server<'_>, extras: &'a [Extra]) -> Result<AcceptedPath<'a
             .into());
         }
     };
-    let chains = path.certificates()?;
+    let chains = path.certificates(server)?;
     let Some(extra) = supplied else {
         return Ok(AcceptedPath::Machine(chains));
     };
@@ -363,19 +363,34 @@ impl Path {
     /// The certificates of each simple chain, from the end entity up. Within
     /// one, each is followed by its issuer. Across two there is no such
     /// relation.
-    fn certificates(&self) -> Result<Vec<Vec<Vec<u8>>>, VerifierError> {
+    fn certificates(&self, server: &Server<'_>) -> Result<Vec<Vec<Vec<u8>>>, VerifierError> {
         // SAFETY: Windows filled in the context, which lives as long as `self`
         // and is not written to. The counts belong to the arrays beside them.
         unsafe {
             let context = self.0.as_ref();
-            (0..context.cChain)
-                .map(|chain| {
-                    let simple = nth(context.rgpChain, context.cChain, chain)?;
-                    (0..simple.cElement)
-                        .map(|element| encoded(nth(simple.rgpElement, simple.cElement, element)?))
-                        .collect()
-                })
-                .collect()
+            let mut meter = crate::tls::pki::Collection::default();
+            let room = |n| meter.room(n).map_err(CertificateError::from);
+            room(context.cChain as usize)?;
+            let mut count: usize = 0;
+            for chain in 0..context.cChain {
+                let simple = nth(context.rgpChain, context.cChain, chain)?;
+                count = count.saturating_add(simple.cElement as usize);
+                room(count)?;
+            }
+            let mut paths = Vec::new();
+            for chain in 0..context.cChain {
+                let simple = nth(context.rgpChain, context.cChain, chain)?;
+                let mut path = Vec::new();
+                for element in 0..simple.cElement {
+                    let der = encoded(nth(simple.rgpElement, simple.cElement, element)?)?;
+                    meter
+                        .charge(der.len(), || server.sent.first_sent(der))
+                        .map_err(CertificateError::from)?;
+                    path.push(der.to_vec());
+                }
+                paths.push(path);
+            }
+            Ok(paths)
         }
     }
 
@@ -395,13 +410,13 @@ impl Path {
             let simple = nth(context.rgpChain, context.cChain, chain.0).ok()?;
             encoded(nth(simple.rgpElement, simple.cElement, element.0).ok()?).ok()?
         };
-        sent.first_sent(&cert)
+        sent.first_sent(cert)
     }
 
-    fn report(&self, policy: Answer) -> Result<Report, VerifierError> {
+    fn report(&self, policy: Answer) -> Result<Report<'_>, VerifierError> {
         // SAFETY: Windows filled in the context, which lives as long as `self`
         // and is not written to. The counts belong to the arrays beside them.
-        // Everything is null-checked, and the certificate is copied out.
+        // Everything is null-checked, and the borrowed certificate cannot outlive the path.
         unsafe {
             let context = self.0.as_ref();
             let simple = last(context.rgpChain, context.cChain)?;
@@ -434,14 +449,17 @@ fn unread() -> VerifierError {
 /// # Safety
 /// The certificate pointer is null or valid, and so is the encoding in it, for
 /// the length beside it.
-unsafe fn encoded(element: &CERT_CHAIN_ELEMENT) -> Result<Vec<u8>, VerifierError> {
+unsafe fn encoded(element: &CERT_CHAIN_ELEMENT) -> Result<&[u8], VerifierError> {
     // SAFETY: the caller vouches for both pointers, which are null-checked.
     unsafe {
         let cert = element.pCertContext.as_ref().ok_or_else(unread)?;
         if cert.pbCertEncoded.is_null() {
             return Err(unread());
         }
-        Ok(slice::from_raw_parts(cert.pbCertEncoded, cert.cbCertEncoded as usize).to_vec())
+        Ok(slice::from_raw_parts(
+            cert.pbCertEncoded,
+            cert.cbCertEncoded as usize,
+        ))
     }
 }
 

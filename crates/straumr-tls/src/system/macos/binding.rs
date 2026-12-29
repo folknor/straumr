@@ -310,7 +310,7 @@ fn recorded(trust: &Owned) -> Option<macos_decide::Faults> {
 
 /// The certificates of the path of an evaluated `trust`, from the leaf up. The
 /// server was accepted, so what fails here is ours.
-fn evaluated(trust: &Owned) -> Result<Vec<Vec<u8>>, VerifierError> {
+fn evaluated(trust: &Owned, server: &Server<'_>) -> Result<Vec<Vec<u8>>, VerifierError> {
     // SAFETY: trust is a live, evaluated SecTrust. A certificate got from it is
     // borrowed and used while `trust` lives. Its data is an owned CFData, whose
     // pointer is valid for its length. A certificate is never empty.
@@ -319,6 +319,8 @@ fn evaluated(trust: &Owned) -> Result<Vec<Vec<u8>>, VerifierError> {
         if count < 1 {
             return Err(failed(PlatformOperation::SecTrustGetCertificateCount));
         }
+        let mut meter = crate::tls::pki::Collection::default();
+        meter.room(count as usize).map_err(CertificateError::from)?;
         (0..count)
             .map(|index| {
                 let cert = SecTrustGetCertificateAtIndex(trust.get(), index);
@@ -332,7 +334,11 @@ fn evaluated(trust: &Owned) -> Result<Vec<Vec<u8>>, VerifierError> {
                 if length == 0 || bytes.is_null() {
                     return Err(unread());
                 }
-                Ok(core::slice::from_raw_parts(bytes, length).to_vec())
+                let der = core::slice::from_raw_parts(bytes, length);
+                meter
+                    .charge(length, || server.sent.first_sent(der))
+                    .map_err(CertificateError::from)?;
+                Ok(der.to_vec())
             })
             .collect()
     }
@@ -426,7 +432,7 @@ impl PathVerifier for Verifier {
                 || without_the_name(&trust, leaf),
                 || recorded(&trust),
             )?;
-            Ok(macos_decide::accepted(evaluated(&trust)?, &given))
+            Ok(macos_decide::accepted(evaluated(&trust, server)?, &given))
         }
     }
 }

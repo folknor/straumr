@@ -2,9 +2,7 @@
 
 use super::handshake::{encode_extensions, encode_handshake, hs_type};
 use super::{Cursor, Error, RawExtension, parse_extensions, with_len_u24};
-use crate::tls::pki::{
-    CertificateReason, MAX_CERTIFICATE_ENTRIES, PathLimit, check_certificate_size,
-};
+use crate::tls::pki::Collection;
 use crate::tls::{FormRule, HandshakeField, HandshakeMessage, ProtocolFault};
 use alloc::vec::Vec;
 
@@ -73,12 +71,10 @@ impl<'a> CertificateList<'a> {
         message.end(THIS.field(HandshakeField::Body))?;
 
         let mut entries = Vec::new();
+        let mut meter = Collection::default();
         while !list.is_empty() {
             // Bound entry work before parsing extensions or copying DER.
-            if entries.len() >= MAX_CERTIFICATE_ENTRIES {
-                let limit = CertificateReason::Limit(PathLimit::CertificateCount);
-                return Err(Error::Certificate(limit.into()));
-            }
+            meter.room(1)?;
             let der = list.vec_u24(certificates)?;
             // Both versions allow an empty list but require at least one
             // byte in each entry. The handshake decides if it needs a leaf.
@@ -86,7 +82,7 @@ impl<'a> CertificateList<'a> {
                 return Err(certificates.breaks(FormRule::EmptyEntry));
             }
             // Not every kind of trust comes to the limits of a path, and all read the leaf.
-            check_certificate_size(entries.len(), der)?;
+            meter.charge(der.len(), || Some(entries.len()))?;
             let extensions = match format {
                 CertificateFormat::Tls12 => Vec::new(),
                 CertificateFormat::Tls13Server => {

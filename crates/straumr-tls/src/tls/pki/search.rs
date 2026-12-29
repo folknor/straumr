@@ -47,6 +47,11 @@ use straumr_crypto::keys::AnyPublicKey;
 use straumr_diagnostics::{CrlRejection, TlsCrl};
 
 use super::Presentation;
+/// Reserve one position for the leaf below all intermediates.
+fn fits_path(intermediates: usize) -> bool {
+    intermediates < VERIFY_LIMITS.depth
+}
+
 struct Candidate<'a> {
     /// Position in the peer's chain. On a path that a platform chose there can be some that
     /// the peer did not send, with numbers past the end of the chain.
@@ -1031,7 +1036,7 @@ impl Verifier<'_> {
             ..fault
         })?;
         let mut work = Work::new(self.judgement);
-        if below.len() > VERIFY_LIMITS.depth {
+        if !fits_path(below.len() - 1) {
             return Err(CertificateReason::PathDepth.into());
         }
         let candidates = below
@@ -1253,7 +1258,7 @@ impl Verifier<'_> {
             }
             // Reserve one position for the leaf. A shorter path can
             // still succeed under the same global work allowance.
-            if !leaf && state.path.len() + 1 >= VERIFY_LIMITS.depth {
+            if !leaf && !fits_path(state.path.len() + 1) {
                 work.failure.remember(CertificateReason::PathDepth.into());
                 work.rejected(child.index, issuer, &CertificateReason::PathDepth);
                 continue;

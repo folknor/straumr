@@ -162,26 +162,6 @@ Have `IssuerPolicy` classify a key once and bind a policy to each anchor. The bo
 
 I found no demonstrated conflict on reachable supplied roots. `system/mod.rs::parse_extra` rejects a non-self-issued extra before these selectors run, and `system/path.rs::leads_to` checks the endpoints and uniqueness before replay. Make the grant-use constructor above the owner. Pass a checked path with its endpoints bound through the platform boundary. Preserve both the preflight test for local supply and the final check of the selected path.
 
-## CERT-047 - The limits on a collection of certificates are applied in several ways, and by the platforms after copying
-
-*Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
-
-`pki/mod.rs::check_chain_size`, `system/path.rs::check_path_size` and the streaming entry loop in `tls/codec/certificate.rs` share constants but implement the count boundary separately. The system loop repeats the individual and total byte checks. They agree on inclusive maxima. They differ in failure precedence when an early oversized entry and excess count coexist. The slice checks count first, the loops encounter the entry first. Platform paths include the anchor in the outer check and replay checks the portion below it again. The codec also has wire framing and its own message cap.
-
-Give `VerifyLimits` a collection meter with typed causes and an explicit precedence contract. Leave nonemptiness, wire framing, choice of collection and position attribution at each boundary. Preserve checks before copying and before platform work. Similarly express path depth once as space for intermediates plus the reserved leaf. `walk` tests prospective intermediate count and `check_chosen` tests final length. They agree today.
-
-*Design hunt, `tls-system`; paths relative to `crates/straumr-tls/`.*
-
-`src/tls/pki/mod.rs::check_chain_size/check_certificate_size` and `src/system/path.rs::check_path_size` implement count, individual length and aggregate length with the same limits. They differ in precedence. The former checks total count first. The latter interleaves count and size, so an oversized first element in an over-count collection wins there. This is a difference in fault selection, with different possible position evidence. It does not imply the same collection should be used everywhere.
-
-Put the check and precedence in a PKI limits function over an exact count and an iterator with a way to attach position evidence. Keep the input choices explicit. `Server::of` bounds the peer pool, machine paths include every simple chain together, supplied paths include the anchor, and `check_chosen` checks the portion below it or the exact pin. These are legitimate separate checks. Preserve `system_counts_all_simple_chains_together`. Both native adapters currently copy all selected DER before the local path limit runs. A bounded collector at `macos::evaluated` and Windows `Path::certificates` could check borrowed lengths before copying, while retaining the intended error precedence.
-
-*Hygiene hunt, `tls-system`; paths relative to `crates/straumr-tls/src/`.*
-
-`system/windows/binding.rs::Path::certificates` materializes all simple chains and copies each DER. `report` copies the last certificate even before the verdict and `position` copies another to locate a refusal. `system/macos/binding.rs::evaluated` collects every certificate before returning. Only then does `system/path.rs::check_path_size` enforce count, per-certificate and aggregate limits. The earlier `Server::of` bounds the peer's input only. The OS can add certificates. The current limits therefore bound what gets judged, with no corresponding bound on the Rust copies made to get there.
-
-Use a shared checked path collector that charges counts and lengths before reserving or copying, across all simple chains. Compare borrowed encodings where only identity or position is needed. Share the numerical checks with `tls/pki/mod.rs::check_chain_size`, keeping separate allowances, position mapping and error precedence. The peer count is checked up front while the platform loop can return a size error before reaching the count limit. Feed a mock collector oversized lengths and multiple chains and assert which copies were attempted. The existing `system_counts_all_simple_chains_together` checks the finished path.
-
 ## CERT-051 - Search, preparation and evaluation of a path are one piece
 
 *Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*

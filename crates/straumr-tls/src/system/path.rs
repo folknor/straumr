@@ -4,10 +4,10 @@
 use super::machine::{AcceptedPath, Server};
 use super::{PlatformError, PlatformOperation, staples};
 use crate::signature_registry::{SignaturePolicy, SignatureRefusal};
+use crate::tls::pki::Collection;
 use crate::tls::pki::{TrustAnchor, is_p256, supplied_path};
-use crate::tls::{CertificateError, CertificateReason, IssuerPolicy, PathLimit, VerifierError};
+use crate::tls::{CertificateError, CertificateReason, IssuerPolicy, VerifierError};
 use crate::x509::SignatureAlgorithmIdentifier;
-use crate::x509::limits::VERIFY_LIMITS;
 #[cfg(test)]
 use crate::x509::oid;
 use crate::x509::partial::Parts;
@@ -56,25 +56,16 @@ pub(super) fn judge(
 /// the system found elsewhere. All simple chains share the same allowance.
 fn check_path_size<'a>(
     server: &Server<'_>,
-    certificates: impl Iterator<Item = &'a Vec<u8>>,
+    certificates: impl Iterator<Item = &'a Vec<u8>> + Clone,
 ) -> Result<(), CertificateError> {
-    let mut bytes = 0;
-    for (index, der) in certificates.enumerate() {
-        if index >= VERIFY_LIMITS.certificates {
-            return Err(CertificateError::new(CertificateReason::Limit(
-                PathLimit::CertificateCount,
-            )));
-        }
-        if der.len() > VERIFY_LIMITS.certificate_bytes {
-            let reason = CertificateReason::Limit(PathLimit::CertificateBytes);
-            return Err(about(server, reason, der));
-        }
-        bytes += der.len();
-    }
-    if bytes > VERIFY_LIMITS.chain_bytes {
-        return Err(CertificateError::new(CertificateReason::Limit(
-            PathLimit::ChainBytes,
-        )));
+    let mut meter = Collection::default();
+    meter
+        .room(certificates.clone().count())
+        .map_err(CertificateError::from)?;
+    for der in certificates {
+        meter
+            .charge(der.len(), || server.sent.first_sent(der))
+            .map_err(CertificateError::from)?;
     }
     Ok(())
 }

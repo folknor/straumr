@@ -30,8 +30,6 @@ use crate::x509::{
 use crate::signature_registry::SignaturePolicy;
 use crate::x509::{Certificate, OcspCertStatus, OcspCheckOptions, OcspError, OcspResponse, Time};
 use alloc::boxed::Box;
-#[cfg(test)]
-use alloc::vec::Vec;
 
 pub(crate) use crate::x509::ocsp::verify::Pair;
 use crate::x509::ocsp::verify::{Failure, SignerFailure, authenticate};

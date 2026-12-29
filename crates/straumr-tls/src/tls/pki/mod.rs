@@ -82,29 +82,51 @@ pub(crate) use verify::supplied_path;
 pub(crate) use verify::{ServerIdentityCheck, Stapled, Trust, verify_client, verify_server};
 pub(crate) use verify::{decode_peer, is_self_signed, platform_leaf, verification_time};
 
-/// The bound on the one certificate at `index` of a chain.
-pub(crate) fn check_certificate_size(index: usize, der: &[u8]) -> Result<(), Fault> {
-    if der.len() > VERIFY_LIMITS.certificate_bytes {
-        let reason = CertificateReason::Limit(PathLimit::CertificateBytes);
-        return Err(Fault::at(reason, index));
-    }
-    Ok(())
+/// A known count is checked first. A streaming decoder charges the
+/// prospective count before each entry. Within the count, check individual
+/// size and then running total in wire order, before any copy.
+#[derive(Default)]
+pub(crate) struct Collection {
+    count: usize,
+    bytes: usize,
 }
 
-/// Bounds on the unordered peer pool, shared by both verifiers.
+impl Collection {
+    pub(crate) fn room(&self, more: usize) -> Result<(), Fault> {
+        if more > MAX_CERTIFICATE_ENTRIES - self.count {
+            return Err(CertificateReason::Limit(PathLimit::CertificateCount).into());
+        }
+        Ok(())
+    }
+    pub(crate) fn charge(
+        &mut self,
+        len: usize,
+        position: impl FnOnce() -> Option<usize>,
+    ) -> Result<(), Fault> {
+        self.room(1)?;
+        if len > VERIFY_LIMITS.certificate_bytes {
+            return Err(Fault::at(
+                CertificateReason::Limit(PathLimit::CertificateBytes),
+                position(),
+            ));
+        }
+        if len > VERIFY_LIMITS.chain_bytes - self.bytes {
+            return Err(CertificateReason::Limit(PathLimit::ChainBytes).into());
+        }
+        self.count += 1;
+        self.bytes += len;
+        Ok(())
+    }
+}
+
 pub(crate) fn check_chain_size(chain: &[alloc::vec::Vec<u8>]) -> Result<(), Fault> {
-    let limit = |limit| Err(CertificateReason::Limit(limit).into());
     if chain.is_empty() {
         return Err(CertificateReason::Missing.into());
     }
-    if chain.len() > MAX_CERTIFICATE_ENTRIES {
-        return limit(PathLimit::CertificateCount);
-    }
-    for (index, certificate) in chain.iter().enumerate() {
-        check_certificate_size(index, certificate)?;
-    }
-    if chain.iter().map(alloc::vec::Vec::len).sum::<usize>() > VERIFY_LIMITS.chain_bytes {
-        return limit(PathLimit::ChainBytes);
+    let mut meter = Collection::default();
+    meter.room(chain.len())?;
+    for (index, der) in chain.iter().enumerate() {
+        meter.charge(der.len(), || Some(index))?;
     }
     Ok(())
 }
@@ -137,6 +159,22 @@ mod tests {
 
     #[test]
     fn peer_pool_bounds_are_inclusive() {
+        let mut mixed = vec![vec![]; MAX_CERTIFICATE_ENTRIES + 1];
+        mixed[0] = vec![0; VERIFY_LIMITS.certificate_bytes + 1];
+        assert_eq!(
+            check_chain_size(&mixed),
+            Err(CertificateReason::Limit(PathLimit::CertificateCount).into())
+        );
+        let mut copied = 0;
+        let mut meter = Collection::default();
+        for size in [1, VERIFY_LIMITS.certificate_bytes + 1] {
+            if meter.charge(size, || None).is_err() {
+                break;
+            }
+            copied += 1;
+        }
+        assert_eq!(copied, 1);
+
         assert_eq!(
             check_chain_size(&[]),
             Err(CertificateReason::Missing.into())

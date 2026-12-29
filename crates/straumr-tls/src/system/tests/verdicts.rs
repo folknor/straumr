@@ -8,19 +8,19 @@ fn unavailable() -> VerifierError {
     VerifierError::unavailable("broken")
 }
 
-fn report(policy: u32, status: u32, length: usize, last: &[u8]) -> Report {
+fn report(policy: u32, status: u32, length: usize, last: &[u8]) -> Report<'_> {
     Report {
         policy: says(policy),
         status: decide::TrustBits(status),
         chains: 1,
         length,
-        last: last.to_vec(),
+        last,
     }
 }
 
 /// An accept with the supplied root that it rests on.
 fn verdict(
-    report: &Report,
+    report: &Report<'_>,
     extras: &[Extra],
     exempt: bool,
     again: impl FnMut(Allowed) -> Result<Answer, VerifierError>,
@@ -38,7 +38,7 @@ fn system_verdict_forgives_only_a_supplied_root() {
     let extras = [stand_in(1, true), stand_in(2, false)];
     // Without an exemption, which `system_verdict_forgives_the_name_only_if_exempt`
     // covers.
-    let verdict = |report: &Report, extras: &[Extra], again: &dyn Fn(Allowed) -> _| {
+    let verdict = |report: &Report<'_>, extras: &[Extra], again: &dyn Fn(Allowed) -> _| {
         verdict(report, extras, false, again)
     };
     let never = &|_: Allowed| -> Result<Answer, VerifierError> { panic!("asked again") };
@@ -47,7 +47,8 @@ fn system_verdict_forgives_only_a_supplied_root() {
 
     // Windows is content.
     for last in [9, 1] {
-        let content = report(0, 0, 3, &[last]);
+        let tail = [last];
+        let content = report(0, 0, 3, &tail);
         assert_eq!(verdict(&content, &extras, never), Ok(Ok(None)));
     }
     // A supplied root, with or without revocation data, and exact pins.
@@ -62,7 +63,8 @@ fn system_verdict_forgives_only_a_supplied_root() {
         ),
         (unknown, 1, 2),
     ] {
-        let r = report(ur, status, length, &[last]);
+        let tail = [last];
+        let r = report(ur, status, length, &tail);
         assert_eq!(
             verdict(&r, &extras, &|allowed| {
                 assert!(allowed.root && !allowed.name);
@@ -137,7 +139,8 @@ fn system_verdict_forgives_the_name_only_if_exempt() {
                 })
                 .unwrap_or(0)
         };
-        let first = report(answer(Allowed::default()), status, 2, &[last]);
+        let tail = [last];
+        let first = report(answer(Allowed::default()), status, 2, &tail);
         let result = verdict(&first, &extras, exempt, |allowed| {
             questions.set(questions.get() + 1);
             Ok(says(answer(allowed)))
