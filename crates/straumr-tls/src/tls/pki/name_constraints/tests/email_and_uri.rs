@@ -409,53 +409,36 @@ fn host_in_subtree_semantics() {
 
 #[test]
 fn email_in_subtree_semantics() {
-    assert!(super::email_in_subtree(
-        "a@example.com",
-        &"example.com".into()
-    ));
-    assert!(super::email_in_subtree(
-        "a@x.example.com",
-        &".example.com".into()
-    ));
-    assert!(super::email_in_subtree(
-        "a@example.com",
-        &"a@EXAMPLE.com".into()
-    ));
-    assert!(!super::email_in_subtree(
-        "A@example.com",
-        &"a@example.com".into()
-    ));
-    assert!(!super::email_in_subtree(
-        "b@example.com",
-        &"a@example.com".into()
-    ));
-    assert!(!super::email_in_subtree("a", &"example.com".into()));
-    assert!(!super::email_in_subtree("a", &"a@example.com".into()));
+    let matches_mail = |s: &str, base: &crate::x509::EmailSubtree| {
+        s.rsplit_once('@')
+            .is_some_and(|parts| super::email_in_subtree(parts, base))
+    };
+    assert!(matches_mail("a@example.com", &"example.com".into()));
+    assert!(matches_mail("a@x.example.com", &".example.com".into()));
+    assert!(matches_mail("a@example.com", &"a@EXAMPLE.com".into()));
+    assert!(!matches_mail("A@example.com", &"a@example.com".into()));
+    assert!(!matches_mail("b@example.com", &"a@example.com".into()));
+    assert!(!matches_mail("a", &"example.com".into()));
+    assert!(!matches_mail("a", &"a@example.com".into()));
     // The domain part is what follows the LAST '@'.
-    assert!(super::email_in_subtree(
-        "\"a@b\"@example.com",
-        &"example.com".into()
-    ));
-    assert!(!super::email_in_subtree("a@b@evil.example", &"b".into()));
+    assert!(matches_mail("\"a@b\"@example.com", &"example.com".into()));
+    assert!(!matches_mail("a@b@evil.example", &"b".into()));
     // A trailing dot on the domain part does not escape a subtree; the
     // local part stays case-sensitive.
-    assert!(super::email_in_subtree(
-        "a@victim.example.",
-        &"victim.example".into()
-    ));
-    assert!(super::email_in_subtree(
+    assert!(matches_mail("a@victim.example.", &"victim.example".into()));
+    assert!(matches_mail(
         "a@x.victim.example.",
         &".victim.example".into()
     ));
-    assert!(super::email_in_subtree(
+    assert!(matches_mail(
         "a@Victim.Example.",
         &"a@victim.example".into()
     ));
-    assert!(super::email_in_subtree(
+    assert!(matches_mail(
         "a@victim.example",
         &"a@victim.example.".into()
     ));
-    assert!(!super::email_in_subtree(
+    assert!(!matches_mail(
         "A@victim.example.",
         &"a@victim.example".into()
     ));

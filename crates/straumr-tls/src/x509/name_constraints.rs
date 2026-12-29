@@ -292,6 +292,21 @@ pub struct NameSubtrees {
     pub unsupported_forms: GeneralNameForms,
 }
 
+impl NameSubtrees {
+    /// Unsupported forms use one set intersection outside the comparison budget.
+    pub(crate) fn comparison_cost(&self) -> usize {
+        let Self {
+            dns,
+            ip,
+            email,
+            uri,
+            directory,
+            unsupported_forms: _,
+        } = self;
+        dns.len() + ip.len() + email.len() + uri.len() + directory.len()
+    }
+}
+
 impl core::fmt::Debug for NameSubtrees {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("NameSubtrees")

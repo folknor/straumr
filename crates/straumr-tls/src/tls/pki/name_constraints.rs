@@ -55,12 +55,7 @@ pub(super) fn check_names(
     let names = Names::select(cert, leaf);
     for nc in in_scope {
         for set in [&nc.excluded, &nc.permitted] {
-            let count = set.dns.len()
-                + set.ip.len()
-                + set.email.len()
-                + set.uri.len()
-                + set.directory.len();
-            work.compare_names(names.cost(), count)?;
+            work.compare_names(names.cost(), set.comparison_cost())?;
         }
     }
     enforce_constraints_on_cert(names, in_scope)
@@ -128,11 +123,8 @@ fn enforce_constraints_on_cert(
 ) -> Result<(), CertificateReason> {
     let san = &cert.san;
     let ips = &san.ips;
-    let uris: Vec<_> = san
-        .uris
-        .iter()
-        .map(|uri| [uri_host(uri, true), uri_host(uri, false)])
-        .collect();
+    let hosts = core::cell::OnceCell::new();
+    let mail = core::cell::OnceCell::new();
     let forms = san.forms;
 
     // Conservatively constrain legacy CN assertions without authenticating them.
@@ -211,23 +203,41 @@ fn enforce_constraints_on_cert(
         // A subject attribute can hold any character. `ReferenceName` maps some
         // to ASCII, and the comparison below would not: the mailbox of an
         // excluded host could be spelled so that it is not found.
-        if (!nc.permitted.email.is_empty() || !nc.excluded.email.is_empty())
-            && emails.clone().any(|e| {
-                e.split_once('@').is_none_or(|(user, host)| {
-                    user.is_empty()
-                        || host.contains('@')
-                        || !host.is_ascii()
-                        || ReferenceName::parse(host).is_none()
-                })
+        let emails = if nc.permitted.email.is_empty() && nc.excluded.email.is_empty() {
+            &[][..]
+        } else {
+            mail.get_or_init(|| {
+                emails
+                    .clone()
+                    .map(|e| {
+                        let (local, host) = e.rsplit_once('@')?;
+                        if local.is_empty() || local.contains('@') || !host.is_ascii() {
+                            return None;
+                        }
+                        ReferenceName::parse(host)?;
+                        Some((local, host))
+                    })
+                    .collect::<Option<Vec<_>>>()
             })
-        {
-            return Err(CertificateReason::NameConstraint(NameForm::Email));
-        }
-        if (!nc.permitted.uri.is_empty() || !nc.excluded.uri.is_empty())
-            && !uris.iter().all(uri_names_host)
-        {
-            return Err(CertificateReason::NameConstraint(NameForm::Uri));
-        }
+            .as_deref()
+            .ok_or(CertificateReason::NameConstraint(NameForm::Email))?
+        };
+        let uris = if nc.permitted.uri.is_empty() && nc.excluded.uri.is_empty() {
+            &[][..]
+        } else {
+            hosts
+                .get_or_init(|| {
+                    san.uris
+                        .iter()
+                        .map(|uri| {
+                            let pair = [uri_host(uri, true), uri_host(uri, false)];
+                            uri_names_host(&pair).then_some(pair)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+                .as_deref()
+                .ok_or(CertificateReason::NameConstraint(NameForm::Uri))?
+        };
 
         // Excluded subtrees: any match in any in-scope CA is fatal.
         let ex = &nc.excluded;
@@ -244,7 +254,8 @@ fn enforce_constraints_on_cert(
             return Err(CertificateReason::NameConstraint(NameForm::Ip));
         }
         if emails
-            .clone()
+            .iter()
+            .copied()
             .any(|n| ex.email.iter().any(|b| email_excluded_hit(n, b)))
         {
             return Err(CertificateReason::NameConstraint(NameForm::Email));
@@ -284,7 +295,8 @@ fn enforce_constraints_on_cert(
         }
         if !pm.email.is_empty()
             && !emails
-                .clone()
+                .iter()
+                .copied()
                 .all(|n| pm.email.iter().any(|b| email_in_subtree(n, b)))
         {
             return Err(CertificateReason::NameConstraint(NameForm::Email));
@@ -370,10 +382,7 @@ fn host_in_subtree(host: &str, base: &HostSubtree) -> bool {
 /// domain is ignored) or a host / leading-dot domain
 /// applied to the mailbox's domain part ([`host_in_subtree`]). A name
 /// without an `@` has no domain part and matches no subtree.
-fn email_in_subtree(mailbox: &str, base: &EmailSubtree) -> bool {
-    let Some((local, domain)) = mailbox.rsplit_once('@') else {
-        return false;
-    };
+fn email_in_subtree((local, domain): (&str, &str), base: &EmailSubtree) -> bool {
     match base {
         EmailSubtree::Mailbox {
             local: user,
@@ -385,7 +394,7 @@ fn email_in_subtree(mailbox: &str, base: &EmailSubtree) -> bool {
 
 /// Whether `mailbox` falls within the `excluded` rfc822Name subtree `base`,
 /// which excludes every mailbox if it cannot be read.
-fn email_excluded_hit(mailbox: &str, base: &EmailSubtree) -> bool {
+fn email_excluded_hit(mailbox: (&str, &str), base: &EmailSubtree) -> bool {
     matches!(base, EmailSubtree::Host(HostSubtree::Invalid)) || email_in_subtree(mailbox, base)
 }
 
