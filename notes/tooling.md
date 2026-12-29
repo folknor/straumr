@@ -53,11 +53,7 @@ Errors lose causes through `common::Failure = String`, SFTP `open::say`, WS idle
 
 ## KIT-021 - What a WebSocket workload may be is decided in two layers
 
-*Design hunt, `tooling`; paths relative to `devtools/bench/src/` for the bench; names of test crates are folders under `crates/`.*
-
-`brokkr.d/benches-ws.toml` declares spellings and numeric bounds. `benches/ws/ws-messages.lua` decides frame and batch validity, divisibility, receive/send combinations, empty polls, prepared messages and Ping constraints. `ws/shape.rs::Plan::parse` repeats the shared wire subset and `ws/messages.rs` supplies the rest. `Plan::args` and `Side::name` spell the options back to the peer. The constraints inspected agree for normal inputs. The Lua layer compares empty polls with the spelling `"0"`, Rust with numeric zero. Whether alternate spellings reach Lua depends on normalization upstream.
-
-Own the domain in one workload declaration. Generate choice parsers and renderers together, avoiding wildcard fallbacks such as any remaining string meaning echo. Represent ping separately from data, receive-only without send options and fragmentation as whole or a validated payload. Generate front-end validation and TOML projections from that declaration. Keep cost estimation in Lua and keep the independent peer's framing and observed count assertions. Both processes parsing the same plan is a deliberate check.
+The peer choice parsers and renderers share a declaration and round-trip tests. Brokkr rejects leading zeroes before Lua, which now also checks numeric zero. Cross-option rules still live in Lua and Rust. Derive the shared validation and TOML projection from one workload definition, representing ping, receive-only and fragmentation separately. Keep cost estimation and independent wire assertions.
 
 ## KIT-023 - Commands, reports, measurement and fixtures of the benches are one program
 

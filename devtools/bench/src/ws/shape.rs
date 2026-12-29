@@ -18,46 +18,40 @@ const MIN_FRAME: usize = 125;
 /// How many of the first masking keys are compared with each other.
 const KEYS: usize = 4096;
 
-/// Which end of the WebSocket is measured.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Side {
-    Server,
-    Client,
-}
+// The peer command line and its reader share the same spelling for each case.
+macro_rules! choices {
+    ($ty:ident, $flag:literal, $($case:ident = $word:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub enum $ty { $($case),+ }
 
-impl Side {
-    pub fn parse(args: &mut Args) -> Result<Self, Failure> {
-        Ok(match args.choice("side", &["server", "client"])?.as_str() {
-            "client" => Self::Client,
-            _ => Self::Server,
-        })
-    }
+        impl $ty {
+            pub fn parse(args: &mut Args) -> Result<Self, Failure> {
+                let value = args.choice($flag, &[$($word),+])?;
+                match value.as_str() {
+                    $($word => Ok(Self::$case),)+
+                    _ => Err(format!("unexpected --{} {value}", $flag)),
+                }
+            }
 
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Server => "server",
-            Self::Client => "client",
+            pub fn name(self) -> &'static str {
+                match self { $(Self::$case => $word),+ }
+            }
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Flow {
-    Echo,
-    Recv,
-    Send,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Content {
-    /// ASCII.
-    Text,
-    /// Mostly characters of two to four bytes.
-    Wide,
-    Binary,
-    /// Pings, which the connection answers by itself.
-    Ping,
-}
+choices!(Side, "side", Server = "server", Client = "client");
+choices!(Flow, "flow", Echo = "echo", Recv = "recv", Send = "send");
+// Text is ASCII. Wide contains mostly two- to four-byte characters.
+// The connection answers a Ping without application code.
+choices!(
+    Content,
+    "content",
+    Text = "text",
+    Wide = "wide",
+    Binary = "binary",
+    Ping = "ping"
+);
 
 /// The work, as far as both ends have to agree on it.
 #[derive(Clone)]
@@ -76,18 +70,8 @@ pub struct Plan {
 impl Plan {
     pub fn parse(args: &mut Args) -> Result<Self, Failure> {
         let side = Side::parse(args)?;
-        let flow = match args.choice("flow", &["echo", "recv", "send"])?.as_str() {
-            "recv" => Flow::Recv,
-            "send" => Flow::Send,
-            _ => Flow::Echo,
-        };
-        let content = args.choice("content", &["text", "wide", "binary", "ping"])?;
-        let content = match content.as_str() {
-            "wide" => Content::Wide,
-            "binary" => Content::Binary,
-            "ping" => Content::Ping,
-            _ => Content::Text,
-        };
+        let flow = Flow::parse(args)?;
+        let content = Content::parse(args)?;
         let mut count = |name| -> Result<usize, Failure> {
             usize::try_from(args.u64(name)?).map_err(|e| format!("--{name}: {e}"))
         };
@@ -134,17 +118,6 @@ impl Plan {
 
     /// The command line that [`parse`](Self::parse) reads.
     pub fn args(&self) -> Vec<String> {
-        let flow = match self.flow {
-            Flow::Echo => "echo",
-            Flow::Recv => "recv",
-            Flow::Send => "send",
-        };
-        let content = match self.content {
-            Content::Text => "text",
-            Content::Wide => "wide",
-            Content::Binary => "binary",
-            Content::Ping => "ping",
-        };
         let numbers = [
             ("size", self.size as u64),
             ("frame", self.frame as u64),
@@ -153,8 +126,8 @@ impl Plan {
         ];
         let words = [
             ("side", self.side.name()),
-            ("flow", flow),
-            ("content", content),
+            ("flow", self.flow.name()),
+            ("content", self.content.name()),
         ];
         let mut args = Vec::new();
         for (name, value) in words {
@@ -506,6 +479,34 @@ mod tests {
             frame,
             depth: 1,
             messages: 1,
+        }
+    }
+
+    #[test]
+    fn peer_plan_round_trips_every_choice() {
+        for side in [Side::Client, Side::Server] {
+            for flow in [Flow::Echo, Flow::Recv, Flow::Send] {
+                for content in [Content::Text, Content::Wide, Content::Binary, Content::Ping] {
+                    let work = Plan {
+                        side,
+                        flow,
+                        content,
+                        size: 8,
+                        frame: 0,
+                        depth: 1,
+                        messages: 10,
+                    };
+                    let words = work.args().into_iter().map(Into::into).collect::<Vec<_>>();
+                    let mut args = Args::parse(&words).unwrap();
+                    let parsed = Plan::parse(&mut args);
+                    if content == Content::Ping && flow != Flow::Echo {
+                        assert!(parsed.is_err());
+                    } else {
+                        assert_eq!(parsed.unwrap().args(), work.args());
+                    }
+                    args.finish().unwrap();
+                }
+            }
         }
     }
 

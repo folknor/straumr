@@ -140,7 +140,7 @@ function validate(params)
     if params.flow == "send" and params.recv ~= "owned" then
         fail("--recv is for echo and recv")
     end
-    if params.empty ~= "0" and (params.flow ~= "echo" or params.content == "ping") then
+    if tonumber(params.empty) ~= 0 and (params.flow ~= "echo" or params.content == "ping") then
         fail("--empty is for an echo of messages")
     end
     if params.send == "prepared" and params.side == "client" then

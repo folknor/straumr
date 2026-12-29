@@ -104,6 +104,11 @@ test("ws-messages gives a count of its own that fits the batch", function()
     end
 end)
 
+test("ws-messages checks numeric spellings before the build", function()
+    local r = run { bench = "ws-messages", params = { "--flow", "send", "--empty", "00" }, calls = {} }
+    assert(string.find(r.reason, "no leading zero"), r.reason)
+end)
+
 test("ws-messages refuses what makes no sense before the build", function()
     refused("ws-messages", { "--side", "client", "--send", "prepared" }, "masks every frame")
     refused("ws-messages", { "--frame", "124" }, "--frame")
