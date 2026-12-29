@@ -19,12 +19,10 @@ use alloc::vec;
 const FLOOD: Error = Error::Limit(TlsLimit::QuietMessages);
 const LONG_HELLO: Error = Error::Limit(TlsLimit::ClientHello);
 
-mod hello;
-
-const BOTH: &[ProtocolVersion] = &[TLSv1_2, TLSv1_3];
+pub(in crate::tls) const BOTH: &[ProtocolVersion] = &[TLSv1_2, TLSv1_3];
 const CANCELED: [u8; 2] = [1, 90];
 
-fn server(versions: &[ProtocolVersion]) -> Connection {
+pub(in crate::tls) fn server(versions: &[ProtocolVersion]) -> Connection {
     let key = crate::test_util::p384_key(b"opening");
     let validity = validity();
     let name = DistinguishedName::common_name("opening.example");
@@ -44,7 +42,7 @@ fn client(versions: &[ProtocolVersion]) -> Connection {
     Connection::client(&config.build().unwrap()).unwrap()
 }
 
-fn record(kind: ContentType, body: &[u8]) -> Vec<u8> {
+pub(in crate::tls) fn record(kind: ContentType, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     write_record(&mut out, kind, TLSv1_2, body).unwrap();
     out
@@ -112,7 +110,7 @@ fn a_client_judges_alerts_by_both_versions_until_one_is_chosen() {
 }
 
 /// The bodies of the plaintext alerts queued, of which there may be nothing else.
-fn answers(conn: &mut Connection) -> Vec<[u8; 2]> {
+pub(in crate::tls) fn answers(conn: &mut Connection) -> Vec<[u8; 2]> {
     let out = conn.pop();
     let records = out.chunks(7).map(|record| {
         assert_eq!((record[0], &record[3..5]), (21, &[0, 2][..]));

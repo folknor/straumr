@@ -1,12 +1,19 @@
 //! ClientHello grammar and the first fault reported on each server path.
-use super::*;
 use crate::tls::codec::{
     CipherSuite as Suite, ClientHello, ExtensionType as Ty, NamedGroup as Group, RawExtension,
     extension as ext, hs_type, with_len_u24,
 };
+use crate::tls::connection::opening_tests::{BOTH, answers, record, server};
 use crate::tls::peek_client_hello;
+use crate::tls::{
+    ClientHelloInfo, ClientHelloPeeker, Connection, ContentType, Error, ExtensionRule, FormRule,
+    HandshakeField as Field, HandshakeMessage as Message, ProtocolFault, ProtocolVersion, TlsLimit,
+    VersionFault,
+};
 use FormRule as R;
 use ProtocolFault as Fault;
+use ProtocolVersion::{TLSv1_2, TLSv1_3};
+use alloc::{vec, vec::Vec};
 
 const X: Group = Group::X25519;
 const P: Group = Group::SECP384R1;
@@ -71,6 +78,21 @@ fn set(ch: &mut ClientHello, (ty, body): RawExtension) {
     }
 }
 
+// Every input here is exactly one record. Neither peeker may decide before
+// the record is complete, even when an inner vector is already invalid.
+#[track_caller]
+fn inspect(input: &[u8]) -> Result<Option<ClientHelloInfo>, Error> {
+    let expected = peek_client_hello(input);
+    let mut incremental = ClientHelloPeeker::default();
+    let (last, prefix) = input.split_last().unwrap();
+    assert_eq!(incremental.feed(prefix), Ok((prefix.len(), None)));
+    assert_eq!(
+        incremental.feed(core::slice::from_ref(last)),
+        expected.clone().map(|view| (1, view))
+    );
+    expected
+}
+
 fn wire(ch: &ClientHello) -> Vec<u8> {
     record(ContentType::Handshake, &ch.encode())
 }
@@ -98,6 +120,24 @@ fn refusal(mut conn: Connection, input: &[u8], (err, alert): Failure) {
 #[track_caller]
 fn rejects(version: ProtocolVersion, ch: &ClientHello, failure: Failure) {
     refusal(server(&[version]), &wire(ch), failure);
+}
+
+#[test]
+fn selected_version_after_fragmented_offer() {
+    for &version in BOTH {
+        let input = wire(&hello(version));
+        assert_eq!(inspect(&input), Ok(Some(ClientHelloInfo::default())));
+        for versions in [BOTH, &[version][..]] {
+            let mut conn = server(versions);
+            for byte in &input[..input.len() - 1] {
+                assert_eq!(conn.feed(core::slice::from_ref(byte)), Ok(1));
+                assert!(conn.pop().is_empty());
+            }
+            assert_eq!(conn.feed(&input[input.len() - 1..]), Ok(1));
+            assert_eq!(conn.negotiated_version(), Some(version));
+            assert_eq!(conn.pop().first(), Some(&22));
+        }
+    }
 }
 
 #[track_caller]
@@ -155,7 +195,13 @@ fn fixed_fields_and_vectors() {
         ] {
             let input = framed(&broken);
             let failure = form(field, rule);
-            assert_eq!(peek_client_hello(&input), Err(failure.0.clone()));
+            assert_eq!(inspect(&input), Err(failure.0.clone()));
+            let mut spanning = server(BOTH);
+            let split = input.len() - 1;
+            assert_eq!(spanning.feed(&input[..split]), Ok(split));
+            assert_eq!(spanning.negotiated_version(), None);
+            assert!(spanning.pop().is_empty());
+            refusal(spanning, &input[split..], failure.clone());
             refusal(server(&[v]), &input, failure);
         }
     }
@@ -173,7 +219,7 @@ fn extension_lengths() {
         let prefix = &msg[4..msg.len() - 2];
         for suffix in [&[][..], &[0, 0]] {
             let input = framed(&[prefix, suffix].concat());
-            assert_eq!(peek_client_hello(&input).unwrap(), Some(Default::default()));
+            assert_eq!(inspect(&input).unwrap(), Some(Default::default()));
             let failure = if v == TLSv1_3 {
                 version(VersionFault::NoTls13Offered)
             } else {
@@ -197,7 +243,13 @@ fn extension_lengths() {
         ] {
             let input = framed(&[prefix, suffix].concat());
             let failure = form(field, rule);
-            assert_eq!(peek_client_hello(&input), Err(failure.0.clone()));
+            assert_eq!(inspect(&input), Err(failure.0.clone()));
+            let mut spanning = server(BOTH);
+            let split = input.len() - 1;
+            assert_eq!(spanning.feed(&input[..split]), Ok(split));
+            assert_eq!(spanning.negotiated_version(), None);
+            assert!(spanning.pop().is_empty());
+            refusal(spanning, &input[split..], failure.clone());
             refusal(server(&[v]), &input, failure);
         }
     }
@@ -215,7 +267,7 @@ fn duplicate_unknown_and_count() {
         let duplicate = (UNKNOWN, vec![2]);
         ch.extensions.push(duplicate.clone());
         rejects(v, &ch, twice.clone());
-        assert_eq!(peek_client_hello(&wire(&ch)), Err(twice.0.clone()));
+        assert_eq!(inspect(&wire(&ch)), Err(twice.0.clone()));
         let mut msg = ch.encode();
         msg.push(0);
         refusal(server(&[v]), &framed(&msg[4..]), twice.clone());
@@ -228,7 +280,7 @@ fn duplicate_unknown_and_count() {
         ch.extensions.push(duplicate);
         let over = Error::Limit(TlsLimit::Extensions);
         rejects(v, &ch, (over.clone(), 50));
-        assert_eq!(peek_client_hello(&wire(&ch)), Err(over));
+        assert_eq!(inspect(&wire(&ch)), Err(over));
     }
 }
 
@@ -289,7 +341,7 @@ fn server_names() {
             let mut ch = hello(v);
             set(&mut ch, (Ty::SERVER_NAME, body));
             let input = wire(&ch);
-            let peeked = peek_client_hello(&input).map(|info| info.unwrap().server_name);
+            let peeked = inspect(&input).map(|info| info.unwrap().server_name);
             match expected {
                 Ok(host) => {
                     assert_eq!(peeked.unwrap().as_deref(), host);
@@ -332,7 +384,7 @@ fn routing_fields() {
             let mut ch = hello(v);
             ch.extensions.extend(fields);
             let failure = within(ty, rule);
-            assert_eq!(peek_client_hello(&wire(&ch)), Err(failure.0.clone()));
+            assert_eq!(inspect(&wire(&ch)), Err(failure.0.clone()));
             rejects(v, &ch, failure);
         }
     }
@@ -710,7 +762,7 @@ fn retry_binders() {
     set(&mut changed, kept);
     let mut conn = retry(&answer);
     conn.feed(&wire(&changed)).unwrap();
-    assert_eq!(conn.negotiated_group(), Some(NamedGroup::X25519));
+    assert_eq!(conn.negotiated_group(), Some(Group::X25519));
 }
 
 /// RFC 8446 §§4.1.4, 4.2.8, 4.2.11. On retry the requested share

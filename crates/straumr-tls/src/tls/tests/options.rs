@@ -444,16 +444,13 @@ impl Stapling {
 
     /// A server that staples `crl`, readable or not.
     pub(super) fn server(&self, crl: Option<Vec<u8>>) -> ServerConfig {
-        let mut server = server_builder(
+        let server = server_builder(
             ProtocolVersion::TLSv1_2,
             V13,
             vec![self.leaf.clone()],
             self.key.clone(),
         );
-        // It would not take the unreadable ones otherwise.
-        server.settings.unchecked_staples = true;
-        server.settings.identity.staple_unchecked(crl);
-        server.build().unwrap()
+        server.with_unchecked_crl(crl).build().unwrap()
     }
 
     /// Trusts the CA and asks for a CRL.

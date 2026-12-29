@@ -235,7 +235,7 @@ pub(crate) struct ServerSettings {
     pub(crate) chain_ocsp_responses: Vec<Option<Vec<u8>>>,
     /// Staples whatever it was given, for tests of clients.
     #[cfg(test)]
-    pub(crate) unchecked_staples: bool,
+    unchecked_staples: bool,
 }
 
 impl ServerSettings {
@@ -831,6 +831,13 @@ impl ClientConfigBuilder {
 }
 
 impl ServerConfigBuilder {
+    /// A deliberately malformed peer for tests of the receiving client.
+    #[cfg(test)]
+    pub(crate) fn with_unchecked_crl(mut self, crl: Option<Vec<u8>>) -> Self {
+        self.settings.unchecked_staples = true;
+        self.settings.identity.staple_unchecked(crl);
+        self
+    }
     /// Be `identity` instead, with what that staples and nothing of what the one before did.
     ///
     /// The policy as it was given decides anew what the server can do: after an RSA

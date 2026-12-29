@@ -31,18 +31,6 @@ place is said in the hygiene accounts.
 
 # TLS and certificates
 
-## TST-043 - The tests of the engines are not arranged by what they show
-
-*Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**Use tests at the seam they specify.** Keep codec shape and first-fault tests next to the codec, independent vectors beside crypto, and role-pair tests for externally visible behavior. Group selection cases now split among `peek.rs`, `connection/opening_tests.rs`, `conn/tests/retry.rs` and role-local tests by the decision they exercise. Feed one corpus through applicable one-shot, incremental, pinned and spanning paths with explicit expected differences. Compare consumed bytes, alert output, reported version and queued data as well as errors. Keep independent expected values for wire layouts and signatures. Tests using `conn/engine/hooks.rs::handle_handshake_for_test` exercise a step directly and cannot establish framing, budget or alert behavior. Keep fixtures for intentionally impossible keys and messages separate from production constructors. The existing phase, signing, records, key-update, exporter and OpenSSL tests give useful independent observations for the rewrites.
-
-## TST-044 - Hostile fixtures and tests of configuration need boundaries
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-Keep selector transition and same-read ownership tests in `connection/opening_tests.rs`. Group the message-format cases in its submodule with the shared hello decoder, running the same wire cases through pinned and spanning connections. Keep device cancellation and unwinding in `connection/signer_tests.rs`, especially the panicking destructor cases. Put identity suitability, request planning and the effective offer matrix beside the compiler. Retain end-to-end tests in `tls/tests/configs.rs`, `signing.rs` and `versions.rs` as checks on what the peer sees. Restrict hostile identities, widened policies and unchecked staples to explicit test constructors at the boundary they intend to bypass.
-
 ## TST-047 - PKI tests are not arranged by contract
 
 *Design hunt, `tls-pki`; paths relative to `crates/straumr-tls/src/`, with `pki/` for `tls/pki/`.*
