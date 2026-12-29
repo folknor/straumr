@@ -930,6 +930,10 @@ pub enum ConfigError {
     StatusTooLarge { size: usize, maximum: usize },
     /// The certificate list of the [`Identity`] is empty.
     IdentityChainEmpty,
+    /// Too many entries to parse as a local identity.
+    IdentityEntries { count: usize, maximum: usize },
+    /// Too many distinct candidate issuer links.
+    IdentityLinks { maximum: usize },
     /// The certificates of the [`Identity`] do not fit into a message.
     IdentityChainTooLarge { size: usize, maximum: usize },
     /// A certificate of the [`Identity`], counted from the leaf at zero, cannot be read.
@@ -978,6 +982,12 @@ impl core::fmt::Display for ConfigError {
             ConfigError::StapledCrl(_) => "stapled_crl cannot be used",
             ConfigError::StapledCrlUndated => "stapled_crl does not say when it expires",
             ConfigError::StapledOcsp(_) => "stapled_ocsp_response cannot be used",
+            ConfigError::IdentityEntries { count, maximum } => {
+                return write!(f, "identity has {count} certificates, maximum {maximum}");
+            }
+            ConfigError::IdentityLinks { maximum } => {
+                return write!(f, "identity requires more than {maximum} issuer checks");
+            }
             ConfigError::IdentityChainEmpty => "the identity has no certificate",
             ConfigError::IdentityChainTooLarge { size, maximum } => {
                 return write!(

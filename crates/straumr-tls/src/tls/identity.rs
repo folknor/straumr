@@ -133,6 +133,7 @@ impl Identity {
     /// TLS 1.2 is disabled if a certificate uses an ML-DSA key or signature,
     /// or its subject algorithm identifier cannot be read.
     ///
+    /// Local construction accepts at most 256 entries and 1024 candidate issuer checks.
     /// A peer can take less than fits a message. This crate reads 64 certificates, and
     /// in a message 128 KiB unless [more is
     /// configured](super::ClientConfigBuilder::max_certificate_message).
@@ -175,6 +176,13 @@ impl Identity {
         signer: Option<Arc<dyn HandshakeSigner>>,
         public: Option<&AnyPublicKey>,
     ) -> Result<Self, ConfigError> {
+        let maximum = super::limits::MAX_OWN_CERTIFICATES;
+        if chain.len() > maximum {
+            return Err(ConfigError::IdentityEntries {
+                count: chain.len(),
+                maximum,
+            });
+        }
         // Reject empty entries before allocating or checking issuer links.
         if let Some(index) = chain.iter().position(Vec::is_empty) {
             return Err(ConfigError::IdentityCertificate {
@@ -195,7 +203,7 @@ impl Identity {
         // The one strict reading. What it refuses above the leaf is no fault by itself, so
         // each certificate is also asked for just what is judged of it here.
         let mut read = read_chain(chain.as_slice());
-        let shown = ShownChain::of(&read);
+        let shown = ShownChain::of(&read)?;
         for (index, (der, strict)) in chain.as_slice().iter().zip(&read).enumerate() {
             let certificate = Certificate::from_der(der.clone()).map_err(unreadable(index))?;
             // The two readers differ over the size of RSA keys, which is no matter here.
@@ -373,7 +381,7 @@ impl Identity {
     #[cfg(test)]
     pub(crate) fn unchecked(chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
         Self {
-            shown: Arc::new(ShownChain::of(&read_chain(&chain))),
+            shown: Arc::new(ShownChain::of(&read_chain(&chain)).unwrap()),
             chain_in_tls12: true,
             chain: CertChain::new(chain).unwrap(),
             leaf: key.public_key().unwrap(),
@@ -393,7 +401,7 @@ impl Identity {
     ) -> Self {
         let leaf = crate::test_util::p384_key(b"hostile").public_key();
         Self {
-            shown: Arc::new(ShownChain::of(&read_chain(&chain))),
+            shown: Arc::new(ShownChain::of(&read_chain(&chain)).unwrap()),
             chain_in_tls12: true,
             chain: CertChain::new(chain).unwrap(),
             key: Arc::new(SigningKey::External {
@@ -596,6 +604,14 @@ mod tests {
         assert_eq!(
             of(vec![leaf.clone()], &wrong),
             Some(ConfigError::IdentityKeyMismatch)
+        );
+        let maximum = crate::tls::limits::MAX_OWN_CERTIFICATES;
+        assert_eq!(
+            of(vec![leaf.clone(); maximum + 1], &right),
+            Some(ConfigError::IdentityEntries {
+                count: maximum + 1,
+                maximum
+            })
         );
         assert_eq!(of(vec![], &right), Some(ConfigError::IdentityChainEmpty));
         for (index, chain) in [(0, vec![vec![]]), (1, vec![leaf.clone(), vec![]])] {

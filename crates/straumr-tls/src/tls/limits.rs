@@ -279,6 +279,11 @@ pub(crate) const MAX_EXTENSIONS: Bound<usize> = Bound::new(64, TlsLimit::Extensi
 /// §4.2.11). Which length fits the hash of a PSK is for a server that uses one.
 pub(crate) const MIN_PSK_BINDER: usize = 32;
 
+/// Independent of the peer parser. Allow longer local paths and alternatives,
+/// but bound both the parse table and the expensive signature checks.
+pub(crate) const MAX_OWN_CERTIFICATES: usize = 256;
+pub(crate) const MAX_OWN_LINK_CHECKS: usize = 1024;
+
 /// The most of our own chain that a `Certificate` message can hold: a 24-bit length, less some
 /// room for what may be stapled. A peer may take far less.
 pub(crate) const MAX_OWN_CHAIN: usize = (1 << 24) - (1 << 17);

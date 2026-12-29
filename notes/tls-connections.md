@@ -115,24 +115,6 @@ The classifications agree on usable production 1.2 identities. They differ on an
 
 Own the family projection on `SigKind` from an actual public key, the certificate type on that family, and local capability on the prepared signer. `ServerPlan::new` already filters suites by family. `server12::on_client_hello` allocates a fresh filtered candidate list from a second classification. Production should carry the resolved compatible suites. The test-only `ServerConfig12::from_key` uses a plan of defaults, so make that constructor resolve the family too. The peer's proof against the negotiated suite is an independent obligation and stays.
 
-## HND-020 - The work of judging one's own chain is bounded by bytes alone
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`Identity::checked` bounds framed bytes, then `shown.rs::read_chain` collects one parse result per entry. `ShownChain::of` scans the whole list for every readable certificate, verifies candidate links and stores every matching index. `forbidden_by` also uses linear membership in the growing path list. The amount of temporary storage and work is poorly described by `MAX_OWN_CHAIN`. This is finite, supplied by the application, and distinct from the peer verification budgets in `x509/limits.rs`. The 64-entry receive limit mentioned on the constructor is no limit on this path.
-
-Give construction explicit entry and link-work budgets in `limits.rs`, checked before allocating the parse table and while building links. Return a distinct configuration error on exhaustion. Index candidates by name and track visited positions directly. Use counters in tests to verify the boundaries without timing, including repeated certificates and alternative issuers. Keep support for peers with different receive limits explicit.
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-That all-pairs work occurs during local identity construction, before the loop in `Identity::checked` finishes cheap checks. The byte bound is not a count bound. Index candidate issuers by the same name equality, retain original positions, and avoid repeating verification for identical certificates. Keep the tolerant treatment of unreadable non-leaf entries. This is local configuration cost, not a claim about remote chain processing.
-
-## HND-021 - The order of a chain can change which signature schemes an identity needs
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-`ShownChain::of` tests every ordered certificate pair for name equality and verifies matching pairs, recording every successful signer. `forbidden_by` searches alternatives among authorities, while `schemes` takes the first matching signer without that filter. For PSS, two matching issuer certificates carrying the same RSA public numbers under different SPKI forms can imply different TLS 1.2 scheme names. Reordering such entries can change the list required by `client12::answer_to`. This is a source-level order dependency, untested here. Specify how ambiguous issuers affect disclosure of a client identity and test both permutations, an absent issuer and a non-authority namesake. Keep the separate questions of local chain policy and what the server requested.
-
 ## HND-026 - A device that signs reports any TLS error
 
 *Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*

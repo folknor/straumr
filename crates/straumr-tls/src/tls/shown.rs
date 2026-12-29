@@ -11,6 +11,7 @@ use straumr_crypto::keys::AnyPublicKey;
 
 /// One certificate, as far as it can be read. What cannot is `None`: peers can know more
 /// than this crate does.
+#[derive(Clone)]
 struct Link {
     /// The parts of the [`algorithm`](Self::algorithm), since the certificate is not kept.
     algorithm_oid: OidBuf,
@@ -46,28 +47,62 @@ pub(crate) struct ShownChain(Vec<Option<Link>>);
 
 impl ShownChain {
     /// What [`read_chain`] made of the chain, with every certificate in its place.
-    pub(crate) fn of(certs: &[Result<ParsedCert<'_>, Error>]) -> Self {
-        let link = |at: usize| {
-            let cert = certs[at].as_ref().ok()?;
-            let fields = &cert.fields;
-            let signed = |by: &usize| {
-                certs[*by].as_ref().is_ok_and(|issuer| {
-                    issuer.fields.subject == fields.issuer
-                        && fields.verify_signature_with(&issuer.key).is_ok()
-                })
+    pub(crate) fn of(certs: &[Result<ParsedCert<'_>, Error>]) -> Result<Self, super::ConfigError> {
+        Self::with_limit(certs, super::limits::MAX_OWN_LINK_CHECKS)
+    }
+
+    fn with_limit(
+        certs: &[Result<ParsedCert<'_>, Error>],
+        maximum: usize,
+    ) -> Result<Self, super::ConfigError> {
+        use alloc::collections::BTreeMap;
+        let mut subjects = BTreeMap::<&[u8], Vec<usize>>::new();
+        let mut first = BTreeMap::new();
+        for (at, cert) in certs.iter().enumerate() {
+            if let Ok(cert) = cert
+                && *first.entry(cert.fields.der).or_insert(at) == at
+            {
+                subjects.entry(cert.fields.subject).or_default().push(at);
+            }
+        }
+        let mut links: Vec<Option<Link>> = Vec::with_capacity(certs.len());
+        let mut remaining = maximum;
+        for (at, cert) in certs.iter().enumerate() {
+            let Ok(cert) = cert else {
+                links.push(None);
+                continue;
             };
-            let signers: Vec<usize> = (0..certs.len()).filter(signed).collect();
+            let fields = &cert.fields;
+            // Identical certificates have the same signers and authority.
+            // Keep each position, checking only the first copy in either role.
+            let original = first[fields.der];
+            if at != original {
+                links.push(links[original].clone());
+                continue;
+            }
+            let mut signers = Vec::new();
+            for &by in subjects.get(fields.issuer).into_iter().flatten() {
+                remaining = remaining
+                    .checked_sub(1)
+                    .ok_or(super::ConfigError::IdentityLinks { maximum })?;
+                if certs[by]
+                    .as_ref()
+                    .is_ok_and(|issuer| fields.verify_signature_with(&issuer.key).is_ok())
+                {
+                    signers.push(by);
+                }
+            }
             let issues = |role| fields.constraints.status.permits(fields.usage, role);
-            Some(Link {
+            links.push(Some(Link {
                 algorithm_oid: fields.algorithm.oid().into(),
                 algorithm_params: fields.algorithm.params(),
                 key: cert.key.clone(),
                 authority: issues(CaRole::Intermediate) || issues(CaRole::Anchor),
                 self_signed: signers.contains(&at),
                 signers,
-            })
-        };
-        Self((0..certs.len()).map(link).collect())
+            }));
+        }
+        Ok(Self(links))
     }
 
     /// Such a signature vouches for nothing, and nobody relies on it.
@@ -91,6 +126,8 @@ impl ShownChain {
     pub(crate) fn forbidden_by(&self, policy: &SignaturePolicy) -> Option<usize> {
         let mut forbidden = None;
         let mut paths = alloc::vec![0];
+        let mut visited = alloc::vec![false; self.0.len()];
+        *visited.first_mut()? = true;
         let mut next = 0;
         while let Some(&at) = paths.get(next) {
             next += 1;
@@ -107,7 +144,7 @@ impl ShownChain {
                 let verdict = policy.check_chain_signature(&issuer.key, &link.algorithm());
                 if verdict.is_err() {
                     forbidden.get_or_insert(at);
-                } else if !paths.contains(&by) {
+                } else if !core::mem::replace(&mut visited[by], true) {
                     paths.push(by);
                 }
             }
@@ -125,13 +162,31 @@ impl ShownChain {
             if link.self_signed {
                 continue;
             }
-            let signer = link.signers.first().and_then(|&by| self.link(by));
-            let names = crate::signature_registry::tls12_names(
-                &link.algorithm(),
-                signer.map(|signer| &signer.key),
-            );
-            needed.extend(names?);
+            // Disclose the chain only if the peer accepts every possible
+            // authority form. A non-authority namesake cannot narrow the
+            // conservative list used when the issuer was omitted.
+            let mut known = false;
+            for issuer in link
+                .signers
+                .iter()
+                .filter_map(|&by| self.link(by))
+                .filter(|issuer| issuer.authority)
+            {
+                known = true;
+                needed.extend(crate::signature_registry::tls12_names(
+                    &link.algorithm(),
+                    Some(&issuer.key),
+                )?);
+            }
+            if !known {
+                needed.extend(crate::signature_registry::tls12_names(
+                    &link.algorithm(),
+                    None,
+                )?);
+            }
         }
+        needed.sort_unstable_by_key(|scheme| scheme.codepoint());
+        needed.dedup();
         Some(needed)
     }
 }
@@ -220,6 +275,62 @@ mod tests {
     }
 
     /// Every path has to be good to its end, or lead to where nothing is known.
+    #[test]
+    fn every_possible_pss_authority_must_be_acceptable() {
+        use straumr_crypto::{
+            hash::HashId,
+            keys::{PssParams, PssRestriction},
+        };
+        let key = rsa().public_key().clone();
+        let link = |key, authority, self_signed, signers| {
+            Some(Link {
+                algorithm_oid: algorithm_oid::ID_RSASSA_PSS.into(),
+                algorithm_params: SignatureParams::RsaPss(PssParams::for_hash(HashId::Sha256)),
+                key,
+                authority,
+                self_signed,
+                signers,
+            })
+        };
+        let rsae = SignatureScheme::RSA_PSS_RSAE_SHA256;
+        let pss = SignatureScheme::RSA_PSS_PSS_SHA256;
+        for (signers, expected) in [
+            (vec![1, 2], vec![rsae, pss]),
+            (vec![2, 1], vec![rsae, pss]),
+            (vec![], vec![rsae, pss]),
+            (vec![3], vec![rsae, pss]),
+            (vec![3, 1], vec![rsae]),
+            (vec![2], vec![pss]),
+        ] {
+            let restricted = || AnyPublicKey::RsaPss(key.clone(), PssRestriction::Unrestricted);
+            let chain = ShownChain(vec![
+                link(AnyPublicKey::Rsa(key.clone()), false, false, signers),
+                link(AnyPublicKey::Rsa(key.clone()), true, true, vec![]),
+                link(restricted(), true, true, vec![]),
+                link(restricted(), false, true, vec![]),
+            ]);
+            assert_eq!(chain.schemes().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn duplicate_entries_share_the_link_budget() {
+        let key = ecdsa(CurveId::P384, b"issuer");
+        let ca = issue(
+            ("ca", &key),
+            ("ca", &key),
+            &[basic_constraints(true, None).unwrap()],
+        );
+        let chain = vec![ca; super::super::limits::MAX_OWN_CERTIFICATES];
+        let parsed = read_chain(&chain);
+        assert!(matches!(
+            ShownChain::with_limit(&parsed, 0),
+            Err(ConfigError::IdentityLinks { maximum: 0 })
+        ));
+        let shown = ShownChain::with_limit(&parsed, 1).unwrap();
+        assert!(shown.is_self_signed(chain.len() - 1));
+    }
+
     #[test]
     fn a_chain_is_held_to_the_policy_of_its_end() {
         let (p256, p384) = (
