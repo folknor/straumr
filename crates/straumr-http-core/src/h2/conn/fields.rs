@@ -509,12 +509,57 @@ pub(super) fn check_response(
     Ok((field, ResponseFraming::new(kind, content_length)))
 }
 
+// The missing stream end takes precedence, even if HPACK discarded fields.
+pub(super) fn finish_trailers(
+    list: &mut HeaderList,
+    end: bool,
+    most: u32,
+    request: Option<&Limits>,
+    expected: Option<u64>,
+    received: u64,
+) -> Result<(), Rejection> {
+    if !end {
+        return Err(Rejection::Malformed(Malformed::TrailersWithoutEnd));
+    }
+    if list.is_oversized() {
+        return Err(Rejection::OverLimit(OverLimit::header_list(most)));
+    }
+    if let Some(limits) = request {
+        check_trailer_limits(list, limits)?;
+    }
+    if expected.is_some_and(|n| n != received) {
+        return Err(Rejection::Malformed(Malformed::ContentLength));
+    }
+    receive_trailers(
+        list,
+        if request.is_some() {
+            check_regular
+        } else {
+            check_response_field
+        },
+    )
+    .map_err(Rejection::Malformed)
+}
+
 #[cfg(test)]
 mod tests {
 
     use super::*;
     use crate::h2::hpack::Encoder;
     use crate::h2::tests::initial_decoder;
+
+    #[test]
+    fn missing_end_precedes_size_and_length_on_both_sides() {
+        let mut list = HeaderList::new(0);
+        initial_decoder().decode(&[0x82], &mut list).unwrap();
+        assert!(list.is_oversized());
+        for request in [None, Some(&Limits::default())] {
+            assert_eq!(
+                finish_trailers(&mut list, false, 0, request, Some(2), 1),
+                Err(Rejection::Malformed(Malformed::TrailersWithoutEnd))
+            );
+        }
+    }
 
     fn list(fields: &[(&[u8], &[u8])]) -> HeaderList {
         let mut block = vec![];

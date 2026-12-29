@@ -42,7 +42,7 @@ use crate::{HttpDate, InvalidState, Method, Response, Status, UsageError};
 pub struct ResponseHead {
     status: Status,
     fields: LowercaseFields,
-    kind: ResponseKind,
+    kind: Option<ResponseKind>,
     has_body: bool,
 }
 
@@ -121,7 +121,7 @@ impl ResponseHead {
         Ok(Self {
             status,
             fields,
-            kind,
+            kind: method.map(|_| kind),
             has_body: kind == ResponseKind::Body && announced != Announced::Length(0),
         })
     }
@@ -139,28 +139,31 @@ impl ResponseHead {
     /// whatever would produce it is not to run.
     #[must_use]
     pub fn takes_body(&self) -> bool {
-        self.kind == ResponseKind::Body
+        self.kind == Some(ResponseKind::Body)
     }
 
     /// Sends the head.
     ///
     /// # Errors
     ///
-    /// See [`ServerConn::send_headers`]; nothing is written. A `2xx` is
+    /// See [`ServerConn::send_headers`]; nothing is written. A plan for a different
+    /// response kind also fails with [`SendError::Status`]. A `2xx` is
     /// [`SendError::Status`] if the request on the stream is a `CONNECT`, also
     /// where [`new`](Self::new) was told otherwise: the head of an extended
     /// `CONNECT` says `GET`, and the client would take the response for its
     /// tunnel.
     pub fn send(&self, conn: &mut ServerConn, stream: StreamId) -> Result<ResponsePlan, SendError> {
-        let opens_tunnel = conn.streams.get(&stream.value()).is_some_and(|s| {
-            s.response.is_none()
-                && matches!(
-                    response_kind(s.method, self.status),
-                    ResponseKind::HandOff(_)
-                )
-        });
-        if opens_tunnel {
-            return Err(SendError::Status);
+        if let Some(s) = conn.streams.get(&stream.value())
+            && s.response.is_none()
+        {
+            let actual = response_kind(s.method, self.status);
+            if matches!(actual, ResponseKind::HandOff(_))
+                || self
+                    .kind
+                    .is_some_and(|planned| planned != actual || s.role.unknown_method)
+            {
+                return Err(SendError::Status);
+            }
         }
         let fields = (&self.fields).into();
         conn.send_head(stream, self.status.into(), fields, !self.has_body)
@@ -293,6 +296,9 @@ mod tests {
             assert_eq!(conn.output(), before);
         }
         let refusal = Response::text(FinalStatus::new(403).unwrap(), "no");
+        let wrong = ResponseHead::new(&Method::HEAD, &refusal, None).unwrap();
+        assert_eq!(wrong.send(&mut conn, stream), Err(SendError::Status));
+        assert_eq!(conn.output(), before);
         let head = ResponseHead::new(&method, &refusal, Some(&date())).unwrap();
         assert_eq!(head.send(&mut conn, stream), Ok(ResponsePlan::Body));
     }

@@ -483,6 +483,15 @@ fn an_oversized_request_is_granted_nothing() {
         assert!(conn.output().is_empty());
         let too_large = crate::Status::new(431).unwrap();
         let sent = conn.send_headers(sid(1), too_large, &[], false);
+        if method.is_empty() {
+            assert_eq!(sent, Err(SendError::Body));
+            assert_eq!(
+                conn.send_headers(sid(1), too_large, &[], true),
+                Ok(ResponsePlan::Ended)
+            );
+            assert_eq!(reader.read(&mut conn).len(), 1);
+            continue;
+        }
         assert_eq!(sent, Ok(ResponsePlan::Body));
         assert_eq!(conn.send_data(sid(1), b"no", true), Ok(2));
         assert_eq!(reader.read(&mut conn).len(), 2);

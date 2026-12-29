@@ -116,6 +116,7 @@ pub struct ServerStream {
     priority: PriorityParams,
     /// There is an [`OversizedHead`] in the place of its request.
     oversized: bool,
+    pub(super) unknown_method: bool,
     /// An extended CONNECT's :protocol.
     protocol: Option<Box<[u8]>>,
 }
@@ -245,6 +246,7 @@ impl Connection<Server> {
                 let paid = self.pay_for_reset();
                 s.method = head.method.as_ref().map_or(Kind::Other, Kind::from);
                 s.role.oversized = true;
+                s.role.unknown_method = head.method.is_none();
                 (Err(head), paid)
             }
             Err(Err(reason)) => {
@@ -299,18 +301,15 @@ impl Connection<Server> {
         if s.peer_ended {
             return Err(StreamError::StreamClosed);
         }
-        let taken = if !end_stream {
-            Err(Rejection::Malformed(Malformed::TrailersWithoutEnd))
-        } else if list.is_oversized() {
-            Err(Rejection::OverLimit(OverLimit::header_list(most)))
-        } else if let Err(over) = fields::check_trailer_limits(list, limits) {
-            Err(over)
-        } else if s.data_length(true).is_some_and(|cl| cl != s.received) {
-            Err(Rejection::Malformed(Malformed::ContentLength))
-        } else {
-            fields::receive_trailers(list, fields::check_regular).map_err(Rejection::Malformed)
-        };
-        taken.map_err(StreamError::Fields)
+        fields::finish_trailers(
+            list,
+            end_stream,
+            most,
+            Some(limits),
+            s.data_length(true),
+            s.received,
+        )
+        .map_err(StreamError::Fields)
     }
 
     pub(super) fn send_head(
@@ -334,6 +333,9 @@ impl Connection<Server> {
         // opens a tunnel, and no 100 asks for the body.
         if s.role.oversized && status.status.as_u16() < 400 {
             return Err(SendError::Status);
+        }
+        if s.role.unknown_method && !end_stream {
+            return Err(SendError::Body);
         }
         let (section, framing) = Section::response(s.method, status, fields, end_stream)?;
         // The section may end the stream where the caller did not ask to.

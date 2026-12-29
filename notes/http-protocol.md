@@ -199,12 +199,6 @@ Put the pinned body range, decoder and trailer scanner behind one receive operat
 * `conn/client.rs::RequestParts` admits a method, mandatory scheme, authority, optional path and four independent marks. A classic CONNECT has to invent a scheme, omit a path and remember a port. A normal request can lose its path just because `OriginForm::parse` failed. The two meanings of None meet in `conn/outgoing.rs::Section::request`. Introduce checked forms for ordinary requests (including an OPTIONS-only asterisk) and classic CONNECT with a port-bearing authority. Keep the existing Authority, OriginForm, Method and Scheme as ingredients. An invalid path should fail construction. A classic CONNECT should have no scheme or path slots.
 * On input `conn/fields.rs::map` changes extended CONNECT to GET for the HTTP/1 projection. `Mapped` carries the wire kind, optional scheme and optional protocol separately. `server.rs::request_block` saves the kind on Stream, protocol on ServerStream and passes the projection and scheme through Step to ReceivedRequest. The latter's own comment asks callers to look in the raw fields before authorizing by method. Expose a request enum with an explicit extended CONNECT arm containing a checked protocol token, scheme, authority and path. Make obtaining the GET projection an explicit operation on that arm. Carry the same form into stream response policy. The current web driver forces connect_protocol(false) in `straumr-server/src/web/h2.rs`, so its extraction of just request.head is currently consistent with that choice.
 
-## MSG-048 - A response head is prepared for a method and sent on any stream
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-`conn/response.rs::ResponseHead::new` takes a method independently of the stream subsequently passed to send. A head prepared for HEAD can advertise a nonzero representation length and intend to end immediately. Applied to GET, that plan fails only at send. A GET plan applied to HEAD can say has_body while send returns Ended. The special opens_tunnel check covers the most consequential mismatch and has a dedicated regression test. Prepare against a stream's response context, or cache only method-independent fields and resolve the plan at send. Keep the explicit unknown-method refusal mode of without_content. Today `OversizedHead::method() == None` is flattened to Kind::Other on the stream, so the raw send_headers route can still start a body where the web driver deliberately suppresses it. Decide this once in the stream context.
-
 ## MSG-049 - That a field is never to be indexed is a mark apart from the field
 
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
@@ -222,16 +216,6 @@ Model never-indexing as a property of the value that moves. `RequestMarks::recei
 *Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
 
 `fields::check_response` and `Section::response` independently exclude 101. Client response_block and Section::response independently forbid informational END_STREAM and a final end with a positive required body. `../status.rs::response_kind`, must_be_empty, `../write.rs::OutgoingBody::announce` and ResponseFraming::new already own useful parts. Put HTTP/2 status eligibility and the final framing decision around those owners in one typed head plan. Make direction explicit. Outgoing 204 refuses Content-Length, incoming 204 parses a valid length but requires zero content. Successful CONNECT ignores received length and forbids sending one. The 205 empty-content restriction is deliberately sender-only in status.rs. These are real asymmetries to preserve, not evidence that one side should blindly adopt the other's checks.
-
-## MSG-052 - Client and server prefer different faults in trailers
-
-*Hygiene hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-**Trailer policy has multiple orderings.** `conn/server.rs::receive_trailers` checks missing END_STREAM before an oversized list. `conn/client.rs::response_block` checks list size first. Thus a section failing both produces different reasons. Both also independently check the declared length and invoke the common field filter. The server additionally reproduces the HTTP/1.1 scanner's line, section and count precedence in `fields::check_trailer_limits`. Define a common trailer decision with explicit role-specific checks and decide tie precedence once. Test simultaneous faults in both directions and compare server refusals with the HTTP/1.1 scanner. Preserve the deliberate asymmetry between refusing forbidden outgoing fields and dropping otherwise valid received ones.
-
-*Design hunt, `http2`; paths relative to `crates/straumr-http-core/src/h2/`.*
-
-DATA length checks live in handle and send_data. Completion with trailers checks the totals again in send_trailers, response_block and `server.rs::receive_trailers`. Use a remaining-length transition with separate offer, commit and finish operations. The two receive paths already disagree on precedence. An oversized trailer section lacking END_STREAM yields OverLimit on the client and TrailersWithoutEnd on the server. Server-only HTTP/1 trailer limits are an additional intentional step. Put shared trailer sequencing and precedence in one validator parameterized by the role's field and budget rules. Keep the send prohibition and receive filtering of forbidden trailer fields distinct.
 
 ## MSG-054 - Mapping fields relies on a count made by hand
 

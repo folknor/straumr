@@ -59,23 +59,22 @@ impl Connection<Client> {
             this.reset_for_peer(stream, StreamError::Fields(reason), end_stream)
         };
         let most = self.config.get_max_header_list_size();
-        if self.list.is_oversized() {
-            return reject(self, Rejection::OverLimit(OverLimit::header_list(most)));
-        }
         if s.response.is_some() {
-            // Trailers: they end the stream.
-            if !end_stream {
-                return reject(self, Rejection::Malformed(Malformed::TrailersWithoutEnd));
-            }
-            if s.data_length(false).is_some_and(|cl| cl != s.received) {
-                return reject(self, Rejection::Malformed(Malformed::ContentLength));
-            }
-            let check = fields::check_response_field;
-            if let Err(m) = fields::receive_trailers(&mut self.list, check) {
-                return reject(self, Rejection::Malformed(m));
+            if let Err(reason) = fields::finish_trailers(
+                &mut self.list,
+                end_stream,
+                most,
+                None,
+                s.data_length(false),
+                s.received,
+            ) {
+                return reject(self, reason);
             }
             self.end_peer(stream);
             return Ok((Step::Trailers(stream), Paid::by(Bound::Stream)));
+        }
+        if self.list.is_oversized() {
+            return reject(self, Rejection::OverLimit(OverLimit::header_list(most)));
         }
         let (status, framing) = match fields::check_response(&self.list, s.method) {
             Ok(v) => v,
