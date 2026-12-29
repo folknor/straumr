@@ -344,12 +344,12 @@ pub(super) fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
     let client_config = setting.client_config()?;
     let server_config = setting.server_config()?;
     // Groups, suites and an identity can each turn a version off.
-    if client_config.offer().versions != versions_of.client
+    if client_config.offer().versions() != versions_of.client
         || server_config.versions() != versions_of.server
     {
         return Err(format!(
             "the client offers {} and the server {}",
-            versions(&client_config.offer().versions),
+            versions(client_config.offer().versions()),
             versions(server_config.versions())
         ));
     }
@@ -378,7 +378,7 @@ pub(super) fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
     let profile = setting.private().map_or("public", |_| "private");
     report.put("profile", profile);
     let offer = client_config.offer();
-    report.put("client_versions", versions(&offer.versions));
+    report.put("client_versions", versions(offer.versions()));
     report.put("client_groups", groups(&offer.groups));
     report.put("client_shares", groups(&offer.first_shares));
     report.put("server_versions", versions(server_config.versions()));

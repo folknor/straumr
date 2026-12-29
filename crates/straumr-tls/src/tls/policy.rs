@@ -15,7 +15,7 @@ use super::config::{ConfigError, Versions};
 use super::groups::{self, NamedGroup, PrivateExchange};
 use super::identity::Identity;
 use super::pki::IssuerPolicy;
-use super::plan::{ClientPlan, ServerPlan, Wanted};
+use super::plan::{ServerPlan, Wanted};
 use super::{ProtocolVersion, SupportedCipherSuite};
 use crate::signature_registry::SignaturePolicy;
 use alloc::vec::Vec;
@@ -370,7 +370,7 @@ pub(crate) struct Resolved<P> {
 /// let offer = ClientPolicy::public().hybrid_only().offer().unwrap();
 /// assert_eq!(offer.groups, [NamedGroup::X25519MlKem768]);
 /// // TLS 1.2 has no such group.
-/// assert_eq!(offer.versions, [ProtocolVersion::TLSv1_3]);
+/// assert_eq!(offer.versions(), [ProtocolVersion::TLSv1_3]);
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientPolicy(Requested);
@@ -510,16 +510,16 @@ impl ClientPolicy {
     /// [`ClientConfig::offer`](super::ClientConfig::offer) has what a configuration makes of
     /// it: an identity can turn a version off.
     pub fn offer(&self) -> Result<Offer, ConfigError> {
-        self.resolve(None).map(|resolved| Offer::of(&resolved.plan))
+        self.resolve(None).map(|resolved| resolved.plan)
     }
 
     pub(crate) fn resolve(
         &self,
         identity: Option<&Identity>,
-    ) -> Result<Resolved<ClientPlan>, ConfigError> {
+    ) -> Result<Resolved<Offer>, ConfigError> {
         let shares = self.0.resolved_shares();
         self.0
-            .resolve(identity, |wanted| ClientPlan::new(wanted, shares?))
+            .resolve(identity, |wanted| Offer::new(wanted, shares?))
     }
 
     pub(crate) fn is_private(&self) -> bool {
@@ -736,8 +736,7 @@ mod widened {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Offer {
-    /// Best first.
-    pub versions: Vec<ProtocolVersion>,
+    pub(crate) versions: Versions,
     /// `supported_groups`.
     pub groups: Vec<NamedGroup>,
     /// The groups that `key_share` has a key for. Without TLS 1.3 there is no such
@@ -749,22 +748,16 @@ pub struct Offer {
     /// ECDSA one is for any signing curve in `groups`, and of use only if there is a suite
     /// with ECDSA.
     pub signature_schemes: Vec<SignatureScheme>,
-    /// `signature_algorithms_cert`: what is accepted on certificates. This is advice, and
-    /// cannot say everything. `None` if there is no such extension.
-    pub certificate_schemes: Option<Vec<SignatureScheme>>,
+    pub(crate) advice: super::plan::Advice,
 }
-
 impl Offer {
-    pub(crate) fn of(plan: &ClientPlan) -> Self {
-        let certificates = plan.certificate_schemes.list();
-        Self {
-            versions: plan.versions.each().to_vec(),
-            groups: plan.groups.clone(),
-            first_shares: plan.shares.clone(),
-            cipher_suites: plan.suites.clone(),
-            signature_schemes: plan.schemes.clone(),
-            certificate_schemes: certificates.map(<[_]>::to_vec),
-        }
+    /// Protocol versions, best first.
+    pub fn versions(&self) -> &[ProtocolVersion] {
+        self.versions.each()
+    }
+    /// Certificate signature advice, absent when the extension is omitted.
+    pub fn certificate_schemes(&self) -> Option<&[SignatureScheme]> {
+        self.advice.list()
     }
 }
 

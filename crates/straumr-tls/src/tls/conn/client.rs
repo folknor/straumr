@@ -13,6 +13,7 @@ use super::engine::{
 };
 use super::peer::{ServerCertificates, VerifiedServer};
 use super::record13::ConnectionCore;
+use crate::tls::Offer;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::{
     CertificateFormat, CertificateList, CertificateVerify, CipherSuite, ClientHello, Cursor,
@@ -27,7 +28,6 @@ use crate::tls::crypto::{
 };
 use crate::tls::limits::MAX_HRR_COOKIE_LEN;
 use crate::tls::opts::{ClientCommon, EngineIdentity};
-use crate::tls::plan::ClientPlan;
 use crate::tls::{
     CertChain, CertificateMessageLimit, Due, Error, ExtensionRule, FormRule,
     HandshakeField as Field, HandshakeMessage as Message, InternalFault, ProtocolFault as Fault,
@@ -50,7 +50,7 @@ pub(crate) struct ClientConfig {
     /// What the hellos say. If it has TLS 1.2 as well, there is
     /// `ec_point_formats` and `extended_master_secret` in them, and on a 1.2
     /// ServerHello the engine hands off rather than erroring.
-    pub(crate) plan: Arc<ClientPlan>,
+    pub(crate) plan: Arc<Offer>,
     /// Exercise future-version ClientHello values outside local policy.
     #[cfg(test)]
     pub test_wire_record_limit: Option<u16>,
@@ -67,17 +67,17 @@ impl ClientConfig {
             },
             ..Default::default()
         };
-        let plan = ClientPlan::of_defaults(&common, Versions::Tls13);
+        let plan = Offer::of_defaults(&common, Versions::Tls13);
         Self::new(Arc::new(common), Arc::new(plan))
     }
 
     /// The same with TLS 1.2 beside it.
     #[cfg(test)]
     pub(crate) fn spanning(mut self) -> Self {
-        self.plan = Arc::new(ClientPlan::of_defaults(&self.common, Versions::Both));
+        self.plan = Arc::new(Offer::of_defaults(&self.common, Versions::Both));
         self
     }
-    pub(crate) fn new(common: Arc<ClientCommon>, plan: Arc<ClientPlan>) -> Self {
+    pub(crate) fn new(common: Arc<ClientCommon>, plan: Arc<Offer>) -> Self {
         ClientConfig {
             common,
             plan,
@@ -238,7 +238,7 @@ impl ClientConnection {
     ) -> Result<Self, Error> {
         let suites = config.plan.wire_suites();
         let groups = crate::tls::groups::wire(&config.plan.groups);
-        let shares = crate::tls::groups::wire(&config.plan.shares);
+        let shares = crate::tls::groups::wire(&config.plan.first_shares);
         Self::new_with_offer_inner(config, server_name, rng, &suites, &groups, &shares)
     }
 
@@ -325,7 +325,7 @@ impl Client13 {
         let offers_tls12 = self.config.offers_tls12();
         let mut extensions = alloc::vec![
             ext::supported_groups_list(groups),
-            ext::signature_algorithms_list(&self.config.plan.schemes),
+            ext::signature_algorithms_list(&self.config.plan.signature_schemes),
             if offers_tls12 {
                 // Offer both 1.3 and 1.2 so a 1.2-only server can negotiate.
                 ext::client_supported_versions_with_tls12()
@@ -334,7 +334,7 @@ impl Client13 {
             },
             exchange.extension(),
         ];
-        let chain = ext::certificate_schemes(&self.config.plan.certificate_schemes);
+        let chain = ext::certificate_schemes(&self.config.plan.advice);
         extensions.extend(chain);
         // TLS 1.2 ECDHE peers expect `ec_point_formats` (uncompressed),
         // negotiate Extended Master Secret (RFC 7627), and require secure
@@ -424,7 +424,7 @@ impl Side for Client13 {
                 let server = certificates.prove13(
                     &cx.side.config.common,
                     cx.side.server_name.as_ref(),
-                    &cx.side.config.plan.schemes,
+                    &cx.side.config.plan.signature_schemes,
                     &mut keyed.transcript,
                     message,
                 )?;
@@ -546,7 +546,7 @@ fn on_server_hello(
                     random: offered.random,
                     suites: offered.suites,
                     groups: offered.groups,
-                    schemes: cx.side.config.plan.schemes.clone(),
+                    schemes: cx.side.config.plan.signature_schemes.clone(),
                     extensions: offered.extensions,
                     prepared_signer: offered.prepared_signer,
                 }))

@@ -13,7 +13,7 @@ use super::groups::NamedGroup;
 use super::identity::{Identity, ServerIdentity};
 use super::keylog::KeyLog;
 use super::pki::CrlStore;
-use super::plan::{ClientPlan, ServerPlan};
+use super::plan::ServerPlan;
 use super::policy::{ClientPolicy, Offer, PolicySetting, Resolved, ServerPolicy};
 pub(crate) use super::trust::NameCheck;
 use super::trust::{ClientAuth, ServerAuth, Trust};
@@ -100,7 +100,7 @@ pub(crate) struct ClientSettings {
 impl ClientSettings {
     /// What comes of it, or why nothing can. `None` is the built-in verification with roots
     /// that are still to come, which goes with everything.
-    fn resolve(&self, trust: Option<&Trust>) -> Result<Resolved<ClientPlan>, ConfigError> {
+    fn resolve(&self, trust: Option<&Trust>) -> Result<Resolved<Offer>, ConfigError> {
         let private = self.policy.is_private();
         let resolved = self.policy.resolve(self.identity.as_ref())?;
         self.common.check(private)?;
@@ -129,7 +129,7 @@ impl ClientSettings {
         &self,
         auth: &ServerAuth,
         private: bool,
-        resolved: &Resolved<ClientPlan>,
+        resolved: &Resolved<Offer>,
     ) -> Result<(), ConfigError> {
         if private {
             let unchecked = match auth {
@@ -401,7 +401,7 @@ impl ClientConfig {
     /// [`ClientPolicy::offer`] says: with a [`SigningKey::External`](super::SigningKey::External)
     /// or any [`HandshakeSigner`](super::HandshakeSigner) TLS 1.2 is off.
     pub fn offer(&self) -> &Offer {
-        &self.engines.offer
+        &self.engines.plan
     }
 
     /// Fails with [`ConfigError::ManualSigner`] if somebody has to answer

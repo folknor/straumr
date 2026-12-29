@@ -137,24 +137,13 @@ impl Signatures<'_> {
     }
 }
 
-/// The offer of a client.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ClientPlan {
-    pub versions: Versions,
-    /// For TLS 1.2 alone without the groups it does not have.
-    pub groups: Vec<NamedGroup>,
-    /// Those of `groups` that the first ClientHello of TLS 1.3 has a key for.
-    pub shares: Vec<NamedGroup>,
-    pub suites: Vec<SupportedCipherSuite>,
-    /// `signature_algorithms`. One list for all versions offered.
-    pub schemes: Vec<SignatureScheme>,
-    /// `signature_algorithms_cert`. If there are none, there is no such extension.
-    pub certificate_schemes: Advice,
-}
-
-impl ClientPlan {
+use super::policy::Offer;
+impl Offer {
     pub(crate) fn wire_suites(&self) -> Vec<CipherSuite> {
-        self.suites.iter().map(|s| s.params().suite).collect()
+        self.cipher_suites
+            .iter()
+            .map(|s| s.params().suite)
+            .collect()
     }
 
     /// The requested groups stay as they are, then TLS 1.3 has precedence, and then
@@ -223,24 +212,24 @@ impl ClientPlan {
             } else {
                 wanted.groups.to_vec()
             },
-            shares: if versions == Versions::Tls12 {
+            first_shares: if versions == Versions::Tls12 {
                 Vec::new()
             } else {
                 shares.map_or_else(|| groups::first_shares(wanted.groups), <[_]>::to_vec)
             },
-            suites: suites
+            cipher_suites: suites
                 .iter()
                 .filter(|s| signs(s.sig_kind))
                 .map(|s| s.id)
                 .collect(),
-            schemes: SCHEMES.into_iter().filter(listed).collect(),
-            certificate_schemes: signatures.certificate_schemes(versions),
+            signature_schemes: SCHEMES.into_iter().filter(listed).collect(),
+            advice: signatures.certificate_schemes(versions),
         })
     }
 }
 
 #[cfg(test)]
-impl ClientPlan {
+impl Offer {
     /// That of the default groups and suites, for tests of a single engine.
     pub(crate) fn of_defaults(common: &super::opts::EngineCommon, versions: Versions) -> Self {
         let wanted = Wanted {
@@ -396,7 +385,7 @@ mod tests {
         groups: &[NamedGroup],
         suites: Option<&[SupportedCipherSuite]>,
         signatures: &SignaturePolicy,
-    ) -> Result<ClientPlan, ConfigError> {
+    ) -> Result<Offer, ConfigError> {
         let issuers = &IssuerPolicy::accept_p256();
         let wanted = Wanted {
             versions,
@@ -405,7 +394,7 @@ mod tests {
             signatures,
             issuers,
         };
-        ClientPlan::new(&wanted, None)
+        Offer::new(&wanted, None)
     }
 
     #[test]
@@ -436,12 +425,16 @@ mod tests {
 
     /// What it says: the versions, whether there are ECDSA and RSA suites of TLS 1.2,
     /// and the schemes.
-    fn offer(plan: &ClientPlan) -> (Versions, bool, bool, Vec<u16>) {
+    fn offer(plan: &Offer) -> (Versions, bool, bool, Vec<u16>) {
         let kind = |kind| {
-            let mut suites = plan.suites.iter();
+            let mut suites = plan.cipher_suites.iter();
             suites.any(|s| s.params().sig_kind == Some(kind))
         };
-        let schemes = plan.schemes.iter().map(|s| s.codepoint()).collect();
+        let schemes = plan
+            .signature_schemes
+            .iter()
+            .map(|s| s.codepoint())
+            .collect();
         (
             plan.versions,
             kind(SigKind::Ecdsa),
@@ -499,7 +492,7 @@ mod tests {
         let expected = (Versions::Tls13, false, false, alloc::vec![P384]);
         assert_eq!(offer(&plan), expected);
         assert_eq!(plan.groups, PUBLIC);
-        assert_eq!(plan.suites.len(), 3);
+        assert_eq!(plan.cipher_suites.len(), 3);
         assert_eq!(
             super::tests::plan(Versions::Tls12, PUBLIC, None, &policy),
             Err(ConfigError::NoUsableSignatureSchemes)
@@ -609,8 +602,11 @@ mod tests {
                 (
                     plan.versions,
                     plan.groups.iter().map(|g| g.codepoint()).collect(),
-                    plan.suites.iter().map(|s| s.codepoint()).collect(),
-                    plan.schemes.iter().map(|s| s.codepoint()).collect(),
+                    plan.cipher_suites.iter().map(|s| s.codepoint()).collect(),
+                    plan.signature_schemes
+                        .iter()
+                        .map(|s| s.codepoint())
+                        .collect(),
                 )
             })
         }
@@ -730,12 +726,12 @@ mod tests {
             signatures: &only,
             issuers: &refuse,
         };
-        let plan = ClientPlan::new(&wanted, None).unwrap();
-        assert_eq!(plan.schemes, [SignatureScheme::numbered(P256)]);
-        assert!(certificate_schemes(&plan.certificate_schemes).is_none());
+        let plan = Offer::new(&wanted, None).unwrap();
+        assert_eq!(plan.signature_schemes, [SignatureScheme::numbered(P256)]);
+        assert!(certificate_schemes(&plan.advice).is_none());
         let request = Request13::new(&only, &refuse);
         assert!(certificate_schemes(&request.certificate_schemes).is_none());
-        assert!(certificate_schemes(&Advice::new(plan.schemes)).is_some());
+        assert!(certificate_schemes(&Advice::new(plan.signature_schemes)).is_some());
     }
 
     /// Advice about authorities follows the rule for them, as far as one list can.
@@ -749,8 +745,8 @@ mod tests {
                 signatures: &SignaturePolicy::modern(),
                 issuers,
             };
-            let plan = ClientPlan::new(&wanted, None).unwrap();
-            plan.certificate_schemes
+            let plan = Offer::new(&wanted, None).unwrap();
+            plan.advice
                 .list()
                 .unwrap_or_default()
                 .contains(&SignatureScheme::numbered(P256))

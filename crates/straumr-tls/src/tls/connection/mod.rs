@@ -217,7 +217,7 @@ impl Connection {
             session: Session::new(engine),
             signer: engines.signer.clone(),
             signer_entropy: ConfigRng::new(&engines.rng),
-            offer: Some(Arc::clone(&engines.offer)),
+            offer: Some(Arc::clone(&engines.plan)),
             received: 0,
             blocks: blocks.is_some_and(|v| v.blocks()),
         })

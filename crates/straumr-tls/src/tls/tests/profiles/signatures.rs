@@ -245,7 +245,6 @@ fn every_engine_holds_the_signature_to_its_own_policy() {
                     Arc::new(common)
                 },
                 plan: Arc::clone(&engines.plan),
-                offer: Arc::clone(&engines.offer),
                 signer: None,
                 rng: Arc::clone(&engines.rng),
             });

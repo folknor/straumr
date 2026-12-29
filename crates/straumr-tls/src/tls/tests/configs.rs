@@ -258,10 +258,10 @@ fn a_client_offers_what_its_identity_can_sign() {
     assert_eq!(one, public().tls13_only().offer().unwrap());
     let pkcs1 = SignatureScheme::RSA_PKCS1_SHA256;
     assert!(!one.signature_schemes.contains(&pkcs1));
-    assert!(one.certificate_schemes.unwrap().contains(&pkcs1));
+    assert!(one.certificate_schemes().unwrap().contains(&pkcs1));
     // The advice on P-256 was for P-384 in TLS 1.2.
     let p256 = SignatureScheme::ECDSA_SECP256R1_SHA256;
-    let advised = |offer: crate::tls::Offer| offer.certificate_schemes.unwrap().contains(&p256);
+    let advised = |offer: crate::tls::Offer| offer.certificate_schemes().unwrap().contains(&p256);
     assert!(advised(strict.offer().unwrap()));
     assert!(!advised(offer(strict, &external()).unwrap()));
 
@@ -323,15 +323,15 @@ fn a_configuration_offers_what_it_says() {
             Some(&offer.signature_schemes)
         );
         assert_eq!(
-            schemes(ExtensionType::SIGNATURE_ALGORITHMS_CERT),
-            offer.certificate_schemes
+            schemes(ExtensionType::SIGNATURE_ALGORITHMS_CERT).as_deref(),
+            offer.certificate_schemes()
         );
         let suites: Vec<_> = hello.cipher_suites.iter().map(|s| s.codepoint()).collect();
         let expected: Vec<_> = offer.cipher_suites.iter().map(|s| s.codepoint()).collect();
         assert_eq!(suites, expected);
         let versions = ext::find(&hello.extensions, ExtensionType::SUPPORTED_VERSIONS);
         let versions = versions.map_or(1, |body| usize::from(body[0]) / 2);
-        assert_eq!(versions, offer.versions.len());
+        assert_eq!(versions, offer.versions().len());
     }
 }
 
@@ -984,7 +984,7 @@ fn a_refusal_of_the_offer_says_what_was_offered() {
         assert_eq!(refusal.after_retry(), None);
         let said = format!("{error}");
         assert!(said.contains("handshake_failure (40)"), "{said}");
-        for version in &config.offer().versions {
+        for version in config.offer().versions() {
             assert!(said.contains(&format!("{version}")), "{said}");
         }
         for group in &config.offer().groups {

@@ -263,7 +263,7 @@ fn a_version_without_permitted_signatures_is_off() {
             .policy(|p| p.with_groups(&[NamedGroup::Secp384r1]))
             .policy(|p| p.with_signatures(policy.clone()))
             .build();
-        let versions = client.map(|client| client.offer().versions.clone());
+        let versions = client.map(|client| client.offer().versions().to_vec());
         assert_eq!(versions, expected, "{permitted:?}");
     }
 }

@@ -33,18 +33,6 @@ place is said in the hygiene accounts.
 
 `Requested::versions_for` collapses all identity exclusions into `IdentityNotPermitted`. Preserve a per-version reason such as unavailable signing mode, chain ineligible for TLS 1.2 or no permitted leaf scheme. `chain_member_in_tls12(...).unwrap_or(false)` currently loses even the difference between unreadable evidence and a recognized incompatible algorithm. Keep the certificate index. Preserve the existing first-fault rule for explicit policy narrowing.
 
-## HND-011 - The client's offer is kept twice
-
-*Hygiene hunt, `tls-config`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`ClientEngines` keeps an Arc of `ClientPlan` and an Arc of `Offer`. `Offer::of` copies five lists and expands the version set. The connection keeps the second for a possible refusal, which can outlive the engine. That lifetime requires ownership, but both views could share one immutable allocation. Make the offer the plan's owned public view with accessors for the wire representation, or share the list storage. Preserve `policy/tests.rs::an_offer_is_what_the_hello_says` and `tests/configs.rs::a_refusal_of_the_offer_says_what_was_offered`. Those are meaningful independent checks against drift. An allocation test can guard the cost separately.
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-Keep the original request for `to_builder`. Replacing a server identity must restore possibilities removed by its predecessor, as `tls/tests/configs.rs::a_replaced_identity_starts_from_the_policy` demonstrates. Keep the client planner's joint search semantics. Its independent small-domain oracle in `plan.rs::every_choice_of_a_server_is_acceptable` is particularly valuable.
-
-Move `Resolved`, the compilation part of `connection/translate.rs` and the immutable engine options into a configuration compiler. Let its output own the executable offer, verification plan, identity capabilities and per-version projections. The client also retains separate vectors for public offer and plan, and clones ALPN into common options. Use a read-only offer backed by the plan. Keep server ALPN independently replaceable as `with_alpn` permits.
-
 ## HND-016 - Modules of the configuration do several jobs
 
 *Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*

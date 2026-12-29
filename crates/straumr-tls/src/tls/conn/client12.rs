@@ -25,6 +25,7 @@ use super::engine::{Cx, Engine, Progress, Received, RecordLayer, Side, Step, sen
 use super::keys12::{Hello12, Keys12};
 use super::peer::{ServerCertificates, VerifiedServer};
 use super::record12::Records12;
+use crate::tls::Offer;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::handshake12::{CertificateRequest12, ClientKeyExchange, ServerHelloDone};
 use crate::tls::codec::{
@@ -38,7 +39,6 @@ use crate::tls::crypto::kex::ecdhe::{Curve, EcdheKey};
 use crate::tls::crypto::sign::PreparedSigner;
 use crate::tls::crypto::{Transcript, lookup_tls12};
 use crate::tls::opts::{ClientCommon, EngineIdentity};
-use crate::tls::plan::ClientPlan;
 use crate::tls::{
     CertificateMessageLimit, Due, Error, ExtensionRule, HandshakeField as Field,
     HandshakeMessage as Message, ProtocolFault as Fault, ProtocolVersion, ReferenceName,
@@ -60,7 +60,7 @@ pub(crate) struct ClientConfig12 {
     pub(crate) common: Arc<ClientCommon>,
     /// What a hello of its own says. A client that adopts one for both versions
     /// reads that instead.
-    pub(crate) plan: Arc<ClientPlan>,
+    pub(crate) plan: Arc<Offer>,
     /// Test-only: the `signature_algorithms` the ClientHello carries in
     /// place of what the policy permits, to model a peer whose
     /// 1.2 offer differs from ours (Mbed TLS lists no RSA-PSS scheme).
@@ -79,10 +79,10 @@ impl ClientConfig12 {
             },
             ..Default::default()
         };
-        let plan = ClientPlan::of_defaults(&common, Versions::Tls12);
+        let plan = Offer::of_defaults(&common, Versions::Tls12);
         Self::new(Arc::new(common), Arc::new(plan))
     }
-    pub(crate) fn new(common: Arc<ClientCommon>, plan: Arc<ClientPlan>) -> Self {
+    pub(crate) fn new(common: Arc<ClientCommon>, plan: Arc<Offer>) -> Self {
         ClientConfig12 {
             common,
             plan,
@@ -98,7 +98,7 @@ impl ClientConfig12 {
         if let Some(list) = &self.test_signature_algorithms {
             return list.clone();
         }
-        self.plan.schemes.clone()
+        self.plan.signature_schemes.clone()
     }
 }
 
@@ -349,9 +349,7 @@ impl Client12 {
         let mut extensions: Vec<(ExtensionType, Vec<u8>)> = Vec::new();
         extensions.push(ext::supported_groups_list(&offer.groups));
         extensions.push(ext::signature_algorithms_list(&offer.schemes));
-        extensions.extend(ext::certificate_schemes(
-            &self.config.plan.certificate_schemes,
-        ));
+        extensions.extend(ext::certificate_schemes(&self.config.plan.advice));
         extensions.push(ext::ec_point_formats());
         extensions.push(ext::renegotiation_info_empty());
         // RFC 7627 §5.1: offer `extended_master_secret` - on every version,

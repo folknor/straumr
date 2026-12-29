@@ -1,6 +1,6 @@
+use crate::tls::Offer;
 use crate::tls::codec::{CertificateFormat, CertificateList};
 use crate::tls::conn::records;
-use crate::tls::plan::ClientPlan;
 use crate::tls::{
     Error, ExtensionRule, FormRule, HandshakeMessage as Message, ProtocolFault, Versions,
     codec::{ExtensionType, SignatureScheme, extension as ext},
@@ -91,7 +91,7 @@ fn receive_limits_and_progress() {
 fn signature_lists_have_distinct_scopes() {
     let common = crate::tls::opts::EngineCommon::default();
     let [v13, v12, spanning] = [Versions::Tls13, Versions::Tls12, Versions::Both]
-        .map(|versions| ClientPlan::of_defaults(&common, versions));
+        .map(|versions| Offer::of_defaults(&common, versions));
     let (v13, both, chain) = (
         v13.schemes,
         spanning.schemes,

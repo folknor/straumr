@@ -632,7 +632,7 @@ fn a_chain_with_mldsa_cannot_be_sent_in_tls12() {
         .identity(identity.clone())
         .build()
         .unwrap();
-        assert_eq!(both.offer().versions, [TLSv1_3]);
+        assert_eq!(both.offer().versions(), [TLSv1_3]);
         let both = server(ServerPolicy::public(), identity).build().unwrap();
         assert!(matches!(both.engines.engine, ServerEngine::Tls13(_)));
     }
@@ -859,7 +859,7 @@ fn a_profile_takes_more_certificates_than_it_can_name() {
     let (ca, leaf) = (Party::new("ca", P384), Party::new("leaf", P384));
     let roots = roots_of(&ca.ca(&ca));
     let judge = client(ClientPolicy::private(), &roots).build().unwrap();
-    let advice = judge.offer().certificate_schemes.clone();
+    let advice = judge.offer().certificate_schemes().map(<[_]>::to_vec);
     assert_eq!(advice, Some(vec![SignatureScheme::numbered(0x0503)]));
     let extensions = crate::x509::cert::legacy_extensions(false, &[HOST]);
     for (algorithm, scheme) in [
@@ -1118,7 +1118,7 @@ fn the_exact_terms_of_each_server_profile() {
             );
             let policy = ClientPolicy::private_with(exchange, auth);
             let offer = policy.offer().unwrap();
-            assert_eq!(offer.versions, [TLSv1_3]);
+            assert_eq!(offer.versions(), [TLSv1_3]);
             assert_eq!(offer.groups, [group]);
             assert_eq!(offer.first_shares, [group]);
             let names: Vec<_> = schemes
@@ -1127,7 +1127,7 @@ fn the_exact_terms_of_each_server_profile() {
                 .map(SignatureScheme::numbered)
                 .collect();
             assert_eq!(offer.signature_schemes, names);
-            assert_eq!(offer.certificate_schemes, Some(names));
+            assert_eq!(offer.certificate_schemes(), Some(names.as_slice()));
             assert_eq!(
                 policy
                     .clone()

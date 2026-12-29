@@ -11,7 +11,7 @@ use super::super::config::{ClientSettings, ServerSettings, Versions};
 use super::super::conn;
 use super::super::error::Error;
 use super::super::opts::{ClientCommon, EngineCommon, EngineIdentity, ServerCommon};
-use super::super::plan::{ClientPlan, ServerPlan};
+use super::super::plan::ServerPlan;
 use super::super::policy::{Offer, Resolved};
 use super::super::trust::{ServerAuth, VerificationPlan};
 use super::ConfigRng;
@@ -19,9 +19,8 @@ use super::ConfigRng;
 /// What every connection of a [`ClientConfig`](super::super::ClientConfig) is made from.
 pub(crate) struct ClientEngines {
     pub(crate) common: Arc<ClientCommon>,
-    pub(crate) plan: Arc<ClientPlan>,
+    pub(crate) plan: Arc<Offer>,
     /// The plan again, for whoever asks.
-    pub(crate) offer: Arc<Offer>,
     pub(crate) signer: Option<Arc<dyn HandshakeSigner>>,
     pub(crate) rng: Arc<dyn EntropySource>,
 }
@@ -30,7 +29,7 @@ impl ClientEngines {
     pub(crate) fn new(
         settings: &ClientSettings,
         trust: &ServerAuth,
-        resolved: Resolved<ClientPlan>,
+        resolved: Resolved<Offer>,
     ) -> Self {
         let Resolved {
             plan,
@@ -64,7 +63,6 @@ impl ClientEngines {
                 certificate_message: *certificate_message,
                 identity: own,
             }),
-            offer: Arc::new(Offer::of(&plan)),
             plan: Arc::new(plan),
             signer: identity.and_then(|id| id.signer().cloned()),
             rng: Arc::clone(&common.rng),

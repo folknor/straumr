@@ -32,14 +32,13 @@ type Numbers = (
 
 fn in_numbers(offer: &Offer) -> Numbers {
     (
-        numbers(&offer.versions, ProtocolVersion::as_u16),
+        numbers(offer.versions(), ProtocolVersion::as_u16),
         numbers(&offer.groups, NamedGroup::codepoint),
         numbers(&offer.first_shares, NamedGroup::codepoint),
         numbers(&offer.cipher_suites, Suite::codepoint),
         numbers(&offer.signature_schemes, SignatureScheme::codepoint),
         offer
-            .certificate_schemes
-            .as_ref()
+            .certificate_schemes()
             .map(|list| numbers(list, SignatureScheme::codepoint)),
     )
 }
@@ -114,7 +113,7 @@ fn the_public_profile_is_what_a_configuration_offers_by_default() {
 }
 
 /// The hello that the engine of `plan` sends, read again.
-fn sent(plan: ClientPlan) -> Numbers {
+fn sent(plan: Offer) -> Numbers {
     use crate::tls::HandshakeMessage;
     use crate::tls::codec::{ClientHello, ExtensionType as Ext, extension as ext};
     use crate::tls::conn::{ClientConfig, ClientConfig12, ClientConnection, ClientConnection12};
@@ -490,9 +489,9 @@ fn a_failed_plan_is_not_the_end_of_a_policy() {
 fn advice_on_certificates_is_for_the_versions_that_are_left() {
     let advised = |policy: ClientPolicy| {
         let offer = policy.no_256_bit_authentication().offer().unwrap();
-        let schemes = offer.certificate_schemes.unwrap();
+        let schemes = offer.certificate_schemes().unwrap();
         let p256 = schemes.contains(&SignatureScheme::ECDSA_SECP256R1_SHA256);
-        (offer.versions.len(), p256)
+        (offer.versions().len(), p256)
     };
     let public = ClientPolicy::public;
     assert_eq!(advised(public()), (2, true));
@@ -721,7 +720,12 @@ fn a_rule_for_issuers_replaces_another_and_never_widens() {
     // The advice to a server of TLS 1.3 follows the rule.
     let advice = |issuers| {
         let policy = public().tls13_only().issuers(issuers);
-        policy.offer().unwrap().certificate_schemes.unwrap()
+        policy
+            .offer()
+            .unwrap()
+            .certificate_schemes()
+            .unwrap()
+            .to_vec()
     };
     let p256 = SignatureScheme::ECDSA_SECP256R1_SHA256;
     assert!(advice(accept()).contains(&p256) && advice(named()).contains(&p256));

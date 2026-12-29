@@ -132,7 +132,7 @@ impl core::fmt::Display for OfferRefused {
             return Ok(());
         }
         write!(f, ". First shares {:?}. Offered ", self.offer.first_shares)?;
-        for version in &self.offer.versions {
+        for version in self.offer.versions() {
             write!(f, "{version}, ")?;
         }
         for group in &self.offer.groups {
@@ -155,7 +155,7 @@ impl core::fmt::Display for OfferRefused {
         write!(
             f,
             "], certificate schemes {:?}",
-            self.offer.certificate_schemes
+            self.offer.certificate_schemes()
         )
     }
 }
