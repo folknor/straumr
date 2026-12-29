@@ -29,7 +29,7 @@ place is said in the hygiene accounts.
 
 ## WSK-017 - Policy, reading and driving of an opening are mixed
 
-Separate origin and authority matching and reply rendering from policy judgment. Name packed request spans and retain the selected offer by span. Split errors by call, opening, engine and driver ownership while keeping one redacted presentation boundary.
+Split errors by call, opening, engine and driver ownership while keeping one redacted presentation boundary.
 
 # Frames and messages
 
