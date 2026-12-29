@@ -31,6 +31,7 @@ std::thread_local! {
 
 mod checked;
 mod inspection;
+use crate::x509::extension::Kind;
 use checked::Frame;
 #[cfg(test)]
 pub(crate) use checked::STRICT_READS;
@@ -39,6 +40,58 @@ pub(crate) use checked::{
     CaConstraints, CertFields, ParsedCert, Policies, PolicyLimits, Processing, SubjectAltNames,
 };
 use inspection::IndexedExtensions;
+
+const SUBJECT_KEY: Codec<Vec<u8>> = Codec {
+    kind: Kind::SubjectKey,
+    decode: |value| {
+        let mut reader = Reader::new(value);
+        let identifier = reader.read_octet_string()?;
+        reader.finish()?;
+        Ok(identifier.to_vec())
+    },
+};
+const SCT: Codec<Vec<u8>> = Codec {
+    kind: Kind::Sct,
+    decode: |value| Ok(value.to_vec()),
+};
+const BASIC_CONSTRAINTS: Codec<CaStatus> = Codec {
+    kind: Kind::Basic,
+    decode: parse_ca_status,
+};
+const KEY_USAGE: Codec<KeyUsage> = Codec {
+    kind: Kind::Usage,
+    decode: parse_key_usage,
+};
+const EXT_KEY_USAGE: Codec<ExtendedKeyUsage> = Codec {
+    kind: Kind::Extended,
+    decode: parse_extended_key_usages,
+};
+const NAME_CONSTRAINTS: Codec<NameConstraints> = Codec {
+    kind: Kind::Names,
+    decode: parse_name_constraints,
+};
+const CERTIFICATE_POLICIES: Codec<(Vec<PolicyOid>, Processing)> = Codec {
+    kind: Kind::Policies,
+    decode: parse_certificate_policies,
+};
+const POLICY_MAPPINGS: Codec<Vec<PolicyMapping>> = Codec {
+    kind: Kind::Mappings,
+    decode: parse_policy_mappings,
+};
+const POLICY_CONSTRAINTS: Codec<PolicyConstraints> = Codec {
+    kind: Kind::Constraints,
+    decode: parse_policy_constraints,
+};
+const INHIBIT_ANY_POLICY: Codec<u32> = Codec {
+    kind: Kind::InhibitAny,
+    decode: parse_inhibit_any_policy,
+};
+
+struct Codec<T> {
+    kind: Kind<'static>,
+    decode: fn(&[u8]) -> Result<T, Error>,
+}
+
 pub(super) use inspection::Inspection;
 
 const PEM_LABEL: PemLabel = PemLabel::Certificate;
@@ -428,12 +481,7 @@ impl Certificate {
 
     /// The identifier carried by the subjectKeyIdentifier extension, if present.
     pub fn subject_key_identifier(&self) -> Result<Option<Vec<u8>>, Error> {
-        self.read_extension(oid::SUBJECT_KEY_IDENTIFIER, |value| {
-            let mut reader = Reader::new(value);
-            let identifier = reader.read_octet_string()?;
-            reader.finish()?;
-            Ok(identifier.to_vec())
-        })
+        self.read_extension(SUBJECT_KEY)
     }
 
     /// Verifies the certificate signature against `issuer`, dispatching on the
@@ -527,14 +575,19 @@ impl Certificate {
         &self,
         mut f: impl FnMut(Form, &[u8]) -> Result<Option<T>, Error>,
     ) -> Result<Vec<T>, Error> {
-        let names = self.read_extension(oid::SUBJECT_ALT_NAME, |value| {
-            let mut names = Vec::new();
-            walk_general_names(value, |entry| {
-                names.extend(f(entry.form, entry.value)?);
-                Ok(())
-            })?;
-            Ok(names)
-        })?;
+        let names = self
+            .checked_extensions()?
+            .get(Kind::San.oid())
+            .map(|ext| {
+                let value = ext.value;
+                let mut names = Vec::new();
+                walk_general_names(value, |entry| {
+                    names.extend(f(entry.form, entry.value)?);
+                    Ok(())
+                })?;
+                Ok::<_, Error>(names)
+            })
+            .transpose()?;
         Ok(names.unwrap_or_default())
     }
 
@@ -545,10 +598,7 @@ impl Certificate {
     /// list but this method still returns true. TLS hostname verification
     /// requires a matching DNS or IP SAN regardless of the common name.
     pub fn has_subject_alt_name(&self) -> Result<bool, Error> {
-        Ok(self
-            .checked_extensions()?
-            .get(oid::SUBJECT_ALT_NAME)
-            .is_some())
+        Ok(self.checked_extensions()?.get(Kind::San.oid()).is_some())
     }
 
     /// The iPAddress entries of the `subjectAltName` extension, returned as
@@ -618,7 +668,7 @@ impl Certificate {
     /// Path length limits above [`u32::MAX`] are reported as [`u32::MAX`].
     /// Use [`Self::extensions`] for the original encoding.
     pub fn ca_status(&self) -> Result<CaStatus, Error> {
-        let stated = self.read_extension(oid::BASIC_CONSTRAINTS, parse_ca_status)?;
+        let stated = self.read_extension(BASIC_CONSTRAINTS)?;
         match stated {
             Some(status) => Ok(status),
             None => Ok(self.tbs()?.version.unstated()),
@@ -632,7 +682,7 @@ impl Certificate {
     /// `NameSubtrees::unsupported_forms` so the chain validator can fail
     /// closed when a subordinate certificate presents a name of that form.
     pub fn name_constraints(&self) -> Result<Option<NameConstraints>, Error> {
-        self.read_extension(oid::NAME_CONSTRAINTS, parse_name_constraints)
+        self.read_extension(NAME_CONSTRAINTS)
     }
 
     /// Returns the `policyIdentifier` OIDs from the `certificatePolicies`
@@ -647,9 +697,8 @@ impl Certificate {
     /// A list of more entries than [`crate::x509::ParseLimit::CertificatePolicies`] allows is
     /// [`Error::LimitExceeded`] (it bounds RFC 5280 §6.1 policy-tree fan-out).
     pub fn certificate_policies(&self) -> Result<Option<Vec<PolicyOid>>, Error> {
-        self.read_extension(oid::CERTIFICATE_POLICIES, |value| {
-            Ok(parse_certificate_policies(value)?.0)
-        })
+        self.read_extension(CERTIFICATE_POLICIES)
+            .map(|read| read.map(|(oids, _)| oids))
     }
 
     /// Returns the `policyMappings` extension (RFC 5280 §4.2.1.5) as a list of
@@ -662,7 +711,7 @@ impl Certificate {
     /// A list of more pairs than [`crate::x509::ParseLimit::PolicyMappings`] allows is
     /// [`Error::LimitExceeded`] (it bounds RFC 5280 §6.1 policy-tree fan-out).
     pub fn policy_mappings(&self) -> Result<Option<Vec<PolicyMapping>>, Error> {
-        self.read_extension(oid::POLICY_MAPPINGS, parse_policy_mappings)
+        self.read_extension(POLICY_MAPPINGS)
     }
 
     /// Returns the `policyConstraints` extension (RFC 5280 §4.2.1.11) as
@@ -672,7 +721,7 @@ impl Certificate {
     /// Counts above [`u32::MAX`] are reported as [`u32::MAX`].
     /// Use [`Self::extensions`] for the original encoding.
     pub fn policy_constraints(&self) -> Result<Option<PolicyConstraints>, Error> {
-        self.read_extension(oid::POLICY_CONSTRAINTS, parse_policy_constraints)
+        self.read_extension(POLICY_CONSTRAINTS)
     }
 
     /// Returns the `inhibitAnyPolicy` skip-count (RFC 5280 §4.2.1.14), or
@@ -680,7 +729,7 @@ impl Certificate {
     /// Counts above [`u32::MAX`] are reported as [`u32::MAX`].
     /// Use [`Self::extensions`] for the original encoding.
     pub fn inhibit_any_policy(&self) -> Result<Option<u32>, Error> {
-        self.read_extension(oid::INHIBIT_ANY_POLICY, parse_inhibit_any_policy)
+        self.read_extension(INHIBIT_ANY_POLICY)
     }
 
     /// Returns the raw inner DER (the `extnValue` body) of the
@@ -689,7 +738,7 @@ impl Certificate {
     /// DER OCTET STRING wrapping the TLS-serialized SCT list - see
     /// [`crate::x509::sct`] for parsing.
     pub fn sct_list_extension(&self) -> Result<Option<Vec<u8>>, Error> {
-        self.read_extension(oid::SCT_LIST, |value| Ok(value.to_vec()))
+        self.read_extension(SCT)
     }
 
     /// Returns the raw DER `TBSCertificate` element (tag-length-value) - the
@@ -713,13 +762,13 @@ impl Certificate {
 
     /// Returns the certificate's declared key usages, if the extension is present.
     pub fn key_usage(&self) -> Result<KeyUsage, Error> {
-        let usage = self.read_extension(oid::KEY_USAGE, parse_key_usage)?;
+        let usage = self.read_extension(KEY_USAGE)?;
         Ok(usage.unwrap_or_default())
     }
 
     /// Returns the presence and purpose OIDs of the `extKeyUsage` extension.
     pub fn extended_key_usages(&self) -> Result<ExtendedKeyUsage, Error> {
-        let usages = self.read_extension(oid::EXT_KEY_USAGE, parse_extended_key_usages)?;
+        let usages = self.read_extension(EXT_KEY_USAGE)?;
         Ok(usages.unwrap_or_default())
     }
 
@@ -751,13 +800,11 @@ impl Certificate {
 
     /// What `read` makes of the value of the extension `id`, or `None` if there is no such
     /// extension.
-    fn read_extension<T>(
-        &self,
-        id: Oid<'_>,
-        read: impl FnOnce(&[u8]) -> Result<T, Error>,
-    ) -> Result<Option<T>, Error> {
-        let found = self.checked_extensions()?.get(id);
-        found.map(|extension| read(extension.value)).transpose()
+    fn read_extension<T>(&self, codec: Codec<T>) -> Result<Option<T>, Error> {
+        self.checked_extensions()?
+            .get(codec.kind.oid())
+            .map(|extension| (codec.decode)(extension.value))
+            .transpose()
     }
 
     /// Reads what was just assembled for its frame alone. Its `TBSCertificate` has
@@ -803,7 +850,7 @@ impl Certificate {
         #[cfg(test)]
         STRUCTURE_READS.set(STRUCTURE_READS.get() + 1);
         let (frame, _) = Frame::read(&self.document.der)?;
-        if let Some(names) = frame.extensions.get(oid::SUBJECT_ALT_NAME) {
+        if let Some(names) = frame.extensions.get(Kind::San.oid()) {
             walk_general_names(names.value, |entry| {
                 if entry.form == Form::Dns {
                     entry.decode()?;

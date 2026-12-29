@@ -4,12 +4,14 @@ use alloc::vec::Vec;
 
 use super::parse::check_tbs_for_signing;
 use super::{Certificate, SubjectAltNames};
+use crate::x509::extension;
 use crate::x509::fault::{ExtensionsField, NameField};
+#[cfg(test)]
+use crate::x509::oid;
 use crate::x509::{
     AuthorizedRequest, CertSigner, DeclaredRole, Error, Extension, Fault, GeneralName, Name,
     SerialNumber, SignatureAlgId, ToName, Validity,
 };
-use crate::x509::{extension, oid};
 #[cfg(test)]
 use straumr_crypto::der::encode_bit_string;
 use straumr_crypto::der::{encode_context, encode_integer, encode_sequence};
@@ -282,7 +284,10 @@ pub(in crate::x509) fn check_extensions(
         let seen = extensions[..i].iter().map(|other| other.oid.as_oid());
         extension::admit_extension(field, seen, entry.oid.as_oid())?;
     }
-    match extensions.iter().find(|e| e.oid == oid::SUBJECT_ALT_NAME) {
+    match extensions
+        .iter()
+        .find(|e| e.oid == extension::Kind::San.oid())
+    {
         Some(names) => SubjectAltNames::check_for_signing(&names.value),
         None => Ok(()),
     }
@@ -298,7 +303,7 @@ fn default_extensions(
     let mut extensions = basic_extensions(role, names)?;
     if subject.is_empty() {
         for extension in &mut extensions {
-            extension.critical |= extension.oid == oid::SUBJECT_ALT_NAME;
+            extension.critical |= extension.oid == extension::Kind::San.oid();
         }
     }
     Ok(extensions)

@@ -1,6 +1,6 @@
 //! Which certificate statements can authorize which roles.
 use crate::x509::{
-    CaStatus, ExtendedKeyUsage, KeyPurpose, KeyUsage, UnsupportedExtension, cert, oid,
+    CaStatus, ExtendedKeyUsage, KeyPurpose, KeyUsage, UnsupportedExtension, cert, extension::Kind,
 };
 use straumr_crypto::der::Oid;
 /// The TLS authentication purpose applies to every issuer on the path.
@@ -69,19 +69,23 @@ impl CaStatus {
 }
 impl CaRole {
     pub(crate) fn recognizes_critical(self, id: Oid<'_>) -> bool {
-        match id {
-            oid::BASIC_CONSTRAINTS
-            | oid::KEY_USAGE
-            | oid::EXT_KEY_USAGE
-            | oid::SUBJECT_ALT_NAME => true,
-            oid::NAME_CONSTRAINTS | oid::POLICY_CONSTRAINTS | oid::INHIBIT_ANY_POLICY => {
-                matches!(self, Self::Anchor | Self::Intermediate | Self::Leaf)
-            }
-            oid::CERTIFICATE_POLICIES | oid::POLICY_MAPPINGS => {
-                matches!(self, Self::Intermediate | Self::Leaf)
-            }
-            oid::ID_PKIX_OCSP_NOCHECK => matches!(self, Self::OcspResponder),
-            _ => false,
+        let (anchor, intermediate, leaf, responder) = match Kind::of(id) {
+            Kind::Basic | Kind::Usage | Kind::Extended | Kind::San => (true, true, true, true),
+            Kind::Names | Kind::Constraints | Kind::InhibitAny => (true, true, true, false),
+            Kind::Policies | Kind::Mappings => (false, true, true, false),
+            Kind::NoCheck => (false, false, false, true),
+            Kind::SubjectKey
+            | Kind::AuthorityKey
+            | Kind::DistributionPoints
+            | Kind::Sct
+            | Kind::Poison
+            | Kind::Unknown(_) => (false, false, false, false),
+        };
+        match self {
+            Self::Anchor => anchor,
+            Self::Intermediate => intermediate,
+            Self::Leaf => leaf,
+            Self::OcspResponder => responder,
         }
     }
 

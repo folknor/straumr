@@ -27,30 +27,6 @@ place is said in the hygiene accounts.
 
 # Reading X.509
 
-## CERT-001 - Which extension this is and what can be done with it is decided in many places
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-* `oid.rs` gives identifiers names. In `extension.rs` each builder chooses its identifier and constructs an untyped value. In `cert/parse.rs` the accessors pass an OID and a decoder independently to `read_extension`. Nothing in that signature relates them. In `cert/parse/checked.rs`, `Contents::extension` pairs them again and decides how to retain the result. `check_tbs_for_signing` repeats the basic constraints and usage pairings for empty subjects. `cert/build.rs::check_extensions`, `csr.rs::requested_alt_names` and the SAN accessors separately identify the SAN codec.
-* The strict dispatch and `mod.rs::CaRole::recognizes_critical` each enumerate the ten kinds the path code can process, both with a catch-all. They agree on the repertoire today. The latter also decides the eligible roles. `profile_tests::critical_certificate_extensions_by_role` exercises the latter table in isolation. A new decoder can compile without any role having considered it. A new role can compile without a decision for several extensions because of `matches!` and unconditional arms.
-* Recognizing the identifier, understanding this particular value, and being able to act on it in this role are three different facts. Keep all three. A policy qualifier or SAN entry can change the second. A responder's no-check extension needs the exact NULL value. A constraint on an unsupported form still has a path action. A leaf can recognize critical name constraints and separately fail `tls/pki/verify.rs::check_leaf_profile` over their presence. None of these differences is drift.
-
-Give certificate extensions a closed set of known kinds plus an explicit unknown carrying the original OID. Generate the mapping both ways from one declaration and check uniqueness at compile time. Associate each codec with its OID and output type. Inspection should request a codec, never supply the pair. Have strict decoding match the known kinds exhaustively, including an explicit choice for inspection-only and opaque values. Return a typed interpretation together with any incomplete processing. Let a separate exhaustive role function in PKI decide eligibility for each processable kind. A new kind should force a choice even if every role refuses it. Keep the original extension bytes for emission and CT reconstruction. A CRL entry, a CRL, a request and the two OCSP extension positions share list framing, each with its own vocabulary and handling of critical values.
-
-## CERT-013 - An extension is a bare identifier, a flag and bytes
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-Current representation: Public `Extension { oid, critical, value }` serves both typed creation and raw passthrough. `extended_key_usage` takes bare OIDs despite `KeyPurpose`. Present KU and EKU can be constructed empty.
-
-Proposed contract: Typed extension values with explicit criticality and a visibly raw extension route. Pass key purposes through both directions and require nonempty present values. Preserve caller-controlled opaque issuance covered by `cert/build/tests.rs::an_unreadable_extension_hides_nothing`.
-
-## CERT-021 - The two directions of an extension live apart
-
-*Design hunt, `x509`; paths relative to `crates/straumr-tls/src/x509/`.*
-
-**Give each extension family both directions.** Move policy, usage and SAN codecs out of `cert/parse.rs` and `extension.rs` into family modules beside their value types. Move `GeneralNameForm` out of the subtree module. The current dependency runs from the extension builder into strict certificate decoding for SAN checks and from the CSR into certificate building for list admission and host conversion. Both should depend on shared name and extension code. Keep `Name` as the lossless RDN representation and `DistinguishedName` as a construction convenience.
-
 # Issuing
 
 # Signatures, OCSP and SCTs

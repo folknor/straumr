@@ -444,7 +444,8 @@ impl CertificationRequest {
     /// encoded value then.
     pub fn requested_alt_names(&self) -> Result<Vec<GeneralName>, Error> {
         let names = self.extensions.iter();
-        let names = names.filter(|extension| extension.oid == oid::SUBJECT_ALT_NAME);
+        let names =
+            names.filter(|extension| extension.oid == crate::x509::extension::Kind::San.oid());
         // There is one at most.
         names
             .map(|names| parse_general_names(&names.value))

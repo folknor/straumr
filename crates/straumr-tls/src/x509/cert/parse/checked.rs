@@ -112,7 +112,7 @@ impl<'a> Frame<'a> {
         }
         let extensions = tbs.extensions()?;
         if tbs.subject == EMPTY_NAME {
-            let names = extensions.get(oid::SUBJECT_ALT_NAME);
+            let names = extensions.get(Kind::San.oid());
             if !names.is_some_and(|names| names.critical) {
                 return Err(Error::Malformed(Fault::EmptySubject));
             }
@@ -144,11 +144,13 @@ pub(in crate::x509::cert) fn check_tbs_for_signing(
     read_subject_key(frame.spki)?;
     if frame.subject == EMPTY_NAME {
         let value = |id| frame.extensions.get(id).map(|extension| extension.value);
-        let status = value(oid::BASIC_CONSTRAINTS)
-            .map(parse_ca_status)
+        let status = value(BASIC_CONSTRAINTS.kind.oid())
+            .map(BASIC_CONSTRAINTS.decode)
             .transpose()?
             .unwrap_or(CaStatus::EndEntity);
-        let usage = value(oid::KEY_USAGE).map(parse_key_usage).transpose()?;
+        let usage = value(KEY_USAGE.kind.oid())
+            .map(KEY_USAGE.decode)
+            .transpose()?;
         check_empty_subject(status, usage.unwrap_or_default())?;
     }
     Ok(())
@@ -298,51 +300,57 @@ impl<'a> Contents<'a> {
         let value = extension.value;
         // Each arm says whether all of it can be acted on, so that nothing is passed over
         // in a critical one without a word.
-        let processing = match extension.id {
-            oid::BASIC_CONSTRAINTS => {
-                self.status = Some(parse_ca_status(value)?);
+        let processing = match Kind::of(extension.id) {
+            Kind::Basic => {
+                self.status = Some((BASIC_CONSTRAINTS.decode)(value)?);
                 Processing::Understood
             }
-            oid::KEY_USAGE => {
-                self.usage = parse_key_usage(value)?;
+            Kind::Usage => {
+                self.usage = (KEY_USAGE.decode)(value)?;
                 Processing::Understood
             }
-            oid::EXT_KEY_USAGE => {
-                self.eku = parse_extended_key_usages(value)?;
+            Kind::Extended => {
+                self.eku = (EXT_KEY_USAGE.decode)(value)?;
                 Processing::Understood
             }
             // A constraint on a form that cannot be matched is met too: path validation
             // refuses every certificate below that has a name of that form.
-            oid::NAME_CONSTRAINTS => {
-                self.names = Some(parse_name_constraints(value)?);
+            Kind::Names => {
+                self.names = Some((NAME_CONSTRAINTS.decode)(value)?);
                 Processing::Understood
             }
-            oid::CERTIFICATE_POLICIES => {
+            Kind::Policies => {
                 let processing;
-                (self.policies.oids, processing) = parse_certificate_policies(value)?;
+                (self.policies.oids, processing) = (CERTIFICATE_POLICIES.decode)(value)?;
                 processing
             }
-            oid::POLICY_MAPPINGS => {
-                self.policies.mappings = parse_policy_mappings(value)?;
+            Kind::Mappings => {
+                self.policies.mappings = (POLICY_MAPPINGS.decode)(value)?;
                 Processing::Understood
             }
-            oid::POLICY_CONSTRAINTS => {
-                let counters = parse_policy_constraints(value)?.counters();
+            Kind::Constraints => {
+                let counters = (POLICY_CONSTRAINTS.decode)(value)?.counters();
                 self.policies.limits.explicit = counters.require_explicit;
                 self.policies.limits.mapping = counters.inhibit_mapping;
                 Processing::Understood
             }
-            oid::INHIBIT_ANY_POLICY => {
-                self.policies.limits.any = Some(parse_inhibit_any_policy(value)?);
+            Kind::InhibitAny => {
+                self.policies.limits.any = Some((INHIBIT_ANY_POLICY.decode)(value)?);
                 Processing::Understood
             }
-            oid::SUBJECT_ALT_NAME => self.san.decode(value)?,
+            Kind::San => self.san.decode(value)?,
             // Only a DER NULL exempts a responder from CRL checks.
-            oid::ID_PKIX_OCSP_NOCHECK if value == [5, 0] => {
+            Kind::NoCheck if value == [5, 0] => {
                 self.ocsp_nocheck = true;
                 Processing::Understood
             }
-            _ => Processing::Unsupported,
+            Kind::NoCheck
+            | Kind::SubjectKey
+            | Kind::AuthorityKey
+            | Kind::DistributionPoints
+            | Kind::Sct
+            | Kind::Poison
+            | Kind::Unknown(_) => Processing::Unsupported,
         };
         if extension.critical {
             self.critical.push(CriticalExtension {
@@ -358,7 +366,7 @@ impl Certificate {
     #[cfg(test)]
     pub(crate) fn sans(&self) -> Result<SubjectAltNames<'_>, Error> {
         let mut san = SubjectAltNames::default();
-        if let Some(names) = self.checked_extensions()?.get(oid::SUBJECT_ALT_NAME) {
+        if let Some(names) = self.checked_extensions()?.get(Kind::San.oid()) {
             san.decode(names.value)?;
         }
         Ok(san)
