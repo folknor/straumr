@@ -37,7 +37,7 @@ pub(crate) struct EngineCommon {
 #[derive(Clone)]
 pub(crate) struct ClientCommon {
     pub core: EngineCommon,
-    pub alpn_protocols: Vec<Vec<u8>>,
+    pub alpn_protocols: super::config::AlpnOffer,
     pub verification: VerificationPlan,
     pub request_stapled_crl: bool,
     pub certificate_message: CertificateMessageLimit,
@@ -139,7 +139,7 @@ impl Default for ClientCommon {
     fn default() -> Self {
         Self {
             core: EngineCommon::default(),
-            alpn_protocols: Vec::new(),
+            alpn_protocols: Default::default(),
             verification: VerificationPlan::Builtin {
                 roots: RootCertStore::new(),
                 names: super::trust::NameCheck::Required,

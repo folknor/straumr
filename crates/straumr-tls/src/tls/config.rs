@@ -94,6 +94,52 @@ impl AlpnList {
     }
 }
 
+/// The selected member of a checked preference list. Each name fits
+/// one u8 prefix even if the whole list would not fit in a ClientHello.
+pub(crate) struct AlpnName(Vec<u8>);
+impl AlpnName {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
+impl AlpnList {
+    pub(crate) fn select(&self, mut accept: impl FnMut(&Vec<u8>) -> bool) -> Option<AlpnName> {
+        self.0
+            .iter()
+            .find(|name| accept(name))
+            .cloned()
+            .map(AlpnName)
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct AlpnOffer {
+    names: Arc<[Vec<u8>]>,
+    encoded: Option<super::codec::RawExtension>,
+}
+impl AlpnOffer {
+    fn new(names: &[Vec<u8>]) -> Result<Self, ConfigError> {
+        let encoded = super::codec::extension::alpn_offer(names)?;
+        Ok(Self {
+            names: names.into(),
+            encoded,
+        })
+    }
+    pub(crate) fn names(&self) -> &[Vec<u8>] {
+        &self.names
+    }
+    pub(crate) fn extension(&self) -> Option<super::codec::RawExtension> {
+        self.encoded.clone()
+    }
+    #[cfg(test)]
+    pub(crate) fn of(names: &[&[u8]]) -> Self {
+        Self::new(&names.iter().map(|n| n.to_vec()).collect::<Vec<_>>()).unwrap()
+    }
+}
+
 /// What a client was asked to be, but for whom it trusts.
 #[derive(Clone)]
 pub(crate) struct ClientSettings {
@@ -108,12 +154,12 @@ pub(crate) struct ClientSettings {
 impl ClientSettings {
     /// What comes of it, or why nothing can. `None` is the built-in verification with roots
     /// that are still to come, which goes with everything.
-    fn resolve(&self, trust: Option<&Trust>) -> Result<Resolved<Offer>, ConfigError> {
+    fn resolve(&self, trust: Option<&Trust>) -> Result<(Resolved<Offer>, AlpnOffer), ConfigError> {
         let private = self.policy.is_private();
         let resolved = self.policy.resolve(self.identity.as_ref())?;
         self.common.check(private)?;
         // A server names one of its list, a client all of them.
-        super::codec::extension::alpn_offer(&self.alpn_protocols)?;
+        let alpn = AlpnOffer::new(&self.alpn_protocols)?;
         if let Some(trust) = trust {
             self.check_trust(trust.auth(), private, &resolved)?;
         }
@@ -129,7 +175,7 @@ impl ClientSettings {
                 missing_suite,
             });
         }
-        Ok(resolved)
+        Ok((resolved, alpn))
     }
 
     /// Trust is chosen apart from the algorithms, and not every choice can enforce them.

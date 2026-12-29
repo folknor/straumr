@@ -218,28 +218,21 @@ pub(crate) fn signature_algorithms_list(schemes: &[SignatureScheme]) -> RawExten
 
 /// `application_layer_protocol_negotiation` (RFC 7301): a list of
 /// `ProtocolName` byte strings (e.g. `b"h2"`, `b"http/1.1"`).
-pub(crate) fn alpn_protocols(protocols: &[&[u8]]) -> RawExtension {
+fn encode_alpn<'a>(names: impl IntoIterator<Item = &'a [u8]>) -> RawExtension {
     let mut body = Vec::new();
     with_len_u16(&mut body, |list| {
-        for proto in protocols {
-            with_len_u8(list, |b| b.extend_from_slice(proto));
+        for name in names {
+            with_len_u8(list, |b| b.extend_from_slice(name));
         }
     });
     (ExtensionType::ALPN, body)
 }
-
-/// Encodes caller-configured ALPN names after checking the wire lengths.
-pub(crate) fn try_alpn_protocols(protocols: &[&[u8]]) -> Result<RawExtension, Error> {
-    let mut remaining = usize::from(u16::MAX) - 2;
-    for proto in protocols {
-        if proto.is_empty() || proto.len() > usize::from(u8::MAX) {
-            return Err(Error::Internal(crate::tls::InternalFault::AlpnNameLength));
-        }
-        remaining = remaining
-            .checked_sub(1 + proto.len())
-            .ok_or(Error::Internal(crate::tls::InternalFault::AlpnListLength))?;
-    }
-    Ok(alpn_protocols(protocols))
+pub(crate) fn alpn_answer(name: &crate::tls::config::AlpnName) -> RawExtension {
+    encode_alpn([name.bytes()])
+}
+#[cfg(test)]
+pub(crate) fn alpn_protocols(names: &[&[u8]]) -> RawExtension {
+    encode_alpn(names.iter().copied())
 }
 
 /// Whether each of `protocols` can be named in an ALPN extension (RFC 7301 section 3.1).
@@ -258,17 +251,25 @@ pub(crate) fn alpn_names(protocols: &[Vec<u8>]) -> Result<(), crate::tls::Config
 /// have 16 bits for their length (RFC 8446 section 4.1.2). A cookie of the server's can be
 /// among them, and the rest, with the longest name and every key share, is far below
 /// 8 KiB.
-pub(crate) fn alpn_offer(protocols: &[Vec<u8>]) -> Result<(), crate::tls::ConfigError> {
+pub(crate) fn alpn_offer(
+    protocols: &[Vec<u8>],
+) -> Result<Option<RawExtension>, crate::tls::ConfigError> {
+    alpn_with_budget(protocols, crate::tls::limits::MAX_ALPN_BYTES)
+}
+fn alpn_with_budget(
+    protocols: &[Vec<u8>],
+    maximum: usize,
+) -> Result<Option<RawExtension>, crate::tls::ConfigError> {
     alpn_names(protocols)?;
     let size = protocols
         .iter()
         .map(|p| 1 + p.len())
         .fold(0, usize::saturating_add);
-    let maximum = crate::tls::limits::MAX_ALPN_BYTES;
+    let maximum = maximum.min(usize::from(u16::MAX) - 2);
     if size > maximum {
         return Err(crate::tls::ConfigError::AlpnOffer { size, maximum });
     }
-    Ok(())
+    Ok((size > 0).then(|| encode_alpn(protocols.iter().map(Vec::as_slice))))
 }
 
 /// Parses an ALPN extension body. Returns the list of protocol names.
@@ -834,20 +835,30 @@ mod tests {
     #[test]
     fn own_names_fit_their_wire_lengths() {
         use crate::tls::InternalFault as I;
-        for name in [&[][..], &[0; 256]] {
+        for length in [0, 256] {
             assert_eq!(
-                try_alpn_protocols(&[name]),
-                Err(Error::Internal(I::AlpnNameLength))
+                alpn_offer(&[alloc::vec![0;length]]),
+                Err(crate::tls::ConfigError::AlpnName { index: 0, length })
             );
         }
-        let mut names = alloc::vec![&[0;255][..];255];
-        names.push(&[0; 252]);
-        assert!(try_alpn_protocols(&names).is_ok());
-        names.push(b"x");
-        names.push(b"");
+        let mut names = alloc::vec![alloc::vec![0;255];255];
+        names.push(alloc::vec![0;250]);
+        names.push(alloc::vec![0]);
         assert_eq!(
-            try_alpn_protocols(&names),
-            Err(Error::Internal(I::AlpnListLength))
+            alpn_with_budget(&names, usize::MAX)
+                .unwrap()
+                .unwrap()
+                .1
+                .len(),
+            65535
+        );
+        names.last_mut().unwrap().push(1);
+        assert_eq!(
+            alpn_with_budget(&names, usize::MAX),
+            Err(crate::tls::ConfigError::AlpnOffer {
+                size: 65534,
+                maximum: 65533
+            })
         );
         let mut host = "a".repeat(65530);
         assert!(try_server_name(&host).is_ok());

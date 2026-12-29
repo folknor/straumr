@@ -533,7 +533,7 @@ fn on_client_hello<R: RngCore + CryptoRng>(
     cx.observed.server_name = fields.server_name()?;
     let alpn = super::common::select_alpn(
         fields.alpn()?.as_deref(),
-        protocols.as_slice(),
+        &protocols,
         ProtocolVersion::TLSv1_3,
     )?;
 
@@ -664,7 +664,7 @@ fn ask_again<R: RngCore + CryptoRng>(
 struct Wanted {
     ocsp: bool,
     crl: bool,
-    alpn: Option<Vec<u8>>,
+    alpn: Option<crate::tls::config::AlpnName>,
 }
 
 /// Our flight as far as our Certificate, for the `share` of the client.
@@ -727,10 +727,10 @@ fn start_flight<R: RngCore + CryptoRng>(
 
     // Encrypted server flight. With mTLS we also emit CertificateRequest
     // after EE (RFC 8446 §4.3.2).
-    cx.observed.alpn.clone_from(&wants.alpn);
+    cx.observed.alpn = wants.alpn.as_ref().map(|n| n.bytes().to_vec());
     let mut extensions = Vec::new();
     if let Some(p) = &wants.alpn {
-        extensions.push(ext::alpn_protocols(&[p.as_slice()]));
+        extensions.push(ext::alpn_answer(p));
     }
     if let Some(limit) = inbound_limit {
         extensions.push(ext::record_size_limit(

@@ -361,11 +361,7 @@ impl Client12 {
         if let Some(host) = super::common::sni_host_name(self.server_name.as_ref()) {
             extensions.insert(0, ext::try_server_name(host)?);
         }
-        if !self.config.common.alpn_protocols.is_empty() {
-            let protocols = self.config.common.alpn_protocols.iter();
-            let protocols: Vec<&[u8]> = protocols.map(Vec::as_slice).collect();
-            extensions.push(ext::try_alpn_protocols(&protocols)?);
-        }
+        extensions.extend(self.config.common.alpn_protocols.extension());
         if let Some(limit) = self.config.common.record_size_limit {
             extensions.push(ext::record_size_limit(
                 limit,
@@ -521,7 +517,7 @@ fn on_server_hello(
                 ext::check_empty(data, THIS, *ty)?;
             }
             ExtensionType::STATUS_REQUEST if !offer.ocsp => return unasked(*ty),
-            ExtensionType::ALPN if common.alpn_protocols.is_empty() => {
+            ExtensionType::ALPN if common.alpn_protocols.names().is_empty() => {
                 return unasked(*ty);
             }
             ExtensionType::ALPN
@@ -550,7 +546,7 @@ fn on_server_hello(
     ext::check_renegotiation_info(reneg, THIS)?;
 
     let alpn = ext::find(&sh.extensions, ExtensionType::ALPN)
-        .map(|body| super::common::check_alpn(body, &common.alpn_protocols, THIS))
+        .map(|body| super::common::check_alpn(body, common.alpn_protocols.names(), THIS))
         .transpose()?;
     // Optional record_size_limit echo (RFC 8449): the server's value
     // bounds what we send; the value we offered now binds what the server

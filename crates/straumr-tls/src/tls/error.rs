@@ -172,10 +172,6 @@ pub enum InternalFault {
     ExtensionLength,
     /// Our ClientHello extension list exceeds its wire length.
     ExtensionsLength,
-    /// An ALPN name we configured is outside 1 to 255 bytes.
-    AlpnNameLength,
-    /// Our ALPN list exceeds its wire length.
-    AlpnListLength,
     /// Our server name exceeds the SNI extension length.
     ServerNameLength,
     /// The engine selected a key exchange group it cannot use.
@@ -423,8 +419,6 @@ impl core::fmt::Display for InternalFault {
             Self::CipherSuitesLength => "our ClientHello cipher suites exceed their wire length",
             Self::ExtensionLength => "a ClientHello extension we built exceeds its wire length",
             Self::ExtensionsLength => "our ClientHello extension list exceeds its wire length",
-            Self::AlpnNameLength => "an ALPN name we configured is outside 1 to 255 bytes",
-            Self::AlpnListLength => "our ALPN list exceeds its wire length",
             Self::ServerNameLength => "our server name exceeds the SNI extension length",
             Self::UnsupportedGroup => "the engine selected a key exchange group it cannot use",
             Self::MissingEmsOffer => {
@@ -837,8 +831,6 @@ impl Error {
                 | InternalFault::CipherSuitesLength
                 | InternalFault::ExtensionLength
                 | InternalFault::ExtensionsLength
-                | InternalFault::AlpnNameLength
-                | InternalFault::AlpnListLength
                 | InternalFault::ServerNameLength
                 | InternalFault::UnsupportedGroup => A::HandshakeFailure,
                 InternalFault::MissingTrafficSecrets

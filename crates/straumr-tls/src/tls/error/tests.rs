@@ -161,8 +161,6 @@ fn local_failures_keep_their_alerts() {
         (Error::Internal(I::CipherSuitesLength), 40),
         (Error::Internal(I::ExtensionLength), 40),
         (Error::Internal(I::ExtensionsLength), 40),
-        (Error::Internal(I::AlpnNameLength), 40),
-        (Error::Internal(I::AlpnListLength), 40),
         (Error::Internal(I::ServerNameLength), 40),
         (Error::Internal(I::UnsupportedGroup), 40),
         (Error::Internal(I::MissingEmsOffer), 47),

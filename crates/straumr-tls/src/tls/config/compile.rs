@@ -22,7 +22,7 @@ impl ClientEngines {
     pub(crate) fn new(
         settings: &ClientSettings,
         trust: &ServerAuth,
-        resolved: Resolved<Offer>,
+        (resolved, alpn_protocols): (Resolved<Offer>, super::AlpnOffer),
     ) -> Self {
         let Resolved {
             plan,
@@ -34,7 +34,7 @@ impl ClientEngines {
         let ClientSettings {
             policy: _,
             common,
-            alpn_protocols,
+            alpn_protocols: _,
             identity,
             request_stapled_crl,
             certificate_message,
@@ -50,7 +50,7 @@ impl ClientEngines {
         Self {
             common: Arc::new(ClientCommon {
                 core: EngineCommon::new(common, signatures, issuers),
-                alpn_protocols: alpn_protocols.clone(),
+                alpn_protocols,
                 verification,
                 request_stapled_crl: *request_stapled_crl,
                 certificate_message: *certificate_message,

@@ -168,6 +168,7 @@ struct Requested {
     issuers: Option<IssuerPolicy>,
     /// In the order of the profile. `None` is what the final groups share by default,
     /// and `Some` stays that, even empty.
+    // None uses the profile default. Some(empty) deliberately sends no shares.
     first_shares: Option<Vec<NamedGroup>>,
     /// The first thing that no later narrowing can put right.
     fault: Option<ConfigError>,

@@ -389,7 +389,7 @@ fn rejects_server_hello_with_nonempty_session_id_echo() {
 fn alpn_is_unsettled_when_encrypted_extensions_are_refused() {
     let mut rng = crate::test_util::drbg(b"alpn13", b"nonce");
     let mut config = ClientConfig::trusting(RootCertStore::new());
-    config.options().alpn_protocols.push(b"h2".to_vec());
+    config.options().alpn_protocols = crate::tls::config::AlpnOffer::of(&[b"h2"]);
     let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
     let mut raw = alloc::vec![hs_type::ENCRYPTED_EXTENSIONS];
     with_len_u24(&mut raw, |body| {
@@ -423,7 +423,7 @@ fn client_rejects_duplicate_ee_extension() {
     // and we actually exercise the duplicate-detection path. (Without
     // this, the second `alpn` is fine on its own but the test would
     // be checking the wrong code path.)
-    config.options().alpn_protocols.push(b"h2".to_vec());
+    config.options().alpn_protocols = crate::tls::config::AlpnOffer::of(&[b"h2"]);
     let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
     // One ALPN extension carrying a single protocol "h2".
     // ProtocolNameList: u16 length, then one entry (u8 length || bytes).

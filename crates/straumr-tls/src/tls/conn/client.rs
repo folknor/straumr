@@ -354,11 +354,7 @@ impl Client13 {
         if let Some(host) = super::common::sni_host_name(self.server_name.as_ref()) {
             extensions.insert(0, ext::try_server_name(host)?);
         }
-        if !self.config.common.alpn_protocols.is_empty() {
-            let protocols = self.config.common.alpn_protocols.iter();
-            let protocols: Vec<&[u8]> = protocols.map(Vec::as_slice).collect();
-            extensions.push(ext::try_alpn_protocols(&protocols)?);
-        }
+        extensions.extend(self.config.common.alpn_protocols.extension());
         if let Some(limit) = self.config.common.record_size_limit {
             let extension = ext::record_size_limit(limit, crate::tls::version::Version::Tls13);
             #[cfg(test)]
@@ -747,7 +743,7 @@ fn on_encrypted_extensions(
                 ext::parse_supported_groups(body, THIS)?;
             }
             ExtensionType::ALPN => {
-                let chosen = super::common::check_alpn(body, &common.alpn_protocols, THIS)?;
+                let chosen = super::common::check_alpn(body, common.alpn_protocols.names(), THIS)?;
                 alpn = Some(chosen);
             }
             ExtensionType::RECORD_SIZE_LIMIT => {

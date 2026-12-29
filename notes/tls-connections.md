@@ -58,16 +58,6 @@ Within TLS 1.3, `on_server_hello` and `on_hello_retry_request` each decide that 
 
 Separate copyable observations from owned or borrowed variable-size evidence. `Remains::of` currently fills an `EngineReport<'static>` with empty placeholders and `Remains::negotiated` patches the borrowed fields back in. Share one observation structure between live and ended views and own only the evidence allowed to survive. Keep the engine and traffic secrets out of that snapshot.
 
-## HND-040 - ALPN names are checked, taken apart, built again and checked again
-
-*Hygiene hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-**ALPN is validated, then reconstructed and revalidated.** `config.rs::ClientSettings::resolve` calls `codec/extension.rs::{alpn_names,alpn_fits}`. Both clients later call `try_alpn_protocols`, which separately checks nonempty names up to 255 bytes and counts their length prefixes again. The aggregate bounds intentionally differ. The client reserves room for other extensions and the wire encoder only needs room for the vector. A server selects a single name. Store a checked client offer with its encoded extension at resolution and give server preferences a checked name type. Keep the wire capacity and local policy separate. Restrict the unchecked encoder and exercise 0, 1, 255 and 256 bytes, the two aggregate boundaries and a long server preference list. This also removes two temporary allocations on retry for the slice list and re-encoding of unchanged names.
-
-*Design hunt, `tls-config`; paths relative to `crates/straumr-tls/src/`.*
-
-Keep ALPN names opaque. Give a validated name a 1-255 byte invariant, a server preference list its existing semantics, and a client list the additional aggregate bound. `AlpnList` covers only the server today. Do not apply the ClientHello budget to a server list. Distinguish default shares, explicitly empty shares and selected shares in the client request. The empty choice is meaningful.
-
 ## HND-041 - Which extensions are known, where they may be and who reads them is answered apart
 
 *Design hunt, `tls-engines`; paths relative to `crates/straumr-tls/src/tls/`.*

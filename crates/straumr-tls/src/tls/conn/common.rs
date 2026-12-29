@@ -20,21 +20,20 @@ pub(crate) fn sni_host_name(server_name: Option<&crate::tls::ReferenceName>) -> 
 /// until the server can send its answer, including across a TLS 1.3 retry.
 pub(super) fn select_alpn(
     offered: Option<&[Vec<u8>]>,
-    protocols: &[Vec<u8>],
+    protocols: &crate::tls::config::AlpnList,
     version: ProtocolVersion,
-) -> Result<Option<Vec<u8>>, Error> {
+) -> Result<Option<crate::tls::config::AlpnName>, Error> {
     let Some(offered) = offered else {
         return Ok(None);
     };
-    if protocols.is_empty() {
+    if protocols.as_slice().is_empty() {
         return Ok(None);
     }
     protocols
-        .iter()
-        // HTTP/2 restricts the suites and groups in TLS 1.2.
-        .filter(|p| version == ProtocolVersion::TLSv1_3 || *p != crate::tls::config::H2)
-        .find(|p| offered.contains(p))
-        .cloned()
+        .select(|p| {
+            (version == ProtocolVersion::TLSv1_3 || p != crate::tls::config::H2)
+                && offered.contains(p)
+        })
         .map(Some)
         .ok_or(Error::NoApplicationProtocol)
 }

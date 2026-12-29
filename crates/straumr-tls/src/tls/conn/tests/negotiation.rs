@@ -22,7 +22,7 @@ fn alpn_negotiates_h2() {
     let srng = crate::test_util::drbg(b"alpn-server", b"nonce");
     let mut client = ClientConnection::new(
         client_config(roots).configure(|opts| {
-            opts.alpn_protocols = alloc::vec![b"http/1.1".to_vec(), b"h2".to_vec()];
+            opts.alpn_protocols = crate::tls::config::AlpnOffer::of(&[b"http/1.1", b"h2"]);
         }),
         loopback(),
         &mut crng,
@@ -46,8 +46,9 @@ fn alpn_no_overlap_rejected() {
     let mut crng = crate::test_util::drbg(b"alpn-bad-client", b"nonce");
     let srng = crate::test_util::drbg(b"alpn-bad-server", b"nonce");
     let mut client = ClientConnection::new(
-        client_config(roots)
-            .configure(|opts| opts.alpn_protocols = alloc::vec![b"http/1.1".to_vec()]),
+        client_config(roots).configure(|opts| {
+            opts.alpn_protocols = crate::tls::config::AlpnOffer::of(&[b"http/1.1"])
+        }),
         loopback(),
         &mut crng,
     )

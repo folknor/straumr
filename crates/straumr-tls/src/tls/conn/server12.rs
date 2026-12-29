@@ -352,7 +352,7 @@ fn on_client_hello<R: RngCore + CryptoRng>(
     cx.observed.server_name = fields.server_name()?;
     let alpn = super::common::select_alpn(
         fields.alpn()?.as_deref(),
-        protocols.as_slice(),
+        protocols,
         ProtocolVersion::TLSv1_2,
     )?;
 
@@ -452,9 +452,9 @@ fn on_client_hello<R: RngCore + CryptoRng>(
     // Emit the server flight: SH, Certificate, SKE, [CertificateRequest],
     // ServerHelloDone. Per RFC 5246 §7.3, CertificateRequest comes
     // AFTER ServerKeyExchange and BEFORE ServerHelloDone.
-    let server_hello = config.server_hello(&hello, &wants, alpn.as_deref());
+    let server_hello = config.server_hello(&hello, &wants, alpn.as_ref());
     send(cx.records, &mut transcript, &server_hello)?;
-    cx.observed.alpn = alpn;
+    cx.observed.alpn = alpn.map(|n| n.into_bytes());
     // Only the queued ServerHello can acknowledge the client's offer.
     if limit.is_some() {
         cx.records.peer_record_size_limit = limit;
@@ -493,13 +493,18 @@ fn on_client_hello<R: RngCore + CryptoRng>(
 }
 
 impl ServerConfig12 {
-    fn server_hello(&self, hello: &Hello12, wants: &Wanted12, alpn: Option<&[u8]>) -> Vec<u8> {
+    fn server_hello(
+        &self,
+        hello: &Hello12,
+        wants: &Wanted12,
+        alpn: Option<&crate::tls::config::AlpnName>,
+    ) -> Vec<u8> {
         let mut extensions: Vec<(ExtensionType, Vec<u8>)> = Vec::new();
         if wants.renegotiation {
             extensions.push(ext::renegotiation_info_empty());
         }
         if let Some(p) = alpn {
-            extensions.push(ext::alpn_protocols(&[p]));
+            extensions.push(ext::alpn_answer(p));
         }
         // RFC 7627 §5.1: echo `extended_master_secret` when negotiated.
         if hello.extended {

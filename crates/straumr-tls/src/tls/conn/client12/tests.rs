@@ -210,7 +210,7 @@ fn client12_does_not_report_a_limit_from_a_refused_server_hello() {
 fn tls12_alpn_is_unsettled_when_the_server_hello_is_refused() {
     let mut rng = crate::test_util::drbg(b"alpn12", b"nonce");
     let config = ClientConfig12::trusting(RootCertStore::new())
-        .configure(|opts| opts.alpn_protocols.push(b"http/1.1".to_vec()));
+        .configure(|opts| opts.alpn_protocols = crate::tls::config::AlpnOffer::of(&[b"http/1.1"]));
     let mut client = ClientConnection12::new(config, loopback(), &mut rng).unwrap();
     let hello = synth_sh_record(
         CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
