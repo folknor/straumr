@@ -56,7 +56,7 @@ mod avx512 {
     use crate::hash::keccak::RC;
     use core::arch::x86_64::__m512i;
 
-    cpu::entry! { Avx512f =>
+    cpu::entry! { Avx512f => @KECCAK_BATCH_AVX512_KECCAK_P_X8
         /// Keccak-f[1600] over eight interleaved states.
         pub(super) fn keccak_p_x8(state: &mut [u64; super::MAX_STATE]) => permute;
     }
@@ -172,7 +172,7 @@ mod avx2 {
     use crate::hash::keccak::RC;
     use core::arch::x86_64::__m256i;
 
-    cpu::entry! { Avx2 =>
+    cpu::entry! { Avx2 => @KECCAK_BATCH_AVX2_KECCAK_P_X4
         /// Keccak-f[1600] over four interleaved states.
         pub(super) fn keccak_p_x4(state: &mut [u64; 100]) => permute;
     }

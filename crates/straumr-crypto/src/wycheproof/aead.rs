@@ -97,9 +97,18 @@ fn aes_gcm() {
     let ran = check_at_every_level("aes_gcm", gcm_case);
     #[cfg(target_arch = "x86_64")]
     {
-        ran.expect("westmere", "fused_x86::xmm::gcm")
-            .expect("alderlake", "fused_x86::ymm::gcm")
-            .expect("icelake", "fused_x86::zmm::gcm");
+        ran.expect(
+            crate::cpu::levels::Level::WESTMERE,
+            crate::cpu::levels::Kernel::GCM_XMM,
+        )
+        .expect(
+            crate::cpu::levels::Level::ALDERLAKE,
+            crate::cpu::levels::Kernel::GCM_YMM,
+        )
+        .expect(
+            crate::cpu::levels::Level::ICELAKE,
+            crate::cpu::levels::Kernel::GCM_ZMM,
+        );
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = ran;

@@ -306,11 +306,11 @@ fn gcm_kernel<V: Lanes, S: Schedule, const ENC: bool>(
 
 /// The entry point of one tier, into which the generic body inlines.
 macro_rules! tier_entries {
-    ($m:ident, $V:ident, $Token:ident) => {
+    ($m:ident, $V:ident, $Token:ident, $gcm:ident, $ghash:ident) => {
         mod $m {
             use super::*;
 
-            cpu::entry! { $Token =>
+            cpu::entry! { $Token => @$gcm
                 pub(super) fn gcm{S: Schedule, const ENC: bool}[S, ENC](
                     rk: &S,
                     ctr: u128,
@@ -507,10 +507,22 @@ fn a_long_message_takes_the_stitched_kernel_of_each_level() {
         }
         blocks.assert_checks("stitched gcm", 8);
     });
-    ran.expect("westmere", "fused_x86::xmm::gcm")
-        .expect("sandybridge", "fused_x86::xmm::gcm")
-        .expect("alderlake", "fused_x86::ymm::gcm")
-        .expect("icelake", "fused_x86::zmm::gcm");
+    ran.expect(
+        crate::cpu::levels::Level::WESTMERE,
+        crate::cpu::levels::Kernel::GCM_XMM,
+    )
+    .expect(
+        crate::cpu::levels::Level::SANDYBRIDGE,
+        crate::cpu::levels::Kernel::GCM_XMM,
+    )
+    .expect(
+        crate::cpu::levels::Level::ALDERLAKE,
+        crate::cpu::levels::Kernel::GCM_YMM,
+    )
+    .expect(
+        crate::cpu::levels::Level::ICELAKE,
+        crate::cpu::levels::Kernel::GCM_ZMM,
+    );
 }
 
 #[test]

@@ -118,8 +118,14 @@ fn all_lengths_match_reference() {
         lengths_match_reference();
     });
     #[cfg(target_arch = "x86_64")]
-    ran.expect("haswell", "simd::blocks")
-        .expect("ifma-without-vl", "ifma::blocks");
+    ran.expect(
+        crate::cpu::levels::Level::HASWELL,
+        crate::cpu::levels::Kernel::POLY_SIMD_BLOCKS,
+    )
+    .expect(
+        crate::cpu::levels::Level::IFMA_WITHOUT_VL,
+        crate::cpu::levels::Kernel::POLY_IFMA_BLOCKS,
+    );
     #[cfg(not(target_arch = "x86_64"))]
     let _ = ran;
 }

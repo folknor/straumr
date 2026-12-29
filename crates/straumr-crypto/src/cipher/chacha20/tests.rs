@@ -254,12 +254,27 @@ fn dispatch_matches_scalar_at_every_level() {
         }
     });
     #[cfg(target_arch = "x86_64")]
-    ran.expect("westmere", "xmm::apply_ssse3")
-        .expect("sandybridge", "xmm::apply_avx")
-        .expect("haswell", "simd::apply_keystream")
-        .expect("avx512f-only", "simd512::apply_keystream");
+    ran.expect(
+        crate::cpu::levels::Level::WESTMERE,
+        crate::cpu::levels::Kernel::CHACHA_XMM_APPLY_SSSE3,
+    )
+    .expect(
+        crate::cpu::levels::Level::SANDYBRIDGE,
+        crate::cpu::levels::Kernel::CHACHA_XMM_APPLY_AVX,
+    )
+    .expect(
+        crate::cpu::levels::Level::HASWELL,
+        crate::cpu::levels::Kernel::CHACHA_SIMD_APPLY_KEYSTREAM,
+    )
+    .expect(
+        crate::cpu::levels::Level::AVX512F_ONLY,
+        crate::cpu::levels::Kernel::CHACHA_SIMD512_APPLY_KEYSTREAM,
+    );
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    ran.expect("neon-only", "neon::apply_keystream");
+    ran.expect(
+        crate::cpu::levels::Level::NEON_ONLY,
+        crate::cpu::levels::Kernel::CHACHA_NEON_APPLY_KEYSTREAM,
+    );
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = ran;
 }

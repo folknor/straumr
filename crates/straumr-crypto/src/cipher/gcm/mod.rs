@@ -729,15 +729,39 @@ mod tests {
                 "AES-256",
             );
         });
-        ran.expect("westmere", "fused_x86::xmm::gcm")
-            .expect("alderlake", "fused_x86::ymm::gcm")
-            .expect("icelake", "fused_x86::zmm::gcm")
-            // The associated data and the tails.
-            .expect("westmere", "clmul_x86::xmm::ghash")
-            .expect("alderlake", "clmul_x86::ymm::ghash")
-            .expect("icelake", "clmul_x86::zmm::ghash")
-            .expect("westmere", "clmul_x86::ghash_table")
-            .expect("westmere", "gf_mul_x86::gf_mul");
+        ran.expect(
+            crate::cpu::levels::Level::WESTMERE,
+            crate::cpu::levels::Kernel::GCM_XMM,
+        )
+        .expect(
+            crate::cpu::levels::Level::ALDERLAKE,
+            crate::cpu::levels::Kernel::GCM_YMM,
+        )
+        .expect(
+            crate::cpu::levels::Level::ICELAKE,
+            crate::cpu::levels::Kernel::GCM_ZMM,
+        )
+        // The associated data and the tails.
+        .expect(
+            crate::cpu::levels::Level::WESTMERE,
+            crate::cpu::levels::Kernel::GHASH_XMM,
+        )
+        .expect(
+            crate::cpu::levels::Level::ALDERLAKE,
+            crate::cpu::levels::Kernel::GHASH_YMM,
+        )
+        .expect(
+            crate::cpu::levels::Level::ICELAKE,
+            crate::cpu::levels::Kernel::GHASH_ZMM,
+        )
+        .expect(
+            crate::cpu::levels::Level::WESTMERE,
+            crate::cpu::levels::Kernel::CLMUL_X86_GHASH_TABLE,
+        )
+        .expect(
+            crate::cpu::levels::Level::WESTMERE,
+            crate::cpu::levels::Kernel::GF_MUL_X86_GF_MUL,
+        );
     }
 
     /// The published answers at every capability level.
@@ -756,7 +780,10 @@ mod tests {
             fused_matches_two_pass();
         });
         #[cfg(target_arch = "aarch64")]
-        ran.expect("armv8-crypto", "fused_arm::ctr_ghash_fused");
+        ran.expect(
+            crate::cpu::levels::Level::ARMV8_CRYPTO,
+            crate::cpu::levels::Kernel::FUSED_ARM_CTR_GHASH_FUSED,
+        );
         #[cfg(not(target_arch = "aarch64"))]
         let _ = ran;
     }

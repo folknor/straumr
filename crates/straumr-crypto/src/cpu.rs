@@ -389,10 +389,17 @@ macro_rules! tokens {
 macro_rules! emit_entry {
     (
         $Token:ident [$($feature:tt)+]
+        $(@$id:ident)?
         $(#[$meta:meta])*
         $vis:vis fn $name:ident $({$($generics:tt)*} [$($passed:tt)*])?
         ($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? = $kernel:path;
     ) => {
+        $(
+            #[cfg(test)]
+            impl $crate::cpu::levels::Kernel {
+                pub(crate) const $id: Self = Self(concat!(module_path!(), "::", stringify!($name)));
+            }
+        )?
         $(#[$meta])*
         #[inline]
         #[allow(unsafe_code, clippy::too_many_arguments)]
@@ -409,7 +416,7 @@ macro_rules! emit_entry {
                 $kernel($($arg),*)
             }
             #[cfg(test)]
-            $crate::cpu::levels::entered(concat!(module_path!(), "::", stringify!($name)));
+            $crate::cpu::levels::entered($crate::cpu::levels::Kernel(concat!(module_path!(), "::", stringify!($name))));
             // SAFETY: the token exists only where the CPU has every feature
             // of its row, which are the features of `enter`.
             unsafe { enter $(::<$($passed)*>)? ($($arg),*) }
@@ -417,10 +424,17 @@ macro_rules! emit_entry {
     };
     (
         $Token:ident [$($feature:tt)+]
+        $(@$id:ident)?
         $(#[$meta:meta])*
         $vis:vis fn $name:ident $({$($generics:tt)*} [$($passed:tt)*])?
         ($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? => $body:path;
     ) => {
+        $(
+            #[cfg(test)]
+            impl $crate::cpu::levels::Kernel {
+                pub(crate) const $id: Self = Self(concat!(module_path!(), "::", stringify!($name)));
+            }
+        )?
         $(#[$meta])*
         #[inline]
         #[allow(unsafe_code, clippy::too_many_arguments)]
@@ -439,7 +453,7 @@ macro_rules! emit_entry {
                 $body(isa, $($arg),*)
             }
             #[cfg(test)]
-            $crate::cpu::levels::entered(concat!(module_path!(), "::", stringify!($name)));
+            $crate::cpu::levels::entered($crate::cpu::levels::Kernel(concat!(module_path!(), "::", stringify!($name))));
             // SAFETY: as above.
             unsafe { enter $(::<$($passed)*>)? (isa, $($arg),*) }
         }

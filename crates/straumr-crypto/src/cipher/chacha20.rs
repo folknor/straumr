@@ -364,7 +364,7 @@ pub(super) mod simd512 {
     use crate::cpu::{self, Avx512f};
     use core::arch::x86_64::__m512i;
 
-    cpu::entry! { Avx512f =>
+    cpu::entry! { Avx512f => @CHACHA_SIMD512_APPLY_KEYSTREAM
         /// XORs the keystream from block `counter` into `buf`, except for a
         /// tail of at most one block, which is left for the caller's scalar
         /// loop. Returns the bytes done and the counter to resume from.
@@ -566,7 +566,7 @@ mod simd {
     use crate::cpu::{self, Avx2};
     use core::arch::x86_64::__m256i;
 
-    cpu::entry! { Avx2 =>
+    cpu::entry! { Avx2 => @CHACHA_SIMD_APPLY_KEYSTREAM
         /// XORs the keystream from block `counter` into `buf`, except for a
         /// tail of at most two blocks, which is left for the caller's scalar
         /// loop. Returns the bytes done and the counter to resume from.
@@ -754,7 +754,7 @@ mod xmm {
     use crate::cpu::{self, Avx, Ssse3};
     use core::arch::x86_64::__m128i;
 
-    cpu::entry! { Ssse3 =>
+    cpu::entry! { Ssse3 => @CHACHA_XMM_APPLY_SSSE3
         /// Applies the keystream to as much of `buf` as the kernel covers and
         /// returns `(bytes done, next block counter)`. The remainder is at
         /// most 128 bytes, left for the caller's scalar loop (a 4-wide pass
@@ -766,7 +766,7 @@ mod xmm {
             buf: &mut [u8],
         ) -> (usize, u32) => body;
     }
-    cpu::entry! { Avx =>
+    cpu::entry! { Avx => @CHACHA_XMM_APPLY_AVX
         /// Applies the keystream to as much of `buf` as the kernel covers and
         /// returns `(bytes done, next block counter)`. The remainder is at
         /// most 128 bytes, left for the caller's scalar loop (a 4-wide pass
@@ -987,7 +987,7 @@ mod neon {
     use crate::cpu::{self, Neon};
     use core::arch::aarch64::{uint8x16_t, uint32x4_t};
 
-    cpu::entry! { Neon =>
+    cpu::entry! { Neon => @CHACHA_NEON_APPLY_KEYSTREAM
         /// Applies the keystream to as much of `buf` as the wide kernels cover
         /// and returns `(bytes done, next block counter)`. The remainder is at
         /// most 128 bytes, left for the caller's scalar loop (for a tail that

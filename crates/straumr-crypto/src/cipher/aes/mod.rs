@@ -413,18 +413,20 @@ mod tests {
             aes_round_hardware_matches_software();
         });
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        use crate::cpu::levels::{Kernel, Level};
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         for kernel in [
-            "::encrypt_block",
-            "::decrypt_block",
-            "::encrypt_blocks",
-            "::decrypt_blocks",
-            "::sub_word",
-            "::aes_round",
+            Kernel::AES_ENCRYPT_BLOCK,
+            Kernel::AES_DECRYPT_BLOCK,
+            Kernel::AES_ENCRYPT_BLOCKS,
+            Kernel::AES_DECRYPT_BLOCKS,
+            Kernel::AES_SUB_WORD,
+            Kernel::AES_AES_ROUND,
         ] {
             #[cfg(target_arch = "x86_64")]
-            ran.expect("aes-only", kernel);
+            ran.expect(Level::AES_ONLY, kernel);
             #[cfg(target_arch = "aarch64")]
-            ran.expect("armv8-crypto", kernel);
+            ran.expect(Level::ARMV8_CRYPTO, kernel);
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = ran;

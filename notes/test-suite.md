@@ -35,16 +35,6 @@ place is said in the hygiene accounts.
 
 # Cryptography
 
-## TST-019 - Levels and kernels are named by text
-
-*Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-**Kernel expectations and the registry speak different languages.** `hash/sha1.rs` and `hash/sha256.rs` independently assign SHA_LEVEL to alderlake or armv8-crypto. Many `expect` calls spell levels and kernel path suffixes by hand. Unknown levels fail, but a misspelled kernel on a permanently skipped level need never fail. The existing suffix test rejects partial path components, yet two modules can have the same final component. Share the SHA test profile, generate typed kernel identities with the entry declarations and require expectations to reference them. Keep expected assignments independent of actual dispatch. Compile-time references check spelling even on a host that cannot execute a compiled kernel.
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`cpu/levels.rs` uses strings for both the level and a suffix of a kernel path. `Coverage::expect` checks component boundaries, yet `simd::blocks` and `::aes_round` still identify whichever matching path entered the trace. Generate a test-only entry identity alongside each `cpu::entry!` wrapper and use an exact identity in the trace. Export named expectations from the owning module for private kernels. Generate level constants from the level rows and reserve strings for environment input and display. Treat entry, completion, and unavailability as distinct evidence. The GCM completion counters already demonstrate the extra information a test can demand.
-
 ## TST-020 - Tests at the edges of a kernel do not follow its numbers
 
 *Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*

@@ -391,9 +391,9 @@ pub(super) const G: usize = 8;
 /// Invokes `$entries!(module, vector, token)` for each tier.
 macro_rules! for_each_tier {
     ($entries:ident) => {
-        $entries!(xmm, Xmm, WideXmm);
-        $entries!(ymm, Ymm, WideYmm);
-        $entries!(zmm, Zmm, WideZmm);
+        $entries!(xmm, Xmm, WideXmm, GCM_XMM, GHASH_XMM);
+        $entries!(ymm, Ymm, WideYmm, GCM_YMM, GHASH_YMM);
+        $entries!(zmm, Zmm, WideZmm, GCM_ZMM, GHASH_ZMM);
     };
 }
 pub(super) use for_each_tier;

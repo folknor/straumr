@@ -262,11 +262,11 @@ mod xmm {
     use crate::cpu::{self, Avx, Ssse3};
     use core::arch::x86_64::__m128i;
 
-    cpu::entry! { Ssse3 =>
+    cpu::entry! { Ssse3 => @SHA256_XMM_COMPRESS_BLOCKS_SSSE3
         /// The kernel in the two-operand encoding.
         pub(super) fn compress_blocks_ssse3(state: &mut [u32; 8], data: &[u8]) => body;
     }
-    cpu::entry! { Avx =>
+    cpu::entry! { Avx => @SHA256_XMM_COMPRESS_BLOCKS_AVX
         /// The kernel in the three-operand encoding.
         pub(super) fn compress_blocks_avx(state: &mut [u32; 8], data: &[u8]) => body_avx;
     }
@@ -429,12 +429,6 @@ mod tests {
     use super::*;
     use straumr_test_support::from_hex;
 
-    /// A level with the SHA-1 and SHA-256 instructions.
-    #[cfg(target_arch = "x86_64")]
-    const SHA_LEVEL: &str = "alderlake";
-    #[cfg(target_arch = "aarch64")]
-    const SHA_LEVEL: &str = "armv8-crypto";
-
     /// FIPS 180-4 section 6.2.2 as written: the whole schedule first, then 64
     /// rounds shifting all eight variables. The reference every compression
     /// path is compared with; it shares nothing with them but `K256`.
@@ -535,10 +529,19 @@ mod tests {
             dispatched_digest_matches_the_textbook_loop();
         });
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        ran.expect(SHA_LEVEL, "compress256_blocks");
+        ran.expect(
+            crate::cpu::levels::Level::SHA,
+            crate::cpu::levels::Kernel::COMPRESS256_BLOCKS,
+        );
         #[cfg(target_arch = "x86_64")]
-        ran.expect("westmere", "sha256::xmm::compress_blocks_ssse3")
-            .expect("sandybridge", "sha256::xmm::compress_blocks_avx");
+        ran.expect(
+            crate::cpu::levels::Level::WESTMERE,
+            crate::cpu::levels::Kernel::SHA256_XMM_COMPRESS_BLOCKS_SSSE3,
+        )
+        .expect(
+            crate::cpu::levels::Level::SANDYBRIDGE,
+            crate::cpu::levels::Kernel::SHA256_XMM_COMPRESS_BLOCKS_AVX,
+        );
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = ran;
     }

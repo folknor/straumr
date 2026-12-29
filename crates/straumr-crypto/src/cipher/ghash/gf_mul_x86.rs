@@ -9,7 +9,7 @@
 use crate::cpu;
 use core::arch::x86_64::*;
 
-cpu::entry! { WideXmm =>
+cpu::entry! { WideXmm => @GF_MUL_X86_GF_MUL
     /// GCM-convention GF(2¹²⁸) product matching `super::soft::gf_mul`.
     pub(super) fn gf_mul(x: u128, y: u128) -> u128 = gf_mul_kernel;
 }

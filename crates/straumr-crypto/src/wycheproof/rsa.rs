@@ -223,8 +223,14 @@ fn pkcs1v15_at_every_level() {
         });
     });
     #[cfg(target_arch = "x86_64")]
-    ran.expect("ifma-without-vl", "bignum::ifma::ladder")
-        .expect("ifma-without-vl", "bignum::ifma::pow_public");
+    ran.expect(
+        crate::cpu::levels::Level::IFMA_WITHOUT_VL,
+        crate::cpu::levels::Kernel::BIGNUM_IFMA_LADDER,
+    )
+    .expect(
+        crate::cpu::levels::Level::IFMA_WITHOUT_VL,
+        crate::cpu::levels::Kernel::BIGNUM_IFMA_POW_PUBLIC,
+    );
     #[cfg(not(target_arch = "x86_64"))]
     let _ = ran;
 }

@@ -262,14 +262,14 @@ pub(crate) fn pow_public_u64(m: &IfmaModulus, base: &[Limb], exp: u64, out: &mut
     dispatch!(m.v, pow_public, (m.isa, m, base, exp, out), 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
 }
 
-cpu::entry! { Avx512Ifma =>
+cpu::entry! { Avx512Ifma => @BIGNUM_IFMA_LADDER
     /// The shared fixed-window ladder (see [`run`]).
     fn ladder{const V: usize, const K: usize}[V, K](
         ms: [&IfmaModulus; K],
         jobs: [Job<'_>; K],
         outs: [&mut [Limb]; K]) = ladder_kernel::<V, K>;
 }
-cpu::entry! { Avx512Ifma =>
+cpu::entry! { Avx512Ifma => @BIGNUM_IFMA_POW_PUBLIC
     fn pow_public{const V: usize}[V](
         m: &IfmaModulus,
         base: &[Limb],

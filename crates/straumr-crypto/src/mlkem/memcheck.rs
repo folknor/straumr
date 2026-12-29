@@ -49,7 +49,10 @@ fn key_encapsulation() {
             round_trip!(MlKem768, MlKem768DecapsKey, MlKem768Ciphertext);
             round_trip!(MlKem1024, MlKem1024DecapsKey, MlKem1024Ciphertext);
         })
-        .expect("haswell", "keccak_batch::avx2::keccak_p_x4");
+        .expect(
+            crate::cpu::levels::Level::HASWELL,
+            crate::cpu::levels::Kernel::KECCAK_BATCH_AVX2_KECCAK_P_X4,
+        );
     });
 }
 

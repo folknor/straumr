@@ -8,7 +8,7 @@ use crate::cipher::{
 use crate::cpu;
 use core::arch::aarch64::*;
 
-cpu::entry! { ArmAes =>
+cpu::entry! { ArmAes => @FUSED_ARM_CTR_GHASH_FUSED
     /// CTR and GHASH over whole eight-block groups of `buf`, in one pass.
     pub(super) fn ctr_ghash_fused{S: Schedule}[S](
         round_keys: &S,

@@ -52,12 +52,30 @@ fn authenticated() {
                 }
             }
         })
-        .expect("westmere", "fused_x86::xmm::gcm")
-        .expect("westmere", "aes::x86::encrypt_blocks")
-        .expect("westmere", "xmm::apply_ssse3")
-        .expect("sandybridge", "xmm::apply_avx")
-        .expect("haswell", "simd::apply_keystream")
-        .expect("haswell", "simd::blocks");
+        .expect(
+            crate::cpu::levels::Level::WESTMERE,
+            crate::cpu::levels::Kernel::GCM_XMM,
+        )
+        .expect(
+            crate::cpu::levels::Level::WESTMERE,
+            crate::cpu::levels::Kernel::AES_ENCRYPT_BLOCKS,
+        )
+        .expect(
+            crate::cpu::levels::Level::WESTMERE,
+            crate::cpu::levels::Kernel::CHACHA_XMM_APPLY_SSSE3,
+        )
+        .expect(
+            crate::cpu::levels::Level::SANDYBRIDGE,
+            crate::cpu::levels::Kernel::CHACHA_XMM_APPLY_AVX,
+        )
+        .expect(
+            crate::cpu::levels::Level::HASWELL,
+            crate::cpu::levels::Kernel::CHACHA_SIMD_APPLY_KEYSTREAM,
+        )
+        .expect(
+            crate::cpu::levels::Level::HASWELL,
+            crate::cpu::levels::Kernel::POLY_SIMD_BLOCKS,
+        );
     });
 }
 
@@ -82,7 +100,13 @@ fn chained_blocks() {
                 assert_eq!(crate::cipher::pkcs7_unpad(&data), end);
             }
         })
-        .expect("westmere", "aes::x86::encrypt_block")
-        .expect("westmere", "aes::x86::decrypt_blocks");
+        .expect(
+            crate::cpu::levels::Level::WESTMERE,
+            crate::cpu::levels::Kernel::AES_ENCRYPT_BLOCK,
+        )
+        .expect(
+            crate::cpu::levels::Level::WESTMERE,
+            crate::cpu::levels::Kernel::AES_DECRYPT_BLOCKS,
+        );
     });
 }

@@ -183,12 +183,6 @@ mod tests {
     use super::*;
     use straumr_test_support::from_hex;
 
-    /// A level with the SHA-1 and SHA-256 instructions.
-    #[cfg(target_arch = "x86_64")]
-    const SHA_LEVEL: &str = "alderlake";
-    #[cfg(target_arch = "aarch64")]
-    const SHA_LEVEL: &str = "armv8-crypto";
-
     /// The hardware SHA-1 compression must produce identical state to the
     /// software path for every block, across all initial-state / message
     /// combinations exercised here. Runs only where the extension exists.
@@ -300,7 +294,10 @@ mod tests {
             streaming_matches_oneshot();
         });
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        ran.expect(SHA_LEVEL, "compress_sha1_blocks");
+        ran.expect(
+            crate::cpu::levels::Level::SHA,
+            crate::cpu::levels::Kernel::COMPRESS_SHA1_BLOCKS,
+        );
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = ran;
     }

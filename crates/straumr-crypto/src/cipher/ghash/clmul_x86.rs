@@ -246,18 +246,18 @@ fn ghash_table_body(isa: WideXmm, h: u128) -> HTable {
 
 // --- Per-tier entry points ------------------------------------------------------
 
-cpu::entry! { WideXmm =>
+cpu::entry! { WideXmm => @CLMUL_X86_GHASH_TABLE
     /// Builds the key table; any tier's kernels use it.
     pub(in crate::cipher) fn ghash_table(h: u128) -> HTable => ghash_table_body;
 }
 
 /// The entry point of one tier, into which the generic body inlines.
 macro_rules! tier_entries {
-    ($m:ident, $V:ident, $Token:ident) => {
+    ($m:ident, $V:ident, $Token:ident, $gcm:ident, $ghash:ident) => {
         mod $m {
             use super::*;
 
-            cpu::entry! { $Token =>
+            cpu::entry! { $Token => @$ghash
                 pub(super) fn ghash(htab: &HTable, x: u128, data: &[u8]) -> u128
                     => ghash_kernel::<$V>;
             }

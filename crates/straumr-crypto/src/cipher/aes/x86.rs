@@ -6,28 +6,28 @@ use super::Schedule;
 use crate::cpu;
 use core::arch::x86_64::*;
 
-cpu::entry! { AesNi =>
+cpu::entry! { AesNi => @AES_SUB_WORD
     /// SubWord for the key schedule.
     pub(super) fn sub_word(w: [u8; 4]) -> [u8; 4] = sub_word_kernel;
 }
-cpu::entry! { AesNi =>
+cpu::entry! { AesNi => @AES_ENCRYPT_BLOCK
     /// Single forward block.
     pub(super) fn encrypt_block{S: Schedule}[S](round_keys: &S, block: &mut [u8; 16]) = encrypt_one;
 }
-cpu::entry! { AesNi =>
+cpu::entry! { AesNi => @AES_DECRYPT_BLOCK
     /// Single inverse block.
     pub(super) fn decrypt_block{S: Schedule}[S](round_keys: &S, block: &mut [u8; 16]) = decrypt_one;
 }
-cpu::entry! { AesNi =>
+cpu::entry! { AesNi => @AES_ENCRYPT_BLOCKS
     /// Forward permutation over the independent blocks of `blocks`.
     pub(super) fn encrypt_blocks{S: Schedule}[S](round_keys: &S, blocks: &mut [u8]) = encrypt_many;
 }
-cpu::entry! { AesNi =>
+cpu::entry! { AesNi => @AES_DECRYPT_BLOCKS
     /// Inverse permutation over the independent blocks of `blocks`.
     pub(super) fn decrypt_blocks{S: Schedule}[S](round_keys: &S, blocks: &mut [u8]) = decrypt_many;
 }
 #[cfg(test)]
-cpu::entry! { AesNi =>
+cpu::entry! { AesNi => @AES_AES_ROUND
     /// One bare AES round.
     pub(super) fn aes_round(state: [u8; 16], rk: [u8; 16]) -> [u8; 16] = aes_round_kernel;
 }
@@ -246,9 +246,15 @@ mod tests {
             }
         }
         let ran = at_every_level("aes ecb", || per_key!(run));
-        for level in ["aes-only", "westmere", "alderlake", "icelake"] {
-            ran.expect(level, "aes::x86::encrypt_blocks")
-                .expect(level, "aes::x86::decrypt_blocks");
+        use crate::cpu::levels::{Kernel, Level};
+        for level in [
+            Level::AES_ONLY,
+            Level::WESTMERE,
+            Level::ALDERLAKE,
+            Level::ICELAKE,
+        ] {
+            ran.expect(level, Kernel::AES_ENCRYPT_BLOCKS)
+                .expect(level, Kernel::AES_DECRYPT_BLOCKS);
         }
     }
 
@@ -291,9 +297,15 @@ mod tests {
             assert_eq!(off, data.len());
         }
         let ran = at_every_level("aes cbc", || per_key!(run));
-        for level in ["aes-only", "westmere", "alderlake", "icelake"] {
-            ran.expect(level, "aes::x86::encrypt_block")
-                .expect(level, "aes::x86::decrypt_blocks");
+        use crate::cpu::levels::{Kernel, Level};
+        for level in [
+            Level::AES_ONLY,
+            Level::WESTMERE,
+            Level::ALDERLAKE,
+            Level::ICELAKE,
+        ] {
+            ran.expect(level, Kernel::AES_ENCRYPT_BLOCK)
+                .expect(level, Kernel::AES_DECRYPT_BLOCKS);
         }
     }
 }

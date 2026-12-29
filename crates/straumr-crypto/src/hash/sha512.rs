@@ -330,11 +330,11 @@ mod x86 {
     use crate::cpu;
     use core::arch::x86_64::*;
 
-    cpu::entry! { Avx2Bmi =>
+    cpu::entry! { Avx2Bmi => @SHA512_X86_COMPRESS_BLOCKS_AVX2
         /// The AVX2 build of the kernel, over whole 128-byte blocks.
         pub(super) fn compress_blocks_avx2(state: &mut [u64; 8], data: &[u8]) = blocks_avx2;
     }
-    cpu::entry! { Avx512VlBmi =>
+    cpu::entry! { Avx512VlBmi => @SHA512_X86_COMPRESS_BLOCKS_AVX512
         /// The AVX-512VL build of the kernel, over whole 128-byte blocks.
         pub(super) fn compress_blocks_avx512(state: &mut [u64; 8], data: &[u8]) = blocks_avx512;
     }
@@ -554,7 +554,7 @@ mod xmm {
     use crate::cpu;
     use core::arch::x86_64::*;
 
-    cpu::entry! { Avx =>
+    cpu::entry! { Avx => @SHA512_XMM_COMPRESS_BLOCKS_AVX
         /// Compresses the whole 128-byte blocks of `data` into `state`.
         pub(super) fn compress_blocks_avx(state: &mut [u64; 8], data: &[u8]) = compress;
     }
@@ -881,12 +881,27 @@ mod tests {
             }
         });
         #[cfg(target_arch = "x86_64")]
-        ran.expect("sandybridge", "sha512::xmm::compress_blocks_avx")
-            .expect("haswell", "sha512::x86::compress_blocks_avx2")
-            .expect("skylake-x", "sha512::x86::compress_blocks_avx512");
+        ran.expect(
+            crate::cpu::levels::Level::SANDYBRIDGE,
+            crate::cpu::levels::Kernel::SHA512_XMM_COMPRESS_BLOCKS_AVX,
+        )
+        .expect(
+            crate::cpu::levels::Level::HASWELL,
+            crate::cpu::levels::Kernel::SHA512_X86_COMPRESS_BLOCKS_AVX2,
+        )
+        .expect(
+            crate::cpu::levels::Level::SKYLAKE_X,
+            crate::cpu::levels::Kernel::SHA512_X86_COMPRESS_BLOCKS_AVX512,
+        );
         #[cfg(target_arch = "aarch64")]
-        ran.expect("sha512-only", "sha512_arm::compress512_blocks")
-            .expect("armv8-sha512", "sha512_arm::compress512_blocks");
+        ran.expect(
+            crate::cpu::levels::Level::SHA512_ONLY,
+            crate::cpu::levels::Kernel::SHA512_ARM_COMPRESS512_BLOCKS,
+        )
+        .expect(
+            crate::cpu::levels::Level::ARMV8_SHA512,
+            crate::cpu::levels::Kernel::SHA512_ARM_COMPRESS512_BLOCKS,
+        );
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = ran;
     }

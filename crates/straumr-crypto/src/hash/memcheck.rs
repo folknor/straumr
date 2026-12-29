@@ -54,9 +54,18 @@ fn hmac_and_hkdf() {
             macs::<Sha384>();
             macs::<Sha512>();
         })
-        .expect("westmere", "sha256::xmm::compress_blocks_ssse3")
-        .expect("sandybridge", "sha512::xmm::compress_blocks_avx")
-        .expect("haswell", "sha512::x86::compress_blocks_avx2");
+        .expect(
+            crate::cpu::levels::Level::WESTMERE,
+            crate::cpu::levels::Kernel::SHA256_XMM_COMPRESS_BLOCKS_SSSE3,
+        )
+        .expect(
+            crate::cpu::levels::Level::SANDYBRIDGE,
+            crate::cpu::levels::Kernel::SHA512_XMM_COMPRESS_BLOCKS_AVX,
+        )
+        .expect(
+            crate::cpu::levels::Level::HASWELL,
+            crate::cpu::levels::Kernel::SHA512_X86_COMPRESS_BLOCKS_AVX2,
+        );
     });
 }
 

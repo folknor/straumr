@@ -27,28 +27,28 @@ use super::Schedule;
 use crate::cpu;
 use core::arch::aarch64::*;
 
-cpu::entry! { ArmAes =>
+cpu::entry! { ArmAes => @AES_SUB_WORD
     /// SubWord for the key schedule.
     pub(super) fn sub_word(w: [u8; 4]) -> [u8; 4] = sub_word_kernel;
 }
-cpu::entry! { ArmAes =>
+cpu::entry! { ArmAes => @AES_ENCRYPT_BLOCK
     /// Single forward block.
     pub(super) fn encrypt_block{S: Schedule}[S](round_keys: &S, block: &mut [u8; 16]) = encrypt_one;
 }
-cpu::entry! { ArmAes =>
+cpu::entry! { ArmAes => @AES_DECRYPT_BLOCK
     /// Single inverse block.
     pub(super) fn decrypt_block{S: Schedule}[S](round_keys: &S, block: &mut [u8; 16]) = decrypt_one;
 }
-cpu::entry! { ArmAes =>
+cpu::entry! { ArmAes => @AES_ENCRYPT_BLOCKS
     /// Forward permutation over the independent blocks of `blocks`.
     pub(super) fn encrypt_blocks{S: Schedule}[S](round_keys: &S, blocks: &mut [u8]) = encrypt_many;
 }
-cpu::entry! { ArmAes =>
+cpu::entry! { ArmAes => @AES_DECRYPT_BLOCKS
     /// Inverse permutation over the independent blocks of `blocks`.
     pub(super) fn decrypt_blocks{S: Schedule}[S](round_keys: &S, blocks: &mut [u8]) = decrypt_many;
 }
 #[cfg(test)]
-cpu::entry! { ArmAes =>
+cpu::entry! { ArmAes => @AES_AES_ROUND
     /// One bare AES round.
     pub(super) fn aes_round(state: [u8; 16], rk: [u8; 16]) -> [u8; 16] = aes_round_kernel;
 }

@@ -27,7 +27,7 @@ use model::{
 mod model;
 
 #[cfg(target_arch = "aarch64")]
-cpu::entry! { ArmSha512 =>
+cpu::entry! { ArmSha512 => @SHA512_ARM_COMPRESS512_BLOCKS
     /// SHA-512 compression of the whole 128-byte blocks of `data`. The state
     /// is loaded and stored once, however many there are.
     pub(super) fn compress512_blocks(state: &mut [u64; 8], data: &[u8]) = compress512;

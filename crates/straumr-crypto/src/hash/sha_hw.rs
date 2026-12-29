@@ -37,7 +37,7 @@ mod x86 {
     use crate::cpu;
     use core::arch::x86_64::*;
 
-    cpu::entry! { ShaNi =>
+    cpu::entry! { ShaNi => @COMPRESS256_BLOCKS
         /// SHA-256 compression of the whole 64-byte blocks of `data`. The
         /// kernel loads the hash state into registers once and keeps it there
         /// across every block, so one call over many blocks avoids the
@@ -45,7 +45,7 @@ mod x86 {
         pub(in crate::hash) fn compress256_blocks(state: &mut [u32; 8], data: &[u8]) = compress256;
     }
 
-    cpu::entry! { ShaNi =>
+    cpu::entry! { ShaNi => @COMPRESS_SHA1_BLOCKS
         /// SHA-1 compression of the whole 64-byte blocks of `data`, the state
         /// kept in registers as in [`compress256_blocks`].
         pub(in crate::hash) fn compress_sha1_blocks(state: &mut [u32; 5], data: &[u8]) = compress_sha1;
@@ -353,7 +353,7 @@ mod arm {
     use crate::hash::sha256::K256;
     use core::arch::aarch64::*;
 
-    cpu::entry! { ArmSha2 =>
+    cpu::entry! { ArmSha2 => @COMPRESS256_BLOCKS
         /// SHA-256 compression of the whole 64-byte blocks of `data`. The
         /// kernel loads the hash state into registers once and keeps it there
         /// across every block, so one call over many blocks avoids the
@@ -361,7 +361,7 @@ mod arm {
         pub(in crate::hash) fn compress256_blocks(state: &mut [u32; 8], data: &[u8]) = compress256;
     }
 
-    cpu::entry! { ArmSha2 =>
+    cpu::entry! { ArmSha2 => @COMPRESS_SHA1_BLOCKS
         /// SHA-1 compression of the whole 64-byte blocks of `data`, the state
         /// kept in registers as in [`compress256_blocks`].
         pub(in crate::hash) fn compress_sha1_blocks(state: &mut [u32; 5], data: &[u8]) = compress_sha1;

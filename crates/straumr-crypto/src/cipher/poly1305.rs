@@ -757,7 +757,7 @@ pub(super) mod ifma {
     /// A group of eight message blocks, one per lane.
     type Group = [u8; 128];
 
-    cpu::entry! { Avx512Ifma =>
+    cpu::entry! { Avx512Ifma => @POLY_IFMA_BLOCKS
         /// Absorbs `groups` (at least one) into `st`.
         pub(super) fn blocks(st: &mut imp::State, groups: &[Group]) => absorb_all;
     }
@@ -1111,7 +1111,7 @@ mod simd {
 
     const MASK26: u64 = 0x03ff_ffff;
 
-    cpu::entry! { Avx2 =>
+    cpu::entry! { Avx2 => @POLY_SIMD_BLOCKS
         /// Absorbs `groups` of eight blocks (at least one) into `st`.
         pub(super) fn blocks(st: &mut imp::State, groups: &[[u8; 128]]) => absorb_all;
     }

@@ -26,23 +26,33 @@ pub(super) const HOST: Level = Level {
     features: Features(u32::MAX),
 };
 
-/// From nothing to everything. The rows that name no real CPU separate
-/// features that usually come together, so that no kernel leans on a
-/// neighbour's.
+// The typed constants and the list used by the environment parser share rows.
+macro_rules! profiles {
+    ($($(#[$attr:meta])* $id:ident = $row:expr,)+) => {
+        impl Level {
+            $($(#[$attr])* pub(crate) const $id: Self = $row;)+
+        }
+        pub(super) const LEVELS: &[Level] = &[$($(#[$attr])* Level::$id,)+ HOST];
+    };
+}
+
+// From nothing to everything. The rows that name no real CPU separate
+// features that usually come together, so that no kernel leans on a
+// neighbour's.
 #[cfg(target_arch = "x86_64")]
-pub(super) const LEVELS: &[Level] = &[
-    level("portable", &[]),
-    level("aes-only", &["aes"]),
-    level("clmul-only", &["pclmulqdq", "ssse3"]),
-    level("westmere", &["sse4.2", "aes", "pclmulqdq"]),
-    level("sandybridge", &["avx", "aes", "pclmulqdq"]),
-    level("avx2-no-aes", &["avx2"]),
-    level("avx2-only", &["avx2", "aes", "pclmulqdq"]),
-    level(
+profiles! {
+    PORTABLE = level("portable", &[]),
+    AES_ONLY = level("aes-only", &["aes"]),
+    CLMUL_ONLY = level("clmul-only", &["pclmulqdq", "ssse3"]),
+    WESTMERE = level("westmere", &["sse4.2", "aes", "pclmulqdq"]),
+    SANDYBRIDGE = level("sandybridge", &["avx", "aes", "pclmulqdq"]),
+    AVX2_NO_AES = level("avx2-no-aes", &["avx2"]),
+    AVX2_ONLY = level("avx2-only", &["avx2", "aes", "pclmulqdq"]),
+    HASWELL = level(
         "haswell",
         &["avx2", "fma", "f16c", "bmi1", "bmi2", "aes", "pclmulqdq"],
     ),
-    level(
+    ALDERLAKE = level(
         "alderlake",
         &[
             "avx2",
@@ -55,8 +65,8 @@ pub(super) const LEVELS: &[Level] = &[
             "vpclmulqdq",
         ],
     ),
-    level("avx512f-only", &["avx512f", "aes", "pclmulqdq"]),
-    level(
+    AVX512F_ONLY = level("avx512f-only", &["avx512f", "aes", "pclmulqdq"]),
+    SKYLAKE_X = level(
         "skylake-x",
         &[
             "avx512f",
@@ -68,11 +78,11 @@ pub(super) const LEVELS: &[Level] = &[
             "pclmulqdq",
         ],
     ),
-    level(
+    IFMA_WITHOUT_VL = level(
         "ifma-without-vl",
         &["avx512ifma", "bmi1", "bmi2", "aes", "pclmulqdq"],
     ),
-    level(
+    ICELAKE = level(
         "icelake",
         &[
             "avx512ifma",
@@ -85,28 +95,26 @@ pub(super) const LEVELS: &[Level] = &[
             "vpclmulqdq",
         ],
     ),
-    HOST,
-];
+}
 
-/// The workspace sweeps and benches use x86 profile names on every
-/// target. Elsewhere those profiles select the portable paths.
+// The workspace sweeps and benches use x86 profile names on every
+// target. Elsewhere those profiles select the portable paths.
 #[cfg(not(target_arch = "x86_64"))]
-pub(super) const LEVELS: &[Level] = &[
-    level("portable", &[]),
-    level("westmere", &[]),
-    level("sandybridge", &[]),
-    level("haswell", &[]),
-    level("alderlake", &[]),
+profiles! {
+    PORTABLE = level("portable", &[]),
+    WESTMERE = level("westmere", &[]),
+    SANDYBRIDGE = level("sandybridge", &[]),
+    HASWELL = level("haswell", &[]),
+    ALDERLAKE = level("alderlake", &[]),
     #[cfg(target_arch = "aarch64")]
-    level("neon-only", &["neon"]),
+    NEON_ONLY = level("neon-only", &["neon"]),
     #[cfg(target_arch = "aarch64")]
-    level("armv8-crypto", &["aes", "sha2"]),
+    ARMV8_CRYPTO = level("armv8-crypto", &["aes", "sha2"]),
     #[cfg(target_arch = "aarch64")]
-    level("sha512-only", &["sha3"]),
+    SHA512_ONLY = level("sha512-only", &["sha3"]),
     #[cfg(target_arch = "aarch64")]
-    level("armv8-sha512", &["aes", "sha3"]),
-    HOST,
-];
+    ARMV8_SHA512 = level("armv8-sha512", &["aes", "sha3"]),
+}
 
 /// The level called `name`.
 pub(super) fn find(name: &str) -> Result<Level, std::string::String> {
@@ -311,12 +319,24 @@ mod harness {
     use std::collections::BTreeSet;
     use std::vec::Vec;
 
+    /// Exact wrapper path. Entry declarations define the constants used by suites.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) struct Kernel(pub(crate) &'static str);
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    impl Level {
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) const SHA: Self = Self::ALDERLAKE;
+        #[cfg(target_arch = "aarch64")]
+        pub(crate) const SHA: Self = Self::ARMV8_CRYPTO;
+    }
+
     /// What a suite asked and which kernels it entered under one level.
     #[derive(Default)]
     struct Trace {
         /// Every distinct question put to the detector, with its answer.
         answers: Vec<(Features, bool)>,
-        entered: BTreeSet<&'static str>,
+        entered: BTreeSet<Kernel>,
     }
 
     std::thread_local! {
@@ -337,7 +357,7 @@ mod harness {
     /// Notes that a kernel is about to run. `entry!` calls this before the
     /// kernel's first store: an AEAD open must not unwind between that and
     /// arming its rollback.
-    pub(crate) fn entered(kernel: &'static str) {
+    pub(crate) fn entered(kernel: Kernel) {
         TRACE.with_borrow_mut(|t| {
             if let Some(t) = t {
                 t.entered.insert(kernel);
@@ -371,29 +391,24 @@ mod harness {
     }
 
     impl Coverage {
-        /// Fails unless the suite entered `kernel` (the end of its path, such
-        /// as `xmm::apply_avx`) at the level called `level`, if the host has
+        /// Fails unless the suite entered this exact wrapper if the host has
         /// all of that level. A suite that passes without reaching a kernel
         /// is no evidence about it. The kernel is noted before it runs, so
         /// the suite must give it enough input to do its work.
         #[track_caller]
-        pub(crate) fn expect(&self, level: &str, kernel: &str) -> &Self {
+        pub(crate) fn expect(&self, required: Level, entry: Kernel) -> &Self {
+            let level = required.name;
+            let kernel = entry.0;
             let (Level { features, .. }, run) = self
                 .levels
                 .iter()
-                .find(|(l, _)| l.name == level)
+                .find(|(l, _)| *l == required)
                 .unwrap_or_else(|| panic!("no capability level {level:?}"));
             // HOST is an unrestricted mask, including bits with no feature
             // assigned. It always stands for this process's actual CPU.
             let can_run = level == super::HOST.name || host().contains(*features);
             let entered = &self.runs[*run].entered;
-            // Match whole path components. Some callers include the leading
-            // separator when naming just the function.
-            let suffix = kernel.strip_prefix("::").unwrap_or(kernel);
-            let reached = entered.iter().any(|path| {
-                path.strip_suffix(suffix)
-                    .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with("::"))
-            });
+            let reached = entered.contains(&entry);
             std::eprintln!(
                 "{}: {kernel} at {level} with {:?}: {}",
                 self.what,
@@ -543,16 +558,17 @@ mod harness {
     #[test]
     #[should_panic(expected = "host did not reach simd::blocks")]
     fn a_partial_module_name_does_not_prove_coverage() {
-        let ran = at_every_level("harness: path", || entered("cipher::other_simd::blocks"));
-        ran.expect("host", "::blocks")
-            .expect("host", "other_simd::blocks")
-            .expect("host", "simd::blocks");
+        let ran = at_every_level("harness: path", || {
+            entered(Kernel("cipher::other_simd::blocks"))
+        });
+        ran.expect(super::HOST, Kernel("cipher::other_simd::blocks"))
+            .expect(super::HOST, Kernel("simd::blocks"));
     }
 
     #[test]
     #[should_panic(expected = "host did not reach sha256::nothing")]
     fn an_unreached_kernel_fails() {
         // Every host has everything it has, so this cannot be skipped.
-        at_every_level("harness: coverage", || ()).expect("host", "sha256::nothing");
+        at_every_level("harness: coverage", || ()).expect(super::HOST, Kernel("sha256::nothing"));
     }
 }

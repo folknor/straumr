@@ -272,7 +272,7 @@ impl Interleave for AbsorbBetweenRounds<'_, '_> {
 }
 
 #[cfg(target_arch = "x86_64")]
-cpu::entry! { Avx512Ifma =>
+cpu::entry! { Avx512Ifma => @CHACHA20POLY1305_STITCHED_LOOP
     /// The stitched loop: each 1 KiB ChaCha20 pass runs Poly1305's IFMA steps
     /// for its eight 128-byte groups before double rounds 1-8 (one each), so
     /// the multiplies fill issue slots the rounds leave idle rather than running
@@ -406,7 +406,10 @@ only one tip for the future, sunscreen would be it.",
             compare_with_two_pass_reference();
         });
         #[cfg(target_arch = "x86_64")]
-        ran.expect("ifma-without-vl", "chacha20poly1305::stitched_loop");
+        ran.expect(
+            crate::cpu::levels::Level::IFMA_WITHOUT_VL,
+            crate::cpu::levels::Kernel::CHACHA20POLY1305_STITCHED_LOOP,
+        );
         #[cfg(not(target_arch = "x86_64"))]
         let _ = ran;
     }

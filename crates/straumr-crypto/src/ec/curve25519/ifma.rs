@@ -194,7 +194,7 @@ fn splat_lanes(isa: Avx512IfmaVl, v: [&Fe; 4]) -> F4 {
     F4(r)
 }
 
-cpu::entry! { Avx512IfmaVl =>
+cpu::entry! { Avx512IfmaVl => @CURVE25519_IFMA_LADDER
     /// The Montgomery ladder over bits 254..0 of the clamped scalar `k` from
     /// the u-coordinate `x1` (limbs `< 2^51`), returning `(x₂, z₂)` - the same
     /// projective result as the scalar ladder in `x25519`. The caller wipes `k`.
