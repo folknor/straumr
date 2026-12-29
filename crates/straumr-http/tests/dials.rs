@@ -230,12 +230,14 @@ async fn an_origin_that_makes_room() {
             woken_within(patience(), both).await.unwrap();
             let retired = Event::HttpConnectionRetired {
                 connection: first,
-                protocol: HttpProtocol::Http1,
+                protocol: straumr_diagnostics::HttpRetiredProtocol::Http1,
                 requests: 1,
                 end: HttpConnectionEnd::Retired(Retirement::EvictedForOriginLimit),
-                code: None,
             };
-            let evicted = Event::HttpOriginEvicted { connections: 1 };
+            let evicted = Event::HttpOriginEvicted {
+                purpose: straumr_diagnostics::ClientPurpose::Application,
+                connections: 1,
+            };
             assert_eq!(events, [evicted, retired]);
         } else {
             first = Some(connection);

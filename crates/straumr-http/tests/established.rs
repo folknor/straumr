@@ -134,7 +134,7 @@ fn a_connection_tells_once_what_its_tls_has_settled() {
                 retired,
                 Event::HttpConnectionRetired {
                     connection: of,
-                    protocol: HttpProtocol::Http1,
+                    protocol: straumr_diagnostics::HttpRetiredProtocol::Http1,
                     requests: 2,
                     ..
                 } if of == connection

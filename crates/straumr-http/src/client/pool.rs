@@ -810,7 +810,10 @@ impl Pool {
         };
         let entered = self.enter(key, route, asked, home, now, &mut evicted);
         if let Some(connections) = evicted {
-            report!(Event::HttpOriginEvicted { connections });
+            report!(Event::HttpOriginEvicted {
+                purpose: self.slots.purpose(),
+                connections
+            });
         }
         match entered? {
             Entered::Ahead(checkout) => Ok(checkout),

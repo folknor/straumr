@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 use straumr_diagnostics::{
-    Event, HttpConnectionEnd as End, HttpFailure, HttpLimit, HttpProtocol,
+    Event, HttpConnectionEnd as End, HttpFailure, HttpLimit, HttpRetiredProtocol,
     HttpRetirement as Retirement,
 };
 use straumr_http::{
@@ -128,10 +128,11 @@ fn a_connection_that_fails_while_idle_tells_why() {
         };
         let expected = Event::HttpConnectionRetired {
             connection,
-            protocol: HttpProtocol::Http2,
+            protocol: HttpRetiredProtocol::Http2 {
+                last_goaway: code.map(straumr_diagnostics::H2ErrorCode),
+            },
             requests: 1,
             end,
-            code,
         };
         assert!(event == expected, "{event:?}, expected {expected:?}");
         drop(seen);
@@ -162,10 +163,9 @@ fn a_connection_that_fails_while_idle_tells_why() {
         events.recv_timeout(patience()).unwrap(),
         Event::HttpConnectionRetired {
             connection: error.connection().unwrap(),
-            protocol: HttpProtocol::Http1,
+            protocol: HttpRetiredProtocol::Http1,
             requests: 1,
             end: failed(HttpFailure::Protocol),
-            code: None,
         }
     );
     server.join().unwrap();

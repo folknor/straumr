@@ -38,6 +38,10 @@ pub(crate) struct Slot {
 }
 
 impl Slots {
+    pub(crate) fn purpose(&self) -> ClientPurpose {
+        self.purpose
+    }
+
     pub(crate) fn new(max: usize, purpose: ClientPurpose) -> Arc<Self> {
         Arc::new(Self {
             max,

@@ -883,10 +883,14 @@ impl Line {
         });
         straumr_diagnostics::report!(straumr_diagnostics::Event::HttpConnectionRetired {
             connection: self.cap.connection,
-            protocol: self.protocol.diagnostic(),
+            protocol: match self.protocol {
+                Protocol::Http1 => straumr_diagnostics::HttpRetiredProtocol::Http1,
+                Protocol::Http2 => straumr_diagnostics::HttpRetiredProtocol::Http2 {
+                    last_goaway: closed.code.map(straumr_diagnostics::H2ErrorCode),
+                },
+            },
             requests: closed.requests,
             end,
-            code: closed.code,
         });
         self.bin.keep(closed.displaced);
         for job in closed.left {

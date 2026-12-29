@@ -197,3 +197,14 @@ impl HttpFailure {
         }
     }
 }
+
+/// An HTTP/2 error code, including unrecognized wire values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct H2ErrorCode(pub u32);
+
+/// The protocol and any final peer signal seen before the connection ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpRetiredProtocol {
+    Http1,
+    Http2 { last_goaway: Option<H2ErrorCode> },
+}

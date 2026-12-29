@@ -93,12 +93,6 @@ The reaper's name is repeated in diagnostics/src/process.rs and sftp/src/process
 
 Pass a small exchange identity from admission through progress to the decoder, including the stream where present and a per-connection ordinal. Keep URLs, headers and decoder text out. Document the exception and what was known. Extend `tests/diagnostics.rs` with two streams on one connection and a decode failure before framing completes. Assert exactly one attributable event and preserve a transport error that arrives first.
 
-## DIAG-014 - Evictions of a pool do not say whose pool it is
-
-*Hygiene hunt, `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Pool eviction has no client purpose.** `Pool::checkout` emits `HttpOriginEvicted { connections }`. `straumr-diagnostics/src/subject.rs` explicitly tests that it has no connection. That is appropriate for an origin-wide event, but it also has no purpose even though `Pool::new` receives one. Unlike connection events covered by 75be4664 the observer cannot segregate this count by application versus PAC client. Carry purpose independently of connection and check both purposes with synthetic pools. No host or path is needed. The current PAC fetcher disables reuse, so this is a gap in attribution, not a claim about observed PAC eviction volume.
-
 ## DIAG-015 - Multiple address races on one connection
 
 The address event now gives position, family and trigger within one race. Distinct
@@ -148,12 +142,6 @@ tls/src/tls/connection/mod.rs diagnostic takes a typed version, suite and group 
 *Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
 
 In diagnostics/src/proxy.rs ProxyRoute permits count zero and index >= count. Construct a RoutePosition from the indexed list, with private index and nonzero length. Keep the position in resolver order even after failover. ProxyForward407 in lib.rs deserves a typed account of dispatch and login outcome. Today incomplete and uncertain dispatch collapse together and a completed request without credentials looks like any other completed request without a rejection. The forwarding code knows more at the point of judgement.
-
-## DIAG-024 - A retired connection of HTTP/1 can have a code of HTTP/2
-
-*Design hunt, `shared`; paths are below `crates/`, with the prefix `straumr-` left out.*
-
-HttpConnectionRetired accepts HTTP/1 with a GOAWAY code. Use a protocol-specific summary, e.g. Http1 or Http2 { last_goaway: Option<H2ErrorCode> }. Keep HttpConnectionEnd separately. http/src/session/pipe.rs preserves shared.goaway independently of the first retirement and the final failure. Putting the code only on HttpRetirement::GoAway would lose real information.
 
 ## DIAG-025 - Two pairs of enums name the same limits
 

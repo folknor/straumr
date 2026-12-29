@@ -382,8 +382,8 @@ mod tests {
     use super::*;
     use crate::{
         CertificateRejection, ClientPurpose, HttpCoding, HttpDecodeRejection, HttpFailure,
-        HttpProtocol, HttpRetirement, Level, ProxyRoute, ProxyScheme, ServerConnection, TlsCause,
-        TlsFailure, TlsRole,
+        HttpRetiredProtocol, HttpRetirement, Level, ProxyRoute, ProxyScheme, ServerConnection,
+        TlsCause, TlsFailure, TlsRole,
     };
 
     fn client(id: u64) -> ClientConnection {
@@ -408,10 +408,9 @@ mod tests {
         let failure = TlsFailure::Certificate { judgement, cause };
         let retired = |end| Event::HttpConnectionRetired {
             connection: client(3),
-            protocol: HttpProtocol::Http2,
+            protocol: HttpRetiredProtocol::Http2 { last_goaway: None },
             requests: 1,
             end,
-            code: None,
         };
         // What came before it hides nothing of a failure.
         for earlier in [None, Some(HttpRetirement::GoAway)] {
@@ -636,7 +635,13 @@ mod tests {
         }
         let socket = Event::WsPongSuppressed { connection: 6 };
         assert_eq!(socket.subject(), Some(EventSubject::Connection(6)));
-        for event in [socket, Event::HttpOriginEvicted { connections: 6 }] {
+        for event in [
+            socket,
+            Event::HttpOriginEvicted {
+                purpose: ClientPurpose::PacScript,
+                connections: 6,
+            },
+        ] {
             assert_eq!(event.client_connection(), None);
         }
     }

@@ -84,13 +84,11 @@ events! {
     /// and with whose client it is. The `Error` of a request has the same.
     HttpConnectionRetired {
         connection: ClientConnection,
-        protocol: HttpProtocol,
+        protocol: HttpRetiredProtocol,
         /// So many requests began on it, those that were made again or came of a redirect
         /// included. Not every one need have been sent. All but the first used it again.
         requests: u64,
         end: HttpConnectionEnd,
-        /// The HTTP/2 error code of the last `GOAWAY` from the peer.
-        code: Option<u32>,
     },
     /// The content of a response could not be decoded. Its framing was fine.
     HttpDecodeRejected {
@@ -133,6 +131,7 @@ events! {
     /// The pool gave up an origin, since it may have no more of them. This is about the pool, and
     /// each connection that was still open tells of its own end.
     HttpOriginEvicted {
+        purpose: ClientPurpose,
         /// So many were in the pool for it. Some can have been about to end already.
         connections: usize,
     },
