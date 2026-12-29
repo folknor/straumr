@@ -23,7 +23,19 @@ mod ghash;
 use crate::zeroize::ZeroizeOnDrop;
 #[cfg(all(straumr_probe, target_arch = "x86_64"))]
 pub use fused_x86::{GcmBlocks, gcm_at_every_level};
-use ghash::Ghash;
+use ghash::{Accumulator, Ghash};
+
+#[derive(Clone, Copy)]
+struct Initial(u128);
+impl Initial {
+    fn payload(self) -> GcmCounter {
+        GcmCounter(self.0).advance(1)
+    }
+}
+#[derive(Clone, Copy)]
+struct Mask(u128);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LengthBlock(u128);
 
 #[cfg(target_arch = "x86_64")]
 use super::wide_x86::Tier;
@@ -113,37 +125,36 @@ impl Gcm {
         Self { cipher, ghash }
     }
 
-    fn j0_96(nonce: Nonce96) -> u128 {
+    fn j0_96(nonce: Nonce96) -> Initial {
         let mut block = [0u8; 16];
-        block[..12].copy_from_slice(&nonce.0);
+        block[..Nonce96::LEN].copy_from_slice(&nonce.0);
         block[15] = 1;
-        u128::from_be_bytes(block)
+        Initial(u128::from_be_bytes(block))
     }
 
     /// Computes the pre-counter block `J0` for a nonce of any length.
     #[cfg(test)]
-    pub(super) fn j0(&self, nonce: &[u8]) -> u128 {
-        if nonce.len() == 12 {
+    fn j0(&self, nonce: &[u8]) -> Initial {
+        if nonce.len() == Nonce96::LEN {
             Self::j0_96(Nonce96(nonce.try_into().expect("96-bit nonce")))
         } else {
             // J0 = GHASH_H(IV padded ‖ 0⁶⁴ ‖ [len(IV)]₆₄).
-            let x = self.ghash.update(0, nonce);
-            self.ghash.mul_h(x ^ (nonce.len() as u128 * 8))
+            let x = self.ghash.padded_field(Accumulator::default(), nonce);
+            Initial(self.ghash.mul_h(x.0 ^ (nonce.len() as u128 * 8)))
         }
     }
 
     /// Finish the ciphertext field after zero or more fused blocks.
     fn finish_tag(
         &self,
-        mask: u128,
-        x: u128,
+        mask: Mask,
+        x: Accumulator,
         tail: &[u8],
-        aad_len: usize,
-        total: usize,
+        lengths: LengthBlock,
     ) -> [u8; 16] {
-        let x = self.ghash.update(x, tail);
-        let digest = self.ghash.mul_h(x ^ Self::len_block(aad_len, total));
-        (mask ^ digest).to_be_bytes()
+        let x = self.ghash.padded_field(x, tail);
+        let digest = self.ghash.mul_h(x.0 ^ lengths.0);
+        (mask.0 ^ digest).to_be_bytes()
     }
 
     /// XORs the GCTR keystream (counter increments only its low 32 bits) into
@@ -173,13 +184,12 @@ impl Gcm {
     }
 
     /// Computes the authentication tag `E_K(J0) ⊕ GHASH(aad, ct)`.
-    fn tag(&self, j0: u128, aad: &[u8], ct: &[u8]) -> [u8; 16] {
+    fn tag(&self, j0: Initial, lengths: LengthBlock, aad: &[u8], ct: &[u8]) -> [u8; 16] {
         self.finish_tag(
             self.tag_mask(j0),
-            self.ghash.update(0, aad),
+            self.ghash.padded_field(Accumulator::default(), aad),
             ct,
-            aad.len(),
-            ct.len(),
+            lengths,
         )
     }
 
@@ -203,11 +213,11 @@ impl Gcm {
         aad: &[u8],
         buffer: &'a mut [u8],
         direction: D,
-    ) -> Option<(u128, Progress<'a, D::Prefix, GcmCounter>)> {
+    ) -> Option<(Accumulator, Progress<'a, D::Prefix, GcmCounter>)> {
         #[cfg(target_arch = "x86_64")]
         let (x, progress) = {
             let (tier, table) = self.ghash.clmul()?;
-            let x = self.ghash.update(0, aad);
+            let x = self.ghash.padded_field(Accumulator::default(), aad);
             let (bulk, tail) = buffer.split_at_mut(buffer.len() & !15);
             let next = ctr0.advance(bulk.len() / 16);
             let x = with_schedule!(&self.cipher, |s| fused_x86::gcm_crypt(
@@ -215,17 +225,17 @@ impl Gcm {
                 s,
                 ctr0,
                 table,
-                x,
+                x.0,
                 bulk,
                 !D::OPEN
             ));
             let prefix = direction.completed(bulk);
-            (x, Progress { prefix, tail, next })
+            (Accumulator(x), Progress { prefix, tail, next })
         };
         #[cfg(target_arch = "aarch64")]
         let (x, progress) = {
             let (isa, table) = self.ghash.pmull()?;
-            let x = self.ghash.update(0, aad);
+            let x = self.ghash.padded_field(Accumulator::default(), aad);
             let (bulk, tail) = buffer.split_at_mut(buffer.len() & !127);
             let next = ctr0.advance(bulk.len() / 16);
             let x = with_schedule!(&self.cipher, |s| fused_arm::ctr_ghash_fused(
@@ -233,41 +243,41 @@ impl Gcm {
                 s,
                 ctr0,
                 table,
-                x,
+                x.0,
                 bulk,
                 !D::OPEN
             ));
             let prefix = direction.completed(bulk);
-            (x, Progress { prefix, tail, next })
+            (Accumulator(x), Progress { prefix, tail, next })
         };
         Some((x, progress))
     }
 
     /// The tag mask `E_K(J0)`. With the tag it gives the GHASH of the message,
     /// an equation in `H`, so its buffer is wiped like other keystream.
-    fn tag_mask(&self, j0: u128) -> u128 {
-        let mut ej0 = j0.to_be_bytes();
+    fn tag_mask(&self, j0: Initial) -> Mask {
+        let mut ej0 = j0.0.to_be_bytes();
         self.cipher.encrypt_block(&mut ej0);
         let mask = u128::from_be_bytes(ej0);
         crate::zeroize::Zeroize::zeroize(&mut ej0);
-        mask
-    }
-
-    /// GHASH's final length block, `[len(aad)]₆₄ ‖ [len(ct)]₆₄` in bits.
-    fn len_block(aad_len: usize, ct_len: usize) -> u128 {
-        ((aad_len as u128 * 8) << 64) | (ct_len as u128 * 8)
+        Mask(mask)
     }
 
     /// Fused seal: the stitched bulk, then the tail (aarch64: < 8 blocks;
     /// x86_64: the final partial block, if any) by generic windowed CTR and
     /// aggregated GHASH. `None` means no fused backend.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    fn seal_fused(&self, j0: u128, aad: &[u8], buffer: &mut [u8]) -> Option<[u8; 16]> {
-        let ctr0 = GcmCounter(j0).advance(1);
-        let total = buffer.len();
+    fn seal_fused(
+        &self,
+        j0: Initial,
+        lengths: LengthBlock,
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Option<[u8; 16]> {
+        let ctr0 = j0.payload();
         let (x, Progress { tail, next, .. }) = self.fused_bulk(ctr0, aad, buffer, Seal)?;
         self.gctr(next, tail);
-        Some(self.finish_tag(self.tag_mask(j0), x, tail, aad.len(), total))
+        Some(self.finish_tag(self.tag_mask(j0), x, tail, lengths))
     }
 
     /// Fused open. The stitched bulk decrypts while it hashes, so the bulk
@@ -281,14 +291,14 @@ impl Gcm {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn open_fused(
         &self,
-        j0: u128,
+        lengths: LengthBlock,
+        j0: Initial,
         aad: &[u8],
         buffer: &mut [u8],
         tag: &AeadTag,
     ) -> Option<Result<(), AeadError>> {
         let mask = self.tag_mask(j0);
-        let ctr0 = GcmCounter(j0).advance(1);
-        let total_len = buffer.len();
+        let ctr0 = j0.payload();
         let restore = |b: &mut [u8]| self.gctr(ctr0, b);
         let (
             x,
@@ -298,7 +308,7 @@ impl Gcm {
                 next,
             },
         ) = self.fused_bulk(ctr0, aad, buffer, Open(restore))?;
-        let expected = self.finish_tag(mask, x, tail, aad.len(), total_len);
+        let expected = self.finish_tag(mask, x, tail, lengths);
         if let Err(mismatch) = rollback.verify(tag, &expected) {
             return Some(Err(mismatch.into()));
         }
@@ -321,14 +331,16 @@ impl Gcm {
         Ok(())
     }
 
-    fn validate_lengths(aad_len: u64, payload_len: u64) -> Result<(), AeadLengthError> {
+    fn validate_lengths(aad_len: u64, payload_len: u64) -> Result<LengthBlock, AeadLengthError> {
         if aad_len > Self::MAX_AAD_LEN {
             return Err(AeadLengthError::AssociatedData(Self::MAX_AAD_LEN));
         }
         if payload_len > Self::MAX_PLAINTEXT_LEN {
             return Err(AeadLengthError::Payload(Self::MAX_PLAINTEXT_LEN));
         }
-        Ok(())
+        Ok(LengthBlock(
+            ((u128::from(aad_len) * 8) << 64) | (u128::from(payload_len) * 8),
+        ))
     }
 
     /// Encrypts `buffer` in place and returns the 16-byte authentication tag,
@@ -360,17 +372,17 @@ impl Gcm {
 
     fn encrypt_j0(
         &self,
-        j0: u128,
+        j0: Initial,
         aad: &[u8],
         buffer: &mut [u8],
     ) -> Result<AeadTag, AeadLengthError> {
-        Self::validate_lengths(aad.len() as u64, buffer.len() as u64)?;
+        let lengths = Self::validate_lengths(aad.len() as u64, buffer.len() as u64)?;
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if let Some(tag) = self.seal_fused(j0, aad, buffer) {
+        if let Some(tag) = self.seal_fused(j0, lengths, aad, buffer) {
             return Ok(AeadTag(tag));
         }
-        self.gctr(GcmCounter(j0).advance(1), buffer);
-        Ok(AeadTag(self.tag(j0, aad, buffer)))
+        self.gctr(j0.payload(), buffer);
+        Ok(AeadTag(self.tag(j0, lengths, aad, buffer)))
     }
 
     /// Verifies `tag` and, only if it matches, decrypts `buffer` in place.
@@ -423,20 +435,20 @@ impl Gcm {
 
     fn decrypt_j0(
         &self,
-        j0: u128,
+        j0: Initial,
         aad: &[u8],
         buffer: &mut [u8],
         tag: &AeadTag,
     ) -> Result<(), AeadError> {
-        Self::validate_lengths(aad.len() as u64, buffer.len() as u64)?;
+        let lengths = Self::validate_lengths(aad.len() as u64, buffer.len() as u64)?;
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if let Some(verdict) = self.open_fused(j0, aad, buffer, tag) {
+        if let Some(verdict) = self.open_fused(lengths, j0, aad, buffer, tag) {
             return verdict;
         }
         // GHASH is computed over the ciphertext, which is still in `buffer`.
-        let expected = self.tag(j0, aad, buffer);
+        let expected = self.tag(j0, lengths, aad, buffer);
         tag.verify(&expected)?;
-        self.gctr(GcmCounter(j0).advance(1), buffer);
+        self.gctr(j0.payload(), buffer);
         Ok(())
     }
 }
@@ -459,8 +471,13 @@ mod tests {
     fn gcm_input_length_limits() {
         let aad = (1_u64 << 61) - 1;
         let payload = (1_u64 << 36) - 32;
-        assert_eq!(Gcm::validate_lengths(aad, payload), Ok(()));
-        assert_eq!(Gcm::validate_lengths(0, 0), Ok(()));
+        assert_eq!(
+            Gcm::validate_lengths(aad, payload),
+            Ok(LengthBlock(
+                ((u128::from(aad) * 8) << 64) | (u128::from(payload) * 8)
+            ))
+        );
+        assert_eq!(Gcm::validate_lengths(0, 0), Ok(LengthBlock(0)));
         for (a, p) in [(aad + 1, 0), (0, payload + 1), (u64::MAX, 0), (0, u64::MAX)] {
             let expected = if a > aad {
                 AeadLengthError::AssociatedData(aad)

@@ -47,6 +47,9 @@ enum Engine {
     },
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct Accumulator(pub(super) u128);
+
 impl Ghash {
     pub(super) fn new(cipher: &AesKey) -> Self {
         let mut block = [0; 16];
@@ -82,31 +85,33 @@ impl Ghash {
         }
     }
 
-    /// Fold one segment, padding a partial final block with zeroes.
-    pub(super) fn update(&self, x: u128, data: &[u8]) -> u128 {
-        if data.is_empty() {
-            return x;
+    /// Ends a field. Two fields each get their own zero padding.
+    pub(super) fn padded_field(&self, acc: Accumulator, data: &[u8]) -> Accumulator {
+        let (blocks, tail) = data.as_chunks::<16>();
+        let acc = self.blocks(acc, blocks);
+        if tail.is_empty() {
+            acc
+        } else {
+            Accumulator(self.mul_h(acc.0 ^ load_block(tail)))
         }
-        if data.len() < 16 {
-            return self.mul_h(x ^ load_block(data));
+    }
+
+    fn blocks(&self, acc: Accumulator, blocks: &[[u8; 16]]) -> Accumulator {
+        if blocks.is_empty() {
+            return acc;
         }
-        let (blocks, tail) = data.split_at(data.len() & !15);
-        let x = match &self.0 {
+        let x = acc.0;
+        Accumulator(match &self.0 {
             Engine::Soft(h) => blocks
-                .as_chunks::<16>()
-                .0
                 .iter()
                 .fold(x, |x, b| soft::gf_mul(x ^ load_block(b), *h)),
             #[cfg(target_arch = "x86_64")]
-            Engine::Clmul { tier, table, .. } => hw::hash_blocks(*tier, table, x, blocks),
+            Engine::Clmul { tier, table, .. } => {
+                hw::hash_blocks(*tier, table, x, blocks.as_flattened())
+            }
             #[cfg(target_arch = "aarch64")]
             Engine::Pmull { isa, table } => hw::ghash_blocks(*isa, x, table, blocks),
-        };
-        if tail.is_empty() {
-            x
-        } else {
-            self.mul_h(x ^ load_block(tail))
-        }
+        })
     }
 
     #[inline]
@@ -116,7 +121,7 @@ impl Ghash {
             #[cfg(target_arch = "x86_64")]
             Engine::Clmul { h, tier, .. } => gf_mul_x86::gf_mul(tier.xmm(), x, *h),
             #[cfg(target_arch = "aarch64")]
-            Engine::Pmull { isa, table } => hw::gf_mul(*isa, x, table[0]),
+            Engine::Pmull { isa, table } => hw::gf_mul(*isa, x, table.ascending()[0]),
         }
     }
 }
@@ -197,7 +202,7 @@ mod tests {
         for blocks in [1usize, 4, 8, 13] {
             let data = std::vec![0x5a_u8; 16 * blocks];
             let wiped = crate::cpu::count_wiped(|| {
-                ghash.update(0, &data);
+                ghash.padded_field(super::Accumulator::default(), &data);
             });
             assert!(wiped >= 8, "{blocks} blocks: only {wiped} vectors wiped");
         }

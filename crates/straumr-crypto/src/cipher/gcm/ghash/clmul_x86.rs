@@ -23,7 +23,18 @@ const HTAB_LEN: usize = G * 4;
 /// (POLYVAL) form, so a chunk of `m` blocks multiplies block `t` by
 /// `htab[HTAB_LEN − m + t]` and a vector of consecutive blocks loads its
 /// powers with one load.
-pub(in crate::cipher) type HTable = [u128; HTAB_LEN];
+#[derive(Clone)]
+pub(in crate::cipher) struct HTable([u128; HTAB_LEN]);
+impl crate::Zeroize for HTable {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+impl HTable {
+    fn descending(&self, count: usize) -> &[u128] {
+        &self.0[HTAB_LEN - count..]
+    }
+}
 
 // --- GHASH --------------------------------------------------------------------
 
@@ -91,7 +102,7 @@ pub(in crate::cipher) fn load_powers<V: Lanes>(
     hk: &mut [V; G],
 ) {
     assert!(m <= HTAB_LEN && n <= G && n * V::L <= m);
-    let base = htab[HTAB_LEN - m..].as_ptr().cast::<u8>();
+    let base = htab.descending(m).as_ptr().cast::<u8>();
     for j in 0..n {
         // SAFETY: vector j ends at (j + 1) * V::L <= m blocks from base.
         let h = unsafe { V::load(base.add(16 * V::L * j)) };
@@ -226,7 +237,7 @@ fn table_from(isa: WideXmm, k1: u128) -> HTable {
             k = dot(isa, k, k1);
         }
         crate::zeroize::Zeroize::zeroize(&mut k);
-        t
+        HTable(t)
     }
 }
 
@@ -283,7 +294,7 @@ fn powers_reject_short_table_suffix() {
         let result = std::panic::catch_unwind(|| {
             let mut hp = [Xmm::zero(isa); G];
             let mut hk = [Xmm::zero(isa); G];
-            load_powers(isa, &[0; HTAB_LEN], 1, 2, &mut hp, &mut hk);
+            load_powers(isa, &HTable([0; HTAB_LEN]), 1, 2, &mut hp, &mut hk);
         });
         assert!(result.is_err());
     }

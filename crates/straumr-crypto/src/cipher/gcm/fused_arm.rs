@@ -54,7 +54,7 @@ fn fused_kernel<S: Schedule>(
         // The powers are `u128`, so their little-endian bytes already
         // are the reflected representation.
         let mut h = [vdupq_n_u8(0); 8];
-        for (hv, hp) in h.iter_mut().zip(hpow.iter()) {
+        for (hv, hp) in h.iter_mut().zip(hpow.ascending()) {
             let b = hp.to_le_bytes();
             *hv = cpu::from_array(&b);
         }
@@ -144,7 +144,7 @@ mod tests {
         let Some(isa) = isa else { return };
         // An AES-128 schedule: never read, the length check fires first.
         let rk = crate::cipher::Aes128::new(&crate::Zeroizing::new([0; 16]));
-        let hpow = [0u128; 8];
+        let hpow = super::HTable::zero();
         for len in [16usize, 64, 127, 129, 256 + 16] {
             let mut buf = std::vec![0u8; len];
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

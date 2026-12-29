@@ -27,14 +27,6 @@ place is said in the hygiene accounts.
 
 # Authenticated encryption
 
-## ALG-004 - The values of a GCM computation are all plain integers
-
-*Design hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`GcmCounter::advance` is a useful start. `j0_96`, test-only `j0`, `tag_mask`, `len_block`, `ghash`, `Ghash::update` and `mul_h` otherwise exchange plain `u128`. The most useful split is an initial counter with methods for the mask and first payload counter, a GHASH accumulator with an operation to absorb a **padded field**, and validated message lengths with one length-block encoding. `Ghash::update` pads each partial input on that call. Its name looks like the arbitrary streaming updates of HMAC and Poly1305. A split inside a block has different semantics here. Offer whole blocks for continuation and a separate field-ending operation.
-
-Keep the representation conversion local to each hardware module. The x86 `HTable` is a descending array of transformed powers in `ghash/clmul_x86.rs`. The Arm table in `ghash/pmull_arm.rs` has the first power at index zero. Give each a private struct and operations for the requested group of powers. The different layouts are intentional. A shared array indexing convention would be misleading.
-
 ## ALG-006 - The nonce has a type but no length to read, and pairs of write states and randoms can be swapped
 
 *Hygiene hunt, `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*

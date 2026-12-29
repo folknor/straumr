@@ -16,7 +16,22 @@ cpu::entry! { ArmAes =>
 }
 
 /// The eight powers H through H^8 in GCM order.
-pub(in crate::cipher) type HTable = [u128; 8];
+#[derive(Clone)]
+pub(in crate::cipher) struct HTable([u128; 8]);
+impl crate::Zeroize for HTable {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+impl HTable {
+    pub(in crate::cipher::gcm) fn ascending(&self) -> &[u128; 8] {
+        &self.0
+    }
+    #[cfg(test)]
+    pub(in crate::cipher::gcm) fn zero() -> Self {
+        Self([0; 8])
+    }
+}
 
 #[target_feature(enable = "aes,neon")]
 fn ghash_table_kernel(h: u128) -> HTable {
@@ -24,7 +39,7 @@ fn ghash_table_kernel(h: u128) -> HTable {
     for i in 1..table.len() {
         table[i] = gf_mul_kernel(table[i - 1], h);
     }
-    table
+    HTable(table)
 }
 
 // Byte/lane-shift helpers mirroring the x86 `_mm_*_si128` / `_mm_*_epi32`
@@ -183,7 +198,7 @@ fn ghash_blocks_kernel(x: u128, hpow: &HTable, blocks: &[u8]) -> u128 {
     // already are the reflected representation; the message blocks are
     // reversed by `load_rev` when they are big-endian GCM blocks.
     let mut h = [vdupq_n_u8(0); 8];
-    for (hv, hp) in h.iter_mut().zip(hpow.iter()) {
+    for (hv, hp) in h.iter_mut().zip(hpow.ascending()) {
         let b = hp.to_le_bytes();
         *hv = cpu::from_array(&b);
     }
