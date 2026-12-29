@@ -305,7 +305,9 @@ impl Event {
             | Self::ServerStopping { server, .. } => {
                 parts(Some(Other(Server(server))), (Debug, None))
             }
-            Self::SftpCloseRefused { session }
+            Self::SftpCloseRefused { session, .. }
+            | Self::SftpChangesForgotten { session, .. }
+            | Self::SftpUploadEntropyUnavailable { session }
             | Self::SftpHostKeyAccepted { session }
             | Self::SftpKeyExchangeWarned { session }
             | Self::SftpUploadTemporaryRetained { session, .. }

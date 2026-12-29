@@ -50,6 +50,13 @@ pub struct Ticket<R> {
     pub(crate) operation: Op,
     project: fn(Answer) -> Option<R>,
 }
+impl<R> Ticket<R> {
+    /// Session and wire request number used for diagnostics. Numbers can
+    /// recur after the wire counter wraps.
+    pub fn request_id(&self) -> (u64, u32) {
+        (self.session.get(), self.number.0)
+    }
+}
 impl<R> Copy for Ticket<R> {}
 impl<R> Clone for Ticket<R> {
     fn clone(&self) -> Self {
@@ -629,8 +636,13 @@ impl Session {
             end: pending.end,
             outcome,
         };
-        if operation == Op::Close && completion.outcome.is_err() {
+        if operation == Op::Close
+            && let Err(status) = &completion.outcome
+        {
             straumr_diagnostics::report!(straumr_diagnostics::Event::SftpCloseRefused {
+                request: id.0,
+                status: status.code.as_raw(),
+                abandoned,
                 session: self.id()
             });
         }

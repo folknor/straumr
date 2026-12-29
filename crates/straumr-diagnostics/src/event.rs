@@ -532,6 +532,16 @@ events! {
     /// one. The session says it too, and so does an error that ended one.
     SftpCloseRefused {
         session: u64,
+        request: u32,
+        status: u32,
+        abandoned: bool,
+    },
+    /// Temporary upload name generation failed before any remote change.
+    SftpUploadEntropyUnavailable { session: u64, },
+    /// The caller collected a bounded change history with these omissions.
+    SftpChangesForgotten {
+        session: u64,
+        count: u64,
     },
     /// `ssh` has taken a host key that it did not know.
     SftpHostKeyAccepted {
@@ -576,6 +586,7 @@ events! {
     /// An interrupted upload may have left its temporary file on the server.
     SftpUploadTemporaryRetained {
         session: u64,
+        upload: u64,
         /// The client knows the temporary file remains.
         confirmed: bool,
     },

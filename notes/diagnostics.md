@@ -62,12 +62,6 @@ and rejected self-connections inside one address attempt are not counted.
 
 **Fallback discards the useful evidence.** `Inner::detected` collapses native unreachable into None, `Inner::system` discards the named cause on NextSource, and `fetch::search` reports a bare candidate failure even for a host or lease read before any candidate. `ProxyDiscoveryUnavailable`, `ProxyPacFallback` and `ProxyWpadCandidateFailed` lack source, stage and candidate ordinal. Missing engine is Debug while an empty search is Warn, even though both can lead to the same direct decision. Cached absence repeats the warning on every lookup. Emit a typed redacted decision giving origin, search stage, optional ordinal, cause class, cache generation and fallback action. Distinguish a normal empty search from degraded discovery, deduplicate per generation and assert event levels and counts for cached and fresh results. Do not include URLs, paths, credentials or hostnames.
 
-## DIAG-018 - Some events of SFTP cannot be tied to an action
-
-*Hygiene hunt, `sftp-protocol`; paths relative to `crates/straumr-sftp/`.*
-
-**The structured channel is used but some events cannot identify the action.** `Session::accept` emits SftpCloseRefused with only a session number for explicit, dropped, directory and transient closes, even with several in flight. `conclude_upload` gives SftpUploadTemporaryRetained a session and confirmed flag. Neither carries a request or upload number or refusal code. A failed entropy attempt emits only the family-wide EntropyUnavailable. No event marks history eviction. Add non-sensitive request or change IDs, numeric status and purpose where known, a session-scoped failure context and an aggregated forgotten count. Ensure the API exposes the same IDs for correlation. Test multiple failures in a single session through the observer and assert level, subject, count and absence of paths, payload and peer text. Do not add direct output. I found no production stdout or stderr bypass in scope.
-
 # What an event says
 
 ## DIAG-021 - A fault of a certificate becomes two strings

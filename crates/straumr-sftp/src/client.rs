@@ -372,6 +372,12 @@ impl<T: Transport> Client<T> {
         self.apply();
         self.adopt_dropped_files();
         let mut dropped = self.changes.take();
+        if dropped.forgotten != 0 {
+            report!(Event::SftpChangesForgotten {
+                session: self.session.id(),
+                count: dropped.forgotten
+            });
+        }
         if let Some(atomic) = &self.atomic {
             dropped.uploads.push(atomic.record());
         }
