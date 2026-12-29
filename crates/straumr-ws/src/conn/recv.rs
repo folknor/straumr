@@ -1,14 +1,17 @@
 //! Input, incremental UTF-8 validation, borrowed and owned delivery.
 
 use super::{
-    Connection, Event, Polled, Role, Sender, State,
+    Connection, Event, Polled, Sender, State,
     memory::{Claim, WipedText, WipedVec},
     owned_close,
     send::{CONTROL_MAX, Writer},
 };
 use crate::{
     CloseCode, CloseFrame, Message, MessageKind, Received, WsError,
-    frame::{Control, ControlPayload, FrameHeader, Kind, MAX_HEADER_LEN, apply_mask},
+    frame::{
+        CheckedHeader, Control, ControlPayload, ControlRef, FrameHeader, Kind, MAX_HEADER_LEN,
+        apply_mask,
+    },
     tuning::{INPUT_MIN, MOVE_MIN},
 };
 use straumr_crypto::Zeroize;
@@ -585,7 +588,7 @@ impl Connection {
     /// let frame = [0x89, 0x80, 0, 0, 0, 0]; // masked empty Ping
     /// conn.read_buf()[..6].copy_from_slice(&frame);
     /// conn.commit(6).unwrap();
-    /// assert!(matches!(conn.poll().unwrap(), straumr_ws::Event::Ping(b"")));
+    /// assert!(matches!(conn.poll().unwrap(), straumr_ws::Event::Ping(bytes) if bytes.as_ref()==b""));
     /// ```
     pub fn read_buf(&mut self) -> &mut [u8] {
         if !self.writer.phase.accepts_input() {
@@ -834,7 +837,7 @@ fn poll_inner<'r>(
             }
 
             let unread = reader.input.get(reader.pos..reader.filled).unwrap_or(&[]);
-            let (header, header_len) = match FrameHeader::decode(unread) {
+            let (header, header_len) = match CheckedHeader::decode(unread, writer.role(), &limits) {
                 Ok(Some(h)) => h,
                 Ok(None) if writer.phase.eof() => {
                     return Err(writer.on_error(WsError::UnexpectedEof));
@@ -842,22 +845,9 @@ fn poll_inner<'r>(
                 Ok(None) => return Ok(Parsed::Event(Event::NeedInput)),
                 Err(e) => return Err(writer.on_error(e)),
             };
-            // No extension is ever negotiated, so every reserved bit is an
-            // error: a compressed frame is refused from its header.
-            if header.rsv != 0 {
-                return Err(writer.on_error(WsError::ReservedBits));
-            }
-            match (writer.role(), header.mask) {
-                (Role::Server, None) => return Err(writer.on_error(WsError::UnmaskedFrame)),
-                (Role::Client, Some(_)) => return Err(writer.on_error(WsError::MaskedFrame)),
-                _ => {}
-            }
-            if !limits.accepts_frame(header.payload_len) {
-                return Err(writer.on_error(WsError::FrameTooLarge));
-            }
             let available = unread.len() - header_len;
 
-            if let Kind::Control(control) = header.opcode.kind() {
+            if let Kind::Control(control) = header.kind {
                 // At most 125 bytes: wait until the whole frame is here.
                 let len = usize::try_from(header.payload_len)
                     .map_err(|_| writer.on_error(WsError::FrameTooLarge))?;
@@ -893,17 +883,18 @@ fn poll_inner<'r>(
                     apply_mask(payload, key, 0);
                 }
                 let payload = reader.input.get(start..start + len).unwrap_or(&[]);
+                let bytes = ControlRef::new(payload).map_err(|e| writer.on_error(e))?;
                 match control {
                     Control::Ping => {
                         reader.pings_in = reader.pings_in.saturating_add(1);
                         // RFC 6455 section 5.5.2 ends this duty on receipt
                         // of the peer's Close, even if we sent ours first.
-                        writer.queue_pong(payload)?;
-                        return Ok(Parsed::Event(Event::Ping(payload)));
+                        writer.queue_pong(bytes)?;
+                        return Ok(Parsed::Event(Event::Ping(bytes)));
                     }
                     Control::Pong => {
                         reader.pongs_in = reader.pongs_in.saturating_add(1);
-                        return Ok(Parsed::Event(Event::Pong(payload)));
+                        return Ok(Parsed::Event(Event::Pong(bytes)));
                     }
                     Control::Close => {
                         reader.closes_in = reader.closes_in.saturating_add(1);
@@ -918,7 +909,7 @@ fn poll_inner<'r>(
             }
 
             reader.frames_in = reader.frames_in.saturating_add(1);
-            let kind = match (header.opcode.kind(), reader.message.kind()) {
+            let kind = match (header.kind, reader.message.kind()) {
                 (Kind::Continue, Some(kind)) => kind,
                 (Kind::Continue, None) => {
                     return Err(writer.on_error(WsError::UnexpectedContinuation));
@@ -934,7 +925,7 @@ fn poll_inner<'r>(
                 return Err(writer.on_error(WsError::MessageTooLarge));
             }
 
-            if matches!(header.opcode.kind(), Kind::Start(_))
+            if matches!(header.kind, Kind::Start(_))
                 && header.fin
                 && available as u64 >= header.payload_len
             {
@@ -1045,12 +1036,12 @@ impl Connection {
                     ));
                 }
                 Event::Closed => return Ok(Polled::Closed),
-                Event::Ping(data) => {
-                    Message::Ping(ControlPayload::new(data).map_err(|e| self.writer.on_error(e))?)
-                }
-                Event::Pong(data) => {
-                    Message::Pong(ControlPayload::new(data).map_err(|e| self.writer.on_error(e))?)
-                }
+                Event::Ping(data) => Message::Ping(
+                    ControlPayload::new(data.as_ref()).map_err(|e| self.writer.on_error(e))?,
+                ),
+                Event::Pong(data) => Message::Pong(
+                    ControlPayload::new(data.as_ref()).map_err(|e| self.writer.on_error(e))?,
+                ),
                 data @ (Event::Text(_) | Event::Binary(_)) => data
                     .to_message()
                     .map_err(|e| self.writer.on_error(e))?
@@ -1076,10 +1067,10 @@ impl Connection {
             Event::NeedInput => Polled::NeedInput,
             Event::Closed => Polled::Closed,
             Event::Ping(data) => Polled::Message(Received::Ping(
-                ControlPayload::new(data).map_err(|e| self.writer.on_error(e))?,
+                ControlPayload::new(data.as_ref()).map_err(|e| self.writer.on_error(e))?,
             )),
             Event::Pong(data) => Polled::Message(Received::Pong(
-                ControlPayload::new(data).map_err(|e| self.writer.on_error(e))?,
+                ControlPayload::new(data.as_ref()).map_err(|e| self.writer.on_error(e))?,
             )),
         })
     }

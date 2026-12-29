@@ -132,7 +132,7 @@ fn test_pong_pending_written_before_close() {
     // A Ping answered before this end closes: the Pong precedes the Close.
     let mut server = Connection::server();
     let _feed_result = server.feed(&client_frame(0x9, true, b"hb"));
-    assert!(matches!(server.poll().unwrap(), Event::Ping(b"hb")));
+    assert!(matches!(server.poll().unwrap(), Event::Ping(bytes) if bytes.as_ref()==b"hb"));
     server.close(CloseCode::NORMAL, "").unwrap();
     let frames = decode_frames(server.output());
     assert_eq!(

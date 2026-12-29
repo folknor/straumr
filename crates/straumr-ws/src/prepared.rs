@@ -3,10 +3,7 @@
 
 use std::sync::Arc;
 
-use crate::{
-    frame::{Fragments, Opcode},
-    limits::Limits,
-};
+use crate::{MessageKind, frame::Fragments, limits::Limits};
 
 /// A server message encoded once, as complete unmasked frames, for sending
 /// to many connections with
@@ -57,7 +54,7 @@ impl PreparedMessage {
     /// See [`PreparedMessage`].
     #[must_use]
     pub fn text(text: &str) -> Self {
-        Self::encode(Opcode::Text, text.as_bytes(), &Limits::new())
+        Self::encode(MessageKind::Text, text.as_bytes(), &Limits::new())
     }
 
     /// A binary message, split into frames at the default send-frame size.
@@ -71,7 +68,7 @@ impl PreparedMessage {
     /// ```
     #[must_use]
     pub fn binary(data: &[u8]) -> Self {
-        Self::encode(Opcode::Binary, data, &Limits::new())
+        Self::encode(MessageKind::Binary, data, &Limits::new())
     }
 
     /// A text message split into frames of at most `limits.send_frame()`
@@ -87,7 +84,7 @@ impl PreparedMessage {
     /// ```
     #[must_use]
     pub fn text_with(text: &str, limits: &Limits) -> Self {
-        Self::encode(Opcode::Text, text.as_bytes(), limits)
+        Self::encode(MessageKind::Text, text.as_bytes(), limits)
     }
 
     /// A binary message split into frames of at most `limits.send_frame()`
@@ -103,7 +100,7 @@ impl PreparedMessage {
     /// ```
     #[must_use]
     pub fn binary_with(data: &[u8], limits: &Limits) -> Self {
-        Self::encode(Opcode::Binary, data, limits)
+        Self::encode(MessageKind::Binary, data, limits)
     }
 
     /// Prepare binary data under a wire byte ceiling, including fragmentation.
@@ -118,7 +115,7 @@ impl PreparedMessage {
         limits: &Limits,
         ceiling: usize,
     ) -> Result<Self, crate::WsError> {
-        Self::bounded(Opcode::Binary, data, limits, ceiling)
+        Self::bounded(MessageKind::Binary, data, limits, ceiling)
     }
 
     /// Prepare UTF-8 text under the same ceiling as [`Self::try_binary`].
@@ -127,20 +124,20 @@ impl PreparedMessage {
     ///
     /// As [`Self::try_binary`].
     pub fn try_text(text: &str, limits: &Limits, ceiling: usize) -> Result<Self, crate::WsError> {
-        Self::bounded(Opcode::Text, text.as_bytes(), limits, ceiling)
+        Self::bounded(MessageKind::Text, text.as_bytes(), limits, ceiling)
     }
 
-    fn encode(opcode: Opcode, data: &[u8], limits: &Limits) -> Self {
+    fn encode(opcode: MessageKind, data: &[u8], limits: &Limits) -> Self {
         Self::bounded(opcode, data, limits, usize::MAX).expect("memory for prepared frames")
     }
 
     fn bounded(
-        opcode: Opcode,
+        opcode: MessageKind,
         data: &[u8],
         limits: &Limits,
         ceiling: usize,
     ) -> Result<Self, crate::WsError> {
-        let fragments = Fragments::new(opcode, true, data, limits);
+        let fragments = Fragments::new(Some(opcode), true, data, limits);
         let size = fragments.encoded_len(false);
         if size > ceiling {
             return Err(crate::WsError::OutputFull);
@@ -151,11 +148,12 @@ impl PreparedMessage {
         frames
             .try_reserve_exact(size)
             .map_err(|_| crate::WsError::Refused(crate::CallRefusal::AllocationFailed))?;
-        for (header, piece) in fragments {
-            header
+        for piece in fragments {
+            piece
+                .header(None)
                 .encode(&mut frames)
                 .expect("data frame payload length fits in 63 bits");
-            frames.extend_from_slice(piece);
+            frames.extend_from_slice(piece.body);
         }
         Ok(Self {
             // budget: fixed: shared ownership of the already reserved buffer

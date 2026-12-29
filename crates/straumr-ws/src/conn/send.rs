@@ -8,7 +8,8 @@ use super::{
 use crate::{
     CallRefusal, CloseCode, Limits, Message, MessageKind, PreparedMessage, WsError,
     frame::{
-        Fragments, FrameHeader, MAX_CONTROL_PAYLOAD, MAX_HEADER_LEN, Opcode, apply_mask, header_len,
+        Control, ControlRef, Fragments, MAX_CONTROL_PAYLOAD, MAX_HEADER_LEN, Piece, apply_mask,
+        header_len, masks,
     },
     tuning::OUT_COMPACT,
 };
@@ -30,11 +31,22 @@ const KEEPALIVE_FRAME: usize = header_len(PING_BYTES as u64, true) + PING_BYTES;
 /// a full queue can still answer and close.
 pub(crate) const CONTROL_HEADROOM: u64 = (AUTOMATIC + CONTROL_MAX) as u64;
 
-impl MessageKind {
-    const fn opcode(self) -> Opcode {
+#[derive(Clone, Copy)]
+enum Data<'a> {
+    Text(&'a str),
+    Binary(&'a [u8]),
+}
+impl<'a> Data<'a> {
+    fn kind(self) -> MessageKind {
         match self {
-            Self::Text => Opcode::Text,
-            Self::Binary => Opcode::Binary,
+            Self::Text(_) => MessageKind::Text,
+            Self::Binary(_) => MessageKind::Binary,
+        }
+    }
+    fn bytes(self) -> &'a [u8] {
+        match self {
+            Self::Text(text) => text.as_bytes(),
+            Self::Binary(data) => data,
         }
     }
 }
@@ -95,7 +107,7 @@ impl OutputQueue {
     }
 
     fn frame_size(&self, len: usize) -> usize {
-        len + header_len(len as u64, self.endpoint.role() == Role::Client)
+        len + header_len(len as u64, masks(self.endpoint.role()))
     }
 
     fn check_data_room(&self, extra: usize) -> Result<(), WsError> {
@@ -113,14 +125,19 @@ impl OutputQueue {
     /// Writes `data` as one or more frames of at most `send_frame` bytes;
     /// the first uses `first`, the rest are continuations; `fin` marks the
     /// last. Refused whole, with nothing written, if it does not fit.
-    fn write_fragments(&mut self, first: Opcode, data: &[u8], fin: bool) -> Result<(), WsError> {
+    fn write_fragments(
+        &mut self,
+        first: Option<MessageKind>,
+        data: &[u8],
+        fin: bool,
+    ) -> Result<(), WsError> {
         let fragments = Fragments::new(first, fin, data, &self.limits);
-        let encoded = fragments.encoded_len(self.endpoint.role() == Role::Client);
+        let encoded = fragments.encoded_len(masks(self.endpoint.role()));
         self.check_data_room(encoded)?;
         self.make_room(encoded)?;
         let before = self.out.len();
-        for (header, piece) in fragments {
-            if let Err(e) = self.raw_frame(header, piece) {
+        for piece in fragments {
+            if let Err(e) = self.raw_frame(piece) {
                 // A key refill failed. Keep the previous Pong replaceable
                 // and roll back every frame of this send.
                 self.out.truncate(before);
@@ -153,23 +170,20 @@ impl OutputQueue {
         if !self.limits.accepts_output(total) || self.automatic(self.out.len()) + size > AUTOMATIC {
             return Ok(false);
         }
-        self.raw_control(Opcode::Ping, payload)?;
+        self.raw_control(Control::Ping, ControlRef::new(payload)?)?;
         self.pong_at = None;
         Ok(true)
     }
 
-    fn control(&mut self, opcode: Opcode, payload: &[u8]) -> Result<(), WsError> {
+    fn control(&mut self, opcode: Control, payload: ControlRef<'_>) -> Result<(), WsError> {
         self.raw_control(opcode, payload)?;
         self.commit_data();
         Ok(())
     }
 
-    fn raw_control(&mut self, opcode: Opcode, payload: &[u8]) -> Result<(), WsError> {
+    fn raw_control(&mut self, opcode: Control, payload: ControlRef<'_>) -> Result<(), WsError> {
         self.make_room(self.frame_size(payload.len()))?;
-        self.raw_frame(
-            FrameHeader::new(opcode, true, payload.len() as u64),
-            payload,
-        )
+        self.raw_frame(Piece::control(opcode, payload))
     }
 
     fn next_mask(&mut self) -> Result<Option<[u8; 4]>, WsError> {
@@ -187,14 +201,16 @@ impl OutputQueue {
         }
     }
 
-    fn raw_frame(&mut self, mut frame: FrameHeader, payload: &[u8]) -> Result<(), WsError> {
-        frame.mask = self.next_mask()?;
-        self.append_frame(frame, payload);
+    fn raw_frame(&mut self, piece: Piece<'_>) -> Result<(), WsError> {
+        let mask = self.next_mask()?;
+        self.append_frame(piece, mask);
         Ok(())
     }
 
     /// The caller reserved the whole send, including every header and mask.
-    fn append_frame(&mut self, frame: FrameHeader, payload: &[u8]) {
+    fn append_frame(&mut self, piece: Piece<'_>, mask: Option<[u8; 4]>) {
+        let frame = piece.header(mask);
+        let payload = piece.body;
         let mut header = [0u8; MAX_HEADER_LEN];
         let n = frame.encode_header_into(&mut header);
         // budget: max_output: every caller checked the frame against it,
@@ -232,7 +248,7 @@ impl OutputQueue {
     }
 
     /// Queues the automatic Pong for a received Ping.
-    fn queue_pong(&mut self, payload: &[u8]) -> Result<(), WsError> {
+    fn queue_pong(&mut self, payload: ControlRef<'_>) -> Result<(), WsError> {
         let mask = self.next_mask()?;
         // An earlier automatic Pong that is still last in the queue and
         // unwritten is replaced, not followed. RFC 6455 section 5.5.3
@@ -260,7 +276,7 @@ impl OutputQueue {
                     len: 0,
                 })
             });
-            reply.payload[..payload.len()].copy_from_slice(payload);
+            reply.payload[..payload.len()].copy_from_slice(&payload);
             reply.len = payload.len();
             reply.mask = mask;
         }
@@ -274,12 +290,14 @@ impl OutputQueue {
                 <= self.limits.max_output().saturating_add(AUTOMATIC as u64)
     }
 
-    fn append_pong(&mut self, payload: &[u8], mask: Option<[u8; 4]>) -> Result<(), WsError> {
-        let mut frame = FrameHeader::new(Opcode::Pong, true, payload.len() as u64);
-        frame.mask = mask;
+    fn append_pong(
+        &mut self,
+        payload: ControlRef<'_>,
+        mask: Option<[u8; 4]>,
+    ) -> Result<(), WsError> {
         let start = self.out.len();
         self.make_room(self.frame_size(payload.len()))?;
-        self.append_frame(frame, payload);
+        self.append_frame(Piece::control(Control::Pong, payload), mask);
         self.pong_at = NonZeroUsize::new(start + 1);
         Ok(())
     }
@@ -333,7 +351,7 @@ impl OutputQueue {
             .is_some_and(|reply| self.pong_fits(reply.len))
             && let Some(reply) = self.deferred.take()
         {
-            self.append_pong(&reply.payload[..reply.len], reply.mask)?;
+            self.append_pong(ControlRef::new(&reply.payload[..reply.len])?, reply.mask)?;
         }
         Ok(())
     }
@@ -410,7 +428,7 @@ impl Writer {
         self.queue.queue_ping(payload)
     }
 
-    pub(super) fn queue_pong(&mut self, payload: &[u8]) -> Result<(), WsError> {
+    pub(super) fn queue_pong(&mut self, payload: ControlRef<'_>) -> Result<(), WsError> {
         self.queue
             .queue_pong(payload)
             .map_err(|error| self.reply_mask_failed(error))
@@ -442,26 +460,27 @@ impl Writer {
         Ok(())
     }
 
-    fn send_message(&mut self, kind: MessageKind, data: &[u8]) -> Result<(), WsError> {
+    fn send_message(&mut self, data: Data<'_>) -> Result<(), WsError> {
         self.check_whole()?;
         self.queue
-            .write_fragments(kind.opcode(), data, true)
+            .write_fragments(Some(data.kind()), data.bytes(), true)
             .map_err(unsent)?;
         self.messages_out = self.messages_out.saturating_add(1);
         Ok(())
     }
 
-    fn send_fragment(&mut self, kind: MessageKind, data: &[u8], fin: bool) -> Result<(), WsError> {
+    fn send_fragment(&mut self, data: Data<'_>, fin: bool) -> Result<(), WsError> {
         self.check_can_send()?;
+        let kind = data.kind();
         let opcode = match self.sending {
-            None => kind.opcode(),
-            Some(k) if k == kind => Opcode::Continuation,
+            None => Some(kind),
+            Some(k) if k == kind => None,
             Some(_) => {
                 return Err(WsError::Refused(CallRefusal::OtherKindInProgress));
             }
         };
         self.queue
-            .write_fragments(opcode, data, fin)
+            .write_fragments(opcode, data.bytes(), fin)
             .map_err(unsent)?;
         self.sending = if fin { None } else { Some(kind) };
         if fin {
@@ -470,11 +489,9 @@ impl Writer {
         Ok(())
     }
 
-    fn send_control(&mut self, opcode: Opcode, payload: &[u8]) -> Result<(), WsError> {
+    fn send_control(&mut self, opcode: Control, payload: &[u8]) -> Result<(), WsError> {
         self.check_can_send()?;
-        if payload.len() > MAX_CONTROL_PAYLOAD {
-            return Err(WsError::Refused(CallRefusal::ControlTooLong));
-        }
+        let payload = ControlRef::new(payload)?;
         self.queue
             .check_data_room(self.queue.frame_size(payload.len()))?;
         self.queue.control(opcode, payload).map_err(unsent)
@@ -491,7 +508,7 @@ impl Writer {
     }
 
     fn send_prepared(&mut self, message: &PreparedMessage) -> Result<(), WsError> {
-        if self.queue.endpoint.role() == Role::Client {
+        if masks(self.queue.endpoint.role()) {
             return Err(WsError::Refused(CallRefusal::ClientCannotSendPrepared));
         }
         self.check_whole()?;
@@ -532,7 +549,8 @@ impl Writer {
             }
             None => 0,
         };
-        self.queue.control(Opcode::Close, &payload[..len])
+        self.queue
+            .control(Control::Close, ControlRef::new(&payload[..len])?)
     }
 
     /// Fails the connection (RFC 6455 section 7.1.7): queue a Close with the
@@ -589,7 +607,7 @@ impl Connection {
     /// assert_eq!(conn.output(), [0x81, 0x02, b'h', b'i']);
     /// ```
     pub fn send_text(&mut self, text: &str) -> Result<(), WsError> {
-        self.writer.send_message(MessageKind::Text, text.as_bytes())
+        self.writer.send_message(Data::Text(text))
     }
 
     /// Sends a binary message (split like [`send_text`](Self::send_text)).
@@ -606,7 +624,7 @@ impl Connection {
     /// assert_eq!(conn.output(), [0x82, 0x03, 1, 2, 3]);
     /// ```
     pub fn send_binary(&mut self, data: &[u8]) -> Result<(), WsError> {
-        self.writer.send_message(MessageKind::Binary, data)
+        self.writer.send_message(Data::Binary(data))
     }
 
     /// Sends one fragment of a text message; `fin` ends the message. Each
@@ -628,8 +646,7 @@ impl Connection {
     /// assert_eq!(conn.output(), [0x01, 0x03, b'H', b'e', b'l', 0x80, 0x02, b'l', b'o']);
     /// ```
     pub fn send_text_fragment(&mut self, text: &str, fin: bool) -> Result<(), WsError> {
-        self.writer
-            .send_fragment(MessageKind::Text, text.as_bytes(), fin)
+        self.writer.send_fragment(Data::Text(text), fin)
     }
 
     /// Sends one fragment of a binary message; `fin` ends the message.
@@ -648,7 +665,7 @@ impl Connection {
     /// assert_eq!(conn.output(), [0x02, 0x01, 1, 0x89, 0x00, 0x80, 0x01, 2]);
     /// ```
     pub fn send_binary_fragment(&mut self, data: &[u8], fin: bool) -> Result<(), WsError> {
-        self.writer.send_fragment(MessageKind::Binary, data, fin)
+        self.writer.send_fragment(Data::Binary(data), fin)
     }
 
     /// Sends a Ping (payload at most 125 bytes).
@@ -667,7 +684,7 @@ impl Connection {
     /// assert!(conn.send_ping(&[0; 126]).is_err());
     /// ```
     pub fn send_ping(&mut self, payload: &[u8]) -> Result<(), WsError> {
-        self.writer.send_control(Opcode::Ping, payload)
+        self.writer.send_control(Control::Ping, payload)
     }
 
     /// Sends an unsolicited Pong (a one-way heartbeat). Replies to Pings
@@ -685,7 +702,7 @@ impl Connection {
     /// assert_eq!(conn.output(), [0x8A, 0x00]);
     /// ```
     pub fn send_pong(&mut self, payload: &[u8]) -> Result<(), WsError> {
-        self.writer.send_control(Opcode::Pong, payload)
+        self.writer.send_control(Control::Pong, payload)
     }
 
     /// Starts the closing handshake with `code` and `reason` (at most 123
@@ -861,7 +878,7 @@ impl Sender<'_> {
     ///
     /// See [`Connection::poll_split`].
     pub fn send_text(&mut self, text: &str) -> Result<(), WsError> {
-        self.writer.send_message(MessageKind::Text, text.as_bytes())
+        self.writer.send_message(Data::Text(text))
     }
 
     /// As [`Connection::send_binary`].
@@ -885,7 +902,7 @@ impl Sender<'_> {
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
     pub fn send_binary(&mut self, data: &[u8]) -> Result<(), WsError> {
-        self.writer.send_message(MessageKind::Binary, data)
+        self.writer.send_message(Data::Binary(data))
     }
 
     /// As [`Connection::send_ping`].
@@ -904,7 +921,7 @@ impl Sender<'_> {
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
     pub fn send_ping(&mut self, payload: &[u8]) -> Result<(), WsError> {
-        self.writer.send_control(Opcode::Ping, payload)
+        self.writer.send_control(Control::Ping, payload)
     }
 
     /// As [`Connection::send_pong`].
@@ -923,7 +940,7 @@ impl Sender<'_> {
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
     pub fn send_pong(&mut self, payload: &[u8]) -> Result<(), WsError> {
-        self.writer.send_control(Opcode::Pong, payload)
+        self.writer.send_control(Control::Pong, payload)
     }
 
     /// As [`Connection::close`].

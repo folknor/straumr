@@ -68,9 +68,9 @@ pub enum Event<'a> {
     Binary(&'a [u8]),
     /// A Ping. The engine handles the Pong reply, deferring it until
     /// a write makes room if the control reserve is full.
-    Ping(&'a [u8]),
+    Ping(crate::frame::ControlRef<'a>),
     /// A Pong.
-    Pong(&'a [u8]),
+    Pong(crate::frame::ControlRef<'a>),
     /// The peer's Close frame (`None` when it carried no status code). If
     /// this end had not sent one, the reply is queued in the output. The
     /// connection is now [`State::Closed`].
@@ -137,8 +137,8 @@ impl Event<'_> {
                 bytes.extend_from_slice(data);
                 Message::Binary(bytes)
             }
-            Event::Ping(data) => Message::Ping(ControlPayload::new(data)?),
-            Event::Pong(data) => Message::Pong(ControlPayload::new(data)?),
+            Event::Ping(data) => Message::Ping(ControlPayload::new(data.as_ref())?),
+            Event::Pong(data) => Message::Pong(ControlPayload::new(data.as_ref())?),
             Event::Close(frame) => Message::Close(owned_close(*frame)?),
             Event::NeedInput | Event::Closed => return Ok(None),
         }))

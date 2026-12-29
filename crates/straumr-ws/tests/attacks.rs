@@ -279,7 +279,7 @@ fn test_attack_bounded_work_one_event_per_poll() {
     }
     assert_eq!(conn.feed(&wire), wire.len());
     // One poll returns one event and leaves the rest buffered.
-    assert!(matches!(conn.poll(), Ok(Event::Pong(b""))));
+    assert!(matches!(conn.poll(), Ok(Event::Pong(bytes)) if bytes.as_ref()==b""));
     let mut count = 1;
     while let Ok(Event::Pong(_)) = conn.poll() {
         count += 1;

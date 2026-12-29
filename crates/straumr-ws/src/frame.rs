@@ -153,6 +153,51 @@ pub const MAX_CONTROL_PAYLOAD: usize = 125;
 /// Bytes left for UTF-8 after the two-byte Close code.
 pub const MAX_CLOSE_REASON: usize = MAX_CONTROL_PAYLOAD - 2;
 
+/// A borrowed Ping or Pong payload within the control frame limit.
+///
+/// # Examples
+///
+/// ```
+/// use straumr_ws::frame::ControlRef;
+/// assert_eq!(ControlRef::new(b"hi")?.as_ref(), b"hi");
+/// # Ok::<(),straumr_ws::WsError>(())
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ControlRef<'a>(&'a [u8]);
+impl<'a> ControlRef<'a> {
+    /// Check the length without copying.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallRefusal::ControlTooLong`] for more than 125 bytes.
+    ///
+    /// # Examples
+    ///
+    /// See [`ControlRef`].
+    pub fn new(bytes: &'a [u8]) -> Result<Self, WsError> {
+        if bytes.len() > MAX_CONTROL_PAYLOAD {
+            return Err(WsError::Refused(CallRefusal::ControlTooLong));
+        }
+        Ok(Self(bytes))
+    }
+}
+impl core::ops::Deref for ControlRef<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.0
+    }
+}
+impl AsRef<[u8]> for ControlRef<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self.0
+    }
+}
+impl core::fmt::Debug for ControlRef<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(&straumr_http_core::Hidden(self.0), f)
+    }
+}
+
 /// Owned Ping or Pong bytes, bounded by [`MAX_CONTROL_PAYLOAD`].
 /// The payload is immutable so it stays valid after construction.
 ///
@@ -186,9 +231,7 @@ impl ControlPayload {
     ///
     /// See [`ControlPayload`].
     pub fn new(bytes: &[u8]) -> Result<Self, WsError> {
-        if bytes.len() > MAX_CONTROL_PAYLOAD {
-            return Err(WsError::Refused(CallRefusal::ControlTooLong));
-        }
+        ControlRef::new(bytes)?;
         // budget: fixed: at most MAX_CONTROL_PAYLOAD bytes
         let mut payload = Vec::new();
         payload
@@ -294,58 +337,143 @@ pub(crate) const fn header_len(len: u64, masked: bool) -> usize {
     2 + Length::canonical(len).width() + if masked { 4 } else { 0 }
 }
 
-/// The remaining frames of a data send. Even an empty send has one frame.
-/// The caller supplies the first opcode and whether the last piece ends the
-/// message, so this also represents part of an explicitly fragmented send.
-pub(crate) struct Fragments<'a> {
-    rest: Option<&'a [u8]>,
-    max: usize,
-    opcode: Opcode,
-    fin: bool,
+/// The side sending a frame determines whether its length includes a mask.
+pub(crate) const fn masks(role: crate::Role) -> bool {
+    matches!(role, crate::Role::Client)
 }
 
-impl<'a> Fragments<'a> {
-    pub(crate) fn new(opcode: Opcode, fin: bool, data: &'a [u8], limits: &crate::Limits) -> Self {
+pub(crate) struct CheckedHeader {
+    pub fin: bool,
+    pub kind: Kind,
+    pub mask: Option<[u8; 4]>,
+    pub payload_len: u64,
+}
+impl CheckedHeader {
+    /// Keep inspection independent of negotiated extensions. Only the
+    /// connection requires zero reserved bits and a particular direction.
+    pub(crate) fn decode(
+        bytes: &[u8],
+        role: crate::Role,
+        limits: &crate::Limits,
+    ) -> Result<Option<(Self, usize)>, WsError> {
+        let Some((raw, n)) = FrameHeader::decode(bytes)? else {
+            return Ok(None);
+        };
+        if raw.rsv != 0 {
+            return Err(WsError::ReservedBits);
+        }
+        if raw.mask.is_some() == masks(role) {
+            return Err(if raw.mask.is_some() {
+                WsError::MaskedFrame
+            } else {
+                WsError::UnmaskedFrame
+            });
+        }
+        if !limits.accepts_frame(raw.payload_len) {
+            return Err(WsError::FrameTooLarge);
+        }
+        Ok(Some((
+            Self {
+                fin: raw.fin,
+                kind: raw.opcode.kind(),
+                mask: raw.mask,
+                payload_len: raw.payload_len,
+            },
+            n,
+        )))
+    }
+}
+
+impl Control {
+    pub(crate) const fn opcode(self) -> Opcode {
+        match self {
+            Self::Close => Opcode::Close,
+            Self::Ping => Opcode::Ping,
+            Self::Pong => Opcode::Pong,
+        }
+    }
+}
+
+/// The body supplies the wire length both for prepared and queued frames.
+pub(crate) struct Piece<'a> {
+    opcode: Opcode,
+    fin: bool,
+    pub(crate) body: &'a [u8],
+}
+impl<'a> Piece<'a> {
+    pub(crate) fn control(control: Control, bytes: ControlRef<'a>) -> Self {
         Self {
-            rest: Some(data),
-            max: usize::try_from(limits.send_frame()).unwrap_or(usize::MAX),
-            opcode,
+            opcode: control.opcode(),
+            fin: true,
+            body: bytes.0,
+        }
+    }
+    pub(crate) fn header(&self, mask: Option<[u8; 4]>) -> FrameHeader {
+        let mut h = FrameHeader::new(self.opcode, self.fin, self.body.len() as u64);
+        h.mask = mask;
+        h
+    }
+}
+
+/// Chunks supplies both the admission count and the actual boundaries.
+/// An empty message still needs exactly one header.
+pub(crate) struct Fragments<'a> {
+    chunks: core::slice::Chunks<'a, u8>,
+    empty: bool,
+    len: usize,
+    max: usize,
+    first: Option<crate::MessageKind>,
+    fin: bool,
+}
+impl<'a> Fragments<'a> {
+    pub(crate) fn new(
+        first: Option<crate::MessageKind>,
+        fin: bool,
+        data: &'a [u8],
+        limits: &crate::Limits,
+    ) -> Self {
+        let max = usize::try_from(limits.send_frame()).unwrap_or(usize::MAX);
+        Self {
+            chunks: data.chunks(max),
+            empty: data.is_empty(),
+            len: data.len(),
+            max,
+            first,
             fin,
         }
     }
-
     pub(crate) fn largest_frame(&self) -> u64 {
-        self.rest.map_or(0, |data| data.len().min(self.max) as u64)
+        self.len.min(self.max) as u64
     }
-
-    /// Constant-time admission even for a huge send with tiny fragments.
     pub(crate) fn encoded_len(&self, masked: bool) -> usize {
-        let Some(data) = self.rest else { return 0 };
-        let len = data.len();
-        if len <= self.max {
-            return len + header_len(len as u64, masked);
-        }
-        let preceding = (len - 1) / self.max;
-        let last = len - preceding * self.max;
-        len.saturating_add(preceding.saturating_mul(header_len(self.max as u64, masked)))
+        let Some(preceding) = (self.chunks.len() + usize::from(self.empty)).checked_sub(1) else {
+            return 0;
+        };
+        let last = self.len - preceding * self.max;
+        self.len
+            .saturating_add(preceding.saturating_mul(header_len(self.max as u64, masked)))
             .saturating_add(header_len(last as u64, masked))
     }
 }
-
 impl<'a> Iterator for Fragments<'a> {
-    type Item = (FrameHeader, &'a [u8]);
-
+    type Item = Piece<'a>;
     fn next(&mut self) -> Option<Self::Item> {
-        let data = self.rest.take()?;
-        let (piece, rest) = data.split_at(data.len().min(self.max));
-        let opcode = core::mem::replace(&mut self.opcode, Opcode::Continuation);
-        if !rest.is_empty() {
-            self.rest = Some(rest);
-        }
-        Some((
-            FrameHeader::new(opcode, self.fin && rest.is_empty(), piece.len() as u64),
-            piece,
-        ))
+        let body: &[u8] = if core::mem::take(&mut self.empty) {
+            &[]
+        } else {
+            self.chunks.next()?
+        };
+        self.len -= body.len();
+        let opcode = match self.first.take() {
+            None => Opcode::Continuation,
+            Some(crate::MessageKind::Text) => Opcode::Text,
+            Some(crate::MessageKind::Binary) => Opcode::Binary,
+        };
+        Some(Piece {
+            body,
+            opcode,
+            fin: self.fin && self.chunks.len() == 0,
+        })
     }
 }
 
@@ -627,6 +755,34 @@ pub fn apply_mask(data: &mut [u8], key: [u8; 4], offset: usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_fragment_admission_matches_every_encoded_piece() {
+        let bytes = [0; 257];
+        for max in [1, 125, 126, 256] {
+            let limits = crate::Limits::new().try_with_send_frame(max).unwrap();
+            for n in [0, 1, 124, 125, 126, 250, 256, 257] {
+                for mask in [None, Some([1; 4])] {
+                    let pieces = super::Fragments::new(
+                        Some(crate::MessageKind::Binary),
+                        true,
+                        &bytes[..n],
+                        &limits,
+                    );
+                    let admitted = pieces.encoded_len(mask.is_some());
+                    let mut actual = 0;
+                    let mut finals = 0;
+                    for piece in pieces {
+                        let h = piece.header(mask);
+                        actual += h.encoded_len() + piece.body.len();
+                        finals += usize::from(h.fin);
+                    }
+                    assert_eq!(finals, 1);
+                    assert_eq!(admitted, actual);
+                }
+            }
+        }
+    }
+
     use super::*;
 
     #[test]

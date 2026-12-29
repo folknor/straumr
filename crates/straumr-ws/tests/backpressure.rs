@@ -438,11 +438,13 @@ fn control_payload_checks_the_wire_limit_before_queueing() {
         Err(WsError::Refused(CallRefusal::ControlTooLong))
     );
     assert_eq!(
-        Event::Ping(&[0; 126]).to_message(),
+        straumr_ws::frame::ControlRef::new(&[0; 126])
+            .and_then(|bytes| Event::Ping(bytes).to_message()),
         Err(WsError::Refused(CallRefusal::ControlTooLong))
     );
     assert_eq!(
-        Event::Pong(&[0; 126]).to_message(),
+        straumr_ws::frame::ControlRef::new(&[0; 126])
+            .and_then(|bytes| Event::Pong(bytes).to_message()),
         Err(WsError::Refused(CallRefusal::ControlTooLong))
     );
     let mut server = Connection::server();
@@ -473,7 +475,7 @@ fn failed_mask_refill_rolls_back_fragments_and_keeps_pong_replaceable() {
         .with_limits(Limits::new().try_with_send_frame(125).unwrap());
 
     client.feed_all(&common::server_frame(0x9, true, b"first"));
-    assert!(matches!(client.poll(), Ok(Event::Ping(b"first"))));
+    assert!(matches!(client.poll(), Ok(Event::Ping(bytes)) if bytes.as_ref()==b"first"));
     let before = client.output().to_vec();
     // One four-byte mask went to the Pong, so the last fragment needs a refill.
     let frames = batch.get().unwrap() / 4;
@@ -486,7 +488,7 @@ fn failed_mask_refill_rolls_back_fragments_and_keeps_pong_replaceable() {
     assert_eq!(client.stats().messages_out, 0);
 
     client.feed_all(&common::server_frame(0x9, true, b"second"));
-    assert!(matches!(client.poll(), Ok(Event::Ping(b"second"))));
+    assert!(matches!(client.poll(), Ok(Event::Ping(bytes)) if bytes.as_ref()==b"second"));
     assert_eq!(
         decode_frames(client.output()),
         [(Opcode::Pong, true, b"second".to_vec())]
@@ -534,11 +536,11 @@ fn test_pong_behind_user_frame_kept() {
     // queued; a Pong behind a data frame must stay in order.
     let mut conn = Connection::server();
     let _feed_result = conn.feed(&client_frame(0x9, true, b"1"));
-    assert!(matches!(conn.poll().unwrap(), Event::Ping(b"1")));
+    assert!(matches!(conn.poll().unwrap(), Event::Ping(bytes) if bytes.as_ref()==b"1"));
     let _ = conn.output();
     conn.send_text("x").unwrap();
     let _feed_result = conn.feed(&client_frame(0x9, true, b"2"));
-    assert!(matches!(conn.poll().unwrap(), Event::Ping(b"2")));
+    assert!(matches!(conn.poll().unwrap(), Event::Ping(bytes) if bytes.as_ref()==b"2"));
     assert_eq!(
         conn.output(),
         [0x8A, 0x01, b'1', 0x81, 0x01, b'x', 0x8A, 0x01, b'2']
@@ -546,7 +548,7 @@ fn test_pong_behind_user_frame_kept() {
     // A partly written Pong is never rewritten either.
     conn.advance_output(7).unwrap();
     let _feed_result = conn.feed(&client_frame(0x9, true, b"3"));
-    assert!(matches!(conn.poll().unwrap(), Event::Ping(b"3")));
+    assert!(matches!(conn.poll().unwrap(), Event::Ping(bytes) if bytes.as_ref()==b"3"));
     assert_eq!(conn.output(), [0x01, b'2', 0x8A, 0x01, b'3']);
 }
 

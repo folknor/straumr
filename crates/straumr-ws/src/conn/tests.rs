@@ -326,8 +326,8 @@ fn test_pong_unwritten_replaced_by_latest() {
     let mut wire = masked(0x9, true, b"one");
     wire.extend(masked(0x9, true, b"two"));
     assert_eq!(conn.feed(&wire), wire.len());
-    assert!(matches!(conn.poll().unwrap(), Event::Ping(b"one")));
-    assert!(matches!(conn.poll().unwrap(), Event::Ping(b"two")));
+    assert!(matches!(conn.poll().unwrap(), Event::Ping(bytes) if bytes.as_ref()==b"one"));
+    assert!(matches!(conn.poll().unwrap(), Event::Ping(bytes) if bytes.as_ref()==b"two"));
     assert_eq!(conn.output(), [0x8A, 0x03, b't', b'w', b'o']);
 }
 
@@ -540,7 +540,7 @@ fn an_unwritten_pong_ends_with_the_peers_close() {
         conn.close(CloseCode::NORMAL, "").unwrap();
         conn.advance_output(conn.output().len()).unwrap();
         conn.feed_all(&wire);
-        assert!(matches!(conn.poll(), Ok(Event::Ping(b"p"))));
+        assert!(matches!(conn.poll(), Ok(Event::Ping(bytes)) if bytes.as_ref()==b"p"));
         assert_eq!(conn.output(), b"\x8a\x01p");
         conn.advance_output(written).unwrap();
         assert!(matches!(conn.poll(), Ok(Event::Close(Some(_)))));
@@ -710,7 +710,7 @@ fn receive_promotes_full_reads_only_and_keeps_partial_control() {
     assert_eq!(conn.read_buf().len(), 2 * window - 1);
     assert_eq!(conn.read_buf().len(), 2 * window - 1);
     assert_eq!(conn.feed(&ping[1..]), ping.len() - 1);
-    assert!(matches!(conn.poll(), Ok(Event::Ping(b"hi"))));
+    assert!(matches!(conn.poll(), Ok(Event::Ping(bytes)) if bytes.as_ref()==b"hi"));
     conn.release_memory();
     assert_eq!(conn.read_buf().len(), window);
 
@@ -749,7 +749,7 @@ fn a_drained_input_window_follows_retain() {
         let mut conn = used();
         assert_eq!(conn.feed(&masked(9, true, b"")), 6);
         assert_eq!(conn.memory_in_use(), 4096);
-        assert!(matches!(conn.poll(), Ok(Event::Ping(b""))));
+        assert!(matches!(conn.poll(), Ok(Event::Ping(bytes)) if bytes.as_ref()==b""));
         let mut conn = used();
         let mut into = Vec::new();
         assert_eq!(
@@ -794,7 +794,7 @@ fn an_uncommitted_input_window_is_never_freed() {
                 assert_eq!(conn.read_buf().len(), 4096);
             }
             conn.commit(ping.len()).unwrap();
-            assert!(matches!(conn.poll(), Ok(Event::Ping(b"hi"))));
+            assert!(matches!(conn.poll(), Ok(Event::Ping(bytes)) if bytes.as_ref()==b"hi"));
         }
     }
 }
@@ -810,7 +810,7 @@ fn an_input_window_grows_within_a_message_whatever_retain_is() {
     assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
     assert_eq!(conn.read_buf().len(), 8192);
     assert_eq!(conn.feed(&masked(9, true, b"hi")), 8);
-    assert!(matches!(conn.poll(), Ok(Event::Ping(b"hi"))));
+    assert!(matches!(conn.poll(), Ok(Event::Ping(bytes)) if bytes.as_ref()==b"hi"));
     conn.advance_output(conn.output().len()).unwrap();
     assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
     assert_eq!(conn.read_buf().len(), 8192);

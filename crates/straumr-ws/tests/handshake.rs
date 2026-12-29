@@ -337,7 +337,7 @@ fn test_empty_lines_before_the_opening_are_skipped_and_counted() {
         accepted.connection.feed_all(accepted.leftover);
         assert!(matches!(
             accepted.connection.poll(),
-            Ok(straumr_ws::Event::Ping(b""))
+            Ok(straumr_ws::Event::Ping(bytes)) if bytes.as_ref()==b""
         ));
     }
     let over = [&b"\r\n".repeat(room + 1), RFC_REQUEST].concat();

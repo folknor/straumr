@@ -629,17 +629,19 @@ enum Item<'a> {
 impl Item<'_> {
     /// Exact output space for an accepted item, including client masks.
     fn size(&self, role: Role, limits: &Limits) -> usize {
-        use crate::frame::{Fragments, Opcode, header_len};
+        use crate::frame::{Fragments, header_len, masks};
 
-        let masked = role == Role::Client;
+        let masked = masks(role);
         let control = |len: usize| len.saturating_add(header_len(len as u64, masked));
         match self {
             Self::Prepared(m) => m.encoded_len(),
             Self::Message(Message::Text(t)) => {
-                Fragments::new(Opcode::Text, true, t.as_bytes(), limits).encoded_len(masked)
+                Fragments::new(Some(crate::MessageKind::Text), true, t.as_bytes(), limits)
+                    .encoded_len(masked)
             }
             Self::Message(Message::Binary(b)) => {
-                Fragments::new(Opcode::Binary, true, b, limits).encoded_len(masked)
+                Fragments::new(Some(crate::MessageKind::Binary), true, b, limits)
+                    .encoded_len(masked)
             }
             Self::Message(Message::Ping(b) | Message::Pong(b)) => control(b.as_ref().len()),
             Self::Message(Message::Close(frame)) => {
