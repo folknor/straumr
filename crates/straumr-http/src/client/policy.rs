@@ -92,11 +92,11 @@ pub(super) struct Admitted {
 
 fn origin_failure(reason: InvalidOrigin) -> AdmissionFailure {
     AdmissionFailure::Request(match reason {
-        InvalidOrigin::Target => InvalidRequest::Target,
-        InvalidOrigin::Credentials => InvalidRequest::UrlCredentials,
-        InvalidOrigin::Scheme => InvalidRequest::Scheme,
+        InvalidOrigin::Target => AdmissionRule::Target,
+        InvalidOrigin::Credentials => AdmissionRule::UrlCredentials,
+        InvalidOrigin::Scheme => AdmissionRule::Scheme,
         InvalidOrigin::Identity | InvalidOrigin::Url(_) | InvalidOrigin::Authority => {
-            InvalidRequest::Host
+            AdmissionRule::Host
         }
     })
 }
@@ -112,15 +112,15 @@ pub(super) struct RequestPolicy;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AdmissionFailure {
-    Request(InvalidRequest),
+    Request(AdmissionRule),
     Reserved(ReservedHeader),
     Limit(LimitKind),
 }
 impl From<AdmissionFailure> for Error {
     fn from(reason: AdmissionFailure) -> Self {
         match reason {
-            AdmissionFailure::Request(rule) => Self::invalid(rule),
-            AdmissionFailure::Reserved(field) => Self::with_source(ErrorKind::Invalid, field),
+            AdmissionFailure::Request(rule) => Self::new(Reason::Admission(rule)),
+            AdmissionFailure::Reserved(field) => Self::new(Reason::Reserved(field)),
             AdmissionFailure::Limit(limit) => Self::limit(limit),
         }
     }
@@ -132,7 +132,7 @@ impl RequestPolicy {
         cfg: &Settings,
     ) -> std::result::Result<Route, AdmissionFailure> {
         let host = endpoint.host_str();
-        let refused = || AdmissionFailure::Request(InvalidRequest::SchemePolicy);
+        let refused = || AdmissionFailure::Request(AdmissionRule::SchemePolicy);
 
         match (endpoint.scheme(), cfg.scheme_policy) {
             (Scheme::Https, _) | (Scheme::Http, SchemePolicy::Any) => {
@@ -151,7 +151,7 @@ impl RequestPolicy {
                 Ok(local.map_or(Route::Localhost, Route::Loopback))
             }
             (Scheme::Http, SchemePolicy::HttpsOnly) => Err(refused()),
-            _ => Err(AdmissionFailure::Request(InvalidRequest::Scheme)),
+            _ => Err(AdmissionFailure::Request(AdmissionRule::Scheme)),
         }
     }
 
@@ -169,7 +169,7 @@ impl RequestPolicy {
         chain: Chain,
     ) -> std::result::Result<Admitted, AdmissionFailure> {
         if request.method == Method::CONNECT {
-            return Err(AdmissionFailure::Request(InvalidRequest::Method));
+            return Err(AdmissionFailure::Request(AdmissionRule::Method));
         }
         if let Some(reason) = request.headers.keys().find_map(ReservedHeader::classify) {
             return Err(AdmissionFailure::Reserved(reason));
@@ -180,7 +180,7 @@ impl RequestPolicy {
             .length()
             .map_or(OutgoingBody::Chunked, OutgoingBody::Full);
         if body.request_length(&request.method).is_err() {
-            return Err(AdmissionFailure::Request(InvalidRequest::TraceBody));
+            return Err(AdmissionFailure::Request(AdmissionRule::TraceBody));
         }
         if request.url.url().as_str().len() > cfg.limits.url_bytes.get() {
             return Err(AdmissionFailure::Limit(LimitKind::UrlBytes));
@@ -209,7 +209,7 @@ impl RequestPolicy {
                 )
             })
         {
-            return Err(AdmissionFailure::Request(InvalidRequest::TraceCredentials));
+            return Err(AdmissionFailure::Request(AdmissionRule::TraceCredentials));
         }
         if headers.len() > cfg.limits.request_fields.0 {
             return Err(AdmissionFailure::Limit(LimitKind::RequestFields));
@@ -251,7 +251,7 @@ impl Admitted {
         // A zero declaration requires a caller-side EOF probe. Never start
         // that read after expiry, including on a redirect.
         if total.expired() {
-            return Err(Error::new(ErrorKind::TotalTimeout));
+            return Err(Error::new(crate::Reason::TotalTimeout { waiting: None }));
         }
         self.prepare().await
     }
@@ -310,7 +310,10 @@ impl Sent {
                 decode::ResponsePlan::exact(pin.expected(head.status, &head.headers)?)
             }
             _ if self.decode(head.status) => decode::ResponsePlan::automatic(&head.headers),
-            _ => decode::ResponsePlan::pass(),
+            _ => decode::ResponsePlan::pass(
+                &head.headers,
+                matches!(self.decode, Plan::Range { .. }) || head.status.as_u16() == 206,
+            ),
         })
     }
 
@@ -501,24 +504,24 @@ mod tests {
     fn admission_rejects_credentials_connect_and_managed_fields() {
         let cfg = Config::default();
         for (request, reason) in [
-            (Request::get("ftp://example.test"), InvalidRequest::Scheme),
+            (Request::get("ftp://example.test"), AdmissionRule::Scheme),
             (
                 Request::get("https://user@example.test"),
-                InvalidRequest::UrlCredentials,
+                AdmissionRule::UrlCredentials,
             ),
             (
                 Request::get("https://:pass@example.test"),
-                InvalidRequest::UrlCredentials,
+                AdmissionRule::UrlCredentials,
             ),
-            (Request::new(Method::CONNECT, URL), InvalidRequest::Method),
+            (Request::new(Method::CONNECT, URL), AdmissionRule::Method),
             (
                 Request::get("https://example.test/%zz"),
-                InvalidRequest::Target,
+                AdmissionRule::Target,
             ),
         ] {
             let error = reject(request.unwrap(), &cfg);
             assert_eq!(error.kind(), ErrorKind::Invalid);
-            let source = error.source().unwrap().downcast_ref::<InvalidRequest>();
+            let source = error.source().unwrap().downcast_ref::<AdmissionRule>();
             assert_eq!(source, Some(&reason));
         }
         use ReservedHeader::*;
@@ -631,20 +634,20 @@ mod tests {
         for (request, reason) in [
             (
                 trace().body(Body::bytes("x")),
-                Some(InvalidRequest::TraceBody),
+                Some(AdmissionRule::TraceBody),
             ),
-            (trace().body(unknown()), Some(InvalidRequest::TraceBody)),
+            (trace().body(unknown()), Some(AdmissionRule::TraceBody)),
             (
                 trace().header("Cookie", "a=b").unwrap(),
-                Some(InvalidRequest::TraceCredentials),
+                Some(AdmissionRule::TraceCredentials),
             ),
             (
                 trace().bearer("secret").unwrap(),
-                Some(InvalidRequest::TraceCredentials),
+                Some(AdmissionRule::TraceCredentials),
             ),
             (
                 trace().header("x-api-key", "secret").unwrap(),
-                Some(InvalidRequest::TraceCredentials),
+                Some(AdmissionRule::TraceCredentials),
             ),
             (
                 {
@@ -652,7 +655,7 @@ mod tests {
                     request.headers.get_mut("x-id").unwrap().set_sensitive(true);
                     request
                 },
-                Some(InvalidRequest::TraceCredentials),
+                Some(AdmissionRule::TraceCredentials),
             ),
             (trace(), None),
             (trace().header("x-id", "1").unwrap(), None),
@@ -662,7 +665,7 @@ mod tests {
             let source = refused.map(|error| {
                 assert_eq!(error.kind(), ErrorKind::Invalid);
                 let source = error.source().unwrap();
-                *source.downcast_ref::<InvalidRequest>().unwrap()
+                *source.downcast_ref::<AdmissionRule>().unwrap()
             });
             assert_eq!(source, reason);
         }
@@ -771,8 +774,8 @@ mod tests {
         let download = resume::download(URL, resume::ByteOffset(4), "\"tag\"").unwrap();
         let error = download.header("If-Range", "other").unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Invalid);
-        let source = error.source().unwrap().downcast_ref::<InvalidRequest>();
-        assert_eq!(source, Some(&InvalidRequest::PinnedHeader));
+        let source = error.source().unwrap().downcast_ref::<BuildError>();
+        assert_eq!(source, Some(&BuildError::PinnedHeader));
     }
 
     #[test]
@@ -804,7 +807,8 @@ mod tests {
         let mut sent = admitted.sent();
         let origin = sent.head.host.url().origin();
         let mut head = session::Head {
-            status: Status::new(status).ok_or_else(|| Error::new(ErrorKind::Invalid))?,
+            status: Status::new(status)
+                .ok_or_else(|| Error::new(Reason::Build(BuildError::HeaderValue)))?,
             headers: HeaderMap::new(),
             protocol: Protocol::Http1,
             handshake: None,
@@ -812,7 +816,8 @@ mod tests {
         for value in locations {
             head.headers.append(
                 LOCATION,
-                HeaderValue::from_str(value).map_err(|_| Error::new(ErrorKind::Invalid))?,
+                HeaderValue::from_str(value)
+                    .map_err(|_| Error::new(Reason::Build(BuildError::HeaderValue)))?,
             );
         }
         Ok(policy.next(
@@ -951,8 +956,8 @@ mod tests {
             .unwrap();
         let error = reject(trace, &Config::default());
         assert_eq!(
-            error.source().unwrap().downcast_ref::<InvalidRequest>(),
-            Some(&InvalidRequest::TraceCredentials)
+            error.source().unwrap().downcast_ref::<AdmissionRule>(),
+            Some(&AdmissionRule::TraceCredentials)
         );
 
         let req = get().header("accept", private).unwrap();
@@ -1181,7 +1186,7 @@ mod tests {
             (&["http://localhost"], Downgrade),
             (
                 &["https://user@example.test/"],
-                Inadmissible(AdmissionFailure::Request(InvalidRequest::UrlCredentials)),
+                Inadmissible(AdmissionFailure::Request(AdmissionRule::UrlCredentials)),
             ),
             (
                 &[&long],

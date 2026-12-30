@@ -487,7 +487,8 @@ fn a_failure_in_a_hurry_is_not_kept() {
     }
     use crate::{SettingsProgramFailure as Program, WpadFailure};
     use std::io::{Error as Io, ErrorKind as Kind};
-    let http = |kind| Cause::Fetch(Fetch::Http(straumr_http::Error::new(kind)));
+    use straumr_http::{ConnectError as Connection, ConnectReason, Error as Http, Reason};
+    let http = |error| Cause::Fetch(Fetch::Http(error));
     let domain = |cause| Cause::Discovery(WpadFailure::Domain { file: None, cause });
     let lease = |why| Cause::Discovery(WpadFailure::Lease(why));
     let file = |why| Cause::Fetch(Fetch::File(why));
@@ -497,7 +498,10 @@ fn a_failure_in_a_hurry_is_not_kept() {
         (lease(Program::Deadline), Says::Time),
         (domain(FileFailure::Deadline), Says::Time),
         (file(FileFailure::Deadline), Says::Time),
-        (http(straumr_http::ErrorKind::TotalTimeout), Says::Time),
+        (
+            http(Http::new(Reason::TotalTimeout { waiting: None })),
+            Says::Time,
+        ),
         // A local limit says nothing about the source, even on a full budget.
         (file(FileFailure::Worker(Worker::Capacity)), Says::Here),
         (domain(FileFailure::Worker(Worker::Capacity)), Says::Here),
@@ -520,15 +524,24 @@ fn a_failure_in_a_hurry_is_not_kept() {
         (lease(Program::Spawn(short())), Says::Here),
         (lease(Program::ReadOutput(Some(short()))), Says::Here),
         (lease(Program::ReadOutput(None)), Says::Here),
-        (http(straumr_http::ErrorKind::TlsSetup), Says::Here),
         (
-            http(straumr_http::ErrorKind::Local(
-                straumr_http::LocalKind::Socket,
-            )),
+            http(Connection::setup(straumr_http::TlsSetupError::TlsDisabled).into()),
             Says::Here,
         ),
         (
-            http(straumr_http::ErrorKind::OriginCertificate),
+            http(Connection::new(ConnectReason::Socket).into()),
+            Says::Here,
+        ),
+        (
+            http(
+                Connection::from_tls(
+                    straumr_http::TlsPeer::Origin,
+                    Io::other(straumr_tls::tls::Error::Certificate(
+                        straumr_tls::tls::CertificateReason::Expired.into(),
+                    )),
+                )
+                .into(),
+            ),
             Says::Source,
         ),
         (lease(Program::ReadOutput(Some(io()))), Says::Source),
@@ -538,7 +551,7 @@ fn a_failure_in_a_hurry_is_not_kept() {
             Cause::Evaluate(ScriptFailure::DoesNotLoad { at: None }),
             Says::Source,
         ),
-        (http(straumr_http::ErrorKind::Truncated), Says::Source),
+        (http(Http::new(Reason::Truncated)), Says::Source),
         (lease(Program::Spawn(io())), Says::Source),
         (Cause::Discovery(WpadFailure::Hostname(io())), Says::Source),
         (domain(FileFailure::Open(io())), Says::Source),

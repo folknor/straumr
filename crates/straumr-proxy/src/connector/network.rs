@@ -14,12 +14,12 @@ use std::{
 };
 use straumr_http::{
     DialContext, Driver,
-    socket::{DialWait, DialWaitObserver, Socket},
+    socket::{DialWait, DialWaitObserver, ResolutionError, Socket},
 };
 use straumr_time::Cutoff;
 
 /// What [`Network::lookup`] returns.
-pub type Looking = Pin<Box<dyn Future<Output = Result<Found, DialError>> + Send>>;
+pub type Looking = Pin<Box<dyn Future<Output = Result<Found, ResolutionError>> + Send>>;
 /// What [`Network::connect`] returns.
 pub type Dialling = Pin<Box<dyn Future<Output = Result<NetworkStream, DialError>> + Send>>;
 
@@ -89,7 +89,7 @@ pub enum Found {
     Addresses(Vec<SocketAddr>),
     /// Complete local TCP endpoints in preference order, as supplied by
     /// the HTTP resolver. SOCKS destinations still use the requested port.
-    Endpoints(Vec<SocketAddr>),
+    Endpoints(straumr_http::socket::Addresses),
     /// [`Network::connect`] goes by the name. Not for a lookup that
     /// [needs an address](Lookup::purpose), which fails with this.
     ByName,
@@ -109,16 +109,11 @@ pub enum StreamKind {
     BlockingSocket,
 }
 
-/// Whether another address could still answer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Coverage {
-    Partial,
-    All,
-}
+pub use straumr_http::socket::Coverage;
 
 /// Validated addresses in preference order. There is always a first address.
 #[derive(Clone, Debug)]
-pub(crate) struct Addresses(Vec<SocketAddr>);
+pub(crate) struct Addresses(pub(super) straumr_http::socket::Addresses);
 impl Addresses {
     pub(crate) fn new(
         mut addresses: Vec<SocketAddr>,
@@ -129,15 +124,13 @@ impl Addresses {
                 address.set_port(port);
             }
         }
-        Ok(Self(
-            straumr_http::socket::Addresses::try_from(addresses)?.into_vec(),
-        ))
+        Ok(Self(straumr_http::socket::Addresses::try_from(addresses)?))
     }
     pub fn as_slice(&self) -> &[SocketAddr] {
         &self.0
     }
     pub(crate) fn split(self) -> (SocketAddr, std::vec::IntoIter<SocketAddr>) {
-        let mut addresses = self.0.into_iter();
+        let mut addresses = self.0.into_vec().into_iter();
         (
             addresses.next().expect("validated nonempty addresses"),
             addresses,
@@ -221,10 +214,12 @@ impl Lookup {
         self.purpose
     }
     /// Call this right before a resolver is asked. From then on it is what is waited for.
-    /// Fails with [`DialError::Expired`] if it is too late for that, which changes nothing
+    /// Fails with [`ResolutionError::QueueExpired`] if it is too late for that, which changes nothing
     /// about what was waited for before.
-    pub fn asking(&self) -> Result<(), DialError> {
-        self.peer.begin(|left| News::Asked { left })
+    pub fn asking(&self) -> Result<(), ResolutionError> {
+        self.peer
+            .begin(|left| News::Asked { left })
+            .ok_or(ResolutionError::QueueExpired)
     }
 }
 impl fmt::Debug for Lookup {
@@ -294,7 +289,9 @@ impl Dial {
     /// [`Self::waiting_here`].
     pub fn trying(&self, coverage: Coverage) -> Result<(), DialError> {
         let all_tried = coverage == Coverage::All;
-        self.peer.begin(|left| News::Peer { all_tried, left })
+        self.peer
+            .begin(|left| News::Peer { all_tried, left })
+            .ok_or(DialError::Expired(DialWait::Local))
     }
 }
 impl fmt::Debug for Dial {
@@ -303,13 +300,13 @@ impl fmt::Debug for Dial {
     }
 }
 impl Peer {
-    fn begin(&self, news: impl FnOnce(Duration) -> News) -> Result<(), DialError> {
+    fn begin(&self, news: impl FnOnce(Duration) -> News) -> Option<()> {
         let left = self.end.left();
         if left.is_zero() {
-            return Err(DialError::Expired);
+            return None;
         }
         self.report.say(news(left));
-        Ok(())
+        Some(())
     }
 }
 
@@ -369,8 +366,8 @@ impl Report {
         self.say(match wait {
             DialWait::Local => News::Here { left: end.left() },
             DialWait::Resolver => News::Resolver { left: end.left() },
-            DialWait::Peer { all_tried } => News::Peer {
-                all_tried,
+            DialWait::Peer(coverage) => News::Peer {
+                all_tried: coverage == Coverage::All,
                 left: end.left(),
             },
         });
@@ -423,7 +420,7 @@ impl Network for SystemNetwork {
             // Another Network can hand us the request after waiting locally.
             // Even the first poll of this future can be past the cutoff.
             if ask.cutoff().expired() {
-                return Err(DialError::Expired);
+                return Err(ResolutionError::QueueExpired);
             }
             let observer = term.observer(ask.cutoff());
             let lookup = ask.context.resolve(ask.host(), ask.port(), &observer);
@@ -436,7 +433,9 @@ impl Network for SystemNetwork {
         Box::pin(async move {
             let Some(Addresses(addresses)) = ask.addresses else {
                 // Whoever wanted to go by the name has to.
-                return Err(DialError::Local(io::ErrorKind::InvalidInput.into()));
+                return Err(DialError::Invalid(
+                    straumr_http::socket::InvalidAddress::Missing,
+                ));
             };
             let Means {
                 driver, context, ..
@@ -600,7 +599,7 @@ mod tests {
         clock.advance(delay);
         assert!(matches!(
             futures_lite::future::block_on(lookup),
-            Err(DialError::Expired)
+            Err(ResolutionError::QueueExpired)
         ));
         assert!(heard.lock().unwrap().is_empty());
     }

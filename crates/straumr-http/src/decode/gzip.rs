@@ -100,9 +100,9 @@ impl AsyncRead for Gzip {
                 }
                 Ok(_) => stuck.then(corrupt),
                 Err(InflateError::DataError) => Some(corrupt()),
-                Err(InflateError::MemError) => Some(super::local(Error::new(ErrorKind::Local(
-                    crate::LocalKind::DecoderAllocation,
-                )))),
+                Err(InflateError::MemError) => Some(super::local(Error::new(
+                    crate::Reason::Local(crate::LocalKind::DecoderAllocation),
+                ))),
                 Err(_) => Some(super::local(Error::invariant())),
             };
             if written > 0 {

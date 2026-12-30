@@ -59,7 +59,9 @@ async fn a_held_dial_has_bounded_waiters_and_cancellation_reclaims_admission() {
     drop(waiter);
     let mut next = Box::pin(checkout());
     assert!(poll_once(&mut next).await.is_none());
-    ticket.failed(Error::new(ErrorKind::Connect));
+    ticket.failed(Error::from(crate::ConnectError::new(
+        crate::ConnectReason::Other,
+    )));
     assert_eq!(next.await.err().unwrap().kind(), ErrorKind::Connect);
     assert_eq!(pool.pending.available(), 1);
 }
@@ -93,7 +95,9 @@ async fn h2_waiters_share_only_overlapping_failures_in_their_partition() {
             .kind(),
         ErrorKind::ConnectTimeout
     );
-    ticket.failed(Error::new(ErrorKind::Connect));
+    ticket.failed(Error::from(crate::ConnectError::new(
+        crate::ConnectReason::Other,
+    )));
     assert_eq!(waiter.await.err().unwrap().kind(), ErrorKind::Connect);
     assert!(matches!(
         pool.test_checkout(&a, Protocol::Http2, Chosen(other), &home, None, &end)
@@ -127,8 +131,12 @@ async fn h2_waiters_keep_the_failure_of_their_own_dial() {
     let Checkout::Dial(second) = checkout(&two).await.unwrap() else {
         panic!()
     };
-    first.failed(Error::new(ErrorKind::Connect));
-    second.failed(Error::new(ErrorKind::Proxy));
+    first.failed(Error::from(crate::ConnectError::new(
+        crate::ConnectReason::Other,
+    )));
+    second.failed(Error::from(crate::ConnectError::new(
+        crate::ConnectReason::Proxy,
+    )));
     // Even a fresh dial of the same route cannot hold up the answer.
     let again = checkout(&one).await.unwrap();
     assert!(matches!(again, Checkout::Dial(_)));
@@ -158,7 +166,9 @@ async fn an_http1_fallback_does_not_split_a_dial_on_another_route() {
     };
     let mut waiter = std::pin::pin!(checkout(&two));
     assert!(poll_once(&mut waiter).await.is_none());
-    next.failed(Error::new(ErrorKind::Connect));
+    next.failed(Error::from(crate::ConnectError::new(
+        crate::ConnectReason::Other,
+    )));
     assert_eq!(waiter.await.err().unwrap().kind(), ErrorKind::Connect);
     drop(held);
 }
@@ -285,7 +295,9 @@ async fn a_place_that_comes_free_is_used_beside_a_dial() {
     assert!(matches!(next, Ok(Checkout::Reused(_))));
     assert!(asked.elapsed() < OFFER_TIME * 2);
     drop(next);
-    second.failed(Error::new(ErrorKind::Connect));
+    second.failed(Error::from(crate::ConnectError::new(
+        crate::ConnectReason::Other,
+    )));
     assert!(matches!(waiter.await, Ok(Checkout::Reused(_))));
 }
 

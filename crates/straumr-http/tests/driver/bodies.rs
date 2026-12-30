@@ -438,11 +438,11 @@ fn driver_a_body_that_cannot_be_read_says_where() {
     }
     let (url, t) = reply(b"ab\xffcd");
     let error = get(&url).text().unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Decode);
+    assert_eq!(error.kind(), ErrorKind::Text);
     let source = std::error::Error::source(&error).unwrap();
     assert_eq!(
-        source.downcast_ref::<DecodeError>(),
-        Some(&DecodeError::NotUtf8 { valid_up_to: 2 })
+        source.downcast_ref::<TextError>(),
+        Some(&TextError { valid_up_to: 2 })
     );
     straumr_test_support::joined("the peer", patience(), t);
 }

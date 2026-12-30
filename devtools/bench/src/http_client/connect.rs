@@ -190,8 +190,10 @@ pub fn create(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     };
     // A policy that cannot be used is refused here, or the check that is
     // measured does not take place at all.
-    let broken = TlsPolicy::custom(|_, _| Err(std::io::ErrorKind::Unsupported.into()))
-        .with_client_policy(ClientPolicy::public());
+    let broken = TlsPolicy::default()
+        .with_client_policy(ClientPolicy::private())
+        .map_err(|e| e.to_string())?
+        .require_extended_master_secret(false);
     let config = |policy: &TlsPolicy| Config {
         connector: Arc::new(Direct(policy.clone())),
         ..Config::default()

@@ -364,7 +364,7 @@ fn every_connector_waits_for_the_clients_pool() {
             .with_timeout(short);
         let request = ws::ClientHandshake::template();
         let error = ws::blocking::dial("ws://a.invalid/", &request, &dialer).unwrap_err();
-        let stage = ws::Stage::Transport(Some(straumr_http::ConnectStage::Resolve));
+        let stage = ws::Stage::Transport(straumr_http::ConnectorStage::Resolve);
         assert!(
             error.reason.timeout_stage() == Some(stage),
             "{}: {error:?}",
@@ -383,6 +383,17 @@ fn every_connector_waits_for_the_clients_pool() {
         let error = sent.err().unwrap();
         assert_eq!(error.kind(), ErrorKind::ConnectTimeout, "{}", way.name);
         assert_eq!(error.connect_stage(), Some(ConnectStage::Resolve));
+        assert!(
+            matches!(
+                error.connector(),
+                Some(straumr_http::ConnectReason::Timeout {
+                    waiting: Some(DialWait::Local),
+                    ..
+                })
+            ),
+            "{} {error:?}",
+            way.name
+        );
     }
     drop(release);
     straumr_test_support::joined("holder", patience(), holder);

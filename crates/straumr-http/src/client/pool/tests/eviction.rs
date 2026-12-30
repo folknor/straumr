@@ -241,7 +241,7 @@ async fn a_connection_over_the_idle_limit_is_there_for_callers_that_wait() {
             }
             DialFails => {
                 release.await;
-                let error = Error::new(ErrorKind::Connect);
+                let error = Error::from(crate::ConnectError::new(crate::ConnectReason::Other));
                 stalled.take().unwrap().failed(error);
                 waiter.await
             }

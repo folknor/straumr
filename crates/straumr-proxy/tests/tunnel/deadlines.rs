@@ -91,7 +91,7 @@ fn timeouts() {
             Error::Timeout {
                 step,
                 limit: TimeLimit::Connector,
-                shared_out: false,
+                shared_out: false,..
             } if step == expected
         );
         assert!(expected, "{e:?}");

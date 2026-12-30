@@ -345,7 +345,7 @@ fn an_attempt_stays_in_its_runtime() {
     assert!(parked.run().unwrap().is_ok());
 }
 
-type Forwarding<'a> = Task<'a, straumr_http::Result<Transport>>;
+type Forwarding<'a> = Task<'a, straumr_http::ConnectResult<Transport>>;
 fn forwarding<'a>(connector: &'a HttpConnector, clock: &Arc<HandClock>) -> Forwarding<'a> {
     Task::new(connector.connect(straumr_http::Target {
         origin: OriginHost::from_url("http://o.test/".parse().unwrap()).unwrap(),
@@ -360,7 +360,7 @@ fn forwarding<'a>(connector: &'a HttpConnector, clock: &Arc<HandClock>) -> Forwa
 type Forward = Box<dyn straumr_http::ForwardRequest>;
 /// What a connection has for its next request, which has so much time.
 fn asked(
-    done: Option<straumr_http::Result<Transport>>,
+    done: Option<straumr_http::ConnectResult<Transport>>,
     clock: &Arc<HandClock>,
     time: Duration,
 ) -> Forward {

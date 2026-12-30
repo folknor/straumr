@@ -31,7 +31,7 @@ fn retirement_blocks_reservations_and_preserves_the_first_reason() {
     assert!(cap.leaving());
     let ending = Ending {
         failure: HttpFailure::Protocol,
-        refusal: Error::new(ErrorKind::ConnectionClosed),
+        refusal: Error::new(crate::Reason::ConnectionClosed),
         explained: false,
     };
     let failed = HttpConnectionEnd::Failed {

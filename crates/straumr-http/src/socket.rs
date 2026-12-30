@@ -17,7 +17,9 @@ pub(crate) mod tuning;
 mod unix;
 #[cfg(all(unix, feature = "connector"))]
 pub(crate) use connect::{connect_unix, unix_address};
-pub use failure::{DialError, DialWait, DialWaitObserver};
+pub use failure::{
+    Coverage, DialError, DialWait, DialWaitObserver, InvalidAddress, LookupError, ResolutionError,
+};
 pub use options::{DialContext, DialOptions};
 #[cfg(feature = "blocking")]
 pub use reactor::{AsyncIoStream, SharedSocket};

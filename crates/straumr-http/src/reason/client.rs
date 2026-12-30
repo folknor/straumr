@@ -125,12 +125,17 @@ pub enum DecodeError {
     EndsEarly(ContentCoding),
     /// Something follows the end of the content.
     TrailingData(ContentCoding),
-    /// The text is not UTF-8.
-    NotUtf8 {
-        /// How many bytes before the fault are.
-        valid_up_to: usize,
-    },
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextError {
+    pub valid_up_to: usize,
+}
+impl fmt::Display for TextError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the text is not UTF-8 after {} bytes", self.valid_up_to)
+    }
+}
+impl std::error::Error for TextError where Self: Send + Sync + 'static {}
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -145,9 +150,6 @@ impl fmt::Display for DecodeError {
             Self::EndsEarly(coding) => write!(f, "the {} content ends early", coding.token()),
             Self::TrailingData(coding) => {
                 write!(f, "the {} content has data after its end", coding.token())
-            }
-            Self::NotUtf8 { valid_up_to } => {
-                write!(f, "the text is not UTF-8 after {valid_up_to} bytes")
             }
         }
     }

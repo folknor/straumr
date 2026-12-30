@@ -47,6 +47,7 @@ impl Error {
                 step,
                 limit,
                 shared_out,
+                ..
             } => Failure::Timeout(*step, *limit, *shared_out),
             Self::LookupCapacity => Before(Lookup::Capacity),
             Self::InvalidEnvironment(_) => Before(Lookup::Environment),

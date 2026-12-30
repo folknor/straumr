@@ -161,7 +161,7 @@ impl OriginHost {
 }
 
 /// See [`Connector::router`].
-pub type Routing<'a> = Pin<Box<dyn Future<Output = Result<Routed>> + Send + 'a>>;
+pub type Routing<'a> = Pin<Box<dyn Future<Output = ConnectResult<Routed>> + Send + 'a>>;
 
 /// Which of several ways to an origin a request goes. Two requests can share a connection if
 /// the ids of their routes are clones of one.

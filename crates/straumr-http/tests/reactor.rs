@@ -72,7 +72,12 @@ fn no_wait_for_a_socket_is_missed() {
             progress.at(i, "dial");
             let list = vec![address];
             let mut socket = DialContext::new(DialOptions::default())
-                .dial(list, Driver::Blocking, &never, &DialWaitObserver::default())
+                .dial(
+                    list.try_into().unwrap(),
+                    Driver::Blocking,
+                    &never,
+                    &DialWaitObserver::default(),
+                )
                 .await
                 .unwrap();
 

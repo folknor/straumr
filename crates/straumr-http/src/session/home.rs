@@ -41,7 +41,7 @@ impl Home {
             #[cfg(feature = "tokio")]
             Driver::Tokio => tokio::runtime::Handle::try_current()
                 .map(Self::Runtime)
-                .map_err(|_| crate::Error::invalid(crate::InvalidRequest::Runtime)),
+                .map_err(|_| crate::Error::context(crate::ContextError::Runtime)),
         }
     }
 
@@ -87,7 +87,7 @@ impl Home {
                 let run = straumr_diagnostics::carry(|| futures_lite::future::block_on(task));
                 straumr_diagnostics::NamedThread::new(straumr_diagnostics::ThreadRole::Http(id))
                     .spawn(run)
-                    .map_err(|e| Error::with_source(ErrorKind::Local(LocalKind::Thread), e))?;
+                    .map_err(Error::thread)?;
             }
             #[cfg(feature = "tokio")]
             Self::Runtime(runtime) => run_on(runtime, task),

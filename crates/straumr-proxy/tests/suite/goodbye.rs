@@ -15,7 +15,7 @@ use std::{
     thread,
     time::Duration,
 };
-use straumr_http::{ConnectStage, Connector, Cutoff, Driver, ErrorKind, OriginHost, Protocol};
+use straumr_http::{Connector, ConnectorStage, Cutoff, Driver, ErrorKind, OriginHost, Protocol};
 use straumr_proxy::{
     ConnectError, Dial, Dialling, Error, Found, HttpConnector, Looking, Lookup, Network,
     NetworkStream, Proxy, ProxyConnector, Resolver, Route, Target, TlsPolicy,
@@ -289,13 +289,13 @@ fn a_tunnel_without_tls_to_the_origin_is_given_up() {
                 requirement: straumr_http::RouteRequirement::Any,
             }));
             let failure = opened.map(drop).err();
-            let failure = failure.map(|e| (e.kind(), e.connect_stage().unwrap()));
+            let failure = failure.map(|e| (e.kind(), e.stage()));
             let expected = match case {
                 Case::NotTrusted => Some(ErrorKind::OriginCertificate),
                 Case::Silent | Case::Late => Some(ErrorKind::ConnectTimeout),
                 Case::Opened => None,
             };
-            let expected = expected.map(|kind| (kind, ConnectStage::Tls));
+            let expected = expected.map(|kind| (kind, ConnectorStage::Tls));
             assert_eq!(failure, expected, "{case:?}");
             assert_eq!(watching.announced(), case != Case::Opened, "{case:?}");
         }

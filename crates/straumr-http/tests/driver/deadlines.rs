@@ -243,12 +243,14 @@ fn driver_a_timeout_is_shared_only_if_it_is_the_connectors_own() {
             self.dials.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 assert!(self.fail.recv().await.is_err());
-                let error = Error::new(ErrorKind::ConnectTimeout);
-                Err(if self.own {
-                    error.of_own_limit()
-                } else {
-                    error
-                })
+                Err(ConnectError::timeout(
+                    ConnectorStage::Connector,
+                    if self.own {
+                        ConnectLimit::Connector
+                    } else {
+                        ConnectLimit::Share
+                    },
+                ))
             })
         }
     }
@@ -319,7 +321,11 @@ fn driver_a_failure_behind_the_total_is_shared_as_it_was() {
                 clock.advance(T);
                 let refused = io::ErrorKind::ConnectionRefused.into();
                 let error = socket::DialError::Unreachable(refused);
-                Err(Error::from_dial(ConnectStage::Dial, error))
+                Err(ConnectError::from_dial(
+                    ConnectorStage::Dial,
+                    error,
+                    Deadline::NEVER,
+                ))
             })
         }
     }

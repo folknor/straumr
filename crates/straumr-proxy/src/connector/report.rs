@@ -85,7 +85,8 @@ fn route_failure_cause(fault: RouteFault<'_>) -> ProxyRouteFailure {
     use RouteFault as R;
     match fault {
         R::Dial(target, _, source) => match (source, target) {
-            (DialError::Expired, _) => Cause::Timeout,
+            (DialError::Expired(_), _) => Cause::Timeout,
+            (DialError::Retired, _) => Cause::Io(source.io_kind()),
             (DialError::Local(e), _) => source
                 .socket_failure()
                 .map_or_else(|| Cause::LocalSocket(e.kind()), Cause::Socket),

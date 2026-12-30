@@ -105,7 +105,7 @@ impl ProxyConnector {
         let session = if proxy.scheme().secure() {
             attempt.start(ConnectStep::ProxyTls)?;
             let session = self.proxy_tls.client(&host, offer).await;
-            Some(session.map_err(Error::ProxyTlsSetup)?)
+            Some(session.map_err(|e| Error::ProxyTlsSetup(e.into()))?)
         } else {
             None
         };

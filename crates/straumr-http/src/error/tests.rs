@@ -8,17 +8,15 @@ use straumr_tls::tls::{
 fn a_cause_that_panics_when_it_is_dropped_costs_nobody_anything() {
     use straumr_test_support::hostile::Payload;
     for panics in 0..4 {
-        drop(Error::with_source(
-            ErrorKind::Connect,
-            Payload::depth(panics),
-        ));
+        drop(ConnectError::new(ConnectReason::Other).with_source(Payload::depth(panics)));
         // The TLS error is there twice, or only beside the source.
         let failed = || TlsError::from(tls::SignerFailure::new(Payload::depth(panics)));
         drop(Error::from_tls(
             crate::TlsPeer::Origin,
             io::Error::other(failed()),
         ));
-        drop(Error::new(ErrorKind::OriginTls).with_tls(crate::TlsPeer::Origin, failed()));
+        let failure = TlsFailure::new(crate::TlsPeer::Origin, &io::Error::other(failed()));
+        drop(ConnectError::new(ConnectReason::Tls(failure)));
     }
 }
 
@@ -26,7 +24,10 @@ fn a_cause_that_panics_when_it_is_dropped_costs_nobody_anything() {
 fn a_foreign_error_says_nothing_about_a_request() {
     let sink = Error::from(io::Error::from(io::ErrorKind::BrokenPipe));
     assert_eq!(sink.kind(), ErrorKind::Io);
-    for error in [sink, Error::new(ErrorKind::Resume)] {
+    for error in [
+        sink,
+        Error::new(crate::Reason::Resume(crate::ResumeError::EntityTag)),
+    ] {
         assert_eq!(error.dispatch(), None);
         assert_eq!(error.connection_reused(), None);
         assert!(!error.unprocessed() && !error.redirected());
@@ -46,7 +47,7 @@ fn a_foreign_error_says_nothing_about_a_request() {
             ended_without_input: false,
         };
         let origin = Arc::new(url::Origin::new_opaque());
-        Error::new(ErrorKind::PingTimeout).of(&origin, known, None)
+        Error::new(crate::Reason::PingTimeout).of(&origin, known, None)
     };
     // An early answer can end a request of which nothing had gone.
     for dispatch in [Dispatch::NotSent, Dispatch::MaybeSent, Dispatch::Sent] {
@@ -80,7 +81,14 @@ fn a_goaway_is_told_beside_the_cause() {
     while conn.poll().unwrap().is_some() {}
     let goaway = conn.peer_goaway();
     let origin = Arc::new(url::Origin::new_opaque());
-    for (kind, said) in [(ErrorKind::Transport, true), (ErrorKind::Decode, false)] {
+    for (kind, said) in [
+        (crate::Reason::Transport, true),
+        (crate::Reason::Io, false),
+        (
+            crate::Reason::Decode(crate::DecodeError::DictionaryRequired),
+            false,
+        ),
+    ] {
         let known = Evidence {
             phase: Phase::Reserved(ClientConnection::next(crate::ClientPurpose::Application)),
             dispatch: Dispatch::Sent,
@@ -89,12 +97,19 @@ fn a_goaway_is_told_beside_the_cause() {
             goaway,
             ended_without_input: false,
         };
-        let reset = io::Error::from(io::ErrorKind::ConnectionReset);
-        let error = Error::with_source(kind, reset).of(&origin, known, None);
+        let decode = matches!(kind, crate::Reason::Decode(_));
+        let failure = if decode {
+            Error::new(kind)
+        } else {
+            Error::foreign(kind, io::Error::from(io::ErrorKind::ConnectionReset))
+        };
+        let error = failure.of(&origin, known, None);
         let code = error.peer_goaway().map(|goaway| goaway.code);
         assert_eq!(code, Some(h2::ErrorCode::ENHANCE_YOUR_CALM));
         assert_eq!(error.to_string().contains("ENHANCE_YOUR_CALM"), said);
-        assert!(error.source().unwrap().is::<io::Error>());
+        let source = error.source().unwrap();
+        assert_eq!(source.is::<crate::DecodeError>(), decode);
+        assert_eq!(source.is::<io::Error>(), !decode);
     }
 }
 
@@ -102,7 +117,7 @@ fn a_goaway_is_told_beside_the_cause() {
 /// where a request may have been sent.
 #[test]
 fn a_request_that_could_not_be_made_was_not_sent() {
-    use crate::{Body, InvalidRequest as Why, Multipart, Request, resume};
+    use crate::{Body, BuildError as Why, Multipart, Request, resume};
     struct Unserialisable;
     impl serde::Serialize for Unserialisable {
         fn serialize<S: serde::Serializer>(&self, _: S) -> std::result::Result<S::Ok, S::Error> {
@@ -247,7 +262,7 @@ fn a_request_that_could_not_be_made_was_not_sent() {
         .unwrap_err(),
         config.validate().unwrap_err(),
         // As a connector or a response gives them, until the client knows better.
-        Error::invalid(Why::Scheme),
+        Error::new(crate::Reason::Admission(crate::AdmissionRule::Scheme)),
         Error::limit(LimitKind::HeaderMap),
     ] {
         assert_eq!(error.dispatch(), None, "{error:?}");
@@ -273,8 +288,9 @@ fn a_tls_failure_is_named_by_its_owner() {
             (Proxy, [ErrorKind::ProxyTls, ErrorKind::ProxyCertificate]),
         ] {
             let source = io::Error::new(io::ErrorKind::InvalidData, cause.clone());
-            let wrapped = crate::TlsFailure::new(peer, &source)
-                .with_plain_source(io::Error::from(io::ErrorKind::Other));
+            let wrapped =
+                ConnectError::new(ConnectReason::Tls(crate::TlsFailure::new(peer, &source)))
+                    .with_plain_source(io::Error::from(io::ErrorKind::Other));
             let error = Error::from_tls(peer, source);
             assert_eq!(wrapped.kind(), error.kind());
             assert_eq!(wrapped.diagnostic(), error.diagnostic());
@@ -359,7 +375,12 @@ fn the_reader_of_a_body_says_nothing_about_this_connection() {
 #[test]
 fn the_total_timeout_keeps_what_it_replaces() {
     let refused = || DialError::Unreachable(io::ErrorKind::ConnectionRefused.into());
-    let total = Error::from_dial(ConnectStage::Dial, refused()).behind_total(Deadline::NEVER);
+    let total = Error::from(ConnectError::from_dial(
+        ConnectorStage::Dial,
+        refused(),
+        Deadline::NEVER,
+    ))
+    .behind_total(Deadline::NEVER);
     assert_eq!(total.kind(), ErrorKind::TotalTimeout);
     assert_eq!(total.connect_stage(), Some(ConnectStage::Dial));
     let cause = total.source().unwrap().downcast_ref::<Error>().unwrap();
@@ -369,19 +390,25 @@ fn the_total_timeout_keeps_what_it_replaces() {
     let total = Error::from_tls(TlsPeer::Origin, certificate).behind_total(Deadline::NEVER);
     assert_eq!(total.tls().unwrap().0, TlsPeer::Origin);
 
-    let timeout = || {
+    let timeout = |limit| {
         let slow = io::Error::from(io::ErrorKind::TimedOut);
-        Error::with_source(ErrorKind::ConnectTimeout, slow).at_stage(ConnectStage::Tls)
+        Error::from(ConnectError::timeout(ConnectorStage::Tls, limit).with_source(slow))
     };
     let start = std::time::Instant::now();
     let [end, earlier] = [2, 1].map(|s| Deadline::at(start + std::time::Duration::from_secs(s)));
+    let wait = crate::socket::DialWait::Local;
+    let expired = ConnectError::from_dial(ConnectorStage::Resolve, DialError::Expired(wait), end);
+    let total = Error::from(expired).behind_total(end);
+    assert!(
+        matches!(total.reason(), crate::Reason::TotalTimeout { waiting: Some(w) } if *w == wait)
+    );
     // Whether others are told, and whether it was the same end.
     for (error, shared, same) in [
-        (timeout().of_deadline(end), false, true),
+        (timeout(ConnectLimit::Deadline(end)), false, true),
         // A connector gave another one a part of the time.
-        (timeout().of_deadline(earlier), false, false),
-        (timeout().of_own_limit(), true, false),
-        (timeout(), false, false),
+        (timeout(ConnectLimit::Deadline(earlier)), false, false),
+        (timeout(ConnectLimit::Connector), true, false),
+        (timeout(ConnectLimit::Share), false, false),
     ] {
         assert_eq!(error.is_shared(), shared);
         let total = error.behind_total(end);
@@ -407,7 +434,7 @@ fn an_error_can_do_without_its_origin() {
             (!lost.is_empty()).then(|| Arc::new(lost.to_vec())),
         )
     };
-    let lost = of(Error::new(ErrorKind::Truncated), &[]);
+    let lost = of(Error::new(crate::Reason::Truncated), &[]);
     let inner = of(
         Error::from_tls(TlsPeer::Origin, io::Error::other(TlsError::BadRecordMac)),
         &[],
@@ -435,9 +462,10 @@ fn an_error_can_do_without_its_origin() {
 #[test]
 fn a_route_failure_cannot_assign_another_requests_connection() {
     let foreign = ClientConnection::next(crate::ClientPurpose::Application);
-    let error = Error::new(ErrorKind::ConnectTimeout)
-        .of_dial(foreign)
-        .connector_failure();
+    let nested = Error::new(crate::Reason::TotalTimeout { waiting: None }).of_dial(foreign);
+    let error = Error::from(
+        ConnectError::timeout(ConnectorStage::Connector, ConnectLimit::Share).with_source(nested),
+    );
     let origin = Arc::new(url::Url::parse("https://o.invalid/").unwrap().origin());
     let evidence = Evidence::unsent();
     let failed = error.clone().of(&origin, evidence, None);
@@ -471,12 +499,16 @@ fn a_dial_is_named_by_whose_failure_it_was() {
             io::ErrorKind::ConnectionAborted,
         ),
         (
-            DialError::Expired,
+            DialError::Expired(crate::socket::DialWait::Local),
             ErrorKind::ConnectTimeout,
             io::ErrorKind::ConnectionAborted,
         ),
     ] {
-        let error = Error::from_dial(ConnectStage::Dial, error);
+        let error = Error::from(ConnectError::from_dial(
+            ConnectorStage::Dial,
+            error,
+            Deadline::NEVER,
+        ));
         assert_eq!(error.kind(), kind);
         assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
         assert!(error.source().unwrap().is::<DialError>());
@@ -490,11 +522,14 @@ fn a_dial_is_named_by_whose_failure_it_was() {
 fn foreign_text_is_in_no_debug_and_no_display() {
     const MARKER: &str = "hunter2";
     let foreign = || io::Error::other(MARKER);
-    let nested = |error| Error::with_source(ErrorKind::Transport, error);
+    let nested = |error| Error::from_stream(None, error);
     for error in [
         nested(foreign()),
         Error::from_tls(TlsPeer::Origin, foreign()),
-        Error::with_source(ErrorKind::Proxy, io::Error::other(nested(foreign()))),
+        Error::from(
+            ConnectError::new(ConnectReason::Proxy)
+                .with_source(io::Error::other(nested(foreign()))),
+        ),
         Error::cut_short(Some(&nested(foreign()))),
         Error::request_body(foreign()),
     ] {
@@ -509,9 +544,9 @@ fn foreign_text_is_in_no_debug_and_no_display() {
         }
     }
     impl StdError for Named {}
-    let hidden = Error::with_source(ErrorKind::Proxy, Named);
+    let hidden = ConnectError::new(ConnectReason::Proxy).with_source(Named);
     assert!(!format!("{hidden:?}").contains("Named"));
-    let vouched = Error::with_plain_source(ErrorKind::Proxy, Named);
+    let vouched = ConnectError::new(ConnectReason::Proxy).with_plain_source(Named);
     assert!(format!("{vouched:?}").contains("Named"));
     assert!(!vouched.to_string().contains(MARKER));
 }
@@ -521,50 +556,67 @@ fn foreign_text_is_in_no_debug_and_no_display() {
 fn no_failure_tells_a_reader_to_go_on() {
     for (kind, below, expected) in [
         (
-            ErrorKind::IdleTimeout,
+            crate::Reason::IdleTimeout,
             None,
             io::ErrorKind::ConnectionAborted,
         ),
-        (ErrorKind::Truncated, None, io::ErrorKind::UnexpectedEof),
-        (ErrorKind::Decode, None, io::ErrorKind::InvalidData),
+        (crate::Reason::Truncated, None, io::ErrorKind::UnexpectedEof),
         (
-            ErrorKind::Transport,
+            crate::Reason::Decode(crate::DecodeError::DictionaryRequired),
+            None,
+            io::ErrorKind::InvalidData,
+        ),
+        (
+            crate::Reason::Transport,
             Some(io::ErrorKind::Interrupted),
             io::ErrorKind::ConnectionAborted,
         ),
         (
-            ErrorKind::Transport,
+            crate::Reason::Transport,
             Some(io::ErrorKind::TimedOut),
             io::ErrorKind::ConnectionAborted,
         ),
         (
-            ErrorKind::Transport,
+            crate::Reason::Transport,
             Some(io::ErrorKind::ConnectionReset),
             io::ErrorKind::ConnectionReset,
         ),
     ] {
+        let expected_kind = kind.kind();
         let error = match below {
-            Some(below) => Error::with_source(kind, io::Error::from(below)),
+            Some(below) => Error::foreign(kind, io::Error::from(below)),
             None => Error::new(kind),
         };
         let error = error.into_read();
         assert_eq!(error.kind(), expected);
-        assert_eq!(Error::from(error).kind(), kind);
+        assert_eq!(Error::from(error).kind(), expected_kind);
     }
 }
 
 #[test]
 fn fixed_diagnostics_win_over_a_nested_dial() {
     for (kind, event) in [
-        (ErrorKind::Truncated, HttpFailure::Truncated),
-        (ErrorKind::TlsSetup, HttpFailure::TlsSetup),
-        (ErrorKind::TotalTimeout, HttpFailure::Timeout),
+        (crate::Reason::Truncated, HttpFailure::Truncated),
         (
-            ErrorKind::Limit(LimitKind::HeaderMap),
+            crate::Reason::Connector(Contained::new(Arc::new(ConnectReason::Setup(Arc::new(
+                crate::TlsSetupError::TlsDisabled,
+            ))))),
+            HttpFailure::TlsSetup,
+        ),
+        (
+            crate::Reason::TotalTimeout { waiting: None },
+            HttpFailure::Timeout,
+        ),
+        (
+            crate::Reason::Limit(LimitKind::HeaderMap),
             HttpFailure::Limit(LimitKind::HeaderMap.diagnostic()),
         ),
     ] {
-        let error = Error::with_source(kind, DialError::Expired).told_as(HttpFailure::Proxy);
+        let error = {
+            let mut e = Error::foreign(kind, DialError::Expired(crate::socket::DialWait::Local));
+            e.known = Some(Contained::new(Arc::new(Known::Told(HttpFailure::Proxy))));
+            e
+        };
         assert_eq!(error.diagnostic(), event);
     }
 }

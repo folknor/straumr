@@ -709,7 +709,9 @@ impl ProxyConnector {
     /// proxies counts only if one with TLS is known already.
     #[cfg(feature = "http-connector")]
     pub(crate) fn check_policies(&self) -> Result<()> {
-        self.origin_tls.check().map_err(Error::OriginTlsSetup)?;
+        self.origin_tls
+            .check()
+            .map_err(|e| Error::OriginTlsSetup(e.into()))?;
         self.prepare()
     }
     /// Check the TLS policy for statically known HTTPS proxies before dialing.
@@ -717,7 +719,9 @@ impl ProxyConnector {
     /// checked when selected. Unlike validation this can invoke policy callbacks.
     pub fn prepare(&self) -> Result<()> {
         if self.resolver.names_https_proxy() {
-            self.proxy_tls.check().map_err(Error::ProxyTlsSetup)?;
+            self.proxy_tls
+                .check()
+                .map_err(|e| Error::ProxyTlsSetup(e.into()))?;
         }
         Ok(())
     }
@@ -760,6 +764,7 @@ impl ProxyConnector {
             step: ConnectStep::Routes,
             limit,
             shared_out: false,
+            waiting: None,
         };
         let routes = end.race(lookup, late).await;
         routes.map_err(|e| SelectionFailure::lookup(e).report(connection))
@@ -929,7 +934,8 @@ mod tests {
             Error::Timeout {
                 step: ConnectStep::Routes,
                 limit: TimeLimit::Connector,
-                shared_out: false
+                shared_out: false,
+                waiting: None
             }
         ));
     }

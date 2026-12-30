@@ -245,8 +245,8 @@ pub(super) async fn connect(
 #[cfg(all(unix, feature = "connector"))]
 pub(crate) fn unix_address(
     path: &std::path::Path,
-) -> Result<socket2::SockAddr, crate::InvalidRequest> {
-    use crate::InvalidRequest::*;
+) -> Result<socket2::SockAddr, crate::UnixPathError> {
+    use crate::UnixPathError::*;
     use std::os::unix::ffi::OsStrExt;
     let bytes = path.as_os_str().as_bytes();
     let outside =
@@ -348,7 +348,7 @@ mod tests {
             DialError::NoRoute(_) => "no route",
             DialError::Unreachable(_) => "unreachable",
             DialError::Silent(_) => "silent",
-            DialError::Expired => "expired",
+            DialError::Retired | DialError::Invalid(_) | DialError::Expired(_) => "expired",
         };
         for (kind, expected) in [
             (ConnectionRefused, "unreachable"),
@@ -366,20 +366,20 @@ mod tests {
         for &code in straumr_time::tcp::EXHAUSTED {
             let e = || io::Error::from_raw_os_error(code);
             assert_eq!(class(DialError::of_system(e())), "local", "{}", e());
-            assert_eq!(class(DialError::lookup(e())), "local", "{}", e());
+            assert_eq!(class(DialError::from(e())), "local", "{}", e());
         }
         #[cfg(unix)]
         let unsupported = rustix::io::Errno::AFNOSUPPORT.raw_os_error();
         #[cfg(windows)]
         let unsupported = 10047; // WSAEAFNOSUPPORT
         let family = || io::Error::from_raw_os_error(unsupported);
-        assert_eq!(class(DialError::lookup(family())), "no route");
+        assert_eq!(class(DialError::from(family())), "no route");
         assert!(matches!(
             begin(Err(family())),
             Err(Fault::Final(DialError::NoRoute(_)))
         ));
         assert_eq!(
-            class(DialError::lookup(io::Error::other("no such name"))),
+            class(DialError::from(io::Error::other("no such name"))),
             "unreachable"
         );
         for (kind, expected) in [
@@ -390,14 +390,18 @@ mod tests {
             (AddrInUse, "local"),
             (NotFound, "unreachable"),
         ] {
-            assert_eq!(class(DialError::lookup(kind.into())), expected, "{kind}");
+            assert_eq!(
+                class(DialError::from(io::Error::from(kind))),
+                expected,
+                "{kind}"
+            );
         }
         // Callers that only see the I/O error can still tell.
         let told = io::Error::from(DialError::of_system(TimedOut.into()));
         assert_eq!(told.kind(), TimedOut);
         let local = io::Error::from(DialError::Local(NotFound.into()));
         assert_eq!(local.kind(), NotFound);
-        assert_eq!(class(DialError::lookup(local)), "local");
+        assert_eq!(class(DialError::from(local)), "local");
     }
 
     /// Each says something of its own, and what the system said comes after it.
@@ -415,7 +419,11 @@ mod tests {
             let source = error.source().unwrap().downcast_ref::<io::Error>();
             assert_eq!(source.unwrap().kind(), io::ErrorKind::ConnectionRefused);
         }
-        assert!(DialError::Expired.source().is_none());
+        assert!(
+            DialError::Expired(crate::socket::DialWait::Local)
+                .source()
+                .is_none()
+        );
     }
 
     /// A port that will not do is this host's trouble, and another socket has

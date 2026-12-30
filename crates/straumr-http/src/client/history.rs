@@ -31,7 +31,9 @@ impl History {
         let mut call = Self::new(url::Origin::new_opaque());
         call.progress = Some(progress);
         call.redirect();
-        call.failure(Error::new(ErrorKind::Connect))
+        call.failure(Error::from(crate::ConnectError::new(
+            crate::ConnectReason::Other,
+        )))
     }
 
     pub fn redirect(&mut self) {
@@ -103,16 +105,16 @@ fn delayed_writes_and_lost_attempts_survive_a_long_chain() {
         let lost = progress();
         lost.finish(Dispatch::NotSent);
         history.progress = Some(lost);
-        history.lose(Error::new(ErrorKind::Transport));
+        history.lose(Error::new(crate::Reason::Transport));
         let answered = progress();
         answered.finish(Dispatch::MaybeSent);
         history.progress = Some(answered);
         history.redirect();
     }
     assert_eq!(history.earlier.live.len(), 1);
-    let before = history.failure(Error::new(ErrorKind::Truncated));
+    let before = history.failure(Error::new(crate::Reason::Truncated));
     delayed.finish(Dispatch::Sent);
-    let after = history.failure(Error::new(ErrorKind::Truncated));
+    let after = history.failure(Error::new(crate::Reason::Truncated));
     assert_eq!(before.dispatch(), Some(Dispatch::MaybeSent));
     assert_eq!(after.dispatch(), Some(Dispatch::Sent));
     assert!(after.redirected() && !after.unprocessed());

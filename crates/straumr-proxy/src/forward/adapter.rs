@@ -12,7 +12,7 @@ use std::{
 };
 use straumr_diagnostics::{Event, report};
 use straumr_http::{
-    Dispatch, Error as HttpError, ForwardExchange, ForwardProxy, ForwardRequest, OriginHost,
+    ConnectError as HttpError, Dispatch, ForwardExchange, ForwardProxy, ForwardRequest, OriginHost,
     PreparedForward,
 };
 use straumr_time::Cutoff;
@@ -99,6 +99,7 @@ async fn in_turn(
         step: ConnectStep::Login,
         limit,
         shared_out: false,
+        waiting: None,
     };
     end.race(turn, late).await
 }
@@ -115,7 +116,7 @@ impl ForwardRequest for Ready {
         self: Box<Self>,
         method: &http::Method,
         uri: &str,
-    ) -> straumr_http::Result<PreparedForward> {
+    ) -> straumr_http::ConnectResult<PreparedForward> {
         let Self { turn, limit, call } = *self;
         let admitted = match turn {
             Turn::InvalidTarget(error) => {
@@ -140,7 +141,7 @@ impl ForwardRequest for Ready {
     }
 }
 impl ForwardExchange for Prepared {
-    fn before_write(&mut self) -> straumr_http::Result<()> {
+    fn before_write(&mut self) -> straumr_http::ConnectResult<()> {
         let call = &self.call;
         let login = self.login.as_mut().ok_or_else(|| call.ended())?;
         if let Err(error) = login.before_write() {
@@ -155,7 +156,7 @@ impl ForwardExchange for Prepared {
         status: straumr_http_core::Status,
         challenges: &[&[u8]],
         asked: Dispatch,
-    ) -> straumr_http::Result<()> {
+    ) -> straumr_http::ConnectResult<()> {
         let Self { login, call } = *self;
         let login = login.ok_or_else(|| call.ended())?;
         // The turn is over before the observer is called.

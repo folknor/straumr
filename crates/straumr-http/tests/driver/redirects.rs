@@ -186,9 +186,9 @@ fn driver_a_redirect_that_cannot_be_followed_is_the_response() {
             RedirectRefusal::InvalidLocation
         } else {
             let invalid = match location {
-                "http://other.invalid/" => InvalidRequest::SchemePolicy,
-                "http://u:p@localhost/" => InvalidRequest::UrlCredentials,
-                _ => InvalidRequest::Scheme,
+                "http://other.invalid/" => AdmissionRule::SchemePolicy,
+                "http://u:p@localhost/" => AdmissionRule::UrlCredentials,
+                _ => AdmissionRule::Scheme,
             };
             RedirectRefusal::Inadmissible(AdmissionFailure::Request(invalid))
         };
@@ -227,8 +227,9 @@ fn driver_a_failure_behind_a_redirect_is_about_the_whole_call() {
         fn resolve(&self, host: &str, port: u16) -> Resolve {
             let address = host.parse::<std::net::IpAddr>();
             Box::pin(async move {
-                let ip = address
-                    .map_err(|_| socket::DialError::lookup(io::ErrorKind::NotFound.into()))?;
+                let ip = address.map_err(|_| {
+                    socket::LookupError::from(io::Error::from(io::ErrorKind::NotFound))
+                })?;
                 Ok(vec![(ip, port).into()])
             })
         }
@@ -272,14 +273,14 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
         Write,
         Response,
     }
-    struct Foreign(Error, At);
+    struct Foreign(ConnectError, At);
     impl ForwardProxy for Foreign {
         fn request(&mut self, _: &OriginHost, _: &Cutoff) -> Box<dyn ForwardRequest> {
             Box::new(Foreign(self.0.clone(), self.1))
         }
     }
     impl ForwardRequest for Foreign {
-        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
+        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
             Ok(PreparedForward {
                 header: None,
                 exchange: self,
@@ -287,7 +288,7 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
         }
     }
     impl ForwardExchange for Foreign {
-        fn before_write(&mut self) -> Result<()> {
+        fn before_write(&mut self) -> ConnectResult<()> {
             if self.1 == At::Write {
                 Err(self.0.clone())
             } else {
@@ -299,7 +300,7 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
             _: straumr_http_core::Status,
             _: &[&[u8]],
             _: Dispatch,
-        ) -> Result<()> {
+        ) -> ConnectResult<()> {
             Err(self.0.clone())
         }
     }
@@ -344,7 +345,10 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
             (url, Some(t))
         };
         let c = BlockingClient::try_new(Config {
-            connector: Arc::new(Foreign(refused.clone(), at)),
+            connector: Arc::new(Foreign(
+                ConnectError::new(ConnectReason::Proxy).with_source(refused.clone()),
+                at,
+            )),
             ..setup()
         })
         .unwrap();
@@ -352,7 +356,15 @@ fn driver_an_error_of_another_request_brings_no_evidence() {
             .send(Request::new(Method::POST, &url).unwrap())
             .err()
             .unwrap();
-        assert_eq!(error.kind(), refused.kind());
+        assert_eq!(error.kind(), ErrorKind::Proxy);
+        assert_eq!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<Error>()
+                .unwrap()
+                .kind(),
+            refused.kind()
+        );
         assert_eq!(error.stream(), None);
         assert_eq!(error.origin(), Some(&Url::parse(&url).unwrap().origin()));
         assert_eq!(error.dispatch(), Some(dispatch));
@@ -436,7 +448,7 @@ fn tokio_a_shared_dial_failure_says_of_each_request_what_is_its_own() {
                 gate.dials.fetch_add(1, Ordering::SeqCst);
                 gate.dialing.notify_one();
                 gate.open.notified().await;
-                Err(Error::new(ErrorKind::Connect))
+                Err(ConnectError::new(ConnectReason::Other))
             })
         }
     }
@@ -488,7 +500,7 @@ fn tokio_a_shared_dial_failure_says_of_each_request_what_is_its_own() {
 
 #[test]
 fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
-    struct Route(Error);
+    struct Route(ConnectError);
     impl Connector for Route {
         fn connect(&self, target: Target) -> Connect<'_> {
             let error = self.0.clone();
@@ -501,17 +513,19 @@ fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
         }
     }
 
-    for kind in [
-        ErrorKind::Proxy,
-        ErrorKind::ProxyTls,
-        ErrorKind::ProxyRefused(StatusCode::BAD_GATEWAY),
-        ErrorKind::Socks(straumr_time::SocksReply::V5(
+    for reason in [
+        ConnectReason::Proxy,
+        ConnectReason::Tls(TlsFailure::new(TlsPeer::Proxy, &io::Error::other("setup"))),
+        ConnectReason::Refused(StatusCode::BAD_GATEWAY),
+        ConnectReason::Socks(straumr_time::SocksReply::V5(
             straumr_time::Socks5Reply::decode(1).unwrap_err(),
         )),
-        ErrorKind::ProxyAuthenticationRequired,
-        ErrorKind::ProxyAuthenticationRejected,
-        ErrorKind::Local(LocalKind::Random),
+        ConnectReason::AuthenticationRequired,
+        ConnectReason::AuthenticationRejected,
+        ConnectReason::Random,
     ] {
+        let failure = ConnectError::new(reason);
+        let kind = failure.kind();
         let staged = matches!(
             kind,
             ErrorKind::ProxyAuthenticationRequired
@@ -519,9 +533,9 @@ fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
                 | ErrorKind::Local(_)
         );
         let failure = if staged {
-            Error::with_source(kind, io::Error::other("setup")).at_stage(ConnectStage::Connector)
+            failure.with_source(io::Error::other("setup"))
         } else {
-            Error::new(kind)
+            failure
         };
         let (url, peer) = server(|mut stream| {
             head(&mut stream);
@@ -540,10 +554,7 @@ fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
         assert_eq!(error.kind(), kind);
         assert!(error.redirected() && !error.unprocessed());
         assert_eq!(error.dispatch(), Some(Dispatch::Sent));
-        assert_eq!(
-            error.connect_stage(),
-            staged.then_some(ConnectStage::Connector)
-        );
+        assert_eq!(error.connect_stage(), Some(ConnectStage::Connector));
         assert_eq!(
             error.origin(),
             Some(&Url::parse("http://other.invalid").unwrap().origin())
@@ -575,9 +586,9 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
         }
     }
     impl ForwardRequest for Fail {
-        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
+        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
             if matches!(*self, Self::Authorization) {
-                return Err(Error::new(ErrorKind::Local(LocalKind::Random)));
+                return Err(ConnectError::new(ConnectReason::Random));
             }
             Ok(PreparedForward {
                 header: None,
@@ -586,7 +597,7 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
         }
     }
     impl ForwardExchange for Fail {
-        fn before_write(&mut self) -> Result<()> {
+        fn before_write(&mut self) -> ConnectResult<()> {
             if matches!(self, Self::DuringWrite) {
                 return Ok(());
             }
@@ -594,14 +605,14 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
                 *self = Self::FirstWrite;
                 return Ok(());
             }
-            Err(Error::new(ErrorKind::ProxyAuthenticationRejected))
+            Err(ConnectError::new(ConnectReason::AuthenticationRejected))
         }
         fn response(
             self: Box<Self>,
             _: straumr_http_core::Status,
             _: &[&[u8]],
             _: Dispatch,
-        ) -> Result<()> {
+        ) -> ConnectResult<()> {
             unreachable!()
         }
     }

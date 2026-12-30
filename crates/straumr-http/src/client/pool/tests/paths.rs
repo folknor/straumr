@@ -115,7 +115,9 @@ async fn a_departed_http1_fallback_allows_a_shared_dial() {
     };
     let mut waiter = std::pin::pin!(checkout());
     assert!(poll_once(&mut waiter).await.is_none());
-    ticket.failed(Error::new(ErrorKind::Connect));
+    ticket.failed(Error::from(crate::ConnectError::new(
+        crate::ConnectReason::Other,
+    )));
     assert_eq!(waiter.await.err().unwrap().kind(), ErrorKind::Connect);
 }
 

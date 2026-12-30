@@ -336,13 +336,13 @@ impl<Upload: Copy> Exchange<Upload> {
             } else {
                 self.head_end
             },
-            kind: ErrorKind::HeadTimeout,
+            kind: Reason::HeadTimeout,
         };
         // Credit since the last tick starts the idle time again there.
         if (self.final_status.is_some() || self.uploading()) && self.job.pipe().idle_eligible() {
             head.earlier(Timed {
                 end: self.idle_end,
-                kind: ErrorKind::IdleTimeout,
+                kind: Reason::IdleTimeout,
             })
         } else {
             head
@@ -381,7 +381,7 @@ pub(crate) struct Deadlines {
 
 struct Timed {
     end: Deadline,
-    kind: ErrorKind,
+    kind: Reason,
 }
 impl Timed {
     fn earlier(self, other: Self) -> Self {
@@ -494,7 +494,7 @@ trait Engine: Send + 'static {
     /// EOF with exchanges still active. Only a close-delimited response
     /// can complete this way.
     fn feed_eof(&mut self) -> Result<()> {
-        Err(Error::new(ErrorKind::Truncated))
+        Err(Error::new(crate::Reason::Truncated))
     }
     /// The last `GOAWAY` of the peer, if the engine still has it.
     fn goaway(&self) -> Option<PeerGoAway> {
@@ -546,36 +546,8 @@ trait Engine: Send + 'static {
     }
 }
 
-fn response_limit(limit: straumr_http_core::LimitKind) -> ErrorKind {
-    use straumr_http_core::LimitKind as Core;
-    ErrorKind::Limit(match limit {
-        Core::Interim => LimitKind::InterimResponses,
-        Core::HeadBytes
-        | Core::EmptyCodings
-        | Core::HeaderBytes
-        | Core::TrailerBytes
-        | Core::ChunkExtensionBytes
-        | Core::InterimBytes => LimitKind::ResponseHeadBytes,
-        Core::Headers | Core::TrailerFields => LimitKind::ResponseFields,
-        Core::StartLine | Core::FieldLine | Core::ChunkLine | Core::ChunkDigits => {
-            LimitKind::ResponseLine
-        }
-        Core::HeaderListSize | Core::InterimListSize => LimitKind::ResponseHeaderList,
-        // The engines stream response bodies without a total byte limit.
-        Core::Body => return ErrorKind::Protocol,
-    })
-}
-
 fn header_error(error: straumr_http_core::HeaderMapError) -> Error {
-    use straumr_http_core::HeaderMapError;
-    let full = ErrorKind::Limit(LimitKind::HeaderMap);
-    let kind = match &error {
-        HeaderMapError::Value { .. } => ErrorKind::Protocol,
-        HeaderMapError::Name { .. }
-        | HeaderMapError::Capacity { .. }
-        | HeaderMapError::Incomplete => full,
-    };
-    Error::with_source(kind, error)
+    Error::wire(WireFailure::Header(error))
 }
 
 struct Session<E: Engine> {
@@ -661,7 +633,7 @@ impl<E: Engine> Session<E> {
         if !self.cap.served() && error.tls().is_some() && error.kind() != ErrorKind::Truncated {
             return error.clone();
         }
-        Error::with_source(ErrorKind::ConnectionClosed, error.clone())
+        Error::closed(error.clone())
     }
     fn update_capacity(&self) {
         self.refresh(None);
@@ -931,7 +903,7 @@ impl<E: Engine> Session<E> {
             let given_up: Vec<E::Key> = self.active.iter().filter_map(given_up).collect();
             for key in given_up {
                 // Nobody is left to hear it.
-                self.end(key, None, Err(Error::new(ErrorKind::Transport)));
+                self.end(key, None, Err(Error::new(crate::Reason::Transport)));
             }
         }
         for (&key, x) in &mut self.active {
@@ -955,7 +927,11 @@ impl<E: Engine> Session<E> {
             }
         }
         for key in failed {
-            self.end(key, None, Err(Error::new(ErrorKind::TotalTimeout)));
+            self.end(
+                key,
+                None,
+                Err(Error::new(crate::Reason::TotalTimeout { waiting: None })),
+            );
         }
         if self.active.is_empty() {
             if self.cap.drained() {
@@ -1028,11 +1004,11 @@ impl<E: Engine> Session<E> {
         {
             let Timed { end, kind } = Timed {
                 end: backlog.byte,
-                kind: ErrorKind::IdleTimeout,
+                kind: Reason::IdleTimeout,
             }
             .earlier(Timed {
                 end: backlog.room,
-                kind: ErrorKind::HeadTimeout,
+                kind: Reason::HeadTimeout,
             });
             if end.passed(asked) {
                 // Once is enough: the connection takes no more requests.
@@ -1184,7 +1160,7 @@ impl<E: Engine> Session<E> {
                 .and_then(|key| self.active.get(&key))
                 .is_some_and(|x| x.span.started);
             if started {
-                Error::with_source(ErrorKind::Transport, e)
+                Error::interrupted_write(e)
             } else {
                 e
             }
@@ -1251,7 +1227,7 @@ impl<E: Engine> Session<E> {
         match (self.recovery.dead.take(), fed) {
             (Some(dead), _) => Err(dead),
             (None, Ok(())) if self.active.is_empty() => Ok(()),
-            (None, Ok(())) => Err(Error::new(ErrorKind::Truncated)),
+            (None, Ok(())) => Err(Error::new(crate::Reason::Truncated)),
             (None, Err(e)) => Err(e),
         }
     }

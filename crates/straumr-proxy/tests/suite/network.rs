@@ -203,7 +203,7 @@ fn get(url: &str) -> Request {
     Request::get(url).unwrap()
 }
 
-fn own(error: &straumr_http::Error) -> &Error {
+fn own(error: &dyn std::error::Error) -> &Error {
     let source = std::error::Error::source(error).unwrap();
     let source = source.downcast_ref::<straumr_proxy::ConnectError>();
     source.unwrap().error()
@@ -214,7 +214,14 @@ fn own(error: &straumr_http::Error) -> &Error {
 fn failures_of_the_network_have_their_stage() {
     let refused = || DialError::Unreachable(io::ErrorKind::ConnectionRefused.into());
     let lookup = Fake::with(
-        move |_| Box::pin(async move { Err(refused()) }),
+        move |_| {
+            Box::pin(async move {
+                Err(straumr_http::socket::LookupError::Unreachable(
+                    io::ErrorKind::ConnectionRefused.into(),
+                )
+                .into())
+            })
+        },
         |_| panic!("nothing was found"),
     );
     let nothing = Fake::with(
@@ -452,7 +459,7 @@ fn silence_until_the_clients_deadline_counts() {
 fn time_that_is_left_has_not_run_out() {
     let fake = Fake::new(|ask| {
         ask.trying(straumr_proxy::Coverage::All).unwrap();
-        fails(DialError::Expired)
+        fails(DialError::Expired(straumr_http::socket::DialWait::Local))
     });
     let c = through(&["http://a.test", "http://b.test"], &fake);
     assert!(matches!(
@@ -613,7 +620,8 @@ fn nothing_held_back_is_sent_too_late() {
 /// route, and whether this proxy is remembered as down.
 #[test]
 fn the_clients_resolver_says_whose_failure_a_lookup_is() {
-    type Answer = fn() -> Result<Vec<std::net::SocketAddr>, DialError>;
+    use straumr_http::socket::LookupError;
+    type Answer = fn() -> Result<Vec<std::net::SocketAddr>, LookupError>;
     struct Says(Answer, Arc<Mutex<Vec<String>>>);
     impl straumr_http::Resolver for Says {
         fn resolve(&self, host: &str, _: u16) -> straumr_http::Resolve {
@@ -621,7 +629,7 @@ fn the_clients_resolver_says_whose_failure_a_lookup_is() {
             let answer = if host == "a.test" {
                 (self.0)()
             } else {
-                Err(DialError::Local(io::ErrorKind::Other.into()))
+                Err(LookupError::Local(io::ErrorKind::Other.into()))
             };
             Box::pin(async { answer })
         }
@@ -630,20 +638,24 @@ fn the_clients_resolver_says_whose_failure_a_lookup_is() {
     let turned = &["b.test", "a.test"][..];
     for (answer, asked, again) in [
         (
-            (|| Err(DialError::Local(io::ErrorKind::Other.into()))) as Answer,
+            (|| Err(LookupError::Local(io::ErrorKind::Other.into()))) as Answer,
             first,
             first,
         ),
         (
-            || Err(DialError::NoRoute(io::ErrorKind::NetworkDown.into())),
+            || Err(LookupError::NoRoute(io::ErrorKind::NetworkDown.into())),
             both,
             both,
         ),
         // The proxy is down, and so the other one comes first, and fails on this side.
         (|| Ok(Vec::new()), both, turned),
-        (|| Err(DialError::Expired), both, turned),
         (
-            || Err(DialError::Silent(io::ErrorKind::TimedOut.into())),
+            || Err(LookupError::Unreachable(io::ErrorKind::NotFound.into())),
+            both,
+            turned,
+        ),
+        (
+            || Err(LookupError::Silent(io::ErrorKind::TimedOut.into())),
             both,
             turned,
         ),
@@ -701,7 +713,7 @@ fn a_request_can_be_passed_on_to_the_system() {
     assert!(matches!(
         why(block_on(c.connect(&origin()))),
         Error::Dial {
-            source: DialError::Local(_),
+            source: DialError::Invalid(straumr_http::socket::InvalidAddress::Missing),
             ..
         }
     ));

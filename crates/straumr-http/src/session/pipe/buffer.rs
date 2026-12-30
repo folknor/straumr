@@ -17,7 +17,7 @@ impl Drop for Reply {
         // Only the pump writes it.
         let finished = self.0.data.lock().done.is_some();
         if !finished {
-            let gone = Error::new(ErrorKind::Local(LocalKind::Task));
+            let gone = Error::new(crate::Reason::Local(LocalKind::Task));
             self.0.publish(|data| data.done = Some(Err(gone)));
         }
     }

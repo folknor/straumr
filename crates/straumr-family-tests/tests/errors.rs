@@ -7,8 +7,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 use straumr_http::{
-    BlockingClient, Config, ConnectStage, Direct, Dispatch, Error, ErrorKind, Request, TlsPeer,
-    TlsPolicy, socket::DialError,
+    BlockingClient, Config, ConnectError, ConnectReason, ConnectStage, Direct, Dispatch, Error,
+    ErrorKind, Request, TlsPeer, TlsPolicy, socket::DialError,
 };
 use straumr_http_core::PeerError;
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
@@ -153,14 +153,17 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
         ("dial", Box::new(DialError::Unreachable(make()))),
         (
             "http",
-            Box::new(Error::with_source(ErrorKind::Connect, make())),
+            Box::new(Error::from(
+                ConnectError::new(ConnectReason::Other).with_source(make()),
+            )),
         ),
         (
             "http dial",
-            Box::new(Error::with_source(
-                ErrorKind::Connect,
+            Box::new(Error::from(ConnectError::from_dial(
+                straumr_http::ConnectorStage::Dial,
                 DialError::Unreachable(make()),
-            )),
+                straumr_http::Deadline::NEVER,
+            ))),
         ),
         ("proxy", Box::new(straumr_proxy::Error::Io(make()))),
         ("ws", Box::new(ws::Error::from(make()))),
@@ -245,10 +248,19 @@ fn a_foreign_cause_is_shown_if_somebody_vouches_for_it() {
         }
     }
     impl StdError for Mine {}
-    let shown = |error: Error| format!("{:?}", ws::Error::from(io::Error::other(error)));
-    assert!(!shown(Error::with_source(ErrorKind::Connect, Mine)).contains("Mine"));
-    assert!(shown(Error::with_plain_source(ErrorKind::Connect, Mine)).contains("Mine"));
-    assert!(shown(Error::with_source(ErrorKind::Connect, Foreign)).contains("Connect"));
+    let shown = |error: ConnectError| {
+        format!(
+            "{:?}",
+            ws::Error::from(io::Error::other(Error::from(error)))
+        )
+    };
+    assert!(!shown(ConnectError::new(ConnectReason::Other).with_source(Mine)).contains("Mine"));
+    assert!(
+        shown(ConnectError::new(ConnectReason::Other).with_plain_source(Mine)).contains("Mine")
+    );
+    assert!(
+        shown(ConnectError::new(ConnectReason::Other).with_source(Foreign)).contains("Connect")
+    );
 
     // The errors of a route quote its pattern, which can come from anywhere.
     let mut routes = straumr_server::router::Router::default();
@@ -446,7 +458,7 @@ fn a_refused_connection() {
             panic!("{way} {dialled:?}");
         };
         assert_eq!(inner.kind(), failure.kind(), "{way}");
-        assert_eq!(inner.connect_stage(), failure.connect_stage(), "{way}");
+        assert_eq!(Some(inner.stage().into()), failure.connect_stage(), "{way}");
         for error in [&failure as &(dyn StdError + 'static), &dialled] {
             let dial = cause::<DialError>(error).unwrap();
             assert!(matches!(dial, DialError::Unreachable(_)), "{way} {dial:?}");
@@ -482,7 +494,7 @@ fn a_certificate_that_is_not_trusted() {
         assert!(failure.unprocessed(), "{way}");
         assert!(
             matches!(&dialled, ws::DialError::Certificate(e)
-                if e.kind() == failure.kind() && e.connect_stage() == failure.connect_stage()),
+                if e.kind() == failure.kind() && Some(e.stage().into())==failure.connect_stage()),
             "{way} {dialled:?}"
         );
         for tls in [failure.tls(), dialled.tls()] {
@@ -681,7 +693,7 @@ fn a_tls_policy_that_cannot_be_used() {
         assert!(failure.unprocessed(), "{way}");
         assert!(
             matches!(&dialled, ws::DialError::TlsSetup(e)
-                if e.kind() == failure.kind() && e.connect_stage() == failure.connect_stage()),
+                if e.kind() == failure.kind() && Some(e.stage().into())==failure.connect_stage()),
             "{way} {dialled:?}"
         );
         for error in [&failure as &(dyn StdError + 'static), &dialled] {

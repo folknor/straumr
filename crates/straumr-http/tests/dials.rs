@@ -12,8 +12,8 @@ use straumr_diagnostics::{
     HttpProtocol, HttpRetirement as Retirement,
 };
 use straumr_http::{
-    Client, Config, Connect, ConnectStage, Connector, Error, ErrorKind, ProtocolPolicy, Request,
-    Resolve, Resolver, Target, socket::DialError,
+    Client, Config, Connect, ConnectStage, Connector, ErrorKind, ProtocolPolicy, Request, Resolve,
+    Resolver, Target, socket::DialError,
 };
 use straumr_test_support::{ClosedPort, HandClock, join_woken, patience, woken_within};
 use tokio::{
@@ -88,10 +88,14 @@ struct Fails {
 impl Connector for Fails {
     fn connect(&self, target: Target) -> Connect<'_> {
         self.given.lock().unwrap().push(target.context.connection());
-        Box::pin(async {
+        Box::pin(async move {
             self.go.acquire().await.unwrap().forget();
             let silent = DialError::Silent(std::io::ErrorKind::TimedOut.into());
-            Err(Error::with_source(ErrorKind::Connect, silent))
+            Err(straumr_http::ConnectError::from_dial(
+                straumr_http::ConnectorStage::Dial,
+                silent,
+                target.deadline.end(),
+            ))
         })
     }
 }
@@ -123,8 +127,7 @@ async fn a_failure_that_two_share() {
     }
     let failed = Event::HttpDialFailed {
         connection,
-        // It does not say.
-        stage: None,
+        stage: Some(Stage::Dial),
         cause: HttpFailure::Silent(std::io::ErrorKind::TimedOut),
     };
     assert_eq!(

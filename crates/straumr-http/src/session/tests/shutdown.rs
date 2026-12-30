@@ -307,7 +307,7 @@ fn hook(asked: &Arc<Asked>) -> Box<dyn ForwardProxy> {
             }
             Poll::Pending
         }
-        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
+        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
             assert!(self.asked.ready.load(SeqCst));
             Ok(PreparedForward {
                 header: None,
@@ -316,7 +316,7 @@ fn hook(asked: &Arc<Asked>) -> Box<dyn ForwardProxy> {
         }
     }
     impl ForwardExchange for Hook {
-        fn before_write(&mut self) -> Result<()> {
+        fn before_write(&mut self) -> ConnectResult<()> {
             Ok(())
         }
         fn response(
@@ -324,7 +324,7 @@ fn hook(asked: &Arc<Asked>) -> Box<dyn ForwardProxy> {
             _: straumr_http_core::Status,
             _: &[&[u8]],
             _: Dispatch,
-        ) -> Result<()> {
+        ) -> ConnectResult<()> {
             Ok(())
         }
     }
@@ -555,7 +555,7 @@ fn a_goodbye_does_not_keep_what_a_proxy_login_holds() {
         }
     }
     impl ForwardRequest for Hook {
-        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
+        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
             Ok(PreparedForward {
                 header: None,
                 exchange: self,
@@ -563,7 +563,7 @@ fn a_goodbye_does_not_keep_what_a_proxy_login_holds() {
         }
     }
     impl ForwardExchange for Hook {
-        fn before_write(&mut self) -> Result<()> {
+        fn before_write(&mut self) -> ConnectResult<()> {
             Ok(())
         }
         fn response(
@@ -571,7 +571,7 @@ fn a_goodbye_does_not_keep_what_a_proxy_login_holds() {
             _: straumr_http_core::Status,
             _: &[&[u8]],
             _: Dispatch,
-        ) -> Result<()> {
+        ) -> ConnectResult<()> {
             Ok(())
         }
     }

@@ -71,8 +71,12 @@ impl futures_lite::AsyncWrite for Io {
 
 struct Prepared;
 impl crate::ForwardRequest for Prepared {
-    fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<crate::PreparedForward> {
-        Err(Error::new(ErrorKind::Proxy))
+    fn authorize(
+        self: Box<Self>,
+        _: &http::Method,
+        _: &str,
+    ) -> crate::ConnectResult<crate::PreparedForward> {
+        Err(crate::ConnectError::new(crate::ConnectReason::Proxy))
     }
 }
 
@@ -89,7 +93,7 @@ impl Connector for Steps {
                 tokio::task::yield_now().await;
             }
             match ends {
-                Ends::Fails => return Err(Error::new(ErrorKind::Connect)),
+                Ends::Fails => return Err(crate::ConnectError::new(crate::ConnectReason::Other)),
                 Ends::Panics => {
                     std::panic::panic_any(straumr_test_support::hostile::Payload::depth(2))
                 }

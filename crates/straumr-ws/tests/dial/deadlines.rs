@@ -60,24 +60,24 @@ fn test_deadline_at_each_stage() {
         (
             &secure,
             Dialer::new().with_connector(Arc::new(straumr_ws::Direct(policy.clone()))),
-            Stage::Transport(Some(straumr_http::ConnectStage::Tls)),
+            Stage::Transport(straumr_http::ConnectorStage::Tls),
         ),
         (
             &local,
             Dialer::new().with_connector(Arc::new(Stuck(Arc::clone(&clock)))),
-            Stage::Transport(Some(straumr_http::ConnectStage::Connector)),
+            Stage::Transport(straumr_http::ConnectorStage::Connector),
         ),
         // The proxy never answers the CONNECT.
         (
             &local,
             through(silent.address(), policy.clone()),
-            Stage::Transport(Some(straumr_http::ConnectStage::Connector)),
+            Stage::Transport(straumr_http::ConnectorStage::Connector),
         ),
         // The tunnel is there and the server behind it says nothing.
         (
             &secure,
             through(proxy.address(), policy.clone()),
-            Stage::Transport(Some(straumr_http::ConnectStage::Tls)),
+            Stage::Transport(straumr_http::ConnectorStage::Tls),
         ),
         (&local, through(proxy.address(), policy), Stage::Upgrade),
     ] {
@@ -93,7 +93,7 @@ fn test_deadline_at_each_stage() {
     let none = Dialer::new().with_timeout(Duration::ZERO);
     fails("ws://localhost:9/", &request(), &none, |e| {
         assert!(
-            e.timeout_stage() == Some(Stage::Transport(Some(straumr_http::ConnectStage::Resolve))),
+            e.timeout_stage() == Some(Stage::Transport(straumr_http::ConnectorStage::Resolve)),
             "{e:?}"
         );
     });
@@ -336,7 +336,7 @@ fn test_deadline_while_connecting() {
         .with_clock(clock.handle());
     fails(&format!("ws://{addr}/"), &request(), &dialer, |e| {
         assert!(
-            e.timeout_stage() == Some(Stage::Transport(Some(straumr_http::ConnectStage::Dial))),
+            e.timeout_stage() == Some(Stage::Transport(straumr_http::ConnectorStage::Dial)),
             "{e:?}"
         );
     });

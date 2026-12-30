@@ -51,7 +51,7 @@ impl DnsPool {
         host: &str,
         port: u16,
         observer: &DialWaitObserver,
-    ) -> Result<Vec<SocketAddr>, DialError> {
+    ) -> Result<Vec<SocketAddr>, LookupError> {
         // The OS resolver is synchronous. The place goes with the
         // work, so cancelling its waiter cannot admit another lookup
         // until the OS call has actually returned.
@@ -66,7 +66,7 @@ impl DnsPool {
                 });
             })
             .await
-            .map_err(failure::local(
+            .map_err(LookupError::local(
                 straumr_diagnostics::SocketOperation::LookupAdmission,
             ))?;
         let host = host.to_owned();
@@ -77,7 +77,7 @@ impl DnsPool {
         place: crate::offload::Place,
         observer: DialWaitObserver,
         lookup: impl FnOnce() -> io::Result<Vec<SocketAddr>> + Send + 'static,
-    ) -> Result<Vec<SocketAddr>, DialError> {
+    ) -> Result<Vec<SocketAddr>, LookupError> {
         use std::sync::Arc;
         let waiting = Arc::new(());
         let waiter = Arc::downgrade(&waiting);
@@ -94,10 +94,10 @@ impl DnsPool {
         let result = crate::offload::run(place, ask, |_| ()).await;
         drop(waiting);
         result
-            .map_err(failure::local(
+            .map_err(LookupError::local(
                 straumr_diagnostics::SocketOperation::LookupWorker,
             ))?
-            .map_err(DialError::lookup)
+            .map_err(LookupError::from)
     }
 }
 /// What the system says of a name, or what it was short of.
@@ -117,14 +117,7 @@ fn ask_system(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     let found = (host, port).to_socket_addrs();
     #[cfg(unix)]
     let found = found.map_err(|said| short_of(said, io::Error::last_os_error()));
-    found.and_then(|answers| {
-        let list: Vec<_> = answers.take(ANSWERS + 1).collect();
-        if list.len() > ANSWERS {
-            Err(excess().into())
-        } else {
-            Ok(list)
-        }
-    })
+    found.map(|answers| answers.take(ANSWERS + 1).collect())
 }
 
 /// Evidence of local resource exhaustion alongside a resolver failure.
@@ -163,39 +156,44 @@ where
 #[cfg(unix)]
 fn short_of(said: io::Error, left: io::Error) -> io::Error {
     if said.raw_os_error().is_none() && straumr_time::tcp::exhausted(&left) {
-        DialError::Local(io::Error::new(
+        io::Error::new(
             left.kind(),
             ResolverShortage {
                 resolver: said,
                 shortage: left,
             },
-        ))
-        .into()
+        )
     } else {
         said
     }
 }
 
-fn excess() -> DialError {
-    DialError::Local(io::ErrorKind::QuotaExceeded.into())
+fn excess() -> ResolutionError {
+    ResolutionError::Invalid(InvalidAddress::TooMany)
 }
 
 /// A nonempty list of dial endpoints, each with a nonzero port.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Addresses(Vec<SocketAddr>);
+impl std::ops::Deref for Addresses {
+    type Target = [SocketAddr];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 impl TryFrom<Vec<SocketAddr>> for Addresses {
-    type Error = DialError;
-    fn try_from(mut list: Vec<SocketAddr>) -> Result<Self, DialError> {
+    type Error = ResolutionError;
+    fn try_from(mut list: Vec<SocketAddr>) -> Result<Self, ResolutionError> {
         if list.len() > ANSWERS {
             return Err(excess());
         }
         if list.iter().any(|addr| addr.port() == 0) {
-            return Err(DialError::Local(io::ErrorKind::InvalidInput.into()));
+            return Err(ResolutionError::Invalid(InvalidAddress::ZeroPort));
         }
         let mut unique = std::collections::BTreeSet::new();
         list.retain(|addr| unique.insert(*addr));
         if list.is_empty() {
-            Err(DialError::Unreachable(io::ErrorKind::NotFound.into()))
+            Err(LookupError::Unreachable(io::ErrorKind::NotFound.into()).into())
         } else {
             Ok(Self(list))
         }
@@ -208,7 +206,7 @@ impl Addresses {
 }
 
 /// What [`Resolver::resolve`] returns.
-pub type Resolve = Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, DialError>> + Send>>;
+pub type Resolve = Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, LookupError>> + Send>>;
 
 /// A name lookup in place of the system's. It is asked for the name of whatever is
 /// dialled from here: the origin of a direct connection, a proxy, and the origin behind a
@@ -218,13 +216,9 @@ pub type Resolve = Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, DialError
 /// nonzero port. This does not change the HTTP authority or TLS name. For a
 /// SOCKS destination only the address is used and the requested port is kept.
 ///
-/// [`DialError::lookup`] makes the error of an I/O error. An empty list is a name that did
-/// not resolve. A resolver does not know the deadline of the request, so
-/// [`Expired`](DialError::Expired) can only mean a limit of its own, and is taken for
-/// [`Silent`](DialError::Silent).
-///
+/// An empty list means that the name did not resolve.
 /// Which error it is decides whether a proxy connector goes on to its next route, and
-/// whether a proxy whose name was asked for counts as down. [`Local`](DialError::Local) does
+/// whether a proxy whose name was asked for counts as down. [`Local`](LookupError::Local) does
 /// neither. It is for a failure on this side, such as a queue that is full, and for a name
 /// that nobody may connect to. `Silent` is for a question that got no answer.
 ///
@@ -259,6 +253,20 @@ pub fn known_host(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
     )
 }
 
+fn lookup_wait(end: Cutoff, outer: DialWaitObserver) -> (DialWaitObserver, impl Fn() -> bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Until the resolver has begun in time the wait belongs to this host.
+    let local = Arc::new(AtomicBool::new(true));
+    let state = Arc::clone(&local);
+    let observer = DialWaitObserver::new(move |wait| {
+        outer.on(wait);
+        if !end.expired() {
+            state.store(matches!(wait, DialWait::Local), Ordering::Release);
+        }
+    });
+    (observer, move || local.load(Ordering::Acquire))
+}
+
 impl DialContext {
     /// Resolve a host within the given time. A system call already in
     /// progress keeps its DNS permit until the worker returns.
@@ -268,10 +276,18 @@ impl DialContext {
         port: u16,
         cutoff: &Cutoff,
         observer: &DialWaitObserver,
-    ) -> Result<Vec<SocketAddr>, DialError> {
-        cutoff
-            .race(self.resolve(host, port, observer), DialError::Expired)
+    ) -> Result<Addresses, ResolutionError> {
+        let (watch, local) = lookup_wait(cutoff.clone(), observer.clone());
+        match cutoff
+            .race(
+                self.resolve(host, port, &watch),
+                ResolutionError::ResolverExpired,
+            )
             .await
+        {
+            Err(ResolutionError::ResolverExpired) if local() => Err(ResolutionError::QueueExpired),
+            result => result,
+        }
     }
 
     /// Untimed lookup for callers that manage their own cancellation.
@@ -282,29 +298,43 @@ impl DialContext {
         host: &str,
         port: u16,
         observer: &DialWaitObserver,
-    ) -> Result<Vec<SocketAddr>, DialError> {
+    ) -> Result<Addresses, ResolutionError> {
         if port == 0 {
-            return Err(DialError::Local(io::ErrorKind::InvalidInput.into()));
+            return Err(ResolutionError::Invalid(InvalidAddress::ZeroPort));
         }
         if let Some(list) = known_host(host, port) {
-            return Ok(list);
+            return Addresses::try_from(list);
         }
         let list = if let Some(resolver) = &self.options().resolver {
             // Before the call, which can already do some of the work.
             observer.on(DialWait::Resolver);
-            match resolver.resolve(host, port).await {
-                Err(DialError::Expired) => Err(DialError::Silent(DialError::Expired.into())),
-                result => result,
-            }
+            resolver.resolve(host, port).await
         } else {
             let dns = &self.options().dns;
             dns.lookup(self.connection(), host, port, observer).await
         }?;
-        super::Addresses::try_from(list).map(super::Addresses::into_vec)
+        Addresses::try_from(list)
     }
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn worker_start_after_expiration_cannot_erase_local_wait() {
+        use crate::Cutoff;
+        for late in [false, true] {
+            let clock = straumr_test_support::HandClock::new();
+            let limit = std::time::Duration::from_secs(1);
+            let (observer, local) =
+                super::lookup_wait(Cutoff::after(clock.handle(), limit), Default::default());
+            observer.on(DialWait::Local);
+            if late {
+                clock.advance(limit);
+            }
+            observer.on(DialWait::Resolver);
+            assert_eq!(local(), late);
+        }
+    }
+
     use super::*;
     #[test]
     fn resolver_endpoints_require_ports() {
@@ -325,7 +355,10 @@ mod tests {
                 &DialWaitObserver::default(),
             ))
             .unwrap_err();
-            assert!(matches!(error,DialError::Local(e) if e.kind()==io::ErrorKind::InvalidInput));
+            assert!(matches!(
+                error,
+                ResolutionError::Invalid(InvalidAddress::ZeroPort)
+            ));
         }
     }
 
@@ -347,7 +380,9 @@ mod tests {
             &DialWaitObserver::default(),
         ))
         .unwrap_err();
-        assert!(matches!(error,DialError::Unreachable(e) if e.kind()==io::ErrorKind::NotFound));
+        assert!(
+            matches!(error, ResolutionError::Lookup(LookupError::Unreachable(e)) if e.kind()==io::ErrorKind::NotFound)
+        );
     }
 
     #[test]
@@ -371,7 +406,7 @@ mod tests {
                 &DialWaitObserver::default(),
             ))
             .unwrap();
-            assert_eq!(got, loopback, "{name}");
+            assert_eq!(&*got, &loopback, "{name}");
         }
         for name in ["localhost.example", "notlocalhost", "localhostx"] {
             assert!(
@@ -424,9 +459,9 @@ mod tests {
         let cause = std::error::Error::source(&error).unwrap();
         assert!(matches!(
             cause.downcast_ref::<DialError>(),
-            Some(DialError::Local(error)) if error.get_ref().is_some_and(<dyn std::error::Error + Send + Sync>::is::<crate::TransportFailure>)
+            Some(DialError::Expired(DialWait::Local))
         ));
-        assert!(format!("{error:?}").contains("LookupPending"));
+        assert!(format!("{error:?}").contains("Expired(Local)"));
     }
 
     #[cfg(unix)]
@@ -437,7 +472,7 @@ mod tests {
         let said = || io::Error::other("no such name");
         for code in [Errno::MFILE, Errno::NFILE, Errno::NOBUFS, Errno::NOMEM] {
             let error = short_of(said(), os(code));
-            let dial = DialError::lookup(error);
+            let dial = DialError::from(LookupError::from(error));
             assert_eq!(dial.raw_os_error(), Some(code.raw_os_error()));
             let DialError::Local(local) = dial else {
                 panic!("expected local failure")

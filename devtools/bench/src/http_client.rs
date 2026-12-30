@@ -99,10 +99,10 @@ enum Driver {
 
 impl Driver {
     fn parse(args: &mut Args) -> Result<Self, Failure> {
-        let choice = args.choice("driver", &["blocking", "tokio", "tokio-current"])?;
+        let choice = args.choice("driver", &["blocking", "tokio-multi", "tokio-current"])?;
         Ok(match choice.as_str() {
             "blocking" => Self::Blocking,
-            "tokio" => Self::Tokio,
+            "tokio-multi" => Self::Tokio,
             _ => Self::TokioCurrent,
         })
     }
@@ -110,7 +110,7 @@ impl Driver {
     fn name(self) -> &'static str {
         match self {
             Self::Blocking => "blocking",
-            Self::Tokio => "tokio",
+            Self::Tokio => "tokio-multi",
             Self::TokioCurrent => "tokio-current",
         }
     }
@@ -588,7 +588,7 @@ struct Dialer {
 }
 
 impl Connector for Dialer {
-    fn check(&self) -> straumr_http::Result<()> {
+    fn check(&self) -> straumr_http::ConnectResult<()> {
         self.direct.check()
     }
 
@@ -698,6 +698,7 @@ impl Bench {
             let (_, roots) = identity(&files.root, &files.leaf, &files.key)?;
             TlsPolicy::with_trust(Trust::roots(roots).map_err(|e| format!("roots: {e:?}"))?)
                 .with_client_policy(crate::pki::load_client_policy())
+                .map_err(|e| e.to_string())?
         } else {
             TlsPolicy::default()
         };

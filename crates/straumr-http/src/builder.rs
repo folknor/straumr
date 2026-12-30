@@ -169,7 +169,7 @@ mod tests {
 
     const URL: &str = "https://a.test/";
 
-    fn why(error: &Error) -> Option<&InvalidRequest> {
+    fn why(error: &Error) -> Option<&BuildError> {
         assert_eq!(error.dispatch(), Some(Dispatch::NotSent));
         assert!(error.unprocessed() && error.origin().is_none());
         std::error::Error::source(error)?.downcast_ref()
@@ -179,22 +179,19 @@ mod tests {
     fn the_first_mistake_is_the_one_that_is_reported() {
         let client = BlockingClient::default();
         for (builder, reason) in [
-            (client.get("a"), InvalidRequest::Url),
-            (
-                client.get(URL).header("a b", ""),
-                InvalidRequest::HeaderName,
-            ),
-            (client.put(URL).bearer("\n"), InvalidRequest::HeaderValue),
+            (client.get("a"), BuildError::Url),
+            (client.get(URL).header("a b", ""), BuildError::HeaderName),
+            (client.put(URL).bearer("\n"), BuildError::HeaderValue),
             (
                 client.put(URL).basic("a:b", ""),
-                InvalidRequest::BasicCredentials,
+                BuildError::BasicCredentials,
             ),
-            (client.get(URL).range(2, Some(1)), InvalidRequest::Range),
+            (client.get(URL).range(2, Some(1)), BuildError::Range),
             (
                 client
                     .post(URL)
                     .multipart(Multipart::new().text("\n", "").text("a", "b")),
-                InvalidRequest::PartName,
+                BuildError::PartName,
             ),
         ] {
             assert_eq!(why(builder.so_far().unwrap_err()), Some(&reason));
@@ -218,7 +215,7 @@ mod tests {
         }
         let form = Multipart::new().text("\n", "").text("a", Never);
         let request = Request::get(URL).unwrap().multipart(form);
-        assert_eq!(why(&request.unwrap_err()), Some(&InvalidRequest::PartName));
+        assert_eq!(why(&request.unwrap_err()), Some(&BuildError::PartName));
     }
 
     #[test]

@@ -344,19 +344,13 @@ impl Config {
                 .values()
                 .any(|pin| pin.loopback_host && pin.local.is_none())
             {
-                return Err(Error::with_source(
-                    ErrorKind::Invalid,
-                    InvalidSetting::NonlocalPin,
-                ));
+                return Err(Error::new(Reason::Setting(InvalidSetting::NonlocalPin)));
             }
             if !self.connector.allows_loopback_bypass() {
-                return Err(Error::with_source(
-                    ErrorKind::Invalid,
-                    InvalidSetting::ConnectorPolicy,
-                ));
+                return Err(Error::new(Reason::Setting(InvalidSetting::ConnectorPolicy)));
             }
         }
-        self.connector.check()
+        self.connector.check().map_err(Error::from)
     }
 }
 

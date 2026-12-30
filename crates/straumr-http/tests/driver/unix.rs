@@ -105,19 +105,17 @@ fn an_unusable_unix_path_is_a_setting() {
     let unix = Unix::new(base.join("hunter2")).unwrap();
     assert!(!format!("{unix:?}").contains("hunter2"));
     for (path, reason) in [
-        ("", InvalidRequest::EmptySocketPath),
-        ("hunter2", InvalidRequest::RelativeSocketPath),
-        ("/hunter2\0", InvalidRequest::SocketPathNul),
+        ("", UnixPathError::EmptySocketPath),
+        ("hunter2", UnixPathError::RelativeSocketPath),
+        ("/hunter2\0", UnixPathError::SocketPathNul),
         (
             &format!("/{}", "hunter2".repeat(50)),
-            InvalidRequest::SocketPathTooLong,
+            UnixPathError::SocketPathTooLong,
         ),
     ] {
         let error = Unix::new(path).unwrap_err();
         assert!(!format!("{error:?}").contains("hunter2"));
-        assert_eq!(error.kind(), ErrorKind::Invalid);
-        let cause = std::error::Error::source(&error).unwrap();
-        assert_eq!(cause.downcast_ref::<InvalidRequest>(), Some(&reason));
+        assert_eq!(error, reason);
     }
 }
 

@@ -22,16 +22,13 @@ impl fmt::Debug for SafeDebug<'_> {
 
 /// The errors of this crate and of those below it, for the [`Shown`] of those above it.
 ///
-/// Our own error passes on what a connector has vouched for with `Error::with_plain_source`.
+/// Our own error passes on what a connector has vouched for with `ConnectError::with_plain_source`.
 /// That of straumr-proxy, for one, names the proxies that it has tried.
 #[doc(hidden)]
 pub fn known<'a>(error: &'a (dyn StdError + 'static)) -> Option<Known<'a>> {
     let known = straumr_base::plain!(error;
         crate::socket::DialError,
-        crate::tls::PolicyBesideFactory,
-        crate::tls::TlsDisabled,
-        crate::tls::UnofferedProtocol,
-        crate::tls::WrongServerName,
+        crate::tls::TlsSetupError,
     )
     .or_else(|| straumr_tls::known(error));
     #[cfg(feature = "high-level-client")]
@@ -42,7 +39,7 @@ pub fn known<'a>(error: &'a (dyn StdError + 'static)) -> Option<Known<'a>> {
             crate::body::ImpossibleCount,
             crate::InvalidSetting,
             crate::BodyMismatch,
-            crate::DecodeError,
+            crate::DecodeError,crate::TextError,
             crate::InvalidJson,
             crate::ResumeError,
             crate::error::InvariantSite,
@@ -53,7 +50,7 @@ pub fn known<'a>(error: &'a (dyn StdError + 'static)) -> Option<Known<'a>> {
         .or_else(|| {
             straumr_base::plain!(error;
                 crate::Error,
-                crate::InvalidRequest,
+                crate::BuildError,crate::AdmissionRule,crate::ContextError,
                 crate::InvalidOrigin,
                 crate::TransportFailure,
                 http::header::InvalidHeaderName,
@@ -106,7 +103,9 @@ mod tests {
         }
         let known = io::Error::new(io::ErrorKind::InvalidData, tls::Error::BadRecordMac);
         assert!(format!("{:?}", SafeDebug(&known)).contains("BadRecordMac"));
-        use crate::tls::{PolicyBesideFactory, TlsDisabled, UnofferedProtocol, WrongServerName};
+        use crate::tls::TlsSetupError::{
+            PolicyBesideFactory, TlsDisabled, UnofferedProtocol, WrongServerName,
+        };
         for (known, name) in [
             (io::Error::other(PolicyBesideFactory), "BesideFactory"),
             (io::Error::other(TlsDisabled), "TlsDisabled"),

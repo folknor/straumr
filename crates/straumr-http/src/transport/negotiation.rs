@@ -55,7 +55,10 @@ pub struct TlsOffer {
 }
 impl TlsOffer {
     /// Validate settings and construct the client before dialling.
-    pub async fn prepare(self, policy: &TlsPolicy) -> io::Result<Negotiation> {
+    pub async fn prepare(
+        self,
+        policy: &TlsPolicy,
+    ) -> std::result::Result<Negotiation, TlsSetupError> {
         let offer = self.preferred.alpn_offer();
         let session = policy.client(self.origin.tls_name(), &offer).await?;
         Ok(Negotiation {

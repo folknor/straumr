@@ -100,7 +100,7 @@ driver_items! {
     pub use shown::SafeDebug;
     #[doc(hidden)]
     pub use shown::known;
-    pub use tls::{TlsPeer, TlsPolicy, TlsSession, TlsStream};
+    pub use tls::{TlsPeer, TlsPolicy, TlsSetupError, TlsSession, TlsStream};
     #[cfg(feature = "blocking")]
     pub use straumr_time::SystemClock;
     pub use straumr_time::{Clock, Cutoff, Deadline, NonZeroDuration, Sleep};
@@ -112,6 +112,8 @@ driver_items! {
     #[cfg(feature = "blocking")]
     pub use body::ReaderService;
     pub use builder::RequestBuilder;
+    pub use decode::{BodyCoding,Undecoded};
+    pub use straumr_http_core::ContentCoding;
     pub use bytes::Bytes;
     #[cfg(feature = "blocking")]
     pub use client::{BlockingClient, BlockingResponse};
@@ -120,7 +122,7 @@ driver_items! {
         ReservedHeader, Response, SchemePolicy,
     };
     pub use reason::{
-        BodyMismatch, DecodeError, InvalidJson, InvalidSetting, JsonFault, ResumeError,
+        BodyMismatch, TextError, DecodeError, InvalidJson, InvalidSetting, JsonFault, ResumeError,
     };
     pub use limits::{
         BufferedBytes, ClientLimits, ClientSetting, ConnectionCount, ConnectionWindow,
@@ -128,7 +130,7 @@ driver_items! {
         H2ResponseHeaderListSize, InterimCount, OriginCount, PendingDialCount, ReadAheadBytes,
         RequestFieldBytes, RequestFields, StreamCount, StreamWindow, UrlBytes, WireBytes,
     };
-    pub use error::RequestBodyFailure;
+    pub use error::{RequestBodyFailure, WireFailure};
     pub use request::*;
     use serde::Serialize;
     use std::time::{Duration, Instant};
@@ -150,7 +152,9 @@ driver_items! {
     };
     pub use url::Url;
     pub use error::{
-        ConnectStage, Dispatch, Error, ErrorKind, LimitKind, LocalKind, PoolLimit, Result, TlsFailure,
+        ConnectError, ConnectLimit, ConnectReason, ConnectResult, ConnectStage, ConnectionLoss,
+        ConnectorStage, DialFailure, DialKind, Dispatch, Error, ErrorKind, LimitKind, LocalKind,
+        Party, PoolLimit, Reason, Result, TlsFailure,
     };
-    pub use reason::InvalidRequest;
+    pub use reason::{AdmissionRule, BuildError, ContextError, UnixPathError};
 }

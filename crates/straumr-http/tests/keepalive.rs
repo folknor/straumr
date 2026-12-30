@@ -70,7 +70,12 @@ async fn check(driver: Driver) {
             ..DialOptions::default()
         };
         let socket = DialContext::new(options)
-            .dial(vec![to], driver, &cutoff, &DialWaitObserver::default())
+            .dial(
+                vec![to].try_into().unwrap(),
+                driver,
+                &cutoff,
+                &DialWaitObserver::default(),
+            )
             .await
             .unwrap()
             .into_std()

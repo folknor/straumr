@@ -98,7 +98,10 @@ async fn a_dial_error_drops_with_the_gate_open_as_soon_as_nobody_waits() {
         else {
             panic!()
         };
-        let error = Error::with_source(ErrorKind::Connect, late(Arc::clone(&a), Arc::clone(&open)));
+        let error = Error::from(
+            ConnectError::new(ConnectReason::Other)
+                .with_source(late(Arc::clone(&a), Arc::clone(&open))),
+        );
         let mut waiter =
             Box::pin(pool.test_checkout(&a, Protocol::Http2, Shared, &home, None, &end));
         assert!(poll_once(&mut waiter).await.is_none());
@@ -119,7 +122,9 @@ async fn a_dial_error_drops_with_the_gate_open_as_soon_as_nobody_waits() {
         // Without a waiter the error must also outlive the gate.
         let open = Arc::default();
         let late = late(Arc::clone(next), Arc::clone(&open));
-        ticket.failed(Error::with_source(ErrorKind::Connect, late));
+        ticket.failed(Error::from(
+            ConnectError::new(ConnectReason::Other).with_source(late),
+        ));
         assert_eq!(open.get(), Some(&true));
     }
 }

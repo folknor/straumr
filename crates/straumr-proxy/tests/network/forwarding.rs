@@ -16,7 +16,7 @@ fn has_turn(request: &mut Box<dyn ForwardRequest>) -> bool {
     let mut cx = Context::from_waker(Waker::noop());
     request.poll_ready(&mut cx).is_ready()
 }
-fn authorize(mut request: Box<dyn ForwardRequest>) -> straumr_http::Result<PreparedForward> {
+fn authorize(mut request: Box<dyn ForwardRequest>) -> straumr_http::ConnectResult<PreparedForward> {
     assert!(has_turn(&mut request));
     request.authorize(&straumr_http::Method::GET, "http://o.test/")
 }

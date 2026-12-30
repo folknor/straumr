@@ -20,7 +20,11 @@ impl Reading {
     /// Read into `out`, which is not empty. Zero is the end of the body, with
     /// nothing missing.
     pub(super) fn poll(&mut self, cx: &mut Context<'_>, out: &mut [u8]) -> Poll<Result<usize>> {
-        let late = || Poll::Ready(Err(Error::new(ErrorKind::TotalTimeout)));
+        let late = || {
+            Poll::Ready(Err(Error::new(crate::Reason::TotalTimeout {
+                waiting: None,
+            })))
+        };
         if self.total.cutoff().expired() {
             return late();
         }
@@ -33,7 +37,7 @@ impl Reading {
         let result = read.and_then(|n| {
             self.budget.accept(n).map_err(|failure| match failure {
                 BodyFailure::Limit(limit) => Error::limit(limit),
-                BodyFailure::Range(reason) => Error::with_source(ErrorKind::Resume, reason),
+                BodyFailure::Range(reason) => Error::new(crate::Reason::Resume(reason)),
             })?;
             Ok(n)
         });
@@ -56,6 +60,8 @@ pub struct Response {
     /// exchange and more. `None` for `http`, or if a custom connector does not say.
     pub handshake: Option<straumr_tls::tls::HandshakeInfo>,
     pub headers: HeaderMap,
+    /// The decoding decision for this response, before any body is read.
+    pub coding: BodyCoding,
     /// The reason automatic redirect handling stopped at this response, if refused.
     pub redirect_refused: Option<RedirectRefusal>,
     pub(super) body: ResponseBody,
@@ -123,16 +129,14 @@ impl Response {
     pub async fn text(mut self) -> Result<String> {
         String::from_utf8(self.buffer().await?).map_err(|e| {
             let valid_up_to = e.utf8_error().valid_up_to();
-            let reason = DecodeError::NotUtf8 { valid_up_to };
-            self.hop
-                .failure(Error::with_source(ErrorKind::Decode, reason))
+            let reason = TextError { valid_up_to };
+            self.hop.failure(Error::new(Reason::Text(reason)))
         })
     }
     pub async fn json<T: serde::de::DeserializeOwned>(mut self) -> Result<T> {
         serde_json::from_slice(&self.buffer().await?).map_err(|e| {
             let reason = InvalidJson::new(&e);
-            self.hop
-                .failure(Error::with_source(ErrorKind::Json, reason))
+            self.hop.failure(Error::new(crate::Reason::Json(reason)))
         })
     }
 }

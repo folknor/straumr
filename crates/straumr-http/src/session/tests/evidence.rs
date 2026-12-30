@@ -245,7 +245,7 @@ fn what_is_known_of_a_request_does_not_wait_for_its_end() {
     /// Looks at what the caller could see while it runs.
     struct Hook(Arc<std::sync::OnceLock<Arc<Pipe>>>);
     impl ForwardRequest for Hook {
-        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
+        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
             Ok(PreparedForward {
                 header: None,
                 exchange: self,
@@ -253,7 +253,7 @@ fn what_is_known_of_a_request_does_not_wait_for_its_end() {
         }
     }
     impl ForwardExchange for Hook {
-        fn before_write(&mut self) -> Result<()> {
+        fn before_write(&mut self) -> ConnectResult<()> {
             Ok(())
         }
         fn response(
@@ -261,13 +261,12 @@ fn what_is_known_of_a_request_does_not_wait_for_its_end() {
             _: straumr_http_core::Status,
             _: &[&[u8]],
             _: Dispatch,
-        ) -> Result<()> {
+        ) -> ConnectResult<()> {
             let progress = &self.0.get().unwrap().progress;
             assert!(progress.is_answered(), "known before the hook runs");
-            Err(
-                Error::with_source(ErrorKind::Proxy, io::Error::other("elsewhere"))
-                    .at_stage(ConnectStage::Resolve),
-            )
+            Err(ConnectError::new(ConnectReason::Proxy)
+                .with_source(io::Error::other("elsewhere"))
+                .at_stage(ConnectorStage::Resolve))
         }
     }
     // Answers to a request that has not gone out: a final one, an interim one

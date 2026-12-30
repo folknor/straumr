@@ -3,7 +3,7 @@
 use super::{DEFAULT_ATTEMPT_DELAY, DEFAULT_TCP_KEEPALIVE, DialError, DnsPool, Driver, Socket};
 use super::{DialWaitObserver, Resolver};
 use crate::{ClientConnection, ClientPurpose, Cutoff};
-use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
+use std::{fmt, sync::Arc, time::Duration};
 
 /// How names are looked up and sockets are opened. A connector is given these with its
 /// target and passes them on to whatever it dials.
@@ -78,15 +78,15 @@ impl DialContext {
         &self.options
     }
 
-    /// At most 256 input addresses, including duplicates. Excess is a local quota error.
+    /// The endpoints have passed the address count and port checks.
     /// Exact duplicates are skipped. Up to eight attempts start per poll and eight
     /// stay live. At saturation the next stagger retires the oldest unanswered
-    /// attempt as silent so later addresses still get a turn.
+    /// attempt as [`DialError::Retired`] so later addresses still get a turn.
     ///
     /// The first address to accept wins. Another attempt joins whenever one fails or
     /// [`DialOptions::attempt_delay`] passes, as in RFC 8305. If none does, a
     /// [`DialError::Local`] among the failures is the result, then a
-    /// [`DialError::Expired`], then a [`DialError::Silent`], then a
+    /// [`DialError::Expired`], then [`DialError::Silent`] or [`DialError::Retired`], then a
     /// [`DialError::Unreachable`], and finally [`DialError::NoRoute`]. Neither the order
     /// of the addresses nor that of their failures changes which of these it is.
     ///
@@ -98,7 +98,7 @@ impl DialContext {
     /// dial that this side had already spoiled.
     pub async fn dial(
         &self,
-        list: Vec<SocketAddr>,
+        list: super::Addresses,
         reactor: Driver,
         cutoff: &Cutoff,
         observer: &DialWaitObserver,
@@ -111,7 +111,7 @@ impl DialContext {
     /// completion and must cancel pending sockets at its deadline.
     pub async fn start_attempts(
         &self,
-        list: Vec<SocketAddr>,
+        list: super::Addresses,
         reactor: Driver,
         cutoff: &Cutoff,
         observer: &DialWaitObserver,
@@ -122,7 +122,7 @@ impl DialContext {
 
     async fn attempts(
         &self,
-        list: Vec<SocketAddr>,
+        list: super::Addresses,
         reactor: Driver,
         window: super::Window<'_>,
         observer: &DialWaitObserver,
@@ -142,14 +142,6 @@ impl DialContext {
                 cutoff.clone(),
             ))
         };
-        super::race(
-            self.connection,
-            list.try_into()?,
-            delay,
-            window,
-            observer,
-            connect,
-        )
-        .await
+        super::race(self.connection, list, delay, window, observer, connect).await
     }
 }

@@ -153,10 +153,15 @@ fn origin_certificates_and_address_overrides() {
     };
     let cause = |error: &straumr_http::Error| {
         let source = own(error);
-        let Some(straumr_proxy::Error::OriginTls(io) | straumr_proxy::Error::OriginTlsSetup(io)) =
-            source
-        else {
-            panic!("{error:?}")
+        let io = match source {
+            Some(straumr_proxy::Error::OriginTls(io)) => io,
+            Some(straumr_proxy::Error::OriginTlsSetup(setup)) => {
+                let straumr_http::TlsSetupError::Roots(roots) = setup.as_ref() else {
+                    panic!("{setup:?}")
+                };
+                return (std::io::Error::from(roots.clone()).kind(), false);
+            }
+            _ => panic!("{error:?}"),
         };
         let certificate = io
             .get_ref()
@@ -176,7 +181,11 @@ fn origin_certificates_and_address_overrides() {
     match TlsPolicy::configured() {
         Ok(_) => untrusting.push(TlsPolicy::default()),
         Err(missing) => {
-            assert_eq!(missing.kind(), std::io::ErrorKind::NotFound, "{missing}");
+            assert!(matches!(missing, straumr_http::TlsSetupError::Roots(_)));
+            assert_eq!(
+                std::io::Error::from(missing).kind(),
+                std::io::ErrorKind::NotFound
+            );
             let error = refused(TlsPolicy::default());
             assert_eq!(error.kind(), straumr_http::ErrorKind::TlsSetup);
             assert_eq!(cause(&error), (std::io::ErrorKind::NotFound, false));

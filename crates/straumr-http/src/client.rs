@@ -93,7 +93,7 @@ impl Client {
     /// Send a request and wait for the head of its response.
     ///
     /// Outside a Tokio runtime a client for Tokio returns
-    /// [`InvalidRequest::Runtime`].
+    /// [`ContextError::Runtime`].
     ///
     /// # Panics
     /// Enable time and I/O on the runtime and keep it running until the request ends.
@@ -104,7 +104,7 @@ impl Client {
     /// Like [`Self::send`], with an outer deadline through the last body read.
     /// A timeout preserves the request's dispatch and processing evidence.
     /// Use [`Driver::clock`] in the same runtime, or clone the configured
-    /// clock. Independent pausable clocks give [`InvalidRequest::Clock`].
+    /// clock. Independent pausable clocks give [`ContextError::Clock`].
     ///
     /// # Panics
     /// Enable time and I/O on the runtime and keep it running until the request ends.
@@ -154,8 +154,8 @@ impl BlockingClient {
 fn every_client_purpose_checks_the_connector() {
     struct Rejected;
     impl Connector for Rejected {
-        fn check(&self) -> Result<()> {
-            Err(Error::invalid(InvalidRequest::Host))
+        fn check(&self) -> ConnectResult<()> {
+            Err(ConnectError::new(ConnectReason::InvalidSettings))
         }
         fn connect(&self, _: Target) -> Connect<'_> {
             panic!("invalid connector was dialed")
@@ -219,7 +219,7 @@ fn send_outside_tokio() {
     assert!(error.unprocessed());
     let source = std::error::Error::source(&error).unwrap();
     assert_eq!(
-        source.downcast_ref::<InvalidRequest>(),
-        Some(&InvalidRequest::Runtime)
+        source.downcast_ref::<ContextError>(),
+        Some(&ContextError::Runtime)
     );
 }

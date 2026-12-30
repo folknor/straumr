@@ -268,7 +268,8 @@ impl Way {
         if self.is_bare() {
             let end = Cutoff::after(Arc::new(SystemClock), LIMIT);
             let context = DialContext::new(DialOptions::default());
-            let list = vec![self.address];
+            let list = straumr_http::socket::Addresses::try_from(vec![self.address])
+                .map_err(|e| WithCauses(&e).to_string())?;
             let observer = DialWaitObserver::default();
             let socket = context.dial(list, Driver::Blocking, &end, &observer).await;
             let socket = socket.map_err(|e| WithCauses(&e).to_string())?;
@@ -322,7 +323,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         "path",
         &["socket", "direct", "connect", "memory", "memory-tunnel"],
     )?;
-    let api = args.choice("api", &["async", "blocking", "tokio"])?;
+    let api = args.choice("api", &["async", "blocking", "tokio-current"])?;
     let direction = args.choice("direction", &["down", "up"])?;
     let chunk = args.u64("chunk")?;
     if !(1..=MAX_CHUNK).contains(&chunk) {

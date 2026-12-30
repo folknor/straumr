@@ -118,7 +118,7 @@ struct Helping<'a>(Option<&'a Dial>);
 impl Drop for Helping<'_> {
     fn drop(&mut self) {
         if let Some(dial) = self.0 {
-            dial.lost(Error::new(ErrorKind::Local(LocalKind::Task)));
+            dial.lost(Error::new(crate::Reason::Local(LocalKind::Task)));
         }
     }
 }

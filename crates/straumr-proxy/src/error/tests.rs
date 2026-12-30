@@ -17,7 +17,10 @@ fn reachability_for_route_selection_and_pac_fetches() {
         (proxy_dial(DialError::Silent(broken())), true),
         (proxy_dial(DialError::NoRoute(broken())), true),
         (origin_dial(DialError::NoRoute(broken())), true),
-        (proxy_dial(DialError::Expired), false),
+        (
+            proxy_dial(DialError::Expired(straumr_http::socket::DialWait::Local)),
+            false,
+        ),
         (proxy_dial(DialError::Local(broken())), false),
         (origin_dial(DialError::Local(broken())), false),
         (Error::Io(broken()), true),
@@ -26,6 +29,7 @@ fn reachability_for_route_selection_and_pac_fetches() {
                 step: ConnectStep::Handshake,
                 limit: TimeLimit::Connector,
                 shared_out: false,
+                waiting: None,
             },
             true,
         ),
@@ -51,9 +55,15 @@ fn reachability_for_route_selection_and_pac_fetches() {
             },
             false,
         ),
-        (Error::ProxyTlsSetup(broken()), false),
+        (
+            Error::ProxyTlsSetup(straumr_http::TlsSetupError::Factory(broken()).into()),
+            false,
+        ),
         (Error::OriginTls(broken()), false),
-        (Error::OriginTlsSetup(broken()), false),
+        (
+            Error::OriginTlsSetup(straumr_http::TlsSetupError::Factory(broken()).into()),
+            false,
+        ),
         (Error::LoginProvider(Error::Io(broken()).into()), false),
         (Error::AuthenticationRequired, false),
         (Error::HeaderRejected, false),
@@ -108,8 +118,8 @@ fn foreign_text_is_in_no_debug_and_no_display() {
     let foreign = || io::Error::other(MARKER);
     for error in [
         lookup(PacFailureCause::Discovery(WpadFailure::Hostname(foreign()))),
-        Error::ProxyTlsSetup(foreign()),
-        Error::OriginTlsSetup(foreign()),
+        Error::ProxyTlsSetup(straumr_http::TlsSetupError::Factory(foreign()).into()),
+        Error::OriginTlsSetup(straumr_http::TlsSetupError::Factory(foreign()).into()),
         Error::OriginTls(foreign()),
         Error::ProxyTls {
             source: foreign(),
@@ -269,10 +279,11 @@ fn a_message_does_not_repeat_its_source() {
         })),
         #[cfg(feature = "pac")]
         lookup(PacFailureCause::Fetch(PacFetchFailure::Http(
-            straumr_http::Error::from_dial(
-                straumr_http::ConnectStage::Dial,
+            straumr_http::Error::from(straumr_http::ConnectError::from_dial(
+                straumr_http::ConnectorStage::Dial,
                 DialError::Local(io::ErrorKind::AddrInUse.into()),
-            ),
+                straumr_time::Deadline::NEVER,
+            )),
         ))),
         Error::Io(io::ErrorKind::BrokenPipe.into()),
         Error::SettingsThread(io::ErrorKind::WouldBlock.into()),
@@ -340,8 +351,12 @@ fn settings_messages_name_the_source_field_and_reason() {
 #[test]
 fn tls_setup_is_invalid_input_for_either_peer() {
     for error in [
-        Error::OriginTlsSetup(io::Error::other("policy")),
-        Error::ProxyTlsSetup(io::Error::other("policy")),
+        Error::OriginTlsSetup(
+            straumr_http::TlsSetupError::Factory(io::Error::other("policy")).into(),
+        ),
+        Error::ProxyTlsSetup(
+            straumr_http::TlsSetupError::Factory(io::Error::other("policy")).into(),
+        ),
     ] {
         assert_eq!(io::Error::from(error).kind(), io::ErrorKind::InvalidInput);
     }

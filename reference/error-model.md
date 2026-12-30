@@ -407,7 +407,7 @@ In straumr-tls it is `tls::Error::Limit`, and `TlsLimit` names the bound. What a
 forbidden, so it is never called a malformed message. A full output queue has a variant of its own, since
 the same call can be made again. Too many certificates are a reason to refuse the certificate. A connect timeout is shared with
 the requests that wait for the same dial only if the connector says that the limit was its
-own (`Error::of_own_limit`). Otherwise it is about the time of one request, and the others
+own (`ConnectLimit::Connector`). Otherwise it is about the time of one request, and the others
 dial themselves. A total timeout is never shared. A failure that it came with is its source,
 except a connect timeout about the very same end, which becomes the total timeout itself.
 
@@ -695,7 +695,7 @@ the report of a connection and the reader of its body (`ours!` in `failure.rs`).
 be cloned is the direct payload for both. Any other is the source of what one side gets, so nobody may look
 for it there as a payload. What the socket said is found through that, and through one TLS stream, by
 `time::said`. `straumr_http::SafeDebug` is `Shown` for a connector of somebody else's, and
-`Error::with_plain_source` vouches for a source that straumr-http cannot
+`ConnectError::with_plain_source` vouches for a source that straumr-http cannot
 know, as straumr-proxy does for the errors of its routes. Requests, responses and heads show no header values, targets with their queries or
 bodies, only names or lengths of them. An authority of straumr-http-core shows no host.
 

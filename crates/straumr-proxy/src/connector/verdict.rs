@@ -141,6 +141,7 @@ pub(super) mod cases {
             step: ConnectStep::Handshake,
             limit: TimeLimit::Connector,
             shared_out: false,
+            waiting: None,
         }
     }
     pub fn failed_dial(target: DialTarget, source: DialError) -> Error {
@@ -300,7 +301,10 @@ mod tests {
             (tls(Transport), true),
             (tls(Certificate), false),
             (tls(Handshake), false),
-            (Error::ProxyTlsSetup(broken()), false),
+            (
+                Error::ProxyTlsSetup(straumr_http::TlsSetupError::Factory(broken()).into()),
+                false,
+            ),
         ] {
             let standing = at(Reach::Dialing, Phase::Network);
             let expected = if next {

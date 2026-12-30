@@ -99,6 +99,8 @@ async fn a_panic_with_the_pool_costs_nobody_else_a_connection() {
     });
     assert!(std::panic::catch_unwind(panics).is_err());
     // It cleans up after itself, and its place is there for the next.
-    ticket.failed(Error::new(ErrorKind::Connect));
+    ticket.failed(Error::from(crate::ConnectError::new(
+        crate::ConnectReason::Other,
+    )));
     assert!(matches!(checkout().await, Ok(Checkout::Dial(_))));
 }

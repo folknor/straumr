@@ -9,12 +9,8 @@ use straumr_http_core::status::RedirectKind;
 /// it does not matter here what ended the connection for the others.
 pub(super) fn repeats(kind: ErrorKind, loss: session::Loss, method: &Method) -> bool {
     let gone = matches!(
-        kind,
-        ErrorKind::ConnectionClosed
-            | ErrorKind::Transport
-            | ErrorKind::Truncated
-            | ErrorKind::GoAway(_)
-            | ErrorKind::PingTimeout
+        kind.connection_loss(),
+        Some(ConnectionLoss::Transport | ConnectionLoss::Ping | ConnectionLoss::GoAway)
     );
     gone && loss.silent() && (loss.unprocessed() || method.is_idempotent())
 }

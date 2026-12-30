@@ -212,7 +212,7 @@ impl Gate {
     /// The attendant is gone before its time: its runtime was shut down, or it panicked.
     /// Nobody else would see to those that wait, and another one may end like this one.
     fn deserted(&self) {
-        let gone = Error::new(ErrorKind::Local(crate::LocalKind::Task));
+        let gone = Error::new(crate::Reason::Local(crate::LocalKind::Task));
         let mut state = self.0.lock();
         state.attended = false;
         state.failure.get_or_insert_with(|| gone.clone());

@@ -63,6 +63,7 @@ pub(super) async fn race<T>(
     let mut running: Vec<Attempt<T>> = Vec::new();
     let mut stagger: Option<Alarm> = None;
     let mut started = 0usize;
+    let count = waiting.len();
     let mut failed = Failures::default();
     let (Window::Start(cutoff) | Window::Complete(cutoff)) = window;
     let mut deferred = 1;
@@ -100,7 +101,10 @@ pub(super) async fn race<T>(
             stagger = None;
             if waiting.len() > 0 && cutoff.expired() {
                 waiting = Vec::new().into_iter();
-                failed.add(DialError::Expired, observer);
+                failed.add(
+                    DialError::Expired(DialWait::Peer(Coverage::Partial)),
+                    observer,
+                );
             }
             if let Some(addr) = waiting.next() {
                 budget -= 1;
@@ -108,7 +112,7 @@ pub(super) async fn race<T>(
                     // The oldest still had no answer at this stagger. Preserve the
                     // uncertainty even if every subsequent address refuses.
                     drop(running.remove(0));
-                    failed.add(DialError::Silent(io::ErrorKind::TimedOut.into()), observer);
+                    failed.add(DialError::Retired, observer);
                 }
                 // The first poll is what dials, so nothing comes in between,
                 // the caller's own code least of all.
@@ -136,7 +140,7 @@ pub(super) async fn race<T>(
                 }
                 let all_tried = waiting.len() == 0;
                 if (first || all_tried) && !failed.local() {
-                    observer.on(DialWait::Peer { all_tried });
+                    observer.on(DialWait::Peer(Coverage::tried(all_tried)));
                 }
                 match dialled {
                     Poll::Ready(Ok(socket)) => return Poll::Ready(Ok(socket)),
@@ -164,8 +168,11 @@ pub(super) async fn race<T>(
     });
     match window {
         Window::Start(_) => work.await,
-        Window::Complete(_) => match cutoff.race(work, DialError::Expired).await {
-            Err(DialError::Expired) if failed.local() => Err(failed.0.unwrap()),
+        Window::Complete(_) => match cutoff.race(work, DialError::Expired(DialWait::Local)).await {
+            Err(DialError::Expired(_)) if failed.local() => Err(failed.0.unwrap()),
+            Err(DialError::Expired(_)) => Err(DialError::Expired(DialWait::Peer(Coverage::tried(
+                started == count,
+            )))),
             result => result,
         },
     }
@@ -203,7 +210,12 @@ mod tests {
                     ..DialOptions::default()
                 });
                 let s = context
-                    .dial(vec![dead, live], Driver::Blocking, &long(), &observer)
+                    .dial(
+                        vec![dead, live].try_into().unwrap(),
+                        Driver::Blocking,
+                        &long(),
+                        &observer,
+                    )
                     .await
                     .unwrap();
                 assert_eq!(s.into_std().unwrap().peer_addr().unwrap(), live);
@@ -211,10 +223,13 @@ mod tests {
                     (vec![dead], io::ErrorKind::ConnectionRefused),
                     (vec![], io::ErrorKind::NotFound),
                 ] {
-                    let error = context
-                        .dial(list, Driver::Blocking, &long(), &observer)
-                        .await
-                        .unwrap_err();
+                    let error = match Addresses::try_from(list) {
+                        Ok(endpoints) => context
+                            .dial(endpoints, Driver::Blocking, &long(), &observer)
+                            .await
+                            .unwrap_err(),
+                        Err(e) => e.into(),
+                    };
                     assert!(
                         matches!(&error, DialError::Unreachable(e) if e.kind() == kind),
                         "{error:?}"
@@ -286,8 +301,8 @@ mod tests {
             assert!(local <= 1, "{heard:?}");
             (result, *heard.last().unwrap())
         };
-        const ALL: DialWait = DialWait::Peer { all_tried: true };
-        const SOME: DialWait = DialWait::Peer { all_tried: false };
+        const ALL: DialWait = DialWait::Peer(Coverage::All);
+        const SOME: DialWait = DialWait::Peer(Coverage::Partial);
         for steps in [
             &[Local, Refuse][..],
             &[Local, Refuse, Local],
@@ -388,7 +403,9 @@ mod tests {
                 connect,
             )));
             let got = match result.expect("nothing to wait for").unwrap_err() {
-                DialError::Expired => "expired",
+                DialError::Expired(_) => "expired",
+                DialError::Retired => "retired",
+                DialError::Invalid(_) => "invalid",
                 DialError::Local(_) => "local",
                 DialError::Unreachable(_) => "refused",
                 DialError::Silent(_) => "silent",
@@ -398,7 +415,7 @@ mod tests {
             // Without a try there was no wait for a peer, and none for all of
             // it while an address was left.
             let heard = heard.lock().unwrap();
-            let peer = |all_tried| heard.contains(&DialWait::Peer { all_tried });
+            let peer = |all_tried| heard.contains(&DialWait::Peer(Coverage::tried(all_tried)));
             assert_eq!((peer(false), peer(true)), (tried > 0, tried == 2));
         }
     }
@@ -451,7 +468,7 @@ mod tests {
             let all_tried = all == addresses;
             assert_eq!(
                 heard.lock().unwrap().last(),
-                Some(&DialWait::Peer { all_tried })
+                Some(&DialWait::Peer(Coverage::tried(all_tried)))
             );
         }
     }
@@ -501,7 +518,9 @@ mod tests {
                         matches!(done,Some(Err(DialError::Local(e))) if e.kind()==io::ErrorKind::PermissionDenied)
                     );
                 } else {
-                    assert!(matches!(done, Some(Err(DialError::Expired))));
+                    assert!(
+                        matches!(done, Some(Err(DialError::Expired(DialWait::Peer(coverage)))) if coverage==Coverage::tried(ports.len()==1))
+                    );
                 }
             }
         }
@@ -514,7 +533,7 @@ mod tests {
         let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
         assert!(matches!(
             Addresses::try_from(vec![addr(1); ANSWERS + 1]),
-            Err(DialError::Local(_))
+            Err(ResolutionError::Invalid(InvalidAddress::TooMany))
         ));
         for stalled in [true, false] {
             let live = Arc::new(AtomicUsize::new(0));
@@ -559,6 +578,41 @@ mod tests {
             assert_eq!(count.get(), 40);
             assert_eq!(live.load(Ordering::Relaxed), 0);
         }
+    }
+
+    #[test]
+    fn retiring_an_attempt_is_not_a_system_timeout_or_a_refusal() {
+        use futures_lite::future::block_on;
+        let list = (1..=LIVE + 1)
+            .map(|port| SocketAddr::from(([127, 0, 0, 1], u16::try_from(port).unwrap())))
+            .collect::<Vec<_>>();
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let connect = |_: SocketAddr, _| -> Attempt<()> {
+            use std::sync::atomic::Ordering::Relaxed;
+            let count = Arc::clone(&started);
+            count.fetch_add(1, Relaxed);
+            Box::pin(std::future::poll_fn(move |cx| {
+                if count.load(Relaxed) <= LIVE {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Err(DialError::Unreachable(
+                        io::ErrorKind::ConnectionRefused.into(),
+                    )))
+                }
+            }))
+        };
+        let error = block_on(race(
+            connection(),
+            list.try_into().unwrap(),
+            Duration::ZERO,
+            Window::Complete(&long()),
+            &DialWaitObserver::default(),
+            connect,
+        ))
+        .unwrap_err();
+        assert!(matches!(error, DialError::Retired));
+        assert_ne!(error.io_kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

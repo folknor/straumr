@@ -85,12 +85,14 @@ pub enum Error {
         /// were others to try. It can have been waited for beside them until one opened or
         /// failed for good.
         shared_out: bool,
+        /// The last observed wait when a lookup or socket attempt was interrupted.
+        waiting: Option<straumr_http::socket::DialWait>,
     },
     /// The TLS policy for an `https://` proxy could not build a session: its
     /// roots failed to load, or its factory or the session setup failed. A
     /// setting that cannot be used, so the dial it was for is not made and
     /// no route behind this one is tried.
-    ProxyTlsSetup(io::Error),
+    ProxyTlsSetup(std::sync::Arc<straumr_http::TlsSetupError>),
     /// TLS to an `https://` proxy failed, for the reason in `fault`: in the
     /// handshake, or while the tunnel was asked for. Only a
     /// [`ProxyTlsFault::Transport`] failure can fall through to the next route.
@@ -100,7 +102,7 @@ pub enum Error {
     },
     /// The TLS policy for the origin could not build a session, for the same
     /// reasons. No route was tried.
-    OriginTlsSetup(io::Error),
+    OriginTlsSetup(std::sync::Arc<straumr_http::TlsSetupError>),
     /// TLS to the origin failed, over a tunnel or a direct connection.
     OriginTls(io::Error),
     /// The proxy wants a login and none is configured that it accepts.
@@ -208,7 +210,10 @@ impl Error {
             // to justify another route or count against the proxy.
             Self::Dial { source, .. } => matches!(
                 source,
-                DialError::Unreachable(_) | DialError::Silent(_) | DialError::NoRoute(_)
+                DialError::Unreachable(_)
+                    | DialError::Silent(_)
+                    | DialError::Retired
+                    | DialError::NoRoute(_)
             ),
             Self::ProxyTls { fault, .. } => *fault == ProxyTlsFault::Transport,
             Self::ProxyTlsSetup(_)
@@ -341,15 +346,12 @@ impl PacFailureCause {
             }
             Self::Fetch(Fetch::Deadline) => Says::Time,
             #[cfg(feature = "pac")]
-            Self::Fetch(Fetch::Http(error)) if ran_out(error) => Says::Time,
+            Self::Fetch(Fetch::Http(error)) if error.ran_out() => Says::Time,
             // A TLS policy that cannot be used, or a host that lacks something. The server
             // of the script has no part in either.
             #[cfg(feature = "pac")]
             Self::Fetch(Fetch::Http(error))
-                if matches!(
-                    error.kind(),
-                    straumr_http::ErrorKind::TlsSetup | straumr_http::ErrorKind::Local(_)
-                ) =>
+                if error.kind().party() == straumr_http::Party::Host =>
             {
                 Says::Here
             }
@@ -365,18 +367,6 @@ impl PacFailureCause {
     }
 }
 
-#[cfg(feature = "pac")]
-pub(crate) fn ran_out(error: &straumr_http::Error) -> bool {
-    use straumr_http::{ErrorKind, socket::DialError};
-    matches!(
-        error.kind(),
-        ErrorKind::TotalTimeout | ErrorKind::ConnectTimeout
-    ) || matches!(dial(error), Some(DialError::Silent(_) | DialError::Expired))
-}
-#[cfg(feature = "pac")]
-pub(crate) fn dial(error: &straumr_http::Error) -> Option<&straumr_http::socket::DialError> {
-    std::error::Error::source(error)?.downcast_ref()
-}
 /// What a failure to read something says, and so for how long it is remembered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Says {
@@ -541,19 +531,20 @@ impl fmt::Debug for Error {
                 step,
                 limit,
                 shared_out,
+                ..
             } => f
                 .debug_struct("Timeout")
                 .field("step", step)
                 .field("limit", limit)
                 .field("shared_out", shared_out)
                 .finish(),
-            Self::ProxyTlsSetup(e) => one(f, "ProxyTlsSetup", &SafeDebug(e)),
+            Self::ProxyTlsSetup(e) => one(f, "ProxyTlsSetup", e),
             Self::ProxyTls { source, fault } => f
                 .debug_struct("ProxyTls")
                 .field("source", &SafeDebug(source))
                 .field("fault", fault)
                 .finish(),
-            Self::OriginTlsSetup(e) => one(f, "OriginTlsSetup", &SafeDebug(e)),
+            Self::OriginTlsSetup(e) => one(f, "OriginTlsSetup", e),
             Self::OriginTls(e) => one(f, "OriginTls", &SafeDebug(e)),
             Self::AuthenticationRequired => f.write_str("AuthenticationRequired"),
             Self::Entropy(e) => one(f, "Entropy", e),
@@ -715,13 +706,12 @@ where
             Self::MacOsSettings(cause) | Self::WinHttpSettings(cause) => cause.source(),
             Self::Script(why) => why.source(),
             Self::Dial { source, .. } => Some(source),
+            Self::OriginTlsSetup(e) | Self::ProxyTlsSetup(e) => Some(e.as_ref()),
             Self::Io(e)
             | Self::BlockingSetup(e)
             | Self::SettingsThread(e)
             | Self::NotReady(e)
             | Self::OriginTls(e)
-            | Self::OriginTlsSetup(e)
-            | Self::ProxyTlsSetup(e)
             | Self::ProxyTls { source: e, .. } => Some(e),
             Self::Invalid(_)
             | Self::Unsupported(_)
@@ -749,9 +739,7 @@ where
 impl Error {
     pub(crate) fn io_kind(&self) -> io::ErrorKind {
         match self {
-            Self::Dial { source, .. } => {
-                source.io().map_or(io::ErrorKind::TimedOut, io::Error::kind)
-            }
+            Self::Dial { source, .. } => source.io_kind(),
             Self::Io(e) | Self::BlockingSetup(e) | Self::NotReady(e) => e.kind(),
             Self::Timeout { .. } => io::ErrorKind::TimedOut,
             Self::Closed => io::ErrorKind::UnexpectedEof,

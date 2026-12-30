@@ -22,8 +22,7 @@ macro_rules! reasons {
 reasons! {
     /// What of a request, and which rule it breaks: a source of
     /// [`ErrorKind::Invalid`](crate::ErrorKind::Invalid).
-    InvalidRequest {
-        Url => "the URL cannot be parsed",
+    AdmissionRule {
         /// The URL parser takes such a path or query and HTTP does not, as one
         /// with a broken percent escape.
         Target => "the path or the query of the URL is no valid request target",
@@ -40,6 +39,10 @@ reasons! {
         TraceBody => "a TRACE request cannot have a body",
         /// The answer to `TRACE` repeats the request.
         TraceCredentials => "a TRACE request cannot carry credentials",
+    }
+}
+reasons! { BuildError {
+        Url => "the URL cannot be parsed",
         HeaderName => "a header name is not valid",
         HeaderValue => "a header value has a byte that is not allowed",
         BasicCredentials => "the user name or the password cannot be sent as Basic credentials",
@@ -58,6 +61,9 @@ reasons! {
         /// `Range`, `If-Range`, `Accept-Encoding` or `Content-Range` was given to a
         /// `resume::ResumeRequest`, which has set them itself.
         PinnedHeader => "a resume field cannot be replaced",
+    }
+}
+reasons! { UnixPathError {
         /// The path given to the `Unix` connector is empty, too long or has a zero
         /// byte in it. A name outside the file system, which Linux has, begins with
         /// one and can have more.
@@ -65,13 +71,13 @@ reasons! {
         RelativeSocketPath => "Unix socket path must be absolute",
         SocketPathNul => "Unix socket path contains a zero byte",
         SocketPathTooLong => "Unix socket name is too long",
+    }
+}
+reasons! { ContextError {
         /// A Tokio client was polled outside a runtime.
         Runtime => "the client requires a current Tokio runtime",
         /// See `Client::send_within`.
         Clock => "the cutoff is not on the clock of the client",
-        /// The connector omitted origin authentication for HTTPS, returned a
-        /// forwarder where forbidden, or chose the wrong tunnel protocol.
-        Route => "the connector gave a route that this request cannot take",
     }
 }
 

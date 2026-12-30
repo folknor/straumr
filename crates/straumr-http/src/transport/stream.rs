@@ -63,7 +63,11 @@ pub trait ForwardRequest: Send {
     /// An implementation that cannot make the credentials it should send says so
     /// with an error: a [`header`](PreparedForward::header) of `None` lets the
     /// request go out without any.
-    fn authorize(self: Box<Self>, method: &http::Method, uri: &str) -> Result<PreparedForward>;
+    fn authorize(
+        self: Box<Self>,
+        method: &http::Method,
+        uri: &str,
+    ) -> ConnectResult<PreparedForward>;
 }
 /// From [`ForwardRequest::authorize`]. Nothing of the request has been sent yet, nor is its
 /// head made.
@@ -86,7 +90,7 @@ pub trait ForwardExchange: Send {
     /// of it, also with no credentials in it and after an attempt that took
     /// nothing. The attempt is made at once or not at all. After an error nothing more
     /// may be written, though a part can have gone before.
-    fn before_write(&mut self) -> Result<()>;
+    fn before_write(&mut self) -> ConnectResult<()>;
     /// The head of the final response, with its `Proxy-Authenticate` values in
     /// `challenges`. What is left of the request's head by then may not be sent any
     /// more. After an error the caller does not get the response, and the connection ends.
@@ -104,7 +108,7 @@ pub trait ForwardExchange: Send {
         status: straumr_http_core::Status,
         challenges: &[&[u8]],
         asked: Dispatch,
-    ) -> Result<()>;
+    ) -> ConnectResult<()>;
 }
 /// Whom [Duplex] leads to, and what is spoken there.
 pub enum TransportRoute {
@@ -193,7 +197,7 @@ impl Transport {
         scheme: straumr_http_core::Scheme,
         requirement: RouteRequirement,
         preferred: Protocol,
-    ) -> Result<()> {
+    ) -> ConnectResult<()> {
         let http = scheme == straumr_http_core::Scheme::Http;
         // HTTP needs no origin authentication. A connector can still supply
         // it. For HTTPS, TLS to a proxy alone cannot vouch for the origin.
@@ -213,7 +217,7 @@ impl Transport {
         if valid {
             Ok(())
         } else {
-            Err(Error::invalid(InvalidRequest::Route))
+            Err(ConnectError::new(ConnectReason::InvalidRoute))
         }
     }
 

@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_diagnostics::{Event, ProxyRoute, report};
-use straumr_http::socket::known_host;
+use straumr_http::socket::{Coverage, known_host};
 use straumr_time::Cutoff;
 
 pub(crate) struct Plan {
@@ -78,6 +78,7 @@ impl Plan {
             step,
             limit: self.limit,
             shared_out: self.shared_out,
+            waiting: None,
         }
     }
 }
@@ -163,6 +164,24 @@ impl WaitSink {
     }
 }
 
+/// Freeze the wait along with the timeout, before the next route can report.
+fn interrupted(mut error: Error, phase: Phase) -> Error {
+    use straumr_http::socket::DialWait;
+    if let Error::Timeout {
+        step: ConnectStep::Dial(_, step),
+        waiting,
+        ..
+    } = &mut error
+    {
+        *waiting = Some(match (phase, step) {
+            (Phase::Local, _) => DialWait::Local,
+            (_, DialStep::Lookup) => DialWait::Resolver,
+            (Phase::Network, DialStep::Connect) => DialWait::Peer(Coverage::All),
+            (Phase::PartialDial, DialStep::Connect) => DialWait::Peer(Coverage::Partial),
+        });
+    }
+    error
+}
 impl Attempt {
     pub fn new(plan: Plan) -> Self {
         Self {
@@ -225,8 +244,8 @@ impl Attempt {
     fn undialled(&self, target: DialTarget, step: DialStep) -> impl Fn(DialError) -> Error {
         move |source| {
             let source = match source {
-                DialError::Expired if self.expired() => return self.timeout(),
-                DialError::Expired => DialError::Local(DialError::Expired.into()),
+                DialError::Expired(_) if self.expired() => return self.timeout(),
+                e @ DialError::Expired(_) => DialError::Local(e.into()),
                 source => source,
             };
             Error::Dial {
@@ -307,13 +326,16 @@ impl Attempt {
             let context = means.context.clone();
             let peer = (host, port);
             let ask = Lookup::new(target, peer, purpose, context, end, term.report());
-            network.lookup(ask).await
+            network.lookup(ask).await.map_err(DialError::from)
         };
         let list = match found {
             Ok(Found::Addresses(list)) => Addresses::new(list, Some(port)).map(Some),
             Ok(Found::Endpoints(list)) => {
-                let fixed = (purpose == LookupPurpose::SocksDestination).then_some(port);
-                Addresses::new(list, fixed).map(Some)
+                if purpose == LookupPurpose::SocksDestination {
+                    Addresses::new(list.into_vec(), Some(port)).map(Some)
+                } else {
+                    Ok(Some(Addresses(list)))
+                }
             }
             Ok(Found::ByName) => Ok(None),
             Err(error) => Err(error),
@@ -376,10 +398,14 @@ impl Attempt {
         let wait = *self.waiting.lock();
         let timeout = || self.plan.timeout(wait.step);
         let Some(phase) = wait.phase else {
-            return Judged(timeout(), Phase::Local, WaitTime::Allowed(Duration::ZERO));
+            return Judged(
+                interrupted(timeout(), Phase::Local),
+                Phase::Local,
+                WaitTime::Allowed(Duration::ZERO),
+            );
         };
         Judged(
-            error.unwrap_or_else(timeout),
+            interrupted(error.unwrap_or_else(timeout), phase),
             phase,
             WaitTime::Allowed(wait.given),
         )
@@ -397,7 +423,10 @@ impl Attempt {
     pub fn turn_over(&self, beyond: Duration) -> (Error, Phase) {
         let wait = *self.waiting.lock();
         let phase = wait.phase.filter(|_| wait.given > beyond);
-        (self.part_over(wait.step), phase.unwrap_or(Phase::Local))
+        {
+            let phase = phase.unwrap_or(Phase::Local);
+            (interrupted(self.part_over(wait.step), phase), phase)
+        }
     }
     /// The same if nobody waits for it any more at `now`.
     pub fn given_up(&self, now: Instant) -> Judged {
@@ -405,13 +434,18 @@ impl Attempt {
         let left = self.plan.end.end().left(now);
         let waited = wait.given.saturating_sub(left);
         let phase = wait.phase.unwrap_or(Phase::Local);
-        Judged(self.part_over(wait.step), phase, WaitTime::Elapsed(waited))
+        Judged(
+            interrupted(self.part_over(wait.step), phase),
+            phase,
+            WaitTime::Elapsed(waited),
+        )
     }
     fn part_over(&self, step: ConnectStep) -> Error {
         Error::Timeout {
             step,
             limit: self.plan.limit,
             shared_out: true,
+            waiting: None,
         }
     }
     /// Run the attempt until its end. The work is polled before the timer,
@@ -588,7 +622,11 @@ mod tests {
             let attempt = attempt_until(Cutoff::after(clock.handle(), minute));
             let expected = ConnectStep::Dial(target, DialStep::Connect);
             attempt.start(expected).unwrap();
-            let expired = || attempt.undialled(target, DialStep::Connect)(DialError::Expired);
+            let expired = || {
+                attempt.undialled(target, DialStep::Connect)(DialError::Expired(
+                    straumr_http::socket::DialWait::Local,
+                ))
+            };
             // Whoever says so while there is time left has some other trouble.
             assert!(matches!(
                 expired(),

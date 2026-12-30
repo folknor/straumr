@@ -105,7 +105,7 @@ impl Two {
                     Box::pin(async move {
                         drop(waits.await);
                         hand.slip(Duration::from_millis(1100));
-                        Err(DialError::Expired)
+                        Err(DialError::Expired(straumr_http::socket::DialWait::Local))
                     })
                 }
                 Does::OpenSlipping(millis) => {
@@ -122,7 +122,7 @@ impl Two {
                     Box::pin(async move {
                         ask.trying(straumr_proxy::Coverage::All)?;
                         hand.slip(Duration::from_secs(60));
-                        Err(DialError::Expired)
+                        Err(DialError::Expired(straumr_http::socket::DialWait::Local))
                     })
                 }
             }
@@ -805,10 +805,10 @@ fn no_address_is_tried_too_late() {
             .await;
             assert!(matches!(
                 ask.trying(straumr_proxy::Coverage::All),
-                Err(DialError::Expired)
+                Err(DialError::Expired(straumr_http::socket::DialWait::Local))
             ));
             count.fetch_add(1, SeqCst);
-            Err(DialError::Expired)
+            Err(DialError::Expired(straumr_http::socket::DialWait::Local))
         })
     });
     let routes = HTTP.map(|p| Route::Proxy(Proxy::parse(p).unwrap()));

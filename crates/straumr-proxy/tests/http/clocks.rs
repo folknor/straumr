@@ -99,6 +99,7 @@ fn a_deadline_of_the_client_is_reported_with_its_cause() {
             step: ConnectStep::Handshake,
             limit: TimeLimit::Caller,
             shared_out: false,
+            waiting: None,
         })
     ));
     assert_eq!(seen.lock().unwrap().len(), 1);

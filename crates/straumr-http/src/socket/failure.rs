@@ -90,30 +90,134 @@ pub enum DialError {
     /// that nobody listens. A host on the same network that is not there is
     /// `Unreachable`, because the system says so.
     Silent(io::Error),
-    /// The time ran out before every address was tried, and no try that had
-    /// begun gave a connection. It says nothing about those that were left.
-    Expired,
+    /// What the caller was waiting for when its deadline passed.
+    Expired(DialWait),
+    /// We stopped waiting to admit a later address.
+    Retired,
+    Invalid(InvalidAddress),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvalidAddress {
+    ZeroPort,
+    TooMany,
+    Missing,
 }
 
-impl DialError {
-    /// The same in the words of the diagnostics.
-    #[doc(hidden)]
-    pub fn diagnostic(&self) -> straumr_diagnostics::HttpFailure {
-        use straumr_diagnostics::HttpFailure as Failure;
+/// The dialler can also reject the addresses or stop waiting for the lookup.
+#[derive(Debug)]
+pub enum ResolutionError {
+    Lookup(LookupError),
+    Invalid(InvalidAddress),
+    QueueExpired,
+    ResolverExpired,
+}
+impl fmt::Display for ResolutionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Local(error) => self
-                .socket_failure()
-                .map_or(Failure::Local(Some(error.kind())), Failure::Socket),
-            Self::NoRoute(error) => Failure::NoRoute(error.kind()),
-            Self::Unreachable(error) => Failure::Unreachable(error.kind()),
-            Self::Silent(error) => Failure::Silent(error.kind()),
-            Self::Expired => Failure::Timeout,
+            Self::Lookup(e) => fmt::Display::fmt(e, f),
+            Self::Invalid(e) => write!(f, "invalid lookup address ({e:?})"),
+            Self::QueueExpired => f.write_str("deadline waiting for a lookup worker"),
+            Self::ResolverExpired => f.write_str("deadline waiting for a resolver"),
         }
     }
+}
+impl std::error::Error for ResolutionError
+where
+    Self: Send + Sync + 'static,
+{
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        if let Self::Lookup(e) = self {
+            Some(e)
+        } else {
+            None
+        }
+    }
+}
+impl From<LookupError> for ResolutionError {
+    fn from(e: LookupError) -> Self {
+        Self::Lookup(e)
+    }
+}
+impl From<ResolutionError> for DialError {
+    fn from(e: ResolutionError) -> Self {
+        match e {
+            ResolutionError::Lookup(e) => e.into(),
+            ResolutionError::Invalid(e) => Self::Invalid(e),
+            ResolutionError::QueueExpired => Self::Expired(DialWait::Local),
+            ResolutionError::ResolverExpired => Self::Expired(DialWait::Resolver),
+        }
+    }
+}
 
-    /// Classify what the system reported for a socket or a lookup.
-    pub(super) fn of_system(e: io::Error) -> Self {
+/// A resolver knows nothing of the deadline or address race.
+pub enum LookupError {
+    Local(io::Error),
+    NoRoute(io::Error),
+    Unreachable(io::Error),
+    Silent(io::Error),
+}
+impl LookupError {
+    pub(super) fn local(operation: Op) -> impl FnOnce(io::Error) -> Self {
+        move |cause| {
+            Self::Local(
+                Step {
+                    operation,
+                    cause,
+                    cleanup: None,
+                }
+                .wrap(),
+            )
+        }
+    }
+    fn io(&self) -> &io::Error {
+        match self {
+            Self::Local(e) | Self::NoRoute(e) | Self::Unreachable(e) | Self::Silent(e) => e,
+        }
+    }
+}
+impl fmt::Display for LookupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Local(_) => "local lookup failure",
+            Self::NoRoute(_) => "no route to the resolver",
+            Self::Unreachable(_) => "name did not resolve",
+            Self::Silent(_) => "resolver timed out",
+        })
+    }
+}
+impl fmt::Debug for LookupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self} ({:?})", self.io().kind())
+    }
+}
+impl std::error::Error for LookupError
+where
+    Self: Send + Sync + 'static,
+{
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.io())
+    }
+}
+impl From<LookupError> for DialError {
+    fn from(error: LookupError) -> Self {
+        match error {
+            LookupError::Local(e) => Self::Local(e),
+            LookupError::NoRoute(e) => Self::NoRoute(e),
+            LookupError::Unreachable(e) => Self::Unreachable(e),
+            LookupError::Silent(e) => Self::Silent(e),
+        }
+    }
+}
+impl From<io::Error> for LookupError {
+    fn from(e: io::Error) -> Self {
         match e.kind() {
+            #[cfg(unix)]
+            _ if e.get_ref().is_some_and(
+                <dyn std::error::Error + Send + Sync>::is::<super::ResolverShortage>,
+            ) =>
+            {
+                Self::Local(e)
+            }
             _ if exhausted(&e) => Self::Local(e),
             _ if no_family(&e) => Self::NoRoute(e),
             io::ErrorKind::TimedOut => Self::Silent(e),
@@ -126,12 +230,37 @@ impl DialError {
             _ => Self::Unreachable(e),
         }
     }
+}
 
-    /// Classify what a resolver reported, that of the system or another one. An
-    /// error that was made from a `DialError` gives that back. Whatever is not
-    /// known to be anything else is a name that did not resolve.
-    pub fn lookup(e: io::Error) -> Self {
-        e.downcast().unwrap_or_else(Self::of_system)
+impl DialError {
+    pub fn io_kind(&self) -> io::ErrorKind {
+        match self {
+            DialError::Invalid(InvalidAddress::TooMany) => io::ErrorKind::QuotaExceeded,
+            DialError::Invalid(_) => io::ErrorKind::InvalidInput,
+            DialError::Retired => io::ErrorKind::Other,
+            _ => self.io().map_or(io::ErrorKind::TimedOut, io::Error::kind),
+        }
+    }
+    /// The same in the words of the diagnostics.
+    #[doc(hidden)]
+    pub fn diagnostic(&self) -> straumr_diagnostics::HttpFailure {
+        use straumr_diagnostics::HttpFailure as Failure;
+        match self {
+            Self::Local(error) => self
+                .socket_failure()
+                .map_or(Failure::Local(Some(error.kind())), Failure::Socket),
+            Self::NoRoute(error) => Failure::NoRoute(error.kind()),
+            Self::Unreachable(error) => Failure::Unreachable(error.kind()),
+            Self::Silent(error) => Failure::Silent(error.kind()),
+            Self::Retired => Failure::Transport(None),
+            Self::Invalid(_) => Failure::Request,
+            Self::Expired(_) => Failure::Timeout,
+        }
+    }
+
+    /// Classify what the system reported for a socket or a lookup.
+    pub(super) fn of_system(e: io::Error) -> Self {
+        LookupError::from(e).into()
     }
 
     /// How much this says when no address worked. A local failure leaves its
@@ -144,7 +273,9 @@ impl DialError {
             Self::NoRoute(_) => 0,
             Self::Unreachable(_) => 1,
             Self::Silent(_) => 2,
-            Self::Expired => 3,
+            Self::Retired => 2,
+            Self::Invalid(_) => 4,
+            Self::Expired(_) => 3,
             Self::Local(_) => 4,
         }
     }
@@ -187,7 +318,7 @@ impl DialError {
     pub fn io(&self) -> Option<&io::Error> {
         match self {
             Self::Local(e) | Self::NoRoute(e) | Self::Unreachable(e) | Self::Silent(e) => Some(e),
-            Self::Expired => None,
+            Self::Invalid(_) | Self::Retired | Self::Expired(_) => None,
         }
     }
 }
@@ -200,7 +331,9 @@ impl fmt::Debug for DialError {
             Self::NoRoute(e) => ("NoRoute", e),
             Self::Unreachable(e) => ("Unreachable", e),
             Self::Silent(e) => ("Silent", e),
-            Self::Expired => return f.write_str("Expired"),
+            Self::Invalid(reason) => return reason.fmt(f),
+            Self::Retired => return f.write_str("Retired"),
+            Self::Expired(wait) => return f.debug_tuple("Expired").field(wait).finish(),
         };
         if let Some(info) = step(error) {
             return f.debug_tuple(name).field(info).finish();
@@ -218,7 +351,9 @@ impl fmt::Display for DialError {
             Self::NoRoute(_) => "no address can be used from this host",
             Self::Unreachable(_) => "the name did not resolve, or nobody could be reached",
             Self::Silent(_) => "the system or the resolver gave up waiting for an answer",
-            Self::Expired => "no time was left to try every address",
+            Self::Invalid(_) => "invalid dial endpoints",
+            Self::Retired => "an older address attempt was retired",
+            Self::Expired(_) => "the deadline ended the lookup or dial",
         })
     }
 }
@@ -230,11 +365,17 @@ where
         self.io().map(|e| e as _)
     }
 }
+/// Recover a dial failure sent through I/O, or classify a new system error.
+impl From<io::Error> for DialError {
+    fn from(error: io::Error) -> Self {
+        error.downcast().unwrap_or_else(Self::of_system)
+    }
+}
 /// With the kind of what the system said, and the `DialError` as the payload, so
-/// that whose failure it was is not lost. [`DialError::lookup`] gets it back.
+/// that whose failure it was is not lost. [`DialError::from`] gets it back.
 impl From<DialError> for io::Error {
     fn from(e: DialError) -> Self {
-        let kind = e.io().map_or(io::ErrorKind::TimedOut, Self::kind);
+        let kind = e.io_kind();
         Self::new(kind, e)
     }
 }
@@ -249,11 +390,19 @@ pub enum DialWait {
     /// still time for that is for the caller to say.
     Resolver,
     /// The peer, for which the dial had found that there was still time.
-    Peer {
-        /// Whether every address was tried. As long as some were not, silence
-        /// is not that of the peer: one of the others might have answered.
-        all_tried: bool,
-    },
+    Peer(Coverage),
+}
+
+/// Until every address has been tried, another might still answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Coverage {
+    Partial,
+    All,
+}
+impl Coverage {
+    pub(super) fn tried(all: bool) -> Self {
+        if all { Self::All } else { Self::Partial }
+    }
 }
 
 /// Hears what a lookup or a dial is waiting on as that changes, so that a

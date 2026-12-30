@@ -153,15 +153,12 @@ impl Engine for H2Engine {
                 },
             )
             .map_err(|e| {
-                let kind = match e {
-                    conn::SendError::Busy => ErrorKind::PoolFull(PoolLimit::Streams),
-                    conn::SendError::GoingAway | conn::SendError::Closed => {
-                        ErrorKind::ConnectionClosed
-                    }
-                    conn::SendError::Field(_) => ErrorKind::Invalid,
-                    conn::SendError::SectionTooLarge { .. } => {
-                        ErrorKind::Limit(LimitKind::RequestFieldBytes)
-                    }
+                match e {
+                    conn::SendError::Busy
+                    | conn::SendError::GoingAway
+                    | conn::SendError::Closed
+                    | conn::SendError::Field(_)
+                    | conn::SendError::SectionTooLarge { .. } => {}
                     conn::SendError::OutputFull
                     | conn::SendError::UnknownStream
                     | conn::SendError::OutOfOrder
@@ -171,7 +168,7 @@ impl Engine for H2Engine {
                     | conn::SendError::LengthExceeded
                     | conn::SendError::PrematureEnd => return Error::invariant_from(e),
                 };
-                Error::with_source(kind, e)
+                Error::wire(WireFailure::Request2(e))
             })?;
 
         Ok((key, (!empty).then_some(key)))
@@ -189,10 +186,8 @@ impl Engine for H2Engine {
             )
             .map(conn::SendProgress::accepted)
             .map_err(|e| {
-                let kind = match e {
-                    conn::SendError::Closed | conn::SendError::UnknownStream => {
-                        ErrorKind::Transport
-                    }
+                match e {
+                    conn::SendError::Closed | conn::SendError::UnknownStream => {}
                     // The reader is held to the length.
                     conn::SendError::OutputFull
                     | conn::SendError::GoingAway
@@ -206,7 +201,7 @@ impl Engine for H2Engine {
                     | conn::SendError::LengthExceeded
                     | conn::SendError::PrematureEnd => return Error::invariant_from(e),
                 };
-                Error::with_source(kind, e)
+                Error::wire(WireFailure::Upload2(e))
             })
     }
 
@@ -226,25 +221,13 @@ impl Engine for H2Engine {
         seen: &mut dyn FnMut(StreamId),
     ) -> Result<Step<'a, StreamId>> {
         let Some(event) = self.conn.poll_at(now).map_err(|e| {
-            use conn::ConnectionBudget;
-            let kind = match e.budget() {
-                Some(budget) => ErrorKind::Limit(match budget {
-                    ConnectionBudget::BlockBytes { .. } => LimitKind::ResponseHeaderBlock,
-                    ConnectionBudget::Continuations { .. } => LimitKind::H2Continuations,
-                    ConnectionBudget::Control(_) => LimitKind::H2ControlFrames,
-                    ConnectionBudget::UnreadAnswers { .. } => LimitKind::H2UnreadAnswers,
-                }),
-                None => {
-                    if matches!(
-                        e.kind(),
-                        conn::ConnErrorKind::Protocol(conn::Violation::GoAwayRaised)
-                    ) {
-                        self.raised = true;
-                    }
-                    ErrorKind::Protocol
-                }
-            };
-            Error::with_source(kind, e)
+            if matches!(
+                e.kind(),
+                conn::ConnErrorKind::Protocol(conn::Violation::GoAwayRaised)
+            ) {
+                self.raised = true;
+            }
+            Error::wire(WireFailure::Connection2(e))
         })?
         else {
             return Ok(Step::NeedInput);
@@ -295,25 +278,14 @@ impl Engine for H2Engine {
             } => {
                 // A refused section is a response too.
                 seen(stream);
-                let kind = match reason {
-                    conn::Rejection::OverLimit(over) => response_limit(over.limit()),
-                    conn::Rejection::Malformed(_) | conn::Rejection::TooManyStreams => {
-                        ErrorKind::Protocol
-                    }
-                };
                 Step::Exchange(
                     stream,
-                    ExchangeEvent::Rejected(Error::with_source(kind, reason)),
+                    ExchangeEvent::Rejected(Error::wire(WireFailure::Fields2(reason))),
                 )
             }
             Event::Reset { stream, outcome } => {
                 let cause = outcome.cause();
-                let kind = match cause {
-                    ResetCause::Peer(code) => ErrorKind::Reset(code),
-                    ResetCause::GoAway { code, .. } => ErrorKind::GoAway(code),
-                    ResetCause::Local(_) => ErrorKind::Protocol,
-                };
-                let error = Error::with_source(kind, cause);
+                let error = Error::wire(WireFailure::Reset2(cause));
                 Step::Exchange(
                     stream,
                     match outcome {
@@ -353,7 +325,7 @@ impl Engine for H2Engine {
         }
         if let Some(end) = self.ping_end {
             if end.passed(asked) {
-                return Err(Error::new(ErrorKind::PingTimeout));
+                return Err(Error::new(crate::Reason::PingTimeout));
             }
             return Ok(end);
         }

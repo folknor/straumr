@@ -575,10 +575,10 @@ can name the account, host and key files. Use `error.metadata()` for a log witho
   error alone, as `{error}`, can include escaped SSH and SFTP messages.
 - **Review the destination before logging errors.** SFTP Debug can include SSH text. The shared formatter shows a foreign
   payload inside an `io::Error` (up to sixteen levels), as its `io::ErrorKind` only, unless you have vouched for it
-  with `straumr_http::Error::with_plain_source`. `source()` keeps the original error. The
+  with `straumr_http::ConnectError::with_plain_source`. `source()` keeps the original error. The
   `Debug` of an `io::Error` itself shows its payload.
 - **Branch on types and accessors, not strings.**
-  - `straumr-http`: `error.kind()`, `origin()`, `connect_stage()`, `stream()`,
+  - `straumr-http`: `error.reason()`, `error.kind()`, `error.connector()`, `error.dial()`, `origin()`, `connect_stage()`, `stream()`,
     `tls()`, `peer_goaway()`, `lost_attempts()`. `peer_goaway()` has the latest HTTP/2
     `GOAWAY` known when the request was done with its connection, whatever the failure
     looked like. `connection_ended_without_input()` says that the connection is known to have

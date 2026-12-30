@@ -35,6 +35,7 @@ fn a_reported_failure_keeps_its_progress() {
     let cutoff = Cutoff::after(Driver::Blocking.clock(), Duration::MAX);
     let limit = crate::BufferedBytes(1);
     let mut response = Response {
+        coding: BodyCoding::Identity,
         hop: History {
             origin: Arc::new(url.origin()),
             progress: Some(Arc::clone(&progress)),

@@ -1,5 +1,6 @@
 //! Route and negotiation boundary. A connector is fixed for a pool's lifetime.
 use super::*;
+
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{
     net::SocketAddr,
@@ -14,14 +15,12 @@ use straumr_tls::tls::HandshakeInfo;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TransportFailure {
-    LookupPending,
     UnexpectedAlpn,
 }
 
 impl std::fmt::Display for TransportFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::LookupPending => "host lookup still waiting for a local permit or worker",
             Self::UnexpectedAlpn => "TLS selected a protocol outside the HTTP offer",
         })
     }
@@ -65,7 +64,7 @@ pub struct Target {
     /// WebSocket. A proxy must tunnel it and the HTTP version must match.
     pub requirement: RouteRequirement,
 }
-pub type Connect<'a> = Pin<Box<dyn Future<Output = Result<Transport>> + Send + 'a>>;
+pub type Connect<'a> = Pin<Box<dyn Future<Output = ConnectResult<Transport>> + Send + 'a>>;
 /// Establish a ready origin stream. A TLS connector authenticates the URL
 /// host even if the physical address is overridden. Proxy setup, including
 /// any CONNECT negotiation, finishes before returning.
@@ -80,7 +79,7 @@ pub trait Connector: Send + Sync {
     }
 
     /// Validate settings independent of the target without blocking.
-    fn check(&self) -> Result<()> {
+    fn check(&self) -> ConnectResult<()> {
         Ok(())
     }
 
@@ -102,14 +101,12 @@ pub trait Connector: Send + Sync {
     /// dials. A connector that looks names up or dials does it with that.
     ///
     /// It can leave it to [`Target::connect`] to end it at the target's deadline, which
-    /// is then a timeout in [`ConnectStage::Connector`]. One that wants to report which
+    /// is then a timeout in [`ConnectorStage::Connector`]. One that wants to report which
     /// step ran out of time asks the deadline before each step and ends by itself. It
     /// still can when the deadline is seen to have passed: it is polled once more after
     /// that. Nothing new may begin then, nor in a first poll that comes too late.
     ///
-    /// A timeout of a limit that the connector has itself says so with
-    /// [`Error::of_own_limit`], and one that used up the target's deadline with
-    /// [`Error::of_deadline`].
+    /// A timeout names its owner with [`ConnectLimit`].
     fn connect(&self, target: Target) -> Connect<'_>;
 }
 
@@ -119,7 +116,7 @@ impl Connector for Tcp {
     fn connect(&self, target: Target) -> Connect<'_> {
         Box::pin(async move {
             let OriginPlan::Plain(protocol) = target.plan() else {
-                return Err(Error::invalid(InvalidRequest::Scheme));
+                return Err(ConnectError::new(ConnectReason::UnsupportedScheme));
             };
             let io = target.dial().await?;
             Ok(Transport::origin(io, protocol))
@@ -131,7 +128,7 @@ impl Connector for Tcp {
 #[derive(Default, Clone)]
 pub struct Direct(pub TlsPolicy);
 impl Connector for Direct {
-    fn check(&self) -> Result<()> {
+    fn check(&self) -> ConnectResult<()> {
         check_policy(&self.0)
     }
 
@@ -167,9 +164,11 @@ impl std::fmt::Debug for Unix {
 impl Unix {
     /// Prepare an absolute filesystem path or a Linux/Android abstract
     /// address starting with a zero byte. The listener need not exist yet.
-    pub fn new(path: impl AsRef<std::path::Path>) -> Result<Self> {
+    pub fn new(
+        path: impl AsRef<std::path::Path>,
+    ) -> std::result::Result<Self, crate::UnixPathError> {
         Ok(Self {
-            address: socket::unix_address(path.as_ref()).map_err(Error::invalid)?,
+            address: socket::unix_address(path.as_ref())?,
             tls: TlsPolicy::default(),
         })
     }
@@ -184,7 +183,7 @@ impl Connector for Unix {
         false
     }
 
-    fn check(&self) -> Result<()> {
+    fn check(&self) -> ConnectResult<()> {
         check_policy(&self.tls)
     }
 
@@ -194,39 +193,29 @@ impl Connector for Unix {
             let dial = async {
                 socket::connect_unix(&self.address, target.driver)
                     .await
-                    .map_err(|e| Error::from_dial(ConnectStage::Dial, e))
+                    .map_err(|e| {
+                        ConnectError::from_dial(ConnectorStage::Dial, e, target.deadline.end())
+                    })
             };
-            let io = target.phase(ConnectStage::Dial, dial).await?;
+            let io = target.phase(ConnectorStage::Dial, dial).await?;
             target.start(session, io).await
         })
     }
 }
 // A worker can start after the timer fires, even after cancellation.
 // Attribute the wait to what was happening while there was time left.
-fn lookup_wait(end: Cutoff) -> (socket::DialWaitObserver, impl Fn() -> bool) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let local = Arc::new(AtomicBool::new(false));
-    let state = Arc::clone(&local);
-    let observer = socket::DialWaitObserver::new(move |wait| {
-        if !end.expired() {
-            state.store(matches!(wait, socket::DialWait::Local), Ordering::Release);
-        }
-    });
-    (observer, move || local.load(Ordering::Acquire))
-}
-
 impl Target {
     /// Has `connector` open a connection, and gives up at the deadline whatever the
     /// connector does about that. A stream that comes too late is a timeout as well.
     ///
-    /// Rejects an incompatible route with [InvalidRequest::Route] before
+    /// Rejects an incompatible route with [ConnectReason::InvalidRoute] before
     /// reporting a handshake, after one attempt to close the stream. HTTPS requires [Transport::origin_tls] or
     /// [Hop::Opaque] and never permits forwarding.
     ///
     /// The diagnostics hear of a connection with an
     /// [`origin_handshake`](Transport::origin_handshake) here, so a connector around another one
     /// does not call this: see [`Connector`].
-    pub async fn connect(self, connector: &dyn Connector) -> Result<Transport> {
+    pub async fn connect(self, connector: &dyn Connector) -> ConnectResult<Transport> {
         let deadline = self.deadline.clone();
         let connection = self.context.connection();
         let scheme = self.origin.scheme();
@@ -248,7 +237,7 @@ impl Target {
 
     /// Set [RouteRequirement::Tunnel] and return only the origin stream and
     /// its security. The caller can start speaking the requested protocol.
-    pub async fn connect_tunnel(mut self, connector: &dyn Connector) -> Result<TunnelParts> {
+    pub async fn connect_tunnel(mut self, connector: &dyn Connector) -> ConnectResult<TunnelParts> {
         self.requirement = RouteRequirement::Tunnel;
         let parts = self.connect(connector).await?.into_parts();
         Ok(TunnelParts {
@@ -257,58 +246,41 @@ impl Target {
         })
     }
 
-    async fn dial(&self) -> Result<socket::Socket> {
+    async fn dial(&self) -> ConnectResult<socket::Socket> {
         let list = match self.address {
-            Some(addr) => vec![addr],
-            None => {
-                let stage = ConnectStage::Resolve;
-                let (observer, local) = lookup_wait(self.deadline.clone());
-                let (host, port) = (self.origin.dial_host(), self.origin.port());
-                self.context
-                    .resolve_until(host, port, &self.deadline, &observer)
-                    .await
-                    .map_err(|error| {
-                        if matches!(error, socket::DialError::Expired) && local() {
-                            let cause = io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                TransportFailure::LookupPending,
-                            );
-                            Error::with_source(
-                                ErrorKind::ConnectTimeout,
-                                socket::DialError::Local(cause),
-                            )
-                            .at_stage(stage)
-                            .of_deadline(self.deadline.end())
-                        } else {
-                            Error::from_dial(stage, error).of_deadline(self.deadline.end())
-                        }
-                    })?
-            }
+            Some(addr) => socket::Addresses::try_from(vec![addr]).map_err(|e| {
+                ConnectError::from_dial(ConnectorStage::Dial, e.into(), self.deadline.end())
+            })?,
+            None => self
+                .context
+                .resolve_until(
+                    self.origin.dial_host(),
+                    self.origin.port(),
+                    &self.deadline,
+                    &Default::default(),
+                )
+                .await
+                .map_err(|e| {
+                    ConnectError::from_dial(ConnectorStage::Resolve, e.into(), self.deadline.end())
+                })?,
         };
-        let stage = ConnectStage::Dial;
-        let observer = socket::DialWaitObserver::default();
         self.context
-            .dial(list, self.driver, &self.deadline, &observer)
+            .dial(list, self.driver, &self.deadline, &Default::default())
             .await
-            .map_err(|cause| {
-                let error =
-                    if matches!(cause, socket::DialError::Local(_)) && self.deadline.expired() {
-                        Error::with_source(ErrorKind::ConnectTimeout, cause).at_stage(stage)
-                    } else {
-                        Error::from_dial(stage, cause)
-                    };
-                error.of_deadline(self.deadline.end())
-            })
+            .map_err(|e| ConnectError::from_dial(ConnectorStage::Dial, e, self.deadline.end()))
     }
 
     async fn phase<T>(
         &self,
-        stage: ConnectStage,
-        work: impl Future<Output = Result<T>>,
-    ) -> Result<T> {
+        stage: ConnectorStage,
+        work: impl Future<Output = ConnectResult<T>>,
+    ) -> ConnectResult<T> {
         let work = async { work.await.map_err(|e| e.at_stage(stage)) };
         self.deadline
-            .race(work, Error::timeout(stage, self.deadline.end()))
+            .race(
+                work,
+                ConnectError::timeout(stage, ConnectLimit::Deadline(self.deadline.end())),
+            )
             .await
     }
 
@@ -324,47 +296,49 @@ impl Target {
         }
     }
 
-    async fn session(&self, policy: &TlsPolicy) -> Result<OriginSession> {
+    async fn session(&self, policy: &TlsPolicy) -> ConnectResult<OriginSession> {
         match self.plan() {
             OriginPlan::Plain(protocol) => Ok(OriginSession::Plain(protocol)),
             OriginPlan::Tls(offer) => {
-                self.phase(ConnectStage::Tls, async {
+                self.phase(ConnectorStage::Tls, async {
                     offer
                         .prepare(policy)
                         .await
                         .map(OriginSession::Tls)
-                        .map_err(|e| Error::with_source(ErrorKind::TlsSetup, e))
+                        .map_err(ConnectError::setup)
                 })
                 .await
             }
         }
     }
-    async fn start(&self, session: OriginSession, io: impl Duplex + 'static) -> Result<Transport> {
+    async fn start(
+        &self,
+        session: OriginSession,
+        io: impl Duplex + 'static,
+    ) -> ConnectResult<Transport> {
         match session {
             OriginSession::Plain(protocol) => Ok(Transport::origin(io, protocol)),
             OriginSession::Tls(session) => {
-                self.phase(ConnectStage::Tls, async {
+                self.phase(ConnectorStage::Tls, async {
                     session
                         .open(io)
                         .await
-                        .map_err(|e| Error::from_tls(TlsPeer::Origin, e))
+                        .map_err(|e| ConnectError::from_tls(TlsPeer::Origin, e))
                 })
                 .await
             }
         }
     }
 }
-fn check_policy(policy: &TlsPolicy) -> Result<()> {
-    policy
-        .check()
-        .map_err(|e| Error::with_source(ErrorKind::TlsSetup, e))
+fn check_policy(policy: &TlsPolicy) -> ConnectResult<()> {
+    policy.check().map_err(ConnectError::setup)
 }
 
 /// What a connector works on, until the deadline.
 pub(crate) async fn held_to<T>(
     deadline: &Cutoff,
-    mut work: Pin<Box<dyn Future<Output = Result<T>> + Send + '_>>,
-) -> Result<T> {
+    mut work: Pin<Box<dyn Future<Output = ConnectResult<T>> + Send + '_>>,
+) -> ConnectResult<T> {
     use futures_lite::future::{or, poll_once};
     let ended = async { Some((&mut work).await) };
     let expired = async {
@@ -378,31 +352,18 @@ pub(crate) async fn held_to<T>(
         None => poll_once(&mut work).await,
     };
     match result {
-        Some(Err(error)) => Err(error.connector_failure()),
+        Some(Err(error)) => Err(error),
         Some(Ok(done)) if !deadline.expired() => Ok(done),
-        _ => Err(Error::timeout(ConnectStage::Connector, deadline.end())),
+        _ => Err(ConnectError::timeout(
+            ConnectorStage::Connector,
+            ConnectLimit::Deadline(deadline.end()),
+        )),
     }
 }
 
 #[cfg(test)]
 mod policy_tests {
     use crate::*;
-    #[test]
-    fn worker_start_after_expiration_cannot_erase_local_wait() {
-        use socket::DialWait;
-        for late in [false, true] {
-            let clock = straumr_test_support::HandClock::new();
-            let limit = std::time::Duration::from_secs(1);
-            let (observer, local) = super::lookup_wait(Cutoff::after(clock.handle(), limit));
-            observer.on(DialWait::Local);
-            if late {
-                clock.advance(limit);
-            }
-            observer.on(DialWait::Resolver);
-            assert_eq!(local(), late);
-        }
-    }
-
     #[test]
     fn origin_parts_keep_the_authority_separate_from_the_target() {
         use straumr_http_core::Scheme;
@@ -519,15 +480,16 @@ mod policy_tests {
 #[cfg(all(test, feature = "blocking"))]
 mod tests {
     use crate::*;
+
     use futures_lite::future;
     use std::time::{Duration, Instant};
     #[cfg(feature = "high-level-client")]
     use std::{sync::Arc, task::Poll};
-    fn run(connector: &dyn Connector, target: Target) -> Result<Transport> {
+    fn run(connector: &dyn Connector, target: Target) -> ConnectResult<Transport> {
         future::block_on(target.connect(connector))
     }
 
-    struct FailingConnector(Error);
+    struct FailingConnector(ConnectError);
 
     impl Connector for FailingConnector {
         fn connect(&self, _: Target) -> Connect<'_> {
@@ -593,11 +555,10 @@ mod tests {
         fn io() -> impl Duplex {
             futures_lite::io::Cursor::new(Vec::<u8>::new())
         }
-        fn rejected<T>(result: Result<T>) {
+        fn rejected<T>(result: ConnectResult<T>) {
             let error = result.err().expect("incompatible transport accepted");
             assert_eq!(error.kind(), ErrorKind::Invalid);
-            let source = std::error::Error::source(&error).unwrap();
-            assert_eq!(source.downcast_ref(), Some(&InvalidRequest::Route));
+            assert!(matches!(error.reason(), ConnectReason::InvalidRoute));
         }
 
         let http = target("http://example.test/");
@@ -667,7 +628,7 @@ mod tests {
             panic!("wrong IP accepted")
         };
         assert_eq!(error.kind(), ErrorKind::OriginCertificate);
-        assert_eq!(error.connect_stage(), Some(ConnectStage::Tls));
+        assert_eq!(Some(error.stage()), Some(ConnectorStage::Tls));
         assert!(std::error::Error::source(&error).unwrap().is::<io::Error>());
         let (owner, cause) = error.tls().unwrap();
         assert_eq!(owner, TlsPeer::Origin);
@@ -685,21 +646,24 @@ mod tests {
         let source = || io::Error::from(io::ErrorKind::TimedOut);
         for (error, stage) in [
             (
-                Error::with_source(ErrorKind::ConnectTimeout, source()),
-                ConnectStage::Connector,
+                ConnectError::timeout(ConnectorStage::Connector, ConnectLimit::Share)
+                    .with_source(source()),
+                ConnectorStage::Connector,
             ),
             (
-                Error::with_source(ErrorKind::ConnectTimeout, source()).at_stage(ConnectStage::Tls),
-                ConnectStage::Tls,
+                ConnectError::timeout(ConnectorStage::Connector, ConnectLimit::Share)
+                    .with_source(source())
+                    .at_stage(ConnectorStage::Tls),
+                ConnectorStage::Tls,
             ),
         ] {
             let route = FailingConnector(error);
             assert!(matches!(
                 run(&route, target("https://example.test")),
-                Err(error) if error.kind() == ErrorKind::ConnectTimeout && error.connect_stage() == Some(stage)
+                Err(error) if error.kind() == ErrorKind::ConnectTimeout && Some(error.stage()) == Some(stage)
             ));
         }
-        let error = Error::with_source(ErrorKind::Connect, source());
+        let error = ConnectError::new(ConnectReason::Other).with_source(source());
         let route = FailingConnector(error);
         assert!(matches!(
             run(&route, target("https://example.test")),
@@ -753,7 +717,10 @@ mod tests {
                         }
                         Do::Say if expired => {
                             let end = target.deadline.end();
-                            Poll::Ready(Err(Error::timeout(ConnectStage::Dial, end)))
+                            Poll::Ready(Err(ConnectError::timeout(
+                                ConnectorStage::Dial,
+                                ConnectLimit::Deadline(end),
+                            )))
                         }
                         Do::Hang | Do::Say => Poll::Pending,
                     }
@@ -761,9 +728,9 @@ mod tests {
             }
         }
         for (what, stage, polls) in [
-            (Do::Hang, ConnectStage::Connector, 2),
-            (Do::Say, ConnectStage::Dial, 2),
-            (Do::Succeed, ConnectStage::Connector, 1),
+            (Do::Hang, ConnectorStage::Connector, 2),
+            (Do::Say, ConnectorStage::Dial, 2),
+            (Do::Succeed, ConnectorStage::Connector, 1),
         ] {
             let clock = HandClock::new();
             let polled = Arc::default();
@@ -772,8 +739,8 @@ mod tests {
             target.deadline = Cutoff::after(clock.handle(), DIAL_TIME);
             let error = run(&late, target).err().unwrap();
             assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
-            assert_eq!(error.connect_stage(), Some(stage));
-            assert!(!error.is_shared());
+            assert_eq!(Some(error.stage()), Some(stage));
+            assert!(!crate::Error::from(error).is_shared());
             assert_eq!(polled.load(std::sync::atomic::Ordering::SeqCst), polls);
         }
     }
@@ -785,15 +752,17 @@ mod tests {
         assert!(matches!(
             run(&Tcp, target("https://example.test")),
             Err(error) if error.kind() == ErrorKind::Invalid
-                && std::error::Error::source(&error).unwrap().is::<InvalidRequest>()
+                && matches!(error.reason(),ConnectReason::UnsupportedScheme)
         ));
     }
 
     #[cfg(feature = "high-level-client")]
     #[test]
-    fn construction_checks_policy_without_calling_the_factory() {
-        let policy = TlsPolicy::custom(|_, _| panic!("no target yet"))
-            .with_client_policy(Default::default());
+    fn construction_checks_policy_before_loading_roots() {
+        let policy = TlsPolicy::default()
+            .with_client_policy(straumr_tls::tls::ClientPolicy::private())
+            .unwrap()
+            .require_extended_master_secret(false);
         let config = Config {
             connector: Arc::new(Direct(policy)),
             ..Config::default()
@@ -823,10 +792,12 @@ mod tests {
         request.address = Some(listener.local_addr().unwrap());
         let error = run(&Direct(elsewhere), request).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::TlsSetup);
-        assert_eq!(error.connect_stage(), Some(ConnectStage::Tls));
+        assert_eq!(Some(error.stage()), Some(ConnectorStage::Tls));
         assert_eq!(error.tls(), None);
         let cause = std::error::Error::source(&error).unwrap();
-        let cause = cause.downcast_ref::<io::Error>().unwrap();
+        let TlsSetupError::Factory(cause) = cause.downcast_ref::<TlsSetupError>().unwrap() else {
+            panic!()
+        };
         assert!(TlsError::of(cause).is_some());
         assert_eq!(
             listener.accept().err().map(|e| e.kind()),

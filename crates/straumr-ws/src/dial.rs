@@ -15,8 +15,8 @@ use std::{
 use futures_lite::{AsyncRead, AsyncWrite, future};
 use straumr_crypto::rng::{EntropySource, OsRng};
 use straumr_http::{
-    ConnectStage, Connector, DialContext, DialOptions, Direct, Driver, Duplex, Error as HttpError,
-    ErrorKind, InvalidRequest, LocalKind, Protocol, Resolver, Target, TlsPeer, TunnelParts,
+    ConnectError, Connector, ConnectorStage, DialContext, DialOptions, Direct, Driver, Duplex,
+    Error as HttpError, Protocol, Resolver, Target, TlsPeer, TunnelParts,
     socket::DnsPool,
     straumr_tls::tls::{Error as TlsError, HandshakeInfo},
 };
@@ -134,7 +134,7 @@ fn dialer_debug_hides_override() {
 
 #[test]
 fn upgrade_io_names_the_failed_operation() {
-    let error = HttpError::with_source(ErrorKind::Transport, std::io::Error::other("peer"));
+    let error = HttpError::from_stream(None, std::io::Error::other("peer"));
     let failure = DialError::Io(crate::IoOperation::Read, error);
     assert_eq!(failure.to_string(), "reading the WebSocket stream failed");
 }
@@ -226,7 +226,7 @@ impl Dialer {
     pub fn with_direct_tls(mut self, policy: crate::TlsPolicy) -> Result<Self, DialError> {
         policy
             .check_required()
-            .map_err(|e| DialError::TlsSetup(HttpError::with_source(ErrorKind::TlsSetup, e)))?;
+            .map_err(|e| DialError::TlsSetup(ConnectError::setup(e)))?;
         // budget: fixed
         self.route = Route::Direct(Box::new(Direct(policy)));
         Ok(self)
@@ -380,10 +380,7 @@ impl Dialer {
             .or_else(|| driver.try_clock())
             .ok_or_else(|| DialFailure {
                 connection: None,
-                reason: DialError::Connector(HttpError::with_source(
-                    ErrorKind::Invalid,
-                    InvalidRequest::Runtime,
-                )),
+                reason: DialError::Runtime,
             })?;
         let deadline = Cutoff::after(clock, self.timeout);
         // All that can be wrong with the request, before anything is dialled.
@@ -481,14 +478,16 @@ impl Dialer {
 
 /// By what happened, which has the same name through a proxy. The stage only says
 /// where a timeout was.
-impl From<HttpError> for DialError {
-    fn from(error: HttpError) -> Self {
+impl From<ConnectError> for DialError {
+    fn from(error: ConnectError) -> Self {
+        use straumr_http::{ErrorKind as K, Party};
         match error.kind() {
-            ErrorKind::ConnectTimeout => Self::ConnectorTimeout(error),
-            ErrorKind::OriginCertificate => Self::Certificate(error),
-            ErrorKind::OriginTls => Self::Tls(error),
-            ErrorKind::TlsSetup => Self::TlsSetup(error),
-            ErrorKind::Connect | ErrorKind::Local(LocalKind::Socket) => Self::Connect(error),
+            K::ConnectTimeout => Self::ConnectorTimeout(error),
+            K::TlsSetup => Self::TlsSetup(error),
+            K::OriginCertificate => Self::Certificate(error),
+            K::OriginTls => Self::Tls(error),
+            K::Connect => Self::Connect(error),
+            kind if kind.party() == Party::Host => Self::Connect(error),
             _ => Self::Connector(error),
         }
     }
@@ -510,11 +509,13 @@ fn upgrade_error(peer: Option<TlsPeer>, error: crate::client::AnswerError) -> Di
     use crate::client::AnswerError;
     match error {
         AnswerError::Io(operation, e) => {
-            let error = HttpError::from_stream(peer, e);
-            match error.kind() {
-                ErrorKind::Truncated | ErrorKind::Transport => DialError::Io(operation, error),
-                _ => error.into(),
+            if let Some(owner) = peer
+                && e.kind() != io::ErrorKind::UnexpectedEof
+                && TlsError::of(&e).is_some()
+            {
+                return ConnectError::from_tls(owner, e).into();
             }
+            DialError::Io(operation, HttpError::from_stream(peer, e))
         }
         AnswerError::Refused(r) => DialError::Refused(r),
         AnswerError::Response(e) => DialError::Response(e),
@@ -539,11 +540,11 @@ struct Opened {
     protocol: Option<crate::SelectedProtocol>,
 }
 
-/// The operation that timed out. A connector may omit its stage.
+/// The operation that timed out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
-    /// The original stage, including pool waits and future HTTP stages.
-    Transport(Option<ConnectStage>),
+    /// The connector step that ran out of time.
+    Transport(ConnectorStage),
     /// The WebSocket request and its response.
     Upgrade,
 }
@@ -567,6 +568,8 @@ pub enum Stage {
 /// `Debug` quotes no foreign error, see [`crate::Error`].
 #[non_exhaustive]
 pub enum DialError {
+    /// A Tokio dial requires a current runtime.
+    Runtime,
     /// The URL cannot be used. Nothing was dialled.
     Url(UrlError),
     /// The request cannot be sent. Nothing was dialled.
@@ -575,18 +578,18 @@ pub enum DialError {
     ConnectionSetup(straumr_crypto::rng::RngError),
     /// The name lookup or the connection failed, that of a proxy included. The kind
     /// of the error is `Local` if it failed on this host.
-    Connect(HttpError),
+    Connect(ConnectError),
     /// The server certificate could not be authenticated.
-    Certificate(HttpError),
+    Certificate(ConnectError),
     /// TLS with the server failed for another reason. It can have refused the
     /// certificate of this client, which it may say only after the handshake.
-    Tls(HttpError),
+    Tls(ConnectError),
     /// The TLS policy for the server or a proxy cannot be used, for example
     /// because its roots do not load. The dial it was for was not made.
-    TlsSetup(HttpError),
+    TlsSetup(ConnectError),
     /// The connector failed, in its own words. `ProxyConnector::on_failure`
     /// hears more than fits here.
-    Connector(straumr_http::Error),
+    Connector(ConnectError),
     /// The server answered with something other than `101`. Redirects are not
     /// followed.
     Refused(Refusal),
@@ -598,7 +601,7 @@ pub enum DialError {
     /// The deadline passed during the HTTP upgrade.
     UpgradeTimeout,
     /// The connector timed out before handing over the stream.
-    ConnectorTimeout(HttpError),
+    ConnectorTimeout(ConnectError),
 }
 
 impl DialError {
@@ -607,7 +610,7 @@ impl DialError {
     pub fn timeout_stage(&self) -> Option<Stage> {
         match self {
             Self::UpgradeTimeout => Some(Stage::Upgrade),
-            Self::ConnectorTimeout(error) => Some(Stage::Transport(error.connect_stage())),
+            Self::ConnectorTimeout(error) => Some(Stage::Transport(error.stage())),
             _ => None,
         }
     }
@@ -616,18 +619,14 @@ impl DialError {
     /// server or with a proxy, if that is known.
     #[must_use]
     pub fn tls(&self) -> Option<(TlsPeer, &TlsError)> {
-        self.http()?.tls()
-    }
-
-    fn http(&self) -> Option<&HttpError> {
         match self {
             Self::Connect(e)
             | Self::Certificate(e)
             | Self::Tls(e)
             | Self::TlsSetup(e)
             | Self::Connector(e)
-            | Self::Io(_, e) => Some(e),
-            Self::ConnectorTimeout(error) => Some(error),
+            | Self::ConnectorTimeout(e) => e.tls(),
+            Self::Io(_, e) => e.tls(),
             _ => None,
         }
     }
@@ -636,6 +635,7 @@ impl DialError {
 impl fmt::Debug for DialError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (name, field): (_, &dyn fmt::Debug) = match self {
+            Self::Runtime => return f.write_str("Runtime"),
             Self::Url(e) => ("Url", e),
             Self::Config(e) => ("Config", e),
             Self::ConnectionSetup(e) => ("ConnectionSetup", e),
@@ -657,6 +657,7 @@ impl fmt::Debug for DialError {
 impl fmt::Display for DialError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Runtime => f.write_str("a Tokio runtime is required"),
             Self::Url(_) => f.write_str("the URL cannot be used"),
             Self::Config(_) => f.write_str("the request cannot be sent"),
             Self::ConnectionSetup(_) => f.write_str("the WebSocket could not be set up"),
@@ -669,12 +670,12 @@ impl fmt::Display for DialError {
             Self::Response(e) => f.write_str(e.kind().message()),
             Self::Io(operation, _) => f.write_str(operation.failure()),
             Self::UpgradeTimeout => f.write_str("timed out waiting for the upgrade"),
-            Self::ConnectorTimeout(error) => f.write_str(match error.connect_stage() {
-                Some(ConnectStage::Resolve) => "timed out looking up the host",
-                Some(ConnectStage::Dial) => "timed out connecting",
-                Some(ConnectStage::Tls) => "timed out setting up TLS",
-                Some(ConnectStage::Pool) => "timed out waiting for the pool",
-                _ => "timed out in the connector",
+            Self::ConnectorTimeout(error) => f.write_str(match error.stage() {
+                ConnectorStage::Resolve => "timed out looking up the host",
+                ConnectorStage::Dial => "timed out connecting",
+                ConnectorStage::Tls => "timed out setting up TLS",
+
+                ConnectorStage::Connector => "timed out in the connector",
             }),
         }
     }
@@ -690,13 +691,13 @@ where
             Self::Config(e) => Some(e),
             Self::Response(e) => Some(e),
             Self::Connect(e)
-            | Self::Io(_, e)
             | Self::Tls(e)
             | Self::TlsSetup(e)
             | Self::Certificate(e)
             | Self::Connector(e) => Some(e),
             Self::ConnectionSetup(e) => Some(e),
-            Self::UpgradeTimeout => None,
+            Self::Io(_, e) => Some(e),
+            Self::Runtime | Self::UpgradeTimeout => None,
             Self::ConnectorTimeout(error) => Some(error),
             Self::Refused(_) => None,
         }

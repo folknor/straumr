@@ -246,6 +246,22 @@ cfg.addresses.insert("localhost", "127.0.0.1:8080".parse()?)?;
 and more). Additional context is available via `origin()`, `stream()`,
 `connect_stage()`, `tls()`, and `is_timeout()`.
 
+Match `error.reason()` for the detail. For example, `Reason::Decode` carries
+a `DecodeError`, while `Reason::Text` gives the first invalid UTF-8 offset.
+`Response::coding` records the decoding decision even after the decoder removes
+the encoding and length fields. `BodyCoding::Untouched` explains why the
+client passed encoded bytes through.
+
+A resolver reports `socket::LookupError`. Connectors, routers and forward
+hooks return `ConnectResult`. Only the client adds request evidence.
+`error.connector()` exposes the connector's reason, including the TLS setup
+error or the owner of a timeout. Only `ConnectLimit::Connector` can end a
+shared dial for all its waiters. `error.dial()` distinguishes a silent peer
+from an unreachable one. `is_timeout()` reports a client or connector limit.
+`ran_out()` also includes system and resolver timeouts.
+`error.kind().party()` classifies responsibility and `connection_loss()`
+distinguishes transport loss, TLS failure, a missed ping and a GOAWAY.
+
 No error kind implies that a request is safe to retry. Check
 `Error::unprocessed()` (true only when it is certain nobody acted on the HTTP
 request) and `Error::dispatch()` (`NotSent`, `MaybeSent`, `Sent`) to decide

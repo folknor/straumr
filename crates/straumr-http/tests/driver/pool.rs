@@ -281,7 +281,7 @@ impl Router for ByPath {
                 Some("a") => 0,
                 Some("b") => 1,
                 Some("stuck") => std::future::pending().await,
-                _ => return Err(Error::new(ErrorKind::Proxy)),
+                _ => return Err(ConnectError::new(ConnectReason::Proxy)),
             };
             Ok(Routed::new(self.ways[way].clone(), Arc::new(Tcp)))
         })

@@ -263,7 +263,7 @@ impl LastWord {
     fn get(&self) -> Error {
         let word = self.0.lock();
         word.clone()
-            .unwrap_or_else(|| Error::new(ErrorKind::ConnectionClosed))
+            .unwrap_or_else(|| Error::new(crate::Reason::ConnectionClosed))
     }
 }
 
@@ -391,7 +391,7 @@ impl Capacity {
             return Next::Idle;
         };
         let refusal = if first.end.passed(now) {
-            Some(Error::new(ErrorKind::TotalTimeout))
+            Some(Error::new(crate::Reason::TotalTimeout { waiting: None }))
         } else if !shared.state.admits() {
             Some(self.last_word().get())
         } else {
@@ -936,14 +936,14 @@ impl Drop for Line {
         } else {
             LocalKind::Task
         };
-        let gone = Error::new(ErrorKind::Local(kind));
+        let gone = Error::new(crate::Reason::Local(kind));
         let ending = Ending {
             failure: if std::thread::panicking() {
                 straumr_diagnostics::HttpFailure::TaskPanicked
             } else {
                 gone.diagnostic()
             },
-            refusal: Error::with_source(ErrorKind::ConnectionClosed, gone),
+            refusal: Error::closed(gone),
             explained: false,
         };
         self.close(Some(ending));

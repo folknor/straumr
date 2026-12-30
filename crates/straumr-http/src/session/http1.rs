@@ -146,26 +146,23 @@ impl Through {
         else {
             return Err(Error::invariant());
         };
-        request.authorize(method, target).map_err(Error::connected)
+        request.authorize(method, target).map_err(Error::forwarded)
     }
 }
 
 fn unsolicited() -> Error {
-    Error::with_source(ErrorKind::Protocol, h1::PeerError::UnexpectedData)
+    Error::wire(WireFailure::Http1(h1::PeerError::UnexpectedData))
 }
 
 /// Why the core does not take a request.
 fn not_begun(e: h1::UsageError) -> Error {
     use h1::{InvalidState as State, UsageError as Usage};
-    let kind = match e {
-        // The connection ended, or the peer spoke out of turn, before it.
-        Usage::UnexpectedData | Usage::InvalidState(State::ConnectionGone | State::ReachedEof) => {
-            ErrorKind::ConnectionClosed
-        }
+    match e {
+        Usage::InvalidState(State::ConnectionGone | State::ReachedEof) => {}
         Usage::InvalidState(_) | Usage::MissingHost => return Error::invariant_from(e),
-        _ => ErrorKind::Invalid,
-    };
-    Error::with_source(kind, e)
+        _ => {}
+    }
+    Error::wire(WireFailure::Request1(e))
 }
 
 /// The limits are those that `Config::derive` gives the core. What it does not
@@ -178,20 +175,10 @@ fn fixed_framing_limits_retain_the_bound() {
     ] {
         assert_eq!(over.max(), 16);
         assert_eq!(
-            peer_kind(h1::PeerError::OverLimit(over)),
+            Error::wire(WireFailure::Http1(h1::PeerError::OverLimit(over))).kind(),
             ErrorKind::Limit(kind)
         );
     }
-}
-
-fn peer_kind(e: h1::PeerError) -> ErrorKind {
-    let Some(limit) = e.limit() else {
-        return match e {
-            h1::PeerError::UnexpectedEof => ErrorKind::Truncated,
-            _ => ErrorKind::Protocol,
-        };
-    };
-    response_limit(limit)
 }
 
 impl Engine for H1Engine {
@@ -224,10 +211,7 @@ impl Engine for H1Engine {
         // the wait was too long, and no answer to a request that has not gone
         // out at all (RFC 9112 section 9.2).
         if self.reused && self.head == Dispatch::NotSent {
-            return Err(Error::with_source(
-                ErrorKind::ConnectionClosed,
-                h1::PeerError::UnexpectedData,
-            ));
+            return Err(Error::wire(WireFailure::BeforeRequest));
         }
         self.read_at = self.head;
         self.began_at.get_or_insert(self.head);
@@ -255,7 +239,7 @@ impl Engine for H1Engine {
         if self.head_left > 0
             && let Some(exchange) = self.exchange()
         {
-            exchange.before_write().map_err(Error::connected)?;
+            exchange.before_write().map_err(Error::forwarded)?;
         }
 
         Ok(())
@@ -408,7 +392,7 @@ impl Engine for H1Engine {
             if e != h1::PeerError::UnexpectedEof {
                 seen(());
             }
-            Error::with_source(peer_kind(e), e)
+            Error::wire(WireFailure::Http1(e))
         })?;
         let event = match event {
             h1::ClientEvent::NeedInput => return Ok(Step::NeedInput),
@@ -441,7 +425,7 @@ impl Engine for H1Engine {
                     };
                     exchange
                         .response(r.status(), &challenges, asked)
-                        .map_err(Error::connected)?;
+                        .map_err(Error::forwarded)?;
                 }
 
                 self.bare = r.framing().ends_at_head();
@@ -467,7 +451,7 @@ impl Engine for H1Engine {
             && !matches!(
                 self.conn
                     .poll()
-                    .map_err(|e| Error::with_source(peer_kind(e), e))?,
+                    .map_err(|e| Error::wire(WireFailure::Http1(e)))?,
                 h1::ClientEvent::ResponseEnd
             )
         {
@@ -547,7 +531,11 @@ mod tests {
         type Asked = Arc<std::sync::OnceLock<Dispatch>>;
         struct Hook(Asked);
         impl ForwardRequest for Hook {
-            fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
+            fn authorize(
+                self: Box<Self>,
+                _: &http::Method,
+                _: &str,
+            ) -> ConnectResult<PreparedForward> {
                 Ok(PreparedForward {
                     header: None,
                     exchange: self,
@@ -555,7 +543,7 @@ mod tests {
             }
         }
         impl ForwardExchange for Hook {
-            fn before_write(&mut self) -> Result<()> {
+            fn before_write(&mut self) -> ConnectResult<()> {
                 Ok(())
             }
             fn response(
@@ -563,7 +551,7 @@ mod tests {
                 _: h1::Status,
                 _: &[&[u8]],
                 asked: Dispatch,
-            ) -> Result<()> {
+            ) -> ConnectResult<()> {
                 self.0.get_or_init(|| asked);
                 Ok(())
             }
@@ -652,9 +640,13 @@ mod tests {
             _held: Arc<()>,
         }
         impl ForwardRequest for Hook {
-            fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
+            fn authorize(
+                self: Box<Self>,
+                _: &http::Method,
+                _: &str,
+            ) -> ConnectResult<PreparedForward> {
                 if self.end == End::NoCredentials {
-                    return Err(Error::new(ErrorKind::Local(LocalKind::Random)));
+                    return Err(ConnectError::new(ConnectReason::Random));
                 }
                 Ok(PreparedForward {
                     header: Some(HeaderValue::from_static("Basic dTpw")),
@@ -663,10 +655,15 @@ mod tests {
             }
         }
         impl ForwardExchange for Hook {
-            fn before_write(&mut self) -> Result<()> {
+            fn before_write(&mut self) -> ConnectResult<()> {
                 Ok(())
             }
-            fn response(self: Box<Self>, _: h1::Status, _: &[&[u8]], _: Dispatch) -> Result<()> {
+            fn response(
+                self: Box<Self>,
+                _: h1::Status,
+                _: &[&[u8]],
+                _: Dispatch,
+            ) -> ConnectResult<()> {
                 Ok(())
             }
         }

@@ -63,7 +63,7 @@ fn client(connector: ProxyConnector) -> BlockingClient {
 }
 fn only(version: ProtocolVersion, trust: &TlsPolicy) -> TlsPolicy {
     let policy = ClientPolicy::public().versions(&[version]);
-    trust.clone().with_client_policy(policy)
+    trust.clone().with_client_policy(policy).unwrap()
 }
 fn reply(body: &str) -> String {
     let length = body.len();

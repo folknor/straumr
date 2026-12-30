@@ -398,7 +398,7 @@ fn test_bad_switch_and_broken_streams() {
     let url = format!("ws://{}/", gone.address());
     fails(&url, &request(), &Dialer::new(), |e| {
         assert!(
-            matches!(e, DialError::Connect(error) if error.connect_stage() == Some(straumr_http::ConnectStage::Dial)),
+            matches!(e, DialError::Connect(error) if error.stage()==straumr_http::ConnectorStage::Dial),
             "{e:?}"
         );
     });
@@ -406,7 +406,7 @@ fn test_bad_switch_and_broken_streams() {
     let dialer = through(gone.address(), TlsPolicy::default());
     fails("ws://a.test/", &request(), &dialer, |e| {
         assert!(
-            matches!(e, DialError::Connect(error) if error.connect_stage() == Some(straumr_http::ConnectStage::Dial)),
+            matches!(e, DialError::Connect(error) if error.stage()==straumr_http::ConnectorStage::Dial),
             "{e:?}"
         );
     });
@@ -424,7 +424,7 @@ fn test_untrusted_certificates_are_refused() {
     ] {
         let dialer = Dialer::new().with_connector(Arc::new(straumr_ws::Direct(policy)));
         fails(url, &request(), &dialer, |e| {
-            let untrusted = matches!(e, DialError::Certificate(error) if error.connect_stage() == Some(straumr_http::ConnectStage::Tls));
+            let untrusted = matches!(e, DialError::Certificate(error) if error.stage()==straumr_http::ConnectorStage::Tls);
             assert!(untrusted, "{url} {e:?}");
         });
     }
@@ -432,7 +432,7 @@ fn test_untrusted_certificates_are_refused() {
     fails(&named, &request(), &through(proxy.address(), other), |e| {
         // The same refusal as without the proxy.
         assert!(
-            matches!(e, DialError::Certificate(error) if error.connect_stage() == Some(straumr_http::ConnectStage::Tls)),
+            matches!(e, DialError::Certificate(error) if error.stage()==straumr_http::ConnectorStage::Tls),
             "{e:?}"
         );
         assert!(matches!(e.tls(), Some((TlsPeer::Origin, _))), "{e:?}");
@@ -492,7 +492,17 @@ fn test_a_tls_policy_that_cannot_be_used_is_named_the_same_through_a_proxy() {
         });
     }
     // What is wrong with the settings themselves is said without a target.
-    let at_odds = || unusable().with_client_policy(ClientPolicy::public());
+    assert!(
+        unusable()
+            .with_client_policy(ClientPolicy::public())
+            .is_err()
+    );
+    let at_odds = || {
+        TlsPolicy::default()
+            .with_client_policy(straumr_tls::tls::ClientPolicy::private())
+            .unwrap()
+            .require_extended_master_secret(false)
+    };
     for dialer in [
         Dialer::new().with_connector(Arc::new(straumr_ws::Direct(at_odds()))),
         through(proxy.address(), at_odds()),
@@ -612,7 +622,7 @@ fn test_system_trust_refuses_a_private_server() {
         )));
         let url = format!("wss://localhost:{}/", server.address().port());
         fails(&url, &request(), &dialer, |e| {
-            let untrusted = matches!(e, DialError::Certificate(error) if error.connect_stage() == Some(straumr_http::ConnectStage::Tls));
+            let untrusted = matches!(e, DialError::Certificate(error) if error.stage()==straumr_http::ConnectorStage::Tls);
             assert!(untrusted, "{e:?}");
         });
     });

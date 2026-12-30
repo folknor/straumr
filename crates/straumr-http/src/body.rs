@@ -587,11 +587,11 @@ impl Multipart {
     fn head(name: &str, filename: Option<&str>, mime: &str) -> Result<String> {
         fn quote(s: &str) -> Result<String> {
             if s.chars().any(char::is_control) {
-                return Err(Unbuilt::Invalid(InvalidRequest::PartName).into());
+                return Err(Unbuilt::Invalid(BuildError::PartName).into());
             }
             Ok(s.replace('\\', "\\\\").replace('"', "\\\""))
         }
-        HeaderValue::from_str(mime).map_err(|_| Unbuilt::Invalid(InvalidRequest::PartType))?;
+        HeaderValue::from_str(mime).map_err(|_| Unbuilt::Invalid(BuildError::PartType))?;
         let mut head = format!("Content-Disposition: form-data; name=\"{}\"", quote(name)?);
         if let Some(file) = filename {
             head.push_str(&format!("; filename=\"{}\"", quote(file)?));

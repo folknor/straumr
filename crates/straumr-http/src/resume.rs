@@ -9,7 +9,7 @@ use crate::error::Unbuilt;
 use std::num::NonZeroU64;
 
 fn failed(reason: ResumeError) -> Error {
-    Error::with_source(ErrorKind::Resume, reason)
+    Error::new(crate::Reason::Resume(reason))
 }
 fn decimal(s: &str) -> Option<u64> {
     straumr_http_core::grammar::parse_decimal(s.as_bytes())
@@ -92,7 +92,7 @@ impl ResumeRequest {
             .iter()
             .any(|field| field.as_str().eq_ignore_ascii_case(name))
         {
-            return Err(Unbuilt::Invalid(InvalidRequest::PinnedHeader).into());
+            return Err(Unbuilt::Invalid(BuildError::PinnedHeader).into());
         }
         self.0.request = self.0.request.header(name, value)?;
         Ok(self)
@@ -149,7 +149,7 @@ pub fn download_sized(
     total: CompleteLength,
 ) -> Result<ResumeRequest> {
     if offset.0 >= total.0 {
-        return Err(Unbuilt::Invalid(InvalidRequest::ResumeOffset).into());
+        return Err(Unbuilt::Invalid(BuildError::ResumeOffset).into());
     }
     pinned(url, offset, etag, Some(total))
 }
@@ -168,7 +168,7 @@ fn pinned(
         .header_value()
         .ok()
         .filter(|v| straumr_http_core::EntityTag::strong(v.as_bytes()).is_some())
-        .ok_or(Unbuilt::Invalid(InvalidRequest::EntityTag))?;
+        .ok_or(Unbuilt::Invalid(BuildError::EntityTag))?;
     let mut r = Request::get(url)?
         .range(offset.0, None)?
         .header(
@@ -275,7 +275,7 @@ pub fn upload(
     let span = chunk
         .length()
         .and_then(|size| Span::new(offset, size, total))
-        .ok_or(Unbuilt::Invalid(InvalidRequest::UploadChunk))?;
+        .ok_or(Unbuilt::Invalid(BuildError::UploadChunk))?;
     put(
         url,
         format!(

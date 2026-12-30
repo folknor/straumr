@@ -18,7 +18,11 @@ use client::CallRecord;
 #[cfg(feature = "high-level-client")]
 pub use client::RequestBodyFailure;
 #[cfg(feature = "high-level-client")]
+mod wire;
+#[cfg(feature = "high-level-client")]
 pub(crate) use client::{Evidence, InvariantSite, Phase, Unbuilt};
+#[cfg(feature = "high-level-client")]
+pub use wire::WireFailure;
 
 /// The phase in which a connection attempt failed.
 #[non_exhaustive]
@@ -178,9 +182,7 @@ pub enum LocalKind {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum ErrorKind {
     /// The request, configuration or connector-provided route cannot be used.
-    /// The source says why, an [`InvalidRequest`](crate::InvalidRequest), an
-    /// `InvalidSetting` or a
-    /// `ReservedHeader` for most.
+    /// See [`Error::reason`] for the rule that failed.
     Invalid,
     /// A limit of this client was reached.
     Limit(LimitKind),
@@ -190,9 +192,8 @@ pub enum ErrorKind {
     /// not load, for one. It is built before each dial, so this one was not made.
     TlsSetup,
     /// The lookup or the dial failed, and it is not known that a socket or a lookup
-    /// of this host's was at fault. See [`Error::connect_stage`]. For the built-in connectors the source is a
-    /// [`DialError`](crate::socket::DialError), which tells a refusal from silence
-    /// and from a host without a route.
+    /// of this host's was at fault. [`Error::dial`] distinguishes a refusal,
+    /// silence and a host without a route, also through a proxy.
     Connect,
     /// The origin's certificate was refused here. [`Error::tls`] has the reason.
     OriginCertificate,
@@ -257,6 +258,8 @@ pub enum ErrorKind {
     /// The body of the response cannot be decoded, for a
     /// `DecodeError`.
     Decode,
+    /// The response could not be read as text.
+    Text,
     /// The response does not continue the download as asked, or a resumable
     /// upload has no usable offset, for a `ResumeError`.
     Resume,
@@ -285,56 +288,108 @@ enum EventRule {
 struct Classification {
     event: EventRule,
     terminal: Option<io::ErrorKind>,
-    timeout: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Party {
+    Host,
+    Request,
+    Peer,
+    Proxy,
+    Time,
+    Unknown,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionLoss {
+    Transport,
+    Tls,
+    Ping,
+    GoAway,
+}
+
 impl ErrorKind {
+    pub fn party(self) -> Party {
+        match self {
+            Self::Local(_) | Self::TlsSetup | Self::PoolFull(_) => Party::Host,
+            Self::Invalid | Self::RequestBody => Party::Request,
+            Self::Limit(
+                LimitKind::UrlBytes | LimitKind::RequestFields | LimitKind::RequestFieldBytes,
+            ) => Party::Request,
+            Self::Proxy
+            | Self::ProxyTls
+            | Self::ProxyCertificate
+            | Self::ProxyAuthenticationRequired
+            | Self::ProxyAuthenticationRejected
+            | Self::ProxyDigestRenewalExhausted
+            | Self::ProxyRefused(_)
+            | Self::Socks(_) => Party::Proxy,
+            Self::ConnectTimeout
+            | Self::TotalTimeout
+            | Self::HeadTimeout
+            | Self::IdleTimeout
+            | Self::PingTimeout => Party::Time,
+            Self::Io | Self::Transport | Self::Connect | Self::ConnectionClosed => Party::Unknown,
+            Self::Limit(_)
+            | Self::OriginTls
+            | Self::OriginCertificate
+            | Self::Protocol
+            | Self::Truncated
+            | Self::UploadCutShort
+            | Self::Decode
+            | Self::Text
+            | Self::Resume
+            | Self::Json
+            | Self::Reset(_)
+            | Self::GoAway(_) => Party::Peer,
+        }
+    }
+    pub fn connection_loss(self) -> Option<ConnectionLoss> {
+        match self {
+            Self::ConnectionClosed | Self::Transport | Self::Truncated => {
+                Some(ConnectionLoss::Transport)
+            }
+            Self::OriginTls | Self::ProxyTls => Some(ConnectionLoss::Tls),
+            Self::GoAway(_) => Some(ConnectionLoss::GoAway),
+            Self::PingTimeout => Some(ConnectionLoss::Ping),
+            _ => None,
+        }
+    }
     fn classification(self) -> Classification {
         use EventRule::*;
         use HttpFailure as F;
         use io::ErrorKind as Io;
-        let (event, terminal, timeout) = match self {
-            Self::Limit(limit) => (
-                Fixed(F::Limit(limit.diagnostic())),
-                Some(Io::QuotaExceeded),
-                false,
-            ),
-            Self::Truncated => (Fixed(F::Truncated), Some(Io::UnexpectedEof), false),
-            Self::TlsSetup => (Fixed(F::TlsSetup), Some(Io::InvalidInput), false),
-            Self::TotalTimeout => (Fixed(F::Timeout), Some(Io::ConnectionAborted), true),
+        let (event, terminal) = match self {
+            Self::Limit(limit) => (Fixed(F::Limit(limit.diagnostic())), Some(Io::QuotaExceeded)),
+            Self::Truncated => (Fixed(F::Truncated), Some(Io::UnexpectedEof)),
+            Self::TlsSetup => (Fixed(F::TlsSetup), Some(Io::InvalidInput)),
+            Self::TotalTimeout => (Fixed(F::Timeout), Some(Io::ConnectionAborted)),
             Self::ConnectTimeout | Self::IdleTimeout | Self::HeadTimeout => {
-                (Fallback(F::Timeout), Some(Io::ConnectionAborted), true)
+                (Fallback(F::Timeout), Some(Io::ConnectionAborted))
             }
-            Self::PingTimeout => (Fallback(F::PingTimeout), Some(Io::ConnectionAborted), true),
-            Self::Local(LocalKind::Socket | LocalKind::ReaderAdmission) => (Local, None, false),
-            Self::Local(LocalKind::ProxyCapacity) => (Local, Some(Io::QuotaExceeded), false),
-            Self::Local(_) => (Local, Some(Io::Other), false),
-            Self::OriginCertificate | Self::OriginTls => (Tls(TlsPeer::Origin), None, false),
-            Self::ProxyCertificate | Self::ProxyTls => (Tls(TlsPeer::Proxy), None, false),
+            Self::PingTimeout => (Fallback(F::PingTimeout), Some(Io::ConnectionAborted)),
+            Self::Local(LocalKind::Socket | LocalKind::ReaderAdmission) => (Local, None),
+            Self::Local(LocalKind::ProxyCapacity) => (Local, Some(Io::QuotaExceeded)),
+            Self::Local(_) => (Local, Some(Io::Other)),
+            Self::OriginCertificate | Self::OriginTls => (Tls(TlsPeer::Origin), None),
+            Self::ProxyCertificate | Self::ProxyTls => (Tls(TlsPeer::Proxy), None),
             Self::Proxy
             | Self::ProxyAuthenticationRequired
             | Self::ProxyDigestRenewalExhausted
             | Self::ProxyAuthenticationRejected
             | Self::ProxyRefused(_)
-            | Self::Socks(_) => (Fallback(F::Proxy), Some(Io::Other), false),
-            Self::Connect | Self::Transport | Self::Io => (Transport, None, false),
-            Self::ConnectionClosed => (Transport, Some(Io::ConnectionAborted), false),
-            Self::Protocol => (Fallback(F::Protocol), Some(Io::InvalidData), false),
-            Self::Reset(_) => (Fallback(F::Reset), Some(Io::ConnectionReset), false),
-            Self::GoAway(_) => (Fallback(F::GoAway), Some(Io::ConnectionAborted), false),
-            Self::Invalid => (Fallback(F::Request), Some(Io::InvalidInput), false),
-            Self::PoolFull(_) => (Fallback(F::Request), Some(Io::QuotaExceeded), false),
-            Self::RequestBody | Self::UploadCutShort => {
-                (Fallback(F::Request), Some(Io::Other), false)
-            }
-            Self::Decode | Self::Resume | Self::Json => {
-                (Fallback(F::Request), Some(Io::InvalidData), false)
+            | Self::Socks(_) => (Fallback(F::Proxy), Some(Io::Other)),
+            Self::Connect | Self::Transport | Self::Io => (Transport, None),
+            Self::ConnectionClosed => (Transport, Some(Io::ConnectionAborted)),
+            Self::Protocol => (Fallback(F::Protocol), Some(Io::InvalidData)),
+            Self::Reset(_) => (Fallback(F::Reset), Some(Io::ConnectionReset)),
+            Self::GoAway(_) => (Fallback(F::GoAway), Some(Io::ConnectionAborted)),
+            Self::Invalid => (Fallback(F::Request), Some(Io::InvalidInput)),
+            Self::PoolFull(_) => (Fallback(F::Request), Some(Io::QuotaExceeded)),
+            Self::RequestBody | Self::UploadCutShort => (Fallback(F::Request), Some(Io::Other)),
+            Self::Decode | Self::Text | Self::Resume | Self::Json => {
+                (Fallback(F::Request), Some(Io::InvalidData))
             }
         };
-        Classification {
-            event,
-            terminal,
-            timeout,
-        }
+        Classification { event, terminal }
     }
 }
 fn tls_event(peer: TlsPeer, cause: TlsCause) -> HttpFailure {
@@ -345,22 +400,12 @@ fn tls_event(peer: TlsPeer, cause: TlsCause) -> HttpFailure {
     }
 }
 
-impl ErrorKind {
-    /// The kind of a failed lookup or dial. For a connector whose error has another
-    /// source than this one: otherwise [`Error::from_dial`] does it all.
-    pub fn of_dial(error: &DialError) -> Self {
-        match error {
-            DialError::Local(_) => Self::Local(LocalKind::Socket),
-            DialError::Expired => Self::ConnectTimeout,
-            _ => Self::Connect,
-        }
-    }
-}
-
+mod connect;
+pub use connect::*;
 /// The HTTP classification of a failure reported by a particular TLS stream.
 pub struct TlsFailure {
     kind: ErrorKind,
-    detail: Known,
+    detail: Held<Known>,
 }
 
 impl TlsFailure {
@@ -380,18 +425,21 @@ impl TlsFailure {
             Some(error) => Known::Tls(peer, error.clone()),
             None => Known::Told(tls_event(peer, straumr_tls::failure_cause(error))),
         };
-        Self { kind, detail }
+        Self {
+            kind,
+            detail: Contained::new(Arc::new(detail)),
+        }
     }
 
     fn attach(self, source: Arc<dyn StdError + Send + Sync>, plain: bool) -> Error {
-        let mut failure = Error::caused(self.kind, source, plain);
-        failure.known = Some(Contained::new(Arc::new(self.detail)));
+        let detail = self.detail.clone();
+        let mut failure = Error::caused(
+            Reason::StreamTls(Contained::new(Arc::new(self))),
+            source,
+            plain,
+        );
+        failure.known = Some(detail);
         failure
-    }
-
-    /// Retain the connector's cause with the same Debug contract as [Error::with_plain_source].
-    pub fn with_plain_source(self, source: impl StdError + Send + Sync + 'static) -> Error {
-        self.attach(Arc::new(source), true)
     }
 }
 
@@ -409,49 +457,99 @@ pub enum Dispatch {
     Sent,
 }
 
-/// The limit behind a connect timeout. Whoever ended the attempt says it: a look
-/// at the clock afterwards cannot tell.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Spent {
-    /// One that the connector has itself.
-    Connector,
-    /// A deadline that somebody else gave, which was this one. The connector that
-    /// was given it can have got it from another, which gave it a part of its own.
-    Deadline(Deadline),
-}
+#[derive(Clone)]
+pub enum Reason {
+    Build(crate::BuildError),
+    Context(crate::ContextError),
+    #[cfg(feature = "high-level-client")]
+    Admission(crate::AdmissionRule),
+    #[cfg(feature = "high-level-client")]
+    Reserved(crate::ReservedHeader),
+    #[cfg(feature = "high-level-client")]
+    Setting(crate::InvalidSetting),
+    #[cfg(feature = "high-level-client")]
+    Decode(crate::DecodeError),
+    #[cfg(feature = "high-level-client")]
+    Text(crate::TextError),
+    #[cfg(feature = "high-level-client")]
+    Json(crate::InvalidJson),
+    #[cfg(feature = "high-level-client")]
+    Resume(crate::ResumeError),
 
-#[derive(Clone, Copy)]
-enum Failure {
-    ConnectTimeout(Option<Spent>),
-    TotalTimeout,
-    Other(ErrorKind),
+    Connector(Held<ConnectReason>),
+    #[cfg(feature = "high-level-client")]
+    AcquisitionTimeout(Deadline),
+    Limit(LimitKind),
+    PoolFull(PoolLimit),
+    Local(LocalKind),
+    TotalTimeout {
+        waiting: Option<crate::socket::DialWait>,
+    },
+    HeadTimeout,
+    IdleTimeout,
+    PingTimeout,
+    Transport,
+    Truncated,
+    ConnectionClosed,
+    UploadCutShort,
+    Io,
+    StreamTls(Held<TlsFailure>),
+    #[cfg(feature = "high-level-client")]
+    BodyLength(crate::BodyMismatch),
+    #[cfg(feature = "high-level-client")]
+    Reader(Held<io::Error>),
+    #[cfg(feature = "high-level-client")]
+    Wire(Arc<WireFailure>),
 }
-impl Failure {
-    fn new(kind: ErrorKind) -> Self {
-        match kind {
-            ErrorKind::ConnectTimeout => Self::ConnectTimeout(None),
-            ErrorKind::TotalTimeout => Self::TotalTimeout,
-            _ => Self::Other(kind),
-        }
-    }
-    fn kind(self) -> ErrorKind {
+impl Reason {
+    fn kind(&self) -> ErrorKind {
         match self {
-            Self::ConnectTimeout(_) => ErrorKind::ConnectTimeout,
-            Self::TotalTimeout => ErrorKind::TotalTimeout,
-            Self::Other(kind) => kind,
-        }
-    }
-    fn spent(&mut self, limit: Spent) {
-        if let Self::ConnectTimeout(owner) = self {
-            *owner = Some(limit);
+            Self::Build(_) | Self::Context(_) => ErrorKind::Invalid,
+            #[cfg(feature = "high-level-client")]
+            Self::Admission(_) | Self::Reserved(_) | Self::Setting(_) => ErrorKind::Invalid,
+            #[cfg(feature = "high-level-client")]
+            Self::Decode(crate::DecodeError::Window { .. }) => {
+                ErrorKind::Limit(LimitKind::DecoderWindow)
+            }
+            #[cfg(feature = "high-level-client")]
+            Self::Decode(_) => ErrorKind::Decode,
+            #[cfg(feature = "high-level-client")]
+            Self::Text(_) => ErrorKind::Text,
+            #[cfg(feature = "high-level-client")]
+            Self::Json(_) => ErrorKind::Json,
+            #[cfg(feature = "high-level-client")]
+            Self::Resume(_) => ErrorKind::Resume,
+            Self::Connector(c) => c.kind(),
+            #[cfg(feature = "high-level-client")]
+            Self::AcquisitionTimeout(_) => ErrorKind::ConnectTimeout,
+            Self::Limit(k) => ErrorKind::Limit(*k),
+            Self::PoolFull(k) => ErrorKind::PoolFull(*k),
+            Self::Local(k) => ErrorKind::Local(*k),
+            Self::TotalTimeout { .. } => ErrorKind::TotalTimeout,
+            Self::HeadTimeout => ErrorKind::HeadTimeout,
+            Self::IdleTimeout => ErrorKind::IdleTimeout,
+            Self::PingTimeout => ErrorKind::PingTimeout,
+            Self::Transport => ErrorKind::Transport,
+            Self::Truncated => ErrorKind::Truncated,
+            Self::ConnectionClosed => ErrorKind::ConnectionClosed,
+            Self::UploadCutShort => ErrorKind::UploadCutShort,
+            Self::Io => ErrorKind::Io,
+            Self::StreamTls(e) => e.kind,
+            #[cfg(feature = "high-level-client")]
+            Self::BodyLength(_) | Self::Reader(_) => ErrorKind::RequestBody,
+            #[cfg(feature = "high-level-client")]
+            Self::Wire(e) => e.kind(),
         }
     }
     #[cfg(feature = "high-level-client")]
-    fn shared(self) -> bool {
+    fn limit(&self) -> Option<ConnectLimit> {
         match self {
-            Self::Other(_) => true,
-            Self::ConnectTimeout(owner) => owner == Some(Spent::Connector),
-            Self::TotalTimeout => false,
+            Self::Connector(c) => match &***c {
+                ConnectReason::Timeout { limit, .. } => Some(*limit),
+                _ => None,
+            },
+            Self::AcquisitionTimeout(d) => Some(ConnectLimit::Deadline(*d)),
+            _ => None,
         }
     }
 }
@@ -483,9 +581,9 @@ impl Cause {
 enum Known {
     #[cfg(feature = "high-level-client")]
     Construction(crate::ConstructionError),
-    /// See [`Error::with_tls`].
+    /// Identified by the owner of the TLS stream.
     Tls(TlsPeer, tls::Error),
-    /// See [`Error::told_as`].
+    /// A diagnostic reported by the connector.
     Told(HttpFailure),
 }
 
@@ -498,7 +596,7 @@ enum Known {
 /// resolver or a body's reader can hold anything.
 #[derive(Clone)]
 pub struct Error {
-    failure: Failure,
+    failure: Arc<Reason>,
     source: Option<Cause>,
     /// It can have a cause that a signer or a verifier of the caller's gave.
     known: Option<Held<Known>>,
@@ -512,9 +610,9 @@ pub struct Error {
 impl Error {
     /// An error that belongs to no request, until the client reports it as the
     /// failure of one.
-    pub fn new(kind: ErrorKind) -> Self {
+    pub fn new(failure: Reason) -> Self {
         Self {
-            failure: Failure::new(kind),
+            failure: Arc::new(failure),
             source: None,
             known: None,
             connect_stage: None,
@@ -524,22 +622,10 @@ impl Error {
         }
     }
 
-    /// As [`Self::new`], with a cause.
-    pub fn with_source(kind: ErrorKind, source: impl StdError + Send + Sync + 'static) -> Self {
-        Self::caused(kind, Arc::new(source), false)
+    fn foreign(reason: Reason, source: impl StdError + Send + Sync + 'static) -> Self {
+        Self::caused(reason, Arc::new(source), false)
     }
-
-    /// As [`Self::with_source`], for a cause whose `Debug` quotes nothing that
-    /// somebody else made, such as a URL, a credential or a foreign error. This
-    /// error's `Debug` prints it.
-    pub fn with_plain_source(
-        kind: ErrorKind,
-        source: impl StdError + Send + Sync + 'static,
-    ) -> Self {
-        Self::caused(kind, Arc::new(source), true)
-    }
-
-    fn caused(kind: ErrorKind, error: Arc<dyn StdError + Send + Sync>, plain: bool) -> Self {
+    fn caused(kind: Reason, error: Arc<dyn StdError + Send + Sync>, plain: bool) -> Self {
         Self {
             source: Some(Cause {
                 error: Contained::new(error),
@@ -560,51 +646,16 @@ impl Error {
         TlsFailure::new(peer, &error).attach(error, false)
     }
 
-    /// The failure of a lookup or a dial, in the phase that it belongs to: a
-    /// [`Local`](ErrorKind::Local) one of this host, a
-    /// [`ConnectTimeout`](ErrorKind::ConnectTimeout) if the time ran out with
-    /// addresses left, and otherwise [`Connect`](ErrorKind::Connect).
-    pub fn from_dial(stage: ConnectStage, error: DialError) -> Self {
-        Self::with_source(ErrorKind::of_dial(&error), error).at_stage(stage)
+    pub fn reason(&self) -> &Reason {
+        &self.failure
     }
-
-    /// What the diagnostics are to say of this error, whose source is a type that only the
-    /// connector knows. Known TLS goes before it.
-    #[doc(hidden)]
-    pub fn told_as(mut self, failure: HttpFailure) -> Self {
-        if self.tls().is_none() {
-            self.known = Some(Contained::new(Arc::new(Known::Told(failure))));
-        }
-        self
+    #[cfg(feature = "high-level-client")]
+    pub(crate) fn invalid(why: crate::BuildError) -> Self {
+        Self::new(Reason::Build(why))
     }
-
-    /// Records the TLS error behind this one, and whose TLS it is. For an error
-    /// with another source than the TLS stream's own, see [`Self::from_tls`].
-    pub fn with_tls(mut self, peer: TlsPeer, error: tls::Error) -> Self {
-        self.known = Some(Contained::new(Arc::new(Known::Tls(peer, error))));
-        self
-    }
-
-    /// The same failure in this phase of establishing a connection.
-    pub fn at_stage(mut self, stage: ConnectStage) -> Self {
-        self.connect_stage = Some(stage);
-        self
-    }
-
-    /// Says of a [`ConnectTimeout`](ErrorKind::ConnectTimeout) that a limit of the
-    /// connector itself ended the attempt, or a part of that limit, and not
-    /// [`Target::deadline`](crate::Target::deadline) or a part of that.
-    ///
-    /// The client gives such a timeout to the other requests too that waited for
-    /// this attempt. Any other says nothing about them, since each has its own
-    /// deadline.
-    pub fn of_own_limit(mut self) -> Self {
-        self.failure.spent(Spent::Connector);
-        self
-    }
-
-    pub(crate) fn invalid(why: crate::InvalidRequest) -> Self {
-        Self::with_source(ErrorKind::Invalid, why)
+    #[cfg(feature = "high-level-client")]
+    pub(crate) fn context(why: crate::ContextError) -> Self {
+        Self::new(Reason::Context(why))
     }
 
     /// What the stream of a [`Transport`](crate::Transport) reported while an
@@ -629,47 +680,39 @@ impl Error {
         let cut_off = reading && error.kind() == io::ErrorKind::UnexpectedEof;
         let mut broken = match peer {
             Some(peer) if tls::Error::of(&error).is_some() => Self::from_tls(peer, error),
-            _ => Self::caused(ErrorKind::Transport, error, false),
+            _ => Self::caused(Reason::Transport, error, false),
         };
         if cut_off {
-            broken.failure = Failure::Other(ErrorKind::Truncated);
+            broken.failure = Arc::new(Reason::Truncated);
         }
         broken
     }
 
-    /// The deadline that a dial was given ended this phase.
+    #[cfg(feature = "high-level-client")]
     pub(crate) fn timeout(stage: ConnectStage, end: Deadline) -> Self {
-        Self::new(ErrorKind::ConnectTimeout)
-            .at_stage(stage)
-            .of_deadline(end)
-    }
-
-    /// Says of a [`ConnectTimeout`](ErrorKind::ConnectTimeout) that all the time up
-    /// to `end` was used up, which is
-    /// [`Target::deadline`](crate::Target::deadline). A connector that gave the
-    /// attempt only a part of that time must not say so.
-    ///
-    /// If it is the end of the total timeout as well, the request's error is
-    /// [`TotalTimeout`](ErrorKind::TotalTimeout) with this one's source, and
-    /// otherwise this error is the source.
-    pub fn of_deadline(mut self, end: Deadline) -> Self {
-        self.failure.spent(Spent::Deadline(end));
-        self
-    }
-
-    /// A connector can return an error from a request of its own. In particular,
-    /// routing can fail before we have a dial whose number would replace that
-    /// request's connection. Only our dial or exchange can supply the evidence.
-    pub(crate) fn connector_failure(mut self) -> Self {
-        #[cfg(feature = "high-level-client")]
-        {
-            self.call = None;
+        Self {
+            connect_stage: Some(stage),
+            ..Self::new(Reason::AcquisitionTimeout(end))
         }
-        self.provenance = Provenance::Ordinary;
-        self.timed_out_in(Some(ConnectStage::Connector))
     }
-
+    pub fn connector(&self) -> Option<&ConnectReason> {
+        match self.reason() {
+            Reason::Connector(reason) => Some(reason),
+            _ => None,
+        }
+    }
+    pub fn dial(&self) -> Option<DialKind> {
+        match self.connector()? {
+            ConnectReason::Dial(d) => Some(d.kind()),
+            _ => None,
+        }
+    }
+    /// Also includes a timeout reported by the operating system or resolver.
+    pub fn ran_out(&self) -> bool {
+        self.is_timeout() || self.dial() == Some(DialKind::Silent)
+    }
     /// Where the request was when it ran out of time, unless the error knows.
+    #[cfg(feature = "high-level-client")]
     pub(crate) fn timed_out_in(mut self, stage: Option<ConnectStage>) -> Self {
         if matches!(
             self.kind(),
@@ -688,7 +731,7 @@ impl Error {
     /// address that the system gave up on is [`ErrorKind::Connect`] and not
     /// one of these.
     pub fn is_timeout(&self) -> bool {
-        self.kind().classification().timeout
+        self.kind().party() == Party::Time
     }
 
     /// The failure in the words of the diagnostics. What this client judged by itself comes
@@ -700,8 +743,9 @@ impl Error {
             if let Some((peer, error)) = self.tls() {
                 return tls_event(peer, TlsCause::Tls(error.diagnostic()));
             }
-            if let Some(dial) = source.and_then(|source| source.downcast_ref()) {
-                return DialError::diagnostic(dial);
+
+            if let Some(ConnectReason::Dial(dial)) = self.connector() {
+                return dial.diagnostic();
             }
             if let Some(Known::Told(told)) = self.known() {
                 return *told;
@@ -778,9 +822,8 @@ impl fmt::Debug for Error {
             );
             out.field("omitted_attempts", &lost.len().saturating_sub(4));
         }
-        if let Some(cause) = &self.source {
-            let error = cause.error();
-            if cause.plain {
+        if let Some(error) = self.source() {
+            if self.source.as_ref().is_some_and(|cause| cause.plain) {
                 out.field("source", &error);
             } else {
                 out.field("source", &Shown::new(error, crate::known));
@@ -893,6 +936,7 @@ impl fmt::Display for ErrorKind {
             Self::Truncated => "the connection ended before the response did",
             Self::RequestBody => "the body of the request could not be read",
             Self::UploadCutShort => "the server answered before the request body was sent",
+            Self::Text => "the response text is not UTF-8",
             Self::Decode => "the body of the response cannot be decoded",
             Self::Resume => "the response does not fit the transfer being resumed",
             Self::Json => "the JSON of the response cannot be read",
@@ -924,14 +968,9 @@ impl fmt::Display for Error {
         }
         // Where the kind says that the connection ended, which can have come of it.
         #[cfg(feature = "high-level-client")]
-        match (self.kind(), self.peer_goaway()) {
+        match (self.kind().connection_loss(), self.peer_goaway()) {
             (
-                ErrorKind::ConnectionClosed
-                | ErrorKind::Transport
-                | ErrorKind::Truncated
-                | ErrorKind::OriginTls
-                | ErrorKind::ProxyTls
-                | ErrorKind::PingTimeout,
+                Some(ConnectionLoss::Transport | ConnectionLoss::Tls | ConnectionLoss::Ping),
                 Some(PeerGoAway { code, .. }),
             ) => write!(f, "; the peer sent GOAWAY ({code}) on the connection"),
             _ => Ok(()),
@@ -944,7 +983,31 @@ where
     Self: Send + Sync + 'static,
 {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        Some(self.source.as_ref()?.error())
+        match self.reason() {
+            #[cfg(feature = "high-level-client")]
+            Reason::Wire(e) => Some(e.cause()),
+            #[cfg(feature = "high-level-client")]
+            Reason::BodyLength(e) => Some(e),
+            #[cfg(feature = "high-level-client")]
+            Reason::Reader(e) => Some(&***e),
+            Reason::Build(e) => Some(e),
+            Reason::Context(e) => Some(e),
+            #[cfg(feature = "high-level-client")]
+            Reason::Admission(e) => Some(e),
+            #[cfg(feature = "high-level-client")]
+            Reason::Reserved(e) => Some(e),
+            #[cfg(feature = "high-level-client")]
+            Reason::Setting(e) => Some(e),
+            #[cfg(feature = "high-level-client")]
+            Reason::Decode(e) => Some(e),
+            #[cfg(feature = "high-level-client")]
+            Reason::Text(e) => Some(e),
+            #[cfg(feature = "high-level-client")]
+            Reason::Json(e) => Some(e),
+            #[cfg(feature = "high-level-client")]
+            Reason::Resume(e) => Some(e),
+            _ => Some(self.source.as_ref()?.error()),
+        }
     }
 }
 
@@ -960,9 +1023,11 @@ impl From<Error> for io::Error {
         use io::ErrorKind as Io;
         error.provenance = Provenance::Ordinary;
         let below = || {
+            if let Some(ConnectReason::Dial(dial)) = error.connector() {
+                return Some(dial.io_kind());
+            }
             let source = error.source.as_ref()?.error();
-            let dial = source.downcast_ref::<DialError>().and_then(DialError::io);
-            Some(dial.or_else(|| source.downcast_ref())?.kind())
+            Some(source.downcast_ref::<io::Error>()?.kind())
         };
         let kind = error.kind().classification().terminal.unwrap_or_else(|| {
             match below().unwrap_or(Io::Other) {
@@ -982,7 +1047,7 @@ impl Error {
                 provenance: Provenance::Ordinary,
                 ..own.clone()
             },
-            None => Self::with_source(ErrorKind::Io, error),
+            None => Self::foreign(Reason::Io, error),
         }
     }
 }

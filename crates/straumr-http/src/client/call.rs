@@ -104,7 +104,11 @@ impl Client {
             };
             call.stage = Some(ConnectStage::Connector);
             let routed = home
-                .run(held_to(&deadline, routing.route(&view, &deadline)))
+                .run(async {
+                    held_to(&deadline, routing.route(&view, &deadline))
+                        .await
+                        .map_err(Error::from)
+                })
                 .await;
             // An answer that came in time goes to the pool, which judges the time after it.
             let routed = routed.or_else(|error| in_time(total, &deadline, Err(error)))?;
@@ -148,7 +152,12 @@ impl Client {
                 requirement: RouteRequirement::Any,
             };
             let connector = Arc::clone(&connector);
-            let work = async move { target.connect(connector.as_ref()).await };
+            let work = async move {
+                target
+                    .connect(connector.as_ref())
+                    .await
+                    .map_err(Error::from)
+            };
             let mut dialing = Dialing::new(ticket, &deadline, work);
             call.connects = dialing.connects();
             let dialed = std::future::poll_fn(|cx| dialing.poll(cx));
@@ -187,7 +196,7 @@ impl Client {
             .or_else(|| home.clock())
             .ok_or_else(|| {
                 call.hop
-                    .failure(crate::Error::invalid(crate::InvalidRequest::Runtime))
+                    .failure(crate::Error::context(crate::ContextError::Runtime))
             })?;
         let timeout = req.request().timeout.unwrap_or(self.cfg.total_timeout);
         let total = match outer {
@@ -197,12 +206,12 @@ impl Client {
             Some(outer) if straumr_time::same_time(outer.clock(), &clock) => {
                 outer.project(&clock).within(timeout)
             }
-            Some(_) => return Err(call.hop.failure(Error::invalid(InvalidRequest::Clock))),
+            Some(_) => return Err(call.hop.failure(Error::context(ContextError::Clock))),
         };
         let result = total
             .race(
                 self.follow(req, &total, &home, &mut call),
-                Error::new(ErrorKind::TotalTimeout),
+                Error::new(crate::Reason::TotalTimeout { waiting: None }),
             )
             .await;
         // A request that fails is no event, whatever its reason and its time limit: this goes to
@@ -233,7 +242,7 @@ impl Client {
             .await?;
         loop {
             if total.expired() {
-                return Err(Error::new(ErrorKind::TotalTimeout));
+                return Err(Error::new(crate::Reason::TotalTimeout { waiting: None }));
             }
             let Acquisition {
                 place: reserve,
@@ -313,7 +322,7 @@ impl Client {
                     continue;
                 }
             };
-            let (reader, budget) = response.open(
+            let (reader, budget, coding) = response.open(
                 &mut head,
                 reader,
                 progress.exchange(),
@@ -329,6 +338,7 @@ impl Client {
                 protocol: head.protocol,
                 handshake: head.handshake,
                 headers: head.headers,
+                coding,
                 redirect_refused,
                 body: ResponseBody::Reading(Reading {
                     reader,

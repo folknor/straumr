@@ -149,12 +149,12 @@ impl Request {
             if straumr_http_core::grammar::is_token(name.as_bytes()) {
                 Unbuilt::HeaderMap
             } else {
-                Unbuilt::Invalid(InvalidRequest::HeaderName)
+                Unbuilt::Invalid(BuildError::HeaderName)
             }
         })?;
         let value = value
             .header_value()
-            .map_err(|_| Unbuilt::Invalid(InvalidRequest::HeaderValue))?;
+            .map_err(|_| Unbuilt::Invalid(BuildError::HeaderValue))?;
         self.insert_field(name, value, Insertion::Replace)?;
         Ok(self)
     }
@@ -209,7 +209,7 @@ impl Request {
                 .chain(password.bytes())
                 .any(|b| b.is_ascii_control())
         {
-            return Err(Unbuilt::Invalid(InvalidRequest::BasicCredentials).into());
+            return Err(Unbuilt::Invalid(BuildError::BasicCredentials).into());
         }
         let pair = Secret::of([user.as_bytes(), b":", password.as_bytes()]);
         let mut text = Secret(Zeroizing::new(Vec::with_capacity(base64::encoded_len(
@@ -222,7 +222,7 @@ impl Request {
         // The value is the buffer itself, so there is no other copy.
         let value = Bytes::from_owner(Secret::of(value));
         let value = HeaderValue::from_maybe_shared(value)
-            .map_err(|_| Unbuilt::Invalid(InvalidRequest::HeaderValue))?;
+            .map_err(|_| Unbuilt::Invalid(BuildError::HeaderValue))?;
         self.insert_field(AUTHORIZATION, value, Insertion::Replace)?;
         Ok(self)
     }
@@ -263,7 +263,7 @@ impl Request {
     pub fn range(self, start: u64, end: Option<u64>) -> Result<Self> {
         self.header(
             "range",
-            range_field(start, end).ok_or(Unbuilt::Invalid(InvalidRequest::Range))?,
+            range_field(start, end).ok_or(Unbuilt::Invalid(BuildError::Range))?,
         )
     }
 }
@@ -354,12 +354,12 @@ pub enum ConstructionError {
 }
 
 impl ConstructionError {
-    pub(crate) fn rule(&self) -> InvalidRequest {
+    pub(crate) fn rule(&self) -> BuildError {
         match self {
-            Self::Url(_) => InvalidRequest::Url,
-            Self::Json(_) => InvalidRequest::Json,
-            Self::Query(_) => InvalidRequest::Query,
-            Self::Form(_) => InvalidRequest::Form,
+            Self::Url(_) => BuildError::Url,
+            Self::Json(_) => BuildError::Json,
+            Self::Query(_) => BuildError::Query,
+            Self::Form(_) => BuildError::Form,
         }
     }
 }

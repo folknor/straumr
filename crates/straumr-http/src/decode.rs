@@ -55,33 +55,45 @@ pub(crate) static ACCEPTED_CODINGS: std::sync::LazyLock<String> = std::sync::Laz
         .join(", ")
 });
 
-/// The one coding to undo, or None to hand the body over as it came. Every
-/// field and every list element counts alike (RFC 9110 section 8.4), and
-/// `identity` is no coding. A body with more than one coding, one this
-/// client does not know, or a field it cannot read is passed on undecoded
-/// with its headers intact, so the caller sees what happened instead of
-/// losing the response; `x-gzip` is `gzip` (RFC 9110 section 8.4.1.3).
-fn coding(headers: &HeaderMap) -> Option<DecoderKind> {
+/// How the client presents the response body. Untouched fields remain in the head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyCoding {
+    Identity,
+    Decoded(ContentCoding),
+    Untouched(Undecoded),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Undecoded {
+    Disabled,
+    Range,
+    Stacked,
+    Unknown,
+    Unreadable,
+}
+
+/// Count all fields as one list. Identity adds no transformation.
+fn coding(headers: &HeaderMap) -> std::result::Result<Option<DecoderKind>, Undecoded> {
     let mut found = None;
     for value in headers.get_all(CONTENT_ENCODING) {
         for token in straumr_http_core::grammar::list_elements(value.as_bytes()) {
-            let known = ContentCoding::parse(std::str::from_utf8(token).ok()?)?;
-            let Some(known) = DecoderKind::for_coding(known) else {
+            let token = std::str::from_utf8(token).map_err(|_| Undecoded::Unreadable)?;
+            let known = ContentCoding::parse(token).ok_or(Undecoded::Unknown)?;
+            let Some(codec) = DecoderKind::for_coding(known) else {
                 continue;
             };
-            if found.replace(known).is_some() {
-                return None;
+            if found.replace(codec).is_some() {
+                return Err(Undecoded::Stacked);
             }
         }
     }
-    found
+    Ok(found)
 }
 
 /// A resume check happens before redirect policy sees the status. Nothing
 /// edits headers or opens a codec until that policy accepts the response.
 pub(crate) struct ResponsePlan(Representation);
 enum Representation {
-    Pass,
+    Pass(BodyCoding),
     Decode(DecoderKind),
     Exact(u64),
 }
@@ -90,10 +102,25 @@ impl ResponsePlan {
         Self(Representation::Exact(length))
     }
     pub(crate) fn automatic(headers: &HeaderMap) -> Self {
-        Self(coding(headers).map_or(Representation::Pass, Representation::Decode))
+        Self(match coding(headers) {
+            Ok(Some(codec)) => Representation::Decode(codec),
+            Ok(None) => Representation::Pass(BodyCoding::Identity),
+            Err(why) => Representation::Pass(BodyCoding::Untouched(why)),
+        })
     }
-    pub(crate) fn pass() -> Self {
-        Self(Representation::Pass)
+    pub(crate) fn pass(headers: &HeaderMap, range: bool) -> Self {
+        let why = if range {
+            Undecoded::Range
+        } else {
+            Undecoded::Disabled
+        };
+        Self(Representation::Pass(
+            if matches!(coding(headers), Ok(None)) {
+                BodyCoding::Identity
+            } else {
+                BodyCoding::Untouched(why)
+            },
+        ))
     }
 
     pub(crate) fn open(
@@ -104,7 +131,7 @@ impl ResponsePlan {
         limit: DecodedBytes,
         wire: WireBytes,
         buffered: BufferedBytes,
-    ) -> (Reader, crate::body::budget::BodyBudget) {
+    ) -> (Reader, crate::body::budget::BodyBudget, BodyCoding) {
         let exact = match self.0 {
             Representation::Exact(length) => Some(length),
             _ => None,
@@ -117,11 +144,15 @@ impl ResponsePlan {
         } else {
             source
         };
-        let reader = match self.0 {
-            Representation::Decode(codec) => decode(&mut head.headers, source, exchange, codec),
-            _ => source,
+        let (reader, coding) = match self.0 {
+            Representation::Decode(codec) => (
+                decode(&mut head.headers, source, exchange, codec),
+                BodyCoding::Decoded(codec.coding()),
+            ),
+            Representation::Pass(coding) => (source, coding),
+            Representation::Exact(_) => (source, BodyCoding::Identity),
         };
-        (reader, budget)
+        (reader, budget, coding)
     }
 }
 
@@ -131,7 +162,7 @@ fn reader(
     source: Reader,
     exchange: straumr_diagnostics::HttpExchange,
 ) -> Reader {
-    match coding(headers) {
+    match coding(headers).ok().flatten() {
         Some(codec) => decode(headers, source, exchange, codec),
         None => source,
     }
@@ -224,11 +255,7 @@ fn classify(
         Err(_) => DecodeError::Corrupt(coding),
     };
     report(exchange, reason);
-    let kind = match reason {
-        DecodeError::Window { .. } => ErrorKind::Limit(LimitKind::DecoderWindow),
-        _ => ErrorKind::Decode,
-    };
-    Error::with_source(kind, reason).into()
+    Error::new(crate::Reason::Decode(reason)).into()
 }
 fn report(exchange: straumr_diagnostics::HttpExchange, reason: DecodeError) {
     use straumr_diagnostics::{Event, HttpCoding, HttpDecodeRejection as Cause};
@@ -238,8 +265,6 @@ fn report(exchange: straumr_diagnostics::HttpExchange, reason: DecodeError) {
         DecodeError::TrailingData(coding) => (coding, Cause::TrailingData),
         DecodeError::DictionaryRequired => (ContentCoding::Zstd, Cause::DictionaryRequired),
         DecodeError::Window { .. } => (ContentCoding::Zstd, Cause::Window),
-        // About text, whose coding was undone before that.
-        DecodeError::NotUtf8 { .. } => return,
     };
     let coding = match DecoderKind::for_coding(coding) {
         Some(DecoderKind::Gzip) => HttpCoding::Gzip,
@@ -326,7 +351,7 @@ fn zstd_error(error: &mzstd::DecodeError) -> io::Error {
         Z::InvalidData { .. } | Z::ChecksumMismatch { .. } | Z::ContentSizeMismatch { .. } => {
             fault(DecodeError::Corrupt(coding))
         }
-        Z::AllocationFailed => local(Error::new(ErrorKind::Local(
+        Z::AllocationFailed => local(Error::new(crate::Reason::Local(
             crate::LocalKind::DecoderAllocation,
         ))),
         // Streaming output and no session byte limits. The upstream enum is
@@ -563,11 +588,19 @@ mod tests {
             (&["gzip;q=1"], None),
         ] {
             assert_eq!(
-                coding(&map(fields)).map(DecoderKind::coding),
+                coding(&map(fields)).ok().flatten().map(DecoderKind::coding),
                 expected,
                 "{fields:?}"
             );
         }
+    }
+    #[test]
+    fn undecoded_reasons_are_distinct() {
+        assert_eq!(coding(&map(&["br", "gzip"])), Err(Undecoded::Stacked));
+        assert_eq!(coding(&map(&["unknown"])), Err(Undecoded::Unknown));
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_ENCODING, HeaderValue::from_bytes(&[255]).unwrap());
+        assert_eq!(coding(&headers), Err(Undecoded::Unreadable));
     }
     #[test]
     fn stacked_and_unknown_codings_pass_through() {
@@ -608,7 +641,7 @@ mod tests {
                     out[0] = byte;
                     Poll::Ready(Ok(1))
                 }
-                None if self.cut => Poll::Ready(Err(Error::new(ErrorKind::Truncated).into())),
+                None if self.cut => Poll::Ready(Err(Error::new(crate::Reason::Truncated).into())),
                 None => Poll::Ready(Ok(0)),
             }
         }

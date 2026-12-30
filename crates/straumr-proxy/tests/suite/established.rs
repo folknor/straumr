@@ -43,7 +43,7 @@ fn at(addr: SocketAddr) -> Target {
 /// A client for this version alone.
 fn only(version: ProtocolVersion, trust: &TlsPolicy) -> TlsPolicy {
     let policy = ClientPolicy::public().versions(&[version]);
-    trust.clone().with_client_policy(policy)
+    trust.clone().with_client_policy(policy).unwrap()
 }
 /// Those with a handshake, all of which are about TLS with the proxy.
 fn with_proxy(events: &[Event]) -> Vec<(ProxyRoute, TlsHandshake)> {

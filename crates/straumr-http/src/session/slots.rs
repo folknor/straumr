@@ -128,7 +128,7 @@ impl Slot {
             let mut leaving = Vec::new();
             let Some((_, wait)) = table.queue.iter_mut().find(|(id, _)| *id == own) else {
                 drop(table);
-                return Poll::Ready(Err(Error::new(ErrorKind::ConnectionClosed)));
+                return Poll::Ready(Err(Error::new(crate::Reason::ConnectionClosed)));
             };
             if !attached && std::mem::replace(&mut wait.claimed, true) {
                 drop(table);

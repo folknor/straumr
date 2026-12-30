@@ -474,7 +474,7 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
         }
     }
     impl ForwardRequest for Route {
-        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> Result<PreparedForward> {
+        fn authorize(self: Box<Self>, _: &http::Method, _: &str) -> ConnectResult<PreparedForward> {
             Ok(PreparedForward {
                 header: None,
                 exchange: self,
@@ -482,9 +482,9 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
         }
     }
     impl ForwardExchange for Route {
-        fn before_write(&mut self) -> Result<()> {
+        fn before_write(&mut self) -> ConnectResult<()> {
             if self.0.load(Ordering::SeqCst) {
-                Err(Error::new(ErrorKind::ProxyAuthenticationRejected))
+                Err(ConnectError::new(ConnectReason::AuthenticationRejected))
             } else {
                 Ok(())
             }
@@ -494,7 +494,7 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
             _: straumr_http_core::Status,
             _: &[&[u8]],
             _: Dispatch,
-        ) -> Result<()> {
+        ) -> ConnectResult<()> {
             Ok(())
         }
     }
@@ -541,7 +541,7 @@ fn resolver_failure_keeps_its_cause_and_origin() {
         fn resolve(&self, host: &str, port: u16) -> Resolve {
             assert_eq!((host, port), ("example.invalid", 80));
             let missing = io::Error::new(io::ErrorKind::NotFound, "test resolver");
-            Box::pin(async { Err(socket::DialError::lookup(missing)) })
+            Box::pin(async { Err(socket::LookupError::from(missing)) })
         }
     }
 
@@ -576,7 +576,7 @@ fn resolver_failure_keeps_its_cause_and_origin() {
 #[test]
 fn a_resolver_says_whose_failure_it_was() {
     use socket::DialError;
-    type Answer = fn() -> std::result::Result<Vec<std::net::SocketAddr>, DialError>;
+    type Answer = fn() -> std::result::Result<Vec<std::net::SocketAddr>, socket::LookupError>;
     struct Fixed(Answer);
     impl Resolver for Fixed {
         fn resolve(&self, _: &str, _: u16) -> Resolve {
@@ -598,12 +598,16 @@ fn a_resolver_says_whose_failure_it_was() {
             Failure::Unreachable,
         ),
         (
-            || Err(DialError::Expired),
+            || Err(socket::LookupError::Silent(io::ErrorKind::TimedOut.into())),
             ErrorKind::Connect,
             Failure::Silent,
         ),
         (
-            || Err(DialError::lookup(io::ErrorKind::PermissionDenied.into())),
+            || {
+                Err(socket::LookupError::from(io::Error::from(
+                    io::ErrorKind::PermissionDenied,
+                )))
+            },
             socket,
             Failure::Local,
         ),

@@ -276,7 +276,7 @@ const EXCESS_FIRST: [bool; 2] = [true, false];
 /// This is the outcome of one request, whose caller has it as the error. So it is no event,
 /// however useful it is to count: whoever wants that counts where the requests are made.
 fn full(limit: PoolLimit) -> Error {
-    Error::new(ErrorKind::PoolFull(limit))
+    Error::new(crate::Reason::PoolFull(limit))
 }
 
 pub(super) enum Checkout {

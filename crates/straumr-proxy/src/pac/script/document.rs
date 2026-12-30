@@ -1,6 +1,5 @@
 //! Direct document transport for PAC. No resolver or proxy connector is constructed.
 use super::{Runtime, limits};
-use crate::error::{dial, ran_out};
 use crate::{
     FileFailure, PacFetchFailure, TlsPolicy,
     work::aside::{aside, bounded::read_within},
@@ -80,21 +79,19 @@ impl From<straumr_http::Error> for ResponseFailure {
 ///
 /// The error goes to the application, which is not told of any host.
 fn judge(error: impl Into<ResponseFailure>) -> FetchFailure {
-    use straumr_http::ErrorKind;
     let failure = error.into();
-    let silent = matches!(&failure, ResponseFailure::Silent(error)
-        if matches!(error.kind(), ErrorKind::Truncated | ErrorKind::Transport | ErrorKind::ConnectionClosed));
+    let silent = matches!(
+        &failure, ResponseFailure::Silent(error)
+            if error.kind().connection_loss() == Some(straumr_http::ConnectionLoss::Transport)
+    );
     let (ResponseFailure::Silent(error) | ResponseFailure::Other(error)) = failure;
     // A server that answered said where to go on.
-    let unreachable = !ran_out(&error)
+    let unreachable = !error.ran_out()
         && !error.redirected()
         && (silent
             || matches!(
-                dial(&error),
-                Some(
-                    straumr_http::socket::DialError::Unreachable(_)
-                        | straumr_http::socket::DialError::NoRoute(_)
-                )
+                error.dial(),
+                Some(straumr_http::DialKind::Unreachable | straumr_http::DialKind::NoRoute)
             ));
     let error = error.without_origin();
     if unreachable {
@@ -191,15 +188,7 @@ pub(super) fn fetch(
     if status != straumr_http::StatusCode::OK {
         return Err(Failed(PacFetchFailure::Status(status)));
     }
-    // What the client decoded it does not list any more.
-    let coded = response
-        .headers
-        .get_all(header::CONTENT_ENCODING)
-        .iter()
-        .flat_map(|value| value.as_bytes().split(|b| *b == b','))
-        .map(<[u8]>::trim_ascii)
-        .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case(b"identity"));
-    if coded {
+    if matches!(response.coding, straumr_http::BodyCoding::Untouched(_)) {
         return Err(Failed(PacFetchFailure::ContentCoding));
     }
     let declared = response
@@ -232,7 +221,7 @@ mod tests {
     #[test]
     fn only_a_bare_failure_without_an_answer_is_unreachable() {
         use std::io::ErrorKind::*;
-        use straumr_http::{Error as Http, ErrorKind, socket::DialError};
+        use straumr_http::{Error as Http, Reason, socket::DialError};
         const FAILED: &str = "failed";
         let verdict = |failure: FetchFailure| match &failure.into() {
             Loaded::Unreachable(why) => {
@@ -248,26 +237,34 @@ mod tests {
         };
         // What a request makes of an end that was already on its way or still waiting.
         for kind in [
-            ErrorKind::ConnectionClosed,
-            ErrorKind::Truncated,
-            ErrorKind::Transport,
+            Reason::ConnectionClosed,
+            Reason::Truncated,
+            Reason::Transport,
         ] {
             assert_eq!(
-                verdict(judge(ResponseFailure::Silent(Http::new(kind)))),
+                verdict(judge(ResponseFailure::Silent(Http::new(kind.clone())))),
                 "unreachable"
             );
             assert_eq!(verdict(judge(Http::new(kind))), FAILED);
         }
         assert_eq!(
-            verdict(judge(ResponseFailure::Silent(Http::new(
-                ErrorKind::Protocol
-            )))),
+            verdict(judge(ResponseFailure::Silent(Http::new(Reason::Wire(
+                Arc::new(straumr_http::WireFailure::Http1(
+                    straumr_http_core::PeerError::UnexpectedData
+                ))
+            ))))),
             FAILED
         );
-        let late = Http::new(ErrorKind::TotalTimeout);
+        let late = Http::new(Reason::TotalTimeout { waiting: None });
         assert_eq!(verdict(judge(ResponseFailure::Silent(late))), "late");
 
-        let dial = |source| Http::from_dial(straumr_http::ConnectStage::Dial, source);
+        let dial = |source| {
+            Http::from(straumr_http::ConnectError::from_dial(
+                straumr_http::ConnectorStage::Dial,
+                source,
+                straumr_time::Deadline::NEVER,
+            ))
+        };
         for (error, expected) in [
             (
                 dial(DialError::Unreachable(ConnectionRefused.into())),
@@ -282,7 +279,7 @@ mod tests {
             // Also a local port that was taken, which says nothing about the
             // server.
             (dial(DialError::Local(AddrInUse.into())), FAILED),
-            (Http::new(ErrorKind::TotalTimeout), "late"),
+            (Http::new(Reason::TotalTimeout { waiting: None }), "late"),
         ] {
             let shown = format!("{error:?}");
             assert_eq!(verdict(judge(error)), expected, "{shown}");

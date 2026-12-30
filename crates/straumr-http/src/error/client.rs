@@ -90,7 +90,7 @@ impl Evidence {
 /// can be turned into: that one could be about a request that was.
 pub(crate) enum Unbuilt {
     Construction(crate::ConstructionError),
-    Invalid(crate::InvalidRequest),
+    Invalid(crate::BuildError),
     /// A header map cannot hold the field.
     HeaderMap,
     /// There was no random boundary for a multipart form.
@@ -108,7 +108,7 @@ impl From<Unbuilt> for Error {
             }
             Unbuilt::Invalid(why) => Self::invalid(why),
             Unbuilt::HeaderMap => Self::limit(LimitKind::HeaderMap),
-            Unbuilt::Random(e) => Self::with_source(ErrorKind::Local(LocalKind::Random), e),
+            Unbuilt::Random(e) => Self::foreign(Reason::Local(LocalKind::Random), e),
         };
         // As of a call that failed before it had a connection.
         let evidence = Evidence::unsent();
@@ -208,16 +208,22 @@ impl Error {
     /// Whether it answers for the requests that waited for the same dial. What
     /// is about the time of one request does not, and neither does what may be.
     pub(crate) fn is_shared(&self) -> bool {
-        self.failure.shared()
+        self.kind() != ErrorKind::TotalTimeout
+            && (self.kind() != ErrorKind::ConnectTimeout
+                || self.failure.limit() == Some(ConnectLimit::Connector))
     }
 
     /// The total timeout is over, and this is what was found with it. It is the
     /// cause, unless it is known to be about the same `end`.
     pub(crate) fn behind_total(self, end: Deadline) -> Self {
-        if matches!(self.failure,Failure::ConnectTimeout(Some(Spent::Deadline(deadline))) if deadline==end)
-        {
+        if self.failure.limit() == Some(ConnectLimit::Deadline(end)) {
             return Self {
-                failure: Failure::TotalTimeout,
+                failure: Arc::new(Reason::TotalTimeout {
+                    waiting: match self.connector() {
+                        Some(ConnectReason::Timeout { waiting, .. }) => *waiting,
+                        _ => None,
+                    },
+                }),
                 ..self
             };
         }
@@ -228,12 +234,12 @@ impl Error {
                 .call
                 .as_ref()
                 .map(|call| CallRecord::new(call.evidence)),
-            ..Self::caused(ErrorKind::TotalTimeout, Arc::new(self), true)
+            ..Self::caused(Reason::TotalTimeout { waiting: None }, Arc::new(self), true)
         }
     }
 
     pub(crate) fn limit(limit: LimitKind) -> Self {
-        Self::new(ErrorKind::Limit(limit))
+        Self::new(crate::Reason::Limit(limit))
     }
 
     /// What broke in this crate, without a caller or a peer at fault. The place is
@@ -242,7 +248,7 @@ impl Error {
     pub(crate) fn invariant() -> Self {
         let site = InvariantSite(std::panic::Location::caller());
         site.report();
-        Self::with_plain_source(ErrorKind::Local(LocalKind::Invariant), site)
+        Self::caused(Reason::Local(LocalKind::Invariant), Arc::new(site), true)
     }
 
     /// As [`Self::invariant`], for a refusal by the protocol engine that nothing
@@ -250,7 +256,7 @@ impl Error {
     #[track_caller]
     pub(crate) fn invariant_from(refusal: impl StdError + Send + Sync + 'static) -> Self {
         InvariantSite(std::panic::Location::caller()).report();
-        Self::with_source(ErrorKind::Local(LocalKind::Invariant), refusal)
+        Self::foreign(Reason::Local(LocalKind::Invariant), refusal)
     }
 
     /// The peer said over TLS why it goes away.
@@ -261,7 +267,7 @@ impl Error {
 
     /// The upload stopped at `failure`, whose TLS is that of this connection.
     pub(crate) fn cut_short(failure: Option<&Self>) -> Self {
-        let kind = ErrorKind::UploadCutShort;
+        let kind = Reason::UploadCutShort;
         match failure {
             None => Self::new(kind),
             Some(failure) => Self {
@@ -277,7 +283,7 @@ impl Error {
         #[cfg(feature = "blocking")]
         let error = match error.downcast::<crate::body::ReaderRefusal>() {
             Ok(crate::body::ReaderRefusal(kind, source)) => {
-                return Self::with_source(ErrorKind::Local(kind), source);
+                return Self::foreign(Reason::Local(kind), source);
             }
             Err(error) => error,
         };
@@ -285,22 +291,28 @@ impl Error {
             .get_ref()
             .and_then(|e| e.downcast_ref::<crate::body::Missed>());
         match mismatch {
-            Some(&crate::body::Missed(mismatch)) => {
-                Self::with_source(ErrorKind::RequestBody, mismatch)
-            }
-            None => Self::with_source(ErrorKind::RequestBody, error),
+            Some(&crate::body::Missed(mismatch)) => Self::new(Reason::BodyLength(mismatch)),
+            None => Self::new(Reason::Reader(Contained::new(Arc::new(error)))),
         }
     }
 
     /// A forward proxy speaks once the connection is there. The stage of an
     /// error it brings from elsewhere is not one of this request.
-    pub(crate) fn connected(mut self) -> Self {
-        self.connect_stage = None;
-        self
+    pub(crate) fn closed(cause: Self) -> Self {
+        Self::foreign(Reason::ConnectionClosed, cause)
+    }
+    pub(crate) fn interrupted_write(cause: Self) -> Self {
+        Self::foreign(Reason::Transport, cause)
+    }
+    #[cfg(feature = "blocking")]
+    pub(crate) fn thread(error: io::Error) -> Self {
+        Self::foreign(Reason::Local(LocalKind::Thread), error)
+    }
+    pub(crate) fn forwarded(error: ConnectError) -> Self {
+        Self::from_connector(error, None)
     }
 
-    /// The dial of this connection failed with this, whatever the connector's error says of
-    /// another one.
+    /// The client knows which dial this failure belongs to.
     pub(crate) fn of_dial(mut self, connection: ClientConnection) -> Self {
         let evidence = Evidence::unsent();
         self.call = Some(CallRecord::new(Evidence {
@@ -321,14 +333,11 @@ impl Error {
 
     /// The immediate body failure. A nested client error belongs to the reader.
     pub fn body_failure(&self) -> Option<RequestBodyFailure<'_>> {
-        if self.kind() != ErrorKind::RequestBody {
-            return None;
-        }
-        let source = self.source()?;
-        if let Some(mismatch) = source.downcast_ref::<crate::BodyMismatch>() {
-            return Some(RequestBodyFailure::Length(*mismatch));
-        }
-        let io = source.downcast_ref::<io::Error>()?;
+        let io = match self.reason() {
+            Reason::BodyLength(e) => return Some(RequestBodyFailure::Length(*e)),
+            Reason::Reader(io) => &***io,
+            _ => return None,
+        };
         Some(match io.get_ref() {
             Some(e) if e.is::<crate::body::Panicked>() => RequestBodyFailure::Panicked,
             Some(e) if e.is::<crate::body::ImpossibleCount>() => {
@@ -550,7 +559,7 @@ impl Error {
 
 #[test]
 fn debug_bounds_lost_attempts() {
-    let mut error = Error::new(ErrorKind::ConnectionClosed);
+    let mut error = Error::new(crate::Reason::ConnectionClosed);
     error.call = Some(Box::new(CallRecord {
         origin: None,
         evidence: Evidence::unsent(),

@@ -56,7 +56,7 @@ impl AsyncRead for LateFailure {
         _: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         self.0.slip(Duration::from_secs(1));
-        Poll::Ready(Err(Error::new(ErrorKind::Truncated).into()))
+        Poll::Ready(Err(Error::new(crate::Reason::Truncated).into()))
     }
 }
 
@@ -100,7 +100,11 @@ fn total_keeps_the_failure_of_a_late_response_read() {
 #[test]
 fn a_result_is_judged_at_one_moment() {
     let secs = Duration::from_secs;
-    let failed = || Err(Error::new(ErrorKind::Connect));
+    let failed = || {
+        Err(Error::from(crate::ConnectError::new(
+            crate::ConnectReason::Other,
+        )))
+    };
     for (total, connect, value, failure) in [
         // Each of the two results below is a second later than what is
         // before it, and the first of them two seconds into the total.
@@ -139,7 +143,7 @@ fn a_request_within_a_cutoff_ends_with_it() {
     impl Connector for Asked {
         fn connect(&self, target: Target) -> Connect<'_> {
             self.0.lock().unwrap().push(target.deadline.end());
-            Box::pin(async { Err(Error::new(ErrorKind::Connect)) })
+            Box::pin(async { Err(crate::ConnectError::new(crate::ConnectReason::Other)) })
         }
     }
     let secs = Duration::from_secs;
