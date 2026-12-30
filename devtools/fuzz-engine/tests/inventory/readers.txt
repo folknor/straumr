@@ -1,0 +1,414 @@
+# What becomes of every reader. main.rs beside this file says how it is read.
+
+# HTTP
+
+= http1_server: request
+straumr-http-core: ServerConn::feed parse_request_head
+straumr-http-core/src/
+
+= http1_client: response
+straumr-http-core: ClientConn::feed parse_response_head
+
+= chunk_line: size
+straumr-http-core: ChunkedDecoder::decode
+
+= http_date: fixdate
+straumr-http-core: HttpDate::parse_unix_seconds
+
+= http_date: delay
+straumr-http-core: RetryAfter::parse
+
+= conditional: tag
+straumr-http-core: EntityTag::parse
+
+= resume: tag
+straumr-http-core: EntityTag::strong
+straumr-http: download download_sized
+
+= changed_head: fields
+straumr-http-core: validate_field Authority::parse OwnedAuthority::parse RequestPath::parse PathAndQuery::parse check_target_chars OwnedRequestHead::build
+
+= built_head: request
+straumr-http-core: upgrade_get upgrade_field upgrade_tokens OwnedResponseHead::build parse_decimal
+
+= h2_server: request
+straumr-http-core: Connection::feed FrameHeader::parse h2/frame/mod.rs::decode Settings::from_payload
+straumr-http-core/src/h2/
+
+= hpack: fields
+straumr-http-core: Decoder::decode
+straumr-http-core/src/h2/hpack/
+
+= hpack: huffman
+straumr-http-core: h2/hpack/huffman.rs::decode
+
+= priority: priority
+straumr-http-core: PriorityParams::parse PriorityParams::try_parse
+
+= not: what the application says of its own request or reply, checked before it is sent
+straumr-http-core: validate_trailer ReservedHeader::for_name OriginForm::parse HostPort::parse HostPort::checked Origin::parse Scheme::parse WebScheme::parse
+straumr-http: Request::get Request::new probe upload OriginHost::from_parts known_addresses known_host
+straumr-http/src/client/config.rs
+straumr-http/src/body.rs
+
+= not: writes a frame
+straumr-http-core: h2/frame/mod.rs::encode settings_frame
+
+= bodies: gzip
+straumr-http/src/decode.rs
+straumr-http/src/session/
+straumr-http/src/session.rs
+
+= resume: acknowledged
+straumr-http: parse_acknowledgement
+straumr-http/src/resume.rs
+
+= not: gives the one field of a response to RetryAfter::parse
+straumr-http: retry_after
+
+= not: gives the bytes of a socket to the session of straumr-tls
+straumr-http: TlsSession::open
+straumr-http/src/socket/
+
+# The server
+
+= server_connection: HTTP/1.1
+straumr-server: web/runtime.rs::serve_connection
+straumr-server/src/
+
+= form: form
+straumr-server/src/web/multipart.rs
+
+= media_type: parameters
+straumr-server/src/web/media.rs
+
+= urlencoded: form
+straumr-server/src/web/decode.rs
+
+= forwarded: header
+straumr-server/src/web/forwarded.rs
+
+= conditional: range
+straumr-server: unique
+straumr-server/src/web/conditional.rs
+
+= accept_encoding: coding
+straumr-server/src/web/coding.rs
+
+= basic: bearer
+straumr-server: require_bearer
+straumr-server/src/web/headers.rs
+
+= cookies: cookie
+straumr-server: cookie
+
+= not: the same path below another transport, with real sockets
+straumr-server: Acceptor::accept_async Acceptor::accept_http2
+straumr-server/src/blocking/
+
+= not: what the application says of its own routes, files, identity and cookies
+straumr-server: Identity::from_der Identity::from_pem Identity::self_signed Identity::self_signed_with_sources ContentType::new Embedded::new SessionCookie::new Request::new Request::with_info
+straumr-server/src/router.rs
+straumr-server/src/tls.rs
+
+= not: judges one segment of a path behind RawPath::decode, which the target urlencoded reads. Only a directory on the disk asks for it, and its own tests have the names that are refused
+straumr-server/src/web/files/
+
+= not: compresses what the application sends. The target gzip has the encoder
+straumr-server/src/web/compress/
+
+# Proxies
+
+= proxy_reply: open
+straumr-proxy: Handshake::received Connect::receive Socks4::receive Socks5::receive
+straumr-proxy/src/handshake.rs
+
+= proxy_challenge: digest
+straumr-proxy/src/auth/
+
+= ntlm: answered
+straumr-proxy/src/auth/ntlm.rs
+
+= proxy_url: proxy
+straumr-proxy: Proxy::parse Proxy::new
+straumr-proxy/src/proxy.rs
+straumr-proxy/src/host.rs
+
+= pac_answer: proxy
+straumr-proxy: parse_pac_result decode_pac_result
+straumr-proxy/src/pac/mod.rs
+
+= bypass: bypassed
+straumr-proxy: Bypass::parse Target::new Target::parse
+straumr-proxy/src/bypass.rs
+straumr-proxy/src/glob.rs
+straumr-proxy/src/target.rs
+
+= not: Boa reads a script and runs it, on a thread of its own that goes on after a call. The counters of the engine have no place for that. The tests of the crate have the limits, and hold the functions that a script calls to what the reference of PAC says
+straumr-proxy: PacScript::new PacScript::with_date_sources PacScript::with_runtime
+straumr-proxy/src/pac/
+
+= not: SSPI of Windows reads the token
+straumr-proxy/src/auth/sspi.rs
+
+= not: what the application says of whom it logs in to
+straumr-proxy: LoginPolicy::new Attempt::initial
+
+= not: moves the bytes of a socket through a Handshake
+straumr-proxy: drive
+
+= not: settings of this machine and of this user, from its own files and programs. They are private to the crate, and its tests have broken ones
+straumr-proxy/src/system/
+straumr-proxy/src/resolver/
+straumr-proxy/src/resolver.rs
+straumr-proxy/src/work/
+
+# SFTP
+
+= sftp: packet
+straumr-sftp: Message::decode
+straumr-sftp/src/proto/
+
+= sftp: payload
+straumr-sftp: Limits::decode StatVfs::decode
+
+= sftp: reply
+straumr-sftp: Engine::receive
+straumr-sftp/src/session.rs
+straumr-sftp/src/model/
+
+= sftp: host key
+straumr-sftp: read_login
+straumr-sftp/src/login.rs
+straumr-sftp/src/text.rs
+
+= not: a hint on one line of ssh about our own command line, for the text of an error
+straumr-sftp/src/options.rs
+
+= not: moves the bytes of a pipe into an Engine
+straumr-sftp: driver/blocking.rs::Sftp::from_io driver/tokio.rs::Sftp::from_io
+straumr-sftp/src/driver/
+
+= not: what the application says of its paths, its server and its secrets
+straumr-sftp: RemotePath::new RemoteName::new SymlinkTarget::new Secret::passphrase Secret::password SshConfig::new User::new
+straumr-sftp/src/ssh.rs
+
+# WebSocket
+
+= connection_server: message
+straumr-ws: Connection::feed Connection::feed_all
+straumr-ws/src/
+
+= frame_header: header
+straumr-ws: FrameHeader::decode
+straumr-ws/src/frame.rs
+
+= client_head: opened
+straumr-ws: ClientHandshake::verify ClientHandshake::verify_head
+
+= server_head: accepted
+straumr-ws: server/acceptor.rs::accept ServerHandshake::from_head ServerHandshake::accept
+
+= handshake_key: key
+straumr-ws: ServerHandshake::from_request accept_key
+
+= origin_policy: permitted
+straumr-ws: OriginPolicy::allow
+
+= openings: opened
+straumr-ws: Acceptor::accept ServerOpening::feed ClientOpening::feed ClientOpening::with_entropy ResponseReader::read blocking/handshake.rs::connect_with tokio/handshake.rs::accept_with tokio/handshake.rs::connect_with Destination::new
+
+= blocking_driver: message
+straumr-ws: WebSocket::read_into dial/blocking.rs::dial
+
+= async_driver: message
+straumr-ws: Session::receive_into WebSocket::from_upgraded
+
+= url: url
+straumr-ws: WsUrl::parse
+
+= not: the same as connect_with or accept_with, with settings or a time of its own
+straumr-ws: blocking/handshake.rs::connect blocking/handshake.rs::connect_until tokio/handshake.rs::accept tokio/handshake.rs::accept_until tokio/handshake.rs::connect tokio/handshake.rs::connect_until dial/tokio.rs::dial
+
+= not: what the application sends
+straumr-ws: CloseFrame::new OwnedCloseFrame::new ControlPayload::new ControlRef::new PreparedMessage::try_binary PreparedMessage::try_text
+
+# TLS and certificates
+
+= tls13_client: complete
+straumr-tls: Connection::feed Verifier::verify CertificatePolicy::verify_server_chain
+straumr-tls/src/
+
+= tls13_server: mutual
+straumr-tls: CertificatePolicy::verify_client_chain
+
+= path: accepted
+straumr-tls: CertificatePolicy::verify_server_path CertChain::new ReferenceName::parse
+
+= client_hello: hello
+straumr-tls: ClientHelloPeeker::feed peek_client_hello
+
+= tls_stream: opened
+straumr-tls: TlsStream::new TlsStream::new_async TlsStream::new_futures
+
+= not: the same as TlsStream::new, with settings of the caller
+straumr-tls: TlsStream::new_awaiting TlsStream::new_awaiting_on TlsStream::new_async_awaiting TlsStream::new_async_on TlsStream::new_futures_awaiting TlsStream::new_futures_on
+
+= x509: read
+straumr-tls: Certificate::from_der Certificate::from_der_with_budget Certificate::from_pem Certificate::from_pem_with_budget CertificateInspection::from_der CertificateInspection::from_der_with_budget CertificateInspection::from_pem CertificateInspection::from_pem_with_budget CertificateRef::read Name::from_der NameRef::from_der SpkiRef::from_der KeyIdentifier::from_bytes
+straumr-tls/src/x509/
+
+= x509: anchor
+straumr-tls: RootCertStore::add_all_pem RootCertStore::add_der RootCertStore::add_pem
+
+= csr: read
+straumr-tls: CertificationRequest::from_der CertificationRequest::from_der_with_budget CertificationRequest::from_pem CertificationRequest::from_pem_with_budget
+straumr-tls/src/x509/csr.rs
+
+= crl: read
+straumr-tls: CertificateRevocationList::from_der CertificateRevocationList::from_der_with_budget CertificateRevocationList::from_pem CertificateRevocationList::from_pem_with_budget CrlInspection::from_der CrlInspection::from_der_with_budget CrlInspection::from_pem CrlInspection::from_pem_with_budget
+straumr-tls/src/x509/crl.rs
+
+= crl: stored
+straumr-tls: CrlStore::add_all_pem CrlStore::add_all_pem_with_budget CrlStore::add_der CrlStore::add_der_with_budget CrlStore::add_pem CrlStore::add_pem_with_budget
+
+= ocsp: read
+straumr-tls: OcspResponse::from_der OcspResponse::from_der_with_budget OcspResponse::from_pem OcspResponse::from_pem_with_budget
+straumr-tls/src/x509/ocsp.rs
+
+= ocsp: nonce
+straumr-tls: OcspResponse::check_for_cert_with_nonce
+
+= sct: valid
+straumr-tls: parse_sct_list sct_list_from_extension verify_standalone_scts
+straumr-tls/src/x509/sct.rs
+
+= keys: log
+straumr-tls: CtLog::from_spki_der
+
+= keys: algorithm
+straumr-tls: SignatureAlgorithmIdentifier::from_der
+
+= not: judges a signature. The target verified of x509 and the handshakes get here by the certificates and the messages that have one
+straumr-tls: verify
+
+= not: what the application or the settings say of this end
+straumr-tls: ReferenceName::parse_hosts AlpnOffer::new NamedGroup::from_name Identity::new Identity::with_signer SystemTrust::with_extra_roots
+straumr-tls/src/tls/config.rs
+straumr-tls/src/tls/config/
+straumr-tls/src/tls/identity.rs
+straumr-tls/src/tls/keylog.rs
+straumr-tls/src/roots.rs
+straumr-tls/src/roots/
+
+= not: gives a chain to the verifier of the system, and reads what that says in its own types
+straumr-tls/src/system/
+
+= not: names for a certificate that is to be made. One that was read has its names from GeneralNames
+straumr-tls: GeneralName::dns GeneralName::email GeneralName::hosts GeneralName::uri DnsPattern::parse DnsBase::parse Mailbox::parse EmailBase::parse Uri::parse UriBase::parse crl_distribution_points
+straumr-tls/src/x509/names.rs
+straumr-tls/src/x509/crl/build.rs
+straumr-tls/src/x509/issue.rs
+
+# Cryptography and its DER
+
+= der: whole
+straumr-crypto: Reader::only_sequence Parameters::element
+
+= der: integer
+straumr-crypto: unsigned_integer unsigned_u32
+
+= der: identifier
+straumr-crypto: Oid::from_body
+
+= pem: base64
+straumr-crypto: base64_decode base64_decode_secret
+straumr-crypto/src/der/pem.rs
+
+= pem: document
+straumr-crypto: pem_decode pem_decode_secret
+straumr-crypto/src/der/pem/
+
+= keys: algorithm
+straumr-crypto: AlgorithmIdentifier::from_der DerElement::from_der
+
+= keys: curve
+straumr-crypto: CurveId::from_ec_parameters_der
+straumr-crypto/src/ec/parameters.rs
+
+= keys: signature
+straumr-crypto: EcdsaSignature::from_der
+
+= keys: point
+straumr-crypto: EcPublicKey::from_sec1 EcPublicKey::from_uncompressed_sec1
+
+= keys: default
+straumr-crypto: AnyPublicKey::from_spki_der AnyPublicKey::from_spki_pem AnyPublicKey::parse_spki SubjectPublicKeyInfo::from_der
+
+= keys: rsa
+straumr-crypto: AnyPublicKey::from_spki_der_with_rsa_policy AnyPublicKey::from_spki_pem_with_rsa_policy
+
+= keys: pkcs1 default
+straumr-crypto: RsaPublicKey::from_pkcs1_der RsaPublicKey::from_pkcs1_pem
+
+= keys: pkcs1
+straumr-crypto: RsaPublicKey::from_pkcs1_der_with_policy RsaPublicKey::from_pkcs1_pem_with_policy
+
+= keys: mldsa
+straumr-crypto: PublicKey::from_spki_der
+
+= private_keys: ec
+straumr-crypto: PrivateKeyReadOptions::read_der PrivateKeyReadOptions::read_pem
+straumr-crypto/src/keys/
+
+= private_keys: mldsa
+straumr-crypto: PrivateKeyReadOptions::read_der_as PrivateKeyReadOptions::read_pem_as
+
+= private_keys: sec1
+straumr-crypto: EcdsaPrivateKey::from_sec1_der EcdsaPrivateKey::from_bytes
+straumr-crypto/src/ec/
+
+= private_keys: pkcs1 default
+straumr-crypto: RsaPrivateKey::from_pkcs1_der
+
+= private_keys: pkcs1
+straumr-crypto: RsaPrivateKey::from_pkcs1_der_with_policy
+
+= private_keys: jose
+straumr-crypto: Ps256Signer::from_pem Ps256Signer::from_pkcs8_der
+
+= pbes2: opened
+straumr-crypto: decrypt_with_limits
+straumr-crypto/src/keys/pbes2.rs
+straumr-crypto/src/keys/pbes2/
+
+= pbes2: default
+straumr-crypto: decrypt decrypt_pem decrypt_pem_with_limits
+
+= mldsa_keys: public
+straumr-crypto: PublicKey::from_bytes
+
+= mldsa_keys: expanded
+straumr-crypto: PrivateKey::from_expanded_bytes
+
+= mldsa_signature: verified
+straumr-crypto: Signature::parse PublicKey::verify
+straumr-crypto/src/mldsa/
+
+= p384_mlkem1024_client_share: accepted
+straumr-crypto/src/mlkem/
+
+= not: arithmetic over bytes of any content, with no format to get wrong. The vectors and the differential tests of the crate have it at each level of the CPU, and the handshakes get to it
+straumr-crypto: last_nonzero hkdf_expand pbkdf2 SecureDrbg::new Hmac::verify MacTag::verify Aead::open ChaCha20Poly1305::try_decrypt Gcm::try_decrypt EcPublicKey::verify Fitting::verify Ps256Verifier::verify RsaPublicKey::verify_pkcs1v15 DigestPss::sign_with_salt PssSpec::sign_with_salt PssSpec::verify PssSpec::verify_any_salt
+straumr-crypto/src/
+
+# What the others share
+
+= basic: basic
+straumr-base: decode_checked
+
+= not: writes what it is given
+straumr-base: write_escaped
+
+= not: collects the output of a program of this machine, whatever it is
+straumr-diagnostics: bounded

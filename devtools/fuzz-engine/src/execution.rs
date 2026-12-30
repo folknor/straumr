@@ -4,6 +4,7 @@
 //! A failure ends whatever the input was run for. The target may have left anything behind.
 
 use std::{
+    cell::Cell,
     collections::BTreeSet,
     fmt, io,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -20,10 +21,34 @@ use crate::watchdog::Watch;
 /// measures the call itself. The supervisor also stops a stalled worker.
 pub const INPUT_LIMIT: Duration = Duration::from_secs(5);
 
+/// More turns than all loops of a target take together for any input. Fewer of the slowest kind
+/// take longer than [`INPUT_LIMIT`].
+pub const TURN_LIMIT: u64 = 2_000_000;
+
+thread_local! {
+    static TURNS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Count a turn of a loop in a target. Every `loop` and `while` begins with this, and so does
+/// what the code under test calls as often as it likes, such as a clock.
+///
+/// That is the one way in which work without an end is found, whether it is a call that never
+/// has a result, a wake that comes again and again, or input that is not consumed. It
+/// panics once an input had [`TURN_LIMIT`] of them. If the code under test catches that, the
+/// input fails when the target returns. The supervisor is for a single call that never
+/// returns. Each thread counts for itself.
+pub fn turn() {
+    let turns = TURNS.get() + 1;
+    TURNS.set(turns);
+    assert!(turns <= TURN_LIMIT, "this input has no end");
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum Failure {
     /// The hook has said how by then.
     Panicked,
+    /// The target took all of its turns, and did not hear of it.
+    Endless,
     TooSlow,
     /// The target reports something that nobody has seen it do.
     Unstated(&'static str),
@@ -39,6 +64,7 @@ impl fmt::Display for Failed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.why {
             Failure::Panicked => f.write_str("panicked")?,
+            Failure::Endless => f.write_str("had no end")?,
             Failure::TooSlow => f.write_str("was too slow")?,
             Failure::Unstated(mark) => write!(f, "reached {mark:?}, which no seed states")?,
         }
@@ -55,6 +81,7 @@ pub(crate) struct Ran {
 /// The time is that of the target alone.
 fn execute(target: &Target, input: &[u8], now: fn() -> Instant) -> Result<Ran, Failed> {
     let mut marks = Marks::default();
+    TURNS.set(0);
     let start = now();
     let result = catch_unwind(AssertUnwindSafe(|| (target.run)(input, &mut marks)));
     let took = now().duration_since(start);
@@ -63,6 +90,7 @@ fn execute(target: &Target, input: &[u8], now: fn() -> Instant) -> Result<Ran, F
             discard(panic);
             Failure::Panicked
         }
+        Ok(()) if TURNS.get() > TURN_LIMIT => Failure::Endless,
         Ok(()) if took > INPUT_LIMIT => Failure::TooSlow,
         Ok(()) => {
             return Ok(Ran {
@@ -201,6 +229,15 @@ mod tests {
                 [0] => panic!("a panic"),
                 [1] => panic_any(Bomb),
                 [2] => marks.reached("other"),
+                [4] => loop {
+                    turn();
+                },
+                [5] => {
+                    let endless = || loop {
+                        turn();
+                    };
+                    discard(catch_unwind(endless).unwrap_err());
+                }
                 _ => {}
             }
         },
@@ -218,6 +255,8 @@ mod tests {
         assert_eq!(why(0).unwrap_err(), Failure::Panicked);
         assert_eq!(why(1).unwrap_err(), Failure::Panicked);
         assert_eq!(why(2).unwrap_err(), Failure::Unstated("other"));
+        assert_eq!(why(4).unwrap_err(), Failure::Panicked);
+        assert_eq!(why(5).unwrap_err(), Failure::Endless);
         assert_eq!(why(3).unwrap().marks, stated);
         let seeds = [Seed::new("bad", [0], &["read"])];
         let error = check_seeds(&mut Watch::default(), &TARGET, &seeds).unwrap_err();

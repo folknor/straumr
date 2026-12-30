@@ -140,6 +140,7 @@ impl Hash {
         let mut out = Vec::new();
         let mut a = self.mac(secret, &[label, seed]);
         while out.len() < len {
+            straumr_fuzz_engine::turn();
             out.extend(self.mac(secret, &[&a, label, seed]));
             a = self.mac(secret, &[&a]);
         }
@@ -357,6 +358,7 @@ pub struct Record<'a> {
 pub fn records(mut wire: &[u8]) -> Vec<Record<'_>> {
     let mut out = Vec::new();
     while !wire.is_empty() {
+        straumr_fuzz_engine::turn();
         let ([content, major, minor, high, low], rest) =
             wire.split_first_chunk().expect("the header of a record");
         let len = usize::from(u16::from_be_bytes([*high, *low]));
@@ -432,6 +434,7 @@ type Extensions<'a> = Vec<(usize, &'a [u8])>;
 fn extensions(mut list: &[u8]) -> Option<Extensions<'_>> {
     let mut out = Extensions::new();
     while !list.is_empty() {
+        straumr_fuzz_engine::turn();
         let kind = number(&mut list, 2)?;
         let body = vector(&mut list, 2)?;
         if out.iter().any(|&(known, _)| known == kind) {
@@ -570,6 +573,7 @@ pub fn certificates(raw: &[u8], tls13: bool) -> Option<Vec<&[u8]>> {
     let mut list = vector(&mut rest, 3)?;
     let mut out = Vec::new();
     while !list.is_empty() {
+        straumr_fuzz_engine::turn();
         out.push(vector(&mut list, 3)?);
         if tls13 {
             let _extensions = vector(&mut list, 2)?;

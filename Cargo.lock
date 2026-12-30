@@ -1595,6 +1595,7 @@ dependencies = [
  "futures-lite",
  "mbrotli",
  "mzstd",
+ "serde_json",
  "straumr-crypto",
  "straumr-fuzz-engine",
  "straumr-http",
@@ -1617,6 +1618,7 @@ dependencies = [
  "straumr-base",
  "straumr-test-support",
  "straumr-time",
+ "syn 3.0.12",
 ]
 
 [[package]]

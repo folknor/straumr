@@ -66,8 +66,7 @@ const LONG: usize = 70_000;
 const SECOND: Duration = Duration::from_secs(1);
 /// Every limit of the server is far below this, however many of them follow one another.
 const PATIENCE: Duration = Duration::from_secs(48 * 3600);
-const POLLS: usize = 400_000;
-/// After so many the stream does all that it is asked for. A long answer in pieces of one byte is
+/// After so many polls the stream does all that it is asked for. A long answer in pieces of one byte is
 /// no hang, but takes too long.
 const HELD_OFF: usize = 20_000;
 /// Neither is one that the server or the application makes itself, or takes for a departure.
@@ -449,6 +448,7 @@ async fn take(body: &mut Body, most: usize, own: &Own) -> io::Result<()> {
     let mut buf = vec![0; 2048];
     let mut left = most;
     while left > 0 {
+        straumr_fuzz_engine::turn();
         let size = left.min(buf.len());
         let read = body.read(&mut buf[..size]).await;
         let at = own.delivered.load(Ordering::Relaxed);
@@ -811,10 +811,10 @@ fn run(setup: &Setup, script: Script, peer: &mut dyn Peer) -> Outcome {
         let serve = serve_connection(stream, &app, config, info, EventSink::new(tx).into());
         let mut serve = pin!(serve);
         loop {
+            straumr_fuzz_engine::turn();
             let polled = woken.0.swap(false, Ordering::Relaxed);
             if polled {
                 polls += 1;
-                assert!(polls < POLLS, "woken again and again: {:?}", locked(&log));
                 if polls == HELD_OFF {
                     for side in [Side::Input, Side::Output] {
                         line.borrow_mut().wire.script(side, []);

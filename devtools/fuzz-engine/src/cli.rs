@@ -8,7 +8,7 @@ use crate::{
     execution::{RunError, check_seeds, replay_input},
     run::{End, Progress, Report, fuzz},
     target::{Target, check_names},
-    watchdog,
+    watchdog::{self, CPUS, Part},
 };
 
 /// Longest CLI run per target, in seconds.
@@ -67,7 +67,8 @@ fn inventory(targets: &[Target]) {
     }
 }
 
-fn finish(name: &str, random: u64, report: Result<Report, RunError>) {
+/// The run has passed only with its last part, which says so for all of them.
+fn finish(name: &str, random: u64, part: Part, report: Result<Report, RunError>) {
     let report = match report {
         Ok(report) => report,
         Err(error) => {
@@ -81,9 +82,10 @@ fn finish(name: &str, random: u64, report: Result<Report, RunError>) {
             std::process::exit(watchdog::REPORTED_ERROR);
         }
     };
-    let description = verdict(name, &report);
+    let description = format!("{}, cpu={}", verdict(name, &report), Part::cpu());
     println!("{description}");
     let tag = match report.end {
+        End::Passed if !part.is_last() => return,
         End::Passed => "passed",
         End::Expired { .. } => "expired",
         End::Failed { .. } => "failed",
@@ -121,7 +123,8 @@ pub fn main(targets: &[Target], root: &Path) -> io::Result<()> {
         }
         ["minimise", name] => {
             let target = find(name)?;
-            watchdog::supervise(root, &args, None, |watch| {
+            // Only the edges that this CPU has are counted.
+            watchdog::supervise(root, &args, &[], None, |watch| {
                 let _guard = guard(root)?;
                 let pass = minimise(watch, root, target)?;
                 println!("{name}: removed {} of {} inputs", pass.removed, pass.of);
@@ -130,12 +133,13 @@ pub fn main(targets: &[Target], root: &Path) -> io::Result<()> {
         }
         ["replay", name, file] => {
             let target = find(name)?;
-            watchdog::supervise(root, &args, None, |watch| {
+            watchdog::supervise(root, &args, CPUS, None, |watch| {
                 let stated = check_seeds(watch, target, &target.checked_seeds()?)?;
                 let input = read(Path::new(file))?;
                 let ran = replay_input(watch, target, &stated, &input)?
                     .map_err(|failed| io::Error::other(format!("{name}: {file} {failed}")))?;
-                println!("{name}: passed, reached {:?}", ran.marks);
+                let cpu = Part::cpu();
+                println!("{name}: passed, cpu={cpu}, reached {:?}", ran.marks);
                 Ok(())
             })
         }
@@ -155,9 +159,12 @@ pub fn main(targets: &[Target], root: &Path) -> io::Result<()> {
             watchdog::supervise(
                 root,
                 &[name, &seconds.to_string(), &random.to_string()],
+                CPUS,
                 Some((name, random)),
                 |watch| {
-                    eprintln!("{name}: seed={random}");
+                    let time = time / watch.part.count;
+                    let part = watch.part;
+                    eprintln!("{name}: seed={random} cpu={}", Part::cpu());
                     let report = guard(root).map_err(RunError::from).and_then(|_guard| {
                         fuzz(
                             watch,
@@ -176,7 +183,7 @@ pub fn main(targets: &[Target], root: &Path) -> io::Result<()> {
                             },
                         )
                     });
-                    finish(name, random, report);
+                    finish(name, random, part, report);
                     Ok(())
                 },
             )
@@ -219,6 +226,21 @@ mod tests {
             assert!(status.success());
             return;
         };
+        const ONLY: Part = Part { index: 0, count: 1 };
+        const FIRST: Part = Part { index: 0, count: 2 };
+        let report = |end| {
+            Ok(Report {
+                end,
+                progress: Progress {
+                    runs: 2,
+                    inputs: 1,
+                    reached: 1,
+                },
+                edges: 3,
+                took: Duration::from_secs(1),
+                made: BTreeMap::new(),
+            })
+        };
         println!();
         let name = "example_1";
         let seed = u64::MAX;
@@ -240,7 +262,7 @@ mod tests {
                     .as_ref()
                     .map_or(Path::new("."), straumr_test_support::Scratch::path);
                 let args = ["--exact", "cli::tests::runner_protocol", "--nocapture"];
-                let result = watchdog::supervise(root, &args, Some((name, seed)), |watch| {
+                let result = watchdog::supervise(root, &args, &[], Some((name, seed)), |watch| {
                     let target = Target {
                         name,
                         run: |_, _| {},
@@ -252,9 +274,11 @@ mod tests {
                     if case == "idle" {
                         process::exit(17);
                     }
+                    let part = watch.part;
                     watch.input(&target, case == "dead-seed", &[0, 42], || {
                         if case == "reported" {
-                            finish(name, seed, Err(io::Error::other("checkpoint").into()));
+                            let error = io::Error::other("checkpoint");
+                            finish(name, seed, part, Err(error.into()));
                         }
                         process::exit(17);
                     })
@@ -291,7 +315,7 @@ mod tests {
                 } else {
                     io::Error::new(io::ErrorKind::InvalidData, message).into()
                 };
-                finish(name, seed, Err(error));
+                finish(name, seed, ONLY, Err(error));
                 panic!("error returned as a pass");
             }
             "failed" => End::Failed {
@@ -306,23 +330,14 @@ mod tests {
                 initial: 3,
             },
             "passed" => End::Passed,
+            "first-part" => return finish(name, seed, FIRST, report(End::Passed)),
+            "both-parts" => {
+                finish(name, seed, FIRST, report(End::Passed));
+                End::Passed
+            }
             _ => panic!("unexpected case"),
         };
-        finish(
-            name,
-            seed,
-            Ok(Report {
-                end,
-                progress: Progress {
-                    runs: 2,
-                    inputs: 1,
-                    reached: 1,
-                },
-                edges: 3,
-                took: Duration::from_secs(1),
-                made: BTreeMap::new(),
-            }),
-        );
+        finish(name, seed, ONLY, report(end));
     }
 
     /// The human description is retained in the log.

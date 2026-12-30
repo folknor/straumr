@@ -13,6 +13,7 @@ straumr-time = { workspace = true, features = ["stream"] }
 
 [dev-dependencies]
 straumr-test-support.workspace = true
+syn.workspace = true
 
 [lints]
 workspace = true

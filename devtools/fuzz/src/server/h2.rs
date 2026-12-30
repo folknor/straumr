@@ -58,6 +58,7 @@ impl Client {
         let mut sections = Sections::default();
         let mut at = 24; // Client connection preface (RFC 9113 section 3.4).
         while let Some(frame) = input.get(at..).and_then(frame) {
+            straumr_fuzz_engine::turn();
             at += frame.len;
             let Some(section) = sections.take(&frame) else {
                 break;
@@ -221,6 +222,7 @@ impl Server {
     /// Go on behind what was read before.
     pub fn read(&mut self, output: &[u8]) {
         while let Some(frame) = frame(&output[self.at..]) {
+            straumr_fuzz_engine::turn();
             assert!(
                 self.at > 0 || (frame.kind == SETTINGS && frame.flags & ACK == 0),
                 "the first frame is that of the settings"

@@ -246,6 +246,7 @@ impl Client2 {
     fn upload(&mut self, out: &mut Vec<u8>) {
         for (&stream, upload) in &mut self.uploads {
             loop {
+                straumr_fuzz_engine::turn();
                 let left = upload.body.len() - upload.sent;
                 // The padding is paid for as well.
                 let extra = if upload.pad { 4 } else { 0 };

@@ -19,6 +19,8 @@ def check(binary):
     assert name == "example_1"
     for case, result, detail in [
         ("passed", "passed", "passed example_1: passed"),
+        ("both-parts", "passed", "passed example_1: passed"),
+        ("first-part", "no result", "missing record"),
         ("failed", "failed", "failed example_1: FAILED"),
         ("expired", "no result", "expired example_1: time expired"),
         ("seeds", "no result", "seeds a b c"),
@@ -38,7 +40,7 @@ def check(binary):
             # A libtest assertion failure also exits nonzero.
             assert "verified worker artifacts" in diagnostics.getvalue(), diagnostics.getvalue()
         assert actual == result and detail in notes, (case, actual, notes)
-        if case not in ("idle", "duplicate", "truncated", "disagree"):
+        if case not in ("idle", "first-part", "duplicate", "truncated", "disagree"):
             assert notes.startswith(f"seed={2**64 - 1} "), notes
 
 

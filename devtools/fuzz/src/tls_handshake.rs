@@ -134,6 +134,7 @@ fn record(engine: &Engine, scenario: &Scenario) -> Recording {
     let mut items = Vec::new();
     let mut flight = 0;
     loop {
+        straumr_fuzz_engine::turn();
         let request = client.pop();
         let heard = said_client.read(&request, &mut talk);
         if !engine.client {
@@ -377,6 +378,7 @@ impl Listener {
             assert!(!body.is_empty(), "an empty fragment");
             self.messages.push(&body);
             while let Some(raw) = self.messages.next() {
+                straumr_fuzz_engine::turn();
                 self.message(&raw, talk);
                 out.push((HANDSHAKE, raw));
             }
@@ -597,6 +599,7 @@ impl<'a> Conversation<'a> {
     fn hold(&mut self, items: &[Item]) -> Option<Error> {
         let mut rest = items;
         while let Some(first) = rest.first() {
+            straumr_fuzz_engine::turn();
             let end = rest.iter().position(|item| item.flight != first.flight);
             let (flight, behind) = rest.split_at(end.unwrap_or(rest.len()));
             self.begin_flight();
@@ -716,6 +719,7 @@ impl<'a> Conversation<'a> {
     fn flight(&mut self, items: &[Item]) -> Result<(), Error> {
         let mut rest = items;
         while let Some((first, mut behind)) = rest.split_first() {
+            straumr_fuzz_engine::turn();
             let mut messages = vec![self.render(&self.talk, first)];
             let mut joined = first.joined;
             let mut own = first.own.clone();
@@ -727,6 +731,7 @@ impl<'a> Conversation<'a> {
                 && let Some((next, after)) = behind.split_first()
                 && next.content == HANDSHAKE
             {
+                straumr_fuzz_engine::turn();
                 let last = messages.last().unwrap();
                 // Behind these TLS 1.3 has other keys, and so another record.
                 let ends = matches!(
@@ -1009,6 +1014,7 @@ impl<'a> Conversation<'a> {
         self.messages.push(body);
         let mut answered = self.finished;
         loop {
+            straumr_fuzz_engine::turn();
             if let Some((kind, len)) = self.messages.announced() {
                 let raised = self.setup.certificate_message.unwrap_or(LONGEST);
                 let longest = match kind {
@@ -1488,6 +1494,7 @@ fn again(
         let mut rest = &flight.bytes[..];
         let mut answer = Vec::new();
         while !rest.is_empty() {
+            straumr_fuzz_engine::turn();
             let (piece, behind) = rest.split_at(cut(rest.len()).clamp(1, rest.len()));
             if let Err(error) = subject.feed(piece) {
                 subject.pop_into(&mut answer);
@@ -1675,6 +1682,7 @@ fn contents(suite: Suite, client: bool, output: &[Vec<u8>]) -> Vec<Vec<(u8, Vec<
             }
             messages.push(&body);
             while let Some(raw) = messages.next() {
+                straumr_fuzz_engine::turn();
                 match raw[0] {
                     kind::FINISHED => {
                         secret = Secrets::get(application_label(client)).unwrap();

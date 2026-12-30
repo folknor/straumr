@@ -15,15 +15,21 @@ pub fn run(mut run: Run<'_>, conn: Connection) {
         call(&mut run, &mut stream, op);
         run.owes(stream.output_owed());
     }
-    while call(&mut run, &mut stream, Op::Flush) {}
+    let until_done = |run: &mut Run<'_>, stream: &mut Stream, op: Op| {
+        while call(run, stream, op) {
+            straumr_fuzz_engine::turn();
+        }
+    };
+    until_done(&mut run, &mut stream, Op::Flush);
     if run.may_write() {
         // Whatever became of the input.
         let before = run.accepted;
-        while call(&mut run, &mut stream, Op::Write(1)) {}
+        until_done(&mut run, &mut stream, Op::Write(1));
         assert!(run.accepted > before || run.output.is_some());
-        while call(&mut run, &mut stream, Op::Flush) {}
+        until_done(&mut run, &mut stream, Op::Flush);
     }
-    for _ in 0..run.script.calls() {
+    loop {
+        straumr_fuzz_engine::turn();
         let mode = if run.output.is_some() {
             Mode::PastOutput
         } else {
@@ -42,7 +48,6 @@ pub fn run(mut run: Run<'_>, conn: Connection) {
             }
         }
     }
-    panic!("no end");
 }
 
 /// Whether to make it again.

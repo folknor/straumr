@@ -519,6 +519,7 @@ fn changed_head(data: &[u8], marks: &mut Marks) {
     let mut head = head.view().to_owned();
     let mut wire = &wire[..len];
     while let Some(rest) = wire.strip_prefix(b"\r\n") {
+        straumr_fuzz_engine::turn();
         wire = rest;
     }
     let mut wire = wire.to_vec();
@@ -609,6 +610,7 @@ fn head_end(bytes: &[u8], room: usize) -> Result<Option<usize>, Refusal> {
     let mut at = 0;
     let mut started = false;
     loop {
+        straumr_fuzz_engine::turn();
         let rest = &bytes[at..];
         let line = match rest.iter().position(|&b| b == b'\n') {
             Some(lf) if at + lf < room => &rest[..=lf],

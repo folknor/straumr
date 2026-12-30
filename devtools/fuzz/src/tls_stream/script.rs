@@ -236,12 +236,6 @@ fn op(tag: u8, argument: u8) -> (Op, usize) {
 }
 
 impl Script {
-    /// More calls or polls than anything can take: each uses up a cue, or gets further.
-    pub fn calls(&self) -> usize {
-        let cues = self.cues.iter().flatten().flatten();
-        10_000 + 2 * cues.map(|&(calls, _)| usize::from(calls)).sum::<usize>()
-    }
-
     pub fn read(data: &[u8]) -> Option<Self> {
         let (&[first, second, low, high], pairs) = data.split_first_chunk::<4>()?;
         let driver = match first & 3 {

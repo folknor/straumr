@@ -69,6 +69,7 @@ straumr-test-ws = { path = "crates/straumr-test-ws" }
 straumr-time = { version = "=0.0.2", path = "crates/straumr-time" }
 straumr-tls = { version = "=0.0.2", path = "crates/straumr-tls", default-features = false }
 straumr-ws = { version = "=0.0.2", path = "crates/straumr-ws", default-features = false }
+syn = { version = "3.0.12", default-features = false, features = ["full", "parsing", "visit"] }
 sync_wrapper = { version = "1.0.3", default-features = false }
 tokio = { version = "1.55.1", default-features = false }
 tokio-util = "0.7.20"

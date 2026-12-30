@@ -50,8 +50,6 @@ const NOW: Duration = Duration::ZERO;
 const BUDGET: usize = 64 * 1024;
 /// Far below the limit of a session on those in a row.
 const UPDATES: usize = 40;
-/// Far more than anything here takes.
-const STEPS: usize = 200_000;
 
 /// What each direction carries. No two places near each other look the same.
 fn pattern(input: bool, from: usize, len: usize) -> Vec<u8> {
@@ -125,6 +123,7 @@ impl Far {
     /// All that it has to say by now, on its way.
     fn say(&mut self) -> Vec<u8> {
         loop {
+            straumr_fuzz_engine::turn();
             self.pass();
             if !self.inner.is_handshake_complete()
                 || self.gate.is_some_and(|need| self.heard < need)
@@ -235,6 +234,7 @@ impl Lent {
     fn blocks<T>(&self, mut call: impl FnMut(&mut World) -> Answer<T>) -> io::Result<T> {
         let mut world = self.0.borrow_mut();
         loop {
+            straumr_fuzz_engine::turn();
             match call(&mut world) {
                 Answer::Nothing if world.shaking => panic!("both ends wait for each other"),
                 Answer::PutOff | Answer::Yielded if world.shaking => {}
@@ -324,7 +324,8 @@ fn finish<T>(
     world: &RefCell<World>,
     mut poll: impl FnMut(&mut Context<'_>) -> Poll<T>,
 ) -> Option<T> {
-    for _ in 0..STEPS {
+    loop {
+        straumr_fuzz_engine::turn();
         let flag = Arc::<Flag>::default();
         let waker = Waker::from(Arc::clone(&flag));
         if let Poll::Ready(done) = poll(&mut Context::from_waker(&waker)) {
@@ -345,7 +346,6 @@ fn finish<T>(
         reader.into_iter().for_each(Waker::wake);
         assert!(flag.is_set(), "the wake does not get through both streams");
     }
-    panic!("no end")
 }
 
 impl Near {
@@ -391,12 +391,12 @@ impl Near {
         &mut self,
         mut call: impl FnMut(&mut Self) -> Option<io::Result<T>>,
     ) -> io::Result<T> {
-        for _ in 0..STEPS {
+        loop {
+            straumr_fuzz_engine::turn();
             if let Some(done) = call(self) {
                 return done;
             }
         }
-        panic!("no end")
     }
 
     fn flush(&mut self) {
@@ -564,7 +564,8 @@ fn run(data: &[u8], marks: &mut Marks) {
     near.flush();
     assert_eq!(world.borrow().far.heard, accepted, "not all of it arrived");
 
-    for _ in 0..STEPS {
+    loop {
+        straumr_fuzz_engine::turn();
         if let Some(read) = near.read(5000) {
             delivered += check(delivered, &read.expect("the input is sound"));
         } else if !world.borrow().waiting() && !world.borrow_mut().rest() {

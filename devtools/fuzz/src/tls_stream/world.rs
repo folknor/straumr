@@ -249,6 +249,7 @@ impl World {
     fn pass(&mut self, bytes: &[u8]) {
         let mut rest = bytes;
         while !rest.is_empty() {
+            straumr_fuzz_engine::turn();
             let len = 5 + usize::from(u16::from_be_bytes([rest[3], rest[4]]));
             let (record, behind) = rest.split_at(len);
             rest = behind;
@@ -321,6 +322,7 @@ impl World {
         }
         self.opened.get_or_insert(self.sent);
         loop {
+            straumr_fuzz_engine::turn();
             if self.gate.is_some_and(|need| self.heard < need) {
                 return;
             }
@@ -641,6 +643,7 @@ impl Lent {
     ) -> io::Result<T> {
         let mut world = self.0.borrow_mut();
         loop {
+            straumr_fuzz_engine::turn();
             let answer = call(&mut world);
             if world.asks_again(side, &answer) {
                 continue;

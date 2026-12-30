@@ -354,6 +354,7 @@ fn fields(data: &[u8]) -> (&[u8], Vec<&[u8]>) {
         let _field = rest.read_element().expect("it was read").encoded();
     }
     loop {
+        straumr_fuzz_engine::turn();
         let before = &whole[..whole.len() - rest.remaining().len()];
         if rest.is_empty() {
             return (before, extensions);
@@ -365,6 +366,7 @@ fn fields(data: &[u8]) -> (&[u8], Vec<&[u8]>) {
             // Without any the field is not there.
             assert!(!list.is_empty());
             while !list.is_empty() {
+                straumr_fuzz_engine::turn();
                 extensions.push(list.read_element().expect("it was read").encoded());
             }
             return (before, extensions);
@@ -735,6 +737,7 @@ fn mutate_scts(input: &mut Vec<u8>, other: &[u8], rng: &mut Rng) {
         let mut entries = Vec::new();
         let mut rest = list.get(2..).unwrap_or_default();
         while let Some((len, after)) = rest.split_first_chunk() {
+            straumr_fuzz_engine::turn();
             let len = usize::from(u16::from_be_bytes(*len));
             let (entry, after) = after.split_at(len.min(after.len()));
             entries.push(entry.to_vec());

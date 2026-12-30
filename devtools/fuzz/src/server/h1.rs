@@ -24,6 +24,7 @@ fn asked(input: &[u8]) -> Vec<Asked> {
     let mut all: Vec<Asked> = Vec::new();
     let mut from = 0;
     loop {
+        straumr_fuzz_engine::turn();
         let mut handed_over = false;
         for seen in reference(&input[from..]) {
             match seen {
@@ -78,6 +79,7 @@ fn framed<'a>(output: &'a [u8], log: &[Entry]) -> Vec<(Got, &'a [u8])> {
     let mut all = Vec::new();
     let mut rest = output;
     while !rest.is_empty() {
+        straumr_fuzz_engine::turn();
         let (got, len) = answer(rest, log.get(all.len()));
         let (bytes, behind) = rest.split_at(len);
         rest = behind;

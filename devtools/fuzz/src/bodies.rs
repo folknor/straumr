@@ -17,7 +17,7 @@ use std::{
     pin::{Pin, pin},
     sync::{
         Arc, Mutex, Once,
-        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
+        atomic::{AtomicBool, Ordering::SeqCst},
     },
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
@@ -38,8 +38,6 @@ use zlib_rs::{Deflate, DeflateFlush};
 
 /// The highest limit that a caller has here.
 const MAX_LIMIT: u64 = 200 * 1024;
-/// Far more than any input needs, so it is taken for work without an end.
-const MAX_STEPS: u64 = 1_000_000;
 
 // The settings, a byte each.
 const CODING: usize = 0;
@@ -190,15 +188,13 @@ impl<'a> Script<'a> {
 /// steps without an end is found.
 struct Still {
     now: straumr_time::TimeSource<Instant>,
-    looks: AtomicU64,
 }
 impl Clock for Still {
     fn base(&self) -> straumr_time::TimeBase {
         self.now.base()
     }
     fn now(&self) -> Instant {
-        let looks = self.looks.fetch_add(1, SeqCst);
-        assert!(looks < MAX_STEPS, "the connection does not come to an end");
+        straumr_fuzz_engine::turn();
         *self.now
     }
     fn sleep_until(&self, _: Instant) -> Sleep {
@@ -304,13 +300,11 @@ impl Idle {
     /// What `work` comes to, or `None` if the runtime has nothing to do before that.
     async fn or<T>(&self, work: impl Future<Output = T>) -> Option<T> {
         let mut work = pin!(work);
-        let mut polls = 0;
         std::future::poll_fn(|cx| {
             if self.seen.swap(false, SeqCst) {
                 return Poll::Ready(None);
             }
-            polls += 1;
-            assert!(polls < MAX_STEPS, "the caller does not come to an end");
+            straumr_fuzz_engine::turn();
             *self.waits.lock().unwrap() = Some(cx.waker().clone());
             work.as_mut().poll(cx).map(Some)
         })
@@ -339,6 +333,7 @@ async fn call(client: Client, limit: u64, size: usize) -> (Vec<u8>, Result<(), F
     assert!(!response.headers.contains_key("content-encoding"));
     let (mut bytes, mut buf) = (Vec::new(), vec![0; size]);
     loop {
+        straumr_fuzz_engine::turn();
         match AsyncReadExt::read(&mut response, &mut buf).await {
             Ok(0) => {
                 let again = AsyncReadExt::read(&mut response, &mut buf).await;
@@ -382,7 +377,6 @@ fn receive(script: &Script<'_>, answers: &[u8], size: usize) -> (Vec<u8>, Result
     let clock = Still {
         // It only ever stands for itself.
         now: straumr_time::TimeSource::new(Instant::now()),
-        looks: AtomicU64::new(0),
     };
     let config = Config {
         clock: Some(Arc::new(clock)),

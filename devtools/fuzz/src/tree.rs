@@ -80,6 +80,7 @@ fn read(der: &[u8], depth: u32) -> Vec<Element> {
     let mut elements = Vec::new();
     let mut rest = Reader::new(der);
     while !rest.is_empty() {
+        straumr_fuzz_engine::turn();
         let here = rest.remaining();
         elements.push(
             match rest
@@ -302,6 +303,7 @@ mod tests {
             let _new = lengths.insert(new.len());
             let mut rest = Reader::new(&new);
             while !rest.is_empty() {
+                straumr_fuzz_engine::turn();
                 assert!(rest.read_element().is_ok(), "{new:02x?}");
             }
         }
@@ -313,6 +315,7 @@ mod tests {
     fn nesting_has_an_end() {
         let mut der = vec![5, 0];
         while der.len() < straumr_fuzz_engine::MAX_INPUT {
+            straumr_fuzz_engine::turn();
             der = encode_sequence(&der);
         }
         assert_eq!(write(&read(&der, 0)), der);

@@ -1032,28 +1032,6 @@ same name do not agree.
 the process ID and the time, where the kit has a counter and exclusive creation. Harmless, but the
 same question.
 
-## CON-197 - One rule for work without an end
-
-The engine owns the five-second watchdog. Poll and step budgets are still local
-to bodies, server, TLS stream, TLS tunnel, proxy and the WebSocket drivers.
-The proxy driver now fails when its allowance runs out and charges only steps
-that do not consume input. The old claim that exhaustion passes is obsolete.
-
-Centralize reporting and accounting for progress across drivers. Distinguish
-finite scripts and input-consuming steps from repeated wakes or polls without
-progress. Preserve the supervisor for a call that never returns.
-
-## CON-198 - Input limits outside HTTP/1.1
-
-The HTTP/1.1 reference input bound now belongs to straumr-test-http1, with constant
-assertions against default budgets. The general HTTP head, HTTP/1.1 and server
-drivers use that bound independently of the mutation length.
-
-The engine's mutation limit still differs from the file limit. basic.rs (one
-part only), fields.rs and forms.rs still cut at MAX_INPUT themselves. Reconcile
-per-target bounds, seed checks and replay semantics without truncating inputs to
-targets that intentionally accept larger files.
-
 ## CON-199 - Who states the longest fuzz run, the names of targets and the version of the rules?
 
 *Hunter `fuzzers`; paths relative to `devtools/`, or `devtools/fuzz/src/` for a bare file name.*
@@ -1067,12 +1045,12 @@ targets that intentionally accept larger files.
   subcommands (`run NAME`), no name is reserved and the rule can go.
 - The version `RULES = 3` and the file `rules`: two copies compared at run time. Read the file.
 
-## CON-201 - HTTP/2 frame helpers outside the general drivers
+## CON-201 - HTTP/2 frame builders outside straumr-test-support
 
-straumr-test-support::http2 now owns the frame reader, writer and names used by
-devtools/fuzz and HTTP core conformance tests. Check the remaining separate helpers
-in devtools/bench, the HTTP client tests and devtools/fuzz-ws. The former pump.rs
-is no longer in devtools/fuzz/src.
+straumr-test-support::http2 owns the frame reader, writer and names. Each of these still builds
+frames by itself: `frame` in crates/straumr-http/tests retired.rs, replay.rs, protocols.rs and
+driver.rs, devtools/bench http_client/peer_h2.rs and server/load/h2.rs, and
+devtools/fuzz-ws/src/pump.rs.
 
 ## CON-202 - Smaller decisions of the fuzzers with two owners
 

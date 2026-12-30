@@ -21,9 +21,6 @@ use straumr_fuzz_engine::wire::{Answer, Break, Cue, End, Found, Full, Side, Way,
 use straumr_time::{Clock, Sleep};
 use tokio::io::ReadBuf;
 
-/// More calls than any input can need. It is what ends a poll that never does.
-const MOST_CALLS: usize = 200_000;
-
 pub const fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
@@ -232,6 +229,7 @@ pub fn drive(
     }
     let mut done = vec![false; tasks.len()];
     while done.contains(&false) {
+        straumr_fuzz_engine::turn();
         let mut ran = false;
         for (at, task) in tasks.iter_mut().enumerate() {
             if done[at] || !flags[at].0.swap(false, Ordering::SeqCst) {
@@ -397,7 +395,7 @@ impl Inner {
         run: impl FnOnce(&mut Wire, Duration) -> Answer<T>,
         cx: Option<&mut Context<'_>>,
     ) -> Answer<T> {
-        assert!(self.calls.len() < MOST_CALLS, "this never ends");
+        straumr_fuzz_engine::turn();
         let now = self.elapsed();
         let listens = straumr_time::waits_past_loss();
         let answer = run(&mut self.wire, now);
@@ -559,6 +557,7 @@ impl Blocking {
     ) -> io::Result<T> {
         let mut inner = self.0.inner();
         loop {
+            straumr_fuzz_engine::turn();
             match inner.call(way, &mut run, None) {
                 Answer::Nothing => {
                     let now = inner.elapsed();

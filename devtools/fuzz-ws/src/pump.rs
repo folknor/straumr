@@ -227,6 +227,7 @@ fn streams(output: &[u8]) -> usize {
     let mut rest = output.get(24..).unwrap_or_default();
     let mut count = 0;
     while let [a, b, c, kind, ..] = *rest {
+        straumr_fuzz_engine::turn();
         let len = usize::from(a) << 16 | usize::from(b) << 8 | usize::from(c);
         let Some(next) = rest.get(9 + len..) else {
             break;
@@ -656,6 +657,7 @@ async fn exchange(
             heard.resumed = Some(line.now());
         }
         while let Some(chunk) = watch.until(response.chunk()).await? {
+            straumr_fuzz_engine::turn();
             heard.taken.push(line.now());
             heard.body.extend(chunk);
         }
@@ -671,6 +673,7 @@ async fn exchange(
         let mut next = std::error::Error::source(&error);
         let mut kind = None;
         while let Some(source) = next {
+            straumr_fuzz_engine::turn();
             kind = source.downcast_ref::<io::Error>().map(io::Error::kind);
             if kind.is_some() {
                 break;
@@ -797,6 +800,7 @@ fn pump(data: &[u8], marks: &mut Marks) {
         let idle = || tokio::time::sleep(ms(1));
         let time = async {
             loop {
+                straumr_fuzz_engine::turn();
                 idle().await;
                 assert!(clock.advance(), "nobody is woken any more");
             }

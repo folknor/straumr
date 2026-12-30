@@ -17,6 +17,7 @@ fn server_head(data: &[u8], marks: &mut Marks) {
     let mut reader = HeadReader::new();
     let mut end = 0;
     let got = loop {
+        straumr_fuzz_engine::turn();
         end = (end + step).min(bytes.len());
         let r = reader.server(&bytes[..end]);
         if !matches!(r, Ok(None)) || end == bytes.len() {

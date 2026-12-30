@@ -50,6 +50,7 @@ fn run(conn: &mut Connection, pieces: &[&[u8]], all: bool) -> (Vec<Seen>, Vec<u8
     for piece in pieces {
         let mut rest = *piece;
         loop {
+            straumr_fuzz_engine::turn();
             let n = if all {
                 conn.feed_all(rest);
                 rest.len()
@@ -58,6 +59,7 @@ fn run(conn: &mut Connection, pieces: &[&[u8]], all: bool) -> (Vec<Seen>, Vec<u8
             };
             rest = &rest[n..];
             loop {
+                straumr_fuzz_engine::turn();
                 let event = match conn.poll() {
                     Ok(Event::Text(t)) => Seen::Text(t.to_string()),
                     Ok(Event::Binary(b)) => Seen::Binary(b.to_vec()),
@@ -110,6 +112,7 @@ fn connection(data: &[u8], marks: &mut Marks, make: fn(u8) -> Connection) {
     let mut rest = data;
     let mut i = 0;
     while !rest.is_empty() {
+        straumr_fuzz_engine::turn();
         let size = (usize::from(data[i % data.len()]) % 64 + 1).min(rest.len());
         let (piece, tail) = rest.split_at(size);
         pieces.push(piece);
@@ -126,6 +129,7 @@ fn connection(data: &[u8], marks: &mut Marks, make: fn(u8) -> Connection) {
     }
     let mut out = &whole.1[..];
     while !out.is_empty() {
+        straumr_fuzz_engine::turn();
         let (h, n) = FrameHeader::decode(out).unwrap().expect("whole frames");
         out = &out[n + usize::try_from(h.payload_len).unwrap()..];
         marks.reached("answer");
@@ -173,6 +177,7 @@ fn connection_api(data: &[u8], marks: &mut Marks) {
     let mut now = 0u64;
     let mut last = conn.state();
     while let Some((&op, tail)) = rest.split_first() {
+        straumr_fuzz_engine::turn();
         let n = usize::from(tail.first().copied().unwrap_or(0)) % 141;
         let (arg, after) = tail.split_at(n.min(tail.len()));
         rest = after;
@@ -291,6 +296,7 @@ fn differential(data: &[u8], marks: &mut Marks) {
     let mut ws = WebSocket::from_raw_socket(Memory(data), Role::Server, Some(config));
     let mut theirs = Vec::new();
     loop {
+        straumr_fuzz_engine::turn();
         match ws.read() {
             Ok(Theirs::Text(t)) => theirs.push(Seen::Text(t.as_str().to_string())),
             Ok(Theirs::Binary(b)) => theirs.push(Seen::Binary(b.to_vec())),

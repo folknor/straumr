@@ -235,7 +235,9 @@ def ci_errors(rust):
 def fuzz_errors(load=read):
     target = "x86_64-unknown-linux-gnu"
     flags = ["-Cpasses=sancov-module", "-Cllvm-args=-sanitizer-coverage-level=3",
-             "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters", "-Ccodegen-units=1"]
+             "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters", "-Ccodegen-units=1",
+             # Without this every part of a run has the kernels of the host.
+             "--cfg=straumr_probe"]
     profile = load(ROOT / "Cargo.toml").get("profile", {}).get("fuzz", {})
     if profile != {"inherits": "release", "debug-assertions": True, "overflow-checks": True}:
         yield "Cargo.toml: expected fuzz profile with assertions and overflow checks"

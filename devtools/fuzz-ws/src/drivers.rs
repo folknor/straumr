@@ -73,6 +73,7 @@ fn reference(input: &[u8]) -> (Vec<Message>, End, Frames) {
     conn.feed_eof();
     let mut messages = Vec::new();
     let end = loop {
+        straumr_fuzz_engine::turn();
         match conn.poll() {
             Ok(event) => match event.to_message().unwrap() {
                 Some(m) => messages.push(m),
@@ -88,6 +89,7 @@ fn reference(input: &[u8]) -> (Vec<Message>, End, Frames) {
 fn frames(mut bytes: &[u8]) -> Frames {
     let mut all = Vec::new();
     while !bytes.is_empty() {
+        straumr_fuzz_engine::turn();
         let (h, n) = FrameHeader::decode(bytes).unwrap().expect("whole frames");
         let end = n + usize::try_from(h.payload_len).expect("a payload in memory fits usize");
         if h.opcode != Opcode::Pong {
@@ -135,7 +137,8 @@ fn blocking(data: &[u8], marks: &mut Marks) {
         blocking::WebSocket::from_upgraded(blocking::Untimed(direct), &[], Connection::server());
     let mut messages = Vec::new();
     let mut end = None;
-    for _ in 0..200_000 {
+    loop {
+        straumr_fuzz_engine::turn();
         match ws.read() {
             Ok(m) => messages.push(m),
             Err(e) if e.is_timeout() => {}
@@ -147,7 +150,6 @@ fn blocking(data: &[u8], marks: &mut Marks) {
             Err(e) => panic!("{e}"),
         }
     }
-    panic!("no end");
 }
 
 fn async_driver(data: &[u8], marks: &mut Marks) {
@@ -167,7 +169,8 @@ fn async_driver(data: &[u8], marks: &mut Marks) {
         let mut cx = Context::from_waker(Waker::noop());
         let mut messages = Vec::new();
         let mut end = None;
-        for _ in 0..200_000 {
+        loop {
+            straumr_fuzz_engine::turn();
             let polled = pin!(ws.recv()).poll(&mut cx);
             match polled {
                 Poll::Pending => {}
@@ -179,7 +182,6 @@ fn async_driver(data: &[u8], marks: &mut Marks) {
                 }
             }
         }
-        panic!("no end");
     });
 }
 

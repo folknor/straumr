@@ -5,23 +5,31 @@ use straumr_fuzz_engine::MAX_INPUT;
 use straumr_http_core::{RequestHead, ServerConn, ServerEvent};
 
 /// The lines of an input, each the value of a field. `None` if one has a byte that no field can
-/// have, which is for the targets of whole heads. An input without a byte has no line.
+/// have, which is for the targets of whole heads, and if they are more than a head takes. An
+/// input without a byte has no line.
 pub fn lines(data: &[u8]) -> Option<Vec<&[u8]>> {
-    let data = &data[..data.len().min(MAX_INPUT)];
     let refused = |b: &u8| (*b < b' ' && !matches!(b, b'\t' | b'\n')) || *b == 0x7f;
-    if data.iter().any(refused) {
+    let lines: Vec<_> = data.split(|&b| b == b'\n').collect();
+    if data.len() > MAX_INPUT || lines.len() > 16 || data.iter().any(refused) {
         return None;
     }
-    if data.is_empty() {
-        return Some(Vec::new());
-    }
-    Some(data.split(|&b| b == b'\n').take(16).collect())
+    Some(if data.is_empty() { Vec::new() } else { lines })
 }
 
 /// What `read` makes of a request that has the field `name` once for each of `values`.
 pub fn request<T>(name: &str, values: &[&[u8]], read: impl FnOnce(&RequestHead<'_>) -> T) -> T {
-    let mut wire = b"GET / HTTP/1.1\r\nHost: a\r\n".to_vec();
-    for value in values {
+    let fields: Vec<_> = values.iter().map(|value| (name, *value)).collect();
+    request_with("GET", &fields, read)
+}
+
+/// What `read` makes of a request with this method and these fields.
+pub fn request_with<T>(
+    method: &str,
+    fields: &[(&str, &[u8])],
+    read: impl FnOnce(&RequestHead<'_>) -> T,
+) -> T {
+    let mut wire = format!("{method} / HTTP/1.1\r\nHost: a\r\n").into_bytes();
+    for (name, value) in fields {
         wire.extend([name.as_bytes(), b": ", value, b"\r\n"].concat());
     }
     wire.extend(b"\r\n");

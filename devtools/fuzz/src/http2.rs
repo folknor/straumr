@@ -1,16 +1,20 @@
-//! HTTP/2 without a stream under it: the blocks of HPACK, and either end of a connection.
+//! HTTP/2 without a stream under it: the blocks of HPACK, and either end of a connection. What
+//! those say and report is held to the readings of straumr-test-support, see [`observer`].
 
+mod observer;
+
+use observer::{Direction, Heard};
 use std::time::Duration;
 use straumr_test_support::http2 as wire;
 
 use straumr_fuzz_engine::{Marks, Seed, Target};
-use straumr_http_core::Scheme;
 use straumr_http_core::h2::{
     ErrorCode,
     conn::{self, ClientConn, Event, RequestMarks, RequestParts, ServerConn},
     frame::{self, StreamId},
-    hpack::{Decoder, HeaderList},
+    hpack::{Decoder, HeaderList, huffman},
 };
+use straumr_http_core::{H2_PREFACE, HeaderField, Scheme};
 
 /// One table across blocks, so a block can poison the next one's state. A
 /// decoded list stays within its budget in RFC 9113 terms. (An empty name is
@@ -20,14 +24,33 @@ fn hpack(data: &[u8], marks: &mut Marks) {
     const BUDGET: usize = 16 * 1024;
     let mut decoder = Decoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL);
     let mut list = HeaderList::new(BUDGET);
+    let mut reader = straumr_test_support::hpack::Reader::default();
+    let mut text = Vec::new();
+    let coded = huffman::decode(data, &mut text).ok().map(|()| text);
+    assert_eq!(coded, straumr_test_support::hpack::huffman(data));
+    if coded.is_some_and(|text| !text.is_empty()) {
+        marks.reached("huffman");
+    }
     let Some((&split, data)) = data.split_first() else {
         return;
     };
     let (first, second) = data.split_at(usize::from(split).min(data.len()));
     for block in [first, second] {
         list.clear();
-        if decoder.decode(block, &mut list).is_err() {
+        let decoded = decoder.decode(block, &mut list);
+        let read = reader.read(block, usize::MAX);
+        assert_eq!(decoded.is_ok(), read.is_some(), "{decoded:?}");
+        let Some(read) = read else {
             return;
+        };
+        let all: usize = read.iter().map(|f| f.name.len() + f.value.len() + 32).sum();
+        assert_eq!(list.complete().is_some(), all <= BUDGET);
+        if let Some(fields) = list.complete() {
+            assert!(fields.iter().eq(read.iter().map(|f| HeaderField {
+                name: &f.name,
+                value: &f.value,
+                sensitive: f.sensitive,
+            })));
         }
         let size: usize = list
             .stored_prefix()
@@ -41,8 +64,13 @@ fn hpack(data: &[u8], marks: &mut Marks) {
 }
 
 // Keep control bytes off the wire so a mutation can change the application's
-// timing without corrupting a frame. Zero drains everything.
-fn application<R: conn::Role>(c: &mut conn::Connection<R>, action: u8, stream: StreamId) {
+// timing without corrupting a frame. Zero drains everything. What is drained goes to `sent`.
+fn application<R: conn::Role>(
+    c: &mut conn::Connection<R>,
+    action: u8,
+    stream: StreamId,
+    sent: &mut Vec<u8>,
+) {
     if action & 0x40 != 0 {
         c.reset(stream, ErrorCode::CANCEL);
     }
@@ -54,7 +82,14 @@ fn application<R: conn::Role>(c: &mut conn::Connection<R>, action: u8, stream: S
         0 => available,
         n => available.min(usize::from(n - 1)),
     };
+    sent.extend_from_slice(&c.output()[..take]);
     c.consume_output(take);
+}
+
+/// All that the peer sends in a script.
+fn peer_of(data: &[u8]) -> Direction {
+    let pieces: Vec<_> = pieces(data).map(|(_, piece)| piece).collect();
+    Direction::read(&pieces.concat())
 }
 
 fn pieces(mut rest: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
@@ -68,28 +103,42 @@ fn pieces(mut rest: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
     })
 }
 
-fn drive(c: &mut ClientConn, data: &[u8], marks: &mut Marks) {
+/// Whether the connection has failed.
+fn drive(
+    c: &mut ClientConn,
+    data: &[u8],
+    peer: &Direction,
+    sent: &mut Vec<u8>,
+    marks: &mut Marks,
+) -> bool {
     // It has to move, or no sample of the round trip can grow a window.
     let mut now = straumr_time::Reading::system();
     let mut settled = false;
+    let mut heard = Heard::default();
     for (action, mut piece) in pieces(data) {
         now += Duration::from_millis(1 + u64::from(action));
         while !piece.is_empty() {
+            straumr_fuzz_engine::turn();
             let n = c.feed(piece);
             piece = &piece[n..];
             loop {
-                match c.poll_at(now) {
-                    Ok(Some(Event::Response { .. })) => marks.reached("response"),
-                    Ok(Some(Event::Data { stream, data, .. })) => {
+                straumr_fuzz_engine::turn();
+                let event = match c.poll_at(now) {
+                    Ok(Some(event)) => event,
+                    Ok(None) => break,
+                    Err(_) => return true,
+                };
+                heard.event(peer, &event);
+                match event {
+                    Event::Response { .. } => marks.reached("response"),
+                    Event::Data { stream, data, .. } => {
                         let n = data.len();
                         c.release(stream, n);
                         if n > 0 {
                             marks.reached("data");
                         }
                     }
-                    Ok(Some(_)) => {}
-                    Ok(None) => break,
-                    Err(_) => return,
+                    _ => {}
                 }
             }
             // Only a window that grows makes a client send SETTINGS again.
@@ -98,12 +147,13 @@ fn drive(c: &mut ClientConn, data: &[u8], marks: &mut Marks) {
             }
             settled = c.settings_acked();
             let id = if action & 32 == 0 { 1 } else { 3 };
-            application(c, action, StreamId::new(id).unwrap());
+            application(c, action, StreamId::new(id).unwrap(), sent);
             if n == 0 {
-                return;
+                return false;
             }
         }
     }
+    false
 }
 
 fn h2_client(data: &[u8], marks: &mut Marks) {
@@ -125,7 +175,27 @@ fn h2_client(data: &[u8], marks: &mut Marks) {
     let _outcome = c.send_request(&get, conn::AfterHeaders::End);
     let _outcome = c.send_request(&get, conn::AfterHeaders::More);
     let expanded = expand_data(data);
-    drive(&mut c, expanded.as_deref().unwrap_or(data), marks);
+    let data = expanded.as_deref().unwrap_or(data);
+    let (peer, mut sent) = (peer_of(data), Vec::new());
+    let failed = drive(&mut c, data, &peer, &mut sent, marks);
+    sent.extend_from_slice(c.output());
+    let sent = sent.strip_prefix(H2_PREFACE).expect("the preface first");
+    let sent = Direction::check(sent, &peer, failed);
+    // Both requests, or those that had begun to go out before the connection failed.
+    let head: &[(&[u8], &[u8])] = &[
+        (b":method", b"GET"),
+        (b":scheme", b"https"),
+        (b":authority", b"example.com"),
+        (b":path", b"/"),
+    ];
+    for (i, (stream, mut fields, body)) in sent.messages().enumerate() {
+        assert_eq!(stream, [1, 3][i]);
+        assert!(body.is_empty());
+        fields.sort_unstable();
+        let mut head = head.to_vec();
+        head.sort_unstable();
+        assert_eq!(fields, head);
+    }
 }
 
 // An optional prefix inserts up to seven full DATA frames between two
@@ -148,20 +218,50 @@ fn expand_data(data: &[u8]) -> Option<Vec<u8>> {
 
 fn h2_server(data: &[u8], marks: &mut Marks) {
     let mut s = ServerConn::new(conn::Config::new().connect_protocol(true));
-    let preface = straumr_http_core::H2_PREFACE;
-    assert_eq!(s.feed(preface), preface.len());
+    assert_eq!(s.feed(H2_PREFACE), H2_PREFACE.len());
+    let (peer, mut sent) = (peer_of(data), Vec::new());
+    let failed = serve(&mut s, data, &peer, &mut sent, marks);
+    sent.extend_from_slice(s.output());
+    let sent = Direction::check(&sent, &peer, failed);
+    for (stream, fields, body) in sent.messages() {
+        let whole: &[u8] = match fields[..] {
+            [(b":status", b"200")] => b"hello",
+            [(b":status", b"414" | b"431")] => b"no",
+            _ => panic!("another head than was given on {stream}"),
+        };
+        assert!(whole.starts_with(body), "another body than was given");
+    }
+}
+
+/// Whether the connection has failed.
+fn serve(
+    s: &mut ServerConn,
+    data: &[u8],
+    peer: &Direction,
+    sent_out: &mut Vec<u8>,
+    marks: &mut Marks,
+) -> bool {
+    let mut heard = Heard::default();
     let mut stream_to_reset = StreamId::new(1).unwrap();
     for (action, mut piece) in pieces(data) {
         while !piece.is_empty() {
+            straumr_fuzz_engine::turn();
             let n = s.feed(piece);
             piece = &piece[n..];
             loop {
-                match s.poll() {
-                    Ok(Some(Event::Request {
+                straumr_fuzz_engine::turn();
+                let event = match s.poll() {
+                    Ok(Some(event)) => event,
+                    Ok(None) => break,
+                    Err(_) => return true,
+                };
+                heard.event(peer, &event);
+                match event {
+                    Event::Request {
                         reply_to,
                         request: Err(oversized),
                         ..
-                    })) => {
+                    } => {
                         let stream = reply_to.stream();
                         stream_to_reset = stream;
                         let status = oversized.over().status().as_status();
@@ -188,11 +288,11 @@ fn h2_server(data: &[u8], marks: &mut Marks) {
                             marks.reached("unknown method");
                         }
                     }
-                    Ok(Some(Event::Request {
+                    Event::Request {
                         reply_to,
                         request: Ok(received),
                         ..
-                    })) => {
+                    } => {
                         let stream = reply_to.stream();
                         stream_to_reset = stream;
                         let fields = received.fields;
@@ -220,7 +320,7 @@ fn h2_server(data: &[u8], marks: &mut Marks) {
                             ));
                         }
                     }
-                    Ok(Some(Event::Data { stream, data, .. })) => {
+                    Event::Data { stream, data, .. } => {
                         let n = data.len();
                         stream_to_reset = stream;
                         s.release(stream, n);
@@ -228,17 +328,16 @@ fn h2_server(data: &[u8], marks: &mut Marks) {
                             marks.reached("data");
                         }
                     }
-                    Ok(Some(_)) => {}
-                    Ok(None) => break,
-                    Err(_) => return,
+                    _ => {}
                 }
             }
-            application(&mut s, action, stream_to_reset);
+            application(s, action, stream_to_reset, sent_out);
             if n == 0 {
-                return;
+                return false;
             }
         }
     }
+    false
 }
 
 const WORDS: &[&[u8]] = &[
@@ -386,7 +485,15 @@ pub const TARGETS: &[Target] = &[
         words: WORDS,
         seeds: || {
             let blocks = b"\x02\x82\x86\x84\x41\x0bexample.com";
-            vec![Seed::new("request", blocks, &["fields"])]
+            vec![
+                Seed::new("request", blocks, &["fields"]),
+                // `www.example.com` of RFC 7541, appendix C.4.1, which is no block.
+                Seed::new(
+                    "a coded text",
+                    b"\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff",
+                    &["huffman"],
+                ),
+            ]
         },
         mutate: None,
     },

@@ -159,6 +159,7 @@ impl Server {
     /// Answers the requests that a flush has passed on.
     fn respond(&mut self, round: usize) {
         loop {
+            straumr_fuzz_engine::turn();
             let output = &self.wire.output()[self.read..];
             let Some(end) = output.windows(4).position(|at| at == b"\r\n\r\n") else {
                 return;
@@ -354,6 +355,7 @@ async fn get(client: &Client, n: usize) -> Got {
         assert_eq!(response.status.as_u16(), 200);
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await? {
+            straumr_fuzz_engine::turn();
             body.extend(chunk);
         }
         Ok::<_, straumr_http::Error>(body)

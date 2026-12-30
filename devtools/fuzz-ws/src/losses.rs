@@ -43,9 +43,6 @@ const TURN: usize = 64 + 1;
 /// Fewer looks than this do not use up the search for a late Close.
 const SEARCH: usize = 1_000;
 
-/// More turns than any input puts a call off for.
-const MOST_TURNS: usize = 10_000;
-
 fn keepalive() -> Keepalive {
     Keepalive::new()
         .with_idle_timeout(ms(IDLE))
@@ -213,8 +210,8 @@ impl Dialled<'_> {
         mut result: Result<T, Error>,
         again: impl Fn(&mut blocking::WebSocket<blocking::Stream>) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        // Each has made a whole turn of calls, and a line has only so many.
-        for _ in 0..MOST_TURNS {
+        loop {
+            straumr_fuzz_engine::turn();
             match &result {
                 Err(error @ Error::Io(e)) if straumr_time::is_deferred(e) => {
                     assert_eq!(
@@ -232,7 +229,6 @@ impl Dialled<'_> {
                 self.1.reached("shutdown resumed");
             }
         }
-        panic!("it is put off for ever")
     }
 }
 impl Socket for Dialled<'_> {
@@ -266,6 +262,7 @@ async fn sends(log: &Log<'_>, socket: &mut impl Socket, n: usize) {
 /// Until the end was told and nothing more comes. Gives the messages.
 async fn receives(log: &Log<'_>, socket: &mut impl Socket) -> Option<Message> {
     loop {
+        straumr_fuzz_engine::turn();
         let begun = log.begin();
         *log.receives.borrow_mut() = Some(begun);
         let received = socket.receive().await;
@@ -306,6 +303,7 @@ async fn application(log: &Log<'_>, mut socket: impl Socket, plan: Plan, waits: 
         }
         let mut n = plan.sends;
         while let Some(got) = receives(log, &mut socket).await {
+            straumr_fuzz_engine::turn();
             if std::mem::take(&mut closing) {
                 closes(log, &mut socket).await;
             } else if plan.echo && got.is_data() {
@@ -319,6 +317,7 @@ async fn application(log: &Log<'_>, mut socket: impl Socket, plan: Plan, waits: 
         let mut finished = socket.finish().await;
         // The stream has a timeout of its own, and says so.
         while matches!(&finished, Err(e) if e.is_timeout()) {
+            straumr_fuzz_engine::turn();
             finished = socket.finish().await;
         }
         log.add(begun, What::Finished(finished.map_err(|e| why(&e))));
@@ -398,6 +397,7 @@ fn reference(plan: Plan, input: &[u8]) -> Found {
     for (at, byte) in input.iter().enumerate() {
         conn.feed_all(&[*byte]);
         loop {
+            straumr_fuzz_engine::turn();
             match conn.poll() {
                 Ok(event) => match event.to_message().unwrap() {
                     Some(message) => messages.push_back((at + 1, message)),
@@ -429,6 +429,7 @@ fn frames(mut bytes: &[u8]) -> (Vec<Frame>, bool) {
     let mut all = Vec::new();
     let mut at = 0;
     while let Some((header, n)) = FrameHeader::decode(bytes).expect("legal frames") {
+        straumr_fuzz_engine::turn();
         let end = n + usize::try_from(header.payload_len).unwrap();
         let Some(payload) = bytes.get(n..end) else {
             break;
@@ -592,6 +593,7 @@ impl Case {
                 unreachable!()
             };
             loop {
+                straumr_fuzz_engine::turn();
                 let next = owed.next().expect("a message that nobody sent");
                 if next.1 == *message {
                     break;

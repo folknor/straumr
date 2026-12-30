@@ -6,35 +6,44 @@ bypass | bypassed
 changed_head | bad field | bad path | fields | framing | path | refused
 chunk_line | size
 client_hello | hello
+conditional | failed | not modified | range | tag | unsatisfiable
+cookies | bad cookie | cookie | twice
 crl | entries | not admitted | number | read | stored | verified
 csr | issued | key | names | read | verified
 der | false | identifier | integer | true | whole
 field_section | section
 form | cut in a boundary | empty form | form | malformed | refused boundary | too large
+forwarded | header | hops | malformed | too many hops
 gzip | abandoned | body | flushed
 h2_client | data | grown | response
 h2_server | data | oversized | request | unknown method
-hpack | fields
+hpack | fields | huffman
 http1_client | body | interim | response | trailers
 http1_server | body | request | trailers
 http_date | RFC 850 | asctime | delay | fifty years ago | fixdate | leap second
 huffman | code
+json | malformed | numbers | other JSON
 keys | algorithm | curve | default | ec | explicit | log | mldsa | pkcs1 | pkcs1 default | point | pss | rsa | signature | x25519
+media_type | another type | parameters | type
 mldsa_der | identity | private | public
 mldsa_keys | expanded | public
 mldsa_signature | verified
+ntlm | answered | code
 obs_fold | section
 ocsp | delegated | good | nonce | read | revoked | unsuccessful
 p384_mlkem1024_client_share | accepted
 p384_mlkem1024_server_share | accepted
+pac_answer | proxy | skipped | truncated | unusable
 path | accepted | ladder | mapped | names | pinned | policy | refused critical | refused length | refused name | refused policy | refused role
 pbes2 | default | ec | key | known | opened | rsa | rsa default
 pem | base64 | document
+priority | another member | no dictionary | priority
 private_keys | ec | jose | mldsa | pkcs1 | pkcs1 default | rsa | rsa default | sec1 | x25519
 proxy_challenge | accepted | bad token | digest | exchange | exhausted | last token | rejected | renewal | token | unsendable
 proxy_reply | open
-proxy_url | pac | proxy
+proxy_url | proxy
 reference_diff | body | request | trailers | upgrade
+resume | acknowledged | gap | tag
 sct | duplicate | known | unsupported | valid
 server_connection | HTTP/1.1 | HTTP/1.1 conversation | HTTP/2 | HTTP/2 conversation | answers behind the end | failed upload | handoff | joined pieces | late credit | out of time | read before write | refused
 sftp | authentication | host key | packet | payload | refusal | reply | version
@@ -46,4 +55,5 @@ tls_signer | asked again | given up | left behind the signature | left meanwhile
 tls_stream | answered | closed | confirmed | data | data before a failure | end | given up | handshake cut off | handshake refused | interference | lost | new keys | news | opened | panic | read failed | read without room | searched | told the peer | truncated | turn | turn of a handshake | turn of a writer | waits past a loss | waits to answer | whole | wrote | wrote behind the rest
 tls_tunnel | closed | cut off | end | new keys | opened | whole
 upgrade_scan | after a call without room | after a longer buffer | after another reading of it | refused for good | request | response
+urlencoded | form | path | query
 x509 | anchor | read | rebuilt | scts | verified | vouched

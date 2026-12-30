@@ -20,6 +20,10 @@
 //! each [`Seed`] states the marks that it reaches. They are checked before every run and,
 //! by [`smoke`], in the tests.
 //!
+//! Work without an end is found by [`turn`], which every loop of a target calls. The tests in
+//! `tests/inventory` hold the targets to that, and to a list of all readers in the published
+//! crates.
+//!
 //! `target` has what a package writes, `execution` runs one input and judges it, `coverage` counts,
 //! `mutation` makes new inputs, `corpus` keeps and prunes them, `run` puts these together, and `cli`
 //! talks. `watchdog` supervises each worker from a separate process. [`wire`] is a stream for targets that need one.
@@ -35,7 +39,7 @@ mod watchdog;
 pub mod wire;
 
 pub use cli::{MAX_SECONDS, main};
-pub use execution::INPUT_LIMIT;
+pub use execution::{INPUT_LIMIT, TURN_LIMIT, turn};
 pub use mutation::{MAX_INPUT, Rng, edit};
 pub use run::smoke;
 pub use target::{Marks, Mutate, Seed, Target};

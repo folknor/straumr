@@ -61,6 +61,7 @@ fn split(der: &[u8]) -> Vec<Vec<u8>> {
         .read_element()
         .map(straumr_crypto::der::DerElement::encoded)
     {
+        straumr_fuzz_engine::turn();
         found.push(element.to_vec());
     }
     found

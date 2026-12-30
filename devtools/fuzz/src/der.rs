@@ -19,7 +19,9 @@ fn identifier(body: &[u8], marks: &mut Marks) {
 fn der_walk(data: &[u8], marks: &mut Marks) {
     let mut pending = vec![Reader::new(data)];
     while let Some(mut r) = pending.pop() {
+        straumr_fuzz_engine::turn();
         while !r.is_empty() {
+            straumr_fuzz_engine::turn();
             // The typed readers take the tag and length too. Compare how much
             // they consume with the generic reader, even with siblings after.
             let mut typed = r.clone();

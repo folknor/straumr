@@ -59,6 +59,7 @@ fn packets<'a>(pieces: impl Iterator<Item = &'a [u8]>) -> (Vec<Message>, Option<
     let mut messages = Vec::new();
     for mut piece in pieces {
         while !piece.is_empty() {
+            straumr_fuzz_engine::turn();
             match decoder.next_message(&mut piece) {
                 Ok(Some(message)) => messages.push(message),
                 Ok(None) => assert!(piece.is_empty()),

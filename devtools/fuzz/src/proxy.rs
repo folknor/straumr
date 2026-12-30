@@ -1,17 +1,13 @@
 //! What a proxy answers, and how proxies and the hosts that go without one are written.
 
 use straumr_fuzz_engine::{Marks, Seed, Target};
-use straumr_proxy::{Bypass, Dialect, Handshake, Proxy, Route, Step, parse_pac_result};
+use straumr_proxy::{Bypass, Dialect, Handshake, Proxy, Step};
 
 use crate::text::text;
 
 /// A proxy's replies, for each scheme, read as the driver would: never more
 /// than the handshake asks for.
 fn proxy_reply(data: &[u8], marks: &mut Marks) {
-    drive_reply(data, marks, 10_000);
-}
-
-fn drive_reply(data: &[u8], marks: &mut Marks, mut allowance: usize) {
     let Some((&which, mut reply)) = data.split_first() else {
         return;
     };
@@ -29,16 +25,10 @@ fn drive_reply(data: &[u8], marks: &mut Marks, mut allowance: usize) {
     let Ok(mut h) = Handshake::new(&proxy, &target) else {
         return;
     };
-    // CONNECT may ask for as little as one byte at a time. Each receive
-    // consumes input or returns. Bound the other steps independently.
+    // CONNECT may ask for as little as one byte at a time.
     loop {
-        let step = h.step();
-        if !matches!(step, Step::Receive(_)) {
-            allowance = allowance
-                .checked_sub(1)
-                .expect("proxy handshake exhausted its step budget");
-        }
-        match step {
+        straumr_fuzz_engine::turn();
+        match h.step() {
             Step::Send(bytes) => {
                 let n = bytes.len();
                 h.sent(n).unwrap();
@@ -71,13 +61,6 @@ fn drive_reply(data: &[u8], marks: &mut Marks, mut allowance: usize) {
     }
 }
 
-#[test]
-#[should_panic(expected = "proxy handshake exhausted its step budget")]
-fn unfinished_handshake_fails() {
-    // One send, with no budget left for the flush.
-    drive_reply(&[0], &mut Marks::default(), 1);
-}
-
 /// A proxy URL that parses prints as one that parses to the same proxy.
 fn proxy_url(data: &[u8], marks: &mut Marks) {
     let s = text(data);
@@ -86,11 +69,6 @@ fn proxy_url(data: &[u8], marks: &mut Marks) {
         let again = Proxy::parse(&shown).expect("a printed proxy parses");
         assert_eq!(again.to_string(), shown);
         marks.reached("proxy");
-    }
-    // Nothing at all is an answer too.
-    let proxy = |route: &Route| !matches!(route, Route::Direct);
-    if parse_pac_result(s).is_ok_and(|routes| routes.iter().any(proxy)) {
-        marks.reached("pac");
     }
 }
 
@@ -137,8 +115,6 @@ const URL_WORDS: &[&[u8]] = &[
     b":",
     b"[::1]",
     b"%40",
-    b"PROXY ",
-    b"DIRECT",
     b";",
     b"*",
     b".",
@@ -178,12 +154,7 @@ pub const TARGETS: &[Target] = &[
         name: "proxy_url",
         run: proxy_url,
         words: URL_WORDS,
-        seeds: || {
-            vec![
-                Seed::new("URL", b"socks5h://u:p@[::1]:1080", &["proxy"]),
-                Seed::new("PAC", b"PROXY p.example:8080; DIRECT", &["pac"]),
-            ]
-        },
+        seeds: || vec![Seed::new("URL", b"socks5h://u:p@[::1]:1080", &["proxy"])],
         mutate: None,
     },
     Target {

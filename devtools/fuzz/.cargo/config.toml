@@ -7,6 +7,9 @@
 # under `target`, because flags there (in a user's own configuration) hide those under `build`. The
 # instrumented build gets a target dir of its own, so it never invalidates the
 # workspace's plain builds.
+#
+# With `straumr_probe` straumr-crypto takes the CPU for the one in STRAUMR_TEST_CPU. The engine
+# sets that, so that a run has the kernels for older ones too.
 [build]
 target = "x86_64-unknown-linux-gnu"
 target-dir = "../../target/fuzz"
@@ -17,4 +20,5 @@ rustflags = [
     "-Cllvm-args=-sanitizer-coverage-level=3",
     "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters",
     "-Ccodegen-units=1",
+    "--cfg=straumr_probe",
 ]

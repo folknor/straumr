@@ -178,6 +178,7 @@ async fn have(
     match wish {
         Wish::Pieces => {
             while let Some(piece) = piece(&mut part, setup, blocks).await? {
+                straumr_fuzz_engine::turn();
                 had.data.extend(piece);
             }
             assert_eq!(piece(&mut part, setup, blocks).await?, None);
@@ -213,6 +214,7 @@ async fn next(form: &mut Multipart, blocks: bool) -> Result<Option<Part<'_>>, Bo
 async fn read(mut form: Multipart, setup: Setup, blocks: bool) -> Seen {
     let mut parts = Vec::new();
     let end = loop {
+        straumr_fuzz_engine::turn();
         let part = match next(&mut form, blocks).await {
             Ok(Some(part)) => part,
             Ok(None) => break End::Good,
@@ -399,6 +401,7 @@ fn arrive(kind: &str, body: &[u8], cuts: &BTreeSet<usize>, length: usize, setup:
         .poll(&mut Context::from_waker(&waker))
         .is_pending()
     {
+        straumr_fuzz_engine::turn();
         assert!(woken.0.swap(false, Ordering::Relaxed), "nobody wakes it");
     }
     let ends = reads.all();
@@ -431,7 +434,10 @@ fn split(content: &[u8]) -> Option<(&str, &[u8])> {
 }
 
 fn form(data: &[u8], marks: &mut Marks) {
-    let data = &data[..data.len().min(MAX_INPUT)];
+    // A limit of nothing stands for more than this.
+    if data.len() > MAX_INPUT {
+        return;
+    }
     let Some((setup, content)) = data.split_first_chunk() else {
         return;
     };

@@ -19,7 +19,7 @@ LOG = "reference/fuzzes.md"
 # that a pass from before is none any more takes the next number, here and in the file. No
 # number is ever used twice. The file is among the sources of every target, so all runs
 # before are then of other sources. Any other change of this script leaves them as good as they were.
-RULES = 3
+RULES = 4
 RULES_FILE = "devtools/fuzz-runner/rules"
 # Of every target, beside the packages.
 SHARED = (RULES_FILE, "Cargo.toml", "Cargo.lock", ".cargo", "rust-toolchain", "rust-toolchain.toml")

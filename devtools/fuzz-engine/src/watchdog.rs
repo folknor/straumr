@@ -17,6 +17,14 @@ use std::{
 use crate::{INPUT_LIMIT, corpus::save, target::Target};
 
 pub(crate) const WORKER: &str = "STRAUMR_FUZZ_CHECKPOINT";
+/// `INDEX/COUNT` of a worker that does one part of the work.
+const PART: &str = "STRAUMR_FUZZ_PART";
+/// The CPU that straumr-crypto takes this for. It reads that once in a process, and only in a
+/// build with `straumr_probe`, as those of the fuzz packages are when started in their directories.
+const CPU: &str = "STRAUMR_TEST_CPU";
+/// What chooses between kernels by the CPU has one worker after the other for each of these, so
+/// that a run reaches more than the fastest ones that this machine has.
+pub(crate) const CPUS: &[&str] = &["host", "sandybridge", "portable"];
 // A worker that reported an error can leave a live frame if retiring
 // the input itself failed. Do not issue a second verdict for that frame.
 pub(crate) const REPORTED_ERROR: i32 = 74;
@@ -56,8 +64,33 @@ impl Checkpoint {
 
 const TICK: Duration = Duration::from_millis(50);
 
+/// The work of one worker among those of a command.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Part {
+    pub(crate) index: u32,
+    pub(crate) count: u32,
+}
+impl Part {
+    fn read(text: &str) -> Option<Self> {
+        let (index, count) = text.split_once('/')?;
+        let part = Self {
+            index: index.parse().ok()?,
+            count: count.parse().ok()?,
+        };
+        (part.index < part.count).then_some(part)
+    }
+    pub(crate) fn is_last(self) -> bool {
+        self.index + 1 == self.count
+    }
+    /// The CPU that this worker was given, or the user has asked for.
+    pub(crate) fn cpu() -> String {
+        env::var(CPU).unwrap_or_else(|_| "host".to_owned())
+    }
+}
+
 pub(crate) struct Watch {
     pub(crate) now: fn() -> Instant,
+    pub(crate) part: Part,
     file: Option<File>,
     sequence: InputId,
     buffer: Vec<u8>,
@@ -67,6 +100,7 @@ impl Default for Watch {
     fn default() -> Self {
         Self {
             now: Instant::now,
+            part: Part { index: 0, count: 1 },
             file: None,
             sequence: InputId(0),
             buffer: Vec::new(),
@@ -143,10 +177,12 @@ fn follow_supervisor(_: u32) -> io::Result<()> {
 }
 
 /// Re-execute the same binary with a private checkpoint, including in libtest.
-/// Only the worker calls the supplied function.
+/// Only the worker calls the supplied function. There is one for each of `cpus`, until one
+/// fails, or a single one with the CPU as it is if there are none or the user has named one.
 pub(crate) fn supervise(
     root: &Path,
     args: &[&str],
+    cpus: &[&str],
     timed: Option<(&str, u64)>,
     run: impl FnOnce(&mut Watch) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -169,6 +205,10 @@ pub(crate) fn supervise(
             file: Some(file),
             ..Watch::default()
         };
+        if let Ok(part) = env::var(PART) {
+            watch.part =
+                Part::read(&part).ok_or_else(|| io::Error::other("invalid part of a worker"))?;
+        }
         run(&mut watch)?;
         // A libtest filter matching zero tests also exits successfully.
         let mut file = watch
@@ -179,7 +219,15 @@ pub(crate) fn supervise(
     }
     let mut command = Command::new(env::current_exe()?);
     command.args(args);
-    launch(root, &mut command, timed, INPUT_LIMIT)
+    if cpus.is_empty() || env::var_os(CPU).is_some() {
+        return launch(root, &mut command, timed, INPUT_LIMIT);
+    }
+    for (index, cpu) in cpus.iter().enumerate() {
+        command.env(CPU, cpu);
+        command.env(PART, format!("{index}/{}", cpus.len()));
+        launch(root, &mut command, timed, INPUT_LIMIT)?;
+    }
+    Ok(())
 }
 
 fn launch(
@@ -340,6 +388,44 @@ mod tests {
         assert!(matches!(result, Err(RunError::Harness(_))));
     }
 
+    /// Each writes down what it was given, one after the other, and none follows one that fails.
+    #[test]
+    fn every_cpu_has_a_worker_of_its_own() {
+        const TEST: &str = "watchdog::tests::every_cpu_has_a_worker_of_its_own";
+        const ROOT: &str = "STRAUMR_CPU_TEST_ROOT";
+        let run = |root: &Path, cpus: &[&str]| {
+            supervise(root, &["--exact", TEST], cpus, None, |watch| {
+                let mut log = File::options()
+                    .append(true)
+                    .create(true)
+                    .open(root.join("log"))?;
+                let part = watch.part;
+                writeln!(log, "{} {}/{}", Part::cpu(), part.index, part.count)?;
+                if Part::cpu() == "portable" {
+                    return Err(io::Error::other("on purpose"));
+                }
+                Ok(())
+            })
+        };
+        if let Some(root) = env::var_os(ROOT) {
+            let done = run(Path::new(&root), CPUS);
+            // The worker of a test says how it went by its own exit alone.
+            assert!(done.is_ok(), "{done:?}");
+            return;
+        }
+        let root = straumr_test_support::Scratch::new("cpus");
+        let mut command = Command::new(env::current_exe().unwrap());
+        command.args(["--exact", TEST]).env(ROOT, root.path());
+        let failed = command.env_remove(CPU).status().unwrap();
+        assert!(!failed.success());
+        let log = || fs::read_to_string(root.path().join("log")).unwrap();
+        assert_eq!(log(), "host 0/3\nsandybridge 1/3\nportable 2/3\n");
+        fs::remove_file(root.path().join("log")).unwrap();
+        assert!(command.env(CPU, "haswell").status().unwrap().success());
+        assert_eq!(log(), "haswell 0/1\n");
+        assert_eq!(Part::read("3/3"), None);
+    }
+
     #[test]
     fn supervisor_death_releases_a_wedged_workers_lock() {
         use straumr_test_support::{Scratch, eventually, patience};
@@ -348,7 +434,7 @@ mod tests {
         const TEST: &str = "watchdog::tests::supervisor_death_releases_a_wedged_workers_lock";
         if let Some(root) = env::var_os(ROOT) {
             let root = Path::new(&root);
-            supervise(root, &["--exact", TEST], None, |_| {
+            supervise(root, &["--exact", TEST], &[], None, |_| {
                 let _guard = crate::corpus::guard(root)?;
                 fs::write(root.join("locked"), [])?;
                 // No checkpoint is active. Even a broken implementation
@@ -406,7 +492,7 @@ mod tests {
                 },
                 mutate: None,
             };
-            supervise(Path::new("."), &[], None, |watch| {
+            supervise(Path::new("."), &[], &[], None, |watch| {
                 check_seeds(watch, &target, &target.checked_seeds()?)?;
                 Ok(())
             })

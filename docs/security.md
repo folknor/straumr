@@ -360,16 +360,17 @@ has no room for, see [Timeouts and errors](timeouts-and-errors.md#requests-witho
 - **Fuzzing:** pure-Rust coverage-guided fuzzers live in `devtools/fuzz` (DER,
   X.509, CSRs, CRLs, OCSP, SCT lists, public and private keys, encrypted keys,
   PEM, TLS ClientHello, ML-DSA, P-384+ML-KEM-1024
-  shares, HTTP/1.1, HPACK, HTTP/2, a whole server connection, the multipart forms it reads, proxy
-  replies/URLs/bypass, the bodies that the HTTP client decodes, and the gzip
+  shares, HTTP/1.1, HPACK, HTTP/2, a whole server connection, the forms, queries, JSON, cookies,
+  conditions, ranges and forwarding fields it reads, SFTP, proxy
+  replies/URLs/bypass, NTLM challenges, PAC answers, the bodies that the HTTP client decodes, and the gzip
   encoder of replies, whose output `zlib-rs` has to decode) and
   `devtools/fuzz-ws` (WebSocket framing, handshakes, drivers, and differential
   fuzzing against `tungstenite`). They are run by hand before a release, for what
   has changed, and on demand. [The log](../reference/fuzzes.md) has the runs and
   their results. The tests replay the inputs saved under `regressions/` and the seeds of each target,
-  which have to get as far into it as they state. They also hold a list of the
-  public readers of DER, PEM and SCTs in `straumr-crypto` and `straumr-tls`
-  against the source: a new one needs a target with a seed that it reads.
+  which have to get as far into it as they state. They also hold a list of the functions
+  that read bytes or text of others, in all published crates, against the source: a new one
+  needs a target with a seed that it reads, or a stated reason why it has none.
 - **CPU dispatch and constant-time checks:** `straumr-crypto` tests each primitive
   across all CPU capability levels the host can emulate, checks that release
   builds stay within the baseline x86-64 target, and includes ignored tests

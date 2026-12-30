@@ -183,11 +183,17 @@ pub fn smoke(
     milestones: &str,
     regressions: &str,
 ) -> io::Result<()> {
-    watchdog::supervise(root, &["--exact", test, "--nocapture"], None, |watch| {
-        // Libtest uses Debug for a returned error, escaping the diff's newlines.
-        replay(watch, targets, root, milestones, regressions)
-            .inspect_err(|error| eprintln!("{error}"))
-    })
+    watchdog::supervise(
+        root,
+        &["--exact", test, "--nocapture"],
+        &[],
+        None,
+        |watch| {
+            // Libtest uses Debug for a returned error, escaping the diff's newlines.
+            replay(watch, targets, root, milestones, regressions)
+                .inspect_err(|error| eprintln!("{error}"))
+        },
+    )
 }
 
 fn replay(

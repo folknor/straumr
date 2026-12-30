@@ -348,6 +348,7 @@ pub(super) fn change_extension(raw: &mut Vec<u8>, place: usize, [how, a, b, c]: 
     let mut list = Vec::new();
     let mut rest = &raw[at + 2..];
     while let Some((&[_, _, high, low], _)) = rest.split_first_chunk() {
+        straumr_fuzz_engine::turn();
         let end = 4 + usize::from(u16::from_be_bytes([high, low]));
         let Some((extension, behind)) = rest.split_at_checked(end) else {
             return;

@@ -243,6 +243,7 @@ fn observed(settings: Settings, replies: &[Vec<&[u8]>]) -> Vec<Event> {
     });
     let (mut incoming, mut request) = (Vec::new(), Vec::new());
     let end = loop {
+        straumr_fuzz_engine::turn();
         let result = match handshake.step() {
             Step::Send(bytes) => {
                 request.extend_from_slice(bytes);
@@ -348,6 +349,7 @@ impl<'a> Cursor<'a> {
         self.next();
         let mut value = Vec::new();
         loop {
+            straumr_fuzz_engine::turn();
             match self.next()? {
                 b'"' => return String::from_utf8(value).ok(),
                 b'\\' => value.push(self.next()?),
@@ -369,6 +371,7 @@ fn challenges(field: &[u8]) -> Option<Vec<Challenge>> {
     let mut at = Cursor(field);
     let mut list: Vec<Challenge> = Vec::new();
     loop {
+        straumr_fuzz_engine::turn();
         at.run(|b| matches!(b, b',' | b' ' | b'\t'));
         if at.0.is_empty() {
             return Some(list);

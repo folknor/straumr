@@ -44,6 +44,7 @@ impl Noise {
     fn skewed(&mut self) -> usize {
         let mut n = 0;
         while n < 29 && self.below(10_000) >= 3_820 {
+            straumr_fuzz_engine::turn();
             n += 1;
         }
         n
@@ -133,6 +134,7 @@ impl Script<'_> {
         let (mut size, mut flush) = (usize::MAX, false);
         // Without a limit left there is nothing more to put into a body.
         while !self.rest.is_empty() && room > 0 && pieces > 0 {
+            straumr_fuzz_engine::turn();
             let count = bodies.len();
             let Some(body) = bodies.last_mut() else {
                 break;

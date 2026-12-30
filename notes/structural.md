@@ -3257,19 +3257,19 @@ runs and a finer source set for the reuse of logged passes. If the latter matter
 derive the sources per **target** and not per package. That would be a better rule than today's, where a
 change to the server already invalidates the passes of every X.509 target.
 
-## STR-352 - Second readings still private to their drivers
+## STR-352 - Second readings that still lean on the crate they judge
 
-The HTTP/1.1, multipart, date, HPACK, HTTP/2 frame and content coding references
-now live in straumr-test-support, outside the dependency graph of the HTTP engines
-they judge. The HTTP/2 server observers use the independent HPACK reader. The
-standalone HPACK target still checks the budget alone.
+The judgement of paths in devtools/fuzz/src/path/reference.rs takes the names, dates, serial
+number, extensions and identifiers of a certificate from straumr-tls, which it judges. It can
+read them itself with the DER reader of straumr-crypto. That straumr-tls can read the certificate, the
+admission of keys and the check of one signature can stay its own, since other targets have them.
 
-Still private to devtools/fuzz are the RFC 5280 path judgement in path/reference.rs,
-the TLS record and handshake reading in tls_wire.rs, the proxy challenges and login
-policy in challenge.rs, and the application-specific parts of the HTTP/2 observers
-in server/h2.rs. Check independence and share the readings with the corresponding
-crate tests. In particular, keep observation of the implementation outside the
-reference, including conversions between error types.
+server/talk.rs encodes its requests with the HPACK encoder of straumr-http-core, and
+server.rs and straumr-test-http1 choose a protocol with `grammar::is_protocol`.
+
+Still private to devtools/fuzz, where the tests of a crate could use them: the path judgement,
+the TLS records and handshakes in tls_wire.rs, the proxy challenges in challenge.rs, the NTLM
+answer in ntlm.rs, the observer in http2/observer.rs and the fields of requests in request.rs.
 
 ## STR-353 - The engine crate holds a transport, and depends on the code under test for it
 
@@ -3314,23 +3314,6 @@ After that the engine is what its first paragraph says it is: mutate, run, count
   question, one for exact time and one for loose. That is defensible, but they are interleaved through
   `Case`. Two types would show which rules hold where.
 
-## STR-355 - Reader inventory covers only two crates
-
-*Hunter `fuzzers`; paths relative to `devtools/fuzz/src/`.*
-
-`readers.rs` inventories the public DER and SCT readers of `straumr-crypto` and
-`straumr-tls`. It finds functions by reading source lines as rustfmt lays them
-out, goes by name patterns, and cannot tell two types with one name apart
-(`PublicKey`, `PrivateKey`).
-
-The remaining question is how every published crate accounts for its readers.
-Check coverage of PAC scripts, the server's form and query parameters,
-`Forwarded`, media types, ranges and `EntityTag` against the current targets.
-SFTP now has a target for the session, packet and payload decoders and SSH stderr.
-
-Consider building the inventory from rustdoc JSON or an explicit marker in the
-source and allowing `NotFuzzed("why")` as a third kind of evidence.
-
 ## STR-356 - The fuzz runner
 
 *Hunter `fuzzers`; paths relative to `devtools/`, or `devtools/fuzz/src/` for a bare file name.*
@@ -3344,13 +3327,6 @@ It is careful code, and most of it exists to decide whether an old pass still co
   from both sides (`test_protocol.py`, and the re-entrant `runner_protocol` test in `cli.rs`), and BUG-152 would
   not have become "missing record".
 
-## STR-357 - Only one CPU path is exercised by a general run
-
-The general build configuration in devtools/fuzz does not enable CPU masking.
-straumr-crypto also has a straumr_probe configuration that applies the mask,
-in addition to the benchmark and test builds. The bench.rs description alone
-is incomplete. The gate already has portable and Sandy Bridge test sweeps.
-
 ## STR-358 - Coverage of the fuzzers counts the oracles
 
 *Hunter `fuzzers`; paths relative to `devtools/`, or `devtools/fuzz/src/` for a bare file name.*
@@ -3361,13 +3337,6 @@ is incomplete. The gate already has portable and Sandy Bridge test sweeps.
   the flags off for others) would sharpen both.
 - `run.rs` picks "the newer half" of the corpus with preference but gives no weight to rare edges, size or
   time. Fine for its size. Worth knowing before anyone concludes that a target has run dry.
-
-## STR-359 - Direct HTTP/2 drivers have limited observations
-
-The h2_client and h2_server drivers in devtools/fuzz/src/http2.rs still have
-few observations beyond successful execution. The server observer uses the new
-independent HPACK reader. In bodies.rs, both Unknown and Disputed now contribute
-to the "not compared" mark.
 
 ## STR-362 - Distinguish a failed run from an unavailable measurement
 

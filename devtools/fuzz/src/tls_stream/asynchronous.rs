@@ -84,7 +84,8 @@ pub fn run(mut run: Run<'_>, conn: Connection) {
         let accepted = tasks.run.accepted > before;
         assert!(accepted || tasks.run.output.is_some() || tasks.run.closed_by_peer());
     }
-    for _ in 0..tasks.run.script.calls() {
+    loop {
+        straumr_fuzz_engine::turn();
         let run = &tasks.run;
         let done = run.input.is_some() && run.delivered == run.witness.data;
         let read = (Op::Read(Mode::Plain, 5000), usize::MAX);
@@ -93,7 +94,6 @@ pub fn run(mut run: Run<'_>, conn: Connection) {
             return tasks.run.finish(&tasks.stream);
         }
     }
-    panic!("no end");
 }
 
 fn shake_hands(run: &mut Run<'_>, conn: Connection) -> Option<Stream> {
@@ -103,7 +103,8 @@ fn shake_hands(run: &mut Run<'_>, conn: Connection) -> Option<Stream> {
     } else {
         Box::pin(Stream::new_futures(lent, conn))
     };
-    for _ in 0..run.script.calls() {
+    loop {
+        straumr_fuzz_engine::turn();
         let flag = Arc::<Flag>::default();
         let waker = Waker::from(Arc::clone(&flag));
         run.world.borrow_mut().call = Call::default();
@@ -134,6 +135,7 @@ fn shake_hands(run: &mut Run<'_>, conn: Connection) -> Option<Stream> {
             continue;
         }
         loop {
+            straumr_fuzz_engine::turn();
             // One of them can still have the waker of an earlier poll.
             if fire(&run.world, Side::Output) || fire(&run.world, Side::Input) {
                 if flag.0.load(Ordering::Relaxed) {
@@ -149,7 +151,6 @@ fn shake_hands(run: &mut Run<'_>, conn: Connection) -> Option<Stream> {
             }
         }
     }
-    panic!("the handshake has no end")
 }
 
 /// Wakes whoever the transport knows of. An input is fired only if there is some.
@@ -173,7 +174,8 @@ impl Tasks<'_> {
     /// Until both have done what they have to do. False if a reader waits for what will never
     /// come.
     fn go(&mut self) -> bool {
-        for round in 0..self.run.script.calls() {
+        for round in 0.. {
+            straumr_fuzz_engine::turn();
             self.take_up(READER);
             self.take_up(WRITER);
             let shared = self.run.script.one_task;
@@ -211,7 +213,7 @@ impl Tasks<'_> {
                 }
             }
         }
-        panic!("no end");
+        unreachable!("the rounds go on")
     }
 
     /// For the next poll of `half`, not yet woken.

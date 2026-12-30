@@ -73,6 +73,7 @@ fn broken(error: &(dyn std::error::Error + 'static)) -> Out {
     let mut next = Some(error);
     let mut kind = None;
     while let Some(error) = next {
+        straumr_fuzz_engine::turn();
         if error.is::<Tls>() {
             return Out::Alert;
         }
@@ -233,6 +234,7 @@ async fn done<B: Behind>(line: &Line, result: Result<B, Out>) -> Done {
         Err(out) => done.out = out,
         Ok(mut behind) => {
             while let Some(next) = behind.next().await {
+                straumr_fuzz_engine::turn();
                 match next {
                     Ok(message) => done.messages.push(message),
                     // A stream that keeps to no time says so for ever.
@@ -547,6 +549,7 @@ fn messages(conn: &mut Connection, bytes: &[u8]) -> Vec<Message> {
     let mut messages = Vec::new();
     conn.feed_all(bytes);
     while let Ok(event) = conn.poll() {
+        straumr_fuzz_engine::turn();
         match event.to_message().unwrap() {
             Some(message) => messages.push(message),
             None => break,

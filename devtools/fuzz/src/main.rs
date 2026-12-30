@@ -10,12 +10,15 @@
 //! beside them, and here they are only put together. DER, PEM, the ClientHello, HTTP/2 and
 //! proxies are in the modules of that name. The HTTP/1.1
 //! ones are in [`http1`], those for heads that no connection reads in [`heads`], the encoder's in [`gzip`], that for the bodies of the HTTP client in [`bodies`], those for certificates and what is signed
-//! like one in [`x509`], for paths of certificates in [`path`] and for keys in [`keys`]. `readers.rs` has the list of the public
-//! readers of DER and of SCTs, with what shows that a target gets something into each. The four
+//! like one in [`x509`], for paths of certificates in [`path`] and for keys in [`keys`]. What a server reads for an
+//! application is in [`request`], and the answers to an upload in [`resume`]. The four
 //! handshakes of TLS are in [`tls_handshake`], and the stream over them in [`tls_stream`], one stream within another in
 //! [`tls_tunnel`], and the wait for a signer in [`tls_signer`]. A whole
 //! connection of the server is in [`server`], and the multipart forms that it reads in [`forms`].
 //! SFTP replies and the diagnostics of ssh are in [`sftp`].
+//!
+//! `devtools/fuzz-engine/tests/inventory/readers.txt` says for every reader of the published
+//! crates which target has it, or why none does.
 
 mod accept_encoding;
 mod basic;
@@ -32,12 +35,15 @@ mod heads;
 mod http1;
 mod http2;
 mod keys;
+mod ntlm;
+mod pac;
 mod path;
 mod pem;
 mod pq;
+mod priority;
 mod proxy;
-#[cfg(test)]
-mod readers;
+mod request;
+mod resume;
 mod server;
 mod sftp;
 mod text;
@@ -78,6 +84,11 @@ fn targets() -> Vec<Target> {
         challenge::TARGETS,
         basic::TARGETS,
         accept_encoding::TARGETS,
+        request::TARGETS,
+        resume::TARGETS,
+        pac::TARGETS,
+        ntlm::TARGETS,
+        priority::TARGETS,
     ]
     .concat()
 }
