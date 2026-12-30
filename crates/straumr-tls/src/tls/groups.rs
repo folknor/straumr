@@ -158,10 +158,7 @@ impl NamedGroup {
     /// Whether a client shares a key for the group in its first hello without
     /// being told to, if it offers it at all.
     const fn shared_by_default(self) -> bool {
-        match self {
-            Self::X25519MlKem768 | Self::Secp384r1MlKem1024 | Self::Secp384r1 => true,
-            Self::X25519 | Self::Secp256r1 => false,
-        }
+        !self.is_256_bit_curve()
     }
 
     /// Whether TLS 1.2 has the group.

@@ -191,13 +191,7 @@ enum Usage {
 }
 
 fn needs_usage(key: &AnyPublicKey) -> bool {
-    match key {
-        AnyPublicKey::MlDsa(_) => true,
-        AnyPublicKey::Rsa(_)
-        | AnyPublicKey::RsaPss(..)
-        | AnyPublicKey::Ecdsa(_)
-        | AnyPublicKey::X25519(_) => false,
-    }
+    !crate::x509::extension::usage_rules(key).is_empty()
 }
 
 pub(crate) enum Failure {

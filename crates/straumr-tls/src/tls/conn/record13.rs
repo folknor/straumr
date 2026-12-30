@@ -303,6 +303,7 @@ pub(crate) struct ConnectionCore {
     /// The update counters, once the read side reached the
     /// application epoch.
     traffic: Option<UpdateState>,
+    sent_ccs: bool,
     sent_close_notify: bool,
     /// The peer's `close_notify` was processed: nothing it sends afterwards
     /// is read (RFC 8446 §6.1). Lets callers tell a graceful shutdown from
@@ -357,6 +358,7 @@ impl ConnectionCore {
             read,
             write: WriteEpoch::Plaintext,
             traffic: None,
+            sent_ccs: false,
             sent_close_notify: false,
             received_close_notify: false,
             peer_record_size_limit: None,
@@ -604,13 +606,13 @@ impl ConnectionCore {
         self.io.take_received()
     }
 
-    /// Sends a (plaintext) ChangeCipherSpec for middlebox compatibility.
-    /// Deliberately bypasses the write crypter: the engines emit it right
-    /// after installing the handshake write key, and RFC 8446 §5 wants it
-    /// unprotected.
+    /// Send at most one plaintext compatibility CCS, even if both the retry
+    /// and ServerHello paths request it. RFC 8446 §5 requires plaintext
+    /// even when the handshake write key is installed.
     pub(crate) fn emit_ccs(&mut self) -> Result<(), Error> {
-        if self.check_write_error().is_ok() {
+        if !self.sent_ccs && self.check_write_error().is_ok() {
             self.emit_plaintext_record(ContentType::ChangeCipherSpec, &[1]);
+            self.sent_ccs = true;
         }
         self.check_write_error()
     }

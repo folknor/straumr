@@ -560,16 +560,14 @@ fn on_client_hello<R: RngCore + CryptoRng>(
 
     // The group: the best of ours that the client supports, shared or not
     // (RFC 8446 §4.1.1). After a retry it is the one we asked for.
-    let (choice, mut transcript, retried) = match asked {
+    let (choice, mut transcript) = match asked {
         Some(asked) => (
             Choice::Share(exchange.after_retry(asked.group)?),
             asked.transcript,
-            true,
         ),
         None => (
             exchange.select(&config.groups)?,
             Transcript::new().with_alg(suite.hash),
-            false,
         ),
     };
     transcript.update(message.raw());
@@ -590,7 +588,7 @@ fn on_client_hello<R: RngCore + CryptoRng>(
             return ask_again(cx, transcript, first, suite, group.to_wire(), protocols);
         }
     };
-    let signing = start_flight(cx, ch, transcript, suite, share, retried, &wants)?;
+    let signing = start_flight(cx, ch, transcript, suite, share, &wants)?;
 
     // The signature input is the transcript hash
     // through Certificate.
@@ -670,7 +668,6 @@ fn start_flight<R: RngCore + CryptoRng>(
     mut transcript: Transcript,
     suite: Suite13,
     share: ClientShare<'_>,
-    retried: bool,
     wants: &Wanted,
 ) -> Result<Signing, Error> {
     // Server random and ephemeral key share.
@@ -716,9 +713,7 @@ fn start_flight<R: RngCore + CryptoRng>(
         .install_handshake_read(Message::ClientHello, client.crypter(), inbound_limit)?;
     // Send one dummy CCS after ServerHello unless we already sent it
     // after HelloRetryRequest for a nonempty legacy session ID.
-    if !retried || ch.session_id.is_empty() {
-        cx.records.emit_ccs()?;
-    }
+    cx.records.emit_ccs()?;
 
     // Encrypted server flight. With mTLS we also emit CertificateRequest
     // after EE (RFC 8446 §4.3.2).

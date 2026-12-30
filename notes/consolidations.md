@@ -757,15 +757,6 @@ counts on a machine path is then a visible choice.
 zero for "peer certificates". The responder certificate also comes from the peer, and `authenticate`
 (`x509/ocsp/verify.rs`) does not ask. `platform_leaf` (`tls/pki/verify.rs`) does not either. See this entry.
 
-## CON-036 - "Which kinds of key does the usage rule of RFC 9881 apply to?"
-
-*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-`KeyUsage::forbidden_for` (by a `match` on the key), `needs_usage` in `x509/ocsp/verify.rs` (another `match`), and the
-`match` in `Identity::checked`. Same answer today, and a new signature algorithm with such a rule has to be added three
-times. The compiler asks for an arm in each, but not for the same answer. One `usage_rules(key)` should give the
-forbidden bits and whether the usage has to be readable.
-
 ## CON-037 - "What is the number in this INTEGER?"
 
 *Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
@@ -1160,12 +1151,6 @@ The reserved seed is there so that a client needs no randomness after its first 
 
 `NamedGroup::in_tls12` and `Curve::of(..).is_some()` are two matches on the same `Exchange`. `prove12` and `plan.rs` use the first. `Ephemerals::try_generate` and `ServerConfig12::key_exchange` use the second. If they drifted, `Ephemerals::choose` would fail with `InappropriateState`. `Group12` from STR-081 is the owner.
 
-## CON-059 - Is the compatibility ChangeCipherSpec still due?
-
-*Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`ask_again` sends it if the session ID is not empty. `start_flight` sends it if there was no retry or the session ID is empty. The two conditions are complements that have to be kept in step. Let `ConnectionCore` remember that it was sent.
-
 ## CON-060 - May this side still send?
 
 *Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -1239,11 +1224,6 @@ is present.
 ## CON-064 - Which groups count as better, and which does TLS 1.2 have?
 
 *Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`NamedGroup::is_256_bit_curve` and `NamedGroup::shared_by_default` (`groups.rs`) are two exhaustive
-tables that are each other's negation, and the documentation derives the second from the first. Write
-`shared_by_default` as `!is_256_bit_curve()`, or put the fact in `group_rows!`. A new group could
-otherwise be put on one side in one table and not in the other.
 
 Whether TLS 1.2 has a group is asked by one method, but applied many times: `Offer::new` and
 `ServerPlan::new` filter with the same `if versions == Versions::Tls12` block, `ServerConfig12::new`

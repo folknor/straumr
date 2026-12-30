@@ -301,24 +301,15 @@ impl Identity {
                 tolerated = certificate.subject_public_key().ok();
                 tolerated.as_ref()
             };
-            match key {
-                Some(key @ AnyPublicKey::MlDsa(_)) => {
-                    let usage = certificate.key_usage().map_err(unreadable(index))?;
-                    if usage.forbidden_for(key).is_some() {
-                        return Err(unreadable(index)(crate::x509::Error::Malformed(
-                            Fault::MlDsaKeyUsage,
-                        )));
-                    }
+            if let Some(key) = key
+                && !crate::x509::extension::usage_rules(key).is_empty()
+            {
+                let usage = certificate.key_usage().map_err(unreadable(index))?;
+                if usage.forbidden_for(key).is_some() {
+                    return Err(unreadable(index)(crate::x509::Error::Malformed(
+                        Fault::MlDsaKeyUsage,
+                    )));
                 }
-                // Nothing is forbidden to these by their kind, and what the peer makes of an
-                // issuer that cannot be read here is its own business.
-                Some(
-                    AnyPublicKey::Rsa(_)
-                    | AnyPublicKey::RsaPss(..)
-                    | AnyPublicKey::Ecdsa(_)
-                    | AnyPublicKey::X25519(_),
-                )
-                | None => {}
             }
             if tls12_exclusion.is_none() {
                 tls12_exclusion = match chain_member_in_tls12(&certificate) {

@@ -221,22 +221,28 @@ impl KeyUsage {
     /// least one known bit by construction in the DER reader. Role checks still
     /// apply separately.
     pub(crate) fn forbidden_for(self, key: &AnyPublicKey) -> Option<KeyUsageBit> {
-        use KeyUsageBit::*;
-        match key {
-            AnyPublicKey::MlDsa(_) => [
-                KeyEncipherment,
-                DataEncipherment,
-                KeyAgreement,
-                EncipherOnly,
-                DecipherOnly,
-            ]
-            .into_iter()
-            .find(|&bit| self.is_set(bit)),
-            AnyPublicKey::Rsa(_)
-            | AnyPublicKey::RsaPss(..)
-            | AnyPublicKey::Ecdsa(_)
-            | AnyPublicKey::X25519(_) => None,
-        }
+        usage_rules(key)
+            .iter()
+            .copied()
+            .find(|&bit| self.is_set(bit))
+    }
+}
+
+/// Keys with forbidden bits require readable usage to enforce the restriction.
+pub(crate) fn usage_rules(key: &AnyPublicKey) -> &'static [KeyUsageBit] {
+    use KeyUsageBit::*;
+    match key {
+        AnyPublicKey::MlDsa(_) => &[
+            KeyEncipherment,
+            DataEncipherment,
+            KeyAgreement,
+            EncipherOnly,
+            DecipherOnly,
+        ],
+        AnyPublicKey::Rsa(_)
+        | AnyPublicKey::RsaPss(..)
+        | AnyPublicKey::Ecdsa(_)
+        | AnyPublicKey::X25519(_) => &[],
     }
 }
 
