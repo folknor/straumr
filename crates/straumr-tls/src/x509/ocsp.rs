@@ -89,7 +89,7 @@ use straumr_crypto::der::{
 };
 use straumr_crypto::hash::{Digest, HashId, sha1};
 use straumr_crypto::keys::{AnyPublicKey, SubjectPublicKeyInfo};
-use straumr_crypto::rng::{CryptoRng, RngCore};
+use straumr_crypto::rng::CryptoRng;
 
 const PEM_LABEL: PemLabel = PemLabel::OcspResponse;
 

@@ -40,7 +40,7 @@ use crate::tls::{RootCertStore, crypto::default_suites};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use straumr_crypto::rng::{CryptoRng, RngCore};
+use straumr_crypto::rng::CryptoRng;
 
 /// Configuration for a TLS client.
 ///
@@ -221,7 +221,7 @@ pub(crate) struct UnsignedFlight {
 impl ClientConnection {
     /// Starts a client handshake to `server_name`, emitting the `ClientHello`.
     /// Reserve entropy for every group in the offer, including possible retries.
-    pub fn new<R: RngCore + CryptoRng>(
+    pub fn new<R: CryptoRng>(
         config: ClientConfig,
         server_name: Option<ReferenceName>,
         rng: &mut R,
@@ -234,7 +234,7 @@ impl ClientConnection {
 
     /// Offers `groups` and shares a key for each.
     #[cfg(test)]
-    pub(crate) fn new_with_offer<R: RngCore + CryptoRng>(
+    pub(crate) fn new_with_offer<R: CryptoRng>(
         config: ClientConfig,
         server_name: Option<ReferenceName>,
         rng: &mut R,
@@ -251,7 +251,7 @@ impl ClientConnection {
     /// `supported_groups` than it ships shares for - the configuration HRR
     /// exists to fix.
     #[cfg(test)]
-    pub(crate) fn new_with_offer_partial_shares<R: RngCore + CryptoRng>(
+    pub(crate) fn new_with_offer_partial_shares<R: CryptoRng>(
         config: ClientConfig,
         server_name: Option<ReferenceName>,
         rng: &mut R,
@@ -263,7 +263,7 @@ impl ClientConnection {
             .expect("ClientConnection::new_with_offer_partial_shares: could not build ClientHello")
     }
 
-    fn new_with_offer_inner<R: RngCore + CryptoRng>(
+    fn new_with_offer_inner<R: CryptoRng>(
         config: ClientConfig,
         server_name: Option<ReferenceName>,
         rng: &mut R,

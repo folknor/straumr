@@ -85,7 +85,7 @@ impl CrlBuilder {
     pub fn sign_with_rng(
         self,
         signer: &CertSigner<'_>,
-        rng: &mut (impl straumr_crypto::rng::RngCore + straumr_crypto::rng::CryptoRng),
+        rng: &mut impl straumr_crypto::rng::CryptoRng,
     ) -> Result<CertificateRevocationList, CrlError> {
         let ski = subject_key_identifier(&signer.public_key())?;
         let identifier = Reader::new(&ski.value).read_octet_string()?;
@@ -146,7 +146,7 @@ impl PreparedCrl {
     pub fn sign_with_rng(
         self,
         signer: &crate::x509::CertSigner<'_>,
-        rng: &mut (impl straumr_crypto::rng::RngCore + straumr_crypto::rng::CryptoRng),
+        rng: &mut impl straumr_crypto::rng::CryptoRng,
     ) -> Result<CertificateRevocationList, CrlError> {
         let signature = self.algorithm.sign(signer, self.tbs(), rng)?;
         self.finish(&signature)

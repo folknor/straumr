@@ -7,7 +7,7 @@ use alloc::{boxed::Box, vec::Vec};
 use straumr_crypto::Zeroizing;
 use straumr_crypto::ec::{CurveId, EcPublicKey, EcdhPrivateKey};
 use straumr_crypto::ec::{X25519PrivateKey, X25519PublicKey};
-use straumr_crypto::rng::{CryptoRng, RngCore};
+use straumr_crypto::rng::CryptoRng;
 
 /// What an exchange, or the classical half of a hybrid, is done over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,10 +66,7 @@ impl EcdheKey {
             .map_err(|_| refuse(KeyShareRule::NoSecret).into())
     }
 
-    pub(crate) fn generate(
-        curve: Curve,
-        rng: &mut (impl RngCore + CryptoRng),
-    ) -> Result<Self, Error> {
+    pub(crate) fn generate(curve: Curve, rng: &mut impl CryptoRng) -> Result<Self, Error> {
         match curve {
             Curve::X25519 => {
                 X25519PrivateKey::try_generate(rng).map(|key| Self::X25519(Box::new(key)))

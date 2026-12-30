@@ -125,7 +125,7 @@ impl SignatureAlgId {
         self,
         signer: &CertSigner<'_>,
         tbs: &[u8],
-        rng: &mut (impl RngCore + CryptoRng),
+        rng: &mut impl CryptoRng,
     ) -> Result<Vec<u8>, Error> {
         if self != signer.algorithm() {
             return Err(Error::UnsupportedAlgorithm);
@@ -166,7 +166,7 @@ impl SignatureAlgId {
 fn sign_pss_deterministic<D: straumr_crypto::hash::IdentifiedDigest>(
     key: &RsaPrivateKey,
     tbs: &[u8],
-    rng: &mut (impl RngCore + CryptoRng),
+    rng: &mut impl CryptoRng,
 ) -> Result<Vec<u8>, Error> {
     let seed = Sha256::digest(&key.public_key().to_pkcs1_der());
     let nonce = Sha256::digest(tbs);
@@ -238,11 +238,7 @@ impl CertSigner<'_> {
     ///
     /// # Errors
     /// [`Error::Entropy`] if `rng` fails, whatever kind of key asked it.
-    pub fn sign_with_rng(
-        &self,
-        tbs: &[u8],
-        rng: &mut (impl RngCore + CryptoRng),
-    ) -> Result<Vec<u8>, Error> {
+    pub fn sign_with_rng(&self, tbs: &[u8], rng: &mut impl CryptoRng) -> Result<Vec<u8>, Error> {
         match self {
             // Not `sign_pkcs1v15`, which asks the system.
             CertSigner::Rsa(k) => {

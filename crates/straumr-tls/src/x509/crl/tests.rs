@@ -7,7 +7,7 @@ use straumr_crypto::algorithm_oid;
 use straumr_crypto::der::algorithm_identifier;
 use straumr_crypto::der::{encode_octet_string, encode_oid, encode_tlv};
 
-fn signing_rng() -> impl straumr_crypto::rng::RngCore + straumr_crypto::rng::CryptoRng {
+fn signing_rng() -> impl straumr_crypto::rng::CryptoRng {
     crate::test_util::drbg(b"crl", b"sign")
 }
 

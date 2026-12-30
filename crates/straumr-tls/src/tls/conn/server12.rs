@@ -46,7 +46,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 #[cfg(test)]
 use straumr_crypto::ec::EcdsaPrivateKey;
-use straumr_crypto::rng::{CryptoRng, RngCore};
+use straumr_crypto::rng::CryptoRng;
 #[cfg(test)]
 use straumr_crypto::rsa::RsaPrivateKey;
 
@@ -184,7 +184,7 @@ pub(crate) struct Keyed12 {
     write: Box<RecordCrypter12>,
 }
 
-impl<R: RngCore + CryptoRng> ServerConnection12<R> {
+impl<R: CryptoRng> ServerConnection12<R> {
     /// Creates a server awaiting a `ClientHello`.
     /// The configuration is shared, unchanged, by every connection built
     /// from the same `Arc`. It selects from the protocols of `alpn`.
@@ -233,7 +233,7 @@ impl<R: RngCore + CryptoRng> ServerConnection12<R> {
     }
 }
 
-impl<R: RngCore + CryptoRng> Side for Server12<R> {
+impl<R: CryptoRng> Side for Server12<R> {
     type Records = Records12;
     type State = ServerState12;
     type Handoff = core::convert::Infallible;
@@ -324,7 +324,7 @@ struct Wanted12 {
     ocsp: bool,
 }
 
-fn on_client_hello<R: RngCore + CryptoRng>(
+fn on_client_hello<R: CryptoRng>(
     cx: &mut Cx<'_, Server12<R>>,
     protocols: &AlpnList,
     read: Option<Box<DecodedHello>>,
@@ -544,7 +544,7 @@ impl ServerConfig12 {
         hello: &Hello12,
         group: NamedGroup,
         scheme: SignatureScheme,
-        rng: &mut (impl RngCore + CryptoRng),
+        rng: &mut impl CryptoRng,
     ) -> Result<(EcdheKey, Vec<u8>), Error> {
         let curve =
             Curve::of(group).ok_or(Error::Internal(crate::tls::InternalFault::UnsupportedGroup))?;
@@ -585,7 +585,7 @@ impl ServerConfig12 {
     }
 }
 
-fn on_client_key_exchange<R: RngCore + CryptoRng>(
+fn on_client_key_exchange<R: CryptoRng>(
     cx: &mut Cx<'_, Server12<R>>,
     exchanging: Exchanging12,
     client: ClientAnswer,

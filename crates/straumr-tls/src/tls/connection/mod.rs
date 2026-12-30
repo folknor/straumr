@@ -53,7 +53,7 @@ use session::Session;
 
 /// Type-erased RNG the public [`Connection`] hands to its engines: the
 /// caller-supplied [`EntropySource`], wrapped so
-/// it satisfies the `R: RngCore + CryptoRng` bound the per-(version, role) engines are
+/// it satisfies the `R: CryptoRng` bound the per-(version, role) engines are
 /// generic over (the public enum itself cannot be generic).
 ///
 /// The protocol engines receive the selected source through their constructors.

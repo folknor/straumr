@@ -27,7 +27,7 @@ use straumr_crypto::Zeroizing;
 use straumr_crypto::ec::CurveId;
 use straumr_crypto::hash::{HashId, Sha256};
 use straumr_crypto::keys::{AnyPublicKey, PssRestriction};
-use straumr_crypto::rng::{CryptoRng, RngCore};
+use straumr_crypto::rng::CryptoRng;
 use straumr_crypto::rsa::{Mgf1Scheme, PssSalt, PssSpec, RsaPrivateKey};
 
 /// The 64 `0x20` (space) octets that prefix the signed content (RFC 8446
@@ -87,7 +87,7 @@ fn rsa_signing_error(error: straumr_crypto::rsa::Error) -> Error {
 /// §4.7), which is deterministic. `rng` salts PSS and blinds the private operation of
 /// both. [`Error::UnsupportedKeyType`] for what TLS has no RSA signature for.
 #[deny(clippy::wildcard_enum_match_arm)]
-fn sign_rsa<R: RngCore + CryptoRng>(
+fn sign_rsa<R: CryptoRng>(
     key: &RsaPrivateKey,
     operation: Operation,
     content: &[u8],
@@ -125,7 +125,7 @@ enum SigningMode {
 impl PreparedSigner {
     pub(crate) fn reserve(
         cert: Option<&Arc<EngineIdentity>>,
-        rng: &mut (impl RngCore + CryptoRng),
+        rng: &mut impl CryptoRng,
     ) -> Result<Option<Self>, Error> {
         let Some(identity) = cert else {
             return Ok(None);
@@ -315,7 +315,7 @@ impl SigningKey {
         version: ProtocolVersion,
         scheme: SignatureScheme,
         content: &[u8],
-        rng: Option<&mut (impl RngCore + CryptoRng)>,
+        rng: Option<&mut impl CryptoRng>,
     ) -> Result<Vec<u8>, Error> {
         if !self.preferences(version).contains(&scheme) {
             return Err(Error::UnsupportedSignatureScheme(scheme));

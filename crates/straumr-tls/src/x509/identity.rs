@@ -8,7 +8,7 @@ use core::net::Ipv4Addr;
 use straumr_crypto::mldsa::{ParameterSet, PrivateKey};
 use straumr_crypto::{
     ec::{CurveId, EcdsaPrivateKey},
-    rng::{CryptoRng, OsRng, RngCore},
+    rng::{CryptoRng, OsRng},
 };
 
 impl Certificate {
@@ -47,7 +47,7 @@ impl Certificate {
     pub fn loopback_server_with_rng(
         validity: &Validity,
         extra_names: &[&str],
-        rng: &mut (impl RngCore + CryptoRng),
+        rng: &mut impl CryptoRng,
     ) -> Result<(Self, EcdsaPrivateKey), Error> {
         let (name, extensions) = loopback_profile(validity, extra_names)?;
         let key = EcdsaPrivateKey::try_generate(CurveId::P384, rng).map_err(Error::Entropy)?;
@@ -81,7 +81,7 @@ impl Certificate {
         set: ParameterSet,
         validity: &Validity,
         extra_names: &[&str],
-        rng: &mut (impl RngCore + CryptoRng),
+        rng: &mut impl CryptoRng,
     ) -> Result<(Self, PrivateKey), Error> {
         let (name, extensions) = loopback_profile(validity, extra_names)?;
         let key = PrivateKey::try_generate(set, rng).map_err(Error::Entropy)?;
@@ -99,7 +99,7 @@ impl Certificate {
     }
 }
 
-fn serial(rng: &mut (impl RngCore + CryptoRng)) -> Result<u64, Error> {
+fn serial(rng: &mut impl CryptoRng) -> Result<u64, Error> {
     let mut serial = [0; 8];
     rng.try_fill_bytes(&mut serial).map_err(Error::Entropy)?;
     Ok(u64::from_be_bytes(serial).max(1))

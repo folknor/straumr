@@ -22,7 +22,7 @@ use straumr_crypto::der::{
     pem_decode, pem_encode, tag,
 };
 use straumr_crypto::keys::{AnyPublicKey, SubjectPublicKeyInfo};
-use straumr_crypto::rng::{CryptoRng, OsRng, RngCore};
+use straumr_crypto::rng::{CryptoRng, OsRng};
 
 const PEM_LABEL: PemLabel = PemLabel::CertificateRequest;
 
@@ -137,7 +137,7 @@ impl PreparedRequest {
     pub fn sign_with_rng(
         self,
         signer: &crate::x509::CertSigner<'_>,
-        rng: &mut (impl straumr_crypto::rng::RngCore + straumr_crypto::rng::CryptoRng),
+        rng: &mut impl CryptoRng,
     ) -> Result<CertificationRequest, Error> {
         let signature = self.algorithm.sign(signer, self.tbs(), rng)?;
         self.finish(&signature)
@@ -188,7 +188,7 @@ fn sign(
     signer: &CertSigner,
     subject: &Name,
     extensions: &[Extension],
-    rng: &mut (impl RngCore + CryptoRng),
+    rng: &mut impl CryptoRng,
 ) -> Result<Vec<u8>, Error> {
     let request = PreparedRequest::encode(
         signer.algorithm(),
@@ -288,7 +288,7 @@ impl CertificationRequest {
         signer: &CertSigner,
         subject: &dyn ToName,
         dns_names: &[&str],
-        rng: &mut (impl RngCore + CryptoRng),
+        rng: &mut impl CryptoRng,
     ) -> Result<Self, Error> {
         let exts = if dns_names.is_empty() {
             Vec::new()
@@ -325,7 +325,7 @@ impl CertificationRequest {
         signer: &CertSigner,
         subject: &dyn ToName,
         extensions: &[Extension],
-        rng: &mut (impl RngCore + CryptoRng),
+        rng: &mut impl CryptoRng,
     ) -> Result<Self, Error> {
         let request = Self::prepare(
             signer.algorithm(),

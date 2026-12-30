@@ -52,7 +52,7 @@ use crate::tls::{RootCertStore, Versions};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use straumr_crypto::rng::{CryptoRng, RngCore};
+use straumr_crypto::rng::CryptoRng;
 
 /// Configuration for a TLS 1.2 client connection.
 ///
@@ -185,10 +185,7 @@ struct Ephemerals(Vec<(NamedGroup, EcdheKey)>);
 
 impl Ephemerals {
     /// Groups that TLS 1.2 does not have get none.
-    fn try_generate<R: RngCore + straumr_crypto::rng::CryptoRng>(
-        rng: &mut R,
-        groups: &[NamedGroup],
-    ) -> Result<Self, Error> {
+    fn try_generate<R: CryptoRng>(rng: &mut R, groups: &[NamedGroup]) -> Result<Self, Error> {
         let curves = groups.iter().filter_map(|&g| Some((g, Curve::of(g)?)));
         curves
             .map(|(group, curve)| Ok((group, EcdheKey::generate(curve, rng)?)))
@@ -219,7 +216,7 @@ impl ClientConnection12 {
     /// Starts a client handshake to `server_name`, emitting the `ClientHello`.
     /// The configuration plan supplies the suites and groups. Entropy
     /// for the client random and ephemeral keys comes from `rng`.
-    pub fn new<R: RngCore + CryptoRng>(
+    pub fn new<R: CryptoRng>(
         config: ClientConfig12,
         server_name: Option<ReferenceName>,
         rng: &mut R,
@@ -231,7 +228,7 @@ impl ClientConnection12 {
 
     /// Test shorthand for [`Self::try_new_with_offer`] that panics on error.
     #[cfg(test)]
-    pub(crate) fn new_with_offer<R: RngCore + CryptoRng>(
+    pub(crate) fn new_with_offer<R: CryptoRng>(
         config: ClientConfig12,
         server_name: Option<ReferenceName>,
         rng: &mut R,
@@ -246,7 +243,7 @@ impl ClientConnection12 {
     /// key-exchange-group offer. The given suites are filtered to those we
     /// recognise; unknown codepoints are silently dropped. Fails with
     /// `Error::Internal` when the ClientHello cannot be encoded.
-    pub(crate) fn try_new_with_offer<R: RngCore + CryptoRng>(
+    pub(crate) fn try_new_with_offer<R: CryptoRng>(
         config: ClientConfig12,
         server_name: Option<ReferenceName>,
         rng: &mut R,
@@ -292,7 +289,7 @@ impl ClientConnection12 {
     /// Resume at ServerHello with the hybrid offer and its exact transcript.
     /// TLS 1.2 sends its ECDHE key only in ClientKeyExchange, so generate
     /// fresh keys for the advertised curves this engine can complete.
-    pub(crate) fn adopt_sent_client_hello<R: RngCore + CryptoRng>(
+    pub(crate) fn adopt_sent_client_hello<R: CryptoRng>(
         config: ClientConfig12,
         server_name: Option<ReferenceName>,
         hello: super::SentHello,

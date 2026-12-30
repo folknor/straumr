@@ -455,7 +455,7 @@ use wire::*;
 /// the only copy: returning `[u8; KEY_LEN]` by value would leave a second,
 /// unwiped copy of the key wherever the compiler spilled the return slot.
 fn derive_key(password: &[u8], salt: &[u8], kdf: &ValidatedKdf, out: &mut [u8; KEY_LEN]) {
-    kdf.prf.derive(password, salt, kdf.iterations, out)
+    kdf.prf.derive(password, salt, kdf.iterations, out);
 }
 
 #[cfg(test)]

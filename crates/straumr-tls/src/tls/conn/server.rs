@@ -41,7 +41,7 @@ use straumr_crypto::ec::EcdsaPrivateKey;
 use straumr_crypto::ec::X25519PrivateKey;
 #[cfg(test)]
 use straumr_crypto::ec::{CurveId, EcdhPrivateKey};
-use straumr_crypto::rng::{CryptoRng, RngCore};
+use straumr_crypto::rng::CryptoRng;
 #[cfg(test)]
 use straumr_crypto::rsa::RsaPrivateKey;
 
@@ -317,7 +317,7 @@ fn first_change(first: &ClientHello, second: &ClientHello) -> Option<Field> {
 #[cfg(test)]
 mod retry_tests;
 
-impl<R: RngCore + CryptoRng> ServerConnection<R> {
+impl<R: CryptoRng> ServerConnection<R> {
     /// Creates a server awaiting a `ClientHello`.
     /// The configuration is shared, unchanged, by every connection built
     /// from the same `Arc`. It selects from the protocols of `alpn`.
@@ -369,7 +369,7 @@ impl<R: RngCore + CryptoRng> ServerConnection<R> {
     }
 }
 
-impl<R: RngCore + CryptoRng> Side for Server13<R> {
+impl<R: CryptoRng> Side for Server13<R> {
     type Records = ConnectionCore;
     type State = ServerState;
     type Handoff = core::convert::Infallible;
@@ -453,7 +453,7 @@ impl<R: RngCore + CryptoRng> Side for Server13<R> {
 
 /// Handles a ClientHello, which is the second one if we `asked` for that. `read` is what is in
 /// the message, if that was read before.
-fn on_client_hello<R: RngCore + CryptoRng>(
+fn on_client_hello<R: CryptoRng>(
     cx: &mut Cx<'_, Server13<R>>,
     protocols: AlpnList,
     read: Option<Box<DecodedHello>>,
@@ -615,7 +615,7 @@ fn on_client_hello<R: RngCore + CryptoRng>(
 
 /// Emits a HelloRetryRequest (RFC 8446 §4.1.4) that asks for a `key_share` of `group`.
 /// `transcript` has the first hello.
-fn ask_again<R: RngCore + CryptoRng>(
+fn ask_again<R: CryptoRng>(
     cx: &mut Cx<'_, Server13<R>>,
     mut transcript: Transcript,
     first: Ch1Immutable,
@@ -662,7 +662,7 @@ struct Wanted {
 }
 
 /// Our flight as far as our Certificate, for the `share` of the client.
-fn start_flight<R: RngCore + CryptoRng>(
+fn start_flight<R: CryptoRng>(
     cx: &mut Cx<'_, Server13<R>>,
     ch: &ClientHello,
     mut transcript: Transcript,
@@ -792,7 +792,7 @@ impl Signing {
     /// The rest of the flight, with the `signature` for our `CertificateVerify` (RFC 8446
     /// §4.4.3): that and the server `Finished`. The 1-RTT application secrets come from
     /// `Hash(CH..server Finished)`, and we write under ours from here on.
-    fn finish<R: RngCore + CryptoRng>(
+    fn finish<R: CryptoRng>(
         self,
         cx: &mut Cx<'_, Server13<R>>,
         scheme: SignatureScheme,

@@ -9,6 +9,7 @@ use crate::tls::refusal::expect::{Fault, *};
 use crate::tls::{FormRule, KeyShareRule, ProtocolFault, RecordRule};
 use crate::x509::{Certificate, DistinguishedName, Time, Validity};
 use straumr_crypto::hash::Sha256;
+use straumr_crypto::rng::RngCore;
 use straumr_test_support::from_hex_vec;
 
 /// That the hello has no such extension.
@@ -33,7 +34,7 @@ impl RngCore for ScriptedRng {
     }
 }
 
-impl<R: RngCore + CryptoRng> ServerConnection<R> {
+impl<R: CryptoRng> ServerConnection<R> {
     fn state_now(&self) -> Option<&ServerState> {
         match &self.phase {
             Phase::Handshaking(state) => Some(state),

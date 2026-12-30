@@ -316,7 +316,7 @@ impl PreparedOcsp {
     pub fn sign_with_rng(
         self,
         signer: &crate::x509::CertSigner<'_>,
-        rng: &mut (impl straumr_crypto::rng::RngCore + straumr_crypto::rng::CryptoRng),
+        rng: &mut impl CryptoRng,
     ) -> Result<OcspResponse, Error> {
         let signature = self.algorithm.sign(signer, self.tbs(), rng)?;
         self.finish(&signature)
@@ -485,7 +485,7 @@ impl OcspRequestBuilder {
 
     /// Generates a 32-byte nonce from `rng`. A failed draw returns
     /// [`Error::Entropy`] and discards any partially written bytes.
-    pub fn random_nonce<R: RngCore + CryptoRng>(mut self, rng: &mut R) -> Result<Self, Error> {
+    pub fn random_nonce<R: CryptoRng>(mut self, rng: &mut R) -> Result<Self, Error> {
         let mut buf = [0u8; RANDOM_NONCE_LEN];
         rng.try_fill_bytes(&mut buf).map_err(Error::Entropy)?;
         self.nonce = Some(RequestNonce::new(&buf)?);

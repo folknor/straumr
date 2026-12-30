@@ -12,7 +12,7 @@ fn sign_in_tls12(
     key: &RsaPrivateKey,
     scheme: SignatureScheme,
     content: &[u8],
-    rng: &mut (impl RngCore + CryptoRng),
+    rng: &mut impl CryptoRng,
 ) -> Result<Vec<u8>, Error> {
     sign_rsa(key, named(TLS12, scheme).unwrap(), content, rng)
 }

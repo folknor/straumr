@@ -1,4 +1,5 @@
 use super::*;
+use straumr_crypto::rng::RngCore;
 
 // X509-4: RFC 6960 §4.4.1 - nonce extension binds an OCSP response to the
 // request that asked for it. A client that requested a nonce and gets back

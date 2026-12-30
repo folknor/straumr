@@ -5,7 +5,7 @@
 
 use straumr_crypto::{
     ec::{CurveId, EcdsaPrivateKey},
-    rng::{CryptoRng, OsRng, RngCore},
+    rng::{CryptoRng, OsRng},
 };
 use straumr_test_support::{FIXTURE, UnixValidity};
 use straumr_tls::{
@@ -42,10 +42,7 @@ impl ServerCertificate {
         Self::localhost_with(&validity(), &mut OsRng).unwrap()
     }
 
-    pub fn localhost_with(
-        dates: &Validity,
-        rng: &mut (impl RngCore + CryptoRng),
-    ) -> Result<Self, Error> {
+    pub fn localhost_with(dates: &Validity, rng: &mut impl CryptoRng) -> Result<Self, Error> {
         let key = EcdsaPrivateKey::try_generate(CurveId::P256, rng).map_err(Error::Entropy)?;
         let certificate = Certificate::self_signed_general(
             &CertSigner::Ecdsa(&key),
@@ -66,7 +63,7 @@ impl ServerCertificate {
     pub fn loopback_with(
         names: &[&str],
         dates: &Validity,
-        rng: &mut (impl RngCore + CryptoRng),
+        rng: &mut impl CryptoRng,
     ) -> Result<Self, Error> {
         let (certificate, key) = Certificate::loopback_server_with_rng(dates, names, rng)?;
         Ok(Self { certificate, key })
@@ -115,7 +112,7 @@ fn certificate_builders_propagate_entropy_failure() {
     use straumr_crypto::rng::RngError;
     struct NoneAvailable;
     impl CryptoRng for NoneAvailable {}
-    impl RngCore for NoneAvailable {
+    impl straumr_crypto::rng::RngCore for NoneAvailable {
         fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), RngError> {
             Err(RngError::Unavailable)
         }

@@ -42,7 +42,7 @@ pub use straumr_crypto;
 use straumr_crypto::{
     der::{PemBlock, PemLabel, pem_blocks, pem_encode},
     keys::{AnyPrivateKey, PrivateKeyReadOptions},
-    rng::{CryptoRng, OsRng, RngCore},
+    rng::{CryptoRng, OsRng},
 };
 /// The TLS crate, for [`ServerConfig`] and its types.
 pub use straumr_tls;
@@ -238,7 +238,7 @@ impl Identity {
     pub fn self_signed_with_sources(
         names: &[&str],
         clock: &dyn straumr_time::WallClock,
-        rng: &mut (impl RngCore + CryptoRng),
+        rng: &mut impl CryptoRng,
     ) -> io::Result<Self> {
         let now = straumr_time::unix(clock)
             .ok_or_else(|| io::Error::other(GenerationError::ClockUnavailable))?

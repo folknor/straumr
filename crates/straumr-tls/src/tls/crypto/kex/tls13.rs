@@ -12,7 +12,7 @@ use straumr_crypto::mlkem::{
     KeySeeds, MlKem768Ciphertext, MlKem768DecapsKey, MlKem768EncapsKey, MlKem1024Ciphertext,
     MlKem1024DecapsKey, MlKem1024EncapsKey,
 };
-use straumr_crypto::rng::{CryptoRng, RngCore};
+use straumr_crypto::rng::CryptoRng;
 use straumr_crypto::{SharedSecret, Zeroizing};
 
 /// One independent scalar per offered group, even when two use the
@@ -94,7 +94,7 @@ impl Layout {
 }
 
 impl Reserved {
-    fn new(group: Group, rng: &mut (impl RngCore + CryptoRng)) -> Result<Self, Error> {
+    fn new(group: Group, rng: &mut impl CryptoRng) -> Result<Self, Error> {
         Ok(match exchange(group)? {
             Exchange::Classical(curve) => Self::Ecdhe(EcdheKey::generate(curve, rng)?),
             Exchange::Kem768ThenX => Self::X25519MlKem768(
@@ -158,7 +158,7 @@ impl ClientExchange {
     pub(crate) fn new(
         groups: &[Group],
         first: &[Group],
-        rng: &mut (impl RngCore + CryptoRng),
+        rng: &mut impl CryptoRng,
     ) -> Result<Self, Error> {
         let mut reserved = Vec::with_capacity(groups.len().saturating_sub(first.len()));
         let mut send = Vec::with_capacity(first.len());
@@ -252,7 +252,7 @@ pub(crate) struct Answer {
 }
 pub(crate) fn server(
     share: crate::tls::codec::offer::ClientShare<'_>,
-    rng: &mut (impl RngCore + CryptoRng),
+    rng: &mut impl CryptoRng,
 ) -> Result<Answer, Error> {
     let group = share.group.to_wire();
     let (bytes, secret) = answer(group, share.bytes, rng)?;
@@ -265,7 +265,7 @@ pub(crate) fn server(
 fn answer(
     group: Group,
     peer: &[u8],
-    rng: &mut (impl RngCore + CryptoRng),
+    rng: &mut impl CryptoRng,
 ) -> Result<(Vec<u8>, EcdheSecret), Error> {
     const FROM: HandshakeMessage = HandshakeMessage::ClientHello;
     let bad_key = || ProtocolFault::KeyShare(FROM, KeyShareRule::EncapsulationKey);

@@ -327,7 +327,7 @@ impl PreparedCertificate {
     pub fn sign_with_rng(
         self,
         signer: &crate::x509::CertSigner<'_>,
-        rng: &mut (impl straumr_crypto::rng::RngCore + straumr_crypto::rng::CryptoRng),
+        rng: &mut impl straumr_crypto::rng::CryptoRng,
     ) -> Result<Certificate, Error> {
         let signature = self.algorithm.sign(signer, self.tbs(), rng)?;
         self.finish(&signature)

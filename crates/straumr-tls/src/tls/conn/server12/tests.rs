@@ -8,6 +8,7 @@ use crate::tls::{
     ContentType, FormRule, HandshakeField as Field, ProtocolFault, RecordRule,
     SupportedCipherSuite, VersionFault,
 };
+use straumr_crypto::rng::RngCore;
 
 fn test_rsa_server_config() -> ServerConfig12 {
     use crate::test_util::rsa_test_key_a;
