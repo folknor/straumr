@@ -95,18 +95,19 @@ const R3: Uint<4> = mul_const(&R2, &R2);
 /// not underflow). The caller applies the runtime or const barrier.
 #[inline(always)]
 const fn sub_p_bit(r: &[u64; 4], hi: u64) -> ([u64; 4], u64) {
+    // Add 2^256 - p. The low limbs are r - p modulo 2^256
+    // and the carry is exactly [r >= p]. With an incoming high
+    // bit the subtraction always succeeds.
     let mut out = [0u64; 4];
-    let mut borrow: u128 = 0;
+    let mut carry = 0u128;
     let mut i = 0;
     while i < 4 {
-        // r[i] - P_LIMBS[i] - borrow, in two's-complement over 128 bits.
-        let tmp = (r[i] as u128).wrapping_sub(P_LIMBS[i] as u128 + borrow);
-        out[i] = tmp as u64;
-        borrow = (tmp >> 64) & 1;
+        let sum = r[i] as u128 + R_LIMBS[i] as u128 + carry;
+        out[i] = sum as u64;
+        carry = sum >> 64;
         i += 1;
     }
-    // The value is >= p iff there is a high bit, or no final borrow.
-    (out, hi | (borrow as u64 ^ 1))
+    (out, hi | carry as u64)
 }
 
 /// Selects the first argument for a set mask.
@@ -390,7 +391,7 @@ pub(crate) fn negate(a: &Fe) -> Fe {
 
 /// Montgomery product `a·b·R⁻¹ mod p`: the Montgomery form of the product of
 /// two Montgomery-form operands. Operands must be in `[0, p)`.
-#[inline]
+#[inline(always)]
 pub(crate) fn mul(a: &Fe, b: &Fe) -> Fe {
     Fe::from_limbs(mont_reduce(&mul_wide(a.as_limbs(), b.as_limbs())))
 }
@@ -402,7 +403,7 @@ const fn mul_const(a: &Uint<4>, b: &Uint<4>) -> Uint<4> {
 }
 
 /// Montgomery square `a²·R⁻¹ mod p`. The operand must be in `[0, p)`.
-#[inline]
+#[inline(always)]
 pub(crate) fn square(a: &Fe) -> Fe {
     Fe::from_limbs(mont_reduce(&sqr_wide(a.as_limbs())))
 }
