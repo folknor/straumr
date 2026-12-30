@@ -1146,6 +1146,41 @@ async fn cancellation_before_first_poll_retains_teardown_identity() {
     ));
 }
 
+/// Whoever runs the server can unwind over its tasks, on the same thread. The requests that ends
+/// have failed all the same.
+#[test]
+fn a_task_that_another_panic_drops_is_told() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(2);
+    let events = EventSink::new(tx);
+    for (phase, told) in [(Phase::Handler, 1), (Phase::Head, 0)] {
+        let seat = Seat::alone(
+            Tokio::default(),
+            crate::test_key(1, 0),
+            hand::clock(),
+            Arc::default(),
+        );
+        let cfg = crate::TransportConfig {
+            clocks: hand::clocks(),
+            ..Default::default()
+        };
+        let whose = Whose {
+            events: events.weak(),
+            ..Whose::default()
+        };
+        let life = Life::task(&cfg, hand::now(), Arc::new(seat), whose);
+        life.phase(phase);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = Guard::new(&life);
+            panic!("the server's");
+        }));
+        discard(unwound.unwrap_err());
+        let failures = rx
+            .try_iter()
+            .filter(|event| matches!(event, ListenerEvent::Failure { .. }));
+        assert_eq!(failures.count(), told, "{phase:?}");
+    }
+}
+
 #[test]
 fn only_a_provisional_excuse_can_be_revoked() {
     let end = Life::default();

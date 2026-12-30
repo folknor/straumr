@@ -444,6 +444,13 @@ impl Life {
             Tenure::Task { .. } => true,
         }
     }
+    fn is_task(&self) -> bool {
+        match &self.0.place {
+            Tenure::Listener(_) | Tenure::Own { .. } => false,
+            #[cfg(feature = "tokio")]
+            Tenure::Task { .. } => true,
+        }
+    }
     pub fn excuse(&self, excused: bool) {
         let mut state = self.record().0.lock();
         if !matches!(state.end, End::Settled(_)) {
@@ -511,7 +518,9 @@ impl<'a> Guard<'a> {
 #[cfg(feature = "web")]
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
-        if !self.done && !std::thread::panicking() {
+        // A panic of the connection is told as one. That of a task is caught before it gets
+        // here, so whatever unwinds over a task is another's, and cuts this one off.
+        if !self.done && (self.life.is_task() || !std::thread::panicking()) {
             self.life.abandoned();
         }
     }

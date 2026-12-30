@@ -1,8 +1,7 @@
 use super::*;
-use crate::Cancelled;
-#[cfg(feature = "tls")]
-use crate::clock::system;
 use crate::web::body::ReadMode;
+#[cfg(feature = "tls")]
+use crate::{Cancelled, clock::system};
 use straumr_test_support::HandClock;
 
 #[cfg(feature = "tls")]

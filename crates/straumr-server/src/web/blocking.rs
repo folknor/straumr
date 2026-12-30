@@ -965,12 +965,14 @@ impl Wire for Direct<'_> {
             // There is nothing left to let go of the next time.
             shrink();
             let link = &self.link;
+            // The server may have called it back since the look above, and that is no failure.
+            let end = link.io.life().limits().deadline().map_err(Halt::Over);
             let ask = Ask::Input {
                 times: Times {
                     wake: Deadline::Never,
                     end: d
                         .0
-                        .earlier(link.io.life().limits().deadline()?)
+                        .earlier(link.io.settle(end)?)
                         .unwrap_or(Deadline::At(now)),
                     look: None,
                 },

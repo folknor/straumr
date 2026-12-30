@@ -965,17 +965,8 @@ fn the_urgent_go_first_and_equals_take_turns() {
     assert!(conn.fill());
     assert_eq!(served(&mut conn), [1, 3, 5, 7]);
 
-    // Frame headers also use the 64 KiB. The fourth stream still
-    // has exactly those bytes left after the second round.
-    give(&mut conn, 9, 0);
-    assert_eq!(
-        conn.streams[&StreamId::new(7).unwrap()].pending(),
-        4 * crate::h2::frame::HEADER_LEN
-    );
-    assert!(conn.fill());
-    assert_eq!(served(&mut conn), [7]);
-
     // One that has more at once goes behind the others.
+    give(&mut conn, 9, 0);
     for stream in [1, 3, 11] {
         give(&mut conn, stream, 5);
         let part = Part {

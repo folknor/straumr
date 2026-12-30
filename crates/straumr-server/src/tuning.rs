@@ -187,8 +187,10 @@ pub(crate) mod web {
 
     // HTTP/2, without a setting.
 
-    /// Bytes to have ready for the socket at once.
-    pub(crate) const OUTPUT: u32 = 64 * 1024;
+    /// Bytes to have ready for the socket at once: four blocks, each with the header of its
+    /// frame. Without room for those, the end of the last block would take a round of its own.
+    pub(crate) const OUTPUT: u32 = 4 * (16 * 1024 + 9);
+    const _: () = assert!(OUTPUT as usize == 4 * (super::BLOCK + crate::h2::frame::HEADER_LEN));
     /// How much is kept of the uploads that came in whole before their clients have
     /// cancelled them, for the handlers that go on. The engine has given their share
     /// of the connection's window back by then, so nothing else bounds them together.

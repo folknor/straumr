@@ -309,8 +309,8 @@ defaults for the others.
   and frames that were on their way when it gave up a request. Each of these has
   a bound of its own, described at `Config::control_budget`.
 - **Output** that the peer does not read is bounded in two ways. Body data and
-  field sections wait while the output is full (`max_output`), at 64 KiB on the web server
-  and at 16 KiB and one frame header on the client. Data has to fit. A head or trailers may begin as long as there is
+  field sections wait while the output is full (`max_output`), at 64 KiB and four frame headers
+  on the web server and at 16 KiB and one frame header on the client. Data has to fit. A head or trailers may begin as long as there is
   any room, and go over the mark once. Each such section may take up to 256 KiB, decoded and
   with the overhead of its fields. Control frames can still be queued
   then, but by default the connection ends when more than 1000 answers to the

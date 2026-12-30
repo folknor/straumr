@@ -249,17 +249,23 @@ fn run_a_server_tells_once_what_the_tls_of_a_connection_has_settled() {
     }
 }
 
-// The time for the handshake runs out behind each look at the clock in turn, the last one
+// The time for the handshake runs out behind one look at the clock after another, the last one
 // included, which comes after TLS has done its part. One that is turned down for that is a failure
-// and nothing else.
+// and nothing else. Most looks come while TLS computes, and are all alike: of those only some are
+// tried, since each takes most of a handshake.
 straumr_test_support::isolated_test!(
     a_handshake_that_is_done_too_late_is_not_told,
     run_a_handshake_that_is_done_too_late_is_not_told,
-    // Repeat a full handshake for every clock reading on both drivers.
+    // Many handshakes on both drivers.
     5 * straumr_test_support::patience()
 );
 
 fn run_a_handshake_that_is_done_too_late_is_not_told() {
+    /// More looks than any connection takes.
+    const MANY: u64 = 1000;
+    /// Every look is tried this close to either end of a connection, and one in so many between.
+    const EDGE: u64 = 40;
+    const STRIDE: u64 = 16;
     let _capture = process_events::listen();
     let identity = Identity::self_signed(&["localhost"]).unwrap();
     let client = trusting(ClientPolicy::public().tls13_only(), &identity);
@@ -283,6 +289,15 @@ fn run_a_handshake_that_is_done_too_late_is_not_told() {
         });
         let acceptor = Acceptor::new(identity.clone()).unwrap();
         let running = start(kind, acceptor, Some(clock.handle()));
+        // How often one connection asks in all. A busy machine can only add to that.
+        let whole = (0..3)
+            .map(|_| {
+                jumps.left.store(MANY, SeqCst);
+                ask(running.secure, &client).unwrap();
+                MANY - jumps.left.swap(0, SeqCst)
+            })
+            .min()
+            .unwrap();
         let mut looks = 1;
         loop {
             jumps.left.store(looks, SeqCst);
@@ -291,8 +306,9 @@ fn run_a_handshake_that_is_done_too_late_is_not_told() {
             if answered && jumps.left.swap(0, SeqCst) > 0 {
                 break;
             }
-            looks += 1;
-            assert!(looks < 1000, "{kind:?}");
+            let middle = EDGE < looks && looks + EDGE + STRIDE < whole;
+            looks += if middle { STRIDE } else { 1 };
+            assert!(looks < MANY, "{kind:?}");
         }
         let server = running.finish();
         let late = seen(|event| match event {

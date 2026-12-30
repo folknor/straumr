@@ -455,7 +455,7 @@ impl Slot {
             Endpoint::Unix(_) => None,
         }
     }
-    #[cfg(all(test, feature = "web"))]
+    #[cfg(all(test, feature = "web", feature = "tls"))]
     pub fn phase(&self, phase: Phase) {
         self.record.phase(phase);
     }
