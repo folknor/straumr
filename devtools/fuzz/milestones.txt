@@ -37,6 +37,7 @@ proxy_url | pac | proxy
 reference_diff | body | request | trailers | upgrade
 sct | duplicate | known | unsupported | valid
 server_connection | HTTP/1.1 | HTTP/1.1 conversation | HTTP/2 | HTTP/2 conversation | answers behind the end | failed upload | handoff | joined pieces | late credit | out of time | read before write | refused
+sftp | authentication | host key | packet | payload | refusal | reply | version
 tls12_client | RSA | alert | broken rule | changed | complete | data | declined | limit | mutual | own data | refused | stapled | wrong Finished | wrong certificate | wrong key | wrong signature | wrong turn
 tls12_server | RSA | alert | broken rule | changed | complete | data | declined | limit | mutual | no certificate | own data | refused | stapled | wrong Finished | wrong certificate | wrong key | wrong signature | wrong turn
 tls13_client | ML-DSA | RSA | alert | broken rule | changed | complete | data | hybrid | key update | limit | mutual | own data | own keys | refused | retry | signer | stapled | wrong Finished | wrong certificate | wrong key | wrong signature | wrong turn

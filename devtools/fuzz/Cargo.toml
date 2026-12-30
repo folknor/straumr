@@ -20,6 +20,7 @@ straumr-time = { workspace = true, features = ["stream"] }
 futures-io.workspace = true
 straumr-http-core = { workspace = true, features = ["client"] }
 straumr-proxy.workspace = true
+straumr-sftp.workspace = true
 straumr-server = { workspace = true, features = ["compression", "multipart", "tokio"] }
 straumr-test-http1.workspace = true
 straumr-test-support.workspace = true

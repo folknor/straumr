@@ -1598,6 +1598,7 @@ dependencies = [
  "straumr-http-core",
  "straumr-proxy",
  "straumr-server",
+ "straumr-sftp",
  "straumr-test-http1",
  "straumr-test-support",
  "straumr-time",

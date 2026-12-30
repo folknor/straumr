@@ -15,6 +15,7 @@
 //! handshakes of TLS are in [`tls_handshake`], and the stream over them in [`tls_stream`], one stream within another in
 //! [`tls_tunnel`], and the wait for a signer in [`tls_signer`]. A whole
 //! connection of the server is in [`server`], and the multipart forms that it reads in [`forms`].
+//! SFTP replies and the diagnostics of ssh are in [`sftp`].
 
 mod accept_encoding;
 mod basic;
@@ -38,6 +39,7 @@ mod proxy;
 #[cfg(test)]
 mod readers;
 mod server;
+mod sftp;
 mod text;
 mod tls_handshake;
 mod tls_peers;
@@ -69,6 +71,7 @@ fn targets() -> Vec<Target> {
         tls_handshake::TARGETS,
         gzip::TARGETS,
         server::TARGETS,
+        sftp::TARGETS,
         bodies::TARGETS,
         forms::TARGETS,
         date::TARGETS,

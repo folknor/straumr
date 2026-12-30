@@ -5263,34 +5263,22 @@ After that the engine is what its first paragraph says it is: mutate, run, count
   question, one for exact time and one for loose. That is defensible, but they are interleaved through
   `Case`. Two types would show which rules hold where.
 
-## STR-355 - Readers without a fuzz target, SFTP among them, and an inventory that covers two crates
+## STR-355 - Reader inventory covers only two crates
 
-*Hunter `fuzzers`; paths relative to `devtools/`, or `devtools/fuzz/src/` for a bare file name.*
+*Hunter `fuzzers`; paths relative to `devtools/fuzz/src/`.*
 
-`readers.rs` is a good idea: no public DER reader without a target. But it finds functions by reading
-source lines as rustfmt lays them out, covers `straumr-crypto` and `straumr-tls` only, goes by name
-patterns, and cannot tell two types with one name apart (`PublicKey`, `PrivateKey`).
+`readers.rs` inventories the public DER and SCT readers of `straumr-crypto` and
+`straumr-tls`. It finds functions by reading source lines as rustfmt lays them
+out, goes by name patterns, and cannot tell two types with one name apart
+(`PublicKey`, `PrivateKey`).
 
-The same question for the rest of the tree has no answer, and there are gaps that show on inspection.
-Neither package depends on `straumr-sftp`, so **what an SFTP server sends is not fuzzed**, although it is a
-sans-IO reader of foreign bytes and `main.rs` claims to cover "what takes bytes from the network". I also
-found no target for PAC scripts, for the server's form and query parameters, `Forwarded`, media types or
-ranges, or for `EntityTag`. (Whether those deserve a target is a judgement. That nobody has to make it is
-the finding.)
+The remaining question is how every published crate accounts for its readers.
+Check coverage of PAC scripts, the server's form and query parameters,
+`Forwarded`, media types, ranges and `EntityTag` against the current targets.
+SFTP now has a target for the session, packet and payload decoders and SSH stderr.
 
-Extend the inventory to every published crate, built on rustdoc's JSON or on an explicit marker in the
-source, with an entry `NotFuzzed("why")` as a third kind of evidence.
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-- **No fuzz target covers SFTP.** `devtools/fuzz` does not depend on the crate. Three parsers here
-  take hostile bytes: `proto::Decoder` with `Session::receive`, `Login::read` and the payload
-  decoders. The first and last have good property tests. `Login::read` has only examples, and it
-  decides between `HostKey`, `Authentication` and `Connect` from a stream in which the server's text
-  and other processes' text are mixed. The property worth stating: without a line that carries the
-  bound process ID, no input yields a verdict, however it is cut. The part that needs most
-  care is `too_many_attempts`, where an unmarked line is half of a verdict and only the line behind it
-  has the mark. (`is_cut_success` also believes an unmarked line, but can only suppress a verdict.)
+Consider building the inventory from rustdoc JSON or an explicit marker in the
+source and allowing `NotFuzzed("why")` as a third kind of evidence.
 
 ## STR-356 - The fuzz runner
 

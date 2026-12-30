@@ -225,7 +225,6 @@ impl Plan {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn marked(keys: HostKeyPolicy) -> Self {
         Self {
             keys,
@@ -233,6 +232,25 @@ impl Plan {
             marking: Marking::Enabled,
         }
     }
+}
+
+/// Replay marked stderr through the same reader as an isolated connection.
+/// Used by the workspace conformance tests.
+#[doc(hidden)]
+pub fn read_login<'a>(
+    pid: u32,
+    keys: HostKeyPolicy,
+    parts: impl IntoIterator<Item = &'a [u8]>,
+) -> (LoginMarks, Option<crate::ErrorKind>) {
+    let mut login = Plan::marked(keys).bind(crate::process::ProcessId(pid));
+    for part in parts {
+        drop(login.read(part));
+    }
+    let kind = login.verdict().map(|verdict| match verdict {
+        Verdict::HostKey => crate::ErrorKind::HostKey,
+        Verdict::Denied => crate::ErrorKind::Authentication,
+    });
+    (login.marks(), kind)
 }
 
 impl Login {

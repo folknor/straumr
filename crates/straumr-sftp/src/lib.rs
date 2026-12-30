@@ -53,6 +53,8 @@ pub use error::{
     PipeOp, RequiredBy, Result, Setting, SettingFault, StopFailure, StopOp, Timeout, Violation,
 };
 pub use local::LocalPath;
+#[doc(hidden)]
+pub use login::read_login;
 pub use login::{LoginEvidence, LoginGap, LoginMarks};
 pub use model::{
     AttrPatch, Attrs, ByteCount, Confirmed, EntryLimit, FileType, Forgotten, Limits, ListingBytes,
