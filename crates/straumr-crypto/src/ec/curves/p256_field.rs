@@ -110,18 +110,22 @@ fn reduce_once(r: [u64; 4], hi: u64) -> [u64; 4] {
 #[inline(always)]
 fn mul_wide(a: &[u64; 4], b: &[u64; 4]) -> [u64; 8] {
     let mut t = [0u64; 8];
-    let mut i = 0;
-    while i < 4 {
-        let mut carry: u128 = 0;
-        let mut j = 0;
-        while j < 4 {
-            let acc = (t[i + j] as u128) + (a[i] as u128) * (b[j] as u128) + carry;
-            t[i + j] = acc as u64;
-            carry = acc >> 64;
-            j += 1;
+    // Each row has two pairs of non-overlapping wide products.
+    // Add each pair in a single carry chain. After row i the partial
+    // product is (a mod 2^(64(i+1))) * b < 2^(64(i+5)), so the odd
+    // pair cannot carry past t[i+4].
+    for (i, &word) in a.iter().enumerate() {
+        for parity in 0..2 {
+            let mut carry = false;
+            for j in [parity, parity + 2] {
+                let product = u128::from(word) * u128::from(b[j]);
+                (t[i + j], carry) = t[i + j].carrying_add(product as u64, carry);
+                (t[i + j + 1], carry) = t[i + j + 1].carrying_add((product >> 64) as u64, carry);
+            }
+            if parity == 0 {
+                t[i + 4] = u64::from(carry);
+            }
         }
-        t[i + 4] = carry as u64;
-        i += 1;
     }
     t
 }
