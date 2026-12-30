@@ -1819,8 +1819,6 @@ Two crates decided that a peer should hear that the end was meant. The crate tha
 
 *Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
 
-- **May this TLS policy be used?** `TlsPolicy::config` tests `Disabled` and `Conflict` at the top and has arms for both again below that cannot be reached. `check` says a disabled policy is fine, `check_required` says it is not, and callers choose.
-
 **No Tokio runtime.** `Home::current`, `client/call.rs::send_until` and `straumr-ws/src/dial.rs::prepare` each turn that into `InvalidRequest::Runtime`. `Driver::try_clock` should return the typed failure.
 
 **Host and port of an origin.** `OriginHost` has them parsed. `straumr-proxy`'s `Target::from_url(request.origin.url())` derives scheme, host and default port again from the URL.
@@ -2101,24 +2099,6 @@ classification of field names, with `Reply::without_representation_fields()` for
 *Hunter `server-web`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
 
 Group the preferences and construction of the 406 and 503 in one `Negotiated` in `coding.rs`.
-
-## CON-129 - The cap on automatic collection
-
-*Hunter `server-web`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-`Body::receive` applies the collection limit of the route itself. The `Json` and `Form` extractors read it
-out of the body and pass it back in, four times. The `Multipart` extractor does it a fifth time.
-`Request::json(cap)` and the others ignore it, as documented. A new extractor that forgets it is unbounded
-up to the route limit, and nothing would notice.
-
-Let `Body` own it: `collect(Cap::Route)` or `collect(Cap::Bytes(limit))`, with `Cap` a required argument.
-
-Two further copies of one decision here:
-
-- The default collection limit is taken from the *wire* limit `crate::Limits::new().max_body()` in
-  `routes.rs` and again in `src/blocking.rs`. It is a number in its own right and belongs in `tuning.rs`.
-- `CollectionLimits::tighten` takes the minimum of each field of `multipart::Limits` by hand. A new field
-  there would be forgotten in silence. It should be `multipart::Limits::tighten`, destructuring both sides.
 
 ## CON-130 - Which reply a failure gets
 
@@ -2697,10 +2677,6 @@ The queueing limiters are truly different. The try-only ones are one thing: put 
   in `straumr-http-core/src/body.rs` and `Stamp` in `straumr-http/src/session/order.rs` each decide what happens when 64
   bits run out: panic, abort, panic, panic. `straumr-time` depends on the diagnostics crate for
   `allocate` in `Operation::within`, which is not a diagnostic. It belongs in `straumr-base`.
-- **The spelling of certificate faults.** `CertificateFault::names` writes out
-  `"EmptyAltName.Dns"` and all of `GeneralNameForm` and `SctField` again, although
-  `GeneralNameForm::name` and `SctField::name` return the same strings a hundred lines up. Use
-  `(None, form.name())`. `TextName` is spelled in three places.
 - **How a poll cadence grows.** `Backoff` in `straumr-time` has three users. The process reaper has
   its own `Policy { first, growth, ceiling }` and doubling, since it cannot depend on that crate.
 

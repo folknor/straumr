@@ -941,11 +941,9 @@ fn a_panic_ends_one_request_and_a_broken_reply_too() {
         let ListenerEvent::Failure { error, .. } = server.event() else {
             panic!("the refusal is told");
         };
-        assert!(
-            error
-                .get_ref()
-                .unwrap()
-                .is::<straumr_server::HandoffRefused>()
+        assert_eq!(
+            error.get_ref().unwrap().downcast_ref(),
+            Some(&straumr_server::HandoffRefused::Http2)
         );
         client.send(call, b"two", true);
         assert_eq!(client.wait(call).body, b"onetwo");

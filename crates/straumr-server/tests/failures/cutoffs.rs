@@ -91,6 +91,67 @@ fn a_tokio_server_says_what_it_has_cut_off() {
     }
 }
 
+#[test]
+fn a_refused_handoff_says_why() {
+    use straumr_server::HandoffRefused;
+    const FIELDS: &str = "Host: a:1\r\nConnection: upgrade\r\nUpgrade: demo";
+    for tokio in [false, true] {
+        for (request, reason) in [
+            (
+                "CONNECT a:1 HTTP/1.1\r\nHost: a:1\r\n\r\n".to_owned(),
+                HandoffRefused::Missing,
+            ),
+            (
+                format!("GET /other HTTP/1.1\r\n{FIELDS}\r\n\r\n"),
+                HandoffRefused::WrongDriver,
+            ),
+            (
+                format!("POST /unread HTTP/1.1\r\n{FIELDS}\r\nContent-Length: 1\r\n\r\nx"),
+                HandoffRefused::UnreadBody,
+            ),
+        ] {
+            let mut app = App::default();
+            // No route has a `CONNECT`.
+            app.layer(|req, next| async {
+                if req.head.view().method() == Method::CONNECT {
+                    return ok().into();
+                }
+                next.run(req).await
+            });
+            let demo = || Response::switching_protocols("demo");
+            app.route(Method::GET, "/other", BodyLimit(0), move |_| async move {
+                if tokio {
+                    Reply::takeover(demo(), |_| panic!("wrong driver"))
+                } else {
+                    Reply::takeover_tokio(demo(), |_| async { panic!("wrong driver") })
+                }
+            });
+            app.route(Method::POST, "/unread", BodyLimit(1), move |_| async move {
+                if tokio {
+                    Reply::takeover_tokio(demo(), |_| async { panic!("unread body") })
+                } else {
+                    Reply::takeover(demo(), |_| panic!("unread body"))
+                }
+            });
+            let (out, events) = serve(
+                tokio,
+                app,
+                |_| {},
+                |addr| ask(addr, request.as_bytes(), true),
+            );
+            assert!(out.starts_with("HTTP/1.1 500 "), "{reason:?}: {out}");
+            let failed = failures(events);
+            let (phase, cause, error) = &failed[0];
+            assert_eq!(
+                (*phase, *cause),
+                (Phase::Response, FailureCause::Application)
+            );
+            let said = error.get_ref().and_then(|e| e.downcast_ref());
+            assert_eq!(said, Some(&reason), "tokio={tokio}: {error:?}");
+        }
+    }
+}
+
 /// Also one that drains already. It has not drained then, and does not say so.
 #[test]
 fn a_tokio_server_that_is_dropped_says_that_it_ends() {

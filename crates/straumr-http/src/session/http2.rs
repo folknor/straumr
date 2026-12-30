@@ -13,7 +13,6 @@ pub(super) struct H2Engine {
     ping_interval: NonZeroDuration,
     /// Set while a probe is unanswered, even one that is given forever.
     ping_end: Option<Deadline>,
-
     /// The peer raised the last stream ID. The core keeps the last valid
     /// `GOAWAY`. Stop forwarding it after the protocol error so it cannot
     /// appear as a fresh observation. The pipe keeps any it already saw.
@@ -30,7 +29,6 @@ impl H2Engine {
             ping_timeout: cfg.ping_timeout,
             ping_interval: cfg.ping_interval,
             ping_end: None,
-
             raised: false,
             connection,
         }

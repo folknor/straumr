@@ -13,7 +13,7 @@ field_section | section
 form | cut in a boundary | empty form | form | malformed | refused boundary | too large
 gzip | abandoned | body | flushed
 h2_client | data | grown | response
-h2_server | data | oversized | request
+h2_server | data | oversized | request | unknown method
 hpack | fields
 http1_client | body | interim | response | trailers
 http1_server | body | request | trailers

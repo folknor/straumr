@@ -172,14 +172,20 @@ fn h2_server(data: &[u8], marks: &mut Marks) {
                             conn::AfterHeaders::More,
                         );
                         assert_eq!(refused, Err(conn::SendError::Status));
-                        assert!(
-                            s.send_headers(stream, status, &[], conn::AfterHeaders::More)
-                                .is_ok()
-                        );
-                        let _outcome = s
-                            .send_data(stream, conn::DataOffer::End(b"no"))
-                            .map(conn::SendProgress::accepted);
-                        marks.reached("oversized");
+                        let sent = s.send_headers(stream, status, &[], conn::AfterHeaders::More);
+                        if oversized.method().is_some() {
+                            assert!(sent.is_ok(), "{sent:?}");
+                            let _outcome = s
+                                .send_data(stream, conn::DataOffer::End(b"no"))
+                                .map(conn::SendProgress::accepted);
+                            marks.reached("oversized");
+                        } else {
+                            // It could have been HEAD, so there is no body in reply.
+                            assert_eq!(sent, Err(conn::SendError::Body));
+                            let sent = s.send_headers(stream, status, &[], conn::AfterHeaders::End);
+                            assert_eq!(sent, Ok(conn::ResponsePlan::Ended));
+                            marks.reached("unknown method");
+                        }
                     }
                     Ok(Some(Event::Request {
                         reply_to,
@@ -334,6 +340,8 @@ fn h2_requests() -> Vec<Seed> {
     large.extend(b"\x40\x01x\x7f\xb9\x16");
     large.extend([b'v'; 3000]);
     large.extend([0xbe; 6]);
+    // More than the whole list may have. With less, no method is a mistake and no excess.
+    let nameless = [&large[1..], &[0xbe; 10]].concat();
     vec![
         Seed::new("get", h2_script(&[frame(1, 5, 1, get)]), &["request"]),
         Seed::new(
@@ -345,6 +353,11 @@ fn h2_requests() -> Vec<Seed> {
             "large fields",
             h2_script(&[frame(1, 5, 1, &large)]),
             &["oversized"],
+        ),
+        Seed::new(
+            "large fields without a method",
+            h2_script(&[frame(1, 5, 1, &nameless)]),
+            &["unknown method"],
         ),
     ]
 }

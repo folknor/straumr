@@ -34,8 +34,6 @@ reasons! {
         Scheme => "the scheme of the URL is not supported",
         /// `Config::scheme_policy` refuses it.
         SchemePolicy => "the scheme policy refuses a request without TLS",
-        /// The policy lets only loopback go without TLS, and the address that is
-        /// pinned for the host is another.
         /// `CONNECT` is a connector's to send.
         Method => "the method cannot be sent by this client",
         /// Anything but a body whose length is known to be zero.
@@ -57,8 +55,8 @@ reasons! {
         ResumeOffset => "the offset is not below the complete length",
         /// It has no declared length, is empty, or does not fit in the whole.
         UploadChunk => "the chunk has no length, or it does not fit in the upload",
-        /// The URL, the method, the body, the redirect policy or one of the
-        /// fields that pin the download.
+        /// `Range`, `If-Range`, `Accept-Encoding` or `Content-Range` was given to a
+        /// `resume::ResumeRequest`, which has set them itself.
         PinnedHeader => "a resume field cannot be replaced",
         /// The path given to the `Unix` connector is empty, too long or has a zero
         /// byte in it. A name outside the file system, which Linux has, begins with

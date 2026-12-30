@@ -355,8 +355,6 @@ impl Config {
         }
     }
 
-    /// Client streams use [`max_interim`](Self::max_interim) independently of these server limits.
-    ///
     /// Server: the limits that one request is held to over HTTP/1.1 as well
     /// (default [`Limits::new`]). They are applied to the request as it reads
     /// there, see [`ReceivedRequest`], so that a client can get the same answer in
@@ -371,7 +369,8 @@ impl Config {
     /// a body is for the caller to judge. The limits that HTTP/2 has of its own
     /// come first: [`max_header_list_size`](Self::try_max_header_list_size),
     /// [`max_header_block`](Self::try_max_header_block) and
-    /// [`max_continuations`](Self::max_continuations).
+    /// [`max_continuations`](Self::max_continuations). A client does not go by any
+    /// of these. It has [`max_interim`](Self::max_interim).
     #[must_use]
     pub const fn request_limits(mut self, limits: Limits) -> Self {
         self.request_limits = limits;

@@ -22,9 +22,9 @@ use super::server::{Plan, Server};
 use crate::common::{Args, Failure, Report};
 use straumr_bench::procfs::threads_named;
 
-/// The blocking driver's name for the thread that reads the replies.
-/// Keep these independent observations of the visible names. Both this
-/// module and the idle workload check live counts before shutdown.
+/// The thread of the blocking driver that reads the replies. Both this module
+/// and the idle workload check live counts before shutdown, so a driver that
+/// gives its threads other roles is noticed.
 const READER: straumr_diagnostics::ThreadRole = straumr_diagnostics::ThreadRole::Read;
 /// And for the one that reads what the process says.
 pub(super) const WORKER: straumr_diagnostics::ThreadRole = straumr_diagnostics::ThreadRole::Stderr;

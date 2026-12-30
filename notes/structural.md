@@ -2599,7 +2599,7 @@ question "what can a peer make us do for free?" answerable by reading one file.
 *Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
 
 **One `DATA` frame looks its stream up in the `BTreeMap` up to five times**: `get_mut`, `stream_released`,
-`release`, `end_peer` and `close_if_done`. With the stream’s receive and send windows, one borrow is
+`release`, `end_peer` and `close_if_done`. With the stream's receive and send windows, one borrow is
 enough. Sending has the same shape (`send_data`, `mark_stream_output`, `end_local`, `close_if_done`).
 
 **`Encoder::encode`, the public one, collects all fields into a `Vec`** to check string lengths before it
@@ -3681,12 +3681,6 @@ unnecessary, because the type says it.
 
 *Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
 
-- **`HandoffRefused` is a unit struct for five different mistakes**: a 101 or a 2xx to `CONNECT`
-  without anything to take the connection over; a takeover on a reply that does not switch; a
-  takeover meant for another driver, such as `Reply::session` on Tokio; part of the request was
-  not read; and HTTP/2, which has none. The client gets a 500, and the operator reads "nobody can
-  take the connection over from this driver", which is wrong for three of them. `drive::answer` and
-  `h2::job::answer` know which it was at the point where they build it. Give it a reason.
 - **`local::bind`** reports a parent that is writable by others or has the wrong owner
   (`PermissionDenied`), a file in the way (`AlreadyExists`) and a live server (`AddrInUse`) as
   strings in an `io::Error`. The system's own `EACCES` has the same kind as the first. A deployment
@@ -3855,20 +3849,6 @@ kept bytes, held by the collection of streams, would do. Not measured.
 
 - **`Held::wake` in `runtime`** is a clone of `seat.handle`, which is public on the same struct.
 - **`Exec::run`, `resume`, `go` and `advance`** are four names for one function with a bool.
-
-## STR-212 - The body limits that are not `BodyLimit`
-
-*Hunter `server-web`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-`BodyLimit` is used well for routes and readers. Beside it:
-
-- `CollectionLimits::bytes: u64` (`routes.rs`) is wrapped in `BodyLimit(..)` at every use: four times in
-  `extract.rs` and once in `Body::receive`.
-- `multipart::Limits { parts: usize, header: usize, part: u64, total: u64 }` has two pairs of siblings that
-  can be swapped without a complaint. `part` and `total` differ by 4% by default, so a swap would pass most
-  tests.
-
-Proposal: `BodyLimit` for `bytes`, `part` and `total`, and small types for the count and the head size.
 
 ## STR-213 - Media types
 
@@ -4189,15 +4169,6 @@ from a bad value, and much of it (number of captures, their names, a scalar for 
 pattern alone. If `typed` handlers were registered as values (STR-222), registration could run each argument's
 `check(&Pattern)` and fail at startup, where a duplicate route already does. `Request::param("id")` has the
 same problem without any types: a typing mistake in the name is a `None` that examples `unwrap`.
-
-## STR-230 - A predicate that cannot capture, and defaults from a whole configuration
-
-*Hunter `server-web`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-- `Compression::worth_compressing` is a plain `fn` pointer, so a list read from a configuration cannot be
-  used. An `Arc<dyn Fn>` costs nothing here.
-- `RequestBuilder` takes its default limits from a whole `web::Config::default()`.
-  `ExchangeConfig::streaming().limits` is the thing meant.
 
 ## STR-231 - `CloseCode` can hold codes that may never be sent
 

@@ -47,7 +47,6 @@ fn a_partial_head_has_its_own_deadline_across_other_replies() {
     assert!(conn.hear(&Context::from_waker(Waker::noop())));
     assert!(conn.fill());
     conn.engine.consume_output(usize::MAX);
-    conn.engine.consume_output(conn.engine.output().len());
     let later = since + Duration::from_secs(1);
     assert_eq!(heads(&mut conn, &mut link, later), deadline(since));
 
