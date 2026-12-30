@@ -12,7 +12,9 @@ use straumr_http_core::{
     BodyFraming, BodyPlan, ClientConn, ClientEvent, LimitKind, Limits, PeerError, Request,
     Response, ServerConn, ServerEvent, UsageError,
 };
-use straumr_test_http1::{Ev, Opts, drive_server_opts, split};
+use straumr_test_http1::{
+    Ev, Opts, drive_server_opts, reference::TRAILER_FORBIDDEN as FORBIDDEN, split,
+};
 
 const REPORT: Opts = Opts {
     report_trailers: true,
@@ -291,7 +293,7 @@ fn streaming_server(request: &[u8]) -> (ServerConn, Vec<u8>) {
 /// written; a valid call afterwards still finishes the body.
 #[test]
 fn test_server_trailers_forbidden_fields_are_refused_and_write_nothing() {
-    for name in straumr_http_core::fields::forbidden_trailer_names() {
+    for &name in FORBIDDEN {
         for spelled in [name.to_string(), name.to_ascii_uppercase()] {
             let (mut conn, mut out) = streaming_server(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
             let BodyPlan::Stream(token) = conn
@@ -318,10 +320,20 @@ fn test_server_trailers_forbidden_fields_are_refused_and_write_nothing() {
     }
 }
 
+/// The engines' own table against the list of the reference parser.
+#[test]
+fn test_the_forbidden_trailers_are_those_of_the_reference() {
+    let mut own: Vec<_> = straumr_http_core::fields::forbidden_trailer_names().collect();
+    let mut listed = FORBIDDEN.to_vec();
+    own.sort_unstable();
+    listed.sort_unstable();
+    assert_eq!(own, listed);
+}
+
 /// Forbidden request trailers are refused too.
 #[test]
 fn test_client_trailers_forbidden_fields_are_refused() {
-    for name in straumr_http_core::fields::forbidden_trailer_names() {
+    for &name in FORBIDDEN {
         let mut conn = ClientConn::new();
         let mut out = Vec::new();
         let token = conn
@@ -539,7 +551,7 @@ fn test_transfer_encoding_quoted_parameter_still_refused() {
 /// without them gives no event.
 #[test]
 fn test_trailers_drop_each_forbidden_field() {
-    for name in straumr_http_core::fields::forbidden_trailer_names() {
+    for &name in FORBIDDEN {
         for name in [name.to_string(), name.to_ascii_uppercase()] {
             for (kept, line) in [(true, "X-Sum: 1\r\n"), (false, "")] {
                 let section = format!("{name}: v\r\n{line}{name}: w\r\n");
