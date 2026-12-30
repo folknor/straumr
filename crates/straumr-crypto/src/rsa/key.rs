@@ -161,7 +161,7 @@ pub(super) fn validate_public_params(
 /// Validates that `(n, e)` form a well-formed RSA public exponent. RFC 8017
 /// §3.1 requires `e` coprime to `λ(n)`; without the prime factors we can only
 /// enforce the structural shape: `n` odd (hence non-zero), `e ≥ 3`, `e` odd,
-/// `e < n`, and `e` within `policy.max_exponent_bits`. These rule out the
+/// and `e < n`. The caller checks both sizes first. Together these checks rule out the
 /// degenerate values (`0`, `1`, even, oversized) that a malicious SPKI /
 /// certificate could otherwise smuggle through and break downstream sign /
 /// verify / encrypt math or turn verification into a DoS lever. The `n` odd

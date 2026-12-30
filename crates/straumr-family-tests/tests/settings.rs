@@ -617,7 +617,7 @@ fn guide_server() {
                         day(),
                     ),
                     (
-                        "`web::Concurrency::with_queue` (`timeout`)",
+                        method!(web::Concurrency::queue),
                         "set by the caller".into(),
                     ),
                     field!(web::Config, silence),

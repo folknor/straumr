@@ -172,6 +172,17 @@ pub struct ConnectorSettings {
     pub login_backoff: Duration,
 }
 
+#[cfg(feature = "system-trust")]
+fn copy_trust_error(error: &std::io::Error) -> std::io::Error {
+    if let Some(roots) = error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<straumr_tls::RootsError>())
+    {
+        return roots.clone().into();
+    }
+    std::io::Error::new(error.kind(), error.to_string())
+}
+
 /// Publish one success. Wait for a concurrent attempt without holding a
 /// ranked lock over filesystem work. Waiters share a failure, but a
 /// later call can retry. The loader retains the original error.
@@ -219,7 +230,7 @@ impl<T> FirstTrust<T> {
                         Ok(())
                     }
                     Err(error) => {
-                        let shared = std::io::Error::new(error.kind(), error.to_string());
+                        let shared = copy_trust_error(&error);
                         original = Some(error);
                         Err(shared)
                     }
@@ -228,8 +239,7 @@ impl<T> FirstTrust<T> {
             // A logger may need this connector itself.
             events.deliver();
             if let Err(error) = result {
-                return Err(original
-                    .unwrap_or_else(|| std::io::Error::new(error.kind(), error.to_string())));
+                return Err(original.unwrap_or_else(|| copy_trust_error(error)));
             }
         }
     }
@@ -826,18 +836,22 @@ mod tests {
                     while Arc::strong_count(shared.attempt.lock().as_ref().unwrap()) < 3 {
                         std::thread::yield_now();
                     }
-                    Err(std::io::Error::other("load failed"))
+                    Err(straumr_tls::RootsError::NoSource.into())
                 })
             });
             while shared.attempt.lock().is_none() {
                 std::thread::yield_now();
             }
             let second = shared.get(|| panic!("duplicate load"));
-            assert_eq!(second.unwrap_err().to_string(), "load failed");
-            assert_eq!(
-                first.join().unwrap().unwrap_err().to_string(),
-                "load failed"
-            );
+            for error in [second.unwrap_err(), first.join().unwrap().unwrap_err()] {
+                assert!(matches!(
+                    error
+                        .get_ref()
+                        .unwrap()
+                        .downcast_ref::<straumr_tls::RootsError>(),
+                    Some(straumr_tls::RootsError::NoSource)
+                ));
+            }
         });
     }
 
