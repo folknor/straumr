@@ -164,12 +164,15 @@ fn a_refused_request_leaves_no_trace() {
             let bad = [plain(b"x-a", b"1"), plain(b"a b", b"1")];
             assert_eq!(
                 conn.send_request(&get(&bad), AfterHeaders::End),
-                Err(SendError::Field(Malformed::FieldName))
+                Err(SendError::Field(
+                    crate::FieldSection::Request.field(1),
+                    Malformed::FieldName
+                ))
             );
             let body = [plain(b"x-a", b"1"), plain(b"content-length", b"3")];
             assert_eq!(
                 conn.send_request(&get(&body), AfterHeaders::End),
-                Err(SendError::Body)
+                Err(SendError::PrematureEnd)
             );
             let bad = [plain(b"x-a", b"1"), plain(b"a", b"\x01")];
             let marked = RequestParts {
@@ -178,7 +181,10 @@ fn a_refused_request_leaves_no_trace() {
             };
             assert_eq!(
                 conn.send_request(&marked, AfterHeaders::End),
-                Err(SendError::Field(Malformed::FieldValue))
+                Err(SendError::Field(
+                    crate::FieldSection::Request.field(1),
+                    Malformed::FieldValue
+                ))
             );
         },
         |conn, _| {
@@ -197,16 +203,19 @@ fn a_refused_response_leaves_no_trace() {
             let bad = [plain(b"x-a", b"1"), plain(b"a b", b"1")];
             assert_eq!(
                 conn.send_headers(sid(3), status::OK, &bad, AfterHeaders::End),
-                Err(SendError::Field(Malformed::FieldName))
+                Err(SendError::Field(
+                    crate::FieldSection::Response.field(1),
+                    Malformed::FieldName
+                ))
             );
             let body = [plain(b"x-a", b"1"), plain(b"content-length", b"3")];
             assert_eq!(
                 conn.send_headers(sid(3), status::OK, &body, AfterHeaders::End),
-                Err(SendError::Body)
+                Err(SendError::PrematureEnd)
             );
             assert_eq!(
                 conn.send_headers(sid(3), status::RESET_CONTENT, &body, AfterHeaders::More),
-                Err(SendError::Body)
+                Err(SendError::BodyForbidden)
             );
             let marked = StatusField {
                 status: status::EARLY_HINTS,
@@ -215,7 +224,10 @@ fn a_refused_response_leaves_no_trace() {
             let bad = [plain(b"x-a", b"1"), plain(b"a", b"\x01")];
             assert_eq!(
                 conn.send_headers(sid(3), marked, &bad, AfterHeaders::More),
-                Err(SendError::Field(Malformed::FieldValue))
+                Err(SendError::Field(
+                    crate::FieldSection::Response.field(1),
+                    Malformed::FieldValue
+                ))
             );
         },
         |conn, round| {
@@ -271,12 +283,18 @@ fn refused_trailers_leave_no_trace() {
             let bad = [plain(b"x-a", b"1"), plain(b"vary", b"x")];
             assert_eq!(
                 conn.send_trailers(sid(3), &bad),
-                Err(SendError::Field(Malformed::ForbiddenTrailer))
+                Err(SendError::Field(
+                    crate::FieldSection::Trailers.field(1),
+                    Malformed::ForbiddenTrailer
+                ))
             );
             let bad = [plain(b"x-a", b"1"), plain(b"a", b"\x7f")];
             assert_eq!(
                 conn.send_trailers(sid(3), &bad),
-                Err(SendError::Field(Malformed::FieldValue))
+                Err(SendError::Field(
+                    crate::FieldSection::Trailers.field(1),
+                    Malformed::FieldValue
+                ))
             );
         },
         |conn, round| {
@@ -307,7 +325,7 @@ fn a_205_ends_its_stream_unless_it_opens_a_tunnel() {
             }
             assert_eq!(
                 section(method, &length(b"5"), end),
-                Err(SendError::Body),
+                Err(SendError::BodyForbidden),
                 "{method:?}"
             );
         }
@@ -317,7 +335,10 @@ fn a_205_ends_its_stream_unless_it_opens_a_tunnel() {
         );
         assert_eq!(
             section(Kind::Connect, &length(b"0"), end),
-            Err(SendError::Field(Malformed::ContentLength))
+            Err(SendError::Field(
+                crate::FieldSection::Response.field(0),
+                Malformed::ContentLength
+            ))
         );
     }
 
@@ -462,29 +483,29 @@ fn the_first_fault_is_the_one_reported() {
         Section::response(Kind::Get, code.into(), fields, end).err()
     };
     let trailers = |fields: &[HeaderField<'_>]| Section::trailers(fields, false).err();
-    let field = |m| Some(SendError::Field(m));
+    let field = |section: crate::FieldSection, i, m| Some(SendError::Field(section.field(i), m));
 
     assert_eq!(
         request(&[plain(b"Host", b" a")], true),
-        field(Malformed::FieldValue)
+        field(crate::FieldSection::Request, 0, Malformed::FieldValue)
     );
     assert_eq!(
         request(
             &[plain(b"content-length", b"x"), plain(b"connection", b"a")],
             false
         ),
-        field(Malformed::ContentLength)
+        field(crate::FieldSection::Request, 0, Malformed::ContentLength)
     );
     assert_eq!(
         request(
             &[plain(b"content-length", b"3"), plain(b"te", b"gzip")],
             true
         ),
-        field(Malformed::Te)
+        field(crate::FieldSection::Request, 1, Malformed::Te)
     );
     assert_eq!(
         request(&[plain(b"content-length", b"3")], true),
-        Some(SendError::Body)
+        Some(SendError::PrematureEnd)
     );
     let origin = |method, path| {
         crate::h2::conn::RequestTarget::origin(
@@ -496,25 +517,25 @@ fn the_first_fault_is_the_one_reported() {
     };
     assert_eq!(
         origin(crate::Method::GET, "*").err(),
-        field(Malformed::Path)
+        Some(SendError::Control(Malformed::Path))
     );
     assert_eq!(
         origin(crate::Method::CONNECT, "/").err(),
-        field(Malformed::MissingPseudo)
+        Some(SendError::Control(Malformed::MissingPseudo))
     );
     assert!(origin(crate::Method::OPTIONS, "*").is_ok());
 
     assert_eq!(
         response(103, &[plain(b"a b", b"1")], true),
-        Some(SendError::Status)
+        Some(SendError::InterimEnd)
     );
     assert_eq!(
         response(204, &[plain(b"content-length", b" 0")], true),
-        field(Malformed::FieldValue)
+        field(crate::FieldSection::Response, 0, Malformed::FieldValue)
     );
     assert_eq!(
         response(204, &[plain(b"Content-Length", b"0")], true),
-        field(Malformed::ContentLength)
+        field(crate::FieldSection::Response, 0, Malformed::ContentLength)
     );
     assert_eq!(
         response(
@@ -522,12 +543,16 @@ fn the_first_fault_is_the_one_reported() {
             &[plain(b"content-length", b"3"), plain(b"te", b"trailers")],
             true
         ),
-        field(Malformed::Te)
+        field(crate::FieldSection::Response, 1, Malformed::Te)
     );
 
     assert_eq!(
         trailers(&[plain(b"Content-Length", b"abc")]),
-        field(Malformed::ForbiddenTrailer)
+        field(
+            crate::FieldSection::Trailers,
+            0,
+            Malformed::ForbiddenTrailer
+        )
     );
     // A body that is still owed comes before any field.
     let mut conn = server();
@@ -607,6 +632,9 @@ fn a_304_can_describe_only_a_retrieved_representation() {
             false
         )
         .err(),
-        Some(SendError::Field(Malformed::ContentLength))
+        Some(SendError::Field(
+            crate::FieldSection::Response.field(0),
+            Malformed::ContentLength
+        ))
     );
 }

@@ -1,20 +1,7 @@
-//! The HTTP layer of HTTP/2 (RFC 9113 section 8): checking a decoded field
-//! section, and mapping a request onto the HTTP/1.1 types.
-//!
-//! A request is written out as the HTTP/1.1 head a translating proxy would
-//! send (`:method :path HTTP/1.1`, `host` from `:authority`, the `cookie`
-//! fields joined with "; " as section 8.2.3 says, and `transfer-encoding:
-//! chunked` when a body follows without `content-length`) and indexed as it is written for
-//! the common interpreter, so an HTTP/2 request gets the same accessors, the
-//! same type, and the same strictness as an HTTP/1.1 one. The head's framing
-//! then tells the truth about the body.
-//!
-//! The rendering has no place for what only HTTP/2 can say, such as which
-//! fields arrived never-indexed, so the event that carries the head lends the
-//! decoded section with it.
-
+//! HTTP/2 field validation and construction of checked messages.
+use crate::limits::section::{SectionBudget, request_cost};
 use crate::{
-    HeaderField, Limits, OverLimit, OwnedRequestHead, PeerError, Scheme,
+    HeaderField, HttpRule, Limits, OverLimit, OwnedRequestHead, Scheme,
     method::Kind,
     status::{ResponseKind, response_kind},
 };
@@ -34,7 +21,7 @@ pub(crate) struct Mapped {
     pub(crate) scheme: Option<Scheme>,
     /// Request DATA length until a successful CONNECT opens a tunnel.
     pub(crate) request_length: Option<u64>,
-    /// Original wire method, before mapping extended CONNECT to GET.
+    /// Wire method for stream accounting.
     pub(crate) method: Kind,
     /// An extended `CONNECT`'s `:protocol` (RFC 8441).
     pub(crate) protocol: Option<Box<[u8]>>,
@@ -95,9 +82,9 @@ pub(super) fn check_trailer(field: &HeaderField<'_>) -> Result<(), Malformed> {
 }
 
 /// What HTTP/1.1 has against a section: too much of it is not malformed.
-pub(super) const fn refusal(error: PeerError) -> Rejection {
+pub(super) const fn refusal(error: HttpRule) -> Rejection {
     match error {
-        PeerError::OverLimit(over) => Rejection::OverLimit(over),
+        HttpRule::OverLimit(over) => Rejection::OverLimit(over),
         error => Rejection::Malformed(Malformed::Http(error)),
     }
 }
@@ -116,52 +103,43 @@ impl Form {
             _ => Self::Ordinary,
         }
     }
-    fn projection(self) -> (Measured, Option<&'static [u8]>) {
+    fn target(self) -> Measured {
         match self {
-            Self::Ordinary => (Measured::Path, None),
-            Self::Connect => (Measured::Authority, None),
-            Self::Extended => (Measured::Path, Some(b"GET")),
+            Self::Ordinary | Self::Extended => Measured::Path,
+            Self::Connect => Measured::Authority,
         }
     }
 }
 
-/// Which limit a head breaks whose list is over its budget `most`, as far as the
-/// request line tells: HTTP/1.1 judges that first. A `CONNECT` with a `:protocol` is
-/// an extended one here even if this side does not take those. It is refused either
-/// way, and has no other form in HTTP/1.1 to be measured by.
-pub(super) fn over_budget(list: &HeaderList, limits: &Limits, most: u32) -> Rejection {
-    let method = list.method();
+pub(super) fn over_budget(
+    list: &HeaderList,
+    overflow: &crate::h2::request_meta::Summary,
+    limits: &Limits,
+    most: u32,
+) -> Rejection {
+    let method = overflow.method(list);
     let form = Form::of(
         method.and_then(|m| m.bytes).unwrap_or_default(),
-        list.len_of(Measured::Protocol).is_some(),
+        overflow.len_of(list, Measured::Protocol).is_some(),
     );
-    let (which, replacement) = form.projection();
-    let target = list.len_of(which);
-    let method = replacement.map_or_else(|| method.map_or(1, |m| m.len), <[u8]>::len);
-    let line = target.map_or(0, |n| crate::wire::request_line_len(method, n));
-    let budget = crate::parse::scanner::start_budget(limits, 0, true);
-    if line > budget.left && budget.over.limit() == crate::LimitKind::StartLine {
-        return Rejection::OverLimit(budget.over);
+    let cost = method.map_or(1, |m| m.len);
+    if let Some(target) = overflow.len_of(list, form.target())
+        && let Err(over) = request_cost(limits, cost, target)
+        && over.limit() == crate::LimitKind::StartLine
+    {
+        return Rejection::OverLimit(over);
     }
     Rejection::OverLimit(OverLimit::header_list(most))
 }
 
-/// Holds request trailers to the limits of HTTP/1.1, as the lines they are
-/// there and in the order that the scanner has there. Those that are dropped later
-/// count as well.
 fn check_trailer_limits(list: CompleteSection<'_>, limits: &Limits) -> Result<(), Rejection> {
-    let budget = crate::parse::scanner::SectionBudget::new(limits, true);
-    let mut section = 0;
-    for (n, field) in list.iter().enumerate() {
-        let line = crate::wire::field_line_len(field.name, field.value);
-        let allowance = budget.line(section);
-        if line > allowance.left {
-            return Err(Rejection::OverLimit(allowance.over));
-        }
-        section += line;
-        budget.check(section, n).map_err(refusal)?;
+    let mut budget = SectionBudget::EMPTY;
+    for f in list.iter() {
+        budget
+            .field(limits, None, f.name.len(), f.value.len())
+            .map_err(Rejection::OverLimit)?;
     }
-    Ok(())
+    budget.end(limits, None).map_err(Rejection::OverLimit)
 }
 
 /// Checks received trailers, and drops the fields that only their sender had
@@ -185,18 +163,18 @@ pub(super) fn receive_trailers(
 }
 
 #[derive(Default)]
-struct Pseudo<'a> {
-    method: Option<&'a [u8]>,
-    scheme: Option<&'a [u8]>,
-    authority: Option<&'a [u8]>,
-    path: Option<&'a [u8]>,
-    protocol: Option<&'a [u8]>,
+struct Pseudo {
+    method: Option<crate::Span>,
+    scheme: Option<crate::Span>,
+    authority: Option<crate::Span>,
+    path: Option<crate::Span>,
+    protocol: Option<crate::Span>,
 }
 
 /// RFC 9113 section 8.3.1 compares the entities named by Host and
 /// :authority. Keep the original :authority spelling for the mapped head.
 fn same_authority(authority: &[u8], host: &[u8], scheme: Option<Scheme>) -> bool {
-    // The HTTP/1.1 parser checks the common value. Its Host grammar also
+    // The shared head checks the common value. Its Host grammar also
     // allows names that are not concrete endpoints.
     if authority.eq_ignore_ascii_case(host) {
         return true;
@@ -208,11 +186,7 @@ fn same_authority(authority: &[u8], host: &[u8], scheme: Option<Scheme>) -> bool
     a.host.eq_ignore_ascii_case(&h.host) && a.port().or(default_port) == h.port().or(default_port)
 }
 
-/// Checks a request's field section and maps it onto an HTTP/1.1 head.
-/// `extended` accepts `:protocol` (this side
-/// sent `SETTINGS_ENABLE_CONNECT_PROTOCOL`, RFC 8441): an extended
-/// `CONNECT` is written out as the `GET` it replaces (RFC 8441 section 5),
-/// since its target is a path, which HTTP/1.1 does not allow on `CONNECT`.
+/// Check pseudo-fields and retain regular fields in arrival order.
 pub(crate) fn map_request(
     list: CompleteSection<'_>,
     end_stream: bool,
@@ -232,14 +206,16 @@ fn map(
     limits: &Limits,
 ) -> Result<Mapped, Malformed> {
     let mut p = Pseudo::default();
-    let mut regular = false;
+    let (storage, index) = list.indexed();
+    let mut prefix = 0;
     let mut host = None;
     let mut has_content_length = false;
-    for f in list.iter() {
+    for (i, (f, span)) in list.iter().zip(index).enumerate() {
         if let Some(rest) = f.name.strip_prefix(b":") {
-            if regular {
+            if i != prefix {
                 return Err(Malformed::PseudoOrder);
             }
+            prefix += 1;
             let slot = match rest {
                 b"method" => &mut p.method,
                 b"scheme" => &mut p.scheme,
@@ -248,27 +224,26 @@ fn map(
                 b"protocol" if extended => &mut p.protocol,
                 _ => return Err(Malformed::UnknownPseudo),
             };
-            if slot.replace(f.value).is_some() {
+            if slot.replace(span.value).is_some() {
                 return Err(Malformed::PseudoOrder);
             }
             check_value(f.value)?;
             continue;
         }
-        regular = true;
         check_regular(&f)?;
         if crate::fields::Role::of(f.name) == crate::fields::Role::Host
-            && host.replace(f.value).is_some()
+            && host.replace(span.value).is_some()
         {
-            // The HTTP/1.1 parser would find only the one `host` written for
-            // it, and the authority check below needs one value.
             return Err(Malformed::Authority);
         }
         if crate::fields::Role::of(f.name) == crate::fields::Role::Length {
             has_content_length = true;
         }
     }
-    let method = p.method.ok_or(Malformed::MissingPseudo)?;
+    let method_span = p.method.ok_or(Malformed::MissingPseudo)?;
+    let method = method_span.get(storage);
     if let Some(protocol) = p.protocol {
+        let protocol = protocol.get(storage);
         // RFC 8441 section 4: only on CONNECT, a token, and with the
         // pseudo-headers of the request it replaces.
         if method != b"CONNECT" || protocol.is_empty() || !protocol.iter().all(|&b| is_tchar(b)) {
@@ -279,18 +254,15 @@ fn map(
         }
     }
     let form = Form::of(method, p.protocol.is_some());
-    let (which, replacement) = form.projection();
-    let extended_connect = form == Form::Extended;
+    let connect = form == Form::Connect;
     let tunnel = form != Form::Ordinary;
-    let connect = matches!(which, Measured::Authority);
-    let method = replacement.unwrap_or(method);
     let scheme = if connect {
         if p.scheme.is_some() || p.path.is_some() || p.authority.is_none() {
             return Err(Malformed::MissingPseudo);
         }
         None
     } else {
-        let name = p.scheme.ok_or(Malformed::MissingPseudo)?;
+        let name = p.scheme.ok_or(Malformed::MissingPseudo)?.get(storage);
         let name = core::str::from_utf8(name).map_err(|_| Malformed::Scheme)?;
         Some(Scheme::parse(name).ok_or(Malformed::Scheme)?)
     };
@@ -298,118 +270,98 @@ fn map(
         p.authority.unwrap_or_default()
     } else {
         let path = p.path.ok_or(Malformed::MissingPseudo)?;
-        let ok = crate::TargetForm::allows_path(Kind::from_bytes(method), path);
+        let ok = crate::TargetForm::allows_path(Kind::from_bytes(method), path.get(storage));
         if !ok {
             return Err(Malformed::Path);
         }
         path
     };
     let authority = match (p.authority, host) {
-        (Some(a), Some(h)) if !same_authority(a, h, scheme) => return Err(Malformed::Authority),
+        (Some(a), Some(h)) if !same_authority(a.get(storage), h.get(storage), scheme) => {
+            return Err(Malformed::Authority);
+        }
         (Some(a), _) => Some(a),
         (None, h) => h,
     };
     // An http or https URI without a host is invalid (RFC 9110 section 4.2.1).
-    // HTTP/1.1 has an empty `host` for a target without an authority, so the
-    // parser below takes one.
-    if authority.is_some_and(|a| a.is_empty() || a.contains(&b'@')) {
+    // The shared Host grammar also serves targets without an authority.
+    if authority.is_some_and(|a| a.is_empty() || a.get(storage).contains(&b'@')) {
         return Err(Malformed::Authority);
     }
-    // No field contains CR or LF, and the regular names and values have
-    // already passed the grammar above. Keep a single indexed projection.
-    let start = crate::wire::request_line_len(method.len(), target.len());
-    let allowance = crate::parse::scanner::start_budget(limits, 0, true);
-    if start > allowance.left {
-        return Err(Malformed::Http(allowance.over.into()));
-    }
-    let mut bytes = Vec::with_capacity(start);
-    crate::wire::write_request_line(&mut bytes, method, target);
-    let mut fields = Vec::new();
-    let budget = crate::parse::scanner::SectionBudget::new(limits, false);
-    let mut record = |offset: usize, name: &[u8], value: usize| -> Result<(), Malformed> {
-        let line = name.len() + value + crate::wire::FIELD_OVERHEAD;
-        let allowance = budget.head_line(offset - start, offset, limits);
-        if line > allowance.left {
-            return Err(Malformed::Http(allowance.over.into()));
-        }
-        budget
-            .check(offset - start + line, fields.len())
-            .map_err(Malformed::Http)?;
-        let (span, _) =
-            crate::wire::field_layout(offset, name.len(), value, limits.max_head_bytes())
-                .map_err(|_| Malformed::Http(limits.over_head().into()))?;
-        fields.push(span);
-        Ok(())
-    };
-    if let Some(a) = authority {
-        record(bytes.len(), b"host", a.len())?;
-        crate::wire::write_field(&mut bytes, "host", a);
-    }
-    let mut cookies = 0usize;
-    for f in list.regular() {
-        if crate::fields::Role::of(f.name) == crate::fields::Role::Host {
-            continue;
-        }
-        if f.name == b"cookie" {
-            cookies += 1;
-            continue;
-        }
-        record(bytes.len(), f.name, f.value.len())?;
-        crate::wire::write_field(&mut bytes, f.name, f.value);
-    }
-    if cookies > 0 {
-        let len = list
-            .iter()
-            .filter(|f| f.name == b"cookie")
-            .map(|f| f.value.len())
-            .sum::<usize>()
-            + (cookies - 1) * crate::wire::COOKIE_SEPARATOR.len();
-        record(bytes.len(), b"cookie", len)?;
-        crate::wire::write_field_parts(&mut bytes, b"cookie", |out| {
-            let mut first = true;
-            for f in list.iter().filter(|f| f.name == b"cookie") {
-                if !first {
-                    out.extend_from_slice(crate::wire::COOKIE_SEPARATOR);
-                }
-                first = false;
-                out.extend_from_slice(f.value);
-            }
-        });
-    }
-    // An open CONNECT stream carries tunnel data, even when the
-    // HTTP/1.1 rendering of an extended CONNECT says GET.
-    if !tunnel && !end_stream && !has_content_length {
-        record(bytes.len(), b"transfer-encoding", b"chunked".len())?;
-        crate::wire::push_framing(&mut bytes, crate::body::Encoder::Chunked);
-    }
-    let tail = budget.head_line(bytes.len() - start, bytes.len(), limits);
-    if tail.left < 2 {
-        return Err(Malformed::Http(tail.over.into()));
-    }
-    bytes.extend_from_slice(b"\r\n");
-    let head = OwnedRequestHead::indexed(
-        crate::headers::IndexedHead { bytes, fields },
-        start - 2,
+    let unmeasured = !tunnel && !end_stream && !has_content_length;
+    check_budget(
+        list,
         limits,
+        method.len(),
+        target.len() as usize,
+        authority.map(|a| a.get(storage)),
+        unmeasured,
     )
-    .map_err(Malformed::Http)?;
-    let view = head.view();
-    let content_length = view.content_length();
+    .map_err(|e| Malformed::Http(e.into()))?;
+    let bytes = list.storage();
+    let controls = crate::raw::Controls {
+        method: method_span,
+        target,
+        authority,
+        unmeasured,
+        extended: form == Form::Extended,
+    };
+    let fields = index[prefix..].to_vec();
+    let head = controls
+        .check(crate::headers::IndexedHead { bytes, fields }, limits)
+        .map_err(|rule| match rule {
+            HttpRule::ConnectBody if form == Form::Extended => Malformed::ContentLength,
+            other => Malformed::Http(other),
+        })?;
+    let content_length = head.view().content_length();
     if (end_stream || tunnel) && content_length.is_some_and(|n| n != 0) {
         return Err(Malformed::ContentLength);
     }
-    let kind = view.parts().2.method;
     Ok(Mapped {
         head,
         scheme,
         request_length: if tunnel { Some(0) } else { content_length },
-        method: if extended_connect {
-            Kind::Connect
-        } else {
-            kind
-        },
-        protocol: p.protocol.map(Box::from),
+        method: Kind::from_bytes(method),
+        protocol: p.protocol.map(|span| Box::from(span.get(storage))),
     })
+}
+
+/// Charge one effective authority and one logical Cookie value (RFC 9113
+/// section 8.2.3). Reserve one framing field for forwarding an open body.
+/// These charges never change the application fields.
+fn check_budget(
+    list: CompleteSection<'_>,
+    limits: &Limits,
+    method: usize,
+    target: usize,
+    authority: Option<&[u8]>,
+    open: bool,
+) -> Result<(), OverLimit> {
+    let start = Some(request_cost(limits, method, target)?);
+    let mut budget = SectionBudget::EMPTY;
+    if let Some(a) = authority {
+        budget.field(limits, start, b"host".len(), a.len())?;
+    }
+    let mut cookies = None;
+    for f in list.regular() {
+        match f.name {
+            b"host" => {}
+            b"cookie" => {
+                cookies = Some(
+                    cookies.map_or(0, |size: usize| size + crate::tuning::COOKIE_JOIN)
+                        + f.value.len(),
+                );
+            }
+            name => budget.field(limits, start, name.len(), f.value.len())?,
+        }
+    }
+    if let Some(size) = cookies {
+        budget.field(limits, start, b"cookie".len(), size)?;
+    }
+    if open {
+        budget.admit(limits, start, crate::tuning::STREAM_FIELD_COST)?;
+    }
+    budget.end(limits, start)
 }
 
 /// What DATA can carry after a final response head (RFC 9113 sections
@@ -478,11 +430,20 @@ impl From<crate::Status> for StatusField {
     }
 }
 
+pub(super) fn response_budget(list: CompleteSection<'_>, limits: &Limits) -> Result<(), OverLimit> {
+    let mut budget = SectionBudget::EMPTY;
+    let start = Some(crate::limits::section::response_cost(limits)?);
+    for f in list.regular() {
+        budget.field(limits, start, f.name.len(), f.value.len())?;
+    }
+    budget.end(limits, start)
+}
+
 /// Checks the leading `:status`, regular fields and response framing.
 pub(super) fn check_response(
     list: CompleteSection<'_>,
     method: Kind,
-) -> Result<(StatusField, ResponseKind, ResponseFraming), Malformed> {
+) -> Result<(StatusField, ResponseKind, ResponseFraming, Option<u64>), Malformed> {
     let mut status = None;
     let mut regular = false;
     let mut content_length = None;
@@ -532,14 +493,19 @@ pub(super) fn check_response(
     if kind.is_interim() && content_length.is_some() {
         return Err(Malformed::ContentLength);
     }
-    Ok((field, kind, ResponseFraming::new(kind, content_length)))
+    Ok((
+        field,
+        kind,
+        ResponseFraming::new(kind, content_length),
+        content_length,
+    ))
 }
 
 // The missing stream end takes precedence, even if HPACK discarded fields.
 #[derive(Clone, Copy)]
 pub(super) enum Trailers<'a> {
     Request(&'a Limits),
-    Response,
+    Response(&'a Limits),
 }
 pub(super) fn finish_trailers(
     list: &mut HeaderList,
@@ -554,9 +520,8 @@ pub(super) fn finish_trailers(
     let section = list
         .complete()
         .ok_or(Rejection::OverLimit(OverLimit::header_list(most)))?;
-    if let Trailers::Request(limits) = role {
-        check_trailer_limits(section, limits)?;
-    }
+    let (Trailers::Request(limits) | Trailers::Response(limits)) = role;
+    check_trailer_limits(section, limits)?;
     if remaining.is_some_and(|n| n != 0) {
         return Err(Rejection::Malformed(Malformed::ContentLength));
     }
@@ -595,7 +560,10 @@ mod tests {
         let mut list = HeaderList::new(0);
         initial_decoder().decode(&[0x82], &mut list).unwrap();
         assert!(list.is_oversized());
-        for request in [Trailers::Response, Trailers::Request(&Limits::default())] {
+        for request in [
+            Trailers::Response(&Limits::default()),
+            Trailers::Request(&Limits::default()),
+        ] {
             assert_eq!(
                 finish_trailers(&mut list, false, 0, request, Some(2)),
                 Err(Rejection::Malformed(Malformed::TrailersWithoutEnd))
@@ -645,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_plain_request_maps_to_an_http1_head() {
+    fn a_plain_request_preserves_its_fields() {
         let m = map(&with(&[(b"accept", b"*/*")]), true).unwrap();
         let h = m.head.view();
         assert_eq!(h.method_str(), "GET");
@@ -653,9 +621,75 @@ mod tests {
         assert_eq!(h.query(), Some("b=c"));
         assert_eq!(h.host(), Some("example.com"));
         assert_eq!(h.header_str("accept").unwrap(), Some("*/*"));
-        assert_eq!(h.framing(), crate::BodyFraming::None);
+        assert_eq!(h.body_size(), crate::BodySize::Empty);
         assert_eq!(m.scheme, Some(Scheme::Https));
         assert_eq!(m.method, Kind::Get);
+    }
+
+    #[test]
+    fn both_decoders_give_the_same_checked_message() {
+        let fields = with(&[
+            (b"host", b"example.com"),
+            (b"content-length", b"3"),
+            (b"expect", b"100-continue"),
+            (b"x", b"1"),
+            (b"x", b"2"),
+        ]);
+        let mut decoded = list(&fields);
+        let section = decoded.complete().unwrap();
+        let mut mapped = super::map(section, false, false, &Limits::new())
+            .unwrap()
+            .head;
+        assert!(mapped.http1().is_none());
+        assert_eq!(
+            mapped.view().target().as_ptr(),
+            section.get(":path").unwrap().as_ptr()
+        );
+        decoded.clear();
+        let mut conn = crate::ServerConn::new();
+        let wire = b"GET /a?b=c HTTP/1.1\r\nhost: example.com\r\ncontent-length: 3\r\nexpect: 100-continue\r\nx: 1\r\nx: 2\r\n\r\n";
+        assert_eq!(conn.feed(wire), wire.len());
+        let crate::ServerEvent::Request(request) = conn.poll().unwrap() else {
+            panic!()
+        };
+        let a: &crate::RequestMessage<'_> = &request;
+        let b = mapped.view();
+        assert_eq!(
+            (a.method(), a.host(), a.target(), a.target_form()),
+            (b.method(), b.host(), b.target(), b.target_form())
+        );
+        assert_eq!(
+            (a.content_length(), a.body_size(), a.expects_continue()),
+            (b.content_length(), b.body_size(), b.expects_continue())
+        );
+        assert!(a.headers().eq(b.headers()));
+        let mut stream = super::map(
+            list(&BASE).complete().unwrap(),
+            false,
+            false,
+            &Limits::new(),
+        )
+        .unwrap()
+        .head;
+        let mut routed = request.to_owned();
+        routed.copy_body_from(&stream.view()).unwrap();
+        assert_eq!(routed.view().body_size(), crate::BodySize::Unmeasured);
+        assert_eq!(routed.view().header("transfer-encoding"), None);
+        stream.copy_body_from(a).unwrap();
+        assert_eq!(stream.view().body_size(), crate::BodySize::known(3));
+        let original = mapped.clone();
+        assert!(
+            mapped
+                .set_headers(&[("content-length", Some(b"bad"))])
+                .is_err()
+        );
+        assert_eq!(mapped, original);
+        mapped.set_path("/changed").unwrap();
+        mapped.set_headers(&[("x", Some(b"3"))]).unwrap();
+        assert_eq!(mapped.view().target(), "/changed?b=c");
+        assert_eq!(mapped.view().header("x"), Some(&b"3"[..]));
+        assert!(mapped.http1().is_none());
+        assert_eq!(original.view().target(), "/a?b=c");
     }
 
     #[test]
@@ -708,7 +742,7 @@ mod tests {
         assert!(map(trace, true).is_ok());
         assert_eq!(
             map(trace, false).err(),
-            Some(Malformed::Http(PeerError::TraceBody))
+            Some(Malformed::Http(HttpRule::TraceBody))
         );
         for length in [b"0", b"1"] {
             let mut fields = trace.to_vec();
@@ -720,9 +754,9 @@ mod tests {
     #[test]
     fn test_body_framing_is_truthful() {
         let m = map(&with(&[]), false).unwrap();
-        assert_eq!(m.head.view().framing(), crate::BodyFraming::Chunked);
+        assert_eq!(m.head.view().body_size(), crate::BodySize::Unmeasured);
         let m = map(&with(&[(b"content-length", b"5")]), false).unwrap();
-        assert_eq!(m.head.view().framing(), crate::BodyFraming::Length(5));
+        assert_eq!(m.head.view().body_size(), crate::BodySize::known(5));
         assert_eq!(m.request_length, Some(5));
         assert_eq!(
             map(&with(&[(b"content-length", b"5")]), true).err(),
@@ -732,15 +766,15 @@ mod tests {
     }
 
     #[test]
-    fn test_cookies_are_joined() {
+    fn cookie_fields_stay_separate() {
         let m = map(
             &with(&[(b"cookie", b"a=1"), (b"x", b"y"), (b"cookie", b"b=2")]),
             true,
         )
         .unwrap();
         assert_eq!(
-            m.head.view().header_str("cookie").unwrap(),
-            Some("a=1; b=2")
+            m.head.view().header_all("cookie").collect::<Vec<_>>(),
+            [b"a=1", b"b=2"]
         );
     }
 
@@ -936,7 +970,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.head.view().method_str(), "CONNECT");
-        assert_eq!(m.head.view().framing(), crate::BodyFraming::None);
+        assert_eq!(m.head.view().body_size(), crate::BodySize::Empty);
         assert!(m.head.view().header("transfer-encoding").is_none());
         assert!(
             map(
@@ -1015,6 +1049,30 @@ mod tests {
             ),
             Err(Malformed::Http(_))
         ));
+    }
+
+    #[test]
+    fn response_sections_obey_the_shared_count_and_byte_limits() {
+        let fields = [
+            (b":status".as_slice(), b"200".as_slice()),
+            (b"a", b"1"),
+            (b"b", b"2"),
+        ];
+        let decoded = list(&fields);
+        let section = decoded.complete().unwrap();
+        let exact = Limits::new()
+            .try_with_max_header_bytes(14)
+            .unwrap()
+            .try_with_max_headers(2)
+            .unwrap();
+        assert_eq!(response_budget(section, &exact), Ok(()));
+        let short = exact.try_with_max_header_bytes(13).unwrap();
+        assert_eq!(
+            response_budget(section, &short),
+            Err(short.over_header_bytes())
+        );
+        let one = exact.try_with_max_headers(1).unwrap();
+        assert_eq!(response_budget(section, &one), Err(one.over_headers()));
     }
 
     /// Each limit has its own error, and the first that HTTP/1.1 would find counts.

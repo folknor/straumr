@@ -118,10 +118,10 @@ fn handshake_key(data: &[u8], marks: &mut Marks) {
     let expected = if canonical {
         Ok(())
     } else if !padded && bad_byte == Some(&b'\r') {
-        Err(RequestRefusal::HttpHead(straumr_ws::PeerError::BareCr))
+        Err(RequestRefusal::HttpHead(straumr_ws::HttpRule::BareCr))
     } else if padded || bad_byte.is_some() {
         Err(RequestRefusal::HttpHead(
-            straumr_ws::PeerError::InvalidHeaderValue,
+            straumr_ws::HttpRule::InvalidHeaderValue,
         ))
     } else {
         Err(RequestRefusal::InvalidKey)

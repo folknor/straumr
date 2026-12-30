@@ -200,7 +200,7 @@ fn own(e: Event<'_>) -> Ev {
             ..
         } => Ev::Request {
             stream: reply_to.stream().value(),
-            path: request.projection().view().target().to_string(),
+            path: request.head().view().target().to_string(),
             end: end_stream,
         },
         Event::Request {
@@ -530,7 +530,10 @@ fn test_a_request_and_its_response() {
             &[HeaderField::new(b"Connection", b"close")],
             AfterHeaders::More
         ),
-        Err(SendError::Field(Malformed::ConnectionSpecific))
+        Err(SendError::Field(
+            crate::FieldSection::Response.field(0),
+            Malformed::ConnectionSpecific
+        ))
     );
     assert_eq!(
         conn.send_headers(
@@ -539,7 +542,10 @@ fn test_a_request_and_its_response() {
             &[HeaderField::new(b"TE", b"trailers")],
             AfterHeaders::More
         ),
-        Err(SendError::Field(Malformed::Te))
+        Err(SendError::Field(
+            crate::FieldSection::Response.field(0),
+            Malformed::Te
+        ))
     );
     assert_eq!(conn.output().len(), pending);
     assert_eq!(
@@ -793,12 +799,7 @@ fn trailers_that_may_not_be_sent_are_dropped() {
         panic!("no request");
     };
     assert_eq!(
-        request
-            .unwrap()
-            .projection()
-            .view()
-            .header_str("vary")
-            .unwrap(),
+        request.unwrap().head().view().header_str("vary").unwrap(),
         Some("accept")
     );
     assert!(
@@ -1206,7 +1207,7 @@ fn test_send_api_refusals() {
     assert_eq!(
         conn.send_data(sid(1), DataOffer::More(b"x"))
             .map(SendProgress::accepted),
-        Err(SendError::OutOfOrder)
+        Err(SendError::ResponseDue)
     );
     assert_eq!(
         conn.send_headers(
@@ -1215,12 +1216,12 @@ fn test_send_api_refusals() {
             &[],
             AfterHeaders::More
         ),
-        Err(SendError::Status)
+        Err(SendError::Upgrade)
     );
     assert!(crate::Status::new(600).is_none());
     assert_eq!(
         conn.send_headers(sid(1), crate::status::EARLY_HINTS, &[], AfterHeaders::End),
-        Err(SendError::Status)
+        Err(SendError::InterimEnd)
     );
     assert!(matches!(
         conn.send_headers(
@@ -1229,7 +1230,7 @@ fn test_send_api_refusals() {
             &[HeaderField::new(b"a", b"x\r\ny")],
             AfterHeaders::More
         ),
-        Err(SendError::Field(_))
+        Err(SendError::Field(..))
     ));
     assert!(matches!(
         conn.send_headers(
@@ -1238,7 +1239,7 @@ fn test_send_api_refusals() {
             &[HeaderField::new(b"a b", b"x")],
             AfterHeaders::More
         ),
-        Err(SendError::Field(_))
+        Err(SendError::Field(..))
     ));
     // Informational heads, then the final one.
     assert_eq!(
@@ -1261,7 +1262,7 @@ fn test_send_api_refusals() {
     );
     assert_eq!(
         conn.send_headers(sid(1), crate::status::OK, &[], AfterHeaders::More),
-        Err(SendError::OutOfOrder)
+        Err(SendError::AlreadyAnswered)
     );
     assert_eq!(
         conn.send_data(sid(1), DataOffer::End(b"abc"))
@@ -1548,17 +1549,28 @@ fn test_request_event_lends_the_received_section() {
     };
     let received = request.unwrap();
     let fields = received.fields;
-    let head = received.into_projection();
+    #[cfg(feature = "client")]
+    {
+        let request = received.forward_http1().unwrap();
+        assert_eq!(request.header_value("cookie"), Some(&b"a=1; b=2"[..]));
+        let mut out = Vec::new();
+        let token = crate::ClientConn::new()
+            .send_request(&request, &mut out)
+            .unwrap();
+        assert!(token.is_some());
+        assert!(out.ends_with(b"transfer-encoding: chunked\r\n\r\n"));
+    }
+    let head = received.into_head();
     assert_eq!(fields.iter().collect::<Vec<_>>(), sent);
     let rendered: Vec<(&str, &[u8])> = head.view().headers().collect();
     assert_eq!(
         rendered,
         [
-            ("host", &b"example.com"[..]),
+            ("cookie", &b"a=1"[..]),
+            ("host", b"Example.com"),
             ("x-private", b"1"),
+            ("cookie", b"b=2"),
             ("x-private", b"2"),
-            ("cookie", b"a=1; b=2"),
-            ("transfer-encoding", b"chunked"),
         ]
     );
 }

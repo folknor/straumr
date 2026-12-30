@@ -1,7 +1,7 @@
 use std::{fmt, io, sync::Arc};
 use straumr_diagnostics::SocksReply;
 use straumr_http::{SafeDebug, TlsPeer, socket::DialError};
-use straumr_http_core::{InvalidLimit, PeerError, UsageError};
+use straumr_http_core::{HttpRule, InvalidLimit, UsageError};
 use straumr_time::tcp::exhausted;
 
 impl ScriptFailure {
@@ -558,7 +558,7 @@ impl fmt::Display for HandshakeError {
                 write!(f, "the proxy refused the tunnel with HTTP {status}")
             }
             Self::Socks(reply) => write!(f, "the proxy refused the tunnel ({reply})"),
-            Self::Protocol(what @ ProxyViolation::HttpResponse(PeerError::OverLimit(_))) => {
+            Self::Protocol(what @ ProxyViolation::HttpResponse(HttpRule::OverLimit(_))) => {
                 what.fmt(f)
             }
             Self::Protocol(what) => write!(f, "proxy protocol error: {what}"),

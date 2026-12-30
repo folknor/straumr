@@ -14,7 +14,7 @@ mod upgrade;
 pub use upgrade::UpgradeHeadScan;
 
 use crate::{
-    FieldSpan, Limits, ParseError, PeerError, RequestHead, Span, UsageError,
+    FieldSpan, HttpRule, Limits, ParseError, RequestHead, Span, UsageError,
     fields::validate_field,
     forward::cmp_ignore_case,
     memchr::find_byte,
@@ -161,7 +161,7 @@ impl fmt::Debug for RawHead<'_> {
 /// }
 /// ```
 #[derive(Default, Debug)]
-pub struct HeadStorage(crate::headers::IndexedHead);
+pub struct HeadStorage(Option<crate::headers::IndexedHead>);
 
 impl<'a> RequestHead<'a> {
     /// The head's bytes and the spans of its parts, for code that works on
@@ -173,8 +173,8 @@ impl<'a> RequestHead<'a> {
     #[must_use]
     pub fn raw(&self) -> RawHead<'a> {
         let (head, fields, info) = self.parts();
-        let end = info.start_line;
-        let bytes = &head[..info.head_end as usize];
+        let end = info.wire.start_line;
+        let bytes = &head[..info.wire.head_end as usize];
         RawHead {
             bytes,
             start_line: Span { start: 0, end },
@@ -195,13 +195,13 @@ impl<'a> RequestHead<'a> {
     #[must_use]
     pub fn copy_into(&self, storage: HeadStorage) -> OwnedRequestHead {
         let raw = self.raw();
-        let mut block = storage.0;
+        let mut block = storage.0.unwrap_or_default();
         block.clear();
-        block.bytes.extend_from_slice(raw.bytes);
+        std::sync::Arc::make_mut(&mut block.bytes).extend_from_slice(raw.bytes);
         block.fields.extend_from_slice(raw.fields);
         OwnedRequestHead {
             block,
-            info: *self.parts().2,
+            info: Source::Http1(*self.parts().2),
         }
     }
 
@@ -238,7 +238,40 @@ impl<'a> RequestHead<'a> {
 #[derive(Clone, PartialEq, Eq)]
 pub struct OwnedRequestHead {
     block: crate::headers::IndexedHead,
-    info: RequestInfo,
+    info: Source,
+}
+#[derive(Clone, PartialEq, Eq)]
+enum Source {
+    Http1(RequestInfo),
+    Section(crate::parse::interpret::RequestData),
+}
+
+/// Control values in a structured field section.
+pub(crate) struct Controls {
+    pub(crate) method: Span,
+    pub(crate) target: Span,
+    pub(crate) authority: Option<Span>,
+    pub(crate) unmeasured: bool,
+    pub(crate) extended: bool,
+}
+impl Controls {
+    pub(crate) fn check(
+        self,
+        block: crate::headers::IndexedHead,
+        limits: &Limits,
+    ) -> Result<OwnedRequestHead, HttpRule> {
+        let data = crate::parse::interpret::RequestData::structured(&self, &block, limits)?;
+        Ok(OwnedRequestHead {
+            block,
+            info: Source::Section(data),
+        })
+    }
+}
+
+fn changed_names<'a>(changes: &[(&'a str, Option<&[u8]>)]) -> Vec<&'a [u8]> {
+    let mut names: Vec<_> = changes.iter().map(|(name, _)| name.as_bytes()).collect();
+    names.sort_unstable_by(|a, b| cmp_ignore_case(a, b));
+    names
 }
 
 impl OwnedRequestHead {
@@ -266,15 +299,15 @@ impl OwnedRequestHead {
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{Limits, Method, OwnedRequestHead, PeerError};
+    /// use straumr_http_core::{Limits, Method, OwnedRequestHead, HttpRule};
     ///
     /// let build = |target, value: &[u8]| {
     ///     let fields = [("host", &b"a"[..]), ("x-id", value)];
     ///     OwnedRequestHead::build(&Method::GET, target, fields, &Limits::new())
     /// };
     /// assert_eq!(build("/a?b", b"1")?.view().path(), "/a");
-    /// assert_eq!(build("/a b", b"1"), Err(PeerError::InvalidTarget));
-    /// assert_eq!(build("/", b"1\r\nx: 2"), Err(PeerError::BareCr));
+    /// assert_eq!(build("/a b", b"1"), Err(HttpRule::InvalidTarget));
+    /// assert_eq!(build("/", b"1\r\nx: 2"), Err(HttpRule::BareCr));
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn build<'f>(
@@ -282,20 +315,20 @@ impl OwnedRequestHead {
         target: &str,
         fields: impl IntoIterator<Item = (&'f str, &'f [u8])>,
         limits: &Limits,
-    ) -> Result<Self, PeerError> {
+    ) -> Result<Self, HttpRule> {
         check_target(Kind::from(method), target.as_bytes())?;
         let line = crate::wire::request_line(method.as_str().as_bytes(), target.as_bytes());
-        let (block, start_line) = parts::build(&line, fields, limits)?;
-        Self::indexed(block, start_line, limits)
+        let scanned = parts::build(&line, fields, limits)?;
+        Self::indexed(scanned, limits)
     }
 
-    pub(crate) fn indexed(
-        block: crate::headers::IndexedHead,
-        start_line: usize,
-        limits: &Limits,
-    ) -> Result<Self, PeerError> {
-        let info = interpret_request(&block.bytes, start_line, &block.fields, limits)?;
-        Ok(Self { block, info })
+    pub(crate) fn indexed(scanned: parts::ScannedBlock, limits: &Limits) -> Result<Self, HttpRule> {
+        let info = interpret_request(scanned.view(), limits)?;
+        let block = scanned.block;
+        Ok(Self {
+            block,
+            info: Source::Http1(info),
+        })
     }
 
     /// A view of the owned head, with every accessor of a borrowed one.
@@ -304,11 +337,112 @@ impl OwnedRequestHead {
     ///
     /// See [`RequestHead::to_owned`].
     #[must_use]
-    pub fn view(&self) -> RequestHead<'_> {
-        RequestHead::new(&self.block.bytes, &self.block.fields, &self.info)
+    pub fn view(&self) -> crate::RequestMessage<'_> {
+        let info = match &self.info {
+            Source::Http1(i) => &i.message,
+            Source::Section(i) => i,
+        };
+        crate::RequestMessage::new(&self.block.bytes, &self.block.fields, info)
+    }
+    /// Original text and connection semantics, only for HTTP/1.
+    #[must_use]
+    pub fn http1(&self) -> Option<RequestHead<'_>> {
+        let Source::Http1(info) = &self.info else {
+            return None;
+        };
+        Some(RequestHead::new(
+            &self.block.bytes,
+            &self.block.fields,
+            info,
+        ))
+    }
+    /// Carry an existing upload across a routing change. A stream with no
+    /// declared size needs no transfer coding in a structured section.
+    pub fn copy_body_from(&mut self, source: &crate::RequestMessage<'_>) -> Result<(), UsageError> {
+        let mut changes = Vec::new();
+        let unmeasured = source.body_size() == crate::BodySize::Unmeasured;
+        let structured =
+            self.http1().is_none() || (unmeasured && source.header("transfer-encoding").is_none());
+        for name in [
+            "content-encoding",
+            "content-type",
+            "transfer-encoding",
+            "content-length",
+        ] {
+            changes.push((name, None));
+            if !structured || name != "transfer-encoding" {
+                changes.extend(source.header_all(name).map(|v| (name, Some(v))));
+            }
+        }
+        if structured {
+            self.edit_section(None, unmeasured, &changes)
+        } else {
+            self.set_headers(&changes)
+        }
     }
 
-    /// Puts another path in the place of [`RequestHead::path`], for a server that
+    fn edit_section(
+        &mut self,
+        path: Option<&str>,
+        unmeasured: bool,
+        changes: &[(&str, Option<&[u8]>)],
+    ) -> Result<(), UsageError> {
+        use crate::limits::section::{SectionBudget, request_cost};
+        let view = self.view();
+        let limits = Limits::ceilings();
+        let mut bytes = Vec::new();
+        let mut put = |v: &[u8]| {
+            let at = bytes.len();
+            bytes.extend_from_slice(v);
+            Span::new(at, at + v.len())
+        };
+        let target = path.map(|p| {
+            view.query()
+                .map_or_else(|| p.to_owned(), |q| format!("{p}?{q}"))
+        });
+        let target = target.as_deref().unwrap_or(view.target());
+        let fail = |over: crate::OverLimit| UsageError::InvalidRequest(over.into());
+        let start =
+            Some(request_cost(&limits, view.method_str().len(), target.len()).map_err(fail)?);
+        let controls = Controls {
+            method: put(view.method_str().as_bytes()),
+            target: put(target.as_bytes()),
+            authority: view.host().map(|a| put(a.as_bytes())),
+            extended: view.method_str() == "CONNECT"
+                && view.target_form() == crate::TargetForm::Origin,
+            unmeasured,
+        };
+        let mut fields = Vec::new();
+        let mut budget = SectionBudget::EMPTY;
+        let names = changed_names(changes);
+        let kept = view.headers().filter(|(name, _)| {
+            names
+                .binary_search_by(|n| cmp_ignore_case(n, name.as_bytes()))
+                .is_err()
+        });
+        for (name, value) in kept.chain(changes.iter().filter_map(|&(name, v)| Some((name, v?)))) {
+            budget
+                .field(&limits, start, name.len(), value.len())
+                .map_err(fail)?;
+            fields.push(FieldSpan {
+                name: put(name.as_bytes()),
+                value: put(value),
+            });
+        }
+        budget.end(&limits, start).map_err(fail)?;
+        *self = controls
+            .check(
+                crate::headers::IndexedHead {
+                    bytes: bytes.into(),
+                    fields,
+                },
+                &limits,
+            )
+            .map_err(UsageError::InvalidRequest)?;
+        Ok(())
+    }
+
+    /// Puts another path in the place of [`crate::RequestMessage::path`], for a server that
     /// takes one path for another. It is percent-encoded as in a target, and
     /// everything else stays: the query, the authority of an absolute-form
     /// target, the version and the fields. The [`Limits`] that the head was read
@@ -319,7 +453,7 @@ impl OwnedRequestHead {
     ///
     /// [`UsageError::InvalidTarget`] for a path that does not start with a slash,
     /// or has a `?` or a byte that no target may have, and for a target that has
-    /// no path: `*` and that of `CONNECT`. [`UsageError::InvalidRequest`] for a
+    /// no path: `*` and ordinary `CONNECT`. [`UsageError::InvalidRequest`] for a
     /// request line over the ceiling. The head stays as it was then.
     ///
     /// # Examples
@@ -342,22 +476,29 @@ impl OwnedRequestHead {
         if view.path() == path {
             return Ok(());
         }
-        let (bytes, info) = (&self.block.bytes, &self.info);
+        let bytes = &self.block.bytes;
+        let Source::Http1(info) = &self.info else {
+            return self.edit_section(
+                Some(path),
+                self.view().body_size() == crate::BodySize::Unmeasured,
+                &[],
+            );
+        };
         // Not the length of the view's path: that is a slash where an
         // absolute-form target has none.
-        let origin = info.origin.get(bytes);
+        let origin = info.origin().get(bytes);
         let old = find_byte(b'?', origin).unwrap_or(origin.len());
-        let start = info.origin.start as usize;
+        let start = info.origin().start as usize;
         let end = start + old;
         let ceilings = Limits::ceilings();
-        let line = info.start_line as usize - old + path.len() + b"\r\n".len();
+        let line = info.wire.start_line as usize - old + path.len() + b"\r\n".len();
         if line > ceilings.max_start_line() {
             return Err(UsageError::InvalidRequest(
                 ceilings.over_start_line().into(),
             ));
         }
         if u32::try_from(bytes.len() - old + path.len()).is_err() {
-            return Err(UsageError::HeadersTooLarge);
+            return Err(UsageError::OutputTooLarge);
         }
         let mut edited = Vec::with_capacity(bytes.len() - old + path.len());
         edited.extend_from_slice(&bytes[..start]);
@@ -375,15 +516,15 @@ impl OwnedRequestHead {
     ///
     /// The result is the head that a client would have sent with these fields, read by
     /// the code that reads one from the wire. What the head says of the body, the
-    /// connection and the host follows from them: without `content-length` and
-    /// `transfer-encoding` there is no body, whatever a connection has brought. Whoever
+    /// connection and the host follows from them. A structured section also keeps
+    /// its effective authority and an open stream without a length. Whoever
     /// replaces a body changes both in the same call. The [`Limits`] that the head was
     /// read under do not count here, only [`Limits::ceilings`].
     ///
     /// # Errors
     ///
-    /// [`UsageError::InvalidHeaderName`], [`UsageError::InvalidHeaderValue`] or
-    /// [`UsageError::BareCr`] for a name or a value that no field can have.
+    /// [`crate::FieldRule::InvalidHeaderName`], [`crate::FieldRule::InvalidHeaderValue`] or
+    /// [`crate::FieldRule::BareCr`] for a name or a value that no field can have.
     /// [`UsageError::InvalidRequest`] if the parser refuses the result, such as
     /// one of HTTP/1.1 without `host`, one of HTTP/1.0 with `transfer-encoding`, or one with
     /// that and a `content-length`. The head stays as it was then.
@@ -405,7 +546,7 @@ impl OwnedRequestHead {
     ///     ("content-length", Some(b"9")),
     /// ])?;
     /// assert_eq!(head.view().header("content-encoding"), None);
-    /// assert_eq!(head.view().framing(), BodyFraming::Length(9));
+    /// assert_eq!(head.http1().unwrap().framing(), BodyFraming::Length(std::num::NonZeroU64::new(9).unwrap()));
     /// assert!(matches!(
     ///     head.set_headers(&[("host", None)]),
     ///     Err(UsageError::InvalidRequest(_))
@@ -414,12 +555,19 @@ impl OwnedRequestHead {
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn set_headers(&mut self, changes: &[(&str, Option<&[u8]>)]) -> Result<(), UsageError> {
-        for &(name, value) in changes {
-            validate_field(name, value.unwrap_or_default())?;
+        for (index, &(name, value)) in changes.iter().enumerate() {
+            validate_field(name, value.unwrap_or_default())
+                .map_err(|rule| rule.at(crate::FieldSection::Request.field(index)))?;
         }
         // Both lists can be long, and a client can have a say in both.
-        let mut names: Vec<&[u8]> = changes.iter().map(|(name, _)| name.as_bytes()).collect();
-        names.sort_unstable_by(|a, b| cmp_ignore_case(a, b));
+        let Source::Http1(info) = &self.info else {
+            return self.edit_section(
+                None,
+                self.view().body_size() == crate::BodySize::Unmeasured,
+                changes,
+            );
+        };
+        let names = changed_names(changes);
         let old = &self.block.bytes;
         let fields = &self.block.fields;
         // The lines are back to back, up to the empty one.
@@ -455,7 +603,7 @@ impl OwnedRequestHead {
                 limits.over_header_bytes().into(),
             ));
         }
-        let start = &old[..self.info.start_line as usize + b"\r\n".len()];
+        let start = &old[..info.wire.start_line as usize + b"\r\n".len()];
         let mut bytes = Vec::with_capacity(start.len() + section);
         bytes.extend_from_slice(start);
         for line in kept {
@@ -469,10 +617,8 @@ impl OwnedRequestHead {
     }
 
     fn replace_head(&mut self, bytes: Vec<u8>, limits: &Limits) -> Result<(), UsageError> {
-        let (fields, start_line) =
-            parts::scan(&bytes, limits).map_err(UsageError::InvalidRequest)?;
-        let block = crate::headers::IndexedHead { bytes, fields };
-        *self = Self::indexed(block, start_line, limits).map_err(UsageError::InvalidRequest)?;
+        let scanned = parts::scan(bytes, limits).map_err(UsageError::InvalidRequest)?;
+        *self = Self::indexed(scanned, limits).map_err(UsageError::InvalidRequest)?;
         Ok(())
     }
 
@@ -480,7 +626,7 @@ impl OwnedRequestHead {
     #[must_use]
     pub fn recycle(mut self) -> HeadStorage {
         self.block.clear();
-        HeadStorage(self.block)
+        HeadStorage(Some(self.block))
     }
 }
 
@@ -518,14 +664,14 @@ impl OwnedResponseHead {
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{BodyFraming, Limits, Method, OwnedResponseHead, PeerError, status};
+    /// use straumr_http_core::{BodyFraming, Limits, Method, OwnedResponseHead, HttpRule, status};
     ///
     /// let build = |value: &[u8]| {
     ///     let fields = [("content-length", value)];
     ///     OwnedResponseHead::build(Method::GET, status::OK, fields, &Limits::new())
     /// };
-    /// assert_eq!(build(b"2")?.view().framing(), BodyFraming::Length(2));
-    /// assert_eq!(build(b" 2").unwrap_err(), PeerError::InvalidHeaderValue);
+    /// assert_eq!(build(b"2")?.view().framing(), BodyFraming::Length(std::num::NonZeroU64::new(2).unwrap()));
+    /// assert_eq!(build(b" 2").unwrap_err(), HttpRule::InvalidHeaderValue);
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn build<'f>(
@@ -533,17 +679,18 @@ impl OwnedResponseHead {
         status: crate::Status,
         fields: impl IntoIterator<Item = (&'f str, &'f [u8])>,
         limits: &Limits,
-    ) -> Result<Self, PeerError> {
+    ) -> Result<Self, HttpRule> {
         let line = format!("HTTP/1.1 {status} ");
-        let (block, start_line) = parts::build(&[line.as_bytes()], fields, limits)?;
+        let scanned = parts::build(&[line.as_bytes()], fields, limits)?;
         let info = crate::parse::interpret::interpret_response(
-            &block.bytes,
-            start_line,
-            &block.fields,
+            scanned.view(),
             limits,
             request_method.into(),
         )?;
-        Ok(Self { block, info })
+        Ok(Self {
+            block: scanned.block,
+            info,
+        })
     }
 
     /// A view of the owned head, with every accessor of a borrowed one.
@@ -566,7 +713,10 @@ impl fmt::Debug for OwnedResponseHead {
 
 impl fmt::Debug for OwnedRequestHead {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.view(), f)
+        match self.http1() {
+            Some(wire) => fmt::Debug::fmt(&wire, f),
+            None => fmt::Debug::fmt(&self.view(), f),
+        }
     }
 }
 
@@ -634,7 +784,7 @@ impl fmt::Debug for ParsedRequest<'_> {
 /// interpretation code), writing the field records into `fields`. Like it,
 /// it skips empty lines before the request; the records count from the
 /// request line, which [`RawHead::bytes`] starts with. Allocates nothing. Unlike `ServerConn`, it does not check for the HTTP/2
-/// connection preface first; call [`is_h2_preface`](crate::is_h2_preface)
+/// connection preface first; call [`h2_preface`](crate::h2_preface)
 /// for that.
 ///
 /// It is stateless: given more input after `Partial`, it parses again from
@@ -648,8 +798,8 @@ impl fmt::Debug for ParsedRequest<'_> {
 /// `limits`. Otherwise every request parse error `ServerConn::poll` can return for a head,
 /// except `UnexpectedEof` (running out of input is `Partial` here) and
 /// `Http2Preface` (the preface is reported as
-/// [`PeerError::UnsupportedVersion`]; call
-/// [`is_h2_preface`](crate::is_h2_preface) first to tell them apart).
+/// [`HttpRule::UnsupportedVersion`]; call
+/// [`h2_preface`](crate::h2_preface) first to tell them apart).
 ///
 /// # Examples
 ///
@@ -684,7 +834,7 @@ pub fn parse_request_head<'a>(
     let slots: &'a [FieldSpan] = slots;
     let fields = slots.get(..count).unwrap_or(&[]);
     let bytes = input.get(..len).unwrap_or(input);
-    let head = ParsedRequest::interpret(bytes, lines.start_line(), fields, limits)?;
+    let head = ParsedRequest::interpret(lines.finished(bytes, fields), limits)?;
     Ok(Parsed::Complete {
         head,
         len: skipped + len,
@@ -693,15 +843,13 @@ pub fn parse_request_head<'a>(
 
 impl<'a> ParsedRequest<'a> {
     pub(crate) fn interpret(
-        bytes: &'a [u8],
-        start_line: usize,
-        fields: &'a [FieldSpan],
+        scan: crate::parse::scanner::ScannedHead<'a>,
         limits: &Limits,
-    ) -> Result<Self, PeerError> {
-        let info = interpret_request(bytes, start_line, fields, limits)?;
+    ) -> Result<Self, HttpRule> {
+        let info = interpret_request(scan, limits)?;
         Ok(Self {
-            bytes,
-            fields,
+            bytes: scan.bytes(),
+            fields: scan.fields(),
             info,
         })
     }

@@ -13,15 +13,8 @@
 //! value plus 32 bytes, as `SETTINGS_MAX_HEADER_LIST_SIZE` counts), and
 //! each field is checked against it before its bytes are copied. A block
 //! over the budget is still decoded to the end, so the dynamic table stays
-//! in step with the peer's, but no field past the budget is in the list, and
-//! of what is lost it only remembers the start of the first `:method` and the
-//! length of that and of the first `:path`, `:authority` and `:protocol`, which the
-//! refusal depends on. The list
-//! reports [`is_oversized`](HeaderList::is_oversized) and the request can be
-//! refused with 414 or 431 without ending the connection. The work a block costs
-//! is linear in its length. Alongside the list and dynamic table, Huffman
-//! scratch holds at most the larger of their two budgets for one field, or a few
-//! bytes to recognise one of those four that there was no room for.
+//! in step with the peer. The list retains a complete prefix and counts
+//! the full size. A caller may observe discarded fields with bounded scratch.
 //! Allocations are reused across blocks.
 //!
 //! # Examples
@@ -88,7 +81,18 @@ impl TableSize {
     }
 }
 
-use super::request_meta::Summary;
+/// A bounded observer for values that exceed a list's storage budget.
+/// A truncated name is reported as absent. The value can be a prefix.
+pub(crate) trait Overflow {
+    fn name_room(&self) -> usize {
+        0
+    }
+    fn value_room(&self, _name: &[u8]) -> usize {
+        0
+    }
+    fn lose(&mut self, _name: Option<&[u8]>, _value: &[u8], _len: usize) {}
+}
+impl Overflow for () {}
 use crate::HeaderField;
 use crate::h2::error::ErrorCode;
 
@@ -170,25 +174,6 @@ impl HeaderField<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Stored {
-    at: usize,
-    name: usize,
-    value: usize,
-    sensitive: bool,
-}
-
-impl Stored {
-    fn field<'a>(&self, bytes: &'a [u8]) -> HeaderField<'a> {
-        let value = self.at + self.name;
-        HeaderField {
-            name: bytes.get(self.at..value).unwrap_or_default(),
-            value: bytes.get(value..value + self.value).unwrap_or_default(),
-            sensitive: self.sensitive,
-        }
-    }
-}
-
 /// A decoded field section, with a budget on its size.
 ///
 /// The size is RFC 9113's: each field's name and value plus 32 bytes. A
@@ -213,20 +198,25 @@ impl Stored {
 /// ```
 #[derive(Clone)]
 pub struct HeaderList {
-    bytes: Vec<u8>,
-    fields: Vec<Stored>,
+    bytes: std::sync::Arc<Vec<u8>>,
+    fields: Vec<crate::FieldSpan>,
+    marks: Vec<bool>,
     budget: usize,
     size: usize,
     oversized: bool,
-    /// Once a field is not stored, no later one is. So a field that was stored came
-    /// before any of its name in here.
-    pub(super) summary: Summary,
 }
 
 /// A section for which no fields were discarded due to the decode budget.
 #[derive(Clone, Copy, Debug)]
 pub struct CompleteSection<'a>(&'a HeaderList);
 impl<'a> CompleteSection<'a> {
+    pub(crate) fn indexed(self) -> (&'a [u8], &'a [crate::FieldSpan]) {
+        (&self.0.bytes, &self.0.fields)
+    }
+    pub(crate) fn storage(self) -> std::sync::Arc<Vec<u8>> {
+        std::sync::Arc::clone(&self.0.bytes)
+    }
+
     /// Fields remaining after protocol filtering, in wire order.
     pub fn iter(self) -> impl ExactSizeIterator<Item = HeaderField<'a>> {
         self.0.stored_prefix()
@@ -265,14 +255,14 @@ impl HeaderList {
 
     /// An empty list that stores at most `budget` bytes of fields.
     #[must_use]
-    pub const fn new(budget: usize) -> Self {
+    pub fn new(budget: usize) -> Self {
         Self {
-            bytes: Vec::new(),
+            bytes: Default::default(),
             fields: Vec::new(),
+            marks: Vec::new(),
             budget,
             size: 0,
             oversized: false,
-            summary: Summary::empty(),
         }
     }
 
@@ -289,11 +279,15 @@ impl HeaderList {
 
     /// Empties the list, keeping its allocations.
     pub fn clear(&mut self) {
-        self.bytes.clear();
+        if let Some(bytes) = std::sync::Arc::get_mut(&mut self.bytes) {
+            bytes.clear();
+        } else {
+            self.bytes = Default::default();
+        }
         self.fields.clear();
+        self.marks.clear();
         self.size = 0;
         self.oversized = false;
-        self.summary = Summary::empty();
     }
 
     /// Empties the list, and lets go of each allocation with room for more than
@@ -301,10 +295,13 @@ impl HeaderList {
     pub(crate) fn shrink_above(&mut self, retained_bytes: usize) {
         self.clear();
         if self.bytes.capacity() > retained_bytes {
-            self.bytes = Vec::new();
+            self.bytes = Default::default();
         }
-        if self.fields.capacity() * size_of::<Stored>() > retained_bytes {
+        if self.fields.capacity() * size_of::<crate::FieldSpan>() > retained_bytes {
             self.fields = Vec::new();
+        }
+        if self.marks.capacity() > retained_bytes {
+            self.marks = Vec::new();
         }
     }
 
@@ -340,14 +337,30 @@ impl HeaderList {
 
     /// Retained prefix for accounting. Never forward this as a complete section.
     pub fn stored_prefix(&self) -> impl ExactSizeIterator<Item = HeaderField<'_>> + '_ {
-        self.fields.iter().map(|s| s.field(&self.bytes))
+        self.fields
+            .iter()
+            .zip(&self.marks)
+            .map(|(f, &sensitive)| HeaderField {
+                name: f.name.get(&self.bytes),
+                value: f.value.get(&self.bytes),
+                sensitive,
+            })
     }
 
     /// Removes the fields whose name `keep` refuses. The size stays that of
     /// what was decoded.
     pub(crate) fn retain(&mut self, keep: impl Fn(&[u8]) -> bool) {
         let bytes = &self.bytes;
-        self.fields.retain(|s| keep(s.field(bytes).name));
+        let mut n = 0;
+        for i in 0..self.fields.len() {
+            if keep(self.fields[i].name.get(bytes)) {
+                self.fields[n] = self.fields[i];
+                self.marks[n] = self.marks[i];
+                n += 1;
+            }
+        }
+        self.fields.truncate(n);
+        self.marks.truncate(n);
     }
 
     /// Count the full decoded size even when the bytes need not be retained.
@@ -361,19 +374,22 @@ impl HeaderList {
     /// Adds a field if it fits the budget; returns whether it was stored.
     pub(crate) fn push(&mut self, field: HeaderField<'_>) -> bool {
         if !self.account(field.size()) {
-            self.summary
-                .lose(Some(field.name), field.value, field.value.len());
             return false;
         }
         let at = self.bytes.len();
-        self.bytes.extend_from_slice(field.name);
-        self.bytes.extend_from_slice(field.value);
-        self.fields.push(Stored {
-            at,
-            name: field.name.len(),
-            value: field.value.len(),
-            sensitive: field.sensitive,
+        if self.size > u32::MAX as usize {
+            self.oversized = true;
+            return false;
+        }
+        let bytes = std::sync::Arc::make_mut(&mut self.bytes);
+        bytes.extend_from_slice(field.name);
+        let split = bytes.len();
+        bytes.extend_from_slice(field.value);
+        self.fields.push(crate::FieldSpan {
+            name: crate::Span::new(at, split),
+            value: crate::Span::new(split, bytes.len()),
         });
+        self.marks.push(field.sensitive);
         true
     }
 }

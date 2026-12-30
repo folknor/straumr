@@ -70,8 +70,12 @@ impl crate::Submission<'_> {
         let mut facts = request.facts;
         let mut size = request.fields().len();
         for product in request.upgrade_protocols() {
-            size = field_layout(size, "connection".len(), "upgrade".len(), usize::MAX)?.1;
-            size = field_layout(size, "upgrade".len(), product.len(), usize::MAX)?.1;
+            size = field_layout(size, "connection".len(), "upgrade".len(), usize::MAX)
+                .map_err(|_| UsageError::OutputTooLarge)?
+                .1;
+            size = field_layout(size, "upgrade".len(), product.len(), usize::MAX)
+                .map_err(|_| UsageError::OutputTooLarge)?
+                .1;
         }
         for (group, section, offset) in [
             (self.fields, request.section(), request.field_count()),
@@ -82,9 +86,9 @@ impl crate::Submission<'_> {
             ),
         ] {
             for (i, f) in group.iter().enumerate() {
-                let locate = |e: UsageError| e.at(section.field(offset + i));
+                let locate = |e: crate::FieldRule| e.at(section.field(offset + i));
                 let name = std::str::from_utf8(f.name)
-                    .map_err(|_| locate(UsageError::InvalidHeaderName))?;
+                    .map_err(|_| locate(crate::FieldRule::InvalidHeaderName))?;
                 facts
                     .observe(request.method(), name, f.value, f.sensitive)
                     .map_err(locate)?;
@@ -187,7 +191,7 @@ impl ClientConn {
             .and_then(|n| n.checked_add(framing.0 + close + 2))
             .and_then(|n| n.checked_add(request.body_bytes().map_or(0, <[u8]>::len)))
             .filter(|&n| n <= out.remaining_capacity())
-            .ok_or(UsageError::HeadersTooLarge)?;
+            .ok_or(UsageError::OutputTooLarge)?;
         out.reserve(total);
         write_request_line(
             out,

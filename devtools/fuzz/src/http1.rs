@@ -4,7 +4,7 @@
 //! other splits of the same input.
 
 use straumr_fuzz_engine::{Marks, Seed, Target};
-use straumr_http_core::{BodyLimit, ChunkStep, ChunkedDecoder, Limits, PeerError, Request};
+use straumr_http_core::{BodyLimit, ChunkStep, ChunkedDecoder, HttpRule, Limits, Request};
 use straumr_test_http1::{
     Ev, Opts, drive_client_opts, drive_server_opts, observe_server,
     reference::{Section, Seen, Stop, chunk_size, field_section, reference, unfold},
@@ -83,7 +83,7 @@ fn chunk_line(data: &[u8], marks: &mut Marks) {
         let Some(size) = chunk_size(line) else {
             assert!(matches!(
                 step,
-                Err(PeerError::InvalidChunkSize | PeerError::InvalidChunkExtension)
+                Err(HttpRule::InvalidChunkSize | HttpRule::InvalidChunkExtension)
             ));
             continue;
         };
@@ -102,7 +102,7 @@ fn chunk_line(data: &[u8], marks: &mut Marks) {
         let wire = [line, b"\n"].concat();
         assert_eq!(
             ChunkedDecoder::new(&limits).decode(&wire, false),
-            Err(PeerError::BareLf)
+            Err(HttpRule::BareLf)
         );
     }
 }

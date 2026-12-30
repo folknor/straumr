@@ -134,7 +134,7 @@ fn received_responses_show_no_text() {
                 match event {
                     ClientEvent::Response(head) => {
                         kinds += 1;
-                        assert!(head.reason().ends_with(mark));
+                        assert!(head.reason().ends_with(mark.as_bytes()));
                         shown.extend(both(&head.headers()));
                         shown.extend(both(&head.header_all(name)));
                     }

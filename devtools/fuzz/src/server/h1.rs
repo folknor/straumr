@@ -2,7 +2,7 @@
 //! straumr-http-core's tests.
 
 use straumr_fuzz_engine::Seed;
-use straumr_http_core::{BodyFraming, ClientConn, ClientEvent, PeerError, Request};
+use straumr_http_core::{BodyFraming, ClientConn, ClientEvent, HttpRule, Request};
 use straumr_server::Method;
 
 use super::{Entry, Fields, Got, Outcome, SETUP, UPGRADE};
@@ -145,7 +145,7 @@ fn answer(output: &[u8], entry: Option<&Entry>) -> (Got, usize) {
                 conn.feed_eof();
                 eof = true;
             }
-            Err(PeerError::UnexpectedEof) => return (got, output.len()),
+            Err(HttpRule::UnexpectedEof) => return (got, output.len()),
             Ok(event) => panic!("{event:?}"),
             Err(error) => panic!("the answer is malformed: {error}"),
         }

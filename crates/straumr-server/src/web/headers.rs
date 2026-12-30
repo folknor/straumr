@@ -1,5 +1,5 @@
 //! Authentication and cookie helpers.
-use crate::RequestHead;
+use crate::RequestMessage;
 use std::io;
 use straumr_base::base64;
 use straumr_crypto::{Zeroizing, ct::ConstantTimeEq};
@@ -9,7 +9,7 @@ use super::field::unique;
 use crate::FieldError;
 use FieldError::{Duplicate, Malformed, Unsupported};
 
-fn credential<'a>(h: &RequestHead<'a>, scheme: &str) -> Result<Option<&'a str>, FieldError> {
+fn credential<'a>(h: &RequestMessage<'a>, scheme: &str) -> Result<Option<&'a str>, FieldError> {
     let Some(value) = unique(h, "authorization")? else {
         return Ok(None);
     };
@@ -54,13 +54,13 @@ impl<'a> Bearer<'a> {
 }
 
 /// Only a missing Authorization field gives Ok(None).
-pub fn bearer<'a>(h: &RequestHead<'a>) -> Result<Option<Bearer<'a>>, FieldError> {
+pub fn bearer<'a>(h: &RequestMessage<'a>) -> Result<Option<Bearer<'a>>, FieldError> {
     Ok(credential(h, "bearer")?.map(Bearer))
 }
 
 /// Require one matching bearer token. Challenge absent, invalid, repeated
 /// and incorrect credentials alike.
-pub fn require_bearer(h: &RequestHead<'_>, expected: &[u8]) -> Result<(), super::Reply> {
+pub fn require_bearer(h: &RequestMessage<'_>, expected: &[u8]) -> Result<(), super::Reply> {
     match bearer(h) {
         Ok(Some(token)) if token.matches(expected) => Ok(()),
         _ => Err(super::Reply::from(crate::FinalStatus::UNAUTHORIZED)
@@ -104,7 +104,7 @@ impl std::fmt::Debug for Basic {
 }
 
 /// Only a missing Authorization field gives Ok(None).
-pub fn basic(h: &RequestHead<'_>) -> Result<Option<Basic>, FieldError> {
+pub fn basic(h: &RequestMessage<'_>) -> Result<Option<Basic>, FieldError> {
     let Some(token) = credential(h, "basic")? else {
         return Ok(None);
     };
@@ -126,7 +126,7 @@ fn cookie_value(s: &str) -> bool {
 }
 // Keep the name of malformed pairs so a lookup can reject a malformed
 // occurrence of its key even when another occurrence is valid.
-fn cookie_pairs<'a>(h: &RequestHead<'a>) -> impl Iterator<Item = (&'a str, Option<&'a str>)> {
+fn cookie_pairs<'a>(h: &RequestMessage<'a>) -> impl Iterator<Item = (&'a str, Option<&'a str>)> {
     h.header_all("cookie")
         .flat_map(|line| line.split(|&b| b == b';'))
         .filter_map(|pair| {
@@ -142,13 +142,13 @@ fn cookie_pairs<'a>(h: &RequestHead<'a>) -> impl Iterator<Item = (&'a str, Optio
 }
 
 /// Iterate over valid cookie pairs in header order, including duplicates.
-pub fn cookies<'a>(h: &RequestHead<'a>) -> impl Iterator<Item = (&'a str, &'a str)> {
+pub fn cookies<'a>(h: &RequestMessage<'a>) -> impl Iterator<Item = (&'a str, &'a str)> {
     cookie_pairs(h).filter_map(|(name, value)| Some((name, value?)))
 }
 
 /// Return the unique valid occurrence of a cookie, failing closed if any
 /// other occurrence of that name has an equals sign, even if malformed.
-pub fn cookie<'a>(h: &RequestHead<'a>, key: &str) -> Result<Option<&'a str>, FieldError> {
+pub fn cookie<'a>(h: &RequestMessage<'a>, key: &str) -> Result<Option<&'a str>, FieldError> {
     let mut matches = cookie_pairs(h).filter(|&(name, _)| name == key);
     let Some((_, value)) = matches.next() else {
         return Ok(None);

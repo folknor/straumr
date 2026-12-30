@@ -13,7 +13,11 @@ pub fn upgrade_get(out: &mut impl Output, path: &str) -> Result<(), UsageError> 
 }
 
 /// Write one syntactically valid field. The handshake owns reserved names.
-pub fn upgrade_field(out: &mut impl Output, name: &str, value: &[u8]) -> Result<(), UsageError> {
+pub fn upgrade_field(
+    out: &mut impl Output,
+    name: &str,
+    value: &[u8],
+) -> Result<(), crate::FieldRule> {
     crate::fields::validate_field(name, value)?;
     write_field(out, name, value);
     Ok(())
@@ -24,14 +28,14 @@ pub fn upgrade_tokens(
     out: &mut impl Output,
     name: &str,
     tokens: &[&str],
-) -> Result<(), UsageError> {
+) -> Result<(), crate::FieldRule> {
     crate::fields::validate_field(name, b"")?;
     if tokens.is_empty()
         || tokens
             .iter()
             .any(|t| !crate::grammar::is_token(t.as_bytes()))
     {
-        return Err(UsageError::InvalidHeaderValue);
+        return Err(crate::FieldRule::InvalidHeaderValue);
     }
     write_field_parts(out, name.as_bytes(), |out| {
         for (index, token) in tokens.iter().enumerate() {
@@ -118,6 +122,7 @@ pub(crate) fn write_request_line<O: Output + ?Sized>(out: &mut O, method: &[u8],
 }
 
 /// How long the line of [`write_request_line`] is, by the lengths of the two.
+#[cfg(any(feature = "client", test))]
 pub(crate) fn request_line_len(method: usize, target: usize) -> usize {
     let rest: usize = request_line(b"", b"").iter().map(|part| part.len()).sum();
     method
@@ -132,7 +137,6 @@ pub(crate) fn field_line_len(name: &[u8], value: &[u8]) -> usize {
         .saturating_add(FIELD_OVERHEAD)
 }
 
-pub(crate) const COOKIE_SEPARATOR: &[u8] = b"; ";
 const SEPARATOR: &[u8] = b": ";
 const END: &[u8] = b"\r\n";
 pub(crate) const FIELD_OVERHEAD: usize = SEPARATOR.len() + END.len();
@@ -143,13 +147,13 @@ pub(crate) fn field_layout(
     name: usize,
     value: usize,
     limit: usize,
-) -> Result<(crate::parse::scanner::Field, usize), UsageError> {
+) -> Result<(crate::parse::scanner::Field, usize), crate::FieldRule> {
     let end = start
         .checked_add(name)
         .and_then(|n| n.checked_add(value))
         .and_then(|n| n.checked_add(FIELD_OVERHEAD))
         .filter(|&n| n <= limit && n <= u32::MAX as usize && n <= isize::MAX as usize)
-        .ok_or(UsageError::HeadersTooLarge)?;
+        .ok_or(crate::FieldRule::HeadersTooLarge)?;
     Ok((
         crate::parse::scanner::Field {
             name: crate::Span::new(start, start + name),

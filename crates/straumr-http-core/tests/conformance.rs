@@ -9,7 +9,7 @@
 //! One test runs every row and reports each failing row by section.
 
 use straumr_http_core::{
-    BodyFraming, BodyPlan, ClientConn, ClientEvent, Limits, PeerError, Request, Response,
+    BodyFraming, BodyPlan, ClientConn, ClientEvent, HttpRule, Limits, Request, Response,
     ServerConn, ServerEvent, UsageError, Version,
 };
 use straumr_test_http1::{Ev, drive_client, drive_server, server_error};
@@ -20,7 +20,7 @@ struct Row {
     check: fn() -> Result<(), String>,
 }
 
-fn expect_error(input: &[u8], want: PeerError) -> Result<(), String> {
+fn expect_error(input: &[u8], want: HttpRule) -> Result<(), String> {
     match server_error(input) {
         Some(e) if e == want => Ok(()),
         other => Err(format!("expected {want:?}, got {other:?}")),
@@ -29,7 +29,7 @@ fn expect_error(input: &[u8], want: PeerError) -> Result<(), String> {
 
 fn expect_error_status(input: &[u8], want: u16) -> Result<(), String> {
     match server_error(input) {
-        Some(e) if e.status() == want => Ok(()),
+        Some(e) if straumr_http_core::RefusalStatus::for_request(e) == want => Ok(()),
         other => Err(format!("expected an error answered {want}, got {other:?}")),
     }
 }
@@ -102,12 +102,12 @@ const ROWS: &[Row] = &[
     Row {
         section: "RFC 9112 2.2",
         statement: "a recipient MAY recognize a single LF as a line terminator (this crate declines: a bare LF is refused so every hop agrees on line ends)",
-        check: || expect_error(b"GET / HTTP/1.1\nHost: a\r\n\r\n", PeerError::BareLf),
+        check: || expect_error(b"GET / HTTP/1.1\nHost: a\r\n\r\n", HttpRule::BareLf),
     },
     Row {
         section: "RFC 9112 2.2",
         statement: "a bare CR in a protocol element MUST be treated as invalid or replaced by SP (this crate: invalid)",
-        check: || expect_error(b"GET / HTTP/1.1\r\nHost: a\rb\r\n\r\n", PeerError::BareCr),
+        check: || expect_error(b"GET / HTTP/1.1\r\nHost: a\rb\r\n\r\n", HttpRule::BareCr),
     },
     Row {
         section: "RFC 9112 2.2",
@@ -122,7 +122,7 @@ const ROWS: &[Row] = &[
     Row {
         section: "RFC 9112 2.2",
         statement: "whitespace between the start-line and the first field: the recipient MUST reject the message or consume the line without processing it (this crate: rejects)",
-        check: || expect_error(b"GET / HTTP/1.1\r\n Host: a\r\n\r\n", PeerError::ObsFold),
+        check: || expect_error(b"GET / HTTP/1.1\r\n Host: a\r\n\r\n", HttpRule::ObsFold),
     },
     Row {
         section: "RFC 9112 2.3",
@@ -130,7 +130,7 @@ const ROWS: &[Row] = &[
         check: || {
             expect_error(
                 b"GET / http/1.1\r\nHost: a\r\n\r\n",
-                PeerError::InvalidVersion,
+                HttpRule::InvalidVersion,
             )
         },
     },
@@ -144,7 +144,7 @@ const ROWS: &[Row] = &[
         section: "RFC 9112 3.2",
         statement: "a server MUST respond 400 to an HTTP/1.1 request that lacks a Host field",
         check: || {
-            expect_error(b"GET / HTTP/1.1\r\n\r\n", PeerError::MissingHost)
+            expect_error(b"GET / HTTP/1.1\r\n\r\n", HttpRule::MissingHost)
                 .and_then(|()| expect_error_status(b"GET / HTTP/1.1\r\n\r\n", 400))
         },
     },
@@ -154,7 +154,7 @@ const ROWS: &[Row] = &[
         check: || {
             expect_error(
                 b"GET / HTTP/1.1\r\nHost: a\r\nhost: a\r\n\r\n",
-                PeerError::InvalidHost,
+                HttpRule::InvalidHost,
             )
         },
     },
@@ -164,7 +164,7 @@ const ROWS: &[Row] = &[
         check: || {
             expect_error(
                 b"GET / HTTP/1.1\r\nHost: a/b\r\n\r\n",
-                PeerError::InvalidHost,
+                HttpRule::InvalidHost,
             )
         },
     },
@@ -174,7 +174,7 @@ const ROWS: &[Row] = &[
         check: || {
             expect_error(
                 b"GET / HTTP/1.1\r\nHost: :80\r\n\r\n",
-                PeerError::InvalidHost,
+                HttpRule::InvalidHost,
             )
         },
     },
@@ -184,7 +184,7 @@ const ROWS: &[Row] = &[
         check: || {
             expect_error(
                 b"GET / HTTP/1.1\r\nHost: a%zz\r\n\r\n",
-                PeerError::InvalidHost,
+                HttpRule::InvalidHost,
             )
         },
     },
@@ -209,7 +209,7 @@ const ROWS: &[Row] = &[
         check: || {
             expect_error(
                 b"GET example.com:443 HTTP/1.1\r\nHost: a\r\n\r\n",
-                PeerError::InvalidTarget,
+                HttpRule::InvalidTarget,
             )
         },
     },
@@ -219,7 +219,7 @@ const ROWS: &[Row] = &[
         check: || {
             expect_error(
                 b"GET * HTTP/1.1\r\nHost: a\r\n\r\n",
-                PeerError::InvalidTarget,
+                HttpRule::InvalidTarget,
             )
             .and_then(|()| {
                 ensure(
@@ -235,7 +235,7 @@ const ROWS: &[Row] = &[
         check: || {
             expect_error(
                 b"GET http://u@a/ HTTP/1.1\r\nHost: a\r\n\r\n",
-                PeerError::InvalidTarget,
+                HttpRule::InvalidTarget,
             )
         },
     },
@@ -273,7 +273,7 @@ const ROWS: &[Row] = &[
         check: || {
             expect_error(
                 b"GET / HTTP/1.1\r\nHost : a\r\n\r\n",
-                PeerError::WhitespaceBeforeColon,
+                HttpRule::WhitespaceBeforeColon,
             )
             .and_then(|()| expect_error_status(b"GET / HTTP/1.1\r\nHost : a\r\n\r\n", 400))
         },
@@ -284,7 +284,7 @@ const ROWS: &[Row] = &[
         check: || {
             expect_error(
                 b"GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\n 2\r\n\r\n",
-                PeerError::ObsFold,
+                HttpRule::ObsFold,
             )
         },
     },
@@ -294,7 +294,7 @@ const ROWS: &[Row] = &[
         check: || {
             expect_error(
                 b"GET / HTTP/1.1\r\nHost: a\r\nX: a\x00b\r\n\r\n",
-                PeerError::InvalidHeaderValue,
+                HttpRule::InvalidHeaderValue,
             )
         },
     },
@@ -313,7 +313,7 @@ const ROWS: &[Row] = &[
         check: || {
             expect_error(
                 b"GET / HTTP/1.1\r\nHost: a\r\nX(Y): 1\r\n\r\n",
-                PeerError::InvalidHeaderName,
+                HttpRule::InvalidHeaderName,
             )
         },
     },
@@ -322,7 +322,7 @@ const ROWS: &[Row] = &[
         section: "RFC 9112 6.1",
         statement: "Content-Length together with Transfer-Encoding: a server MAY reject it as a smuggling attempt, and MUST close the connection after responding (this crate: rejects)",
         check: || {
-            expect_error(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n", PeerError::ConflictingFraming)
+            expect_error(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n", HttpRule::ConflictingFraming)
         },
     },
     Row {
@@ -331,7 +331,7 @@ const ROWS: &[Row] = &[
         check: || {
             expect_error(
                 b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
-                PeerError::TransferEncodingInHttp10,
+                HttpRule::TransferEncodingInHttp10,
             )
         },
     },
@@ -341,7 +341,7 @@ const ROWS: &[Row] = &[
         check: || {
             expect_error(
                 b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
-                PeerError::InvalidTransferEncoding,
+                HttpRule::InvalidTransferEncoding,
             )
         },
     },
@@ -351,7 +351,7 @@ const ROWS: &[Row] = &[
         check: || {
             expect_error(
                 b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, identity\r\n\r\n",
-                PeerError::InvalidTransferEncoding,
+                HttpRule::InvalidTransferEncoding,
             )
             .and_then(|()| {
                 expect_error_status(
@@ -367,7 +367,7 @@ const ROWS: &[Row] = &[
         check: || {
             expect_error(
                 b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +3\r\n\r\nabc",
-                PeerError::InvalidContentLength,
+                HttpRule::InvalidContentLength,
             )
             .and_then(|()| {
                 expect_error_status(
@@ -559,7 +559,7 @@ const ROWS: &[Row] = &[
         section: "RFC 9112 7.1.1",
         statement: "chunk-ext = *( BWS \";\" BWS name [ BWS \"=\" BWS value ] ); anything else is malformed",
         check: || {
-            expect_error(b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n4;\r\nWiki\r\n0\r\n\r\n", PeerError::InvalidChunkExtension)
+            expect_error(b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n4;\r\nWiki\r\n0\r\n\r\n", HttpRule::InvalidChunkExtension)
         },
     },
     Row {
@@ -792,7 +792,7 @@ const ROWS: &[Row] = &[
             );
             ensure(
                 ev.last()
-                    == Some(&Ev::Err(PeerError::UnexpectedUpgrade(
+                    == Some(&Ev::Err(HttpRule::UnexpectedUpgrade(
                         straumr_http_core::UpgradeRefusal::NotOffered,
                     ))),
                 "unrequested 101 accepted",
@@ -809,7 +809,8 @@ const ROWS: &[Row] = &[
                 .header("x", "a\r\nInjected: 1");
             ensure(
                 conn.send_request(&r, &mut Vec::new())
-                    == Err(UsageError::BareCr.at(straumr_http_core::FieldSection::Request.field(1))),
+                    == Err(straumr_http_core::FieldRule::BareCr
+                        .at(straumr_http_core::FieldSection::Request.field(1))),
                 "CR LF accepted in an outgoing value",
             )
         },
@@ -824,7 +825,7 @@ const ROWS: &[Row] = &[
                 .header("transfer-encoding", "chunked")
                 .body(&b"x"[..]);
             let refused = conn.send_request(&r, &mut Vec::new())
-                == Err(UsageError::ReservedHeader
+                == Err(straumr_http_core::FieldRule::ReservedHeader
                     .at(straumr_http_core::FieldSection::Request.field(1)));
             let idle = matches!(conn.poll(), Ok(ClientEvent::Idle));
             ensure(refused && idle, "caller-set framing field accepted")
@@ -962,7 +963,7 @@ const ROWS: &[Row] = &[
             .iter()
             .all(|n| {
                 conn.end_body_with_trailers(token, &[(n, b"v")], &mut out)
-                    == Err(UsageError::ForbiddenTrailer
+                    == Err(straumr_http_core::FieldRule::ForbiddenTrailer
                         .at(straumr_http_core::FieldSection::Trailers.field(0)))
             });
             ensure(refused, "a forbidden trailer field was sent")
@@ -1043,7 +1044,7 @@ const ROWS: &[Row] = &[
     Row {
         section: "RFC 9113 3.4",
         statement: "a connection that starts with the HTTP/2 preface is prior-knowledge HTTP/2, not an HTTP/1.1 request",
-        check: || expect_error(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", PeerError::Http2Preface),
+        check: || expect_error(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", HttpRule::Http2Preface),
     },
 ];
 

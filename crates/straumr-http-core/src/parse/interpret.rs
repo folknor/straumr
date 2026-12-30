@@ -2,7 +2,7 @@
 
 use super::scanner::Field;
 use crate::{
-    BodyFraming, CloseReason, Limits, PeerError, Persistence, Span, TargetForm, Version,
+    BodyFraming, CloseReason, HttpRule, Limits, Persistence, Span, TargetForm, Version,
     grammar::{
         add_content_length, is_host_value, is_target_chars, is_token, is_upgrade_protocol,
         list_elements, transfer_codings,
@@ -14,7 +14,7 @@ use crate::{
 #[cfg(feature = "client")]
 use crate::{grammar::is_reason, status::response_kind};
 
-pub(crate) fn parse_version(v: &[u8]) -> Result<Version, PeerError> {
+pub(crate) fn parse_version(v: &[u8]) -> Result<Version, HttpRule> {
     match v {
         [b'H', b'T', b'T', b'P', b'/', major, b'.', minor]
             if major.is_ascii_digit() && minor.is_ascii_digit() =>
@@ -22,10 +22,10 @@ pub(crate) fn parse_version(v: &[u8]) -> Result<Version, PeerError> {
             match (major, minor) {
                 (b'1', b'0') => Ok(Version::Http10),
                 (b'1', _) => Ok(Version::Http11),
-                _ => Err(PeerError::UnsupportedVersion),
+                _ => Err(HttpRule::UnsupportedVersion),
             }
         }
-        _ => Err(PeerError::InvalidVersion),
+        _ => Err(HttpRule::InvalidVersion),
     }
 }
 
@@ -80,7 +80,26 @@ impl Transfer {
     }
 }
 
+impl HostField {
+    fn checked(&self, bytes: &[u8]) -> Result<Option<Span>, HttpRule> {
+        match self {
+            Self::One(span) if is_host_value(span.get(bytes)) => Ok(Some(*span)),
+            Self::Duplicate | Self::One(_) => Err(HttpRule::InvalidHost),
+            Self::Absent => Ok(None),
+        }
+    }
+}
+
 impl FieldFacts {
+    fn check_content(&self, method: Kind, open: bool) -> Result<(), HttpRule> {
+        if let Some(error) = method.content_refusal()
+            && (open || self.transfer != Transfer::Absent || self.content_length.unwrap_or(0) != 0)
+        {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn persistence(&self, version: Version, framing: BodyFraming) -> Persistence {
         Persistence::CloseAfter(if self.close {
             CloseReason::Connection
@@ -123,7 +142,7 @@ impl Message {
     }
 }
 
-fn scan_fields(head: &[u8], fields: &[Field], message: Message) -> Result<FieldFacts, PeerError> {
+fn scan_fields(head: &[u8], fields: &[Field], message: Message) -> Result<FieldFacts, HttpRule> {
     let mut facts = FieldFacts::default();
     let mut empty_codings = match message {
         Message::Request => None,
@@ -150,7 +169,7 @@ fn scan_fields(head: &[u8], fields: &[Field], message: Message) -> Result<FieldF
                     chunked_params |= chunked && params;
                 })?;
                 if chunked_params {
-                    return Err(PeerError::InvalidTransferEncoding);
+                    return Err(HttpRule::InvalidTransferEncoding);
                 }
             }
             role @ (Role::Connection | Role::ProxyConnection) => {
@@ -192,21 +211,21 @@ fn body_framing(
     version: Version,
     limits: &Limits,
     message: Message,
-) -> Result<BodyFraming, PeerError> {
+) -> Result<BodyFraming, HttpRule> {
     let response = message.response();
     if facts.transfer != Transfer::Absent {
         if version == Version::Http10 {
-            return Err(PeerError::TransferEncodingInHttp10);
+            return Err(HttpRule::TransferEncodingInHttp10);
         }
         if facts.content_length.is_some() {
-            return Err(PeerError::ConflictingFraming);
+            return Err(HttpRule::ConflictingFraming);
         }
         // Even metadata on HEAD and 304 must describe a possible coding
         // sequence. RFC 9112 section 6.1 forbids applying chunked twice.
         if facts.transfer == Transfer::RepeatedChunked
             || response.is_some_and(|kind| !kind.allows_framing_fields())
         {
-            return Err(PeerError::InvalidTransferEncoding);
+            return Err(HttpRule::InvalidTransferEncoding);
         }
     }
     // A length on a 204 is tolerated on receipt. HEAD and 304 can
@@ -217,13 +236,12 @@ fn body_framing(
     match facts.transfer {
         Transfer::Absent => {}
         Transfer::Chunked => return Ok(BodyFraming::Chunked),
-        Transfer::OtherThenChunked => return Err(PeerError::UnsupportedTransferEncoding),
-        _ => return Err(PeerError::InvalidTransferEncoding),
+        Transfer::OtherThenChunked => return Err(HttpRule::UnsupportedTransferEncoding),
+        _ => return Err(HttpRule::InvalidTransferEncoding),
     }
     match facts.content_length {
         Some(n) if n > limits.max_body().0 => Err(limits.max_body().exceeded()),
-        Some(0) => Ok(BodyFraming::None),
-        Some(n) => Ok(BodyFraming::Length(n)),
+        Some(n) => Ok(std::num::NonZeroU64::new(n).map_or(BodyFraming::None, BodyFraming::Length)),
         None if response.is_some() => Ok(BodyFraming::UntilClose),
         None => Ok(BodyFraming::None),
     }
@@ -233,31 +251,156 @@ fn body_framing(
 /// bytes, so the facts stay valid when the bytes are copied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RequestInfo {
-    pub(crate) method: Kind,
-    /// The length of the request line, which the head starts with, without its
-    /// CRLF.
+    pub(crate) message: RequestData,
+    pub(crate) wire: RequestWire,
+}
+impl std::ops::Deref for RequestInfo {
+    type Target = RequestData;
+    fn deref(&self) -> &Self::Target {
+        &self.message
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RequestWire {
     pub(crate) start_line: u32,
     pub(crate) head_end: u32,
-    pub(crate) method_span: Span,
-    pub(crate) target: Span,
-    pub(crate) target_form: TargetForm,
     pub(crate) version: Version,
     pub(crate) framing: BodyFraming,
-    pub(super) content_length: Option<u64>,
     pub(crate) persistence: Persistence,
     pub(crate) upgrade: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Destination {
+    pub(crate) method: Kind,
+    pub(crate) method_span: Span,
+    pub(crate) target: Span,
+    checked: CheckedTarget,
+}
+impl Destination {
+    fn method(token: &[u8]) -> Result<Kind, HttpRule> {
+        if !is_token(token) {
+            return Err(HttpRule::InvalidMethod);
+        }
+        Ok(Kind::from_bytes(token))
+    }
+
+    fn check(
+        bytes: &[u8],
+        method_span: Span,
+        method: Kind,
+        target: Span,
+        extended: bool,
+    ) -> Result<Self, HttpRule> {
+        let value = target.get(bytes);
+        let checked = if extended {
+            if method != Kind::Connect || !crate::grammar::PathAndQuery::valid(value) {
+                return Err(HttpRule::InvalidTarget);
+            }
+            CheckedTarget::Origin
+        } else {
+            check_target(method, value)?
+        };
+        Ok(Self {
+            method_span,
+            method,
+            target,
+            checked,
+        })
+    }
+    pub(crate) fn form(&self) -> TargetForm {
+        self.checked.form()
+    }
+    pub(crate) fn origin(&self) -> Span {
+        self.checked.spans(self.target).1
+    }
+    pub(crate) fn authority(&self) -> Option<Span> {
+        self.checked.spans(self.target).0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RequestData {
+    destination: Destination,
+    pub(crate) body: crate::BodySize,
+    pub(crate) content_length: Option<u64>,
     pub(crate) expect_continue: bool,
-    pub(super) unknown_expectation: bool,
+    pub(crate) unknown_expectation: bool,
     pub(crate) host: Option<Span>,
-    /// The authority from an absolute-form or CONNECT target, when present.
-    pub(crate) authority: Option<Span>,
-    /// The path-and-query part of the target: the whole target except for
-    /// the absolute form, where it is what follows the authority.
-    pub(crate) origin: Span,
+}
+impl std::ops::Deref for RequestData {
+    type Target = Destination;
+    fn deref(&self) -> &Self::Target {
+        &self.destination
+    }
+}
+impl RequestData {
+    pub(crate) fn structured(
+        controls: &crate::raw::Controls,
+        block: &crate::headers::IndexedHead,
+        limits: &Limits,
+    ) -> Result<Self, HttpRule> {
+        use crate::BodySize;
+        let bytes = &block.bytes;
+        let destination = Destination::check(
+            bytes,
+            controls.method,
+            Destination::method(controls.method.get(bytes))?,
+            controls.target,
+            controls.extended,
+        )?;
+        let facts = scan_fields(bytes, &block.fields, Message::Request)?;
+        if facts.transfer != Transfer::Absent {
+            return Err(HttpRule::InvalidTransferEncoding);
+        }
+        let host = controls.authority.ok_or(HttpRule::MissingHost)?;
+        facts.host.checked(bytes)?;
+        if !is_host_value(host.get(bytes)) {
+            return Err(HttpRule::InvalidHost);
+        }
+        let body = match facts.content_length {
+            Some(n) => BodySize::known(n),
+            None if controls.unmeasured => BodySize::Unmeasured,
+            None => BodySize::Empty,
+        };
+        facts.check_content(destination.method, body != BodySize::Empty)?;
+        if facts
+            .content_length
+            .is_some_and(|n| n > limits.max_body().0)
+        {
+            return Err(limits.max_body().exceeded());
+        }
+        Ok(Self::new(
+            destination,
+            Some(host),
+            body,
+            facts.content_length,
+            &facts.expectations,
+        ))
+    }
+
+    fn new(
+        destination: Destination,
+        host: Option<Span>,
+        body: crate::BodySize,
+        content_length: Option<u64>,
+        expectations: &Expectations,
+    ) -> Self {
+        Self {
+            destination,
+            host,
+            body,
+            content_length,
+            expect_continue: expectations.continue_requested && body != crate::BodySize::Empty,
+            unknown_expectation: expectations.other,
+        }
+    }
 }
 
 /// The form and, for absolute form, the authority offsets within the target.
 /// Outgoing targets need validation before they have a location in a head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CheckedTarget {
     Origin,
     Asterisk,
@@ -291,7 +434,7 @@ impl CheckedTarget {
 }
 
 /// Validates a request target against the forms its method allows.
-pub(crate) fn check_target(method: Kind, target: &[u8]) -> Result<CheckedTarget, PeerError> {
+pub(crate) fn check_target(method: Kind, target: &[u8]) -> Result<CheckedTarget, HttpRule> {
     let form = TargetForm::classify(method, target);
     let checked = match form {
         TargetForm::Origin if crate::grammar::PathAndQuery::valid(target) => CheckedTarget::Origin,
@@ -301,15 +444,15 @@ pub(crate) fn check_target(method: Kind, target: &[u8]) -> Result<CheckedTarget,
             if !crate::grammar::wire_authority(target)
                 .is_some_and(|(_, port)| port.is_some_and(|p| !p.is_empty()))
             {
-                return Err(PeerError::InvalidTarget);
+                return Err(HttpRule::InvalidTarget);
             }
             CheckedTarget::Authority
         }
         TargetForm::Absolute => {
-            let (a, b) = split_absolute_form(target).ok_or(PeerError::InvalidTarget)?;
+            let (a, b) = split_absolute_form(target).ok_or(HttpRule::InvalidTarget)?;
             CheckedTarget::Absolute(a, b)
         }
-        _ => return Err(PeerError::InvalidTarget),
+        _ => return Err(HttpRule::InvalidTarget),
     };
     Ok(checked)
 }
@@ -349,72 +492,59 @@ fn split_absolute_form(target: &[u8]) -> Option<(usize, usize)> {
 /// Reads a scanned request head, which starts with its `start_line` bytes of
 /// request line.
 pub(crate) fn interpret_request(
-    head: &[u8],
-    start_line: usize,
-    fields: &[Field],
+    scan: super::scanner::ScannedHead<'_>,
     limits: &Limits,
-) -> Result<RequestInfo, PeerError> {
+) -> Result<RequestInfo, HttpRule> {
+    let (head, start_line, fields) = (scan.bytes(), scan.start(), scan.fields());
     let whole = Span::new(0, start_line);
     let line = whole.get(head);
-    let sp1 = find_byte(b' ', line).ok_or(PeerError::InvalidStartLine)?;
+    let sp1 = find_byte(b' ', line).ok_or(HttpRule::InvalidStartLine)?;
     let sp2 = line
         .iter()
         .rposition(|&b| b == b' ')
-        .ok_or(PeerError::InvalidStartLine)?;
+        .ok_or(HttpRule::InvalidStartLine)?;
     if sp2 == sp1 {
-        return Err(PeerError::InvalidStartLine);
+        return Err(HttpRule::InvalidStartLine);
     }
-    let method_bytes = &line[..sp1];
-    if !is_token(method_bytes) {
-        return Err(PeerError::InvalidMethod);
-    }
+    let method = Destination::method(&line[..sp1])?;
     let version = parse_version(&line[sp2 + 1..])?;
-    let method = Kind::from_bytes(method_bytes);
-    let target_span = Span::new(sp1 + 1, sp2);
-    let target = check_target(method, target_span.get(line))?;
-    let (authority, origin) = target.spans(target_span);
-
+    let destination = Destination::check(
+        line,
+        Span::new(0, sp1),
+        method,
+        Span::new(sp1 + 1, sp2),
+        false,
+    )?;
     let facts = scan_fields(head, fields, Message::Request)?;
     // RFC 9110 sections 9.3.6 and 9.3.8. Decide at the head, before applying body
     // limits or asking the sender to continue. A zero length is harmless.
-    if let Some(error) = method.content_refusal()
-        && (facts.transfer != Transfer::Absent || facts.content_length.unwrap_or(0) != 0)
-    {
-        return Err(error);
-    }
+    facts.check_content(method, false)?;
     let framing = body_framing(&facts, version, limits, Message::Request)?;
-    let host = match facts.host {
-        HostField::One(span) if is_host_value(span.get(head)) => Some(span),
-        HostField::Duplicate | HostField::One(_) => return Err(PeerError::InvalidHost),
-        HostField::Absent if version == Version::Http11 => return Err(PeerError::MissingHost),
-        HostField::Absent => None,
-    };
+    let host = facts.host.checked(head)?;
+    if host.is_none() && version == Version::Http11 {
+        return Err(HttpRule::MissingHost);
+    }
     Ok(RequestInfo {
-        method,
-        start_line: whole.end,
-        head_end: u32::try_from(head.len()).map_err(|_| limits.over_head())?,
-        method_span: Span::new(0, sp1),
-        target: target_span,
-        target_form: target.form(),
-        version,
-        framing,
-        content_length: facts.content_length,
-        persistence: facts.persistence(version, framing),
-        // RFC 9110 section 7.8: Upgrade in an HTTP/1.0 request is ignored.
-        // An offer of only `h2c` is no offer: the request is served as
-        // HTTP/1.1 (RFC 9113 section 3.1).
-        upgrade: version == Version::Http11 && facts.upgrade_token && facts.upgrade_offer,
-        // Reported for any version, so the caller can answer 417 (RFC 9110
-        // section 10.1.1 MAY); it never changes framing.
-        unknown_expectation: facts.expectations.other,
-        // RFC 9110 section 10.1.1: ignored in HTTP/1.0, and meaningless
-        // without a body to wait for.
-        expect_continue: version == Version::Http11
-            && facts.expectations.continue_requested
-            && framing != BodyFraming::None,
-        host,
-        authority,
-        origin,
+        wire: RequestWire {
+            start_line: whole.end,
+            head_end: u32::try_from(head.len()).map_err(|_| limits.over_head())?,
+            version,
+            framing,
+            persistence: facts.persistence(version, framing),
+            upgrade: version == Version::Http11 && facts.upgrade_token && facts.upgrade_offer,
+        },
+        message: {
+            let mut expectations = facts.expectations;
+            // RFC 9110 section 10.1.1 ignores 100-continue on HTTP/1.0.
+            expectations.continue_requested &= version == Version::Http11;
+            RequestData::new(
+                destination,
+                host,
+                framing.into(),
+                facts.content_length,
+                &expectations,
+            )
+        },
     })
 }
 
@@ -437,12 +567,11 @@ pub(crate) struct ResponseInfo {
 
 #[cfg(feature = "client")]
 pub(crate) fn interpret_response(
-    head: &[u8],
-    start_line: usize,
-    fields: &[Field],
+    scan: super::scanner::ScannedHead<'_>,
     limits: &Limits,
     context: crate::ResponseContext,
-) -> Result<ResponseInfo, PeerError> {
+) -> Result<ResponseInfo, HttpRule> {
+    let (head, start_line, fields) = (scan.bytes(), scan.start(), scan.fields());
     let whole = Span::new(0, start_line);
     let line = whole.get(head);
     // status-line = HTTP-version SP status-code SP [ reason-phrase ]
@@ -450,21 +579,21 @@ pub(crate) fn interpret_response(
     // it when the reason is empty (`HTTP/1.1 200`); accepting that cannot
     // change framing, so the client does (RFC 9112 section 4).
     if line.len() < 12 || line[8] != b' ' || (line.len() > 12 && line[12] != b' ') {
-        return Err(PeerError::InvalidStartLine);
+        return Err(HttpRule::InvalidStartLine);
     }
     let version = parse_version(&line[..8])?;
     let code = &line[9..12];
     if !code.iter().all(u8::is_ascii_digit) {
-        return Err(PeerError::InvalidStatus);
+        return Err(HttpRule::InvalidStatus);
     }
     let status = code
         .iter()
         .fold(0u16, |acc, &d| acc * 10 + u16::from(d - b'0'));
-    let status = crate::Status::new(status).ok_or(PeerError::InvalidStatus)?;
+    let status = crate::Status::new(status).ok_or(HttpRule::InvalidStatus)?;
     let reason_start = line.len().min(13);
     let reason = &line[reason_start..];
     if !is_reason(reason) {
-        return Err(PeerError::InvalidStartLine);
+        return Err(HttpRule::InvalidStartLine);
     }
 
     let kind = response_kind(context.method, status);
@@ -518,15 +647,15 @@ mod tests {
         assert_eq!(parse_version(b"HTTP/1.9"), Ok(Version::Http11));
         assert_eq!(
             parse_version(b"HTTP/2.0"),
-            Err(PeerError::UnsupportedVersion)
+            Err(HttpRule::UnsupportedVersion)
         );
         assert_eq!(
             parse_version(b"HTTP/0.9"),
-            Err(PeerError::UnsupportedVersion)
+            Err(HttpRule::UnsupportedVersion)
         );
-        assert_eq!(parse_version(b"http/1.1"), Err(PeerError::InvalidVersion));
-        assert_eq!(parse_version(b"HTTP/1.10"), Err(PeerError::InvalidVersion));
-        assert_eq!(parse_version(b"HTTP/1"), Err(PeerError::InvalidVersion));
+        assert_eq!(parse_version(b"http/1.1"), Err(HttpRule::InvalidVersion));
+        assert_eq!(parse_version(b"HTTP/1.10"), Err(HttpRule::InvalidVersion));
+        assert_eq!(parse_version(b"HTTP/1"), Err(HttpRule::InvalidVersion));
     }
 
     #[test]

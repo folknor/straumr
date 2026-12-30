@@ -151,6 +151,7 @@ pub enum Event<'a> {
         stream: StreamId,
         /// The status, to be forwarded as it is: it keeps its mark.
         status: StatusField,
+        head: crate::ResponseMessage<'a>,
         /// The fields, checked by RFC 9113 section 8.
         fields: CompleteSection<'a>,
         /// No body follows.
@@ -162,6 +163,7 @@ pub enum Event<'a> {
         stream: StreamId,
         /// The status, `100` to `199` (never `101`), with its mark.
         status: StatusField,
+        head: crate::ResponseMessage<'a>,
         /// The fields, `:status` first.
         fields: CompleteSection<'a>,
     },
@@ -221,23 +223,27 @@ impl std::fmt::Debug for Event<'_> {
             Self::Response {
                 stream,
                 status,
+                head,
                 fields,
                 end_stream,
             } => f
                 .debug_struct("Response")
                 .field("stream", stream)
                 .field("status", status)
+                .field("head", head)
                 .field("fields", fields)
                 .field("end_stream", end_stream)
                 .finish(),
             Self::Informational {
                 stream,
                 status,
+                head,
                 fields,
             } => f
                 .debug_struct("Informational")
                 .field("stream", stream)
                 .field("status", status)
+                .field("head", head)
                 .field("fields", fields)
                 .finish(),
         }

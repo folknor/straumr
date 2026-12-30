@@ -5,7 +5,7 @@ use std::ops::Range;
 use super::int::Representation;
 use super::table::Lookup;
 use super::table::Table;
-use super::{FIELD_OVERHEAD, HeaderField, HeaderList, HpackError, Summary, huffman, int};
+use super::{FIELD_OVERHEAD, HeaderField, HeaderList, HpackError, Overflow, huffman, int};
 
 /// Where a decoded string's bytes are.
 enum Src<'b, 't> {
@@ -144,17 +144,17 @@ impl Decoder {
     /// changed part way. A list over its budget is not an error; see
     /// [`HeaderList::is_oversized`].
     pub fn decode(&mut self, block: &[u8], list: &mut HeaderList) -> Result<(), HpackError> {
-        self.decode_collect(block, list, Summary::empty())
+        self.decode_collect(block, list, ())
     }
 
-    pub(in crate::h2) fn decode_collect(
+    pub(in crate::h2) fn decode_collect<S: Overflow>(
         &mut self,
         block: &[u8],
         list: &mut HeaderList,
-        summary: Summary,
-    ) -> Result<(), HpackError> {
+        mut summary: S,
+    ) -> Result<S, HpackError> {
         list.clear();
-        list.summary = summary;
+
         // Even empty trailers are a field block (RFC 9113 section 4.3.1).
         if self.must_shrink_to.is_some()
             && !block
@@ -195,7 +195,9 @@ impl Decoder {
                 // Indexed field (section 6.1).
                 let index = kind.read(block, &mut pos)?;
                 let (name, value) = table.get(index).ok_or(HpackError::BadIndex { index })?;
-                let _ = list.push(HeaderField::new(name, value));
+                if !list.push(HeaderField::new(name, value)) {
+                    summary.lose(Some(name), value, value.len());
+                }
                 continue;
             }
             // A literal (section 6.2): with incremental indexing (01), never
@@ -210,7 +212,7 @@ impl Decoder {
             let limit = remaining.max(table_limit).saturating_sub(FIELD_OVERHEAD);
             // Enough to recognise a lost field that the list remembers something of,
             // whatever is left.
-            let name_room = limit.max(list.summary.name_room());
+            let name_room = limit.max(summary.name_room());
             let decoded = if name_index == 0 {
                 string(block, &mut pos, scratch, name_room)?
             } else {
@@ -231,7 +233,7 @@ impl Decoder {
             let name = decoded.source;
             let mut value_room = limit.saturating_sub(name_len);
             if named {
-                value_room = value_room.max(list.summary.value_room(name.bytes(scratch)));
+                value_room = value_room.max(summary.value_room(name.bytes(scratch)));
             }
             let DecodedString {
                 source: value,
@@ -243,18 +245,20 @@ impl Decoder {
                 // there may only be a prefix in scratch.
                 list.account(super::field_size(name_len, value_len));
                 let name = named.then(|| name.bytes(scratch));
-                list.summary.lose(name, value.bytes(scratch), value_len);
+                summary.lose(name, value.bytes(scratch), value_len);
                 if index_it {
                     table.clear();
                 }
                 continue;
             }
             let value = value.bytes(scratch);
-            let _ = list.push(HeaderField {
+            if !list.push(HeaderField {
                 name: name.bytes(scratch),
                 value,
                 sensitive,
-            });
+            }) {
+                summary.lose(Some(name.bytes(scratch)), value, value.len());
+            }
             if index_it {
                 match name {
                     Src::Table(_) => table.insert_with_name_of(name_index, value),
@@ -266,7 +270,7 @@ impl Decoder {
             }
         }
         self.scratch.clear();
-        Ok(())
+        Ok(summary)
     }
 
     /// Lets go of the scratch space, which only a block in progress uses, if
@@ -312,7 +316,7 @@ fn string<'b, 't>(
 mod tests {
     use super::*;
     use crate::{
-        h2::request_meta::{Measured, NAME_ROOM},
+        h2::request_meta::{Measured, NAME_ROOM, Summary},
         tuning::METHOD_ROOM,
     };
 
@@ -387,8 +391,9 @@ mod tests {
     }
 
     /// The lengths of the path, the authority and the protocol.
-    fn lengths(list: &HeaderList) -> [Option<usize>; 3] {
-        [Measured::Path, Measured::Authority, Measured::Protocol].map(|which| list.len_of(which))
+    fn lengths(list: &HeaderList, summary: &Summary) -> [Option<usize>; 3] {
+        [Measured::Path, Measured::Authority, Measured::Protocol]
+            .map(|which| summary.len_of(list, which))
     }
 
     /// What there was no room for is recognised in whatever form it comes, and
@@ -430,13 +435,13 @@ mod tests {
                                 .expect("valid HPACK table size"),
                         );
                         let mut list = HeaderList::new(0);
-                        decoder
+                        let summary = decoder
                             .decode_collect(&block, &mut list, Summary::request())
                             .unwrap();
                         assert!(list.is_oversized() && list.is_empty());
-                        let found = list.method().unwrap();
+                        let found = summary.method(&list).unwrap();
                         assert_eq!((found.len, found.bytes), (first.len(), bytes));
-                        assert_eq!(lengths(&list), [Some(500), Some(300), Some(0)]);
+                        assert_eq!(lengths(&list, &summary), [Some(500), Some(300), Some(0)]);
                         let held = if table == 0 {
                             0
                         } else {
@@ -447,11 +452,11 @@ mod tests {
                         };
                         assert_eq!(decoder.table_size(), held);
                         // The next section knows nothing of it.
-                        decoder
+                        let summary = decoder
                             .decode_collect(b"", &mut list, Summary::request())
                             .unwrap();
-                        assert!(list.method().is_none());
-                        assert_eq!(lengths(&list), [None; 3]);
+                        assert!(summary.method(&list).is_none());
+                        assert_eq!(lengths(&list, &summary), [None; 3]);
                     }
                 }
             }
@@ -464,11 +469,11 @@ mod tests {
         let mut list = HeaderList::new(10 + 5 + FIELD_OVERHEAD);
         let host = |n| literal(None, b":authority", &vec![b'h'; n], false);
         let block = [host(5), host(54)].concat();
-        Decoder::new(crate::h2::hpack::TableSize::ZERO)
+        let summary = Decoder::new(crate::h2::hpack::TableSize::ZERO)
             .decode_collect(&block, &mut list, Summary::request())
             .unwrap();
         assert_eq!((list.len(), list.is_oversized()), (1, true));
-        assert_eq!(lengths(&list), [None, Some(5), None]);
+        assert_eq!(lengths(&list, &summary), [None, Some(5), None]);
     }
 
     /// A name that starts like one that is known is another one, also if the rest of
@@ -479,12 +484,12 @@ mod tests {
             for coded in [true, false] {
                 let mut list = HeaderList::new(0);
                 let block = literal(None, name, &[b'a'; 54], coded);
-                Decoder::new(crate::h2::hpack::TableSize::ZERO)
+                let summary = Decoder::new(crate::h2::hpack::TableSize::ZERO)
                     .decode_collect(&block, &mut list, Summary::request())
                     .unwrap();
                 assert_eq!(list.size(), name.len() + 54 + FIELD_OVERHEAD);
-                assert!(list.method().is_none());
-                assert_eq!(lengths(&list), [None; 3]);
+                assert!(summary.method(&list).is_none());
+                assert_eq!(lengths(&list, &summary), [None; 3]);
             }
         }
     }
@@ -502,15 +507,15 @@ mod tests {
                 Decoder::new(crate::h2::hpack::TableSize::new(64).expect("valid HPACK table size"));
             let mut list = HeaderList::new(0);
             let seed = literal(None, b":protocol", b"x", false);
-            decoder
+            let _seed = decoder
                 .decode_collect(&seed, &mut list, Summary::request())
                 .unwrap();
             assert_eq!(decoder.table_size(), 42);
-            decoder
+            let summary = decoder
                 .decode_collect(&block, &mut list, Summary::request())
                 .unwrap();
             assert!(list.is_empty());
-            assert_eq!(lengths(&list), [None, None, Some(len)]);
+            assert_eq!(lengths(&list, &summary), [None, None, Some(len)]);
             assert_eq!(decoder.table_size(), held);
         }
     }

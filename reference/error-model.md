@@ -398,7 +398,7 @@ lacks a certificate.
 `Limit` and `PoolFull` name the limit that was reached, after its setting where it has one.
 In straumr-http-core that is an `OverLimit`, for both versions of HTTP. It is made by the limits
 that were in effect, and has the setting (`LimitKind`), its number and the status of a refusal. Its text
-for the peer has neither the setting nor the number. `PeerError` and `Rejection` pass it on, and the
+for the peer has neither the setting nor the number. `HttpRule` and `Rejection` pass it on, and the
 server keeps it apart from `Malformed`. What the caller did is no limit of
 the peer's: a slice with too few places for the fields is `ParseError::FewSlots`. A setting that is out of
 range is refused with an `InvalidLimit` and never changed in silence.

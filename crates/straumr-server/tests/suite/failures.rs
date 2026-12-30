@@ -646,7 +646,7 @@ fn a_standalone_driver_says_what_it_answered_and_returns_what_it_could_not() {
                 phase: Phase::Head,
                 cause: FailureCause::Peer(peer),
                 ..
-            } if got==info.id && !matches!(peer, straumr_server::PeerError::OverLimit(_))
+            } if got==info.id && !matches!(peer, straumr_server::HttpRule::OverLimit(_))
         ),
         "{event:?}"
     );

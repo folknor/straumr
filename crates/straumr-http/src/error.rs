@@ -82,11 +82,11 @@ pub enum LimitKind {
     HeaderMap,
     /// `ClientLimits::interim`.
     InterimResponses,
-    /// `ClientLimits::h1_response_head_bytes`.
+    /// `ClientLimits::response_head_bytes`.
     /// It bounds as well the trailer section, all interim heads together and the
     /// chunk extensions of an HTTP/1.1 response.
     ResponseHeadBytes,
-    /// `ClientLimits::h1_response_fields`,
+    /// `ClientLimits::response_fields`,
     /// in a head or in trailers.
     ResponseFields,
     /// The status line, one field line or one chunk-size line of an HTTP/1.1

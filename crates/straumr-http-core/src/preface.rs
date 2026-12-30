@@ -4,37 +4,44 @@
 /// speaks HTTP/2 ("prior knowledge").
 pub const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefaceMatch {
+    Matches,
+    Differs,
+    Undecided,
+}
+
 /// Whether `input` starts with the HTTP/2 connection preface:
-/// `Some(true)` when the first 24 bytes are the preface, `Some(false)` as
-/// soon as a byte differs from it, and `None` while `input` is a shorter,
+/// `PrefaceMatch::Matches` when the first 24 bytes are the preface, `PrefaceMatch::Differs` as
+/// soon as a byte differs from it, and `PrefaceMatch::Undecided` while `input` is a shorter,
 /// so far matching prefix (read more to decide). At most 24 compares.
 ///
 /// [`ServerConn`](crate::ServerConn) checks this at the start of every
 /// connection and refuses the preface with
-/// [`PeerError::Http2Preface`](crate::PeerError::Http2Preface); a driver
+/// [`HttpRule::Http2Preface`](crate::HttpRule::Http2Preface); a driver
 /// that accepts HTTP/2 with prior knowledge routes the connection to an HTTP/2
 /// engine, beginning with these bytes.
 ///
 /// # Examples
 ///
 /// ```
-/// use straumr_http_core::is_h2_preface;
+/// use straumr_http_core::{h2_preface, PrefaceMatch};
 ///
-/// assert_eq!(is_h2_preface(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00"), Some(true));
-/// assert_eq!(is_h2_preface(b"PRI * HTTP/2"), None);
-/// assert_eq!(is_h2_preface(b"GET / HTTP/1.1\r\n"), Some(false));
-/// assert_eq!(is_h2_preface(b""), None);
+/// assert_eq!(h2_preface(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00"), PrefaceMatch::Matches);
+/// assert_eq!(h2_preface(b"PRI * HTTP/2"), PrefaceMatch::Undecided);
+/// assert_eq!(h2_preface(b"GET / HTTP/1.1\r\n"), PrefaceMatch::Differs);
+/// assert_eq!(h2_preface(b""), PrefaceMatch::Undecided);
 /// ```
 #[must_use]
-pub fn is_h2_preface(input: &[u8]) -> Option<bool> {
+pub fn h2_preface(input: &[u8]) -> PrefaceMatch {
     let n = input.len().min(H2_PREFACE.len());
     if input[..n] != H2_PREFACE[..n] {
-        return Some(false);
+        return PrefaceMatch::Differs;
     }
     if n == H2_PREFACE.len() {
-        Some(true)
+        PrefaceMatch::Matches
     } else {
-        None
+        PrefaceMatch::Undecided
     }
 }
 
@@ -44,25 +51,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_is_h2_preface_every_prefix_length() {
+    fn test_h2_preface_every_prefix_length() {
         for len in 0..H2_PREFACE.len() {
-            assert_eq!(is_h2_preface(&H2_PREFACE[..len]), None, "{len}");
+            assert_eq!(
+                h2_preface(&H2_PREFACE[..len]),
+                PrefaceMatch::Undecided,
+                "{len}"
+            );
         }
-        assert_eq!(is_h2_preface(H2_PREFACE), Some(true));
+        assert_eq!(h2_preface(H2_PREFACE), PrefaceMatch::Matches);
         let mut more = H2_PREFACE.to_vec();
         more.extend_from_slice(b"\x00\x00\x12\x04");
-        assert_eq!(is_h2_preface(&more), Some(true));
+        assert_eq!(h2_preface(&more), PrefaceMatch::Matches);
     }
 
     #[test]
-    fn test_is_h2_preface_any_differing_byte_is_false() {
+    fn test_h2_preface_any_differing_byte_is_false() {
         for at in 0..H2_PREFACE.len() {
             let mut bad: Vec<u8> = H2_PREFACE.to_vec();
             bad[at] ^= 0x20;
-            assert_eq!(is_h2_preface(&bad), Some(false), "{at}");
+            assert_eq!(h2_preface(&bad), PrefaceMatch::Differs, "{at}");
             // Decided as soon as the differing byte is seen.
-            assert_eq!(is_h2_preface(&bad[..=at]), Some(false), "{at}");
+            assert_eq!(h2_preface(&bad[..=at]), PrefaceMatch::Differs, "{at}");
         }
-        assert_eq!(is_h2_preface(b"PRI * HTTP/1.1\r\n\r\n"), Some(false));
+        assert_eq!(h2_preface(b"PRI * HTTP/1.1\r\n\r\n"), PrefaceMatch::Differs);
     }
 }

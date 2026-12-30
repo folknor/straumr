@@ -11,7 +11,7 @@
 
 use std::ops::Range;
 
-use straumr_http_core::PeerError;
+use straumr_http_core::HttpRule;
 
 /// A field's name and value.
 pub type NameValue = (Vec<u8>, Vec<u8>);
@@ -335,7 +335,7 @@ pub enum Section {
         len: usize,
     },
     /// The line at `line` breaks a rule; `error` is the first it breaks.
-    Refused { error: PeerError, line: usize },
+    Refused { error: HttpRule, line: usize },
     /// The input ends in the line at `line`.
     Incomplete { line: usize },
 }
@@ -350,7 +350,7 @@ pub fn field_section(input: &[u8]) -> Section {
         };
         let refused = |error| Section::Refused { error, line: start };
         let Some(l) = input[start..start + lf].strip_suffix(b"\r") else {
-            return refused(PeerError::BareLf);
+            return refused(HttpRule::BareLf);
         };
         if l.is_empty() {
             return Section::Complete {
@@ -370,20 +370,20 @@ pub fn field_section(input: &[u8]) -> Section {
 }
 
 /// One field line without its CRLF.
-fn field(l: &[u8]) -> Result<FieldRanges, PeerError> {
+fn field(l: &[u8]) -> Result<FieldRanges, HttpRule> {
     if matches!(l, [b' ' | b'\t', ..]) {
-        return Err(PeerError::ObsFold);
+        return Err(HttpRule::ObsFold);
     }
     let colon = l.iter().position(|&b| b == b':');
     let name = &l[..colon.unwrap_or(l.len())];
     if colon.is_some() && matches!(name, [.., b' ' | b'\t']) {
-        return Err(PeerError::WhitespaceBeforeColon);
+        return Err(HttpRule::WhitespaceBeforeColon);
     }
     let (Some(colon), true) = (colon, is_token(name)) else {
         return Err(if name.contains(&b'\r') {
-            PeerError::BareCr
+            HttpRule::BareCr
         } else {
-            PeerError::InvalidHeaderName
+            HttpRule::InvalidHeaderName
         });
     };
     let rest = &l[colon + 1..];
@@ -392,8 +392,8 @@ fn field(l: &[u8]) -> Result<FieldRanges, PeerError> {
         .iter()
         .find(|&&b| !(b == b' ' || b == b'\t' || is_vchar_or_obs(b)));
     match bad {
-        Some(b'\r') => Err(PeerError::BareCr),
-        Some(_) => Err(PeerError::InvalidHeaderValue),
+        Some(b'\r') => Err(HttpRule::BareCr),
+        Some(_) => Err(HttpRule::InvalidHeaderValue),
         None => {
             let start = colon + 1 + ws_len(rest);
             Ok((0..colon, start..start + value.len()))
@@ -865,8 +865,8 @@ fn body(
 #[test]
 fn bodyless_methods_reject_framing_that_can_carry_content() {
     for (line, error) in [
-        ("CONNECT a:443", PeerError::ConnectBody),
-        ("TRACE /", PeerError::TraceBody),
+        ("CONNECT a:443", HttpRule::ConnectBody),
+        ("TRACE /", HttpRule::TraceBody),
     ] {
         for (framing, refused) in [
             ("", false),

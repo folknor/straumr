@@ -4,10 +4,7 @@ use super::{
     scanner::{Field, HeadKind, LineScan, Scan, SliceSink},
 };
 use crate::{
-    BodyFraming, FieldSpan, HeaderValues, Headers, Limits, ListElements, Method, ParseError,
-    PeerError, Persistence, Span, Version,
-    forward::{HopByHop, end_to_end},
-    headers::{find_header, header_values},
+    BodyFraming, FieldSpan, HttpRule, Limits, Method, ParseError, Persistence, Span, Version,
     raw::{Parsed, RawHead, StartLine},
 };
 use std::fmt;
@@ -65,49 +62,41 @@ impl From<Method> for ResponseContext {
 /// let _ = conn.feed(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
 /// let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
 /// assert_eq!(resp.status(), 404);
-/// assert_eq!(resp.reason(), "Not Found");
+/// assert_eq!(resp.reason(), b"Not Found");
 /// ```
 #[derive(Clone, Copy)]
 pub struct ResponseHead<'a> {
-    head: &'a [u8],
-    fields: &'a [Field],
+    message: crate::ResponseMessage<'a>,
     info: &'a ResponseInfo,
 }
 
+impl<'a> std::ops::Deref for ResponseHead<'a> {
+    type Target = crate::ResponseMessage<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.message
+    }
+}
 impl<'a> ResponseHead<'a> {
-    pub(crate) const fn new(head: &'a [u8], fields: &'a [Field], info: &'a ResponseInfo) -> Self {
-        Self { head, fields, info }
+    pub(crate) fn new(head: &'a [u8], fields: &'a [Field], info: &'a ResponseInfo) -> Self {
+        Self {
+            message: crate::ResponseMessage::new(
+                head,
+                fields,
+                info.status,
+                info.kind,
+                info.content_length,
+                info.framing.into(),
+            ),
+            info,
+        }
     }
 
     /// As [`crate::RequestHead::parts`], for a response.
     pub(crate) const fn parts(&self) -> (&'a [u8], &'a [Field], &'a ResponseInfo) {
-        (self.head, self.fields, self.info)
+        (self.message.head, self.message.fields, self.info)
     }
 
-    /// The status code (`100..=599`).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use straumr_http_core::{ClientConn, ClientEvent, Request};
-    /// # let mut conn = ClientConn::new();
-    /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
-    /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-    /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
-    /// assert_eq!(resp.status(), 200);
-    /// ```
-    #[must_use]
-    pub fn status(&self) -> crate::Status {
-        self.info.status
-    }
-
-    /// The semantics computed with the original request method.
-    #[must_use]
-    pub fn kind(&self) -> crate::status::ResponseKind {
-        self.info.kind
-    }
-
-    /// The reason phrase, if it is UTF-8 (it carries no meaning; RFC 9112
+    /// The reason phrase as received, including non-UTF-8 bytes (RFC 9112
     /// tells clients to ignore it). Empty for a status line without one,
     /// including `HTTP/1.1 200` with no space after the code.
     ///
@@ -119,11 +108,11 @@ impl<'a> ResponseHead<'a> {
     /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
     /// # let _ = conn.feed(b"HTTP/1.1 200 \r\nContent-Length: 0\r\n\r\n");
     /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
-    /// assert_eq!(resp.reason(), "");
+    /// assert_eq!(resp.reason(), b"");
     /// ```
     #[must_use]
-    pub fn reason(&self) -> &'a str {
-        std::str::from_utf8(self.info.reason.get(self.head)).unwrap_or("")
+    pub fn reason(&self) -> &'a [u8] {
+        self.info.reason.get(self.message.head)
     }
 
     /// The protocol version.
@@ -141,139 +130,6 @@ impl<'a> ResponseHead<'a> {
     #[must_use]
     pub fn version(&self) -> Version {
         self.info.version
-    }
-
-    /// All fields in arrival order.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use straumr_http_core::{ClientConn, ClientEvent, Request};
-    /// # let mut conn = ClientConn::new();
-    /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
-    /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX: y\r\n\r\n");
-    /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
-    /// assert_eq!(resp.headers().count(), 2);
-    /// ```
-    #[must_use]
-    pub fn headers(&self) -> Headers<'a> {
-        Headers::new(self.head, self.fields)
-    }
-
-    /// The value of the first field named `name` (ASCII case-insensitive).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use straumr_http_core::{ClientConn, ClientEvent, Request};
-    /// # let mut conn = ClientConn::new();
-    /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
-    /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n");
-    /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
-    /// assert_eq!(resp.header("content-type"), Some(&b"text/plain"[..]));
-    /// ```
-    #[must_use]
-    pub fn header(&self, name: &str) -> Option<&'a [u8]> {
-        find_header(self.head, self.fields, name)
-    }
-
-    /// The first field as UTF-8, or `Ok(None)` when absent.
-    ///
-    /// # Errors
-    /// Reports invalid UTF-8 in the first value, even if a later value is text.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use straumr_http_core::{ClientConn, ClientEvent, Request};
-    /// # let mut conn = ClientConn::new();
-    /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
-    /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nServer: x\r\nContent-Length: 0\r\n\r\n");
-    /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
-    /// assert_eq!(resp.header_str("server"), Ok(Some("x")));
-    /// ```
-    pub fn header_str(&self, name: &str) -> Result<Option<&'a str>, std::str::Utf8Error> {
-        crate::headers::header_text(self.header(name))
-    }
-
-    /// The values of every field named `name`, in arrival order. Each
-    /// `Set-Cookie` is its own field (they are never comma-joined), so
-    /// this is how a client reads all of them.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use straumr_http_core::{ClientConn, ClientEvent, Request};
-    /// # let mut conn = ClientConn::new();
-    /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
-    /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2; Path=/\r\nContent-Length: 0\r\n\r\n");
-    /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
-    /// let cookies: Vec<&[u8]> = resp.header_all("set-cookie").collect();
-    /// assert_eq!(cookies, [&b"a=1"[..], &b"b=2; Path=/"[..]]);
-    /// ```
-    #[must_use]
-    pub fn header_all<'n>(&self, name: &'n str) -> HeaderValues<'a, 'n> {
-        header_values(self.head, self.fields, name)
-    }
-
-    /// The declared `Content-Length`, if the response has one, whatever the
-    /// framing rules made of it (a `HEAD` response's length is reported
-    /// here while [`framing`](Self::framing) is `None`). A successful
-    /// `CONNECT` ignores the field entirely and returns `None`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use straumr_http_core::{BodyFraming, ClientConn, ClientEvent, Request};
-    /// # let mut conn = ClientConn::new();
-    /// # conn.send_request(&Request::head("/").header("host", "a"), &mut Vec::new()).unwrap();
-    /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 1234\r\n\r\n");
-    /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
-    /// assert_eq!(resp.framing(), BodyFraming::None);
-    /// assert_eq!(resp.content_length(), Some(1234));
-    /// ```
-    #[must_use]
-    pub fn content_length(&self) -> Option<u64> {
-        self.info.content_length
-    }
-
-    /// The elements of a list field across every line with this name (see
-    /// [`crate::RequestHead::header_list`]).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use straumr_http_core::{ClientConn, ClientEvent, Request};
-    /// # let mut conn = ClientConn::new();
-    /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
-    /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nVary: accept\r\nVary: origin, cookie\r\nContent-Length: 0\r\n\r\n");
-    /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
-    /// assert_eq!(resp.header_list("vary").count(), 3);
-    /// ```
-    ///
-    /// For `Connection` and `Proxy-Connection`, every comma starts another option, even after a stray quote.
-    #[must_use]
-    pub fn header_list<'n>(&self, name: &'n str) -> ListElements<'a, 'n> {
-        self.header_all(name).elements()
-    }
-
-    /// Whether the status belongs to the informational class (1xx).
-    /// This includes 101, which ends HTTP processing and is delivered as
-    /// [`ClientEvent::Response`](crate::ClientEvent::Response).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use straumr_http_core::{ClientConn, ClientEvent, Request};
-    /// # let mut conn = ClientConn::new();
-    /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
-    /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-    /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
-    /// assert!(!resp.is_informational());
-    /// ```
-    #[must_use]
-    pub fn is_informational(&self) -> bool {
-        self.info.status.is_informational()
     }
 
     /// How the response body is delimited (accounts for `HEAD` requests and
@@ -357,36 +213,6 @@ impl<'a> ResponseHead<'a> {
         }
     }
 }
-impl<'a> ResponseHead<'a> {
-    /// The names that are hop-by-hop for this response, those its
-    /// `Connection` fields list included.
-    #[must_use]
-    pub fn hop_by_hop(&self) -> HopByHop<'a> {
-        HopByHop::new(self.header_list("connection"))
-    }
-
-    /// The fields a proxy forwards: every field except the hop-by-hop ones
-    /// (as [`crate::RequestHead::end_to_end_headers`]), in order.
-    /// `content-length` is kept unless `Connection` lists it; the next hop's
-    /// framing is the proxy's to write.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::{ClientConn, ClientEvent, Request};
-    ///
-    /// let mut conn = ClientConn::new();
-    /// conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())?;
-    /// let _ = conn.feed(b"HTTP/1.1 200 OK\r\nConnection: x-hop\r\nX-Hop: 1\r\nETag: \"7\"\r\nContent-Length: 0\r\n\r\n");
-    /// let ClientEvent::Response(resp) = conn.poll()? else { panic!() };
-    /// let names: Vec<&str> = resp.end_to_end_headers().map(|(name, _)| name).collect();
-    /// assert_eq!(names, ["ETag", "Content-Length"]);
-    /// # Ok::<(), std::io::Error>(())
-    /// ```
-    pub fn end_to_end_headers(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> + use<'a> {
-        end_to_end(self.headers(), self.hop_by_hop())
-    }
-}
 /// A response head from [`parse_response_head`].
 ///
 /// # Examples
@@ -426,7 +252,7 @@ impl fmt::Debug for ParsedResponse<'_> {
 /// [`ResponseContext::proxy`] for absolute-form requests so Proxy-Connection
 /// affects persistence just as it does on the connection.
 /// No [`ClientLeniency`](crate::ClientLeniency) applies, so obsolete line
-/// folding is always [`PeerError::ObsFold`]. Allocates nothing.
+/// folding is always [`HttpRule::ObsFold`]. Allocates nothing.
 ///
 /// # Errors
 ///
@@ -465,23 +291,20 @@ pub fn parse_response_head<'a>(
     let slots: &'a [FieldSpan] = slots;
     let fields = slots.get(..count).unwrap_or(&[]);
     let bytes = input.get(..len).unwrap_or(input);
-    let head =
-        ParsedResponse::interpret(bytes, lines.start_line(), fields, limits, request_method)?;
+    let head = ParsedResponse::interpret(lines.finished(bytes, fields), limits, request_method)?;
     Ok(Parsed::Complete { head, len })
 }
 
 impl<'a> ParsedResponse<'a> {
     pub(crate) fn interpret(
-        bytes: &'a [u8],
-        start_line: usize,
-        fields: &'a [FieldSpan],
+        scan: crate::parse::scanner::ScannedHead<'a>,
         limits: &Limits,
         request_method: impl Into<ResponseContext>,
-    ) -> Result<Self, PeerError> {
-        let info = interpret_response(bytes, start_line, fields, limits, request_method.into())?;
+    ) -> Result<Self, HttpRule> {
+        let info = interpret_response(scan, limits, request_method.into())?;
         Ok(Self {
-            bytes,
-            fields,
+            bytes: scan.bytes(),
+            fields: scan.fields(),
             info,
         })
     }
@@ -492,6 +315,18 @@ mod tests {
     use crate::OwnedResponseHead;
 
     use super::*;
+
+    #[test]
+    fn opaque_reason_bytes_are_preserved() {
+        let wire = b"HTTP/1.1 204 \xff\x80\r\n\r\n";
+        let Parsed::Complete { head, .. } =
+            parse_response_head(wire, &Limits::new(), Method::GET, &mut []).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(head.view().reason(), b"\xff\x80");
+        assert_eq!(head.view().body_size(), crate::BodySize::Empty);
+    }
 
     #[test]
     fn absolute_form_context_observes_proxy_close() {
@@ -510,7 +345,7 @@ mod tests {
         }
     }
 
-    fn response(line: &[u8]) -> Result<ResponseInfo, PeerError> {
+    fn response(line: &[u8]) -> Result<ResponseInfo, HttpRule> {
         let mut msg = line.to_vec();
         msg.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
         let mut lines = LineScan::new();
@@ -520,9 +355,7 @@ mod tests {
             panic!("incomplete");
         };
         interpret_response(
-            &msg,
-            lines.start_line(),
-            &fields,
+            lines.finished(&msg, &fields),
             &Limits::new(),
             Method::GET.into(),
         )
@@ -550,7 +383,7 @@ mod tests {
         };
         assert_eq!(head.view().framing(), BodyFraming::Chunked);
         let excessive = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: ,,,,,,,,,,,,,,,,,chunked\r\n\r\n";
-        let over = Some(ParseError::Peer(PeerError::OverLimit(
+        let over = Some(ParseError::Peer(HttpRule::OverLimit(
             crate::OverLimit::EMPTY_CODINGS,
         )));
         assert_eq!(
@@ -588,7 +421,7 @@ mod tests {
                 if codings == "gzip, chunked" {
                     assert!(matches!(result, Ok(Parsed::Complete { .. })));
                 } else {
-                    let error = ParseError::Peer(PeerError::InvalidTransferEncoding);
+                    let error = ParseError::Peer(HttpRule::InvalidTransferEncoding);
                     assert_eq!(result.unwrap_err(), error);
                 }
             }
@@ -610,13 +443,13 @@ mod tests {
             );
             assert_eq!(
                 parse_response_head(msg.as_bytes(), &limits, method, &mut fields).err(),
-                Some(ParseError::Peer(PeerError::ConflictingFraming))
+                Some(ParseError::Peer(HttpRule::ConflictingFraming))
             );
         }
         let msg = b"HTTP/1.1 204 Empty\r\nTransfer-Encoding: chunked\r\n\r\n";
         assert_eq!(
             parse_response_head(msg, &limits, Method::GET, &mut fields).err(),
-            Some(ParseError::Peer(PeerError::InvalidTransferEncoding))
+            Some(ParseError::Peer(HttpRule::InvalidTransferEncoding))
         );
         let msg = b"HTTP/1.1 204 Empty\r\nContent-Length: 9\r\n\r\nnext";
         let Parsed::Complete { head, len } =
@@ -638,19 +471,19 @@ mod tests {
         assert_eq!(response(b"HTTP/1.1 204 No Content").unwrap().status, 204);
         assert_eq!(
             response(b"HTTP/1.1 20").err(),
-            Some(PeerError::InvalidStartLine)
+            Some(HttpRule::InvalidStartLine)
         );
         assert_eq!(
             response(b"HTTP/1.1 2000").err(),
-            Some(PeerError::InvalidStartLine)
+            Some(HttpRule::InvalidStartLine)
         );
         assert_eq!(
             response(b"HTTP/1.1200 OK").err(),
-            Some(PeerError::InvalidStartLine)
+            Some(HttpRule::InvalidStartLine)
         );
         assert_eq!(
             response(b"HTTP/1.1 600").err(),
-            Some(PeerError::InvalidStatus)
+            Some(HttpRule::InvalidStatus)
         );
     }
 
@@ -700,7 +533,7 @@ mod tests {
                                         let (built, parsed) = (built.view(), head.view());
                                         assert_eq!(built.raw().bytes(), wire);
                                         assert_eq!(built.parts(), parsed.parts());
-                                        assert_eq!(built.reason(), "");
+                                        assert_eq!(built.reason(), b"");
                                     }
                                     (built, parsed) => {
                                         assert_eq!(
@@ -724,10 +557,10 @@ mod tests {
             OwnedResponseHead::build(Method::GET, crate::status::OK, fields, &Limits::new())
                 .map(|head| assert_eq!(head.view().headers().len(), 1))
         };
-        assert_eq!(build("a", b"1\r\nb: 2"), Err(PeerError::BareCr));
-        assert_eq!(build("a: 1\r\nb", b"2"), Err(PeerError::InvalidHeaderName));
+        assert_eq!(build("a", b"1\r\nb: 2"), Err(HttpRule::BareCr));
+        assert_eq!(build("a: 1\r\nb", b"2"), Err(HttpRule::InvalidHeaderName));
         for padded in [&b" 1"[..], b"1\t", b" "] {
-            assert_eq!(build("a", padded), Err(PeerError::InvalidHeaderValue));
+            assert_eq!(build("a", padded), Err(HttpRule::InvalidHeaderValue));
         }
         // What yields fields without end is stopped.
         let endless = std::iter::repeat(("a", &b"1"[..]));
@@ -745,7 +578,10 @@ mod tests {
         else {
             panic!()
         };
-        assert_eq!(head.view().framing(), crate::BodyFraming::Length(3));
+        assert_eq!(
+            head.view().framing(),
+            crate::BodyFraming::Length(std::num::NonZeroU64::new(3).unwrap())
+        );
         assert_eq!(&input[len..], b"abc");
         assert_eq!(
             match head.view().raw().line() {
@@ -770,7 +606,7 @@ mod tests {
                 &mut fields
             )
             .err(),
-            Some(ParseError::Peer(PeerError::InvalidStartLine))
+            Some(ParseError::Peer(HttpRule::InvalidStartLine))
         );
         let mut fields = [FieldSpan::default(); 4];
         assert!(matches!(

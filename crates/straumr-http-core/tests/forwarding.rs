@@ -3,7 +3,7 @@
 //! obs-fold tolerance.
 
 use straumr_http_core::{
-    BodyFraming, ClientConn, ClientEvent, ClientLeniency, LimitKind, Limits, PeerError, Request,
+    BodyFraming, ClientConn, ClientEvent, ClientLeniency, HttpRule, LimitKind, Limits, Request,
     Response, ServerConn, ServerEvent, UsageError,
 };
 use straumr_test_http1::{Ev, Opts, drive_client_heads, drive_server};
@@ -14,7 +14,7 @@ use straumr_test_http1::{Ev, Opts, drive_client_heads, drive_server};
     clippy::unwrap_in_result,
     reason = "The fixture request must encode before the response parser is exercised"
 )]
-fn client_head(pieces: &[&[u8]], lenient: bool) -> Result<Vec<(String, Vec<u8>)>, PeerError> {
+fn client_head(pieces: &[&[u8]], lenient: bool) -> Result<Vec<(String, Vec<u8>)>, HttpRule> {
     let mut conn = ClientConn::new();
     conn.set_leniency(ClientLeniency::new().with_obs_fold_in_responses(lenient));
     conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())
@@ -44,7 +44,7 @@ fn client_head(pieces: &[&[u8]], lenient: bool) -> Result<Vec<(String, Vec<u8>)>
 fn client_head_every_split(
     input: &[u8],
     lenient: bool,
-) -> Result<Vec<(String, Vec<u8>)>, PeerError> {
+) -> Result<Vec<(String, Vec<u8>)>, HttpRule> {
     let whole = client_head(&[input], lenient);
     let bytes: Vec<&[u8]> = input.chunks(1).collect();
     assert_eq!(
@@ -75,7 +75,7 @@ fn test_obs_fold_in_response_refused_by_default_replaced_when_lenient() {
         b"HTTP/1.1 200 OK\r\nX-Long: one,\r\n two,\r\n\tthree\r\nContent-Length: 0\r\n\r\n";
     assert_eq!(
         client_head_every_split(folded, false),
-        Err(PeerError::ObsFold)
+        Err(HttpRule::ObsFold)
     );
     let fields = client_head_every_split(folded, true).expect("lenient");
     // Each fold's CR LF becomes two spaces; the continuation's own leading
@@ -89,22 +89,22 @@ fn test_obs_fold_in_response_refused_by_default_replaced_when_lenient() {
 /// before the first field is still refused.
 #[test]
 fn test_obs_fold_leniency_tolerates_nothing_else() {
-    let cases: &[(&[u8], PeerError)] = &[
-        (b"HTTP/1.1 200 OK\r\n X: a\r\n\r\n", PeerError::ObsFold),
-        (b"HTTP/1.1 200 OK\r\nX: a\nY: b\r\n\r\n", PeerError::BareLf),
-        (b"HTTP/1.1 200 OK\r\nX: a\rb\r\n\r\n", PeerError::BareCr),
+    let cases: &[(&[u8], HttpRule)] = &[
+        (b"HTTP/1.1 200 OK\r\n X: a\r\n\r\n", HttpRule::ObsFold),
+        (b"HTTP/1.1 200 OK\r\nX: a\nY: b\r\n\r\n", HttpRule::BareLf),
+        (b"HTTP/1.1 200 OK\r\nX: a\rb\r\n\r\n", HttpRule::BareCr),
         (
             b"HTTP/1.1 200 OK\r\nX : a\r\n\r\n",
-            PeerError::WhitespaceBeforeColon,
+            HttpRule::WhitespaceBeforeColon,
         ),
         (
             b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
-            PeerError::ConflictingFraming,
+            HttpRule::ConflictingFraming,
         ),
         // A fold cannot hide a second Content-Length line from the check.
         (
             b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n x\r\nContent-Length: 2\r\n\r\n",
-            PeerError::InvalidContentLength,
+            HttpRule::InvalidContentLength,
         ),
     ];
     for &(input, err) in cases {
@@ -136,7 +136,7 @@ fn test_server_never_tolerates_obs_fold() {
         &[b"GET / HTTP/1.1\r\nHost: a\r\nX: a\r\n b\r\n\r\n"],
         Limits::new(),
     );
-    assert_eq!(events.last(), Some(&Ev::Err(PeerError::ObsFold)));
+    assert_eq!(events.last(), Some(&Ev::Err(HttpRule::ObsFold)));
 }
 
 /// Interim heads are unfolded too, and the next head starts fresh.
@@ -165,23 +165,32 @@ fn test_unfolded_framing_fields_delimit_the_body() {
         (
             "Content-Length:\r\n 6",
             "a\r\n bc",
-            accepted(BodyFraming::Length(6), vec![body(b"a\r\n bc"), Ev::End]),
+            accepted(
+                BodyFraming::Length(std::num::NonZeroU64::new(6).unwrap()),
+                vec![body(b"a\r\n bc"), Ev::End],
+            ),
         ),
         (
             "Content-Length: 6\r\n\t\r\n ",
             "\r\n\tabc",
-            accepted(BodyFraming::Length(6), vec![body(b"\r\n\tabc"), Ev::End]),
+            accepted(
+                BodyFraming::Length(std::num::NonZeroU64::new(6).unwrap()),
+                vec![body(b"\r\n\tabc"), Ev::End],
+            ),
         ),
         // A continuation is not a field, whatever it looks like.
         (
             "X: a\r\n Content-Length: 1\r\nContent-Length: 3",
             "abc",
-            accepted(BodyFraming::Length(3), vec![body(b"abc"), Ev::End]),
+            accepted(
+                BodyFraming::Length(std::num::NonZeroU64::new(3).unwrap()),
+                vec![body(b"abc"), Ev::End],
+            ),
         ),
         (
             "Content-Length: 1\r\n 2",
             "",
-            Err(PeerError::InvalidContentLength),
+            Err(HttpRule::InvalidContentLength),
         ),
         (
             "Transfer-Encoding:\r\n\tchunked",
@@ -198,17 +207,17 @@ fn test_unfolded_framing_fields_delimit_the_body() {
         (
             "Transfer-Encoding: chunked",
             "0\r\nT: 1\r\n 2\r\n\r\n",
-            accepted(BodyFraming::Chunked, vec![Ev::Err(PeerError::ObsFold)]),
+            accepted(BodyFraming::Chunked, vec![Ev::Err(HttpRule::ObsFold)]),
         ),
         (
             "Transfer-Encoding: x,\r\n chunked",
             "",
-            Err(PeerError::UnsupportedTransferEncoding),
+            Err(HttpRule::UnsupportedTransferEncoding),
         ),
         (
             "Transfer-Encoding:\r\n chunked\r\nContent-Length:\r\n 3",
             "",
-            Err(PeerError::ConflictingFraming),
+            Err(HttpRule::ConflictingFraming),
         ),
     ] {
         let wire = format!(
@@ -271,7 +280,7 @@ fn test_leniency_is_decided_at_the_first_byte_of_a_head() {
             assert!(lenient);
             assert_eq!(r.header("x"), Some(&b"a   b"[..]));
         }
-        Err(e) => assert_eq!((e, lenient), (PeerError::ObsFold, false)),
+        Err(e) => assert_eq!((e, lenient), (HttpRule::ObsFold, false)),
         Ok(other) => panic!("unexpected {other:?}"),
     };
     for lenient in [false, true] {
@@ -296,7 +305,7 @@ fn test_leniency_is_decided_at_the_first_byte_of_a_head() {
             feed(&mut conn, &FOLDED[..cut]);
             // The strict scanner refuses the continuation once it is whole.
             if !lenient && cut >= continued {
-                assert_eq!(conn.poll().unwrap_err(), PeerError::ObsFold, "{cut}");
+                assert_eq!(conn.poll().unwrap_err(), HttpRule::ObsFold, "{cut}");
                 continue;
             }
             assert!(matches!(conn.poll(), Ok(ClientEvent::NeedInput)), "{cut}");
@@ -351,11 +360,14 @@ fn test_h2_preface_at_connection_start_at_every_split() {
         let events = drive_server(&[a, b], Limits::new());
         assert_eq!(
             events.last(),
-            Some(&Ev::Err(PeerError::Http2Preface)),
+            Some(&Ev::Err(HttpRule::Http2Preface)),
             "cut {cut}"
         );
     }
-    assert_eq!(PeerError::Http2Preface.status(), 505);
+    assert_eq!(
+        straumr_http_core::RefusalStatus::for_request(HttpRule::Http2Preface),
+        505
+    );
     // Below 24 bytes the connection waits rather than deciding.
     let mut conn = ServerConn::new();
     let _feed_result = conn.feed(&PREFACE[..20]);
@@ -380,10 +392,10 @@ fn test_h2_preface_only_at_connection_start() {
         matches!(events.first(), Some(Ev::Head { .. })),
         "{events:?}"
     );
-    assert_eq!(events.last(), Some(&Ev::Err(PeerError::UnsupportedVersion)));
+    assert_eq!(events.last(), Some(&Ev::Err(HttpRule::UnsupportedVersion)));
     // A connection that ends inside a preface prefix is a normal EOF case.
     let events = drive_server(&[&PREFACE[..5]], Limits::new());
-    assert_eq!(events.last(), Some(&Ev::Err(PeerError::UnexpectedEof)));
+    assert_eq!(events.last(), Some(&Ev::Err(HttpRule::UnexpectedEof)));
     // Empty input still closes cleanly.
     assert_eq!(drive_server(&[], Limits::new()).last(), Some(&Ev::Closed));
 }
@@ -420,7 +432,7 @@ fn test_forward_from_round_trips_through_client_and_server() {
     for (input, framing, body) in [
         (
             &b"POST /a?b=1 HTTP/1.1\r\nHost: up\r\nContent-Length: 3\r\n\r\nxyz"[..],
-            BodyFraming::Length(3),
+            BodyFraming::Length(std::num::NonZeroU64::new(3).unwrap()),
             &b"xyz"[..],
         ),
         (

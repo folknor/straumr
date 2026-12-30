@@ -8,7 +8,7 @@ use std::time::Duration;
 fn parser_failure_reaches_the_body_and_stays_internal() {
     for phase in [Phase::Continue, Phase::Body] {
         let state = UploadState::wire(
-            crate::BodyFraming::Length(1),
+            crate::BodyFraming::Length(std::num::NonZeroU64::new(1).unwrap()),
             Deadline::Never,
             &crate::clock::system(),
         );
@@ -377,7 +377,7 @@ fn no_upload_thread_counts_once_even_without_a_reply() {
         let (tx, events) = std::sync::mpsc::sync_channel(8);
         let sink = EventSink::new(tx);
         let state = Arc::new(UploadState::wire(
-            crate::BodyFraming::Length(1),
+            crate::BodyFraming::Length(std::num::NonZeroU64::new(1).unwrap()),
             Deadline::Never,
             &crate::clock::system(),
         ));

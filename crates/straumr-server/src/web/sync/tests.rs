@@ -20,7 +20,7 @@ fn head() -> OwnedRequestHead {
     let request = Request::build(Method::GET, "/")
         .header("host", "a")
         .header("accept-encoding", "gzip");
-    request.body("").unwrap().head().to_owned()
+    request.body("").unwrap().into_head()
 }
 type Seen = (std::thread::ThreadId, Option<tokio::runtime::Id>);
 fn seen() -> Seen {

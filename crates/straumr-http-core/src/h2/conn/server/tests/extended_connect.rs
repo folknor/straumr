@@ -119,7 +119,7 @@ fn test_extended_connect_opens_a_tunnel() {
                 Ok(ReceivedRequest {
                     form:
                         RequestForm::ExtendedConnect {
-                            projection: head,
+                            head,
                             scheme,
                             protocol,
                         },
@@ -130,9 +130,9 @@ fn test_extended_connect_opens_a_tunnel() {
         } = &e
         {
             let h = head.view();
-            assert_eq!(h.method_str(), "GET");
+            assert_eq!(h.method_str(), "CONNECT");
             assert_eq!(h.path(), "/chat");
-            assert_eq!(h.framing(), crate::BodyFraming::None);
+            assert_eq!(h.body_size(), crate::BodySize::Empty);
             assert_eq!(h.query(), Some("room=1"));
             assert_eq!(h.host(), Some("example.com"));
             assert_eq!(*scheme, Scheme::Https);
@@ -145,7 +145,7 @@ fn test_extended_connect_opens_a_tunnel() {
     assert_eq!(evs.len(), 1, "{evs:?}");
     assert_eq!(conn.protocol(sid(1)), Some(&b"websocket"[..]));
 
-    // The synthesized GET must not hide CONNECT response semantics.
+    // Extended CONNECT keeps CONNECT response semantics.
     assert_eq!(
         conn.send_headers(
             sid(1),
@@ -153,7 +153,10 @@ fn test_extended_connect_opens_a_tunnel() {
             &[HeaderField::new(b"content-length", b"0")],
             AfterHeaders::More
         ),
-        Err(SendError::Field(Malformed::ContentLength))
+        Err(SendError::Field(
+            crate::FieldSection::Response.field(0),
+            Malformed::ContentLength
+        ))
     );
     // The 2xx head, then DATA both ways until each side ends.
     assert_eq!(

@@ -1,18 +1,18 @@
 //! The permissive CORS policy for preflights and actual responses.
 use super::field::unique;
 use crate::FieldError;
-use crate::{RequestHead, Response};
+use crate::{RequestMessage, Response};
 
 use straumr_http_core::grammar::{is_token, list_members};
 
-pub(super) fn preflight(h: &RequestHead<'_>) -> Option<super::Reply> {
+pub(super) fn preflight(h: &RequestMessage<'_>) -> Option<super::Reply> {
     if h.method() != crate::Method::OPTIONS
         || h.header("origin").is_none()
         || h.header("access-control-request-method").is_none()
     {
         return None;
     }
-    fn build(h: &RequestHead<'_>) -> Result<Response, FieldError> {
+    fn build(h: &RequestMessage<'_>) -> Result<Response, FieldError> {
         let method = unique(h, "access-control-request-method")?.ok_or(FieldError::Malformed)?;
         let headers = unique(h, "access-control-request-headers")?;
         if !is_token(method.as_bytes())

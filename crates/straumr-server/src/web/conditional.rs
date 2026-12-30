@@ -1,7 +1,7 @@
 //! Preconditions and single byte ranges for an existing representation.
 
 use super::field::unique;
-use crate::{Method, RequestHead};
+use crate::{Method, RequestMessage};
 use std::time::SystemTime;
 use straumr_http_core::{EntityTag, HttpDate};
 
@@ -52,7 +52,7 @@ pub enum Plan {
 /// that form is no date.
 /// A malformed tag list cannot authorize a change or validate a cached copy.
 /// Callers handle routing, representation selection, and response headers.
-pub fn plan(h: &RequestHead<'_>, selected: Selected<'_>, now: Option<SystemTime>) -> Plan {
+pub fn plan(h: &RequestMessage<'_>, selected: Selected<'_>, now: Option<SystemTime>) -> Plan {
     let Selected {
         tag,
         modified,
@@ -169,7 +169,7 @@ enum Condition {
     NoneMatch,
 }
 
-fn tags(h: &RequestHead<'_>, condition: Condition, tag: Option<EntityTag<'_>>) -> Option<bool> {
+fn tags(h: &RequestMessage<'_>, condition: Condition, tag: Option<EntityTag<'_>>) -> Option<bool> {
     let field = match condition {
         Condition::Match => "if-match",
         Condition::NoneMatch => "if-none-match",

@@ -2,7 +2,7 @@
 
 use proptest::prelude::*;
 use straumr_http_core::{
-    BodyFraming, ClientConn, ClientEvent, CloseReason, Limits, PeerError, Persistence, Progress,
+    BodyFraming, ClientConn, ClientEvent, CloseReason, HttpRule, Limits, Persistence, Progress,
     Request, Response, ServerConn, ServerEvent, UsageError,
 };
 
@@ -286,7 +286,7 @@ fn test_server_reset_checks_the_http2_preface_again() {
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
     conn.reset();
     let _feed_result = conn.feed(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
-    assert_eq!(conn.poll().unwrap_err(), PeerError::Http2Preface);
+    assert_eq!(conn.poll().unwrap_err(), HttpRule::Http2Preface);
 }
 
 #[test]
@@ -345,7 +345,7 @@ fn test_shrink_idle_after_empty_lines() {
         ("\r\n\r\n", "GET /b HTTP/1.1", None),
         ("\r", "\nGET /b HTTP/1.1", None),
         ("\r\n\r", "\nGET /b HTTP/1.1", None),
-        ("\r", "GET /b HTTP/1.1", Some(PeerError::BareCr)),
+        ("\r", "GET /b HTTP/1.1", Some(HttpRule::BareCr)),
         // 32 bytes with its CRLF, and then one more.
         ("\r\n\r\n\r", "\nGET /234567890a HTTP/1.1", None),
         (
@@ -552,21 +552,21 @@ fn test_outstanding_counts_the_response_that_failed() {
         (error, conn.outstanding())
     };
     // EOF before any response: all three are unanswered.
-    assert_eq!(three(b"", true), (Some(PeerError::UnexpectedEof), 3));
+    assert_eq!(three(b"", true), (Some(HttpRule::UnexpectedEof), 3));
     // A bad head: the same.
     assert_eq!(
         three(b"junk\r\n\r\n", false),
-        (Some(PeerError::InvalidStartLine), 3)
+        (Some(HttpRule::InvalidStartLine), 3)
     );
     // One answered, EOF in the middle of the next body.
     let mut wire = response("first");
     wire.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsec");
-    assert_eq!(three(&wire, true), (Some(PeerError::UnexpectedEof), 2));
+    assert_eq!(three(&wire, true), (Some(HttpRule::UnexpectedEof), 2));
     // One request alone.
     let mut conn = ClientConn::new();
     conn.send_request(&get("/"), &mut Vec::new()).unwrap();
     conn.feed_eof();
-    assert_eq!(conn.poll().err(), Some(PeerError::UnexpectedEof));
+    assert_eq!(conn.poll().err(), Some(HttpRule::UnexpectedEof));
     assert_eq!(conn.outstanding(), 1);
     // `reset` forgets it.
     conn.reset();
@@ -833,7 +833,7 @@ fn eof_allows_buffered_pipeline_responses_but_no_more_requests() {
         let expected = if truncated { &b"o"[..] } else { b"ok" };
         assert!(matches!(conn.poll(), Ok(ClientEvent::Body(bytes)) if bytes == expected));
         if truncated {
-            assert_eq!(conn.poll().err(), Some(PeerError::UnexpectedEof));
+            assert_eq!(conn.poll().err(), Some(HttpRule::UnexpectedEof));
             assert_eq!(conn.outstanding(), 1);
         } else {
             assert!(matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)));
@@ -868,7 +868,7 @@ fn each_queued_response_starts_with_a_fresh_scanner_and_interim_budget() {
         let ClientEvent::Response(head) = conn.poll().unwrap() else {
             panic!("response")
         };
-        assert_eq!(head.reason(), expected);
+        assert_eq!(head.reason(), expected.as_bytes());
         if expected == "B" {
             assert_eq!(head.header_str("x").unwrap(), Some("a   b"));
         }

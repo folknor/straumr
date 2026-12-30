@@ -1,4 +1,4 @@
-//! HTTP/1 errors, separated by the direction of the operation.
+//! HTTP rules and errors reported by parsers and writers.
 use crate::{
     HeaderMapError, InvalidLimit, LimitKind, OverLimit,
     fields::ReservedHeader,
@@ -16,26 +16,27 @@ use straumr_base::Known;
 #[doc(hidden)]
 pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
     straumr_base::plain!(error;
-        PeerError, OverLimit, ParseError, UsageError, ReservedHeader, HeaderMapError, InvalidLimit,
+        HttpRule, OverLimit, ParseError, FieldRule, UsageError, ReservedHeader, HeaderMapError, InvalidLimit,
         ConnError, Malformed, PeerGoAway, Rejection, ResetCause, SendError, StreamError,
         FrameError, HpackError,
     )
 }
 
-/// A failure parsing peer input. Close the connection after a parse
-/// failure. A server can first send one [`crate::Response::from_error`].
+/// A violated HTTP rule or resource limit, independent of who supplied
+/// the message. On a connection parse failure, close the connection.
+/// A server can first send one [`crate::Response::from_error`].
 ///
 /// ```
-/// use straumr_http_core::{PeerError, ServerConn};
+/// use straumr_http_core::{HttpRule, ServerConn};
 /// let mut conn = ServerConn::new();
 /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n");
 /// let err = conn.poll().unwrap_err();
-/// assert_eq!(err, PeerError::ConflictingFraming);
-/// assert_eq!(err.status(), 400);
+/// assert_eq!(err, HttpRule::ConflictingFraming);
+/// assert_eq!(straumr_http_core::RefusalStatus::for_request(err), 400);
 /// ```
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PeerError {
+pub enum HttpRule {
     /// The request line or status line does not have the shape
     /// `method SP target SP version` / `version SP code SP reason`.
     InvalidStartLine,
@@ -59,7 +60,7 @@ pub enum PeerError {
     Http2Preface,
     /// A received three-character status code that is not digits or is
     /// outside `100..=599` (a code of another length is
-    /// [`InvalidStartLine`](PeerError::InvalidStartLine)).
+    /// [`InvalidStartLine`](HttpRule::InvalidStartLine)).
     InvalidStatus,
     /// There is more of something than a limit of this side allows, which says which
     /// limit that is, how much it allows and what to answer. The peer need not have
@@ -87,7 +88,7 @@ pub enum PeerError {
     /// requires rejecting it).
     WhitespaceBeforeColon,
     /// A field value contains a control character other than horizontal tab
-    /// (a carriage return is [`BareCr`](PeerError::BareCr)).
+    /// (a carriage return is [`BareCr`](HttpRule::BareCr)).
     InvalidHeaderValue,
     /// An HTTP/1.1 request without a `Host` field.
     MissingHost,
@@ -116,7 +117,7 @@ pub enum PeerError {
     InvalidTransferEncoding,
     /// A transfer coding before the final `chunked` (for example
     /// `gzip, chunked`). Answer 501. A `Transfer-Encoding` that does not end
-    /// in `chunked` is [`InvalidTransferEncoding`](PeerError::InvalidTransferEncoding).
+    /// in `chunked` is [`InvalidTransferEncoding`](HttpRule::InvalidTransferEncoding).
     UnsupportedTransferEncoding,
     /// `Transfer-Encoding` in an HTTP/1.0 message, whose framing is then
     /// faulty by RFC 9112 section 6.1.
@@ -139,44 +140,46 @@ pub enum PeerError {
     UnexpectedUpgrade(UpgradeRefusal),
 }
 
-impl PeerError {
-    /// Status to send for this refusal.
+impl crate::RefusalStatus {
+    /// Choose a status when refusing a request with this violation.
     #[must_use]
-    pub const fn status(self) -> crate::RefusalStatus {
-        match self {
-            Self::OverLimit(over) => over.status(),
-            Self::UnsupportedVersion | Self::Http2Preface => {
+    pub const fn for_request(rule: HttpRule) -> Self {
+        match rule {
+            HttpRule::OverLimit(over) => over.status(),
+            HttpRule::UnsupportedVersion | HttpRule::Http2Preface => {
                 crate::RefusalStatus::HTTP_VERSION_NOT_SUPPORTED
             }
-            Self::UnsupportedTransferEncoding => crate::RefusalStatus::NOT_IMPLEMENTED,
-            Self::InvalidStartLine
-            | Self::InvalidMethod
-            | Self::InvalidTarget
-            | Self::InvalidVersion
-            | Self::InvalidStatus
-            | Self::BareCr
-            | Self::BareLf
-            | Self::ObsFold
-            | Self::InvalidHeaderName
-            | Self::WhitespaceBeforeColon
-            | Self::InvalidHeaderValue
-            | Self::MissingHost
-            | Self::InvalidHost
-            | Self::InvalidContentLength
-            | Self::DuplicateContentLength
-            | Self::ConflictingFraming
-            | Self::TraceBody
-            | Self::ConnectBody
-            | Self::InvalidTransferEncoding
-            | Self::TransferEncodingInHttp10
-            | Self::InvalidChunkSize
-            | Self::InvalidChunkExtension
-            | Self::InvalidChunkTerminator
-            | Self::UnexpectedEof
-            | Self::UnexpectedData
-            | Self::UnexpectedUpgrade(_) => crate::RefusalStatus::BAD_REQUEST,
+            HttpRule::UnsupportedTransferEncoding => crate::RefusalStatus::NOT_IMPLEMENTED,
+            HttpRule::InvalidStartLine
+            | HttpRule::InvalidMethod
+            | HttpRule::InvalidTarget
+            | HttpRule::InvalidVersion
+            | HttpRule::InvalidStatus
+            | HttpRule::BareCr
+            | HttpRule::BareLf
+            | HttpRule::ObsFold
+            | HttpRule::InvalidHeaderName
+            | HttpRule::WhitespaceBeforeColon
+            | HttpRule::InvalidHeaderValue
+            | HttpRule::MissingHost
+            | HttpRule::InvalidHost
+            | HttpRule::InvalidContentLength
+            | HttpRule::DuplicateContentLength
+            | HttpRule::ConflictingFraming
+            | HttpRule::TraceBody
+            | HttpRule::ConnectBody
+            | HttpRule::InvalidTransferEncoding
+            | HttpRule::TransferEncodingInHttp10
+            | HttpRule::InvalidChunkSize
+            | HttpRule::InvalidChunkExtension
+            | HttpRule::InvalidChunkTerminator
+            | HttpRule::UnexpectedEof
+            | HttpRule::UnexpectedData
+            | HttpRule::UnexpectedUpgrade(_) => crate::RefusalStatus::BAD_REQUEST,
         }
     }
+}
+impl HttpRule {
     /// Which limit was reached, if that is what this is.
     #[must_use]
     pub const fn limit(self) -> Option<LimitKind> {
@@ -230,7 +233,7 @@ impl PeerError {
         }
     }
 }
-impl fmt::Display for PeerError {
+impl fmt::Display for HttpRule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::OverLimit(over) => fmt::Display::fmt(over, f),
@@ -238,7 +241,7 @@ impl fmt::Display for PeerError {
         }
     }
 }
-impl std::error::Error for PeerError where Self: Send + Sync + 'static {}
+impl std::error::Error for HttpRule where Self: Send + Sync + 'static {}
 
 /// Why [`parse_request_head`](crate::parse_request_head) or `parse_response_head`
 /// gives no head.
@@ -246,14 +249,14 @@ impl std::error::Error for PeerError where Self: Send + Sync + 'static {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ParseError {
     /// The peer's head was refused.
-    Peer(PeerError),
+    Peer(HttpRule),
     /// The caller's slice has no room for the next field, though
     /// [`Limits::max_headers`](crate::Limits::max_headers) allows it. The peer is not
     /// at fault. Parse again with a longer slice.
     FewSlots,
 }
-impl From<PeerError> for ParseError {
-    fn from(error: PeerError) -> Self {
+impl From<HttpRule> for ParseError {
+    fn from(error: HttpRule) -> Self {
         Self::Peer(error)
     }
 }
@@ -323,7 +326,7 @@ impl FieldSection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FieldFailure {
     pub position: FieldPosition,
-    pub cause: &'static UsageError,
+    pub cause: FieldRule,
 }
 impl fmt::Display for FieldFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -339,31 +342,48 @@ where
     Self: Send + Sync + 'static,
 {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(self.cause)
+        Some(&self.cause)
     }
 }
 
-impl UsageError {
-    /// Attach the position of a checked field. Errors unrelated to a field
-    /// keep their original meaning.
+/// A violation in one field. The caller assigning a section supplies its index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FieldRule {
+    BareCr,
+    InvalidHeaderName,
+    InvalidHeaderValue,
+    InvalidHost,
+    DuplicateHost,
+    HeadersTooLarge,
+    ReservedHeader,
+    TraceCredential,
+    ForbiddenTrailer,
+}
+impl FieldRule {
     #[must_use]
-    pub const fn at(self, position: FieldPosition) -> Self {
-        let cause = match self {
-            Self::BareCr => &Self::BareCr,
-            Self::InvalidHeaderName => &Self::InvalidHeaderName,
-            Self::InvalidHeaderValue => &Self::InvalidHeaderValue,
-            Self::InvalidHost => &Self::InvalidHost,
-            Self::DuplicateHost => &Self::DuplicateHost,
-            Self::HeadersTooLarge => &Self::HeadersTooLarge,
-            Self::ReservedHeader => &Self::ReservedHeader,
-            Self::TraceCredential => &Self::TraceCredential,
-            Self::ForbiddenTrailer => &Self::ForbiddenTrailer,
-
-            _ => return self,
-        };
-        Self::Field(FieldFailure { position, cause })
+    pub const fn at(self, position: FieldPosition) -> UsageError {
+        UsageError::Field(FieldFailure {
+            position,
+            cause: self,
+        })
     }
 }
+impl fmt::Display for FieldRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::BareCr => "carriage return in outgoing field value",
+            Self::InvalidHeaderName => "invalid field name",
+            Self::InvalidHeaderValue => "invalid field value or surrounding whitespace",
+            Self::InvalidHost => "malformed Host field",
+            Self::DuplicateHost => "duplicate Host field",
+            Self::HeadersTooLarge => "outgoing header offsets exceed the representable range",
+            Self::ReservedHeader => "the connection owns this header",
+            Self::TraceCredential => "a TRACE request cannot carry credentials",
+            Self::ForbiddenTrailer => "this field is forbidden in trailers",
+        })
+    }
+}
+impl Error for FieldRule where Self: Send + Sync + 'static {}
 /// A rejected local operation or invalid outgoing message.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -371,22 +391,12 @@ pub enum UsageError {
     Field(FieldFailure),
     /// The target is malformed or incompatible with the method.
     InvalidTarget,
-    BareCr,
-    InvalidHeaderName,
-    InvalidHeaderValue,
     MissingHost,
-    InvalidHost,
-    DuplicateHost,
     UnexpectedData,
-    HeadersTooLarge,
-    /// An outgoing message tried to set a header the connection owns
-    /// (`content-length`, `transfer-encoding`, `connection`, `upgrade`,
-    /// `trailer`, `keep-alive`, `proxy-connection`, and `te` on a response);
-    /// the connection writes those it needs. In a request that is made for an
-    /// application in the same process, only the first two.
-    ReservedHeader,
-    /// A TRACE request would expose credentials in the response.
-    TraceCredential,
+    /// The upgrade product is malformed.
+    InvalidProtocol,
+    /// The whole message cannot fit the destination buffer.
+    OutputTooLarge,
     /// A body was given for a status that cannot carry one (1xx, 204, 304,
     /// or a 2xx to `CONNECT`), or a 205 was not declared empty. On a client,
     /// a `CONNECT` or `TRACE` request was given one (RFC 9110 sections 9.3.6 and 9.3.8).
@@ -414,12 +424,11 @@ pub enum UsageError {
     /// response control, content handling), or trailers on a body that is
     /// not chunked. Send the field in the header section instead.
     TrailerNotAllowed,
-    ForbiddenTrailer,
     /// The operation cannot be performed in the current state.
     InvalidState(InvalidState),
     /// A request that was made here and not received is one that the parser
     /// refuses, by this rule. No peer has sent it.
-    InvalidRequest(PeerError),
+    InvalidRequest(HttpRule),
 }
 
 /// The condition preventing a call in the current state.
@@ -471,17 +480,11 @@ impl fmt::Display for UsageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Field(field) => return field.fmt(f),
-            Self::InvalidTarget => PeerError::InvalidTarget.message(),
-            Self::UnexpectedData => PeerError::UnexpectedData.message(),
-            Self::BareCr => "carriage return in outgoing field value",
-            Self::InvalidHeaderValue => "invalid field value or surrounding whitespace",
-            Self::InvalidHeaderName => "invalid field name",
+            Self::InvalidProtocol => "invalid upgrade protocol",
+            Self::OutputTooLarge => "outgoing message exceeds capacity",
+            Self::InvalidTarget => HttpRule::InvalidTarget.message(),
+            Self::UnexpectedData => HttpRule::UnexpectedData.message(),
             Self::MissingHost => "request needs a Host field",
-            Self::DuplicateHost => "duplicate Host field",
-            Self::InvalidHost => "malformed Host field",
-            Self::HeadersTooLarge => "outgoing header offsets exceed the representable range",
-            Self::ReservedHeader => "the connection owns this header",
-            Self::TraceCredential => "a TRACE request cannot carry credentials",
             Self::BodyNotAllowed => "this status code or method cannot carry a body",
             Self::BodyOverrun {
                 remaining,
@@ -503,7 +506,6 @@ impl fmt::Display for UsageError {
                 InterimRefusal::BodyFinished => "100 Continue after the request body ended",
             },
             Self::TrailerNotAllowed => "trailers require chunked framing",
-            Self::ForbiddenTrailer => "this field is forbidden in trailers",
             Self::UpgradeNotOffered => "a 101 names a protocol the request did not offer",
             Self::DeprecatedProtocol => "the h2c upgrade is deprecated",
             Self::InvalidRequest(_) => "invalid request",
@@ -518,7 +520,7 @@ where
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::InvalidRequest(rule) => Some(rule),
-            Self::Field(field) => Some(field.cause),
+            Self::Field(field) => Some(&field.cause),
             _ => None,
         }
     }
@@ -529,10 +531,10 @@ impl From<UsageError> for std::io::Error {
         Self::new(std::io::ErrorKind::InvalidInput, error)
     }
 }
-impl From<PeerError> for std::io::Error {
-    fn from(error: PeerError) -> Self {
+impl From<HttpRule> for std::io::Error {
+    fn from(error: HttpRule) -> Self {
         Self::new(
-            if error == PeerError::UnexpectedEof {
+            if error == HttpRule::UnexpectedEof {
                 std::io::ErrorKind::UnexpectedEof
             } else {
                 std::io::ErrorKind::InvalidData
@@ -549,67 +551,67 @@ mod tests {
     #[test]
     fn refusal_bodies_describe_the_peer_error() {
         assert_eq!(
-            PeerError::Http2Preface.message(),
+            HttpRule::Http2Preface.message(),
             "this server speaks HTTP/1.1 here"
         );
         assert_eq!(
-            PeerError::OverLimit(crate::Limits::new().over_chunk_extensions()).message(),
+            HttpRule::OverLimit(crate::Limits::new().over_chunk_extensions()).message(),
             "chunk extensions exceed the limit for the message"
         );
     }
 
-    const ALL: &[PeerError] = &[
-        PeerError::InvalidStartLine,
-        PeerError::InvalidMethod,
-        PeerError::InvalidTarget,
-        PeerError::InvalidVersion,
-        PeerError::UnsupportedVersion,
-        PeerError::Http2Preface,
-        PeerError::InvalidStatus,
-        PeerError::BareCr,
-        PeerError::BareLf,
-        PeerError::ObsFold,
-        PeerError::InvalidHeaderName,
-        PeerError::WhitespaceBeforeColon,
-        PeerError::InvalidHeaderValue,
-        PeerError::MissingHost,
-        PeerError::InvalidHost,
-        PeerError::InvalidContentLength,
-        PeerError::DuplicateContentLength,
-        PeerError::ConflictingFraming,
-        PeerError::ConnectBody,
-        PeerError::TraceBody,
-        PeerError::InvalidTransferEncoding,
-        PeerError::UnsupportedTransferEncoding,
-        PeerError::TransferEncodingInHttp10,
-        PeerError::InvalidChunkSize,
-        PeerError::InvalidChunkExtension,
-        PeerError::InvalidChunkTerminator,
+    const ALL: &[HttpRule] = &[
+        HttpRule::InvalidStartLine,
+        HttpRule::InvalidMethod,
+        HttpRule::InvalidTarget,
+        HttpRule::InvalidVersion,
+        HttpRule::UnsupportedVersion,
+        HttpRule::Http2Preface,
+        HttpRule::InvalidStatus,
+        HttpRule::BareCr,
+        HttpRule::BareLf,
+        HttpRule::ObsFold,
+        HttpRule::InvalidHeaderName,
+        HttpRule::WhitespaceBeforeColon,
+        HttpRule::InvalidHeaderValue,
+        HttpRule::MissingHost,
+        HttpRule::InvalidHost,
+        HttpRule::InvalidContentLength,
+        HttpRule::DuplicateContentLength,
+        HttpRule::ConflictingFraming,
+        HttpRule::ConnectBody,
+        HttpRule::TraceBody,
+        HttpRule::InvalidTransferEncoding,
+        HttpRule::UnsupportedTransferEncoding,
+        HttpRule::TransferEncodingInHttp10,
+        HttpRule::InvalidChunkSize,
+        HttpRule::InvalidChunkExtension,
+        HttpRule::InvalidChunkTerminator,
         crate::BodyLimit(0).exceeded(),
-        PeerError::OverLimit(crate::Limits::new().over_head()),
-        PeerError::OverLimit(crate::Limits::new().over_start_line()),
-        PeerError::OverLimit(crate::Limits::new().over_header_bytes()),
-        PeerError::OverLimit(crate::Limits::new().over_headers()),
-        PeerError::OverLimit(crate::Limits::new().over_field_line()),
-        PeerError::OverLimit(crate::Limits::new().over_trailer_bytes()),
-        PeerError::OverLimit(crate::Limits::new().over_trailer_fields()),
-        PeerError::OverLimit(crate::Limits::new().over_chunk_line()),
-        PeerError::OverLimit(crate::Limits::new().over_chunk_extensions()),
-        PeerError::UnexpectedEof,
-        PeerError::UnexpectedData,
-        PeerError::UnexpectedUpgrade(super::UpgradeRefusal::NotOffered),
+        HttpRule::OverLimit(crate::Limits::new().over_head()),
+        HttpRule::OverLimit(crate::Limits::new().over_start_line()),
+        HttpRule::OverLimit(crate::Limits::new().over_header_bytes()),
+        HttpRule::OverLimit(crate::Limits::new().over_headers()),
+        HttpRule::OverLimit(crate::Limits::new().over_field_line()),
+        HttpRule::OverLimit(crate::Limits::new().over_trailer_bytes()),
+        HttpRule::OverLimit(crate::Limits::new().over_trailer_fields()),
+        HttpRule::OverLimit(crate::Limits::new().over_chunk_line()),
+        HttpRule::OverLimit(crate::Limits::new().over_chunk_extensions()),
+        HttpRule::UnexpectedEof,
+        HttpRule::UnexpectedData,
+        HttpRule::UnexpectedUpgrade(super::UpgradeRefusal::NotOffered),
     ];
     const USAGE: &[UsageError] = &[
         UsageError::InvalidTarget,
-        UsageError::BareCr,
-        UsageError::InvalidHeaderName,
-        UsageError::InvalidHeaderValue,
+        crate::FieldRule::BareCr.at(crate::FieldSection::Request.field(0)),
+        crate::FieldRule::InvalidHeaderName.at(crate::FieldSection::Request.field(0)),
+        crate::FieldRule::InvalidHeaderValue.at(crate::FieldSection::Request.field(0)),
         UsageError::MissingHost,
-        UsageError::InvalidHost,
+        crate::FieldRule::InvalidHost.at(crate::FieldSection::Request.field(0)),
         UsageError::UnexpectedData,
-        UsageError::HeadersTooLarge,
-        UsageError::ReservedHeader,
-        UsageError::TraceCredential,
+        UsageError::OutputTooLarge,
+        crate::FieldRule::ReservedHeader.at(crate::FieldSection::Request.field(0)),
+        crate::FieldRule::TraceCredential.at(crate::FieldSection::Request.field(0)),
         UsageError::BodyNotAllowed,
         UsageError::BodyOverrun {
             remaining: 0,
@@ -639,27 +641,45 @@ mod tests {
     #[test]
     fn status_mapping() {
         let limits = crate::Limits::new();
-        assert_eq!(PeerError::OverLimit(limits.over_start_line()).status(), 414);
-        assert_eq!(PeerError::UnsupportedVersion.status(), 505);
-        assert_eq!(PeerError::UnsupportedTransferEncoding.status(), 501);
-        assert_eq!(limits.max_body().exceeded().status(), 413);
-        for fields in [
-            PeerError::OverLimit(limits.over_head()),
-            PeerError::OverLimit(limits.over_header_bytes()),
-            PeerError::OverLimit(limits.over_headers()),
-            PeerError::OverLimit(limits.over_field_line()),
-            PeerError::OverLimit(limits.over_trailer_bytes()),
-            PeerError::OverLimit(limits.over_trailer_fields()),
-        ] {
-            assert_eq!(fields.status(), 431, "{fields}");
-        }
-        assert_eq!(PeerError::OverLimit(limits.over_chunk_line()).status(), 400);
         assert_eq!(
-            PeerError::OverLimit(limits.over_chunk_extensions()).status(),
+            crate::RefusalStatus::for_request(HttpRule::OverLimit(limits.over_start_line())),
+            414
+        );
+        assert_eq!(
+            crate::RefusalStatus::for_request(HttpRule::UnsupportedVersion),
+            505
+        );
+        assert_eq!(
+            crate::RefusalStatus::for_request(HttpRule::UnsupportedTransferEncoding),
+            501
+        );
+        assert_eq!(
+            crate::RefusalStatus::for_request(limits.max_body().exceeded()),
+            413
+        );
+        for fields in [
+            HttpRule::OverLimit(limits.over_head()),
+            HttpRule::OverLimit(limits.over_header_bytes()),
+            HttpRule::OverLimit(limits.over_headers()),
+            HttpRule::OverLimit(limits.over_field_line()),
+            HttpRule::OverLimit(limits.over_trailer_bytes()),
+            HttpRule::OverLimit(limits.over_trailer_fields()),
+        ] {
+            assert_eq!(crate::RefusalStatus::for_request(fields), 431, "{fields}");
+        }
+        assert_eq!(
+            crate::RefusalStatus::for_request(HttpRule::OverLimit(limits.over_chunk_line())),
             400
         );
-        assert_eq!(PeerError::BareCr.status(), 400);
-        assert_eq!(PeerError::UnexpectedEof.status(), 400);
+        assert_eq!(
+            crate::RefusalStatus::for_request(HttpRule::OverLimit(limits.over_chunk_extensions())),
+            400
+        );
+        assert_eq!(crate::RefusalStatus::for_request(HttpRule::BareCr), 400);
+        assert_eq!(
+            crate::RefusalStatus::for_request(HttpRule::UnexpectedEof),
+            400
+        );
     }
     #[test]
     fn invalid_request_keeps_the_parser_error_as_its_source() {
@@ -667,7 +687,7 @@ mod tests {
             let error = UsageError::InvalidRequest(rule);
             assert_eq!(error.to_string(), "invalid request");
             assert_eq!(
-                error.source().unwrap().downcast_ref::<PeerError>(),
+                error.source().unwrap().downcast_ref::<HttpRule>(),
                 Some(&rule)
             );
             let expected = format!("invalid request: {rule}");
@@ -700,7 +720,7 @@ mod tests {
         for &e in ALL {
             check(
                 e,
-                if e == PeerError::UnexpectedEof {
+                if e == HttpRule::UnexpectedEof {
                     ErrorKind::UnexpectedEof
                 } else {
                     ErrorKind::InvalidData
@@ -712,7 +732,7 @@ mod tests {
             check(e, ErrorKind::InvalidInput);
         }
         assert!(
-            PeerError::ConflictingFraming
+            HttpRule::ConflictingFraming
                 .to_string()
                 .contains("Content-Length")
         );

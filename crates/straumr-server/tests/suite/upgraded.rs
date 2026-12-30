@@ -81,7 +81,7 @@ impl Sessions {
                 } else {
                     Transport::Plain
                 }))
-                .upgrade(&req.head(), req.info().connection.id)
+                .upgrade(&req.http1().unwrap(), req.info().connection.id)
                 .unwrap();
             let (session, tell) = (Arc::clone(&session), tell.clone());
             Reply::takeover(upgrade.into_parts().0, move |up: Upgraded<Stream>| {

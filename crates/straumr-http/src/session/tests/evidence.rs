@@ -280,7 +280,7 @@ fn what_is_known_of_a_request_does_not_wait_for_its_end() {
             |cfg| {
                 cfg.limits.interim(crate::InterimCount(interim));
                 cfg.limits
-                    .h1_response_head_bytes(crate::H1ResponseHeadBytes(16))
+                    .response_head_bytes(crate::ResponseHeadBytes(16))
                     .unwrap();
             },
         );

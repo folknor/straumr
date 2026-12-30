@@ -1118,8 +1118,7 @@ fn web_diagnostics_reach_the_observer() {
                 .header("host", "a")
                 .body("")
                 .unwrap()
-                .head()
-                .to_owned();
+                .into_head();
             let (state, mut whose) = driver.start(
                 crate::BodyFraming::None,
                 crate::web::request::Mode::Duplex(Arc::default()),

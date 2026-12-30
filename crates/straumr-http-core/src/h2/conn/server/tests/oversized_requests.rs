@@ -51,7 +51,7 @@ fn an_oversized_request_is_the_callers_to_answer_and_the_connection_goes_on() {
 fn refusal_sends_the_status_of_the_limit_that_was_crossed() {
     let limits = Limits::new().try_with_max_start_line(64).unwrap();
     let config = Config::new()
-        .request_limits(limits)
+        .message_limits(limits)
         .try_max_header_list_size(250)
         .unwrap();
     let (mut conn, mut reader) = open(config);
@@ -189,7 +189,7 @@ fn a_request_over_a_limit_of_http1_has_the_error_that_it_has_there() {
         .and_then(|l| l.try_with_max_headers(4))
         .and_then(|l| l.try_with_max_field_line(200))
         .unwrap();
-    let config = Config::new().request_limits(limits);
+    let config = Config::new().message_limits(limits);
     let long = |n| format!("/{}", "p".repeat(n));
     let (large, huge) = ([b'v'; 300], [b'v'; 4000]);
     for (config, path, fields, want, status) in [
@@ -257,7 +257,7 @@ fn a_request_over_a_limit_of_http1_has_the_error_that_it_has_there() {
         assert_eq!(conn.feed(&wire), wire.len());
         let head = oversized(&mut conn);
         assert_eq!(head.reason(), want);
-        assert_eq!(head.error().status().as_u16(), status);
+        assert_eq!(head.over().status().as_u16(), status);
         assert_eq!(head.method(), Some(&Method::GET));
         // The connection goes on, also where that one is too large as well.
         assert!(matches!(
@@ -268,7 +268,7 @@ fn a_request_over_a_limit_of_http1_has_the_error_that_it_has_there() {
 }
 
 /// The target of a `CONNECT` is its authority, and that of an extended one its path,
-/// which has a `GET` before it in HTTP/1.1. It counts as such also if there was no
+/// both charged for the full method. This holds also if there was no
 /// room for it, or none for the `:protocol` that tells the two apart.
 #[test]
 fn the_target_of_an_oversized_connect_is_known() {
@@ -277,7 +277,7 @@ fn the_target_of_an_oversized_connect_is_known() {
     let line = (Rejection::OverLimit(limits.over_start_line()), 414);
     let list = |n| (Rejection::OverLimit(OverLimit::header_list(n)), 431);
     let plain = LINE - "CONNECT  HTTP/1.1\r\n".len();
-    let extended = LINE - "GET  HTTP/1.1\r\n".len();
+    let extended = plain;
     // The size of the list, the length of the authority, that of the path of an
     // extended one.
     for (size, authority, path, (want, status)) in [
@@ -287,6 +287,7 @@ fn the_target_of_an_oversized_connect_is_known() {
         // The protocol is lost with the path.
         (100, 1, Some(extended), list(100)),
         (100, 1, Some(extended + 1), line),
+        (100, 1, Some(LINE - "GET  HTTP/1.1\r\n".len()), line),
         // The authority is stored, and is not the target.
         (200, 100, Some(1), list(200)),
         // Nor is it if it was lost.
@@ -295,7 +296,7 @@ fn the_target_of_an_oversized_connect_is_known() {
     ] {
         for extended_allowed in [true, false] {
             let config = Config::new()
-                .request_limits(limits)
+                .message_limits(limits)
                 .connect_protocol(extended_allowed)
                 .try_max_header_list_size(size)
                 .unwrap();
@@ -322,7 +323,7 @@ fn the_target_of_an_oversized_connect_is_known() {
             let head = oversized(&mut conn);
             let case = (size, authority.len(), path);
             assert_eq!(head.reason(), want, "{case:?}");
-            assert_eq!(head.error().status().as_u16(), status, "{case:?}");
+            assert_eq!(head.over().status().as_u16(), status, "{case:?}");
             assert_eq!(head.method(), Some(&Method::CONNECT));
         }
     }
@@ -359,7 +360,7 @@ fn a_request_that_fits_the_limits_of_http1_fits_the_list() {
         all.extend(vec![(&b"a"[..], value.as_bytes()); others]);
         all.extend(vec![(&b"cookie"[..], crumb.as_bytes()); cookies]);
 
-        let line = "GET / HTTP/1.1\r\n".len();
+        let line = method.len() + 1 + 12;
         let mut lines = vec!["host: x\r\n".len()];
         lines.extend(vec![format!("a: {value}\r\n").len(); others]);
         if cookies > 0 {
@@ -377,7 +378,7 @@ fn a_request_that_fits_the_limits_of_http1_fits_the_list() {
             .and_then(|l| l.try_with_max_field_line(longest))
             .unwrap();
         let ask = |limits: Limits| {
-            let config = Config::new().request_limits(limits).connect_protocol(true);
+            let config = Config::new().message_limits(limits).connect_protocol(true);
             let (mut conn, _) = open(config);
             run(&mut conn, &Client::bare().headers(1, &all, true).take())
         };
@@ -422,7 +423,7 @@ fn an_oversized_request_has_its_method() {
     let big = [b'/'; 400];
     let long = [b'M'; 40];
     let known = |name: &[u8]| Some(Method::from_bytes(name).unwrap());
-    let malformed = Rejection::Malformed(Malformed::Http(PeerError::InvalidMethod));
+    let malformed = Rejection::Malformed(Malformed::Http(HttpRule::InvalidMethod));
     for (method, want) in [
         (Some(&b"GET"[..]), Ok(known(b"GET"))),
         (Some(b"HEAD"), Ok(known(b"HEAD"))),
@@ -493,14 +494,14 @@ fn an_oversized_request_is_granted_nothing() {
                         AfterHeaders::More
                     },
                 );
-                assert_eq!(sent, Err(SendError::Status), "{status:?}");
+                assert_eq!(sent, Err(SendError::RefusalRequired), "{status:?}");
             }
         }
         assert!(conn.output().is_empty());
         let too_large = crate::Status::new(431).unwrap();
         let sent = conn.send_headers(sid(1), too_large, &[], AfterHeaders::More);
         if method.is_empty() {
-            assert_eq!(sent, Err(SendError::Body));
+            assert_eq!(sent, Err(SendError::UnknownMethodBody));
             assert_eq!(
                 conn.send_headers(sid(1), too_large, &[], AfterHeaders::End),
                 Ok(ResponsePlan::Ended)

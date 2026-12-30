@@ -58,9 +58,9 @@ impl From<Status> for http::StatusCode {
     }
 }
 impl TryFrom<http::StatusCode> for Status {
-    type Error = crate::PeerError;
+    type Error = crate::HttpRule;
     fn try_from(code: http::StatusCode) -> Result<Self, Self::Error> {
-        Self::new(code.as_u16()).ok_or(crate::PeerError::InvalidStatus)
+        Self::new(code.as_u16()).ok_or(crate::HttpRule::InvalidStatus)
     }
 }
 

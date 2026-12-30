@@ -158,7 +158,7 @@ fn a_body_is_read_as_what_the_head_says() {
     let mut req = request("application/json");
     drop(req.json::<Fields>(ALL));
     assert_eq!(block_on(req.json::<Fields>(ALL)).unwrap()["x"], "3");
-    let mut req = Request::new(req.head().to_owned(), Vec::new()).unwrap();
+    let mut req = Request::new(req.into_head(), Vec::new()).unwrap();
     let mut app = App::default();
     let (tx, rx) = std::sync::mpsc::channel();
     app.route(

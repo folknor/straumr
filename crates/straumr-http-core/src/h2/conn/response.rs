@@ -83,14 +83,18 @@ impl ResponseHead {
         let mut fields =
             LowercaseFields::with_capacity(response.fields().len() + added, own.size_hint().0 + 2);
         if let Announced::Length(length) = announced {
-            fields.push("content-length", decimal(length, &mut Digits::default()))?;
+            fields
+                .push("content-length", decimal(length, &mut Digits::default()))
+                .map_err(|r| r.at(crate::FieldSection::Generated.field(0)))?;
         }
         if let Some(date) = date.filter(|_| !response.has_date()) {
-            fields.push("date", date.as_bytes())?;
+            fields.push("date", date.as_bytes()).map_err(|r|r.at(crate::FieldSection::Generated.field(usize::from(announced.length().is_some()))))?;
         }
-        for (name, value) in own {
-            let name = std::str::from_utf8(name).map_err(|_| UsageError::InvalidHeaderName)?;
-            fields.push(name, value)?;
+        for (index, (name, value)) in own.enumerate() {
+            let at = crate::FieldSection::Response.field(index);
+            let name = std::str::from_utf8(name)
+                .map_err(|_| crate::FieldRule::InvalidHeaderName.at(at))?;
+            fields.push(name, value).map_err(|r| r.at(at))?;
         }
         Ok(Self {
             status,
@@ -128,7 +132,7 @@ impl ResponseHead {
         if let Some(actual) = conn.reply_to(stream)
             && self.reply_to != actual
         {
-            return Err(SendError::Status);
+            return Err(SendError::WrongRequest);
         }
         let fields = super::outgoing::Fields::Prepared(&self.fields, self.rules, self.announced);
         conn.send_head(stream, self.status.into(), fields, !self.has_body())
@@ -221,10 +225,9 @@ mod tests {
         }
     }
 
-    /// The head of an extended `CONNECT` reads as a `GET`. An ordinary
-    /// response made for that `GET` must not open the tunnel.
+    /// An ordinary response made for GET cannot open an extended CONNECT tunnel.
     #[test]
-    fn a_response_to_the_get_of_an_extended_connect_opens_no_tunnel() {
+    fn a_response_for_get_cannot_open_an_extended_connect_tunnel() {
         use super::super::{Config, Event};
         use crate::h2::frame::{self, Frame};
         use crate::{HeaderField, h2::hpack::Encoder};
@@ -264,12 +267,12 @@ mod tests {
             } = event
             {
                 wire_reply = Some(reply_to);
-                method = Some(request.unwrap().projection().view().method());
+                method = Some(request.unwrap().head().view().method());
             }
         }
         let method = method.unwrap();
         let wire_reply = wire_reply.unwrap();
-        assert_eq!(method, Method::GET);
+        assert_eq!(method, Method::CONNECT);
 
         let before = conn.output().to_vec();
         for response in [
@@ -279,13 +282,13 @@ mod tests {
             Response::text(FinalStatus::OK, "page").into_wire(),
         ] {
             assert!(ResponseHead::new(wire_reply, &response, Some(&date())).is_err());
-            let head = ResponseHead::new(token(&method), &response, Some(&date())).unwrap();
-            assert_eq!(head.send(&mut conn), Err(SendError::Status));
+            let head = ResponseHead::new(token(&Method::GET), &response, Some(&date())).unwrap();
+            assert_eq!(head.send(&mut conn), Err(SendError::WrongRequest));
             assert_eq!(conn.output(), before);
         }
         let refusal = Response::text(FinalStatus::new(403).unwrap(), "no");
         let wrong = ResponseHead::new(token(&Method::HEAD), &refusal, None).unwrap();
-        assert_eq!(wrong.send(&mut conn), Err(SendError::Status));
+        assert_eq!(wrong.send(&mut conn), Err(SendError::WrongRequest));
         assert_eq!(conn.output(), before);
         let head = ResponseHead::new(wire_reply, &refusal, Some(&date())).unwrap();
         assert_eq!(head.send(&mut conn), Ok(ResponsePlan::Body));

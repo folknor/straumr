@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 
 use proptest::prelude::*;
-use straumr_http_core::{PeerError, ServerConn, ServerEvent, Version};
+use straumr_http_core::{HttpRule, ServerConn, ServerEvent, Version};
 
 #[derive(Debug, PartialEq, Eq)]
 struct Head {
@@ -27,7 +27,7 @@ struct Head {
 
 enum Ours {
     Head(Head),
-    Refused(PeerError),
+    Refused(HttpRule),
     Incomplete,
 }
 
@@ -118,26 +118,26 @@ fn has_later_minor_version(input: &[u8]) -> bool {
 /// Refusals where this crate is stricter than httparse on purpose, each with
 /// the rule it enforces. An httparse-accepted input refused for any other
 /// reason is a failure.
-fn stricter_reason(e: PeerError, head: &Head) -> Option<&'static str> {
+fn stricter_reason(e: HttpRule, head: &Head) -> Option<&'static str> {
     Some(match e {
-        PeerError::BareLf => {
+        HttpRule::BareLf => {
             "LF must follow CR (RFC 9112 2.2 MAY accept; refused so every hop agrees on line ends)"
         }
-        PeerError::BareCr => "bare CR refused (RFC 9112 2.2)",
-        PeerError::MissingHost => "HTTP/1.1 requires Host (RFC 9112 3.2)",
-        PeerError::InvalidHost => "one valid Host (RFC 9112 3.2)",
-        PeerError::InvalidTarget => {
+        HttpRule::BareCr => "bare CR refused (RFC 9112 2.2)",
+        HttpRule::MissingHost => "HTTP/1.1 requires Host (RFC 9112 3.2)",
+        HttpRule::InvalidHost => "one valid Host (RFC 9112 3.2)",
+        HttpRule::InvalidTarget => {
             "target characters, %XX escapes, and the form the method allows (RFC 9112 3.2)"
         }
-        PeerError::InvalidContentLength => "Content-Length is 1*DIGIT (RFC 9112 6.3)",
-        PeerError::DuplicateContentLength => "a second Content-Length refused even when equal",
-        PeerError::ConflictingFraming => {
+        HttpRule::InvalidContentLength => "Content-Length is 1*DIGIT (RFC 9112 6.3)",
+        HttpRule::DuplicateContentLength => "a second Content-Length refused even when equal",
+        HttpRule::ConflictingFraming => {
             "Content-Length with Transfer-Encoding refused (RFC 9112 6.1)"
         }
-        PeerError::ConnectBody | PeerError::TraceBody
+        HttpRule::ConnectBody | HttpRule::TraceBody
             if matches!(
                 (e, head.method.as_slice()),
-                (PeerError::ConnectBody, b"CONNECT") | (PeerError::TraceBody, b"TRACE")
+                (HttpRule::ConnectBody, b"CONNECT") | (HttpRule::TraceBody, b"TRACE")
             ) && head.fields.iter().any(|(name, value)| {
                 name.eq_ignore_ascii_case(b"transfer-encoding")
                     || (name.eq_ignore_ascii_case(b"content-length")
@@ -147,20 +147,20 @@ fn stricter_reason(e: PeerError, head: &Head) -> Option<&'static str> {
         {
             "CONNECT and TRACE requests have no content (RFC 9110 9.3.6 and 9.3.8)"
         }
-        PeerError::InvalidTransferEncoding => {
+        HttpRule::InvalidTransferEncoding => {
             "Transfer-Encoding must end in one chunked (RFC 9112 6.3)"
         }
-        PeerError::UnsupportedTransferEncoding => {
+        HttpRule::UnsupportedTransferEncoding => {
             "codings other than chunked are not implemented (501)"
         }
-        PeerError::TransferEncodingInHttp10 => {
+        HttpRule::TransferEncodingInHttp10 => {
             "Transfer-Encoding in HTTP/1.0 is faulty framing (RFC 9112 6.1)"
         }
-        PeerError::ObsFold => {
+        HttpRule::ObsFold => {
             "obs-fold and whitespace before the first field refused (RFC 9112 5.2, 2.2)"
         }
-        PeerError::WhitespaceBeforeColon => "whitespace before the colon (RFC 9112 5.1 MUST)",
-        PeerError::OverLimit(_) => "configured budgets, and a declared body above max_body",
+        HttpRule::WhitespaceBeforeColon => "whitespace before the colon (RFC 9112 5.1 MUST)",
+        HttpRule::OverLimit(_) => "configured budgets, and a declared body above max_body",
         _ => return None,
     })
 }
@@ -170,7 +170,7 @@ enum Outcome {
     /// Both accepted the same head.
     Agreed,
     /// this crate refused a head httparse accepted, for a documented reason.
-    Stricter(PeerError),
+    Stricter(HttpRule),
     /// this crate processed HTTP/1.2..1.9 as 1.1; httparse refused it.
     LaterMinor,
     /// Neither accepted a complete head.

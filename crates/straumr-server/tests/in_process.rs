@@ -7,7 +7,7 @@ use std::{
     thread,
 };
 use straumr_server::{
-    BodyFraming, BodyLimit, FinalStatus, Limits, Method, PeerError, Response, UsageError,
+    BodyFraming, BodyLimit, FinalStatus, HttpRule, Limits, Method, Response, UsageError,
     web::{App, BodyFilter, NoWorker, Reply, Request},
 };
 
@@ -43,12 +43,22 @@ fn a_built_request_declares_the_body_it_has() {
         (Method::POST, "", BodyFraming::None, Some(0)),
         (Method::PUT, "", BodyFraming::None, Some(0)),
         (Method::PATCH, "", BodyFraming::None, Some(0)),
-        (Method::GET, "abc", BodyFraming::Length(3), Some(3)),
-        (Method::POST, "abc", BodyFraming::Length(3), Some(3)),
+        (
+            Method::GET,
+            "abc",
+            BodyFraming::Length(std::num::NonZeroU64::new(3).unwrap()),
+            Some(3),
+        ),
+        (
+            Method::POST,
+            "abc",
+            BodyFraming::Length(std::num::NonZeroU64::new(3).unwrap()),
+            Some(3),
+        ),
     ] {
         let request = build(method, body);
         let head = request.head();
-        assert_eq!(head.framing(), framing);
+        assert_eq!(head.body_size(), framing.into());
         assert_eq!(head.content_length(), declared);
         assert_eq!((head.path(), head.query()), ("/a", Some("b=c")));
         let values: Vec<_> = head.header_all("x").collect();
@@ -78,25 +88,31 @@ fn a_built_request_is_refused_for_what_a_server_refuses() {
         "",
     ] {
         let error = build(Method::GET, target, &[host]);
-        assert_eq!(error, refused(PeerError::InvalidTarget), "{target}");
+        assert_eq!(error, refused(HttpRule::InvalidTarget), "{target}");
     }
     for (fields, error) in [
-        (&[][..], refused(PeerError::MissingHost)),
-        (&[host, host], refused(PeerError::InvalidHost)),
-        (&[host, ("x", "1\r\ny: 2")], refused(PeerError::BareCr)),
+        (&[][..], refused(HttpRule::MissingHost)),
+        (&[host, host], refused(HttpRule::InvalidHost)),
+        (&[host, ("x", "1\r\ny: 2")], refused(HttpRule::BareCr)),
         (
             &[host, ("x: 1\r\ny", "2")],
-            refused(PeerError::InvalidHeaderName),
+            refused(HttpRule::InvalidHeaderName),
         ),
-        (&[host, ("x", "\0")], refused(PeerError::InvalidHeaderValue)),
+        (&[host, ("x", "\0")], refused(HttpRule::InvalidHeaderValue)),
         // They could tell a handler of another body.
         (
             &[host, ("Content-Length", "3")],
-            Some(UsageError::ReservedHeader),
+            Some(
+                straumr_http_core::FieldRule::ReservedHeader
+                    .at(straumr_http_core::FieldSection::Request.field(1)),
+            ),
         ),
         (
             &[host, ("Transfer-Encoding", "chunked")],
-            Some(UsageError::ReservedHeader),
+            Some(
+                straumr_http_core::FieldRule::ReservedHeader
+                    .at(straumr_http_core::FieldSection::Request.field(1)),
+            ),
         ),
         // What is left to the application is not refused.
         (
@@ -112,7 +128,7 @@ fn a_built_request_is_refused_for_what_a_server_refuses() {
         assert_eq!(build(Method::POST, "/", fields), error, "{fields:?}");
     }
     let connect = build(Method::CONNECT, "a:443", &[host]);
-    assert_eq!(connect, refused(PeerError::ConnectBody));
+    assert_eq!(connect, refused(HttpRule::ConnectBody));
 
     let long = "x".repeat(9000);
     let with = |limits: Option<Limits>| {
@@ -125,7 +141,7 @@ fn a_built_request_is_refused_for_what_a_server_refuses() {
         };
         request.body("").err()
     };
-    let Some(UsageError::InvalidRequest(PeerError::OverLimit(over))) = with(None) else {
+    let Some(UsageError::InvalidRequest(HttpRule::OverLimit(over))) = with(None) else {
         panic!("{:?}", with(None));
     };
     assert_eq!(over.limit(), straumr_server::LimitKind::FieldLine);

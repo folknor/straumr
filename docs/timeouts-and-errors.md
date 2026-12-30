@@ -119,7 +119,7 @@ is for, and what the client and the servers use in place of these defaults.
 
 | HTTP/2 setting | Default | What determines it |
 | --- | --- | --- |
-| `Config::request_limits` | `Limits::new()` | The server applies these limits to request heads and trailers. The client bounds response trailers by header list size, with no separate field count limit. |
+| `Config::message_limits` | `Limits::new()` | Both roles apply section limits to incoming heads and trailers alongside the HPACK list size limit. |
 | `Config::try_max_concurrent_streams` | 100 | The setting. |
 | `Config::try_stream_window` | 256 KiB | The setting. With `Connection::poll_at` it is where the adaptive window starts. |
 | `Config::try_connection_window` | 1 MiB | As the stream window. |
@@ -423,8 +423,8 @@ Pass `Timeout::Off` to remove it.
 | `limits.request_fields` | 1,024 |
 | `limits.url_bytes` | 64 KiB |
 | `limits.request_field_bytes` | 64 KiB |
-| `limits.h1_response_head_bytes` | 64 KiB |
-| `limits.h1_response_fields` | 100 |
+| `limits.response_head_bytes` | 64 KiB |
+| `limits.response_fields` | 100 |
 | `limits.interim` | 16 |
 | `limits.h2_response_header_list_size` | 64 KiB |
 | `limits.h1_read_ahead` | 65,535 bytes |

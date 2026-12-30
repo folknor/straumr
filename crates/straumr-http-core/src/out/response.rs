@@ -8,7 +8,7 @@
 
 use super::{Framing, OutBody};
 use crate::{
-    HeaderValues, ListElements, OutgoingBody, PeerError, UsageError,
+    HeaderValues, HttpRule, ListElements, OutgoingBody, UsageError,
     fields::{check_advertised_protocols, check_response_field, check_upgrade_protocol},
     headers::FieldLines,
 };
@@ -250,7 +250,7 @@ impl Response {
     }
 
     /// The response a server sends after [`ServerConn::poll`](crate::ServerConn::poll)
-    /// returned a parse error: the status from [`PeerError::status`], a short `text/plain` body with the error's
+    /// returned a parse error: the status from [`crate::RefusalStatus::for_request`], a short `text/plain` body with the error's
     /// one-line description, and [`close`](Head::close). The text is static
     /// and never includes the bytes that were refused.
     ///
@@ -271,8 +271,12 @@ impl Response {
     /// assert!(out.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
     /// ```
     #[must_use]
-    pub fn from_error(error: &PeerError) -> Self {
-        Self::text(error.status().into(), error.message()).close()
+    pub fn from_error(error: &HttpRule) -> Self {
+        Self::text(
+            crate::RefusalStatus::for_request(*error).into(),
+            error.message(),
+        )
+        .close()
     }
 
     /// A `101 Switching Protocols` response handing the connection to
@@ -289,7 +293,7 @@ impl Response {
     /// [`UsageError::InvalidState`] when the request is not a complete
     /// upgrade request ([`RequestHead::is_upgrade`](crate::RequestHead::is_upgrade)
     /// false, or its body not yet read), and with
-    /// [`UsageError::InvalidHeaderValue`] when `protocol` is not a token.
+    /// [`UsageError::InvalidProtocol`] when `protocol` is not a token.
     ///
     /// # Examples
     ///
@@ -321,7 +325,7 @@ impl Response {
     /// Nothing is switched: this is a response like any other, with a body if
     /// it is given one, and the connection stays in HTTP and open unless
     /// something closes it. The protocols need not be those the request
-    /// offered. Writing it fails with [`UsageError::InvalidHeaderValue`] when
+    /// offered. Writing it fails with [`UsageError::InvalidProtocol`] when
     /// the list has a member that is not a protocol, or is empty, and with
     /// [`UsageError::DeprecatedProtocol`] for `h2c`.
     ///
@@ -366,7 +370,7 @@ impl<S: Copy> Head<S> {
     /// whitespace. The framing and hop-by-hop fields (`content-length`,
     /// `transfer-encoding`, `connection`, `upgrade`, `trailer`, `keep-alive`,
     /// `proxy-connection`, and `te`) are refused with
-    /// [`UsageError::ReservedHeader`]; the first problem is reported when the
+    /// [`crate::FieldRule::ReservedHeader`]; the first problem is reported when the
     /// response is written.
     ///
     /// # Examples
@@ -378,7 +382,7 @@ impl<S: Copy> Head<S> {
     /// let mut conn = ServerConn::new();
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     /// let _ = conn.poll();
-    /// assert_eq!(conn.respond(&bad, &mut Vec::new()), Err(UsageError::ReservedHeader.at(straumr_http_core::FieldSection::Response.field(0))));
+    /// assert_eq!(conn.respond(&bad, &mut Vec::new()), Err(straumr_http_core::FieldRule::ReservedHeader.at(straumr_http_core::FieldSection::Response.field(0))));
     /// ```
     #[must_use]
     pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
@@ -793,25 +797,25 @@ mod tests {
             Response::new(crate::FinalStatus::OK)
                 .header("Transfer-Encoding", "chunked")
                 .error(),
-            Some(UsageError::ReservedHeader.at(crate::FieldSection::Response.field(0)))
+            Some(crate::FieldRule::ReservedHeader.at(crate::FieldSection::Response.field(0)))
         );
         assert_eq!(
             Response::new(crate::FinalStatus::OK)
                 .header("bad name", "x")
                 .error(),
-            Some(UsageError::InvalidHeaderName.at(crate::FieldSection::Response.field(0)))
+            Some(crate::FieldRule::InvalidHeaderName.at(crate::FieldSection::Response.field(0)))
         );
         assert_eq!(
             Response::new(crate::FinalStatus::OK)
                 .header("x", "a\r\nInjected: 1")
                 .error(),
-            Some(UsageError::BareCr.at(crate::FieldSection::Response.field(0)))
+            Some(crate::FieldRule::BareCr.at(crate::FieldSection::Response.field(0)))
         );
         assert_eq!(
             Response::new(crate::FinalStatus::OK)
                 .header("x", " padded")
                 .error(),
-            Some(UsageError::InvalidHeaderValue.at(crate::FieldSection::Response.field(0)))
+            Some(crate::FieldRule::InvalidHeaderValue.at(crate::FieldSection::Response.field(0)))
         );
         // The first error sticks.
         let r = Response::new(crate::FinalStatus::OK)
@@ -819,7 +823,7 @@ mod tests {
             .header("connection", "close");
         assert_eq!(
             r.error(),
-            Some(UsageError::InvalidHeaderName.at(crate::FieldSection::Response.field(0)))
+            Some(crate::FieldRule::InvalidHeaderName.at(crate::FieldSection::Response.field(0)))
         );
         let bad = Response::new(crate::FinalStatus::OK)
             .header("x", "ok")
@@ -827,13 +831,13 @@ mod tests {
             .header("z", " padded");
         assert_eq!(
             bad.validate(),
-            Err(UsageError::InvalidHeaderValue.at(crate::FieldSection::Response.field(1)))
+            Err(crate::FieldRule::InvalidHeaderValue.at(crate::FieldSection::Response.field(1)))
         );
     }
 
     #[test]
     fn test_from_error_uses_status_text_and_close() {
-        let r = Response::from_error(&PeerError::UnsupportedTransferEncoding);
+        let r = Response::from_error(&HttpRule::UnsupportedTransferEncoding);
         assert_eq!(r.status(), 501);
         assert!(r.closes());
         assert_eq!(
@@ -842,17 +846,10 @@ mod tests {
         );
         assert_eq!(
             r.body_bytes(),
-            Some(
-                PeerError::UnsupportedTransferEncoding
-                    .to_string()
-                    .as_bytes()
-            )
+            Some(HttpRule::UnsupportedTransferEncoding.to_string().as_bytes())
         );
         // A truncated message is a bad request.
-        assert_eq!(
-            Response::from_error(&PeerError::UnexpectedEof).status(),
-            400
-        );
+        assert_eq!(Response::from_error(&HttpRule::UnexpectedEof).status(), 400);
     }
     #[test]
     fn test_upgrade_builders_accept_product_tokens_and_refuse_h2c() {
@@ -869,7 +866,7 @@ mod tests {
         );
         assert_eq!(
             Response::switching_protocols("foo/").error(),
-            Some(UsageError::InvalidHeaderValue)
+            Some(UsageError::InvalidProtocol)
         );
         assert_eq!(
             Response::new(crate::FinalStatus::OK).upgrade_protocol(),
@@ -886,14 +883,14 @@ mod tests {
             assert_eq!(r.header_value("connection"), None);
         }
         for (list, error) in [
-            ("", UsageError::InvalidHeaderValue),
-            ("a, ", UsageError::InvalidHeaderValue),
-            (" a", UsageError::InvalidHeaderValue),
-            ("a,,b", UsageError::InvalidHeaderValue),
-            ("a b", UsageError::InvalidHeaderValue),
-            ("\"a,b\"", UsageError::InvalidHeaderValue),
-            ("a\r\nX: 1", UsageError::InvalidHeaderValue),
-            ("a, \r\nb", UsageError::InvalidHeaderValue),
+            ("", UsageError::InvalidProtocol),
+            ("a, ", UsageError::InvalidProtocol),
+            (" a", UsageError::InvalidProtocol),
+            ("a,,b", UsageError::InvalidProtocol),
+            ("a b", UsageError::InvalidProtocol),
+            ("\"a,b\"", UsageError::InvalidProtocol),
+            ("a\r\nX: 1", UsageError::InvalidProtocol),
+            ("a, \r\nb", UsageError::InvalidProtocol),
             ("websocket, H2C", UsageError::DeprecatedProtocol),
         ] {
             let r = Response::upgrade_required(list);
@@ -919,7 +916,7 @@ mod tests {
             .without_header("upgrade");
         assert_eq!(
             r.validate(),
-            Err(UsageError::ReservedHeader.at(crate::FieldSection::Response.field(1)))
+            Err(crate::FieldRule::ReservedHeader.at(crate::FieldSection::Response.field(1)))
         );
         assert_eq!(r.fields(), b"x: 1\r\n");
     }
@@ -944,7 +941,7 @@ mod tests {
         assert!(format!("{r:?}").contains("Response"));
         assert_eq!(
             Response::switching_protocols("a b").error(),
-            Some(UsageError::InvalidHeaderValue)
+            Some(UsageError::InvalidProtocol)
         );
     }
 }

@@ -18,7 +18,7 @@ fn test_method_of_eight_kib_is_start_line_too_long() {
     let mut input = vec![b'M'; 8 * 1024];
     input.extend_from_slice(b" / HTTP/1.1\r\nHost: a\r\n\r\n");
     assert_eq!(
-        straumr_test_http1::server_error(&input).and_then(PeerError::limit),
+        straumr_test_http1::server_error(&input).and_then(HttpRule::limit),
         Some(LimitKind::StartLine)
     );
 }

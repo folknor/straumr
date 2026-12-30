@@ -9,7 +9,7 @@ pub enum ProxyViolation {
     ReplyTooLong,
     SspiTokenLength,
     Http(HttpViolation),
-    HttpResponse(PeerError),
+    HttpResponse(HttpRule),
     Socks(SocksViolation),
     Ntlm(NtlmViolation),
 }
@@ -18,7 +18,7 @@ impl fmt::Display for ProxyViolation {
         match self {
             Self::SspiTokenLength => f.write_str("SSPI token length"),
             Self::ReplyTooLong => f.write_str("reply too long"),
-            Self::HttpResponse(PeerError::OverLimit(over)) => write!(
+            Self::HttpResponse(HttpRule::OverLimit(over)) => write!(
                 f,
                 "the response to CONNECT exceeded {} ({})",
                 over.limit().setting(),

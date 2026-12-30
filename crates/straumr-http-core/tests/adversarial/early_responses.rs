@@ -2,10 +2,10 @@ use super::*;
 
 /// Polls once and expects the request head (the whole head is always fed
 /// in one piece by these tests).
-fn first_request(conn: &mut ServerConn) -> Result<(), PeerError> {
+fn first_request(conn: &mut ServerConn) -> Result<(), HttpRule> {
     match conn.poll()? {
         ServerEvent::Request(_) => Ok(()),
-        ServerEvent::NeedInput => Err(PeerError::UnexpectedEof),
+        ServerEvent::NeedInput => Err(HttpRule::UnexpectedEof),
         other => panic!("unexpected {other:?}"),
     }
 }

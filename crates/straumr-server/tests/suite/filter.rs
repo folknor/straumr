@@ -915,7 +915,7 @@ fn a_filtered_answer_to_a_failed_upload_is_complete() {
         let out = String::from_utf8(out).unwrap();
         let (failure, error) = rx.recv().unwrap();
         assert!(
-            matches!(failure, Some(BodyError::Peer(peer)) if !matches!(peer, straumr_server::PeerError::OverLimit(_)))
+            matches!(failure, Some(BodyError::Peer(peer)) if !matches!(peer, straumr_server::HttpRule::OverLimit(_)))
         );
         assert!(out.contains("connection: close\r\n"), "{out}");
         if fails {

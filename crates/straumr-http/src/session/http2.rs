@@ -158,14 +158,22 @@ impl Engine for H2Engine {
                     conn::SendError::Busy
                     | conn::SendError::GoingAway
                     | conn::SendError::Closed
-                    | conn::SendError::Field(_)
+                    | conn::SendError::Field(..)
+                    | conn::SendError::Control(_)
                     | conn::SendError::SectionTooLarge { .. } => {}
                     conn::SendError::OutputFull
                     | conn::SendError::UnknownStream
-                    | conn::SendError::OutOfOrder
+                    | conn::SendError::ResponseDue
+                    | conn::SendError::AlreadyAnswered
+                    | conn::SendError::TunnelTrailers
                     | conn::SendError::Ended
-                    | conn::SendError::Status
-                    | conn::SendError::Body
+                    | conn::SendError::Upgrade
+                    | conn::SendError::InterimEnd
+                    | conn::SendError::WrongRequest
+                    | conn::SendError::RefusalRequired
+                    | conn::SendError::BodyForbidden
+                    | conn::SendError::UnknownMethodBody
+                    | conn::SendError::ContinueNeedsBody
                     | conn::SendError::LengthExceeded
                     | conn::SendError::PrematureEnd => return Error::invariant_from(e),
                 };
@@ -194,11 +202,19 @@ impl Engine for H2Engine {
                     | conn::SendError::GoingAway
                     | conn::SendError::Busy
                     | conn::SendError::SectionTooLarge { .. }
-                    | conn::SendError::Field(_)
-                    | conn::SendError::OutOfOrder
+                    | conn::SendError::Field(..)
+                    | conn::SendError::Control(_)
+                    | conn::SendError::ResponseDue
+                    | conn::SendError::AlreadyAnswered
+                    | conn::SendError::TunnelTrailers
                     | conn::SendError::Ended
-                    | conn::SendError::Status
-                    | conn::SendError::Body
+                    | conn::SendError::Upgrade
+                    | conn::SendError::InterimEnd
+                    | conn::SendError::WrongRequest
+                    | conn::SendError::RefusalRequired
+                    | conn::SendError::BodyForbidden
+                    | conn::SendError::UnknownMethodBody
+                    | conn::SendError::ContinueNeedsBody
                     | conn::SendError::LengthExceeded
                     | conn::SendError::PrematureEnd => return Error::invariant_from(e),
                 };
@@ -236,16 +252,17 @@ impl Engine for H2Engine {
         Ok(match event {
             Event::Response {
                 stream,
-                status,
+                head,
                 fields,
                 end_stream,
+                ..
             } => {
                 seen(stream);
                 Step::Exchange(
                     stream,
                     match HeaderMap::try_from(fields) {
                         Ok(headers) => ExchangeEvent::Head {
-                            status: status.status,
+                            status: head.status(),
                             headers,
                             end: end_stream,
                         },
@@ -589,13 +606,22 @@ mod tests {
         // which an `a` takes five bits, it is smaller on the wire.
         let long = vec![b'a'; 1 << 16];
         let limit = ErrorKind::Limit(LimitKind::HeaderMap);
-        for (name, value, kind) in [
-            (&b"b"[..], &b"x\x01y"[..], ErrorKind::Protocol),
-            (&b"b"[..], b"\x7f", ErrorKind::Protocol),
-            (&long, b"", limit),
+        for (name, value, kind, bytes) in [
+            (&b"b"[..], &b"x\x01y"[..], ErrorKind::Protocol, 1 << 20),
+            (&b"b"[..], b"\x7f", ErrorKind::Protocol, 1 << 20),
+            (&long, b"", limit, 1 << 20),
+            (
+                &long,
+                b"",
+                ErrorKind::Limit(LimitKind::ResponseHeadBytes),
+                1 << 16,
+            ),
         ] {
             let now = Reading::system();
             let mut cfg = Config::default();
+            cfg.limits
+                .response_head_bytes(crate::ResponseHeadBytes(bytes))
+                .unwrap();
             cfg.limits
                 .h2_response_header_list_size(crate::H2ResponseHeaderListSize(1 << 20))
                 .unwrap();
@@ -770,11 +796,14 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::Limit(LimitKind::H2UnreadAnswers));
     }
 
-    /// A larger list budget also allows a long block split at the default frame size.
+    /// Larger section and list budgets allow a long block split at the default frame size.
     #[test]
     fn a_long_head_within_its_limit_is_taken() {
         let now = Reading::system();
         let mut cfg = Config::default();
+        cfg.limits
+            .response_head_bytes(crate::ResponseHeadBytes(1 << 20))
+            .unwrap();
         cfg.limits
             .h2_response_header_list_size(crate::H2ResponseHeaderListSize(1 << 20))
             .unwrap();

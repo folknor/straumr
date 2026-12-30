@@ -2,8 +2,8 @@
 //! text. They are written out and read by the scanner of the wire, so its rules
 //! and limits hold for them too.
 
-use super::scanner::{Field, HeadKind, LineScan, Scan};
-use crate::{Limits, Output, PeerError, fields::check_field_parts, headers::IndexedHead};
+use super::scanner::{HeadKind, LineScan, Scan};
+use crate::{HttpRule, Limits, Output, fields::check_field_parts, headers::IndexedHead};
 
 struct Bounded {
     bytes: Vec<u8>,
@@ -28,7 +28,7 @@ pub(crate) fn build<'f>(
     start_line: &[&[u8]],
     fields: impl IntoIterator<Item = (&'f str, &'f [u8])>,
     limits: &Limits,
-) -> Result<(IndexedHead, usize), PeerError> {
+) -> Result<ScannedBlock, HttpRule> {
     let mut out = Bounded {
         bytes: Vec::new(),
         // One byte over the budget is enough for the scanner to refuse it, by
@@ -48,20 +48,33 @@ pub(crate) fn build<'f>(
     }
     out.put(b"\r\n");
 
-    let bytes = out.bytes;
-    let (fields, start_line) = scan(&bytes, limits)?;
-    Ok((IndexedHead { bytes, fields }, start_line))
+    scan(out.bytes, limits)
 }
 
-/// The fields of a head that was put together here, and the length of its start line.
-pub(crate) fn scan(bytes: &[u8], limits: &Limits) -> Result<(Vec<Field>, usize), PeerError> {
+pub(crate) struct ScannedBlock {
+    pub(crate) block: IndexedHead,
+    lines: LineScan,
+}
+impl ScannedBlock {
+    pub(crate) fn view(&self) -> super::scanner::ScannedHead<'_> {
+        self.lines.finished(&self.block.bytes, &self.block.fields)
+    }
+}
+
+pub(crate) fn scan(bytes: Vec<u8>, limits: &Limits) -> Result<ScannedBlock, HttpRule> {
     let mut lines = LineScan::new();
     let mut fields = Vec::new();
     // Whole, it ends in the only empty line there is. Cut off, it is longer than a
     // head may be, and the scanner never waits for more behind that.
-    match lines.advance(bytes, limits, HeadKind::Head, &mut fields)? {
+    match lines.advance(&bytes, limits, HeadKind::Head, &mut fields)? {
         Scan::Done(len) if len == bytes.len() => {}
         scan => unreachable!("{scan:?} in a head of {}", bytes.len()),
     }
-    Ok((fields, lines.start_line()))
+    Ok(ScannedBlock {
+        block: IndexedHead {
+            bytes: bytes.into(),
+            fields,
+        },
+        lines,
+    })
 }

@@ -49,8 +49,14 @@ fn app() -> App {
         |request| async move {
             assert_eq!(request.head().content_length(), None);
             assert_eq!(
+                request.head().body_size(),
+                straumr_http_core::BodySize::Unmeasured
+            );
+            let http1 = request.stream_id().is_none();
+            assert_eq!(request.http1().is_some(), http1);
+            assert_eq!(
                 request.head().header_str("transfer-encoding").unwrap(),
-                Some("chunked")
+                http1.then_some("chunked")
             );
             let data = request
                 .body()
@@ -69,7 +75,7 @@ fn app() -> App {
         "/ws",
         BodyLimit(0),
         |req| async move {
-            match ws::AcceptPolicy::new().upgrade(&req.head(), req.info().connection.id) {
+            match ws::AcceptPolicy::new().upgrade(&req.http1().unwrap(), req.info().connection.id) {
                 Ok(upgrade) => {
                     let (response, state) = upgrade.into_state();
                     Reply::upgrade(response, state)
@@ -390,8 +396,8 @@ mod asynchronous {
             let mut app = app();
             let method = straumr_http_core::Method::GET;
             app.route(method, "/echo", BodyLimit(0), |req| async move {
-                let accepted =
-                    ws::AcceptPolicy::new().upgrade(&req.head(), req.info().connection.id);
+                let accepted = ws::AcceptPolicy::new()
+                    .upgrade(&req.http1().unwrap(), req.info().connection.id);
                 let (response, connection) = accepted.unwrap().into_parts();
                 Reply::takeover_tokio(response, |up| async move {
                     let tls = up.info.tls.as_ref().expect("TLS upgrade metadata");

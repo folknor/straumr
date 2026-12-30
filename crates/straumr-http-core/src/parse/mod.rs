@@ -55,7 +55,7 @@ impl Version {
 /// let mut conn = ServerConn::new();
 /// let _ = conn.feed(b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc");
 /// match conn.poll().unwrap() {
-///     ServerEvent::Request(req) => assert_eq!(req.framing(), BodyFraming::Length(3)),
+///     ServerEvent::Request(req) => assert_eq!(req.framing(), BodyFraming::Length(std::num::NonZeroU64::new(3).unwrap())),
 ///     other => panic!("{other:?}"),
 /// }
 /// ```
@@ -64,7 +64,7 @@ pub enum BodyFraming {
     /// No body.
     None,
     /// Exactly this many bytes (`Content-Length`).
-    Length(u64),
+    Length(std::num::NonZeroU64),
     /// `Transfer-Encoding: chunked`.
     Chunked,
     /// The body runs until the peer closes the connection (responses only).

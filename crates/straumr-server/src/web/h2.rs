@@ -36,10 +36,12 @@ use super::{
     App, Body, Config, ContextInfo, OnDisconnect, Refusal, Request, Threads, Whose,
     drive::{Cut, Wire},
 };
+#[cfg(test)]
+use crate::BodyFraming;
 use crate::time::{Budget, Halt, Transfer};
 use crate::tuning::web::{ENGINE_OUTPUT, KEPT_UPLOADS, OUTPUT, ROUNDS};
 use crate::{
-    BodyError, BodyFraming, Cancelled, Http2Error, InvalidLimit, PeerError, Phase,
+    BodyError, Cancelled, Http2Error, HttpRule, InvalidLimit, Phase,
     exchange::{BLOCK, HeadFailure},
     failure::{Failed, departed},
     goodbye::Goodbye,
@@ -150,8 +152,8 @@ impl Http2 {
     /// The server releases upload bytes itself, does not offer extended
     /// CONNECT and reserves room for a frame whenever it takes more output.
     /// The engine computes dependent defaults after all settings are applied.
-    pub const fn limits(&self, request_limits: crate::Limits) -> crate::h2::conn::Config {
-        self.engine.request_limits(request_limits)
+    pub const fn limits(&self, message_limits: crate::Limits) -> crate::h2::conn::Config {
+        self.engine.message_limits(message_limits)
     }
 
     /// Let the [`stream_window`](Self::try_stream_window) and
@@ -1029,11 +1031,9 @@ impl<'a> Conn<'a> {
                         let on = (&mut *link, &mut *cx);
                         let head = request.map(|request| match request.form {
                             RequestForm::Ordinary { head, scheme }
-                            | RequestForm::ExtendedConnect {
-                                projection: head,
-                                scheme,
-                                ..
-                            } => (head, Some(scheme)),
+                            | RequestForm::ExtendedConnect { head, scheme, .. } => {
+                                (head, Some(scheme))
+                            }
                             RequestForm::Connect { head } => (head, None),
                         });
                         self.request(on, reply_to, head, priority, end_stream);
@@ -1158,8 +1158,7 @@ impl<'a> Conn<'a> {
         // the head. Only lack of stream capacity replaces that report.
         let limit = self.cfg.exchange.limits.max_body();
         let decision = match head {
-            Ok((head, _)) if matches!(head.view().framing(), BodyFraming::Length(n) if n > limit.0) =>
-            {
+            Ok((head, _)) if head.view().content_length().is_some_and(|n| n > limit.0) => {
                 let error = limit.exceeded();
                 Err((error, HeadFailure::Parse(error).failed()))
             }
@@ -1178,21 +1177,21 @@ impl<'a> Conn<'a> {
                 self.whose.on_stream(stream).failure(Phase::Head, reason);
                 let Room::Yes = room else { return };
                 let framing = if complete {
-                    BodyFraming::None
+                    straumr_http_core::BodySize::Empty
                 } else {
-                    BodyFraming::Chunked
+                    straumr_http_core::BodySize::Unmeasured
                 };
                 let mut known = self.track(reply_to, framing, priority, complete);
                 self.refuse(&mut known, error);
                 known
             }
             (Room::Yes, Ok((head, scheme))) => {
-                let framing = head.view().framing();
+                let framing = head.view().body_size();
                 let mut known = self.track(reply_to, framing, priority, complete);
                 known.expects = head.view().expects_continue();
                 let mail = Arc::clone(&known.mail);
                 let state = Arc::clone(&mail.state);
-                let body = if framing == BodyFraming::None {
+                let body = if framing == straumr_http_core::BodySize::Empty {
                     Body::empty(state)
                 } else {
                     Body::new(Box::new(Incoming(Arc::clone(&mail))), state)
@@ -1225,7 +1224,7 @@ impl<'a> Conn<'a> {
     fn track(
         &self,
         reply_to: ReplyTo,
-        framing: BodyFraming,
+        framing: impl Into<straumr_http_core::BodySize>,
         priority: PriorityParams,
         complete: bool,
     ) -> Box<Stream<'a>> {
@@ -1312,7 +1311,7 @@ impl<'a> Conn<'a> {
     }
     /// Put the answer of the server itself in the place of the application's. The
     /// failure is told already, and what comes of the upload is no second one.
-    fn refuse(&self, stream: &mut Stream<'_>, error: PeerError) {
+    fn refuse(&self, stream: &mut Stream<'_>, error: HttpRule) {
         stream.mail.state.close();
         // Or what still comes would be kept while the answer waits for a window.
         stream.mail.let_go();
@@ -1374,7 +1373,7 @@ impl<'a> Conn<'a> {
         // One that was told to go, or has said that it goes, owes no request.
         let leaves = self.draining || self.farewell.is_some();
         if self.block().is_some() && !leaves {
-            let cut = HeadFailure::Parse(PeerError::UnexpectedEof).failed();
+            let cut = HeadFailure::Parse(HttpRule::UnexpectedEof).failed();
             self.whose.failure(Phase::Head, cut);
         }
         let policy = self.cfg.on_disconnect;
@@ -1400,7 +1399,7 @@ impl<'a> Conn<'a> {
             } else if !stream.complete {
                 // EOF is not END_STREAM. The engine still has the upload open,
                 // so the reply must finish it with the usual NO_ERROR reset.
-                let cut = BodyError::Peer(PeerError::UnexpectedEof);
+                let cut = BodyError::Peer(HttpRule::UnexpectedEof);
                 let _told = stream.mail.state.fail(cut);
                 stream.mail.stir();
             }
@@ -1516,11 +1515,19 @@ impl<'a> Conn<'a> {
                         }
                         SendError::OutputFull
                         | SendError::UnknownStream
-                        | SendError::OutOfOrder
+                        | SendError::ResponseDue
+                        | SendError::AlreadyAnswered
+                        | SendError::TunnelTrailers
                         | SendError::Ended
-                        | SendError::Status
-                        | SendError::Field(_)
-                        | SendError::Body
+                        | SendError::Upgrade
+                        | SendError::InterimEnd
+                        | SendError::WrongRequest
+                        | SendError::RefusalRequired
+                        | SendError::Field(..)
+                        | SendError::Control(_)
+                        | SendError::BodyForbidden
+                        | SendError::UnknownMethodBody
+                        | SendError::ContinueNeedsBody
                         | SendError::LengthExceeded
                         | SendError::PrematureEnd
                         | SendError::Closed

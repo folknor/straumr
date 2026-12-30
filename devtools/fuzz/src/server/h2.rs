@@ -244,31 +244,21 @@ impl Asked {
             let mut fields = self.fields.iter();
             fields.find(|(n, _)| n == name).map(|(_, v)| &v[..])
         };
-        let target = if entry.method == "CONNECT" {
+        let target = if entry.method == "CONNECT" && pseudo(":protocol").is_none() {
             pseudo(":authority")
         } else {
             pseudo(":path")
         };
-        let plain = |fields: &Fields| -> Fields {
-            let moved = ["host", "cookie", "transfer-encoding"];
-            let fields = fields.iter().filter(|(name, _)| {
-                !name.starts_with(':') && !moved.contains(&&name.to_ascii_lowercase()[..])
-            });
-            fields.cloned().collect()
-        };
-        let all = |fields: &Fields, name: &str| -> Vec<Vec<u8>> {
-            let fields = fields.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name));
-            fields.map(|(_, value)| value.clone()).collect()
-        };
-        let host =
-            pseudo(":authority").map_or_else(|| all(&self.fields, "host"), |a| vec![a.into()]);
-        let cookie = all(&self.fields, "cookie").join(&b"; "[..]);
+        let authority = pseudo(":authority").or_else(|| pseudo("host"));
+        let regular = self
+            .fields
+            .iter()
+            .filter(|(name, _)| !name.starts_with(':'));
         self.head <= entry.at
             && pseudo(":method") == Some(entry.method.as_bytes())
             && target == Some(entry.target.as_bytes())
-            && plain(&self.fields) == plain(&entry.fields)
-            && host == all(&entry.fields, "host")
-            && cookie == all(&entry.fields, "cookie").concat()
+            && regular.eq(entry.fields.iter())
+            && authority == entry.authority.as_deref().map(str::as_bytes)
             && self.body_by(entry.read_at).starts_with(&entry.read)
             && (!entry.ended || self.ends(entry))
     }
@@ -462,8 +452,17 @@ pub fn check(run: &Outcome) -> BTreeMap<u32, Got> {
     for entry in &run.log {
         let sent = client.streams.values().filter(|asked| asked.is(entry));
         let same = |other: &&Entry| {
-            (&other.method, &other.target, &other.fields)
-                == (&entry.method, &entry.target, &entry.fields)
+            (
+                &other.method,
+                &other.target,
+                &other.authority,
+                &other.fields,
+            ) == (
+                &entry.method,
+                &entry.target,
+                &entry.authority,
+                &entry.fields,
+            )
         };
         let sent = sent.count();
         assert!(sent > 0, "nobody sent {entry:?}");

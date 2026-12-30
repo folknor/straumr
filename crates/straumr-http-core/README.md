@@ -12,6 +12,28 @@ instead.
 - **HTTP/2** (`h2` module): framing (`h2::frame`), HPACK (`h2::hpack`), and
   sans-IO client and server connection engines (`h2::conn`).
 
+## Message heads
+
+Both engines expose `RequestMessage` and `ResponseMessage`. A request's
+`host()` gives its effective authority. `headers()` iterates regular fields
+in order, including each Cookie field separately. An HTTP/2 authority
+does not insert a Host field. Extended CONNECT keeps its method and path.
+`body_size()` distinguishes an empty body, a known positive size and a
+stream of unknown size. `content_length()` preserves an explicit zero.
+
+An owned request lends the message through `view()`. Use `http1()` for
+the optional wire view with its start line, persistence and framing.
+HTTP/2 keeps scheme, protocol and indexing marks on the stream event.
+Use the forwarding APIs to retain those marks or join cookies for HTTP/1.
+
+The section budget charges the actual field lines on HTTP/1. For structured
+requests it charges method and target plus 12, each field name and value
+plus 4, and 2 for the end. Authority is counted once as Host, split
+cookies as one value with two bytes per separator, and an open upload
+without a length reserves one field of 28 bytes. These charges preserve
+the forwarding limits without inserting fields into the message.
+HTTP/2 also bounds compressed blocks and decoded HPACK field lists.
+
 ## Features
 
 No features are enabled by default.

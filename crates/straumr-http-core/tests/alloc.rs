@@ -8,8 +8,8 @@
 //! allocations made by the test harness on other threads are not counted.
 
 use straumr_http_core::{
-    BodyPlan, ChunkStep, ChunkedDecoder, ClientConn, ClientEvent, FieldSpan, HttpDate, LimitKind,
-    Limits, Method, OutgoingBody, ParseError, Parsed, PeerError, Request, Response,
+    BodyPlan, ChunkStep, ChunkedDecoder, ClientConn, ClientEvent, FieldSpan, HttpDate, HttpRule,
+    LimitKind, Limits, Method, OutgoingBody, ParseError, Parsed, Request, Response,
     ResponseHeadRef, ServerConn, ServerEvent, parse_request_head, parse_response_head,
 };
 use straumr_test_support::{Counting, Measured, measure};
@@ -231,7 +231,7 @@ fn hostile_stream(
     head: &[u8],
     filler: &[u8],
     total: usize,
-) -> (Option<PeerError>, Measured) {
+) -> (Option<HttpRule>, Measured) {
     // The read buffer is prepared before measuring, so only the connection's
     // own memory is counted.
     let mut read = Vec::with_capacity(16 * 1024 + filler.len());
@@ -289,7 +289,7 @@ fn test_endless_header_lines_stay_bounded_and_end_headers_too_large() {
     let limits = Limits::new();
     let line = [b"X-Filler: ".as_slice(), &[b'a'; 188], b"\r\n"].concat();
     let (err, m) = hostile_stream(limits, b"GET / HTTP/1.1\r\nHost: a\r\n", &line, TEN_MIB);
-    assert_eq!(err.and_then(PeerError::limit), Some(LimitKind::HeaderBytes));
+    assert_eq!(err.and_then(HttpRule::limit), Some(LimitKind::HeaderBytes));
     assert_bounded(&limits, &m);
 }
 
@@ -297,7 +297,7 @@ fn test_endless_header_lines_stay_bounded_and_end_headers_too_large() {
 fn test_endless_start_line_stays_bounded_and_ends_start_line_too_long() {
     let limits = Limits::new();
     let (err, m) = hostile_stream(limits, b"GET /", b"aaaaaaaaaaaaaaaa", TEN_MIB);
-    assert_eq!(err.and_then(PeerError::limit), Some(LimitKind::StartLine));
+    assert_eq!(err.and_then(HttpRule::limit), Some(LimitKind::StartLine));
     assert_bounded(&limits, &m);
 }
 
@@ -312,7 +312,7 @@ fn test_endless_chunk_extensions_stay_bounded_and_end_extensions_too_large() {
         TEN_MIB,
     );
     assert_eq!(
-        err.and_then(PeerError::limit),
+        err.and_then(HttpRule::limit),
         Some(LimitKind::ChunkExtensionBytes)
     );
     assert_bounded(&limits, &m);
@@ -331,7 +331,7 @@ fn test_endless_chunk_line_stays_bounded_and_ends_chunk_line_too_long() {
         b"aaaaaaaaaaaaaaaa",
         TEN_MIB,
     );
-    assert_eq!(err.and_then(PeerError::limit), Some(LimitKind::ChunkLine));
+    assert_eq!(err.and_then(HttpRule::limit), Some(LimitKind::ChunkLine));
     assert_bounded(&limits, &m);
 }
 
@@ -344,7 +344,7 @@ fn test_huge_declared_body_is_refused_on_the_header_line() {
         b"zzzzzzzzzzzzzzzz",
         TEN_MIB,
     );
-    assert_eq!(err.and_then(PeerError::limit), Some(LimitKind::Body));
+    assert_eq!(err.and_then(HttpRule::limit), Some(LimitKind::Body));
     assert_bounded(&limits, &m);
 }
 
@@ -797,10 +797,7 @@ fn test_stateless_parsers_allocate_nothing_ever() {
                 parse_request_head(b"GET / HTTP/1.1\r\nHost: a\r\nX: 1", &limits, &mut fields);
             assert!(matches!(parsed, Ok(Parsed::Partial)));
             let refused = parse_request_head(b"GET / HTTP/1.1\r\n\r\n", &limits, &mut fields);
-            assert_eq!(
-                refused.err(),
-                Some(ParseError::Peer(PeerError::MissingHost))
-            );
+            assert_eq!(refused.err(), Some(ParseError::Peer(HttpRule::MissingHost)));
             let response =
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok";
             let parsed = parse_response_head(response, &limits, Method::GET, &mut fields);

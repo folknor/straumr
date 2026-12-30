@@ -137,11 +137,18 @@ impl<'a> Section<'a> {
             None if end_stream || connect => OutgoingBody::Empty,
             None => OutgoingBody::Chunked,
         };
-        let announcement = body
-            .announce_request(kind, expects_continue)
-            .map_err(|_| SendError::Body)?;
+        let announcement = body.announce_request(kind, expects_continue).map_err(|e| {
+            if matches!(
+                e,
+                crate::UsageError::InvalidState(crate::InvalidState::ContinueNeedsBody)
+            ) {
+                SendError::ContinueNeedsBody
+            } else {
+                SendError::BodyForbidden
+            }
+        })?;
         if end_stream && announcement.has_content() {
-            return Err(SendError::Body);
+            return Err(SendError::PrematureEnd);
         }
         section.add_zero = length.is_none() && announcement == Announced::Length(0);
         Ok((section, if connect { Some(0) } else { length }))
@@ -164,7 +171,11 @@ impl<'a> Section<'a> {
         };
         let kind = rules.kind;
         if ResponseFraming::status(kind, end_stream).is_err() {
-            return Err(SendError::Status);
+            return Err(if kind.is_interim() {
+                SendError::InterimEnd
+            } else {
+                SendError::Upgrade
+            });
         }
         let code = status.as_u16();
         let digit = |n: u16| b'0' + (n % 10) as u8;
@@ -197,7 +208,7 @@ impl<'a> Section<'a> {
                 if let Some(n) = length {
                     rules
                         .announce(crate::OutgoingBody::Length(n))
-                        .map_err(|_error| SendError::Body)?
+                        .map_err(|_error| SendError::BodyForbidden)?
                         .length()
                 } else {
                     None
@@ -211,7 +222,7 @@ impl<'a> Section<'a> {
         };
         section.end_stream |= framing == ResponseFraming::Empty;
         if framing.check_end(section.end_stream).is_err() {
-            return Err(SendError::Body);
+            return Err(SendError::PrematureEnd);
         }
         Ok((section, framing))
     }
@@ -240,15 +251,22 @@ impl<'a> Section<'a> {
         mut rule: impl FnMut(&HeaderField<'_>) -> Result<(), Malformed>,
     ) -> Result<Option<u64>, SendError> {
         let mut length = None;
+        let section = match self.pseudo {
+            Pseudo::Request { .. } => crate::FieldSection::Request,
+            Pseudo::Response(..) => crate::FieldSection::Response,
+            Pseudo::Trailers => crate::FieldSection::Trailers,
+        };
+        let mut index = 0;
         let checked = self.fields.each(&mut self.name, |field| {
             rule(&field)?;
             if crate::fields::Role::of(field.name) == crate::fields::Role::Length {
                 crate::grammar::add_content_length(&mut length, field.value)
                     .map_err(|_| Malformed::ContentLength)?;
             }
+            index += 1;
             Ok(())
         });
-        checked.map_err(SendError::Field)?;
+        checked.map_err(|e| SendError::Field(section.field(index), e))?;
         Ok(length)
     }
 

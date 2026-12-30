@@ -832,7 +832,7 @@ fn panic_and_invalid_output_are_observable_and_release_capacity() {
     // Two failures, and that the server stops and has drained.
     assert_eq!(stop.stats().dropped_events(), 4);
     assert!(
-        matches!(rx.recv().unwrap(),ListenerEvent::Failure{phase:Phase::Response,error,..} if error.get_ref().and_then(|e| e.downcast_ref::<straumr_server::UsageError>())==Some(&straumr_server::UsageError::InvalidHeaderName.at(straumr_http_core::FieldSection::Response.field(0))))
+        matches!(rx.recv().unwrap(),ListenerEvent::Failure{phase:Phase::Response,error,..} if error.get_ref().and_then(|e| e.downcast_ref::<straumr_server::UsageError>())==Some(&straumr_http_core::FieldRule::InvalidHeaderName.at(straumr_http_core::FieldSection::Response.field(0))))
     );
 }
 
@@ -1025,7 +1025,7 @@ fn listener_classifies_head_failures_even_with_empty_responses() {
             assert_eq!(cause, FailureCause::Timeout);
         } else {
             assert!(
-                matches!(cause, FailureCause::Peer(peer) if !matches!(peer, straumr_server::PeerError::OverLimit(_)))
+                matches!(cause, FailureCause::Peer(peer) if !matches!(peer, straumr_server::HttpRule::OverLimit(_)))
             );
         }
     }

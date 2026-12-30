@@ -20,7 +20,7 @@ fn test_chunk_extensions_are_budgeted_across_the_message() {
     }
     input.extend_from_slice(b"0\r\n\r\n");
     assert_eq!(
-        server_error(&input).and_then(PeerError::limit),
+        server_error(&input).and_then(HttpRule::limit),
         Some(LimitKind::ChunkExtensionBytes)
     );
 
@@ -35,29 +35,29 @@ fn test_chunk_extensions_are_budgeted_across_the_message() {
 
 #[test]
 fn test_chunk_size_edges() {
-    let cases: &[(&[u8], PeerError)] = &[
+    let cases: &[(&[u8], HttpRule)] = &[
         (
             b"1ffffffffffffffff\r\n",
-            PeerError::OverLimit(straumr_http_core::OverLimit::CHUNK_DIGITS),
+            HttpRule::OverLimit(straumr_http_core::OverLimit::CHUNK_DIGITS),
         ),
         (b"ffffffffffffffff\r\n", Limits::new().max_body().exceeded()),
-        (b"-1\r\n", PeerError::InvalidChunkSize),
-        (b"\r\n", PeerError::InvalidChunkSize),
-        (b" 1\r\nz\r\n0\r\n\r\n", PeerError::InvalidChunkSize),
-        (b"1\nz\r\n0\r\n\r\n", PeerError::BareLf),
-        (b"1\rz\r\n0\r\n\r\n", PeerError::InvalidChunkSize),
-        (b"1\r\nz\n0\r\n\r\n", PeerError::InvalidChunkTerminator),
-        (b"1\r\nzz\r\n0\r\n\r\n", PeerError::InvalidChunkTerminator),
-        (b"1\r\nz\r\n0\r\nX: 1\n\r\n", PeerError::BareLf),
-        (b"1\r\nz\r\n0\r\n folded\r\n\r\n", PeerError::ObsFold),
+        (b"-1\r\n", HttpRule::InvalidChunkSize),
+        (b"\r\n", HttpRule::InvalidChunkSize),
+        (b" 1\r\nz\r\n0\r\n\r\n", HttpRule::InvalidChunkSize),
+        (b"1\nz\r\n0\r\n\r\n", HttpRule::BareLf),
+        (b"1\rz\r\n0\r\n\r\n", HttpRule::InvalidChunkSize),
+        (b"1\r\nz\n0\r\n\r\n", HttpRule::InvalidChunkTerminator),
+        (b"1\r\nzz\r\n0\r\n\r\n", HttpRule::InvalidChunkTerminator),
+        (b"1\r\nz\r\n0\r\nX: 1\n\r\n", HttpRule::BareLf),
+        (b"1\r\nz\r\n0\r\n folded\r\n\r\n", HttpRule::ObsFold),
         (
             b"1\r\nz\r\n0\r\nX\x00: 1\r\n\r\n",
-            PeerError::InvalidHeaderName,
+            HttpRule::InvalidHeaderName,
         ),
         // Missing the CRLF that ends the trailer section.
-        (b"1\r\nz\r\n0\r\n", PeerError::UnexpectedEof),
-        (b"1\r\nz\r\n0\r\nX: 1\r\n", PeerError::UnexpectedEof),
-        (b"1\r\nz\r\n0", PeerError::UnexpectedEof),
+        (b"1\r\nz\r\n0\r\n", HttpRule::UnexpectedEof),
+        (b"1\r\nz\r\n0\r\nX: 1\r\n", HttpRule::UnexpectedEof),
+        (b"1\r\nz\r\n0", HttpRule::UnexpectedEof),
     ];
     for (body, err) in cases {
         let mut input = chunked_head();

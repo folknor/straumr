@@ -37,7 +37,7 @@ pub enum RequestRefusal {
     /// The HTTP version, target form or extension offer violates opening rules.
     MalformedHead,
     /// HTTP parsing failed before the WebSocket rules could be checked.
-    HttpHead(straumr_http_core::PeerError),
+    HttpHead(straumr_http_core::HttpRule),
     /// The head has more bytes than whoever read it here allows: the
     /// [`AcceptPolicy::max_request_head`](crate::AcceptPolicy::max_request_head) of a raw one, or
     /// the ceiling of straumr-http-core for one that
@@ -134,7 +134,7 @@ impl RequestRefusal {
         match self {
             Self::AllocationFailed => straumr_http_core::RefusalStatus::SERVICE_UNAVAILABLE,
             Self::UnsupportedVersion => straumr_http_core::RefusalStatus::UPGRADE_REQUIRED,
-            Self::HttpHead(error) => error.status(),
+            Self::HttpHead(error) => crate::RefusalStatus::for_request(*error),
             Self::HeadTooLarge(limit) => limit.status(),
             Self::Policy(PolicyRefusal::Origin | PolicyRefusal::Host) => {
                 straumr_http_core::RefusalStatus::FORBIDDEN
@@ -191,7 +191,7 @@ pub enum ResponseRejected {
     /// The response version is not exactly HTTP/1.1.
     MalformedHead,
     /// HTTP parsing failed before the WebSocket rules could be checked.
-    HttpHead(straumr_http_core::PeerError),
+    HttpHead(straumr_http_core::HttpRule),
     /// The response heads have more bytes than
     /// [`ClientHandshake::max_response_head`](crate::ClientHandshake::max_response_head), or one that
     /// [`ClientHandshake::verify`](crate::ClientHandshake::verify) puts together has more than

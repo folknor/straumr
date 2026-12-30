@@ -1680,7 +1680,7 @@ fn http1<W: Wire>(
                             return Ok(Next::Over);
                         }
                     }
-                    Head::Failed(HeadFailure::Parse(crate::PeerError::Http2Preface))
+                    Head::Failed(HeadFailure::Parse(crate::HttpRule::Http2Preface))
                         if let Some(http2) = prior =>
                     {
                         let mut input = c.remaining_input().to_vec();
@@ -1793,7 +1793,7 @@ fn request<W: Wire>(
     bufs: &mut Out,
 ) -> impl Future<Output = Result<Done<W>, Failed>> {
     let Site { app, cfg, .. } = site;
-    let framing = head.view().framing();
+    let framing = head.view().body_size();
     let connection = request::Connection { info, threads, cfg };
     let (state, whose) = connection.start(framing, request::Mode::Sequential, site.whose);
     let req = connection.prepare(head, &whose, None, W::BLOCKING);
@@ -1805,7 +1805,7 @@ fn request<W: Wire>(
         let cut = w.cut();
         // Each guard is dropped before the work of the application, whose end would
         // tell a reader that there is no more, and not why.
-        let mut reply = if framing == crate::BodyFraming::None {
+        let mut reply = if framing == straumr_http_core::BodySize::Empty {
             let req = req.attach(Body::empty(Arc::clone(&state)));
             let mut work = std::pin::pin!(app.serve(req, w.leave()));
             let settle = Settle::new(&state, &whose, cut);

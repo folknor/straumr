@@ -1,8 +1,8 @@
 //! Reading fields that must occur at most once.
-use crate::RequestHead;
+use crate::RequestMessage;
 
 use crate::FieldError;
-pub fn unique<'a>(h: &RequestHead<'a>, name: &str) -> Result<Option<&'a str>, FieldError> {
+pub fn unique<'a>(h: &RequestMessage<'a>, name: &str) -> Result<Option<&'a str>, FieldError> {
     let mut fields = h.header_all(name);
     let first = fields.next();
     if fields.next().is_some() {

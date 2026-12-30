@@ -55,10 +55,12 @@ impl Summary {
     pub(super) fn request() -> Self {
         Self(Some(Lost::NOTHING))
     }
-    pub(super) fn name_room(&self) -> usize {
+}
+impl super::hpack::Overflow for Summary {
+    fn name_room(&self) -> usize {
         if self.0.is_some() { NAME_ROOM } else { 0 }
     }
-    pub(super) fn value_room(&self, name: &[u8]) -> usize {
+    fn value_room(&self, name: &[u8]) -> usize {
         if self.0.is_some() && name == b":method" {
             METHOD_ROOM
         } else {
@@ -68,7 +70,7 @@ impl Summary {
     /// Looks at a field that is not to be stored. The name is `None` if it is
     /// longer than any this side knows. Of a `value` of `len` bytes the end can be
     /// missing, but not of a `:method` that is no longer than [`METHOD_ROOM`].
-    pub(super) fn lose(&mut self, name: Option<&[u8]>, value: &[u8], len: usize) {
+    fn lose(&mut self, name: Option<&[u8]>, value: &[u8], len: usize) {
         let Some(lost) = &mut self.0 else { return };
         let first = match name {
             Some(b":path") => &mut lost.path,
@@ -87,41 +89,36 @@ impl Summary {
         let _ = first.get_or_insert(len);
     }
 }
-impl HeaderList {
-    fn first_stored(&self, name: &str) -> Option<&[u8]> {
-        self.stored_prefix()
+impl Summary {
+    fn first_stored<'a>(list: &'a HeaderList, name: &str) -> Option<&'a [u8]> {
+        list.stored_prefix()
             .find(|f| f.name == name.as_bytes())
             .map(|f| f.value)
     }
     /// The length of the first value of `which`, also if there was no room for it.
     /// That tells a target that is too long from headers that are.
-    pub(crate) fn len_of(&self, which: Measured) -> Option<usize> {
-        let summary = self.summary.0.unwrap_or(Lost::NOTHING);
+    pub(crate) fn len_of(&self, list: &HeaderList, which: Measured) -> Option<usize> {
+        let summary = self.0.unwrap_or(Lost::NOTHING);
         let (name, lost) = match which {
             Measured::Path => (":path", summary.path),
             Measured::Authority => (":authority", summary.authority),
             Measured::Protocol => (":protocol", summary.protocol),
         };
-        self.first_stored(name).map(<[u8]>::len).or(lost)
+        Self::first_stored(list, name).map(<[u8]>::len).or(lost)
     }
 
     /// The first `:method`, also if there was no room for it: what may be answered
     /// depends on it.
-    pub(crate) fn method(&self) -> Option<FirstMethod<'_>> {
-        let stored = self.first_stored(":method").map(|bytes| FirstMethod {
+    pub(crate) fn method<'a>(&'a self, list: &'a HeaderList) -> Option<FirstMethod<'a>> {
+        let stored = Self::first_stored(list, ":method").map(|bytes| FirstMethod {
             len: bytes.len(),
             bytes: Some(bytes),
         });
         stored.or_else(|| {
-            self.summary
-                .0
-                .as_ref()?
-                .method
-                .as_ref()
-                .map(|lost| FirstMethod {
-                    len: lost.len,
-                    bytes: lost.bytes.get(..lost.len),
-                })
+            self.0.as_ref()?.method.as_ref().map(|lost| FirstMethod {
+                len: lost.len,
+                bytes: lost.bytes.get(..lost.len),
+            })
         })
     }
 }

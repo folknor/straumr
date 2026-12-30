@@ -8,7 +8,7 @@
 //! start of the head so it can be read back without copying.
 
 use crate::{
-    Limits, ParseError, PeerError,
+    HttpRule, Limits, ParseError,
     fields::is_trailer_forbidden,
     grammar::{field_text_run, field_value_error, is_ows, is_tchar},
     memchr::find_byte,
@@ -150,14 +150,14 @@ pub(crate) fn drop_forbidden_trailers(head: &[u8], fields: &mut Vec<Field>) {
 /// nowhere (trailers that are validated and discarded).
 pub(crate) trait FieldSink {
     /// Why a scan fails into this sink: over the message, or over the sink.
-    type Error: From<PeerError>;
+    type Error: From<HttpRule>;
     fn put(&mut self, field: Field) -> Result<(), Self::Error>;
 }
 
 impl FieldSink for Vec<Field> {
-    type Error = PeerError;
+    type Error = HttpRule;
     #[inline]
-    fn put(&mut self, field: Field) -> Result<(), PeerError> {
+    fn put(&mut self, field: Field) -> Result<(), HttpRule> {
         self.push(field);
         Ok(())
     }
@@ -167,9 +167,9 @@ impl FieldSink for Vec<Field> {
 pub(crate) struct Discard;
 
 impl FieldSink for Discard {
-    type Error = PeerError;
+    type Error = HttpRule;
     #[inline]
-    fn put(&mut self, _field: Field) -> Result<(), PeerError> {
+    fn put(&mut self, _field: Field) -> Result<(), HttpRule> {
         Ok(())
     }
 }
@@ -232,8 +232,8 @@ pub(crate) fn find_line(
     line_start: usize,
     scan: &mut usize,
     budget: usize,
-    too_long: impl FnOnce() -> PeerError,
-) -> Result<Option<usize>, PeerError> {
+    too_long: impl FnOnce() -> HttpRule,
+) -> Result<Option<usize>, HttpRule> {
     let limit = line_start.saturating_add(budget);
     let from = (*scan).max(line_start);
     let hay = msg.get(from..msg.len().min(limit)).unwrap_or(&[]);
@@ -243,7 +243,7 @@ pub(crate) fn find_line(
         Some(i) => {
             let lf = from + i;
             if lf == line_start || msg.get(lf - 1) != Some(&b'\r') {
-                return Err(PeerError::BareLf);
+                return Err(HttpRule::BareLf);
             }
             Ok(Some(lf - 1))
         }
@@ -262,7 +262,44 @@ pub(crate) struct HeadScanner {
     pub(crate) fields: Vec<Field>,
 }
 
+/// A completed scan borrows its bytes and index for the same lifetime.
+#[derive(Clone, Copy)]
+pub(crate) struct ScannedHead<'a> {
+    bytes: &'a [u8],
+    fields: &'a [Field],
+    start_line: usize,
+}
+impl<'a> ScannedHead<'a> {
+    pub(crate) fn bytes(self) -> &'a [u8] {
+        self.bytes
+    }
+    pub(crate) fn fields(self) -> &'a [Field] {
+        self.fields
+    }
+    pub(crate) fn start(self) -> usize {
+        self.start_line
+    }
+}
+impl LineScan {
+    pub(crate) fn finished<'a>(&self, bytes: &'a [u8], fields: &'a [Field]) -> ScannedHead<'a> {
+        debug_assert_eq!(self.line_start, bytes.len());
+        debug_assert_eq!(self.section.count, fields.len());
+        debug_assert_eq!(
+            self.start_line.unwrap() + self.section.used() + 4,
+            bytes.len()
+        );
+        ScannedHead {
+            bytes,
+            fields,
+            start_line: self.start_line(),
+        }
+    }
+}
 impl HeadScanner {
+    pub(crate) fn finished<'a>(&'a self, bytes: &'a [u8]) -> ScannedHead<'a> {
+        self.lines.finished(bytes, &self.fields)
+    }
+
     pub(crate) const fn new() -> Self {
         Self {
             lines: LineScan::new(),
@@ -278,7 +315,7 @@ impl HeadScanner {
 
     /// Fields scanned in the current section, stored or not.
     pub(crate) fn field_count(&self) -> usize {
-        self.lines.count
+        self.lines.section.count
     }
 
     /// See [`LineScan::start_line`].
@@ -297,96 +334,29 @@ impl HeadScanner {
     }
 
     /// Scans `msg` (the bytes from the start of the head to the end of input).
-    /// With `store` the fields are kept in [`fields`](Self::fields);
-    /// otherwise they are validated and counted only.
+    /// Keep the index, including on an incremental read.
     #[inline]
     pub(crate) fn advance(
         &mut self,
         msg: &[u8],
         limits: &Limits,
         kind: HeadKind,
-        store: bool,
-    ) -> Result<Scan, PeerError> {
-        if store {
-            self.lines.advance(msg, limits, kind, &mut self.fields)
-        } else {
-            self.lines.advance(msg, limits, kind, &mut Discard)
-        }
+    ) -> Result<Scan, HttpRule> {
+        self.lines.advance(msg, limits, kind, &mut self.fields)
+    }
+
+    /// Only trailers may be validated without retaining their fields.
+    pub(crate) fn discard_trailers(
+        &mut self,
+        msg: &[u8],
+        limits: &Limits,
+    ) -> Result<Scan, HttpRule> {
+        self.lines
+            .advance(msg, limits, HeadKind::Trailer, &mut Discard)
     }
 }
 
-/// A remaining allowance always reports the original bound.
-#[derive(Clone, Copy)]
-pub(crate) struct ByteBudget {
-    pub(crate) left: usize,
-    pub(crate) over: crate::OverLimit,
-}
-
-impl ByteBudget {
-    fn new(over: crate::OverLimit) -> Self {
-        Self {
-            left: usize::try_from(over.max()).expect("local byte budget"),
-            over,
-        }
-    }
-    fn after(self, used: usize) -> Self {
-        Self {
-            left: self.left.saturating_sub(used),
-            ..self
-        }
-    }
-    /// The receiver wins a tie.
-    fn tighter(self, other: Self) -> Self {
-        if self.left <= other.left { self } else { other }
-    }
-}
-
-pub(crate) struct SectionBudget {
-    bytes: ByteBudget,
-    line: ByteBudget,
-    count: crate::OverLimit,
-}
-
-impl SectionBudget {
-    pub(crate) fn new(limits: &Limits, trailer: bool) -> Self {
-        let (bytes, count) = if trailer {
-            (limits.over_trailer_bytes(), limits.over_trailer_fields())
-        } else {
-            (limits.over_header_bytes(), limits.over_headers())
-        };
-        Self {
-            bytes: ByteBudget::new(bytes),
-            line: ByteBudget::new(limits.over_field_line()),
-            count,
-        }
-    }
-    pub(crate) fn line(&self, used: usize) -> ByteBudget {
-        self.bytes.after(used).tighter(self.line)
-    }
-    pub(crate) fn head_line(&self, used: usize, offset: usize, limits: &Limits) -> ByteBudget {
-        self.line(used)
-            .tighter(ByteBudget::new(limits.over_head()).after(offset))
-    }
-    pub(crate) fn check(&self, bytes: usize, previous: usize) -> Result<(), PeerError> {
-        if bytes.saturating_add(2) > self.bytes.left {
-            return Err(self.bytes.over.into());
-        }
-        if previous as u64 >= self.count.max() {
-            return Err(PeerError::OverLimit(self.count));
-        }
-        Ok(())
-    }
-}
-
-pub(crate) fn start_budget(limits: &Limits, skipped: usize, whole: bool) -> ByteBudget {
-    let start = ByteBudget::new(limits.over_start_line()).after(skipped);
-    if whole {
-        start.tighter(ByteBudget::new(limits.over_head()).after(skipped))
-    } else {
-        start
-    }
-}
-
+use crate::limits::section::{SectionBudget, start_budget};
 /// The line-by-line state of a head scan: where the search stopped and
 /// what has been counted. Shared by the connections and the stateless
 /// parsers; the fields go to a [`FieldSink`].
@@ -404,8 +374,7 @@ pub(crate) struct LineScan {
     start_line: Option<usize>,
     /// The bytes of the empty lines taken off before the head.
     skipped: usize,
-    field_bytes: usize,
-    count: usize,
+    section: SectionBudget,
 }
 
 impl LineScan {
@@ -422,8 +391,7 @@ impl LineScan {
             line_start: 0,
             start_line: None,
             skipped: 0,
-            field_bytes: 0,
-            count: 0,
+            section: SectionBudget::EMPTY,
         }
     }
 
@@ -484,17 +452,14 @@ impl LineScan {
     ) -> Result<Scan, S::Error> {
         if kind != HeadKind::Trailer
             && self.start_line.is_none()
-            && !self.advance_start_line(msg, limits, kind)?
+            && !self.advance_start_line(msg, limits)?
         {
             return Ok(Scan::Partial);
         }
-        let section = SectionBudget::new(limits, kind == HeadKind::Trailer);
+        let base =
+            (kind == HeadKind::Head).then(|| self.skipped + self.line_start - self.section.used());
         loop {
-            let allowance = if kind == HeadKind::Head {
-                section.head_line(self.field_bytes, self.skipped + self.line_start, limits)
-            } else {
-                section.line(self.field_bytes)
-            };
+            let allowance = self.section.allowance(limits, base);
             let budget = allowance.left;
             let start = self.line_start;
             // A line is read at once when its search has not begun, which is
@@ -510,7 +475,7 @@ impl LineScan {
             let next = if let FieldScan::Complete(_, next) = seen {
                 next
             } else {
-                let too_long = || PeerError::from(allowance.over);
+                let too_long = || HttpRule::from(allowance.over);
                 let Some(end) = find_line(msg, start, &mut self.scan, budget, too_long)? else {
                     return Ok(Scan::Partial);
                 };
@@ -522,39 +487,34 @@ impl LineScan {
             };
             // Every field line must leave room for the blank line that ends
             // the section, so the section as a whole fits the budget.
-            let field_bytes = self.field_bytes + (next - start);
-            section.check(field_bytes, self.count)?;
+            self.section
+                .admit(limits, base, next - start)
+                .map_err(HttpRule::from)?;
             let field = if let FieldScan::Complete(field, _) = seen {
                 field
             } else {
                 complete_field(&msg[..next], start)?
             };
             sink.put(field)?;
-            self.field_bytes = field_bytes;
-            self.count += 1;
+
             self.step_over(next);
         }
     }
 
     /// Reads the start line. Returns whether it is complete.
-    fn advance_start_line(
-        &mut self,
-        msg: &[u8],
-        limits: &Limits,
-        kind: HeadKind,
-    ) -> Result<bool, PeerError> {
-        let allowance = start_budget(limits, self.skipped, kind == HeadKind::Head);
+    fn advance_start_line(&mut self, msg: &[u8], limits: &Limits) -> Result<bool, HttpRule> {
+        let allowance = start_budget(limits, self.skipped);
         let budget = allowance.left;
-        let too_long = || PeerError::from(allowance.over);
+        let too_long = || HttpRule::from(allowance.over);
         let Some(end) = find_line(msg, 0, &mut self.scan, budget, too_long)? else {
             return Ok(false);
         };
         let line = &msg[..end];
         if line.is_empty() {
-            return Err(PeerError::InvalidStartLine);
+            return Err(HttpRule::InvalidStartLine);
         }
         if find_byte(b'\r', line).is_some() {
-            return Err(PeerError::BareCr);
+            return Err(HttpRule::BareCr);
         }
         self.start_line = Some(end);
         self.step_over(end + 2);
@@ -625,13 +585,13 @@ fn field_line(msg: &[u8], start: usize) -> FieldScan {
 /// Reads a field line whose end is known (`msg` ends with its CR LF), and
 /// names the rule it breaks when it is refused.
 #[inline(never)]
-fn complete_field(msg: &[u8], start: usize) -> Result<Field, PeerError> {
+fn complete_field(msg: &[u8], start: usize) -> Result<Field, HttpRule> {
     match field_line(msg, start) {
         FieldScan::Complete(field, next) => {
             debug_assert_eq!(next, msg.len(), "a line ends at its first LF");
             Ok(field)
         }
-        FieldScan::BadValue(first) => Err(field_value_error(first)),
+        FieldScan::BadValue(first) => Err(field_value_error(first).into()),
         // A line that ends in CR LF is never incomplete.
         FieldScan::BadName | FieldScan::Incomplete => {
             Err(field_name_error(&msg[start..msg.len() - 2]))
@@ -642,17 +602,17 @@ fn complete_field(msg: &[u8], start: usize) -> Result<Field, PeerError> {
 /// Why a line (without its CR LF) that does not start with a token and a
 /// colon is refused.
 #[cold]
-fn field_name_error(line: &[u8]) -> PeerError {
+fn field_name_error(line: &[u8]) -> HttpRule {
     let colon = find_byte(b':', line);
     let name = &line[..colon.unwrap_or(line.len())];
     if line.first().is_some_and(|&b| is_ows(b)) {
-        PeerError::ObsFold
+        HttpRule::ObsFold
     } else if colon.is_some() && name.last().is_some_and(|&b| is_ows(b)) {
-        PeerError::WhitespaceBeforeColon
+        HttpRule::WhitespaceBeforeColon
     } else if find_byte(b'\r', name).is_some() {
-        PeerError::BareCr
+        HttpRule::BareCr
     } else {
-        PeerError::InvalidHeaderName
+        HttpRule::InvalidHeaderName
     }
 }
 

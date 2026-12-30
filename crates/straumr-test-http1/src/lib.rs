@@ -13,7 +13,7 @@ pub mod sections;
 
 use reference::{Framing, NameValue, Seen, Stop};
 use straumr_http_core::{
-    BodyFraming, ClientConn, ClientEvent, ClientLeniency, HandOff, LimitKind, Limits, PeerError,
+    BodyFraming, ClientConn, ClientEvent, ClientLeniency, HandOff, HttpRule, LimitKind, Limits,
     Request, Response, ResponseHead, ServerConn, ServerEvent, Version,
 };
 
@@ -46,7 +46,7 @@ pub enum Ev {
     End,
     Upgraded(Vec<u8>),
     Closed,
-    Err(PeerError),
+    Err(HttpRule),
 }
 
 /// What the drivers ask of the connection beyond the defaults.
@@ -230,10 +230,10 @@ pub fn observe_server(input: &[u8]) -> Vec<Seen> {
                     fields: bytes(fields_of(r.headers())),
                     framing: match r.framing() {
                         BodyFraming::None => Framing::Length(0),
-                        BodyFraming::Length(n) if n > 0 => Framing::Length(n),
+                        BodyFraming::Length(n) => Framing::Length(n.get()),
                         BodyFraming::Chunked => Framing::Chunked,
                         // Nothing runs until close, and no length is zero.
-                        other @ (BodyFraming::Length(_) | BodyFraming::UntilClose) => {
+                        other @ BodyFraming::UntilClose => {
                             panic!("a request framed as {other:?}")
                         }
                     },
@@ -283,7 +283,7 @@ pub fn observe_server(input: &[u8]) -> Vec<Seen> {
             }
             Ok(ServerEvent::Closed) => break Stop::Closed,
             Ok(ServerEvent::AwaitingResponse) => panic!("unexpected wait for response"),
-            Err(PeerError::UnexpectedEof) => break Stop::Incomplete,
+            Err(HttpRule::UnexpectedEof) => break Stop::Incomplete,
             Err(_) => break Stop::Refused,
         }
     };
@@ -404,7 +404,7 @@ pub fn drive_client_heads(
 }
 
 /// The first error a server reports for `input` fed whole, if any.
-pub fn server_error(input: &[u8]) -> Option<PeerError> {
+pub fn server_error(input: &[u8]) -> Option<HttpRule> {
     drive_server(&[input], Limits::new())
         .into_iter()
         .find_map(|e| match e {
@@ -424,7 +424,7 @@ impl Ev {
 }
 
 /// The refusal of a start line that has all of `max` bytes and no end.
-pub fn over_start_line(max: usize) -> PeerError {
+pub fn over_start_line(max: usize) -> HttpRule {
     let limits = Limits::new().try_with_max_start_line(max).unwrap();
     let mut conn = ServerConn::with_limits(limits);
     assert_eq!(conn.feed(&vec![b'M'; max]), max);

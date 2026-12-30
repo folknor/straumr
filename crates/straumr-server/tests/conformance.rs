@@ -785,7 +785,7 @@ fn abc(kind: &str) -> Reply {
 const TEXT: &[u8] = b"hello";
 
 /// The replies that need no more than the head, for every kind of driver.
-fn plain(head: &RequestHead<'_>) -> Option<Response> {
+fn plain(head: &straumr_http_core::RequestMessage<'_>) -> Option<Response> {
     let ok = Response::new(FinalStatus::OK);
     Some(match (head.method_str(), head.target()) {
         ("CONNECT", "ok.test:443") => ok,
@@ -1569,7 +1569,7 @@ fn blamed((phase, kind): Failure, cause: FailureCause, row: &Row) -> bool {
     match (phase, kind) {
         (Phase::Response, _) => cause == FailureCause::Application,
         (Phase::Handler, ErrorKind::InvalidData) => {
-            matches!(cause, FailureCause::Peer(peer) if !matches!(peer, straumr_server::PeerError::OverLimit(_)))
+            matches!(cause, FailureCause::Peer(peer) if !matches!(peer, straumr_server::HttpRule::OverLimit(_)))
         }
         (Phase::Handler, _) => cause == FailureCause::Application,
         (_, ErrorKind::TimedOut) => cause == FailureCause::Timeout,
@@ -1577,11 +1577,11 @@ fn blamed((phase, kind): Failure, cause: FailureCause, row: &Row) -> bool {
         (_, ErrorKind::InvalidData) if row.over => cause == FailureCause::Limit,
         (_, ErrorKind::InvalidData) if row.max_body < u64::MAX => matches!(
             cause,
-            FailureCause::Peer(straumr_server::PeerError::OverLimit(over))
+            FailureCause::Peer(straumr_server::HttpRule::OverLimit(over))
                 if (over.limit(), over.max()) == (straumr_server::LimitKind::Body, row.max_body)
         ),
         (_, ErrorKind::InvalidData) => {
-            matches!(cause, FailureCause::Peer(peer) if !matches!(peer, straumr_server::PeerError::OverLimit(_)))
+            matches!(cause, FailureCause::Peer(peer) if !matches!(peer, straumr_server::HttpRule::OverLimit(_)))
         }
         _ => false,
     }

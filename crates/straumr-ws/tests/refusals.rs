@@ -43,17 +43,17 @@ fn requests() -> [(Vec<u8>, &'static [u8], RequestRefusal); 5] {
         (
             b"GET / HTTP/2.0\r\nHost: a\r\n\r\n".to_vec(),
             b"HTTP/1.1 505 ",
-            RequestRefusal::HttpHead(straumr_ws::PeerError::UnsupportedVersion),
+            RequestRefusal::HttpHead(straumr_ws::HttpRule::UnsupportedVersion),
         ),
         (
             b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec(),
             b"HTTP/1.1 505 ",
-            RequestRefusal::HttpHead(straumr_ws::PeerError::UnsupportedVersion),
+            RequestRefusal::HttpHead(straumr_ws::HttpRule::UnsupportedVersion),
         ),
         (
             b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n".to_vec(),
             b"HTTP/1.1 501 ",
-            RequestRefusal::HttpHead(straumr_ws::PeerError::UnsupportedTransferEncoding),
+            RequestRefusal::HttpHead(straumr_ws::HttpRule::UnsupportedTransferEncoding),
         ),
     ]
 }

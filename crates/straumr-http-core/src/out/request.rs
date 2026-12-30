@@ -10,7 +10,7 @@ use std::fmt;
 
 use super::{Framing, OutBody};
 use crate::{
-    BodyFraming, HeaderValues, ListElements, Method, RequestHead, UsageError,
+    BodySize, HeaderValues, ListElements, Method, RequestHead, UsageError,
     fields::check_request_field, grammar::Offered, grammar::list_elements, headers::FieldLines,
     parse::interpret::check_target, redact::Hidden,
 };
@@ -37,10 +37,10 @@ impl RequestFacts {
         name: &str,
         value: &[u8],
         sensitive: bool,
-    ) -> Result<(), UsageError> {
+    ) -> Result<(), crate::FieldRule> {
         self.has_host |= check_request_field(name, value, self.has_host)?;
         if method == Method::TRACE && crate::fields::trace_credential(name.as_bytes(), sensitive) {
-            return Err(UsageError::TraceCredential);
+            return Err(crate::FieldRule::TraceCredential);
         }
         if self.expect == Continue::Absent
             && crate::fields::expects_continue(name.as_bytes(), value)
@@ -244,7 +244,7 @@ impl Request {
     /// to a proxy) stays absolute, which an origin server also accepts (RFC
     /// 9112 section 3.2.2); rewrite it with [`Request::new`] if the upstream
     /// wants origin form. `host` is not copied: it is written from
-    /// [`RequestHead::host`](crate::RequestHead::host), the authority this
+    /// [`crate::RequestMessage::host`](crate::RequestMessage::host), the authority this
     /// proxy read. Absolute-form targets (RFC 9112 section 3.2.2) and
     /// `CONNECT` supply their own authority. Other requests use the `Host`
     /// field. Add `via` and forwarding fields with
@@ -264,9 +264,9 @@ impl Request {
     /// section 7.6.1 requires, including end-to-end names such as
     /// `authorization` or `x-forwarded-for`: a client can strip fields a
     /// proxy relies on this way. Check
-    /// [`hop_by_hop`](crate::RequestHead::hop_by_hop) first if the next hop
+    /// [`hop_by_hop`](crate::RequestMessage::hop_by_hop) first if the next hop
     /// must see one of them. The options are read once, as for
-    /// [`RequestHead::end_to_end_headers`](crate::RequestHead::end_to_end_headers).
+    /// [`crate::RequestMessage::end_to_end_headers`](crate::RequestMessage::end_to_end_headers).
     ///
     /// # Errors
     ///
@@ -321,12 +321,25 @@ impl Request {
             }
             return request;
         }
+        request.forward_message(head, None)
+    }
+
+    /// Only translation to HTTP/1 combines cookie crumbs. A received
+    /// HTTP/1 field stays in place, including any repeated Cookie field.
+    pub(crate) fn forward_message(
+        self,
+        head: &crate::RequestMessage<'_>,
+        cookies: Option<Vec<u8>>,
+    ) -> Self {
+        let mut request = self;
         if let Some(host) = head.host() {
             request = request.generated_header("host", host);
         }
         let hop = head.hop_by_hop();
         for (name, value) in head.headers() {
-            if !hop.forward_request_field(name) {
+            if !hop.forward_request_field(name)
+                || (cookies.is_some() && name.eq_ignore_ascii_case("cookie"))
+            {
                 continue;
             }
             if !head.expects_continue() && crate::fields::expects_continue(name.as_bytes(), value) {
@@ -354,10 +367,13 @@ impl Request {
                 request = request.header(name, value);
             }
         }
-        match head.framing() {
-            BodyFraming::Chunked => request.chunked(),
-            BodyFraming::Length(n) => request.content_length(n),
-            BodyFraming::None | BodyFraming::UntilClose => request,
+        if let Some(value) = cookies {
+            request = request.header("cookie", value);
+        }
+        match head.body_size() {
+            BodySize::Unmeasured => request.chunked(),
+            BodySize::Length(n) => request.content_length(n.get()),
+            BodySize::Empty => request,
         }
     }
 
@@ -368,7 +384,7 @@ impl Request {
     /// [`trace_credential`](crate::fields::trace_credential). Leave out any other
     /// sensitive fields too (RFC 9110 section 9.3.8).
     /// A second `host`, or a `host` value
-    /// that is not `host[:port]`, is refused with [`UsageError::InvalidHost`].
+    /// that is not `host[:port]`, is refused with [`crate::FieldRule::InvalidHost`].
     ///
     /// # Examples
     ///
@@ -408,13 +424,13 @@ impl Request {
     ) -> Self {
         if self.error.is_none() {
             let value = input.as_ref();
-            self.error = self
+            let fault = self
                 .facts
                 .observe(&self.method, name, value, input.is_sensitive())
                 .and_then(|()| self.fields.push(name, value))
                 .err();
             let generated = section == crate::FieldSection::Generated;
-            if let Some(error) = self.error {
+            if let Some(error) = fault {
                 let index = if generated {
                     self.generated
                 } else {
@@ -536,7 +552,7 @@ impl Request {
     /// [`ClientEvent::Upgraded`](crate::ClientEvent::Upgraded).
     ///
     /// `protocol` is a token or a `name/version` product token; anything
-    /// else is refused with [`UsageError::InvalidHeaderValue`]. `h2c` is
+    /// else is refused with [`UsageError::InvalidProtocol`]. `h2c` is
     /// refused with [`UsageError::DeprecatedProtocol`]: RFC 9113 section 3.1
     /// deprecates the HTTP/2 upgrade.
     ///
@@ -681,7 +697,7 @@ mod tests {
             let mut out = Vec::new();
             assert_eq!(
                 ClientConn::new().send_request(&request, &mut out),
-                Err(UsageError::TraceCredential.at(section.field(index)))
+                Err(crate::FieldRule::TraceCredential.at(section.field(index)))
             );
             assert!(out.is_empty());
         }
@@ -778,8 +794,8 @@ mod tests {
         assert_eq!(
             std::error::Error::source(&error)
                 .unwrap()
-                .downcast_ref::<UsageError>(),
-            Some(&UsageError::InvalidHeaderValue)
+                .downcast_ref::<crate::FieldRule>(),
+            Some(&crate::FieldRule::InvalidHeaderValue)
         );
         assert!(!format!("{error:?} {error}").contains("secret"));
         assert!(out.is_empty());
@@ -796,16 +812,16 @@ mod tests {
                 .header("host", "a")
                 .header("Host", "b")
                 .error(),
-            Some(UsageError::DuplicateHost.at(crate::FieldSection::Request.field(1)))
+            Some(crate::FieldRule::DuplicateHost.at(crate::FieldSection::Request.field(1)))
         );
         assert_eq!(
             Request::get("/").header("host", "a b").error(),
-            Some(UsageError::InvalidHost.at(crate::FieldSection::Request.field(0)))
+            Some(crate::FieldRule::InvalidHost.at(crate::FieldSection::Request.field(0)))
         );
         assert!(Request::get("/").header("host", "a").facts.has_host);
         assert_eq!(
             Request::get("/").upgrade("a b").error(),
-            Some(UsageError::InvalidHeaderValue)
+            Some(UsageError::InvalidProtocol)
         );
     }
 

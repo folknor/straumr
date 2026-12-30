@@ -2,7 +2,7 @@
 
 use crate::{
     BodyFraming, UsageError,
-    error::PeerError,
+    error::HttpRule,
     grammar::{hex_value, is_ows, is_tchar, skip_ows, skip_value},
     limits::Limits,
     parse::scanner::{HeadKind, HeadScanner, Scan, find_line},
@@ -52,7 +52,7 @@ fn abandoned_body_identities_do_not_wrap() {
 
 pub(crate) struct Progress {
     pub(crate) consumed: usize,
-    pub(crate) step: Result<Step, PeerError>,
+    pub(crate) step: Result<Step, HttpRule>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,26 +119,6 @@ pub(crate) struct Decoder {
     ext_bytes: usize,
 }
 
-impl BodyFraming {
-    /// Whether the decoder is done immediately after the head. A chunked
-    /// body still needs its final chunk even if it contains no data.
-    #[must_use]
-    pub fn ends_at_head(self) -> bool {
-        let mut decoder = Decoder::new();
-        decoder.start(self);
-        decoder.is_done()
-    }
-}
-
-#[test]
-fn immediate_completion_requires_no_more_framing() {
-    assert!(BodyFraming::None.ends_at_head());
-    assert!(BodyFraming::Length(0).ends_at_head());
-    assert!(!BodyFraming::Length(1).ends_at_head());
-    assert!(!BodyFraming::Chunked.ends_at_head());
-    assert!(!BodyFraming::UntilClose.ends_at_head());
-}
-
 impl Decoder {
     pub(crate) const fn new() -> Self {
         Self {
@@ -185,7 +165,7 @@ impl Decoder {
         limits: &Limits,
         trailers: &mut HeadScanner,
         mode: TrailerMode,
-    ) -> Result<Received, PeerError> {
+    ) -> Result<Received, HttpRule> {
         let Progress { consumed, step } =
             self.step(buf.unread(), buf.is_eof(), limits, trailers, mode);
         buf.consume(consumed);
@@ -234,8 +214,8 @@ impl Decoder {
         self.total = 0;
         self.ext_bytes = 0;
         self.state = match framing {
-            BodyFraming::None | BodyFraming::Length(0) => State::Done,
-            BodyFraming::Length(n) => State::Length { remaining: n },
+            BodyFraming::None => State::Done,
+            BodyFraming::Length(n) => State::Length { remaining: n.get() },
             BodyFraming::Chunked => State::ChunkSize,
             BodyFraming::UntilClose => State::UntilClose,
         };
@@ -270,7 +250,7 @@ impl Decoder {
                     State::Length { remaining } | State::ChunkData { remaining } => {
                         if input.is_empty() {
                             return if eof {
-                                Err(PeerError::UnexpectedEof)
+                                Err(HttpRule::UnexpectedEof)
                             } else {
                                 Ok(Step::NeedMore)
                             };
@@ -330,7 +310,7 @@ impl Decoder {
                             )?
                             else {
                                 return if eof {
-                                    Err(PeerError::UnexpectedEof)
+                                    Err(HttpRule::UnexpectedEof)
                                 } else {
                                     Ok(Step::NeedMore)
                                 };
@@ -365,15 +345,20 @@ impl Decoder {
                         }
                         [] | [b'\r'] => {
                             return if eof {
-                                Err(PeerError::UnexpectedEof)
+                                Err(HttpRule::UnexpectedEof)
                             } else {
                                 Ok(Step::NeedMore)
                             };
                         }
-                        _ => return Err(PeerError::InvalidChunkTerminator),
+                        _ => return Err(HttpRule::InvalidChunkTerminator),
                     },
                     State::Trailers => {
-                        match trailers.advance(input, limits, HeadKind::Trailer, store)? {
+                        let scan = if store {
+                            trailers.advance(input, limits, HeadKind::Trailer)?
+                        } else {
+                            trailers.discard_trailers(input, limits)?
+                        };
+                        match scan {
                             // Reporting may have been enabled after entire fields
                             // were discarded. The section is still buffered. Rebuild
                             // its index once, at completion, so toggling the setting
@@ -408,7 +393,7 @@ impl Decoder {
                             }
                             Scan::Partial => {
                                 return if eof {
-                                    Err(PeerError::UnexpectedEof)
+                                    Err(HttpRule::UnexpectedEof)
                                 } else {
                                     Ok(Step::NeedMore)
                                 };
@@ -426,19 +411,19 @@ impl Decoder {
 /// leading zeros included, so the size cannot overflow. Returns it and the
 /// number of digits. This is the only code that reads a chunk size.
 #[inline(always)]
-fn chunk_size(input: &[u8]) -> Result<(u64, usize), PeerError> {
+fn chunk_size(input: &[u8]) -> Result<(u64, usize), HttpRule> {
     let mut size = 0u64;
     let mut digits = 0;
     while let Some(d) = input.get(digits).and_then(|&b| hex_value(b)) {
         if digits == crate::tuning::MAX_CHUNK_DIGITS {
-            return Err(PeerError::OverLimit(crate::OverLimit::CHUNK_DIGITS));
+            return Err(HttpRule::OverLimit(crate::OverLimit::CHUNK_DIGITS));
         }
         size = (size << 4) | u64::from(d);
         digits += 1;
     }
     (digits > 0)
         .then_some((size, digits))
-        .ok_or(PeerError::InvalidChunkSize)
+        .ok_or(HttpRule::InvalidChunkSize)
 }
 
 /// A chunk line of a size and CR LF, nothing else: returns the size and the
@@ -458,31 +443,31 @@ fn bare_chunk_line(input: &[u8]) -> Option<(u64, usize)> {
 /// `chunk-ext = *( BWS ";" BWS ext-name [ BWS "=" BWS ext-val ] )`, where
 /// `ext-val` is a token or a quoted string. Extensions are validated and
 /// discarded: their meaning is defined per extension and none is in use.
-pub(crate) fn parse_chunk_line(line: &[u8]) -> Result<(u64, usize), PeerError> {
+pub(crate) fn parse_chunk_line(line: &[u8]) -> Result<(u64, usize), HttpRule> {
     let (size, digits) = chunk_size(line)?;
     let mut rest = &line[digits..];
     if rest.first().is_some_and(|&b| b != b';' && !is_ows(b)) {
-        return Err(PeerError::InvalidChunkSize);
+        return Err(HttpRule::InvalidChunkSize);
     }
     while !rest.is_empty() {
         rest = skip_ows(rest);
         let [b';', after @ ..] = rest else {
-            return Err(PeerError::InvalidChunkExtension);
+            return Err(HttpRule::InvalidChunkExtension);
         };
         rest = skip_ows(after);
         let name_len = rest.iter().take_while(|&&b| is_tchar(b)).count();
         if name_len == 0 {
-            return Err(PeerError::InvalidChunkExtension);
+            return Err(HttpRule::InvalidChunkExtension);
         }
         rest = &rest[name_len..];
         let after_bws = skip_ows(rest);
         if let [b'=', value @ ..] = after_bws {
-            rest = skip_value(skip_ows(value)).ok_or(PeerError::InvalidChunkExtension)?;
+            rest = skip_value(skip_ows(value)).ok_or(HttpRule::InvalidChunkExtension)?;
         }
         // Whitespace that is not followed by another extension is not part
         // of the grammar.
         if !rest.is_empty() && skip_ows(rest).is_empty() {
-            return Err(PeerError::InvalidChunkExtension);
+            return Err(HttpRule::InvalidChunkExtension);
         }
     }
     Ok((size, line.len() - digits))
@@ -627,10 +612,10 @@ mod tests {
         }
         assert_eq!(parse_chunk_line(b"5"), Ok((5, 0)));
         assert_eq!(parse_chunk_line(b"5;x"), Ok((5, 2)));
-        assert_eq!(parse_chunk_line(b"5x"), Err(PeerError::InvalidChunkSize));
+        assert_eq!(parse_chunk_line(b"5x"), Err(HttpRule::InvalidChunkSize));
         assert_eq!(
             parse_chunk_line(b"5 "),
-            Err(PeerError::InvalidChunkExtension)
+            Err(HttpRule::InvalidChunkExtension)
         );
     }
 
@@ -638,7 +623,7 @@ mod tests {
         framing: BodyFraming,
         input: &[u8],
         limits: &Limits,
-    ) -> Result<Vec<u8>, PeerError> {
+    ) -> Result<Vec<u8>, HttpRule> {
         let mut d = Decoder::new();
         d.start(framing);
         let mut trailers = HeadScanner::new();
@@ -661,7 +646,7 @@ mod tests {
                 // Reported trailers are consumed on the next step.
                 Step::Trailers(_) => assert!(!trailers.fields.is_empty()),
                 Step::Done => return Ok(body),
-                Step::NeedMore => return Err(PeerError::UnexpectedEof),
+                Step::NeedMore => return Err(HttpRule::UnexpectedEof),
             }
         }
     }
@@ -679,32 +664,32 @@ mod tests {
         assert_eq!(parse_chunk_line(b"0000000000000001"), Ok((1, 0)));
         assert_eq!(
             parse_chunk_line(b"00000000000000001"),
-            Err(PeerError::OverLimit(crate::OverLimit::CHUNK_DIGITS))
+            Err(HttpRule::OverLimit(crate::OverLimit::CHUNK_DIGITS))
         );
         assert_eq!(parse_chunk_line(b"ffffffffffffffff"), Ok((u64::MAX, 0)));
-        assert_eq!(parse_chunk_line(b""), Err(PeerError::InvalidChunkSize));
-        assert_eq!(parse_chunk_line(b" 5"), Err(PeerError::InvalidChunkSize));
-        assert_eq!(parse_chunk_line(b"5x"), Err(PeerError::InvalidChunkSize));
-        assert_eq!(parse_chunk_line(b"0x5"), Err(PeerError::InvalidChunkSize));
+        assert_eq!(parse_chunk_line(b""), Err(HttpRule::InvalidChunkSize));
+        assert_eq!(parse_chunk_line(b" 5"), Err(HttpRule::InvalidChunkSize));
+        assert_eq!(parse_chunk_line(b"5x"), Err(HttpRule::InvalidChunkSize));
+        assert_eq!(parse_chunk_line(b"0x5"), Err(HttpRule::InvalidChunkSize));
         assert_eq!(
             parse_chunk_line(b"5 "),
-            Err(PeerError::InvalidChunkExtension)
+            Err(HttpRule::InvalidChunkExtension)
         );
         assert_eq!(
             parse_chunk_line(b"5;"),
-            Err(PeerError::InvalidChunkExtension)
+            Err(HttpRule::InvalidChunkExtension)
         );
         assert_eq!(
             parse_chunk_line(b"5;a="),
-            Err(PeerError::InvalidChunkExtension)
+            Err(HttpRule::InvalidChunkExtension)
         );
         assert_eq!(
             parse_chunk_line(b"5;a=\"x"),
-            Err(PeerError::InvalidChunkExtension)
+            Err(HttpRule::InvalidChunkExtension)
         );
         assert_eq!(
             parse_chunk_line(b"5;a b"),
-            Err(PeerError::InvalidChunkExtension)
+            Err(HttpRule::InvalidChunkExtension)
         );
         assert_eq!(parse_chunk_line(b"5 ;a = b ;c"), Ok((5, 10)));
     }
@@ -727,11 +712,15 @@ mod tests {
     #[test]
     fn test_chunk_terminator_and_eof_errors() {
         let r = decode_all(BodyFraming::Chunked, b"1\r\naXY", &Limits::new());
-        assert_eq!(r, Err(PeerError::InvalidChunkTerminator));
+        assert_eq!(r, Err(HttpRule::InvalidChunkTerminator));
         let r = decode_all(BodyFraming::Chunked, b"1\r\na\r", &Limits::new());
-        assert_eq!(r, Err(PeerError::UnexpectedEof));
-        let r = decode_all(BodyFraming::Length(5), b"abc", &Limits::new());
-        assert_eq!(r, Err(PeerError::UnexpectedEof));
+        assert_eq!(r, Err(HttpRule::UnexpectedEof));
+        let r = decode_all(
+            BodyFraming::Length(std::num::NonZeroU64::new(5).unwrap()),
+            b"abc",
+            &Limits::new(),
+        );
+        assert_eq!(r, Err(HttpRule::UnexpectedEof));
         let r = decode_all(BodyFraming::UntilClose, b"abc", &Limits::new());
         assert_eq!(r.as_deref(), Ok(&b"abc"[..]));
         let r = decode_all(

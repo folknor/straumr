@@ -1,8 +1,8 @@
 //! Shared HTTP field classification and outgoing validation.
 
 use crate::{
-    PeerError, UsageError,
-    grammar::{Protocol, check_trimmed_value, is_token, list_members, trim_ows},
+    UsageError,
+    grammar::{FieldSyntax, Protocol, check_trimmed_value, is_token, list_members, trim_ows},
 };
 
 pub const PROXY_AUTHENTICATE: &str = "proxy-authenticate";
@@ -291,21 +291,21 @@ pub fn is_trailer_forbidden(name: &[u8]) -> bool {
 /// Checks the protocol of a `101`: a token or a `name/version` product
 /// token, never `h2c` (RFC 9113 section 3.1).
 pub(crate) fn check_upgrade_protocol(protocol: &[u8]) -> Result<(), UsageError> {
-    Protocol::parse(protocol).map(|_| ())
+    Protocol::parse(protocol).map(|_| ()).map_err(Into::into)
 }
 
 /// Checks the protocols of a `426`: a comma-separated list, each member as for
 /// a `101`. What passes is a valid field value.
 pub(crate) fn check_advertised_protocols(protocols: &[u8]) -> Result<(), UsageError> {
     if trim_ows(protocols).len() != protocols.len() {
-        return Err(UsageError::InvalidHeaderValue);
+        return Err(UsageError::InvalidProtocol);
     }
     list_members(protocols).try_for_each(check_upgrade_protocol)
 }
 
 /// Checks one outgoing response field with the rules of
 /// [`crate::Response::header`]; returns whether it is the `date` field.
-pub(crate) fn check_response_field(name: &str, value: &[u8]) -> Result<bool, UsageError> {
+pub(crate) fn check_response_field(name: &str, value: &[u8]) -> Result<bool, crate::FieldRule> {
     check_field(name, value, is_h1_managed_field(name.as_bytes()))?;
     Ok(Role::of(name.as_bytes()) == Role::Date)
 }
@@ -325,9 +325,9 @@ pub(crate) fn check_trailers(trailers: &[(&str, &[u8])]) -> Result<(), UsageErro
 ///
 /// # Errors
 /// A forbidden name takes precedence over a malformed value.
-pub fn validate_trailer(name: &str, value: &[u8]) -> Result<(), UsageError> {
+pub fn validate_trailer(name: &str, value: &[u8]) -> Result<(), crate::FieldRule> {
     if is_trailer_forbidden(name.as_bytes()) {
-        return Err(UsageError::ForbiddenTrailer);
+        return Err(crate::FieldRule::ForbiddenTrailer);
     }
     validate_field(name, value)
 }
@@ -349,7 +349,7 @@ fn trailer_errors_follow_field_order_then_name_before_value() {
     let other = ("bad name", b"".as_slice());
     assert_eq!(
         check_trailers(&[bad, other]),
-        Err(UsageError::ForbiddenTrailer.at(crate::FieldSection::Trailers.field(0)))
+        Err(crate::FieldRule::ForbiddenTrailer.at(crate::FieldSection::Trailers.field(0)))
     );
     assert_eq!(
         check_trailers(&[other, bad]),
@@ -363,30 +363,26 @@ fn trailer_errors_follow_field_order_then_name_before_value() {
 /// # Errors
 ///
 /// Rejects non-token names, control bytes and surrounding whitespace.
-pub fn validate_field(name: &str, value: &[u8]) -> Result<(), UsageError> {
+pub fn validate_field(name: &str, value: &[u8]) -> Result<(), crate::FieldRule> {
     check_field(name, value, false)
 }
 
 /// Checks one outgoing field: a token name that is not `reserved`, and a
 /// value without control bytes or surrounding whitespace.
-fn check_field(name: &str, value: &[u8], reserved: bool) -> Result<(), UsageError> {
+fn check_field(name: &str, value: &[u8], reserved: bool) -> Result<(), crate::FieldRule> {
     // All managed names are tokens, so this also preserves the error
     // precedence for a managed field with an invalid value.
     if reserved {
-        return Err(UsageError::ReservedHeader);
+        return Err(crate::FieldRule::ReservedHeader);
     }
-    check_field_parts(name, value).map_err(|error| match error {
-        PeerError::InvalidHeaderName => UsageError::InvalidHeaderName,
-        PeerError::BareCr => UsageError::BareCr,
-        _ => UsageError::InvalidHeaderValue,
-    })
+    check_field_parts(name, value).map_err(Into::into)
 }
 
 /// Checks a field that is given as a name and a value and not as a line. The
 /// whitespace around a value is part of the line, so there must be none.
-pub(crate) fn check_field_parts(name: &str, value: &[u8]) -> Result<(), PeerError> {
+pub(crate) fn check_field_parts(name: &str, value: &[u8]) -> Result<(), FieldSyntax> {
     if !is_token(name.as_bytes()) {
-        return Err(PeerError::InvalidHeaderName);
+        return Err(FieldSyntax::InvalidHeaderName);
     }
     check_trimmed_value(value)
 }
@@ -396,13 +392,13 @@ pub(crate) fn check_request_field(
     name: &str,
     value: &[u8],
     has_host: bool,
-) -> Result<bool, UsageError> {
+) -> Result<bool, crate::FieldRule> {
     let host = Role::of(name.as_bytes()) == Role::Host;
     if host && has_host {
-        return Err(UsageError::DuplicateHost);
+        return Err(crate::FieldRule::DuplicateHost);
     }
     if host && !crate::grammar::is_host_value(value) {
-        return Err(UsageError::InvalidHost);
+        return Err(crate::FieldRule::InvalidHost);
     }
     check_field(name, value, is_h1_managed_field(name.as_bytes()))?;
     Ok(host)

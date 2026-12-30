@@ -1,7 +1,7 @@
 //! The server side of an HTTP/1.1 connection, without I/O.
 
 use crate::{
-    CloseReason, Headers, HttpDate, Limits, PeerError, Persistence, RequestHead, Response, Span,
+    CloseReason, Headers, HttpDate, HttpRule, Limits, Persistence, RequestHead, Response, Span,
     UsageError, Version,
     body::{BodyLength, BodyToken, Decoder, Encoder, Received, TrailerMode},
     buffer::Buffer,
@@ -13,7 +13,7 @@ use crate::{
         interpret::{RequestInfo, interpret_request, parse_version},
         scanner::{FieldSpan, HeadKind, HeadScanner, Scan},
     },
-    preface::is_h2_preface,
+    preface::h2_preface,
     status::{HandOff, ResponseKind, response_kind, write_status_line},
     wire::{push_framing, write_field},
     write::{BodyPlan, Output, ResponseHeadRef},
@@ -50,7 +50,7 @@ pub enum ServerEvent<'a> {
     /// this point on; starting it while body bytes are still unread abandons
     /// the body (no more of it is reported) and closes the connection
     /// afterwards (a request without a body stays keep-alive). If the head
-    /// [`expects_continue`](RequestHead::expects_continue), answer with
+    /// [`expects_continue`](crate::RequestMessage::expects_continue), answer with
     /// [`send_continue`](ServerConn::send_continue) or a final response
     /// before waiting for the body.
     Request(RequestHead<'a>),
@@ -67,7 +67,7 @@ pub enum ServerEvent<'a> {
     /// ([`is_trailer_forbidden`](crate::fields::is_trailer_forbidden)).
     /// Keep the rest apart from the head: only the definition of a field can
     /// allow it to be merged. To forward them, also leave out those that
-    /// [`RequestHead::hop_by_hop`] names.
+    /// [`crate::RequestMessage::hop_by_hop`] names.
     Trailers(Headers<'a>),
     /// The request is complete. Send the response if it has not been sent.
     RequestEnd,
@@ -182,11 +182,11 @@ enum ContinueState {
 impl Exchange {
     fn new(info: RequestInfo) -> Self {
         let mut decoder = Decoder::new();
-        decoder.start(info.framing);
+        decoder.start(info.wire.framing);
         Self {
             info,
             response: ResponsePhase::Idle,
-            persistence: info.persistence,
+            persistence: info.wire.persistence,
             body: BodyRead::Reading {
                 decoder,
                 interim: ContinueState::Available,
@@ -500,7 +500,7 @@ impl ServerConn {
     /// Records that the peer closed its sending side. A connection idle
     /// between requests then reports [`ServerEvent::Closed`], also behind empty
     /// lines within the start-line budget or half of one; one in the
-    /// middle of a request reports [`PeerError::UnexpectedEof`].
+    /// middle of a request reports [`HttpRule::UnexpectedEof`].
     ///
     /// # Examples
     ///
@@ -519,8 +519,8 @@ impl ServerConn {
     ///
     /// # Errors
     ///
-    /// Any [`PeerError`] parse error. The connection is then finished: send
-    /// one error response (see [`PeerError::status`]) with
+    /// Any [`HttpRule`] parse error. The connection is then finished: send
+    /// one error response (see [`crate::RefusalStatus::for_request`]) with
     /// [`respond`](Self::respond), flush, and close. It is written as an
     /// answer to the method of the request line, or to a `GET` if that has not
     /// been read: to a `HEAD` without content, and to a `CONNECT` never with a
@@ -529,13 +529,13 @@ impl ServerConn {
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{PeerError, ServerConn};
+    /// use straumr_http_core::{HttpRule, ServerConn};
     ///
     /// let mut conn = ServerConn::new();
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n");
-    /// assert_eq!(conn.poll().unwrap_err(), PeerError::ObsFold);
+    /// assert_eq!(conn.poll().unwrap_err(), HttpRule::ObsFold);
     /// ```
-    pub fn poll(&mut self) -> Result<ServerEvent<'_>, PeerError> {
+    pub fn poll(&mut self) -> Result<ServerEvent<'_>, HttpRule> {
         loop {
             match (&self.state, self.state.response()) {
                 (RequestPhase::Preface | RequestPhase::Head, _) => return self.poll_head(),
@@ -574,7 +574,7 @@ impl ServerConn {
         ServerEvent::NeedInput
     }
 
-    fn poll_head(&mut self) -> Result<ServerEvent<'_>, PeerError> {
+    fn poll_head(&mut self) -> Result<ServerEvent<'_>, HttpRule> {
         let start = self.buf.pin();
         if matches!(self.state, RequestPhase::Preface) {
             // RFC 9113 section 3.4: prior-knowledge HTTP/2 starts the
@@ -582,11 +582,13 @@ impl ServerConn {
             // scanned (its first 18 bytes are a complete HTTP/1.1-shaped
             // head), and wait while the input could still be the preface, so
             // the answer does not depend on how the bytes arrived.
-            match is_h2_preface(self.buf.from(start)) {
-                Some(true) => return Err(self.fail(PeerError::Http2Preface)),
-                Some(false) => self.state = RequestPhase::Head,
-                None if self.buf.is_eof() => self.state = RequestPhase::Head,
-                None => return Ok(self.need_input()),
+            match h2_preface(self.buf.from(start)) {
+                crate::PrefaceMatch::Matches => return Err(self.fail(HttpRule::Http2Preface)),
+                crate::PrefaceMatch::Differs => self.state = RequestPhase::Head,
+                crate::PrefaceMatch::Undecided if self.buf.is_eof() => {
+                    self.state = RequestPhase::Head;
+                }
+                crate::PrefaceMatch::Undecided => return Ok(self.need_input()),
             }
         }
         // Empty lines before a request belong to no request. They are let go
@@ -601,7 +603,7 @@ impl ServerConn {
         let msg = self.buf.from(start);
         let progress = self
             .scanner
-            .advance(msg, &self.limits, HeadKind::Head, true)
+            .advance(msg, &self.limits, HeadKind::Head)
             .map_err(|e| self.fail(e))?;
         let len = match progress {
             Scan::Partial if self.buf.is_eof() => {
@@ -610,15 +612,13 @@ impl ServerConn {
                     self.state = RequestPhase::Closed(Persistence::CloseAfter(CloseReason::Eof));
                     return Ok(ServerEvent::Closed);
                 }
-                return Err(self.fail(PeerError::UnexpectedEof));
+                return Err(self.fail(HttpRule::UnexpectedEof));
             }
             Scan::Partial => return Ok(self.need_input()),
             Scan::Done(len) => len,
         };
         let info = interpret_request(
-            &self.buf.from(start)[..len],
-            self.scanner.start_line(),
-            &self.scanner.fields,
+            self.scanner.finished(&self.buf.from(start)[..len]),
             &self.limits,
         )
         .map_err(|e| self.fail(e))?;
@@ -630,7 +630,7 @@ impl ServerConn {
         ))
     }
 
-    fn poll_body(&mut self) -> Result<ServerEvent<'_>, PeerError> {
+    fn poll_body(&mut self) -> Result<ServerEvent<'_>, HttpRule> {
         let RequestPhase::Active(exchange) = &mut self.state else {
             unreachable!()
         };
@@ -663,10 +663,10 @@ impl ServerConn {
         }
     }
 
-    fn fail(&mut self, e: PeerError) -> PeerError {
+    fn fail(&mut self, e: HttpRule) -> HttpRule {
         let (method, version) = match &self.state {
             RequestPhase::Active(exchange) => {
-                (Some(exchange.info.method), Some(exchange.info.version))
+                (Some(exchange.info.method), Some(exchange.info.wire.version))
             }
             _ => {
                 let line = Span::new(0, self.scanner.start_line());
@@ -874,7 +874,7 @@ impl ServerConn {
         }
         let status = interim.status();
         let exchange = self.state.exchange()?;
-        check_interim(exchange.info.version, exchange.response)?;
+        check_interim(exchange.info.wire.version, exchange.response)?;
         write_status_line(out, status.as_status());
         out.put(interim.fields());
         out.put(b"\r\n");
@@ -1235,7 +1235,7 @@ impl ServerConn {
     }
 
     /// Writes `HTTP/1.1 100 Continue` into `out`: the answer to
-    /// [`RequestHead::expects_continue`](crate::RequestHead::expects_continue)
+    /// [`crate::RequestMessage::expects_continue`](crate::RequestMessage::expects_continue)
     /// that tells the client to send the body.
     ///
     /// RFC 9110 section 10.1.1 requires a server that receives
@@ -1269,7 +1269,7 @@ impl ServerConn {
     /// ```
     pub fn send_continue(&mut self, out: &mut (impl Output + ?Sized)) -> Result<(), UsageError> {
         let exchange = self.state.exchange()?;
-        check_interim(exchange.info.version, exchange.response)?;
+        check_interim(exchange.info.wire.version, exchange.response)?;
         let BodyRead::Reading { decoder, interim } = &mut exchange.body else {
             return Err(UsageError::InterimNotAllowed(
                 crate::InterimRefusal::BodyFinished,
@@ -1374,7 +1374,7 @@ impl ServerConn {
     ///
     /// # Errors
     ///
-    /// [`UsageError::ForbiddenTrailer`] as the cause of a field error for a field RFC 9110 section 6.5.1
+    /// [`crate::FieldRule::ForbiddenTrailer`] as the cause of a field error for a field RFC 9110 section 6.5.1
     /// keeps out of trailers (framing, routing, authentication, request
     /// modifiers, response control, content handling: `content-length`,
     /// `host`, `authorization`, `set-cookie`, `content-type`, `date`, and
@@ -1397,7 +1397,7 @@ impl ServerConn {
     /// conn.send_body(token, b"rows", &mut out)?;
     /// assert_eq!(
     ///     conn.end_body_with_trailers(token, &[("content-type", b"text/csv")], &mut out),
-    ///     Err(UsageError::ForbiddenTrailer.at(straumr_http_core::FieldSection::Trailers.field(0)))
+    ///     Err(straumr_http_core::FieldRule::ForbiddenTrailer.at(straumr_http_core::FieldSection::Trailers.field(0)))
     /// );
     /// conn.end_body_with_trailers(token, &[("server-timing", b"db;dur=53")], &mut out)?;
     /// assert!(out.ends_with(b"4\r\nrows\r\n0\r\nserver-timing: db;dur=53\r\n\r\n"));

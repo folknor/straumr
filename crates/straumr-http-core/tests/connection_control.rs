@@ -2,8 +2,8 @@
 //! per-line field budget, and the 0.4 reserved field names.
 
 use straumr_http_core::{
-    BodyPlan, ClientConn, ClientEvent, CloseReason, DateCache, HandOff, HttpDate, LimitKind,
-    Limits, OutgoingBody, PeerError, Persistence, Progress, Request, Response, ResponseHeadRef,
+    BodyPlan, ClientConn, ClientEvent, CloseReason, DateCache, HandOff, HttpDate, HttpRule,
+    LimitKind, Limits, OutgoingBody, Persistence, Progress, Request, Response, ResponseHeadRef,
     ServerConn, ServerEvent, UsageError,
 };
 use straumr_test_http1::{Ev, drive_server};
@@ -163,7 +163,7 @@ fn test_server_requests_served_counts_completed_responses() {
     conn.end_body(token, &mut out).unwrap();
     assert_eq!(conn.requests_served(), 2);
     let err = conn.poll().unwrap_err();
-    assert_eq!(err, PeerError::MissingHost);
+    assert_eq!(err, HttpRule::MissingHost);
     conn.respond(&Response::from_error(&err), &mut out).unwrap();
     assert_eq!(conn.requests_served(), 3);
     // Interim responses are not completed responses.
@@ -352,7 +352,7 @@ fn test_server_progress_empty_lines_are_idle_and_counted() {
     assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
     assert_eq!(conn.progress(), Progress::Head);
     conn.feed_eof();
-    assert_eq!(conn.poll().unwrap_err(), PeerError::UnexpectedEof);
+    assert_eq!(conn.poll().unwrap_err(), HttpRule::UnexpectedEof);
 }
 
 /// The answer to a refused head is one to `HEAD` once its request line has
@@ -360,10 +360,10 @@ fn test_server_progress_empty_lines_are_idle_and_counted() {
 #[test]
 fn test_error_answers_know_head_behind_empty_lines() {
     for (start, rest, error, head) in [
-        (99, "X : y\r\n\r\n", PeerError::WhitespaceBeforeColon, true),
-        (99, "\r\n", PeerError::MissingHost, true),
-        (99, "\r", PeerError::UnexpectedEof, true),
-        (19, "", PeerError::UnexpectedEof, true),
+        (99, "X : y\r\n\r\n", HttpRule::WhitespaceBeforeColon, true),
+        (99, "\r\n", HttpRule::MissingHost, true),
+        (99, "\r", HttpRule::UnexpectedEof, true),
+        (19, "", HttpRule::UnexpectedEof, true),
         (18, "", straumr_test_http1::over_start_line(18), false),
     ] {
         let limits = Limits::new().try_with_max_start_line(start).unwrap();
@@ -593,7 +593,7 @@ fn test_reserved_names_0_4_are_refused_in_any_case() {
                     &Response::new(straumr_http_core::FinalStatus::OK).header(&spelled, "x"),
                     &mut out
                 ),
-                Err(UsageError::ReservedHeader
+                Err(straumr_http_core::FieldRule::ReservedHeader
                     .at(straumr_http_core::FieldSection::Response.field(0))),
                 "response {spelled}"
             );
@@ -606,7 +606,7 @@ fn test_reserved_names_0_4_are_refused_in_any_case() {
             assert_eq!(
                 conn.prepare_response(&head)
                     .map(|prepared| prepared.commit(None, &mut out)),
-                Err(UsageError::ReservedHeader
+                Err(straumr_http_core::FieldRule::ReservedHeader
                     .at(straumr_http_core::FieldSection::Response.field(0))),
                 "borrowed {spelled}"
             );
@@ -624,7 +624,7 @@ fn test_reserved_names_0_4_are_refused_in_any_case() {
             let sent = ClientConn::new().send_request(&request, &mut Vec::new());
             assert_eq!(
                 sent,
-                Err(UsageError::ReservedHeader
+                Err(straumr_http_core::FieldRule::ReservedHeader
                     .at(straumr_http_core::FieldSection::Request.field(1))),
                 "request {spelled}"
             );
@@ -857,7 +857,8 @@ fn trace_never_sends_content_or_credentials() {
     ] {
         assert_eq!(
             client.send_request(&trace().header(name, "value"), &mut out),
-            Err(UsageError::TraceCredential.at(straumr_http_core::FieldSection::Request.field(1)))
+            Err(straumr_http_core::FieldRule::TraceCredential
+                .at(straumr_http_core::FieldSection::Request.field(1)))
         );
     }
     assert!(out.is_empty());

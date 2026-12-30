@@ -218,7 +218,7 @@ The limits below keep a peer from using up memory or processing time. The web
 server takes them from the setters on `Http2`. Those with a range begin with `try_`
 and return an `InvalidLimit` for a value outside it. To see the effective settings,
 call `http2.limits(config.exchange.limits)`. The server sets `max_output`,
-`auto_release`, `connect_protocol` and `request_limits` itself. The client has settings for some of them in `ClientLimits`, and uses the same
+`auto_release`, `connect_protocol` and `message_limits` itself. The client has settings for some of them in `ClientLimits`, and uses the same
 defaults for the others.
 
 - **Request heads:** the web server holds a request to the same limits over both

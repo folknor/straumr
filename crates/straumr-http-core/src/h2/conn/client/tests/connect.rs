@@ -10,7 +10,7 @@ fn test_connect_success_keeps_data_open_in_both_directions() {
     };
     assert_eq!(
         c.send_request(&bad, AfterHeaders::More),
-        Err(SendError::Body)
+        Err(SendError::BodyForbidden)
     );
     let stream = c.send_request(&request, AfterHeaders::More).unwrap();
     pump(&mut c, &mut s);
@@ -21,7 +21,10 @@ fn test_connect_success_keeps_data_open_in_both_directions() {
             &[HeaderField::new(b"Content-Length", b"0")],
             AfterHeaders::More
         ),
-        Err(SendError::Field(Malformed::ContentLength))
+        Err(SendError::Field(
+            crate::FieldSection::Response.field(0),
+            Malformed::ContentLength
+        ))
     );
     assert_eq!(
         s.send_headers(stream, crate::status::NO_CONTENT, &[], AfterHeaders::More),
@@ -86,7 +89,7 @@ fn connect_payload_waits_for_success() {
             assert_eq!(
                 c.send_data(id, DataOffer::More(b"pending"))
                     .map(SendProgress::accepted),
-                Err(SendError::Body)
+                Err(SendError::BodyForbidden)
             );
             assert!(c.output().is_empty());
             let plan = if status.is_informational() {
@@ -112,7 +115,7 @@ fn connect_payload_waits_for_success() {
             assert_eq!(
                 c.send_data(id, DataOffer::End(b"in"))
                     .map(SendProgress::accepted),
-                Err(SendError::Body)
+                Err(SendError::BodyForbidden)
             );
             s.send_trailers(id, &[]).unwrap();
             assert_eq!(
@@ -140,7 +143,7 @@ fn a_pending_connect_takes_no_trailers() {
         .send_request(&tunnel_request(), AfterHeaders::More)
         .unwrap();
     pump(&mut c, &mut s);
-    assert_eq!(c.send_trailers(id, &[]), Err(SendError::OutOfOrder));
+    assert_eq!(c.send_trailers(id, &[]), Err(SendError::TunnelTrailers));
     assert!(c.output().is_empty());
     // It can still give up its side with DATA.
     assert_eq!(
@@ -162,8 +165,8 @@ fn tunnels_end_with_data_and_never_trailers() {
         Ok(ResponsePlan::Tunnel)
     );
     pump(&mut c, &mut s);
-    assert_eq!(c.send_trailers(id, &[]), Err(SendError::OutOfOrder));
-    assert_eq!(s.send_trailers(id, &[]), Err(SendError::OutOfOrder));
+    assert_eq!(c.send_trailers(id, &[]), Err(SendError::TunnelTrailers));
+    assert_eq!(s.send_trailers(id, &[]), Err(SendError::TunnelTrailers));
     assert!(c.output().is_empty() && s.output().is_empty());
 
     let mut wire = vec![];
@@ -249,7 +252,10 @@ fn declared_zero_is_still_framing_on_connect() {
     };
     let before = client.output().to_vec();
     for after in [AfterHeaders::More, AfterHeaders::End] {
-        assert_eq!(client.send_request(&request, after), Err(SendError::Body));
+        assert_eq!(
+            client.send_request(&request, after),
+            Err(SendError::BodyForbidden)
+        );
         assert_eq!(client.output(), before);
     }
 }

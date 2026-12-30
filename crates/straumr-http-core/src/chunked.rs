@@ -9,7 +9,7 @@
 use crate::{
     BodyFraming,
     body::{Decoder, Step, TrailerMode},
-    error::PeerError,
+    error::HttpRule,
     limits::Limits,
     parse::scanner::HeadScanner,
 };
@@ -105,7 +105,7 @@ pub struct ChunkedDecoder {
     trailers: HeadScanner,
     limits: Limits,
     total: u64,
-    failure: Option<PeerError>,
+    failure: Option<HttpRule>,
     /// The trailer section of the last step was handed to the caller, who
     /// consumes it.
     trailers_handed: bool,
@@ -151,28 +151,28 @@ impl ChunkedDecoder {
     ///
     /// # Errors
     ///
-    /// Every chunk error of the connections: [`PeerError::InvalidChunkSize`],
-    /// [`PeerError::InvalidChunkExtension`],
-    /// [`PeerError::InvalidChunkTerminator`], [`PeerError::BareLf`],
-    /// [`PeerError::OverLimit`]; the field errors of the trailer section;
-    /// [`PeerError::UnexpectedEof`] when `eof` comes before the end. After an
+    /// Every chunk error of the connections: [`HttpRule::InvalidChunkSize`],
+    /// [`HttpRule::InvalidChunkExtension`],
+    /// [`HttpRule::InvalidChunkTerminator`], [`HttpRule::BareLf`],
+    /// [`HttpRule::OverLimit`]; the field errors of the trailer section;
+    /// [`HttpRule::UnexpectedEof`] when `eof` comes before the end. After an
     /// error the body cannot be resynchronised: drop the connection.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{ChunkStep, ChunkedDecoder, PeerError, Limits};
+    /// use straumr_http_core::{ChunkStep, ChunkedDecoder, HttpRule, Limits};
     ///
     /// let mut d = ChunkedDecoder::new(&Limits::new());
     /// // A partial chunk-size line: nothing consumed, more needed.
     /// assert_eq!(d.decode(b"1", false)?, ChunkStep::NeedMore { consumed: 0 });
-    /// assert_eq!(d.decode(b"1", true), Err(PeerError::UnexpectedEof));
+    /// assert_eq!(d.decode(b"1", true), Err(HttpRule::UnexpectedEof));
     ///
     /// let mut d = ChunkedDecoder::new(&Limits::new());
-    /// assert_eq!(d.decode(b"5\nhello", false), Err(PeerError::BareLf));
+    /// assert_eq!(d.decode(b"5\nhello", false), Err(HttpRule::BareLf));
     /// # Ok::<(), std::io::Error>(())
     /// ```
-    pub fn decode(&mut self, input: &[u8], eof: bool) -> Result<ChunkStep, PeerError> {
+    pub fn decode(&mut self, input: &[u8], eof: bool) -> Result<ChunkStep, HttpRule> {
         if let Some(error) = self.failure {
             return Err(error);
         }
@@ -260,7 +260,7 @@ mod tests {
 
     /// Feeds `wire` in `piece`-sized appends, as a caller with its own buffer
     /// would.
-    fn run(wire: &[u8], piece: usize, limits: &Limits) -> Result<Decoded, PeerError> {
+    fn run(wire: &[u8], piece: usize, limits: &Limits) -> Result<Decoded, HttpRule> {
         let mut d = ChunkedDecoder::new(limits);
         let mut buf: Vec<u8> = Vec::new();
         let mut fed = 0;
@@ -316,28 +316,28 @@ mod tests {
         let mut decoder = ChunkedDecoder::new(&Limits::new());
         assert_eq!(
             decoder.decode(b"x\r\n", false),
-            Err(PeerError::InvalidChunkSize)
+            Err(HttpRule::InvalidChunkSize)
         );
         assert_eq!(
             decoder.decode(b"0\r\n\r\n", false),
-            Err(PeerError::InvalidChunkSize)
+            Err(HttpRule::InvalidChunkSize)
         );
     }
 
     #[test]
     fn test_decode_errors_match_the_connection_grammar() {
-        let cases: &[(&[u8], PeerError)] = &[
-            (b"x\r\n", PeerError::InvalidChunkSize),
+        let cases: &[(&[u8], HttpRule)] = &[
+            (b"x\r\n", HttpRule::InvalidChunkSize),
             (
                 b"00000000000000001\r\n",
-                PeerError::OverLimit(crate::OverLimit::CHUNK_DIGITS),
+                HttpRule::OverLimit(crate::OverLimit::CHUNK_DIGITS),
             ),
-            (b"5;\r\n", PeerError::InvalidChunkExtension),
-            (b"1\r\naX", PeerError::InvalidChunkTerminator),
-            (b"5;a=b\nX", PeerError::BareLf),
-            (b"0\r\nBad Name: x\r\n\r\n", PeerError::InvalidHeaderName),
-            (b"0\r\n folded\r\n\r\n", PeerError::ObsFold),
-            (b"3\r\nab", PeerError::UnexpectedEof),
+            (b"5;\r\n", HttpRule::InvalidChunkExtension),
+            (b"1\r\naX", HttpRule::InvalidChunkTerminator),
+            (b"5;a=b\nX", HttpRule::BareLf),
+            (b"0\r\nBad Name: x\r\n\r\n", HttpRule::InvalidHeaderName),
+            (b"0\r\n folded\r\n\r\n", HttpRule::ObsFold),
+            (b"3\r\nab", HttpRule::UnexpectedEof),
         ];
         for (wire, err) in cases {
             assert_eq!(

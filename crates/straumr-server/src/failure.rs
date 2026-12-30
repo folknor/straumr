@@ -3,7 +3,7 @@
 //! an error nor what is behind it tells the client's connection from a database
 //! of the application's.
 use crate::time::{Budget, Halt, Transfer};
-use crate::{FinalStatus, PeerError};
+use crate::{FinalStatus, HttpRule};
 use std::{error::Error, fmt, io, sync::Arc};
 use straumr_base::{Known, Shown};
 pub use straumr_diagnostics::ServerPhase as Phase;
@@ -30,7 +30,7 @@ pub enum BodyError {
     /// The one-based part being read, or zero before the first delimiter.
     MultipartLimit { part: usize, limit: MultipartLimit },
     /// A wire limit, a violation of HTTP, or a premature end of input.
-    Peer(PeerError),
+    Peer(HttpRule),
     /// The `content-type` of the request is missing, malformed, no UTF-8, there twice, or
     /// that of something else than the handler asked for. Nothing was read for that, so the
     /// handler can still ask for another format.
@@ -233,8 +233,8 @@ impl From<ContentError> for BodyError {
     }
 }
 
-impl From<PeerError> for BodyError {
-    fn from(error: PeerError) -> Self {
+impl From<HttpRule> for BodyError {
+    fn from(error: HttpRule) -> Self {
         Self::Peer(error)
     }
 }
@@ -253,13 +253,13 @@ impl BodyError {
     }
 
     /// The status that says whose fault it was: 400, 408, 413, 415 or what the
-    /// [`PeerError`] has for the client, 503 if there was no thread, and 500
+    /// [`HttpRule`] has for the client, 503 if there was no thread, and 500
     /// for the rest.
     pub fn status(&self) -> FinalStatus {
         match self {
             Self::Timeout(_) => FinalStatus::REQUEST_TIMEOUT,
             Self::TooLarge | Self::MultipartLimit { .. } => FinalStatus::CONTENT_TOO_LARGE,
-            Self::Peer(error) => error.status().into(),
+            Self::Peer(error) => crate::RefusalStatus::for_request(*error).into(),
             Self::UnsupportedType(_) | Self::UnsupportedCoding => {
                 FinalStatus::UNSUPPORTED_MEDIA_TYPE
             }
@@ -333,9 +333,7 @@ impl fmt::Display for BodyError {
                 return write!(f, "multipart limit {limit:?} exceeded at part {part}");
             }
             Self::TooLarge => "the request body is larger than the application takes",
-            Self::Peer(PeerError::OverLimit(_)) => {
-                "the request body is over a limit of this server"
-            }
+            Self::Peer(HttpRule::OverLimit(_)) => "the request body is over a limit of this server",
             Self::Peer(_) => "the request body breaks HTTP",
 
             Self::UnsupportedType(_) => {
@@ -507,7 +505,7 @@ pub enum FailureCause {
     /// allows.
     Timeout,
     /// A wire limit, a violation of HTTP, or a premature end of input.
-    Peer(PeerError),
+    Peer(HttpRule),
     /// The client broke HTTP/2, or a limit of it.
     #[cfg(feature = "web")]
     Http2(Http2Error),
@@ -532,8 +530,8 @@ pub enum FailureCause {
     /// A broken invariant in the server.
     Invariant,
 }
-impl From<PeerError> for FailureCause {
-    fn from(error: PeerError) -> Self {
+impl From<HttpRule> for FailureCause {
+    fn from(error: HttpRule) -> Self {
         Self::Peer(error)
     }
 }
@@ -542,7 +540,7 @@ impl FailureCause {
         use straumr_diagnostics::ServerCause;
         match self {
             Self::Timeout => ServerCause::Timeout,
-            Self::Peer(PeerError::OverLimit(_)) | Self::Limit => ServerCause::Limit,
+            Self::Peer(HttpRule::OverLimit(_)) | Self::Limit => ServerCause::Limit,
             Self::Peer(_) => ServerCause::Malformed,
             #[cfg(feature = "web")]
             Self::Http2(_) => ServerCause::Http2,

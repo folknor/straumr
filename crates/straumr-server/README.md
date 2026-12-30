@@ -491,7 +491,10 @@ use straumr_ws::{AcceptPolicy, Endpoint, Transport, tokio::WebSocket};
 let mut app = App::default();
 app.route(straumr_server::Method::GET, "/ws", BodyLimit(0), |req| async move {
     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    let (head, connection) = match policy.upgrade(&req.head(), req.info().connection.id) {
+    let Some(wire) = req.http1() else {
+        return straumr_server::Response::new(straumr_server::FinalStatus::BAD_REQUEST).into();
+    };
+    let (head, connection) = match policy.upgrade(&wire, req.info().connection.id) {
         Ok(upgrade) => upgrade.into_parts(),
         Err(refused) => return refused.response().into(),
     };

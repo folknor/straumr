@@ -997,7 +997,7 @@ fn socks_never_consults_the_http_provider_and_only_the_login_is_secret() {
 #[test]
 fn connect_limits_apply_to_whole_heads_and_interim_sequences() {
     use std::error::Error as _;
-    use straumr_http_core::{LimitKind, PeerError};
+    use straumr_http_core::{HttpRule, LimitKind};
 
     let proxy = Proxy::parse("p").unwrap();
     let target = Target::parse("https://o.x/").unwrap();
@@ -1037,8 +1037,8 @@ fn connect_limits_apply_to_whole_heads_and_interim_sequences() {
         let result = drive(&mut io, &mut handshake);
         if let Some((kind, max)) = expected {
             let error = result.unwrap_err();
-            let peer = error.source().unwrap().downcast_ref::<PeerError>();
-            let Some(PeerError::OverLimit(over)) = peer else {
+            let peer = error.source().unwrap().downcast_ref::<HttpRule>();
+            let Some(HttpRule::OverLimit(over)) = peer else {
                 panic!("{error:?}");
             };
             assert_eq!((over.limit(), over.max()), (kind, max as u64));
@@ -1060,7 +1060,7 @@ fn connect_limits_apply_to_whole_heads_and_interim_sequences() {
 #[test]
 fn a_broken_challenge_body_prevents_the_next_request() {
     use std::error::Error as _;
-    use straumr_http_core::PeerError;
+    use straumr_http_core::HttpRule;
 
     let (mut handshake, _) = ntlm("http://p");
     let mut io = Script::new(
@@ -1068,8 +1068,8 @@ fn a_broken_challenge_body_prevents_the_next_request() {
     );
     let error = drive(&mut io, &mut handshake).unwrap_err();
     assert_eq!(
-        error.source().unwrap().downcast_ref::<PeerError>(),
-        Some(&PeerError::InvalidChunkSize)
+        error.source().unwrap().downcast_ref::<HttpRule>(),
+        Some(&HttpRule::InvalidChunkSize)
     );
     assert_eq!(io.sent().matches("CONNECT ").count(), 1);
     assert!(!io.sent().contains("Proxy-Authorization"));

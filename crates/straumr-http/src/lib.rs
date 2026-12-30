@@ -126,7 +126,7 @@ driver_items! {
     };
     pub use limits::{
         BufferedBytes, ClientLimits, ClientSetting, ConnectionCount, ConnectionWindow,
-        ConnectionsPerHost, DecodedBytes, H1ResponseFields, H1ResponseHeadBytes,
+        ConnectionsPerHost, DecodedBytes, ResponseFields, ResponseHeadBytes,
         H2ResponseHeaderListSize, InterimCount, OriginCount, PendingDialCount, ReadAheadBytes,
         RequestFieldBytes, RequestFields, StreamCount, StreamWindow, UrlBytes, WireBytes,
     };

@@ -41,8 +41,8 @@ pub(super) fn settings() -> Vec<(&'static str, Value)> {
     let request_fields = limits.request_fields.0;
     let url_bytes = limits.url_bytes.get();
     let request_field_bytes = limits.request_field_bytes.0;
-    let h1_response_head_bytes = limits.get_h1_response_head_bytes().0;
-    let h1_response_fields = limits.get_h1_response_fields().0;
+    let response_head_bytes = limits.get_response_head_bytes().0;
+    let response_fields = limits.get_response_fields().0;
     let interim = limits.get_interim().0;
     let h2_response_header_list_size = limits.get_h2_response_header_list_size().0;
     let h1_read_ahead = limits.h1_read_ahead.get();
@@ -142,13 +142,10 @@ pub(super) fn settings() -> Vec<(&'static str, Value)> {
             Bytes(request_field_bytes as u64),
         ),
         (
-            "limits.h1_response_head_bytes",
-            Bytes(h1_response_head_bytes as u64),
+            "limits.response_head_bytes",
+            Bytes(response_head_bytes as u64),
         ),
-        (
-            "limits.h1_response_fields",
-            Count(h1_response_fields as u64),
-        ),
+        ("limits.response_fields", Count(response_fields as u64)),
         ("limits.interim", Count(interim.into())),
         (
             "limits.h2_response_header_list_size",

@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
-use crate::{Headers, ListElements, RequestHead};
+use crate::{Headers, ListElements, RequestMessage};
 
 use crate::fields::is_standard_hop_by_hop;
 
@@ -32,8 +32,8 @@ pub(crate) fn cmp_ignore_case(a: &[u8], b: &[u8]) -> Ordering {
 /// every name the message's `Connection` fields list (RFC 9110 section
 /// 7.6.1). A proxy removes these fields before forwarding a message.
 ///
-/// From [`RequestHead::hop_by_hop`](crate::RequestHead::hop_by_hop) and, with
-/// the `client` feature, `ResponseHead::hop_by_hop`. To forward a head, use
+/// From [`RequestMessage::hop_by_hop`](crate::RequestMessage::hop_by_hop) and
+/// [`crate::ResponseMessage::hop_by_hop`]. To forward a head, use
 /// its `end_to_end_headers`, which filters by this set. Ask the set itself
 /// about names that are not in the head: a trailer field the sender listed,
 /// or a field the proxy relies on that the client must not strip.
@@ -128,7 +128,7 @@ pub(crate) fn end_to_end<'a>(
     headers.filter(move |(name, _)| !hop.contains(name))
 }
 
-impl<'a> RequestHead<'a> {
+impl<'a> RequestMessage<'a> {
     /// The names that are hop-by-hop for this request, those its
     /// `Connection` fields list included.
     #[must_use]

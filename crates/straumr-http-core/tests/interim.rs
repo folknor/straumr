@@ -129,7 +129,8 @@ fn test_server_send_informational_refusals() {
                 .header("upgrade", "x"),
             &mut out
         ),
-        Err(UsageError::ReservedHeader.at(straumr_http_core::FieldSection::Response.field(0)))
+        Err(straumr_http_core::FieldRule::ReservedHeader
+            .at(straumr_http_core::FieldSection::Response.field(0)))
     );
 
     let mut conn = ServerConn::new();

@@ -1,7 +1,7 @@
 //! Upload budgets, parser progress and recovery after a read.
 use crate::time::{Budget, Halt, Transfer};
 use crate::{
-    BodyError, BodyFraming, BodyLimit, FailureCause, ServerConn, ServerEvent, UploadLimit,
+    BodyError, BodyLimit, FailureCause, ServerConn, ServerEvent, UploadLimit,
     failure::Failed,
     pace::{self, Pace},
     time::Deadline,
@@ -91,10 +91,10 @@ impl BodyBudget {
     }
 }
 
-pub(crate) fn declared_length(framing: BodyFraming) -> Option<u64> {
-    match framing {
-        BodyFraming::Length(n) => Some(n),
-        BodyFraming::None | BodyFraming::Chunked | BodyFraming::UntilClose => None,
+pub(crate) fn declared_length(framing: impl Into<straumr_http_core::BodySize>) -> Option<u64> {
+    match framing.into() {
+        straumr_http_core::BodySize::Length(n) => Some(n.get()),
+        straumr_http_core::BodySize::Empty | straumr_http_core::BodySize::Unmeasured => None,
     }
 }
 

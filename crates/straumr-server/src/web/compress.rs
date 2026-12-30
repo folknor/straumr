@@ -1,5 +1,5 @@
 use super::{App, Reply, coding::Preferences, filter::BodyFilter};
-use crate::RequestHead;
+use crate::RequestMessage;
 use crate::tuning::web::{DEFAULT_MIN_LENGTH, DEFAULT_ZSTD_LEVEL};
 use straumr_http_core::{ContentCoding, EntityTag, grammar::trim_ows};
 mod deflate;
@@ -193,7 +193,7 @@ impl App {
 impl Reply {
     /// [`compress_with`](Self::compress_with) the default [`Compression`].
     #[must_use]
-    pub fn compress(self, h: &RequestHead<'_>) -> Self {
+    pub fn compress(self, h: &RequestMessage<'_>) -> Self {
         self.compress_with(h, &Compression::default())
     }
 
@@ -222,7 +222,7 @@ impl Reply {
     /// synchronous reader and when an asynchronous source has nothing for now: see
     /// [`BodyFilter::flush`].
     #[must_use]
-    pub fn compress_with(self, h: &RequestHead<'_>, options: &Compression) -> Self {
+    pub fn compress_with(self, h: &RequestMessage<'_>, options: &Compression) -> Self {
         self.compress_for(Preferences::of(h), options)
     }
 

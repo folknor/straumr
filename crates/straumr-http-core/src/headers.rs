@@ -1,6 +1,6 @@
 //! Field storage and iteration over indexed HTTP heads.
 use crate::{
-    UsageError,
+    FieldRule,
     grammar::{ListSplit, is_upgrade_protocol, list_elements},
     parse::scanner::Field,
     redact::{Hidden, Name},
@@ -8,11 +8,10 @@ use crate::{
 };
 use std::{fmt, slice};
 
-/// A complete head with a start line and final CRLF. Its offsets are
-/// relative to the beginning of the start line.
+/// A field index and the storage it addresses, shared with a decoded list.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct IndexedHead {
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) bytes: std::sync::Arc<Vec<u8>>,
     pub(crate) fields: Vec<Field>,
 }
 
@@ -27,7 +26,11 @@ impl fmt::Debug for IndexedHead {
 
 impl IndexedHead {
     pub(crate) fn clear(&mut self) {
-        self.bytes.clear();
+        if let Some(bytes) = std::sync::Arc::get_mut(&mut self.bytes) {
+            bytes.clear();
+        } else {
+            self.bytes = Default::default();
+        }
         self.fields.clear();
     }
 }
@@ -45,19 +48,14 @@ impl FieldLines {
     }
 
     /// The caller validates the field and any message-specific rules.
-    pub(crate) fn push(&mut self, name: &str, value: &[u8]) -> Result<(), UsageError> {
+    pub(crate) fn push(&mut self, name: &str, value: &[u8]) -> Result<(), FieldRule> {
         self.push_with_limit(name, value, usize::MAX)
     }
 
-    fn push_with_limit(
-        &mut self,
-        name: &str,
-        value: &[u8],
-        limit: usize,
-    ) -> Result<(), UsageError> {
+    fn push_with_limit(&mut self, name: &str, value: &[u8], limit: usize) -> Result<(), FieldRule> {
         let (field, _) = field_layout(self.bytes.len(), name.len(), value.len(), limit)?;
         if self.fields.len() >= isize::MAX as usize / size_of::<Field>() {
-            return Err(UsageError::HeadersTooLarge);
+            return Err(crate::FieldRule::HeadersTooLarge);
         }
         write_field(&mut self.bytes, name, value);
         self.fields.push(field);
@@ -136,7 +134,7 @@ impl LowercaseFields {
     }
 
     /// As [`FieldLines::push`], with whatever case the name has.
-    pub(crate) fn push(&mut self, name: &str, value: &[u8]) -> Result<(), UsageError> {
+    pub(crate) fn push(&mut self, name: &str, value: &[u8]) -> Result<(), FieldRule> {
         let start = self.0.bytes.len();
         self.0.push(name, value)?;
         self.0.bytes[start..start + name.len()].make_ascii_lowercase();
@@ -213,7 +211,7 @@ impl fmt::Debug for Headers<'_> {
 }
 
 /// Iterator over the values of every field with one name, in arrival
-/// order, as returned by [`crate::RequestHead::header_all`]. Each repeated field is
+/// order, as returned by [`crate::RequestMessage::header_all`]. Each repeated field is
 /// its own field and its own item; nothing is comma-joined.
 ///
 /// # Examples
@@ -281,9 +279,9 @@ impl fmt::Debug for HeaderValues<'_, '_> {
 }
 
 /// Iterator over the elements of a list field (`#rule`) across every line
-/// with one name: what [`crate::RequestHead::header_list`],
+/// with one name: what [`crate::RequestMessage::header_list`],
 /// [`crate::RequestHead::upgrade_protocols`], and
-/// [`crate::RequestHead::connection_options`] return. Elements are trimmed of whitespace, empty ones are skipped, and
+/// [`crate::RequestMessage::connection_options`] return. Elements are trimmed of whitespace, empty ones are skipped, and
 /// a comma inside a quoted string does not split an element.
 ///
 /// # Examples
@@ -386,7 +384,7 @@ mod tests {
         block.push_with_limit("x", b"1", 6).unwrap();
         assert_eq!(
             block.push_with_limit("y", b"", 10),
-            Err(UsageError::HeadersTooLarge)
+            Err(crate::FieldRule::HeadersTooLarge)
         );
         assert_eq!(block.bytes, b"x: 1\r\n");
         assert_eq!(block.iter().len(), 1);

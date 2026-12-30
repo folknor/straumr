@@ -15,7 +15,7 @@ pub(crate) use class::is_qdtext;
 pub use class::{hex_value, is_tchar};
 use class::{is_host_char, is_target_char};
 
-use crate::{error::PeerError, memchr::find_byte};
+use crate::{error::HttpRule, memchr::find_byte};
 use std::net::Ipv6Addr;
 
 /// Whether `scheme` is the name of a URI scheme, without its colon (RFC 3986
@@ -105,16 +105,16 @@ pub(crate) fn field_text_run(s: &[u8]) -> usize {
 
 /// A supplied value must already be trimmed, even when it is all whitespace.
 #[inline]
-pub(crate) fn check_trimmed_value(value: &[u8]) -> Result<(), PeerError> {
+pub(crate) fn check_trimmed_value(value: &[u8]) -> Result<(), FieldSyntax> {
     if trim_ows(value).len() != value.len() {
-        return Err(PeerError::InvalidHeaderValue);
+        return Err(FieldSyntax::InvalidHeaderValue);
     }
     check_field_value(value)
 }
 
 /// Validates a field value (already trimmed of OWS).
 #[inline]
-pub(crate) fn check_field_value(value: &[u8]) -> Result<(), PeerError> {
+pub(crate) fn check_field_value(value: &[u8]) -> Result<(), FieldSyntax> {
     match value.get(field_text_run(value)) {
         None => Ok(()),
         Some(&b) => Err(field_value_error(b)),
@@ -124,15 +124,15 @@ pub(crate) fn check_field_value(value: &[u8]) -> Result<(), PeerError> {
 /// Why a field value with `first`, its first byte that is not field text,
 /// is refused.
 ///
-/// A CR is reported as [`PeerError::BareCr`] because that is the smuggling
+/// A CR is reported as [`FieldSyntax::BareCr`] because that is the smuggling
 /// vector it represents; every other control byte is
-/// [`PeerError::InvalidHeaderValue`].
+/// [`FieldSyntax::InvalidHeaderValue`].
 #[cold]
-pub(crate) fn field_value_error(first: u8) -> PeerError {
+pub(crate) fn field_value_error(first: u8) -> FieldSyntax {
     if first == b'\r' {
-        PeerError::BareCr
+        FieldSyntax::BareCr
     } else {
-        PeerError::InvalidHeaderValue
+        FieldSyntax::InvalidHeaderValue
     }
 }
 
@@ -304,11 +304,11 @@ pub fn is_protocol(s: &[u8]) -> bool {
 pub(crate) fn add_content_length(
     slot: &mut Option<u64>,
     value: &[u8],
-) -> Result<(), crate::PeerError> {
+) -> Result<(), crate::HttpRule> {
     if slot.is_some() {
-        return Err(crate::PeerError::DuplicateContentLength);
+        return Err(crate::HttpRule::DuplicateContentLength);
     }
-    *slot = Some(parse_decimal(value).ok_or(crate::PeerError::InvalidContentLength)?);
+    *slot = Some(parse_decimal(value).ok_or(crate::HttpRule::InvalidContentLength)?);
     Ok(())
 }
 
@@ -441,26 +441,26 @@ pub(crate) fn transfer_codings<'a>(
     value: &'a [u8],
     empty: &mut Option<usize>,
     mut each: impl FnMut(&'a [u8], bool),
-) -> Result<(), crate::PeerError> {
+) -> Result<(), crate::HttpRule> {
     let mut rest = value;
     loop {
         let Some((name, after)) = split_token(rest) else {
             if !matches!(rest, [] | [b',', ..]) {
-                return Err(crate::PeerError::InvalidTransferEncoding);
+                return Err(crate::HttpRule::InvalidTransferEncoding);
             }
             let left = empty
                 .as_mut()
-                .ok_or(crate::PeerError::InvalidTransferEncoding)?;
+                .ok_or(crate::HttpRule::InvalidTransferEncoding)?;
             *left = left
                 .checked_sub(1)
-                .ok_or(crate::PeerError::OverLimit(crate::OverLimit::EMPTY_CODINGS))?;
+                .ok_or(crate::HttpRule::OverLimit(crate::OverLimit::EMPTY_CODINGS))?;
             match rest {
                 [] => return Ok(()),
                 [b',', next @ ..] => {
                     rest = skip_ows(next);
                     continue;
                 }
-                _ => return Err(crate::PeerError::InvalidTransferEncoding),
+                _ => return Err(crate::HttpRule::InvalidTransferEncoding),
             }
         };
         rest = skip_ows(after);
@@ -470,7 +470,7 @@ pub(crate) fn transfer_codings<'a>(
                 .and_then(|(_, after)| skip_ows(after).strip_prefix(b"="))
                 .and_then(|value| skip_value(skip_ows(value)));
             let Some(after) = after else {
-                return Err(crate::PeerError::InvalidTransferEncoding);
+                return Err(crate::HttpRule::InvalidTransferEncoding);
             };
             rest = skip_ows(after);
             params = true;
@@ -479,7 +479,7 @@ pub(crate) fn transfer_codings<'a>(
         match rest {
             [] => return Ok(()),
             [b',', next @ ..] => rest = skip_ows(next),
-            _ => return Err(crate::PeerError::InvalidTransferEncoding),
+            _ => return Err(crate::HttpRule::InvalidTransferEncoding),
         }
     }
 }
@@ -589,6 +589,47 @@ pub(crate) fn is_h2c(protocol: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b"h2c")
 }
 
+/// Syntax checks shared by a wire scanner, structured fields and builders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FieldSyntax {
+    InvalidHeaderName,
+    InvalidHeaderValue,
+    BareCr,
+}
+impl From<FieldSyntax> for HttpRule {
+    fn from(rule: FieldSyntax) -> Self {
+        match rule {
+            FieldSyntax::InvalidHeaderName => Self::InvalidHeaderName,
+            FieldSyntax::InvalidHeaderValue => Self::InvalidHeaderValue,
+            FieldSyntax::BareCr => Self::BareCr,
+        }
+    }
+}
+impl From<FieldSyntax> for crate::FieldRule {
+    fn from(rule: FieldSyntax) -> Self {
+        match rule {
+            FieldSyntax::InvalidHeaderName => Self::InvalidHeaderName,
+            FieldSyntax::InvalidHeaderValue => Self::InvalidHeaderValue,
+            FieldSyntax::BareCr => Self::BareCr,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProtocolRule {
+    Invalid,
+    Deprecated,
+}
+
+impl From<ProtocolRule> for crate::UsageError {
+    fn from(rule: ProtocolRule) -> Self {
+        match rule {
+            ProtocolRule::Invalid => Self::InvalidProtocol,
+            ProtocolRule::Deprecated => Self::DeprecatedProtocol,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Protocol<'a>(&'a [u8]);
 
@@ -617,11 +658,11 @@ impl Offered {
     }
 }
 impl<'a> Protocol<'a> {
-    pub(crate) fn parse(bytes: &'a [u8]) -> Result<Self, crate::UsageError> {
+    pub(crate) fn parse(bytes: &'a [u8]) -> Result<Self, ProtocolRule> {
         if !is_protocol(bytes) {
-            Err(crate::UsageError::InvalidHeaderValue)
+            Err(ProtocolRule::Invalid)
         } else if is_h2c(bytes) {
-            Err(crate::UsageError::DeprecatedProtocol)
+            Err(ProtocolRule::Deprecated)
         } else {
             Ok(Self(bytes))
         }
@@ -686,12 +727,9 @@ fn upgrade_selection_direction() {
     assert!(is_h2c(b"h2c/1") && is_h2c(b"H2c") && !is_h2c(b"h2"));
     assert_eq!(
         Protocol::parse(b"h2c/1").err(),
-        Some(crate::UsageError::DeprecatedProtocol)
+        Some(ProtocolRule::Deprecated)
     );
-    assert_eq!(
-        Protocol::parse(b"ws/").err(),
-        Some(crate::UsageError::InvalidHeaderValue)
-    );
+    assert_eq!(Protocol::parse(b"ws/").err(), Some(ProtocolRule::Invalid));
 }
 
 #[cfg(test)]
@@ -714,18 +752,18 @@ mod tests {
     fn test_field_value_rejects_controls_and_reports_cr() {
         assert!(check_field_value(b"text/html; q=0.9\tx").is_ok());
         assert!(check_field_value(b"caf\xc3\xa9 \x80\xff").is_ok());
-        assert_eq!(check_field_value(b"a\rb"), Err(PeerError::BareCr));
+        assert_eq!(check_field_value(b"a\rb"), Err(FieldSyntax::BareCr));
         assert_eq!(
             check_field_value(b"abcdefgh\x00ijk"),
-            Err(PeerError::InvalidHeaderValue)
+            Err(FieldSyntax::InvalidHeaderValue)
         );
         assert_eq!(
             check_field_value(b"abcdefghijklmno\x7f"),
-            Err(PeerError::InvalidHeaderValue)
+            Err(FieldSyntax::InvalidHeaderValue)
         );
         assert_eq!(
             check_field_value(b"abcdefg\nhij"),
-            Err(PeerError::InvalidHeaderValue)
+            Err(FieldSyntax::InvalidHeaderValue)
         );
     }
 

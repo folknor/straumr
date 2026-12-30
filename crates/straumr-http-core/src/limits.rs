@@ -1,6 +1,6 @@
 //! Budgets that bound what a peer can make a connection buffer or accept.
 use crate::{
-    PeerError,
+    HttpRule,
     h2::bounds,
     tuning::{
         self, BODY_WINDOW, CHUNK_EXTENSION_BYTES, CHUNK_LINE, HARD_CAP, INTERIM_BYTES, MAX_FIELDS,
@@ -8,6 +8,7 @@ use crate::{
     },
 };
 
+pub(crate) mod section;
 pub(crate) const fn lower(a: usize, b: usize) -> usize {
     if a < b { a } else { b }
 }
@@ -67,15 +68,15 @@ impl BodyLimit {
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{BodyLimit, LimitKind, PeerError};
+    /// use straumr_http_core::{BodyLimit, LimitKind, HttpRule};
     ///
-    /// let PeerError::OverLimit(over) = BodyLimit(1000).exceeded() else { unreachable!() };
+    /// let HttpRule::OverLimit(over) = BodyLimit(1000).exceeded() else { unreachable!() };
     /// assert_eq!((over.limit(), over.max()), (LimitKind::Body, 1000));
     /// assert_eq!(over.status().as_u16(), 413);
     /// ```
     #[must_use]
-    pub const fn exceeded(self) -> PeerError {
-        PeerError::OverLimit(OverLimit {
+    pub const fn exceeded(self) -> HttpRule {
+        HttpRule::OverLimit(OverLimit {
             limit: LimitKind::Body,
             max: self.0,
         })
@@ -224,7 +225,7 @@ pub struct OverLimit {
     max: u64,
 }
 
-impl From<OverLimit> for PeerError {
+impl From<OverLimit> for HttpRule {
     fn from(over: OverLimit) -> Self {
         Self::OverLimit(over)
     }
@@ -326,6 +327,16 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// HTTP/2 responses have no line delimiters. The whole section and
+    /// HPACK budgets bound a single field. Requests retain their additional
+    /// forwarding limits.
+    pub(crate) const fn response_sections(self) -> Self {
+        Self {
+            field_line: HARD_CAP,
+            ..self
+        }
+    }
+
     /// The default budgets. Until they are set, trailer bytes, chunk extensions
     /// and interim heads get no more than the header section may have, trailer
     /// fields no more than there may be header fields, and a chunk line no more

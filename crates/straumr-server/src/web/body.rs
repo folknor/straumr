@@ -179,7 +179,7 @@ struct Declaration {
     media: Result<Option<Box<str>>, crate::FieldError>,
 }
 impl Body {
-    pub(super) fn described(mut self, head: &crate::RequestHead<'_>) -> Self {
+    pub(super) fn described(mut self, head: &crate::RequestMessage<'_>) -> Self {
         let media = super::field::unique(head, "content-type");
         let codings: Vec<_> = head.header_all("content-encoding").map(Box::from).collect();
         self.declaration = if media == Ok(None) && codings.is_empty() {

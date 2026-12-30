@@ -55,10 +55,10 @@ pub fn fallback_method(method: &Method) -> Option<Method> {
 
 impl Kind {
     /// RFC 9110 sections 9.3.6 and 9.3.8. A tunnel is not request content.
-    pub(crate) fn content_refusal(self) -> Option<crate::PeerError> {
+    pub(crate) fn content_refusal(self) -> Option<crate::HttpRule> {
         match self {
-            Self::Connect => Some(crate::PeerError::ConnectBody),
-            Self::Trace => Some(crate::PeerError::TraceBody),
+            Self::Connect => Some(crate::HttpRule::ConnectBody),
+            Self::Trace => Some(crate::HttpRule::TraceBody),
             _ => None,
         }
     }

@@ -24,12 +24,9 @@ pub enum ResponsePlan {
 pub struct ReceivedRequest<'a> {
     /// The request as sent, including extended CONNECT identity.
     pub form: RequestForm<'a>,
-    /// The section as received and checked, pseudo-fields first. The projection
-    /// is a rendering of it as HTTP/1.1, which joins the `cookie` fields
-    /// and puts them after the other fields received, has one `host`
-    /// (from `:authority` when there is one), has a `transfer-encoding`
-    /// when a body of undeclared length follows, and cannot say which
-    /// fields arrived never-indexed.
+    /// The original section, including pseudo-fields and indexing marks.
+    /// The application head shares the decoded bytes and exposes all
+    /// regular fields in the same order.
     ///
     /// A proxy forwards the regular fields from here, since it must keep
     /// that mark ([`HeaderField::sensitive`], RFC 7541 section 6.2.3),
@@ -42,8 +39,7 @@ pub struct ReceivedRequest<'a> {
     pub fields: CompleteSection<'a>,
 }
 
-/// Wire identity, separate from the application projection. An extended
-/// CONNECT projects to GET, but still needs authorization as CONNECT.
+/// Request controls specific to HTTP/2. Both CONNECT forms retain their method.
 #[derive(Debug)]
 pub enum RequestForm<'a> {
     Ordinary {
@@ -54,7 +50,7 @@ pub enum RequestForm<'a> {
         head: OwnedRequestHead,
     },
     ExtendedConnect {
-        projection: OwnedRequestHead,
+        head: OwnedRequestHead,
         scheme: Scheme,
         protocol: Protocol<'a>,
     },
@@ -81,7 +77,7 @@ impl<'a> ReceivedRequest<'a> {
     ) -> Self {
         let form = match (scheme, fields.get(":protocol")) {
             (Some(scheme), Some(protocol)) => RequestForm::ExtendedConnect {
-                projection: head,
+                head,
                 scheme,
                 protocol: Protocol(protocol),
             },
@@ -90,28 +86,61 @@ impl<'a> ReceivedRequest<'a> {
         };
         Self { form, fields }
     }
-    /// HTTP/1 projection, with joined cookies and synthesized framing.
+    /// The checked message, without pseudo-fields.
     #[must_use]
-    pub fn projection(&self) -> &OwnedRequestHead {
+    pub fn head(&self) -> &OwnedRequestHead {
         match &self.form {
             RequestForm::Ordinary { head, .. }
             | RequestForm::Connect { head }
-            | RequestForm::ExtendedConnect {
-                projection: head, ..
-            } => head,
+            | RequestForm::ExtendedConnect { head, .. } => head,
         }
     }
-    /// Take the HTTP/1 projection after deciding how to handle the wire form.
+    /// Keep the message after processing the HTTP/2 controls.
     #[must_use]
-    pub fn into_projection(self) -> OwnedRequestHead {
+    pub fn into_head(self) -> OwnedRequestHead {
         match self.form {
             RequestForm::Ordinary { head, .. }
             | RequestForm::Connect { head }
-            | RequestForm::ExtendedConnect {
-                projection: head, ..
-            } => head,
+            | RequestForm::ExtendedConnect { head, .. } => head,
         }
     }
+    /// Translate to an HTTP/1 request for a different hop. Only the writer
+    /// generates Host and body framing. RFC 9113 section 8.2.3 requires
+    /// cookie crumbs to travel as one field on that hop.
+    ///
+    /// # Errors
+    /// An extended CONNECT needs a protocol-specific handshake. A TRACE
+    /// cannot expose any field marked sensitive by the sender.
+    #[cfg(feature = "client")]
+    pub fn forward_http1(&self) -> Result<crate::Request, crate::UsageError> {
+        let head = self.head().view();
+        if matches!(self.form, RequestForm::ExtendedConnect { .. }) {
+            return Err(crate::UsageError::InvalidState(
+                crate::InvalidState::UpgradeNotForwardable,
+            ));
+        }
+        if head.method() == Method::TRACE
+            && let Some(index) = self.fields.regular().position(|f| f.sensitive)
+        {
+            return Err(
+                crate::FieldRule::TraceCredential.at(crate::FieldSection::Request.field(index))
+            );
+        }
+        let mut values = head.header_all("cookie");
+        let cookies = values.next().map(|first| {
+            let mut joined = first.to_vec();
+            for value in values {
+                joined.extend_from_slice(b"; ");
+                joined.extend_from_slice(value);
+            }
+            joined
+        });
+        let request =
+            crate::Request::new(head.method(), head.target()).forward_message(&head, cookies);
+        request.validate()?;
+        Ok(request)
+    }
+
     /// Prepare an onward request with original never-indexed marks, in
     /// order. The authority subsumes host. TE applies only to the current hop.
     ///
@@ -123,20 +152,21 @@ impl<'a> ReceivedRequest<'a> {
         &'b self,
         regular: &'b mut Vec<HeaderField<'a>>,
     ) -> Result<RequestParts<'b>, SendError> {
-        let view = self.projection().view();
+        let view = self.head().view();
         let authority = view
             .authority()
-            .ok_or(SendError::Field(Malformed::Authority))?;
+            .ok_or(SendError::Control(Malformed::Authority))?;
         let target = match self.form {
             RequestForm::ExtendedConnect { .. } => {
-                return Err(SendError::Field(Malformed::Protocol));
+                return Err(SendError::Control(Malformed::Protocol));
             }
             RequestForm::Connect { .. } => RequestTarget::connect(authority)?,
             RequestForm::Ordinary { scheme, .. } => RequestTarget::origin(
                 view.method(),
                 scheme,
                 authority,
-                crate::OriginForm::parse(view.target()).ok_or(SendError::Field(Malformed::Path))?,
+                crate::OriginForm::parse(view.target())
+                    .ok_or(SendError::Control(Malformed::Path))?,
             )?,
         };
         regular.clear();
@@ -157,7 +187,7 @@ impl<'a> ReceivedRequest<'a> {
 /// [`Event::Request`]. The limit is judged first, and little else of the head has
 /// been looked at.
 ///
-/// Answer it like any other request, with the [`status`](PeerError::status) of
+/// Answer it like any other request, with the [`status`](crate::RefusalStatus::for_request) of
 /// [`error`](Self::error), `414` or `431`, or reset it. A status below `400` is
 /// refused. The stream has cost the client one reset of its
 /// [`reset_budget`](Config::reset_budget) by now. Whatever becomes of it costs
@@ -171,13 +201,17 @@ pub struct OversizedHead {
 impl OversizedHead {
     /// What the `reason` says of the section in the `list`, or the reason if it is
     /// to be reset at once.
-    fn new(reason: Rejection, list: &HeaderList) -> Result<Self, Rejection> {
+    fn new(
+        reason: Rejection,
+        list: &HeaderList,
+        overflow: &crate::h2::request_meta::Summary,
+    ) -> Result<Self, Rejection> {
         let Rejection::OverLimit(over) = reason else {
             return Err(reason);
         };
-        let method = list.method().and_then(|method| method.bytes);
+        let method = overflow.method(list).and_then(|method| method.bytes);
         let method = method.map(Method::from_bytes).transpose();
-        let malformed = Malformed::Http(PeerError::InvalidMethod);
+        let malformed = Malformed::Http(HttpRule::InvalidMethod);
         let method = method.map_err(|_| Rejection::Malformed(malformed))?;
         Ok(Self { over, method })
     }
@@ -192,8 +226,8 @@ impl OversizedHead {
 
     /// The same as an error of the peer's, whose status is the answer.
     #[must_use]
-    pub const fn error(&self) -> PeerError {
-        PeerError::OverLimit(self.over)
+    pub const fn error(&self) -> HttpRule {
+        HttpRule::OverLimit(self.over)
     }
 
     /// The same as the reason of a refused section.
@@ -366,7 +400,12 @@ impl Connection<Server> {
         let mapped = match self.list.complete() {
             None => {
                 let most = self.config.get_max_header_list_size();
-                Err(fields::over_budget(&self.list, &self.limits, most))
+                Err(fields::over_budget(
+                    &self.list,
+                    &self.overflow,
+                    &self.limits,
+                    most,
+                ))
             }
             Some(section) => fields::map_request(
                 section,
@@ -377,7 +416,7 @@ impl Connection<Server> {
         };
         let mapped = match mapped {
             Ok(request) => Admission::Accept(request),
-            Err(reason) => match OversizedHead::new(reason, &self.list) {
+            Err(reason) => match OversizedHead::new(reason, &self.list, &self.overflow) {
                 Ok(head) => Admission::Answer(head),
                 Err(reason) => Admission::Reject(reason),
             },
@@ -485,16 +524,16 @@ impl Connection<Server> {
         }
         let s = self.streams.get(&stream).ok_or(SendError::UnknownStream)?;
         if s.answered() {
-            return Err(SendError::OutOfOrder);
+            return Err(SendError::AlreadyAnswered);
         }
         // Nobody knows what was asked for, so it is not granted either: no 2xx
         // opens a tunnel, and no 100 asks for the body.
         if matches!(s.role.request, RequestState::Oversized { .. }) && status.status.as_u16() < 400
         {
-            return Err(SendError::Status);
+            return Err(SendError::RefusalRequired);
         }
         if s.role.method().is_none() && !end_stream {
-            return Err(SendError::Body);
+            return Err(SendError::UnknownMethodBody);
         }
         let (section, framing) = Section::response(
             s.role.method().unwrap_or(Kind::Other),

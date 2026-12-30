@@ -97,17 +97,18 @@ impl RequestBuilder {
     ///
     /// # Errors
     ///
-    /// [`UsageError::ReservedHeader`] for a `content-length` or a
+    /// [`straumr_http_core::FieldRule::ReservedHeader`] for a `content-length` or a
     /// `transfer-encoding`, and otherwise [`UsageError::InvalidRequest`] with
     /// the parser's reason.
     pub fn body(mut self, body: impl Into<Vec<u8>>) -> Result<Request, UsageError> {
         use straumr_http_core::fields::ReservedHeader;
-        if self
+        if let Some(index) = self
             .fields
             .iter()
-            .any(|(name, _)| ReservedHeader::for_name(name) == Some(ReservedHeader::Framing))
+            .position(|(name, _)| ReservedHeader::for_name(name) == Some(ReservedHeader::Framing))
         {
-            return Err(UsageError::ReservedHeader);
+            return Err(straumr_http_core::FieldRule::ReservedHeader
+                .at(straumr_http_core::FieldSection::Request.field(index)));
         }
         let body = body.into();
         if let Some(n) = straumr_http_core::OutgoingBody::Full(body.len() as u64)

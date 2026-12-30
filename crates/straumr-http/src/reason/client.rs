@@ -12,8 +12,8 @@ pub enum InvalidSetting {
     MaxConnectionsPerHost,
     H1ReadAhead,
     UrlBytes,
-    H1ResponseHeadBytes(InvalidLimit),
-    H1ResponseFields(InvalidLimit),
+    ResponseHeadBytes(InvalidLimit),
+    ResponseFields(InvalidLimit),
     H2ResponseHeaderListSize(InvalidLimit),
     H2Streams(InvalidLimit),
     H2StreamWindow(InvalidLimit),
@@ -31,8 +31,8 @@ impl InvalidSetting {
             Self::MaxConnectionsPerHost => ClientSetting::MaxConnectionsPerHost,
             Self::H1ReadAhead => ClientSetting::H1ReadAhead,
             Self::UrlBytes => ClientSetting::UrlBytes,
-            Self::H1ResponseHeadBytes(_) => ClientSetting::H1ResponseHeadBytes,
-            Self::H1ResponseFields(_) => ClientSetting::H1ResponseFields,
+            Self::ResponseHeadBytes(_) => ClientSetting::ResponseHeadBytes,
+            Self::ResponseFields(_) => ClientSetting::ResponseFields,
             Self::H2ResponseHeaderListSize(_) => ClientSetting::H2ResponseHeaderListSize,
             Self::H2Streams(_) => ClientSetting::H2Streams,
             Self::H2StreamWindow(_) => ClientSetting::H2StreamWindow,
@@ -46,8 +46,8 @@ impl InvalidSetting {
     }
     pub fn limit(&self) -> Option<&InvalidLimit> {
         match self {
-            Self::H1ResponseHeadBytes(why)
-            | Self::H1ResponseFields(why)
+            Self::ResponseHeadBytes(why)
+            | Self::ResponseFields(why)
             | Self::H2ResponseHeaderListSize(why)
             | Self::H2Streams(why)
             | Self::H2StreamWindow(why)

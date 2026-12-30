@@ -42,7 +42,7 @@ fn received(server: &mut ServerConn, wire: &[u8]) -> (crate::OwnedRequestHead, R
     };
     let received = request.unwrap();
     let fields = received.fields;
-    let head = received.into_projection();
+    let head = received.into_head();
     let marks = RequestMarks::received(fields);
     (head, marks)
 }

@@ -66,7 +66,7 @@ mod memchr;
 mod message;
 pub use message::ContinueState;
 mod method;
-pub use message::{HeaderField, OutgoingBody};
+pub use message::{BodySize, HeaderField, OutgoingBody, ResponseMessage};
 mod out;
 mod parse;
 mod preface;
@@ -92,8 +92,8 @@ pub use date::{DateCache, HttpDate, RetryAfter};
 #[doc(hidden)]
 pub use error::known;
 pub use error::{
-    FieldFailure, FieldPosition, FieldSection, InterimRefusal, InvalidState, ParseError, PeerError,
-    UpgradeRefusal, UsageError,
+    FieldFailure, FieldPosition, FieldRule, FieldSection, HttpRule, InterimRefusal, InvalidState,
+    ParseError, UpgradeRefusal, UsageError,
 };
 pub use grammar::{Authority, OriginForm};
 mod scheme;
@@ -108,10 +108,10 @@ pub use out::response::{AnswerHead, Handoff, Head, Payload, Response, Whole, Wir
 pub use parse::response::{ParsedResponse, ResponseContext, ResponseHead, parse_response_head};
 pub use parse::{
     BodyFraming, CloseReason, Persistence, TargetForm, Version,
-    request::RequestHead,
+    request::{RequestHead, RequestMessage},
     scanner::{FieldSpan, Span},
 };
-pub use preface::{H2_PREFACE, is_h2_preface};
+pub use preface::{H2_PREFACE, PrefaceMatch, h2_preface};
 #[cfg(feature = "client")]
 pub use raw::OwnedResponseHead;
 pub use raw::{

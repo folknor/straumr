@@ -217,7 +217,7 @@ fn a_refused_interim_response_is_not_the_connections_failure() {
             .body("x")
             .unwrap();
         let mut state = UploadState::wire(
-            BodyFraming::Length(1),
+            BodyFraming::Length(std::num::NonZeroU64::new(1).unwrap()),
             Deadline::Never,
             cfg.transport.clocks.clock(),
         );
@@ -230,12 +230,7 @@ fn a_refused_interim_response_is_not_the_connections_failure() {
             threads: &Threads::shared(),
             cfg: &cfg,
         }
-        .prepare(
-            req.head().to_owned(),
-            &crate::web::Whose::default(),
-            None,
-            true,
-        );
+        .prepare(req.into_head(), &crate::web::Whose::default(), None, true);
         // The application has it on another thread.
         let (reading, writing) = crate::exchange::Reading::new(Some(Arc::clone(&state)));
         let cell = ParkCell::default();
@@ -294,7 +289,7 @@ fn uploading(length: u64, cfg: &Config) -> (Borrowed, straumr_test_support::Peer
     assert_eq!(conn.feed(head.as_bytes()), head.len());
     assert!(matches!(conn.poll(), Ok(crate::ServerEvent::Request(_))));
     let clock = cfg.transport.clocks.clock();
-    let framing = crate::BodyFraming::Length(length);
+    let framing = crate::BodyFraming::Length(std::num::NonZeroU64::new(length).unwrap());
     let state = Arc::new(UploadState::wire(framing, Deadline::Never, clock));
     let upload = Upload {
         link: link(socket, cfg),

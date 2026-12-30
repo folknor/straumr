@@ -9,8 +9,8 @@
 //! cannot carry them.
 
 use straumr_http_core::{
-    BodyFraming, BodyPlan, ClientConn, ClientEvent, LimitKind, Limits, PeerError, Request,
-    Response, ServerConn, ServerEvent, UsageError,
+    BodyFraming, BodyPlan, ClientConn, ClientEvent, HttpRule, LimitKind, Limits, Request, Response,
+    ServerConn, ServerEvent, UsageError,
 };
 use straumr_test_http1::{
     Ev, Opts, drive_server_opts, reference::TRAILER_FORBIDDEN as FORBIDDEN, split,
@@ -202,10 +202,10 @@ fn test_server_trailers_long_field_line_is_field_line_too_long() {
 #[test]
 fn test_server_trailers_bad_lines_are_refused_like_headers() {
     for (trailer, err) in [
-        (&b" folded\r\n"[..], PeerError::ObsFold),
-        (b"X : 1\r\n", PeerError::WhitespaceBeforeColon),
-        (b"X: a\x00b\r\n", PeerError::InvalidHeaderValue),
-        (b"no-colon\r\n", PeerError::InvalidHeaderName),
+        (&b" folded\r\n"[..], HttpRule::ObsFold),
+        (b"X : 1\r\n", HttpRule::WhitespaceBeforeColon),
+        (b"X: a\x00b\r\n", HttpRule::InvalidHeaderValue),
+        (b"no-colon\r\n", HttpRule::InvalidHeaderName),
     ] {
         let events = whole_and_bytewise(&chunked_request(trailer), Limits::new(), REPORT);
         assert_eq!(events.last(), Some(&Ev::Err(err)), "{trailer:?}");
@@ -309,7 +309,7 @@ fn test_server_trailers_forbidden_fields_are_refused_and_write_nothing() {
             let before = out.len();
             assert_eq!(
                 conn.end_body_with_trailers(token, &[("x-ok", b"1"), (&spelled, b"v")], &mut out),
-                Err(UsageError::ForbiddenTrailer
+                Err(straumr_http_core::FieldRule::ForbiddenTrailer
                     .at(straumr_http_core::FieldSection::Trailers.field(1))),
                 "{spelled}"
             );
@@ -344,7 +344,8 @@ fn test_client_trailers_forbidden_fields_are_refused() {
         let before = out.len();
         assert_eq!(
             conn.end_body_with_trailers(token, &[(name, b"v")], &mut out),
-            Err(UsageError::ForbiddenTrailer.at(straumr_http_core::FieldSection::Trailers.field(0))),
+            Err(straumr_http_core::FieldRule::ForbiddenTrailer
+                .at(straumr_http_core::FieldSection::Trailers.field(0))),
             "{name}"
         );
         assert_eq!(out.len(), before);
@@ -355,10 +356,26 @@ fn test_client_trailers_forbidden_fields_are_refused() {
 #[test]
 fn test_server_trailers_invalid_fields_are_refused() {
     for (name, value, err) in [
-        ("bad name", &b"v"[..], UsageError::InvalidHeaderName),
-        ("x", b"a\r\nInjected: 1", UsageError::BareCr),
-        ("x", b" padded", UsageError::InvalidHeaderValue),
-        ("x", b"nul\x00", UsageError::InvalidHeaderValue),
+        (
+            "bad name",
+            &b"v"[..],
+            straumr_http_core::FieldRule::InvalidHeaderName,
+        ),
+        (
+            "x",
+            b"a\r\nInjected: 1",
+            straumr_http_core::FieldRule::BareCr,
+        ),
+        (
+            "x",
+            b" padded",
+            straumr_http_core::FieldRule::InvalidHeaderValue,
+        ),
+        (
+            "x",
+            b"nul\x00",
+            straumr_http_core::FieldRule::InvalidHeaderValue,
+        ),
     ] {
         let (mut conn, mut out) = streaming_server(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
         let BodyPlan::Stream(token) = conn
@@ -439,7 +456,8 @@ fn test_server_trailers_dropped_for_http10_but_validated() {
     conn.send_body(token, b"data", &mut out).unwrap();
     assert_eq!(
         conn.end_body_with_trailers(token, &[("set-cookie", b"a=1")], &mut out),
-        Err(UsageError::ForbiddenTrailer.at(straumr_http_core::FieldSection::Trailers.field(0)))
+        Err(straumr_http_core::FieldRule::ForbiddenTrailer
+            .at(straumr_http_core::FieldSection::Trailers.field(0)))
     );
     conn.end_body_with_trailers(token, &[("x-sum", b"9")], &mut out)
         .unwrap();
@@ -540,7 +558,7 @@ fn test_transfer_encoding_quoted_parameter_still_refused() {
     let input = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked;x=\"a,b\"\r\n\r\n";
     assert_eq!(
         straumr_test_http1::server_error(input),
-        Some(PeerError::InvalidTransferEncoding)
+        Some(HttpRule::InvalidTransferEncoding)
     );
     let input = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip;q=\"1,chunked\"\r\n\r\n";
     assert!(straumr_test_http1::server_error(input).is_some());
@@ -586,7 +604,7 @@ fn test_trailers_drop_each_forbidden_field() {
 fn test_dropped_trailers_are_validated() {
     let input = chunked_request(b"Authorization: a\x00b\r\n");
     let events = whole_and_bytewise(&input, Limits::new(), REPORT);
-    assert_eq!(events.last(), Some(&Ev::Err(PeerError::InvalidHeaderValue)));
+    assert_eq!(events.last(), Some(&Ev::Err(HttpRule::InvalidHeaderValue)));
 }
 
 /// Dropped fields leave the others as they were, at any split.

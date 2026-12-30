@@ -163,7 +163,7 @@ fn h2_server(data: &[u8], marks: &mut Marks) {
                     })) => {
                         let stream = reply_to.stream();
                         stream_to_reset = stream;
-                        let status = oversized.error().status().as_status();
+                        let status = oversized.over().status().as_status();
                         assert!(matches!(status.as_u16(), 414 | 431));
                         let refused = s.send_headers(
                             stream,
@@ -171,7 +171,7 @@ fn h2_server(data: &[u8], marks: &mut Marks) {
                             &[],
                             conn::AfterHeaders::More,
                         );
-                        assert_eq!(refused, Err(conn::SendError::Status));
+                        assert_eq!(refused, Err(conn::SendError::RefusalRequired));
                         let sent = s.send_headers(stream, status, &[], conn::AfterHeaders::More);
                         if oversized.method().is_some() {
                             assert!(sent.is_ok(), "{sent:?}");
@@ -181,7 +181,7 @@ fn h2_server(data: &[u8], marks: &mut Marks) {
                             marks.reached("oversized");
                         } else {
                             // It could have been HEAD, so there is no body in reply.
-                            assert_eq!(sent, Err(conn::SendError::Body));
+                            assert_eq!(sent, Err(conn::SendError::UnknownMethodBody));
                             let sent = s.send_headers(stream, status, &[], conn::AfterHeaders::End);
                             assert_eq!(sent, Ok(conn::ResponsePlan::Ended));
                             marks.reached("unknown method");
@@ -195,22 +195,12 @@ fn h2_server(data: &[u8], marks: &mut Marks) {
                         let stream = reply_to.stream();
                         stream_to_reset = stream;
                         let fields = received.fields;
-                        let head = received.into_projection();
-                        // The section lent is the one the head was made from:
-                        // pseudo-fields first, then the head's fields, besides
-                        // those the rendering makes itself.
-                        let rendered = |name: &[u8]| {
-                            matches!(name, b"host" | b"cookie" | b"transfer-encoding")
-                        };
-                        let lent = fields
-                            .regular()
-                            .map(|f| (f.name, f.value))
-                            .filter(|f| !rendered(f.0));
+                        let head = received.into_head();
+                        let lent = fields.regular().map(|f| (f.name, f.value));
                         let view = head.view();
-                        let read = view
-                            .headers()
-                            .map(|(name, value)| (name.as_bytes(), value))
-                            .filter(|f| !rendered(f.0));
+                        assert_eq!(fields.get(":method"), Some(view.method_str().as_bytes()));
+                        assert!(head.http1().is_none());
+                        let read = view.headers().map(|(name, value)| (name.as_bytes(), value));
                         assert!(lent.eq(read));
                         marks.reached("request");
                         let plan = s.send_headers(

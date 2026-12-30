@@ -35,7 +35,8 @@ impl Input {
 fn an_exchange_in_memory_speaks_what_the_input_does() {
     let mut app = App::default();
     app.route(Method::GET, "/a", BodyLimit(0), |req| async move {
-        let host = req.head().header("host").unwrap().to_vec();
+        assert_eq!(req.head().header("host"), None);
+        let host = req.head().host().unwrap().as_bytes().to_vec();
         Response::new(FinalStatus::OK).body(host)
     });
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
@@ -917,7 +918,7 @@ fn listener_settings_preserve_dependent_engine_defaults() {
         .try_max_header_list_size(100_000)
         .unwrap()
         .limits(requests);
-    assert_eq!(limits.get_request_limits().max_body(), BodyLimit(123));
+    assert_eq!(limits.get_message_limits().max_body(), BodyLimit(123));
     assert_eq!(limits.get_max_header_block(), 100_000);
     assert_eq!(limits.get_max_unread_answers(), 3210);
     assert!(!limits.get_auto_release());

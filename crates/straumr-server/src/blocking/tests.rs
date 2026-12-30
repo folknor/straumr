@@ -639,7 +639,7 @@ fn an_incomplete_request_never_reads_past_eof() {
                 Decision::ReadBody(|body, _| {
                     assert!(matches!(
                         body,
-                        Err(BodyError::Peer(crate::PeerError::UnexpectedEof))
+                        Err(BodyError::Peer(crate::HttpRule::UnexpectedEof))
                     ));
                     Ok(Response::new(crate::FinalStatus::BAD_REQUEST))
                 })
@@ -796,7 +796,7 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
 
         // What the client has sent is judged for itself, and no time is.
         for (failure, told) in [
-            (HeadFailure::Parse(crate::PeerError::ObsFold), true),
+            (HeadFailure::Parse(crate::HttpRule::ObsFold), true),
             (HeadFailure::Timeout, false),
         ] {
             hand::reset();

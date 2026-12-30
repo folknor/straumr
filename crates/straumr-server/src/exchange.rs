@@ -1,8 +1,11 @@
 //! Per-request decisions shared by the server drivers.
+#[cfg(feature = "web")]
+#[cfg(test)]
+use crate::BodyFraming;
 use crate::time::{Budget, Halt};
 #[cfg(feature = "web")]
-use crate::{BodyError, BodyFraming, UploadLimit, failure::Loss};
-use crate::{BodyPlan, HttpDate, PeerError, PreparedResponse, Progress, Response, ServerConn};
+use crate::{BodyError, UploadLimit, failure::Loss};
+use crate::{BodyPlan, HttpDate, HttpRule, PreparedResponse, Progress, Response, ServerConn};
 use crate::{
     ExchangeConfig, RequestHead, ServerEvent, failure::Failed, goodbye::Goodbye, time::Deadline,
 };
@@ -88,7 +91,7 @@ pub enum HeadErrors {
 /// What the client sent is told all the same.
 #[derive(Clone, Copy)]
 pub(crate) enum HeadFailure {
-    Parse(PeerError),
+    Parse(HttpRule),
     /// No failure if the place is lost by then: the server waited no longer.
     Timeout,
 }
@@ -112,16 +115,16 @@ impl Protocols {
 }
 
 impl HeadErrors {
-    pub(crate) fn refusal(self, error: PeerError) -> Response {
+    pub(crate) fn refusal(self, error: HttpRule) -> Response {
         match self {
             Self::Detailed => Response::from_error(&error),
-            Self::Empty => Response::new(error.status().into()),
+            Self::Empty => Response::new(crate::RefusalStatus::for_request(error).into()),
         }
     }
 
     pub(crate) fn response(self, conn: &mut ServerConn, failure: HeadFailure) -> Option<Response> {
         use HeadFailure::{Parse, Timeout};
-        use PeerError::{
+        use HttpRule::{
             Http2Preface, UnexpectedEof, UnsupportedTransferEncoding, UnsupportedVersion,
         };
         let response = match (self, failure) {
@@ -425,7 +428,10 @@ impl Exchange {
     }
 }
 
-pub(crate) fn expectation_refusal(head: &RequestHead<'_>, route_unknown: bool) -> Option<Response> {
+pub(crate) fn expectation_refusal(
+    head: &crate::RequestMessage<'_>,
+    route_unknown: bool,
+) -> Option<Response> {
     (!route_unknown && head.has_unknown_expectation())
         .then(|| Response::new(crate::FinalStatus::EXPECTATION_FAILED))
 }
@@ -563,11 +569,16 @@ impl UploadState {
     pub fn claim_refusal(&self) -> bool {
         !self.refused.swap(true, Ordering::Relaxed)
     }
-    pub fn wire(framing: BodyFraming, total: Deadline, clock: &Arc<dyn Clock>) -> Self {
+    pub fn wire(
+        framing: impl Into<straumr_http_core::BodySize>,
+        total: Deadline,
+        clock: &Arc<dyn Clock>,
+    ) -> Self {
+        let framing = framing.into();
         Self {
             flow: crate::locks::UploadLock::new(UploadFlow {
                 left: declared_length(framing),
-                read: framing == BodyFraming::None,
+                read: framing == straumr_http_core::BodySize::Empty,
                 ..UploadFlow::default()
             }),
             total: Some((total, Arc::clone(clock))),
@@ -588,7 +599,11 @@ impl UploadState {
     }
     /// For an exchange whose two directions have nothing to do with each other:
     /// whoever has the body can go on reading while the answer is sent.
-    pub fn duplex(framing: BodyFraming, total: Deadline, clock: &Arc<dyn Clock>) -> Self {
+    pub fn duplex(
+        framing: impl Into<straumr_http_core::BodySize>,
+        total: Deadline,
+        clock: &Arc<dyn Clock>,
+    ) -> Self {
         Self {
             duplex: true,
             ..Self::wire(framing, total, clock)
@@ -634,7 +649,7 @@ impl UploadState {
         let UploadFailure::Body(error) = self.first_failure()? else {
             return None;
         };
-        let short = matches!(error, BodyError::Peer(PeerError::UnexpectedEof));
+        let short = matches!(error, BodyError::Peer(HttpRule::UnexpectedEof));
         let left = matches!(
             self.loss.get(),
             Some(Halt::Over(crate::Cancelled::InputEnded))
@@ -894,7 +909,7 @@ mod tests {
                 Deadline::Never,
                 &crate::clock::system(),
             );
-            drop(state.fail(BodyError::Peer(PeerError::UnexpectedEof)));
+            drop(state.fail(BodyError::Peer(HttpRule::UnexpectedEof)));
             state.lose(&Halt::Over(reason));
             assert_eq!(state.untold().is_none(), reason == Cancelled::InputEnded);
             assert!(state.untold().is_none());
@@ -1010,7 +1025,7 @@ mod tests {
     fn an_upload_that_was_read_does_not_fail_with_its_connection() {
         for whole in [false, true] {
             let state = UploadState::wire(
-                BodyFraming::Length(2),
+                BodyFraming::Length(std::num::NonZeroU64::new(2).unwrap()),
                 Deadline::Never,
                 &crate::clock::system(),
             );
@@ -1072,7 +1087,11 @@ mod tests {
             }),
         ];
         for (total, end) in ends {
-            let state = UploadState::wire(BodyFraming::Length(1), total, &crate::clock::system());
+            let state = UploadState::wire(
+                BodyFraming::Length(std::num::NonZeroU64::new(1).unwrap()),
+                total,
+                &crate::clock::system(),
+            );
             let task = Arc::new(Count::default());
             let waker = Waker::from(Arc::clone(&task));
             let cx = Context::from_waker(&waker);
@@ -1195,7 +1214,7 @@ fn a_claimed_head_checks_time_before_dispatch_and_reports_parse_errors_first() {
         (Ok(()), Phase::Handler, false),
         (Err(HeadFailure::Timeout), Phase::Response, false),
         (
-            Err(HeadFailure::Parse(PeerError::ObsFold)),
+            Err(HeadFailure::Parse(HttpRule::ObsFold)),
             Phase::Response,
             true,
         ),

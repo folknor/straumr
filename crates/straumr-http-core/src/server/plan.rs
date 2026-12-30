@@ -21,7 +21,7 @@ impl ServerConn {
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     /// while !matches!(conn.poll()?, ServerEvent::RequestEnd) {}
     /// let bad = straumr_http_core::Head::new(FinalStatus::OK).header("a b", "x").chunked();
-    /// assert_eq!(conn.prepare_response(&bad).err(), Some(UsageError::InvalidHeaderName.at(straumr_http_core::FieldSection::Response.field(0))));
+    /// assert_eq!(conn.prepare_response(&bad).err(), Some(straumr_http_core::FieldRule::InvalidHeaderName.at(straumr_http_core::FieldSection::Response.field(0))));
     ///
     /// let stream = straumr_http_core::Head::new(FinalStatus::OK).chunked();
     /// assert!(conn.prepare_response(&stream)?.streams());
@@ -58,7 +58,7 @@ impl ServerConn {
 
     fn response_version(&self) -> Result<Version, UsageError> {
         match (&self.state, self.state.response()) {
-            (RequestPhase::Active(exchange), ResponsePhase::Idle) => Ok(exchange.info.version),
+            (RequestPhase::Active(exchange), ResponsePhase::Idle) => Ok(exchange.info.wire.version),
             (RequestPhase::Failed { version, .. }, ResponsePhase::Idle) => {
                 Ok(version.unwrap_or(Version::Http10))
             }
@@ -82,7 +82,7 @@ impl ServerConn {
     ) -> Result<Persistence, UsageError> {
         if let ResponseKind::HandOff(transition) = kind {
             let complete = matches!(&self.state, RequestPhase::Active(exchange)
-                if exchange.read() && (exchange.info.upgrade || exchange.info.method == Kind::Connect));
+                if exchange.read() && (exchange.info.wire.upgrade || exchange.info.method == Kind::Connect));
             if !complete || (transition == HandOff::Upgrade && upgrade.is_none()) {
                 return Err(UsageError::InvalidState(
                     crate::InvalidState::IncompleteUpgrade,

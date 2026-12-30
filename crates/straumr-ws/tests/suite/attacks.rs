@@ -105,8 +105,8 @@ fn test_attack_cswsh_two_origins_refused() {
 #[test]
 fn test_attack_smuggled_body_refused_400() {
     use RequestRefusal::{HttpHead, UnexpectedBody};
-    use straumr_ws::PeerError;
-    let duplicate = HttpHead(PeerError::DuplicateContentLength);
+    use straumr_ws::HttpRule;
+    let duplicate = HttpHead(HttpRule::DuplicateContentLength);
     for (extra, expected) in [
         ("Content-Length: 5\r\n", UnexpectedBody),
         ("Transfer-Encoding: chunked\r\n", UnexpectedBody),
@@ -114,16 +114,16 @@ fn test_attack_smuggled_body_refused_400() {
         ("Content-Length: 0\r\nContent-Length: 00\r\n", duplicate),
         (
             "Content-Length: 00\r\nTransfer-Encoding: chunked\r\n",
-            HttpHead(PeerError::ConflictingFraming),
+            HttpHead(HttpRule::ConflictingFraming),
         ),
         ("Content-Length: 01\r\n", UnexpectedBody),
         (
             "Content-Length: 0, 0\r\n",
-            HttpHead(PeerError::InvalidContentLength),
+            HttpHead(HttpRule::InvalidContentLength),
         ),
         (
             "transfer-encoding: identity\r\n",
-            HttpHead(PeerError::InvalidTransferEncoding),
+            HttpHead(HttpRule::InvalidTransferEncoding),
         ),
     ] {
         let refused = ServerHandshake::from_head(&request(extra)).unwrap_err();

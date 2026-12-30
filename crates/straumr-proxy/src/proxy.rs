@@ -314,7 +314,7 @@ impl Proxy {
     /// connection options and expectation handling.
     pub fn with_header(mut self, name: &str, value: impl AsRef<[u8]>) -> Result<Self> {
         use straumr_http_core::{
-            UsageError,
+            FieldRule, FieldSection,
             fields::{ReservedHeader, validate_field},
         };
 
@@ -322,18 +322,20 @@ impl Proxy {
             return Err(Error::Unsupported(crate::UnsupportedFeature::SocksHeaders));
         };
         let value = value.as_ref();
-        validate_field(name, value).map_err(Error::InvalidConnect)?;
+        let at = FieldSection::Connect.field(self.connect_headers.len());
+        let invalid = |rule: FieldRule| Error::InvalidConnect(rule.at(at));
+        validate_field(name, value).map_err(invalid)?;
         let name = http::HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| Error::InvalidConnect(UsageError::InvalidHeaderName))?;
+            .map_err(|_| invalid(FieldRule::InvalidHeaderName))?;
         let role = ReservedHeader::classify(&name);
         if role.is_some_and(|r| r != ReservedHeader::ProxyCredential) {
-            return Err(Error::InvalidConnect(UsageError::ReservedHeader));
+            return Err(invalid(FieldRule::ReservedHeader));
         }
         let mut copy = SecretBuf::with_capacity(value.len());
         copy.push(value);
         let value = copy
             .into_header()
-            .map_err(|_| Error::InvalidConnect(UsageError::InvalidHeaderValue))?;
+            .map_err(|_| invalid(FieldRule::InvalidHeaderValue))?;
         if role == Some(ReservedHeader::ProxyCredential) {
             if matches!(login, HttpLogin::Header(_)) {
                 return Err(Error::Invalid(
@@ -444,7 +446,7 @@ mod tests {
 
     #[test]
     fn connect_fields_reserve_routing_framing_and_connection_control() {
-        use straumr_http_core::UsageError;
+        use straumr_http_core::{FieldRule, FieldSection};
         let proxy = Proxy::parse("p").unwrap();
         for name in [
             "Host",
@@ -461,7 +463,7 @@ mod tests {
             assert!(
                 matches!(
                     proxy.clone().with_header(name, "x"),
-                    Err(Error::InvalidConnect(UsageError::ReservedHeader))
+                    Err(Error::InvalidConnect(e)) if e==FieldRule::ReservedHeader.at(FieldSection::Connect.field(0))
                 ),
                 "{name}"
             );

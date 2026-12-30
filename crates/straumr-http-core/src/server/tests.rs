@@ -164,7 +164,7 @@ fn test_streamed_response_after_the_body_still_reports_the_request_end() {
 fn test_streamed_error_response_is_awaited_before_closing() {
     let mut conn = ServerConn::new();
     let _taken = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n");
-    assert_eq!(conn.poll().unwrap_err(), PeerError::ObsFold);
+    assert_eq!(conn.poll().unwrap_err(), HttpRule::ObsFold);
     let mut out = Vec::new();
     let BodyPlan::Stream(token) = conn
         .respond(
@@ -390,11 +390,11 @@ fn test_need_input_always_has_room() {
 #[test]
 fn streamed_error_response_observes_the_request_version() {
     for (version, length, error, chunked) in [
-        ("1.0", "x", PeerError::InvalidContentLength, false),
-        ("1.0", "1", PeerError::UnexpectedEof, false),
-        ("1.1", "x", PeerError::InvalidContentLength, true),
-        ("1.1", "1", PeerError::UnexpectedEof, true),
-        ("?", "0", PeerError::InvalidVersion, false),
+        ("1.0", "x", HttpRule::InvalidContentLength, false),
+        ("1.0", "1", HttpRule::UnexpectedEof, false),
+        ("1.1", "x", HttpRule::InvalidContentLength, true),
+        ("1.1", "1", HttpRule::UnexpectedEof, true),
+        ("?", "0", HttpRule::InvalidVersion, false),
     ] {
         let mut conn = ServerConn::new();
         let wire = format!("POST / HTTP/{version}\r\nHost: a\r\nContent-Length: {length}\r\n\r\n");
@@ -432,7 +432,7 @@ fn streamed_error_response_observes_the_request_version() {
 fn test_respond_after_failure_is_once_and_closes() {
     let mut conn = ServerConn::new();
     let _taken = conn.feed(b"GET / HTTP/1.1\r\n\r\n");
-    assert_eq!(conn.poll().unwrap_err(), PeerError::MissingHost);
+    assert_eq!(conn.poll().unwrap_err(), HttpRule::MissingHost);
     let mut out = Vec::new();
     conn.respond(&Response::new(crate::FinalStatus::BAD_REQUEST), &mut out)
         .unwrap();
@@ -603,10 +603,10 @@ fn test_a_refused_connect_is_never_answered_with_a_tunnel() {
     for (rest, error) in [
         (
             "Host: a:1\r\nContent-Length: 2\r\n\r\nzz",
-            PeerError::ConnectBody,
+            HttpRule::ConnectBody,
         ),
-        ("\r\n", PeerError::MissingHost),
-        ("Host : a:1\r\n\r\n", PeerError::WhitespaceBeforeColon),
+        ("\r\n", HttpRule::MissingHost),
+        ("Host : a:1\r\n\r\n", HttpRule::WhitespaceBeforeColon),
     ] {
         let wire = format!("CONNECT a:1 HTTP/1.1\r\n{rest}");
         let mut conn = ServerConn::new();

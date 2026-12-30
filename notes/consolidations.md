@@ -683,19 +683,6 @@ one would not be noticed in the other.
 that owns all budgets of a poll and is borrowed by `Polled`. The atomics are there only so that the future
 is `Send`. A `Turn` that is owned by the future and passed by `&mut` would not need them.
 
-## CON-078 - "How does a section of field lines spend its budgets?"
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`SectionBudget` owns the numbers but not the walk. The order (line against the tighter allowance, then the section with
-two bytes left for the empty line, then the count, then add) is written three times: `LineScan::advance`, the closure
-`record` in h2's `map` together with `tail.left < 2` at the end, and h2's `check_trailer_limits`. `over_budget` in h2 repeats
-the start line part. They agree today, and `trailers_over_a_limit_of_http1_are_refused_for_the_first_of_them` checks some
-of it.
-
-Give `SectionBudget` the cursor: `admit(line_len) -> Result<(), OverLimit>` and `end() -> Result<(), OverLimit>`.
-`LineScan` keeps only `allowance()`, which it needs before the line has ended.
-
 ## CON-082 - Is this an upgrade, and to what?
 
 *Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*

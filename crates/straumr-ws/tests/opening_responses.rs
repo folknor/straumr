@@ -733,7 +733,7 @@ fn client_opening_terminal_results_and_budget() {
     assert!(matches!(
         malformed.feed(b"HTTP/1.1 999\r\n\r\n"),
         Err(Error::Response(ResponseRejected::HttpHead(
-            straumr_http_core::PeerError::InvalidStatus
+            straumr_http_core::HttpRule::InvalidStatus
         )))
     ));
     assert!(matches!(malformed.feed(SWITCH), Err(Error::Closed)));

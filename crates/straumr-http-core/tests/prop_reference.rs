@@ -288,23 +288,20 @@ const FOLDED_LINES: &[&[u8]] = &[
 /// the input.
 #[test]
 fn test_folded_sections_read_as_the_rules_say() {
-    use straumr_http_core::PeerError;
+    use straumr_http_core::HttpRule;
     use straumr_test_http1::reference::{Section, field_section, name_values, unfold};
     let one = |value: &[u8]| Ok(Some(vec![(b"X".to_vec(), value.to_vec())]));
     for (data, expected) in [
-        (&b"Bad\r\n"[..], Err(PeerError::InvalidHeaderName)),
+        (&b"Bad\r\n"[..], Err(HttpRule::InvalidHeaderName)),
         // The line may go on, so nothing is wrong with it yet.
         (b"Bad\r\n ", Ok(None)),
-        (
-            b"Bad\r\n : x\r\n\r\n",
-            Err(PeerError::WhitespaceBeforeColon),
-        ),
+        (b"Bad\r\n : x\r\n\r\n", Err(HttpRule::WhitespaceBeforeColon)),
         (b"X: a\r\n\t\r\n b\r\n\r\n", one(b"a  \t   b")),
         (b"X:\r\n a \r\n \r\n\r\n", one(b"a")),
         (b"X: a\r\n\r\n b\r\n", one(b"a")),
-        (b" X: a\r\n\r\n", Err(PeerError::ObsFold)),
-        (b"X: a\n b\r\n\r\n", Err(PeerError::BareLf)),
-        (b"X: a\r\r\n b\r\n\r\n", Err(PeerError::BareCr)),
+        (b" X: a\r\n\r\n", Err(HttpRule::ObsFold)),
+        (b"X: a\n b\r\n\r\n", Err(HttpRule::BareLf)),
+        (b"X: a\r\r\n b\r\n\r\n", Err(HttpRule::BareCr)),
         (b"X: a\r\n", Ok(None)),
         (b"X: a\r\n\r", Ok(None)),
     ] {

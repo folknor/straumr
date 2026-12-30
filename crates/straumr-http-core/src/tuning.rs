@@ -13,6 +13,12 @@
 
 use std::time::Duration;
 
+// Charges for structured sections and HPACK storage.
+pub(crate) const FIELD_COST: usize = 4;
+pub(crate) const COOKIE_JOIN: usize = 2;
+pub(crate) const CONTROL_ROOM: usize = 256;
+pub(crate) const STREAM_FIELD_COST: usize = 28;
+
 // The bounds of settings.
 
 /// Upper bound for each separate budget (start line, header section, trailer
@@ -117,8 +123,6 @@ pub(crate) const MAX_CONTINUATION: u32 = 4;
 /// The longest `:method` that is kept although there was no room for it. Those in
 /// the registry are shorter.
 pub(crate) const METHOD_ROOM: usize = 32;
-/// The name of a `:protocol` for which the default size of a field list has room.
-pub(crate) const PROTOCOL_ROOM: usize = 21;
 
 /// Leave room for one more complete frame while a driver processes the first.
 const INPUT_FRAMES: usize = 2;

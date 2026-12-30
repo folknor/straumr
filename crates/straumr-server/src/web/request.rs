@@ -2,7 +2,7 @@
 #[cfg(any(feature = "json", feature = "form"))]
 use super::decode::{self, Declaration, Decoder};
 use super::{Body, Config, NoValue, Params, RawPath, Threads, Values, Whose};
-use crate::{BodyFraming, OwnedRequestHead, exchange::UploadState};
+use crate::{OwnedRequestHead, exchange::UploadState};
 use std::sync::{Arc, atomic::AtomicUsize};
 
 pub(super) enum Mode {
@@ -19,7 +19,7 @@ pub(super) struct Connection<'a> {
 impl Connection<'_> {
     pub fn start(
         &self,
-        framing: BodyFraming,
+        framing: impl Into<straumr_http_core::BodySize>,
         mode: Mode,
         owner: &Whose,
     ) -> (Arc<UploadState>, Whose) {
@@ -169,8 +169,17 @@ impl Request {
         Self::with_info(head, data, ContextInfo::default())
     }
     /// The current head. Changes to content go through [Self::replace_content].
-    pub fn head(&self) -> crate::RequestHead<'_> {
+    pub fn head(&self) -> crate::RequestMessage<'_> {
         self.head.view()
+    }
+    /// Take the head, dropping the remaining body and connection context.
+    pub fn into_head(self) -> OwnedRequestHead {
+        self.head
+    }
+
+    /// HTTP/1 wire metadata when this head came from a textual request.
+    pub fn http1(&self) -> Option<crate::RequestHead<'_>> {
+        self.head.http1()
     }
     /// The content and its declaration.
     pub fn content(&self) -> &Body {
@@ -232,18 +241,7 @@ impl Request {
     /// Route the same upload under a different head. The body keeps its
     /// declaration, read position and all limits it has met.
     pub fn replace_head(&mut self, mut head: OwnedRequestHead) -> Result<(), crate::UsageError> {
-        let old = self.head.view();
-        let mut changes = Vec::new();
-        for name in [
-            "content-encoding",
-            "content-type",
-            "transfer-encoding",
-            "content-length",
-        ] {
-            changes.push((name, None));
-            changes.extend(old.header_all(name).map(|v| (name, Some(v))));
-        }
-        head.set_headers(&changes)?;
+        head.copy_body_from(&self.head.view())?;
         self.head = head;
         Ok(())
     }
@@ -267,7 +265,7 @@ impl Request {
     }
 
     /// The `:scheme` of an HTTP/2 request, as the client has it. Absent for ordinary
-    /// CONNECT, HTTP/1 and in-process requests. Replacing the projected head does not change it.
+    /// CONNECT, HTTP/1 and in-process requests. Replacing the message head does not change it.
     ///
     /// Nothing compares it with the connection. A proxy that ends TLS and goes on in clear text
     /// says `https` without TLS here, and one that adds TLS says `http` with it. So it is no
@@ -498,7 +496,8 @@ mod tests {
         };
         for stream in [None, crate::StreamId::new(1), crate::StreamId::new(3)] {
             let mode = stream.map_or(Mode::Sequential, |_| Mode::Duplex(Arc::default()));
-            let (state, mut whose) = connection.start(BodyFraming::None, mode, &Whose::default());
+            let (state, mut whose) =
+                connection.start(crate::BodyFraming::None, mode, &Whose::default());
             whose.stream = stream;
             let head = Request::build(crate::Method::GET, "/")
                 .header("host", "a")

@@ -63,20 +63,17 @@ fn driver_refuses_a_setting_that_no_request_can_work_with() {
             &[1],
         ),
         (
-            "limits.h1_response_head_bytes",
+            "limits.response_head_bytes",
             |c, n| {
                 c.limits
-                    .h1_response_head_bytes(straumr_http::H1ResponseHeadBytes(n))
+                    .response_head_bytes(straumr_http::ResponseHeadBytes(n))
             },
             &[0, 1, (16 << 20) + 1],
             &[2, 16 << 20],
         ),
         (
-            "limits.h1_response_fields",
-            |c, n| {
-                c.limits
-                    .h1_response_fields(straumr_http::H1ResponseFields(n))
-            },
+            "limits.response_fields",
+            |c, n| c.limits.response_fields(straumr_http::ResponseFields(n)),
             &[65_537],
             &[0, 65_536],
         ),
@@ -224,17 +221,17 @@ fn driver_checks_combined_field_limits_before_dialing() {
 /// and for nothing more.
 #[test]
 fn driver_smallest_response_heads_fit() {
-    use straumr_http_core::{LimitKind as Core, PeerError};
+    use straumr_http_core::{HttpRule, LimitKind as Core};
     let h1 = |bytes: Option<usize>, fields: Option<usize>, response: &'static [u8]| {
         let mut cfg = setup();
         if let Some(n) = bytes {
             cfg.limits
-                .h1_response_head_bytes(straumr_http::H1ResponseHeadBytes(n))
+                .response_head_bytes(straumr_http::ResponseHeadBytes(n))
                 .unwrap();
         }
         if let Some(n) = fields {
             cfg.limits
-                .h1_response_fields(straumr_http::H1ResponseFields(n))
+                .response_fields(straumr_http::ResponseFields(n))
                 .unwrap();
         }
         exchange(cfg, |s| drop(s.write_all(response)))
@@ -249,7 +246,7 @@ fn driver_smallest_response_heads_fit() {
     ] {
         let error = h1(bytes, fields, field).unwrap_err();
         let source = std::error::Error::source(&error).unwrap();
-        let Some(PeerError::OverLimit(over)) = source.downcast_ref() else {
+        let Some(HttpRule::OverLimit(over)) = source.downcast_ref() else {
             panic!("{error:?}");
         };
         assert_eq!((over.limit(), over.max()), cause);
@@ -316,7 +313,7 @@ fn driver_each_limit_of_a_response_head_has_its_name() {
     ] {
         let mut cfg = setup();
         cfg.limits
-            .h1_response_head_bytes(straumr_http::H1ResponseHeadBytes(head_bytes))
+            .response_head_bytes(straumr_http::ResponseHeadBytes(head_bytes))
             .unwrap();
         let error = exchange(cfg, move |s| {
             drop(s.write_all(reply.as_bytes()));

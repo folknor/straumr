@@ -1,6 +1,6 @@
 //! Incremental adapter for upgrade handshakes.
 use crate::{
-    Limits, PeerError,
+    HttpRule, Limits,
     parse::scanner::{Field, FieldSink, HeadKind, LineScan, Scan},
 };
 
@@ -23,7 +23,7 @@ use crate::{
 /// most 16 MiB each, whatever is left.
 ///
 /// A bare CR is refused as soon as the byte after it arrives, so a line that
-/// breaks more than one rule can be refused as [`PeerError::BareCr`] when it
+/// breaks more than one rule can be refused as [`HttpRule::BareCr`] when it
 /// comes in pieces and by the first rule it broke when it comes whole.
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct UpgradeHeadScan {
@@ -33,7 +33,7 @@ pub struct UpgradeHeadScan {
     seen: usize,
     /// How the scan ended: the length of the complete head, without the empty
     /// lines before it, or why it was refused.
-    outcome: Option<Result<usize, PeerError>>,
+    outcome: Option<Result<usize, HttpRule>>,
 }
 
 impl std::fmt::Debug for UpgradeHeadScan {
@@ -56,8 +56,8 @@ struct UpgradeFields {
 }
 
 impl FieldSink for UpgradeFields {
-    type Error = PeerError;
-    fn put(&mut self, field: Field) -> Result<(), PeerError> {
+    type Error = HttpRule;
+    fn put(&mut self, field: Field) -> Result<(), HttpRule> {
         if let Some(slot) = self.inline.get_mut(self.len) {
             *slot = field;
         } else {
@@ -89,15 +89,14 @@ impl UpgradeHeadScan {
         &'a mut self,
         bytes: &'a [u8],
         max_bytes: usize,
-    ) -> Result<crate::Parsed<crate::ParsedRequest<'a>>, PeerError> {
+    ) -> Result<crate::Parsed<crate::ParsedRequest<'a>>, HttpRule> {
         let Some((len, limits)) = self.scan(bytes, max_bytes)? else {
             return Ok(crate::Parsed::Partial);
         };
         let end = self.lines.skipped() + len;
         let head = crate::ParsedRequest::interpret(
-            &bytes[self.lines.skipped()..end],
-            self.lines.start_line(),
-            self.fields.fields(),
+            self.lines
+                .finished(&bytes[self.lines.skipped()..end], self.fields.fields()),
             &limits,
         )?;
         Ok(crate::Parsed::Complete { head, len: end })
@@ -115,20 +114,18 @@ impl UpgradeHeadScan {
         bytes: &'a [u8],
         max_bytes: usize,
         method: impl Into<crate::ResponseContext>,
-    ) -> Result<crate::Parsed<crate::ParsedResponse<'a>>, PeerError> {
+    ) -> Result<crate::Parsed<crate::ParsedResponse<'a>>, HttpRule> {
         self.follow(bytes)?;
         // Said of this reading only: the scan is that of either message, and
         // a request may have the line.
         if bytes[..bytes.len().min(max_bytes)].starts_with(b"\r\n") {
-            return Err(PeerError::InvalidStartLine);
+            return Err(HttpRule::InvalidStartLine);
         }
         let Some((len, limits)) = self.scan(bytes, max_bytes)? else {
             return Ok(crate::Parsed::Partial);
         };
         let head = crate::ParsedResponse::interpret(
-            &bytes[..len],
-            self.lines.start_line(),
-            self.fields.fields(),
+            self.lines.finished(&bytes[..len], self.fields.fields()),
             &limits,
             method,
         )?;
@@ -136,7 +133,7 @@ impl UpgradeHeadScan {
     }
 
     /// Takes note of the buffer, and starts over if it is not the last one grown.
-    fn follow(&mut self, bytes: &[u8]) -> Result<(), PeerError> {
+    fn follow(&mut self, bytes: &[u8]) -> Result<(), HttpRule> {
         if let Some(Err(e)) = self.outcome {
             return Err(e);
         }
@@ -156,7 +153,7 @@ impl UpgradeHeadScan {
         &mut self,
         bytes: &[u8],
         max_bytes: usize,
-    ) -> Result<Option<(usize, Limits)>, PeerError> {
+    ) -> Result<Option<(usize, Limits)>, HttpRule> {
         self.follow(bytes)?;
         let limits = Limits::head_left(max_bytes);
         if max_bytes < self.lines.skipped() + self.lines.scanned() {
@@ -182,7 +179,7 @@ impl UpgradeHeadScan {
         Ok(result?.map(|len| (len, limits)))
     }
 
-    fn scan_lines(&mut self, bytes: &[u8], limits: &Limits) -> Result<Option<usize>, PeerError> {
+    fn scan_lines(&mut self, bytes: &[u8], limits: &Limits) -> Result<Option<usize>, HttpRule> {
         let rest = &bytes[self.lines.skipped()..];
         let msg = &rest[self.lines.skip_empty_lines(rest, limits)..];
         let from = self.lines.scanned().saturating_sub(1);
@@ -191,7 +188,7 @@ impl UpgradeHeadScan {
             // Refuse a bare CR as soon as its following byte arrives.
             let new = msg.get(from..self.lines.scanned()).unwrap_or_default();
             if new.windows(2).any(|w| w[0] == b'\r' && w[1] != b'\n') {
-                return Err(PeerError::BareCr);
+                return Err(HttpRule::BareCr);
             }
             return Ok(None);
         };

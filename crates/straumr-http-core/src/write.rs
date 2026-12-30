@@ -283,15 +283,21 @@ mod tests {
         for (fields, err) in [
             (
                 &[("content-length", &b"5"[..])][..],
-                UsageError::ReservedHeader,
+                crate::FieldRule::ReservedHeader,
             ),
             (
                 &[("bad name", &b"x"[..])][..],
-                UsageError::InvalidHeaderName,
+                crate::FieldRule::InvalidHeaderName,
             ),
-            (&[("x", &b"a\r\nb"[..])][..], UsageError::BareCr),
-            (&[("x", &b" pad"[..])][..], UsageError::InvalidHeaderValue),
-            (&[("te", &b"trailers"[..])][..], UsageError::ReservedHeader),
+            (&[("x", &b"a\r\nb"[..])][..], crate::FieldRule::BareCr),
+            (
+                &[("x", &b" pad"[..])][..],
+                crate::FieldRule::InvalidHeaderValue,
+            ),
+            (
+                &[("te", &b"trailers"[..])][..],
+                crate::FieldRule::ReservedHeader,
+            ),
         ] {
             let mut conn = conn_after(GET);
             let mut out = Vec::new();
@@ -381,7 +387,7 @@ mod tests {
         assert_eq!(
             conn.prepare_response(&head)
                 .map(|prepared| prepared.commit(None, &mut out)),
-            Err(UsageError::InvalidHeaderValue)
+            Err(UsageError::InvalidProtocol)
         );
         let mut on_200 = ResponseHeadRef::new(crate::FinalStatus::OK, &[], OutgoingBody::Empty);
         on_200.upgrade = Some("websocket");
@@ -505,8 +511,8 @@ mod tests {
             ))
         );
         for (protocols, error) in [
-            ("", UsageError::InvalidHeaderValue),
-            ("a\r\nX: 1", UsageError::InvalidHeaderValue),
+            ("", UsageError::InvalidProtocol),
+            ("a\r\nX: 1", UsageError::InvalidProtocol),
             ("a, h2c", UsageError::DeprecatedProtocol),
         ] {
             head.upgrade = Some(protocols);

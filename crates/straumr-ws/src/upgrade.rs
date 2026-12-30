@@ -217,9 +217,9 @@ mod tests {
         }
         for cause in [
             RequestRefusal::AllocationFailed,
-            RequestRefusal::HttpHead(crate::PeerError::Http2Preface),
-            RequestRefusal::HttpHead(crate::PeerError::UnsupportedVersion),
-            RequestRefusal::HttpHead(crate::PeerError::UnsupportedTransferEncoding),
+            RequestRefusal::HttpHead(crate::HttpRule::Http2Preface),
+            RequestRefusal::HttpHead(crate::HttpRule::UnsupportedVersion),
+            RequestRefusal::HttpHead(crate::HttpRule::UnsupportedTransferEncoding),
             RequestRefusal::UnsupportedVersion,
             RequestRefusal::MalformedHead,
             RequestRefusal::HeadTooLarge(crate::head::test_limit()),

@@ -379,6 +379,7 @@ impl Client {
                         status,
                         fields,
                         end_stream,
+                        ..
                     } => {
                         let got = self.got.get_mut(&stream.value()).unwrap();
                         assert_eq!(got.status, 0);
@@ -480,7 +481,7 @@ fn app() -> App {
     let mut app = App::default();
     app.route(Method::GET, "/", BodyLimit(0), |req| async move {
         let head = req.head();
-        let host = head.header("host").unwrap().to_vec();
+        let host = head.host().unwrap().as_bytes().to_vec();
         ok().body(host)
     });
     app.blocking_route(

@@ -375,7 +375,7 @@ fn h2_a_truncated_upload_leaves_no_open_stream_after_the_reply() {
     conn.end_of_input();
     assert!(matches!(
         mail.state.failure(),
-        Some(BodyError::Peer(PeerError::UnexpectedEof))
+        Some(BodyError::Peer(HttpRule::UnexpectedEof))
     ));
     answer(&mut conn, &mut link, &[]);
     assert!(conn.owed > OutputEnd::default() && !conn.reply_pending());

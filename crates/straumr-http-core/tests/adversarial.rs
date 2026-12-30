@@ -17,8 +17,8 @@ mod request_line;
 mod upgrade;
 
 use straumr_http_core::{
-    BodyFraming, BodyPlan, ClientConn, ClientEvent, LimitKind, Limits, PeerError, Progress,
-    Request, Response, ServerConn, ServerEvent, UsageError,
+    BodyFraming, BodyPlan, ClientConn, ClientEvent, HttpRule, LimitKind, Limits, Progress, Request,
+    Response, ServerConn, ServerEvent, UsageError,
 };
 use straumr_test_http1::{Ev, drive_client, drive_server, server_error};
 
@@ -85,23 +85,23 @@ fn test_client_refuses_response_smuggling_shapes() {
     for (input, err) in [
         (
             &b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
-            PeerError::ConflictingFraming,
+            HttpRule::ConflictingFraming,
         ),
         (
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
-            PeerError::InvalidTransferEncoding,
+            HttpRule::InvalidTransferEncoding,
         ),
         (
             b"HTTP/1.1 200 OK\r\nContent-Length: +1\r\n\r\nz",
-            PeerError::InvalidContentLength,
+            HttpRule::InvalidContentLength,
         ),
         (
             b"HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n",
-            PeerError::BareLf,
+            HttpRule::BareLf,
         ),
-        (b"HTTP/1.1 2000 OK\r\n\r\n", PeerError::InvalidStartLine),
-        (b"HTTP/1.1 099 X\r\n\r\n", PeerError::InvalidStatus),
-        (b"HTTP/1.1 200 O\x00K\r\n\r\n", PeerError::InvalidStartLine),
+        (b"HTTP/1.1 2000 OK\r\n\r\n", HttpRule::InvalidStartLine),
+        (b"HTTP/1.1 099 X\r\n\r\n", HttpRule::InvalidStatus),
+        (b"HTTP/1.1 200 O\x00K\r\n\r\n", HttpRule::InvalidStartLine),
     ] {
         let events = drive_client(&get, &[input], Limits::new());
         assert_eq!(
@@ -118,7 +118,7 @@ fn test_client_refuses_response_smuggling_shapes() {
     let _feed_result =
         conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nzHTTP/1.1 200 OK\r\n\r\n");
     while !matches!(conn.poll().unwrap(), ClientEvent::ResponseEnd) {}
-    assert_eq!(conn.poll().unwrap_err(), PeerError::UnexpectedData);
+    assert_eq!(conn.poll().unwrap_err(), HttpRule::UnexpectedData);
 }
 
 // ---------------------------------------------------------------------------
@@ -139,18 +139,23 @@ fn test_content_length_integer_edges() {
     };
     assert_eq!(
         at("18446744073709551615"),
-        Ok(BodyFraming::Length(u64::MAX))
+        Ok(BodyFraming::Length(
+            std::num::NonZeroU64::new(u64::MAX).unwrap()
+        ))
     );
     assert_eq!(
         at("18446744073709551616"),
-        Err(PeerError::InvalidContentLength)
+        Err(HttpRule::InvalidContentLength)
     );
     assert_eq!(
         at("99999999999999999999999"),
-        Err(PeerError::InvalidContentLength)
+        Err(HttpRule::InvalidContentLength)
     );
-    assert_eq!(at("00000000000000000000001"), Ok(BodyFraming::Length(1)));
-    assert_eq!(at("-0"), Err(PeerError::InvalidContentLength));
+    assert_eq!(
+        at("00000000000000000000001"),
+        Ok(BodyFraming::Length(std::num::NonZeroU64::new(1).unwrap()))
+    );
+    assert_eq!(at("-0"), Err(HttpRule::InvalidContentLength));
 }
 
 // ---------------------------------------------------------------------------
@@ -195,7 +200,10 @@ fn test_get_with_content_length_body_then_pipelined_request_frames_both() {
     let Ev::Head { framing, .. } = &events[0] else {
         panic!("{events:?}");
     };
-    assert_eq!(*framing, BodyFraming::Length(5));
+    assert_eq!(
+        *framing,
+        BodyFraming::Length(std::num::NonZeroU64::new(5).unwrap())
+    );
 }
 
 /// 0.CL: answering before the declared body was read closes the
@@ -253,7 +261,11 @@ fn test_expect_variants_never_change_framing() {
         let ServerEvent::Request(req) = conn.poll().unwrap() else {
             panic!("{name}");
         };
-        assert_eq!(req.framing(), BodyFraming::Length(5), "{name}");
+        assert_eq!(
+            req.framing(),
+            BodyFraming::Length(std::num::NonZeroU64::new(5).unwrap()),
+            "{name}"
+        );
         assert_eq!(req.expects_continue(), *continues, "{name}");
     }
 
@@ -318,36 +330,36 @@ fn test_unanswered_pipelining_flood_stays_in_the_bounded_buffer() {
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(r)) if r.path() == "/"));
 }
 
-/// Every variant of `PeerError`, for the `from_error` checks below. The
+/// Every variant of `HttpRule`, for the `from_error` checks below. The
 /// enum is `#[non_exhaustive]`, so a new variant must be added here by hand.
-const ALL_ERRORS: &[PeerError] = &[
-    PeerError::InvalidStartLine,
-    PeerError::InvalidMethod,
-    PeerError::InvalidTarget,
-    PeerError::InvalidVersion,
-    PeerError::UnsupportedVersion,
-    PeerError::Http2Preface,
-    PeerError::InvalidStatus,
-    PeerError::BareCr,
-    PeerError::BareLf,
-    PeerError::ObsFold,
-    PeerError::InvalidHeaderName,
-    PeerError::WhitespaceBeforeColon,
-    PeerError::InvalidHeaderValue,
-    PeerError::MissingHost,
-    PeerError::InvalidHost,
-    PeerError::InvalidContentLength,
-    PeerError::DuplicateContentLength,
-    PeerError::ConflictingFraming,
-    PeerError::InvalidTransferEncoding,
-    PeerError::UnsupportedTransferEncoding,
-    PeerError::TransferEncodingInHttp10,
-    PeerError::InvalidChunkSize,
-    PeerError::InvalidChunkExtension,
-    PeerError::InvalidChunkTerminator,
-    PeerError::UnexpectedEof,
-    PeerError::UnexpectedData,
-    PeerError::UnexpectedUpgrade(straumr_http_core::UpgradeRefusal::NotOffered),
+const ALL_ERRORS: &[HttpRule] = &[
+    HttpRule::InvalidStartLine,
+    HttpRule::InvalidMethod,
+    HttpRule::InvalidTarget,
+    HttpRule::InvalidVersion,
+    HttpRule::UnsupportedVersion,
+    HttpRule::Http2Preface,
+    HttpRule::InvalidStatus,
+    HttpRule::BareCr,
+    HttpRule::BareLf,
+    HttpRule::ObsFold,
+    HttpRule::InvalidHeaderName,
+    HttpRule::WhitespaceBeforeColon,
+    HttpRule::InvalidHeaderValue,
+    HttpRule::MissingHost,
+    HttpRule::InvalidHost,
+    HttpRule::InvalidContentLength,
+    HttpRule::DuplicateContentLength,
+    HttpRule::ConflictingFraming,
+    HttpRule::InvalidTransferEncoding,
+    HttpRule::UnsupportedTransferEncoding,
+    HttpRule::TransferEncodingInHttp10,
+    HttpRule::InvalidChunkSize,
+    HttpRule::InvalidChunkExtension,
+    HttpRule::InvalidChunkTerminator,
+    HttpRule::UnexpectedEof,
+    HttpRule::UnexpectedData,
+    HttpRule::UnexpectedUpgrade(straumr_http_core::UpgradeRefusal::NotOffered),
     straumr_http_core::BodyLimit(1).exceeded(),
 ];
 
@@ -357,7 +369,11 @@ fn test_from_error_uses_the_status_and_static_text_of_every_variant() {
     assert_eq!(ALL_ERRORS.len(), 28);
     for e in ALL_ERRORS {
         let r = Response::from_error(e);
-        assert_eq!(r.status().as_status(), e.status().as_status(), "{e:?}");
+        assert_eq!(
+            r.status().as_status(),
+            straumr_http_core::RefusalStatus::for_request(*e).as_status(),
+            "{e:?}"
+        );
         let detail = e.message();
         assert_eq!(r.body_bytes(), Some(detail.as_bytes()), "{e:?}");
         assert!(r.closes(), "{e:?}");
@@ -371,15 +387,15 @@ fn test_error_answer_never_reflects_the_refused_bytes() {
     for (input, expected) in [
         (
             &b"GET / HTTP/1.1\r\nHost: a\r\nX-ATTACKER\x00: 1\r\n\r\n"[..],
-            PeerError::InvalidHeaderName,
+            HttpRule::InvalidHeaderName,
         ),
         (
             b"GET /<script>ATTACKER</script> HTTP/1.1\r\nHost: a\r\n\r\n",
-            PeerError::InvalidTarget,
+            HttpRule::InvalidTarget,
         ),
         (
             b"GET / HTTP/1.1\r\nHost: ATTACKER host\r\n\r\n",
-            PeerError::InvalidHost,
+            HttpRule::InvalidHost,
         ),
     ] {
         let mut conn = ServerConn::new();

@@ -9,7 +9,7 @@
 //! whole, in two pieces at every offset, and one byte at a time.
 
 use proptest::prelude::*;
-use straumr_http_core::{ClientConn, ClientEvent, LimitKind, Limits, PeerError, Request};
+use straumr_http_core::{ClientConn, ClientEvent, HttpRule, LimitKind, Limits, Request};
 use straumr_test_http1::{
     Ev, Opts, drive_client, drive_client_opts, drive_server, drive_server_opts, split,
 };
@@ -288,7 +288,7 @@ fn all_splits_server(input: &[u8], limits: Limits, opts: Opts) -> Vec<Ev> {
     whole
 }
 
-fn first_err(ev: &[Ev]) -> Option<PeerError> {
+fn first_err(ev: &[Ev]) -> Option<HttpRule> {
     ev.iter().find_map(|e| match e {
         Ev::Err(e) => Some(*e),
         _ => None,
@@ -312,7 +312,7 @@ fn test_header_section_budget_edges_every_split() {
         input.insert(input.len() - 4, b'z');
         let ev = all_splits_server(&input, limits, Opts::default());
         assert_eq!(
-            first_err(&ev).and_then(PeerError::limit),
+            first_err(&ev).and_then(HttpRule::limit),
             Some(LimitKind::HeaderBytes),
             "one over {n}"
         );
@@ -332,7 +332,7 @@ fn test_field_line_budget_edges_every_split() {
         input.insert(input.len() - 4, b'v');
         let ev = all_splits_server(&input, limits, Opts::default());
         assert_eq!(
-            first_err(&ev).and_then(PeerError::limit),
+            first_err(&ev).and_then(HttpRule::limit),
             Some(LimitKind::FieldLine),
             "one over {n}"
         );
@@ -356,7 +356,7 @@ fn test_start_line_budget_with_leading_empty_lines_every_split() {
         over.extend_from_slice(&input);
         let ev = all_splits_server(&over, limits, Opts::default());
         assert_eq!(
-            first_err(&ev).and_then(PeerError::limit),
+            first_err(&ev).and_then(HttpRule::limit),
             Some(LimitKind::StartLine)
         );
     }
@@ -383,7 +383,7 @@ fn test_trailer_budget_edges_every_split() {
             input.insert(input.len() - 4, b'v');
             let ev = all_splits_server(&input, limits, opts);
             assert_eq!(
-                first_err(&ev).and_then(PeerError::limit),
+                first_err(&ev).and_then(HttpRule::limit),
                 Some(LimitKind::TrailerBytes),
                 "one over {n}"
             );
@@ -409,7 +409,7 @@ fn test_chunk_extension_budget_every_split() {
     over.extend_from_slice(b"\r\nz\r\n0\r\n\r\n");
     let ev = all_splits_server(&over, limits, Opts::default());
     assert_eq!(
-        first_err(&ev).and_then(PeerError::limit),
+        first_err(&ev).and_then(HttpRule::limit),
         Some(LimitKind::ChunkExtensionBytes)
     );
 }
@@ -424,7 +424,7 @@ fn test_body_budgets_exact_every_split() {
     );
     let over = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n4\r\ncdef\r\n0\r\n\r\n";
     assert_eq!(
-        first_err(&all_splits_server(over, limits, Opts::default())).and_then(PeerError::limit),
+        first_err(&all_splits_server(over, limits, Opts::default())).and_then(HttpRule::limit),
         Some(LimitKind::Body)
     );
     let cl_ok = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nabcde";
@@ -434,7 +434,7 @@ fn test_body_budgets_exact_every_split() {
     );
     let cl_over = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\n\r\nabcdef";
     assert_eq!(
-        first_err(&all_splits_server(cl_over, limits, Opts::default())).and_then(PeerError::limit),
+        first_err(&all_splits_server(cl_over, limits, Opts::default())).and_then(HttpRule::limit),
         Some(LimitKind::Body)
     );
 }

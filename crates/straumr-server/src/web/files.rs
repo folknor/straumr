@@ -6,7 +6,7 @@ use super::{
     coding::{ranked, unavailable},
     conditional::{self, ByteRange, Plan},
 };
-use crate::{Head, Method, MethodSet, RequestHead};
+use crate::{Head, Method, MethodSet, RequestMessage};
 use std::io::{self, Read, Seek};
 use std::time::{SystemTime, UNIX_EPOCH};
 use straumr_http_core::ContentCoding;
@@ -14,7 +14,7 @@ use straumr_http_core::EntityTag;
 
 // Check the method before choosing a coding. The resource supports the
 // same methods even when none of its representations is acceptable.
-fn method_refusal(h: &RequestHead<'_>) -> Option<Reply> {
+fn method_refusal(h: &RequestMessage<'_>) -> Option<Reply> {
     let methods = MethodSet::of(&[Method::GET]);
     if methods.allows(&h.method()) {
         return None;
@@ -45,7 +45,7 @@ struct Meta<'a> {
     mime: ContentType<'a>,
 }
 impl Meta<'_> {
-    fn plan(&self, h: &RequestHead<'_>, now: Option<SystemTime>) -> Delivery {
+    fn plan(&self, h: &RequestMessage<'_>, now: Option<SystemTime>) -> Delivery {
         use straumr_http_core::HttpDate;
         let m = self
             .modified
@@ -218,7 +218,7 @@ impl<'a> Embedded<'a> {
     /// Serves the variant that the client likes best, by [`ranked`]. If it accepts none
     /// of them, that is a 406. A client that sends no `Accept-Encoding` gets the identity variant,
     /// or if there is none a compressed one, with gzip before br and zstd.
-    pub fn serve(&self, h: &RequestHead<'_>) -> Reply {
+    pub fn serve(&self, h: &RequestMessage<'_>) -> Reply {
         if let Some(reply) = method_refusal(h) {
             return reply;
         }

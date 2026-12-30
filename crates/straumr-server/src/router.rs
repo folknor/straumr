@@ -1,6 +1,6 @@
 //! Method and raw path matching, with named segment captures.
 
-use crate::{Method, MethodSet, RequestHead, Response};
+use crate::{Method, MethodSet, RequestMessage, Response};
 use std::sync::Arc;
 
 /// A route table with literal segments, `:name` captures and terminal `*rest` captures.
@@ -382,7 +382,7 @@ impl<T> Router<T> {
     }
 
     /// Match the request, or produce the 404 or 405 response.
-    pub fn resolve<'a>(&'a self, request: &RequestHead<'a>) -> Result<Matched<'a, T>, Response> {
+    pub fn resolve<'a>(&'a self, request: &RequestMessage<'a>) -> Result<Matched<'a, T>, Response> {
         let mut allowed = MethodSet::default();
         let requested = request.method();
         let mut best = None;

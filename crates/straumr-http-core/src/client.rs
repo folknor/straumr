@@ -7,8 +7,8 @@ use scan::ResponseScanner;
 use std::collections::VecDeque;
 
 use crate::{
-    CloseReason, ContinueState, HandOff, Headers, Limits, PeerError, Persistence, Progress,
-    Request, ResponseHead, TargetForm, UsageError,
+    CloseReason, ContinueState, HandOff, Headers, HttpRule, Limits, Persistence, Progress, Request,
+    ResponseHead, TargetForm, UsageError,
     body::{BodyLength, BodyToken, Decoder, Encoder, Received, TrailerMode},
     buffer::Buffer,
     grammar::{Protocol, Selection},
@@ -79,7 +79,7 @@ pub enum ClientEvent<'a> {
     /// ([`is_trailer_forbidden`](crate::fields::is_trailer_forbidden)).
     /// Keep the rest apart from the head: only the definition of a field can
     /// allow it to be merged. To forward them, also leave out those that
-    /// [`ResponseHead::hop_by_hop`] names.
+    /// [`crate::ResponseMessage::hop_by_hop`] names.
     Trailers(Headers<'a>),
     /// The response is complete.
     ResponseEnd,
@@ -153,7 +153,7 @@ impl std::fmt::Debug for ClientEvent<'_> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ClientLeniency {
     /// Replace obs-folds in response fields with spaces instead of refusing
-    /// them with [`PeerError::ObsFold`].
+    /// them with [`HttpRule::ObsFold`].
     pub obs_fold_in_responses: bool,
 }
 
@@ -214,7 +214,7 @@ struct InterimBudget {
 }
 
 impl InterimBudget {
-    fn charge(&mut self, len: usize, limits: &Limits) -> Result<(), PeerError> {
+    fn charge(&mut self, len: usize, limits: &Limits) -> Result<(), HttpRule> {
         if self.count == limits.max_interim() {
             return Err(limits.over_interim().into());
         }
@@ -474,7 +474,7 @@ impl ClientConn {
     }
 
     /// Records that the server closed its sending side: ends a body that
-    /// runs until close, or reports [`PeerError::UnexpectedEof`] mid-message.
+    /// runs until close, or reports [`HttpRule::UnexpectedEof`] mid-message.
     /// No further requests can be sent. Keep polling for buffered responses
     /// to requests already sent.
     ///
@@ -812,7 +812,7 @@ impl ClientConn {
     ///
     /// # Errors
     ///
-    /// [`UsageError::ForbiddenTrailer`] as the cause for a forbidden field,
+    /// [`crate::FieldRule::ForbiddenTrailer`] as the cause for a forbidden field,
     /// [`UsageError::TrailerNotAllowed`] for a body
     /// that is not chunked; the field errors of
     /// [`Request::header`]; otherwise as [`end_body`](Self::end_body).
@@ -847,26 +847,26 @@ impl ClientConn {
     ///
     /// # Errors
     ///
-    /// Any [`PeerError`] parse error; the connection is then closed and must
+    /// Any [`HttpRule`] parse error; the connection is then closed and must
     /// not be reused.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{ClientConn, PeerError, Request};
+    /// use straumr_http_core::{ClientConn, HttpRule, Request};
     ///
     /// let mut conn = ClientConn::new();
     /// conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
     /// let _ = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx");
-    /// assert_eq!(conn.poll().unwrap_err(), PeerError::DuplicateContentLength);
+    /// assert_eq!(conn.poll().unwrap_err(), HttpRule::DuplicateContentLength);
     /// ```
-    pub fn poll(&mut self) -> Result<ClientEvent<'_>, PeerError> {
+    pub fn poll(&mut self) -> Result<ClientEvent<'_>, HttpRule> {
         loop {
             match self.state {
                 State::Idle => {
                     if !self.buf.unread().is_empty() {
                         self.state = State::Closed;
-                        return Err(PeerError::UnexpectedData);
+                        return Err(HttpRule::UnexpectedData);
                     }
                     if self.buf.is_eof() {
                         self.state = State::Closed;
@@ -902,7 +902,7 @@ impl ClientConn {
         }
     }
 
-    fn poll_head(&mut self) -> Result<ClientEvent<'_>, PeerError> {
+    fn poll_head(&mut self) -> Result<ClientEvent<'_>, HttpRule> {
         loop {
             let start = self.buf.pin();
             let progress = self
@@ -911,7 +911,7 @@ impl ClientConn {
                 .map_err(|e| self.fail(e))?;
             let len = match progress {
                 Scan::Partial if self.buf.is_eof() => {
-                    return Err(self.fail(PeerError::UnexpectedEof));
+                    return Err(self.fail(HttpRule::UnexpectedEof));
                 }
                 Scan::Partial => return Ok(self.need_input()),
                 Scan::Done(len) => len,
@@ -923,9 +923,7 @@ impl ClientConn {
                 unreachable!()
             };
             let info = match interpret_response(
-                &self.buf.from(start)[..len],
-                self.head.scanner.start_line(),
-                &self.head.scanner.fields,
+                self.head.scanner.finished(&self.buf.from(start)[..len]),
                 &self.limits,
                 current.context,
             ) {
@@ -951,7 +949,7 @@ impl ClientConn {
                         Err(crate::UpgradeRefusal::UploadIncomplete)
                     };
                     if let Err(reason) = switch {
-                        return Err(self.fail(PeerError::UnexpectedUpgrade(reason)));
+                        return Err(self.fail(HttpRule::UnexpectedUpgrade(reason)));
                     }
                 }
                 self.state = State::Upgraded(info);
@@ -1007,7 +1005,24 @@ impl ClientConn {
             State::Active(current, ResponsePhase::Complete(_)) if current.permits_next_response())
     }
 
-    fn poll_body(&mut self) -> Result<ClientEvent<'_>, PeerError> {
+    /// Consume the end of an empty final response together with its head.
+    /// Only the head can be pending here. A chunked response, even an
+    /// empty one, must still be polled through the trailers.
+    pub fn finish_empty_response(&mut self) -> bool {
+        let State::Active(_, phase) = &mut self.state else {
+            return false;
+        };
+        let ResponsePhase::Body(info, _) = phase else {
+            return false;
+        };
+        if info.framing != crate::BodyFraming::None {
+            return false;
+        }
+        *phase = ResponsePhase::Complete(*info);
+        true
+    }
+
+    fn poll_body(&mut self) -> Result<ClientEvent<'_>, HttpRule> {
         let State::Active(_, phase) = &mut self.state else {
             unreachable!()
         };
@@ -1037,7 +1052,7 @@ impl ClientConn {
         }
     }
 
-    fn fail(&mut self, e: PeerError) -> PeerError {
+    fn fail(&mut self, e: HttpRule) -> HttpRule {
         self.state = State::Failed;
         e
     }
@@ -1207,13 +1222,13 @@ impl ClientConn {
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{ClientConn, ClientLeniency, PeerError, Request};
+    /// use straumr_http_core::{ClientConn, ClientLeniency, HttpRule, Request};
     ///
     /// let folded = b"HTTP/1.1 200 OK\r\nX: a\r\n b\r\nContent-Length: 0\r\n\r\n";
     /// let mut strict = ClientConn::new();
     /// strict.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())?;
     /// let _ = strict.feed(folded);
-    /// assert_eq!(strict.poll().unwrap_err(), PeerError::ObsFold);
+    /// assert_eq!(strict.poll().unwrap_err(), HttpRule::ObsFold);
     ///
     /// let mut lenient = ClientConn::new();
     /// lenient.set_leniency(ClientLeniency::new().with_obs_fold_in_responses(true));

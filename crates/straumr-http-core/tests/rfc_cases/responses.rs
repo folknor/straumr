@@ -4,7 +4,7 @@ struct ResponseCase {
     name: &'static str,
     request: fn() -> Request,
     input: &'static [u8],
-    expect: Result<(u16, BodyFraming, &'static [u8]), PeerError>,
+    expect: Result<(u16, BodyFraming, &'static [u8]), HttpRule>,
 }
 
 fn get() -> Request {
@@ -20,7 +20,11 @@ const RESPONSES: &[ResponseCase] = &[
         name: "Content-Length",
         request: get,
         input: b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc",
-        expect: Ok((200, BodyFraming::Length(3), b"abc")),
+        expect: Ok((
+            200,
+            BodyFraming::Length(std::num::NonZeroU64::new(3).unwrap()),
+            b"abc",
+        )),
     },
     ResponseCase {
         name: "response transfer coding is case-insensitive with empty list elements",
@@ -71,61 +75,65 @@ const RESPONSES: &[ResponseCase] = &[
         name: "status line without the space after the code",
         request: get,
         input: b"HTTP/1.1 200\r\nContent-Length: 2\r\n\r\nok",
-        expect: Ok((200, BodyFraming::Length(2), b"ok")),
+        expect: Ok((
+            200,
+            BodyFraming::Length(std::num::NonZeroU64::new(2).unwrap()),
+            b"ok",
+        )),
     },
     ResponseCase {
         name: "status code of two digits and no reason",
         request: get,
         input: b"HTTP/1.1 20\r\nContent-Length: 0\r\n\r\n",
-        expect: Err(PeerError::InvalidStartLine),
+        expect: Err(HttpRule::InvalidStartLine),
     },
     ResponseCase {
         name: "status code glued to the version",
         request: get,
         input: b"HTTP/1.1200 OK\r\nContent-Length: 0\r\n\r\n",
-        expect: Err(PeerError::InvalidStartLine),
+        expect: Err(HttpRule::InvalidStartLine),
     },
     ResponseCase {
         name: "four-digit status",
         request: get,
         input: b"HTTP/1.1 2000 OK\r\n\r\n",
-        expect: Err(PeerError::InvalidStartLine),
+        expect: Err(HttpRule::InvalidStartLine),
     },
     ResponseCase {
         name: "status above 599",
         request: get,
         input: b"HTTP/1.1 600 Odd\r\n\r\n",
-        expect: Err(PeerError::InvalidStatus),
+        expect: Err(HttpRule::InvalidStatus),
     },
     ResponseCase {
         name: "non-digit status",
         request: get,
         input: b"HTTP/1.1 2x0 OK\r\n\r\n",
-        expect: Err(PeerError::InvalidStatus),
+        expect: Err(HttpRule::InvalidStatus),
     },
     ResponseCase {
         name: "control character in reason",
         request: get,
         input: b"HTTP/1.1 200 O\x01K\r\n\r\n",
-        expect: Err(PeerError::InvalidStartLine),
+        expect: Err(HttpRule::InvalidStartLine),
     },
     ResponseCase {
         name: "response smuggling: CL and TE",
         request: get,
         input: b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n",
-        expect: Err(PeerError::ConflictingFraming),
+        expect: Err(HttpRule::ConflictingFraming),
     },
     ResponseCase {
         name: "response obs-fold",
         request: get,
         input: b"HTTP/1.1 200 OK\r\nX: 1\r\n\t2\r\n\r\n",
-        expect: Err(PeerError::ObsFold),
+        expect: Err(HttpRule::ObsFold),
     },
     ResponseCase {
         name: "response bare LF",
         request: get,
         input: b"HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n",
-        expect: Err(PeerError::BareLf),
+        expect: Err(HttpRule::BareLf),
     },
     ResponseCase {
         name: "response over the body limit",
@@ -177,8 +185,8 @@ fn test_response_cases() {
 #[test]
 fn test_http09_response_to_the_client_is_refused() {
     for (input, expected) in [
-        (&b"<html>hi</html>\r\n\r\n"[..], PeerError::InvalidStartLine),
-        (b"HTTP/0.9 200 OK\r\n\r\n", PeerError::UnsupportedVersion),
+        (&b"<html>hi</html>\r\n\r\n"[..], HttpRule::InvalidStartLine),
+        (b"HTTP/0.9 200 OK\r\n\r\n", HttpRule::UnsupportedVersion),
     ] {
         let name = String::from_utf8_lossy(input);
         let whole = drive_client(&get(), &[input], Limits::new());
@@ -247,7 +255,7 @@ fn test_unregistered_status_keeps_the_space_before_an_empty_reason() {
 /// Feeds `input` (then EOF) until the first error and answers it with
 /// `Response::from_error`, as every driver does. Returns the error and the
 /// bytes written.
-fn error_answer(input: &[u8]) -> (PeerError, Vec<u8>) {
+fn error_answer(input: &[u8]) -> (HttpRule, Vec<u8>) {
     let mut conn = ServerConn::new();
     let _feed_result = conn.feed(input);
     conn.feed_eof();
@@ -274,20 +282,20 @@ fn test_error_answer_to_head_has_no_content() {
     for (input, error) in [
         (
             &b"HEAD / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"[..],
-            PeerError::InvalidChunkSize,
+            HttpRule::InvalidChunkSize,
         ),
         (
             b"HEAD / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nab",
-            PeerError::UnexpectedEof,
+            HttpRule::UnexpectedEof,
         ),
         (
             b"HEAD / HTTP/1.1\r\nHost: a\r\nContent-Length: x\r\n\r\n",
-            PeerError::InvalidContentLength,
+            HttpRule::InvalidContentLength,
         ),
-        (b"HEAD / HTTP/1.1\r\n\r\n", PeerError::MissingHost),
+        (b"HEAD / HTTP/1.1\r\n\r\n", HttpRule::MissingHost),
         (
             b"HEAD / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n",
-            PeerError::ObsFold,
+            HttpRule::ObsFold,
         ),
     ] {
         let (e, out) = error_answer(input);

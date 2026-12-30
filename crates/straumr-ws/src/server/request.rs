@@ -182,7 +182,7 @@ impl ServerHandshake {
     {
         let head = OwnedRequestHead::build(method, target, headers, &Limits::ceilings())
             .map_err(head::request_error)?;
-        Self::from_http(&head.view())
+        Self::from_http(&head.http1().expect("built as HTTP/1"))
     }
 
     /// Check a parsed request using the HTTP layer's Host and body framing.
@@ -636,7 +636,7 @@ mod tests {
         assert_eq!(
             ServerHandshake::from_request(&crate::Method::GET, "/a b", ok),
             Err(RequestRefusal::HttpHead(
-                straumr_http_core::PeerError::InvalidTarget
+                straumr_http_core::HttpRule::InvalidTarget
             ))
         );
         let expect = [
@@ -733,7 +733,7 @@ mod tests {
         assert_eq!(
             with("Sec-WebSocket-Protocol", b"chat\x00"),
             Err(RequestRefusal::HttpHead(
-                straumr_http_core::PeerError::InvalidHeaderValue
+                straumr_http_core::HttpRule::InvalidHeaderValue
             ))
         );
         // `upgrade` inside quotes or a comment is not the token.
@@ -791,7 +791,7 @@ mod tests {
         assert_eq!(
             ServerHandshake::from_request(&crate::Method::GET, "/a#b", rfc_headers()),
             Err(RequestRefusal::HttpHead(
-                straumr_http_core::PeerError::InvalidTarget
+                straumr_http_core::HttpRule::InvalidTarget
             ))
         );
     }

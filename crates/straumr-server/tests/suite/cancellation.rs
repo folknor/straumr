@@ -8,7 +8,7 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 use straumr_server::{
-    BodyError, Cancelled, FailureCause, ListenerEvent, NonZeroDuration, PeerError, Phase, Response,
+    BodyError, Cancelled, FailureCause, HttpRule, ListenerEvent, NonZeroDuration, Phase, Response,
     blocking::*,
 };
 use straumr_test_support::{AskedClock, HandClock, Peer, eventually, patience};
@@ -218,7 +218,7 @@ fn truncated_upload_is_a_body_error_even_when_monitoring() {
             Decision::ReadBody(|body, ctx| {
                 assert!(matches!(
                     body,
-                    Err(BodyError::Peer(PeerError::UnexpectedEof))
+                    Err(BodyError::Peer(HttpRule::UnexpectedEof))
                 ));
                 ctx.check()?;
                 Ok(Response::new(straumr_server::FinalStatus::BAD_REQUEST))

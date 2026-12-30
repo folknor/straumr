@@ -337,7 +337,7 @@ pub enum Malformed {
     ContentLength,
     /// The head, written as HTTP/1.1, was refused by
     /// [`parse_request_head`](crate::parse_request_head).
-    Http(crate::PeerError),
+    Http(crate::HttpRule),
     /// A response without one `:status` of three digits, `101`, or an
     /// informational head that ends the stream.
     Status,

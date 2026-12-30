@@ -65,7 +65,9 @@ fn basic(data: &[u8], marks: &mut Marks) {
         && !login.contains(char::is_control)
     {
         let value = format!("Basic {}", STANDARD.encode(login));
-        let read = fields::request("Authorization", &[value.as_bytes()], headers::basic);
+        let read = fields::request("Authorization", &[value.as_bytes()], |head| {
+            headers::basic(head)
+        });
         assert_eq!(read.unwrap().unwrap().expose(), (user, password));
         marks.reached("written");
     }

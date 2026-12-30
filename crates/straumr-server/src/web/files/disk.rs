@@ -281,7 +281,7 @@ impl Directory {
     /// the file's timestamp is ahead of that clock.
     pub fn serve(
         &self,
-        h: &RequestHead<'_>,
+        h: &RequestMessage<'_>,
         raw: crate::web::RawPath<'_>,
         mime: ContentType<'_>,
         now: Option<SystemTime>,
@@ -294,7 +294,7 @@ impl Directory {
     }
     fn find(
         &self,
-        h: &RequestHead<'_>,
+        h: &RequestMessage<'_>,
         raw: crate::web::RawPath<'_>,
         mime: ContentType<'_>,
         now: Option<SystemTime>,

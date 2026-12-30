@@ -1,5 +1,5 @@
 //! Accept-Encoding preferences in thousandths. Explicit exclusions win.
-use crate::RequestHead;
+use crate::RequestMessage;
 fn quality(s: &str) -> Option<u16> {
     let (whole, f) = s.split_once('.').unwrap_or((s, ""));
     if f.len() > 3 || !f.bytes().all(|b| b.is_ascii_digit()) {
@@ -43,7 +43,7 @@ pub(super) enum Preferences {
     Weights([Quality; ContentCoding::ALL.len()]),
 }
 impl Preferences {
-    pub fn of(h: &RequestHead<'_>) -> Self {
+    pub fn of(h: &RequestMessage<'_>) -> Self {
         // The list has no empty elements, so it does not tell an empty field from none.
         if h.header_all("accept-encoding").next().is_none() {
             return Self::Unasked;
@@ -90,7 +90,7 @@ impl Preferences {
 /// let sent = ranked(&head).find(|coding| stored.contains(coding));
 /// assert_eq!(sent, Some(ContentCoding::Gzip));
 /// ```
-pub fn ranked(h: &RequestHead<'_>) -> impl Iterator<Item = ContentCoding> + use<> {
+pub fn ranked(h: &RequestMessage<'_>) -> impl Iterator<Item = ContentCoding> + use<> {
     Preferences::of(h).ranked()
 }
 
@@ -121,7 +121,7 @@ pub(super) fn unavailable() -> super::Reply {
     vary(crate::Head::new(crate::FinalStatus::NOT_ACCEPTABLE)).into()
 }
 
-fn weights(h: &RequestHead<'_>) -> [Quality; ContentCoding::ALL.len()] {
+fn weights(h: &RequestMessage<'_>) -> [Quality; ContentCoding::ALL.len()] {
     let mut wildcard = None;
     let mut exact = [None; ContentCoding::ALL.len()];
     for element in h.header_list("accept-encoding") {

@@ -8,9 +8,9 @@
 
 use straumr_fuzz_engine::{MAX_INPUT, Marks, Rng, Seed, Target, edit};
 use straumr_http_core::{
-    BodyFraming, FieldSpan, HandOff, LimitKind, Limits, Method, OwnedRequestHead,
-    OwnedResponseHead, ParseError, Parsed, PeerError, Persistence, ResponseHead, Status,
-    UpgradeHeadScan, UsageError, Version, parse_request_head, parse_response_head,
+    BodyFraming, FieldSpan, HandOff, HttpRule, LimitKind, Limits, Method, OwnedRequestHead,
+    OwnedResponseHead, ParseError, Parsed, Persistence, ResponseHead, Status, UpgradeHeadScan,
+    UsageError, Version, parse_request_head, parse_response_head,
 };
 use straumr_test_http1::reference::{
     Framing, ResponseBody, ResponseVerdict, Section, Seen, Then, field_section, request_head,
@@ -61,7 +61,7 @@ fn slots(wire: &[u8]) -> Vec<FieldSpan> {
     vec![FieldSpan::default(); wire.len() / 4 + 2]
 }
 
-fn fault(error: ParseError) -> PeerError {
+fn fault(error: ParseError) -> HttpRule {
     match error {
         ParseError::Peer(error) => error,
         _ => panic!("a slot for each field"),
@@ -69,7 +69,7 @@ fn fault(error: ParseError) -> PeerError {
 }
 
 /// The request that `wire` is, no more and no less.
-fn read_request(wire: &[u8], limits: &Limits) -> Result<OwnedRequestHead, PeerError> {
+fn read_request(wire: &[u8], limits: &Limits) -> Result<OwnedRequestHead, HttpRule> {
     let mut slots = slots(wire);
     match parse_request_head(wire, limits, &mut slots).map_err(fault)? {
         Parsed::Complete { head, len } => {
@@ -83,7 +83,7 @@ fn read_request(wire: &[u8], limits: &Limits) -> Result<OwnedRequestHead, PeerEr
 /// What the reference says of a request is what was made of it: refused, or read as this.
 fn assert_request(wire: &[u8], made: Option<&OwnedRequestHead>, max_body: u64) {
     let made = made.map(|head| {
-        let view = head.view();
+        let view = head.http1().unwrap();
         Seen::Head {
             start: 0,
             method: view.method_str().into(),
@@ -95,7 +95,7 @@ fn assert_request(wire: &[u8], made: Option<&OwnedRequestHead>, max_body: u64) {
                 .collect(),
             framing: match view.framing() {
                 BodyFraming::None => Framing::Length(0),
-                BodyFraming::Length(n) => Framing::Length(n),
+                BodyFraming::Length(n) => Framing::Length(n.get()),
                 BodyFraming::Chunked => Framing::Chunked,
                 framing @ BodyFraming::UntilClose => panic!("a request with {framing:?}"),
             },
@@ -112,7 +112,7 @@ fn assert_request(wire: &[u8], made: Option<&OwnedRequestHead>, max_body: u64) {
 struct Response {
     status: Status,
     version: Version,
-    reason: String,
+    reason: Vec<u8>,
     framing: BodyFraming,
     content_length: Option<u64>,
     persistence: Persistence,
@@ -138,7 +138,7 @@ impl Response {
         ResponseVerdict::Read {
             body: match self.framing {
                 BodyFraming::None => ResponseBody::None,
-                BodyFraming::Length(n) => ResponseBody::Length(n),
+                BodyFraming::Length(n) => ResponseBody::Length(n.get()),
                 BodyFraming::Chunked => ResponseBody::Chunked,
                 BodyFraming::UntilClose => ResponseBody::UntilClose,
             },
@@ -153,7 +153,7 @@ impl Response {
 }
 
 /// The response that `wire` is, no more and no less.
-fn read_response(wire: &[u8], limits: &Limits, method: Method) -> Result<Response, PeerError> {
+fn read_response(wire: &[u8], limits: &Limits, method: Method) -> Result<Response, HttpRule> {
     let mut slots = slots(wire);
     match parse_response_head(wire, limits, method, &mut slots).map_err(fault)? {
         Parsed::Complete { head, len } => {
@@ -165,7 +165,7 @@ fn read_response(wire: &[u8], limits: &Limits, method: Method) -> Result<Respons
 }
 
 /// Why nobody may give this as a field: the reference does not read it back as it was given.
-fn field_fault(name: &str, value: &[u8]) -> Option<UsageError> {
+fn field_fault(name: &str, value: &[u8]) -> Option<straumr_http_core::FieldRule> {
     let read_back = |name: &[u8], value: &[u8]| {
         let line = [name, b":", value, b"\r\n\r\n"].concat();
         let at = name.len() + 1;
@@ -176,7 +176,7 @@ fn field_fault(name: &str, value: &[u8]) -> Option<UsageError> {
         field_section(&line) == whole
     };
     if !read_back(name.as_bytes(), b"") {
-        return Some(UsageError::InvalidHeaderName);
+        return Some(straumr_http_core::FieldRule::InvalidHeaderName);
     }
     if read_back(b"a", value) {
         return None;
@@ -187,18 +187,18 @@ fn field_fault(name: &str, value: &[u8]) -> Option<UsageError> {
         .find(|&&b| b != b'\t' && (b < b' ' || b == 0x7f));
     Some(
         if bad == Some(&b'\r') && !padded(value.first()) && !padded(value.last()) {
-            UsageError::BareCr
+            straumr_http_core::FieldRule::BareCr
         } else {
-            UsageError::InvalidHeaderValue
+            straumr_http_core::FieldRule::InvalidHeaderValue
         },
     )
 }
 
-fn as_peer(error: UsageError) -> PeerError {
+fn as_peer(error: straumr_http_core::FieldRule) -> HttpRule {
     match error {
-        UsageError::InvalidHeaderName => PeerError::InvalidHeaderName,
-        UsageError::BareCr => PeerError::BareCr,
-        UsageError::InvalidHeaderValue => PeerError::InvalidHeaderValue,
+        straumr_http_core::FieldRule::InvalidHeaderName => HttpRule::InvalidHeaderName,
+        straumr_http_core::FieldRule::BareCr => HttpRule::BareCr,
+        straumr_http_core::FieldRule::InvalidHeaderValue => HttpRule::InvalidHeaderValue,
         error => panic!("{error:?} is not of a field"),
     }
 }
@@ -256,10 +256,10 @@ impl Parts<'_> {
     /// a limit, must not come out at all. Returns nothing if the lines alone rule it out.
     fn check<T: PartialEq + std::fmt::Debug>(
         &self,
-        build: impl FnOnce(&mut dyn Iterator<Item = NameValue<'_>>) -> Result<T, PeerError>,
-        read: impl FnOnce(&[u8]) -> Result<T, PeerError>,
+        build: impl FnOnce(&mut dyn Iterator<Item = NameValue<'_>>) -> Result<T, HttpRule>,
+        read: impl FnOnce(&[u8]) -> Result<T, HttpRule>,
         marks: &mut Marks,
-    ) -> Option<Result<T, PeerError>> {
+    ) -> Option<Result<T, HttpRule>> {
         let mut asked = 0;
         let mut fields = self.fields.iter().copied();
         let built = build(&mut std::iter::from_fn(|| {
@@ -279,13 +279,13 @@ impl Parts<'_> {
         let sound = self.start_ok && faults.is_empty();
         let over = exceeded(start, self.fields, self.limits);
         match &built {
-            Err(PeerError::OverLimit(limit)) if limit.limit() != LimitKind::Body => {
+            Err(HttpRule::OverLimit(limit)) if limit.limit() != LimitKind::Body => {
                 let limit = (limit.limit(), limit.max());
                 assert!(over.contains(&limit), "{limit:?}, and it is over {over:?}");
             }
             // The lines are read before anything is made of what they say.
             _ if sound => assert_eq!(over, [], "{built:?}"),
-            Err(PeerError::InvalidTarget) if !self.start_ok => {}
+            Err(HttpRule::InvalidTarget) if !self.start_ok => {}
             Err(error) => assert!(faults.contains(error), "{error:?}, and it has {faults:?}"),
             Ok(_) => panic!("{built:?} of {faults:?}, start line {}", self.start_ok),
         }
@@ -313,7 +313,7 @@ fn assert_fields(bytes: &[u8], spans: &[FieldSpan], fields: &[NameValue<'_>]) {
 
 /// The parts of an owned head are ones that make a head.
 fn assert_whole(head: &OwnedRequestHead) {
-    let view = head.view();
+    let view = head.http1().unwrap();
     let again = view.copy_into(head.clone().recycle());
     assert_eq!(&again, head);
 }
@@ -362,7 +362,7 @@ fn built_head(data: &[u8], marks: &mut Marks) {
             let built = built.as_ref().ok();
             assert_request(&parts.text(), built, limits.max_body().0);
             if let Some(built) = built {
-                let raw = built.view().raw();
+                let raw = built.http1().unwrap().raw();
                 assert_fields(raw.bytes(), raw.fields(), &fields);
                 assert_whole(built);
                 marks.reached("request");
@@ -403,7 +403,7 @@ fn built_head(data: &[u8], marks: &mut Marks) {
             "{built:?} where {verdict:?} is right"
         );
         if let Ok(built) = built {
-            assert_eq!((built.status, &built.reason[..]), (status, ""));
+            assert_eq!((built.status, &built.reason[..]), (status, b"".as_slice()));
             assert_fields(&built.bytes, &built.fields, &fields);
             marks.reached("response");
         }
@@ -525,7 +525,7 @@ fn changed_head(data: &[u8], marks: &mut Marks) {
         wire = rest;
     }
     let mut wire = wire.to_vec();
-    assert_eq!(head.view().raw().bytes(), wire);
+    assert_eq!(head.http1().unwrap().raw().bytes(), wire);
     for group in changes.into_iter().flat_map(|c| c.split(|&b| b == GROUP)) {
         let before = head.clone();
         let (new, mark) = if let Some(path) = group.strip_prefix(&[PATH]) {
@@ -545,7 +545,11 @@ fn changed_head(data: &[u8], marks: &mut Marks) {
             let changes: Vec<_> = given.iter().map(|(n, v)| (n.as_str(), *v)).collect();
             let result = head.set_headers(&changes);
             let faults: Vec<_> = (changes.iter())
-                .filter_map(|(name, value)| field_fault(name, value.unwrap_or_default()))
+                .enumerate()
+                .filter_map(|(index, (name, value))| {
+                    field_fault(name, value.unwrap_or_default())
+                        .map(|e| e.at(straumr_http_core::FieldSection::Request.field(index)))
+                })
                 .collect();
             if !faults.is_empty() {
                 assert!(result.is_err_and(|error| faults.contains(&error)));
@@ -569,7 +573,7 @@ fn changed_head(data: &[u8], marks: &mut Marks) {
         assert_whole(&head);
         if new != wire {
             marks.reached(mark);
-            if head.view().framing() != before.view().framing() {
+            if head.http1().unwrap().framing() != before.http1().unwrap().framing() {
                 marks.reached("framing");
             }
         }
@@ -582,13 +586,13 @@ fn changed_head(data: &[u8], marks: &mut Marks) {
 enum Refusal {
     /// It is longer than there is room for, which is this much.
     Long(usize),
-    Peer(PeerError),
+    Peer(HttpRule),
 }
 
-impl From<PeerError> for Refusal {
-    fn from(error: PeerError) -> Self {
+impl From<HttpRule> for Refusal {
+    fn from(error: HttpRule) -> Self {
         match error {
-            PeerError::OverLimit(over) if over.limit() == LimitKind::HeadBytes => {
+            HttpRule::OverLimit(over) if over.limit() == LimitKind::HeadBytes => {
                 Self::Long(usize::try_from(over.max()).expect("a number of bytes"))
             }
             error => Self::Peer(error),
@@ -614,13 +618,13 @@ fn head_end(bytes: &[u8], room: usize) -> Result<Option<usize>, Refusal> {
             _ if bytes.len() >= room => return Err(Refusal::long(room)),
             // A bare CR shows as soon as there is a byte behind it.
             _ if rest.windows(2).any(|w| w[0] == b'\r') => {
-                return Err(Refusal::Peer(PeerError::BareCr));
+                return Err(Refusal::Peer(HttpRule::BareCr));
             }
             _ => return Ok(None),
         };
         at += line.len();
         let Some(content) = line.strip_suffix(b"\r\n") else {
-            return Err(Refusal::Peer(PeerError::BareLf));
+            return Err(Refusal::Peer(HttpRule::BareLf));
         };
         if started {
             match field_section(line) {
@@ -630,7 +634,7 @@ fn head_end(bytes: &[u8], room: usize) -> Result<Option<usize>, Refusal> {
                 Section::Incomplete { .. } => {}
             }
         } else if content.contains(&b'\r') {
-            return Err(Refusal::Peer(PeerError::BareCr));
+            return Err(Refusal::Peer(HttpRule::BareCr));
         } else {
             // Before the start line there can be empty ones.
             started = !content.is_empty();
@@ -668,7 +672,7 @@ impl Known {
         // These two are about the call, and the next one can be another. Which comes first if
         // it is both is nowhere promised, only how it is.
         if response && room >= 2 && bytes.starts_with(b"\r\n") {
-            return Err(Refusal::Peer(PeerError::InvalidStartLine));
+            return Err(Refusal::Peer(HttpRule::InvalidStartLine));
         }
         if room < self.scanned {
             return Err(Refusal::long(room));
@@ -727,7 +731,7 @@ impl Call<'_> {
     }
 
     /// What a head that ends at `end` says, by the stateless parser.
-    fn read(&self, end: usize) -> Result<Message, PeerError> {
+    fn read(&self, end: usize) -> Result<Message, HttpRule> {
         let bytes = &self.bytes[..end];
         let limits = Limits::ceilings();
         Ok(match &self.answers {

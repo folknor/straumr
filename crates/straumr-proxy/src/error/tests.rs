@@ -90,7 +90,13 @@ fn reachability_for_route_selection_and_pac_fetches() {
             false,
         ),
         (H::Protocol(ProxyViolation::ReplyTooLong), false),
-        (H::InvalidConnect(UsageError::ReservedHeader), false),
+        (
+            H::InvalidConnect(
+                straumr_http_core::FieldRule::ReservedHeader
+                    .at(straumr_http_core::FieldSection::Connect.field(0)),
+            ),
+            false,
+        ),
     ] {
         let error = R::Handshake(error);
         assert_eq!(error.unreachable(), unreachable, "{error:?}");
@@ -275,15 +281,18 @@ fn a_failure_of_a_worker_reads_well_wherever_it_is() {
 /// Whoever prints the chain reads nothing twice.
 #[test]
 fn a_message_does_not_repeat_its_source() {
-    use straumr_http_core::PeerError;
+    use straumr_http_core::HttpRule;
     for error in [
-        H::Protocol(ProxyViolation::HttpResponse(PeerError::InvalidStatus)),
+        H::Protocol(ProxyViolation::HttpResponse(HttpRule::InvalidStatus)),
         H::Entropy(straumr_crypto::rng::RngError::Unavailable),
     ] {
         check(&R::Handshake(error));
     }
     for error in [
-        Error::InvalidConnect(UsageError::ReservedHeader),
+        Error::InvalidConnect(
+            straumr_http_core::FieldRule::ReservedHeader
+                .at(straumr_http_core::FieldSection::Connect.field(0)),
+        ),
         Error::SystemRead(std::sync::Arc::new(Error::WinHttpSettings(
             NativeSettingsFailure::Store(5),
         ))),

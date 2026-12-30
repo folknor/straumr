@@ -286,6 +286,7 @@ type Fields = Vec<(String, Vec<u8>)>;
 /// A request as the application saw it, and what it made of it.
 #[derive(Clone, Debug, Default)]
 struct Entry {
+    authority: Option<String>,
     method: String,
     target: String,
     fields: Fields,
@@ -567,7 +568,7 @@ async fn handle(req: Request, own: Own) -> io::Result<Reply> {
 
 /// The first protocol that a 101 can name.
 fn upgrade(req: &Request) -> Option<String> {
-    let head = req.head();
+    let head = req.http1()?;
     if !head.is_upgrade() {
         return None;
     }
@@ -583,6 +584,7 @@ fn app(log: &Log, delivered: &Arc<AtomicUsize>, stop: &StopSource, ready: u8) ->
         let head = req.head();
         let connect = head.method_str() == "CONNECT";
         let entry = Entry {
+            authority: head.host().map(str::to_owned),
             method: head.method_str().to_owned(),
             target: head.target().to_owned(),
             fields: head

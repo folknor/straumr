@@ -246,7 +246,7 @@ mod tests {
 
     #[test]
     fn a_limit_of_this_end_is_no_fault_of_the_server() {
-        use straumr_http_core::PeerError;
+        use straumr_http_core::HttpRule;
         assert_eq!(
             ResponseRejected::AllocationFailed.kind(),
             ResponseRejectionKind::Allocation
@@ -269,7 +269,7 @@ mod tests {
             ResponseRejectionKind::Limit
         );
         assert_eq!(says(ResponseRejected::HttpHead(many)), TOO_LARGE);
-        let broken = says(ResponseRejected::HttpHead(PeerError::InvalidStatus));
+        let broken = says(ResponseRejected::HttpHead(HttpRule::InvalidStatus));
         assert_eq!(broken, says(ResponseRejected::AcceptMismatch));
         assert_ne!(broken, TOO_LARGE);
     }

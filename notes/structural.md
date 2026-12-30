@@ -1407,45 +1407,6 @@ a custom transport below, as the documentation of `agent` says. A typed failure 
 **`examples/https_get.rs`** is fine. There is no example of `TlsStream` itself, blocking or async, though it is
 the main type here.
 
-## STR-111 - `PeerError` says two things: which rule, and that a peer broke it
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`PeerError` is documented as "a failure parsing peer input". It is also what purely local operations return:
-
-- `OwnedRequestHead::build` and `OwnedResponseHead::build` return `PeerError` for a head that this process made.
-  `OwnedRequestHead::set_headers`, on the same type, returns `UsageError::InvalidRequest(PeerError)` for the same
-  situation. Callers of `build` have to do the wrapping (`straumr-server/src/web/build.rs`).
-- `TryFrom<http::StatusCode> for Status` fails with `PeerError::InvalidStatus`.
-- `check_target` returns `PeerError`; `Request::new`, `send_connect` and `validate` each map it to something else.
-- `check_field_parts` returns `PeerError` and `check_field` maps it back to `UsageError` variant by variant.
-- The reverse exists too: `Protocol::parse` returns `UsageError`, and `switches_to_offered` uses it on the
-  peer's bytes and discards the error.
-
-`PeerError::status()` answers 400 for `InvalidStatus`, `UnexpectedUpgrade` and `UnexpectedData`, which only a client
-can meet, so the status means nothing there. `straumr-ws` wraps the type as `RequestRefusal::HttpHead(PeerError)`
-also for `from_request`, where the head came from another layer.
-
-Suggested shape: a neutral `HeadRule` / `FramingRule` / `ChunkRule` (what is wrong), and attribution outside it:
-`Refused::ByPeer(rule)` from the engines, `UsageError::Built(rule)` from builders. `status()` belongs to the
-request-reading side only.
-
-## STR-112 - The position of a bad field is a wrapper that may silently not apply
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`UsageError::at(section, index)` turns nine of the variants into `UsageError::Field(FieldFailure)` and returns every
-other one unchanged, without a sign. `FieldFailure::cause` is `&'static UsageError`, so its type allows
-`Field(Field(..))` or `Field(MissingHost)`. A caller who wants to branch on "invalid header name" must match both
-`UsageError::InvalidHeaderName` and `Field(f) if *f.cause == InvalidHeaderName`.
-
-Both forms do reach callers: the builders, `write_head`, `send_connect` and the trailer calls attach a position;
-`OwnedRequestHead::set_headers`, `wire::upgrade_field` and `fields::validate_trailer` do not, although `set_headers`
-knows the index. The position is lost there.
-
-Make the nine a `FieldRule` enum. `validate_field -> Result<(), FieldRule>`, and `UsageError::Field { section, index, rule }`
-is the only way for one to get into `UsageError`. The compiler then finds the sites that forget the position.
-
 ## STR-113 - Units for the settings of Limits
 
 *Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -1453,34 +1414,6 @@ is the only way for one to get into `UsageError`. The compiler then finds the si
 `BodyLimit` is the only limit with a type. The other setters and getters of `Limits` take and return plain numbers,
 bytes and counts alike (`try_with_max_headers(count)` beside `try_with_max_header_bytes(bytes)`).
 Decide which units the public API should distinguish and how the callers will supply them.
-
-## STR-114 - A scanned head travels as three loose arguments
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`interpret_request(head: &[u8], start_line: usize, fields: &[Field], limits)` and `interpret_response` take the bytes,
-the length of the first line and the spans separately. They come from `ServerConn::poll_head`, `ClientConn::poll_head`,
-`ParsedRequest::interpret`, `ParsedResponse::interpret`, `OwnedRequestHead::indexed`, `UpgradeHeadScan`, and h2's
-`map`, which computes `start - 2` by hand. `parts::build` returns `(IndexedHead, usize)`, `parts::scan` returns
-`(Vec<Field>, usize)`. Nothing says that the three belong together, while `Span::text` panics
-(`expect("validated ASCII text")`) if they do not.
-
-A `ScannedHead<'a> { bytes, start_line, fields }` that only the scanner (and h2's projection) can make would state it.
-`IndexedHead` is the owned form and should hold `start_line` as well. `HeadFacts` in `raw.rs`, a struct around one
-field `info`, would go.
-
-## STR-115 - An empty body has two spellings in `BodyFraming`
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`BodyFraming::None` and `BodyFraming::Length(0)` mean the same. The interpreter always gives `None`, but the type does
-not say so: `Decoder::start` handles both, the reference driver panics on the second ("no length is zero"), and
-`RequestHead::content_length` exists partly to tell the two apart. Use `Length(NonZeroU64)`.
-
-`BodyFraming::ends_at_head` starts a `Decoder` to answer whether there is a body. Its only production caller is
-`H1Engine::poll` in `straumr-http`, which then has to remember `bare` and poll once more in `response_end` for the
-`ResponseEnd` it skipped. If `ClientEvent::Response` carried `end: bool`, as HTTP/2 events do, the function, the flag
-and the extra poll would all go.
 
 ## STR-116 - `Encoder` is both a header value and a running counter
 
@@ -1499,77 +1432,15 @@ announces, and the counter of an open stream.
 
 *Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
 
-- `is_h2_preface(..) -> Option<bool>`: three answers in a bool. An enum `Matches / Differs / Undecided`.
 - `RetryAfter::{DelaySeconds(u64), UnixSeconds(u64)}`, `HttpDate::parse_unix_seconds(&str, now: impl Into<Option<u64>>) -> Option<u64>`,
   `from_unix_seconds(u64)`, `DateCache::update(u64)`: a moment is a bare `u64`, as is a duration beside it. The parser
   may return a moment that the formatter cannot show, which is only documented, and `web/files.rs` filters against
   `MAX_SECONDS` by hand. `DelaySeconds` should be a `Duration`, and the moment a `UnixSeconds` in `straumr_base::calendar`.
-- `set_report_trailers(bool)`, `set_report_informational(bool)`, `HeadScanner::advance(.., store: bool)`,
-  `start_budget(.., whole: bool)`, `SectionBudget::new(.., trailer: bool)`. The last two are the existing `HeadKind`.
+- `set_report_trailers(bool)`, `set_report_informational(bool)`.
 - `Span` has public fields and is shared by every head. A span of one head used on another gives other bytes or an
   empty slice.
 - `ResponseContext` has `From<Method>`, which quietly means "no proxy". For an absolute-form request that ignores
   `Proxy-Connection: close`, as its documentation has to explain. An explicit constructor would make the caller say it.
-- `ResponseHead::reason()` returns `""` for an absent reason and for one that is not UTF-8.
-
-## STR-118 - A request head is HTTP/1.1 text, also when it is not
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`RequestHead` is a view over HTTP/1.1 bytes, spans and a `RequestInfo`. An HTTP/2 request is therefore *written out* as
-HTTP/1.1 (`map` in `h2/conn/fields.rs`), with an invented `transfer-encoding: chunked` when no length is known, and then
-`interpret_request` searches it for spaces and parses it. Consequences:
-
-- `version()` says `Http11`, `persistence()` says `KeepAlive`, and an extended CONNECT says `GET`. h2 returns the real
-  method, scheme and protocol beside the head.
-- `end_to_end_headers()` and `headers()` show a field the client never sent.
-- The h1 budgets have to be replayed (CON-078), and `Limits::field_list_size` in `h2/bounds.rs` is 60 lines that work out how
-  large an HTTP/2 list may be so that the limits of a text that is not on the wire are what binds.
-- h2 imports `parse::scanner::{start_budget, SectionBudget}`, `headers::IndexedHead`, `body::Encoder` and
-  `wire::write_request_line`: the shared layer is the HTTP/1.1 implementation.
-
-The seam should be the message. A `RequestHead` of method, target (`Origin / Absolute / Authority / Asterisk` as an enum
-that holds its parts), authority, fields and content length, all of which both protocols have, and around it an
-`h1::ReceivedHead` with version, persistence, upgrade offer and raw spans, and an `h2` one with scheme, `:protocol` and
-marks. Fields can stay as bytes plus `FieldSpan`; that storage is good and does not depend on `": "`. The rules that
-`map` wants from the interpreter (host grammar, target grammar, one `content-length`) are plain functions already.
-
-This is a large rewrite that touches the server, ws and both engines. I think it is right. Every further HTTP/2 feature
-otherwise pays the detour, and an HTTP/3 engine would pay it a third time.
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-A request that arrives in HTTP/2 is decoded into a `HeaderList`, checked, written out as an HTTP/1.1 head
-into a new `Vec`, indexed, and run through the HTTP/1.1 interpreter. That buys one strictness and one type,
-which are worth having. The price:
-
-- **Two full copies** of every request head, one of them in the wrong syntax.
-- **The projection says things that were never sent.** The application sees `transfer-encoding: chunked`,
-  one joined `cookie`, a moved `host`, version HTTP/1.1, and `GET` for an extended `CONNECT`. The scheme and
-  the never-indexed marks are lost, which is why `ReceivedRequest` lends the original list as well and
-  documents what differs.
-- **Limits are measured in HTTP/1.1 lines.** `Limits::field_list_size` in `h2/bounds.rs` exists to invert
-  the rendering: how large must a list be allowed to be so that the line limits are the ones that bind? It
-  needs three documented exceptions.
-  `check_trailer_limits` measures trailers as lines that nobody writes.
-- **Oversized requests need a second parser.** `h2/request_meta.rs`, `over_budget` and the `Summary` hooks
-  in the HPACK decoder exist so that a head that was not stored can still be measured as the HTTP/1.1 line
-  it would have been, to choose between 414 and 431.
-
-The alternative is a version-neutral request head in `straumr-http-core`: method, target form, scheme,
-authority, version, body framing (`None`, `Length`, `Unmeasured`), and an indexed field section with a
-sensitivity mark per field. The HTTP/1.1 parser and the HTTP/2 mapper both build it. The shared checks
-(`check_target`, host rules, content length, expectations) take values, not a buffer with a start line in
-it. Most of them do already. `RequestInfo` in `parse/interpret.rs` is nearly this type: what ties it to
-HTTP/1.1 is that everything is a span into one head.
-
-Limits would then be stated once in neutral terms (target length, field count, field size, section size),
-and each version adds its own wire budgets. The outgoing side gains the same way: CON-093 and CON-076 are both the
-absence of a neutral message plan.
-
-This is a big change across the crate, the server's request type and the fuzz model that compares the two
-renderings. I think it is right. The equality of strictness it must keep can be tested directly, by giving
-both versions the same request and comparing the neutral head.
 
 ## STR-119 - The crate root is "shared" and "HTTP/1.1" in one bag
 
@@ -1587,7 +1458,7 @@ Proposed layout:
   date, entity tag.
 - `h1/`: scan, interpret, chunked, buffer, wire, client, server, limits.
 - `h2/`: as now, with its own settings.
-- `error`: per layer (STR-111).
+- `error`: per layer, keeping rule and attribution separate.
 
 ## STR-120 - Files of the HTTP core that do several jobs
 
@@ -1701,25 +1572,6 @@ does.
 **Trailers without `TE`.** `end_body_with_trailers` writes them whether or not the request said `TE: trailers`, and the
 engine does not expose the question. Allowed, but a driver cannot see that it is making the choice.
 
-## STR-138 - Errors of HTTP/2 that name a rule but not the place
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-`SendError::Field(Malformed)` says "a field value has a byte or whitespace that is not allowed" for a
-request with forty fields, and not which one. The HTTP/1.1 side of the same crate has
-`UsageError::Field(FieldFailure { section, index, cause })` for precisely this. `Section::check` iterates in
-order, so the index is there.
-
-Other lumps:
-
-- `SendError::Body` covers a body on `CONNECT` or `TRACE`, a body on a response that has none, a
-  100-continue expectation without content, and a length mismatch.
-- `SendError::Status` covers an invalid status, a 1xx that ends the stream, a 2xx to `CONNECT` through
-  `ResponseHead`, a status below 400 for an oversized request, and a head planned for another method.
-- `SendError::OutOfOrder` covers "already sent", "still due" and "tunnels have no trailers".
-
-The client's `_ => invariant_from(e)` (BUG-049) is what a caller does with an enum like that.
-
 ## STR-140 - `conn/mod.rs` is eight files
 
 *Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
@@ -1791,19 +1643,6 @@ then take an explicit "expected concurrency" instead of borrowing the admission 
 The server's `Http2` re-exports eleven of these setters, each with its own `match`. If the engine's
 configuration were split by role, `Http2` could expose the server part itself and drop the wrappers, with
 the few forced values (`auto_release`, `connect_protocol`, `max_output`) applied last.
-
-## STR-144 - HPACK depends upward on request semantics
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-`hpack/decoder.rs` takes a `Summary` from `h2/request_meta.rs`, which knows `:method`, `:path`,
-`:authority` and `:protocol`, and which implements methods on `HeaderList`. `HeaderList` stores one. So the
-codec knows what a request is, and the module above it reaches into the codec's type. RFC 7541 knows no
-pseudo-fields.
-
-Decode into a sink: `trait FieldSink { fn room(&self, name: Option<&[u8]>) -> usize; fn field(..); fn lost(..); }`.
-`HeaderList` is the plain one. The request collector in the connection layer is another, and owns its own
-summary. If STR-118 is done, the summary mostly disappears and this gets easier.
 
 ## STR-145 - Other edges and ownership around HTTP/2
 

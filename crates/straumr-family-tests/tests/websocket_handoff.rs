@@ -170,22 +170,22 @@ fn websocket_response_corpus_matches_http_client_heads() {
             .try_for_each(|byte| tunnel.received(std::slice::from_ref(byte)))
             .unwrap_err();
         use std::error::Error as _;
-        use straumr_http_core::PeerError;
+        use straumr_http_core::HttpRule;
         let expected = if valid_http {
-            PeerError::UnexpectedUpgrade(straumr_http_core::UpgradeRefusal::NotOffered)
+            HttpRule::UnexpectedUpgrade(straumr_http_core::UpgradeRefusal::NotOffered)
         } else if extra.starts_with("Transfer-Encoding") {
-            PeerError::InvalidTransferEncoding
+            HttpRule::InvalidTransferEncoding
         } else if extra.starts_with("Sec-WebSocket-Accept ") {
-            PeerError::WhitespaceBeforeColon
+            HttpRule::WhitespaceBeforeColon
         } else {
-            PeerError::InvalidStatus
+            HttpRule::InvalidStatus
         };
         assert!(
             matches!(error,Error::Protocol(ProxyViolation::HttpResponse(why)) if why==expected),
             "{text:?}: {error:?}"
         );
         assert_eq!(
-            error.source().unwrap().downcast_ref::<PeerError>(),
+            error.source().unwrap().downcast_ref::<HttpRule>(),
             Some(&expected)
         );
         let standalone = handshake.verify_head(wire);

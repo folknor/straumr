@@ -7,7 +7,7 @@ use crate::web::body::ReadMode;
 #[test]
 fn a_body_is_read_in_other_parts_than_it_comes() {
     let clock = system();
-    let framing = BodyFraming::Length(1 << 20);
+    let framing = BodyFraming::Length(std::num::NonZeroU64::new(1 << 20).unwrap());
     let state = Arc::new(UploadState::duplex(framing, Deadline::Never, &clock));
     let mail = Mail::new(
         StreamId::new(1).unwrap(),
@@ -68,7 +68,7 @@ fn a_body_is_read_in_other_parts_than_it_comes() {
 #[test]
 fn a_body_that_is_let_go_of_gives_back_the_rest() {
     let clock = system();
-    let framing = BodyFraming::Length(100);
+    let framing = BodyFraming::Length(std::num::NonZeroU64::new(100).unwrap());
     let mut cx = Context::from_waker(Waker::noop());
     for over in [false, true] {
         let state = Arc::new(UploadState::duplex(framing, Deadline::Never, &clock));
@@ -146,7 +146,7 @@ fn a_failed_upload_cannot_park_a_new_reader() {
     mail.stir();
     assert!(matches!(
         body.poll_feed(&mut cx, &mut [0], ReadMode::Async),
-        Poll::Ready(Err(BodyError::Peer(crate::PeerError::OverLimit(over)))) if over.limit() == crate::LimitKind::Body
+        Poll::Ready(Err(BodyError::Peer(crate::HttpRule::OverLimit(over)))) if over.limit() == crate::LimitKind::Body
     ));
     assert!(!mail.look().wanted);
 }
@@ -349,7 +349,7 @@ fn h2_what_is_left_of_a_whole_upload_stays_if_there_is_room() {
         (Retention::Remaining(99), 1, false),
         (Retention::Remaining(0), 100, false),
     ] {
-        let framing = BodyFraming::Length(100);
+        let framing = BodyFraming::Length(std::num::NonZeroU64::new(100).unwrap());
         let state = Arc::new(UploadState::duplex(framing, Deadline::Never, &clock));
         let mail = Mail::new(
             StreamId::new(1).unwrap(),

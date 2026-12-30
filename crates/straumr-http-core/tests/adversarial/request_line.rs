@@ -86,7 +86,7 @@ fn test_absolute_form_shapes_that_name_no_authority_are_refused() {
         input.extend_from_slice(b" HTTP/1.1\r\nHost: a\r\n\r\n");
         assert_eq!(
             server_error(&input),
-            Some(PeerError::InvalidTarget),
+            Some(HttpRule::InvalidTarget),
             "{}",
             String::from_utf8_lossy(target)
         );
@@ -99,11 +99,11 @@ fn test_absolute_form_still_requires_host_in_http11() {
     // whatever the target form.
     assert_eq!(
         server_error(b"GET http://example.com/ HTTP/1.1\r\n\r\n"),
-        Some(PeerError::MissingHost)
+        Some(HttpRule::MissingHost)
     );
     assert_eq!(
         server_error(b"GET http://example.com/ HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n"),
-        Some(PeerError::InvalidHost)
+        Some(HttpRule::InvalidHost)
     );
 }
 
@@ -111,18 +111,18 @@ fn test_absolute_form_still_requires_host_in_http11() {
 fn test_host_name_case_and_duplicates() {
     assert_eq!(
         server_error(b"GET / HTTP/1.1\r\nHOST: a\r\nhost: a\r\n\r\n"),
-        Some(PeerError::InvalidHost)
+        Some(HttpRule::InvalidHost)
     );
     assert_eq!(
         server_error(b"GET / HTTP/1.1\r\nhOsT: a b\r\n\r\n"),
-        Some(PeerError::InvalidHost)
+        Some(HttpRule::InvalidHost)
     );
     assert_eq!(server_error(b"GET / HTTP/1.1\r\nhOsT: a\r\n\r\n"), None);
     assert_eq!(
         server_error(
             b"GET / HTTP/1.1\r\nHost: a\r\ncontent-length: 1\r\nCONTENT-LENGTH: 1\r\n\r\nx"
         ),
-        Some(PeerError::DuplicateContentLength)
+        Some(HttpRule::DuplicateContentLength)
     );
 }
 
@@ -131,43 +131,43 @@ fn test_request_line_whitespace_and_controls() {
     for (input, err) in [
         (
             &b"GET  / HTTP/1.1\r\nHost: a\r\n\r\n"[..],
-            PeerError::InvalidTarget,
+            HttpRule::InvalidTarget,
         ),
         (
             b"GET / HTTP/1.1 \r\nHost: a\r\n\r\n",
-            PeerError::InvalidVersion,
+            HttpRule::InvalidVersion,
         ),
         (
             b"GET\t/ HTTP/1.1\r\nHost: a\r\n\r\n",
-            PeerError::InvalidStartLine,
+            HttpRule::InvalidStartLine,
         ),
         (
             b" GET / HTTP/1.1\r\nHost: a\r\n\r\n",
-            PeerError::InvalidMethod,
+            HttpRule::InvalidMethod,
         ),
         (
             b"G(T / HTTP/1.1\r\nHost: a\r\n\r\n",
-            PeerError::InvalidMethod,
+            HttpRule::InvalidMethod,
         ),
         (
             b"GET /\x00 HTTP/1.1\r\nHost: a\r\n\r\n",
-            PeerError::InvalidTarget,
+            HttpRule::InvalidTarget,
         ),
         (
             b"GET /\x7f HTTP/1.1\r\nHost: a\r\n\r\n",
-            PeerError::InvalidTarget,
+            HttpRule::InvalidTarget,
         ),
         (
             b"GET /\xff HTTP/1.1\r\nHost: a\r\n\r\n",
-            PeerError::InvalidTarget,
+            HttpRule::InvalidTarget,
         ),
         (
             b"GET / HTTP/1.1\r\nHost: a\x00\r\n\r\n",
-            PeerError::InvalidHeaderValue,
+            HttpRule::InvalidHeaderValue,
         ),
         (
             b"GET / HTTP/1.1\r\nHost: a\r\nX\x00: 1\r\n\r\n",
-            PeerError::InvalidHeaderName,
+            HttpRule::InvalidHeaderName,
         ),
     ] {
         assert_eq!(
@@ -189,7 +189,7 @@ fn test_host_percent_escapes_and_empty_host_with_port() {
         let input = format!("GET / HTTP/1.1\r\nHost: {bad}\r\n\r\n");
         assert_eq!(
             server_error(input.as_bytes()),
-            Some(PeerError::InvalidHost),
+            Some(HttpRule::InvalidHost),
             "Host: {bad}"
         );
     }
@@ -212,7 +212,7 @@ fn test_host_percent_escapes_and_empty_host_with_port() {
         let input = format!("CONNECT {target} HTTP/1.1\r\nHost: a:443\r\n\r\n");
         assert_eq!(
             server_error(input.as_bytes()),
-            Some(PeerError::InvalidTarget),
+            Some(HttpRule::InvalidTarget),
             "CONNECT {target}"
         );
     }
@@ -220,7 +220,7 @@ fn test_host_percent_escapes_and_empty_host_with_port() {
         let input = format!("GET {target} HTTP/1.1\r\nHost: a\r\n\r\n");
         assert_eq!(
             server_error(input.as_bytes()),
-            Some(PeerError::InvalidTarget),
+            Some(HttpRule::InvalidTarget),
             "{target}"
         );
     }
@@ -229,7 +229,8 @@ fn test_host_percent_escapes_and_empty_host_with_port() {
         let request = Request::get("/").header("host", bad);
         assert_eq!(
             conn.send_request(&request, &mut Vec::new()),
-            Err(UsageError::InvalidHost.at(straumr_http_core::FieldSection::Request.field(0))),
+            Err(straumr_http_core::FieldRule::InvalidHost
+                .at(straumr_http_core::FieldSection::Request.field(0))),
             "host {bad}"
         );
     }

@@ -202,10 +202,10 @@ fn a_body_gives_the_status_that_says_whose_fault_it_was() {
             let (out, seen, causes, _) = run(post(path, chunked, "Z\r\n"), false);
             assert_eq!((status(&out), kept(&out)), (400, false), "{at}: {out}");
             assert!(
-                matches!(seen, Some((400, Some(BodyError::Peer(peer)), _)) if !matches!(peer, straumr_server::PeerError::OverLimit(_))),
+                matches!(seen, Some((400, Some(BodyError::Peer(peer)), _)) if !matches!(peer, straumr_server::HttpRule::OverLimit(_))),
                 "{at}"
             );
-            let malformed = |cause| matches!(cause, FailureCause::Peer(peer) if !matches!(peer, straumr_server::PeerError::OverLimit(_)));
+            let malformed = |cause| matches!(cause, FailureCause::Peer(peer) if !matches!(peer, straumr_server::HttpRule::OverLimit(_)));
             assert!(
                 causes.len() == 2 && causes.iter().all(|c| malformed(c.1)),
                 "{at}"

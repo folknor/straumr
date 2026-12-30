@@ -1,5 +1,5 @@
 //! Client IP resolution. Choose one forwarding header per listener.
-use crate::RequestHead;
+use crate::RequestMessage;
 use std::net::{IpAddr, Ipv6Addr};
 use straumr_http_core::grammar::{is_ows, is_token, trim_ows};
 
@@ -105,7 +105,11 @@ impl<F: Fn(IpAddr) -> bool> Policy<F> {
         }
     }
     /// Walk repeated field lines from right to left. Never fall back to another field.
-    pub fn resolve(&self, h: &RequestHead<'_>, peer: IpAddr) -> Result<ClientAddress, WalkError> {
+    pub fn resolve(
+        &self,
+        h: &RequestMessage<'_>,
+        peer: IpAddr,
+    ) -> Result<ClientAddress, WalkError> {
         let address = peer.to_canonical();
         if !(self.trusted)(address) {
             return Ok(ClientAddress {
@@ -119,7 +123,7 @@ impl<F: Fn(IpAddr) -> bool> Policy<F> {
             problem,
         })
     }
-    fn walk(&self, h: &RequestHead<'_>) -> Result<ClientAddress, WalkProblem> {
+    fn walk(&self, h: &RequestMessage<'_>) -> Result<ClientAddress, WalkProblem> {
         let rule = self.field.rule();
         let lines: Vec<_> = h.header_all(rule.name).collect();
         if lines.is_empty() {

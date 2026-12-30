@@ -10,7 +10,7 @@ use straumr_http::{
     BlockingClient, Config, ConnectError, ConnectReason, ConnectStage, Direct, Dispatch, Error,
     ErrorKind, Request, TlsPeer, TlsPolicy, socket::DialError,
 };
-use straumr_http_core::PeerError;
+use straumr_http_core::HttpRule;
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
 use straumr_server::tls::{Acceptor, Identity};
 use straumr_test_support::{ClosedPort, head_so_far, patience};
@@ -347,7 +347,7 @@ fn an_unusable_private_key_keeps_its_cause() {
 
 #[test]
 fn websocket_opening_errors_read_well() {
-    let rule = PeerError::BareLf;
+    let rule = HttpRule::BareLf;
     reads_well(&ws::RequestRefusal::HttpHead(rule));
     reads_well(&ws::ResponseRejected::HttpHead(rule));
     let entropy = straumr_crypto::rng::RngError::Unavailable;
@@ -548,8 +548,8 @@ fn an_answer_that_does_not_come() {
         assert!(!failure.unprocessed(), "{way}");
         assert_eq!(failure.connection_reused(), Some(false), "{way}");
         assert_eq!(failure.tls(), None, "{way}");
-        let eof = cause::<PeerError>(&failure);
-        assert_eq!(eof, Some(&PeerError::UnexpectedEof), "{way} {failure:?}");
+        let eof = cause::<HttpRule>(&failure);
+        assert_eq!(eof, Some(&HttpRule::UnexpectedEof), "{way} {failure:?}");
         if way == "forwarded" {
             let lines = lines.lock().unwrap();
             let asked = [

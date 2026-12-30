@@ -32,13 +32,13 @@ fn test_terminal_phases_retire_upload_tokens() {
             } else {
                 assert_eq!(
                     conn.poll().unwrap_err(),
-                    PeerError::UnexpectedUpgrade(crate::UpgradeRefusal::UploadIncomplete)
+                    HttpRule::UnexpectedUpgrade(crate::UpgradeRefusal::UploadIncomplete)
                 );
                 assert!(!conn.is_upgraded());
             }
         } else {
             conn.feed_eof();
-            assert_eq!(conn.poll().unwrap_err(), PeerError::UnexpectedEof);
+            assert_eq!(conn.poll().unwrap_err(), HttpRule::UnexpectedEof);
             assert_eq!(conn.outstanding(), 1);
         }
         assert!(!conn.is_waiting_for_continue());
@@ -232,12 +232,12 @@ fn test_unrequested_upgrade_and_unsolicited_data_are_errors() {
         conn.feed(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\n");
     assert_eq!(
         conn.poll().unwrap_err(),
-        PeerError::UnexpectedUpgrade(crate::UpgradeRefusal::NotOffered)
+        HttpRule::UnexpectedUpgrade(crate::UpgradeRefusal::NotOffered)
     );
 
     let mut conn = ClientConn::new();
     let _taken = conn.feed(b"HTTP/1.1 200 OK\r\n\r\n");
-    assert_eq!(conn.poll().unwrap_err(), PeerError::UnexpectedData);
+    assert_eq!(conn.poll().unwrap_err(), HttpRule::UnexpectedData);
 }
 
 #[test]
@@ -263,7 +263,7 @@ fn switching_protocols_requires_a_complete_message_and_connection_option() {
         } else {
             assert_eq!(
                 conn.poll().unwrap_err(),
-                PeerError::UnexpectedUpgrade(if sent < 2 {
+                HttpRule::UnexpectedUpgrade(if sent < 2 {
                     crate::UpgradeRefusal::UploadIncomplete
                 } else {
                     crate::UpgradeRefusal::MissingConnection
@@ -295,7 +295,7 @@ fn test_switching_protocols_must_name_an_offered_protocol() {
                 matches!(conn.poll(), Ok(ClientEvent::Upgraded))
             }
             Err(e) => {
-                assert!(matches!(e, PeerError::UnexpectedUpgrade(_)));
+                assert!(matches!(e, HttpRule::UnexpectedUpgrade(_)));
                 false
             }
             other => panic!("unexpected {other:?}"),
@@ -376,7 +376,7 @@ fn test_eof_before_response_is_an_error() {
     let mut conn = ClientConn::new();
     conn.send_request(&get(), &mut Vec::new()).unwrap();
     conn.feed_eof();
-    assert_eq!(conn.poll().unwrap_err(), PeerError::UnexpectedEof);
+    assert_eq!(conn.poll().unwrap_err(), HttpRule::UnexpectedEof);
 }
 
 #[test]
@@ -414,7 +414,7 @@ fn borrowed_fields_and_buffered_body_are_reserved_before_writing() {
     let mut conn = ClientConn::new();
     assert_eq!(
         conn.send_request(input, &mut out),
-        Err(UsageError::HeadersTooLarge)
+        Err(UsageError::OutputTooLarge)
     );
     assert!(out.bytes.is_empty());
     assert_eq!(conn.outstanding(), 0);
@@ -435,7 +435,7 @@ fn borrowed_fields_and_buffered_body_are_reserved_before_writing() {
         };
         let sent = conn.send_request(&request, &mut out);
         if remaining < wire.len() {
-            assert_eq!(sent, Err(UsageError::HeadersTooLarge));
+            assert_eq!(sent, Err(UsageError::OutputTooLarge));
             assert!(out.bytes.is_empty() && !out.reserved);
         } else {
             assert_eq!(sent, Ok(None));

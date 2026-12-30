@@ -44,7 +44,7 @@ pub(crate) const MAX_ORIGINS: usize = 256;
 pub(crate) const MAX_REQUEST_FIELDS: usize = 1024;
 pub(crate) const MAX_URL_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_REQUEST_FIELD_BYTES: usize = 64 * 1024;
-pub(crate) const MAX_H1_RESPONSE_HEAD_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_RESPONSE_HEAD_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_H2_RESPONSE_HEADER_LIST_SIZE: u32 = 64 * 1024;
 /// Bound unread response body data in the HTTP/1.1 pipe: a budget of this client,
 /// independent of the flow control of HTTP/2.
@@ -70,7 +70,7 @@ macro_rules! quantities {
 }
 quantities! {
     PendingDialCount(usize), RequestFields(usize), RequestFieldBytes(usize),
-    H1ResponseHeadBytes(usize), H1ResponseFields(usize), H2ResponseHeaderListSize(u32),
+    ResponseHeadBytes(usize), ResponseFields(usize), H2ResponseHeaderListSize(u32),
     StreamCount(u32), StreamWindow(u32), ConnectionWindow(u32), InterimCount(u16),
 }
 
@@ -118,8 +118,8 @@ pub enum ClientSetting {
     RequestFields,
     UrlBytes,
     RequestFieldBytes,
-    H1ResponseHeadBytes,
-    H1ResponseFields,
+    ResponseHeadBytes,
+    ResponseFields,
     Interim,
     H2ResponseHeaderListSize,
     H1ReadAhead,
@@ -140,8 +140,8 @@ impl ClientSetting {
             Self::RequestFields => "limits.request_fields",
             Self::UrlBytes => "limits.url_bytes",
             Self::RequestFieldBytes => "limits.request_field_bytes",
-            Self::H1ResponseHeadBytes => "limits.h1_response_head_bytes",
-            Self::H1ResponseFields => "limits.h1_response_fields",
+            Self::ResponseHeadBytes => "limits.response_head_bytes",
+            Self::ResponseFields => "limits.response_fields",
             Self::Interim => "limits.interim",
             Self::H2ResponseHeaderListSize => "limits.h2_response_header_list_size",
             Self::H1ReadAhead => "limits.h1_read_ahead",
@@ -208,17 +208,14 @@ impl ClientLimits {
         self.h1
     }
     pub(crate) fn http2(&self) -> h2::conn::Config {
-        self.h2
+        self.h2.message_limits(self.h1)
     }
-    /// Bytes of the field lines in one HTTP/1.1 response head and of the empty
-    /// line after them. The range is that of
+    /// Section bytes of a response head or trailers. HTTP/1 counts wire bytes.
+    /// HTTP/2 counts each name and value plus four, and two for the end. The range is that of
     /// [`Limits::try_with_max_header_bytes`](straumr_http_core::Limits::try_with_max_header_bytes).
     /// Default: 64 KiB.
-    pub fn h1_response_head_bytes(
-        &mut self,
-        value: H1ResponseHeadBytes,
-    ) -> Result<(), InvalidSetting> {
-        let invalid = InvalidSetting::H1ResponseHeadBytes;
+    pub fn response_head_bytes(&mut self, value: ResponseHeadBytes) -> Result<(), InvalidSetting> {
+        let invalid = InvalidSetting::ResponseHeadBytes;
         self.h1 = self
             .h1
             .try_with_max_header_bytes(value.0)
@@ -231,11 +228,11 @@ impl ClientLimits {
             .map_err(invalid)?;
         Ok(())
     }
-    /// Fields in one HTTP/1.1 response head. The range is that of
+    /// Fields in one response head or trailer section. The range is that of
     /// [`Limits::try_with_max_headers`](straumr_http_core::Limits::try_with_max_headers).
     /// Default: 100.
-    pub fn h1_response_fields(&mut self, value: H1ResponseFields) -> Result<(), InvalidSetting> {
-        let invalid = InvalidSetting::H1ResponseFields;
+    pub fn response_fields(&mut self, value: ResponseFields) -> Result<(), InvalidSetting> {
+        let invalid = InvalidSetting::ResponseFields;
         self.h1 = self
             .h1
             .try_with_max_headers(value.0)
@@ -303,10 +300,10 @@ impl Default for ClientLimits {
             pending_dials: PendingDialCount(1024),
         };
         limits
-            .h1_response_head_bytes(H1ResponseHeadBytes(MAX_H1_RESPONSE_HEAD_BYTES))
+            .response_head_bytes(ResponseHeadBytes(MAX_RESPONSE_HEAD_BYTES))
             .unwrap();
         limits
-            .h1_response_fields(H1ResponseFields(
+            .response_fields(ResponseFields(
                 straumr_http_core::Limits::new().max_headers(),
             ))
             .unwrap();
@@ -330,11 +327,11 @@ impl Default for ClientLimits {
 }
 
 impl ClientLimits {
-    pub fn get_h1_response_head_bytes(&self) -> H1ResponseHeadBytes {
-        H1ResponseHeadBytes(self.h1.max_header_bytes())
+    pub fn get_response_head_bytes(&self) -> ResponseHeadBytes {
+        ResponseHeadBytes(self.h1.max_header_bytes())
     }
-    pub fn get_h1_response_fields(&self) -> H1ResponseFields {
-        H1ResponseFields(self.h1.max_headers())
+    pub fn get_response_fields(&self) -> ResponseFields {
+        ResponseFields(self.h1.max_headers())
     }
     pub fn get_interim(&self) -> InterimCount {
         InterimCount(self.h1.max_interim())
@@ -360,16 +357,10 @@ mod tests {
     #[test]
     fn rejected_protocol_limits_are_atomic() {
         let mut limits = ClientLimits::default();
-        limits
-            .h1_response_head_bytes(H1ResponseHeadBytes(128))
-            .unwrap();
+        limits.response_head_bytes(ResponseHeadBytes(128)).unwrap();
         limits.h2_streams(StreamCount(8)).unwrap();
         let before = (limits.http1(), limits.http2());
-        assert!(
-            limits
-                .h1_response_head_bytes(H1ResponseHeadBytes(1))
-                .is_err()
-        );
+        assert!(limits.response_head_bytes(ResponseHeadBytes(1)).is_err());
         assert!(limits.h2_streams(StreamCount(0)).is_err());
         assert_eq!((limits.http1(), limits.http2()), before);
     }

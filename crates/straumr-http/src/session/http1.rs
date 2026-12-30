@@ -102,8 +102,6 @@ pub(super) struct H1Engine {
     /// The response before was an interim one, and ended.
     interim: bool,
     read_ahead: crate::ReadAheadBytes,
-    /// A head was reported as the end, and the core still owes `ResponseEnd`.
-    bare: bool,
 }
 
 impl H1Engine {
@@ -127,7 +125,6 @@ impl H1Engine {
             reused: false,
             interim: false,
             read_ahead: cfg.limits.h1_read_ahead,
-            bare: false,
         }
     }
     fn exchange(&mut self) -> Option<&mut Box<dyn ForwardExchange>> {
@@ -152,7 +149,7 @@ impl Through {
 }
 
 fn unsolicited() -> Error {
-    Error::wire(WireFailure::Http1(h1::PeerError::UnexpectedData))
+    Error::wire(WireFailure::Http1(h1::HttpRule::UnexpectedData))
 }
 
 /// Why the core does not take a request.
@@ -176,7 +173,7 @@ fn fixed_framing_limits_retain_the_bound() {
     ] {
         assert_eq!(over.max(), 16);
         assert_eq!(
-            Error::wire(WireFailure::Http1(h1::PeerError::OverLimit(over))).kind(),
+            Error::wire(WireFailure::Http1(h1::HttpRule::OverLimit(over))).kind(),
             ErrorKind::Limit(kind)
         );
     }
@@ -390,7 +387,7 @@ impl Engine for H1Engine {
         let event = self.conn.poll().map_err(|e| {
             // Which rule was broken does not tell whether a head was understood
             // before that. Whatever came, the peer has spoken.
-            if e != h1::PeerError::UnexpectedEof {
+            if e != h1::HttpRule::UnexpectedEof {
                 seen(());
             }
             Error::wire(WireFailure::Http1(e))
@@ -429,11 +426,12 @@ impl Engine for H1Engine {
                         .map_err(Error::forwarded)?;
                 }
 
-                self.bare = r.framing().ends_at_head();
+                let status = r.status();
+                let headers = HeaderMap::try_from(r.headers()).map_err(header_error)?;
                 ExchangeEvent::Head {
-                    status: r.status(),
-                    headers: HeaderMap::try_from(r.headers()).map_err(header_error)?,
-                    end: self.bare,
+                    status,
+                    headers,
+                    end: self.conn.finish_empty_response(),
                 }
             }
             h1::ClientEvent::Body(bytes) => ExchangeEvent::Data { bytes, end: false },
@@ -447,17 +445,6 @@ impl Engine for H1Engine {
     }
 
     fn response_end(&mut self, excess: bool) -> Result<Option<Retirement>> {
-        // A head reported as the end leaves the core one event short of it.
-        if std::mem::take(&mut self.bare)
-            && !matches!(
-                self.conn
-                    .poll()
-                    .map_err(|e| Error::wire(WireFailure::Http1(e)))?,
-                h1::ClientEvent::ResponseEnd
-            )
-        {
-            return Err(Error::invariant());
-        }
         // The core may take less than it is offered, so what it holds is not
         // always all that has arrived.
         if excess || !self.conn.remaining_input().is_empty() {
@@ -702,7 +689,7 @@ mod tests {
                 let source = source.downcast_ref::<h1::UsageError>();
                 assert_eq!(
                     source,
-                    Some(&h1::UsageError::TraceCredential.at(h1::FieldSection::Generated.field(1)))
+                    Some(&h1::FieldRule::TraceCredential.at(h1::FieldSection::Generated.field(1)))
                 );
             }
             assert_eq!(wire.output().is_empty(), failure.is_some(), "{end:?}");

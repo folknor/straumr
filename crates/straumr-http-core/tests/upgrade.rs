@@ -1,7 +1,7 @@
 //! Incremental and component-based parsers share HTTP/1 interpretation.
 
 use straumr_http_core::{
-    BodyFraming, LimitKind, Limits, Method, OwnedRequestHead, Parsed, PeerError, UpgradeHeadScan,
+    BodyFraming, HttpRule, LimitKind, Limits, Method, OwnedRequestHead, Parsed, UpgradeHeadScan,
 };
 
 #[test]
@@ -53,7 +53,7 @@ fn request_spans_and_length_at_every_cut() {
     ));
     assert_eq!(
         state.request(b"GET / HTTP/1.1\rx", 100).unwrap_err(),
-        PeerError::BareCr
+        HttpRule::BareCr
     );
 }
 
@@ -77,7 +77,7 @@ fn bytewise_scanning_keeps_fields_across_spill() {
     invalid.extend_from_slice(b"Host: x\r\n\r\n");
     assert_eq!(
         duplicate.request(&invalid, 16384).unwrap_err(),
-        PeerError::InvalidHost
+        HttpRule::InvalidHost
     );
     wire.extend_from_slice(b"\r\n");
     let Parsed::Complete { head, len } = state.request(&wire, 16384).unwrap() else {
@@ -107,14 +107,14 @@ fn components_cannot_inject_lines_or_hide_fields() {
     for target in ["/bad%2", "/x HTTP/1.1\r\nHost: y", "/x#frag"] {
         assert_eq!(
             OwnedRequestHead::build(&Method::GET, target, [("Host", &b"x"[..])], &limits),
-            Err(PeerError::InvalidTarget)
+            Err(HttpRule::InvalidTarget)
         );
     }
     let fields = [("Host", &b"x"[..]), ("Content-Length", b"00")];
     let wire = b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 00\r\n\r\n";
     let bounded = |bytes| limits.try_with_max_head_bytes(bytes).unwrap();
     let head = OwnedRequestHead::build(&Method::GET, "/", fields, &bounded(wire.len())).unwrap();
-    let request = head.view();
+    let request = head.http1().unwrap();
     assert_eq!(request.raw().bytes(), wire);
     assert_eq!(request.framing(), BodyFraming::None);
     assert_eq!(

@@ -71,7 +71,7 @@ impl Connection<Client> {
                 &mut self.list,
                 end_stream,
                 most,
-                fields::Trailers::Response,
+                fields::Trailers::Response(&self.limits),
                 s.receive.remaining(),
             ) {
                 return reject(self, reason);
@@ -82,7 +82,10 @@ impl Connection<Client> {
         let Some(section) = self.list.complete() else {
             return reject(self, Rejection::OverLimit(OverLimit::header_list(most)));
         };
-        let (status, kind, framing) = match fields::check_response(section, s.role.method) {
+        if let Err(over) = fields::response_budget(section, &self.limits) {
+            return reject(self, Rejection::OverLimit(over));
+        }
+        let (status, kind, framing, length) = match fields::check_response(section, s.role.method) {
             Ok(v) => v,
             Err(m) => return reject(self, Rejection::Malformed(m)),
         };
@@ -102,7 +105,11 @@ impl Connection<Client> {
             }
             s.role.interim += 1;
             s.role.interim_size = size;
-            let step = Step::Informational { stream, status };
+            let step = Step::Informational {
+                stream,
+                status,
+                kind,
+            };
             return Ok((step, Paid::by(Bound::Stream)));
         }
         if let Some(s) = self.streams.get_mut(&id) {
@@ -113,6 +120,8 @@ impl Connection<Client> {
         }
         let step = Step::Response {
             stream,
+            kind,
+            length,
             status,
             end_stream,
         };
@@ -236,10 +245,10 @@ impl<'a> RequestTarget<'a> {
         path: crate::OriginForm<'a>,
     ) -> Result<Self, SendError> {
         if method == Method::CONNECT {
-            return Err(SendError::Field(Malformed::MissingPseudo));
+            return Err(SendError::Control(Malformed::MissingPseudo));
         }
         if !crate::TargetForm::allows_path(Kind::from(&method), path.as_str().as_bytes()) {
-            return Err(SendError::Field(Malformed::Path));
+            return Err(SendError::Control(Malformed::Path));
         }
         Ok(Self {
             method,
@@ -253,7 +262,7 @@ impl<'a> RequestTarget<'a> {
         authority
             .endpoint()
             .port()
-            .ok_or(SendError::Field(Malformed::Authority))?;
+            .ok_or(SendError::Control(Malformed::Authority))?;
         Ok(Self {
             method: Method::CONNECT,
             authority,

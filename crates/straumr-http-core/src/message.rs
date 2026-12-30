@@ -54,6 +54,33 @@ impl fmt::Debug for HeaderField<'_> {
     }
 }
 
+/// Content to receive, independent of its transport. An explicit zero
+/// declaration remains available through the head's content_length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodySize {
+    Empty,
+    Length(std::num::NonZeroU64),
+    Unmeasured,
+}
+impl BodySize {
+    pub const fn known(n: u64) -> Self {
+        match std::num::NonZeroU64::new(n) {
+            Some(n) => Self::Length(n),
+            None => Self::Empty,
+        }
+    }
+}
+impl From<crate::BodyFraming> for BodySize {
+    fn from(f: crate::BodyFraming) -> Self {
+        use crate::BodyFraming;
+        match f {
+            BodyFraming::None => Self::Empty,
+            BodyFraming::Length(n) => Self::Length(n),
+            BodyFraming::Chunked | BodyFraming::UntilClose => Self::Unmeasured,
+        }
+    }
+}
+
 /// A body declaration for an outgoing message.
 ///
 /// # Examples
@@ -211,11 +238,11 @@ impl OutgoingBody {
     ///
     /// # Errors
     /// CONNECT has no framing, and TRACE can carry no content.
-    pub fn request_length(self, method: &crate::Method) -> Result<Option<u64>, crate::PeerError> {
+    pub fn request_length(self, method: &crate::Method) -> Result<Option<u64>, crate::HttpRule> {
         Ok(self.request_framing(method.into())?.length())
     }
 
-    fn request_framing(self, method: crate::method::Kind) -> Result<Announced, crate::PeerError> {
+    fn request_framing(self, method: crate::method::Kind) -> Result<Announced, crate::HttpRule> {
         use crate::method::Kind;
         let announcement = match self {
             Self::Empty | Self::Full(0) if !method.announce_empty() => Announced::Nothing,
@@ -248,5 +275,257 @@ impl OutgoingBody {
             ));
         }
         Ok(announcement)
+    }
+}
+
+use crate::{
+    HeaderValues, Headers, ListElements,
+    forward::{HopByHop, end_to_end},
+    headers::{find_header, header_values},
+};
+
+/// A checked response. A declared representation length can differ from
+/// the body size, for example when the request method was HEAD.
+#[derive(Clone, Copy)]
+pub struct ResponseMessage<'a> {
+    pub(crate) head: &'a [u8],
+    pub(crate) fields: &'a [crate::FieldSpan],
+    status: Status,
+    kind: ResponseKind,
+    content_length: Option<u64>,
+    body: BodySize,
+}
+impl fmt::Debug for ResponseMessage<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResponseMessage")
+            .field("status", &self.status)
+            .field("headers", &self.headers())
+            .field("body", &self.body)
+            .finish()
+    }
+}
+impl<'a> ResponseMessage<'a> {
+    pub(crate) fn new(
+        head: &'a [u8],
+        fields: &'a [crate::FieldSpan],
+        status: Status,
+        kind: ResponseKind,
+        content_length: Option<u64>,
+        body: BodySize,
+    ) -> Self {
+        Self {
+            head,
+            fields,
+            status,
+            kind,
+            content_length,
+            body,
+        }
+    }
+    #[must_use]
+    pub fn body_size(&self) -> BodySize {
+        self.body
+    }
+    /// The status code (`100..=599`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[cfg(feature = "client")] {
+    /// # use straumr_http_core::{ClientConn, ClientEvent, Request};
+    /// # let mut conn = ClientConn::new();
+    /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
+    /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
+    /// assert_eq!(resp.status(), 200);
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn status(&self) -> crate::Status {
+        self.status
+    }
+
+    /// The semantics computed with the original request method.
+    #[must_use]
+    pub fn kind(&self) -> crate::status::ResponseKind {
+        self.kind
+    }
+
+    /// All fields in arrival order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[cfg(feature = "client")] {
+    /// # use straumr_http_core::{ClientConn, ClientEvent, Request};
+    /// # let mut conn = ClientConn::new();
+    /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
+    /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX: y\r\n\r\n");
+    /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
+    /// assert_eq!(resp.headers().count(), 2);
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn headers(&self) -> Headers<'a> {
+        Headers::new(self.head, self.fields)
+    }
+
+    /// The value of the first field named `name` (ASCII case-insensitive).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[cfg(feature = "client")] {
+    /// # use straumr_http_core::{ClientConn, ClientEvent, Request};
+    /// # let mut conn = ClientConn::new();
+    /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
+    /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n");
+    /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
+    /// assert_eq!(resp.header("content-type"), Some(&b"text/plain"[..]));
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&'a [u8]> {
+        find_header(self.head, self.fields, name)
+    }
+
+    /// The first field as UTF-8, or `Ok(None)` when absent.
+    ///
+    /// # Errors
+    /// Reports invalid UTF-8 in the first value, even if a later value is text.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[cfg(feature = "client")] {
+    /// # use straumr_http_core::{ClientConn, ClientEvent, Request};
+    /// # let mut conn = ClientConn::new();
+    /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
+    /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nServer: x\r\nContent-Length: 0\r\n\r\n");
+    /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
+    /// assert_eq!(resp.header_str("server"), Ok(Some("x")));
+    /// # }
+    /// ```
+    pub fn header_str(&self, name: &str) -> Result<Option<&'a str>, std::str::Utf8Error> {
+        crate::headers::header_text(self.header(name))
+    }
+
+    /// The values of every field named `name`, in arrival order. Each
+    /// `Set-Cookie` is its own field (they are never comma-joined), so
+    /// this is how a client reads all of them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[cfg(feature = "client")] {
+    /// # use straumr_http_core::{ClientConn, ClientEvent, Request};
+    /// # let mut conn = ClientConn::new();
+    /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
+    /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2; Path=/\r\nContent-Length: 0\r\n\r\n");
+    /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
+    /// let cookies: Vec<&[u8]> = resp.header_all("set-cookie").collect();
+    /// assert_eq!(cookies, [&b"a=1"[..], &b"b=2; Path=/"[..]]);
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn header_all<'n>(&self, name: &'n str) -> HeaderValues<'a, 'n> {
+        header_values(self.head, self.fields, name)
+    }
+
+    /// The declared `Content-Length`, if the response has one, whatever the
+    /// framing rules made of it (a `HEAD` response's length is reported
+    /// here while [`body_size`](Self::body_size) is `Empty`). A successful
+    /// `CONNECT` ignores the field entirely and returns `None`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[cfg(feature = "client")] {
+    /// # use straumr_http_core::{BodyFraming, ClientConn, ClientEvent, Request};
+    /// # let mut conn = ClientConn::new();
+    /// # conn.send_request(&Request::head("/").header("host", "a"), &mut Vec::new()).unwrap();
+    /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 1234\r\n\r\n");
+    /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
+    /// assert_eq!(resp.framing(), BodyFraming::None);
+    /// assert_eq!(resp.content_length(), Some(1234));
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn content_length(&self) -> Option<u64> {
+        self.content_length
+    }
+
+    /// The elements of a list field across every line with this name (see
+    /// [`crate::RequestMessage::header_list`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[cfg(feature = "client")] {
+    /// # use straumr_http_core::{ClientConn, ClientEvent, Request};
+    /// # let mut conn = ClientConn::new();
+    /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
+    /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nVary: accept\r\nVary: origin, cookie\r\nContent-Length: 0\r\n\r\n");
+    /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
+    /// assert_eq!(resp.header_list("vary").count(), 3);
+    /// # }
+    /// ```
+    ///
+    /// For `Connection` and `Proxy-Connection`, every comma starts another option, even after a stray quote.
+    #[must_use]
+    pub fn header_list<'n>(&self, name: &'n str) -> ListElements<'a, 'n> {
+        self.header_all(name).elements()
+    }
+
+    /// Whether the status belongs to the informational class (1xx).
+    /// This includes 101, which ends HTTP processing and is delivered as
+    /// [`ClientEvent::Response`](crate::ClientEvent::Response).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[cfg(feature = "client")] {
+    /// # use straumr_http_core::{ClientConn, ClientEvent, Request};
+    /// # let mut conn = ClientConn::new();
+    /// # conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
+    /// # let _ = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    /// # let ClientEvent::Response(resp) = conn.poll().unwrap() else { panic!() };
+    /// assert!(!resp.is_informational());
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn is_informational(&self) -> bool {
+        self.status.is_informational()
+    }
+
+    /// The names that are hop-by-hop for this response, those its
+    /// `Connection` fields list included.
+    #[must_use]
+    pub fn hop_by_hop(&self) -> HopByHop<'a> {
+        HopByHop::new(self.header_list("connection"))
+    }
+
+    /// The fields a proxy forwards: every field except the hop-by-hop ones
+    /// (as [`crate::RequestMessage::end_to_end_headers`]), in order.
+    /// `content-length` is kept unless `Connection` lists it; the next hop's
+    /// framing is the proxy's to write.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[cfg(feature = "client")] {
+    /// use straumr_http_core::{ClientConn, ClientEvent, Request};
+    ///
+    /// let mut conn = ClientConn::new();
+    /// conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())?;
+    /// let _ = conn.feed(b"HTTP/1.1 200 OK\r\nConnection: x-hop\r\nX-Hop: 1\r\nETag: \"7\"\r\nContent-Length: 0\r\n\r\n");
+    /// let ClientEvent::Response(resp) = conn.poll()? else { panic!() };
+    /// let names: Vec<&str> = resp.end_to_end_headers().map(|(name, _)| name).collect();
+    /// assert_eq!(names, ["ETag", "Content-Length"]);
+    /// # }
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn end_to_end_headers(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> + use<'a> {
+        end_to_end(self.headers(), self.hop_by_hop())
     }
 }

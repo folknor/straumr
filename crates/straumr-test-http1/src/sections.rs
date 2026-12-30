@@ -16,8 +16,8 @@
 //! property tests and the `obs_fold` fuzz target.
 
 use straumr_http_core::{
-    BodyFraming, BodyLimit, ChunkStep, ChunkedDecoder, FieldSpan, Limits, Method, ParseError,
-    Parsed, PeerError, RawHead, Request, ServerConn, ServerEvent, UpgradeHeadScan,
+    BodyFraming, BodyLimit, ChunkStep, ChunkedDecoder, FieldSpan, HttpRule, Limits, Method,
+    ParseError, Parsed, RawHead, Request, ServerConn, ServerEvent, UpgradeHeadScan,
     parse_request_head, parse_response_head,
 };
 
@@ -35,7 +35,7 @@ const REPORT: Opts = Opts {
 
 /// The fields' ranges in the message and the head's length, or `None` for an
 /// incomplete head.
-type Read = Result<Option<(Vec<FieldRanges>, usize)>, PeerError>;
+type Read = Result<Option<(Vec<FieldRanges>, usize)>, HttpRule>;
 
 fn ranges(raw: &RawHead<'_>) -> Vec<FieldRanges> {
     raw.fields()
@@ -87,14 +87,14 @@ fn interim_may_say(fields: &[NameValue]) -> bool {
 
 /// The errors about what framing fields say, not how they are written. (No
 /// length is over the body budget here.)
-fn is_framing(error: PeerError) -> bool {
+fn is_framing(error: HttpRule) -> bool {
     matches!(
         error,
-        PeerError::DuplicateContentLength
-            | PeerError::InvalidContentLength
-            | PeerError::ConflictingFraming
-            | PeerError::InvalidTransferEncoding
-            | PeerError::UnsupportedTransferEncoding
+        HttpRule::DuplicateContentLength
+            | HttpRule::InvalidContentLength
+            | HttpRule::ConflictingFraming
+            | HttpRule::InvalidTransferEncoding
+            | HttpRule::UnsupportedTransferEncoding
     )
 }
 
@@ -109,7 +109,7 @@ fn roomy(len: usize) -> Limits {
 }
 
 /// The fault of the peer, where the slice has a place for every field.
-fn fault(error: ParseError) -> PeerError {
+fn fault(error: ParseError) -> HttpRule {
     match error {
         ParseError::Peer(error) => error,
         _ => panic!("a slot for each field"),
@@ -171,7 +171,7 @@ fn check_heads(data: &[u8], section: &Section, said: &[NameValue], limits: &Limi
             panic!("request accepted: {read:?}");
         };
         assert!(
-            is_framing(error) || (error == PeerError::InvalidHost && has(said, b"host")),
+            is_framing(error) || (error == HttpRule::InvalidHost && has(said, b"host")),
             "request: {error:?}"
         );
         right = Err(error);
@@ -213,14 +213,14 @@ fn check_upgrade(
 ) {
     let early = early_bare_cr(data, section);
     let whole = match section {
-        Section::Incomplete { .. } if early.is_some() => &Err(PeerError::BareCr),
+        Section::Incomplete { .. } if early.is_some() => &Err(HttpRule::BareCr),
         _ => right,
     };
     let got = read(&mut UpgradeHeadScan::default(), data.len());
     assert_eq!(&got, whole, "upgrade {what}");
 
     let (at, answer) = match (early, section) {
-        (Some(at), _) => (at, &Err(PeerError::BareCr)),
+        (Some(at), _) => (at, &Err(HttpRule::BareCr)),
         (None, Section::Complete { len, .. }) => (*len, right),
         (None, Section::Refused { line, .. }) => {
             let lf = data[*line..].iter().position(|&b| b == b'\n');
@@ -259,7 +259,7 @@ struct Reading<'a> {
     /// The section, without what follows it if it is accepted.
     wire: &'a [u8],
     /// Why the connection stops in it, or `None` if it is accepted.
-    error: Option<PeerError>,
+    error: Option<HttpRule>,
     /// The fields as [`Ev`] shows them.
     fields: Vec<(String, Vec<u8>)>,
     said: &'a [NameValue],
@@ -271,7 +271,7 @@ impl<'a> Reading<'a> {
         let (wire, error) = match section {
             Section::Complete { len, .. } => (&data[..*len], None),
             Section::Refused { error, .. } => (data, Some(*error)),
-            Section::Incomplete { .. } => (data, Some(PeerError::UnexpectedEof)),
+            Section::Incomplete { .. } => (data, Some(HttpRule::UnexpectedEof)),
         };
         let fields = said
             .iter()

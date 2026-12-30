@@ -38,7 +38,7 @@ fn after(
     conn: &mut ServerConn,
 ) -> (
     straumr_http_core::Persistence,
-    Result<Next, straumr_http_core::PeerError>,
+    Result<Next, straumr_http_core::HttpRule>,
 ) {
     (
         conn.persistence(),

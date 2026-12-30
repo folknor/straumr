@@ -26,7 +26,7 @@ fn reparse(bytes: &[u8], fields: &[FieldSpan]) -> OwnedRequestHead {
 fn changed_length_is_interpreted_from_the_bytes() {
     let crate::headers::IndexedHead { mut bytes, fields } =
         stored_head(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\n");
-    bytes[fields[1].value.start as usize] = b'7';
+    std::sync::Arc::make_mut(&mut bytes)[fields[1].value.start as usize] = b'7';
     assert_eq!(reparse(&bytes, &fields).view().content_length(), Some(7));
 }
 
@@ -52,7 +52,10 @@ fn test_span_get_and_len_never_panic() {
 fn test_raw_head_spans_point_at_the_parts() {
     let crate::headers::IndexedHead { bytes, fields } =
         stored_head(b"\r\nPUT /f?q HTTP/1.0\r\nX:  v \r\nHost: h\r\n\r\nbody");
-    assert_eq!(bytes, b"PUT /f?q HTTP/1.0\r\nX:  v \r\nHost: h\r\n\r\n");
+    assert_eq!(
+        bytes.as_slice(),
+        b"PUT /f?q HTTP/1.0\r\nX:  v \r\nHost: h\r\n\r\n"
+    );
     assert_eq!(fields.len(), 2);
     assert_eq!(fields[0].value.get(&bytes), b"v");
     let mut conn = ServerConn::new();
@@ -76,7 +79,7 @@ fn test_owned_head_view_equals_original() {
         panic!()
     };
     let owned = req.to_owned();
-    let view = owned.view();
+    let view = owned.http1().unwrap();
     assert_eq!(view.method_str(), req.method_str());
     assert_eq!(view.target(), req.target());
     assert_eq!(view.target_form(), req.target_form());
@@ -109,9 +112,12 @@ fn a_head_is_rebuilt_from_reused_vectors() {
     let Ok(ServerEvent::Request(req)) = conn.poll() else {
         panic!()
     };
-    let rebuilt = req.copy_into(HeadStorage(crate::headers::IndexedHead { bytes, fields }));
+    let rebuilt = req.copy_into(HeadStorage(Some(crate::headers::IndexedHead {
+        bytes,
+        fields,
+    })));
     assert_eq!(rebuilt, req.to_owned());
-    assert_eq!(rebuilt.view().raw().bytes(), short);
+    assert_eq!(rebuilt.http1().unwrap().raw().bytes(), short);
     assert_eq!(rebuilt.view().headers().count(), 1);
 }
 
@@ -124,7 +130,7 @@ fn connect_with_a_star_in_the_host_is_authority_form() {
     assert_eq!(owned.view().host(), Some("*example:443"));
 }
 
-fn build(target: &str, fields: &[(&str, &[u8])]) -> Result<OwnedRequestHead, PeerError> {
+fn build(target: &str, fields: &[(&str, &[u8])]) -> Result<OwnedRequestHead, HttpRule> {
     let method = crate::Method::POST;
     OwnedRequestHead::build(&method, target, fields.iter().copied(), &Limits::new())
 }
@@ -154,7 +160,7 @@ fn a_built_head_is_the_one_the_wire_gives() {
 fn a_built_head_takes_no_whitespace_around_a_value() {
     for value in [&b" v"[..], b"v ", b"\tv", b"v\t", b" ", b"\t"] {
         let built = build("/", &[("host", b"a"), ("v", value)]);
-        assert_eq!(built, Err(PeerError::InvalidHeaderValue), "{value:?}");
+        assert_eq!(built, Err(HttpRule::InvalidHeaderValue), "{value:?}");
     }
     let empty = build("/", &[("host", b"a"), ("v", b"")]).unwrap();
     assert_eq!(empty.view().header("v"), Some(&b""[..]));
@@ -302,48 +308,60 @@ fn fields_that_no_head_can_have_change_nothing() {
         (
             "1.1",
             &[("x", None), ("host", None)],
-            refused(PeerError::MissingHost),
+            refused(HttpRule::MissingHost),
         ),
         (
             "1.1",
             &[("host", Some(b"a")), ("Host", Some(b"a"))],
-            refused(PeerError::InvalidHost),
+            refused(HttpRule::InvalidHost),
         ),
         (
             "1.1",
             &[("host", Some(b"a b"))],
-            refused(PeerError::InvalidHost),
+            refused(HttpRule::InvalidHost),
         ),
         (
             "1.1",
             &[("x", None), ("transfer-encoding", chunked)],
-            refused(PeerError::ConflictingFraming),
+            refused(HttpRule::ConflictingFraming),
         ),
         // The whole of it is refused, and the length is still there.
         (
             "1.0",
             &[("content-length", None), ("transfer-encoding", chunked)],
-            refused(PeerError::TransferEncodingInHttp10),
+            refused(HttpRule::TransferEncodingInHttp10),
         ),
-        ("1.1", &[("x", Some(b"1\r\ny: 2"))], UsageError::BareCr),
-        ("1.1", &[("x", Some(b" 1"))], UsageError::InvalidHeaderValue),
+        (
+            "1.1",
+            &[("x", Some(b"1\r\ny: 2"))],
+            crate::FieldRule::BareCr.at(crate::FieldSection::Request.field(0)),
+        ),
+        (
+            "1.1",
+            &[("x", Some(b" 1"))],
+            crate::FieldRule::InvalidHeaderValue.at(crate::FieldSection::Request.field(0)),
+        ),
         (
             "1.1",
             &[("x", Some(b"1\n"))],
-            UsageError::InvalidHeaderValue,
+            crate::FieldRule::InvalidHeaderValue.at(crate::FieldSection::Request.field(0)),
         ),
         (
             "1.1",
             &[("x: 1\r\ny", Some(b"2"))],
-            UsageError::InvalidHeaderName,
+            crate::FieldRule::InvalidHeaderName.at(crate::FieldSection::Request.field(0)),
         ),
         // Also where there is nothing to take away.
         (
             "1.1",
             &[("absent", None), ("", None)],
-            UsageError::InvalidHeaderName,
+            crate::FieldRule::InvalidHeaderName.at(crate::FieldSection::Request.field(1)),
         ),
-        ("1.1", &[("a b", None)], UsageError::InvalidHeaderName),
+        (
+            "1.1",
+            &[("a b", None)],
+            crate::FieldRule::InvalidHeaderName.at(crate::FieldSection::Request.field(0)),
+        ),
     ];
     for (version, changes, error) in cases {
         let head = received(&format!(
@@ -355,7 +373,7 @@ fn fields_that_no_head_can_have_change_nothing() {
     }
     let mut connect = received("CONNECT a:1 HTTP/1.1\r\nHost: a:1\r\n\r\n");
     let body = connect.set_headers(&[("content-length", Some(b"1"))]);
-    assert_eq!(body, Err(refused(PeerError::ConnectBody)));
+    assert_eq!(body, Err(refused(HttpRule::ConnectBody)));
 }
 
 /// The ceilings hold for both, so that no change is refused for an earlier one.
@@ -427,7 +445,7 @@ fn no_part_of_a_built_head_can_become_another() {
     ] {
         assert_eq!(
             build(target, &[("host", b"a")]),
-            Err(PeerError::InvalidTarget)
+            Err(HttpRule::InvalidTarget)
         );
     }
     for value in [&b"\r\n"[..], b"1\r\nx: 2", b"1\r\n\r\n", b"\n"] {
@@ -435,7 +453,7 @@ fn no_part_of_a_built_head_can_become_another() {
     }
     assert_eq!(
         build("/", &[("host", b"a"), ("", b"")]),
-        Err(PeerError::InvalidHeaderName)
+        Err(HttpRule::InvalidHeaderName)
     );
 }
 
@@ -444,13 +462,13 @@ fn a_built_head_is_refused_for_what_the_parser_refuses() {
     let length = ("content-length", &b"1"[..]);
     let host = ("host", &b"a"[..]);
     for (fields, error) in [
-        (&[][..], PeerError::MissingHost),
-        (&[host, host], PeerError::InvalidHost),
-        (&[("host", b"a b")], PeerError::InvalidHost),
-        (&[host, length, length], PeerError::DuplicateContentLength),
+        (&[][..], HttpRule::MissingHost),
+        (&[host, host], HttpRule::InvalidHost),
+        (&[("host", b"a b")], HttpRule::InvalidHost),
+        (&[host, length, length], HttpRule::DuplicateContentLength),
         (
             &[host, length, ("transfer-encoding", b"chunked")],
-            PeerError::ConflictingFraming,
+            HttpRule::ConflictingFraming,
         ),
     ] {
         assert_eq!(build("/", fields), Err(error));
@@ -510,7 +528,7 @@ fn a_built_head_has_the_budgets_of_the_parser() {
             Some(("x", &b"1"[..]))
         });
         let head = OwnedRequestHead::build(&method, "/", endless, &limits);
-        assert!(matches!(head, Err(PeerError::OverLimit(_))), "{head:?}");
+        assert!(matches!(head, Err(HttpRule::OverLimit(_))), "{head:?}");
     }
 }
 
@@ -534,7 +552,7 @@ fn test_stateless_request_parse_complete_partial_and_errors() {
     let mut fields = [FieldSpan::default(); 4];
     assert_eq!(
         parse_request_head(b"GET / HTTP/1.1\r\n\r\n", &Limits::new(), &mut fields).err(),
-        Some(ParseError::Peer(PeerError::MissingHost))
+        Some(ParseError::Peer(HttpRule::MissingHost))
     );
     assert_eq!(
         parse_request_head(
@@ -543,7 +561,7 @@ fn test_stateless_request_parse_complete_partial_and_errors() {
             &mut fields
         )
         .err(),
-        Some(ParseError::Peer(PeerError::BareLf))
+        Some(ParseError::Peer(HttpRule::BareLf))
     );
     // More fields than the caller's array holds is no fault of the peer, and
     // more than the limit allows is one, however short the array.

@@ -310,7 +310,9 @@ impl Trailers {
         match validate_trailer(name, value) {
             Ok(()) => self.fields.push((name.to_ascii_lowercase(), value.into())),
             Err(error) => {
-                self.error.get_or_insert(error);
+                self.error.get_or_insert(
+                    error.at(straumr_http_core::FieldSection::Trailers.field(self.fields.len())),
+                );
             }
         }
         self
@@ -1109,7 +1111,10 @@ impl Reply {
     /// let mut app = App::default();
     /// app.blocking_route(straumr_server::Method::GET, "/ws", BodyLimit(0), |req| {
     ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    ///     let (head, connection) = match policy.upgrade(&req.head(), req.info().connection.id) {
+    ///     let Some(wire) = req.http1() else {
+    ///         return straumr_server::Response::new(straumr_server::FinalStatus::BAD_REQUEST).into();
+    ///     };
+    ///     let (head, connection) = match policy.upgrade(&wire, req.info().connection.id) {
     ///         Ok(upgrade) => upgrade.into_parts(),
     ///         Err(refused) => return refused.response().into(),
     ///     };
@@ -1148,7 +1153,10 @@ impl Reply {
     /// let mut app = App::default();
     /// app.route(Method::GET, "/ws", BodyLimit(0), |req| async move {
     ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    ///     let (head, connection) = match policy.upgrade(&req.head(), req.info().connection.id) {
+    ///     let Some(wire) = req.http1() else {
+    ///         return straumr_server::Response::new(straumr_server::FinalStatus::BAD_REQUEST).into();
+    ///     };
+    ///     let (head, connection) = match policy.upgrade(&wire, req.info().connection.id) {
     ///         Ok(upgrade) => upgrade.into_parts(),
     ///         Err(refused) => return refused.response().into(),
     ///     };
@@ -1200,7 +1208,10 @@ impl Reply {
     /// app.blocking_route(straumr_server::Method::GET, "/ws", BodyLimit(0), move |req| {
     ///     let subscribers = subscribers.clone();
     ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    ///     let (head, connection) = match policy.upgrade(&req.head(), req.info().connection.id) {
+    ///     let Some(wire) = req.http1() else {
+    ///         return straumr_server::Response::new(straumr_server::FinalStatus::BAD_REQUEST).into();
+    ///     };
+    ///     let (head, connection) = match policy.upgrade(&wire, req.info().connection.id) {
     ///         Ok(upgrade) => upgrade.into_parts(),
     ///         Err(refused) => return refused.response().into(),
     ///     };

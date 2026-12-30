@@ -7,7 +7,7 @@
 
 use proptest::prelude::*;
 use straumr_http_core::{
-    BodyFraming, ClientConn, ClientEvent, FieldSpan, Limits, Method, ParseError, Parsed, PeerError,
+    BodyFraming, ClientConn, ClientEvent, FieldSpan, HttpRule, Limits, Method, ParseError, Parsed,
     Persistence, Request, ResponseHead, ServerConn, ServerEvent, Span, Status, Version,
     parse_request_head, parse_response_head,
 };
@@ -133,7 +133,7 @@ use facts::{RequestFacts, request_facts};
 #[derive(Debug, PartialEq, Eq)]
 struct ResponseFacts {
     status: Status,
-    reason: String,
+    reason: Vec<u8>,
     version: Version,
     framing: BodyFraming,
     length: Option<u64>,
@@ -168,7 +168,7 @@ fn response_facts(r: &ResponseHead<'_>) -> ResponseFacts {
 }
 
 /// What the server connection makes of `input`, fed whole.
-fn server_outcome(input: &[u8], limits: Limits) -> Result<Option<RequestFacts>, PeerError> {
+fn server_outcome(input: &[u8], limits: Limits) -> Result<Option<RequestFacts>, HttpRule> {
     let mut conn = ServerConn::with_limits(limits);
     let taken = conn.feed(input);
     assert_eq!(taken, input.len(), "test inputs fit the buffer");
@@ -180,14 +180,14 @@ fn server_outcome(input: &[u8], limits: Limits) -> Result<Option<RequestFacts>, 
 }
 
 /// The fault of the peer, where the slice has a place for every field.
-fn fault(error: ParseError) -> PeerError {
+fn fault(error: ParseError) -> HttpRule {
     match error {
         ParseError::Peer(error) => error,
         _ => panic!("a slot for each field"),
     }
 }
 
-fn stateless_request(input: &[u8], limits: Limits) -> Result<Option<RequestFacts>, PeerError> {
+fn stateless_request(input: &[u8], limits: Limits) -> Result<Option<RequestFacts>, HttpRule> {
     let mut fields = [FieldSpan::default(); 64];
     match parse_request_head(input, &limits, &mut fields).map_err(fault)? {
         Parsed::Complete { head, len } => {
@@ -263,7 +263,7 @@ proptest! {
         let _feed_result = conn.feed(&input);
         if let Ok(ServerEvent::Request(head)) = conn.poll() {
             let owned=head.copy_into(Default::default());
-            prop_assert_eq!(request_facts(&owned.view()), request_facts(&head));
+            prop_assert_eq!(request_facts(&owned.http1().unwrap()), request_facts(&head));
         }
     }
 }

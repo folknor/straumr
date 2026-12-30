@@ -5,151 +5,151 @@
 //! produce a second request from the leftover bytes.
 
 use straumr_http_core::{
-    BodyFraming, ClientConn, FieldSpan, Limits, Method, ParseError, Parsed, PeerError, Request,
+    BodyFraming, ClientConn, FieldSpan, HttpRule, Limits, Method, ParseError, Parsed, Request,
     Response, ServerConn, ServerEvent, UsageError, parse_request_head,
 };
 use straumr_test_http1::{Ev, drive_server};
 
-const VECTORS: &[(&str, &[u8], PeerError)] = &[
+const VECTORS: &[(&str, &[u8], HttpRule)] = &[
     (
         "CL.TE: both framings present",
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGPOST / HTTP/1.1\r\n\r\n",
-        PeerError::ConflictingFraming,
+        HttpRule::ConflictingFraming,
     ),
     (
         "TE.CL: both framings present, other order",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n8\r\nSMUGGLED\r\n0\r\n\r\n",
-        PeerError::ConflictingFraming,
+        HttpRule::ConflictingFraming,
     ),
     (
         "TE.TE: space before colon",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding : chunked\r\n\r\n",
-        PeerError::WhitespaceBeforeColon,
+        HttpRule::WhitespaceBeforeColon,
     ),
     (
         "TE.TE: obfuscated coding name",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n",
-        PeerError::InvalidTransferEncoding,
+        HttpRule::InvalidTransferEncoding,
     ),
     (
         "TE.TE: second header hides chunked",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-encoding: cow\r\n\r\n",
-        PeerError::InvalidTransferEncoding,
+        HttpRule::InvalidTransferEncoding,
     ),
     (
         "TE.TE: identity after chunked",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, identity\r\n\r\n",
-        PeerError::InvalidTransferEncoding,
+        HttpRule::InvalidTransferEncoding,
     ),
     (
         "TE.TE: folded continuation",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding:\r\n chunked\r\n\r\n",
-        PeerError::ObsFold,
+        HttpRule::ObsFold,
     ),
     (
         "TE.TE: leading space makes it a fold of the request line",
         b"POST / HTTP/1.1\r\n Transfer-Encoding: chunked\r\nHost: a\r\n\r\n",
-        PeerError::ObsFold,
+        HttpRule::ObsFold,
     ),
     (
         "TE.TE: vertical tab before the value",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \x0bchunked\r\n\r\n",
-        PeerError::InvalidHeaderValue,
+        HttpRule::InvalidHeaderValue,
     ),
     (
         "TE.TE: form feed after the value",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\x0c\r\n\r\n",
-        PeerError::InvalidHeaderValue,
+        HttpRule::InvalidHeaderValue,
     ),
     (
         "TE.TE: NUL inside the field name",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer\x00-Encoding: chunked\r\n\r\n",
-        PeerError::InvalidHeaderName,
+        HttpRule::InvalidHeaderName,
     ),
     (
         "TE.TE: bare CR inside the value",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chun\rked\r\n\r\n",
-        PeerError::BareCr,
+        HttpRule::BareCr,
     ),
     (
         "bare LF splits a header in two for lenient parsers",
         b"POST / HTTP/1.1\r\nHost: a\r\nX: y\nTransfer-Encoding: chunked\r\n\r\n",
-        PeerError::BareLf,
+        HttpRule::BareLf,
     ),
     (
         "bare CR as a line ending",
         b"POST / HTTP/1.1\r\nHost: a\rContent-Length: 5\r\n\r\n",
-        PeerError::BareCr,
+        HttpRule::BareCr,
     ),
     (
         "duplicate Content-Length with different values",
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!",
-        PeerError::DuplicateContentLength,
+        HttpRule::DuplicateContentLength,
     ),
     (
         "duplicate Content-Length with equal values",
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello",
-        PeerError::DuplicateContentLength,
+        HttpRule::DuplicateContentLength,
     ),
     (
         "Content-Length as a list",
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 5\r\n\r\nhello",
-        PeerError::InvalidContentLength,
+        HttpRule::InvalidContentLength,
     ),
     (
         "hexadecimal Content-Length",
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0x5\r\n\r\nhello",
-        PeerError::InvalidContentLength,
+        HttpRule::InvalidContentLength,
     ),
     (
         "Transfer-Encoding in HTTP/1.0",
         b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n",
-        PeerError::TransferEncodingInHttp10,
+        HttpRule::TransferEncodingInHttp10,
     ),
     (
         "chunk size with a sign",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n",
-        PeerError::InvalidChunkSize,
+        HttpRule::InvalidChunkSize,
     ),
     (
         "chunk size wrapping past 64 bits",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff1\r\n",
-        PeerError::OverLimit(straumr_http_core::OverLimit::CHUNK_DIGITS),
+        HttpRule::OverLimit(straumr_http_core::OverLimit::CHUNK_DIGITS),
     ),
     (
         "chunk size followed by junk instead of an extension",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5 x\r\nhello\r\n0\r\n\r\n",
-        PeerError::InvalidChunkExtension,
+        HttpRule::InvalidChunkExtension,
     ),
     (
         "chunk data longer than declared",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhello\r\n0\r\n\r\n",
-        PeerError::InvalidChunkTerminator,
+        HttpRule::InvalidChunkTerminator,
     ),
     (
         "chunk extension with an unterminated quote swallowing the next chunk",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5;a=\"x\r\nhello\r\n0\r\n\r\n",
-        PeerError::InvalidChunkExtension,
+        HttpRule::InvalidChunkExtension,
     ),
     (
         "CONNECT with a length: a request in its body",
         b"CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\nContent-Length: 35\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n",
-        PeerError::ConnectBody,
+        HttpRule::ConnectBody,
     ),
     (
         "CONNECT with chunks, waiting for a 100",
         b"CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n",
-        PeerError::ConnectBody,
+        HttpRule::ConnectBody,
     ),
     (
         "CONNECT with both framings on HTTP/1.0",
         b"CONNECT a:443 HTTP/1.0\r\nConnection: keep-alive\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n",
-        PeerError::ConnectBody,
+        HttpRule::ConnectBody,
     ),
     (
         "two Host fields",
         b"GET / HTTP/1.1\r\nHost: good.example\r\nHost: evil.example\r\n\r\n",
-        PeerError::InvalidHost,
+        HttpRule::InvalidHost,
     ),
 ];
 
@@ -178,7 +178,7 @@ fn test_connection_is_dead_after_an_error() {
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx\
           GET /next HTTP/1.1\r\nHost: a\r\n\r\n",
     );
-    assert_eq!(conn.poll().unwrap_err(), PeerError::DuplicateContentLength);
+    assert_eq!(conn.poll().unwrap_err(), HttpRule::DuplicateContentLength);
     // The pipelined request after the bad one is never parsed.
     assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
     assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
@@ -219,32 +219,32 @@ fn test_outgoing_messages_cannot_inject_framing() {
     for (bad, expected) in [
         (
             Response::new(straumr_http_core::FinalStatus::OK).header("x", "a\r\nContent-Length: 0"),
-            UsageError::BareCr,
+            straumr_http_core::FieldRule::BareCr,
         ),
         (
             Response::new(straumr_http_core::FinalStatus::OK).header("x", "a\nb"),
-            UsageError::InvalidHeaderValue,
+            straumr_http_core::FieldRule::InvalidHeaderValue,
         ),
         (
             Response::new(straumr_http_core::FinalStatus::OK)
                 .header("Transfer-Encoding", "chunked"),
-            UsageError::ReservedHeader,
+            straumr_http_core::FieldRule::ReservedHeader,
         ),
         (
             Response::new(straumr_http_core::FinalStatus::OK).header("Content-Length", "1"),
-            UsageError::ReservedHeader,
+            straumr_http_core::FieldRule::ReservedHeader,
         ),
         (
             Response::new(straumr_http_core::FinalStatus::OK).header("Connection", "keep-alive"),
-            UsageError::ReservedHeader,
+            straumr_http_core::FieldRule::ReservedHeader,
         ),
         (
             Response::new(straumr_http_core::FinalStatus::OK).header("Upgrade", "x"),
-            UsageError::ReservedHeader,
+            straumr_http_core::FieldRule::ReservedHeader,
         ),
         (
             Response::new(straumr_http_core::FinalStatus::OK).header("x\r\ny", "1"),
-            UsageError::InvalidHeaderName,
+            straumr_http_core::FieldRule::InvalidHeaderName,
         ),
     ] {
         assert_eq!(
@@ -277,21 +277,24 @@ fn test_builder_injection_is_refused_and_writes_nothing() {
         (Request::get("/a b"), UsageError::InvalidTarget),
         (
             Request::get("/").header("x", "a\r\nX-Injected: 1"),
-            UsageError::BareCr,
+            straumr_http_core::FieldRule::BareCr
+                .at(straumr_http_core::FieldSection::Request.field(0)),
         ),
         (
             Request::get("/").header("x", "a\nX-Injected: 1"),
-            UsageError::InvalidHeaderValue,
+            straumr_http_core::FieldRule::InvalidHeaderValue
+                .at(straumr_http_core::FieldSection::Request.field(0)),
         ),
         (
             Request::get("/").header("x", "a\0b"),
-            UsageError::InvalidHeaderValue,
+            straumr_http_core::FieldRule::InvalidHeaderValue
+                .at(straumr_http_core::FieldSection::Request.field(0)),
         ),
     ] {
         let request = request.header("host", "a");
         assert_eq!(
             client.send_request(&request, &mut out),
-            Err(expected.at(straumr_http_core::FieldSection::Request.field(0))),
+            Err(expected),
             "{request:?}"
         );
         assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
@@ -306,13 +309,19 @@ fn test_builder_injection_is_refused_and_writes_nothing() {
     while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     let mut out = Vec::new();
     for (value, expected) in [
-        (&b"a\0b"[..], UsageError::InvalidHeaderValue),
-        (b"a\x0bb", UsageError::InvalidHeaderValue),
-        (b"a ", UsageError::InvalidHeaderValue),
-        (b" a", UsageError::InvalidHeaderValue),
-        (b"a\t", UsageError::InvalidHeaderValue),
-        (b"a\nX-Injected: 1", UsageError::InvalidHeaderValue),
-        (b"a\r\nX-Injected: 1", UsageError::BareCr),
+        (
+            &b"a\0b"[..],
+            straumr_http_core::FieldRule::InvalidHeaderValue,
+        ),
+        (b"a\x0bb", straumr_http_core::FieldRule::InvalidHeaderValue),
+        (b"a ", straumr_http_core::FieldRule::InvalidHeaderValue),
+        (b" a", straumr_http_core::FieldRule::InvalidHeaderValue),
+        (b"a\t", straumr_http_core::FieldRule::InvalidHeaderValue),
+        (
+            b"a\nX-Injected: 1",
+            straumr_http_core::FieldRule::InvalidHeaderValue,
+        ),
+        (b"a\r\nX-Injected: 1", straumr_http_core::FieldRule::BareCr),
     ] {
         let response = Response::new(straumr_http_core::FinalStatus::OK).header("x-value", value);
         assert_eq!(
@@ -357,7 +366,7 @@ fn test_request_builder_refuses_framing_fields_in_any_case() {
             let request = Request::get("/").header("host", "a").header(&spelled, "x");
             assert_eq!(
                 conn.send_request(&request, &mut out),
-                Err(UsageError::ReservedHeader
+                Err(straumr_http_core::FieldRule::ReservedHeader
                     .at(straumr_http_core::FieldSection::Request.field(1))),
                 "{spelled}"
             );
@@ -402,7 +411,7 @@ fn test_connect_is_never_sent_with_a_body() {
         let wire = format!("CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n{body}");
         let mut server = ServerConn::new();
         assert_eq!(server.feed(wire.as_bytes()), wire.len());
-        assert_eq!(server.poll().unwrap_err(), PeerError::ConnectBody);
+        assert_eq!(server.poll().unwrap_err(), HttpRule::ConnectBody);
         assert!(matches!(server.poll(), Ok(ServerEvent::Closed)));
     }
     let mut server = ServerConn::new();
@@ -428,11 +437,11 @@ fn test_transfer_encoding_split_across_fields_is_refused() {
     for (input, expected) in [
         (
             &b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"[..],
-            PeerError::InvalidTransferEncoding,
+            HttpRule::InvalidTransferEncoding,
         ),
         (
             b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
-            PeerError::UnsupportedTransferEncoding,
+            HttpRule::UnsupportedTransferEncoding,
         ),
     ] {
         let name = String::from_utf8_lossy(input);
@@ -443,8 +452,14 @@ fn test_transfer_encoding_split_across_fields_is_refused() {
             assert_eq!(whole, split, "{name}: split at {cut} changed the result");
         }
     }
-    assert_eq!(PeerError::InvalidTransferEncoding.status(), 400);
-    assert_eq!(PeerError::UnsupportedTransferEncoding.status(), 501);
+    assert_eq!(
+        straumr_http_core::RefusalStatus::for_request(HttpRule::InvalidTransferEncoding),
+        400
+    );
+    assert_eq!(
+        straumr_http_core::RefusalStatus::for_request(HttpRule::UnsupportedTransferEncoding),
+        501
+    );
 }
 
 /// Funky Chunks (TERM.EXT and EXT.TERM): a CR or LF inside a chunk
@@ -454,41 +469,41 @@ fn test_transfer_encoding_split_across_fields_is_refused() {
 /// `BareLf`, and a CR inside an extension or a quoted value fails the
 /// extension grammar. Nothing after the bad chunk line is parsed, whole or
 /// split at any byte.
-const FUNKY_CHUNKS: &[(&str, &[u8], PeerError)] = &[
+const FUNKY_CHUNKS: &[(&str, &[u8], HttpRule)] = &[
     (
         "TERM.EXT: LF ends the extension for a lenient hop",
         b"5;a=b\nX\r\nhello\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n",
-        PeerError::BareLf,
+        HttpRule::BareLf,
     ),
     (
         "EXT.TERM: CR inside an extension name",
         b"5;a\rb\r\nhello\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n",
-        PeerError::InvalidChunkExtension,
+        HttpRule::InvalidChunkExtension,
     ),
     (
         "CR inside a quoted extension value",
         b"5;a=\"x\ry\"\r\nhello\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n",
-        PeerError::InvalidChunkExtension,
+        HttpRule::InvalidChunkExtension,
     ),
     (
         "LF inside a quoted extension",
         b"5;\"\n\"\r\nhello\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n",
-        PeerError::BareLf,
+        HttpRule::BareLf,
     ),
     (
         "CR after an extension value",
         b"5;a=b\rX\r\nhello\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n",
-        PeerError::InvalidChunkExtension,
+        HttpRule::InvalidChunkExtension,
     ),
     (
         "LF straight after the chunk size",
         b"5\nhello\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n",
-        PeerError::BareLf,
+        HttpRule::BareLf,
     ),
     (
         "LF after the last chunk's extension",
         b"0;a=b\n\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n",
-        PeerError::BareLf,
+        HttpRule::BareLf,
     ),
 ];
 
@@ -521,7 +536,7 @@ fn test_funky_chunks_vectors_split_anywhere_are_refused() {
 }
 
 /// The fault of the peer, where the slice has a place for every field.
-fn fault(error: ParseError) -> PeerError {
+fn fault(error: ParseError) -> HttpRule {
     match error {
         ParseError::Peer(error) => error,
         _ => panic!("a slot for each field"),
@@ -529,7 +544,7 @@ fn fault(error: ParseError) -> PeerError {
 }
 
 /// The verdict on a chunked POST with the field lines `te`.
-fn transfer_encoding_verdict(te: &str) -> Result<BodyFraming, PeerError> {
+fn transfer_encoding_verdict(te: &str) -> Result<BodyFraming, HttpRule> {
     let input = format!("POST / HTTP/1.1\r\nHost: a\r\n{te}\r\n");
     let mut fields = [FieldSpan::default(); 8];
     match parse_request_head(input.as_bytes(), &Limits::new(), &mut fields).map_err(fault)? {
@@ -561,8 +576,8 @@ fn test_transfer_encoding_is_accepted_only_as_a_single_chunked() {
                 assert!(
                     matches!(
                         verdict,
-                        Err(PeerError::InvalidTransferEncoding
-                            | PeerError::UnsupportedTransferEncoding)
+                        Err(HttpRule::InvalidTransferEncoding
+                            | HttpRule::UnsupportedTransferEncoding)
                     ),
                     "{value:?}: {verdict:?}"
                 );
@@ -583,8 +598,8 @@ fn test_transfer_encoding_is_accepted_only_as_a_single_chunked() {
 #[test]
 fn test_transfer_encoding_refusals_have_the_right_error() {
     const TE: &str = "Transfer-Encoding";
-    let invalid = Err(PeerError::InvalidTransferEncoding);
-    let unsupported = Err(PeerError::UnsupportedTransferEncoding);
+    let invalid = Err(HttpRule::InvalidTransferEncoding);
+    let unsupported = Err(HttpRule::UnsupportedTransferEncoding);
     for (te, expected) in [
         (format!("{TE}: , chunked\r\n"), invalid),
         (format!("{TE}: chunked,\r\n"), invalid),
@@ -599,11 +614,11 @@ fn test_transfer_encoding_refusals_have_the_right_error() {
         (format!("{TE}: gzip;x=\"a,b\", chunked\r\n"), unsupported),
         (
             format!("{TE}: gzip, chunked\r\nContent-Length: 1\r\n"),
-            Err(PeerError::ConflictingFraming),
+            Err(HttpRule::ConflictingFraming),
         ),
         (
             format!("{TE}: chunked\r\nContent-Length: 1\r\n"),
-            Err(PeerError::ConflictingFraming),
+            Err(HttpRule::ConflictingFraming),
         ),
     ] {
         assert_eq!(transfer_encoding_verdict(&te), expected, "{te:?}");

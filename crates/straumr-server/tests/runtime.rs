@@ -349,7 +349,7 @@ async fn cancelled_demand_and_error_latch() {
                 )),
                 _ => assert!(matches!(
                     reply.upload_failure(),
-                    Some(BodyError::Peer(peer)) if !matches!(peer, straumr_server::PeerError::OverLimit(_))
+                    Some(BodyError::Peer(peer)) if !matches!(peer, straumr_server::HttpRule::OverLimit(_))
                 )),
             }
             reply

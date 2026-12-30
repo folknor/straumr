@@ -12,7 +12,7 @@ use crate::{
 };
 use std::sync::Arc;
 use straumr_crypto::rng::EntropySource;
-use straumr_http_core::{ClientConn, ClientEvent, PeerError};
+use straumr_http_core::{ClientConn, ClientEvent, HttpRule};
 
 pub(super) struct Connect {
     proxy: Proxy,
@@ -57,7 +57,7 @@ impl Due {
 
 use straumr_http_core::fields::{CONNECT_AUTHORIZATION, PROXY_AUTHENTICATE};
 
-fn response_error(error: PeerError) -> Error {
+fn response_error(error: HttpRule) -> Error {
     Error::Protocol(ProxyViolation::HttpResponse(error))
 }
 

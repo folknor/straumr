@@ -20,7 +20,7 @@ impl ResponseScanner {
         buf: &mut Buffer,
         limits: &Limits,
         leniency: ClientLeniency,
-    ) -> Result<Scan, PeerError> {
+    ) -> Result<Scan, HttpRule> {
         let start = buf.pin();
         if matches!(self.folds, Folds::Undecided) && !buf.from(start).is_empty() {
             self.folds = if leniency.obs_fold_in_responses {
@@ -36,12 +36,8 @@ impl ResponseScanner {
             buf.from(start).len()
         };
         let msg = buf.from(start);
-        self.scanner.advance(
-            msg.get(..visible).unwrap_or(msg),
-            limits,
-            HeadKind::Head,
-            true,
-        )
+        self.scanner
+            .advance(msg.get(..visible).unwrap_or(msg), limits, HeadKind::Head)
     }
 }
 /// The in-place obs-fold rewrite of one response head. It walks the head's

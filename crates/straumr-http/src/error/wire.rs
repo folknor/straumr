@@ -7,7 +7,7 @@ use straumr_http_core::{self as core, h2::conn};
 pub enum WireFailure {
     Request1(core::UsageError),
     BeforeRequest,
-    Http1(core::PeerError),
+    Http1(core::HttpRule),
     Request2(conn::SendError),
     Upload2(conn::SendError),
     Connection2(conn::ConnError),
@@ -26,7 +26,7 @@ impl WireFailure {
                 | Usage::InvalidState(State::ConnectionGone | State::ReachedEof),
             ) => ErrorKind::ConnectionClosed,
             Self::Request1(_) => ErrorKind::Invalid,
-            Self::Http1(core::PeerError::UnexpectedEof) => ErrorKind::Truncated,
+            Self::Http1(core::HttpRule::UnexpectedEof) => ErrorKind::Truncated,
             Self::Http1(e) => e.limit().map_or(ErrorKind::Protocol, response_limit),
             Self::Request2(e) => match e {
                 SendError::Busy => ErrorKind::PoolFull(PoolLimit::Streams),
@@ -57,7 +57,7 @@ impl WireFailure {
     }
     pub(super) fn cause(&self) -> &(dyn StdError + 'static) {
         match self {
-            Self::BeforeRequest => &core::PeerError::UnexpectedData,
+            Self::BeforeRequest => &core::HttpRule::UnexpectedData,
             Self::Request1(e) => e,
             Self::Http1(e) => e,
             Self::Header(e) => e,

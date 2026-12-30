@@ -195,7 +195,7 @@ fn test_client_101_without_an_upgrade_protocol_is_unexpected_upgrade() {
         let events = drive_client(&upgrade_request(), &[answer], Limits::new());
         assert_eq!(
             events,
-            [Ev::Err(PeerError::UnexpectedUpgrade(
+            [Ev::Err(HttpRule::UnexpectedUpgrade(
                 straumr_http_core::UpgradeRefusal::MissingSelection
             ))],
             "{shown}"
@@ -207,7 +207,7 @@ fn test_client_101_without_an_upgrade_protocol_is_unexpected_upgrade() {
         let _feed_result = conn.feed(answer);
         assert_eq!(
             conn.poll().unwrap_err(),
-            PeerError::UnexpectedUpgrade(straumr_http_core::UpgradeRefusal::MissingSelection),
+            HttpRule::UnexpectedUpgrade(straumr_http_core::UpgradeRefusal::MissingSelection),
             "{shown}"
         );
         assert!(!conn.is_upgraded(), "{shown}");
@@ -257,7 +257,7 @@ fn upgrade_required_has_the_same_contract_on_each_response_path() {
     for (list, expected) in [
         (Some("WebSocket"), Ok(BodyPlan::None)),
         (Some("foo/2, websocket/13"), Ok(BodyPlan::None)),
-        (Some("a,,b"), Err(UsageError::InvalidHeaderValue)),
+        (Some("a,,b"), Err(UsageError::InvalidProtocol)),
         (Some("a, H2C"), Err(UsageError::DeprecatedProtocol)),
         (None, Err(missing)),
     ] {

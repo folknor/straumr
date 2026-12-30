@@ -158,9 +158,7 @@ fn content_moves_with_its_declaration_and_replacement_is_atomic() {
         .header("content-encoding", "gzip, zstd")
         .body("abc")
         .unwrap();
-    let head = request(Method::POST, "/next", &["identity"], b"different")
-        .head()
-        .to_owned();
+    let head = request(Method::POST, "/next", &["identity"], b"different").into_head();
     req.replace_head(head).unwrap();
     assert!(
         req.replace_content(b"changed".to_vec(), Some("bad\r\nfield"))
@@ -214,7 +212,10 @@ fn a_layer_can_decode() {
     let mut app = App::default();
     app.blocking_route(Method::POST, "/", LIMIT, |req| {
         let head = req.head();
-        assert_eq!((head.version(), head.host()), (Version::Http10, None));
+        assert_eq!(
+            (req.http1().unwrap().version(), head.host()),
+            (Version::Http10, None)
+        );
         assert_eq!(head.content_length(), Some(5));
         echo(req)
     })

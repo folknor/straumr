@@ -3,12 +3,12 @@
 use super::*;
 use straumr_test_support::random::Stream;
 
-fn expected_field(bytes: &[u8]) -> Result<(), PeerError> {
+fn expected_field(bytes: &[u8]) -> Result<(), FieldSyntax> {
     for &byte in bytes {
         match byte {
             b'\t' | 32..=126 | 128..=255 => {}
-            b'\r' => return Err(PeerError::BareCr),
-            _ => return Err(PeerError::InvalidHeaderValue),
+            b'\r' => return Err(FieldSyntax::BareCr),
+            _ => return Err(FieldSyntax::InvalidHeaderValue),
         }
     }
     Ok(())

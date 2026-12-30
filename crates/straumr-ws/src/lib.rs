@@ -149,7 +149,7 @@ struct Readme;
 pub use straumr_diagnostics::{ConnectionId, WsRefusal as PolicyRefusal, WsRole as Role};
 
 /// HTTP types used by the handshake adapters.
-pub use straumr_http_core::{Method, PeerError, RefusalStatus, Status};
+pub use straumr_http_core::{HttpRule, Method, RefusalStatus, Status};
 
 pub use client::{
     Challenge, ClientHandshake, ClientOpening, ClientOptions, ClientRequest, Opened,

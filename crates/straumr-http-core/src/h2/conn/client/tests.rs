@@ -82,12 +82,24 @@ fn drain_client_at(c: &mut ClientConn, now: Option<Instant>) -> Vec<C> {
                     stream,
                     status,
                     end_stream,
-                    ..
-                } => C::Response {
-                    stream: stream.value(),
-                    status: status.status.as_u16(),
-                    end: end_stream,
-                },
+                    head,
+                    fields,
+                } => {
+                    assert_eq!(head.status(), status.status);
+                    assert!(
+                        head.headers()
+                            .map(|(name, value)| (name.as_bytes(), value))
+                            .eq(fields.regular().map(|f| (f.name, f.value)))
+                    );
+                    if end_stream {
+                        assert_eq!(head.body_size(), crate::BodySize::Empty);
+                    }
+                    C::Response {
+                        stream: stream.value(),
+                        status: head.status().as_u16(),
+                        end: end_stream,
+                    }
+                }
                 Event::Informational { stream, status, .. } => C::Informational {
                     stream: stream.value(),
                     status: status.status.as_u16(),
@@ -138,7 +150,7 @@ fn drain_server(s: &mut ServerConn) -> Vec<S> {
                 ..
             } => S::Request {
                 stream: reply_to.stream().value(),
-                target: request.unwrap().projection().view().target().to_string(),
+                target: request.unwrap().head().view().target().to_string(),
                 end: end_stream,
             },
             Event::Data {
@@ -437,7 +449,10 @@ fn test_request_body_informational_and_trailers() {
     for name in ["Content-Length", "HOST", "Proxy-Authorization"] {
         assert_eq!(
             s.send_trailers(stream, &[HeaderField::new(name.as_bytes(), b"1")]),
-            Err(SendError::Field(Malformed::ForbiddenTrailer))
+            Err(SendError::Field(
+                crate::FieldSection::Trailers.field(0),
+                Malformed::ForbiddenTrailer
+            ))
         );
         assert_eq!(s.output().len(), pending);
     }
@@ -515,7 +530,10 @@ fn test_early_no_content_does_not_end_the_request_upload() {
                 &[HeaderField::new(b"content-length", b"0")],
                 AfterHeaders::More
             ),
-            Err(SendError::Field(Malformed::ContentLength))
+            Err(SendError::Field(
+                crate::FieldSection::Response.field(0),
+                Malformed::ContentLength
+            ))
         );
     }
     assert_eq!(
@@ -525,7 +543,7 @@ fn test_early_no_content_does_not_end_the_request_upload() {
             &[HeaderField::new(b"content-length", b"1")],
             AfterHeaders::End
         ),
-        Err(SendError::Body)
+        Err(SendError::PrematureEnd)
     );
     assert!(s.output().is_empty());
     assert_eq!(
@@ -632,7 +650,7 @@ fn test_request_head_checks() {
         assert!(
             matches!(
                 c.send_request(&head, AfterHeaders::End),
-                Err(SendError::Field(_))
+                Err(SendError::Field(..))
             ),
             "{head:?}"
         );
@@ -654,7 +672,7 @@ fn test_request_head_checks() {
     };
     assert_eq!(
         c.send_request(&head, AfterHeaders::End),
-        Err(SendError::Body)
+        Err(SendError::PrematureEnd)
     );
 }
 
@@ -673,7 +691,10 @@ fn test_request_content_length_requires_one_unsigned_decimal() {
         let request = RequestParts { fields, ..get("/") };
         assert_eq!(
             c.send_request(&request, AfterHeaders::More),
-            Err(SendError::Field(Malformed::ContentLength))
+            Err(SendError::Field(
+                crate::FieldSection::Request.field(fields.len() - 1),
+                Malformed::ContentLength
+            ))
         );
         assert_eq!(c.output().len(), pending);
     }
@@ -825,14 +846,17 @@ fn only_a_refusal_without_any_head_says_that_nothing_was_done() {
 #[test]
 fn an_error_that_holds_an_error_names_it_as_its_source() {
     use std::error::Error;
-    let peer = crate::PeerError::InvalidTarget;
+    let peer = crate::HttpRule::InvalidTarget;
     let frame = FrameError::ZeroIncrement;
     for (error, cause) in [
         (
             &ConnError::new(ConnErrorKind::Frame(frame)) as &dyn Error,
             &frame as &dyn Error,
         ),
-        (&SendError::Field(Malformed::Te), &Malformed::Te),
+        (
+            &SendError::Field(crate::FieldSection::Request.field(0), Malformed::Te),
+            &Malformed::Te,
+        ),
         (&Rejection::Malformed(Malformed::Te), &Malformed::Te),
         (&Malformed::Http(peer), &peer),
     ] {
@@ -1694,7 +1718,10 @@ fn trace_never_sends_content_or_credentials() {
         };
         assert_eq!(
             client.send_request(&request, AfterHeaders::End),
-            Err(SendError::Field(Malformed::TraceCredential))
+            Err(SendError::Field(
+                crate::FieldSection::Request.field(0),
+                Malformed::TraceCredential
+            ))
         );
     }
     let request = RequestParts {
@@ -1703,12 +1730,12 @@ fn trace_never_sends_content_or_credentials() {
     };
     assert_eq!(
         client.send_request(&request, AfterHeaders::More),
-        Err(SendError::Body)
+        Err(SendError::BodyForbidden)
     );
     assert_eq!(client.output().len(), before);
     assert_eq!(
         client.send_request(&trace, AfterHeaders::More),
-        Err(SendError::Body)
+        Err(SendError::BodyForbidden)
     );
     let trace = RequestParts {
         fields: &[HeaderField::new(b"content-length", b"0")],
@@ -1719,7 +1746,7 @@ fn trace_never_sends_content_or_credentials() {
         client
             .send_data(stream, DataOffer::End(b"x"))
             .map(SendProgress::accepted),
-        Err(SendError::Body)
+        Err(SendError::BodyForbidden)
     );
     assert_eq!(
         client
@@ -1737,7 +1764,7 @@ fn trace_checks_credentials_in_request_trailers() {
     };
     assert_eq!(
         client.send_request(&trace, AfterHeaders::More),
-        Err(SendError::Body)
+        Err(SendError::BodyForbidden)
     );
     let trace = RequestParts {
         fields: &[HeaderField::new(b"content-length", b"0")],
@@ -1751,7 +1778,10 @@ fn trace_checks_credentials_in_request_trailers() {
     ] {
         assert_eq!(
             client.send_trailers(stream, &[field]),
-            Err(SendError::Field(Malformed::TraceCredential))
+            Err(SendError::Field(
+                crate::FieldSection::Trailers.field(0),
+                Malformed::TraceCredential
+            ))
         );
         assert_eq!(client.output(), before.as_slice());
     }
@@ -1797,11 +1827,11 @@ fn no_continue_expectation_for_an_empty_request() {
     let before = client.output().len();
     assert_eq!(
         client.send_request(&request, AfterHeaders::End),
-        Err(SendError::Body)
+        Err(SendError::ContinueNeedsBody)
     );
     assert_eq!(
         client.send_request(&empty, AfterHeaders::More),
-        Err(SendError::Body)
+        Err(SendError::ContinueNeedsBody)
     );
     assert_eq!(client.output().len(), before);
     assert!(client.send_request(&request, AfterHeaders::More).is_ok());

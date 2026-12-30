@@ -9,13 +9,9 @@
 //! comes out of [`output`](ServerConn::output). The connection answers
 //! `SETTINGS`, `PING`, and flow control itself.
 //!
-//! Requests arrive as an [`OwnedRequestHead`]:
-//! the same type and accessors an HTTP/1.1 request has, built by writing the
-//! HTTP/2 request out as HTTP/1.1 and parsing it with
-//! [`parse_request_head`](crate::parse_request_head), so the same
-//! strictness applies to both. The section it was built from comes with it, as
-//! it does with every other head, for what that rendering loses: see
-//! [`ReceivedRequest`].
+//! A [`ReceivedRequest`] carries an [`OwnedRequestHead`] sharing the
+//! decoded storage, plus scheme, protocol and the original indexing marks.
+//! Both versions expose [`crate::RequestMessage`] and [`crate::ResponseMessage`].
 //!
 //! ## Budgets
 //!
@@ -62,11 +58,11 @@
 //!         let request = match request {
 //!             Ok(request) => request,
 //!             Err(oversized) => {
-//!                 conn.send_headers(stream, oversized.error().status().as_status(), &[], AfterHeaders::End)?;
+//!                 conn.send_headers(stream, oversized.over().status().as_status(), &[], AfterHeaders::End)?;
 //!                 continue;
 //!             }
 //!         };
-//!         assert_eq!(request.projection().view().path(), "/hello");
+//!         assert_eq!(request.head().view().path(), "/hello");
 //!         let fields = [HeaderField::new(b"content-type", b"text/plain")];
 //!         if conn.send_headers(stream, straumr_http_core::status::OK, &fields, AfterHeaders::More)? == ResponsePlan::Body {
 //!             conn.send_data(stream, DataOffer::End(b"hi"))?;
@@ -128,7 +124,7 @@ mod outgoing;
 mod priority;
 mod response;
 pub use response::ResponseHead;
-/// A stream and the method it actually received, before any HTTP/1 projection.
+/// A stream and the method it actually received, including extended CONNECT.
 /// Only an oversized request can have an unknown method.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReplyTo {
@@ -150,8 +146,8 @@ use super::{
 };
 use crate::Scheme;
 use crate::{
-    InvalidLimit, Limits, Method, OverLimit, OwnedRequestHead, PeerError, Setting,
-    limits::validate, method::Kind, redact::Hidden, tuning,
+    HttpRule, InvalidLimit, Limits, Method, OverLimit, OwnedRequestHead, Setting, limits::validate,
+    method::Kind, redact::Hidden, tuning,
 };
 use budget::{Bound, Ledger, Paid};
 pub use error::{
@@ -198,7 +194,7 @@ pub struct Config {
     connection_window: WindowSize,
     max_frame_size: FrameSize,
     header_table_size: TableSize,
-    request_limits: Limits,
+    message_limits: Limits,
     max_header_list_size: Option<u32>,
     max_interim: u16,
     max_header_block: Option<u32>,
@@ -232,7 +228,7 @@ impl Config {
             connection_window: WindowSize::new(tuning::CONNECTION_WINDOW).unwrap(),
             max_frame_size: FrameSize::INITIAL,
             header_table_size: TableSize::INITIAL,
-            request_limits: Limits::new(),
+            message_limits: Limits::new(),
             max_header_list_size: None,
             max_interim: crate::Limits::new().max_interim(),
             max_header_block: None,
@@ -352,25 +348,22 @@ impl Config {
         }
     }
 
-    /// Server: the limits that one request is held to over HTTP/1.1 as well
-    /// (default [`Limits::new`]). They are applied to the request as it reads
-    /// there, see [`ReceivedRequest`], so that a client can get the same answer in
-    /// both versions: `414` or `431`, for which [`Event::Request`] has an
-    /// [`OversizedHead`]. That counts as a reset, and the connection goes on. A
-    /// `cookie` that comes as several fields is one line,
-    /// and a body without `content-length` brings a `transfer-encoding`.
-    /// Trailers are held to those for trailers, as lines too.
+    /// Incoming message budgets. An oversized request gives the caller an
+    /// [`OversizedHead`] for 414 or 431 and spends one reset.
+    /// A split cookie costs one combined value. An open body of unknown
+    /// length reserves one framing field. Neither changes the fields seen
+    /// by the application.
     ///
     /// Used of them are those for the start line, the header and trailer
     /// sections, their fields, one field line and the combined head. The size of
     /// a body is for the caller to judge. The limits that HTTP/2 has of its own
     /// come first: [`max_header_list_size`](Self::try_max_header_list_size),
     /// [`max_header_block`](Self::try_max_header_block) and
-    /// [`max_continuations`](Self::max_continuations). A client does not go by any
-    /// of these. It has [`max_interim`](Self::max_interim).
+    /// [`max_continuations`](Self::max_continuations). A client applies the section limits to responses and trailers without the request field line cap
+    /// and also has [`max_interim`](Self::max_interim).
     #[must_use]
-    pub const fn request_limits(mut self, limits: Limits) -> Self {
-        self.request_limits = limits;
+    pub const fn message_limits(mut self, limits: Limits) -> Self {
+        self.message_limits = limits;
         self
     }
 
@@ -379,12 +372,11 @@ impl Config {
     /// can buffer this much decoded field data plus indexing overhead.
     ///
     /// Until it is set, it is as large as the
-    /// [`request_limits`](Self::request_limits) need, some 39 KiB with their
+    /// [`message_limits`](Self::message_limits) need, some 39 KiB with their
     /// defaults, so that those decide what is too large. Three things can take
     /// a request over this and not over them: more separate cookies than they
     /// allow fields, a long `:protocol`, and a `host` beside `:authority` that is
-    /// longer than a field line may be. The last two have no place in the
-    /// HTTP/1.1 form, which is what they measure. Set it to have a lower limit in
+    /// longer than a field line may be. Those are separate wire costs. Set it to have a lower limit in
     /// HTTP/2, or for what a client accepts. No response fits into less than can be
     /// set.
     ///
@@ -604,10 +596,10 @@ impl Config {
         self.header_table_size.value()
     }
 
-    /// Effective value of [`request_limits`](Self::request_limits).
+    /// Effective value of [`message_limits`](Self::message_limits).
     #[must_use]
-    pub const fn get_request_limits(&self) -> Limits {
-        self.request_limits
+    pub const fn get_message_limits(&self) -> Limits {
+        self.message_limits
     }
 
     /// Effective value of [`max_header_list_size`](Self::try_max_header_list_size).
@@ -615,7 +607,7 @@ impl Config {
     pub const fn get_max_header_list_size(&self) -> u32 {
         match self.max_header_list_size {
             Some(size) => size,
-            None => self.request_limits.field_list_size(),
+            None => self.message_limits.field_list_size(),
         }
     }
 
@@ -770,9 +762,9 @@ fn published_http2_settings_follow_the_effective_configuration() {
             format!("{n} B")
         }
     };
-    assert_eq!(c.get_request_limits(), Limits::new());
+    assert_eq!(c.get_message_limits(), Limits::new());
     let expected = [
-        ("request_limits", "`Limits::new()`".to_owned()),
+        ("message_limits", "`Limits::new()`".to_owned()),
         (
             "try_max_concurrent_streams",
             c.max_concurrent_streams.to_string(),
@@ -845,7 +837,7 @@ fn derived_header_list_limits_round_trip() {
             .unwrap(),
         Limits::ceilings(),
     ] {
-        let cfg = Config::new().request_limits(limits);
+        let cfg = Config::new().message_limits(limits);
         let size = cfg.get_max_header_list_size();
         assert_eq!(
             cfg.try_max_header_list_size(size)
@@ -858,11 +850,11 @@ fn derived_header_list_limits_round_trip() {
 
 #[cfg(test)]
 #[test]
-fn server_request_limits_preserve_the_client_interim_cap() {
+fn server_message_limits_preserve_the_client_interim_cap() {
     let limits = Limits::new().with_max_interim(7);
-    let config = Config::new().max_interim(1).request_limits(limits);
+    let config = Config::new().max_interim(1).message_limits(limits);
     assert_eq!(config.get_max_interim(), 1);
-    assert_eq!(config.get_request_limits(), limits);
+    assert_eq!(config.get_message_limits(), limits);
 }
 
 #[cfg(test)]
@@ -874,7 +866,7 @@ fn documented_config_defaults() {
     assert_eq!(config.connection_window.value(), 1024 * 1024);
     assert_eq!(config.max_frame_size.value(), 16_384);
     assert_eq!(config.header_table_size.value(), 4096);
-    assert_eq!(config.get_request_limits(), Limits::new());
+    assert_eq!(config.get_message_limits(), Limits::new());
     assert_eq!(config.get_max_header_list_size(), 39_424);
     assert_eq!(config.max_interim, crate::Limits::new().max_interim());
     assert_eq!(config.get_max_header_block(), 64 * 1024);
@@ -1136,29 +1128,30 @@ pub enum AfterHeaders {
 pub enum SendError {
     /// The outgoing field list, including pseudo-fields and HPACK per-field
     /// overhead, exceeds the local section limit.
-    SectionTooLarge { limit: usize },
+    SectionTooLarge {
+        limit: usize,
+    },
     /// Drain output before attempting another field section. [`Event::Writable`]
     /// signals when the section can be retried.
     OutputFull,
     /// No open stream with this identifier (never opened, reset, or done).
     UnknownStream,
-    /// The response head was already sent or is still due, or the stream
-    /// is a tunnel, or a client's `CONNECT` that may yet become one, and cannot
-    /// carry trailers.
-    OutOfOrder,
+    ResponseDue,
+    AlreadyAnswered,
+    TunnelTrailers,
     /// The local sending side already ended.
     Ended,
-    /// A status outside `100..=599`, or `101` (HTTP/2 has no upgrade), or a
-    /// `2xx` from [`ResponseHead::send`] to a `CONNECT`, whose tunnel only
-    /// [`send_headers`](ServerConn::send_headers) opens, or one below `400` to a
-    /// request with an [`OversizedHead`].
-    Status,
-    /// A field name or value HTTP/2 cannot carry.
-    Field(Malformed),
-    /// A body on a CONNECT or TRACE request or on a response that has
-    /// none (`HEAD`, `204`, `205`, `304`), a 100-continue expectation without
-    /// content, or a length mismatch.
-    Body,
+    Upgrade,
+    InterimEnd,
+    WrongRequest,
+    RefusalRequired,
+    /// Invalid pseudo-field or combination of controls.
+    Control(Malformed),
+    /// Index among regular fields in the caller's section.
+    Field(crate::FieldPosition, Malformed),
+    BodyForbidden,
+    ContinueNeedsBody,
+    UnknownMethodBody,
     /// The offer exceeds the remaining content length.
     LengthExceeded,
     /// The declared length requires more content.
@@ -1179,13 +1172,23 @@ impl std::fmt::Display for SendError {
             Self::SectionTooLarge { .. } => "outgoing HTTP/2 field section too large",
             Self::OutputFull => "drain HTTP/2 output before sending another section",
             Self::UnknownStream => "no such open stream",
-            Self::OutOfOrder => "message parts out of order",
+            Self::ResponseDue => "response headers are still due",
+            Self::AlreadyAnswered => "a final response has already been sent",
+            Self::TunnelTrailers => "a tunnel cannot carry trailers",
             Self::Ended => "the sending side already ended",
-            Self::Status => "status not allowed in HTTP/2",
-            Self::Field(_) => "field not allowed in HTTP/2",
+            Self::Upgrade => "HTTP/2 forbids status 101",
+            Self::InterimEnd => "an informational response cannot end the stream",
+            Self::WrongRequest => "the response was prepared for another request",
+            Self::RefusalRequired => "an oversized request requires an error status",
+            Self::Field(at, _) => {
+                return write!(f, "{:?} field {} was refused", at.section, at.index);
+            }
+            Self::Control(_) => "invalid HTTP/2 control fields",
             Self::LengthExceeded => "body exceeds remaining content length",
             Self::PrematureEnd => "body ends before its declared length",
-            Self::Body => "body not allowed or of the wrong length",
+            Self::BodyForbidden => "this method or status forbids a body",
+            Self::ContinueNeedsBody => "100 Continue requires a body",
+            Self::UnknownMethodBody => "cannot send content for an unknown request method",
             Self::Closed => "the connection is closed",
             Self::Busy => "the peer's stream limit is reached",
             Self::GoingAway => "the connection is going away",
@@ -1199,7 +1202,7 @@ where
 {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Field(rule) => Some(rule),
+            Self::Field(_, rule) | Self::Control(rule) => Some(rule),
             _ => None,
         }
     }
@@ -1486,11 +1489,14 @@ mod sealed {
         Response {
             stream: StreamId,
             status: StatusField,
+            kind: crate::status::ResponseKind,
+            length: Option<u64>,
             end_stream: bool,
         },
         Informational {
             stream: StreamId,
             status: StatusField,
+            kind: crate::status::ResponseKind,
         },
     }
 }
@@ -1540,6 +1546,7 @@ pub struct Connection<R: Role> {
     decoder: Decoder,
     encoder: Encoder,
     list: HeaderList,
+    overflow: super::request_meta::Summary,
     assembly: Assembler,
     // An outbound head can interleave with an inbound CONTINUATION chain.
     outbound: Vec<u8>,
@@ -1693,12 +1700,16 @@ impl<R: Role> Connection<R> {
             // takes effect only on SETTINGS ACK (RFC 9113 section 4.3.1).
             decoder: Decoder::new(TableSize::INITIAL),
             encoder: Encoder::new(config.encoder_table_size),
+            overflow: Default::default(),
             list: HeaderList::new(config.get_max_header_list_size() as usize),
             assembly: Assembler::new(),
             outbound: Vec::new(),
-            limits: config
-                .request_limits
-                .with_max_body(crate::BodyLimit(u64::MAX)),
+            limits: if R::CLIENT {
+                config.message_limits.response_sections()
+            } else {
+                config.message_limits
+            }
+            .with_max_body(crate::BodyLimit(u64::MAX)),
             streams: BTreeMap::new(),
             recent_resets: Ordered::new(),
             reset_order: ResetOrder(0),
@@ -2157,21 +2168,54 @@ impl<R: Role> Connection<R> {
                 }
                 Step::Response {
                     stream,
+                    kind,
+                    length,
                     status,
                     end_stream,
                 } => {
+                    let fields = self.list.complete().expect("accepted section");
+                    let (bytes, index) = fields.indexed();
+                    let body = if end_stream || kind != crate::status::ResponseKind::Body {
+                        crate::BodySize::Empty
+                    } else {
+                        length.map_or(crate::BodySize::Unmeasured, crate::BodySize::known)
+                    };
+                    let head = crate::ResponseMessage::new(
+                        bytes,
+                        &index[1..],
+                        status.status,
+                        kind,
+                        length,
+                        body,
+                    );
                     return Ok(Some(Event::Response {
                         stream,
                         status,
-                        fields: self.list.complete().expect("accepted section"),
+                        head,
+                        fields,
                         end_stream,
                     }));
                 }
-                Step::Informational { stream, status } => {
+                Step::Informational {
+                    stream,
+                    status,
+                    kind,
+                } => {
+                    let fields = self.list.complete().expect("accepted section");
+                    let (bytes, index) = fields.indexed();
+                    let head = crate::ResponseMessage::new(
+                        bytes,
+                        &index[1..],
+                        status.status,
+                        kind,
+                        None,
+                        crate::BodySize::Empty,
+                    );
                     return Ok(Some(Event::Informational {
                         stream,
                         status,
-                        fields: self.list.complete().expect("accepted section"),
+                        head,
+                        fields,
                     }));
                 }
                 Step::Writable(stream) => return Ok(Some(Event::Writable { stream })),
@@ -2521,10 +2565,10 @@ impl<R: Role> Connection<R> {
         }
         if self.preface == Preface::Magic {
             let have = self.input.bytes.get(self.input.start..).unwrap_or_default();
-            return match crate::is_h2_preface(have) {
-                None => Ok(None),
-                Some(false) => Err(ConnErrorKind::Preface),
-                Some(true) => {
+            return match crate::h2_preface(have) {
+                crate::PrefaceMatch::Undecided => Ok(None),
+                crate::PrefaceMatch::Differs => Err(ConnErrorKind::Preface),
+                crate::PrefaceMatch::Matches => {
                     self.input.start += crate::H2_PREFACE.len();
                     self.preface = Preface::FirstSettings;
                     Ok(Some(Step::Nothing))
@@ -2961,7 +3005,8 @@ impl<R: Role> Connection<R> {
         };
         // Decode first, whatever happens to the stream: the HPACK table must
         // stay in step with the peer's.
-        self.decoder
+        self.overflow = self
+            .decoder
             .decode_collect(
                 &self.assembly.bytes,
                 &mut self.list,
@@ -3238,7 +3283,7 @@ impl<R: Role> Connection<R> {
             .get_mut(&stream)
             .ok_or(SendError::UnknownStream)?;
         if !R::CLIENT && !s.answered() {
-            return Err(SendError::OutOfOrder);
+            return Err(SendError::ResponseDue);
         }
         if s.send == Half::Ended {
             return Err(SendError::Ended);
@@ -3247,7 +3292,7 @@ impl<R: Role> Connection<R> {
             return Err(match fault {
                 StreamError::PrematureEnd => SendError::PrematureEnd,
                 _ if s.send == Half::PendingConnect || R::forbids_request_content(&s.role) => {
-                    SendError::Body
+                    SendError::BodyForbidden
                 }
                 _ => SendError::LengthExceeded,
             });
@@ -3319,13 +3364,13 @@ impl<R: Role> Connection<R> {
         }
         let s = self.streams.get(&stream).ok_or(SendError::UnknownStream)?;
         if !R::CLIENT && !s.answered() {
-            return Err(SendError::OutOfOrder);
+            return Err(SendError::ResponseDue);
         }
         if s.send == Half::Ended {
             return Err(SendError::Ended);
         }
         if matches!(s.send, Half::PendingConnect | Half::Tunnel) {
-            return Err(SendError::OutOfOrder);
+            return Err(SendError::TunnelTrailers);
         }
         if s.send.check(0, true).is_err() {
             return Err(SendError::PrematureEnd);

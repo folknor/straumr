@@ -20,9 +20,13 @@ async fn main() -> io::Result<()> {
         "/ws",
         BodyLimit(0),
         |req| async move {
+            let Some(wire) = req.http1() else {
+                return straumr_server::Response::new(straumr_server::FinalStatus::BAD_REQUEST)
+                    .into();
+            };
             match ws::AcceptPolicy::new()
                 .with_endpoint(ws::Endpoint::Known(ws::Transport::Plain))
-                .upgrade(&req.head(), req.info().connection.id)
+                .upgrade(&wire, req.info().connection.id)
             {
                 Ok(upgrade) => {
                     let (response, connection) = upgrade.into_parts();

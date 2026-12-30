@@ -251,7 +251,7 @@ mod tests {
         assert_eq!(
             verdict(judge(ResponseFailure::Silent(Http::new(Reason::Wire(
                 Arc::new(straumr_http::WireFailure::Http1(
-                    straumr_http_core::PeerError::UnexpectedData
+                    straumr_http_core::HttpRule::UnexpectedData
                 ))
             ))))),
             FAILED

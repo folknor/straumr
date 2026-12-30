@@ -3,26 +3,26 @@ use crate::UpgradeHeadScan;
 
 /// A field line read the slow way, rule by rule: the line up to its LF,
 /// then the name, then the value.
-fn by_the_rules(input: &[u8]) -> Result<Option<(Field, usize)>, PeerError> {
+fn by_the_rules(input: &[u8]) -> Result<Option<(Field, usize)>, HttpRule> {
     let Some(lf) = input.iter().position(|&b| b == b'\n') else {
         return Ok(None);
     };
-    let line = input[..lf].strip_suffix(b"\r").ok_or(PeerError::BareLf)?;
+    let line = input[..lf].strip_suffix(b"\r").ok_or(HttpRule::BareLf)?;
     let ows = |b: &u8| matches!(b, b' ' | b'\t');
     let name = line.split(|&b| b == b':').next().unwrap();
     let bad_name = if line.first().is_some_and(ows) {
-        Some(PeerError::ObsFold)
+        Some(HttpRule::ObsFold)
     } else if name.len() < line.len() && name.last().is_some_and(ows) {
-        Some(PeerError::WhitespaceBeforeColon)
+        Some(HttpRule::WhitespaceBeforeColon)
     } else if name.contains(&b'\r') {
-        Some(PeerError::BareCr)
+        Some(HttpRule::BareCr)
     } else if name.is_empty()
         || name.len() == line.len()
         || !name
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b))
     {
-        Some(PeerError::InvalidHeaderName)
+        Some(HttpRule::InvalidHeaderName)
     } else {
         None
     };
@@ -40,8 +40,8 @@ fn by_the_rules(input: &[u8]) -> Result<Option<(Field, usize)>, PeerError> {
         .iter()
         .find(|&&b| b != b'\t' && (b < 0x20 || b == 0x7f))
     {
-        Some(b'\r') => Err(PeerError::BareCr),
-        Some(_) => Err(PeerError::InvalidHeaderValue),
+        Some(b'\r') => Err(HttpRule::BareCr),
+        Some(_) => Err(HttpRule::InvalidHeaderValue),
         None => Ok(Some((
             Field {
                 name: Span::new(0, name.len()),
@@ -54,7 +54,7 @@ fn by_the_rules(input: &[u8]) -> Result<Option<(Field, usize)>, PeerError> {
 
 /// What the scanner's two functions make of the line at the start of
 /// `input`.
-fn read_line(input: &[u8]) -> Result<Option<(Field, usize)>, PeerError> {
+fn read_line(input: &[u8]) -> Result<Option<(Field, usize)>, HttpRule> {
     let mut scan = 0;
     let end = find_line(input, 0, &mut scan, usize::MAX, || {
         Limits::new().over_head().into()
@@ -155,16 +155,16 @@ fn test_field_line_spans_and_error_precedence() {
         );
     }
     for (line, error) in [
-        (&b" X\ry: v\r\n"[..], PeerError::ObsFold),
-        (b"X\ry : v\r\n", PeerError::WhitespaceBeforeColon),
-        (b"X \r\n", PeerError::InvalidHeaderName),
-        (b"X\ry\r\n", PeerError::BareCr),
-        (b"X!\x00\ry: v\r\n", PeerError::BareCr),
-        (b"X!: \x00\ry\r\n", PeerError::InvalidHeaderValue),
-        (b"X!: \r\x00y\r\n", PeerError::BareCr),
-        (b"X@: a\rb\r\n", PeerError::InvalidHeaderName),
-        (b"X: a\r\r\n", PeerError::BareCr),
-        (b"X: a\n", PeerError::BareLf),
+        (&b" X\ry: v\r\n"[..], HttpRule::ObsFold),
+        (b"X\ry : v\r\n", HttpRule::WhitespaceBeforeColon),
+        (b"X \r\n", HttpRule::InvalidHeaderName),
+        (b"X\ry\r\n", HttpRule::BareCr),
+        (b"X!\x00\ry: v\r\n", HttpRule::BareCr),
+        (b"X!: \x00\ry\r\n", HttpRule::InvalidHeaderValue),
+        (b"X!: \r\x00y\r\n", HttpRule::BareCr),
+        (b"X@: a\rb\r\n", HttpRule::InvalidHeaderName),
+        (b"X: a\r\r\n", HttpRule::BareCr),
+        (b"X: a\n", HttpRule::BareLf),
     ] {
         assert_eq!(read_line(line), Err(error), "{line:?}");
         assert_eq!(by_the_rules(line), Err(error), "{line:?}");
@@ -190,7 +190,7 @@ fn test_line_budget_decides_before_the_line_end_and_grammar() {
             let mut s = HeadScanner::new();
             let mut result = Ok(Scan::Partial);
             for end in [first, line.len()] {
-                result = s.advance(&line[..end], &limits, HeadKind::Trailer, true);
+                result = s.advance(&line[..end], &limits, HeadKind::Trailer);
                 if result.is_err() {
                     break;
                 }
@@ -245,17 +245,17 @@ fn test_upgrade_scanner_keeps_its_answer() {
         (
             b"GET /\r HTTP/1.1\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
             99,
-            PeerError::BareCr,
+            HttpRule::BareCr,
         ),
         (
             b"GET / HTTP/1.1\r\nHost: a\r\nX : b\r\nY: c\r\n\r\n",
             99,
-            PeerError::WhitespaceBeforeColon,
+            HttpRule::WhitespaceBeforeColon,
         ),
         (
             b"GET / HTTP/1.1\r\nHost: a\r\nX: a\rb",
             99,
-            PeerError::BareCr,
+            HttpRule::BareCr,
         ),
         (
             b"GET / HTTP/1.1\r\nHost: a\r\nX: a",
@@ -265,7 +265,7 @@ fn test_upgrade_scanner_keeps_its_answer() {
         (
             b"GET / HTTP/1.1\r\n\r\nHost: a\r\n\r\n",
             99,
-            PeerError::MissingHost,
+            HttpRule::MissingHost,
         ),
     ] {
         let mut state = UpgradeHeadScan::default();
@@ -361,7 +361,7 @@ fn test_upgrade_scanner_reads_a_complete_head_for_each_method() {
     for _ in 0..2 {
         assert_eq!(
             state.response(wire, 99, Method::GET).unwrap_err(),
-            PeerError::InvalidContentLength
+            HttpRule::InvalidContentLength
         );
         assert!(matches!(
             state.response(wire, 99, Method::CONNECT),
@@ -391,11 +391,11 @@ fn test_scan_whole_and_bytewise_agree() {
     };
     for head in heads {
         let mut whole = HeadScanner::new();
-        let whole_result = whole.advance(head, &Limits::new(), HeadKind::Head, true);
+        let whole_result = whole.advance(head, &Limits::new(), HeadKind::Head);
         let mut split = HeadScanner::new();
         let mut split_result = Ok(Scan::Partial);
         for end in 1..=head.len() {
-            split_result = split.advance(&head[..end], &Limits::new(), HeadKind::Head, true);
+            split_result = split.advance(&head[..end], &Limits::new(), HeadKind::Head);
             if !matches!(split_result, Ok(Scan::Partial)) {
                 break;
             }
@@ -405,11 +405,11 @@ fn test_scan_whole_and_bytewise_agree() {
     }
 }
 
-fn scan(msg: &[u8], kind: HeadKind) -> Result<(HeadScanner, usize), PeerError> {
+fn scan(msg: &[u8], kind: HeadKind) -> Result<(HeadScanner, usize), HttpRule> {
     let mut s = HeadScanner::new();
-    match s.advance(msg, &Limits::new(), kind, true)? {
+    match s.advance(msg, &Limits::new(), kind)? {
         Scan::Done(n) => Ok((s, n)),
-        Scan::Partial => Err(PeerError::UnexpectedEof),
+        Scan::Partial => Err(HttpRule::UnexpectedEof),
     }
 }
 
@@ -424,7 +424,7 @@ fn test_scanner_resumes_without_rescanning() {
             SEARCH_BYTES.set(0);
             for end in (1..msg.len()).step_by(step) {
                 assert!(matches!(
-                    s.advance(&msg[..end], &Limits::new(), HeadKind::Head, true),
+                    s.advance(&msg[..end], &Limits::new(), HeadKind::Head),
                     Ok(Scan::Partial)
                 ));
                 // At most one last search per line can see the rest of a chunk.
@@ -434,7 +434,7 @@ fn test_scanner_resumes_without_rescanning() {
                 }
             }
             assert!(matches!(
-                s.advance(&msg, &Limits::new(), HeadKind::Head, true),
+                s.advance(&msg, &Limits::new(), HeadKind::Head),
                 Ok(Scan::Done(n)) if n == msg.len()
             ));
             assert_eq!(s.fields.len(), 1);
@@ -445,27 +445,27 @@ fn test_scanner_resumes_without_rescanning() {
 
 #[test]
 fn test_scanner_rejects_line_shapes() {
-    let cases: &[(&[u8], PeerError)] = &[
-        (b"GET / HTTP/1.1\nHost: a\r\n\r\n", PeerError::BareLf),
-        (b"GET / HTTP/1.1\r\n Host: a\r\n\r\n", PeerError::ObsFold),
+    let cases: &[(&[u8], HttpRule)] = &[
+        (b"GET / HTTP/1.1\nHost: a\r\n\r\n", HttpRule::BareLf),
+        (b"GET / HTTP/1.1\r\n Host: a\r\n\r\n", HttpRule::ObsFold),
         (
             b"GET / HTTP/1.1\r\nHost : a\r\n\r\n",
-            PeerError::WhitespaceBeforeColon,
+            HttpRule::WhitespaceBeforeColon,
         ),
         (
             b"GET / HTTP/1.1\r\nHost\r\n\r\n",
-            PeerError::InvalidHeaderName,
+            HttpRule::InvalidHeaderName,
         ),
         (
             b"GET / HTTP/1.1\r\n: a\r\n\r\n",
-            PeerError::InvalidHeaderName,
+            HttpRule::InvalidHeaderName,
         ),
-        (b"GET / HTTP/1.1\r\nHo\rst: a\r\n\r\n", PeerError::BareCr),
-        (b"GET / HTTP/1.1\r\nHost: a\rb\r\n\r\n", PeerError::BareCr),
-        (b"GET /\r HTTP/1.1\r\n\r\n", PeerError::BareCr),
+        (b"GET / HTTP/1.1\r\nHo\rst: a\r\n\r\n", HttpRule::BareCr),
+        (b"GET / HTTP/1.1\r\nHost: a\rb\r\n\r\n", HttpRule::BareCr),
+        (b"GET /\r HTTP/1.1\r\n\r\n", HttpRule::BareCr),
         (
             b"GET / HTTP/1.1\r\nHost: a\x00\r\n\r\n",
-            PeerError::InvalidHeaderValue,
+            HttpRule::InvalidHeaderValue,
         ),
     ];
     for (msg, err) in cases {
@@ -476,7 +476,7 @@ fn test_scanner_rejects_line_shapes() {
 #[test]
 fn test_a_head_starts_with_its_start_line() {
     let error = scan(b"\r\nGET / HTTP/1.1\r\n\r\n", HeadKind::Head).err();
-    assert_eq!(error, Some(PeerError::InvalidStartLine));
+    assert_eq!(error, Some(HttpRule::InvalidStartLine));
     // What is taken off before it is whole empty lines, once, and only
     // while there is no start line.
     let mut s = HeadScanner::new();
@@ -489,7 +489,7 @@ fn test_a_head_starts_with_its_start_line() {
         (b"G\r\n", 0),
     ] {
         assert_eq!(s.skip_empty_lines(msg, &limits), empty, "{msg:?}");
-        let left = s.advance(&msg[empty..], &limits, HeadKind::Head, true);
+        let left = s.advance(&msg[empty..], &limits, HeadKind::Head);
         assert_eq!(left, Ok(Scan::Partial), "{msg:?}");
     }
     assert_eq!((s.start_line(), s.lines.skipped), (1, 6));
@@ -535,10 +535,7 @@ fn test_upgrade_scanner_with_empty_lines_before_a_request() {
         state.request(b"\r", 99),
         Ok(crate::Parsed::Partial)
     ));
-    assert_eq!(
-        state.request(b"\r\n\rX", 99).unwrap_err(),
-        PeerError::BareCr
-    );
+    assert_eq!(state.request(b"\r\n\rX", 99).unwrap_err(), HttpRule::BareCr);
     let mut state = UpgradeHeadScan::default();
     assert_eq!(
         state.request(b"\r\n", 1).unwrap_err(),
@@ -555,7 +552,7 @@ fn test_upgrade_scanner_refuses_an_empty_line_before_a_response_only() {
         let mut state = UpgradeHeadScan::default();
         for end in [first, request.len()] {
             let error = state.response(&request[..end], 99, Method::GET).err();
-            assert_eq!(error, (end > 1).then_some(PeerError::InvalidStartLine));
+            assert_eq!(error, (end > 1).then_some(HttpRule::InvalidStartLine));
             assert_eq!(
                 matches!(
                     state.request(&request[..end], 99),
@@ -618,7 +615,7 @@ fn test_empty_lines_count_against_both_budgets() {
             99,
             &[&lines[..16], "\n"].concat(),
             17,
-            Err(PeerError::BareLf),
+            Err(HttpRule::BareLf),
         ),
         (
             24,
@@ -655,12 +652,12 @@ fn test_empty_lines_count_against_both_budgets() {
             let mut pos = 0;
             for end in ends {
                 pos += s.skip_empty_lines(&wire[pos..end], &limits);
-                let got = s
-                    .advance(&wire[pos..end], &limits, HeadKind::Head, true)
-                    .map(|scan| match scan {
-                        Scan::Done(len) => pos + len,
-                        Scan::Partial => 0,
-                    });
+                let got =
+                    s.advance(&wire[pos..end], &limits, HeadKind::Head)
+                        .map(|scan| match scan {
+                            Scan::Done(len) => pos + len,
+                            Scan::Partial => 0,
+                        });
                 let wanted = if end < at { Ok(0) } else { answer };
                 assert_eq!(got, wanted, "{start} {whole} {wire:?} {end}");
                 if end >= at {
@@ -677,19 +674,19 @@ fn test_scanner_enforces_limits_at_boundaries() {
     // "GET / HTTP/1.1\r\n" is exactly 16 bytes.
     let mut s = HeadScanner::new();
     assert!(
-        s.advance(b"GET / HTTP/1.1\r\n\r\n", &limits, HeadKind::Head, true)
+        s.advance(b"GET / HTTP/1.1\r\n\r\n", &limits, HeadKind::Head)
             .is_ok()
     );
     let mut s = HeadScanner::new();
     assert_eq!(
-        s.advance(b"GET /a HTTP/1.1\r\n\r\n", &limits, HeadKind::Head, true)
+        s.advance(b"GET /a HTTP/1.1\r\n\r\n", &limits, HeadKind::Head)
             .err(),
         Some(limits.over_start_line().into())
     );
     // Partial input already at the budget fails without waiting for LF.
     let mut s = HeadScanner::new();
     assert_eq!(
-        s.advance(b"GET /aaaaaaaaaaaa", &limits, HeadKind::Head, true)
+        s.advance(b"GET /aaaaaaaaaaaa", &limits, HeadKind::Head)
             .err(),
         Some(limits.over_start_line().into())
     );
@@ -700,8 +697,7 @@ fn test_scanner_enforces_limits_at_boundaries() {
         s.advance(
             b"GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\n\r\n",
             &limits,
-            HeadKind::Head,
-            true
+            HeadKind::Head
         )
         .err(),
         Some(limits.over_headers().into())
@@ -711,21 +707,15 @@ fn test_scanner_enforces_limits_at_boundaries() {
     let limits = Limits::new().try_with_max_header_bytes(8).unwrap();
     let mut s = HeadScanner::new();
     assert!(
-        s.advance(
-            b"GET / HTTP/1.1\r\nA: 1\r\n\r\n",
-            &limits,
-            HeadKind::Head,
-            true
-        )
-        .is_ok()
+        s.advance(b"GET / HTTP/1.1\r\nA: 1\r\n\r\n", &limits, HeadKind::Head)
+            .is_ok()
     );
     let mut s = HeadScanner::new();
     assert_eq!(
         s.advance(
             b"GET / HTTP/1.1\r\nA: 12\r\nB: 1\r\n\r\n",
             &limits,
-            HeadKind::Head,
-            true
+            HeadKind::Head
         )
         .err(),
         Some(limits.over_header_bytes().into())
@@ -744,7 +734,7 @@ fn replaced_upgrade_storage_never_lends_stale_spans() {
             changed.extend_from_slice(suffix);
             assert_eq!(
                 state.request(&changed, 99).unwrap_err(),
-                PeerError::InvalidHeaderName
+                HttpRule::InvalidHeaderName
             );
         }
     }

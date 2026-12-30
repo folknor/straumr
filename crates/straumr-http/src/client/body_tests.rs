@@ -8,11 +8,11 @@ fn the_limits_of_a_response_head_hold_for_all_that_goes_by_them() {
         let mut config = Config::default();
         config
             .limits
-            .h1_response_head_bytes(crate::H1ResponseHeadBytes(bytes))
+            .response_head_bytes(crate::ResponseHeadBytes(bytes))
             .unwrap();
         config
             .limits
-            .h1_response_fields(crate::H1ResponseFields(fields))
+            .response_fields(crate::ResponseFields(fields))
             .unwrap();
         let h1 = Settings::new(config).unwrap().limits.http1();
         assert_eq!(h1.max_header_bytes(), bytes);
