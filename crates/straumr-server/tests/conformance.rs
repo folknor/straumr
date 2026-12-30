@@ -1589,7 +1589,9 @@ fn blamed((phase, kind): Failure, cause: FailureCause, row: &Row) -> bool {
 
 straumr_test_support::isolated_test!(
     every_driver_serves_the_same_exchange,
-    run_every_driver_serves_the_same_exchange
+    run_every_driver_serves_the_same_exchange,
+    // All rows on all drivers take most of one patience even when nothing is stuck.
+    5 * straumr_test_support::patience()
 );
 
 fn run_every_driver_serves_the_same_exchange() {

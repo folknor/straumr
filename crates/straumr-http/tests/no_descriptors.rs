@@ -1,6 +1,6 @@
 //! The process may open nothing more, so the resolver of the system cannot ask about a name.
 //!
-//! The limit holds for the whole process, so this file has only the one test.
+//! The limit holds for the whole process, so the test runs in a child.
 #![cfg(all(target_os = "linux", target_env = "gnu", feature = "blocking"))]
 use futures_lite::future::block_on;
 use straumr_http::socket::{DialContext, DialError, DialOptions, DialWaitObserver};

@@ -1,6 +1,6 @@
 //! The process may open nothing more, so no server can accept, and none can start.
 //!
-//! The limit holds for the whole process, so this file has only the one test.
+//! The limit holds for the whole process, so the tests set it in a child.
 #![cfg(all(target_os = "linux", feature = "web", feature = "tokio"))]
 #[path = "support/bind.rs"]
 mod bind;

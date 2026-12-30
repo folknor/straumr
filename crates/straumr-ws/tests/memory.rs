@@ -3,7 +3,7 @@
 //! no allocation per message in steady state.
 //!
 //! The allocator counts every allocation of the process, so all scenarios
-//! run in one test function, one after another.
+//! run one after another in one child process.
 
 use straumr_ws::{
     CloseCode, Connection, Event, Keepalive, Limits, Millis, PreparedMessage, SendRefusal,

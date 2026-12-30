@@ -2,7 +2,7 @@
 //! says that this host has failed, and in the same words. It says nothing about a proxy,
 //! so the route behind that is not tried.
 //!
-//! The limit holds for the whole process, so this file has only the one test.
+//! The limit holds for the whole process, so the test runs in a child.
 #![cfg(target_os = "linux")]
 
 use std::{io::Write, net::TcpListener, sync::Arc, thread};

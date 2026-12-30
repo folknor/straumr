@@ -1,5 +1,5 @@
 //! Whose client the diagnostics say that a connection is of: that of the application, or the one that
-//! fetches a PAC script. The observer hears all threads, so this has a test binary of its own.
+//! fetches a PAC script. The observer hears all threads, so the test runs in a child.
 #![cfg(all(
     feature = "http-connector",
     feature = "pac",

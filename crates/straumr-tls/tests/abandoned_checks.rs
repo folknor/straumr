@@ -1,5 +1,5 @@
 //! Certificate checks that hang after their handshakes were given up. The limit on them is
-//! one for the whole process, so this has a test binary of its own.
+//! one for the whole process, so the test runs in a child.
 #![cfg(feature = "tokio")]
 use std::{
     error::Error as _,
@@ -326,7 +326,9 @@ async fn both_limits_hold(versions: [Ends; 2]) {
 
 straumr_test_support::isolated_test!(
     abandoned_checks_have_a_limit,
-    run_abandoned_checks_have_a_limit
+    run_abandoned_checks_have_a_limit,
+    // Longer than the guard inside, which says more.
+    4 * patience()
 );
 
 fn run_abandoned_checks_have_a_limit() {

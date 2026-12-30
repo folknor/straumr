@@ -1,6 +1,5 @@
 //! One source of randomness of the application's own, handed to every crate that takes one.
-//! The process observer runs in a child test. with
-//! one test.
+//! The observer hears the whole process, so the test runs in a child.
 
 use std::{
     error::Error as StdError,
