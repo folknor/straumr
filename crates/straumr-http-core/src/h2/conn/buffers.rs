@@ -3,7 +3,7 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct OutputQueue {
-    pub(super) bytes: Vec<u8>,
+    bytes: Vec<u8>,
     head: usize,
     pub(super) consumed: OutputEnd,
     required: OutputEnd,
@@ -20,13 +20,72 @@ impl OutputQueue {
     pub(super) fn end(&self) -> OutputEnd {
         OutputEnd(self.consumed.0 + self.len() as u64)
     }
-    pub(super) fn preface(&mut self) {
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    // A header block, including every continuation, is one write unit.
+    fn append<R: Role>(&mut self, complete: bool, encode: impl FnOnce(&mut Vec<u8>)) {
+        encode(&mut self.bytes);
+        if R::CLIENT && complete {
+            self.units.push_back(self.end());
+        }
+    }
+
+    // Even a client closing before its first write owes the entire preface,
+    // including the connection window update. The SETTINGS ack covers only
+    // the bytes through SETTINGS.
+    pub(super) fn preface<R: Role>(
+        &mut self,
+        params: &[(SettingId, u32)],
+        window: u32,
+    ) -> OutputEnd {
+        if R::CLIENT {
+            self.bytes.extend_from_slice(crate::H2_PREFACE);
+        }
+        self.settings::<R>(params);
+        let settings_end = self.end();
+        if window > frame::INITIAL_WINDOW_SIZE {
+            self.write_frame::<R>(
+                &Frame::WindowUpdate {
+                    stream: StreamId::ZERO,
+                    increment: window - frame::INITIAL_WINDOW_SIZE,
+                },
+                frame::DEFAULT_MAX_FRAME_SIZE,
+            );
+        }
         self.units.clear();
         self.required = self.end();
+        settings_end
     }
-    pub(super) fn boundary(&mut self) {
-        self.units.push_back(self.end());
+
+    pub(super) fn settings<R: Role>(&mut self, params: &[(SettingId, u32)]) {
+        self.append::<R>(true, |bytes| {
+            frame::settings_frame(params, frame::DEFAULT_MAX_FRAME_SIZE, bytes)
+                .expect("internally constructed HTTP/2 frame must fit");
+        });
     }
+
+    pub(super) fn write_frame<R: Role>(&mut self, f: &Frame<'_>, max_frame_size: u32) {
+        // Every frame written here is well formed and under the peer's
+        // maximum (16,384 at least). Dropping a frame would desynchronize state.
+        let complete = !matches!(
+            f,
+            Frame::Headers {
+                end_headers: false,
+                ..
+            } | Frame::Continuation {
+                end_headers: false,
+                ..
+            }
+        );
+        self.append::<R>(complete, |bytes| {
+            frame::encode(f, max_frame_size, bytes)
+                .expect("internally constructed HTTP/2 frame must fit");
+        });
+    }
+
     pub(super) fn consume(&mut self, n: usize, client: bool) -> OutputEnd {
         let n = n.min(self.len());
         self.head += n;
@@ -59,6 +118,9 @@ impl OutputQueue {
         self.bytes.truncate(self.head + keep);
     }
     pub(super) fn shrink(&mut self, limit: usize) {
+        if self.bytes.is_empty() && self.bytes.capacity() > limit {
+            self.bytes.shrink_to_fit();
+        }
         if self.units.is_empty() && self.units.capacity() * size_of::<OutputEnd>() > limit {
             self.units = VecDeque::new();
         }

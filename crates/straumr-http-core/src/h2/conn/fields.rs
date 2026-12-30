@@ -40,7 +40,7 @@ pub(crate) struct Mapped {
     pub(crate) protocol: Option<Box<[u8]>>,
 }
 
-use crate::grammar::{HostPort, field_text_run, is_tchar, trim_ows};
+use crate::grammar::{HostPort, check_trimmed_value, is_tchar};
 
 /// A regular field name: a token of lowercase characters.
 pub(crate) fn check_name(name: &[u8]) -> Result<(), Malformed> {
@@ -57,11 +57,7 @@ pub(crate) fn check_name(name: &[u8]) -> Result<(), Malformed> {
 /// it, so a field accepted here can go on in either version. Most sections
 /// checked here never meet the HTTP/1.1 parser.
 pub(crate) fn check_value(value: &[u8]) -> Result<(), Malformed> {
-    if field_text_run(value) == value.len() && trim_ows(value).len() == value.len() {
-        Ok(())
-    } else {
-        Err(Malformed::FieldValue)
-    }
+    check_trimmed_value(value).map_err(|_| Malformed::FieldValue)
 }
 
 /// The checks every regular field gets, in a request, its trailers, and a
@@ -142,8 +138,8 @@ pub(super) fn over_budget(list: &HeaderList, limits: &Limits, most: u32) -> Reje
     let method = replacement.map_or_else(|| method.map_or(1, |m| m.len), <[u8]>::len);
     let line = target.map_or(0, |n| crate::wire::request_line_len(method, n));
     let budget = crate::parse::scanner::start_budget(limits, 0, true);
-    if line > budget.left && budget.error.limit() == Some(crate::LimitKind::StartLine) {
-        return refusal(budget.error);
+    if line > budget.left && budget.over.limit() == crate::LimitKind::StartLine {
+        return Rejection::OverLimit(budget.over);
     }
     Rejection::OverLimit(OverLimit::header_list(most))
 }
@@ -158,7 +154,7 @@ pub(super) fn check_trailer_limits(list: &HeaderList, limits: &Limits) -> Result
         let line = crate::wire::field_line_len(field.name, field.value);
         let allowance = budget.line(section);
         if line > allowance.left {
-            return Err(refusal(allowance.error));
+            return Err(Rejection::OverLimit(allowance.over));
         }
         section += line;
         budget.check(section, n).map_err(refusal)?;
@@ -320,7 +316,7 @@ fn map(
     let start = crate::wire::request_line_len(method.len(), target.len());
     let allowance = crate::parse::scanner::start_budget(limits, 0, true);
     if start > allowance.left {
-        return Err(Malformed::Http(allowance.error));
+        return Err(Malformed::Http(allowance.over.into()));
     }
     let mut bytes = Vec::with_capacity(start);
     crate::wire::write_request_line(&mut bytes, method, target);
@@ -330,14 +326,14 @@ fn map(
         let line = name.len() + value + crate::wire::FIELD_OVERHEAD;
         let allowance = budget.head_line(offset - start, offset, limits);
         if line > allowance.left {
-            return Err(Malformed::Http(allowance.error));
+            return Err(Malformed::Http(allowance.over.into()));
         }
         budget
             .check(offset - start + line, fields.len())
             .map_err(Malformed::Http)?;
         let (span, _) =
             crate::wire::field_layout(offset, name.len(), value, limits.max_head_bytes())
-                .map_err(|_| Malformed::Http(limits.over_head()))?;
+                .map_err(|_| Malformed::Http(limits.over_head().into()))?;
         fields.push(span);
         Ok(())
     };
@@ -384,7 +380,7 @@ fn map(
     }
     let tail = budget.head_line(bytes.len() - start, bytes.len(), limits);
     if tail.left < 2 {
-        return Err(Malformed::Http(tail.error));
+        return Err(Malformed::Http(tail.over.into()));
     }
     bytes.extend_from_slice(b"\r\n");
     let head = OwnedRequestHead::indexed(
@@ -1010,13 +1006,13 @@ mod tests {
             (vec![short, short, long], Some(limits.over_field_line())),
         ] {
             let read = check_trailer_limits(&list(&sent), &limits);
-            assert_eq!(read.err(), over.map(refusal), "{sent:?}");
+            assert_eq!(read.err(), over.map(Rejection::OverLimit), "{sent:?}");
         }
         // Where the section has less room left than a line, that is what is too small.
         let limits = limits.try_with_max_trailer_bytes(20).unwrap();
         assert_eq!(
             check_trailer_limits(&list(&[long]), &limits),
-            Err(refusal(limits.over_trailer_bytes()))
+            Err(Rejection::OverLimit(limits.over_trailer_bytes()))
         );
     }
 

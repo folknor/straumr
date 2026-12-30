@@ -192,7 +192,7 @@ fn what_was_too_much_has_its_setting_and_its_number() {
         .try_with_max_trailer_bytes(9)
         .and_then(|l| l.try_with_max_trailer_fields(3))
         .unwrap();
-    for (error, limit, max, text) in [
+    for (over, limit, max, text) in [
         (
             limits.over_trailer_bytes(),
             LimitKind::TrailerBytes,
@@ -212,12 +212,9 @@ fn what_was_too_much_has_its_setting_and_its_number() {
             "message head exceeds the configured byte limit (max_head_bytes, 24576)",
         ),
     ] {
-        let PeerError::OverLimit(over) = error else {
-            panic!("{error:?}")
-        };
         assert_eq!((over.limit(), over.max()), (limit, max));
-        assert_eq!(error.to_string(), text);
-        assert!(!error.message().contains(char::is_numeric));
+        assert_eq!(over.to_string(), text);
+        assert!(!over.message().contains(char::is_numeric));
     }
 }
 
@@ -310,81 +307,63 @@ fn settings_refusals() {
         .unwrap()
         .with_max_interim(110);
     {
-        let PeerError::OverLimit(e) = l.over_head() else {
-            panic!()
-        };
+        let e = l.over_head();
         assert_eq!(
             (e.limit(), e.limit().setting(), e.max()),
             (LimitKind::HeadBytes, Setting::HeadBytes, 100)
         );
     }
     {
-        let PeerError::OverLimit(e) = l.over_start_line() else {
-            panic!()
-        };
+        let e = l.over_start_line();
         assert_eq!(
             (e.limit(), e.limit().setting(), e.max()),
             (LimitKind::StartLine, Setting::StartLine, 101)
         );
     }
     {
-        let PeerError::OverLimit(e) = l.over_header_bytes() else {
-            panic!()
-        };
+        let e = l.over_header_bytes();
         assert_eq!(
             (e.limit(), e.limit().setting(), e.max()),
             (LimitKind::HeaderBytes, Setting::HeaderBytes, 102)
         );
     }
     {
-        let PeerError::OverLimit(e) = l.over_headers() else {
-            panic!()
-        };
+        let e = l.over_headers();
         assert_eq!(
             (e.limit(), e.limit().setting(), e.max()),
             (LimitKind::Headers, Setting::Headers, 103)
         );
     }
     {
-        let PeerError::OverLimit(e) = l.over_field_line() else {
-            panic!()
-        };
+        let e = l.over_field_line();
         assert_eq!(
             (e.limit(), e.limit().setting(), e.max()),
             (LimitKind::FieldLine, Setting::FieldLine, 104)
         );
     }
     {
-        let PeerError::OverLimit(e) = l.over_trailer_bytes() else {
-            panic!()
-        };
+        let e = l.over_trailer_bytes();
         assert_eq!(
             (e.limit(), e.limit().setting(), e.max()),
             (LimitKind::TrailerBytes, Setting::TrailerBytes, 105)
         );
     }
     {
-        let PeerError::OverLimit(e) = l.over_trailer_fields() else {
-            panic!()
-        };
+        let e = l.over_trailer_fields();
         assert_eq!(
             (e.limit(), e.limit().setting(), e.max()),
             (LimitKind::TrailerFields, Setting::TrailerFields, 106)
         );
     }
     {
-        let PeerError::OverLimit(e) = l.over_chunk_line() else {
-            panic!()
-        };
+        let e = l.over_chunk_line();
         assert_eq!(
             (e.limit(), e.limit().setting(), e.max()),
             (LimitKind::ChunkLine, Setting::ChunkLine, 107)
         );
     }
     {
-        let PeerError::OverLimit(e) = l.over_chunk_extensions() else {
-            panic!()
-        };
+        let e = l.over_chunk_extensions();
         assert_eq!(
             (e.limit(), e.limit().setting(), e.max()),
             (
@@ -396,9 +375,7 @@ fn settings_refusals() {
     }
     #[cfg(feature = "client")]
     {
-        let PeerError::OverLimit(e) = l.over_interim_bytes() else {
-            panic!()
-        };
+        let e = l.over_interim_bytes();
         assert_eq!(
             (e.limit(), e.limit().setting(), e.max()),
             (LimitKind::InterimBytes, Setting::InterimBytes, 109)
@@ -406,9 +383,7 @@ fn settings_refusals() {
     }
     #[cfg(feature = "client")]
     {
-        let PeerError::OverLimit(e) = l.over_interim() else {
-            panic!()
-        };
+        let e = l.over_interim();
         assert_eq!(
             (e.limit(), e.limit().setting(), e.max()),
             (LimitKind::Interim, Setting::Interim, 110)

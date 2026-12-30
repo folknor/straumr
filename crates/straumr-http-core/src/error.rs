@@ -399,8 +399,6 @@ pub enum UsageError {
     ForbiddenTrailer,
     /// The operation cannot be performed in the current state.
     InvalidState(InvalidState),
-    /// The copied parts of a request head are inconsistent.
-    InvalidHead(InvalidHead),
     /// A request that was made here and not received is one that the parser
     /// refuses, by this rule. No peer has sent it.
     InvalidRequest(PeerError),
@@ -411,7 +409,6 @@ pub enum UsageError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InvalidState {
     NoRequest,
-    InterimNeedsRequest,
     ConnectionGone,
     AlreadyResponding,
     IncompleteUpgrade,
@@ -433,7 +430,6 @@ impl fmt::Display for InvalidState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::NoRequest => "no request to respond to",
-            Self::InterimNeedsRequest => "an interim response needs a request to answer",
             Self::ConnectionGone => "the connection is closed or upgraded",
             Self::AlreadyResponding => "a response was already started",
             Self::Http2HandOff => "HTTP/2 forbids 101 and requires a tunnel for successful CONNECT",
@@ -453,55 +449,6 @@ impl fmt::Display for InvalidState {
     }
 }
 
-/// The first rule broken by the parts given to [`crate::OwnedRequestHead::check_layout`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum InvalidHead {
-    StartLineSpan,
-    StartLineEnd,
-    MethodSpan,
-    MethodMismatch,
-    TargetSpan,
-    TargetEnd,
-    InvalidTarget,
-    VersionMismatch,
-    OriginSpan,
-    AuthoritySpan,
-    FieldStart,
-    FieldName,
-    ValueSpan,
-    BeforeValue,
-    ValueWhitespace,
-    FieldValue,
-    FieldEnd,
-    HeadEnd,
-    HostSpan,
-}
-impl fmt::Display for InvalidHead {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::StartLineSpan => "the start line span is outside the head",
-            Self::StartLineEnd => "the start line does not end in CRLF",
-            Self::MethodSpan => "the method span does not start the start line",
-            Self::MethodMismatch => "the method bytes do not match the facts",
-            Self::TargetSpan => "the target span is not after the method",
-            Self::TargetEnd => "the target is not followed by a space",
-            Self::InvalidTarget => "the target does not match the method and target form",
-            Self::VersionMismatch => "the version bytes do not match the facts",
-            Self::OriginSpan => "the origin span does not match the target",
-            Self::AuthoritySpan => "the authority span does not match the target",
-            Self::FieldStart => "a field line does not start where the previous line ended",
-            Self::FieldName => "a field name is not a token followed by a colon",
-            Self::ValueSpan => "a field value span is outside its line",
-            Self::BeforeValue => "bytes between a colon and its value are not whitespace",
-            Self::ValueWhitespace => "a field value has surrounding whitespace",
-            Self::FieldValue => "a field value holds a byte a field may not",
-            Self::FieldEnd => "a field line does not end in CRLF after its value",
-            Self::HeadEnd => "the head does not end with the blank line",
-            Self::HostSpan => "the Host field is invalid or does not match the recorded span",
-        })
-    }
-}
 impl fmt::Display for UsageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -541,7 +488,6 @@ impl fmt::Display for UsageError {
             Self::ForbiddenTrailer => "this field is forbidden in trailers",
             Self::UpgradeNotOffered => "a 101 names a protocol the request did not offer",
             Self::DeprecatedProtocol => "the h2c upgrade is deprecated",
-            Self::InvalidHead(rule) => return write!(f, "invalid request head: {rule}"),
             Self::InvalidRequest(_) => "invalid request",
             Self::InvalidState(rule) => return write!(f, "invalid state: {rule}"),
         })
@@ -589,7 +535,7 @@ mod tests {
             "this server speaks HTTP/1.1 here"
         );
         assert_eq!(
-            crate::Limits::new().over_chunk_extensions().message(),
+            PeerError::OverLimit(crate::Limits::new().over_chunk_extensions()).message(),
             "chunk extensions exceed the limit for the message"
         );
     }
@@ -621,15 +567,15 @@ mod tests {
         PeerError::InvalidChunkExtension,
         PeerError::InvalidChunkTerminator,
         crate::BodyLimit(0).exceeded(),
-        crate::Limits::new().over_head(),
-        crate::Limits::new().over_start_line(),
-        crate::Limits::new().over_header_bytes(),
-        crate::Limits::new().over_headers(),
-        crate::Limits::new().over_field_line(),
-        crate::Limits::new().over_trailer_bytes(),
-        crate::Limits::new().over_trailer_fields(),
-        crate::Limits::new().over_chunk_line(),
-        crate::Limits::new().over_chunk_extensions(),
+        PeerError::OverLimit(crate::Limits::new().over_head()),
+        PeerError::OverLimit(crate::Limits::new().over_start_line()),
+        PeerError::OverLimit(crate::Limits::new().over_header_bytes()),
+        PeerError::OverLimit(crate::Limits::new().over_headers()),
+        PeerError::OverLimit(crate::Limits::new().over_field_line()),
+        PeerError::OverLimit(crate::Limits::new().over_trailer_bytes()),
+        PeerError::OverLimit(crate::Limits::new().over_trailer_fields()),
+        PeerError::OverLimit(crate::Limits::new().over_chunk_line()),
+        PeerError::OverLimit(crate::Limits::new().over_chunk_extensions()),
         PeerError::UnexpectedEof,
         PeerError::UnexpectedData,
         PeerError::UnexpectedUpgrade(super::UpgradeRefusal::NotOffered),
@@ -656,7 +602,6 @@ mod tests {
         UsageError::InterimNotAllowed(super::InterimRefusal::Http10),
         UsageError::TrailerNotAllowed,
         UsageError::InvalidState(InvalidState::NoRequest),
-        UsageError::InvalidState(InvalidState::InterimNeedsRequest),
         UsageError::InvalidState(InvalidState::ConnectionGone),
         UsageError::InvalidState(InvalidState::AlreadyResponding),
         UsageError::InvalidState(InvalidState::IncompleteUpgrade),
@@ -671,45 +616,29 @@ mod tests {
         UsageError::InvalidState(InvalidState::ReachedEof),
         UsageError::InvalidState(InvalidState::UploadRefused),
         UsageError::InvalidState(InvalidState::PipelineFull),
-        UsageError::InvalidHead(InvalidHead::StartLineSpan),
-        UsageError::InvalidHead(InvalidHead::StartLineEnd),
-        UsageError::InvalidHead(InvalidHead::MethodSpan),
-        UsageError::InvalidHead(InvalidHead::MethodMismatch),
-        UsageError::InvalidHead(InvalidHead::TargetSpan),
-        UsageError::InvalidHead(InvalidHead::TargetEnd),
-        UsageError::InvalidHead(InvalidHead::InvalidTarget),
-        UsageError::InvalidHead(InvalidHead::VersionMismatch),
-        UsageError::InvalidHead(InvalidHead::OriginSpan),
-        UsageError::InvalidHead(InvalidHead::AuthoritySpan),
-        UsageError::InvalidHead(InvalidHead::FieldStart),
-        UsageError::InvalidHead(InvalidHead::FieldName),
-        UsageError::InvalidHead(InvalidHead::ValueSpan),
-        UsageError::InvalidHead(InvalidHead::BeforeValue),
-        UsageError::InvalidHead(InvalidHead::ValueWhitespace),
-        UsageError::InvalidHead(InvalidHead::FieldValue),
-        UsageError::InvalidHead(InvalidHead::FieldEnd),
-        UsageError::InvalidHead(InvalidHead::HeadEnd),
-        UsageError::InvalidHead(InvalidHead::HostSpan),
     ];
     #[test]
     fn status_mapping() {
         let limits = crate::Limits::new();
-        assert_eq!(limits.over_start_line().status(), 414);
+        assert_eq!(PeerError::OverLimit(limits.over_start_line()).status(), 414);
         assert_eq!(PeerError::UnsupportedVersion.status(), 505);
         assert_eq!(PeerError::UnsupportedTransferEncoding.status(), 501);
         assert_eq!(limits.max_body().exceeded().status(), 413);
         for fields in [
-            limits.over_head(),
-            limits.over_header_bytes(),
-            limits.over_headers(),
-            limits.over_field_line(),
-            limits.over_trailer_bytes(),
-            limits.over_trailer_fields(),
+            PeerError::OverLimit(limits.over_head()),
+            PeerError::OverLimit(limits.over_header_bytes()),
+            PeerError::OverLimit(limits.over_headers()),
+            PeerError::OverLimit(limits.over_field_line()),
+            PeerError::OverLimit(limits.over_trailer_bytes()),
+            PeerError::OverLimit(limits.over_trailer_fields()),
         ] {
             assert_eq!(fields.status(), 431, "{fields}");
         }
-        assert_eq!(limits.over_chunk_line().status(), 400);
-        assert_eq!(limits.over_chunk_extensions().status(), 400);
+        assert_eq!(PeerError::OverLimit(limits.over_chunk_line()).status(), 400);
+        assert_eq!(
+            PeerError::OverLimit(limits.over_chunk_extensions()).status(),
+            400
+        );
         assert_eq!(PeerError::BareCr.status(), 400);
         assert_eq!(PeerError::UnexpectedEof.status(), 400);
     }

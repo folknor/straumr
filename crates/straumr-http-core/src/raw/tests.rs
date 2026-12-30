@@ -1,18 +1,13 @@
 use super::*;
 use crate::{ServerConn, ServerEvent};
 
-fn parts(head: OwnedRequestHead) -> (Vec<u8>, Vec<FieldSpan>, HeadFacts) {
-    (head.block.bytes, head.block.fields, head.facts)
-}
-
-// Exercise foreign offsets independently, then import via the wire parser.
-fn import(
-    bytes: &[u8],
-    fields: &[FieldSpan],
-    facts: HeadFacts,
-) -> Result<OwnedRequestHead, UsageError> {
-    validate(bytes, fields, &facts.info).map_err(UsageError::InvalidHead)?;
-    Ok(reparse(bytes, fields))
+fn stored_head(input: &[u8]) -> crate::headers::IndexedHead {
+    let mut conn = ServerConn::new();
+    let _taken = conn.feed(input);
+    let Ok(ServerEvent::Request(req)) = conn.poll() else {
+        panic!("no request in {input:?}");
+    };
+    req.to_owned().block
 }
 
 fn reparse(bytes: &[u8], fields: &[FieldSpan]) -> OwnedRequestHead {
@@ -29,25 +24,10 @@ fn reparse(bytes: &[u8], fields: &[FieldSpan]) -> OwnedRequestHead {
 
 #[test]
 fn changed_length_is_interpreted_from_the_bytes() {
-    let (mut bytes, fields, facts) =
-        owned_parts(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\n");
+    let crate::headers::IndexedHead { mut bytes, fields } =
+        stored_head(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\n");
     bytes[fields[1].value.start as usize] = b'7';
-    assert_eq!(
-        import(&bytes, &fields, facts)
-            .unwrap()
-            .view()
-            .content_length(),
-        Some(7)
-    );
-}
-
-fn owned_parts(input: &[u8]) -> (Vec<u8>, Vec<FieldSpan>, HeadFacts) {
-    let mut conn = ServerConn::new();
-    let _taken = conn.feed(input);
-    let Ok(ServerEvent::Request(req)) = conn.poll() else {
-        panic!("no request in {input:?}");
-    };
-    parts(req.to_owned())
+    assert_eq!(reparse(&bytes, &fields).view().content_length(), Some(7));
 }
 
 #[test]
@@ -70,7 +50,8 @@ fn test_span_get_and_len_never_panic() {
 
 #[test]
 fn test_raw_head_spans_point_at_the_parts() {
-    let (bytes, fields, _) = owned_parts(b"\r\nPUT /f?q HTTP/1.0\r\nX:  v \r\nHost: h\r\n\r\nbody");
+    let crate::headers::IndexedHead { bytes, fields } =
+        stored_head(b"\r\nPUT /f?q HTTP/1.0\r\nX:  v \r\nHost: h\r\n\r\nbody");
     assert_eq!(bytes, b"PUT /f?q HTTP/1.0\r\nX:  v \r\nHost: h\r\n\r\n");
     assert_eq!(fields.len(), 2);
     assert_eq!(fields[0].value.get(&bytes), b"v");
@@ -108,8 +89,11 @@ fn test_owned_head_view_equals_original() {
     assert!(view.headers().eq(req.headers()));
     assert!(view.header_all("via").eq(req.header_all("via")));
     assert_eq!(format!("{owned:?}"), format!("{req:?}"));
-    let (b, f, facts) = owned_parts(input);
-    let rebuilt = import(&b, &f, facts).unwrap();
+    let crate::headers::IndexedHead {
+        bytes: b,
+        fields: f,
+    } = stored_head(input);
+    let rebuilt = reparse(&b, &f);
     assert_eq!(rebuilt, owned);
 }
 
@@ -119,7 +103,7 @@ fn test_owned_head_view_equals_original() {
 fn a_head_is_rebuilt_from_reused_vectors() {
     let long = b"POST /long?q HTTP/1.1\r\nHost: other\r\nCookie: s=1\r\nContent-Length: 0\r\n\r\n";
     let short = b"GET / HTTP/1.0\r\nHost: a\r\n\r\n";
-    let (bytes, fields, _) = owned_parts(long);
+    let crate::headers::IndexedHead { bytes, fields } = stored_head(long);
     let mut conn = ServerConn::new();
     assert_eq!(conn.feed(short), short.len());
     let Ok(ServerEvent::Request(req)) = conn.poll() else {
@@ -133,188 +117,11 @@ fn a_head_is_rebuilt_from_reused_vectors() {
 
 #[test]
 fn connect_with_a_star_in_the_host_is_authority_form() {
-    let (bytes, fields, facts) =
-        owned_parts(b"CONNECT *example:443 HTTP/1.1\r\nHost: proxy\r\n\r\n");
-    let owned = import(&bytes, &fields, facts).unwrap();
+    let crate::headers::IndexedHead { bytes, fields } =
+        stored_head(b"CONNECT *example:443 HTTP/1.1\r\nHost: proxy\r\n\r\n");
+    let owned = reparse(&bytes, &fields);
     assert_eq!(owned.view().target_form(), crate::TargetForm::Authority);
     assert_eq!(owned.view().host(), Some("*example:443"));
-}
-
-#[test]
-fn copied_target_spans_must_still_describe_the_same_parts() {
-    let (_, _, facts) = owned_parts(b"GET http://a/b HTTP/1.1\r\nHost: h\r\n\r\n");
-    for (target, expected_host) in [
-        ("http://a/b", Some("a")),
-        ("http://c/d", Some("c")),
-        ("http://a?b", Some("a")),
-        ("http://ab/", None),
-        ("ftp://ab/c", None),
-        ("/123456789", None),
-    ] {
-        let wire = format!("GET {target} HTTP/1.1\r\nHost: h\r\n\r\n");
-        let (bytes, fields, _) = owned_parts(wire.as_bytes());
-        let rebuilt = import(&bytes, &fields, facts);
-        if let Some(host) = expected_host {
-            assert_eq!(rebuilt.unwrap().view().host(), Some(host));
-        } else {
-            assert!(
-                matches!(rebuilt, Err(UsageError::InvalidHead(_))),
-                "{target}"
-            );
-        }
-    }
-}
-
-#[test]
-fn copied_host_must_still_be_unique_valid_and_at_its_recorded_span() {
-    for (original, changed) in [
-        ("Host: a", "Host: /"),
-        ("Host: a\r\nTest: b", "Host: a\r\nHOST: b"),
-        ("Test: a", "Host: a"),
-    ] {
-        let wire = format!("GET / HTTP/1.0\r\n{original}\r\n\r\n");
-        let (_, fields, facts) = owned_parts(wire.as_bytes());
-        let bytes = wire.replace(original, changed).into_bytes();
-        assert_eq!(
-            import(&bytes, &fields, facts),
-            Err(UsageError::InvalidHead(InvalidHead::HostSpan))
-        );
-    }
-}
-
-#[test]
-fn test_from_parts_accepts_every_valid_copy() {
-    for input in [
-        &b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..],
-        b"\r\n\r\nGET / HTTP/1.0\r\n\r\n",
-        b"OPTIONS * HTTP/1.1\r\nHost: a\r\nX:\r\nY: \t \r\n\r\n",
-        b"CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n\r\n",
-        b"POST /x HTTP/1.1\r\nHost: \r\nTransfer-Encoding: chunked\r\n\r\n",
-    ] {
-        let (b, f, facts) = owned_parts(input);
-        assert!(import(&b, &f, facts).is_ok(), "{input:?}");
-    }
-}
-
-/// Every way a pooled buffer can be changed after the copy is refused.
-#[test]
-fn test_from_parts_refuses_every_tampered_part() {
-    let input = b"GET /a HTTP/1.1\r\nHost: h\r\nX-Two: v\r\n\r\n";
-    let (bytes, fields, facts) = owned_parts(input);
-    let refused = |b: Vec<u8>, f: Vec<FieldSpan>, facts: HeadFacts| {
-        matches!(import(&b, &f, facts), Err(UsageError::InvalidHead(_)))
-    };
-    // Bytes changed under the spans.
-    let tamper_byte = |i: usize, b: u8| {
-        let mut v = bytes.clone();
-        v[i] = b;
-        v
-    };
-    assert_eq!(
-        import(&tamper_byte(0, b'P'), &fields, facts),
-        Err(UsageError::InvalidHead(InvalidHead::MethodMismatch))
-    );
-    assert!(refused(tamper_byte(3, b'_'), fields.clone(), facts)); // SP after method
-    assert!(refused(tamper_byte(5, b'#'), fields.clone(), facts)); // target byte
-    assert!(refused(tamper_byte(13, b'2'), fields.clone(), facts)); // version
-    assert!(refused(tamper_byte(15, b'X'), fields.clone(), facts)); // start-line CRLF
-    assert!(refused(tamper_byte(17, b' '), fields.clone(), facts)); // name
-    assert!(refused(tamper_byte(21, b'='), fields.clone(), facts)); // colon
-    assert!(refused(tamper_byte(23, 0), fields.clone(), facts)); // value control byte
-    assert!(refused(tamper_byte(24, b'x'), fields.clone(), facts)); // field CRLF
-    let mut shorter = bytes.clone();
-    let _ = shorter.pop();
-    assert!(refused(shorter, fields.clone(), facts)); // blank line cut
-    let mut longer = bytes.clone();
-    longer.push(b'x');
-    assert!(refused(longer, fields.clone(), facts)); // bytes past the head
-    for before in [&b"x\r\n"[..], b"\r\n"] {
-        let leading = [before, &bytes].concat();
-        assert!(refused(leading, fields.clone(), facts)); // before the start line
-    }
-    // Spans moved.
-    let tamper_field = |i: usize, change: &dyn Fn(&mut FieldSpan)| {
-        let mut f = fields.clone();
-        change(&mut f[i]);
-        f
-    };
-    assert!(refused(
-        bytes.clone(),
-        tamper_field(0, &|f| f.name.end += 1),
-        facts
-    ));
-    assert!(refused(
-        bytes.clone(),
-        tamper_field(0, &|f| f.name.start += 1),
-        facts
-    ));
-    assert!(refused(
-        bytes.clone(),
-        tamper_field(0, &|f| f.value.end += 50),
-        facts
-    ));
-    assert!(refused(
-        bytes.clone(),
-        tamper_field(0, &|f| f.value.start = 0),
-        facts
-    ));
-    assert!(refused(
-        bytes.clone(),
-        tamper_field(1, &|f| f.value.end -= 1),
-        facts
-    ));
-    assert!(refused(
-        bytes.clone(),
-        tamper_field(1, &|f| *f = FieldSpan::default()),
-        facts
-    ));
-    let mut swapped = fields.clone();
-    swapped.swap(0, 1);
-    assert!(refused(bytes.clone(), swapped, facts)); // out of order
-    let mut dropped = fields.clone();
-    let _ = dropped.pop();
-    assert!(refused(bytes.clone(), dropped, facts)); // a line no span covers
-    let mut doubled = fields.clone();
-    doubled.push(fields[1]);
-    assert!(refused(bytes.clone(), doubled, facts)); // overlapping
-    // Facts moved.
-    let tamper_facts = |change: &dyn Fn(&mut RequestInfo)| {
-        let mut info = facts.info;
-        change(&mut info);
-        HeadFacts { info }
-    };
-    assert!(refused(
-        bytes.clone(),
-        fields.clone(),
-        tamper_facts(&|i| i.start_line += 1)
-    ));
-    assert!(refused(
-        bytes.clone(),
-        fields.clone(),
-        tamper_facts(&|i| i.target.end += 1)
-    ));
-    assert!(refused(
-        bytes.clone(),
-        fields.clone(),
-        tamper_facts(&|i| i.method = Kind::Post)
-    ));
-    assert!(refused(
-        bytes.clone(),
-        fields.clone(),
-        tamper_facts(&|i| i.host = Some(fields[1].value))
-    ));
-    assert!(refused(
-        bytes.clone(),
-        fields.clone(),
-        tamper_facts(&|i| i.origin = Span { start: 0, end: 3 })
-    ));
-    assert!(refused(
-        bytes.clone(),
-        fields.clone(),
-        tamper_facts(&|i| i.authority = Some(Span { start: 0, end: 3 }))
-    ));
-    // The untouched parts are still accepted.
-    assert!(import(&bytes, &fields, facts).is_ok());
 }
 
 fn build(target: &str, fields: &[(&str, &[u8])]) -> Result<OwnedRequestHead, PeerError> {
@@ -332,9 +139,12 @@ fn a_built_head_is_the_one_the_wire_gives() {
         ("Content-Length", b"3"),
     ];
     let wire = b"POST http://b/p?q HTTP/1.1\r\nHost: a:80\r\nConnection: upgrade\r\nUpgrade: websocket\r\nX-Obs: \xff \tx\r\nContent-Length: 3\r\n\r\n";
-    let (bytes, spans, facts) = owned_parts(wire);
+    let crate::headers::IndexedHead {
+        bytes,
+        fields: spans,
+    } = stored_head(wire);
     let built = build("http://b/p?q", &fields).unwrap();
-    assert_eq!(built, import(&bytes, &spans, facts).unwrap());
+    assert_eq!(built, reparse(&bytes, &spans));
     assert_eq!(built.view().header("x-obs"), Some(&b"\xff \tx"[..]));
 }
 
@@ -356,8 +166,8 @@ fn a_path_is_replaced_and_nothing_else() {
     let head = |method: &str, target: &str, version: &str| {
         let fields = "X-A: 1\r\nHost:  h:80 \r\nX-Empty:\r\nCookie: s=1\r\n\r\n";
         let wire = format!("{method} {target} HTTP/{version}\r\n{fields}");
-        let (bytes, fields, facts) = owned_parts(wire.as_bytes());
-        import(&bytes, &fields, facts).unwrap()
+        let crate::headers::IndexedHead { bytes, fields } = stored_head(wire.as_bytes());
+        reparse(&bytes, &fields)
     };
     for version in ["1.0", "1.1"] {
         for (before, path, after) in [
@@ -375,8 +185,6 @@ fn a_path_is_replaced_and_nothing_else() {
             changed.set_path(path).unwrap();
             assert_eq!(changed, head("GET", after, version), "{before}");
             assert_eq!(changed.view().path(), path);
-            let (bytes, fields, facts) = parts(changed);
-            assert!(import(&bytes, &fields, facts).is_ok());
         }
         for (method, target, path) in [
             ("GET", "/a", ""),
@@ -398,8 +206,8 @@ fn a_path_is_replaced_and_nothing_else() {
 }
 
 fn received(wire: &str) -> OwnedRequestHead {
-    let (bytes, fields, facts) = owned_parts(wire.as_bytes());
-    import(&bytes, &fields, facts).unwrap()
+    let crate::headers::IndexedHead { bytes, fields } = stored_head(wire.as_bytes());
+    reparse(&bytes, &fields)
 }
 
 /// It is the head that the wire would have given with the other fields, and the
@@ -481,8 +289,6 @@ fn fields_are_replaced_and_nothing_else() {
             changed.set_headers(changes).unwrap();
             assert_eq!(changed, head(after), "{start} {before:?}");
             assert_eq!(changed.block.bytes.capacity(), changed.block.bytes.len());
-            let (bytes, fields, facts) = parts(changed);
-            assert!(import(&bytes, &fields, facts).is_ok());
         }
     }
 }
@@ -563,7 +369,7 @@ fn a_changed_head_stays_within_the_ceilings() {
     let path = format!("/{}", "p".repeat(ceilings.max_start_line() - rest));
     assert_eq!(
         head.set_path(&format!("{path}p")),
-        over(ceilings.over_start_line())
+        over(ceilings.over_start_line().into())
     );
     head.set_path(&path).unwrap();
     head.set_headers(&[("x", Some(b"1"))]).unwrap();
@@ -575,7 +381,7 @@ fn a_changed_head_stays_within_the_ceilings() {
     head.set_headers(&[("x", Some(&value))]).unwrap();
     let all = head.clone();
     let more = head.set_headers(&[("y", Some(b""))]);
-    assert_eq!(more, over(ceilings.over_header_bytes()));
+    assert_eq!(more, over(ceilings.over_header_bytes().into()));
     assert_eq!(head, all);
 
     let mut many = vec![("X", Some(&b""[..])); ceilings.max_headers()];
@@ -583,7 +389,10 @@ fn a_changed_head_stays_within_the_ceilings() {
     assert_eq!(head.view().headers().len(), many.len());
     many.push(("x", None));
     many.push(("X", Some(b"")));
-    assert_eq!(head.set_headers(&many), over(ceilings.over_headers()));
+    assert_eq!(
+        head.set_headers(&many),
+        over(ceilings.over_headers().into())
+    );
 }
 
 /// For each byte, wherever it is: a part stays within its place, or the
@@ -752,14 +561,14 @@ fn test_stateless_request_parse_complete_partial_and_errors() {
     let input = b"GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\n\r\n";
     assert_eq!(
         parse_request_head(input, &limits, &mut one).err(),
-        Some(ParseError::Peer(limits.over_headers()))
+        Some(ParseError::Peer(limits.over_headers().into()))
     );
     // Empty lines are taken with the head, use up its budget, and are
     // not in it. Which budget a head breaks first does not change.
     let input = b"\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n";
     let over = |whole| {
         let limits = Limits::new().try_with_max_head_bytes(whole).unwrap();
-        Some(ParseError::Peer(limits.over_head()))
+        Some(ParseError::Peer(limits.over_head().into()))
     };
     for (whole, slots, error) in [
         (26, 0, over(26)),

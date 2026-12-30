@@ -218,12 +218,12 @@ struct InterimBudget {
 impl InterimBudget {
     fn charge(&mut self, len: usize, limits: &Limits) -> Result<(), PeerError> {
         if self.count == limits.max_interim() {
-            return Err(limits.over_interim());
+            return Err(limits.over_interim().into());
         }
         self.count += 1;
         self.bytes = self.bytes.saturating_add(len);
         if self.bytes > limits.max_interim_bytes() {
-            return Err(limits.over_interim_bytes());
+            return Err(limits.over_interim_bytes().into());
         }
         Ok(())
     }

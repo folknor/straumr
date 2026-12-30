@@ -103,6 +103,15 @@ pub(crate) fn field_text_run(s: &[u8]) -> usize {
             .count()
 }
 
+/// A supplied value must already be trimmed, even when it is all whitespace.
+#[inline]
+pub(crate) fn check_trimmed_value(value: &[u8]) -> Result<(), PeerError> {
+    if trim_ows(value).len() != value.len() {
+        return Err(PeerError::InvalidHeaderValue);
+    }
+    check_field_value(value)
+}
+
 /// Validates a field value (already trimmed of OWS).
 #[inline]
 pub(crate) fn check_field_value(value: &[u8]) -> Result<(), PeerError> {

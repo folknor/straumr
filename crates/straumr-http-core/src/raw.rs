@@ -14,16 +14,15 @@ mod upgrade;
 pub use upgrade::UpgradeHeadScan;
 
 use crate::{
-    FieldSpan, InvalidHead, Limits, ParseError, PeerError, RequestHead, Span, UsageError,
+    FieldSpan, Limits, ParseError, PeerError, RequestHead, Span, UsageError,
     fields::validate_field,
     forward::cmp_ignore_case,
-    grammar::{check_field_value, is_host_value, is_ows, is_token},
     memchr::find_byte,
     method::Kind,
     parse::{
-        interpret::{RequestInfo, check_target, interpret_request, parse_version},
+        interpret::{RequestInfo, check_target, interpret_request},
         parts,
-        scanner::{Field, HeadKind, LineScan, Scan, SliceSink},
+        scanner::{HeadKind, LineScan, Scan, SliceSink},
     },
     wire::{field_line_len, write_field},
 };
@@ -164,11 +163,6 @@ impl fmt::Debug for RawHead<'_> {
 #[derive(Default, Debug)]
 pub struct HeadStorage(crate::headers::IndexedHead);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HeadFacts {
-    info: RequestInfo,
-}
-
 impl<'a> RequestHead<'a> {
     /// The head's bytes and the spans of its parts, for code that works on
     /// offsets (buffer pools, proxies, other engines).
@@ -207,9 +201,7 @@ impl<'a> RequestHead<'a> {
         block.fields.extend_from_slice(raw.fields);
         OwnedRequestHead {
             block,
-            facts: HeadFacts {
-                info: *self.parts().2,
-            },
+            info: *self.parts().2,
         }
     }
 
@@ -246,7 +238,7 @@ impl<'a> RequestHead<'a> {
 #[derive(Clone, PartialEq, Eq)]
 pub struct OwnedRequestHead {
     block: crate::headers::IndexedHead,
-    facts: HeadFacts,
+    info: RequestInfo,
 }
 
 impl OwnedRequestHead {
@@ -303,10 +295,7 @@ impl OwnedRequestHead {
         limits: &Limits,
     ) -> Result<Self, PeerError> {
         let info = interpret_request(&block.bytes, start_line, &block.fields, limits)?;
-        Ok(Self {
-            block,
-            facts: HeadFacts { info },
-        })
+        Ok(Self { block, info })
     }
 
     /// A view of the owned head, with every accessor of a borrowed one.
@@ -316,7 +305,7 @@ impl OwnedRequestHead {
     /// See [`RequestHead::to_owned`].
     #[must_use]
     pub fn view(&self) -> RequestHead<'_> {
-        RequestHead::new(&self.block.bytes, &self.block.fields, &self.facts.info)
+        RequestHead::new(&self.block.bytes, &self.block.fields, &self.info)
     }
 
     /// Puts another path in the place of [`RequestHead::path`], for a server that
@@ -353,7 +342,7 @@ impl OwnedRequestHead {
         if view.path() == path {
             return Ok(());
         }
-        let (bytes, info) = (&mut self.block.bytes, &mut self.facts.info);
+        let (bytes, info) = (&self.block.bytes, &self.info);
         // Not the length of the view's path: that is a slash where an
         // absolute-form target has none.
         let origin = info.origin.get(bytes);
@@ -363,33 +352,18 @@ impl OwnedRequestHead {
         let ceilings = Limits::ceilings();
         let line = info.start_line as usize - old + path.len() + b"\r\n".len();
         if line > ceilings.max_start_line() {
-            return Err(UsageError::InvalidRequest(ceilings.over_start_line()));
+            return Err(UsageError::InvalidRequest(
+                ceilings.over_start_line().into(),
+            ));
         }
         if u32::try_from(bytes.len() - old + path.len()).is_err() {
             return Err(UsageError::HeadersTooLarge);
         }
-        bytes.splice(start..end, path.bytes());
-        // All of these are behind the path, or end with it.
-        let (from, to) = (Span::new(0, end).end, Span::new(0, start + path.len()).end);
-        let shift = |at: &mut u32| *at = *at - from + to;
-        for end in [
-            &mut info.origin.end,
-            &mut info.target.end,
-            &mut info.start_line,
-            &mut info.head_end,
-        ] {
-            shift(end);
-        }
-        let values = self.block.fields.iter_mut().map(|field| &mut field.value);
-        for span in values.chain(info.host.as_mut()) {
-            shift(&mut span.start);
-            shift(&mut span.end);
-        }
-        for field in &mut self.block.fields {
-            shift(&mut field.name.start);
-            shift(&mut field.name.end);
-        }
-        Ok(())
+        let mut edited = Vec::with_capacity(bytes.len() - old + path.len());
+        edited.extend_from_slice(&bytes[..start]);
+        edited.extend_from_slice(path.as_bytes());
+        edited.extend_from_slice(&bytes[end..]);
+        self.replace_head(edited, &ceilings)
     }
 
     /// Takes fields away and puts others in their place, all at once or not at all.
@@ -477,9 +451,11 @@ impl OwnedRequestHead {
             .chain(added().map(|(name, value)| field_line_len(name.as_bytes(), value)))
             .fold(b"\r\n".len(), usize::saturating_add);
         if section > limits.max_header_bytes() {
-            return Err(UsageError::InvalidRequest(limits.over_header_bytes()));
+            return Err(UsageError::InvalidRequest(
+                limits.over_header_bytes().into(),
+            ));
         }
-        let start = &old[..self.facts.info.start_line as usize + b"\r\n".len()];
+        let start = &old[..self.info.start_line as usize + b"\r\n".len()];
         let mut bytes = Vec::with_capacity(start.len() + section);
         bytes.extend_from_slice(start);
         for line in kept {
@@ -489,14 +465,14 @@ impl OwnedRequestHead {
             write_field(&mut bytes, name, value);
         }
         bytes.extend_from_slice(b"\r\n");
-        let (fields, info) = parts::scan(&bytes, &limits)
-            .and_then(|(fields, start_line)| {
-                let info = interpret_request(&bytes, start_line, &fields, &limits)?;
-                Ok((fields, info))
-            })
-            .map_err(UsageError::InvalidRequest)?;
-        self.block = crate::headers::IndexedHead { bytes, fields };
-        self.facts = HeadFacts { info };
+        self.replace_head(bytes, &limits)
+    }
+
+    fn replace_head(&mut self, bytes: Vec<u8>, limits: &Limits) -> Result<(), UsageError> {
+        let (fields, start_line) =
+            parts::scan(&bytes, limits).map_err(UsageError::InvalidRequest)?;
+        let block = crate::headers::IndexedHead { bytes, fields };
+        *self = Self::indexed(block, start_line, limits).map_err(UsageError::InvalidRequest)?;
         Ok(())
     }
 
@@ -505,17 +481,6 @@ impl OwnedRequestHead {
     pub fn recycle(mut self) -> HeadStorage {
         self.block.clear();
         HeadStorage(self.block)
-    }
-
-    /// Compare a foreign layout with this head. This checks structural
-    /// offsets only and cannot import or replace a head. To interpret
-    /// edited bytes use [`parse_request_head`] with explicit limits.
-    ///
-    /// # Errors
-    ///
-    /// The first discrepancy in a start line, field or terminator.
-    pub fn check_layout(&self, bytes: &[u8], fields: &[FieldSpan]) -> Result<(), InvalidHead> {
-        validate(bytes, fields, &self.facts.info)
     }
 }
 
@@ -603,108 +568,6 @@ impl fmt::Debug for OwnedRequestHead {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&self.view(), f)
     }
-}
-
-/// The checks behind [`OwnedRequestHead::check_layout`].
-fn validate(bytes: &[u8], fields: &[Field], info: &RequestInfo) -> Result<(), InvalidHead> {
-    let len = bytes.len();
-    let sl = Span {
-        start: 0,
-        end: info.start_line,
-    };
-    if !sl.fits(len) || sl.is_empty() {
-        return Err(InvalidHead::StartLineSpan);
-    }
-    if bytes.get(sl.end as usize..sl.end as usize + 2) != Some(b"\r\n") {
-        return Err(InvalidHead::StartLineEnd);
-    }
-    // method SP target SP version
-    let m = info.method_span;
-    let t = info.target;
-    if m.start != sl.start || m.is_empty() || !m.fits(len) {
-        return Err(InvalidHead::MethodSpan);
-    }
-    if !is_token(m.get(bytes)) || Kind::from_bytes(m.get(bytes)) != info.method {
-        return Err(InvalidHead::MethodMismatch);
-    }
-    if t.start != m.end + 1
-        || t.is_empty()
-        || t.end >= sl.end
-        || bytes.get(m.end as usize) != Some(&b' ')
-    {
-        return Err(InvalidHead::TargetSpan);
-    }
-    if bytes.get(t.end as usize) != Some(&b' ') {
-        return Err(InvalidHead::TargetEnd);
-    }
-    let target = check_target(info.method, t.get(bytes)).map_err(|_| InvalidHead::InvalidTarget)?;
-    if target.form() != info.target_form {
-        return Err(InvalidHead::InvalidTarget);
-    }
-    let version = Span {
-        start: t.end + 1,
-        end: sl.end,
-    };
-    if parse_version(version.get(bytes)) != Ok(info.version) {
-        return Err(InvalidHead::VersionMismatch);
-    }
-    let (authority, origin) = target.spans(t);
-    if origin != info.origin {
-        return Err(InvalidHead::OriginSpan);
-    }
-    if authority != info.authority {
-        return Err(InvalidHead::AuthoritySpan);
-    }
-    // Field lines, back to back after the start line.
-    let mut pos = sl.end as usize + 2;
-    let mut host = None;
-    for field in fields {
-        let (name, value) = (field.name, field.value);
-        if name.start as usize != pos || name.is_empty() || !name.fits(len) {
-            return Err(InvalidHead::FieldStart);
-        }
-        if !is_token(name.get(bytes)) || bytes.get(name.end as usize) != Some(&b':') {
-            return Err(InvalidHead::FieldName);
-        }
-        if !value.fits(len) || value.start < name.end + 1 {
-            return Err(InvalidHead::ValueSpan);
-        }
-        let lead = Span {
-            start: name.end + 1,
-            end: value.start,
-        };
-        if !lead.get(bytes).iter().all(|&b| is_ows(b)) {
-            return Err(InvalidHead::BeforeValue);
-        }
-        let v = value.get(bytes);
-        if v.first().is_some_and(|&b| is_ows(b)) || v.last().is_some_and(|&b| is_ows(b)) {
-            return Err(InvalidHead::ValueWhitespace);
-        }
-        if check_field_value(v).is_err() {
-            return Err(InvalidHead::FieldValue);
-        }
-        if name.get(bytes).eq_ignore_ascii_case(b"host") {
-            if host.is_some() || !is_host_value(v) {
-                return Err(InvalidHead::HostSpan);
-            }
-            host = Some(value);
-        }
-        let mut end = value.end as usize;
-        while bytes.get(end).is_some_and(|&b| is_ows(b)) {
-            end += 1;
-        }
-        if bytes.get(end..end + 2) != Some(b"\r\n") {
-            return Err(InvalidHead::FieldEnd);
-        }
-        pos = end + 2;
-    }
-    if pos + 2 != len || bytes.get(pos..) != Some(b"\r\n") {
-        return Err(InvalidHead::HeadEnd);
-    }
-    if host != info.host {
-        return Err(InvalidHead::HostSpan);
-    }
-    Ok(())
 }
 
 /// The result of a stateless parse: a complete head and how many bytes of

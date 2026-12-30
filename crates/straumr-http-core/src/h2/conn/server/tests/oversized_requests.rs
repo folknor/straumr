@@ -63,7 +63,7 @@ fn refusal_sends_the_status_of_the_limit_that_was_crossed() {
         [
             Ev::Oversized {
                 stream: 1,
-                reason: fields::refusal(limits.over_start_line()),
+                reason: Rejection::OverLimit(limits.over_start_line()),
                 end: true,
             },
             Ev::Oversized {
@@ -192,36 +192,41 @@ fn a_request_over_a_limit_of_http1_has_the_error_that_it_has_there() {
     let config = Config::new().request_limits(limits);
     let long = |n| format!("/{}", "p".repeat(n));
     let (large, huge) = ([b'v'; 300], [b'v'; 4000]);
-    let of = fields::refusal;
     for (config, path, fields, want, status) in [
-        (config, long(100), vec![], of(limits.over_start_line()), 414),
+        (
+            config,
+            long(100),
+            vec![],
+            Rejection::OverLimit(limits.over_start_line()),
+            414,
+        ),
         // Both are too much, and there is no room for the path.
         (
             config,
             long(4000),
             vec![(&b"a"[..], &huge[..])],
-            of(limits.over_start_line()),
+            Rejection::OverLimit(limits.over_start_line()),
             414,
         ),
         (
             config,
             long(100),
             vec![(b"a", &huge)],
-            of(limits.over_start_line()),
+            Rejection::OverLimit(limits.over_start_line()),
             414,
         ),
         (
             config,
             long(1),
             vec![(b"a", &large)],
-            of(limits.over_field_line()),
+            Rejection::OverLimit(limits.over_field_line()),
             431,
         ),
         (
             config,
             long(1),
             vec![(b"a", &b""[..]); 4],
-            of(limits.over_headers()),
+            Rejection::OverLimit(limits.over_headers()),
             431,
         ),
         (
@@ -269,7 +274,7 @@ fn a_request_over_a_limit_of_http1_has_the_error_that_it_has_there() {
 fn the_target_of_an_oversized_connect_is_known() {
     const LINE: usize = 64;
     let limits = Limits::new().try_with_max_start_line(LINE).unwrap();
-    let line = (fields::refusal(limits.over_start_line()), 414);
+    let line = (Rejection::OverLimit(limits.over_start_line()), 414);
     let list = |n| (Rejection::OverLimit(OverLimit::header_list(n)), 431);
     let plain = LINE - "CONNECT  HTTP/1.1\r\n".len();
     let extended = LINE - "GET  HTTP/1.1\r\n".len();

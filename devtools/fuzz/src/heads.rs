@@ -315,8 +315,6 @@ fn assert_fields(bytes: &[u8], spans: &[FieldSpan], fields: &[NameValue<'_>]) {
 /// The parts of an owned head are ones that make a head.
 fn assert_whole(head: &OwnedRequestHead) {
     let view = head.view();
-    let raw = view.raw();
-    assert_eq!(head.check_layout(raw.bytes(), raw.fields()), Ok(()));
     let again = view.copy_into(head.clone().recycle());
     assert_eq!(&again, head);
 }

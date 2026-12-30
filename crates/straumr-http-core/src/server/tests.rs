@@ -23,6 +23,24 @@ fn events(conn: &mut ServerConn) -> Vec<String> {
 }
 
 #[test]
+fn interim_responses_distinguish_a_missing_request_from_a_closed_connection() {
+    let mut conn = ServerConn::new();
+    let mut out = Vec::new();
+    let hints = Response::informational(crate::InterimStatus::EARLY_HINTS);
+    for state in [
+        crate::InvalidState::NoRequest,
+        crate::InvalidState::ConnectionGone,
+    ] {
+        let expected = Err(UsageError::InvalidState(state));
+        assert_eq!(conn.send_informational(&hints, &mut out), expected);
+        assert_eq!(conn.send_continue(&mut out), expected);
+        assert!(out.is_empty());
+        conn.feed_eof();
+        let _event = conn.poll();
+    }
+}
+
+#[test]
 fn test_early_response_closes_connection() {
     let mut conn = ServerConn::new();
     let _taken = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nab");

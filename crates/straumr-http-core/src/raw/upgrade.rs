@@ -160,7 +160,7 @@ impl UpgradeHeadScan {
         self.follow(bytes)?;
         let limits = Limits::head_left(max_bytes);
         if max_bytes < self.lines.skipped() + self.lines.scanned() {
-            return Err(limits.over_head());
+            return Err(limits.over_head().into());
         }
         // Offsets carried between calls are hints for finding the end.
         // Before lending a single span, validate the complete snapshot in

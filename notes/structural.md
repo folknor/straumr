@@ -2502,17 +2502,13 @@ knows the index. The position is lost there.
 Make the nine a `FieldRule` enum. `validate_field -> Result<(), FieldRule>`, and `UsageError::Field { section, index, rule }`
 is the only way for one to get into `UsageError`. The compiler then finds the sites that forget the position.
 
-## STR-113 - A limit is erased into `PeerError` and then recovered with `unreachable!()`
+## STR-113 - Units for the settings of Limits
 
 *Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
 
-`Limits::over_*()` return `PeerError`. `ByteBudget::new` and `SectionBudget::new` (`parse/scanner.rs`) need the number
-and the kind, so they do `let PeerError::OverLimit(over) = error else { unreachable!() }`, twice, and
-`usize::try_from(over.max()).expect(..)`. The `over_*` functions should return `OverLimit`, with
-`From<OverLimit> for PeerError`. `ByteBudget` then holds an `OverLimit` and cannot be made from anything else.
-
-Next to it: `BodyLimit` is the only limit with a type. Every other setter and getter of `Limits` is a bare `usize`,
+`BodyLimit` is the only limit with a type. The other setters and getters of `Limits` take and return plain numbers,
 bytes and counts alike (`try_with_max_headers(count)` beside `try_with_max_header_bytes(bytes)`).
+Decide which units the public API should distinguish and how the callers will supply them.
 
 ## STR-114 - A scanned head travels as three loose arguments
 

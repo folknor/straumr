@@ -132,6 +132,20 @@ enum RequestPhase {
 }
 
 impl RequestPhase {
+    fn exchange(&mut self) -> Result<&mut Exchange, UsageError> {
+        use crate::InvalidState;
+        match self {
+            Self::Active(exchange) => Ok(exchange),
+            Self::Closed(_) | Self::Upgraded(..) => {
+                Err(UsageError::InvalidState(InvalidState::ConnectionGone))
+            }
+            Self::Finishing(..) => Err(UsageError::InvalidState(InvalidState::AlreadyResponding)),
+            Self::Head | Self::Preface | Self::Failed { .. } => {
+                Err(UsageError::InvalidState(InvalidState::NoRequest))
+            }
+        }
+    }
+
     fn response(&self) -> ResponsePhase {
         match self {
             Self::Active(exchange) => exchange.response,
@@ -934,11 +948,7 @@ impl ServerConn {
             return Err(e);
         }
         let status = interim.status();
-        let RequestPhase::Active(exchange) = &mut self.state else {
-            return Err(UsageError::InvalidState(
-                crate::InvalidState::InterimNeedsRequest,
-            ));
-        };
+        let exchange = self.state.exchange()?;
         check_interim(exchange.info.version, exchange.response)?;
         write_status_line(out, status.as_status());
         out.extend_from_slice(interim.fields());
@@ -1323,11 +1333,7 @@ impl ServerConn {
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn send_continue(&mut self, out: &mut Vec<u8>) -> Result<(), UsageError> {
-        let RequestPhase::Active(exchange) = &mut self.state else {
-            return Err(UsageError::InvalidState(
-                crate::InvalidState::ContinueNeedsBody,
-            ));
-        };
+        let exchange = self.state.exchange()?;
         check_interim(exchange.info.version, exchange.response)?;
         let BodyRead::Reading { decoder, interim } = &mut exchange.body else {
             return Err(UsageError::InterimNotAllowed(

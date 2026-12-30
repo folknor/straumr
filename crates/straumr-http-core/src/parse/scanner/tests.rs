@@ -57,7 +57,7 @@ fn by_the_rules(input: &[u8]) -> Result<Option<(Field, usize)>, PeerError> {
 fn read_line(input: &[u8]) -> Result<Option<(Field, usize)>, PeerError> {
     let mut scan = 0;
     let end = find_line(input, 0, &mut scan, usize::MAX, || {
-        Limits::new().over_head()
+        Limits::new().over_head().into()
     })?;
     let seen = field_line(input, 0);
     let Some(end) = end else {
@@ -181,10 +181,10 @@ fn test_line_budget_decides_before_the_line_end_and_grammar() {
     let limits = Limits::new().try_with_max_field_line(6).unwrap();
     for (line, error) in [
         (&b"A: 1\r\n"[..], None),
-        (b"A: 12\r\n", Some(limits.over_field_line())),
-        (b"A: 123\n", Some(limits.over_field_line())),
-        (b"A: 12\r", Some(limits.over_field_line())),
-        (b"A: \x001\r\n", Some(limits.over_field_line())),
+        (b"A: 12\r\n", Some(limits.over_field_line().into())),
+        (b"A: 123\n", Some(limits.over_field_line().into())),
+        (b"A: 12\r", Some(limits.over_field_line().into())),
+        (b"A: \x001\r\n", Some(limits.over_field_line().into())),
     ] {
         for first in 0..=line.len() {
             let mut s = HeadScanner::new();
@@ -230,7 +230,7 @@ fn test_upgrade_scanner_respects_a_budget_below_the_h2_preface_size() {
     let mut scan = UpgradeHeadScan::default();
     assert_eq!(
         scan.scan(wire, boundary - 1),
-        Err(Limits::head_left(boundary - 1).over_head())
+        Err(Limits::head_left(boundary - 1).over_head().into())
     );
 }
 
@@ -240,7 +240,7 @@ fn test_upgrade_scanner_keeps_its_answer() {
         (
             &b"\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n"[..],
             30,
-            Limits::head_left(30).over_head(),
+            Limits::head_left(30).over_head().into(),
         ),
         (
             b"GET /\r HTTP/1.1\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
@@ -260,7 +260,7 @@ fn test_upgrade_scanner_keeps_its_answer() {
         (
             b"GET / HTTP/1.1\r\nHost: a\r\nX: a",
             28,
-            Limits::head_left(28).over_head(),
+            Limits::head_left(28).over_head().into(),
         ),
         (
             b"GET / HTTP/1.1\r\n\r\nHost: a\r\n\r\n",
@@ -285,7 +285,7 @@ fn test_upgrade_scanner_keeps_its_answer() {
         // Too small a budget now refuses this call, not the head.
         assert_eq!(
             state.request(wire, 26).unwrap_err(),
-            Limits::head_left(26).over_head()
+            Limits::head_left(26).over_head().into()
         );
     }
 }
@@ -322,7 +322,7 @@ fn test_upgrade_scanner_forgets_a_budget_below_what_was_read() {
     for max in [0, 1, 19] {
         assert_eq!(
             state.request(&wire[..20], max).unwrap_err(),
-            Limits::head_left(max).over_head()
+            Limits::head_left(max).over_head().into()
         );
     }
     assert!(matches!(
@@ -339,7 +339,7 @@ fn test_a_response_head_is_held_to_the_budget_of_the_whole() {
     let mut slots = [crate::FieldSpan::default(); 1];
     for (max, fits) in [(wire.len(), true), (wire.len() - 1, false)] {
         let limits = Limits::new().try_with_max_head_bytes(max).unwrap();
-        let over = (!fits).then(|| limits.over_head());
+        let over = (!fits).then(|| limits.over_head().into());
         let read = crate::parse_response_head(wire, &limits, crate::Method::GET, &mut slots);
         assert_eq!(read.err(), over.map(crate::ParseError::Peer));
         let mut conn = crate::ClientConn::with_limits(limits);
@@ -517,7 +517,7 @@ fn test_upgrade_scanner_with_empty_lines_before_a_request() {
     for max in [whole - 2, whole - 1] {
         assert_eq!(
             state.request(wire, max).unwrap_err(),
-            Limits::head_left(max).over_head()
+            Limits::head_left(max).over_head().into()
         );
     }
     assert!(matches!(
@@ -527,7 +527,7 @@ fn test_upgrade_scanner_with_empty_lines_before_a_request() {
     let mut state = UpgradeHeadScan::default();
     assert_eq!(
         state.request(wire, whole - 1).unwrap_err(),
-        Limits::head_left(whole - 1).over_head()
+        Limits::head_left(whole - 1).over_head().into()
     );
     // A bare CR is refused at the next byte behind an empty line too.
     let mut state = UpgradeHeadScan::default();
@@ -542,7 +542,7 @@ fn test_upgrade_scanner_with_empty_lines_before_a_request() {
     let mut state = UpgradeHeadScan::default();
     assert_eq!(
         state.request(b"\r\n", 1).unwrap_err(),
-        Limits::head_left(1).over_head()
+        Limits::head_left(1).over_head().into()
     );
 }
 
@@ -570,7 +570,7 @@ fn test_upgrade_scanner_refuses_an_empty_line_before_a_response_only() {
     for (bytes, max) in [(&b"\r"[..], 1), (b"\r\n", 99)] {
         assert_eq!(
             state.response(bytes, max, Method::GET).unwrap_err(),
-            Limits::head_left(1).over_head()
+            Limits::head_left(1).over_head().into()
         );
     }
     // The whole head has a budget, and it decides before a bare CR does.
@@ -578,7 +578,7 @@ fn test_upgrade_scanner_refuses_an_empty_line_before_a_response_only() {
         UpgradeHeadScan::default()
             .response(b"HTTP/1.1 101 X\r\nX: abc\rZ", 24, Method::GET)
             .unwrap_err(),
-        Limits::head_left(24).over_head()
+        Limits::head_left(24).over_head().into()
     );
 }
 
@@ -603,7 +603,7 @@ fn test_empty_lines_count_against_both_budgets() {
             99,
             &lines[..16],
             16,
-            Err(limits(16, 99).over_start_line()),
+            Err(limits(16, 99).over_start_line().into()),
         ),
         (17, 99, &lines[..16], 17, Ok(0)),
         (
@@ -611,7 +611,7 @@ fn test_empty_lines_count_against_both_budgets() {
             99,
             &lines[..17],
             17,
-            Err(limits(17, 99).over_start_line()),
+            Err(limits(17, 99).over_start_line().into()),
         ),
         (
             17,
@@ -620,15 +620,21 @@ fn test_empty_lines_count_against_both_budgets() {
             17,
             Err(PeerError::BareLf),
         ),
-        (24, 24, &lines, 24, Err(limits(24, 24).over_start_line())),
-        (32, 24, &lines, 24, Err(limits(32, 24).over_head())),
+        (
+            24,
+            24,
+            &lines,
+            24,
+            Err(limits(24, 24).over_start_line().into()),
+        ),
+        (32, 24, &lines, 24, Err(limits(32, 24).over_head().into())),
         (18, 99, &["\r\n", GET].concat(), 29, Ok(29)),
         (
             17,
             99,
             &["\r\n", GET].concat(),
             17,
-            Err(limits(17, 99).over_start_line()),
+            Err(limits(17, 99).over_start_line().into()),
         ),
         (99, 29, &["\r\n", GET].concat(), 29, Ok(29)),
         (
@@ -636,7 +642,7 @@ fn test_empty_lines_count_against_both_budgets() {
             28,
             &["\r\n", GET].concat(),
             28,
-            Err(limits(99, 28).over_head()),
+            Err(limits(99, 28).over_head().into()),
         ),
     ] {
         let (limits, wire) = (limits(start, whole), wire.as_bytes());
@@ -678,14 +684,14 @@ fn test_scanner_enforces_limits_at_boundaries() {
     assert_eq!(
         s.advance(b"GET /a HTTP/1.1\r\n\r\n", &limits, HeadKind::Head, true)
             .err(),
-        Some(limits.over_start_line())
+        Some(limits.over_start_line().into())
     );
     // Partial input already at the budget fails without waiting for LF.
     let mut s = HeadScanner::new();
     assert_eq!(
         s.advance(b"GET /aaaaaaaaaaaa", &limits, HeadKind::Head, true)
             .err(),
-        Some(limits.over_start_line())
+        Some(limits.over_start_line().into())
     );
 
     let limits = Limits::new().try_with_max_headers(1).unwrap();
@@ -698,7 +704,7 @@ fn test_scanner_enforces_limits_at_boundaries() {
             true
         )
         .err(),
-        Some(limits.over_headers())
+        Some(limits.over_headers().into())
     );
 
     // "A: 1\r\n" is 6 bytes; with 8 the final CRLF still fits.
@@ -722,7 +728,7 @@ fn test_scanner_enforces_limits_at_boundaries() {
             true
         )
         .err(),
-        Some(limits.over_header_bytes())
+        Some(limits.over_header_bytes().into())
     );
 }
 

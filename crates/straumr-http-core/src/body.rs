@@ -326,7 +326,7 @@ impl Decoder {
                                 0,
                                 &mut self.scan,
                                 limits.max_chunk_line(),
-                                || limits.over_chunk_line(),
+                                || limits.over_chunk_line().into(),
                             )?
                             else {
                                 return if eof {
@@ -338,7 +338,7 @@ impl Decoder {
                             let (size, ext_len) = parse_chunk_line(&input[..end])?;
                             self.ext_bytes += ext_len;
                             if self.ext_bytes > limits.max_chunk_extension_bytes() {
-                                return Err(limits.over_chunk_extensions());
+                                return Err(limits.over_chunk_extensions().into());
                             }
                             consumed += end + 2;
                             size

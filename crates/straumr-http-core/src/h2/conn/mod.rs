@@ -335,6 +335,8 @@ impl Config {
         }
     }
 
+    /// Client streams use [`max_interim`](Self::max_interim) independently of these server limits.
+    ///
     /// Server: the limits that one request is held to over HTTP/1.1 as well
     /// (default [`Limits::new`]). They are applied to the request as it reads
     /// there, see [`ReceivedRequest`], so that a client can get the same answer in
@@ -827,6 +829,15 @@ fn derived_header_list_limits_round_trip() {
             size
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn server_request_limits_preserve_the_client_interim_cap() {
+    let limits = Limits::new().with_max_interim(7);
+    let config = Config::new().max_interim(1).request_limits(limits);
+    assert_eq!(config.get_max_interim(), 1);
+    assert_eq!(config.get_request_limits(), limits);
 }
 
 #[cfg(test)]
@@ -1691,7 +1702,6 @@ impl<R: Role> Connection<R> {
             },
         };
         conn.send_preface();
-        conn.out.preface();
         conn
     }
 
@@ -1700,7 +1710,6 @@ impl<R: Role> Connection<R> {
         let mut params = Vec::with_capacity(7);
         if R::CLIENT {
             // The client speaks first, and refuses server push.
-            self.out.bytes.extend_from_slice(crate::H2_PREFACE);
             params.push((SettingId::ENABLE_PUSH, 0));
         } else {
             params.push((SettingId::MAX_CONCURRENT_STREAMS, c.max_concurrent_streams));
@@ -1722,16 +1731,9 @@ impl<R: Role> Connection<R> {
         if c.header_table_size != frame::INITIAL_HEADER_TABLE_SIZE {
             params.push((SettingId::HEADER_TABLE_SIZE, c.header_table_size));
         }
-        // Every value was checked by the setters.
-        let result =
-            frame::settings_frame(&params, frame::DEFAULT_MAX_FRAME_SIZE, &mut self.out.bytes);
-        result.expect("internally constructed HTTP/2 frame must fit");
-        self.settings_unacked.push_back(self.written());
+        let settings_end = self.out.preface::<R>(&params, c.connection_window);
+        self.settings_unacked.push_back(settings_end);
         if c.connection_window > frame::INITIAL_WINDOW_SIZE {
-            self.write_frame(&Frame::WindowUpdate {
-                stream: StreamId::ZERO,
-                increment: c.connection_window - frame::INITIAL_WINDOW_SIZE,
-            });
             self.recv_window = i64::from(c.connection_window);
         }
     }
@@ -1748,16 +1750,8 @@ impl<R: Role> Connection<R> {
             for s in self.streams.values_mut() {
                 s.recv_window += delta;
             }
-            // The value is within the setter's bounds.
-            let result = frame::settings_frame(
-                &[(SettingId::INITIAL_WINDOW_SIZE, window)],
-                frame::DEFAULT_MAX_FRAME_SIZE,
-                &mut self.out.bytes,
-            );
-            result.expect("internally constructed HTTP/2 frame must fit");
-            if R::CLIENT {
-                self.out.boundary();
-            }
+            self.out
+                .settings::<R>(&[(SettingId::INITIAL_WINDOW_SIZE, window)]);
             self.settings_unacked.push_back(self.written());
         }
         if window > self.windows.connection_window {
@@ -1930,7 +1924,6 @@ impl<R: Role> Connection<R> {
         self.decoder.shrink_idle_above(retained_bytes);
         for buffer in [
             &mut self.input.bytes,
-            &mut self.out.bytes,
             &mut self.assembly.bytes,
             &mut self.outbound,
         ] {
@@ -2300,24 +2293,7 @@ impl<R: Role> Connection<R> {
     }
 
     fn write_frame(&mut self, f: &Frame<'_>) {
-        // Every frame written here is well formed and under the peer's
-        // maximum (16,384 at least). Dropping a frame would desynchronize state.
-        let result = frame::encode(f, self.peer.max_frame_size, &mut self.out.bytes);
-        result.expect("internally constructed HTTP/2 frame must fit");
-        if R::CLIENT
-            && !matches!(
-                f,
-                Frame::Headers {
-                    end_headers: false,
-                    ..
-                } | Frame::Continuation {
-                    end_headers: false,
-                    ..
-                }
-            )
-        {
-            self.out.boundary();
-        }
+        self.out.write_frame::<R>(f, self.peer.max_frame_size);
     }
 
     /// An answer to the peer (an acknowledgment or a reset), counted

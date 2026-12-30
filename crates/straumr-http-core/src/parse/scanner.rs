@@ -109,11 +109,6 @@ impl Span {
     pub const fn is_empty(&self) -> bool {
         self.len() == 0
     }
-
-    /// Whether the span lies inside a head of `len` bytes, in order.
-    pub(crate) const fn fits(&self, len: usize) -> bool {
-        self.start <= self.end && (self.end as usize) <= len
-    }
 }
 
 /// One field line of a head: the name's span and the value's span (the
@@ -324,17 +319,14 @@ impl HeadScanner {
 #[derive(Clone, Copy)]
 pub(crate) struct ByteBudget {
     pub(crate) left: usize,
-    pub(crate) error: PeerError,
+    pub(crate) over: crate::OverLimit,
 }
 
 impl ByteBudget {
-    fn new(error: PeerError) -> Self {
-        let PeerError::OverLimit(over) = error else {
-            unreachable!()
-        };
+    fn new(over: crate::OverLimit) -> Self {
         Self {
             left: usize::try_from(over.max()).expect("local byte budget"),
-            error,
+            over,
         }
     }
     fn after(self, used: usize) -> Self {
@@ -362,9 +354,6 @@ impl SectionBudget {
         } else {
             (limits.over_header_bytes(), limits.over_headers())
         };
-        let PeerError::OverLimit(count) = count else {
-            unreachable!()
-        };
         Self {
             bytes: ByteBudget::new(bytes),
             line: ByteBudget::new(limits.over_field_line()),
@@ -380,7 +369,7 @@ impl SectionBudget {
     }
     pub(crate) fn check(&self, bytes: usize, previous: usize) -> Result<(), PeerError> {
         if bytes.saturating_add(2) > self.bytes.left {
-            return Err(self.bytes.error);
+            return Err(self.bytes.over.into());
         }
         if previous as u64 >= self.count.max() {
             return Err(PeerError::OverLimit(self.count));
@@ -521,7 +510,7 @@ impl LineScan {
             let next = if let FieldScan::Complete(_, next) = seen {
                 next
             } else {
-                let too_long = || allowance.error;
+                let too_long = || PeerError::from(allowance.over);
                 let Some(end) = find_line(msg, start, &mut self.scan, budget, too_long)? else {
                     return Ok(Scan::Partial);
                 };
@@ -556,7 +545,7 @@ impl LineScan {
     ) -> Result<bool, PeerError> {
         let allowance = start_budget(limits, self.skipped, kind == HeadKind::Head);
         let budget = allowance.left;
-        let too_long = || allowance.error;
+        let too_long = || PeerError::from(allowance.over);
         let Some(end) = find_line(msg, 0, &mut self.scan, budget, too_long)? else {
             return Ok(false);
         };

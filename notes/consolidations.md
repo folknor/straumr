@@ -1486,24 +1486,6 @@ of it.
 Give `SectionBudget` the cursor: `admit(line_len) -> Result<(), OverLimit>` and `end() -> Result<(), OverLimit>`.
 `LineScan` keeps only `allowance()`, which it needs before the line has ended.
 
-## CON-079 - "Do these spans describe these bytes?"
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-- The scanner and interpreter make them.
-- `OwnedRequestHead::set_headers` edits bytes and reads them again with both. Good.
-- `OwnedRequestHead::set_path` edits bytes and then shifts every offset by hand: `origin.end`, `target.end`,
-  `start_line`, `head_end`, each field, and `host`. Whoever adds a span to `RequestInfo` must know to add it here. The
-  compiler will not say so.
-- `validate` behind `check_layout` checks it with a third reading of the request line, the field lines, the host rules and
-  the end of the head: 100 lines, plus the 19 variants of `InvalidHead`. Its only callers outside the crate's tests are in
-  `devtools/fuzz/src/heads.rs`. `UsageError::InvalidHead`, the public variant for it, is constructed only by tests.
-
-Let `set_path` splice and re-read like `set_headers`. If the cost matters, a `RequestInfo` that keeps the target relative
-to itself needs no shifting there. Then delete `check_layout`, `validate`, `InvalidHead`, `UsageError::InvalidHead` and the
-`import` half of `raw/tests.rs`. The fuzz target already compares the edited head with a fresh parse of the expected text
-(`assert_eq!(Ok(&head), read_request(..))`), which is the stronger check.
-
 ## CON-080 - "What kind of response is this status?"
 
 *Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -1570,21 +1552,6 @@ The version rule differs as well: http-core reads `HTTP/1.2` to `HTTP/1.9` as 1.
 
 **Refusals of openings with an HTTP version of 1.2 to 1.9** seem stricter than RFC 6455 for requests (this entry).
 
-## CON-083 - "Is there a request to answer?"
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`response_version`, `send_continue` and `send_informational` each match on the phase and answer differently for one state:
-
-| State | `respond` | `send_informational` | `send_continue` |
-|---|---|---|---|
-| no head yet | `NoRequest` | `InterimNeedsRequest` | `ContinueNeedsBody` |
-| closed or upgraded | `ConnectionGone` | `InterimNeedsRequest` | `ContinueNeedsBody` |
-
-`ContinueNeedsBody` is also what the client reports for a wrong `Expect` in a request. A machine caller cannot tell "the
-connection is gone" from "too early" for interim responses. One private `fn exchange(&mut self) -> Result<&mut Exchange, InvalidState>`
-should decide.
-
 ## CON-084 - "Must the connection close because the body was not read?"
 
 *Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -1593,14 +1560,6 @@ should decide.
 same from its own upload state and calls `set_keep_alive(false)`, so the reason becomes `Disabled`. The server has cause to
 ask separately (the parser runs ahead of the application), but it has no way to tell the engine why. An engine call that
 takes a `CloseReason` would keep it.
-
-## CON-085 - "What may a field value hold?"
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-`check_field_parts` (h1) and `check_value` (h2) each combine `field_text_run` with a comparison of `trim_ows` lengths, and
-`validate` in `raw.rs` does it a third time. `test_a_value_holds_the_same_bytes_everywhere` holds the h2 one to the rule. Both
-should call one function that returns `FieldRule` (STR-112) and map it.
 
 ## CON-086 - "What happens when the caller's buffer got shorter?"
 
@@ -1812,24 +1771,6 @@ in both `Bdp::sent_at` and `Probes::adaptive`, and the current window is in both
 
 Owner: `WindowGrowth` alone decides. `poll_at` with `FIXED` is already harmless, so drop the driver's bool
 and always pass the time. `Bdp` should own its ping's position and its ceiling.
-
-## CON-097 - How many interim responses?
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-`Limits::max_interim` and `Config::max_interim`. `Config::new()` copies the default of `Limits::new()`, and
-`Config::request_limits(limits)` does not carry the value over, so `limits.with_max_interim(3)` has no
-effect on HTTP/2 and nothing says so. `straumr-http` sets both by hand in `derive`.
-
-## CON-098 - Who marks the boundary of a client's frame?
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-Every whole frame a client writes must be followed by `OutputQueue::boundary()`, or a later
-`consume_output` panics ("each client write has a boundary"). `write_frame` does that, `grow_window` does it
-separately because it calls `frame::settings_frame` on `out.bytes`, and `send_preface` writes to `out.bytes`
-and relies on `out.preface()`. There should be one way to append, inside `OutputQueue`, with `bytes`
-private.
 
 ## CON-099 - Is this an extended CONNECT?
 

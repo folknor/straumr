@@ -117,8 +117,8 @@ macro_rules! settings {
         impl Limits {
             $($($(
                 $(#[$cfg])*
-                pub(crate) const fn $over(&self)->PeerError {
-                    PeerError::OverLimit(OverLimit{limit:LimitKind::$kind,max:self.$getter() as u64})
+                pub(crate) const fn $over(&self)->OverLimit {
+                    OverLimit{limit:LimitKind::$kind,max:self.$getter() as u64}
                 }
             )?)*)*
         }
@@ -223,6 +223,12 @@ settings! {
 pub struct OverLimit {
     limit: LimitKind,
     max: u64,
+}
+
+impl From<OverLimit> for PeerError {
+    fn from(over: OverLimit) -> Self {
+        Self::OverLimit(over)
+    }
 }
 
 impl OverLimit {

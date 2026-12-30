@@ -2,7 +2,7 @@
 
 use crate::{
     PeerError, UsageError,
-    grammar::{Protocol, check_field_value, is_token, list_members, trim_ows},
+    grammar::{Protocol, check_trimmed_value, is_token, list_members, trim_ows},
 };
 
 pub const PROXY_AUTHENTICATE: &str = "proxy-authenticate";
@@ -357,10 +357,7 @@ pub(crate) fn check_field_parts(name: &str, value: &[u8]) -> Result<(), PeerErro
     if !is_token(name.as_bytes()) {
         return Err(PeerError::InvalidHeaderName);
     }
-    if trim_ows(value).len() != value.len() {
-        return Err(PeerError::InvalidHeaderValue);
-    }
-    check_field_value(value)
+    check_trimmed_value(value)
 }
 
 #[cfg(feature = "client")]

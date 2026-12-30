@@ -727,7 +727,7 @@ mod tests {
         let endless = std::iter::repeat(("a", &b"1"[..]));
         let built =
             OwnedResponseHead::build(Method::GET, crate::status::OK, endless, &Limits::ceilings());
-        assert_eq!(built.unwrap_err(), Limits::ceilings().over_headers());
+        assert_eq!(built.unwrap_err(), Limits::ceilings().over_headers().into());
     }
 
     #[test]

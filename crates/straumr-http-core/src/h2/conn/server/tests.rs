@@ -2231,11 +2231,11 @@ fn a_quiet_connection_lets_go_of_its_buffers() {
     assert_eq!(sent, Ok(ResponsePlan::Ended));
     conn.shrink_idle_above(0);
     assert_eq!(reader.read(&mut conn).len(), 1);
-    assert!(conn.out.bytes.capacity() > 0);
+    assert!(conn.out.capacity() > 0);
     conn.shrink_idle_above(usize::MAX);
-    assert!(conn.out.bytes.capacity() > 0);
+    assert!(conn.out.capacity() > 0);
     conn.shrink_idle_above(0);
-    assert_eq!(conn.out.bytes.capacity(), 0);
+    assert_eq!(conn.out.capacity(), 0);
     assert_eq!(conn.list.allocations(), [0; 2]);
     for _ in 0..128 {
         conn.events.push_back(Queued::ResetsSpent);
