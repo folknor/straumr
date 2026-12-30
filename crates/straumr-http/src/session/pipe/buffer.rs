@@ -47,9 +47,9 @@ impl Pipe {
     pub(super) fn take_reader(&self) -> Option<CallerWaker> {
         self.data.lock().reader.take()
     }
-    pub(super) fn new(connection: ClientConnection) -> Self {
+    pub(super) fn new(connection: ClientConnection, reused: bool) -> Self {
         Self {
-            progress: Arc::new(Progress::new(connection)),
+            progress: Arc::new(Progress::reserved(connection, reused)),
             data: PipeLock::default(),
             cancel: AtomicBool::default(),
         }

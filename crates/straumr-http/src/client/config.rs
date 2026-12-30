@@ -47,15 +47,14 @@ pub enum Replay {
     /// to be gone. A server can close one just as a request starts on it.
     ///
     /// All of this has to hold:
-    /// - The connection was in the pool, and was not dialled for this request.
+    /// - The connection came from inventory or another caller's completed dial.
     /// - It closed, broke or did not answer an HTTP/2 ping, or the server's `GOAWAY`
     ///   left the request out: [`ErrorKind::ConnectionClosed`],
     ///   [`Transport`](ErrorKind::Transport), [`Truncated`](ErrorKind::Truncated),
     ///   [`PingTimeout`](ErrorKind::PingTimeout) or [`GoAway`](ErrorKind::GoAway).
     /// - Nothing had come that is known to belong to an answer to this request, not even
     ///   a part of its head.
-    /// - The method is idempotent (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`, `QUERY`),
-    ///   or it is certain that nobody acted on the request, which then can be any.
+    /// - The request is known to be unprocessed, even for GET.
     /// - The body was made with [`Body::bytes`] or [`Body::empty`], as those of
     ///   [`Request::json`] and [`Request::form`] are. One that is read from somewhere,
     ///   a [`Multipart`] among them, cannot be sent twice.
@@ -67,9 +66,6 @@ pub enum Replay {
     /// the error, with the first one in [`Error::lost_attempts`]. It can also find no
     /// connection, or no place for one ([`ErrorKind::PoolFull`]).
     ///
-    /// The server can have acted on the first attempt, so a `DELETE` that is made again
-    /// can be answered 404, and a `PUT` with a condition 412, though it was this very
-    /// request that did it. [`Response::lost_attempts`] tells.
     StaleConnection,
 }
 
@@ -354,7 +350,23 @@ impl Config {
     }
 }
 
+impl From<&Config> for session::SessionConfig {
+    fn from(c: &Config) -> Self {
+        Self {
+            h1: c.limits.http1(),
+            h2: c.limits.http2(),
+            h1_read_ahead: c.limits.h1_read_ahead,
+            ping_timeout: c.ping_timeout,
+            ping_interval: c.ping_interval,
+            head_timeout: c.head_timeout,
+            idle_timeout: c.idle_timeout,
+            continue_timeout: c.continue_timeout,
+            idle_pool: c.idle_pool.map(|pool| pool.timeout.get()),
+        }
+    }
+}
 pub(crate) struct Settings {
+    pub(super) session: Arc<session::SessionConfig>,
     config: Config,
 }
 
@@ -364,7 +376,10 @@ impl Settings {
     }
     pub(crate) fn new(config: Config) -> Result<Self> {
         config.validate()?;
-        Ok(Self { config })
+        Ok(Self {
+            session: Arc::new((&config).into()),
+            config,
+        })
     }
 }
 

@@ -184,10 +184,8 @@ async fn the_answer_to_the_last_question_counts() {
 async fn an_answer_counts_without_a_connection_for_it() {
     let checkout = async |ways: &Ways, asked, way: &RouteId| {
         let way = Way::Answer(asked, way.clone());
-        let (key, home, end) = (&ways.key, &ways.home, &ways.end);
-        let checkout = ways
-            .pool
-            .test_checkout(key, Protocol::Http1, way, home, None, end);
+        let end = &ways.end;
+        let checkout = ways.pool.checkout(Protocol::Http1, way, None, end);
         checkout.await.err().map(|e| e.kind())
     };
     let [one, two] = two_ways();
@@ -212,9 +210,7 @@ async fn an_answer_counts_without_a_connection_for_it() {
     let last = ways.ask("/a");
     let way = Way::Answer(last, one.clone());
     let late = ways.end.within(Duration::ZERO);
-    let late = ways
-        .pool
-        .test_checkout(&ways.key, Protocol::Http1, way, &ways.home, None, &late);
+    let late = ways.pool.checkout(Protocol::Http1, way, None, &late);
     assert_eq!(late.await.err().unwrap().kind(), ErrorKind::ConnectTimeout);
     assert!(ways.known_way("/a") == Some(one.clone()));
 

@@ -475,7 +475,7 @@ impl Error {
             .is_some_and(|known| known.evidence.unprocessed)
     }
 
-    /// Whether an earlier request had begun on the connection when this one did. `None`
+    /// Whether this request began on a connection from inventory or a handed-over dial. `None`
     /// if it never began on one, which it can also have been given from the pool, or if
     /// that is not known. After a lost attempt this is about the last one.
     ///

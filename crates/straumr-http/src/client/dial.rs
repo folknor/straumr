@@ -1,5 +1,5 @@
 //! A dial under way, which its caller drives as long as it is polled.
-use super::{gate::Gate, pool::DialTicket, *};
+use super::{pool::DialTicket, *};
 use crate::{LocalKind, locks::DialLock, socket::tuning::HANDOVER_TIME};
 use std::{
     any::Any,
@@ -18,7 +18,8 @@ use straumr_base::{
 use straumr_time::Deadline;
 
 /// A connector's future. If its drop panics, that is for whoever drops it.
-struct Work(Pin<Box<dyn Future<Output = Result<Transport>> + Send>>);
+type Connected = (Transport, crate::scheduler::slots::Granted);
+struct Work(Pin<Box<dyn Future<Output = Result<Connected>> + Send>>);
 impl Drop for Work {
     fn drop(&mut self) {
         nothing_locked();
@@ -29,9 +30,9 @@ impl Drop for Work {
 /// the other in a circle. Whoever spawns a request has the compiler look through all of them to see
 /// that it is `Send`, and it gives up at 128 types within each other. With this it does not
 /// get as far as the dial. `tests/send_depth.rs` keeps an eye on how much is left.
-pub(super) trait Driven: Send + Sync {
+pub(crate) trait Driven: Send + Sync {
     /// See [`Dial::help`].
-    fn help(&self, now: straumr_time::Reading, turn: Duration) -> Option<Deadline>;
+    fn help(&self, now: straumr_time::Reading) -> Option<Deadline>;
     /// See [`Dial::lost`].
     fn lost(&self, error: Error);
     /// For its caller.
@@ -40,12 +41,13 @@ pub(super) trait Driven: Send + Sync {
     fn leave(&self);
 }
 
-/// The connector's work, where the attendant of the [`Gate`] gets at it too. It is polled
+/// The connector's work, where the attendant of the [`Waiting`] gets at it too. It is polled
 /// with a waker of its own, so that both hear when it can go on, and by one of them at a
 /// time.
 struct Dial {
     /// Weak, and what the [`Bell`] has is too: a connector can keep the waker.
-    gate: Weak<Gate>,
+    gate: Weak<Waiting>,
+    owner: Option<crate::scheduler::WaiterId>,
     connection: ClientConnection,
     state: DialLock<State>,
     waker: Waker,
@@ -55,10 +57,6 @@ struct State {
     stage: Stage,
     /// It was woken since the last poll began.
     ready: bool,
-    /// When the attendant steps in. Set when it first sees that the work is ready.
-    end: Option<Deadline>,
-    /// The attendant has stepped in, and the caller was not polled since.
-    absent: bool,
     /// None if the caller was woken and has not looked since.
     caller: Option<CallerWaker>,
 }
@@ -77,7 +75,7 @@ enum Stage {
 struct Job {
     // Before the ticket, which gives back its room and then the turn.
     work: Work,
-    ticket: DialTicket,
+    ticket: DialTicket<ClientConnection>,
 }
 
 enum Outcome {
@@ -87,9 +85,9 @@ enum Outcome {
     Panicked(Contained<Option<Box<dyn Any + Send>>>),
 }
 
-pub(super) enum Dialed {
+pub(crate) enum Dialed {
     // In this order, for a result that comes too late: the room is given back last.
-    Here(Transport, DialTicket),
+    Here(Transport, DialTicket<crate::scheduler::slots::Granted>),
     /// The attendant had to finish it, and the connection is or was for whoever came first.
     Elsewhere,
 }
@@ -134,13 +132,13 @@ impl State {
             unreachable!()
         };
         self.ready = false;
-        self.end = None;
+
         Some(job)
     }
 }
 
 impl Dial {
-    fn poll_work(&self, job: &mut Job) -> Poll<Result<Transport>> {
+    fn poll_work(&self, job: &mut Job) -> Poll<Result<Connected>> {
         job.work
             .0
             .as_mut()
@@ -150,8 +148,8 @@ impl Dial {
     fn complete_poll(
         &self,
         job: Box<Job>,
-        polled: Poll<Result<Transport>>,
-    ) -> Poll<(Result<Transport>, Work, DialTicket)> {
+        polled: Poll<Result<Connected>>,
+    ) -> Poll<(Result<Connected>, Work, DialTicket<ClientConnection>)> {
         let Poll::Ready(result) = polled else {
             self.put_back(job);
             return Poll::Pending;
@@ -229,19 +227,17 @@ impl Dial {
     ///
     /// If the work ends in this poll, that holds for all who wait, also if the caller goes
     /// meanwhile. If it does not, it goes with the caller.
-    fn help(&self, now: straumr_time::Reading, turn: Duration) -> Option<Deadline> {
+    fn help(&self, now: straumr_time::Reading) -> Option<Deadline> {
         let mut state = self.state.lock();
         if !state.ready || !matches!(state.stage, Stage::Stored(_)) {
             return Some(Deadline::Never);
         }
-        if !state.absent {
-            let end = state.end.get_or_insert_with(|| Deadline::after(now, turn));
-            if !end.passed(now).unwrap_or(true) {
-                return Some(*end);
-            }
+        if let Stage::Stored(job) = &state.stage
+            && let Some(end) = job.ticket.help(now)
+        {
+            return Some(end);
         }
         let mut job = state.checkout()?;
-        state.absent = true;
         drop(state);
         let mut helping = Helping(Some(self));
         // Catch only the connector poll. Its panic belongs to the caller.
@@ -255,8 +251,10 @@ impl Dial {
                 };
                 discard(work);
                 match result {
-                    Ok(transport) => {
-                        ticket.hand_over(transport, Deadline::after(now, HANDOVER_TIME));
+                    Ok((transport, grant)) => {
+                        ticket
+                            .ready(grant)
+                            .hand_over(transport, Deadline::after(now, HANDOVER_TIME));
                         Outcome::Elsewhere
                     }
                     Err(error) => Outcome::Failed(ticket.failed(error)),
@@ -274,8 +272,8 @@ impl Dial {
 }
 
 impl Driven for Dial {
-    fn help(&self, now: straumr_time::Reading, turn: Duration) -> Option<Deadline> {
-        Self::help(self, now, turn)
+    fn help(&self, now: straumr_time::Reading) -> Option<Deadline> {
+        Self::help(self, now)
     }
 
     fn lost(&self, error: Error) {
@@ -284,10 +282,13 @@ impl Driven for Dial {
 
     fn poll(&self, cx: &mut Context<'_>) -> Poll<Result<Dialed>> {
         let mut waker = Some(CallerWaker::new(cx.waker()));
+        let gate = self.gate.upgrade();
         let mut state = self.state.lock();
         std::mem::swap(&mut state.caller, &mut waker);
-        state.absent = false;
-        state.end = None;
+        // The helper can have checked the job out when its caller returns.
+        if let (Some(owner), Some(gate)) = (self.owner, &gate) {
+            gate.dial_polled(owner);
+        }
         let stage = if let Some(job) = state.checkout() {
             Stage::Stored(job)
         } else if matches!(state.stage, Stage::Over(_)) {
@@ -313,7 +314,7 @@ impl Driven for Dial {
         }
         drop(work);
         Poll::Ready(match result {
-            Ok(transport) => Ok(Dialed::Here(transport, ticket)),
+            Ok((transport, grant)) => Ok(Dialed::Here(transport, ticket.ready(grant))),
             Err(error) => {
                 // Before it is made this request's own, and before the clock is read: this
                 // can wake others and drop what is not ours.
@@ -346,29 +347,30 @@ impl Dialing {
         deadline: &Cutoff,
         work: impl Future<Output = Result<Transport>> + Send + 'static,
     ) -> Self {
-        let connects = Arc::new(AtomicBool::new(ticket.granted()));
+        let connection = ticket.connection();
+        let (slot, ticket) = ticket.split();
+        let connects = Arc::<AtomicBool>::default();
         let work: Work = {
-            let (home, slot) = (ticket.home().clone(), ticket.slot());
+            let home = ticket.home().clone();
             let (deadline, connects) = (deadline.clone(), Arc::clone(&connects));
             Work(Box::pin(async move {
-                if !connects.load(SeqCst) {
-                    let late = Error::timeout(ConnectStage::Pool, deadline.end());
-                    deadline.race(slot, late).await?;
-                    connects.store(true, SeqCst);
-                }
-                home.run(work).await
+                let late = Error::timeout(ConnectStage::Pool, deadline.end());
+                let grant = deadline.race(slot.acquire(), late).await?;
+                connects.store(true, SeqCst);
+                let transport = home.run(work).await?;
+                Ok((transport, grant))
             }))
         };
         let gate = ticket.gate().map_or_else(Weak::new, Arc::downgrade);
         let dial = Arc::new_cyclic(|dial| Dial {
             waker: Arc::new(Bell(Weak::clone(dial))).into(),
             gate,
-            connection: ticket.connection(),
+            owner: ticket.owner(),
+            connection,
             state: DialLock::new(State {
                 stage: Stage::Out,
                 ready: false,
-                end: None,
-                absent: false,
+
                 caller: None,
             }),
         });

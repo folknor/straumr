@@ -7,8 +7,7 @@
 //! - A connection has one request at a time, and none behind an answer after which it cannot be
 //!   trusted or used.
 //! - A request that fails has a server to blame for it, or found no place. If it says that nobody has
-//!   seen it, nobody has. None goes out twice, unless the client may make it again, and then on
-//!   another connection.
+//!   seen it, nobody has. No server sees the same request twice.
 //! - A connection that was idle for too long takes no request, and one that can be used again is.
 //!
 //! What a single connection makes of a transport that fails is for [`pump`](crate::pump).
@@ -45,6 +44,8 @@ const SURPLUS: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwrong";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Conduct {
     Keeps,
+    /// The second write takes no bytes.
+    WriteZero,
     /// It says with its first answer that there is no other.
     SaysClose,
     /// It closes behind its first answer without a word.
@@ -60,6 +61,7 @@ enum Conduct {
 impl Conduct {
     fn of(byte: u8) -> Self {
         match byte % 8 {
+            2 => Self::WriteZero,
             3 => Self::SaysClose,
             4 => Self::Closes,
             5 => Self::Surplus,
@@ -80,7 +82,7 @@ impl Conduct {
     fn most(self) -> usize {
         match self {
             Self::Keeps => usize::MAX,
-            Self::SaysClose | Self::Surplus | Self::Cuts => 1,
+            Self::WriteZero | Self::SaysClose | Self::Surplus | Self::Cuts => 1,
             // The client can ask again before it has heard of the end.
             Self::Closes | Self::Leaves => 2,
         }
@@ -108,6 +110,7 @@ struct Server {
     open: bool,
     /// It was idle for too long.
     expired: bool,
+    refused: Option<usize>,
 }
 
 /// All that the client has to do with.
@@ -132,6 +135,7 @@ impl Server {
     fn retired(&self) -> bool {
         let answered = !self.asked.is_empty();
         self.expired
+            || self.refused.is_some()
             || self.wire.told_end()
             || match self.conduct {
                 Conduct::SaysClose => answered && self.wire.unread() == 0,
@@ -144,6 +148,7 @@ impl Server {
     /// the next round the client knows. If a request of its own was lost with it, that was the one.
     fn vanished(&self, round: usize) -> bool {
         let gone = match self.conduct {
+            Conduct::WriteZero => return self.refused == Some(round),
             Conduct::Closes => self.asked.len() == 1,
             Conduct::Surplus => true,
             _ => false,
@@ -264,7 +269,14 @@ impl AsyncWrite for Line {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.call(cx, |server, _| server.wire.write(NOW, bytes))
+        self.call(cx, |server, round| {
+            if server.conduct == Conduct::WriteZero && !server.asked.is_empty() {
+                assert!(server.refused.replace(round).is_none());
+                server.wire.end(NOW, End::Eof);
+                return Answer::Ready(0);
+            }
+            server.wire.write(NOW, bytes)
+        })
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.call(cx, |server, round| {
@@ -302,6 +314,7 @@ impl Connector for Dialer {
             reader: None,
             open: true,
             expired: false,
+            refused: None,
         });
         let line = Line {
             world: Arc::clone(&self.0),
@@ -323,7 +336,15 @@ struct Got {
 
 async fn get(client: &Client, n: usize) -> Got {
     let request = Request::get(&format!("http://peer.invalid/{n}")).unwrap();
-    let kinds = |lost: &[straumr_http::Error]| lost.iter().map(straumr_http::Error::kind).collect();
+    let kinds = |lost: &[straumr_http::Error]| {
+        lost.iter()
+            .map(|error| {
+                assert!(error.unprocessed());
+                assert_eq!(error.dispatch(), Some(straumr_http::Dispatch::NotSent));
+                error.kind()
+            })
+            .collect()
+    };
     let mut lost = Vec::new();
     let result = async {
         let mut response = client.send(request).await?;
@@ -482,22 +503,16 @@ fn check(world: &World, rounds: &[Round], got: &[Vec<Got>], replays: bool, marks
                 got.lost.len() <= usize::from(replays),
                 "made again too often"
             );
-            assert!(asked.len() <= 1 + got.lost.len(), "it goes out twice");
+            assert!(asked.len() <= 1, "it goes out twice");
             let gone = |kind: &ErrorKind| {
                 use ErrorKind::{ConnectionClosed, Transport, Truncated};
                 matches!(kind, ConnectionClosed | Transport | Truncated)
             };
             assert!(got.lost.iter().all(gone), "made again for {:?}", got.lost);
-            if let [(first, nth, server), (second, ..)] = asked[..] {
-                assert_ne!(first, second, "on the same connection");
-                assert_eq!(server.conduct.fate(nth), Fate::Fails, "for nothing");
-                assert_ne!(server.conduct, Conduct::Cuts, "it had begun to answer");
-            }
             if again {
                 marks.reached("made again");
             }
             // That of the last attempt, if a server has seen it.
-            let seen = asked.len() == 1 + got.lost.len();
             let last = asked
                 .last()
                 .map(|&(_, nth, server)| server.conduct.fate(nth));
@@ -513,11 +528,15 @@ fn check(world: &World, rounds: &[Round], got: &[Vec<Got>], replays: bool, marks
                     marks.reached("no place");
                 }
                 Err(kind) => {
-                    let right = match last.filter(|_| seen) {
+                    let right = match last {
                         Some(Fate::Answered) => false,
                         Some(Fate::Fails) => gone(kind),
                         Some(Fate::Either) => *kind == ErrorKind::Protocol,
-                        None => *kind == ErrorKind::ConnectionClosed,
+                        None => {
+                            *kind == ErrorKind::ConnectionClosed
+                                || *kind == ErrorKind::Transport
+                                    && world.servers.iter().any(|s| s.refused == Some(at))
+                        }
                     };
                     assert!(right, "{kind:?} for {last:?}");
                     marks.reached("lost");
@@ -620,8 +639,13 @@ fn seeds() -> Vec<Seed> {
             &["answer", "lost", "used again"],
         ),
         Seed::new(
-            "a request that is made again",
+            "a sent request is never repeated",
             seed(true, &[7, 0], HOLDS, &[0, 0, 0]),
+            &["answer", "lost", "used again"],
+        ),
+        Seed::new(
+            "a request that is made again",
+            seed(true, &[2, 0], HOLDS, &[0, 0, 0]),
             &["answer", "made again", "used again"],
         ),
     ]

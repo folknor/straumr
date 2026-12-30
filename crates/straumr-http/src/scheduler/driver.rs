@@ -1,138 +1,56 @@
-//! The checkouts that would take a place on any connection of one route.
-use super::pipe::Room;
+//! Runtime resources keyed by scheduler identities. No user waker is
+//! cloned, invoked or destroyed under the route lock.
 use super::*;
-use crate::locks::WaitingLock;
-use std::sync::{Weak, atomic::AtomicUsize};
+use crate::{
+    client::{dial::Driven, pool::DialLease},
+    locks::SchedulerLock,
+    session::{Home, Room},
+    socket::tuning::OFFER_TIME,
+    *,
+};
+use std::{
+    pin::Pin,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    task::{Context, Poll, Waker},
+};
 use straumr_base::{
     RankedGuard, nothing_locked,
-    wakers::{CallerWaker, handoff},
+    panics::discard,
+    wakers::{CallerWaker, handoff, wake_all},
 };
+use straumr_time::Alarm;
 
-/// Shared by the callers that wait and by the connections of the route, those
-/// that come later too, so no connection has to be told who waits for it.
-///
-/// A place that comes free is offered to the caller that has waited longest, and
-/// only that one is woken. The offer is no claim: the place stays free in its
-/// connection, which can go idle, expire or be evicted as if there were none. All
-/// it does is that other callers that can wait do not see the place. Without it a
-/// caller that comes back for the next request has its old place again before
-/// anybody who was woken has run, each time.
-///
-/// Nobody can say whether that caller is still polled. A future that is kept and
-/// not polled, in a `select!` for one, must not cost others the place. So an offer
-/// lapses after [`OFFER_TIME`], for which the pump of the connection wakes, and
-/// that caller gets no other until it is polled again. It keeps its turn.
-///
-/// There are two who take a place without a look at offers: a caller that cannot
-/// wait for one, and one that is about to return the failure of a shared dial.
-/// Whoever has the turn to dial waits for a place that only an offer hides from it, but
-/// no longer than an offer lasts.
-///
-/// A caller that makes its request again after a connection was lost wants none that
-/// was in the pool before that. It has its turn like the others, and is offered
-/// places on later connections only.
 pub(crate) struct Waiting {
-    table: WaitingLock<Table>,
+    table: SchedulerLock<Table>,
     turn: Duration,
 }
-
-impl Default for Waiting {
-    fn default() -> Self {
-        Self::new(OFFER_TIME)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(super) struct WaiterId(u64);
-
 #[derive(Default)]
 struct Table {
-    last: u64,
-    /// In the order in which they came.
-    waiters: BTreeMap<WaiterId, Seat>,
-    /// At most one for each of them, and for each connection no more than it has
-    /// places free.
-    offers: BTreeMap<WaiterId, Offer>,
-    /// The last to have the turn to dial. It can be waiting because of an offer to another. It
-    /// is woken when anybody leaves, since that can be what it waits for.
-    first: Option<WaiterId>,
+    plan: Scheduler,
+    ports: BTreeMap<WaiterId, Port>,
+    dial: Option<Weak<dyn Driven>>,
+    finished: Option<Finished>,
+    attended: bool,
+    attendant: Option<Waker>,
 }
-
 #[derive(Default)]
-struct Seat {
+struct Port {
     waker: Option<CallerWaker>,
-    /// It gets no offer: it is about to leave, or let one lapse and was not polled
-    /// since.
-    absent: bool,
-    /// Only connections that came into the pool after this are of use to it.
-    after: Option<Stamp>,
+    failure: Option<Error>,
+    cap: Option<Weak<dyn Room>>,
 }
-
-struct Offer {
-    waiter: WaiterId,
-    cap: Weak<dyn Room>,
-    /// Set by the pump when it first sees the offer.
-    end: Option<Deadline>,
-}
-
-impl Table {
-    /// Takes back the offers of a connection that are more than its free places, the
-    /// latest first, and returns how many are left. Whoever loses one was woken for
-    /// it and has not looked since, so it needs no other wake.
-    fn trim(&mut self, cap: &Weak<dyn Room>, free: usize) -> usize {
-        let mut held = 0;
-        self.offers.retain(|_, offer| {
-            let own = offer.cap.ptr_eq(cap);
-            held += usize::from(own);
-            !own || held <= free
-        });
-        held.min(free)
-    }
-
-    /// Brings the offers of a connection in line with its free places.
-    fn align(&mut self, cap: &Weak<dyn Room>, opened: Stamp, free: usize) -> Calls {
-        let mut held = self.trim(cap, free);
-        let mut calls = Calls::default();
-        if held == free {
-            return calls;
-        }
-        for (&waiter, seat) in &mut self.waiters {
-            if seat.absent || !opened.newer_than(seat.after) || self.offers.contains_key(&waiter) {
-                continue;
-            }
-            self.offers.insert(
-                waiter,
-                Offer {
-                    waiter,
-                    cap: Weak::clone(cap),
-                    end: None,
-                },
-            );
-            calls.offered = true;
-            calls.wakers.extend(seat.waker.take());
-            held += 1;
-            if held == free {
-                break;
-            }
-        }
-        calls
-    }
-
-    fn offer_to(&self, waiter: WaiterId) -> Option<&Offer> {
-        self.offers.get(&waiter)
-    }
-}
-
-/// A caller that waits. Only one that has found no place is to become this: whoever is
-/// in the table is offered places, and the pump arms a timer for each offer, also if the
-/// caller is gone a moment later. Drop it without the lock of the pool.
 pub(crate) struct Waiter {
     waiting: Arc<Waiting>,
     id: WaiterId,
-    // Returned after removing the registration, including on cancellation.
-    _permit: Permit,
+    permit: Option<Permit>,
 }
-
+pub(crate) struct Finished {
+    pub transport: Transport,
+    pub ticket: DialLease,
+}
 #[derive(Clone, Default)]
 pub(crate) struct Permits {
     free: Arc<AtomicUsize>,
@@ -143,7 +61,7 @@ impl Permits {
             free: Arc::new(AtomicUsize::new(count)),
         }
     }
-    pub(super) fn try_take(&self) -> Option<Permit> {
+    pub(crate) fn try_take(&self) -> Option<Permit> {
         self.free
             .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
             .ok()?;
@@ -154,12 +72,12 @@ impl Permits {
         self.free.load(SeqCst)
     }
     #[cfg(test)]
-    pub(super) fn set_available(&self, count: usize) {
+    pub(crate) fn set_available(&self, count: usize) {
         self.free.store(count, SeqCst);
     }
 }
 
-pub(super) struct Permit(Permits);
+pub(crate) struct Permit(Permits);
 impl Drop for Permit {
     fn drop(&mut self) {
         self.0.free.fetch_add(1, SeqCst);
@@ -185,7 +103,7 @@ pub(crate) struct Calls {
     wakers: Vec<CallerWaker>,
     /// There is a new offer, also if its caller has left no waker yet. The pump has
     /// to be woken for it, to see to its end.
-    pub(super) offered: bool,
+    pub(crate) offered: bool,
 }
 
 impl Drop for Calls {
@@ -196,222 +114,391 @@ impl Drop for Calls {
     }
 }
 
+impl Table {
+    fn wake(&mut self, id: WaiterId) -> Option<CallerWaker> {
+        self.ports.get_mut(&id)?.waker.take()
+    }
+    fn offers(&mut self, ids: Vec<WaiterId>, cap: &Weak<dyn Room>) -> Calls {
+        let offered = !ids.is_empty();
+        let wakers = ids
+            .into_iter()
+            .filter_map(|id| {
+                let p = self.ports.get_mut(&id)?;
+                p.cap = Some(Weak::clone(cap));
+                p.waker.take()
+            })
+            .collect();
+        Calls { offered, wakers }
+    }
+    fn fail(&mut self, error: &Error) -> Vec<CallerWaker> {
+        let mut calls: Vec<_> = self
+            .plan
+            .fail()
+            .into_iter()
+            .filter_map(|id| {
+                let port = self.ports.get_mut(&id)?;
+                port.failure = Some(error.clone());
+                port.waker.take()
+            })
+            .collect();
+        calls.extend(self.attendant.take().map(CallerWaker::from));
+        calls
+    }
+}
+impl Default for Waiting {
+    fn default() -> Self {
+        Self::new(OFFER_TIME)
+    }
+}
 impl Waiting {
     pub(crate) fn new(turn: Duration) -> Self {
         Self {
-            table: WaitingLock::default(),
             turn,
+            table: SchedulerLock::default(),
         }
     }
-
     fn lock(&self) -> RankedGuard<'_, Table> {
         self.table.lock()
     }
-
-    /// The caller can use connections that came into the pool after `after`. None admits any age.
+    pub(crate) fn in_use(&self) -> bool {
+        self.lock().plan.occupied()
+    }
     #[cfg(test)]
     fn join(self: Arc<Self>, after: Option<Stamp>) -> Waiter {
         self.admit(after, &Permits::new(1)).unwrap()
     }
-
     pub(crate) fn admit(self: Arc<Self>, after: Option<Stamp>, free: &Permits) -> Option<Waiter> {
         let permit = free.try_take()?;
-        let mut table = self.lock();
-        table.last = table.last.checked_add(1)?;
-        let id = WaiterId(table.last);
-        let seat = Seat {
-            after,
-            ..Seat::default()
-        };
-        table.waiters.insert(id, seat);
-        drop(table);
+        let mut t = self.lock();
+        let id = t.plan.arrive(after)?;
+        t.ports.insert(id, Port::default());
+        drop(t);
         Some(Waiter {
             waiting: self,
             id,
-            _permit: permit,
+            permit: Some(permit),
         })
     }
-
-    /// The connection has `free` places. Its capacity is locked here and in all
-    /// that follows with a `cap`, so that the number is right. `opened` is when the
-    /// connection came into the pool.
-    pub(super) fn offer(&self, cap: &Weak<dyn Room>, opened: Stamp, free: usize) -> Calls {
-        self.lock().align(cap, opened, free)
+    #[cfg(test)]
+    pub(crate) fn joined(&self) -> u64 {
+        self.lock().plan.last
     }
-
-    /// The connection has no more than `free` places. Offers none.
-    pub(super) fn trim(&self, cap: &Weak<dyn Room>, free: usize) {
-        self.lock().trim(cap, free);
+    #[cfg(all(test, feature = "tokio"))]
+    pub(crate) fn is_attended(&self) -> bool {
+        self.lock().attendant.is_some()
     }
-
-    /// Whether one of the `free` places, of which there is one at least, is there for
-    /// `claim`, which then takes it.
-    pub(super) fn take(&self, cap: &Weak<dyn Room>, free: usize, claim: Claim<'_>) -> bool {
-        let mut table = self.lock();
+    pub(crate) fn offer(&self, cap: &Weak<dyn Room>, opened: Stamp, free: usize) -> Calls {
+        let mut t = self.lock();
+        let ids = t.plan.align(opened, free);
+        t.offers(ids, cap)
+    }
+    pub(crate) fn trim(&self, opened: Stamp, free: usize) {
+        self.lock().plan.trim(opened, free);
+    }
+    pub(crate) fn take(&self, opened: Stamp, free: usize, claim: Claim<'_>) -> bool {
         let own = match claim {
             Claim::Any => {
-                table.trim(cap, free - 1);
+                self.trim(opened, free - 1);
                 return true;
             }
             Claim::Newcomer => None,
-            Claim::Waiter(waiter) if std::ptr::eq(self, waiter.waiting.as_ref()) => Some(waiter.id),
+            Claim::Waiter(w) if std::ptr::eq(self, w.waiting.as_ref()) => Some(w.id),
             Claim::Waiter(_) => return false,
         };
-        let here = |offer: &Offer| offer.cap.ptr_eq(cap);
-        let others = table
-            .offers
-            .values()
-            .filter(|offer| here(offer) && Some(offer.waiter) != own);
-        let there = others.count() < free;
-        if there && own.is_some() {
-            table
-                .offers
-                .retain(|_, offer| Some(offer.waiter) != own || !here(offer));
-        }
-        there
+        self.lock().plan.take(opened, free, own)
     }
-
-    /// How many callers have waited so far.
-    #[cfg(test)]
-    pub(crate) fn joined(&self) -> u64 {
-        self.lock().last
-    }
-
-    /// The caller does not use its offer, which goes on to the next.
-    pub(super) fn withdraw(
+    pub(crate) fn withdraw(
         &self,
         cap: &Weak<dyn Room>,
         opened: Stamp,
         free: usize,
-        waiter: WaiterId,
+        id: WaiterId,
     ) -> Calls {
-        let mut table = self.lock();
-        table
-            .offers
-            .retain(|_, offer| offer.waiter != waiter || !offer.cap.ptr_eq(cap));
-        table.align(cap, opened, free)
+        let mut t = self.lock();
+        t.plan.withdraw(id, opened);
+        let ids = t.plan.align(opened, free);
+        t.offers(ids, cap)
     }
-
-    /// Passes on the offers that have lapsed. Returns when the next one does.
-    pub(super) fn lapse(
+    pub(crate) fn lapse(
         &self,
         cap: &Weak<dyn Room>,
         opened: Stamp,
         free: usize,
-        now: straumr_time::Reading,
+        now: Reading,
     ) -> (Calls, Deadline) {
-        let mut table = self.lock();
-        let Table {
-            waiters, offers, ..
-        } = &mut *table;
-        offers.retain(|_, offer| {
-            let over = offer.cap.ptr_eq(cap)
-                && offer.end.is_some_and(|end| end.passed(now).unwrap_or(true));
-            if over && let Some(seat) = waiters.get_mut(&offer.waiter) {
-                seat.absent = true;
-            }
-            !over
-        });
-        let calls = table.align(cap, opened, free);
-        let mut next = Deadline::Never;
-        for offer in table.offers.values_mut() {
-            if offer.cap.ptr_eq(cap) {
-                let end = offer
-                    .end
-                    .get_or_insert_with(|| Deadline::after(now, self.turn));
-                next = next.earlier(*end).expect("one session clock");
-            }
+        let mut t = self.lock();
+        let (ids, end) = t.plan.lapse(opened, free, now, self.turn);
+        (t.offers(ids, cap), end)
+    }
+    pub(crate) fn dial_polled(&self, id: WaiterId) {
+        let mut t = self.lock();
+        if t.plan.turn == Turn::Dialing(id) {
+            t.plan.polled(id);
         }
-        (calls, next)
+    }
+    pub(crate) fn call(&self) {
+        let wake = self.lock().attendant.take();
+        wake_all(wake);
+    }
+    fn duty(&self, now: Reading, waker: &Waker) -> Task {
+        let mut t = self.lock();
+        t.attendant = Some(waker.clone());
+        match t.plan.duty(now, self.turn) {
+            Duty::Over => {
+                t.attended = false;
+                t.attendant = None;
+                Task::Over
+            }
+            Duty::Wait(end) => Task::Wait(end),
+            Duty::Clear => Task::TakeDown(t.finished.take()),
+            Duty::Dial => Task::Dial(Weak::clone(t.dial.as_ref().unwrap())),
+            Duty::Wake(next) => Task::Wake(next.and_then(|id| t.wake(id))),
+        }
+    }
+    fn deserted(&self) {
+        let gone = Error::new(crate::Reason::Local(crate::LocalKind::Task));
+        let mut t = self.lock();
+        t.attended = false;
+        let wakers = t.fail(&gone);
+        let finished = t.finished.take();
+        let dial = t.dial.take().and_then(|d| d.upgrade());
+        drop(t);
+        discard(finished);
+        if let Some(dial) = dial {
+            dial.lost(gone);
+        }
+        wake_all(wakers);
+    }
+    fn clear(&self, finished: Option<Finished>) {
+        discard(finished);
+        let mut t = self.lock();
+        if t.plan.turn != Turn::Clearing {
+            return;
+        }
+        let wake = t.plan.pass().and_then(|id| t.wake(id));
+        let attendant = t.attendant.take().map(CallerWaker::from);
+        drop(t);
+        wake_all(wake.into_iter().chain(attendant));
     }
 }
-
 impl Waiter {
-    /// Look for a place after this and not before: one that comes free in between
-    /// would wake nobody.
-    pub(crate) fn watch(&self, waker: &Waker) {
-        let mut waker = Some(CallerWaker::new(waker));
-        if let Some(seat) = self.waiting.lock().waiters.get_mut(&self.id) {
-            seat.absent = false;
-            std::mem::swap(&mut seat.waker, &mut waker);
-        }
-        // What was there before is dropped here, without the lock.
-        discard(waker);
+    pub(crate) fn gate(&self) -> &Arc<Waiting> {
+        &self.waiting
     }
-
-    /// Before the look of a caller that has the turn to dial, and of no other.
-    pub(crate) fn lead(&self) {
-        self.waiting.lock().first = Some(self.id);
+    pub(crate) fn failure(&self) -> Option<Error> {
+        self.waiting.lock().ports[&self.id].failure.clone()
     }
-
-    /// Whether it has an offer, and so has to look again if it found no place: a
-    /// connection that can no longer keep an offer takes it back, so this one came
-    /// during that look.
+    #[cfg(test)]
     pub(crate) fn offered(&self) -> bool {
-        self.waiting.lock().offer_to(self.id).is_some()
+        self.waiting.lock().plan.callers[&self.id].offer.is_some()
     }
-
-    /// Hands an offer that it does not use on to the next, for whom it is hidden
-    /// until then. It gets no other, so none is lost with it.
-    fn leave(&self) -> Calls {
-        let mut table = self.waiting.lock();
-        if let Some(seat) = table.waiters.get_mut(&self.id) {
-            seat.absent = true;
-        }
-        let cap = table.offer_to(self.id).map(|offer| Weak::clone(&offer.cap));
-        drop(table);
-        let Some(cap) = cap else {
-            return Calls::default();
-        };
-        if let Some(cap) = cap.upgrade() {
-            return cap.withdraw(self.id);
-        }
-        let mut table = self.waiting.lock();
-        table.offers.remove(&self.id);
-        Calls::default()
-    }
-
-    /// It found no place and goes on without one, so it gets no offer any more.
-    /// False if one came during the look, which then has to be made again. The pool
-    /// is locked from that look to here.
+    #[cfg(test)]
     pub(crate) fn resign(&self) -> bool {
-        let mut table = self.waiting.lock();
-        if table.offer_to(self.id).is_some() {
-            return false;
+        self.waiting.lock().plan.resign(self.id)
+    }
+    pub(crate) fn ticket(mut self) -> Self {
+        self.permit = None;
+        let old = self.waiting.lock().wake(self.id);
+        discard(old);
+        self
+    }
+    pub(crate) fn watch(&self, waker: &Waker) {
+        let waker = CallerWaker::new(waker);
+        let mut t = self.waiting.lock();
+        t.plan.polled(self.id);
+        let old = t.ports.get_mut(&self.id).unwrap().waker.replace(waker);
+        drop(t);
+        discard(old);
+    }
+    pub(crate) fn immediate(&self, hidden: bool, now: Reading) -> bool {
+        let mut t = self.waiting.lock();
+        t.plan.handover.is_none()
+            && t.plan
+                .decide(self.id, false, hidden, now, self.waiting.turn)
+                == Admission::Dial
+    }
+    pub(crate) fn decide(
+        &self,
+        fallback: bool,
+        hidden: bool,
+        now: Reading,
+    ) -> (Admission, Option<Finished>) {
+        let mut t = self.waiting.lock();
+        let action = t
+            .plan
+            .decide(self.id, fallback, hidden, now, self.waiting.turn);
+        let finished = if matches!(action, Admission::Collect | Admission::Discard) {
+            t.finished.take()
+        } else {
+            None
+        };
+        (action, finished)
+    }
+    pub(crate) fn dials(&self, dial: Weak<dyn Driven>) -> Option<Error> {
+        let mut t = self.waiting.lock();
+        if t.plan.dial(self.id) {
+            t.dial = Some(dial);
         }
-        if let Some(seat) = table.waiters.get_mut(&self.id) {
-            seat.absent = true;
+        t.ports[&self.id].failure.clone()
+    }
+    pub(crate) fn id(&self) -> WaiterId {
+        self.id
+    }
+    pub(crate) fn help(&self, now: Reading) -> Option<Deadline> {
+        self.waiting
+            .lock()
+            .plan
+            .help(self.id, now, self.waiting.turn)
+    }
+    pub(crate) fn finish(
+        self,
+        transport: Transport,
+        ticket: DialLease,
+        number: Stamp,
+        end: Deadline,
+    ) {
+        let mut finished = Some(Finished { transport, ticket });
+        let mut t = self.waiting.lock();
+        if t.plan.finish(self.id, number, end) {
+            std::mem::swap(&mut t.finished, &mut finished);
         }
-        true
+        drop(t);
+        discard(finished);
+    }
+    pub(crate) fn fail(&self, error: &Error) -> Vec<CallerWaker> {
+        let mut t = self.waiting.lock();
+        if t.plan.turn.owner() != Some(self.id) {
+            return Vec::new();
+        }
+        t.dial = None;
+        t.fail(error)
+    }
+    pub(crate) fn fallback(&self, opened: Stamp) -> Vec<CallerWaker> {
+        let mut t = self.waiting.lock();
+        t.plan.fallback(opened);
+        t.ports
+            .values_mut()
+            .filter_map(|p| p.waker.take())
+            .collect()
+    }
+    pub(crate) fn attend(&self, home: &Home, clock: &Arc<dyn Clock>) {
+        home.attend(|| {
+            let mut t = self.waiting.lock();
+            if t.attended || t.plan.callers[&self.id].failed {
+                return None;
+            }
+            t.attended = true;
+            drop(t);
+            Some(Attendant {
+                gate: Arc::downgrade(&self.waiting),
+                alarm: Alarm::off(Arc::clone(clock)),
+                over: false,
+            })
+        });
     }
 }
-
 impl Drop for Waiter {
     fn drop(&mut self) {
-        // Dropped last, without the lock: they run any code.
-        let mut first = Calls::default();
-        let _next = self.leave();
-        let mut table = self.waiting.lock();
-        let _seat = table.waiters.remove(&self.id);
-        if table.first == Some(self.id) {
-            table.first = None;
+        let mut t = self.waiting.lock();
+        let port = t.ports.remove(&self.id).unwrap();
+        if t.plan.turn.owner() == Some(self.id) {
+            t.dial = None;
         }
-        let id = table.first;
-        if let Some(seat) = id.and_then(|id| table.waiters.get_mut(&id)) {
-            first.wakers.extend(seat.waker.take());
+        let (offered, clears, next) = t.plan.leave(self.id);
+        let finished = if clears { t.finished.take() } else { None };
+        let wake = next.and_then(|id| t.wake(id));
+        let attendant = t.attendant.take().map(CallerWaker::from);
+        drop(t);
+        self.permit = None;
+        if offered && let Some(cap) = port.cap.as_ref().and_then(Weak::upgrade) {
+            drop(cap.withdraw(self.id));
         }
-        drop(table);
+        discard(port);
+        wake_all(wake.into_iter().chain(attendant));
+        if clears {
+            self.waiting.clear(finished);
+        }
+    }
+}
+enum Task {
+    /// Until then, or until it is called.
+    Wait(Deadline),
+    Wake(Option<CallerWaker>),
+    Dial(Weak<dyn Driven>),
+    TakeDown(Option<Finished>),
+    Over,
+}
+
+/// See [`Waiting`]. It is there from before it is spawned, so that a runtime that takes no more
+/// tasks is noticed too. It keeps the gate only while it is polled.
+struct Attendant {
+    gate: Weak<Waiting>,
+    alarm: Alarm,
+    over: bool,
+}
+
+impl Future for Attendant {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let Some(gate) = self.gate.upgrade() else {
+            self.over = true;
+            return Poll::Ready(());
+        };
+        loop {
+            let now = straumr_time::now(self.alarm.cutoff().clock().as_ref());
+            let end = match gate.duty(now, cx.waker()) {
+                Task::Over => {
+                    self.over = true;
+                    return Poll::Ready(());
+                }
+                Task::Wake(next) => {
+                    wake_all(next);
+                    continue;
+                }
+                Task::TakeDown(finished) => {
+                    gate.clear(finished);
+                    continue;
+                }
+                Task::Wait(end) => end,
+                Task::Dial(dial) => {
+                    let Some(dial) = dial.upgrade() else {
+                        return Poll::Pending;
+                    };
+                    let Some(end) = dial.help(now) else {
+                        // Others have their turn on this thread as well.
+                        straumr_time::repoll(cx.waker());
+                        return Poll::Pending;
+                    };
+                    end
+                }
+            };
+            self.alarm.set(end);
+            std::task::ready!(self.alarm.poll(cx));
+        }
     }
 }
 
+impl Drop for Attendant {
+    fn drop(&mut self) {
+        if !self.over
+            && let Some(gate) = self.gate.upgrade()
+        {
+            gate.deserted();
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::Retirement;
+    use crate::session::{Entry, Reservation, TestLine as Line, connection};
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn exhausted_identities_return_the_admission_permit() {
         let waiting = Arc::new(Waiting::default());
-        waiting.lock().last = u64::MAX;
+        waiting.lock().plan.last = u64::MAX;
         let free = Permits::new(1);
         assert!(waiting.admit(None, &free).is_none());
         assert_eq!(free.available(), 1);
@@ -481,13 +568,18 @@ mod tests {
         let last = look(&entry, &second);
         assert!(last.is_none(), "it is offered to the first");
         drop(first);
-        assert_eq!(route.waiting.lock().waiters.len(), 2);
+        assert_eq!(route.waiting.lock().plan.callers.len(), 2);
     }
 
     impl Route {
         fn offers(&self) -> Vec<WaiterId> {
             let table = self.waiting.lock();
-            table.offers.keys().copied().collect()
+            table
+                .plan
+                .callers
+                .iter()
+                .filter_map(|(&id, c)| c.offer.map(|_| id))
+                .collect()
         }
     }
     fn look(entry: &Entry, waiter: &Waiter) -> Option<Reservation> {
@@ -558,7 +650,7 @@ mod tests {
             let table = route.waiting.lock();
             for (id, entry) in [(again.id, &new), (any.id, &old)] {
                 assert!(std::ptr::addr_eq(
-                    table.offers[&id].cap.as_ptr(),
+                    table.ports[&id].cap.as_ref().unwrap().as_ptr(),
                     Arc::as_ptr(&entry.capacity()),
                 ));
             }
@@ -600,10 +692,11 @@ mod tests {
         route
             .waiting
             .lock()
-            .waiters
+            .plan
+            .callers
             .get_mut(&first.id)
             .unwrap()
-            .absent = true;
+            .presence = Presence::Absent;
         one.capacity().set_max(0);
         assert!(route.offers().is_empty());
         drop(busy);

@@ -1,16 +1,17 @@
 //! Connection admission and reuse. The pool never runs a connector.
-use super::{
-    dial::Driven,
-    gate::{Gate, Look, Spot},
-    *,
+use super::{dial::Driven, *};
+use crate::session::Retirement;
+use crate::{
+    RouteId, WeakRouteId,
+    locks::PoolLock,
+    scheduler::{self, Admission, slots::Granted},
 };
-use crate::{RouteId, WeakRouteId, locks::PoolLock};
 use std::sync::{
     Weak,
     atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
 };
 use straumr_base::{RankedGuard, panics::discard, wakers::wake_all};
-use straumr_diagnostics::{Event, HttpRetirement as Retirement, report};
+use straumr_diagnostics::{Event, report};
 use straumr_time::Reading;
 
 use crate::socket::tuning::{KNOWN_PATH_BYTES, KNOWN_PATHS, OFFER_TIME};
@@ -23,10 +24,10 @@ pub(super) struct Pool {
     /// those that are lost, all in the order in which it happened. A clock could
     /// not tell: it may stand still between two of them, and requests from two
     /// runtimes need not share one.
-    count: Arc<session::Sequence>,
+    count: Arc<scheduler::Sequence>,
     slots: Arc<Slots>,
     turn: Duration,
-    pending: session::Permits,
+    pending: scheduler::Permits,
     max_origins: OriginCount,
     max_connections_per_host: ConnectionsPerHost,
     max_idle: Option<NonZeroUsize>,
@@ -54,16 +55,22 @@ use memory::{Asked, Known, PathKey};
 /// A fresh answer can only belong to a selected route. An Elsewhere
 /// checkout reuses the decision without recording it a second time.
 pub(super) enum Way {
-    Recorded(RoutePartition),
+    Recorded(Arc<url::Origin>, Home, RoutePartition),
     Answer(Asked, RouteId),
 }
 impl Way {
     pub(super) fn take_answer(&mut self) -> Self {
-        let partition = match self {
-            Self::Recorded(p) => p.clone(),
-            Self::Answer(_, id) => RoutePartition::Chosen(id.clone()),
+        let next = match self {
+            Self::Recorded(key, home, p) => {
+                Self::Recorded(Arc::clone(key), home.clone(), p.clone())
+            }
+            Self::Answer(a, id) => Self::Recorded(
+                Arc::clone(&a.origin),
+                a.home.clone(),
+                RoutePartition::Chosen(id.clone()),
+            ),
         };
-        std::mem::replace(self, Self::Recorded(partition))
+        std::mem::replace(self, next)
     }
 }
 pub(super) enum Recalled {
@@ -93,7 +100,7 @@ trait Pooled: Send + Sync {
     fn reserve_at(&self, now: Reading, claim: Claim<'_>) -> Option<Reservation>;
     fn has_room(&self) -> bool;
     fn busy(&self) -> bool;
-    fn excess(&self) -> bool;
+    fn eviction(&self) -> scheduler::Eviction;
     fn leaving(&self) -> bool;
     fn retire(self: Box<Self>, reason: Retirement);
 }
@@ -107,8 +114,8 @@ impl Pooled for Entry {
     fn busy(&self) -> bool {
         Self::busy(self)
     }
-    fn excess(&self) -> bool {
-        Self::excess(self)
+    fn eviction(&self) -> scheduler::Eviction {
+        Self::eviction(self)
     }
     fn leaving(&self) -> bool {
         Self::leaving(self)
@@ -126,19 +133,13 @@ struct Connection {
     entry: Box<dyn Pooled>,
 }
 
-#[derive(Default)]
-struct Schedule {
-    gate: Weak<Gate>,
-    waiting: Weak<Waiting>,
-}
-
 struct Origin {
     last_checkout: Stamp,
-    idle_room: session::Permits,
+    idle_room: scheduler::Permits,
     connections: Vec<Connection>,
-    /// The pool never owns the failure of a dial: its cause can itself own a client or a
-    /// response. A gate that has one leaves this map first.
-    routes: HashMap<RouteKey, Schedule>,
+    /// The route owns any shared dial error, which can itself hold a client.
+    /// Only reservations, callers and the connections keep the route alive.
+    routes: HashMap<RouteKey, Weak<Waiting>>,
     paths: HashMap<PathKey, Known>,
     pending: InFlight,
 }
@@ -160,7 +161,7 @@ impl Origin {
     fn new(number: Stamp, max_idle: Option<NonZeroUsize>) -> Self {
         Self {
             last_checkout: number,
-            idle_room: session::Permits::new(max_idle.map_or(0, NonZeroUsize::get)),
+            idle_room: scheduler::Permits::new(max_idle.map_or(0, NonZeroUsize::get)),
             connections: Vec::new(),
             routes: HashMap::new(),
             paths: HashMap::new(),
@@ -168,44 +169,20 @@ impl Origin {
         }
     }
 
-    fn schedule(&mut self, route: &RouteKey) -> &mut Schedule {
-        if !self.routes.contains_key(route) {
-            self.routes.retain(|_, entry| {
-                entry.gate.strong_count() > 0 || entry.waiting.strong_count() > 0
-            });
-        }
-        self.routes.entry(route.clone()).or_default()
-    }
-    fn gate(&mut self, route: &RouteKey) -> Arc<Gate> {
-        let schedule = self.schedule(route);
-        if let Some(gate) = schedule.gate.upgrade().filter(|gate| !gate.failed()) {
-            return gate;
-        }
-        let gate = Arc::<Gate>::default();
-        schedule.gate = Arc::downgrade(&gate);
-        gate
-    }
     fn waiting(&mut self, route: &RouteKey, turn: Duration) -> Arc<Waiting> {
-        let schedule = self.schedule(route);
-        if let Some(waiting) = schedule.waiting.upgrade() {
-            return waiting;
+        if let Some(w) = self.routes.get(route).and_then(Weak::upgrade) {
+            return w;
         }
+        self.routes.retain(|_, w| w.strong_count() > 0);
         let waiting = Arc::new(Waiting::new(turn));
-        schedule.waiting = Arc::downgrade(&waiting);
+        self.routes.insert(route.clone(), Arc::downgrade(&waiting));
         waiting
     }
 
-    /// The peer chose HTTP/1, whose connections serve one caller each, so there
-    /// is no dial worth waiting for. What it chose on a different route says
-    /// nothing about ours. Once the last such entry is leaving, the next
-    /// dial can be shared again, even before the pool prunes it.
-    fn fell_back(&self, route: &Wanted) -> bool {
+    fn live(&self, route: &Wanted) -> impl Iterator<Item = Protocol> {
         self.of(route)
-            .any(|c| c.protocol == Protocol::Http1 && !c.entry.leaving())
-    }
-
-    fn shares(&self, route: &Wanted) -> bool {
-        route.preferred == Protocol::Http2 && !self.fell_back(route)
+            .filter(|c| !c.entry.leaving())
+            .map(|c| c.protocol)
     }
 
     fn of(&self, route: &Wanted) -> impl Iterator<Item = &Connection> {
@@ -216,14 +193,6 @@ impl Origin {
 
     fn reserve(&self, route: &Wanted, now: Reading, claim: Claim<'_>) -> Option<Reservation> {
         self.of(route).find_map(|c| c.entry.reserve_at(now, claim))
-    }
-
-    /// Whether a caller that has just found no place should not dial for one yet:
-    /// there is a place that is offered to somebody else, or it has an offer
-    /// itself by now. If not, it gets no offer from here on.
-    fn worth_waiting(&self, route: &Wanted, waiter: &Waiter) -> bool {
-        let hidden = self.of(route).any(|c| c.entry.has_room());
-        hidden || !waiter.resign()
     }
 
     fn begin_dial(&mut self) -> PendingDial {
@@ -239,36 +208,23 @@ impl Origin {
             && !self
                 .routes
                 .values()
-                .any(|entry| entry.gate.upgrade().is_some_and(|gate| gate.in_use()))
+                .any(|entry| entry.upgrade().is_some_and(|gate| gate.in_use()))
             && !self.connections.iter().any(|c| c.entry.busy())
     }
 
-    // Reservations and evictions both run under the topology lock, so a
-    // connection that is idle or leaving stays so here. An entry that is
-    // dropped retires its connection. Those that are to go in a moment anyway come first: see
-    // [`EXCESS_FIRST`].
-    fn evict(&mut self, reason: Retirement, excess: bool) -> bool {
-        let spare = self.connections.iter().position(|c| {
-            if excess {
-                c.entry.excess()
-            } else {
-                !c.entry.busy()
-            }
-        });
-        let Some(at) = spare else {
-            return false;
-        };
-        self.connections.swap_remove(at).entry.retire(reason);
-        true
+    fn candidates(&self) -> impl Iterator<Item = (usize, scheduler::Eviction)> {
+        self.connections
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (i, c.entry.eviction()))
     }
-
+    fn evict(&mut self, at: usize, reason: Retirement) {
+        self.connections.swap_remove(at).entry.retire(reason);
+    }
     fn prune(&mut self) {
         self.connections.retain(|c| !c.entry.leaving());
     }
 }
-/// The passes over all connections that could make room for another.
-const EXCESS_FIRST: [bool; 2] = [true, false];
-
 /// Nobody waits here for a connection that is in use. Only the polls of its caller read the
 /// response that frees it, and that caller can be parked, or be the one that asks. So the wait
 /// would have no other end than a timeout, and none at all without one. What is waited for
@@ -285,64 +241,111 @@ pub(super) enum Checkout {
     Dial(DialTicket),
     /// Another caller's dial, which that one did not see to its end.
     // In this order: the room is given back last.
-    Dialed(Transport, DialTicket),
+    Dialed(Transport, DialTicket<Granted>),
 }
 
 enum Entered {
     Ahead(Checkout),
     /// The spot also pins its origin, polled or not, until its dial fails. It can have the
     /// turn already.
-    Behind(Wanted, Spot, Waiter),
+    Behind(Wanted, Waiter),
 }
 
 /// The right to dial, and the room for the connection. If it has a spot at the gate, the turn
 /// goes on only after checkin, so that callers of HTTP/2 can share the first connection or
 /// hear of its failure before they dial. Only [`Dialing`] may keep one from one poll to the
 /// next: the gate can look after that and not after a ticket by itself.
-pub(super) struct DialTicket {
-    lease: DialLease,
+pub(crate) struct DialTicket<S = Slot> {
+    lease: DialLease<S>,
     // Whoever waits at the gate goes on when it is dropped, and must find
     // the host's and the client's room given back by then.
-    spot: Option<Spot>,
+    spot: Option<Waiter>,
 }
 
 /// The transport can wait at a gate with this lease. It cannot
 /// retain a spot on that gate through the lease.
-pub(super) struct DialLease {
+pub(crate) struct DialLease<S = Granted> {
     pool: Arc<Pool>,
     key: Arc<url::Origin>,
     route: RouteKey,
     preferred: Protocol,
     home: Home,
     pending: PendingDial,
-    slot: Slot,
+    slot: S,
+    handed_over: bool,
 }
 
-impl DialTicket {
-    pub fn granted(&self) -> bool {
-        self.lease.slot.granted()
+impl<S> DialTicket<S> {
+    fn replace<T>(self, next: T) -> (S, DialTicket<T>) {
+        let DialLease {
+            pool,
+            key,
+            route,
+            preferred,
+            home,
+            pending,
+            slot,
+            handed_over,
+        } = self.lease;
+        (
+            slot,
+            DialTicket {
+                spot: self.spot,
+                lease: DialLease {
+                    pool,
+                    key,
+                    route,
+                    preferred,
+                    home,
+                    pending,
+                    slot: next,
+                    handed_over,
+                },
+            },
+        )
     }
-
-    /// Ready once it is [`granted`](Self::granted).
-    pub fn slot(&self) -> impl Future<Output = Result<()>> + Send + use<> {
-        self.lease.slot.wait()
-    }
-
     pub fn home(&self) -> &Home {
         &self.lease.home
     }
 
-    pub fn gate(&self) -> Option<&Arc<Gate>> {
-        self.spot.as_ref().map(Spot::gate)
+    pub fn gate(&self) -> Option<&Arc<Waiting>> {
+        self.spot.as_ref().map(Waiter::gate)
     }
 
-    /// As [`Spot::dials`].
+    /// As [`Waiter::dials`].
     pub fn dials(&self, dial: Weak<dyn Driven>) -> Option<Error> {
         self.spot.as_ref()?.dials(dial)
     }
-
+}
+impl DialTicket {
+    pub fn connection(&self) -> ClientConnection {
+        self.lease.slot.connection()
+    }
+    pub fn split(self) -> (Slot, DialTicket<ClientConnection>) {
+        let id = self.connection();
+        self.replace(id)
+    }
+    #[cfg(all(test, feature = "tokio"))]
+    fn connected(
+        self,
+        transport: Transport,
+        cfg: &Arc<Settings>,
+        clock: &Arc<dyn Clock>,
+    ) -> Result<Reservation> {
+        let (slot, ticket) = self.split();
+        ticket.ready(slot.grant()?).connected(transport, cfg, clock)
+    }
+    #[cfg(all(test, feature = "tokio"))]
+    fn failed(self, error: Error) -> Error {
+        let (slot, ticket) = self.split();
+        drop(slot);
+        ticket.failed(error)
+    }
+}
+impl DialTicket<Granted> {
     /// Its caller was not there at the end, so whoever has the turn next does the checkin.
     pub fn hand_over(mut self, transport: Transport, end: Deadline) {
+        self.lease.handed_over = true;
         let Some(spot) = self.spot.take() else {
             return discard(transport);
         };
@@ -363,6 +366,7 @@ impl DialTicket {
                 DialLease {
                     pending,
                     slot,
+                    handed_over,
                     pool,
                     key,
                     route,
@@ -372,10 +376,11 @@ impl DialTicket {
         } = self;
         let protocol = transport.protocol();
         let (entry, reservation) = session::spawn(
-            slot.grant()?,
+            slot,
             transport,
             preferred,
-            Arc::clone(cfg),
+            handed_over,
+            Arc::clone(&cfg.session),
             &home,
             Arc::clone(clock),
         )?;
@@ -412,31 +417,35 @@ impl DialTicket {
     pub fn connection(&self) -> ClientConnection {
         self.lease.slot.connection()
     }
-
+}
+impl DialTicket<ClientConnection> {
+    pub fn ready(self, grant: Granted) -> DialTicket<Granted> {
+        debug_assert_eq!(self.lease.slot, grant.connection());
+        self.replace(grant).1
+    }
+    pub fn help(&self, now: Reading) -> Option<Deadline> {
+        self.spot.as_ref()?.help(now)
+    }
+    pub fn owner(&self) -> Option<scheduler::WaiterId> {
+        self.spot.as_ref().map(Waiter::id)
+    }
     /// Whoever waits for this dial is given its failure too, unless that is only
     /// the end of the time that this request had, or may be: they have their own,
     /// and go on to dial one after the other. The same error, with the
     /// connection that it is about, is returned for whoever's dial it was.
     pub fn failed(self, error: Error) -> Error {
-        let connection = self.connection();
+        let connection = self.lease.slot;
         let error = error.of_dial(connection);
         report!(error.dial_failed(connection));
-        // Detach the failed gate first. All who have a spot there get this answer, even if
-        // another dial begins or ends before they run. A later checkout gets a fresh gate.
-        let mut waiting = Vec::new();
-        if error.is_shared()
+        // Only the callers registered at failure share this answer.
+        let waiting = if error.is_shared()
             && let Some(spot) = &self.spot
         {
-            let mut origins = self.lease.pool.lock();
-            if let Some(origin) = origins.get_mut(&self.lease.key) {
-                for entry in origin.routes.values_mut() {
-                    if spot.is_at(&entry.gate) {
-                        entry.gate = Weak::new();
-                    }
-                }
-            }
-            waiting = spot.fail(error.clone());
-        }
+            let _origins = self.lease.pool.lock();
+            spot.fail(&error)
+        } else {
+            Vec::new()
+        };
         drop(self);
         wake_all(waiting);
         error
@@ -451,7 +460,7 @@ impl Pool {
             count: Arc::default(),
             slots: Slots::new(cfg.limits.connections, purpose),
             turn: OFFER_TIME,
-            pending: session::Permits::new(cfg.limits.pending_dials.0),
+            pending: scheduler::Permits::new(cfg.limits.pending_dials.0),
             max_origins: cfg.limits.origins,
             max_connections_per_host: cfg.max_connections_per_host,
             max_idle: cfg.idle_pool.map(|p| p.max_per_host),
@@ -494,23 +503,29 @@ impl Pool {
         // The guard lives only inside the closure. Releasing a waiter or
         // passing the turn can wake arbitrary callers, even on unwind.
         let mut waiter = None;
-        let mut turn = None;
+
         (|| {
             let mut origins = self.lock();
             let number = self.number(&mut origins);
-            if origins.len() >= self.max_origins.get() && !origins.contains_key(key) {
-                let victim = origins
+            let victim = scheduler::admit_origin(
+                origins.contains_key(key),
+                origins.len(),
+                self.max_origins.get(),
+                origins
                     .iter()
-                    .filter(|(_, p)| p.evictable())
-                    .min_by_key(|(_, p)| p.last_checkout)
-                    .map(|(k, _)| Arc::clone(k));
-                let Some(victim) = victim else {
+                    .map(|(k, o)| (k, o.last_checkout, o.evictable())),
+            );
+            let victim = match victim {
+                Ok(victim) => victim.cloned(),
+                Err(limit) => {
                     // Without a place for this answer, no earlier one may pass for the last.
                     if let Some(asked) = asked {
                         self.forget(asked.lookup);
                     }
-                    return Err(full(PoolLimit::Origins));
-                };
+                    return Err(full(limit));
+                }
+            };
+            if let Some(victim) = victim {
                 // Dropping the connections makes room at once.
                 let Some(removed) = origins.remove(&victim) else {
                     // It is reported.
@@ -538,7 +553,8 @@ impl Pool {
             origin.prune();
             // Only a dial for HTTP/2 is worth waiting for: its connection can take the
             // requests of several callers.
-            let shares = self.idle_time.is_some() && origin.shares(&route);
+            let shares =
+                self.idle_time.is_some() && scheduler::shares(route.preferred, origin.live(&route));
             let claim = if shares { Claim::Newcomer } else { Claim::Any };
             // A place can have come free since somebody had to dial for want of one.
             // Whoever can have it neither waits for that dial nor shares its failure.
@@ -558,17 +574,17 @@ impl Pool {
                 return Ok(Entered::Ahead(Checkout::Reused(reservation)));
             }
             if let Some(joined) = waiter.as_ref() {
-                let spot = turn.insert(origin.gate(&route.key).join());
-                if !spot.claim() || spot.has_finished() || origin.worth_waiting(&route, joined) {
+                // The first poll performs the same decision as a wake. A
+                // completed dial is collected outside the topology lock.
+                if !joined.immediate(origin.of(&route).any(|c| c.entry.has_room()), now) {
                     drop(origins);
                     return Ok(Entered::Behind(
                         route,
-                        turn.take().unwrap(),
-                        waiter.take().unwrap(),
+                        waiter.take().expect("registered caller"),
                     ));
                 }
             }
-            self.take(key, &route, home, turn.take(), now, origins)
+            self.take(key, &route, home, waiter.take(), now, origins)
                 .map(Entered::Ahead)
         })()
     }
@@ -586,100 +602,77 @@ impl Pool {
         route: &Wanted,
         home: &Home,
         // The turn goes on after the last look for a place, and after any offer.
-        spot: Spot,
         waiter: Waiter,
         clock: &Arc<dyn Clock>,
     ) -> Result<Checkout> {
-        let mut spot = Some(spot);
-        // Dropped first.
-        let waiter = waiter;
-        // One for each time that it has the turn, however often it is polled meanwhile.
-        let mut patience: Option<Alarm> = None;
-        let mut over = false;
+        let mut spot = Some(waiter);
+        let mut alarm = Alarm::off(Arc::clone(clock));
         std::future::poll_fn(|cx| {
             loop {
-                waiter.watch(cx.waker());
                 let Some(own) = &spot else {
                     return Poll::Pending;
                 };
-                let mine = match own.look(cx.waker()) {
-                    Look::Mine(grant) => Some(grant),
-                    Look::Waits => None,
-                    Look::Failed(error) => {
-                        // As in `enter`: that dial may not be needed any more. Nothing
-                        // pins the origin behind a failed gate, so it can be gone.
-                        let now = straumr_time::now(clock.as_ref());
-                        let reused = self
-                            .lock()
-                            .get(key)
-                            .and_then(|o| o.reserve(route, now, Claim::Any));
-                        return Poll::Ready(match reused {
-                            Some(reservation) => Ok(Checkout::Reused(reservation)),
-                            None => {
-                                // Without a connection no dial has failed: nobody is left to
-                                // look after them.
-                                if let Some(connection) = error.connection() {
-                                    report!(Event::HttpDialFailureReused { connection });
-                                }
-                                Err(error)
-                            }
-                        });
-                    }
-                };
+                own.watch(cx.waker());
                 let now = straumr_time::now(clock.as_ref());
-                if let Some(grant) = &mine {
-                    waiter.lead();
-                    grant.sort_out(route.after, now);
-                } else {
-                    (patience, over) = (None, false);
-                }
                 let origins = self.lock();
-                if own.gate().failed() {
-                    // Since the look above. By now this can be another origin, whose
-                    // connections and waiters are not ours.
+                if let Some(error) = own.failure() {
+                    let reused = origins
+                        .get(key)
+                        .and_then(|o| o.reserve(route, now, Claim::Any));
                     drop(origins);
-                    continue;
+                    if let Some(place) = reused {
+                        return Poll::Ready(Ok(Checkout::Reused(place)));
+                    }
+                    if let Some(connection) = error.connection() {
+                        report!(Event::HttpDialFailureReused { connection });
+                    }
+                    return Poll::Ready(Err(error));
                 }
                 let Some(origin) = origins.get(key) else {
                     // It is reported.
                     drop(origins);
                     return Poll::Ready(Err(Error::invariant()));
                 };
-                if let Some(place) = origin.reserve(route, now, Claim::Waiter(&waiter)) {
+                if let Some(place) = origin.reserve(route, now, Claim::Waiter(own)) {
                     return Poll::Ready(Ok(Checkout::Reused(place)));
                 }
-                // After a fallback nobody waits for anybody.
-                if own.saw_fallback(route.after) || origin.fell_back(route) {
-                    if waiter.resign() {
+                let hidden = origin.of(route).any(|c| c.entry.has_room());
+                let (action, finished) =
+                    own.decide(scheduler::fell_back(origin.live(route)), hidden, now);
+                match action {
+                    Admission::Independent => {
                         return Poll::Ready(self.take(key, route, home, None, now, origins));
                     }
-                } else if let Some(grant) = &mine {
-                    if let Some((transport, lease)) = grant.take_over(route.after, now) {
+                    Admission::Dial => {
+                        return Poll::Ready(self.take(key, route, home, spot.take(), now, origins));
+                    }
+                    Admission::Search | Admission::Failed => continue,
+                    Admission::Collect => {
                         drop(origins);
+                        let f = finished.expect("scheduled handover");
                         let ticket = DialTicket {
-                            lease,
-                            spot: spot.take(),
+                            lease: f.ticket,
+                            spot: spot.take().map(Waiter::ticket),
                         };
-                        return Poll::Ready(Ok(Checkout::Dialed(transport, ticket)));
+                        return Poll::Ready(Ok(Checkout::Dialed(f.transport, ticket)));
                     }
-                    if !origin.worth_waiting(route, &waiter) || over && waiter.resign() {
-                        let spot = spot.take();
-                        return Poll::Ready(self.take(key, route, home, spot, now, origins));
-                    }
-                }
-                drop(origins);
-                if waiter.offered() {
-                    continue;
-                }
-                if mine.is_some() {
-                    let end = || Cutoff::after(Arc::clone(clock), self.turn).alarm();
-                    if patience.get_or_insert_with(end).poll(cx).is_ready() {
-                        over = true;
+                    Admission::Discard => {
+                        drop(origins);
+                        discard(finished);
                         continue;
                     }
-                    own.leave_open();
-                } else {
-                    own.attend(home, clock, self.turn);
+                    Admission::Wait => {
+                        drop(origins);
+                        own.attend(home, clock);
+                    }
+                    Admission::Blocked(end) => {
+                        drop(origins);
+                        own.gate().call();
+                        alarm.set(end);
+                        if alarm.poll(cx).is_ready() {
+                            continue;
+                        }
+                    }
                 }
                 return Poll::Pending;
             }
@@ -696,22 +689,21 @@ impl Pool {
     /// that have been idle since before then and can be as dead. None takes any.
     pub async fn checkout(
         self: &Arc<Self>,
-        key: &Arc<url::Origin>,
         preferred: Protocol,
         way: Way,
-        home: &Home,
         after: Option<Stamp>,
         deadline: &Cutoff,
     ) -> Result<Checkout> {
-        let (partition, asked) = match way {
-            Way::Recorded(partition) => (partition, None),
-            Way::Answer(asked, route) => {
-                if asked.origin != **key || asked.path.0 != home.id() {
-                    return Err(Error::invariant());
-                }
-                (RoutePartition::Chosen(route), Some(asked))
-            }
+        let (key, home, partition, asked) = match way {
+            Way::Recorded(key, home, p) => (key, home, p, None),
+            Way::Answer(a, id) => (
+                Arc::clone(&a.origin),
+                a.home.clone(),
+                RoutePartition::Chosen(id),
+                Some(a),
+            ),
         };
+        let (key, home) = (&key, &home);
         let timeout = || Error::timeout(ConnectStage::Pool, deadline.end());
         // The clock is the caller's own code, so it is not asked with the
         // lock held.
@@ -735,8 +727,8 @@ impl Pool {
         }
         match entered? {
             Entered::Ahead(checkout) => Ok(checkout),
-            Entered::Behind(route, spot, waiter) => {
-                let admit = self.admit(key, &route, home, spot, waiter, deadline.clock());
+            Entered::Behind(route, waiter) => {
+                let admit = self.admit(key, &route, home, waiter, deadline.clock());
                 deadline.race(admit, timeout()).await
             }
         }
@@ -751,7 +743,7 @@ impl Pool {
         key: &Arc<url::Origin>,
         route: &Wanted,
         home: &Home,
-        spot: Option<Spot>,
+        spot: Option<Waiter>,
         now: Reading,
         origins: RankedGuard<'_, Origins>,
     ) -> Result<Checkout> {
@@ -766,8 +758,9 @@ impl Pool {
                     home: home.clone(),
                     pending,
                     slot,
+                    handed_over: false,
                 },
-                spot,
+                spot: spot.map(Waiter::ticket),
             })),
         }
     }
@@ -788,12 +781,14 @@ impl Pool {
         if let Some(reservation) = origin.reserve(route, now, Claim::Any) {
             return Ok(Decision::Reused(reservation));
         }
-        if origin.connections.len() + origin.dialing() >= self.max_connections_per_host.get()
-            && !EXCESS_FIRST
-                .into_iter()
-                .any(|excess| origin.evict(Retirement::EvictedForHost, excess))
-        {
-            return Err(full(PoolLimit::ConnectionsPerHost));
+        let victim = scheduler::admit_host(
+            origin.connections.len() + origin.dialing(),
+            self.max_connections_per_host.get(),
+            origin.candidates(),
+        )
+        .map_err(full)?;
+        if let Some(at) = victim {
+            origin.evict(at, Retirement::EvictedForHost);
         }
         let pending = origin.begin_dial();
         // Every slot that is on its way back is good for one waiting caller.
@@ -802,14 +797,17 @@ impl Pool {
             if let Some(slot) = self.slots.claim() {
                 break slot;
             }
-            let evicted = EXCESS_FIRST.into_iter().any(|excess| {
+            let (origin, at) = scheduler::at_capacity(
                 origins
-                    .values_mut()
-                    .any(|origin| origin.evict(Retirement::EvictedForClient, excess))
-            });
-            if !evicted {
-                return Err(full(PoolLimit::Connections));
-            }
+                    .iter()
+                    .flat_map(|(k, o)| o.candidates().map(move |(i, state)| ((k, i), state))),
+            )
+            .map_err(full)?;
+            let key = Arc::clone(origin);
+            origins
+                .get_mut(&key)
+                .expect("selected from locked inventory")
+                .evict(at, Retirement::EvictedForClient);
         };
         Ok(Decision::Dial(pending, slot))
     }

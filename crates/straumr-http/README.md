@@ -175,7 +175,7 @@ cfg.addresses.insert("localhost", "127.0.0.1:8080".parse()?)?;
 - **Connections that are gone**: A server can close an idle connection just as a
   request starts on it. With `Config::replay` (or `Request::replay`) set to
   `Replay::StaleConnection` the client makes such a request again, once and on a newer
-  connection, if the method is idempotent or nobody can have acted on it, the body
+  connection, if nobody can have acted on it, the body
   is one of bytes, and nothing of an answer had come.
   `Response::lost_attempts` tells of it. The default is to report the failure.
 - **Streaming responses**: Read a response through EOF to observe framing and

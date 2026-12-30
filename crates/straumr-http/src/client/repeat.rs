@@ -7,12 +7,12 @@ use straumr_http_core::status::RedirectKind;
 ///
 /// [`ErrorKind::ConnectionClosed`] is about a request that had not gone out at all, so
 /// it does not matter here what ended the connection for the others.
-pub(super) fn repeats(kind: ErrorKind, loss: session::Loss, method: &Method) -> bool {
+pub(super) fn repeats(kind: ErrorKind, loss: session::Loss) -> bool {
     let gone = matches!(
         kind.connection_loss(),
         Some(ConnectionLoss::Transport | ConnectionLoss::Ping | ConnectionLoss::GoAway)
     );
-    gone && loss.silent() && (loss.unprocessed() || method.is_idempotent())
+    gone && loss.silent() && loss.unprocessed()
 }
 
 pub(super) fn can_forward_cross_origin(name: &HeaderName, value: &HeaderValue) -> bool {
@@ -42,8 +42,7 @@ pub(super) fn redirect(
         if !retry.as_ref().is_some_and(Body::is_empty) {
             return Err(RedirectRefusal::CrossOriginBody);
         }
-        // Idempotence permits retrying a DELETE at its original destination.
-        // It says nothing about a different destination, where stripping even
+        // Even for DELETE, following a redirect and stripping
         // an application-specific field could make the action unconditional.
         if !head.method.is_safe() {
             let conditional = head.headers.keys().any(|name| {

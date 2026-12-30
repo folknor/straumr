@@ -32,9 +32,7 @@ pub(crate) const LOADS: usize = 16;
 #[cfg(feature = "blocking")]
 pub(super) const REARM: Duration = Duration::from_millis(1);
 
-/// One scheduling turn for gate admission, dial help, waiting for room
-/// and accepting a stream offer. Keeping these equal lets each layer give
-/// a stalled caller the same chance before another caller takes over.
+/// How long the scheduler holds ready work for a caller that is not polled.
 /// A completed dial can wait through several such turns up to [`HANDOVER_TIME`].
 #[cfg(feature = "high-level-client")]
 pub(crate) const OFFER_TIME: std::time::Duration = std::time::Duration::from_millis(50);

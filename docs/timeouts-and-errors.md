@@ -868,11 +868,10 @@ setting that asks.
   such a request again, once, on a connection that came into the pool after that one was
   lost, and within the same total timeout. Each redirect that is followed can be made again
   too. It does so only if the connection came from the pool, nothing had come that is known
-  to belong to an answer to this request, the body is one of bytes, and the method is
-  idempotent or `unprocessed()` holds. The first attempt may have been acted on: a repeated
-  `DELETE` can be answered 404 for what it did itself. `lost_attempts()`, on the response and on the error, has the failure that the
-  client went on behind, and that one's own `unprocessed()` says whether the server can have
-  acted on it.
+  to belong to an answer to this request, the body is one of bytes, and the attempt
+  is known to be unprocessed. Even GET needs that evidence. A connection handed over
+  after another caller stopped polling counts as pooled, even on its first exchange.
+  The response or error records each such failure in `lost_attempts()`.
 
   If you repeat requests yourself, do not take `ErrorKind::Truncated` with
   `connection_reused() == Some(true)` for a request that nobody had looked at. The server can

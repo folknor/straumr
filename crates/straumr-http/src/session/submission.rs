@@ -65,16 +65,3 @@ impl Submission {
         }
     }
 }
-
-#[cfg(test)]
-impl Reservation {
-    pub(crate) async fn start(
-        self,
-        request: Request,
-        host: OriginHost,
-        times: Deadlines,
-    ) -> Result<(Head, Reader)> {
-        let (head, content) = Prepared::prepare(request.map_url(|_| Ok::<_, Error>(host))?).await?;
-        self.submit(Submission::new(head, content), times).await
-    }
-}

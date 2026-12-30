@@ -1,7 +1,6 @@
 #[cfg(test)]
 mod defaults;
-mod dial;
-mod gate;
+pub(crate) mod dial;
 mod policy;
 mod repeat;
 use straumr_http_core as h1;
@@ -14,7 +13,11 @@ use crate::body::budget::{BodyBudget, BodyFailure};
 use crate::limits::{CHUNK, DEFAULT_REPRESENTATION_LIMIT};
 use crate::{
     body::Reader,
-    session::{self, Claim, Entry, Home, Reservation, Slot, Slots, Stamp, Waiter, Waiting},
+    scheduler::{
+        Claim, Stamp, Waiter, Waiting,
+        slots::{Slot, Slots},
+    },
+    session::{self, Entry, Home, Reservation},
     transport::held_to,
 };
 use dial::{Dialed, Dialing};
@@ -43,7 +46,7 @@ mod config;
 mod response;
 mod timing;
 #[cfg(all(test, feature = "tokio"))]
-use call::{Connecting, ReservationSource};
+use call::Connecting;
 pub(crate) use config::Settings;
 pub use config::{
     AddressPins, Config, IdlePool, ProtocolPolicy, Redirect, RedirectRefusal, Replay, SchemePolicy,

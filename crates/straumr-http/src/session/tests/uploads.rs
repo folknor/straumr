@@ -1,7 +1,7 @@
 use super::*;
 
 fn expecting<E: Engine>(
-    engine: impl FnOnce(&Settings, ClientConnection, straumr_time::Reading) -> E,
+    engine: impl FnOnce(&SessionConfig, ClientConnection, straumr_time::Reading) -> E,
     body: Body,
 ) -> (Pumped, Call) {
     let (w, first) = wired(engine);
@@ -306,7 +306,7 @@ fn a_cause_is_dropped_when_the_place_is_free() {
         );
         let slot = slots.claim().unwrap();
         let free = Arc::new(AtomicBool::new(false));
-        let cfg = Arc::new(Settings::new(Config::default()).unwrap());
+        let cfg = Arc::new(SessionConfig::from(&Config::default()));
         let (entry, first, line) = Entry::open(slot.connection(), Protocol::Http1, 1, None, None);
         let slot = slot.grant().unwrap().serve(entry.capacity());
         let call = (!idle).then(|| queued(first, Deadline::Never, Body::empty()));

@@ -84,6 +84,11 @@ pub mod resume;
     feature = "high-level-client",
     any(feature = "blocking", feature = "tokio")
 ))]
+mod scheduler;
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
 mod session;
 #[cfg(all(
     test,

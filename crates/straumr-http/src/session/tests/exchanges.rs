@@ -18,7 +18,7 @@ fn retirement_blocks_reservations_and_preserves_the_first_reason() {
         assert!(entry.reserve(straumr_time::Reading::system()).is_none());
         cap.drain(Retirement::Http1NonPersistent);
         let closed = cap.close(None).unwrap();
-        assert_eq!(closed.end, Some(HttpConnectionEnd::Retired(reason)));
+        assert_eq!(closed.end, Some(HttpConnectionEnd::Retired(reason.into())));
         assert!(cap.close(None).is_none());
     }
     let (entry, reservation, _line) = Entry::open(connection(), Protocol::Http1, 2, None, None);
@@ -35,7 +35,7 @@ fn retirement_blocks_reservations_and_preserves_the_first_reason() {
         explained: false,
     };
     let failed = HttpConnectionEnd::Failed {
-        earlier: Some(Retirement::GoAway),
+        earlier: Some(Retirement::GoAway.into()),
         failure: HttpFailure::Protocol,
     };
     assert_eq!(cap.close(Some(ending)).unwrap().end, Some(failed));
@@ -61,11 +61,11 @@ fn idle_room_follows_reuse_retirement_and_the_last_reader() {
     w.entry.capacity().wake.register(&Arc::clone(&woken).into());
     drop(reader);
     assert!(woken.0.load(SeqCst), "the pump counts the time from now on");
-    assert!(w.entry.excess() && !w.entry.leaving());
+    assert!(w.entry.eviction() == waiting::Eviction::Excess && !w.entry.leaving());
     assert_eq!(room.available(), 0);
     drop(other);
     assert_eq!(room.available(), 1);
-    assert!(!w.entry.excess() && w.entry.idle());
+    assert!(w.entry.eviction() == waiting::Eviction::Eligible && w.entry.idle());
     assert_eq!(room.available(), 0);
     w.entry.capacity().drain(Retirement::PoolClosed);
     assert_eq!(room.available(), 1);
@@ -77,7 +77,7 @@ fn excess() -> (Entry, Line, Permits) {
     let (entry, held, line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
     entry.join(room.clone(), Arc::default(), &Arc::default());
     drop(held);
-    assert!(entry.excess());
+    assert!(entry.eviction() == waiting::Eviction::Excess);
     (entry, line, room)
 }
 
@@ -104,7 +104,10 @@ fn an_excess_connection_stays_for_a_moment_after_each_use() {
     assert!(entry.reserve_at(now + EXCESS_TIME, Claim::Any).is_none());
     assert!(entry.leaving());
     let end = cap.close(None).unwrap().end;
-    assert_eq!(end, Some(HttpConnectionEnd::Retired(Retirement::IdleLimit)));
+    assert_eq!(
+        end,
+        Some(HttpConnectionEnd::Retired(Retirement::IdleLimit.into()))
+    );
 }
 
 #[test]
@@ -159,7 +162,7 @@ fn the_time_of_an_excess_connection_begins_with_the_last_reader_and_ends_with_it
         } else {
             Retirement::IdleTimeout
         };
-        assert_eq!(end, Some(HttpConnectionEnd::Retired(reason)));
+        assert_eq!(end, Some(HttpConnectionEnd::Retired(reason.into())));
     }
 }
 
@@ -187,7 +190,7 @@ fn the_connection_is_free_before_its_reader_sees_the_end() {
 #[test]
 fn the_connection_is_free_before_a_head_without_content_is_told() {
     fn check<E: Engine>(
-        engine: impl FnOnce(&Settings, ClientConnection, straumr_time::Reading) -> E,
+        engine: impl FnOnce(&SessionConfig, ClientConnection, straumr_time::Reading) -> E,
         responses: &[&[u8]],
     ) {
         let (mut w, mut reservation) = wired(engine);
@@ -286,9 +289,8 @@ fn an_upload_goes_on_until_its_last_byte_is_written() {
         });
         let x = s.active.get_mut(&()).unwrap();
         assert!(x.upload.is_none());
-        x.written(head, Deadline::after(w.now, s.cfg.idle_timeout));
         x.head_end = Deadline::Never;
-        s.wire.consume(head, w.now);
+        s.written(head, w.now);
         assert_eq!(s.wire.output().len(), UPLOAD_BLOCK);
         (w, call)
     };
@@ -525,11 +527,11 @@ fn an_h2_upload_ends_with_its_last_byte_past_a_small_window() {
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let s = &mut w.work.session;
     assert!(s.take(w.now));
-    s.wire.consume(s.wire.output().len(), w.now);
+    s.written(s.wire.output().len(), w.now);
     assert!(s.uploads(&mut cx, &|| w.now));
     assert_eq!(s.wire.output(), b"\0\0\x03\0\0\0\0\0\x01abc");
     assert!(!s.uploads(&mut cx, &|| w.now), "the window is used up");
-    s.wire.consume(s.wire.output().len(), w.now);
+    s.written(s.wire.output().len(), w.now);
     w.received(&[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 9])
         .unwrap();
     let s = &mut w.work.session;

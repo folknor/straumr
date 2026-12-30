@@ -15,9 +15,7 @@ enum ConnState {
     Open,
     // The initial reservation is the only job that may be admitted.
     SingleUse(Retirement),
-    /// `None` says that a failure ended it, which is told once the pump is done. A reason that
-    /// comes after that is none.
-    Draining(Option<Retirement>),
+    Draining(Stop),
     Closed,
 }
 
@@ -47,13 +45,7 @@ struct Shared {
     leases: usize,
     /// So many requests have begun, whatever has become of them.
     requests: u64,
-    /// Set when the pump observes an idle wire. The next reservation
-    /// checks and clears it under this same lock, even if the timer
-    /// has fired but the pump has yet to run.
-    idle_end: Option<Deadline>,
-    /// Set when the pump first sees the connection idle without a permit, and cleared with the
-    /// next reservation or permit. It is never before that one's time, which goes on as well.
-    excess_end: Option<Deadline>,
+    idle: waiting::Idle,
     /// So many have been queued. Each has the number that this was then.
     jobs: u64,
     /// The connection failed before any request began on it, and the pump
@@ -77,11 +69,6 @@ struct Shared {
 /// What a connection shares with others of its origin. With it, the pump can retire an excess
 /// connection without taking the pool lock or waiting for another checkout.
 struct Site {
-    /// The idle permits, shared across all routes of the origin.
-    idle_room: Permits,
-    /// Held only while idle. An idle connection without one is there for a moment more: see
-    /// [`Shared::excess_end`].
-    permit: Option<waiting::Permit>,
     waiting: Arc<Waiting>,
     /// The connection itself, for the offers there.
     cap: Weak<dyn Room>,
@@ -89,18 +76,6 @@ struct Site {
     opened: Stamp,
     /// The pool's, for what comes in and what goes.
     count: Arc<Sequence>,
-}
-impl Site {
-    /// Whether the connection, which is idle, has a permit to stay so, or gets one now.
-    fn permitted(&mut self) -> bool {
-        if self.permit.is_none() {
-            self.permit = self.idle_room.try_take();
-        }
-        self.permit.is_some()
-    }
-    fn leave_idle(&mut self) {
-        self.permit = None;
-    }
 }
 impl Shared {
     /// Places that a new request can have.
@@ -120,7 +95,7 @@ impl Shared {
     /// There may be fewer places than were offered.
     fn trim(&self) {
         if let Some(site) = &self.site {
-            site.waiting.trim(&site.cap, self.free());
+            site.waiting.trim(site.opened, self.free());
         }
     }
     /// Returns what stage the place was at. Unless the connection is retired,
@@ -177,48 +152,16 @@ impl Shared {
             ConnState::Closed => true,
         }
     }
-    fn leave_idle(&mut self) {
-        if self.idle()
-            && let Some(site) = &mut self.site
-        {
-            site.leave_idle();
+    fn over(&mut self, now: Reading) -> bool {
+        if let Some(reason) = self.idle.expired(now, self.idle()) {
+            self.drain(reason);
+            true
+        } else {
+            false
         }
     }
-    /// Idle beyond the limit of its origin.
-    fn excess(&mut self) -> bool {
-        self.idle() && self.site.as_mut().is_some_and(|site| !site.permitted())
-    }
-    /// The connection may have become idle. Returns whether the pump has yet to see that it is
-    /// excess, and to count the time of that.
-    fn rest(&mut self) -> bool {
-        if self.excess() {
-            return self.excess_end.is_none();
-        }
-        self.excess_end = None;
-        false
-    }
-    /// Retires a connection that nobody holds and whose time is up. The pump asks, and so does
-    /// every reservation, since the pump can be late. A permit can have come free by the end of
-    /// an excess connection's time.
-    fn over(&mut self, now: straumr_time::Reading) -> bool {
-        let passed = |end: Option<Deadline>| end.is_some_and(|end| end.passed(now).unwrap_or(true));
-        if passed(self.idle_end) {
-            self.drain(Retirement::IdleTimeout);
-            return true;
-        }
-        if !passed(self.excess_end) {
-            return false;
-        }
-        if self.excess() {
-            self.drain(Retirement::IdleLimit);
-            return true;
-        }
-        self.excess_end = None;
-        false
-    }
-    /// Without a reason it is for a failure.
-    fn drain(&mut self, reason: impl Into<Option<Retirement>>) {
-        self.leave_idle();
+    fn drain(&mut self, reason: impl Into<Stop>) {
+        self.idle.leave();
         self.retire();
         self.state.drain(reason.into());
         self.trim();
@@ -282,7 +225,7 @@ pub(super) struct Ending {
 /// compiler look through all of them to see that it is `Send`. It gives up at 128 types within each
 /// other. With this it does not get from those to the connection. `tests/send_depth.rs` keeps an eye
 /// on how much is left.
-pub(super) trait Room: Send + Sync {
+pub(crate) trait Room: Send + Sync {
     /// See [`Capacity::leaving`].
     fn leaving(&self) -> bool;
     /// Wakes the pump.
@@ -302,11 +245,11 @@ impl Room for Capacity {
     }
 }
 
-pub(super) struct Capacity {
+pub(crate) struct Capacity {
     connection: ClientConnection,
     shared: CapacityLock<Shared>,
     /// Of the pump, a task of our own. So it can be woken with a lock held.
-    pub(super) wake: AtomicWaker,
+    pub(crate) wake: AtomicWaker,
     last_word: Weak<LastWord>,
 }
 impl Capacity {
@@ -314,11 +257,11 @@ impl Capacity {
         self.shared.lock()
     }
     #[cfg(test)]
-    pub(super) fn retired(&self) -> Option<Stamp> {
+    pub(crate) fn retired(&self) -> Option<Stamp> {
         self.lock().retired
     }
     #[cfg(test)]
-    pub(super) fn set_max(&self, max: usize) {
+    pub(crate) fn set_max(&self, max: usize) {
         self.update(max, None, None);
     }
     /// What the engine knows now. In one step with the retirement that comes of
@@ -341,7 +284,8 @@ impl Capacity {
     /// There may be a free place. Returns whether the pump has to be woken, and
     /// what wakes the callers that wait for a place.
     fn release(mut shared: RankedGuard<'_, Shared>) -> (bool, Calls) {
-        let excess = shared.rest();
+        let unused = shared.idle();
+        let excess = shared.idle.needs_timer(unused);
         let calls = shared.offer();
         (excess || shared.leaving() || calls.offered, calls)
     }
@@ -362,7 +306,7 @@ impl Capacity {
         calls
     }
     /// Sees to the offers whose time is over. Returns when the next one's is.
-    pub(super) fn lapse(&self, now: straumr_time::Reading) -> Deadline {
+    pub(crate) fn lapse(&self, now: straumr_time::Reading) -> Deadline {
         let shared = self.lock();
         let Some(site) = &shared.site else {
             return Deadline::Never;
@@ -409,7 +353,7 @@ impl Capacity {
             return Next::Idle;
         };
         if let ConnState::SingleUse(reason) = shared.state {
-            shared.state = ConnState::Draining(Some(reason));
+            shared.state = ConnState::Draining(reason.into());
         }
         if let Some(error) = refusal {
             shared.refuse(&job);
@@ -445,7 +389,7 @@ impl Capacity {
         }
         // Never let a stale authorization refer to a later job.
         let Some(next) = shared.jobs.checked_add(1) else {
-            shared.drain(None);
+            shared.drain(Stop::Failure);
             shared.refuse(&job);
             return Some(job);
         };
@@ -472,7 +416,7 @@ impl Capacity {
     pub(super) fn leaving(&self) -> bool {
         self.lock().leaving()
     }
-    pub(super) fn drain(&self, reason: Retirement) {
+    pub(crate) fn drain(&self, reason: Retirement) {
         self.lock().drain(reason);
     }
     /// Nobody has the pool's side of it any more.
@@ -501,13 +445,13 @@ impl Capacity {
     /// Whoever has not begun is told `refusal`. If something else had closed the
     /// connection to them before, that stays the reason. Without a `reason` the
     /// connection itself failed, and the pump ends with that.
-    /// With `settle` nobody is told yet: see [`Shared::settling`].
-    pub(super) fn fail(&self, reason: Option<Retirement>, refusal: Error, settle: bool) {
+    /// With `Stop::AwaitAlert` nobody is told yet: see [`Shared::settling`].
+    pub(super) fn fail(&self, reason: Stop, refusal: Error) {
         let mut shared = self.lock();
         let mut displaced = None;
         if shared.state.admits() {
             displaced = self.last_word().set(refusal);
-            shared.settling = settle;
+            shared.settling = reason == Stop::AwaitAlert;
         }
         shared.drain(reason);
         drop(shared);
@@ -532,7 +476,7 @@ impl Capacity {
         }
     }
     /// Retire the connection if nobody has leased it for `timeout`, or if it has been idle beyond
-    /// the limit of its origin for [`EXCESS_TIME`]. Each time runs from when the pump first saw
+    /// the limit of its origin for [`crate::limits::EXCESS_TIME`]. Each time runs from when the pump first saw
     /// that, which the wake of the last lease, or of the last reader, asks it to do at once.
     pub(super) fn expire(
         &self,
@@ -543,18 +487,10 @@ impl Capacity {
         if shared.leases != 0 {
             return Expiry::Leased;
         }
-        let mut end = *shared
-            .idle_end
-            .get_or_insert_with(|| Deadline::after(now, timeout));
-        // First, or one that goes now could take the permit for which another waits.
+        let unused = shared.idle();
+        let end = shared.idle.arm(now, timeout, unused);
         if shared.over(now) {
             return Expiry::Expired;
-        }
-        if shared.rest() {
-            shared.excess_end = Some(Deadline::after(now, EXCESS_TIME));
-        }
-        if let Some(excess) = shared.excess_end {
-            end = end.earlier(excess).expect("one session clock");
         }
         Expiry::At(end)
     }
@@ -564,12 +500,14 @@ impl Capacity {
         let earlier = match shared.state {
             ConnState::Open => None,
             ConnState::SingleUse(reason) => Some(reason),
-            ConnState::Draining(reason) => reason,
+            ConnState::Draining(Stop::Retired(reason)) => Some(reason),
+            ConnState::Draining(Stop::Failure | Stop::AwaitAlert) => None,
             ConnState::Closed => return None,
         };
+        let earlier = earlier.map(Into::into);
         let admitted = shared.state.admits();
         let settling = std::mem::take(&mut shared.settling);
-        shared.leave_idle();
+        shared.idle.leave();
         shared.retire();
         shared.state = ConnState::Closed;
         shared.trim();
@@ -635,10 +573,10 @@ impl ConnState {
     fn admits(self) -> bool {
         matches!(self, Self::Open | Self::SingleUse(_))
     }
-    fn drain(&mut self, reason: Option<Retirement>) {
+    fn drain(&mut self, reason: Stop) {
         match *self {
             Self::Open => *self = Self::Draining(reason),
-            Self::SingleUse(first) => *self = Self::Draining(Some(first)),
+            Self::SingleUse(first) => *self = Self::Draining(first.into()),
             Self::Draining(_) | Self::Closed => {}
         }
     }
@@ -647,10 +585,14 @@ impl ConnState {
 #[test]
 fn entry_drop_preserves_explicit_retirement() {
     // A failure that is still to be told comes first too.
-    for first in [Some(Retirement::EvictedForHost), None] {
+    for first in [
+        Stop::Retired(Retirement::EvictedForHost),
+        Stop::Failure,
+        Stop::AwaitAlert,
+    ] {
         let mut state = ConnState::Open;
         state.drain(first);
-        state.drain(Some(Retirement::PoolClosed));
+        state.drain(Retirement::PoolClosed.into());
         assert_eq!(state, ConnState::Draining(first));
     }
 }
@@ -756,12 +698,23 @@ pub(crate) struct Entry {
     cap: Arc<Capacity>,
 }
 impl Entry {
-    pub(super) fn open(
+    #[cfg(test)]
+    pub(crate) fn open(
         connection: ClientConnection,
         protocol: Protocol,
         limit: usize,
         single: Option<Retirement>,
         abandoned: Option<Retirement>,
+    ) -> (Self, Reservation, Line) {
+        Self::opened(connection, protocol, limit, single, abandoned, false)
+    }
+    pub(super) fn opened(
+        connection: ClientConnection,
+        protocol: Protocol,
+        limit: usize,
+        single: Option<Retirement>,
+        abandoned: Option<Retirement>,
+        reused: bool,
     ) -> (Self, Reservation, Line) {
         let last_word = Arc::default();
         let bin = Arc::<Bin>::default();
@@ -783,13 +736,13 @@ impl Entry {
             bin,
         };
         // The request it was opened for, whatever the limit.
-        let reservation = entry.place(&mut entry.cap.lock());
+        let reservation = entry.place(&mut entry.cap.lock(), reused);
         if let Some(reason) = single {
             entry.cap.lock().state = ConnState::SingleUse(reason);
         }
         (entry, reservation, line)
     }
-    pub(super) fn capacity(&self) -> Arc<Capacity> {
+    pub(crate) fn capacity(&self) -> Arc<Capacity> {
         Arc::clone(&self.cap)
     }
 
@@ -803,9 +756,8 @@ impl Entry {
         let mut shared = self.cap.lock();
         let opened = count.issue();
         let cap: Weak<Capacity> = Arc::downgrade(&self.cap);
+        shared.idle.join(idle_room);
         shared.site = Some(Site {
-            idle_room,
-            permit: None,
             waiting,
             cap,
             opened,
@@ -822,9 +774,19 @@ impl Entry {
         let shared = self.cap.lock();
         (shared.used, shared.leases)
     }
-    /// Idle, and to be closed in a moment. It can get a permit right after this.
-    pub fn excess(&self) -> bool {
-        self.cap.lock().excess()
+    /// Observe both eligibility and the idle permit under one lock.
+    pub fn eviction(&self) -> waiting::Eviction {
+        use waiting::Eviction;
+        let mut shared = self.cap.lock();
+        if !shared.idle() && !shared.leaving() {
+            return Eviction::Busy;
+        }
+        let unused = shared.idle();
+        if shared.idle.excess(unused) {
+            Eviction::Excess
+        } else {
+            Eviction::Eligible
+        }
     }
     /// Neither idle nor leaving.
     pub fn busy(&self) -> bool {
@@ -854,19 +816,18 @@ impl Entry {
             return None;
         }
         if let Some(site) = &shared.site
-            && !site.waiting.take(&site.cap, free, claim)
+            && !site.waiting.take(site.opened, free, claim)
         {
             return None;
         }
-        Some(self.place(&mut shared))
+        Some(self.place(&mut shared, true))
     }
-    fn place(&self, shared: &mut Shared) -> Reservation {
-        shared.leave_idle();
+    fn place(&self, shared: &mut Shared, reused: bool) -> Reservation {
+        shared.idle.leave();
         shared.used += 1;
         shared.leases += 1;
-        shared.idle_end = None;
-        shared.excess_end = None;
-        let pipe = Arc::new(Pipe::new(self.cap.connection));
+
+        let pipe = Arc::new(Pipe::new(self.cap.connection, reused));
         Reservation {
             hold: Hold(Arc::new(Place {
                 cap: self.capacity(),
@@ -892,7 +853,7 @@ impl Drop for Entry {
 }
 
 /// The pump's end of the job queue.
-pub(super) struct Line {
+pub(crate) struct Line {
     /// A blocking spawn refusal drops the closure before returning the OS error.
     pub(super) starting_thread: bool,
     cap: Arc<Capacity>,

@@ -822,41 +822,6 @@ from the scheme and a search for `:protocol` in the list. `ServerConn::protocol(
 kept with the stream. `Section::request` uses `Form::of(method, false) == Form::Connect` one line below
 `Kind::from(&request.method)`. Carry the form from `map` to the event.
 
-## CON-100 - Has this caller stopped being polled?
-
-*Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-A parked future must not hold others up. Four mechanisms decide when a caller counts as absent:
-
-| Site | State | Who acts |
-|---|---|---|
-| `gate.rs`, `Hold::Open(end)` | a turn not taken | the gate's `Attendant` |
-| `dial.rs`, `State::{ready, end, absent}` | a dial not driven | the `Attendant` through `Dial::help` |
-| `session/waiting.rs`, `Offer::end`, `Seat::absent` | an offer not taken | the connection's pump, through `Capacity::lapse` |
-| `pool.rs::admit`, `patience` and `over` | the leader waiting for a hidden place | the caller itself |
-
-All use `OFFER_TIME`. The comment on that constant (`socket/tuning.rs`) says they have to stay
-equal so that "each layer give[s] a stalled caller the same chance". That is one decision held in
-step by one constant and four state machines. See STR-163 for the owner.
-
-## CON-101 - Was the connection already in the pool?
-
-*Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-- `call.rs` answers with `ReservationSource::{Inventory, Dial}` and allows a replay for the first.
-- `Evidence::reused` and `H1Engine::reused` answer with the request's ordinal on the connection.
-
-They disagree for a shared dial. The caller that checks the connection in gets
-`ReservationSource::Dial` and no replay. A waiter that finds a place on that same new connection
-a moment later gets `Inventory`, so it may replay, though `connection_reused()` can say
-`Some(false)`.
-
-It is sharper for a dial that its caller left. `Checkout::Dialed` hands over a connection that may
-have sat unattended for up to `HANDOVER_TIME`, one second, which is exactly the kind that can be
-stale. Whoever takes it over is recorded as `Dial` and gets no replay, although it did not dial.
-Decide replay from a property of the connection (idle or unattended since when) and record it with
-the reservation.
-
 ## CON-105 - Content coding in the HTTP client when resuming a download
 
 In `crates/straumr-http/src/resume.rs`, a present Content-Encoding must be a
@@ -894,47 +859,13 @@ applications all use.
 type and number parser. Client and server each decide what a range means. A `ContentRange` and a
 `ByteRange` in `straumr-http-core` would own it, next to `EntityTag`, which both sides share.
 
-## CON-109 - After a failed write, which failure is told?
+## CON-112 - Forward proxy write observation for third-party drivers
 
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-The question "a write had failed, and now something else ended it: which one is the reason?" is answered in `session.rs` by:
-
-1. `Session::complete`: the dead writer wins over an unclean end
-2. `Session::end`: becomes the source of `UploadCutShort`, if the upload was cut
-3. `Session::judge`, per exchange: the dead writer replaces any timeout
-4. `Session::judge`, idle: returned when `search_end` passes
-5. `Session::ended`: the dead writer wins over whatever the end of input means
-6. `pump`, after `received` fails: the dead writer wins over the protocol error
-7. `pump`, after a read error: the dead writer wins, unless the read error is a peer's alert and the writer's has no TLS error
-
-There is also `tick` returning `None`, where `dead` is taken as the result. Only site 7 knows the alert exception. I found no path today where another site needs it, but nothing says so, and nothing would notice a new one. With the state of this entry this is one method: `fn reason(self, found: Found) -> Error`.
-
-`Session` and `pump` hold: `recovery.dead: Option<Error>`, `recovery.search_end`, `recovery.held`, `broken: bool`, `silence_ruled_out: bool`, `offered: bool`, the pump-local `fault: bool`, and per exchange `last_wait` and `UploadStop::{WriterFailed, EarlyAfterFailure}`. Their legal combinations live in comments ("Unlike `dead` this stays"). They describe one progression:
-
-- `Open`
-- `OutputLost { error, search_end, held }`: reading on for a last answer
-- `Over { by: OurFinding | Transport | PeerEnd }`: decides between farewell, close and skip
-
-As an enum, "write after `dead`", "farewell on a broken transport" and "search end without a dead writer" could not be expressed. It also gives finding this entry its owner.
-
-## CON-112 - How much of the request has the transport taken, and has any of the password left?
-
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-Three trackers, each fed separately:
-
-- `WriteSpan` with `Session::offered`: bytes ahead, first byte, last byte, giving `Dispatch`
-- `H1Engine::{head_left, head: Dispatch, read_at, began_at}`: its own `NotSent/MaybeSent/Sent` for the forward proxy
-- `straumr-proxy/src/forward.rs::Watched` and `logins::sending`: a flag flipped around each `poll_write`
-
-I went through the arms of `Session::write` and they agree today: `Pending`, `Ok(0)` and an interruption count as nothing taken, a failure as "maybe". But `Session::write` does this by setting `offered` up front, clearing it in four arms, and calling `wire.write_failed()` in one, `H1Engine` infers it again, and `sending` has its own rule. A wrong answer here means a password judged by a response to a request that was not complete. The first two should be one: the session tells the engine's forward part what `WriteSpan` found. `Watched` can stay as a deliberate independent check at the stream, if it is named as that.
-
-*Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`logins::sending` with `forward::Watched` records it at the stream. `crates/straumr-http/src/session/http1.rs` records `head: Dispatch` for the same bytes and hands it over in `ForwardExchange::response`, but not when the exchange is dropped. `Watched` closes that gap, through a `Weak<AtomicBool>` that the permit registers on the stream (`Permit::watch`, `Writing`, a lock class, and an `OutOfOrder` misuse if two overlap).
-
-The two agree in the cases I compared: pending and zero are nothing, a failure is "maybe". The duplicate is defended by third-party drivers and by panics. Still, a `ForwardExchange` with `writing()` and `wrote(n)` around the write it already approves in `before_write` would have the fact in one place and drop the registration.
+straumr-http now derives the forward request head's dispatch from the session's
+WriteSpan. The proxy's Watched stream remains an independent observation for
+third-party drivers and for exchanges dropped during a write. If the proxy API
+changes, check whether a guard provided by ForwardExchange can also cover those
+two cases before removing registration in straumr-proxy/src/forward.rs.
 
 ## CON-113 - What is owed to a stream that opened but nobody took?
 

@@ -1,13 +1,22 @@
 //! The client's connection slots: who holds each one, and who waits for one.
-use super::pipe::Room;
-use super::*;
 use crate::locks::SlotsLock;
-use std::{collections::VecDeque, future::poll_fn};
+use crate::{session::Room, *};
+use std::future::poll_fn;
+use std::{sync::Arc, task::Poll};
+use straumr_base::panics::discard;
 use straumr_base::{
     RankedGuard,
     wakers::{CallerWaker, handoff},
 };
 use straumr_diagnostics::ConnectionId;
+#[cfg(test)]
+use {
+    crate::session::{Entry, connection},
+    std::{
+        sync::atomic::{AtomicBool, Ordering::SeqCst},
+        task::Context,
+    },
+};
 
 /// Every connection holds a slot from its dial until its pump and its socket
 /// are gone, which is some time after it stopped taking requests.
@@ -24,13 +33,7 @@ pub(crate) struct Slots {
     table: SlotsLock<Table>,
 }
 
-#[derive(Default)]
-struct Table {
-    /// Without a connection while it is being dialed.
-    held: BTreeMap<ConnectionId, Option<Arc<dyn Room>>>,
-    /// Not empty only while every slot is held.
-    queue: VecDeque<(ConnectionId, Wait)>,
-}
+type Table = super::Budget<Arc<dyn Room>, Wait>;
 
 #[derive(Default)]
 struct Wait {
@@ -38,7 +41,7 @@ struct Wait {
     waker: Option<CallerWaker>,
 }
 pub(crate) struct Granted(Slot);
-pub(super) struct Serving(Slot);
+pub(crate) struct Serving(Slot);
 
 /// A slot, or a place in the queue for one. Dropping it gives up either.
 pub(crate) struct Slot {
@@ -68,21 +71,11 @@ impl Slots {
     /// it: its executor has to run, and its socket has to be dropped.
     pub(crate) fn claim(self: &Arc<Self>) -> Option<Slot> {
         let mut table = self.lock();
-        let free = table.held.len() < self.max.get();
-        if !free {
-            // Leaving is irreversible. Stop as soon as one more departure
-            // than queued callers is certain, even in a very large pool.
-            let mut leaving = table.held.values().flatten().filter(|c| c.leaving());
-            leaving.nth(table.queue.len())?;
-        }
-        // What is dialled for this slot has the number from its first step on.
-        let connection = ClientConnection::next(self.purpose);
-        let id = connection.id;
-        if free {
-            table.held.insert(id, None);
-        } else {
-            table.queue.push_back((id, Wait::default()));
-        }
+        let connection = table.claim(
+            self.max.get(),
+            |c| c.leaving(),
+            || ClientConnection::next(self.purpose),
+        )?;
         drop(table);
         Some(Slot {
             slots: Arc::clone(self),
@@ -100,16 +93,19 @@ impl Slot {
         self.connection.id
     }
 
+    pub(crate) async fn acquire(self) -> Result<Granted> {
+        self.wait().await?;
+        Ok(Granted(self))
+    }
+    #[cfg(test)]
     pub(crate) fn granted(&self) -> bool {
         self.slots.lock().held.contains_key(&self.id())
     }
 
+    #[cfg(test)]
     pub(crate) fn grant(self) -> Result<Granted> {
-        if self.granted() {
-            Ok(Granted(self))
-        } else {
-            Err(Error::invariant())
-        }
+        use futures_lite::future::{block_on, poll_once};
+        block_on(poll_once(self.acquire())).unwrap_or_else(|| Err(Error::invariant()))
     }
 
     /// Connections that are leaving are told once that somebody waits, since one may
@@ -151,10 +147,10 @@ impl Slot {
 }
 
 impl Granted {
-    pub(super) fn connection(&self) -> ClientConnection {
+    pub(crate) fn connection(&self) -> ClientConnection {
         self.0.connection()
     }
-    pub(super) fn serve(self, cap: Arc<dyn Room>) -> Serving {
+    pub(crate) fn serve(self, cap: Arc<dyn Room>) -> Serving {
         // Only dropping the unique claim removes its held entry.
         let slot = self.0;
         *slot
@@ -167,31 +163,19 @@ impl Granted {
     }
 }
 impl Serving {
-    pub(super) fn connection(&self) -> ClientConnection {
+    pub(crate) fn connection(&self) -> ClientConnection {
         self.0.connection()
     }
-    pub(super) fn wanted(&self) -> bool {
+    pub(crate) fn wanted(&self) -> bool {
         !self.0.slots.lock().queue.is_empty()
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut table = self.slots.lock();
-        let Some(served) = table.held.remove(&self.id()) else {
-            let at = table.queue.iter().position(|(id, _)| *id == self.id());
-            let given_up = at.and_then(|at| table.queue.remove(at));
-            drop(table);
-            handoff(given_up.and_then(|(_, wait)| wait.waker));
-            return;
-        };
-        let next = table.queue.pop_front();
-        if let Some((id, _)) = &next {
-            table.held.insert(*id, None);
-        }
-        drop(table);
+        let (served, next) = self.slots.lock().release(self.id());
         drop(served);
-        handoff(next.and_then(|(_, wait)| wait.waker));
+        handoff(next.and_then(|wait| wait.waker));
     }
 }
 

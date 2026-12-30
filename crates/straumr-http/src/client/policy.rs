@@ -548,7 +548,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_request_is_made_again_if_it_is_idempotent_or_unprocessed() {
+    fn a_lost_request_is_made_again_only_when_silent_and_unprocessed() {
         use ErrorKind as Kind;
         let gone = [
             Kind::ConnectionClosed,
@@ -569,31 +569,10 @@ mod tests {
             for unprocessed in [true, false] {
                 let loss = session::Loss::observed(silent, unprocessed);
                 for kind in gone {
-                    for method in [
-                        Method::GET,
-                        Method::HEAD,
-                        Method::OPTIONS,
-                        Method::TRACE,
-                        Method::PUT,
-                        Method::DELETE,
-                        Method::QUERY,
-                    ] {
-                        assert_eq!(repeats(kind, loss, &method), silent);
-                    }
-                    for method in [
-                        Method::POST,
-                        Method::PATCH,
-                        Method::CONNECT,
-                        "query".parse().unwrap(),
-                        "CUSTOM".parse().unwrap(),
-                    ] {
-                        assert_eq!(repeats(kind, loss, &method), silent && unprocessed);
-                    }
+                    assert_eq!(repeats(kind, loss), silent && unprocessed);
                 }
                 for kind in others {
-                    for method in [Method::GET, Method::POST] {
-                        assert!(!repeats(kind, loss, &method));
-                    }
+                    assert!(!repeats(kind, loss));
                 }
             }
         }

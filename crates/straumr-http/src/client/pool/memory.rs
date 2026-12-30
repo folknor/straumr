@@ -18,7 +18,8 @@ pub(super) type PathKey = (session::HomeId, Arc<str>);
 
 /// A question to the connector, whose answer can be told to the pool.
 pub(in crate::client) struct Asked {
-    pub(super) origin: url::Origin,
+    pub(super) origin: Arc<url::Origin>,
+    pub(super) home: Home,
     pub(super) path: PathKey,
     pub(super) lookup: Stamp,
 }
@@ -52,7 +53,8 @@ impl Pool {
         // None admits any age.
         let ask = |path| {
             Ok(Recalled::Ask(Asked {
-                origin: key.clone(),
+                origin: Arc::new(key.clone()),
+                home: home.clone(),
                 path,
                 lookup: number,
             }))
@@ -76,7 +78,7 @@ impl Pool {
             preferred,
             after,
         };
-        let claim = if origin.shares(&route) {
+        let claim = if scheduler::shares(route.preferred, origin.live(&route)) {
             Claim::Newcomer
         } else {
             Claim::Any

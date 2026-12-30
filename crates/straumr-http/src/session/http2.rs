@@ -23,9 +23,9 @@ pub(super) struct H2Engine {
 }
 
 impl H2Engine {
-    pub(super) fn new(cfg: &Settings, connection: ClientConnection, now: Reading) -> Self {
+    pub(super) fn new(cfg: &SessionConfig, connection: ClientConnection, now: Reading) -> Self {
         Self {
-            conn: conn::ClientConn::new(cfg.limits.http2()),
+            conn: conn::ClientConn::new(cfg.h2),
             quiet: now,
             ping_timeout: cfg.ping_timeout,
             ping_interval: cfg.ping_interval,
@@ -400,8 +400,8 @@ mod tests {
         cfg.limits
             .h2_connection_window(crate::ConnectionWindow(654_321))
             .unwrap();
-        let settings = Settings::new(cfg).unwrap();
-        assert_eq!(settings.limits.http2().get_max_output(), 256 * 1024);
+        let settings = SessionConfig::from(&cfg);
+        assert_eq!(settings.h2.get_max_output(), 256 * 1024);
         let engine = H2Engine::new(&settings, connection(), Reading::system());
         let output = &engine.output()[straumr_http_core::H2_PREFACE.len()..];
         let Decoded::Frame {
@@ -426,7 +426,7 @@ mod tests {
     /// A deadline already past would make the pump spin on a ready timer.
     #[test]
     fn a_ping_deadline_is_never_in_the_past() {
-        let cfg = Settings::new(Config::default()).unwrap();
+        let cfg = SessionConfig::from(&Config::default());
         let interval = cfg.ping_interval.get().expect("finite test budget");
         let start = Reading::system();
         let mut engine = H2Engine::new(&cfg, connection(), start);
@@ -449,7 +449,7 @@ mod tests {
             ping_timeout: straumr_time::Timeout::Off,
             ..Config::default()
         };
-        let patient = Settings::new(patient).unwrap();
+        let patient = SessionConfig::from(&patient);
         let mut engine = H2Engine::new(&patient, connection(), start);
         let quiet = engine.output().len();
         assert_eq!(engine.tick_at(due).unwrap(), Deadline::Never);
@@ -479,7 +479,7 @@ mod tests {
             ping_interval: straumr_time::Timeout::Off,
             ..Config::default()
         };
-        let off = Settings::new(off).unwrap();
+        let off = SessionConfig::from(&off);
         let mut engine = H2Engine::new(&off, connection(), start);
         let quiet = engine.output().len();
         assert_eq!(engine.tick_at(end).unwrap(), Deadline::Never);
@@ -489,11 +489,7 @@ mod tests {
     #[test]
     fn sensitivity_follows_each_value_past_generated_fields() {
         let now = Reading::system();
-        let mut engine = H2Engine::new(
-            &Settings::new(Config::default()).unwrap(),
-            connection(),
-            now,
-        );
+        let mut engine = H2Engine::new(&SessionConfig::from(&Config::default()), connection(), now);
         engine.consume(engine.output().len(), now);
         let mut request = Request::new(Method::POST, "https://example.com/")
             .unwrap()
@@ -542,11 +538,7 @@ mod tests {
     fn a_request_larger_than_the_engine_section_limit_keeps_the_limit_error() {
         let mut cfg = Config::default();
         cfg.limits.request_field_bytes = crate::RequestFieldBytes(1 << 20);
-        let mut engine = H2Engine::new(
-            &Settings::new(cfg).unwrap(),
-            connection(),
-            Reading::system(),
-        );
+        let mut engine = H2Engine::new(&SessionConfig::from(&cfg), connection(), Reading::system());
         let request = Request::new(Method::GET, "https://example.com/")
             .unwrap()
             .header("x", vec![b'a'; 300 * 1024])
@@ -567,7 +559,7 @@ mod tests {
     fn what_send_refuses_is_never_the_readers_fault() {
         let engine = || {
             let mut engine = H2Engine::new(
-                &Settings::new(Config::default()).unwrap(),
+                &SessionConfig::from(&Config::default()),
                 connection(),
                 Reading::system(),
             );
@@ -625,7 +617,7 @@ mod tests {
             cfg.limits
                 .h2_response_header_list_size(crate::H2ResponseHeaderListSize(1 << 20))
                 .unwrap();
-            let mut engine = H2Engine::new(&Settings::new(cfg).unwrap(), connection(), now);
+            let mut engine = H2Engine::new(&SessionConfig::from(&cfg), connection(), now);
             for _ in 0..2 {
                 let request = Request::get("https://example.com/").unwrap();
                 let host = OriginHost::from_url(request.url.clone()).unwrap();
@@ -706,8 +698,8 @@ mod tests {
     #[test]
     fn too_many_bad_responses_retire_the_connection() {
         let now = Reading::system();
-        let cfg = Settings::new(Config::default()).unwrap();
-        let burst = cfg.limits.http2().get_reset_budget().burst;
+        let cfg = SessionConfig::from(&Config::default());
+        let burst = cfg.h2.get_reset_budget().burst;
         let mut engine = H2Engine::new(&cfg, connection(), now);
         let mut wire = Vec::new();
         frame::settings_frame(&[], DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
@@ -779,8 +771,8 @@ mod tests {
     #[test]
     fn answers_that_nobody_takes_are_over_a_limit() {
         let now = Reading::system();
-        let cfg = Settings::new(Config::default()).unwrap();
-        let limit = cfg.limits.http2().get_max_unread_answers();
+        let cfg = SessionConfig::from(&Config::default());
+        let limit = cfg.h2.get_max_unread_answers();
         let mut engine = H2Engine::new(&cfg, connection(), now);
         let mut answer = |frame: &[u8]| -> Result<()> {
             assert_eq!(engine.feed(frame, false, now)?, frame.len());
@@ -807,7 +799,7 @@ mod tests {
         cfg.limits
             .h2_response_header_list_size(crate::H2ResponseHeaderListSize(1 << 20))
             .unwrap();
-        let mut engine = H2Engine::new(&Settings::new(cfg).unwrap(), connection(), now);
+        let mut engine = H2Engine::new(&SessionConfig::from(&cfg), connection(), now);
         let request = Request::get("https://example.com/").unwrap();
         let host = OriginHost::from_url(request.url.clone()).unwrap();
         engine.begin(&request, &host).unwrap();
@@ -880,11 +872,8 @@ mod tests {
     fn a_url_is_sent_never_indexed_when_asked() {
         let now = Reading::system();
         for never in [false, true] {
-            let mut engine = H2Engine::new(
-                &Settings::new(Config::default()).unwrap(),
-                connection(),
-                now,
-            );
+            let mut engine =
+                H2Engine::new(&SessionConfig::from(&Config::default()), connection(), now);
             engine.consume(engine.output().len(), now);
             let mut request = Request::get("https://example.com/a?signature=b").unwrap();
             request.never_index_target = never;

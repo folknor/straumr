@@ -3,7 +3,7 @@
 //! No code of others runs with one of them held, and nothing of theirs is dropped: the waker of a
 //! caller, the cause of an error, the reader of a body, a connector and what it has made. It could
 //! come back for the same lock. Two tasks of the crate's own are excepted: that of a connection is
-//! woken with locks held, and the waker of a dial's attendant is kept and let go under the gate's.
+//! woken with locks held, and the waker of a dial's attendant is kept and let go under the scheduler's.
 //!
 //! With debug assertions, [`Ranked`](straumr_base::Ranked) ends the process where a lock is taken
 //! with one held that is not named here, and [`nothing_locked`](straumr_base::nothing_locked) where
@@ -18,9 +18,6 @@ straumr_base::lock_classes! {
     /// All connections of a client.
     #[cfg(feature = "high-level-client")]
     Pool: PoolLock under [];
-    /// Whose turn it is to dial.
-    #[cfg(feature = "high-level-client")]
-    Gate: GateLock under [Pool];
     /// The number of connections of a client.
     #[cfg(feature = "high-level-client")]
     Slots: SlotsLock under [Pool];
@@ -30,9 +27,12 @@ straumr_base::lock_classes! {
     /// How far one exchange is. The pool makes a place, and never looks at its stage.
     #[cfg(feature = "high-level-client")]
     Stage: StageLock under [Capacity];
+    /// One dial under way.
+    #[cfg(feature = "high-level-client")]
+    Dial: DialLock under [];
     /// The callers that wait for a place on a route.
     #[cfg(feature = "high-level-client")]
-    Waiting: WaitingLock under [Pool, Capacity, Stage];
+    Scheduler: SchedulerLock under [Pool, Capacity, Stage, Dial];
     /// What is known of one exchange.
     #[cfg(feature = "high-level-client")]
     Progress: ProgressLock under [Pool, Capacity, Stage];
@@ -45,7 +45,4 @@ straumr_base::lock_classes! {
     /// What is dropped at the end of a connection.
     #[cfg(feature = "high-level-client")]
     Bin: BinLock under [];
-    /// One dial under way.
-    #[cfg(feature = "high-level-client")]
-    Dial: DialLock under [];
 }

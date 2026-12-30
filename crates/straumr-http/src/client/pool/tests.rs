@@ -22,7 +22,7 @@ fn two_ways() -> [RouteId; 2] {
 async fn granted(checkout: impl Future<Output = Result<Checkout>>) -> Result<Checkout> {
     let checkout = checkout.await?;
     if let Checkout::Dial(ticket) = &checkout {
-        ticket.slot().await?;
+        ticket.lease.slot.wait().await?;
     }
     Ok(checkout)
 }
@@ -78,7 +78,7 @@ async fn a_dial_error_drops_with_the_gate_open_as_soon_as_nobody_waits() {
                     straumr_time::TimeBase::System.reading(Instant::now()),
                     &mut None,
                 );
-                matches!(entered, Ok(Entered::Ahead(Checkout::Dial(ticket))) if ticket.granted())
+                matches!(entered, Ok(Entered::Ahead(Checkout::Dial(ticket))) if ticket.lease.slot.granted())
             });
         }
     }
@@ -135,29 +135,28 @@ async fn a_dial_error_drops_with_the_gate_open_as_soon_as_nobody_waits() {
     }
 }
 
-impl From<RoutePartition> for Way {
-    fn from(partition: RoutePartition) -> Self {
-        Self::Recorded(partition)
-    }
-}
-
 impl Pool {
     fn test_checkout<'a>(
         self: &'a Arc<Self>,
         key: &'a Arc<url::Origin>,
         preferred: Protocol,
-        way: impl Into<Way>,
+        way: RoutePartition,
         home: &'a Home,
         after: Option<Stamp>,
         deadline: &'a Cutoff,
     ) -> impl Future<Output = Result<Checkout>> + 'a {
-        self.checkout(key, preferred, way.into(), home, after, deadline)
+        self.checkout(
+            preferred,
+            Way::Recorded(Arc::clone(key), home.clone(), way),
+            after,
+            deadline,
+        )
     }
 }
 #[test]
 fn observing_the_pending_count_does_not_occupy_a_dial() {
     let mut origin = Origin::new(
-        session::Sequence::default().issue(),
+        scheduler::Sequence::default().issue(),
         Some(NonZeroUsize::MIN),
     );
     let observer = Arc::clone(&origin.pending.0);

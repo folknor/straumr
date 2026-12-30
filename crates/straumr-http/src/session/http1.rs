@@ -41,10 +41,10 @@ impl h1::Output for Output {
 }
 
 impl Output {
-    fn consume(&mut self, n: usize, head_left: usize) {
+    fn consume(&mut self, n: usize, head_waits: bool) {
         if self.protected {
             straumr_base::wipe::slice(&mut self.bytes[self.sent..self.sent + n]);
-            self.protected = head_left != 0;
+            self.protected = head_waits;
         }
         self.sent += n;
         if self.sent == self.bytes.len() {
@@ -89,24 +89,21 @@ pub(super) struct H1Engine {
     conn: h1::ClientConn,
     out: Output,
     forward: Forward,
-    /// Bytes of the request head that wait in `out`.
-    head_left: usize,
     /// How much of that head was handed to the transport.
-    head: Dispatch,
+    pub(super) head: Dispatch,
     /// The same when the last bytes were read, and when those were with which the
     /// response began that is not complete yet.
     read_at: Dispatch,
     began_at: Option<Dispatch>,
-    /// A request has begun here, and one had before the last.
+    /// The reservation came from inventory or another caller's dial.
     reused: bool,
     /// The response before was an interim one, and ended.
     interim: bool,
-    read_ahead: crate::ReadAheadBytes,
 }
 
 impl H1Engine {
-    pub(super) fn new(cfg: &Settings, forward: Option<Box<dyn ForwardProxy>>) -> Self {
-        let mut conn = h1::ClientConn::with_limits(cfg.limits.http1());
+    pub(super) fn new(cfg: &SessionConfig, forward: Option<Box<dyn ForwardProxy>>) -> Self {
+        let mut conn = h1::ClientConn::with_limits(cfg.h1);
         conn.set_report_informational(true);
         Self {
             conn,
@@ -118,13 +115,12 @@ impl H1Engine {
                 })
             }),
             out: Output::default(),
-            head_left: 0,
+
             head: Dispatch::NotSent,
             read_at: Dispatch::NotSent,
             began_at: None,
             reused: false,
             interim: false,
-            read_ahead: cfg.limits.h1_read_ahead,
         }
     }
     fn exchange(&mut self) -> Option<&mut Box<dyn ForwardExchange>> {
@@ -179,6 +175,84 @@ fn fixed_framing_limits_retain_the_bound() {
     }
 }
 
+impl H1Engine {
+    pub(super) fn let_go(&mut self) -> bool {
+        // Bytes that the transport took of the head can still go out.
+        let stays = self.exchange().is_some() && self.head != Dispatch::NotSent;
+        if !stays && !matches!(self.forward, Forward::Direct) {
+            self.forward = Forward::Over;
+        }
+        stays
+    }
+
+    pub(super) fn before_write(&mut self) -> Result<()> {
+        if self.head != Dispatch::Sent
+            && let Some(exchange) = self.exchange()
+        {
+            exchange.before_write().map_err(Error::forwarded)?;
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn poll_ready(
+        &mut self,
+        cx: &mut Context<'_>,
+        next: &Queued,
+        clock: &Arc<dyn Clock>,
+    ) -> Poll<()> {
+        if self.prepared().is_some_and(|number| number != next.number) {
+            self.forget();
+        }
+        let Forward::To(through) = &mut self.forward else {
+            return Poll::Ready(());
+        };
+        let (_, request) = through.next.get_or_insert_with(|| {
+            let deadline = Cutoff::from_engine(Arc::clone(clock), next.connect_end);
+            (next.number, through.proxy.request(&next.host, &deadline))
+        });
+        request.poll_ready(cx)
+    }
+    pub(super) fn prepared(&self) -> Option<JobId> {
+        match &self.forward {
+            Forward::To(Through {
+                next: Some((number, _)),
+                ..
+            }) => Some(*number),
+            _ => None,
+        }
+    }
+    pub(super) fn forget(&mut self) {
+        if let Forward::To(through) = &mut self.forward {
+            discard(through.next.take());
+        }
+    }
+    pub(super) fn stop_upload(&mut self) {
+        self.out.clear();
+    }
+
+    pub(super) fn committed(&mut self, reused: bool) {
+        self.reused = reused;
+    }
+
+    pub(super) fn response_end(&mut self, excess: bool) -> Result<Option<Retirement>> {
+        // The core may take less than it is offered, so what it holds is not
+        // always all that has arrived.
+        if excess || !self.conn.remaining_input().is_empty() {
+            return Err(unsolicited());
+        }
+        if !self.conn.is_reusable() || !self.output().is_empty() {
+            return Ok(Some(Retirement::Http1NonPersistent));
+        }
+        // ResponseEnd leaves the completed response available until the next
+        // poll. We never pipeline, so that poll must put the core at idle.
+        if !matches!(self.conn.poll(), Ok(h1::ClientEvent::Idle)) {
+            return Err(Error::invariant());
+        }
+        self.conn.shrink_idle();
+        Ok(None)
+    }
+}
 impl Engine for H1Engine {
     type Key = ();
     type Upload = h1::BodyToken;
@@ -188,13 +262,9 @@ impl Engine for H1Engine {
     fn limit(&self) -> usize {
         1
     }
-    fn serial(&self) -> Option<()> {
-        Some(())
+    fn serial(&mut self) -> Option<((), &mut H1Engine)> {
+        Some(((), self))
     }
-    fn input_credit(&self) -> Option<((), usize)> {
-        Some(((), self.read_ahead.get()))
-    }
-
     fn feed_eof(&mut self) -> Result<()> {
         self.conn.feed_eof();
         Ok(())
@@ -224,90 +294,12 @@ impl Engine for H1Engine {
         &self.out.bytes[self.out.sent..]
     }
 
-    fn let_go(&mut self) -> bool {
-        // Bytes that the transport took of the head can still go out.
-        let stays = self.exchange().is_some() && self.head != Dispatch::NotSent;
-        if !stays && !matches!(self.forward, Forward::Direct) {
-            self.forward = Forward::Over;
-        }
-        stays
-    }
-
-    fn before_write(&mut self) -> Result<()> {
-        if self.head_left > 0
-            && let Some(exchange) = self.exchange()
-        {
-            exchange.before_write().map_err(Error::forwarded)?;
-        }
-
-        Ok(())
-    }
-
     fn consume(&mut self, n: usize, _: Reading) {
-        if self.head_left > 0 && n > 0 {
-            self.head = if n < self.head_left {
-                Dispatch::MaybeSent
-            } else {
-                Dispatch::Sent
-            };
-        }
-        self.head_left = self.head_left.saturating_sub(n);
-        self.out.consume(n, self.head_left);
+        self.out.consume(n, self.head != Dispatch::Sent);
     }
-
-    fn write_failed(&mut self) {
-        if self.head_left > 0 {
-            self.head = Dispatch::MaybeSent;
-        }
-    }
-
     fn reset(&mut self, (): ()) {
         self.stop_upload();
     }
-    fn poll_ready(
-        &mut self,
-        cx: &mut Context<'_>,
-        next: &Queued,
-        clock: &Arc<dyn Clock>,
-    ) -> Poll<()> {
-        if self.prepared().is_some_and(|number| number != next.number) {
-            self.forget();
-        }
-        let Forward::To(through) = &mut self.forward else {
-            return Poll::Ready(());
-        };
-        let (_, request) = through.next.get_or_insert_with(|| {
-            let deadline = Cutoff::from_engine(Arc::clone(clock), next.connect_end);
-            (next.number, through.proxy.request(&next.host, &deadline))
-        });
-        request.poll_ready(cx)
-    }
-    fn prepared(&self) -> Option<JobId> {
-        match &self.forward {
-            Forward::To(Through {
-                next: Some((number, _)),
-                ..
-            }) => Some(*number),
-            _ => None,
-        }
-    }
-    fn forget(&mut self) {
-        if let Forward::To(through) = &mut self.forward {
-            discard(through.next.take());
-        }
-    }
-    fn head_waits(&self) -> bool {
-        self.head_left > 0
-    }
-    fn stop_upload(&mut self) {
-        self.out.clear();
-        self.head_left = 0;
-    }
-
-    fn committed(&mut self, reused: bool) {
-        self.reused = reused;
-    }
-
     fn begin_prepared(&mut self, job: JobId, r: &Prepared) -> Result<((), Option<h1::BodyToken>)> {
         let host = &r.host;
         let forward = !matches!(self.forward, Forward::Direct);
@@ -348,7 +340,6 @@ impl Engine for H1Engine {
             through.exchange = Some(prepared.exchange);
         }
 
-        self.head_left = self.output().len();
         self.head = Dispatch::NotSent;
         self.began_at = None;
         Ok(((), token))
@@ -443,24 +434,6 @@ impl Engine for H1Engine {
         };
         Ok(Step::Exchange((), event))
     }
-
-    fn response_end(&mut self, excess: bool) -> Result<Option<Retirement>> {
-        // The core may take less than it is offered, so what it holds is not
-        // always all that has arrived.
-        if excess || !self.conn.remaining_input().is_empty() {
-            return Err(unsolicited());
-        }
-        if !self.conn.is_reusable() || !self.output().is_empty() {
-            return Ok(Some(Retirement::Http1NonPersistent));
-        }
-        // ResponseEnd leaves the completed response available until the next
-        // poll. We never pipeline, so that poll must put the core at idle.
-        if !matches!(self.conn.poll(), Ok(h1::ClientEvent::Idle)) {
-            return Err(Error::invariant());
-        }
-        self.conn.shrink_idle();
-        Ok(None)
-    }
 }
 #[cfg(test)]
 mod tests {
@@ -483,7 +456,7 @@ mod tests {
 
     #[test]
     fn what_send_refuses_is_never_the_readers_fault() {
-        let mut wire = H1Engine::new(&Settings::new(Config::default()).unwrap(), None);
+        let mut wire = H1Engine::new(&SessionConfig::from(&Config::default()), None);
         let mut request = Request::new(Method::POST, "http://example.com/")
             .unwrap()
             .body(Body::bytes("abc"));
@@ -583,17 +556,32 @@ mod tests {
         ] {
             let asked = Asked::default();
             let hook = forwards_one(Box::new(Hook(Arc::clone(&asked))));
-            let settings = Settings::new(Config::default()).unwrap();
+            let settings = SessionConfig::from(&Config::default());
             let mut wire = H1Engine::new(&settings, Some(hook));
             let request = Request::get("http://example.com/").unwrap();
             let host = OriginHost::from_url(request.url.clone()).unwrap();
             begin(&mut wire, &request, &host).unwrap();
             let now = Reading::system();
+            let mut span = WriteSpan {
+                ahead: 0,
+                head_end: wire.output().len(),
+                end: FinalByte::Producing,
+                started: false,
+                progress: Arc::new(Progress::new(connection())),
+            };
             for step in steps {
                 match step {
-                    Part => wire.consume(3, now),
-                    Rest => wire.consume(wire.output().len(), now),
-                    Fail => wire.write_failed(),
+                    Part | Rest => {
+                        let n = if matches!(step, Part) {
+                            3
+                        } else {
+                            wire.output().len()
+                        };
+                        span.advance(n);
+                        wire.head = span.head(false);
+                        wire.consume(n, now);
+                    }
+                    Fail => wire.head = span.head(true),
                     Read(bytes) => {
                         assert_eq!(
                             wire.feed(bytes.as_bytes(), false, now).unwrap(),
@@ -676,7 +664,7 @@ mod tests {
                     _held: made.upgrade().unwrap(),
                 })
             });
-            let settings = Settings::new(Config::default()).unwrap();
+            let settings = SessionConfig::from(&Config::default());
             let mut wire = H1Engine::new(&settings, Some(hook));
             let mut request = Request::get("http://example.com/").unwrap();
             request.method = method;
@@ -694,6 +682,7 @@ mod tests {
             }
             assert_eq!(wire.output().is_empty(), failure.is_some(), "{end:?}");
             if end == End::Answered {
+                wire.head = Dispatch::Sent;
                 wire.consume(wire.output().len(), now);
                 let answer = b"HTTP/1.1 204 No Content\r\n\r\n";
                 assert_eq!(wire.feed(answer, false, now).unwrap(), answer.len());
@@ -741,8 +730,9 @@ mod tests {
         let request = Request::get("http://example.com/").unwrap();
         let host = OriginHost::from_url(request.url.clone()).unwrap();
         for sent in [0, 1] {
-            let mut wire = H1Engine::new(&Settings::new(Config::default()).unwrap(), None);
+            let mut wire = H1Engine::new(&SessionConfig::from(&Config::default()), None);
             wire.begin(&request, &host).unwrap();
+            wire.head = Dispatch::Sent;
             wire.consume(wire.output().len(), now);
             assert_eq!(wire.feed(ANSWER, false, now).unwrap(), ANSWER.len());
             assert!(matches!(
@@ -753,6 +743,9 @@ mod tests {
 
             wire.begin(&request, &host).unwrap();
             wire.committed(true);
+            if sent > 0 {
+                wire.head = Dispatch::MaybeSent;
+            }
             wire.consume(sent, now);
             let fed = wire.feed(ANSWER, false, now);
             if sent == 0 {
@@ -769,8 +762,9 @@ mod tests {
         let request = Request::get("http://example.com/").unwrap();
         let host = OriginHost::from_url(request.url.clone()).unwrap();
         for size in [0, 8192] {
-            let mut wire = H1Engine::new(&Settings::new(Config::default()).unwrap(), None);
+            let mut wire = H1Engine::new(&SessionConfig::from(&Config::default()), None);
             wire.begin(&request, &host).unwrap();
+            wire.head = Dispatch::Sent;
             wire.consume(wire.output().len(), now);
             let mut answer =
                 format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n").into_bytes();
@@ -797,7 +791,7 @@ mod tests {
 
     #[test]
     fn idle_http1_rejects_unsolicited_bytes() {
-        let mut wire = H1Engine::new(&Settings::new(Config::default()).unwrap(), None);
+        let mut wire = H1Engine::new(&SessionConfig::from(&Config::default()), None);
         let now = Reading::system();
         assert_eq!(
             wire.feed(b"x", true, now).unwrap_err().kind(),

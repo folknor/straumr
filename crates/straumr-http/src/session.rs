@@ -2,9 +2,7 @@
 use super::*;
 use crate::{
     body::Reader,
-    client::Settings,
-    limits::{EXCESS_TIME, OUTPUT_HIGH_WATER, READ_BLOCK, UPLOAD_BLOCK},
-    socket::tuning::OFFER_TIME,
+    limits::{OUTPUT_HIGH_WATER, READ_BLOCK, UPLOAD_BLOCK},
 };
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{
@@ -15,13 +13,64 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
 };
 use straumr_base::{
     panics::{Contained, discard, to_each},
     wakers::wake,
 };
-use straumr_diagnostics::{HttpConnectionEnd, HttpFailure, HttpRetirement as Retirement};
+use straumr_diagnostics::{HttpConnectionEnd, HttpFailure};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Retirement {
+    ReuseDisabled,
+    Http1Reset,
+    Http1NonPersistent,
+    GoAway,
+    StreamsExhausted,
+    ResetsSpent,
+    OutputStalled,
+    IdleTimeout,
+    IdleLimit,
+    EvictedForHost,
+    EvictedForClient,
+    EvictedForOriginLimit,
+    PoolClosed,
+    AdmissionAbandoned,
+    PeerClosed,
+}
+impl From<Retirement> for straumr_diagnostics::HttpRetirement {
+    fn from(reason: Retirement) -> Self {
+        match reason {
+            Retirement::ReuseDisabled => Self::ReuseDisabled,
+            Retirement::Http1Reset => Self::Http1Reset,
+            Retirement::Http1NonPersistent => Self::Http1NonPersistent,
+            Retirement::GoAway => Self::GoAway,
+            Retirement::StreamsExhausted => Self::StreamsExhausted,
+            Retirement::ResetsSpent => Self::ResetsSpent,
+            Retirement::OutputStalled => Self::OutputStalled,
+            Retirement::IdleTimeout => Self::IdleTimeout,
+            Retirement::IdleLimit => Self::IdleLimit,
+            Retirement::EvictedForHost => Self::EvictedForHost,
+            Retirement::EvictedForClient => Self::EvictedForClient,
+            Retirement::EvictedForOriginLimit => Self::EvictedForOriginLimit,
+            Retirement::PoolClosed => Self::PoolClosed,
+            Retirement::AdmissionAbandoned => Self::AdmissionAbandoned,
+            Retirement::PeerClosed => Self::PeerClosed,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    Retired(Retirement),
+    Failure,
+    AwaitAlert,
+}
+impl From<Retirement> for Stop {
+    fn from(reason: Retirement) -> Self {
+        Self::Retired(reason)
+    }
+}
+
 use straumr_http_core::h2::{conn::PeerGoAway, frame::StreamId};
 use straumr_time::Reading;
 use straumr_time::{Asked, LAST_ANSWER_TIME, ask_past_loss};
@@ -30,24 +79,35 @@ use crate::socket::tuning::{FAREWELL_BYTES, FAREWELL_TIME, PUMP_STEPS_PER_POLL};
 mod home;
 mod http1;
 mod http2;
-mod order;
+
 mod shutdown;
-pub(crate) use order::{Sequence, Stamp};
-mod slots;
-mod waiting;
+use crate::scheduler::{self as waiting, Calls, Claim, Permits, Sequence, Stamp, Waiting, slots};
 
 pub(crate) use home::{Home, HomeId};
 
+#[cfg(test)]
+pub(crate) use pipe::Line as TestLine;
+pub(crate) use pipe::Room;
 use pipe::{Bin, Capacity, Ending, Expiry, Job, JobId, Line, Next, Queued, Ready};
 pub(crate) use pipe::{Entry, Head, Loss, Progress, Reservation};
-pub(crate) use slots::{Slot, Slots};
-use waiting::Calls;
-pub(crate) use waiting::{Claim, Permits, Waiter, Waiting};
+#[cfg(test)]
+use {crate::limits::EXCESS_TIME, slots::Slots, std::task::Waker};
 
 mod pipe;
 mod submission;
 pub(crate) use submission::{Prepared, Submission};
 
+pub(crate) struct SessionConfig {
+    pub h1: straumr_http_core::Limits,
+    pub h2: straumr_http_core::h2::conn::Config,
+    pub h1_read_ahead: crate::ReadAheadBytes,
+    pub ping_timeout: straumr_time::Timeout<NonZeroDuration>,
+    pub ping_interval: straumr_time::Timeout<NonZeroDuration>,
+    pub head_timeout: straumr_time::Timeout,
+    pub idle_timeout: straumr_time::Timeout,
+    pub continue_timeout: straumr_time::Timeout,
+    pub idle_pool: Option<straumr_time::Timeout>,
+}
 enum FinalByte {
     Producing,
     HeadOnly(usize),
@@ -69,14 +129,27 @@ impl FinalByte {
 /// this request (including HTTP/2 control frames) never count for it.
 struct WriteSpan {
     ahead: usize,
+    head_end: usize,
     end: FinalByte,
     started: bool,
     progress: Arc<Progress>,
 }
 
 impl WriteSpan {
+    /// Snapshot for the forward exchange at a transport boundary.
+    fn head(&self, uncertain: bool) -> Dispatch {
+        if self.head_end == 0 {
+            Dispatch::Sent
+        } else if self.started || uncertain {
+            Dispatch::MaybeSent
+        } else {
+            Dispatch::NotSent
+        }
+    }
+
     fn advance(&mut self, n: usize) {
         self.started |= n > self.ahead;
+        self.head_end = self.head_end.saturating_sub(n);
         self.ahead = self.ahead.saturating_sub(n);
         if let FinalByte::HeadOnly(end) | FinalByte::Queued(end) = &mut self.end {
             *end = end.saturating_sub(n);
@@ -140,11 +213,12 @@ impl<Upload: Copy> Exchange<Upload> {
         mut job: Job,
         upload: Option<Upload>,
         now: Reading,
-        cfg: &Config,
+        cfg: &SessionConfig,
         head: std::ops::Range<usize>,
     ) -> Self {
         let span = WriteSpan {
             ahead: head.start,
+            head_end: head.end,
             end: if upload.is_none() {
                 FinalByte::HeadOnly(head.end)
             } else {
@@ -436,11 +510,7 @@ trait Engine: Send + 'static {
     const RESET: Option<Retirement>;
     fn limit(&self) -> usize;
     /// A serial exchange owns progress and can withdraw pending output.
-    fn serial(&self) -> Option<Self::Key> {
-        None
-    }
-    /// Independent of admission. A multiplexed engine usually grants credit in frames.
-    fn input_credit(&self) -> Option<(Self::Key, usize)> {
+    fn serial(&mut self) -> Option<(Self::Key, &mut http1::H1Engine)> {
         None
     }
     fn stream(_key: Self::Key) -> Option<StreamId> {
@@ -451,17 +521,6 @@ trait Engine: Send + 'static {
         job: JobId,
         request: &Prepared,
     ) -> Result<(Self::Key, Option<Self::Upload>)>;
-    #[cfg(test)]
-    fn begin(
-        &mut self,
-        request: &Request,
-        host: &OriginHost,
-    ) -> Result<(Self::Key, Option<Self::Upload>)> {
-        self.begin_prepared(JobId::FIRST, &Prepared::for_engine(request, host))
-    }
-    /// Notification of a successful start before input can be processed.
-    /// The capacity owns the count, so rejected requests do not consume it.
-    fn committed(&mut self, _reused: bool) {}
     // `last`: the upload ends with these bytes, once all of them are taken.
     fn send(&mut self, upload: Self::Upload, bytes: &[u8], last: bool) -> Result<usize>;
     fn reset(&mut self, key: Self::Key);
@@ -469,29 +528,6 @@ trait Engine: Send + 'static {
     fn can_begin(&self) -> bool {
         true
     }
-    /// Whether this request, which is the next, can begin.
-    fn poll_ready(
-        &mut self,
-        _cx: &mut Context<'_>,
-        _next: &Queued,
-        _clock: &Arc<dyn Clock>,
-    ) -> Poll<()> {
-        Poll::Ready(())
-    }
-    /// The number of the request that something was made ready for, or is being. No other can
-    /// begin with that.
-    fn prepared(&self) -> Option<JobId> {
-        None
-    }
-    /// That request does not begin here. What others may wait for is let go of. This is not about
-    /// one that has begun.
-    fn forget(&mut self) {}
-    /// Some of the head of the one request on the wire has not gone out, and can
-    /// still be taken back.
-    fn head_waits(&self) -> bool {
-        false
-    }
-    fn stop_upload(&mut self) {}
     fn release(&mut self, _key: Self::Key, _n: usize) {}
     /// Nonempty input, including control frames between requests.
     fn feed(&mut self, bytes: &[u8], idle: bool, now: Reading) -> Result<usize>;
@@ -517,10 +553,6 @@ trait Engine: Send + 'static {
         now: Reading,
         seen: &mut dyn FnMut(Self::Key),
     ) -> Result<Step<'a, Self::Key>>;
-    // `excess`: the last read holds bytes `feed` has not taken yet.
-    fn response_end(&mut self, _excess: bool) -> Result<Option<Retirement>> {
-        Ok(None)
-    }
     /// As [`Session::judge`].
     fn tick(&mut self, _interval: PollInterval) -> Result<Deadline> {
         Ok(Deadline::Never)
@@ -530,22 +562,11 @@ trait Engine: Send + 'static {
         false
     }
     fn output(&self) -> &[u8];
-    fn before_write(&mut self) -> Result<()> {
-        Ok(())
-    }
     fn consume(&mut self, n: usize, now: Reading);
-    /// A write of the output failed, and may have taken some of it all the same.
-    fn write_failed(&mut self) {}
     /// The connection ends over `error`, which this side has found. Whether there
     /// is something in the output to tell the peer. All else that has not begun to
     /// go out is gone from there: those requests are told that they were not sent.
     fn farewell(&mut self, _error: &Error) -> bool {
-        false
-    }
-    /// Nothing more is written, and what others may wait for is let go of. Whether
-    /// some of that has to stay until the transport is gone, which can still have
-    /// bytes in a buffer that belong to it.
-    fn let_go(&mut self) -> bool {
         false
     }
 }
@@ -557,7 +578,7 @@ fn header_error(error: straumr_http_core::HeaderMapError) -> Error {
 struct Session<E: Engine> {
     wire: Box<E>,
     active: BTreeMap<E::Key, Exchange<E::Upload>>,
-    cfg: Arc<Settings>,
+    cfg: Arc<SessionConfig>,
     cap: Arc<Capacity>,
     turn: Option<E::Key>,
     /// Requests whose exchange is over while their first or last bytes still wait in
@@ -570,9 +591,7 @@ struct Session<E: Engine> {
     /// Since requests cannot go out. It ends in [`Self::written`].
     backlog: Option<Backlog>,
     recovery: Recovery,
-    /// The transport itself has failed, in either direction, so there is no more to
-    /// be had from it. Unlike `dead` this stays.
-    broken: bool,
+    cycle: Cycle,
     /// HTTP has got a byte, or a write failed in a way that does not say that the peer has gone.
     /// An end that comes after this is not one without a word: see
     /// [`Error::connection_ended_without_input`].
@@ -581,16 +600,39 @@ struct Session<E: Engine> {
     bin: Arc<Bin>,
 }
 
-struct Recovery {
-    /// Why the connection takes no more bytes. A server may refuse an upload with an answer
-    /// that is there already or still on its way. So the pump reads on, for
-    /// [`LAST_ANSWER_TIME`], and writes nothing any more.
-    dead: Option<Error>,
-    /// Until when it does that if no request has begun, for the alert of a peer.
-    search_end: Deadline,
-    /// The last step of the pump did not read, since the caller has to do that first.
-    held: bool,
+enum Recovery {
+    Open,
+    Searching {
+        error: Error,
+        until: Deadline,
+        held: bool,
+    },
+    Broken,
 }
+impl Recovery {
+    fn loss(&self) -> Option<&Error> {
+        match self {
+            Self::Searching { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+    /// A peer alert can explain a bare transport failure, but cannot
+    /// supersede a TLS failure already seen on output.
+    fn reason(&self, found: Error) -> Error {
+        match self.loss() {
+            Some(first) if !found.is_peer_alert() || first.tls().is_some() => first.clone(),
+            _ => found,
+        }
+    }
+    fn finish(&self, result: Result<()>) -> Result<()> {
+        match result {
+            Ok(()) => self.loss().cloned().map_or(Ok(()), Err),
+            Err(e) => Err(self.reason(e)),
+        }
+    }
+}
+mod cycle;
+use cycle::{Action, Cycle};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadTurn {
@@ -607,7 +649,7 @@ impl ReadTurn {
 }
 
 impl<E: Engine> Session<E> {
-    fn new(wire: E, cfg: Arc<Settings>, cap: Arc<Capacity>, security: Security) -> Self {
+    fn new(wire: E, cfg: Arc<SessionConfig>, cap: Arc<Capacity>, security: Security) -> Self {
         Self {
             wire: Box::new(wire),
             active: BTreeMap::new(),
@@ -617,12 +659,8 @@ impl<E: Engine> Session<E> {
             departed: Vec::new(),
             offered: false,
             backlog: None,
-            recovery: Recovery {
-                dead: None,
-                search_end: Deadline::Never,
-                held: false,
-            },
-            broken: false,
+            recovery: Recovery::Open,
+            cycle: Cycle::default(),
             silence_ruled_out: false,
             security,
             bin: Arc::default(),
@@ -648,11 +686,16 @@ impl<E: Engine> Session<E> {
     }
     /// What was made ready for a request that is not the next any more is let go of. Its caller
     /// can have given it up at any time, and another can have taken its place.
+    fn forget(&mut self) {
+        if let Some((_, wire)) = self.wire.serial() {
+            wire.forget();
+        }
+    }
     fn tidy(&mut self) {
-        if let Some(number) = self.wire.prepared()
+        if let Some(number) = self.wire.serial().and_then(|(_, wire)| wire.prepared())
             && self.cap.queued().is_none_or(|next| next.number != number)
         {
-            self.wire.forget();
+            self.forget();
         }
     }
     /// Which request can begin, and until when the next can wait if it cannot. The proxy that it
@@ -660,16 +703,16 @@ impl<E: Engine> Session<E> {
     /// behind this, also in place of the one that this has seen. The proxy was not asked for that
     /// one, which has to wait for the next step. It has woken the pump for it.
     fn poll_next(&mut self, cx: &mut Context<'_>, clock: &Arc<dyn Clock>) -> (Ready, Deadline) {
-        if self.wire.serial().is_none() {
+        let Some((_, wire)) = self.wire.serial() else {
             return (Ready::Anybody, Deadline::Never);
-        }
+        };
         let Some(next) = self.cap.queued() else {
             return (Ready::Nobody, Deadline::Never);
         };
-        if self.wire.poll_ready(cx, &next, clock).is_pending() {
+        if wire.poll_ready(cx, &next, clock).is_pending() {
             return (Ready::Nobody, next.end);
         }
-        let ready = self.wire.prepared().map_or(Ready::Anybody, Ready::Only);
+        let ready = wire.prepared().map_or(Ready::Anybody, Ready::Only);
         (ready, Deadline::Never)
     }
     /// Take one request from the queue, if it is `ready`. Returns whether anything was done.
@@ -692,18 +735,12 @@ impl<E: Engine> Session<E> {
             Next::Refused(job, error) => {
                 // Before its caller hears of it, whose waker can run any code. It can be for
                 // another, whose place this one had just taken.
-                self.wire.forget();
+                self.forget();
                 drop(job.reject(error));
             }
             Next::Admitted(job) => self.admit(job, now),
         }
         true
-    }
-    #[cfg(test)]
-    fn take(&mut self, now: Reading) -> bool {
-        let mut cx = Context::from_waker(Waker::noop());
-        let (ready, _) = self.poll_next(&mut cx, straumr_time::SystemClock::shared());
-        self.begin_next(now, ready)
     }
     fn admit(&mut self, job: Job, now: Reading) {
         let ahead = self.wire.output().len();
@@ -715,7 +752,7 @@ impl<E: Engine> Session<E> {
         let (key, upload) = match begun {
             Ok(k) => k,
             Err(e) => {
-                self.wire.forget();
+                self.forget();
                 self.update_capacity();
                 // The queue has already admitted this job, but the engine refused it.
                 job.pipe().progress.finish(Dispatch::NotSent);
@@ -724,7 +761,9 @@ impl<E: Engine> Session<E> {
             }
         };
         let ordinal = self.cap.begun();
-        self.wire.committed(ordinal.get() > 1);
+        if let Some((_, wire)) = self.wire.serial() {
+            wire.committed(job.pipe().progress.reused());
+        }
         job.pipe().progress.begun(E::stream(key), ordinal);
         let head = ahead..self.wire.output().len();
         self.active
@@ -732,7 +771,11 @@ impl<E: Engine> Session<E> {
     }
     /// The response is over, with its head if that is all there was.
     fn complete(&mut self, key: E::Key, head: Option<Head>, excess: bool) -> Result<()> {
-        match self.wire.response_end(excess) {
+        match self
+            .wire
+            .serial()
+            .map_or(Ok(None), |(_, wire)| wire.response_end(excess))
+        {
             Ok(reason) => {
                 if let Some(reason) = reason {
                     self.cap.drain(reason);
@@ -742,8 +785,8 @@ impl<E: Engine> Session<E> {
             }
             Err(e) => {
                 // After a failed write that is the failure to tell.
-                let e = self.recovery.dead.clone().unwrap_or(e);
-                self.cap.fail(None, self.refusal(&e), false);
+                let e = self.recovery.reason(e);
+                self.cap.fail(Stop::Failure, self.refusal(&e));
                 self.end(key, head, Err(e.clone()));
                 Err(e)
             }
@@ -756,7 +799,7 @@ impl<E: Engine> Session<E> {
             let result =
                 if result.is_ok() && x.success() && !x.job.pipe().progress.upload_complete() {
                     Err(Error::cut_short(
-                        self.recovery.dead.as_ref().filter(|_| x.stop.cut()),
+                        self.recovery.loss().filter(|_| x.stop.cut()),
                     ))
                 } else {
                     result
@@ -769,7 +812,7 @@ impl<E: Engine> Session<E> {
             }
             // What is in the queue still goes out, also the HEADERS of a stream that
             // was reset here: that only appends to it.
-            if self.wire.output().is_empty() || self.recovery.dead.is_some() {
+            if self.wire.output().is_empty() || self.recovery.loss().is_some() {
                 self.unsent(&x.span);
             } else if x.span.open() {
                 self.departed.push(x.span);
@@ -803,7 +846,7 @@ impl<E: Engine> Session<E> {
                 && let Some(key) = self.wire.receiving()
                 && let Some(x) = self.active.get_mut(&key)
             {
-                x.heard(now, self.cfg.idle_timeout, self.recovery.dead.is_some());
+                x.heard(now, self.cfg.idle_timeout, self.recovery.loss().is_some());
                 x.job.pipe().progress.partial_input();
             }
             if n == bytes.len() {
@@ -839,7 +882,7 @@ impl<E: Engine> Session<E> {
             let Some(x) = self.active.get_mut(&key) else {
                 continue;
             };
-            x.heard(now, self.cfg.idle_timeout, self.recovery.dead.is_some());
+            x.heard(now, self.cfg.idle_timeout, self.recovery.loss().is_some());
             let head = match event {
                 ExchangeEvent::Interim(status) => {
                     if status == straumr_http_core::status::CONTINUE {
@@ -853,12 +896,14 @@ impl<E: Engine> Session<E> {
                     headers,
                     end,
                 } => {
-                    let waits = self.wire.head_waits();
+                    let waits = self.wire.serial().is_some() && x.span.head_end != 0;
                     let mut head = x.head(E::PROTOCOL, status, headers, waits)?;
-                    x.heard(now, self.cfg.idle_timeout, self.recovery.dead.is_some());
+                    x.heard(now, self.cfg.idle_timeout, self.recovery.loss().is_some());
                     head.handshake = self.security.origin_handshake();
-                    if x.stop.stopped() {
-                        self.wire.stop_upload();
+                    if x.stop.stopped()
+                        && let Some((_, wire)) = self.wire.serial()
+                    {
+                        wire.stop_upload();
                     }
                     if !end {
                         x.job.delivery.head(head);
@@ -942,7 +987,7 @@ impl<E: Engine> Session<E> {
                 return Ok(None);
             }
             if let Some(pool) = self.cfg.idle_pool {
-                match self.cap.expire(now, pool.timeout.get()) {
+                match self.cap.expire(now, pool) {
                     // Its job is on the way, or its drop wakes the pump.
                     Expiry::Leased => {}
                     Expiry::At(end) => next = next.earlier(end).expect("one session clock"),
@@ -970,49 +1015,39 @@ impl<E: Engine> Session<E> {
         let asked = interval.asked;
         let queued = self.wire.output().len();
         // No ping can go out on a dead connection, and none be answered.
-        let mut next = match self.recovery.dead {
+        let mut next = match self.recovery.loss() {
             Some(_) => Deadline::Never,
             None => self.wire.tick(interval)?,
         };
         let mut failed = Vec::new();
         for (&key, x) in &self.active {
             let timed = x.patience();
-            let end = if self.recovery.held {
+            let end = if matches!(self.recovery, Recovery::Searching { held: true, .. }) {
                 timed.end
             } else {
                 timed.end.earlier(x.last_wait).expect("one session clock")
             };
             if end.passed(asked).expect("one request clock") {
                 // A dead writer owns any expiry while waiting for its last response.
-                let error = self
-                    .recovery
-                    .dead
-                    .clone()
-                    .unwrap_or_else(|| Error::new(timed.kind));
+                let error = self.recovery.reason(Error::new(timed.kind));
                 failed.push((key, error));
             } else {
                 next = next.earlier(end).expect("one session clock");
             }
         }
-        if self.active.is_empty() {
-            if self
-                .recovery
-                .search_end
-                .passed(asked)
-                .expect("one request clock")
-                && let Some(dead) = self.recovery.dead.take()
-            {
-                return Err(dead);
+        if self.active.is_empty()
+            && let Recovery::Searching { until, error, .. } = &self.recovery
+        {
+            if until.passed(asked).expect("one request clock") {
+                return Err(error.clone());
             }
-            next = next
-                .earlier(self.recovery.search_end)
-                .expect("one session clock");
+            next = next.earlier(*until).expect("one session clock");
         }
         let mut acted = !failed.is_empty();
         // Whoever waits for room is refused and can be sent elsewhere, and
         // nobody is put behind them. What is under way has its own times: a
         // response can still come in while the peer reads nothing.
-        if self.recovery.dead.is_none()
+        if self.recovery.loss().is_none()
             && let Some(backlog) = &mut self.backlog
         {
             let Timed { end, kind } = Timed {
@@ -1031,7 +1066,7 @@ impl<E: Engine> Session<E> {
                 };
                 let refusal = self.refusal(&Error::new(kind));
                 self.cap
-                    .fail(Some(Retirement::OutputStalled), refusal, false);
+                    .fail(Stop::Retired(Retirement::OutputStalled), refusal);
                 acted = true;
             } else {
                 next = next.earlier(end).expect("one session clock");
@@ -1043,6 +1078,30 @@ impl<E: Engine> Session<E> {
         Ok(Verdict {
             next,
             acted: acted || self.wire.output().len() != queued,
+        })
+    }
+
+    fn poll_source(
+        &mut self,
+        round: cycle::Round,
+        source: cycle::Source,
+        cx: &mut Context<'_>,
+        clock: &Arc<dyn Clock>,
+        time: &dyn Fn() -> Reading,
+    ) -> Result<Action> {
+        Ok(match source {
+            cycle::Source::Prepare => {
+                let ready = self.poll_next(cx, clock);
+                self.prepared(round, ready, time())
+            }
+            cycle::Source::Upload => {
+                let changed = self.uploads(cx, time);
+                self.uploaded(round, changed)
+            }
+            cycle::Source::BeforeWrite => {
+                self.before_write()?;
+                self.approved(round, time())
+            }
         })
     }
 
@@ -1085,61 +1144,46 @@ impl<E: Engine> Session<E> {
         changed
     }
 
-    /// Offers the output queue to the transport.
-    fn write(
-        &mut self,
-        cx: &mut Context<'_>,
-        io: &mut Box<dyn Duplex>,
-        time: &dyn Fn() -> Reading,
-    ) -> Poll<Offer> {
-        self.offered = true;
-        let bytes = self.wire.output();
-        match Pin::new(io)
-            .poll_write(cx, bytes)
-            .map(|result| straumr_base::Transfer::Write.count(bytes.len(), result))
-        {
-            Poll::Pending => {
-                self.offered = false;
-                Poll::Pending
-            }
+    fn wrote(&mut self, result: Poll<io::Result<usize>>, now: Reading) -> Poll<Offer> {
+        // From the offer until the result even a panic must leave dispatch
+        // uncertain. Only an explicit rejection rules out consumption.
+        self.offered = match &result {
+            Poll::Ready(Ok(n)) => *n != 0,
+            Poll::Ready(Err(e)) => !was_interrupted(e),
+            Poll::Pending => false,
+        };
+        match result {
+            Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(0)) => {
-                self.offered = false;
-                self.die(io::ErrorKind::WriteZero.into(), time());
+                self.die(io::ErrorKind::WriteZero.into(), now);
                 Poll::Ready(Offer::Failed)
             }
             Poll::Ready(Ok(n)) => {
-                self.written(n, time());
+                self.written(n, now);
                 self.offered = false;
                 Poll::Ready(Offer::Taken)
             }
             Poll::Ready(Err(e)) if was_interrupted(&e) => {
                 discard(e);
-                self.offered = false;
                 Poll::Ready(Offer::Interrupted)
             }
             Poll::Ready(Err(e)) => {
-                self.wire.write_failed();
-                self.die(e, time());
+                self.tell_head(true);
+                self.die(e, now);
                 Poll::Ready(Offer::Failed)
             }
         }
     }
 
-    /// Has the transport send what it took.
-    fn flush(
-        &mut self,
-        cx: &mut Context<'_>,
-        io: &mut Box<dyn Duplex>,
-        time: &dyn Fn() -> Reading,
-    ) -> Poll<Offer> {
-        match std::task::ready!(Pin::new(io).poll_flush(cx)) {
+    fn flushed(&mut self, result: Poll<io::Result<()>>, now: Reading) -> Poll<Offer> {
+        match std::task::ready!(result) {
             Ok(()) => Poll::Ready(Offer::Taken),
             Err(e) if was_interrupted(&e) => {
                 discard(e);
                 Poll::Ready(Offer::Interrupted)
             }
             Err(e) => {
-                self.die(e, time());
+                self.die(e, now);
                 Poll::Ready(Offer::Failed)
             }
         }
@@ -1155,6 +1199,7 @@ impl<E: Engine> Session<E> {
             span.advance(n);
             span.open()
         });
+        self.tell_head(false);
         self.wire.consume(n, now);
         if self.wire.output().len() < OUTPUT_HIGH_WATER {
             self.backlog = None;
@@ -1164,14 +1209,20 @@ impl<E: Engine> Session<E> {
         self.io_progress(now);
     }
 
+    fn tell_head(&mut self, uncertain: bool) {
+        if let Some((key, wire)) = self.wire.serial()
+            && let Some(x) = self.active.get(&key)
+        {
+            wire.head = x.span.head(uncertain);
+        }
+    }
     /// The hook of a forward proxy, before the head goes out.
     fn before_write(&mut self) -> Result<()> {
-        self.wire.before_write().map_err(|e| {
-            let started = self
-                .wire
-                .serial()
-                .and_then(|key| self.active.get(&key))
-                .is_some_and(|x| x.span.started);
+        let Some((key, wire)) = self.wire.serial() else {
+            return Ok(());
+        };
+        wire.before_write().map_err(|e| {
+            let started = self.active.get(&key).is_some_and(|x| x.span.started);
             if started {
                 Error::interrupted_write(e)
             } else {
@@ -1183,8 +1234,8 @@ impl<E: Engine> Session<E> {
     /// The request that has the wire to itself is answered, out of time or given
     /// up, and no more of it may go out. Several requests share the output queue of
     /// HTTP/2, where what is in it cannot be taken back.
-    fn withdrawn(&self, now: Reading) -> bool {
-        self.wire.serial().is_some_and(|key| {
+    fn withdrawn(&mut self, now: Reading) -> bool {
+        self.wire.serial().is_some_and(|(key, _)| {
             self.active.get(&key).is_none_or(|x| {
                 x.job.end.passed(now).expect("one request clock")
                     || x.job.pipe().cancel.load(SeqCst)
@@ -1208,7 +1259,6 @@ impl<E: Engine> Session<E> {
     /// long again whenever the rest of it goes on. That holds for every failed write alike.
     /// Which of them leave the other direction open, nobody can tell from the error.
     fn die(&mut self, error: io::Error, now: Reading) {
-        self.broken = true;
         self.silence_ruled_out |= !is_reset(&error);
         for x in self.active.values_mut() {
             if x.uploading() && !x.stop.stopped() {
@@ -1216,14 +1266,24 @@ impl<E: Engine> Session<E> {
             }
             x.last_wait = Deadline::after(now, LAST_ANSWER_TIME);
         }
-        self.recovery.search_end = Deadline::after(now, LAST_ANSWER_TIME);
+
         // Before anybody is told.
         self.settle();
         let error = Error::broken(self.security.tls_peer(), false, error);
         self.bin.keep(error.clone());
-        self.cap
-            .fail(None, self.refusal(&error), !self.cap.served());
-        self.recovery.dead = Some(error);
+        self.cap.fail(
+            if self.cap.served() {
+                Stop::Failure
+            } else {
+                Stop::AwaitAlert
+            },
+            self.refusal(&error),
+        );
+        self.recovery = Recovery::Searching {
+            error,
+            until: Deadline::after(now, LAST_ANSWER_TIME),
+            held: false,
+        };
     }
 
     /// The peer sends no more: an idle close, the end of a body that goes on
@@ -1238,23 +1298,25 @@ impl<E: Engine> Session<E> {
         if fed.is_ok() {
             self.cap.drain(Retirement::PeerClosed);
         }
-        match (self.recovery.dead.take(), fed) {
-            (Some(dead), _) => Err(dead),
-            (None, Ok(())) if self.active.is_empty() => Ok(()),
-            (None, Ok(())) => Err(Error::new(crate::Reason::Truncated)),
-            (None, Err(e)) => Err(e),
-        }
+        self.recovery.finish(fed.and_then(|()| {
+            if self.active.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::new(crate::Reason::Truncated))
+            }
+        }))
     }
 
     /// The next read can contain both the head and the body. Only the
     /// reader can reduce the buffered count while the pump is reading.
-    fn read_room(&self) -> usize {
-        let Some((key, limit)) = self.wire.input_credit() else {
+    fn read_room(&mut self) -> usize {
+        let Some((key, _)) = self.wire.serial() else {
             return READ_BLOCK;
         };
         let Some(x) = self.active.get(&key) else {
             return READ_BLOCK;
         };
+        let limit = self.cfg.h1_read_ahead.get();
         let buffered = x.job.pipe().buffered();
         let room = limit.saturating_sub(buffered);
         // Small application reads must not turn into equally small socket
@@ -1270,9 +1332,9 @@ impl<E: Engine> Session<E> {
     /// again when that goes on.
     fn room(&mut self, now: Reading) -> usize {
         let room = self.read_room();
-        if std::mem::replace(&mut self.recovery.held, room == 0)
+        if let Recovery::Searching { held, .. } = &mut self.recovery
+            && std::mem::replace(held, room == 0)
             && room > 0
-            && self.recovery.dead.is_some()
         {
             for x in self.active.values_mut() {
                 x.last_wait = Deadline::after(now, LAST_ANSWER_TIME);
@@ -1282,7 +1344,7 @@ impl<E: Engine> Session<E> {
     }
 
     fn io_progress(&mut self, now: Reading) {
-        if let Some(key) = self.wire.serial()
+        if let Some((key, _)) = self.wire.serial()
             && let Some(x) = self.active.get_mut(&key)
         {
             x.idle_end = Deadline::after(now, self.cfg.idle_timeout);
@@ -1320,7 +1382,8 @@ pub(super) fn spawn(
     slot: slots::Granted,
     transport: Transport,
     preferred: Protocol,
-    cfg: Arc<Settings>,
+    handed_over: bool,
+    cfg: Arc<SessionConfig>,
     home: &Home,
     clock: Arc<dyn Clock>,
 ) -> Result<(Entry, Reservation)> {
@@ -1330,6 +1393,7 @@ pub(super) fn spawn(
         io: transport.io,
         security: transport.security,
         preferred,
+        handed_over,
     };
     let forward = match transport.route {
         TransportRoute::Origin(Protocol::Http2) => {
@@ -1346,7 +1410,7 @@ pub(super) fn spawn(
 
 /// One more, for the tests here.
 #[cfg(test)]
-fn connection() -> ClientConnection {
+pub(crate) fn connection() -> ClientConnection {
     ClientConnection::next(ClientPurpose::Application)
 }
 
@@ -1356,23 +1420,25 @@ struct Laid {
     security: Security,
     /// What it was asked for.
     preferred: Protocol,
+    handed_over: bool,
 }
 
 fn launch<E: Engine>(
     slot: slots::Granted,
     wire: E,
     laid: Laid,
-    cfg: Arc<Settings>,
+    cfg: Arc<SessionConfig>,
     home: &Home,
     clock: Arc<dyn Clock>,
     single: Option<Retirement>,
 ) -> Result<(Entry, Reservation)> {
-    let (entry, reservation, line) = Entry::open(
+    let (entry, reservation, line) = Entry::opened(
         slot.connection(),
         E::PROTOCOL,
         wire.limit(),
         single,
         E::RESET,
+        laid.handed_over,
     );
     let slot = slot.serve(entry.capacity());
     let session = Session::new(wire, cfg, entry.capacity(), laid.security);
@@ -1406,19 +1472,7 @@ fn launch<E: Engine>(
 /// the same password: nothing of the head may go out after that. Nor may anything of
 /// a request that the session then says was not sent. The slot goes back once the
 /// socket is gone. What others made comes after that.
-struct Pump<E: Engine>(Option<Running<E>>);
-impl<E: Engine> std::ops::Deref for Pump<E> {
-    type Target = Running<E>;
-    fn deref(&self) -> &Self::Target {
-        self.0.as_ref().unwrap()
-    }
-}
-impl<E: Engine> std::ops::DerefMut for Pump<E> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.0.as_mut().unwrap()
-    }
-}
-struct Running<E: Engine> {
+struct Pump<E: Engine> {
     line: Line,
     /// It can be an application's, and be dropped after a panic of its own.
     io: Contained<Box<dyn Duplex>>,
@@ -1430,13 +1484,13 @@ impl<E: Engine> Pump<E> {
     fn new(line: Line, mut session: Session<E>, io: Box<dyn Duplex>, slot: slots::Serving) -> Self {
         let bin = line.bin();
         session.bin = Arc::clone(&bin);
-        Self(Some(Running {
+        Self {
             line,
             io: Contained::new(io),
             session,
             slot,
             bin,
-        }))
+        }
     }
 }
 /// The line answers what is still queued, and a request there can have the turn with a password.
@@ -1444,255 +1498,86 @@ impl<E: Engine> Pump<E> {
 /// has begun stays for the order above.
 impl<E: Engine> Drop for Pump<E> {
     fn drop(&mut self) {
-        let Running {
-            line,
-            io,
-            session,
-            slot,
-            bin,
-        } = self.0.take().unwrap();
-        // Own the cleanup sequence before invoking any application hook. Tuple
-        // drop runs the remaining steps even if one of them unwinds.
-        let mut teardown = (line, io, session, slot, bin);
-        teardown.2.wire.forget();
-        drop(teardown);
+        // Rust drops every field in declaration order even if this unwinds.
+        self.session.forget();
     }
 }
 
 /// `clock` is that of every request it is given, whose ends it judges.
 async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
     work.line.starting_thread = false;
-    let Running {
+    let Pump {
         line,
         io,
         session: s,
         slot,
         bin,
-    } = &mut *work;
+    } = &mut work;
     let io = &mut **io;
     let mut alarm = straumr_time::Alarm::off(Arc::clone(&clock));
     let mut buf = vec![0; READ_BLOCK];
-    let mut flush = false;
-    // Steps since the peer was judged. They count across polls, or a transport that puts
-    // reads off, and so ends polls early, could put off every limit too.
-    let mut unjudged = 0;
-    // The error is one that this side has found in what the peer did.
-    let mut fault = false;
+    let time = || straumr_time::now(clock.as_ref());
     let result: Result<()> = std::future::poll_fn(|cx| {
         s.cap.wake.register(cx.waker());
-        // Limit work per wake even when both ends are continuously ready.
         for _ in 0..PUMP_STEPS_PER_POLL {
-            // The verdict on the peer is as of here: what it did by now is
-            // there for the read. The transport and the caller's readers can
-            // each hold this step up, so whatever comes behind one of them
-            // reads the time again. Or a request could go out that is too
-            // late, or progress count from before it was made.
-            let begun = straumr_time::now(clock.as_ref());
-            // Another step can lead to something, though this one need not have.
-            let mut again = false;
-            // The read was interrupted or put off. Nothing is known then: not that the wire is
-            // clear for the next request, nor that the peer is silent. So it is asked again,
-            // and only a verdict that is due comes all the same, or a transport that never
-            // says anything would put off every limit. A request that waits for a clear wire
-            // waits on, for as long as its caller does.
-            unjudged += 1;
-            let due = unjudged >= PUMP_STEPS_PER_POLL;
-            let Some(next) = s.tick(begun)? else {
-                // Nobody waits for an answer, so nothing more is read, but a write can have failed.
-                return Poll::Ready(s.recovery.dead.take().map_or(Ok(()), Err));
-            };
-            // Whether or not the wire is clear for the next.
-            s.tidy();
-            let room = s.room(begun);
-            // TLS can find out in a read that it can send nothing any more. It goes on to give
-            // what comes, and the times here are what ends the wait for that.
-            let (read, lost) = (room > 0)
-                .then(|| {
-                    ask_past_loss(cx, |cx| {
-                        Pin::new(&mut *io)
-                            .poll_read(cx, &mut buf[..room])
-                            .map(|result| straumr_base::Transfer::Read.count(room, result))
-                    })
-                })
-                .unzip();
-            let lost = lost.flatten();
-            let now = straumr_time::now(clock.as_ref());
-            // Before anything is done with what was read. That can end exchanges, which are told of
-            // this, and give the connection back.
-            if s.recovery.dead.is_none()
-                && let Some(loss) = lost
-            {
-                s.die(loss, now);
-                // Perhaps nobody waits for anything any more.
-                again = true;
-            }
-            let turn = match read {
-                Some(Asked::Ready(Ok(0))) => {
-                    s.input_ended(false);
-                    return Poll::Ready(s.ended(now));
-                }
-                Some(Asked::Ready(Ok(n))) => {
-                    s.silence_ruled_out = true;
-                    if let Err(error) = s.received(&buf[..n], now) {
-                        // What failed first is what the exchanges are told, and
-                        // the other can be from a hook of a forward proxy.
-                        bin.keep(error.clone());
-                        fault = true;
-                        return Poll::Ready(Err(s.recovery.dead.take().unwrap_or(error)));
+            let mut action = s.start(time())?;
+            loop {
+                action = match action {
+                    Action::Read(round, room) => {
+                        let (read, lost) = (room > 0)
+                            .then(|| {
+                                ask_past_loss(cx, |cx| {
+                                    Pin::new(&mut *io)
+                                        .poll_read(cx, &mut buf[..room])
+                                        .map(|r| straumr_base::Transfer::Read.count(room, r))
+                                })
+                            })
+                            .unzip();
+                        s.read_result(round, (read, lost.flatten()), &buf, time())?
                     }
-                    again = true;
-                    ReadTurn::Bytes
-                }
-                // The transport of a connector may say so.
-                Some(Asked::Ready(Err(e))) if was_interrupted(&e) => {
-                    discard(e);
-                    again = true;
-                    ReadTurn::Interrupted
-                }
-                Some(Asked::PutOff) => ReadTurn::PutOff,
-                Some(Asked::Ready(Err(e))) => {
-                    s.broken = true;
-                    if is_reset(&e) {
-                        s.input_ended(true);
+                    Action::Source(round, source) => {
+                        s.poll_source(round, source, cx, &clock, &time)?
                     }
-                    let error = Error::broken(s.security.tls_peer(), true, e);
-                    bin.keep(error.clone());
-                    // A failed write came of the end that the alert explains.
-                    let first = s
-                        .recovery
-                        .dead
-                        .take()
-                        .filter(|dead| !error.is_peer_alert() || dead.tls().is_some());
-                    return Poll::Ready(Err(first.unwrap_or(error)));
-                }
-                // After a failed write too. The transport wakes the pump if an answer comes, and
-                // the alarm if none does.
-                Some(Asked::Nothing) => ReadTurn::Clear,
-                // The caller has to read first, which wakes the pump.
-                None => ReadTurn::Held,
-            };
-            // A caller can send again as soon as it has its answer, and more
-            // than that answer may have arrived: a read takes no more than
-            // there is room for. On a wire that is used in turns those bytes
-            // would pass for the answer to the next request. So that begins
-            // only when a read has found nothing. Once a write has failed nothing begins, and
-            // who waits is told so.
-            let clear =
-                s.wire.serial().is_none() || turn == ReadTurn::Clear || s.recovery.dead.is_some();
-            // An upload that was refused dropped its reader, which is one of
-            // the caller's too.
-            let mut waits = Deadline::Never;
-            if clear {
-                let ready;
-                // Its caller need not be there to see that it is too late.
-                (ready, waits) = s.poll_next(cx, &clock);
-                again |= s.begin_next(straumr_time::now(clock.as_ref()), ready);
-            }
-            if s.recovery.dead.is_none() {
-                // The answer can lie there that makes a body needless whose time to wait for
-                // a 100 is up. When the verdict is due it goes on all the same, or a transport that
-                // never says anything would hold back every upload.
-                if !turn.uncertain() || due {
-                    again |= s.uploads(cx, &|| straumr_time::now(clock.as_ref()));
-                }
-                if !s.wire.output().is_empty() {
-                    s.before_write()?;
-                    // The caller's reader and the hook can take their time.
-                    if s.withdrawn(straumr_time::now(clock.as_ref())) {
-                        continue;
+                    Action::Write(round) => {
+                        let bytes = s.wire.output();
+                        let result = Pin::new(&mut *io)
+                            .poll_write(cx, bytes)
+                            .map(|r| straumr_base::Transfer::Write.count(bytes.len(), r));
+                        s.write_result(round, result, time())
                     }
-                    match s.write(cx, io, &|| straumr_time::now(clock.as_ref())) {
-                        Poll::Ready(Offer::Failed) => continue,
-                        Poll::Ready(Offer::Taken) => {
-                            flush = true;
-                            again = true;
-                        }
-                        Poll::Ready(Offer::Interrupted) => again = true,
-                        Poll::Pending => {}
+                    Action::Flush(round) => {
+                        s.flush_result(round, Pin::new(&mut *io).poll_flush(cx), time())
                     }
-                }
-                if flush && s.wire.output().is_empty() {
-                    match s.flush(cx, io, &|| straumr_time::now(clock.as_ref())) {
-                        Poll::Ready(Offer::Failed) => continue,
-                        Poll::Ready(Offer::Taken) => {
-                            flush = false;
-                            // The answer to it can be ready to read.
-                            again = true;
-                        }
-                        Poll::Ready(Offer::Interrupted) => again = true,
-                        Poll::Pending => {}
+                    Action::Judge(round) => s.verdict(&round, time())?,
+                    Action::Again => break,
+                    Action::Wait(end) => {
+                        alarm.set(end);
+                        std::task::ready!(alarm.poll(cx));
+                        break;
                     }
+                    Action::Done => return Poll::Ready(Ok(())),
                 }
-            }
-            // Nothing moved, and the transport wants others to have their turn first.
-            if turn == ReadTurn::PutOff && !again && !due {
-                return Poll::Pending;
-            }
-            // Not before everything that was ready is done, but once in so many
-            // steps: others on the connection may always have more.
-            if !again || due {
-                unjudged = 0;
-                let verdict = s
-                    .judge(PollInterval {
-                        asked: begun,
-                        now: straumr_time::now(clock.as_ref()),
-                    })
-                    .inspect_err(|_| fault = true)?;
-                if again || verdict.acted {
-                    continue;
-                }
-                // Never arms no timer: the wakers registered above are all
-                // that can change anything.
-                alarm.set(
-                    next.earlier(verdict.next)
-                        .expect("one session clock")
-                        .earlier(waits)
-                        .expect("one session clock"),
-                );
-                std::task::ready!(alarm.poll(cx));
             }
         }
-        // Whatever was ready last has left no waker behind.
         straumr_time::repoll(cx.waker());
         Poll::Pending
     })
     .await;
-    // It can be from a hook of a forward proxy.
-    bin.keep(result.clone());
-    // The last frames can have ended in a failure.
-    s.update_capacity();
-    let ending = result.as_ref().err().map(|error| Ending {
-        failure: error.diagnostic(),
-        refusal: s.refusal(error),
-        explained: error.is_peer_alert(),
-    });
-    s.wire.forget();
-    line.close(ending);
-    // `farewell` still writes, but nothing of a request that had not begun.
-    s.settle();
-    for x in std::mem::take(&mut s.active).into_values() {
-        // One reader that panics as it goes must not cost the next its answer.
-        x.job.delivery.finish(None, result.clone());
-        bin.keep((x.upload, x.job.req));
-    }
-    // Everybody has an answer, so what follows holds up nobody but who waits for the
-    // slot. A transport that has failed is just dropped.
-    let close = if s.broken {
-        shutdown::Shutdown::Skip
-    } else if fault
-        && let Err(error) = &result
-        && s.wire.farewell(error)
-    {
-        shutdown::Shutdown::Farewell {
-            bytes: FAREWELL_BYTES,
-        }
-    } else {
-        shutdown::Shutdown::Close {
-            hurry: s.wire.let_go(),
-        }
-    };
+    let close = s.finish(line, bin, &result);
     close.run(s, io, slot, &mut buf, &clock).await;
 }
 
+#[cfg(test)]
+trait BeginTest: Engine {
+    fn begin(
+        &mut self,
+        request: &Request,
+        host: &OriginHost,
+    ) -> Result<(Self::Key, Option<Self::Upload>)> {
+        self.begin_prepared(JobId::FIRST, &Prepared::for_engine(request, host))
+    }
+}
+#[cfg(test)]
+impl<E: Engine> BeginTest for E {}
 #[cfg(test)]
 mod tests;

@@ -40,12 +40,12 @@ struct Wired<E: Engine> {
     now: Reading,
 }
 fn wired<E: Engine>(
-    engine: impl FnOnce(&Settings, ClientConnection, Reading) -> E,
+    engine: impl FnOnce(&SessionConfig, ClientConnection, Reading) -> E,
 ) -> (Wired<E>, Reservation) {
     wired_with(engine, |_| {})
 }
 fn wired_with<E: Engine>(
-    engine: impl FnOnce(&Settings, ClientConnection, Reading) -> E,
+    engine: impl FnOnce(&SessionConfig, ClientConnection, Reading) -> E,
     configure: impl FnOnce(&mut Config),
 ) -> (Wired<E>, Reservation) {
     let now = straumr_time::TimeSource::new(())
@@ -67,7 +67,7 @@ fn wired_with<E: Engine>(
     };
     cfg.limits.h2_streams(crate::StreamCount(1)).unwrap();
     configure(&mut cfg);
-    let cfg = Settings::new(cfg).unwrap();
+    let cfg = SessionConfig::from(&cfg);
     let wire = engine(&cfg, connection, now);
     let (entry, first, line) = Entry::open(connection, E::PROTOCOL, wire.limit(), None, E::RESET);
     let session = Session::new(
@@ -87,10 +87,10 @@ fn wired_with<E: Engine>(
     };
     (wired, first)
 }
-fn h1(cfg: &Settings, _: ClientConnection, _: Reading) -> http1::H1Engine {
+fn h1(cfg: &SessionConfig, _: ClientConnection, _: Reading) -> http1::H1Engine {
     http1::H1Engine::new(cfg, None)
 }
-fn h2(cfg: &Settings, connection: ClientConnection, now: Reading) -> http2::H2Engine {
+fn h2(cfg: &SessionConfig, connection: ClientConnection, now: Reading) -> http2::H2Engine {
     http2::H2Engine::new(cfg, connection, now)
 }
 fn poll(sending: &mut Sending) -> Poll<Result<(Head, Reader)>> {
@@ -171,14 +171,39 @@ impl<E: Engine> Wired<E> {
     /// One step of the pump, without the reading.
     fn step(&mut self) {
         let s = &mut self.work.session;
-        assert!(s.take(self.now));
         let now = self.now;
-        s.uploads(&mut Context::from_waker(std::task::Waker::noop()), &|| now);
-        let n = s.wire.output().len();
-        for x in s.active.values_mut() {
-            x.written(n, Deadline::after(self.now, s.cfg.idle_timeout));
+        let mut cx = Context::from_waker(Waker::noop());
+        let Action::Read(round, room) = s.start(now).unwrap() else {
+            panic!()
+        };
+        let mut action = s
+            .read_result(
+                round,
+                ((room > 0).then_some(Asked::Nothing), None),
+                &[],
+                now,
+            )
+            .unwrap();
+        loop {
+            action = match action {
+                Action::Source(round, source) => s
+                    .poll_source(
+                        round,
+                        source,
+                        &mut cx,
+                        straumr_time::SystemClock::shared(),
+                        &|| now,
+                    )
+                    .unwrap(),
+                Action::Write(round) => {
+                    s.write_result(round, Poll::Ready(Ok(s.wire.output().len())), now)
+                }
+                Action::Flush(round) => s.flush_result(round, Poll::Ready(Ok(())), now),
+                Action::Judge(round) => s.verdict(&round, now).unwrap(),
+                Action::Again | Action::Wait(_) => break,
+                _ => panic!(),
+            }
         }
-        s.wire.consume(n, self.now);
     }
     fn sent(&mut self, r: Reservation, body: Body) -> Call {
         let call = self.queue(r, Deadline::Never, body);
@@ -506,14 +531,14 @@ impl Pumped {
 }
 /// A pump that has not run yet, with one request in its queue.
 fn pumped<E: Engine>(
-    engine: impl FnOnce(&Settings, ClientConnection, Reading) -> E,
+    engine: impl FnOnce(&SessionConfig, ClientConnection, Reading) -> E,
     total: impl Into<Timeout>,
     body: Body,
 ) -> (Pumped, Call) {
     pumped_with(engine, total, body, |_| {})
 }
 fn pumped_with<E: Engine>(
-    engine: impl FnOnce(&Settings, ClientConnection, Reading) -> E,
+    engine: impl FnOnce(&SessionConfig, ClientConnection, Reading) -> E,
     total: impl Into<Timeout>,
     body: Body,
     configure: impl FnOnce(&mut Config),
@@ -637,5 +662,25 @@ fn impossible_transport_counts_end_both_session_pumps() {
             assert!(call.answer().is_err());
             assert_ne!(call.pipe.progress.dispatch(), Dispatch::Sent);
         }
+    }
+}
+
+impl<E: Engine> Session<E> {
+    fn take(&mut self, now: Reading) -> bool {
+        let mut cx = Context::from_waker(Waker::noop());
+        let (ready, _) = self.poll_next(&mut cx, straumr_time::SystemClock::shared());
+        self.begin_next(now, ready)
+    }
+}
+
+impl Reservation {
+    pub(crate) async fn start(
+        self,
+        request: Request,
+        host: OriginHost,
+        times: Deadlines,
+    ) -> Result<(Head, Reader)> {
+        let (head, content) = Prepared::prepare(request.map_url(|_| Ok::<_, Error>(host))?).await?;
+        self.submit(Submission::new(head, content), times).await
     }
 }

@@ -3,15 +3,8 @@ use super::*;
 
 pub(super) struct Acquisition {
     pub(super) place: Reservation,
-    pub(super) source: ReservationSource,
     connect_end: Deadline,
 }
-#[derive(PartialEq, Eq)]
-pub(super) enum ReservationSource {
-    Inventory,
-    Dial,
-}
-
 enum Attempt {
     Initial,
     Replacement { newer_than: Stamp },
@@ -82,7 +75,7 @@ impl Client {
             Route::Localhost => (None, Arc::new(Tcp), None),
             Route::Loopback(addr) => (Some(addr.socket()), Arc::new(Tcp), None),
         };
-        let mut way = Way::Recorded(RoutePartition::Shared);
+        let mut way = Way::Recorded(Arc::clone(&origin), home.clone(), RoutePartition::Shared);
         // The first checkout tells the pool what the connector said.
         if let Some(routing) = routing {
             call.stage = Some(ConnectStage::Pool);
@@ -96,7 +89,6 @@ impl Client {
                     call.stage = None;
                     return Ok(Acquisition {
                         place,
-                        source: ReservationSource::Inventory,
                         connect_end: end,
                     });
                 }
@@ -119,21 +111,15 @@ impl Client {
         let (stream, ticket) = loop {
             call.stage = Some(ConnectStage::Pool);
             call.dial = None;
-            let checkout = self.pool.checkout(
-                &origin,
-                preferred,
-                way.take_answer(),
-                home,
-                after,
-                &deadline,
-            );
+            let checkout = self
+                .pool
+                .checkout(preferred, way.take_answer(), after, &deadline);
             let checkout = in_time(total, &deadline, checkout.await)?;
             let ticket = match checkout {
                 Checkout::Reused(r) => {
                     call.stage = None;
                     return Ok(Acquisition {
                         place: r,
-                        source: ReservationSource::Inventory,
                         connect_end: end,
                     });
                 }
@@ -175,7 +161,6 @@ impl Client {
         call.dial = None;
         Ok(Acquisition {
             place: reservation,
-            source: ReservationSource::Dial,
             connect_end: end,
         })
     }
@@ -246,7 +231,6 @@ impl Client {
             }
             let Acquisition {
                 place: reserve,
-                source,
                 connect_end,
             } = self
                 .acquire(
@@ -261,7 +245,7 @@ impl Client {
             let hop = &mut call.hop;
             let progress = reserve.progress();
             hop.progress = Some(Arc::clone(&progress));
-            let again = (source == ReservationSource::Inventory
+            let again = (progress.reused()
                 && matches!(attempt, Attempt::Initial)
                 && replay == Replay::StaleConnection)
                 .then(|| prepared.again())
@@ -281,9 +265,7 @@ impl Client {
                 Ok(answer) => answer,
                 Err(error) => {
                     let loss = progress.loss();
-                    let repeats = |next: &policy::Hop| {
-                        repeats(error.kind(), loss, &next.head.method) && !total.expired()
-                    };
+                    let repeats = |_: &policy::Hop| repeats(error.kind(), loss) && !total.expired();
                     let Some(next) = again.filter(repeats) else {
                         return Err(error);
                     };

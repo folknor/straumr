@@ -172,10 +172,8 @@ fn a_request_begins_with_the_first_byte_of_its_own() {
     }
     // A transport that takes nothing has none of it.
     let (mut w, call, _) = departed(endless());
-    let mut io: Box<dyn Duplex> = Box::new(futures_lite::io::Cursor::new(&mut [][..]));
-    let mut cx = Context::from_waker(std::task::Waker::noop());
-    let now = w.now;
-    let wrote = w.work.session.write(&mut cx, &mut io, &|| now);
+    w.work.session.offered = true;
+    let wrote = w.work.session.wrote(Poll::Ready(Ok(0)), w.now);
     assert!(matches!(wrote, Poll::Ready(Offer::Failed)));
     drop(w);
     assert_eq!(evidence(&call).dispatch, Dispatch::NotSent);

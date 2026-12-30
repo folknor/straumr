@@ -10,6 +10,7 @@ pub(crate) struct Progress {
     /// One lock: facts from two moments could together say something that
     /// never was so.
     record: ProgressLock<Record>,
+    reused: bool,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Observation {
@@ -88,10 +89,18 @@ impl Progress {
         // Nothing under the lock can panic halfway.
         self.record.lock()
     }
+    #[cfg(test)]
     pub(crate) fn new(connection: ClientConnection) -> Self {
+        Self::reserved(connection, false)
+    }
+    pub(crate) fn reused(&self) -> bool {
+        self.reused
+    }
+    pub(super) fn reserved(connection: ClientConnection, reused: bool) -> Self {
         Self {
             connection,
             record: ProgressLock::default(),
+            reused,
         }
     }
     pub(crate) fn connection(&self) -> ClientConnection {
@@ -178,7 +187,7 @@ impl Progress {
                 None => Phase::Reserved(connection),
                 Some(begun) => Phase::Begun {
                     connection,
-                    reused: begun.ordinal.get() > 1,
+                    reused: self.reused,
                     stream: begun.stream,
                 },
             },

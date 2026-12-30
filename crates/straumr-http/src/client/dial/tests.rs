@@ -163,7 +163,10 @@ impl Scene {
             client
                 .acquire(&host, &total, &home, route, after, &mut call)
                 .await
-                .map(|got| (got.place, got.source == ReservationSource::Inventory))
+                .map(|got| {
+                    let reused = got.place.progress().reused();
+                    (got.place, reused)
+                })
                 .map_err(|error| error.timed_out_in(call.stage()))
         })
     }
@@ -206,7 +209,7 @@ async fn a_dial_goes_on_without_its_caller() {
             scene.go();
         }
         let (held, pooled) = within(1, &mut second).await.unwrap();
-        assert!(!pooled, "it is the first on this connection");
+        assert!(pooled, "the dial was handed over");
         assert_eq!(scene.dials(), 1);
         drop(held);
         let (_held, pooled) = within(0, first).await.unwrap();
@@ -243,10 +246,8 @@ fn a_wake_during_the_last_poll_is_heard() {
         let end = Cutoff::after(home.clock().unwrap(), Timeout::Off);
         let checkout = || {
             pool.checkout(
-                &key,
                 Protocol::Http2,
-                RoutePartition::Shared.into(),
-                &home,
+                Way::Recorded(Arc::clone(&key), home.clone(), RoutePartition::Shared),
                 None,
                 &end,
             )
@@ -454,7 +455,7 @@ async fn a_forward_connection_is_handed_over() {
     let second = scene.parked().await;
     scene.go();
     let (held, pooled) = within(1, second).await.unwrap();
-    assert!(!pooled);
+    assert!(pooled);
     drop(held);
     let (_held, pooled) = within(0, first).await.unwrap();
     assert!(pooled);
@@ -603,7 +604,12 @@ fn a_runtime_that_is_gone_strands_nobody() {
     let end = Cutoff::after(clock.handle(), Timeout::Off);
     let checkout = || {
         let shared = RoutePartition::Shared;
-        Box::pin(pool.checkout(&key, Protocol::Http2, shared.into(), &home, None, &end))
+        Box::pin(pool.checkout(
+            Protocol::Http2,
+            Way::Recorded(Arc::clone(&key), home.clone(), shared),
+            None,
+            &end,
+        ))
     };
     let Ok(Checkout::Dial(ticket)) = block_on(checkout()) else {
         panic!()

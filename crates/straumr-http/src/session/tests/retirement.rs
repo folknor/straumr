@@ -10,7 +10,7 @@ fn idle_eof_retires_both_protocols_without_a_goaway() {
         assert!(w.entry.idle());
         w.work.session.ended(w.now).unwrap();
         assert!(w.entry.reserve(w.now).is_none());
-        let end = HttpConnectionEnd::Retired(Retirement::PeerClosed);
+        let end = HttpConnectionEnd::Retired(Retirement::PeerClosed.into());
         assert_eq!(w.entry.capacity().close(None).unwrap().end, Some(end));
     }
 
@@ -237,7 +237,7 @@ fn an_abandoned_h1_exchange_retires_its_connection_there_and_then() {
         assert_eq!(pipe.progress.dispatch(), Dispatch::Sent);
         assert_eq!(w.work.session.tick(w.now).unwrap(), None);
         let end = w.entry.capacity().close(None).unwrap().end;
-        let reset = HttpConnectionEnd::Retired(Retirement::Http1Reset);
+        let reset = HttpConnectionEnd::Retired(Retirement::Http1Reset.into());
         assert_eq!(end, Some(reset));
     }
     // Told in time that this was all, the caller costs nobody anything.
@@ -381,7 +381,7 @@ fn a_request_does_not_wait_forever_behind_a_full_queue() {
         assert_eq!(cause.downcast_ref::<Error>().unwrap().kind(), kind);
         assert_eq!(evidence(&call).dispatch, Dispatch::NotSent);
         assert!(w.entry.reserve(w.now).is_none(), "nobody else is put there");
-        let end = HttpConnectionEnd::Retired(Retirement::OutputStalled);
+        let end = HttpConnectionEnd::Retired(Retirement::OutputStalled.into());
         assert_eq!(w.entry.capacity().close(None).unwrap().end, Some(end));
     }
 }
@@ -451,7 +451,7 @@ fn goaway_and_retirement_belong_to_the_connection_that_sent_the_request() {
     assert_eq!(evidence(&call).connection(), Some(connection));
     let cap = w.entry.capacity();
     assert!(Arc::ptr_eq(&cap, &w.work.session.cap));
-    let end = HttpConnectionEnd::Retired(Retirement::GoAway);
+    let end = HttpConnectionEnd::Retired(Retirement::GoAway.into());
     assert_eq!(cap.close(None).unwrap().end, Some(end));
 }
 
@@ -462,7 +462,7 @@ fn a_connection_with_too_many_bad_responses_is_retired_before_the_caller_hears()
     let (mut w, first) = wired(h2);
     w.received(&SETTINGS).unwrap();
     let mut next = Some(first);
-    let burst = w.work.session.cfg.limits.http2().get_reset_budget().burst;
+    let burst = w.work.session.cfg.h2.get_reset_budget().burst;
     for n in 0..=burst {
         let place = next.take().expect("the connection takes one more");
         let mut call = w.sent(place, Body::empty());
@@ -488,7 +488,7 @@ fn a_connection_that_can_open_no_more_streams_is_retired() {
     assert_eq!(call.refusal(), ErrorKind::ConnectionClosed);
     assert!(w.entry.leaving());
     let closed = w.entry.capacity().close(None).unwrap();
-    let end = HttpConnectionEnd::Retired(Retirement::StreamsExhausted);
+    let end = HttpConnectionEnd::Retired(Retirement::StreamsExhausted.into());
     assert_eq!((closed.end, closed.requests), (Some(end), 0));
 
     // The last request that can go out does, and is the last.
@@ -535,13 +535,8 @@ impl Engine for Last {
 
 #[test]
 fn idle_expiry_never_retires_a_reserved_connection() {
-    let cfg = Arc::new(Settings::new(Config::default()).unwrap());
-    let timeout = cfg
-        .idle_pool
-        .unwrap()
-        .timeout
-        .get()
-        .expect("finite test budget");
+    let cfg = Arc::new(SessionConfig::from(&Config::default()));
+    let timeout = cfg.idle_pool.unwrap().expect("finite test budget");
     let start = Reading::system();
     let step = Duration::from_secs(1);
     let wire = http1::H1Engine::new(&cfg, None);
@@ -590,7 +585,7 @@ fn idle_expiry_never_retires_a_reserved_connection() {
 
     // The response is complete and unread. Its body still counts against
     // the capacity, but the wire is idle and expires without its reader.
-    s.wire.consume(s.wire.output().len(), late);
+    s.written(s.wire.output().len(), late);
     s.received(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na", late)
         .unwrap();
     assert!(s.active.is_empty());

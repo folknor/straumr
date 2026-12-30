@@ -1573,17 +1573,6 @@ for the absolute form used by forward proxies. Preserve the method rules,
 authority and Host agreement, and validation for raw input. An owned core
 target could also let the client dispense with self_cell.
 
-## STR-161 - HTTP pool and slot ownership
-
-In straumr-http the scheduler still carries some facts twice.
-
-- `Pool::checkout` compares the origin and home of `Asked` with separate
-  arguments. Have the ticket supply the identity for the chosen route.
-- `Slot::granted` and `Slot::grant` check the same state. Have the wait
-  deliver a `Granted` while preserving the cancellation handoff.
-- Several transitions look the origin up again and report an invariant
-  if it is gone. Investigate holding it through the ticket or spot.
-
 ## STR-162 - A crate for dialling is hiding inside the HTTP client
 
 *Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
@@ -1634,74 +1623,6 @@ This is the largest item, and it gives CON-108 and CON-113 an obvious home.
 
 Extract `straumr-dial` (`socket/`, `transport.rs`, `transport/`, `tls.rs`, the dialling half of `error.rs`). `straumr-http`, `straumr-ws` and `straumr-proxy` depend on it. `straumr-ws` then no longer depends on the HTTP client at all. The other readers' scopes must agree, but from this side the case is clear.
 
-## STR-163 - The pool's scheduler is spread over modules that do not name it
-
-*Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-One question, "who gets which place, and who may dial", lives in:
-
-- `client/pool.rs`: topology, eviction, host limit;
-- `client/gate.rs`: whose turn it is to dial;
-- `client/dial.rs`: the dial and its stand-in driver;
-- `session/waiting.rs`: offers of free places;
-- `session/slots.rs`: the client-wide connection count and its queue;
-
-with `session/order.rs` (the pool's sequence numbers) and the `Site`, `excess_end` and idle permits
-in `session/pipe.rs` reaching back into it. A caller can stand in three lists at once: the gate's
-`queue`, the table of `Waiting` and the slot `queue`. Seven of the lock classes in `locks.rs`
-(`Pool`, `Gate`, `Slots`, `Capacity`, `Waiting`, `Stage`, `Dial`) exist for this, with a ranked order
-between them. `Pooled`, `Driven` and `Room` are traits with one real implementation each, made to
-stop the compiler's `Send` search from walking the circle of owners.
-
-Each piece is careful. The cost is in the joints: re-looks after every unlock, wakes that "promise
-nothing", four stall detectors (CON-100), and comments that explain races between modules. The crate's
-rule is sans-IO cores with thin drivers. The protocol engines follow it and the scheduler does not.
-
-**Proposal:** a `Scheduler` without I/O, wakers or futures. Inputs: a caller arrives, is polled or
-goes; a dial starts, is ready, ends or fails; a connection's free places change; it retires; time
-passes. Outputs: wake this caller, grant this place, start this dial, evict that connection, look
-again at this time. One lock per client around it. The driver keeps wakers and futures by id and
-carries out the outputs after unlocking. One field per caller says whether it is absent.
-
-What it buys: one waiting list and one order, one stall rule, model tests that run the scheduler
-through any interleaving with no runtime, and no trait objects just for `Send`.
-
-What it costs: the pump of each connection would report changes of free places to a client-wide
-lock, where today it mostly takes its own. That matters for HTTP/2 with many short streams, so
-measure it first. Keeping the per-connection count as an atomic and reporting only when somebody
-waits should be enough. The existing tests under `client/pool/tests` and `client/dial/tests.rs` are
-a good specification to carry over.
-
-If the rewrite waits, at least move `slots.rs`, `waiting.rs` and `order.rs` to `client/pool/`. They
-are the pool's, and `session` only needs to report to them.
-
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-Connection scheduling lives in `client/{pool, gate, dial}.rs` and in `session/{waiting, slots, order, home}.rs`, plus `Site`, `idle_room`, `excess_end` and `offer` inside `session/pipe.rs::Shared`. So a connection's own state knows idle permits, waiting callers and pool sequence numbers. `session` in turn imports `client::Settings` and body types. The edges run both ways.
-
-The seams that I see:
-
-- `pool/`: topology, gate, dial, slots, waiting, order, and what one connection offers (`Site`)
-- `connection/`: engine adapters, exchange, wire state, pump, shutdown
-- between them a narrow handle: reserve, free places, leaving, retire
-
-`Room` and `Pooled` are already most of that handle. They were introduced to end the compiler's search for `Send`, not to mark a boundary, but they fall in the right place.
-
-## STR-164 - `session` and `client` depend on each other
-
-*Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`session.rs` imports `crate::client::Settings`. `client` imports a dozen names from `session`.
-`Settings` derefs to the application's whole `Config`, so a connection's pump can read redirects,
-pins and the connector. Compilation is also incomplete: the pump takes the compiled `h1` and `h2`,
-and the raw timeouts, `h1_read_ahead`, `h2_streams` and `idle_pool`.
-
-Give `session` its own `SessionConfig` with exactly what a connection uses, built by
-`Config::derive`. The edge then points one way, and "nothing can change it" holds for all of it.
-
-Nearly every module starts with `use super::*` and the crate root globs `http::header::*`, so none
-of these edges shows in the imports. Explicit imports would have made this one obvious.
-
 ## STR-165 - Files of the HTTP client with several jobs
 
 *Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
@@ -1743,9 +1664,8 @@ the finished value with accessors.
 
 *Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
 
-- The unit tests of the pool and the dial are `cfg(feature = "tokio")`. The blocking driver has no
-  attendant and other timing, and its scheduling is only covered end to end. A scheduler without a
-  runtime (STR-163) removes the difference.
+- Route scheduling, slot handoff and offers now have runtime-independent tests. The pool and dial
+  driver tests still require Tokio. The blocking driver has no attendant and different timing.
 - `tests/driver.rs` is a harness and a bag. `driver_policy` alone checks `Retry-After`, Graph offsets,
   resume validators, multipart names, a refused dial and reserved headers. The two resolver tests there
   belong with the socket tests. `tests/driver/redirects.rs` holds two tests about forward proxies and
@@ -1794,37 +1714,13 @@ choice of kind.
 **`Driver::clock` panics and `try_clock` does not.** The panicking one is the one that
 `Client::send_within` recommends. `Client` itself uses the fallible path.
 
-## STR-177 - A diagnostics enum is the retirement state
+## STR-178 - HTTP/2 defaults on the client session interface
 
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-`ConnState::{SingleUse, Draining}` holds `straumr_diagnostics::HttpRetirement`, so what may retire a connection is defined by the logging crate. `Draining(None)` means "a failure, to be told later", explained only in a comment, and `fail(reason: Option<..>, .., settle: bool)` and `drain(impl Into<Option<..>>)` carry that convention around. A local `enum Ending { Reason(Retirement), Failure }` with one mapping to diagnostics would do.
-
-## STR-178 - `Engine` is two interfaces
-
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-Of the 28 methods that are not test-only:
-
-- **HTTP/1 only (12):** `serial`, `input_credit`, `committed`, `poll_ready`, `prepared`, `forget`, `head_waits`, `stop_upload`, `response_end`, `before_write`, `write_failed`, `let_go`
-- **HTTP/2 only (7):** `stream`, `can_begin`, `release`, `goaway`, `tick`, `overdue`, `farewell`
-- **Both (9):** `limit`, `begin_prepared`, `send`, `reset`, `feed`, `receiving`, `poll`, `output`, `consume`
-
-`serial()` returns a constant per engine and is really a type-level fact. `Session` and `pump` branch on it in six places: `poll_next`, `begin_next`, `before_write`, `withdrawn`, `io_progress`, and the "is the wire clear" rule.
-
-Much of the HTTP/1 half exists only for a forward proxy's login turn: `JobId`, `Ready::Only`, `Queued`, `Capacity::queued`, `Job<N>`, `tidy`, `poll_next`, `forget`. It reaches into the generic admission queue, though it can apply to one kind of connection.
-
-Better: a serial connection and a multiplexed one as two drivers over shared parts (`Exchange`, `WriteSpan`, delivery, the wire state of CON-109), with the forward proxy as a component of the serial one. The rules "no request before a read finds nothing", "take back an unsent head" and "each request asks the proxy" would then sit in the one type they are about.
-
-## STR-179 - The session core does I/O
-
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-The protocol cores are sans-IO. The layer above them is not. `pump` interleaves reading, clock readings, verdicts, admission, uploads, writing and flushing in one 170-line closure whose order is the subject of most of its comments.
-
-The test harness shows the cost. `session/tests.rs::Wired::step` calls `uploads`, `x.written` and `wire.consume` itself. That is a second, simpler version of `Session::written`, which also handles `departed`, `backlog` and `io_progress`. Tests through it check the copy's order and not the pump's. Production code also carries test-only entrances for this: `Engine::begin`, `Session::take`, `Prepared::for_engine`, `Reservation::start`.
-
-Better: a session that takes `Read(result)`, `Wrote(result)`, `Flushed(result)`, `Time(now)` and answers with the next action and deadline. The pump shrinks to a loop that carries out actions, the tests drive the real steps, and the fuzzers get a target without a fake stream.
+The serial-only operations now live on H1Engine. The shared Engine still
+provides defaults for HTTP/2 flow control, pings, stream identifiers, GOAWAY
+and farewell. If a third engine is added, check whether it needs a separate
+multiplexed interface. The forward proxy's readiness check also still needs
+a stable queued job identity across cancellation and a hook that can yield.
 
 ## STR-180 - Files of the HTTP transport that do several jobs
 
@@ -1835,11 +1731,17 @@ Better: a session that takes `Read(result)`, `Wrote(result)`, `Flushed(result)`,
 - **`socket/tuning.rs`**: also holds the pool's turn times, remembered paths, pump steps, farewell limits and the number of root loads. `limits.rs` holds the client's other bounds and the function `refill`. Constants should sit with their owner.
 - **`transport.rs`**: connectors, the deadline wrapper, and tests of its submodules.
 
-## STR-181 - Drop order as an unwritten interface
+## STR-181 - Clarify what TransportParts guarantees to forwarding drivers
 
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
+The built-in HTTP driver obtains the login turn per request. Its pump keeps
+the stream ahead of an active exchange in drop order, and the shutdown tests
+check whether the socket still exists when the hook goes away. A bare dial
+has no per-request exchange yet.
 
-"The stream goes before the login turn is released" is kept by the field order of `Transport`, by the tuple in `Pump::drop`, by the order of a destructuring pattern in `straumr-ws::Dialer::establish`, and by field order in `client/dial.rs::Job` and `Dialed`. Each has a comment and none is checked. `TransportParts` gives the guarantee away as soon as somebody takes it apart. If the forwarder's turn were owned by the stream wrapper, one `Drop` would do it. With the route check of BUG-064, `straumr-ws` would never hold a forwarding route at all.
+The public Transport documentation still mentions an authorization turn held
+by the route. Check the guarantee for custom forwarders once into_parts has
+transferred ownership of the two fields to the caller. Coordinate any change
+with the other consumers of that transport API.
 
 ## STR-182 - Test layout of the HTTP transport
 

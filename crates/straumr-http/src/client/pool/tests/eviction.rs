@@ -330,7 +330,10 @@ async fn an_excess_connection_is_the_first_to_give_way() {
         }
         for host in &hosts[2..] {
             let mut of = origins[host].connections.iter();
-            assert_eq!(of.any(|c| c.entry.excess()), same_host && *host == hosts[2]);
+            assert_eq!(
+                of.any(|c| c.entry.eviction() == scheduler::Eviction::Excess),
+                same_host && *host == hosts[2]
+            );
         }
     }
 }
