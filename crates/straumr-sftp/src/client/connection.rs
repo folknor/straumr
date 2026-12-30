@@ -80,7 +80,7 @@ impl<T: Transport> Client<T> {
             // those of ssh about the login.
             Error::Closed(failure) if self.connection.session.is_ready() => Error::Connect(failure),
             Error::Closed(failure) => {
-                let verdict = failure.verdict;
+                let verdict = failure.login.as_ref().and_then(|report| report.verdict);
                 match verdict {
                     Some(Verdict::HostKey) => Error::HostKey(failure),
                     Some(Verdict::Denied) => Error::Authentication(failure),

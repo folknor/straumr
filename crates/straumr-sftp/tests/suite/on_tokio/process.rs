@@ -137,7 +137,10 @@ async fn last_words_inline() {
     match result.expect("woken by the end of stderr").unwrap() {
         Err(Error::Closed(failure)) => {
             assert_eq!(
-                (&*failure.message.to_string_lossy(), failure.exit_code()),
+                (
+                    &*failure.message.to_string_lossy(),
+                    failure.exit_code().map(straumr_sftp::model::ExitCode::get)
+                ),
                 ("bye", Some(7))
             );
         }

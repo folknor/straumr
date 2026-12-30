@@ -63,7 +63,9 @@ impl<'a> Paths<'a> {
                         });
                 match candidate {
                     Ok(found) => return Ok(found),
-                    Err(Error::InvalidConfig(reason)) => failure.record_candidate(index, reason),
+                    Err(Error::InvalidConfig(reason)) => {
+                        failure.record_candidate(crate::model::CandidateIndex::new(index), reason);
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -120,7 +122,9 @@ pub(super) fn printenv_program() -> Result<&'static Path> {
         {
             match executable(path, Setting::Askpass) {
                 Ok(()) => return Ok(path),
-                Err(Error::InvalidConfig(reason)) => failure.record_candidate(index, reason),
+                Err(Error::InvalidConfig(reason)) => {
+                    failure.record_candidate(crate::model::CandidateIndex::new(index), reason);
+                }
                 Err(error) => return Err(error),
             }
         }

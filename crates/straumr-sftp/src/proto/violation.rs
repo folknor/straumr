@@ -7,13 +7,13 @@ pub enum Mismatch {
     /// Wrong response type, including success without a required body.
     Kind,
     /// A name lookup requires exactly one name.
-    Names(usize),
+    Names(crate::model::NameCount),
     /// A nonempty data reply must fit the request.
     Data {
         /// Requested length.
-        asked: u32,
+        asked: crate::ReadLength,
         /// Actual reply length.
-        received: usize,
+        received: crate::ByteCount,
     },
     /// Malformed extension payload.
     Extension(Box<Violation>),
@@ -27,25 +27,25 @@ pub enum Violation {
     /// something does. This is the beginning of it.
     NotSftp(ForeignText),
     /// A message of no bytes, or of more than are accepted.
-    MessageLength(u32),
+    MessageLength(crate::model::MessageLength),
     /// A message with a type that no reply has.
-    MessageType(u8),
+    MessageType(crate::model::MessageType),
     /// A message ends before its fields do.
     Truncated,
     /// A message goes on after its last field.
     TrailingBytes,
     /// Attributes with flags that version 3 does not have.
-    AttributeFlags(u32),
+    AttributeFlags(crate::model::AttributeFlags),
     /// A handle longer than the protocol allows.
     HandleTooLong,
     /// Another protocol version than 3.
-    Version(u32),
+    Version(crate::model::ProtocolVersion),
     /// VERSION began before INIT had been sent.
     EarlyVersion,
     /// A second version message.
     SecondVersion,
     /// A reply with the number of no open request.
-    UnknownReply(u32),
+    UnknownReply(crate::RequestId),
     /// A reply to a request that has not been sent.
     EarlyReply(Op),
     /// A reply of the wrong kind, or with contents that do not fit the request.
@@ -65,7 +65,7 @@ impl fmt::Display for Violation {
             Self::MessageType(kind) => write!(f, "unexpected message type {kind}"),
             Self::Truncated => f.write_str("a message ends early"),
             Self::TrailingBytes => f.write_str("a message has bytes left over"),
-            Self::AttributeFlags(flags) => write!(f, "unknown attribute flags {flags:#x}"),
+            Self::AttributeFlags(flags) => write!(f, "unknown attribute flags {:#x}", flags.get()),
             Self::HandleTooLong => f.write_str("a handle is too long"),
             Self::Version(version) => write!(
                 f,

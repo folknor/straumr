@@ -455,7 +455,14 @@ fn a_key_opens_a_working_session() {
         &Default::default(),
     )
     .unwrap();
-    assert!(sftp.read(world.dir.remote("f"), u64::MAX).unwrap() == content);
+    assert!(
+        sftp.read(
+            world.dir.remote("f"),
+            straumr_sftp::ByteCount::new(u64::MAX)
+        )
+        .unwrap()
+            == content
+    );
     sftp.close().unwrap();
 }
 
@@ -486,7 +493,12 @@ fn validated_reconnect_and_askpass_line_boundary() {
     }
     let too_long = format!("{passphrase}x");
     let error = connect(&world.config(world.key("long", Some(&too_long)))).unwrap_err();
-    let too_long = (Setting::Passphrase, Fault::TooLong { max: 1023 });
+    let too_long = (
+        Setting::Passphrase,
+        Fault::TooLong {
+            max: straumr_sftp::ByteCount::new(1023),
+        },
+    );
     assert_eq!(refused(&error), too_long);
 }
 
@@ -537,7 +549,9 @@ fn unknown_and_changed_host_keys_are_refused() {
                     );
                     let marked = failure.message.to_string_lossy().contains("():");
                     assert!(!marked, "{failure}");
-                    assert!(failure.exit_code() == Some(255));
+                    assert!(
+                        failure.exit_code().map(straumr_sftp::model::ExitCode::get) == Some(255)
+                    );
                 }
                 error => panic!("{known}: {error}"),
             }
@@ -630,7 +644,7 @@ fn a_port_without_a_host_key_goes_by_the_bare_host() {
         fs::write(&known, entries).unwrap();
         let mut config = world
             .config(world.key("key", None))
-            .port(2222)
+            .port(straumr_sftp::Port::new(2222))
             .host_key_policy(policy);
         if let Some(alias) = alias {
             config = config.option("HostKeyAlias", alias);
@@ -709,7 +723,7 @@ fn a_host_certificate_counts_on_every_port() {
         for port in [22, 2222] {
             let config = world
                 .config(world.key("key", None))
-                .port(port)
+                .port(straumr_sftp::Port::new(port))
                 .option("HostKeyAlgorithms", "ssh-ed25519-cert-*");
             match connect(&config) {
                 Ok(_) => assert!(accepted),
@@ -817,15 +831,18 @@ fn the_remote_command_cannot_be_mistaken_for_ssh() {
         panic!("unmarked diagnostic")
     };
     assert_eq!(
-        failure.rejected_option,
+        failure.rejected_option(),
         Some(straumr_sftp::RejectedOption::PermitRemoteOpen)
     );
-    assert_eq!(failure.login_marks, Some(straumr_sftp::LoginMarks::Unseen));
+    assert_eq!(
+        failure.login_marks(),
+        Some(straumr_sftp::LoginMarks::Unseen)
+    );
     let Error::Connect(failure) = fails(&[&logged_in, hint]) else {
         panic!("remote diagnostic")
     };
-    assert_eq!(failure.rejected_option, None);
-    assert_eq!(failure.login_marks, Some(straumr_sftp::LoginMarks::Seen));
+    assert_eq!(failure.rejected_option(), None);
+    assert_eq!(failure.login_marks(), Some(straumr_sftp::LoginMarks::Seen));
     let error = fails(&[&refused]);
     assert!(matches!(error, Error::HostKey(_)), "{error}");
     for lines in [&[POSES[0]][..], &[&logged_in, &refused]] {
@@ -874,13 +891,13 @@ fn the_password_is_given_for_the_question_ssh_asks() {
     for config in [
         password(),
         password().user("x".repeat(40)),
-        password().port(2222),
+        password().port(straumr_sftp::Port::new(2222)),
         password()
-            .port(2222)
+            .port(straumr_sftp::Port::new(2222))
             .option("HostKeyAlias", "[Sftp.Test.Invalid]:2222"),
         password().option("HostName", "::1"),
         address.clone(),
-        address.port(2222),
+        address.port(straumr_sftp::Port::new(2222)),
     ] {
         let error = connect(&config.clone().auth(Auth::Password(
             straumr_sftp::AnswerSource::Helper(recorder.clone()),
@@ -1030,7 +1047,10 @@ fn unusable_settings_fail_before_anything_runs() {
             (Setting::User, Fault::UnsafeText),
             config().user("-oProxyCommand=x"),
         ),
-        ((Setting::Port, Fault::OutOfRange), config().port(0)),
+        (
+            (Setting::Port, Fault::OutOfRange),
+            config().port(straumr_sftp::Port::new(0)),
+        ),
         (
             (Setting::PrivateKey, Fault::Unreadable),
             config().auth(world.key("missing", None)),
@@ -1058,11 +1078,17 @@ fn unusable_settings_fail_before_anything_runs() {
             config().user("a=b").auth(Auth::Password("x".into())),
         ),
         (
-            (Setting::OptionName(1), Fault::NotAlphanumeric),
+            (
+                Setting::OptionName(straumr_sftp::model::OptionIndex::new(1)),
+                Fault::NotAlphanumeric,
+            ),
             config().option("-x", "y"),
         ),
         (
-            (Setting::OptionValue(1), Fault::LineBreakOrNul),
+            (
+                Setting::OptionValue(straumr_sftp::model::OptionIndex::new(1)),
+                Fault::LineBreakOrNul,
+            ),
             config().option("LogLevel", "x\ny"),
         ),
         (
@@ -1070,7 +1096,9 @@ fn unusable_settings_fail_before_anything_runs() {
             config().known_hosts(&pipe),
         ),
         (
-            needs_askpass(RequiredBy::LeakingOption(1)),
+            needs_askpass(RequiredBy::LeakingOption(
+                straumr_sftp::model::OptionIndex::new(1),
+            )),
             config().auth(locked("x")).option("sendenv", "*"),
         ),
     ] {

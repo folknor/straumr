@@ -15,7 +15,7 @@ use straumr_crypto::Zeroizing;
 
 use crate::SessionTimeout;
 use crate::error::{Error, RequiredBy, Result, Setting, SettingFault};
-use crate::login::{Plan, log_verbose};
+use crate::login::{ConfigSource, Marking, Plan, log_verbose};
 
 /// A password or a passphrase. Its `Debug` output hides the value, and dropping it overwrites
 /// the value with zeros. That does not reach the copies in the environment that each `ssh` is
@@ -36,7 +36,9 @@ impl Secret {
         let fault = if self.0.is_empty() {
             SettingFault::Empty
         } else if self.0.len() > SECRET_BYTES {
-            SettingFault::TooLong { max: SECRET_BYTES }
+            SettingFault::TooLong {
+                max: crate::ByteCount::new(SECRET_BYTES as u64),
+            }
         } else if self.0.contains(['\r', '\n', '\0']) {
             SettingFault::LineBreakOrNul
         } else {
@@ -205,7 +207,7 @@ use crate::options::{RejectedOption, TIMEOUT};
 #[derive(Clone)]
 pub struct SshConfig {
     host: String,
-    port: Option<u16>,
+    port: Option<crate::Port>,
     user: Option<String>,
     auth: Auth,
     known_hosts: Option<PathBuf>,
@@ -265,11 +267,11 @@ pub struct SshCommand {
 struct CommandTemplate {
     working_directory: Option<PathBuf>,
     program: ResolvedProgram,
-    default_program: bool,
+    program_choice: crate::ProgramChoice,
     args: Vec<OsString>,
     environment: Variables,
     askpass: PromptPlan,
-    reads_config: bool,
+    config: ConfigSource,
     host_key_policy: HostKeyPolicy,
 }
 
@@ -282,19 +284,19 @@ impl<'a> Options<'a> {
         for (index, (name, value)) in options.iter().enumerate() {
             if name.is_empty() {
                 return Err(Error::config(
-                    Setting::OptionName(index),
+                    Setting::OptionName(crate::model::OptionIndex::new(index)),
                     SettingFault::Empty,
                 ));
             }
             if !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
                 return Err(Error::config(
-                    Setting::OptionName(index),
+                    Setting::OptionName(crate::model::OptionIndex::new(index)),
                     SettingFault::NotAlphanumeric,
                 ));
             }
             if value.contains(['\r', '\n', '\0']) {
                 return Err(Error::config(
-                    Setting::OptionValue(index),
+                    Setting::OptionValue(crate::model::OptionIndex::new(index)),
                     SettingFault::LineBreakOrNul,
                 ));
             }
@@ -306,7 +308,12 @@ impl<'a> Options<'a> {
             .iter()
             .enumerate()
             .find(|(_, (name, _))| name.eq_ignore_ascii_case(wanted))
-            .map(|(index, (_, value))| (Setting::OptionValue(index), value.as_str()))
+            .map(|(index, (_, value))| {
+                (
+                    Setting::OptionValue(crate::model::OptionIndex::new(index)),
+                    value.as_str(),
+                )
+            })
     }
 }
 
@@ -322,7 +329,7 @@ impl<'a> Inherited<'a> {
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
             {
                 return Err(Error::config(
-                    Setting::EnvironmentName(index),
+                    Setting::EnvironmentName(crate::model::EnvironmentIndex::new(index)),
                     SettingFault::InvalidIdentifier,
                 ));
             }
@@ -394,26 +401,31 @@ impl SshCommand {
         // A mark holds the program's path, and OpenSSH since 10.0 uses it as part of a
         // format string, so a `%` in it could crash `ssh`. Then nothing may be marked,
         // whatever the caller's configuration says.
-        let new_keys = self.template.host_key_policy == HostKeyPolicy::AcceptNew;
-        let marking = !self
+        let keys = self.template.host_key_policy;
+        let marking = if self
             .template
             .program
             .0
             .as_os_str()
             .as_encoded_bytes()
-            .contains(&b'%');
-        let login = Plan {
-            new_keys,
-            marking,
-            reads_config: self.template.reads_config,
+            .contains(&b'%')
+        {
+            Marking::Disabled
+        } else {
+            Marking::Enabled
         };
-        let marks = if marking {
-            log_verbose(new_keys)
+        let login = Plan {
+            keys,
+            marking,
+            config: self.template.config,
+        };
+        let marks = if marking == Marking::Enabled {
+            log_verbose(keys)
         } else {
             "none".to_owned()
         };
         SshLaunch {
-            default_program: self.template.default_program,
+            program_choice: self.template.program_choice,
             command: self.render(Some(&marks)),
             login,
         }
@@ -422,7 +434,7 @@ impl SshCommand {
 
 pub(crate) struct SshLaunch {
     pub(crate) command: Command,
-    pub(crate) default_program: bool,
+    pub(crate) program_choice: crate::ProgramChoice,
     /// Even without marks the reader can collect option hints.
     pub(crate) login: Plan,
 }
@@ -449,7 +461,7 @@ impl SshConfig {
     }
 
     /// The port, instead of 22 or the configured one.
-    pub fn port(mut self, port: u16) -> Self {
+    pub fn port(mut self, port: crate::Port) -> Self {
         self.port = Some(port);
         self
     }
@@ -613,7 +625,11 @@ impl SshConfig {
             }
             paths.cwd = Some(dir.clone());
         }
-        let isolated = matches!(self.config, SshConfigFile::Isolated);
+        let config = if matches!(self.config, SshConfigFile::Isolated) {
+            ConfigSource::Isolated
+        } else {
+            ConfigSource::Files
+        };
         let mut args = Vec::new();
         match &self.config {
             SshConfigFile::Isolated => args.extend(["-F", "none"].map(OsString::from)),
@@ -634,7 +650,7 @@ impl SshConfig {
         let mut fixed = vec![TIMEOUT, RejectedOption::LogVerbose.name()];
         if let Some(port) = self.port {
             fixed.push("Port");
-            let port = std::num::NonZeroU16::new(port)
+            let port = std::num::NonZeroU16::new(port.get())
                 .ok_or_else(|| Error::config(Setting::Port, SettingFault::OutOfRange))?;
             args.extend([OsString::from("-p"), OsString::from(port.to_string())]);
         }
@@ -675,7 +691,7 @@ impl SshConfig {
                 HostKeyPolicy::AcceptNew => "accept-new",
             },
         );
-        if RejectedOption::StdinNull.applies(!isolated) {
+        if RejectedOption::StdinNull.applies(config) {
             set("RemoteCommand", "none");
             set(RejectedOption::StdinNull.name(), "no");
             set("ForkAfterAuthentication", "no");
@@ -713,7 +729,7 @@ impl SshConfig {
             set("KnownHostsCommand", "none");
         }
 
-        let askpass = self.authentication(&host, user, options, &mut paths, isolated, &mut set)?;
+        let askpass = self.authentication(&host, user, options, &mut paths, config, &mut set)?;
         set(
             "BatchMode",
             if matches!(askpass, PromptPlan::Off) {
@@ -725,7 +741,7 @@ impl SshConfig {
         for (index, (name, value)) in options.0.iter().enumerate() {
             if fixed.iter().any(|key| name.eq_ignore_ascii_case(key)) {
                 return Err(Error::config(
-                    Setting::OptionName(index),
+                    Setting::OptionName(crate::model::OptionIndex::new(index)),
                     SettingFault::AlreadySet,
                 ));
             }
@@ -738,7 +754,7 @@ impl SshConfig {
         args.extend(["-s", "--", host.raw, "sftp"].map(OsString::from));
         let parent = self.variables()?;
         let program = paths.resolve_program(self.program.as_deref(), parent.get("PATH"))?;
-        let environment = if isolated {
+        let environment = if config == ConfigSource::Isolated {
             self.isolated_environment(&parent, inherited)
         } else {
             parent
@@ -746,11 +762,15 @@ impl SshConfig {
         Ok(CommandTemplate {
             working_directory: self.working_directory.clone(),
             program,
-            default_program: self.program.is_none(),
+            program_choice: if self.program.is_none() {
+                crate::ProgramChoice::DefaultSsh
+            } else {
+                crate::ProgramChoice::Configured
+            },
             args,
             environment,
             askpass,
-            reads_config: !isolated,
+            config,
             host_key_policy: self.host_key_policy,
         })
     }
@@ -779,7 +799,7 @@ impl SshConfig {
                 || value.as_encoded_bytes().contains(&0)
             {
                 return Err(Error::config(
-                    Setting::EnvironmentEntry(index),
+                    Setting::EnvironmentEntry(crate::model::EnvironmentIndex::new(index)),
                     SettingFault::InvalidEnvironment,
                 ));
             }

@@ -27,7 +27,7 @@ fn an_upload_checkpoint_stops_at_the_first_failed_write() {
         })
     });
     let mut checkpoint = UploadCheckpoint::default();
-    let chunk = sftp.transfer_limits().write_bytes;
+    let chunk = sftp.transfer_limits().write_bytes.get();
     let source = pattern((8 * chunk).max(1_000_000));
     let error = sftp
         .upload_with(
@@ -38,7 +38,7 @@ fn an_upload_checkpoint_stops_at_the_first_failed_write() {
         )
         .unwrap_err();
     assert_eq!(error.status(), Some(StatusCode::Failure));
-    assert_eq!(checkpoint.offset(), 3 * chunk as u64);
+    assert_eq!(checkpoint.offset().get(), 3 * chunk as u64);
     assert_eq!(handles.recv().unwrap(), b"h", "the file was closed");
     assert!(sftp.is_usable());
 }
@@ -54,7 +54,11 @@ fn resume_requires_a_size_from_the_open_file() {
                 kind => panic!("request {kind}"),
             })
         });
-        let mut checkpoint = UploadCheckpoint::resume(remote("/a"), 11, true);
+        let mut checkpoint = UploadCheckpoint::resume(
+            remote("/a"),
+            straumr_sftp::Offset::new(11),
+            straumr_sftp::Provenance::MadeByThisUpload,
+        );
         let options = UploadOptions::default();
         let error = sftp
             .upload_with(common::remote("/a"), io::empty(), &options, &mut checkpoint)
@@ -76,7 +80,11 @@ fn an_upload_resumes_only_onto_a_long_enough_file() {
             kind => panic!("request {kind}"),
         })
     });
-    let mut checkpoint = UploadCheckpoint::resume(remote("/a"), 11, true);
+    let mut checkpoint = UploadCheckpoint::resume(
+        remote("/a"),
+        straumr_sftp::Offset::new(11),
+        straumr_sftp::Provenance::MadeByThisUpload,
+    );
     let options = UploadOptions::default();
     let error = sftp
         .upload_with(common::remote("/a"), io::empty(), &options, &mut checkpoint)
@@ -114,10 +122,8 @@ fn a_failed_close_or_wrong_size_fails_the_upload() {
         );
         match result.unwrap_err() {
             Error::SizeMismatch {
-                expected: 5,
-                actual: 4,
-                ..
-            } => assert_eq!(size, 4),
+                expected, actual, ..
+            } if expected.get() == 5 && actual.get() == 4 => assert_eq!(size, 4),
             error => assert_eq!((error.status(), size), (Some(StatusCode::Failure), 5)),
         }
         assert_eq!(checkpoint == UploadCheckpoint::default(), size == 4);
@@ -135,7 +141,11 @@ fn upload_does_not_queue_an_overflowing_chunk_for_cleanup_to_send() {
             kind => panic!("request {kind}"),
         })
     });
-    let mut checkpoint = UploadCheckpoint::resume(remote("/a"), u64::MAX, true);
+    let mut checkpoint = UploadCheckpoint::resume(
+        remote("/a"),
+        straumr_sftp::Offset::new(u64::MAX),
+        straumr_sftp::Provenance::MadeByThisUpload,
+    );
     assert!(matches!(
         sftp.upload_with(
             remote("/a"),
@@ -191,14 +201,20 @@ fn an_exclusive_upload_continues_in_the_file_it_made() {
         })
     });
     let options = UploadOptions {
-        exclusive: true,
+        overwrite: straumr_sftp::Overwrite::Exclusive,
         ..UploadOptions::default()
     };
     let mut checkpoint = UploadCheckpoint::default();
     let data = &b"x"[..];
     sftp.upload_with(common::remote("/a"), data, &options, &mut checkpoint)
         .unwrap_err();
-    assert_eq!((checkpoint.offset(), checkpoint.created()), (0, true));
+    assert_eq!(
+        (
+            checkpoint.offset().get(),
+            checkpoint.provenance() == straumr_sftp::Provenance::MadeByThisUpload
+        ),
+        (0, true)
+    );
     // The second attempt gets past the open. This server then states a size
     // of zero, so the upload as a whole still fails.
     let error = sftp
@@ -212,16 +228,30 @@ fn an_exclusive_upload_continues_in_the_file_it_made() {
         .upload_with(common::remote("/a"), data, &options, &mut checkpoint)
         .unwrap_err();
     assert_eq!(error.status(), Some(StatusCode::Failure));
-    assert!(!checkpoint.created());
+    assert!(checkpoint.provenance() != straumr_sftp::Provenance::MadeByThisUpload);
     // A caller who knows better goes on in it, from the start.
-    let mut known = UploadCheckpoint::resume(remote("/a"), 0, true);
+    let mut known = UploadCheckpoint::resume(
+        remote("/a"),
+        straumr_sftp::Offset::new(0),
+        straumr_sftp::Provenance::MadeByThisUpload,
+    );
     let sent = sftp
         .upload_with(common::remote("/a"), &b""[..], &options, &mut known)
         .unwrap();
-    assert_eq!((sent, known.created()), (0, true));
+    assert_eq!(
+        (
+            sent.get(),
+            known.provenance() == straumr_sftp::Provenance::MadeByThisUpload
+        ),
+        (0, true)
+    );
 
     // The same goes for a file that is shorter than the checkpoint.
-    let mut longer = UploadCheckpoint::resume(remote("/a"), 1, true);
+    let mut longer = UploadCheckpoint::resume(
+        remote("/a"),
+        straumr_sftp::Offset::new(1),
+        straumr_sftp::Provenance::MadeByThisUpload,
+    );
     let error = sftp
         .upload_with(common::remote("/a"), data, &options, &mut longer)
         .unwrap_err();
@@ -268,7 +298,10 @@ fn chunks_are_sent_while_the_source_blocks() {
     let sent = sftp
         .upload(common::remote("/a"), InStep(arrived, 20))
         .unwrap();
-    assert_eq!(sent, 20 * sftp.transfer_limits().write_bytes as u64);
+    assert_eq!(
+        sent.get(),
+        20 * sftp.transfer_limits().write_bytes.get() as u64
+    );
 }
 
 #[test]
@@ -324,7 +357,11 @@ fn missing_file_evidence_survives_optional_checks() {
                     sftp.upload(&path, io::empty()).unwrap();
                 }
                 _ => {
-                    let mut checkpoint = UploadCheckpoint::resume(path.clone(), 1, false);
+                    let mut checkpoint = UploadCheckpoint::resume(
+                        path.clone(),
+                        straumr_sftp::Offset::new(1),
+                        straumr_sftp::Provenance::Unknown,
+                    );
                     let result = sftp.upload_with(
                         &path,
                         io::empty(),
@@ -378,9 +415,9 @@ fn source_failure_does_not_hide_a_refused_cleanup_close() {
     let report = sftp.take_dropped_changes();
     assert_eq!(report.changes.len(), 1);
     let close = &report.changes[0];
-    assert_eq!(close.change.path().as_bytes(), b"/target");
+    assert_eq!(close.change().path().as_bytes(), b"/target");
     assert!(matches!(
-        close.outcome,
+        close.outcome(),
         straumr_sftp::Outcome::Refused {
             code: StatusCode::PermissionDenied,
             ..
@@ -392,7 +429,7 @@ fn source_failure_does_not_hide_a_refused_cleanup_close() {
 fn unsupported_sync_leaves_both_upload_sources_unbound() {
     let mut sftp = answering(quick(), &[], |_| panic!("unexpected request"));
     let options = UploadOptions {
-        fsync: true,
+        durability: straumr_sftp::Durability::Fsync,
         ..UploadOptions::default()
     };
     let path = common::remote("/a");

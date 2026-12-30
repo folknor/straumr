@@ -13,7 +13,7 @@ fn a_publication_that_was_answered_is_known_whatever_follows() {
         .await;
         let options = UploadOptions::default();
         let sent = sftp.upload_atomic(remote("/a"), &b"x"[..], &options).await;
-        assert_eq!(sent.unwrap(), 1);
+        assert_eq!(sent.unwrap().get(), 1);
         assert_eq!(sftp.interrupted_upload(), None);
         assert!(broken(stat(&mut sftp).await));
     });
@@ -55,7 +55,7 @@ fn a_dropped_atomic_upload_outlives_the_next_one() {
                 .uploads
                 .try_into()
                 .expect("one upload");
-            assert_eq!(open.publication, Publication::Unknown);
+            assert_eq!(open.publication(), Publication::Unknown);
             go.notify_one();
             sftp.upload_atomic(remote("/b"), &b"x"[..], &options)
                 .await
@@ -65,8 +65,8 @@ fn a_dropped_atomic_upload_outlives_the_next_one() {
             let [upload] = dropped.uploads.try_into().expect("one upload");
             assert_eq!(upload.id, open.id);
             assert_eq!(upload.temporary, open.temporary);
-            assert_eq!(upload.publication, publication);
-            assert_eq!(upload.leftover, Leftover::None);
+            assert_eq!(upload.publication(), publication);
+            assert_eq!(upload.leftover(), Leftover::None);
             sftp.close().await.unwrap();
         });
     }
@@ -113,8 +113,8 @@ fn a_refused_rename_can_become_unknown_after_its_call_was_dropped() {
                 .uploads
                 .try_into()
                 .expect("one upload");
-            assert_eq!(open.publication, Publication::NotPublished);
-            assert_eq!(open.leftover, Leftover::Unknown);
+            assert_eq!(open.publication(), Publication::NotPublished);
+            assert_eq!(open.leftover(), Leftover::Unknown);
 
             go.notify_one();
             let uploads = if asks {
@@ -134,8 +134,8 @@ fn a_refused_rename_can_become_unknown_after_its_call_was_dropped() {
             let [upload] = uploads.try_into().expect("one upload");
             assert_eq!(upload.id, open.id);
             assert_eq!(upload.temporary, open.temporary);
-            assert_eq!(upload.publication, Publication::Unknown);
-            assert_eq!(upload.leftover, Leftover::None);
+            assert_eq!(upload.publication(), Publication::Unknown);
+            assert_eq!(upload.leftover(), Leftover::None);
         });
     }
 }
@@ -167,7 +167,7 @@ fn an_atomic_upload_that_begins_too_late_keeps_the_last_record() {
 
 fn exclusive() -> UploadOptions {
     UploadOptions {
-        exclusive: true,
+        overwrite: straumr_sftp::Overwrite::Exclusive,
         ..UploadOptions::default()
     }
 }
@@ -228,7 +228,7 @@ fn an_exclusive_upload_finds_the_file_that_a_dropped_call_made() {
                     panic!("{result:?}"),
                 () = stage.asked.notified() => {}
             }
-            assert!(!checkpoint.created());
+            assert!(checkpoint.provenance() != straumr_sftp::Provenance::MadeByThisUpload);
             let mut other_path = checkpoint.clone();
             let mut other_policy = checkpoint.clone();
 
@@ -240,7 +240,7 @@ fn an_exclusive_upload_finds_the_file_that_a_dropped_call_made() {
                 .await;
             assert!(matches!(result, Err(Error::CheckpointMismatch)));
             let replace = UploadOptions {
-                exclusive: false,
+                overwrite: straumr_sftp::Overwrite::Replace,
                 ..options.clone()
             };
             let result = sftp
@@ -251,11 +251,21 @@ fn an_exclusive_upload_finds_the_file_that_a_dropped_call_made() {
             let result = sftp
                 .upload_with(&path, &b""[..], &options, &mut checkpoint)
                 .await;
-            assert_eq!(checkpoint.created(), made);
-            assert_eq!(other_path.created(), made, "a clone made after the open");
-            assert!(!before.created(), "a clone made before it");
+            assert_eq!(
+                checkpoint.provenance() == straumr_sftp::Provenance::MadeByThisUpload,
+                made
+            );
+            assert_eq!(
+                other_path.provenance() == straumr_sftp::Provenance::MadeByThisUpload,
+                made,
+                "a clone made after the open"
+            );
+            assert!(
+                before.provenance() != straumr_sftp::Provenance::MadeByThisUpload,
+                "a clone made before it"
+            );
             if made {
-                assert_eq!(result.unwrap(), 0);
+                assert_eq!(result.unwrap().get(), 0);
                 // The second open is an ordinary one that creates nothing, so it
                 // has no permissions either.
                 let resuming = (0x02, vec![0; 4]);
@@ -300,10 +310,10 @@ fn an_open_creation_on_another_session_permits_no_ordinary_open_and_is_not_forgo
             .await
             .unwrap_err();
         assert_eq!(*opens.lock().unwrap(), [0x2a], "exclusive again");
-        assert!(!checkpoint.created());
+        assert!(checkpoint.provenance() != straumr_sftp::Provenance::MadeByThisUpload);
         stage.go.notify_one();
         stat(&mut one).await.unwrap();
-        assert!(checkpoint.created());
+        assert!(checkpoint.provenance() == straumr_sftp::Provenance::MadeByThisUpload);
     });
 }
 
@@ -332,7 +342,7 @@ fn reused_temporary_names_have_distinct_attempts() {
                 .await;
             assert!(matches!(result, Err(Error::Status { .. })));
             let record = sftp.interrupted_upload().unwrap();
-            assert_eq!(record.leftover, Leftover::None);
+            assert_eq!(record.leftover(), Leftover::None);
             if let Some((id, name)) = previous {
                 assert_eq!(record.temporary, name);
                 assert_ne!(record.id, id);
@@ -375,7 +385,7 @@ fn a_request_that_is_refused_here_leaves_no_trace() {
             .upload_with(&long, &b""[..], &exclusive(), &mut checkpoint)
             .await;
         assert!(matches!(result, Err(Error::LimitExceeded(_))), "{result:?}");
-        assert!(!checkpoint.created());
+        assert!(checkpoint.provenance() != straumr_sftp::Provenance::MadeByThisUpload);
         let result = sftp.remove_file(&long).await;
         assert!(matches!(result, Err(Error::LimitExceeded(_))), "{result:?}");
         stat(&mut sftp).await.unwrap();

@@ -49,12 +49,12 @@ pub enum Request<'a> {
     },
     Read {
         handle: &'a Handle,
-        offset: u64,
-        len: u32,
+        offset: crate::Offset,
+        len: crate::ReadLength,
     },
     Write {
         handle: &'a Handle,
-        offset: u64,
+        offset: crate::Offset,
         data: &'a [u8],
     },
     Lstat {
@@ -218,12 +218,17 @@ impl Request<'_> {
     /// Append this request, tagged with `id` and with its length prefix.
     ///
     /// On an error `out` is as it was before.
-    pub fn encode(&self, id: u32, out: &mut Vec<u8>) -> Result<()> {
+    pub fn encode(&self, id: crate::RequestId, out: &mut Vec<u8>) -> Result<()> {
         self.encode_bounded(id, out, MAX_PACKET)
     }
 
     /// The length field counts the body alone.
-    pub(crate) fn encode_bounded(&self, id: u32, out: &mut Vec<u8>, limit: usize) -> Result<()> {
+    pub(crate) fn encode_bounded(
+        &self,
+        id: crate::RequestId,
+        out: &mut Vec<u8>,
+        limit: usize,
+    ) -> Result<()> {
         let start = out.len();
         put_u32(out, 0);
         let mut body = RequestBody {
@@ -246,7 +251,7 @@ impl Request<'_> {
         limit.saturating_sub(1 + 4 + frame_len(handle_len) + 8 + 4)
     }
 
-    fn encode_body(&self, id: u32, out: &mut RequestBody<'_>) -> Result<()> {
+    fn encode_body(&self, id: crate::RequestId, out: &mut RequestBody<'_>) -> Result<()> {
         use Request as R;
         match self.operation().header() {
             Header::Standard(tag) => out.head(tag, id)?,
@@ -271,8 +276,8 @@ impl Request<'_> {
                 len,
             } => {
                 out.bytes(handle.as_bytes())?;
-                out.u64(offset)?;
-                out.u32(len)?;
+                out.u64(offset.get())?;
+                out.u32(len.get())?;
                 Ok(())
             }
             R::Write {
@@ -281,7 +286,7 @@ impl Request<'_> {
                 data,
             } => {
                 out.bytes(handle.as_bytes())?;
-                out.u64(offset)?;
+                out.u64(offset.get())?;
                 out.bytes(data)
             }
             R::SetStat { path, attrs } => {
@@ -392,14 +397,14 @@ pub enum Message {
     /// The answer to [`init`].
     Version {
         /// The version the server chose.
-        version: u32,
+        version: crate::model::ProtocolVersion,
         /// The extensions it offers, as name and data.
         extensions: Extensions,
     },
     /// The answer to the request with this id.
     Reply {
         /// The id of the request.
-        id: u32,
+        id: crate::RequestId,
         /// What the server said.
         reply: Reply,
     },
@@ -410,7 +415,9 @@ impl Message {
     pub fn decode(packet: &[u8]) -> Result<Self> {
         if !(1..=MAX_PACKET).contains(&packet.len()) {
             let length = u32::try_from(packet.len()).unwrap_or(u32::MAX);
-            return Err(protocol(Violation::MessageLength(length)));
+            return Err(protocol(Violation::MessageLength(
+                crate::model::MessageLength::new(length),
+            )));
         }
         Self::decode_reusing(packet, &mut Vec::new())
     }
@@ -421,7 +428,7 @@ impl Message {
         let mut r = Reader(packet);
         let kind = r.u8()?;
         if kind == kind::VERSION {
-            let version = r.u32()?;
+            let version = crate::model::ProtocolVersion::new(r.u32()?);
             let mut extensions = Extensions::new();
             while !r.0.is_empty() {
                 extensions.push(ExtensionRecord {
@@ -449,9 +456,13 @@ impl Message {
             kind::NAME => Tag::Name,
             kind::ATTRS => Tag::Attrs,
             kind::EXTENDED_REPLY => Tag::Extended,
-            _ => return Err(protocol(Violation::MessageType(kind))),
+            _ => {
+                return Err(protocol(Violation::MessageType(
+                    crate::model::MessageType::new(kind),
+                )));
+            }
         };
-        let id = r.u32()?;
+        let id = crate::RequestId::new(r.u32()?);
         let reply = match tag {
             Tag::Status => {
                 let code = StatusCode::from_raw(r.u32()?);
@@ -602,7 +613,7 @@ fn message_length(prefix: [u8; PREFIX], rest: &[u8]) -> Result<usize> {
         .concat();
         return Err(protocol(Violation::NotSftp(ForeignText::new(text))));
     }
-    Err(protocol(Violation::MessageLength(u32::from_be_bytes(
-        prefix,
-    ))))
+    Err(protocol(Violation::MessageLength(
+        crate::model::MessageLength::new(u32::from_be_bytes(prefix)),
+    )))
 }

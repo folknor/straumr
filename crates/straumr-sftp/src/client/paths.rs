@@ -1,5 +1,11 @@
 use super::*;
 
+enum Directory {
+    Present,
+    Missing,
+    Other,
+}
+
 impl<T: Transport> Client<T> {
     // Requests on paths.
 
@@ -79,10 +85,10 @@ impl<T: Transport> Client<T> {
                 return Err(Error::LimitExceeded(Limit::DirectoryDepth).into());
             }
             traffic -= dir.as_bytes().len();
-            match self.is_directory(&dir).await? {
-                Some(true) => break,
-                None => missing.push(dir),
-                Some(false) => {
+            match self.directory(&dir).await? {
+                Directory::Present => break,
+                Directory::Missing => missing.push(dir),
+                Directory::Other => {
                     return Err(Error::NotADirectory { path: dir }.into());
                 }
             }
@@ -93,9 +99,9 @@ impl<T: Transport> Client<T> {
                 if fault.error.status().is_none() {
                     return Err(fault);
                 }
-                match self.is_directory(&dir).await {
-                    Ok(Some(true)) => {}
-                    Ok(Some(false) | None) => return Err(fault),
+                match self.directory(&dir).await {
+                    Ok(Directory::Present) => {}
+                    Ok(Directory::Other | Directory::Missing) => return Err(fault),
                     Err(check) => {
                         return Err(check.within(|source| Error::DirectoryCheck {
                             creation: Box::new(fault.error),
@@ -140,19 +146,25 @@ impl<T: Transport> Client<T> {
         self.finish(result).await
     }
 
-    async fn is_directory(&mut self, path: &RemotePath) -> Res<Option<bool>> {
+    async fn directory(&mut self, path: &RemotePath) -> Res<Directory> {
         let result = match self.stat(path).await {
             // The draft asks for permission bits only, so none for the type say
             // nothing about it.
             Ok(attrs) => match attrs.file_type {
                 None => self.probe_directory(path).await,
-                Some(_) => return Ok(Some(attrs.is_dir())),
+                Some(_) => {
+                    return Ok(if attrs.is_dir() {
+                        Directory::Present
+                    } else {
+                        Directory::Other
+                    });
+                }
             },
             Err(fault) => Err(fault),
         };
         match result {
-            Ok(()) => Ok(Some(true)),
-            Err(fault) if fault.error.is_not_found() => Ok(None),
+            Ok(()) => Ok(Directory::Present),
+            Err(fault) if fault.error.is_not_found() => Ok(Directory::Missing),
             Err(fault) => Err(fault),
         }
     }
@@ -171,7 +183,7 @@ impl<T: Transport> Client<T> {
         self.transient.push(DroppedFile {
             handle: handle.clone(),
             path: path.clone(),
-            writes: false,
+            duty: CloseDuty::Discard,
         });
         Ok(handle)
     }
@@ -183,7 +195,7 @@ impl<T: Transport> Client<T> {
         // the caller allows usize::MAX ordinary entries.
         let mut dots = 2_usize;
         let limit = self.options.max_listing_bytes;
-        let mut remaining = limit;
+        let mut remaining = limit.get();
         loop {
             let names = match self.call(calls::read_dir(&handle)).await? {
                 (_, Ok(Some(names))) => names,
@@ -214,7 +226,7 @@ impl<T: Transport> Client<T> {
                             path: path.clone(),
                             limit,
                         }))?;
-                if entries.len() >= self.options.max_entries {
+                if entries.len() >= self.options.max_entries.get() {
                     return Err(self.too_many_entries(path));
                 }
                 crate::transport::reserve(&mut entries, 1)

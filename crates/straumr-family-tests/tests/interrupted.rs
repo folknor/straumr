@@ -323,7 +323,14 @@ async fn sftp_goes_on() {
         let (read, write) = tokio::io::split(near);
         let mut sftp = Sftp::from_io(read, write, options(&clock)).await.unwrap();
         let place = || RemotePath::new("/a").unwrap();
-        assert_eq!(sftp.stat(place()).await.unwrap().size, Some(9));
+        assert_eq!(
+            sftp.stat(place())
+                .await
+                .unwrap()
+                .size
+                .map(straumr_sftp::ByteCount::get),
+            Some(9)
+        );
         calls.all.store(true, SeqCst);
         goes_on_until_its_time_is_up("request", &calls, sftp.stat(place()));
         drop(sftp);

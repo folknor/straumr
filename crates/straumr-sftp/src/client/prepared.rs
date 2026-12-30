@@ -130,7 +130,12 @@ impl<'a> Prepared<'a> {
         )
     }
 
-    pub(super) fn write(file: &'a RemoteFile, offset: u64, length: usize, chunk: &'a [u8]) -> Self {
+    pub(super) fn write(
+        file: &'a RemoteFile,
+        offset: crate::Offset,
+        length: crate::ByteCount,
+        chunk: &'a [u8],
+    ) -> Self {
         let placement = if file.options.appends() {
             crate::Placement::Append
         } else {
@@ -141,7 +146,10 @@ impl<'a> Prepared<'a> {
             Mutation::Write {
                 path: file.path.clone(),
                 placement,
-                progress: crate::WriteProgress::first(length as u64, chunk.len() as u64),
+                progress: crate::WriteProgress::first(
+                    length,
+                    crate::Submitted::new(chunk.len() as u64),
+                ),
             },
         )
     }
@@ -152,18 +160,18 @@ fn copying_metadata_requires_an_explicit_resize() {
     let path = RemotePath::new("x").unwrap();
     let attrs = AttrPatch::from(Attrs {
         file_type: Some(crate::FileType::Directory),
-        size: Some(7),
+        size: Some(crate::ByteCount::new(7)),
         ..Attrs::default()
     });
     assert_eq!(attrs, AttrPatch::default());
-    let attrs = AttrPatch::with_size(7);
+    let attrs = AttrPatch::with_size(crate::ByteCount::new(7));
     for prepared in [
         Prepared::open(&path, OpenOptions::write().truncate(), &attrs),
         Prepared::set_stat(&path, &attrs),
     ] {
         match prepared.receipt() {
             Mutation::Open { attrs, .. } | Mutation::SetAttrs { attrs, .. } => {
-                assert_eq!(*attrs, AttrPatch::with_size(7));
+                assert_eq!(*attrs, AttrPatch::with_size(crate::ByteCount::new(7)));
             }
             other => panic!("{other:?}"),
         }

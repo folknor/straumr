@@ -160,7 +160,10 @@ async fn perform(sftp: &mut Sftp, op: Op, file: RemoteFile) -> Result<()> {
             let new = OpenOptions::write().create_new();
             sftp.open(&a, new, &some).await.map(drop)
         }
-        Op::Write => sftp.write_at(&file, 0, b"data").await,
+        Op::Write => {
+            sftp.write_at(&file, straumr_sftp::Offset::new(0), b"data")
+                .await
+        }
         Op::FsetStat => sftp.set_file_attrs(&file, &some).await,
         Op::Fsync => sftp.sync_file(&file).await,
         Op::Close => sftp.close_file(file).await,
@@ -180,7 +183,7 @@ async fn drop_at_request<T: std::fmt::Debug>(stage: &Stage, operation: impl Futu
 
 fn only(dropped: DroppedChanges) -> DroppedChange {
     assert_eq!(
-        (dropped.uploads.len(), dropped.forgotten),
+        (dropped.uploads.len(), dropped.forgotten.get()),
         (0, 0),
         "{dropped:?}"
     );
@@ -191,11 +194,11 @@ fn only(dropped: DroppedChanges) -> DroppedChange {
 /// Checks that these are `count` closes of files that were dropped too late for
 /// the server to be asked.
 fn assert_unsent_closes(dropped: DroppedChanges, count: usize) {
-    assert_eq!((dropped.uploads.len(), dropped.forgotten), (0, 0));
+    assert_eq!((dropped.uploads.len(), dropped.forgotten.get()), (0, 0));
     assert_eq!(dropped.changes.len(), count, "{:?}", dropped.changes);
     for change in dropped.changes {
-        assert_eq!(change.change, Mutation::CloseFile { path: remote("/a") });
-        assert_eq!(change.outcome, Outcome::NotSent);
+        assert_eq!(change.change(), &Mutation::CloseFile { path: remote("/a") });
+        assert_eq!(change.outcome(), &Outcome::NotSent);
     }
 }
 
@@ -211,9 +214,9 @@ fn is_break(error: &Error) -> bool {
     matches!(
         error,
         Error::Protocol {
-            violation: Violation::MessageLength(0),
+            violation: Violation::MessageLength(n),
             ..
-        }
+        } if n.get() == 0
     )
 }
 
@@ -324,31 +327,31 @@ fn a_dropped_change_is_told_and_blamed_on_no_other_call() {
                 let mut dropped = sftp.take_dropped_changes();
                 if op != Op::Close {
                     let close = dropped.changes.pop().unwrap();
-                    assert_eq!(close.change, Mutation::CloseFile { path: remote("/a") });
-                    assert_eq!(close.outcome, Outcome::Unknown);
+                    assert_eq!(close.change(), &Mutation::CloseFile { path: remote("/a") });
+                    assert_eq!(close.outcome(), &Outcome::Unknown);
                 }
                 let first = only(dropped);
-                assert_eq!(first.change.operation(), op);
-                assert_eq!(first.outcome, Outcome::Unknown);
+                assert_eq!(first.change().operation(), op);
+                assert_eq!(first.outcome(), &Outcome::Unknown);
 
                 stage.go.notify_one();
                 let next = stat(&mut sftp).await;
                 let mut dropped = sftp.take_dropped_changes();
                 if op != Op::Close && matches!(act, Act::HangUp) {
                     let close = dropped.changes.pop().unwrap();
-                    assert_eq!(close.change.operation(), Op::Close);
-                    assert_eq!(close.outcome, Outcome::NotSent);
+                    assert_eq!(close.change().operation(), Op::Close);
+                    assert_eq!(close.outcome(), &Outcome::NotSent);
                 }
                 let then = only(dropped);
                 assert_eq!(then.id, first.id);
                 match act {
-                    Act::Answer => assert_eq!(then.outcome, Outcome::Done),
+                    Act::Answer => assert_eq!(then.outcome(), &Outcome::Done),
                     Act::Refuse => assert!(
-                        matches!(then.outcome, Outcome::Refused { code, .. }
-                            if code == StatusCode::Failure),
+                        matches!(then.outcome(), Outcome::Refused { code, .. }
+                            if *code == StatusCode::Failure),
                         "{then:?}"
                     ),
-                    _ => assert_eq!(then.outcome, Outcome::Unknown),
+                    _ => assert_eq!(then.outcome(), &Outcome::Unknown),
                 }
                 if matches!(act, Act::HangUp) {
                     assert!(matches!(next, Err(Error::Closed(_))), "{next:?}");
@@ -374,14 +377,14 @@ fn closing_tells_what_nobody_has_asked_about() {
                 (Act::Answer, Ok(())) => {}
                 (Act::Refuse, Err(Error::Unsettled { dropped, source })) => {
                     assert!(source.is_none(), "{source:?}");
-                    let outcome = only(dropped).outcome;
+                    let outcome = only(dropped).into_outcome();
                     assert!(matches!(outcome, Outcome::Refused { .. }));
                 }
                 (Act::HangUp, Err(Error::Unsettled { dropped, source })) => {
                     assert!(matches!(source.as_deref(), Some(Error::Closed(_))));
                     let change = only(dropped);
-                    assert_eq!(change.outcome, Outcome::Unknown);
-                    assert_eq!(change.change.operation(), Op::Mkdir);
+                    assert_eq!(change.outcome(), &Outcome::Unknown);
+                    assert_eq!(change.change().operation(), Op::Mkdir);
                 }
                 (act, result) => panic!("{act:?}: {result:?}"),
             }
@@ -472,7 +475,7 @@ fn the_end_is_told_before_a_mistake_in_the_next_call() {
         .await;
         stat(&mut sftp).await.unwrap();
         let options = UploadOptions {
-            fsync: true,
+            durability: straumr_sftp::Durability::Fsync,
             ..UploadOptions::default()
         };
         let mut upload = async || {

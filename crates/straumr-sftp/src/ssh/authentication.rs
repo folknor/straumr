@@ -39,7 +39,7 @@ impl SshConfig {
         user: Option<User<'_>>,
         options: Options<'_>,
         paths: &mut Paths<'_>,
-        isolated: bool,
+        config: ConfigSource,
         set: &mut impl FnMut(&'static str, &str),
     ) -> Result<PromptPlan> {
         let (source, key) = match &self.auth {
@@ -77,7 +77,7 @@ impl SshConfig {
             (Setting::Password, Setting::User)
         };
         secret.checked(kind)?;
-        if !isolated {
+        if config == ConfigSource::Files {
             return Err(needed(RequiredBy::ConfigFile));
         }
         let program = printenv_program()?;
@@ -97,7 +97,9 @@ impl SshConfig {
                 .any(|bad| name.eq_ignore_ascii_case(bad))
         };
         if let Some(index) = options.0.iter().position(leaks) {
-            return Err(needed(RequiredBy::LeakingOption(index)));
+            return Err(needed(RequiredBy::LeakingOption(
+                crate::model::OptionIndex::new(index),
+            )));
         }
         Ok(PromptPlan::BuiltIn {
             program: program.into(),

@@ -136,10 +136,10 @@ fn settings_session() {
     let data = vec![0; MAX_CHUNK as usize];
     proto::Request::Write {
         handle: &crate::Handle::raw(vec![0; MAX_HANDLE]),
-        offset: 0,
+        offset: crate::Offset::default(),
         data: &data,
     }
-    .encode(1, &mut out)
+    .encode(crate::RequestId::new(1), &mut out)
     .unwrap();
     assert_eq!(out.len(), WRITE_FRAMING + data.len());
 }

@@ -24,20 +24,17 @@ use std::sync::{Arc, OnceLock};
 #[derive(Clone)]
 pub(crate) struct Arrival {
     pub(crate) position: WriterPosition,
-    pub(crate) offer: Option<Arc<OnceLock<u64>>>,
+    pub(crate) offer: Option<Arc<OnceLock<OutputPosition>>>,
 }
 
 impl Arrival {
-    pub(crate) fn known(confirmed: u64) -> Self {
+    pub(crate) fn known(confirmed: OutputPosition) -> Self {
         Self {
-            position: WriterPosition {
-                confirmed,
-                possible: confirmed,
-            },
+            position: WriterPosition::offering(confirmed, 0),
             offer: None,
         }
     }
-    fn sent(&self, end: u64) -> Option<u64> {
+    fn sent(&self, end: OutputPosition) -> Option<OutputPosition> {
         if end > self.position.confirmed
             && end <= self.position.possible
             && let Some(result) = &self.offer
@@ -51,17 +48,39 @@ impl Arrival {
 /// The writer can have handed the peer up to one more slice than it confirmed.
 #[derive(Clone, Copy)]
 pub(crate) struct WriterPosition {
-    pub(crate) confirmed: u64,
-    pub(crate) possible: u64,
+    pub(crate) confirmed: OutputPosition,
+    possible: OutputPosition,
+}
+impl WriterPosition {
+    pub(crate) fn offering(confirmed: OutputPosition, bytes: usize) -> Self {
+        Self {
+            confirmed,
+            possible: confirmed.after(bytes),
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn possible(self) -> OutputPosition {
+        self.possible
+    }
 }
 
 pub(crate) use straumr_diagnostics::SessionId;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct RequestId(u32);
+use crate::RequestId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct OutputPosition(u64);
+enum Recipient {
+    Caller,
+    Abandoned,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct OutputPosition(u64);
+impl OutputPosition {
+    pub(crate) fn after(self, bytes: usize) -> Self {
+        Self(self.0 + bytes as u64)
+    }
+}
 
 /// Names one request and its response type.
 #[derive(Debug)]
@@ -75,8 +94,8 @@ pub struct Ticket<R> {
 impl<R> Ticket<R> {
     /// Session and wire request number used for diagnostics. Numbers can
     /// recur after the wire counter wraps.
-    pub fn request_id(&self) -> (SessionId, u32) {
-        (self.session, self.number.0)
+    pub fn request_id(&self) -> (SessionId, RequestId) {
+        (self.session, self.number)
     }
 }
 impl<R> Copy for Ticket<R> {}
@@ -153,7 +172,7 @@ impl<R> Clone for Call<'_, R> {
 impl<'a, R> Call<'a, R> {
     pub(crate) fn check_size(&self, session: &Session) -> Result<()> {
         self.request
-            .encode_bounded(0, &mut Vec::new(), session.request_limit)
+            .encode_bounded(RequestId::default(), &mut Vec::new(), session.request_limit)
     }
 
     /// Erase the result type for collections of different operations.
@@ -229,7 +248,7 @@ pub mod calls {
 enum Expect {
     Status,
     Handle,
-    Data(u32),
+    Data(crate::ReadLength),
     Name,
     RealPath,
     ReadLink,
@@ -241,7 +260,7 @@ enum Expect {
 #[derive(Debug)]
 struct Pending {
     expect: Expect,
-    abandoned: bool,
+    recipient: Recipient,
     operation: Op,
     /// Where the request ends in all the bytes ever queued.
     end: OutputPosition,
@@ -293,16 +312,16 @@ pub struct Session {
     output: Vec<u8>,
     written: usize,
     /// All bytes ever handed to the driver from `output`.
-    sent: u64,
-    next_id: u32,
+    sent: OutputPosition,
+    next_id: RequestId,
     slots: HashMap<RequestId, Slot>,
     awaiting: usize,
     reply_bytes: usize,
     extensions: Option<Extensions>,
-    completed: u64,
+    completed: crate::ReplyCount,
     ended: bool,
     /// The bytes of the opening message.
-    opening: u64,
+    opening: OutputPosition,
 }
 
 /// Without what is on its way in either direction.
@@ -352,20 +371,20 @@ impl Session {
         let output = proto::init();
         Self {
             request_limit: proto::MAX_PACKET,
-            opening: output.len() as u64,
+            opening: OutputPosition(output.len() as u64),
             id,
             decoder: Decoder::default(),
             partial_sent: None,
             deferred: None,
             output,
             written: 0,
-            sent: 0,
-            next_id: 0,
+            sent: OutputPosition::default(),
+            next_id: RequestId::default(),
             slots: HashMap::new(),
             awaiting: 0,
             reply_bytes: 0,
             extensions: None,
-            completed: 0,
+            completed: crate::ReplyCount::default(),
             ended: false,
         }
     }
@@ -403,8 +422,8 @@ impl Session {
 
     /// Say that the first `count` bytes of [`Session::output`] were sent.
     /// An excessive count is a driver error and leaves the output unchanged.
-    pub fn consume_output(&mut self, count: usize) -> Result<()> {
-        if count > self.output().len() {
+    pub fn consume_output(&mut self, count: crate::model::OutputBytes) -> Result<()> {
+        if count.get() > self.output().len() {
             return Err(Error::Internal(crate::InternalFault::OutputCount));
         }
         self.advance_output(count);
@@ -412,10 +431,11 @@ impl Session {
     }
 
     // Drivers already bound the count to the slice copied or successfully written.
-    pub(crate) fn advance_output(&mut self, count: usize) {
+    pub(crate) fn advance_output(&mut self, count: crate::model::OutputBytes) {
+        let count = count.get();
         assert!(count <= self.output().len());
         self.written += count;
-        self.sent += count as u64;
+        self.sent = self.sent.after(count);
         if self.written == self.output.len() {
             self.output.clear();
             self.written = 0;
@@ -424,21 +444,21 @@ impl Session {
 
     /// Take all of [`Session::output`]. The taker must send every byte.
     pub fn take_output(&mut self) -> Vec<u8> {
-        self.sent += self.output().len() as u64;
+        self.sent = self.sent.after(self.output().len());
         self.output.drain(..self.written);
         self.written = 0;
         std::mem::take(&mut self.output)
     }
 
     /// Requests that still await a reply.
-    pub fn outstanding(&self) -> usize {
-        self.awaiting
+    pub fn outstanding(&self) -> crate::model::RequestCount {
+        crate::model::RequestCount::new(self.awaiting)
     }
 
     /// Free ordinary request slots. Retained replies occupy slots until taken
     /// or abandoned. The cleanup reserve is unavailable to ordinary requests.
-    pub fn remaining_capacity(&self) -> usize {
-        MAX_OUTSTANDING.saturating_sub(self.used_slots())
+    pub fn remaining_capacity(&self) -> crate::model::RequestCount {
+        crate::model::RequestCount::new(MAX_OUTSTANDING.saturating_sub(self.used_slots()))
     }
 
     fn used_slots(&self) -> usize {
@@ -451,7 +471,7 @@ impl Session {
     }
 
     /// Messages received so far. A driver can tell progress by it.
-    pub fn completed(&self) -> u64 {
+    pub fn completed(&self) -> crate::ReplyCount {
         self.completed
     }
 
@@ -474,10 +494,10 @@ impl Session {
         if let Some(extension) = call.extension() {
             self.require_extension(extension)?;
         }
-        if self.remaining_capacity() == 0 {
+        if self.remaining_capacity().get() == 0 {
             return Err(Error::LimitExceeded(Limit::Outstanding));
         }
-        let (number, end) = self.queue(&call.request, call.expect, false)?;
+        let (number, end) = self.queue(&call.request, call.expect, Recipient::Caller)?;
         Ok(Ticket {
             number,
             session: self.id,
@@ -501,13 +521,14 @@ impl Session {
             return Err(Error::LimitExceeded(Limit::Cleanup));
         }
         let close = calls::close(handle);
-        self.queue(&close.request, close.expect, true).map(drop)
+        self.queue(&close.request, close.expect, Recipient::Abandoned)
+            .map(drop)
     }
 
     pub(crate) fn apply_limits(&mut self, limits: Limits) {
         self.request_limit = limits
             .packet
-            .and_then(|n| usize::try_from(n.0.get()).ok())
+            .and_then(|n| usize::try_from(n.get().get()).ok())
             .unwrap_or(proto::MAX_PACKET)
             .min(proto::MAX_PACKET);
     }
@@ -520,7 +541,7 @@ impl Session {
         &mut self,
         request: &Request<'_>,
         expect: Expect,
-        abandoned: bool,
+        recipient: Recipient,
     ) -> Result<(RequestId, OutputPosition)> {
         // Only an accepted OPEN or OPENDIR gives the wire bytes authority
         // in this session. The raw codec remains usable independently.
@@ -540,11 +561,11 @@ impl Session {
             self.written = 0;
         }
         let id = self.free_id();
-        request.encode_bounded(id.0, &mut self.output, self.request_limit)?;
-        let end = OutputPosition(self.sent + self.output().len() as u64);
+        request.encode_bounded(id, &mut self.output, self.request_limit)?;
+        let end = self.sent.after(self.output().len());
         let pending = Pending {
             expect,
-            abandoned,
+            recipient,
             operation: request.operation(),
             end,
         };
@@ -556,8 +577,8 @@ impl Session {
     /// Ids wrap around on a long connection, so skip any still in use.
     fn free_id(&mut self) -> RequestId {
         loop {
-            let id = RequestId(self.next_id);
-            self.next_id = self.next_id.wrapping_add(1);
+            let id = self.next_id;
+            self.next_id = RequestId::new(self.next_id.get().wrapping_add(1));
             if !self.slots.contains_key(&id) {
                 return id;
             }
@@ -625,8 +646,8 @@ impl Session {
             // A blocked write must not delay answers to earlier requests.
             let end = match &message {
                 Message::Version { .. } => self.opening,
-                Message::Reply { id, .. } => match self.slots.get(&RequestId(*id)) {
-                    Some(Slot::Awaiting(pending)) => pending.end.0,
+                Message::Reply { id, .. } => match self.slots.get(id) {
+                    Some(Slot::Awaiting(pending)) => pending.end,
                     _ => return Err(protocol(Violation::UnknownReply(*id))),
                 },
             };
@@ -636,7 +657,7 @@ impl Session {
                 break;
             };
             let sent = sent.min(self.sent);
-            self.completed += 1;
+            self.completed = crate::ReplyCount::new(self.completed.get() + 1);
             match message {
                 Message::Version {
                     version,
@@ -648,7 +669,7 @@ impl Session {
                     if self.opening > sent {
                         return Err(protocol(Violation::EarlyVersion));
                     }
-                    if version != proto::kinds::PROTOCOL_VERSION {
+                    if version.get() != proto::kinds::PROTOCOL_VERSION {
                         return Err(protocol(Violation::Version(version)));
                     }
                     self.extensions = Some(extensions);
@@ -659,16 +680,15 @@ impl Session {
         Ok(())
     }
 
-    fn accept(&mut self, id: u32, reply: Reply, sent: u64) -> Result<()> {
-        let id = RequestId(id);
+    fn accept(&mut self, id: RequestId, reply: Reply, sent: OutputPosition) -> Result<()> {
         let Some(Slot::Awaiting(pending)) = self.slots.get(&id) else {
-            return Err(protocol(Violation::UnknownReply(id.0)));
+            return Err(protocol(Violation::UnknownReply(id)));
         };
         let operation = pending.operation;
         // What was handed over may still be on its way out, so this does not
         // prove that the server has the request. It keeps a server that answers
         // ahead from making the output grow without end.
-        if pending.end.0 > sent {
+        if pending.end > sent {
             return Err(protocol(Violation::EarlyReply(operation)));
         }
         use crate::Mismatch;
@@ -720,23 +740,25 @@ impl Session {
                     Answer::Limits(Limits::decode(&payload).map_err(extension)?)
                 }
                 (Reply::Data(data), Expect::Data(asked))
-                    if !data.is_empty() && data.len() <= asked as usize =>
+                    if !data.is_empty() && data.len() <= asked.get() as usize =>
                 {
                     Answer::Data(Some(data))
                 }
                 (Reply::Name(names), Expect::RealPath | Expect::ReadLink) => {
-                    return Err(mismatch(Mismatch::Names(names.len())));
+                    return Err(mismatch(Mismatch::Names(crate::model::NameCount::new(
+                        names.len(),
+                    ))));
                 }
                 (Reply::Data(data), Expect::Data(asked)) => {
                     return Err(mismatch(Mismatch::Data {
                         asked,
-                        received: data.len(),
+                        received: crate::ByteCount::new(data.len() as u64),
                     }));
                 }
                 _ => return Err(mismatch(Mismatch::Kind)),
             }),
         };
-        let abandoned = pending.abandoned;
+        let abandoned = pending.recipient == Recipient::Abandoned;
         let completion = Completion {
             end: pending.end,
             outcome,
@@ -745,7 +767,7 @@ impl Session {
             && let Err(status) = &completion.outcome
         {
             straumr_diagnostics::report!(straumr_diagnostics::Event::SftpCloseRefused {
-                request: id.0,
+                request: id.get(),
                 status: status.code.as_raw(),
                 abandoned,
                 session: self.id()
@@ -827,7 +849,7 @@ impl Session {
     /// Whether the driver was handed the last byte of a request. Without that
     /// byte no server can have acted on it.
     pub(crate) fn was_sent<R>(&self, id: Ticket<R>) -> bool {
-        id.end.0 <= self.sent
+        id.session == self.id && id.end <= self.sent
     }
 
     /// Whether the server has been asked for something, in full, that it has not
@@ -837,7 +859,7 @@ impl Session {
             || self
                 .slots
                 .values()
-                .any(|slot| matches!(slot,Slot::Awaiting(pending) if pending.end.0<=self.sent))
+                .any(|slot| matches!(slot,Slot::Awaiting(pending) if pending.end<=self.sent))
     }
 
     /// Whether the reply to `id` is here and is a refusal.
@@ -854,7 +876,7 @@ impl Session {
         let mut handles = Vec::new();
         self.slots.retain(|_, slot| match slot {
             Slot::Awaiting(pending) => {
-                pending.abandoned = true;
+                pending.recipient = Recipient::Abandoned;
                 true
             }
             Slot::Complete(reply) => {
@@ -877,6 +899,24 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matching_positions_do_not_prove_a_foreign_ticket_was_sent() {
+        let queue = || {
+            let mut session = Session::new();
+            session.take_output();
+            session.receive(crate::driver::VERSION).unwrap();
+            let path = crate::RemotePath::new("p").unwrap();
+            let ticket = session.request(calls::remove(&path)).unwrap();
+            assert!(!session.was_sent(ticket));
+            session.take_output();
+            (session, ticket)
+        };
+        let (session, own) = queue();
+        let (_, foreign) = queue();
+        assert!(session.was_sent(own));
+        assert!(!session.was_sent(foreign));
+    }
 
     #[test]
     fn reply_storage_is_charged_until_collection() {
@@ -910,7 +950,9 @@ mod tests {
             session.receive(&[0, 0, 0, 5, 2, 0, 0, 0, 3]).unwrap();
             let path = crate::RemotePath::new("p").unwrap();
             let ticket = session.request(calls::remove(&path)).unwrap();
-            session.consume_output(session.output().len() - 1).unwrap();
+            session
+                .consume_output(crate::model::OutputBytes::new(session.output().len() - 1))
+                .unwrap();
             session.receive(&reply[..cut]).unwrap();
             session.take_output();
             session.receive(&[]).unwrap();
@@ -967,6 +1009,6 @@ mod tests {
             session.take_reply(sibling).unwrap(),
             Some(Ok(Attrs::default()))
         );
-        assert_eq!(session.outstanding(), 0);
+        assert_eq!(session.outstanding().get(), 0);
     }
 }

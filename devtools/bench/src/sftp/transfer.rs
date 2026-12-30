@@ -405,15 +405,15 @@ macro_rules! transfers {
                     }
                 };
                 let moved = moved.map_err(|e| format!("transfer {n}: {e}"))?;
-                if moved != work.size {
+                if moved.get() != work.size {
                     return Err(format!("transfer {n} moved {moved} bytes"));
                 }
             }
             phases.close_window();
             put_live(opener, report)?;
-            report.put("read_chunk", limits.read_bytes);
-            report.put("write_chunk", limits.write_bytes);
-            report.put("window", limits.requests);
+            report.put("read_chunk", limits.read_bytes.get());
+            report.put("write_chunk", limits.write_bytes.get());
+            report.put("window", limits.requests.get());
             sftp.close() $($wait)* .map_err(say)
         }
     };

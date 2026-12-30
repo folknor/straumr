@@ -5515,81 +5515,15 @@ is also inferred from ambient state: `ask` looks at `self.atomic.is_none()` rath
 on whose behalf it works. Say what the entry is (`TemporaryFile`, `OpenedExisting`, `ReadOnlyClose`,
 and so on) and let `is_listed` derive the consequence. See CON-166 for the sites this would collapse.
 
-## STR-296 - Boolean triples that can be swapped
+## STR-300 - Carry the SFTP change ID across the diagnostics boundary
 
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-- `Login::new(new_keys: bool, marking: bool, reads_config: bool, pid)`. Tests call it as
-  `Login::new(true, true, false, 7)` in four files. `login::Plan` already names the three fields,
-  and `Plan::bind` then unpacks them into the positional call. Drop `Login::new`, keep
-  `Plan::bind`, and give the fields the types they come from: `HostKeyPolicy`, and an enum for
-  marking. Inside `Login` the same facts are stored again: `pid: Option<u32>` and
-  `LoginMarks::Disabled` both say "not marked", and `Notice::Unasked` says "not `AcceptNew`".
-- `transport::close_output(failed, finished, late)` and `process::wait_outcome(enough, late)`. Both
-  take facts from two different drivers by position. `close_output` returns `Option<Close>`, of
-  which only `Expired` is possible.
-- `reads_config` and `isolated` are the same fact with opposite polarity, passed on as a bare
-  `bool` through `template`, `authentication`, `CommandTemplate`, `Plan`, `Login` and
-  `RejectedOption::applies(!isolated)`. Use one two-valued enum taken from `SshConfigFile`.
-- The compaction class in `change::compact` and `Entry::history` is `Option<(bool, usize)>`, where
-  `true` means harmless. A small struct `Charge { class, bytes }` would do.
-
-## STR-297 - Public booleans where a sibling is already an enum
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`DownloadOptions` has `Length` and `ChangePolicy`. The upload side has `exclusive: bool`,
-`fsync: bool` and `UploadCheckpoint::resume(path, offset, created: bool)`.
-
-- `exclusive` means two different promises. A direct upload gets an exclusive open. An atomic one
-  gets a plain rename that some servers will not refuse. The doc comments on
-  `UploadOptions::exclusive` and `upload_atomic` need a paragraph each for it. Internally the
-  atomic case already has a private enum (`Publish::{Exclusive, Replace}`), and the direct case
-  another (`StartUpload`). Make the policy an enum, and consider separate option types for direct
-  and atomic uploads so that each says what it can promise.
-- `created: bool` is the caller vouching for ownership of a remote file, the one fact here that can
-  destroy somebody else's data. `resume(path, 0, true)` reads as nothing. Use an enum such as
-  `Provenance::{Unknown, MadeByThisUpload}`.
-
-## STR-298 - Unit types exist and are unwrapped at the first use
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`model` defines `UnixSeconds`, `ByteCount`, `PayloadLimit` and others, but:
-
-- `Attrs::mtime()` returns `Option<u32>`, and so do `Snapshot`, `FileEvidence::Reported`,
-  `DownloadCheckpoint::mtime` and `DownloadCheckpoint::resume(path, offset: u64, size: Option<u64>,
-  mtime: Option<u32>)`.
-- Sizes and offsets are raw `u64` everywhere, so `resume`'s offset and size, `SizeMismatch`'s
-  expected and actual, and `WriteProgress`'s three counts are all mutually assignable. An `Offset`
-  with checked addition would also absorb `client::advance` and the `u128` in `Reads`.
-- `Limits::read` and `Limits::write` are both `PayloadLimit`, the one swap that matters there.
-- The macro gives every unit a public field and a `From<raw>`, so `.into()` mints any of them from
-  anything.
-- `ByteCount` serves only `StatVfs`.
-
-Either carry these through or drop them. Now they are cost without protection.
-
-## STR-299 - Output positions of SFTP are half typed
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`session::OutputPosition(u64)` marks where a request ends in the byte stream. Everything it is
-compared with is raw: `Session::sent`, `Session::opening`, `Arrival::sent(end: u64)`,
-`WriterPosition::{confirmed, possible}` and the blocking driver's `State::written`. The proof that a
-request was, may have been, or was not sent rests on these comparisons, so this is the place in the
-crate that most deserves one position type. `Session::was_sent` also does not check
-`ticket.session`, while `remove_reply` and `was_refused` do.
-
-## STR-300 - Change numbers of SFTP
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`DroppedChange::id`, `InterruptedUpload::id`, `Entry::id`, `Receipts(u64)`, `Changes::settled` and
-the diagnostic field `upload: u64` are one number space. The docs have to say that an upload's
-number is its "opening change number". A `ChangeId` says it. Internally, `finish_close(id:
-Result<u64>)` and `settle_before(end: Option<u64>)` pass the same number with two further meanings,
-"mine" and "stop before this".
+Within straumr-sftp, receipts, settlement and atomic uploads now use
+`ChangeId`. At the boundary with straumr-diagnostics,
+`Event::SftpUploadTemporaryRetained` still expects `upload: u64`, so
+`Client::conclude_upload` extracts the number there. To keep the type in
+the event as well, define the shared ID in straumr-diagnostics alongside
+`SessionId` and use it from both crates. The diagnostics crate is outside
+the SFTP change's scope.
 
 ## STR-301 - `Failure` flattens the enums it was made from
 
@@ -5610,15 +5544,6 @@ with `ProcessReport { end: Pending | Exited(..) | Unobservable(..), stderr: Capt
 Option<LoginReport>, cleanup }`, and `Capture` carrying its text where there can be one.
 `Capture::None` and the "absent for custom transports" comments then go. `Failure::is_silent` and
 the detail logic of its `Display` get simpler too.
-
-## STR-302 - `InterruptedUpload` can contradict itself
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-`publication`, `leftover` and `cleanup: Option<Outcome>` are three public fields for one state. The
-type allows `cleanup: Some(Done)` with `leftover: Present`. `Client::move_on` computes `leftover`
-from the fate of the removal and stores that fate beside it. Make the leftover carry the evidence:
-`Leftover::{None, Present { why: NotAsked | Refused(..) }, Unknown}`.
 
 ## STR-303 - A session ID inside an I/O cause
 

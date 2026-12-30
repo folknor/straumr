@@ -3,7 +3,7 @@ use crate::change::CreationCell;
 use crate::{AttrPatch, Error, Mode, RemotePath, Result};
 use std::sync::Arc;
 mod download;
-mod upload;
+pub(super) mod upload;
 
 /// How [`download_with`](crate::Sftp::download_with) decides where the file
 /// ends.
@@ -35,7 +35,7 @@ pub struct DownloadOptions {
     /// Where the file ends.
     pub length: Length,
     /// Fail if the file is larger than this, counted from its first byte.
-    pub max_size: Option<u64>,
+    pub max_size: Option<crate::ByteCount>,
     /// Whether to check for changes during transfer and on resume.
     pub changes: ChangePolicy,
 }
@@ -91,22 +91,52 @@ impl UploadMode {
     }
 }
 
+/// What to do when the target exists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Overwrite {
+    /// Truncate on direct open or replace by POSIX rename.
+    #[default]
+    Replace,
+    /// Require exclusive creation or request a non-replacing rename.
+    Exclusive,
+}
+
+/// How far to flush a completed upload.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Durability {
+    /// Rely on close.
+    #[default]
+    Close,
+    /// Require the server's fsync extension.
+    Fsync,
+}
+
+/// Evidence that an exclusive upload may resume in the existing file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Provenance {
+    /// No evidence of creation.
+    #[default]
+    Unknown,
+    /// This upload created the file and may truncate it on resume.
+    MadeByThisUpload,
+}
+
 /// Options for an upload.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UploadOptions {
     /// The permissions of the file.
     pub mode: UploadMode,
-    /// Do not replace a file that exists.
+    /// How to handle an existing target.
     ///
-    /// A direct upload creates the file with an exclusive open, and fails if there
+    /// With `Overwrite::Exclusive` a direct upload requires a new file, and fails if there
     /// is one, unless it resumes the upload that made it. An atomic one asks the
     /// server for a rename that refuses, which can be a weaker promise: see
     /// [`upload_atomic`](crate::Sftp::upload_atomic).
-    pub exclusive: bool,
-    /// Ask the server to flush the file to storage before it is closed. Fails
+    pub overwrite: Overwrite,
+    /// With `Durability::Fsync` flush the file to storage before close. Fails
     /// with [`Error::Unsupported`] if the server cannot. This does not flush
     /// the directory that holds the name.
-    pub fsync: bool,
+    pub durability: Durability,
 }
 
 /// How far a download has come.
@@ -121,58 +151,77 @@ pub struct UploadOptions {
 /// seconds and can be set. The caller must know that the remote file, on the
 /// same server and account, is the same version.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DownloadCheckpoint {
-    path: Option<RemotePath>,
-    pub(crate) offset: u64,
-    pub(crate) snapshot: Snapshot,
+pub struct DownloadCheckpoint(Option<DownloadState>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DownloadState {
+    path: RemotePath,
+    offset: crate::Offset,
+    snapshot: Snapshot,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Snapshot {
-    pub(crate) size: Option<u64>,
-    pub(crate) mtime: Option<u32>,
-}
-
-fn bind_path(bound: &mut Option<RemotePath>, path: &RemotePath) -> Result<()> {
-    if bound.get_or_insert_with(|| path.clone()) != path {
-        return Err(Error::CheckpointMismatch);
-    }
-    Ok(())
+    pub(crate) size: Option<crate::ByteCount>,
+    pub(crate) mtime: Option<crate::UnixSeconds>,
 }
 
 impl DownloadCheckpoint {
     /// Restore a saved checkpoint. The caller vouches for the delivered bytes
     /// and the original remote attributes.
-    pub fn resume(path: RemotePath, offset: u64, size: Option<u64>, mtime: Option<u32>) -> Self {
-        Self {
-            path: Some(path),
+    ///
+    /// The delivered position and reported length have different types.
+    /// ```compile_fail
+    /// use straumr_sftp::{ByteCount, DownloadCheckpoint, RemotePath};
+    /// let path = RemotePath::new("/source").unwrap();
+    /// DownloadCheckpoint::resume(path, ByteCount::new(7), None, None);
+    /// ```
+    pub fn resume(
+        path: RemotePath,
+        offset: crate::Offset,
+        size: Option<crate::ByteCount>,
+        mtime: Option<crate::UnixSeconds>,
+    ) -> Self {
+        Self(Some(DownloadState {
+            path,
             offset,
             snapshot: Snapshot { size, mtime },
-        }
+        }))
     }
 
     /// The remote path. Unset until the first attempt.
     pub fn path(&self) -> Option<&RemotePath> {
-        self.path.as_ref()
+        self.0.as_ref().map(|state| &state.path)
     }
 
     /// Bytes delivered to the sink.
-    pub fn offset(&self) -> u64 {
-        self.offset
+    pub fn offset(&self) -> crate::Offset {
+        self.0
+            .as_ref()
+            .map(|state| state.offset)
+            .unwrap_or_default()
     }
 
     /// The first reported file size.
-    pub fn size(&self) -> Option<u64> {
-        self.snapshot.size
+    pub fn size(&self) -> Option<crate::ByteCount> {
+        self.0.as_ref()?.snapshot.size
     }
 
     /// The first reported modification time in Unix epoch seconds.
-    pub fn mtime(&self) -> Option<u32> {
-        self.snapshot.mtime
+    pub fn mtime(&self) -> Option<crate::UnixSeconds> {
+        self.0.as_ref()?.snapshot.mtime
     }
 
-    pub(crate) fn bind(&mut self, path: &RemotePath) -> Result<()> {
-        bind_path(&mut self.path, path)
+    pub(super) fn bind(&mut self, path: &RemotePath) -> Result<&mut DownloadState> {
+        let state = self.0.get_or_insert_with(|| DownloadState {
+            path: path.clone(),
+            offset: crate::Offset::default(),
+            snapshot: Snapshot::default(),
+        });
+        if &state.path != path {
+            return Err(Error::CheckpointMismatch);
+        }
+        Ok(state)
     }
 }
 
@@ -187,7 +236,7 @@ impl DownloadCheckpoint {
 /// or puts another in its place, and, after a lost connection, that the server
 /// is done with the old one.
 ///
-/// It is bound to one path and one [`UploadOptions::exclusive`] by the first
+/// It is bound to one path and one [`UploadOptions::overwrite`] by the first
 /// upload that begins. One that is refused before that, since the server lacks what
 /// the options ask for or the local file cannot be opened, leaves it as it is.
 /// Anything else is [`Error::CheckpointMismatch`] until it is reset. It does not
@@ -204,132 +253,172 @@ impl DownloadCheckpoint {
 ///
 /// [`Error::Changed`] and [`Error::SizeMismatch`] reset it to a new one. Both are
 /// signs that somebody else writes the file or has put another in its place, so
-/// what was known of it no longer counts, and neither does [`created`](Self::created).
+/// what was known of it no longer counts, and neither does [`provenance`](Self::provenance).
 /// An exclusive upload that goes on with the reset checkpoint is then refused as
 /// long as a file is there. Of an exclusive one the error itself says that it had
 /// made the file, on the server's word or on the one given to
 /// [`resume`](Self::resume). Whether that file is still the one at the path is for
 /// the caller to find out. If it is, remove it, or go on in it with
-/// `UploadCheckpoint::resume(path, 0, true)`, which empties it first. A clone from
+/// `UploadCheckpoint::resume(path, Offset::default(), Provenance::MadeByThisUpload)`, which empties it first. A clone from
 /// before the reset is not reset, and must not be used.
-#[derive(Debug, Clone, Default)]
-pub struct UploadCheckpoint {
-    binding: Binding,
-    offset: u64,
-    /// The caller says that the file is the one this upload made.
-    created: bool,
-    /// Shared from the first admitted exclusive open until reset.
-    creation: Option<CreationCell>,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-enum Binding {
-    #[default]
-    Unbound,
-    Restored(RemotePath),
-    Bound {
-        path: RemotePath,
-        exclusive: bool,
-    },
+pub struct UploadCheckpoint(Option<UploadState>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UploadState {
+    path: RemotePath,
+    offset: crate::Offset,
+    binding: Binding,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StartUpload {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Binding {
+    Restored(Provenance),
+    Replace(Provenance),
+    VouchedExclusive,
+    Exclusive(Witness),
+}
+
+/// Clones share evidence only after an exclusive open has been admitted.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Witness(Option<CreationCell>);
+
+impl Witness {
+    pub(super) fn cell(&self) -> CreationCell {
+        self.0.clone().unwrap_or_default()
+    }
+    pub(super) fn asked(&mut self, cell: CreationCell) {
+        self.0 = Some(cell);
+    }
+}
+
+impl PartialEq for Witness {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+impl Eq for Witness {}
+
+enum StartUpload<'a> {
     Resume,
-    Exclusive,
+    Exclusive(&'a mut Witness),
     Truncate,
+}
+
+impl UploadState {
+    fn provenance(&self) -> Provenance {
+        match &self.binding {
+            Binding::Restored(value) | Binding::Replace(value) => *value,
+            Binding::VouchedExclusive => Provenance::MadeByThisUpload,
+            Binding::Exclusive(witness) => match &witness.0 {
+                Some(cell) if cell.get().is_some() => Provenance::MadeByThisUpload,
+                _ => Provenance::Unknown,
+            },
+        }
+    }
+
+    fn start(&mut self) -> StartUpload<'_> {
+        let provenance = self.provenance();
+        match &mut self.binding {
+            Binding::Restored(_) => unreachable!("bound before starting"),
+            Binding::Exclusive(witness) if provenance == Provenance::Unknown => {
+                StartUpload::Exclusive(witness)
+            }
+            Binding::Replace(_) if self.offset.get() == 0 => StartUpload::Truncate,
+            Binding::Replace(_) | Binding::Exclusive(_) | Binding::VouchedExclusive => {
+                StartUpload::Resume
+            }
+        }
+    }
 }
 
 impl UploadCheckpoint {
     /// A checkpoint from numbers that were kept elsewhere. That `offset` bytes
-    /// are in the file at `path`, and with `created` that an exclusive upload
+    /// are in the file at `path`, and with `Provenance::MadeByThisUpload` that an exclusive upload
     /// made it, is then the caller's word. An exclusive upload with a nonzero
-    /// offset requires `created`, or it fails with [`Error::CheckpointMismatch`].
-    pub fn resume(path: RemotePath, offset: u64, created: bool) -> Self {
-        Self {
-            binding: Binding::Restored(path),
+    /// offset requires that evidence, or it fails with [`Error::CheckpointMismatch`].
+    ///
+    /// A flag cannot grant permission to truncate the existing file.
+    /// ```compile_fail
+    /// use straumr_sftp::{Offset, RemotePath, UploadCheckpoint};
+    /// let path = RemotePath::new("/target").unwrap();
+    /// UploadCheckpoint::resume(path, Offset::new(0), true);
+    /// ```
+    pub fn resume(path: RemotePath, offset: crate::Offset, provenance: Provenance) -> Self {
+        Self(Some(UploadState {
+            path,
             offset,
-            created,
-            ..Self::default()
-        }
+            binding: Binding::Restored(provenance),
+        }))
     }
 
     /// The remote path. Unset until the first attempt.
     pub fn path(&self) -> Option<&RemotePath> {
-        match &self.binding {
-            Binding::Unbound => None,
-            Binding::Restored(path) | Binding::Bound { path, .. } => Some(path),
-        }
+        self.0.as_ref().map(|state| &state.path)
     }
 
     /// Bytes the server has acknowledged.
-    pub fn offset(&self) -> u64 {
-        self.offset
+    pub fn offset(&self) -> crate::Offset {
+        self.0
+            .as_ref()
+            .map(|state| state.offset)
+            .unwrap_or_default()
     }
 
-    /// Whether an exclusive upload made the file, as the server has said, or the
-    /// caller to [`resume`](Self::resume). That upload then continues in it. This
-    /// can become true without another attempt, when a session reads the answer to an earlier one.
-    pub fn created(&self) -> bool {
-        self.created
-            || self
-                .creation
-                .as_ref()
-                .is_some_and(|cell| cell.get().is_some())
+    /// Creation evidence can arrive even after a cancelled attempt, when
+    /// the session receives the answer to the exclusive open.
+    pub fn provenance(&self) -> Provenance {
+        self.0
+            .as_ref()
+            .map(UploadState::provenance)
+            .unwrap_or_default()
     }
 
-    pub(crate) fn offset_mut(&mut self) -> &mut u64 {
-        &mut self.offset
-    }
-
-    pub(crate) fn check_binding(&self, path: &RemotePath, exclusive: bool) -> Result<()> {
-        if self.path().is_some_and(|bound| bound != path)
-            || matches!(self.binding, Binding::Bound { exclusive: bound, .. } if bound != exclusive)
-            || (exclusive && self.offset != 0 && !self.created())
+    pub(super) fn check_binding(&self, path: &RemotePath, overwrite: Overwrite) -> Result<()> {
+        let Some(state) = &self.0 else { return Ok(()) };
+        let compatible = match state.binding {
+            Binding::Restored(_) => true,
+            Binding::Replace(_) => overwrite == Overwrite::Replace,
+            Binding::Exclusive(_) | Binding::VouchedExclusive => overwrite == Overwrite::Exclusive,
+        };
+        if &state.path != path
+            || !compatible
+            || (overwrite == Overwrite::Exclusive
+                && state.offset.get() != 0
+                && state.provenance() == Provenance::Unknown)
         {
             return Err(Error::CheckpointMismatch);
         }
         Ok(())
     }
 
-    pub(crate) fn bind(&mut self, path: &RemotePath, exclusive: bool) -> Result<StartUpload> {
-        self.check_binding(path, exclusive)?;
-        self.binding = Binding::Bound {
+    pub(super) fn bind(
+        &mut self,
+        path: &RemotePath,
+        overwrite: Overwrite,
+    ) -> Result<&mut UploadState> {
+        self.check_binding(path, overwrite)?;
+        let state = self.0.get_or_insert_with(|| UploadState {
             path: path.clone(),
-            exclusive,
-        };
-        Ok(if self.offset > 0 || (exclusive && self.created()) {
-            StartUpload::Resume
-        } else if exclusive {
-            StartUpload::Exclusive
-        } else {
-            StartUpload::Truncate
-        })
-    }
-
-    pub(crate) fn witness(&self) -> CreationCell {
-        self.creation.clone().unwrap_or_default()
-    }
-
-    pub(crate) fn asked(&mut self, cell: CreationCell) {
-        self.creation = Some(cell);
+            offset: crate::Offset::default(),
+            binding: Binding::Restored(Provenance::Unknown),
+        });
+        if let Binding::Restored(provenance) = state.binding {
+            state.binding = match (overwrite, provenance) {
+                (Overwrite::Replace, value) => Binding::Replace(value),
+                (Overwrite::Exclusive, Provenance::Unknown) => {
+                    Binding::Exclusive(Witness::default())
+                }
+                (Overwrite::Exclusive, Provenance::MadeByThisUpload) => Binding::VouchedExclusive,
+            };
+        }
+        Ok(state)
     }
 }
-
-/// Equality includes the identity of shared evidence. Independent attempts
-/// can still receive different answers even when their offsets agree.
-impl PartialEq for UploadCheckpoint {
-    fn eq(&self, other: &Self) -> bool {
-        (&self.binding, self.offset, self.created) == (&other.binding, other.offset, other.created)
-            && match (&self.creation, &other.creation) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                _ => false,
-            }
-    }
-}
-
-impl Eq for UploadCheckpoint {}
 
 /// What is known about the target of an atomic upload that did not finish.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,42 +455,148 @@ pub enum Leftover {
 #[non_exhaustive]
 pub struct InterruptedUpload {
     /// Opening change number, unique within this session even if a name recurs.
-    pub id: u64,
+    pub id: crate::ChangeId,
     /// The path that was to be replaced.
     pub path: RemotePath,
     /// The temporary name next to it.
     pub temporary: RemotePath,
-    /// The state of `path`.
-    pub publication: Publication,
-    /// The state of `temporary`.
-    pub leftover: Leftover,
-    /// Result of removing the temporary name, if attempted and settled.
-    pub cleanup: Option<crate::Outcome>,
+    pub(crate) result: AtomicResult,
+}
+
+/// What preceded the attempt to remove the temporary file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rename {
+    Unsent,
+    Refused,
+}
+
+/// Only removal can have a cleanup receipt. Derive both names' states from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AtomicResult {
+    Opening,
+    OpenFailed,
+    Owned,
+    Published,
+    Committing,
+    Removing,
+    Removal(Rename, crate::change::Fate),
 }
 
 impl InterruptedUpload {
+    /// The state of the target.
+    pub fn publication(&self) -> Publication {
+        use AtomicResult::*;
+        match &self.result {
+            Published => Publication::Published,
+            Committing => Publication::Unknown,
+            // An absent source after a refused rename can mean a lost success.
+            Removal(Rename::Refused, crate::change::Fate::Refused(code, _))
+                if code.means_absent() =>
+            {
+                Publication::Unknown
+            }
+            _ => Publication::NotPublished,
+        }
+    }
+
+    /// The state of the temporary name.
+    pub fn leftover(&self) -> Leftover {
+        use crate::change::Fate;
+        use AtomicResult::*;
+        match &self.result {
+            Published | OpenFailed | Removal(_, Fate::Done) => Leftover::None,
+            Removal(_, Fate::Refused(code, _)) if code.means_absent() => Leftover::None,
+            Owned | Removal(_, Fate::NotSent | Fate::Refused(..)) => Leftover::Present,
+            Opening | Removing | Committing | Removal(_, Fate::Unknown) => Leftover::Unknown,
+        }
+    }
+
+    /// Result of removing the temporary name, if attempted and settled.
+    pub fn cleanup(&self) -> Option<crate::Outcome> {
+        if let AtomicResult::Removal(_, fate) = &self.result {
+            Some(fate.clone().into_outcome(None))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn cleanup_bytes(&self) -> usize {
+        match &self.result {
+            AtomicResult::Removal(_, crate::change::Fate::Refused(_, message)) => {
+                message.as_bytes().len()
+            }
+            _ => 0,
+        }
+    }
+
     /// Either published or undone, without a temporary file left over.
     pub(crate) fn is_settled(&self) -> bool {
-        self.publication != Publication::Unknown && self.leftover == Leftover::None
+        self.publication() != Publication::Unknown && self.leftover() == Leftover::None
     }
 }
 #[test]
 fn exclusive_attempts_share_one_witness_until_reset() {
     let mut checkpoint = UploadCheckpoint::default();
     let before = checkpoint.clone();
-    let first = checkpoint.witness();
-    checkpoint.asked(std::sync::Arc::clone(&first));
+    let path = RemotePath::new("/file").unwrap();
+    let attempt = |checkpoint: &mut UploadCheckpoint| {
+        let state = checkpoint.bind(&path, Overwrite::Exclusive).unwrap();
+        let StartUpload::Exclusive(witness) = state.start() else {
+            panic!("expected exclusive open")
+        };
+        let cell = witness.cell();
+        witness.asked(Arc::clone(&cell));
+        cell
+    };
+    let first = attempt(&mut checkpoint);
     let bound = checkpoint.clone();
     for _ in 0..2048 {
-        let next = checkpoint.witness();
+        let next = attempt(&mut checkpoint);
         assert!(Arc::ptr_eq(&first, &next));
-        checkpoint.asked(next);
     }
     assert_eq!(bound, checkpoint);
     checkpoint = UploadCheckpoint::default();
     first.set(()).unwrap();
-    assert!(bound.created());
-    assert!(!before.created());
-    assert!(!checkpoint.created());
+    assert_eq!(bound.provenance(), Provenance::MadeByThisUpload);
+    assert_eq!(before.provenance(), Provenance::Unknown);
+    assert_eq!(checkpoint.provenance(), Provenance::Unknown);
     assert_eq!(before, checkpoint);
+}
+
+#[test]
+fn cleanup_determines_both_names() {
+    use crate::change::Fate;
+    use crate::proto::StatusCode;
+    use crate::{ForeignText, Outcome};
+    use Leftover as L;
+    use Publication as P;
+    let refused = |code| Fate::Refused(code, ForeignText::default());
+    for rename in [Rename::Unsent, Rename::Refused] {
+        let absent = match rename {
+            Rename::Unsent => P::NotPublished,
+            Rename::Refused => P::Unknown,
+        };
+        for (fate, publication, leftover) in [
+            (Fate::Done, P::NotPublished, L::None),
+            (Fate::NotSent, P::NotPublished, L::Present),
+            (Fate::Unknown, P::NotPublished, L::Unknown),
+            (refused(StatusCode::NoSuchFile), absent, L::None),
+            (
+                refused(StatusCode::PermissionDenied),
+                P::NotPublished,
+                L::Present,
+            ),
+        ] {
+            let report = InterruptedUpload {
+                id: crate::ChangeId::default(),
+                path: RemotePath::new("/target").unwrap(),
+                temporary: RemotePath::new("/temporary").unwrap(),
+                result: AtomicResult::Removal(rename, fate.clone()),
+            };
+            assert_eq!(report.publication(), publication);
+            assert_eq!(report.leftover(), leftover);
+            assert_eq!(report.cleanup(), Some(fate.into_outcome(None)));
+            assert!(!matches!(report.cleanup(), Some(Outcome::Stopped)));
+        }
+    }
 }

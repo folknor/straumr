@@ -74,7 +74,7 @@ fn upload(
     let interrupt = Box::new(move || drop(stop));
     let mut sftp = Sftp::from_io(server, Requests(ask), Some(interrupt), options).unwrap();
     let options = UploadOptions {
-        exclusive: true,
+        overwrite: straumr_sftp::Overwrite::Exclusive,
         ..UploadOptions::default()
     };
     let path = RemotePath::new("/d/f").unwrap();

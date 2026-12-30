@@ -62,7 +62,9 @@ fn futures_can_move_between_threads() {
     drop(check(Sftp::connect(&config)));
     run(async {
         let mut sftp = check(connect().await);
-        drop(check(sftp.read(common::remote("/a"), 1)));
+        drop(check(
+            sftp.read(common::remote("/a"), straumr_sftp::ByteCount::new(1)),
+        ));
         drop(check(sftp.read_dir(common::remote("/a"))));
         let options = UploadOptions::default();
         drop(check(sftp.upload_atomic(
@@ -82,7 +84,12 @@ fn the_round_trip_works() {
         for size in [0, 1, 32_768, 10_000_000] {
             let content = &content[..size];
             sftp.upload(dir.remote("f"), content).await.unwrap();
-            assert!(sftp.read(dir.remote("f"), u64::MAX).await.unwrap() == content);
+            assert!(
+                sftp.read(dir.remote("f"), straumr_sftp::ByteCount::new(u64::MAX))
+                    .await
+                    .unwrap()
+                    == content
+            );
         }
         let options = UploadOptions::default();
         sftp.upload_atomic(dir.remote("g"), &content[..], &options)
@@ -113,7 +120,12 @@ fn any_stream_will_do() {
         let dir = Scratch::new();
         let content = pattern(300_000);
         sftp.upload(dir.remote("f"), &content[..]).await.unwrap();
-        assert!(sftp.read(dir.remote("f"), u64::MAX).await.unwrap() == content);
+        assert!(
+            sftp.read(dir.remote("f"), straumr_sftp::ByteCount::new(u64::MAX))
+                .await
+                .unwrap()
+                == content
+        );
         sftp.close().await.unwrap();
         // The relay cannot pass the end of the stream on: Tokio closes a
         // child's input only when it is dropped.
@@ -172,8 +184,8 @@ fn chunks_are_sent_while_the_source_waits() {
         let sent =
             straumr_test_support::woken_within(straumr_test_support::patience(), upload).await;
         assert_eq!(
-            sent.unwrap().unwrap(),
-            5 * sftp.transfer_limits().write_bytes as u64
+            sent.unwrap().unwrap().get(),
+            5 * sftp.transfer_limits().write_bytes.get() as u64
         );
     });
 }

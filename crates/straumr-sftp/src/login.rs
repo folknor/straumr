@@ -19,7 +19,25 @@
 //! needs a place to write, a file there can be filled by the server, and on Windows
 //! nobody can read it while `ssh` runs.
 
+use crate::HostKeyPolicy;
 use crate::limits::LINE_MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ConfigSource {
+    Isolated,
+    Files,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Marking {
+    Enabled,
+    Disabled,
+}
+
+enum Marks {
+    Disabled,
+    Unseen(crate::process::ProcessId),
+    Seen(crate::process::ProcessId),
+}
 use crate::options::RejectedOption;
 
 /// The functions of OpenSSH that are made to mark what they say, and their files.
@@ -45,7 +63,7 @@ impl Place {
         }
     }
 
-    fn selected(new_keys: bool) -> impl Iterator<Item = Self> {
+    fn selected(keys: HostKeyPolicy) -> impl Iterator<Item = Self> {
         [
             Self::Verify,
             Self::UserAuth,
@@ -55,7 +73,7 @@ impl Place {
             Self::Check,
         ]
         .into_iter()
-        .filter(move |place| new_keys || *place != Self::Check)
+        .filter(move |place| keys == HostKeyPolicy::AcceptNew || *place != Self::Check)
     }
 }
 
@@ -64,8 +82,8 @@ impl Place {
 ///
 /// The file is left out, since a compiler can put a long path there, which `ssh`
 /// cuts.
-pub(crate) fn log_verbose(new_keys: bool) -> String {
-    Place::selected(new_keys)
+pub(crate) fn log_verbose(keys: HostKeyPolicy) -> String {
+    Place::selected(keys)
         .map(|place| format!("*:{}():*", place.origin().1))
         .collect::<Vec<_>>()
         .join(",")
@@ -98,29 +116,48 @@ pub enum LoginMarks {
     Seen,
 }
 
-/// Reasons why diagnostic text was not evidence about SSH authentication.
-/// These facts can include lines from other processes sharing stderr.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LoginEvidence {
+/// A reason a diagnostic line could not establish an SSH verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginGap {
     /// A line exceeded the parser's length bound.
-    pub overlong: bool,
+    Overlong,
     /// A complete line within the bound was not UTF-8.
-    pub invalid_text: bool,
-    /// At least one complete line lacked a recognized source and process mark.
-    pub unrecognized: bool,
+    InvalidText,
+    /// A line lacked a recognized source and process mark.
+    Unrecognized,
     /// Collection stopped in the middle of a line.
-    pub unfinished: bool,
+    Unfinished,
+}
+
+/// Reasons encountered while reading shared stderr.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoginEvidence(u8);
+impl LoginEvidence {
+    fn record(&mut self, gap: LoginGap) {
+        self.0 |= 1 << gap as u8;
+    }
+    /// Was this reason encountered?
+    pub fn contains(self, gap: LoginGap) -> bool {
+        self.0 & (1 << gap as u8) != 0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LoginReport {
+    pub(crate) marks: LoginMarks,
+    pub(crate) evidence: LoginEvidence,
+    pub(crate) hint: Option<RejectedOption>,
+    pub(crate) verdict: Option<Verdict>,
 }
 
 /// Reads standard error of `ssh` as it comes, a line at a time, whatever part of it
 /// is kept for the caller.
 pub(crate) struct Login {
     /// Without it nothing is evidence.
-    pid: Option<u32>,
+    marks: Marks,
     evidence: LoginEvidence,
-    pub(crate) marks: LoginMarks,
     pub(crate) hint: Option<RejectedOption>,
-    reads_config: bool,
+    config: ConfigSource,
     phase: Phase,
     /// The beginning of a line.
     pending: Vec<u8>,
@@ -128,15 +165,19 @@ pub(crate) struct Login {
     overlong: bool,
     /// Whom the last line said to have refused more attempts.
     refused_by: Option<String>,
+    keys: HostKeyPolicy,
     new_host_key: Notice,
     weak_key_exchange: Notice,
+}
+
+pub(crate) enum LoginEvent {
+    NewHostKey,
+    WeakKeyExchange,
 }
 
 /// Something that `ssh` says and that is told as an event, once.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Notice {
-    /// Nobody has asked `ssh` to say it.
-    Unasked,
     Awaited,
     Seen,
     Told,
@@ -159,47 +200,64 @@ impl Notice {
 }
 
 pub(crate) struct Plan {
-    pub(crate) new_keys: bool,
-    pub(crate) marking: bool,
-    pub(crate) reads_config: bool,
+    pub(crate) keys: HostKeyPolicy,
+    pub(crate) marking: Marking,
+    pub(crate) config: ConfigSource,
 }
 
 impl Plan {
-    pub(crate) fn bind(self, pid: u32) -> Login {
-        Login::new(self.new_keys, self.marking, self.reads_config, pid)
-    }
-}
-
-impl Login {
-    /// `new_keys` as for [`log_verbose`].
-    pub(crate) fn new(new_keys: bool, marking: bool, reads_config: bool, pid: u32) -> Self {
-        Self {
+    pub(crate) fn bind(self, pid: crate::process::ProcessId) -> Login {
+        Login {
             evidence: LoginEvidence::default(),
-            pid: marking.then_some(pid),
-            marks: if marking {
-                LoginMarks::Unseen
-            } else {
-                LoginMarks::Disabled
+            marks: match self.marking {
+                Marking::Enabled => Marks::Unseen(pid),
+                Marking::Disabled => Marks::Disabled,
             },
             hint: None,
-            reads_config,
+            config: self.config,
+            keys: self.keys,
             phase: Phase::LoggingIn,
             pending: Vec::new(),
             overlong: false,
             refused_by: None,
-            new_host_key: if new_keys {
-                Notice::Awaited
-            } else {
-                Notice::Unasked
-            },
+            new_host_key: Notice::Awaited,
             weak_key_exchange: Notice::Awaited,
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn marked(keys: HostKeyPolicy) -> Self {
+        Self {
+            keys,
+            config: ConfigSource::Isolated,
+            marking: Marking::Enabled,
+        }
+    }
+}
+
+impl Login {
+    pub(crate) fn marks(&self) -> LoginMarks {
+        match self.marks {
+            Marks::Disabled => LoginMarks::Disabled,
+            Marks::Unseen(_) => LoginMarks::Unseen,
+            Marks::Seen(_) => LoginMarks::Seen,
+        }
+    }
+
     pub(crate) fn evidence(&self) -> LoginEvidence {
-        LoginEvidence {
-            unfinished: self.overlong || !self.pending.is_empty(),
-            ..self.evidence
+        let mut evidence = self.evidence;
+        if self.overlong || !self.pending.is_empty() {
+            evidence.record(LoginGap::Unfinished);
+        }
+        evidence
+    }
+
+    pub(crate) fn report(&self) -> LoginReport {
+        LoginReport {
+            marks: self.marks(),
+            evidence: self.evidence(),
+            hint: self.hint,
+            verdict: self.verdict(),
         }
     }
 
@@ -210,14 +268,14 @@ impl Login {
         }
     }
 
-    /// Whether `ssh` has recorded a new host key, once.
-    pub(crate) fn take_new_host_key(&mut self) -> bool {
-        self.new_host_key.take()
-    }
-
-    /// Whether `ssh` has warned of the key exchange, once.
-    pub(crate) fn take_weak_key_exchange(&mut self) -> bool {
-        self.weak_key_exchange.take()
+    /// Take each event at most once, even across successive reads.
+    pub(crate) fn take_events(&mut self) -> [Option<LoginEvent>; 2] {
+        [
+            self.new_host_key.take().then_some(LoginEvent::NewHostKey),
+            self.weak_key_exchange
+                .take()
+                .then_some(LoginEvent::WeakKeyExchange),
+        ]
     }
 
     /// The beginning of a line whose end has not come.
@@ -234,7 +292,7 @@ impl Login {
             if part.ends_with(b"\n") {
                 let mut line = std::mem::take(&mut self.pending);
                 if std::mem::take(&mut self.overlong) || line.len() > LINE_MAX {
-                    self.evidence.overlong = true;
+                    self.evidence.record(LoginGap::Overlong);
                     self.refused_by = None;
                     shown.extend_from_slice(&line);
                 } else {
@@ -243,7 +301,7 @@ impl Login {
                 line.clear();
                 self.pending = line;
             } else if self.pending.len() > LINE_MAX {
-                self.evidence.overlong = true;
+                self.evidence.record(LoginGap::Overlong);
                 self.overlong = true;
                 shown.append(&mut self.pending);
             }
@@ -254,15 +312,18 @@ impl Login {
     fn read_line(&mut self, line: &[u8], shown: &mut Vec<u8>) {
         let refused_by = self.refused_by.take();
         let text = std::str::from_utf8(line).unwrap_or_else(|_| {
-            self.evidence.invalid_text = true;
+            self.evidence.record(LoginGap::InvalidText);
             ""
         });
         let content = text.trim_end_matches(['\r', '\n']);
-        let Some(said) = self
-            .pid
-            .and_then(|pid| Said::parse(content, pid, self.new_host_key != Notice::Unasked))
-        else {
-            self.evidence.unrecognized = true;
+        let marked = match self.marks {
+            Marks::Disabled => None,
+            Marks::Unseen(pid) | Marks::Seen(pid) => {
+                Said::parse(content, pid, self.keys).map(|said| (pid, said))
+            }
+        };
+        let Some((pid, said)) = marked else {
+            self.evidence.record(LoginGap::Unrecognized);
             // Option parsing precedes login and has no PID mark. Never use
             // this text for a verdict or to infer the installed version.
             if self.phase == Phase::LoggingIn && self.hint.is_none() {
@@ -271,7 +332,7 @@ impl Login {
                     .or_else(|| content.strip_prefix("command-line: "))
                     .unwrap_or(content);
                 if let Some(option) = diagnostic.strip_prefix("Bad configuration option: ") {
-                    self.hint = RejectedOption::hint(option, self.reads_config);
+                    self.hint = RejectedOption::hint(option, self.config);
                 }
             }
             if self.phase == Phase::LoggingIn && is_cut_success(content) {
@@ -281,7 +342,7 @@ impl Login {
             shown.extend_from_slice(line);
             return;
         };
-        self.marks = LoginMarks::Seen;
+        self.marks = Marks::Seen(pid);
         let logged_in =
             said.function == Place::Login && said.message.starts_with("Authenticated to ");
         if said.debug || logged_in {
@@ -369,13 +430,13 @@ impl<'a> Said<'a> {
     /// OpenSSH log.c sshlogv: `file:function():line (pid=1): `, since 10.0 with
     /// `bin=program, ` in front of the ID, and do_log puts the level before that if it
     /// is one for debugging.
-    fn parse(line: &'a str, pid: u32, new_keys: bool) -> Option<Self> {
+    fn parse(line: &'a str, pid: crate::process::ProcessId, keys: HostKeyPolicy) -> Option<Self> {
         let marked = ["debug1: ", "debug2: ", "debug3: "]
             .iter()
             .find_map(|level| line.strip_prefix(level));
         let (place, rest) = marked.unwrap_or(line).split_once("():")?;
         let (file, function) = place.rsplit_once(':')?;
-        let function = Place::selected(new_keys).find(|place| place.origin().1 == function)?;
+        let function = Place::selected(keys).find(|place| place.origin().1 == function)?;
         let expected = function.origin().0;
         // The compiler for Windows can put a path there.
         let known = if cfg!(windows) {
@@ -392,7 +453,7 @@ impl<'a> Said<'a> {
         // Behind a mark that was cut off, it is that of another line.
         let whole = program.is_empty()
             || program.starts_with("bin=") && program.ends_with(", ") && !program.contains("():");
-        (whole && id == pid.to_string()).then_some(Self {
+        (whole && id == pid.0.to_string()).then_some(Self {
             function,
             debug: marked.is_some(),
             message,
@@ -415,7 +476,12 @@ mod tests {
             ("stdinnull", RejectedOption::StdinNull, "8.7"),
             ("LogVerbose", RejectedOption::LogVerbose, "8.5"),
         ] {
-            let mut reader = Login::new(false, false, true, PID);
+            let mut reader = Plan {
+                keys: HostKeyPolicy::Strict,
+                config: ConfigSource::Files,
+                marking: Marking::Disabled,
+            }
+            .bind(crate::process::ProcessId(PID));
 
             let text = format!("command-line: line 0: Bad configuration option: {option}");
             for byte in text.as_bytes() {
@@ -427,16 +493,16 @@ mod tests {
             assert_eq!(hint.required_version(), version);
             reader
                 .read(format!("{}Host key verification failed.\n", marks(KEY, PID)[0]).as_bytes());
-            assert_eq!(reader.marks, LoginMarks::Disabled);
+            assert_eq!(reader.marks(), LoginMarks::Disabled);
             assert_eq!(reader.verdict(), None);
         }
         let mut reader = login();
         reader.read(b"Bad configuration option: stdinnull\n");
         assert_eq!(reader.hint, None);
-        assert_eq!(reader.marks, LoginMarks::Unseen);
+        assert_eq!(reader.marks(), LoginMarks::Unseen);
         reader.read(format!("{}Authenticated to h\n", marks(SUCCESS, PID)[0]).as_bytes());
         reader.read(b"Bad configuration option: permitremoteopen\n");
-        assert_eq!(reader.marks, LoginMarks::Seen);
+        assert_eq!(reader.marks(), LoginMarks::Seen);
         assert_eq!(reader.hint, None);
     }
 
@@ -452,24 +518,24 @@ mod tests {
             for part in text.chunks(chunk) {
                 parser.read(part);
             }
-            assert_eq!(
-                parser.evidence(),
-                LoginEvidence {
-                    overlong: true,
-                    invalid_text: true,
-                    unrecognized: true,
-                    unfinished: true
-                }
-            );
+            for gap in [
+                LoginGap::Overlong,
+                LoginGap::InvalidText,
+                LoginGap::Unrecognized,
+                LoginGap::Unfinished,
+            ] {
+                assert!(parser.evidence().contains(gap));
+            }
             assert_eq!(parser.verdict(), None);
             parser.read(b"\n");
-            assert!(!parser.evidence().unfinished);
+            assert!(!parser.evidence().contains(LoginGap::Unfinished));
             assert_eq!(parser.verdict(), Some(Verdict::HostKey));
         }
     }
 
     fn login() -> Login {
-        Login::new(true, true, false, PID)
+        crate::login::Plan::marked(crate::HostKeyPolicy::AcceptNew)
+            .bind(crate::process::ProcessId(PID))
     }
 
     /// As OpenSSH 8.7 and as 10.0 mark it.
@@ -581,7 +647,8 @@ mod tests {
         let debug = format!("debug2: {}we did not send a packet", marks(DENIAL, PID)[0]);
         assert_eq!(verdict(&format!("{debug}\r\n")), None);
         // A line with an unrelated PID is never evidence.
-        let mut unknown = Login::new(true, true, false, PID);
+        let mut unknown = crate::login::Plan::marked(crate::HostKeyPolicy::AcceptNew)
+            .bind(crate::process::ProcessId(PID));
         unknown.read(format!("{}Host key verification failed.\n", marks(KEY, 0)[0]).as_bytes());
         assert_eq!(unknown.verdict(), None);
     }
@@ -650,16 +717,17 @@ mod tests {
             let mut login = login();
             login.read(format!("{mark}{added}").as_bytes());
             assert_eq!(login.verdict(), None);
-            assert!(login.take_new_host_key());
-            assert!(!login.take_new_host_key());
+            assert!(login.new_host_key.take());
+            assert!(!login.new_host_key.take());
             login.read(format!("{mark}{added}").as_bytes());
-            assert!(!login.take_new_host_key());
-            let mut unasked = Login::new(false, true, false, PID);
+            assert!(!login.new_host_key.take());
+            let mut unasked = crate::login::Plan::marked(crate::HostKeyPolicy::Strict)
+                .bind(crate::process::ProcessId(PID));
 
             let line = format!("{mark}{added}");
             assert_eq!(unasked.read(line.as_bytes()), line.as_bytes());
-            assert_eq!(unasked.marks, LoginMarks::Unseen);
-            assert!(!unasked.take_new_host_key());
+            assert_eq!(unasked.marks(), LoginMarks::Unseen);
+            assert!(!unasked.new_host_key.take());
         }
         for other in [
             added.to_owned(),
@@ -672,7 +740,7 @@ mod tests {
         ] {
             let mut login = login();
             login.read(other.as_bytes());
-            assert!(!login.take_new_host_key(), "{other}");
+            assert!(!login.new_host_key.take(), "{other}");
         }
     }
 
@@ -690,11 +758,11 @@ mod tests {
             let added = "Warning: Permanently added 'h' (ED25519) to the list of known hosts.\r\n";
             let shown = reader.read(format!("{new}{added}{lines}after\n").as_bytes());
             assert_eq!(String::from_utf8(shown).unwrap(), format!("{added}after\n"));
-            assert!(reader.take_new_host_key());
-            assert!(reader.take_weak_key_exchange());
+            assert!(reader.new_host_key.take());
+            assert!(reader.weak_key_exchange.take());
             assert_eq!(reader.read(lines.as_bytes()), b"");
-            assert!(!reader.take_new_host_key());
-            assert!(!reader.take_weak_key_exchange());
+            assert!(!reader.new_host_key.take());
+            assert!(!reader.weak_key_exchange.take());
             assert_eq!(reader.verdict(), None);
 
             // Nobody else's, and nothing after the login.
@@ -707,7 +775,7 @@ mod tests {
             ] {
                 let mut reader = login();
                 assert!(!reader.read(other.as_bytes()).is_empty());
-                assert!(!reader.take_weak_key_exchange(), "{other}");
+                assert!(!reader.weak_key_exchange.take(), "{other}");
             }
         }
     }
@@ -773,14 +841,19 @@ mod tests {
 
     #[test]
     fn every_selected_place_accepts_only_the_bound_process() {
-        for new_keys in [false, true] {
-            for place in Place::selected(new_keys) {
+        for keys in [HostKeyPolicy::Strict, HostKeyPolicy::AcceptNew] {
+            for place in Place::selected(keys) {
                 let (source, function) = place.origin();
                 let label = format!("{source}:{function}()");
                 for mark in marks(&label, PID) {
                     let line = format!("{mark}test");
-                    assert!(Said::parse(&line, PID, new_keys).unwrap().function == place);
-                    assert!(Said::parse(&line, PID + 1, new_keys).is_none());
+                    assert!(
+                        Said::parse(&line, crate::process::ProcessId(PID), keys)
+                            .unwrap()
+                            .function
+                            == place
+                    );
+                    assert!(Said::parse(&line, crate::process::ProcessId(PID + 1), keys).is_none());
                 }
             }
         }
@@ -789,10 +862,10 @@ mod tests {
     #[test]
     fn the_option_is_one_list() {
         assert_eq!(
-            log_verbose(false),
+            log_verbose(HostKeyPolicy::Strict),
             "*:verify_host_key_callback():*,*:userauth():*,*:ssh_userauth2():*,\
              *:sshpkt_vfatal():*,*:warn_nonpq_kex():*"
         );
-        assert!(log_verbose(true).ends_with(",*:check_host_key():*"));
+        assert!(log_verbose(HostKeyPolicy::AcceptNew).ends_with(",*:check_host_key():*"));
     }
 }

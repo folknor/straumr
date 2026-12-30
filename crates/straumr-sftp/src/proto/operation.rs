@@ -13,11 +13,11 @@ macro_rules! operations {
             Close { handle } => Status, "close", Standard(CLOSE);
 
         /// Read a nonempty chunk. EOF yields `None`.
-        fn read<'a>(handle: &'a Handle, offset: u64, len: u32) -> Call<'a, Option<Vec<u8>>>;
+        fn read<'a>(handle: &'a Handle, offset: crate::Offset, len: crate::ReadLength) -> Call<'a, Option<Vec<u8>>>;
             Read { handle, offset, len } => Data, "read", Standard(READ);
 
         /// Build the write operation.
-        fn write<'a>(handle: &'a Handle, offset: u64, data: &'a [u8]) -> Call<'a, ()>;
+        fn write<'a>(handle: &'a Handle, offset: crate::Offset, data: &'a [u8]) -> Call<'a, ()>;
             Write { handle, offset, data } => Status, "write", Standard(WRITE);
 
         /// Build the lstat operation.

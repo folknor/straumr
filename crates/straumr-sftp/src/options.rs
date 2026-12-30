@@ -30,12 +30,12 @@ impl RejectedOption {
             Self::LogVerbose => "LogVerbose",
         }
     }
-    pub(crate) fn applies(self, reads_config: bool) -> bool {
-        self != Self::StdinNull || reads_config
+    pub(crate) fn applies(self, config: crate::login::ConfigSource) -> bool {
+        self != Self::StdinNull || config == crate::login::ConfigSource::Files
     }
-    pub(crate) fn hint(name: &str, reads_config: bool) -> Option<Self> {
+    pub(crate) fn hint(name: &str, config: crate::login::ConfigSource) -> Option<Self> {
         [Self::PermitRemoteOpen, Self::StdinNull, Self::LogVerbose]
             .into_iter()
-            .find(|option| option.applies(reads_config) && option.name().eq_ignore_ascii_case(name))
+            .find(|option| option.applies(config) && option.name().eq_ignore_ascii_case(name))
     }
 }

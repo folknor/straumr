@@ -88,7 +88,7 @@ impl<T: Write + std::os::fd::AsFd> Write for ChildPipe<T> {
 
 /// Waits for the end of the process on the thread of the writer.
 #[cfg(target_os = "linux")]
-pub(super) struct ProcessEnd<P = u32> {
+pub(super) struct ProcessEnd<P = crate::process::ProcessId> {
     /// Its number, and then a descriptor that is open only while a session ends.
     pub(super) process: P,
     /// As in [`ChildPipe`].

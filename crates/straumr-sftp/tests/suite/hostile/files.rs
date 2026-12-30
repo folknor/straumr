@@ -27,12 +27,12 @@ fn read_at_accepts_only_eof_at_the_largest_file_size() {
             )
             .unwrap();
         let mut buf = [0; 2];
-        let result = sftp.read_at(&file, u64::MAX - 1, &mut buf);
+        let result = sftp.read_at(&file, straumr_sftp::Offset::new(u64::MAX - 1), &mut buf);
         if eof {
-            assert_eq!(result.unwrap(), 1);
+            assert_eq!(result.unwrap().get(), 1);
         } else {
             assert!(
-                matches!(result,Err(Error::PartialRead{delivered:1,source}) if matches!(*source,Error::LimitExceeded(Limit::Offset)))
+                matches!(result,Err(Error::PartialRead{delivered,source}) if delivered.get()==1 && matches!(*source,Error::LimitExceeded(Limit::Offset)))
             );
         }
         assert_eq!(&buf, b"a\0");
@@ -68,9 +68,10 @@ fn write_at_checks_the_whole_range_before_sending_any_chunk() {
             &AttrPatch::default(),
         )
         .unwrap();
-    sftp.write_at(&file, u64::MAX - 1, b"a").unwrap();
+    sftp.write_at(&file, straumr_sftp::Offset::new(u64::MAX - 1), b"a")
+        .unwrap();
     assert!(matches!(
-        sftp.write_at(&file, u64::MAX - 1, b"bc"),
+        sftp.write_at(&file, straumr_sftp::Offset::new(u64::MAX - 1), b"bc"),
         Err(Error::LimitExceeded(Limit::Offset))
     ));
     sftp.close_file(file).unwrap();
@@ -136,8 +137,8 @@ fn a_refused_close_of_a_dropped_file_is_told_if_it_was_open_for_writing() {
                 let [change] = &dropped.changes[..] else {
                     panic!("{dropped:?}");
                 };
-                assert_eq!(change.change, Mutation::CloseFile { path: remote("/a") });
-                assert!(matches!(change.outcome, Outcome::Refused { .. }));
+                assert_eq!(change.change(), &Mutation::CloseFile { path: remote("/a") });
+                assert!(matches!(change.outcome(), Outcome::Refused { .. }));
             }
             Err(error) => panic!("{error}"),
         }
@@ -157,6 +158,11 @@ fn a_file_from_another_session_is_refused() {
         .unwrap();
     assert!(matches!(two.file_attrs(&file), Err(Error::ForeignHandle)));
     let mut buf = [0; 20];
-    assert_eq!(one.read_at(&file, 4, &mut buf).unwrap(), 6);
+    assert_eq!(
+        one.read_at(&file, straumr_sftp::Offset::new(4), &mut buf)
+            .unwrap()
+            .get(),
+        6
+    );
     one.close_file(file).unwrap();
 }

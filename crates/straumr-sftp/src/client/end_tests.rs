@@ -1,5 +1,5 @@
 use super::*;
-use crate::login::Login;
+
 use std::collections::VecDeque;
 use std::pin::pin;
 use std::task::Waker;
@@ -71,8 +71,8 @@ impl Transport for Script {
         Some(result.map_or_else(Into::into, |()| TransportEnd::Ended))
     }
 
-    fn bytes_written(&self) -> u64 {
-        0
+    fn bytes_written(&self) -> crate::session::OutputPosition {
+        Default::default()
     }
 
     fn known_failure(&mut self) -> Failure {
@@ -102,12 +102,12 @@ impl Transport for Script {
 /// Poll an opening once, and drop it if that was not enough.
 fn open(mut script: Script, ssh: Option<&'static [u8]>) -> Option<Result<Client<Script>>> {
     if let Some(said) = ssh {
-        let login = Login::new(true, true, false, 7);
+        let login = crate::login::Plan::marked(crate::HostKeyPolicy::AcceptNew)
+            .bind(crate::process::ProcessId(7));
 
         let state = crate::locks::KnownLock::new(crate::process::ProcessFailure::new(
             crate::session::next_id(),
-            true,
-            Some(login),
+            crate::process::Stderr::Collect(Some(login)),
         ));
         crate::process::record(&state, said, Ok(said.len()));
         script.failure = state.lock().last_words();

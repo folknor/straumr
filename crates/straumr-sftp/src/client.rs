@@ -32,8 +32,8 @@ use straumr_diagnostics::{Event, SftpEnd, report};
 use straumr_time::Deadline;
 
 use crate::change::{
-    Changes, CreationCell, DroppedChanges, DroppedFile, DroppedFiles, Fate, Mutation, Purpose,
-    State, Step as AtomicStep,
+    Changes, CloseDuty, CloseQueue, CreationCell, DroppedChanges, DroppedFile, DroppedFiles, Fate,
+    Mutation, Purpose, State, Step as AtomicStep,
 };
 use crate::error::{
     Capability, Change, Error, Expired, Failure, Fault, Limit, LocalOp, Op, Res, Result,
@@ -75,10 +75,19 @@ enum End {
     Finished(Error),
 }
 
-enum LocalWait {
+enum LocalWait<'a, 'b> {
     BeforeSettlement,
-    Source,
-    Sink,
+    Source(&'a mut transfer::upload::Writes<'b>),
+    FlushSink,
+    WriteSink,
+}
+
+impl LocalWait<'_, '_> {
+    fn absorb(&mut self, session: &mut Session) {
+        if let Self::Source(writes) = self {
+            writes.absorb(session);
+        }
+    }
 }
 
 enum LocalResult<R> {
@@ -93,18 +102,25 @@ struct Bound {
 
 /// A probe is a separate request. This keeps a valid final prefix deliverable
 /// even if the server returns a byte where only EOF can fit.
-struct ReadRange {
-    len: u32,
-    deliverable: u32,
+#[derive(Clone, Copy)]
+enum ReadRange {
+    Data(crate::ReadLength),
+    Probe,
 }
 
 impl ReadRange {
-    fn new(offset: u64, wanted: u32, limit: u64) -> Self {
-        let room = u32::try_from(limit.saturating_sub(offset)).unwrap_or(u32::MAX);
-        let deliverable = wanted.min(room);
-        Self {
-            len: deliverable.max(1),
-            deliverable,
+    fn new(offset: crate::Offset, wanted: crate::ReadLength, limit: crate::ByteCount) -> Self {
+        let room = u32::try_from(limit.get().saturating_sub(offset.get())).unwrap_or(u32::MAX);
+        match wanted.get().min(room) {
+            0 => Self::Probe,
+            len => Self::Data(crate::ReadLength::new(len)),
+        }
+    }
+
+    fn length(self) -> crate::ReadLength {
+        match self {
+            Self::Data(len) => len,
+            Self::Probe => crate::ReadLength::new(1),
         }
     }
 }
@@ -117,8 +133,8 @@ enum Reason {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Progress {
-    replies: u64,
-    written: u64,
+    replies: crate::ReplyCount,
+    written: crate::session::OutputPosition,
 }
 
 /// Evidence from the most recent optional FSTAT in a transfer.
@@ -127,9 +143,9 @@ pub enum FileEvidence {
     /// The server supplied attributes, possibly omitting either field.
     Reported {
         /// File size in bytes.
-        size: Option<u64>,
+        size: Option<crate::ByteCount>,
         /// Last modification time in whole Unix seconds.
-        mtime: Option<u32>,
+        mtime: Option<crate::UnixSeconds>,
     },
     /// The server explicitly declined FSTAT.
     Unsupported(Status),
@@ -263,10 +279,10 @@ impl<T: Transport> Client<T> {
         self.apply();
         self.adopt_dropped_files();
         let mut dropped = self.changes.take();
-        if dropped.forgotten != 0 {
+        if dropped.forgotten.get() != 0 {
             report!(Event::SftpChangesForgotten {
                 session: self.connection.session.id(),
-                count: dropped.forgotten
+                count: dropped.forgotten.get()
             });
         }
         if let Some(atomic) = &self.atomic {
@@ -321,7 +337,7 @@ impl<T: Transport> Client<T> {
                             };
                             self.transient.push(DroppedFile {
                                 path: path.clone(),
-                                writes: options.writes(),
+                                duty: CloseDuty::for_file(*options),
                                 handle,
                             });
                         }
@@ -340,15 +356,25 @@ impl<T: Transport> Client<T> {
     /// Enter the closes of files that were dropped since this was last done.
     fn adopt_dropped_files(&mut self) {
         let dropped = std::mem::take(&mut *self.dropped_files.lock());
-        let usable = self.is_usable();
         for (file, _permit) in dropped {
-            self.changes.file_dropped(file, usable);
+            self.changes.file_dropped(
+                file,
+                if self.is_usable() {
+                    CloseQueue::Available
+                } else {
+                    CloseQueue::Ended
+                },
+            );
         }
     }
 
     /// Ask for a change. Its entry is there once the request is queued, with
     /// nothing in between that waits.
-    async fn ask(&mut self, prepared: Prepared<'_>, cell: Option<CreationCell>) -> Res<u64> {
+    async fn ask(
+        &mut self,
+        prepared: Prepared<'_>,
+        cell: Option<CreationCell>,
+    ) -> Res<crate::ChangeId> {
         let ticket = self.admit(prepared.call()).await?;
         let change = prepared.receipt();
         // An atomic upload accounts for all it does by itself.
@@ -369,7 +395,7 @@ impl<T: Transport> Client<T> {
     }
 
     /// Wait for the answer to a change of this call.
-    async fn answer(&mut self, id: u64) -> Res<std::result::Result<(), Fate>> {
+    async fn answer(&mut self, id: crate::ChangeId) -> Res<std::result::Result<(), Fate>> {
         let mut fault = None;
         loop {
             self.apply();
@@ -405,14 +431,14 @@ impl<T: Transport> Client<T> {
         self.accepted(id).await
     }
 
-    async fn accepted(&mut self, id: u64) -> Res<()> {
+    async fn accepted(&mut self, id: crate::ChangeId) -> Res<()> {
         match self.answer(id).await? {
             Ok(()) => Ok(()),
             Err(fate) => Err(self.refusal(id, fate, None)),
         }
     }
 
-    fn refusal(&self, id: u64, fate: Fate, subject: Option<&RemotePath>) -> Fault {
+    fn refusal(&self, id: crate::ChangeId, fate: Fate, subject: Option<&RemotePath>) -> Fault {
         match (self.changes.get(id), fate) {
             (Some(entry), Fate::Refused(code, message)) => Error::Status {
                 code,
@@ -437,23 +463,20 @@ impl<T: Transport> Client<T> {
 
     /// Wait for a local reader or writer, and keep the connection moving
     /// meanwhile: the other end of it may be waiting for what was sent to
-    /// arrive, and the server for its replies to be read. `watch` sees the
-    /// session after that, in the same poll, and ends the wait by `true`, which
-    /// gives `None`.
+    /// arrive, and the server for its replies to be read. A refused write ends the
+    /// wait for source data in the same poll and gives `None`.
     async fn local<R>(
         &mut self,
-        operation: LocalOp,
-        watch: impl FnMut(&mut Session) -> bool,
+        mode: LocalWait<'_, '_>,
         poll: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<R>>,
     ) -> Res<Option<R>> {
-        let mode = match operation {
-            LocalOp::ReadSource => LocalWait::Source,
-            LocalOp::WriteSink | LocalOp::FlushSink => LocalWait::Sink,
-            LocalOp::OpenTarget | LocalOp::Resize | LocalOp::Seek | LocalOp::OpenSource => {
-                LocalWait::BeforeSettlement
-            }
+        let operation = match mode {
+            LocalWait::Source(_) => LocalOp::ReadSource,
+            LocalWait::FlushSink => LocalOp::FlushSink,
+            LocalWait::WriteSink => LocalOp::WriteSink,
+            LocalWait::BeforeSettlement => LocalOp::OpenSource,
         };
-        let LocalResult::Ready(result) = self.guarded(mode, watch, poll).await? else {
+        let LocalResult::Ready(result) = self.guarded(mode, poll).await? else {
             return Ok(None);
         };
         result.map(Some).map_err(|source| {
@@ -472,21 +495,9 @@ impl<T: Transport> Client<T> {
         &mut self,
         poll: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<R>>,
     ) -> Res<R> {
-        let operation = LocalOp::OpenSource;
-        match self
-            .guarded(LocalWait::BeforeSettlement, |_| false, poll)
+        self.local(LocalWait::BeforeSettlement, poll)
             .await?
-        {
-            LocalResult::Ready(Ok(value)) => Ok(value),
-            LocalResult::Ready(Err(source)) => Err(Error::Local {
-                operation,
-                source: source.into(),
-            }
-            .into()),
-            LocalResult::WriteRefused => {
-                Err(Error::Internal(crate::InternalFault::UnexpectedStop).into())
-            }
-        }
+            .ok_or_else(|| Error::Internal(crate::InternalFault::UnexpectedStop).into())
     }
 
     /// Poll something local until it is ready or the hard deadline has passed.
@@ -497,8 +508,7 @@ impl<T: Transport> Client<T> {
     /// meanwhile. Nothing more is read for a session that has.
     async fn guarded<R>(
         &mut self,
-        mode: LocalWait,
-        mut watch: impl FnMut(&mut Session) -> bool,
+        mut mode: LocalWait<'_, '_>,
         mut poll: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<R>>,
     ) -> Res<LocalResult<std::io::Result<R>>> {
         enum Over {
@@ -526,17 +536,17 @@ impl<T: Transport> Client<T> {
                             .connection
                             .transport
                             .pump(cx, &mut client.connection.session);
-                        let stop = watch(&mut client.connection.session);
+                        mode.absorb(&mut client.connection.session);
                         if let Err(error) = result {
                             client.end_with(Reason::Transport(error));
-                            if matches!(mode, LocalWait::Source) {
+                            if matches!(mode, LocalWait::Source(_)) {
                                 return Poll::Ready(Err(Over::Ended));
                             }
                         }
-                        if stop {
+                        if matches!(&mode, LocalWait::Source(writes) if writes.stopped()) {
                             return Poll::Ready(Ok(LocalResult::WriteRefused));
                         }
-                        if matches!(mode, LocalWait::Source)
+                        if matches!(mode, LocalWait::Source(_))
                             && client.connection.transport.is_broken()
                         {
                             return Poll::Ready(Err(Over::Mute));
@@ -584,7 +594,7 @@ impl<T: Transport> Client<T> {
             // idle timeout.
             Err(Over::Mute) => loop {
                 self.step_watched(|session| {
-                    watch(session);
+                    mode.absorb(session);
                 })
                 .await?;
             },
@@ -617,7 +627,7 @@ impl<T: Transport> Client<T> {
     ///
     /// This can itself be dropped and started again: the state is updated in
     /// the same poll that takes a reply.
-    async fn settle_before(&mut self, end: Option<u64>) -> Res<()> {
+    async fn settle_before(&mut self, end: Option<crate::ChangeId>) -> Res<()> {
         if !self.is_usable() {
             return Err(self.ended().await);
         }
@@ -628,7 +638,7 @@ impl<T: Transport> Client<T> {
         }
         self.remove_temporary().await?;
         self.settle_changes().await?;
-        while self.connection.session.outstanding() > 0 {
+        while self.connection.session.outstanding().get() > 0 {
             self.step().await?;
         }
         // Together, or each file would cost a round trip. A round starts with no
@@ -671,12 +681,12 @@ impl<T: Transport> Client<T> {
     fn release(&mut self) -> Result<()> {
         self.connection.session.abandon_all()?;
         while let Some(file) = self.transient.pop() {
-            if file.writes {
+            if file.duty == CloseDuty::Report {
                 let prepared = Prepared::close(&file.path, &file.handle);
                 let ticket = self.connection.session.request(prepared.call())?;
                 self.changes.push(
                     prepared.receipt(),
-                    Purpose::DroppedFile { writes: true },
+                    Purpose::DroppedFile { duty: file.duty },
                     State::Waiting(ticket),
                 );
             } else {
@@ -701,39 +711,44 @@ impl<T: Transport> Client<T> {
 
     // Transfers.
 
-    pub(crate) fn window(&self) -> usize {
-        self.options.window.get()
+    pub(crate) fn transfer_window(&self) -> crate::TransferWindow {
+        self.options.window
     }
 
-    pub(crate) fn read_chunk(&self) -> u32 {
+    pub(crate) fn read_chunk(&self) -> crate::ReadLength {
         let most = u64::from(crate::limits::MAX_CHUNK);
         let limit = self
             .limits()
             .read
-            .map(|value| value.0.get())
+            .map(|value| value.get().get())
             .unwrap_or(u64::from(UNSTATED_LIMIT))
             .min(most);
         // At most MAX_PACKET, so it fits.
-        u32::try_from(u64::from(self.options.chunk_size.get()).min(limit)).unwrap_or(u32::MAX)
+        crate::ReadLength::new(
+            u32::try_from(u64::from(self.options.chunk_size.get()).min(limit)).unwrap_or(u32::MAX),
+        )
     }
 
-    pub(crate) fn write_ceiling(&self, handle_len: usize) -> usize {
+    pub(crate) fn write_ceiling(&self, handle_len: usize) -> crate::WriteLength {
         let limit = self
             .limits()
             .write
-            .map(|n| n.0.get())
+            .map(|n| n.get().get())
             .unwrap_or(u64::from(UNSTATED_LIMIT));
         let chunk = limit.min(u64::from(self.options.chunk_size.get()));
-        self.connection
-            .session
-            .write_room(handle_len)
-            .min(usize::try_from(chunk).unwrap_or(usize::MAX))
+        crate::WriteLength::new(
+            self.connection
+                .session
+                .write_room(handle_len)
+                .min(usize::try_from(chunk).unwrap_or(usize::MAX)),
+        )
     }
 
-    fn write_chunk(&self, handle: &Handle) -> Result<usize> {
-        match self.write_ceiling(handle.as_bytes().len()) {
+    fn write_chunk(&self, handle: &Handle) -> Result<crate::WriteLength> {
+        let length = self.write_ceiling(handle.as_bytes().len());
+        match length.get() {
             0 => Err(Error::LimitExceeded(Limit::RequestTooLong)),
-            room => Ok(room),
+            _ => Ok(length),
         }
     }
 
@@ -759,26 +774,50 @@ impl<T: Transport> Client<T> {
     /// accepts.
     async fn deliver_to<S: Sink>(
         &mut self,
+        path: &RemotePath,
         sink: &mut S,
         mut data: &[u8],
-        offset: &mut u64,
+        offset: &mut crate::Offset,
     ) -> Res<()> {
         let operation = LocalOp::WriteSink;
         while !data.is_empty() {
-            let count = self
-                .local(operation, |_| false, |cx| sink.poll_write(cx, data))
+            let LocalResult::Ready(result) = self
+                .guarded(LocalWait::WriteSink, |cx| sink.poll_write(cx, data))
                 .await?
-                .expect("a sink write never requests a watch stop");
+            else {
+                unreachable!("sink writes have no watch")
+            };
+            let count = result.map_err(|source| S::write_error(path, source))?;
             let count = crate::transport::checked_write(count, data.len()).map_err(|source| {
                 Error::Local {
                     operation,
                     source: source.into(),
                 }
             })?;
-            *offset += count as u64;
+            *offset = offset.advance(crate::ByteCount::new(count as u64))?;
             data = &data[count..];
         }
         Ok(())
+    }
+
+    pub(crate) async fn read(
+        &mut self,
+        path: &RemotePath,
+        max_size: crate::ByteCount,
+    ) -> Res<Vec<u8>> {
+        let mut sink = crate::transport::Collection::default();
+        let options = DownloadOptions {
+            max_size: Some(max_size),
+            ..DownloadOptions::default()
+        };
+        self.download(
+            path,
+            &mut sink,
+            &options,
+            &mut DownloadCheckpoint::default(),
+        )
+        .await?;
+        Ok(sink.0)
     }
 
     pub(crate) async fn download<S: Sink>(
@@ -787,10 +826,10 @@ impl<T: Transport> Client<T> {
         sink: &mut S,
         options: &DownloadOptions,
         checkpoint: &mut DownloadCheckpoint,
-    ) -> Res<u64> {
+    ) -> Res<crate::ByteCount> {
         self.settle().await?;
-        checkpoint.bind(path)?;
-        let result = self.download_inner(path, sink, options, checkpoint).await;
+        let state = checkpoint.bind(path)?;
+        let result = self.download_inner(path, sink, options, state).await;
         if invalidates(&result) {
             *checkpoint = DownloadCheckpoint::default();
         }
@@ -798,7 +837,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn check_sync(&self, options: &UploadOptions) -> Result<()> {
-        if options.fsync {
+        if options.durability == crate::Durability::Fsync {
             self.connection
                 .session
                 .require_extension(Extension::FSYNC)?;
@@ -812,7 +851,7 @@ impl<T: Transport> Client<T> {
         source: &mut S,
         options: &UploadOptions,
         checkpoint: &mut UploadCheckpoint,
-    ) -> Res<u64> {
+    ) -> Res<crate::ByteCount> {
         self.settle().await?;
         self.check_upload(path, options, checkpoint)?;
         self.upload_ready(path, source, options, checkpoint).await
@@ -825,7 +864,7 @@ impl<T: Transport> Client<T> {
         options: &UploadOptions,
         checkpoint: &UploadCheckpoint,
     ) -> Result<()> {
-        checkpoint.check_binding(path, options.exclusive)?;
+        checkpoint.check_binding(path, options.overwrite)?;
         self.check_sync(options)
     }
 
@@ -838,11 +877,9 @@ impl<T: Transport> Client<T> {
         source: &mut S,
         options: &UploadOptions,
         checkpoint: &mut UploadCheckpoint,
-    ) -> Res<u64> {
-        let start = checkpoint.bind(path, options.exclusive)?;
-        let result = self
-            .upload_inner(path, source, options, checkpoint, start)
-            .await;
+    ) -> Res<crate::ByteCount> {
+        let state = checkpoint.bind(path, options.overwrite)?;
+        let result = self.upload_inner(path, source, options, state).await;
         if invalidates(&result) {
             // That an exclusive upload made the file goes too. Keeping it would let
             // the next attempt open the path and empty what is there, just after
@@ -861,7 +898,7 @@ impl<T: Transport> Client<T> {
         path: &RemotePath,
         options: &UploadOptions,
         checkpoint: &mut UploadCheckpoint,
-    ) -> Res<u64> {
+    ) -> Res<crate::ByteCount> {
         if !self.is_usable() {
             return Err(self.ended().await);
         }
@@ -894,11 +931,11 @@ impl<T: Transport> Client<T> {
                 let words = Deadline::after(transport.now(), self.options.last_words_timeout.get())
                     .min(until);
                 let snapshot = poll_fn(|cx| transport.poll_failure(cx, words)).await;
-                if snapshot.exit.is_some_and(|status| !status.success()) {
+                if snapshot.exit().is_some_and(|status| !status.success()) {
                     report!(Event::SftpUnsuccessfulExit {
                         session: session.id(),
-                        code: snapshot.exit_code(),
-                        signal: snapshot.signal()
+                        code: snapshot.exit_code().map(crate::model::ExitCode::get),
+                        signal: snapshot.signal().map(crate::model::SignalNumber::get)
                     });
                 }
                 if snapshot.capture != crate::Capture::None {
@@ -964,12 +1001,6 @@ fn timed_out(limit: Expired, session: straumr_diagnostics::SessionId) -> Error {
 
 fn invalidates<R>(result: &Res<R>) -> bool {
     matches!(result, Err(fault) if fault.error.invalidates_checkpoint())
-}
-
-fn advance(offset: u64, by: u64) -> Result<u64> {
-    offset
-        .checked_add(by)
-        .ok_or(Error::LimitExceeded(Limit::Offset))
 }
 
 fn refused(operation: Op, status: Status, path: &RemotePath) -> Fault {

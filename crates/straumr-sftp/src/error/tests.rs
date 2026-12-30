@@ -10,16 +10,17 @@ fn failure(message: &str) -> Failure {
 
 #[test]
 fn unsettled_summarizes_a_thousand_changes() {
-    let mut dropped = DroppedChanges::default();
-    for id in 0..1000 {
-        dropped.changes.push(crate::change::DroppedChange {
-            id,
-            change: Mutation::RemoveFile {
+    let mut changes = crate::change::Changes::default();
+    for _ in 0..1000 {
+        changes.push(
+            Mutation::RemoveFile {
                 path: RemotePath::new("/file").unwrap(),
             },
-            outcome: crate::change::Outcome::Stopped,
-        });
+            crate::change::Purpose::Report,
+            crate::change::State::Final(crate::change::Fate::Unknown),
+        );
     }
+    let dropped = changes.take();
     let error = Error::Unsettled {
         dropped,
         source: None,
@@ -36,7 +37,7 @@ fn a_message_is_one_line_and_does_not_repeat_its_source() {
     let closed = || Box::new(Error::Closed(failure("ssh said\nthis")));
     let errors = [
         Error::Spawn {
-            default_program: false,
+            program_choice: crate::ProgramChoice::Configured,
             source: cause(),
         },
         Error::Pipes {
@@ -68,7 +69,7 @@ fn a_message_is_one_line_and_does_not_repeat_its_source() {
             source: closed(),
         },
         Error::PartialWrite {
-            confirmed: 3,
+            confirmed: crate::Confirmed::new(3),
             source: closed(),
         },
         Error::CommitUnknown {
@@ -92,8 +93,8 @@ fn a_message_is_one_line_and_does_not_repeat_its_source() {
 #[test]
 fn a_local_fault_inside_an_io_error_is_shown() {
     let fault = LocalFault::Count {
-        offered: 3,
-        claimed: 4,
+        offered: crate::model::Offered::new(3),
+        claimed: crate::model::Claimed::new(4),
     };
     let error = Error::Local {
         operation: LocalOp::ReadSource,
@@ -147,7 +148,7 @@ fn no_kind_asks_for_a_retry_of_what_cannot_work_or_may_have_happened() {
         (io::ErrorKind::StorageFull, io::ErrorKind::StorageFull),
     ] {
         let error = Error::Spawn {
-            default_program: false,
+            program_choice: crate::ProgramChoice::Configured,
             source: local.into(),
         };
         assert_eq!(io::Error::from(error).kind(), kind);

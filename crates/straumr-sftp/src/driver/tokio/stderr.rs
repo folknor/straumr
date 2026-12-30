@@ -22,7 +22,9 @@ pub(super) async fn collect(
     loop {
         let read = stderr.read(&mut buf).await;
         let interrupted = matches!(&read, Err(error) if error.kind() == io::ErrorKind::Interrupted);
-        if !interrupted && crate::process::record(&tail, &buf, read) {
+        if !interrupted
+            && crate::process::record(&tail, &buf, read) == crate::process::CollectionStep::Stop
+        {
             return;
         }
         ::tokio::task::yield_now().await;
@@ -108,7 +110,6 @@ mod tests {
     use ::tokio::time::Instant;
 
     use super::*;
-    use crate::login::Login;
 
     /// Never has to be waited for. Without anything to give it is interrupted.
     struct Endless {
@@ -137,11 +138,13 @@ mod tests {
     const LINES: &[u8] = b"\n\n\n\nmore\n\n\n\n";
 
     fn state() -> Arc<KnownLock<ProcessFailure>> {
-        let login = Some(Login::new(true, true, false, 7));
+        let login = Some(
+            crate::login::Plan::marked(crate::HostKeyPolicy::AcceptNew)
+                .bind(crate::process::ProcessId(7)),
+        );
         Arc::new(KnownLock::new(ProcessFailure::new(
             crate::session::next_id(),
-            true,
-            login,
+            crate::process::Stderr::Collect(login),
         )))
     }
 

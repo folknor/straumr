@@ -27,7 +27,7 @@ impl Drop for RemoteFile {
                 DroppedFile {
                     handle: self.handle.clone(),
                     path: self.path.clone(),
-                    writes: self.options.writes(),
+                    duty: CloseDuty::for_file(self.options),
                 },
                 permit,
             ));
@@ -98,9 +98,9 @@ impl<T: Transport> Client<T> {
         path: &RemotePath,
         options: OpenOptions,
         attrs: &AttrPatch,
-        creates_for: Option<&mut UploadCheckpoint>,
+        creates_for: Option<&mut transfer::Witness>,
     ) -> Res<()> {
-        let cell = creates_for.as_deref().map(UploadCheckpoint::witness);
+        let cell = creates_for.as_deref().map(transfer::Witness::cell);
         let id = self
             .ask(Prepared::open(path, options, attrs), cell.clone())
             .await?;
@@ -143,7 +143,7 @@ impl<T: Transport> Client<T> {
     /// Take over the close of a file, before there is a future that could be
     /// dropped. The next operation makes up for one that is. This begins the
     /// public call.
-    pub(crate) fn begin_close(&mut self, mut file: RemoteFile) -> Result<u64> {
+    pub(crate) fn begin_close(&mut self, mut file: RemoteFile) -> Result<crate::ChangeId> {
         self.check_file(&file)?;
         file.permit = None;
         let change = Mutation::CloseFile {
@@ -167,7 +167,7 @@ impl<T: Transport> Client<T> {
         ))
     }
 
-    pub(crate) async fn finish_close(&mut self, id: Result<u64>) -> Res<()> {
+    pub(crate) async fn finish_close(&mut self, id: Result<crate::ChangeId>) -> Res<()> {
         self.settle_before(id.as_ref().ok().copied()).await?;
         self.check_deadline().await?;
         let id = id?;
@@ -181,9 +181,9 @@ impl<T: Transport> Client<T> {
     pub(crate) async fn read_at(
         &mut self,
         file: &RemoteFile,
-        offset: u64,
+        offset: crate::Offset,
         buf: &mut [u8],
-    ) -> Res<usize> {
+    ) -> Res<crate::model::Delivered> {
         self.settle().await?;
         self.check_file(file)?;
         let mut filled = 0;
@@ -194,12 +194,16 @@ impl<T: Transport> Client<T> {
                 // returned byte could fit. Check even the reply that fills buf.
                 let wanted = u32::try_from(buf.len() - filled)
                     .unwrap_or(u32::MAX)
-                    .min(self.read_chunk());
-                let range = ReadRange::new(next, wanted, u64::MAX);
-                let request = calls::read(&file.handle, next, range.len);
+                    .min(self.read_chunk().get());
+                let range = ReadRange::new(
+                    next,
+                    crate::ReadLength::new(wanted),
+                    crate::ByteCount::new(u64::MAX),
+                );
+                let request = calls::read(&file.handle, next, range.length());
                 match self.call(request).await? {
                     (_, Ok(Some(data))) => {
-                        next = advance(next, data.len() as u64)?;
+                        next = next.advance(crate::ByteCount::new(data.len() as u64))?;
                         buf[filled..filled + data.len()].copy_from_slice(&data);
                         filled += data.len();
                         self.connection.session.recycle(data);
@@ -216,47 +220,58 @@ impl<T: Transport> Client<T> {
                 fault
             } else {
                 fault.within(|source| Error::PartialRead {
-                    delivered: filled,
+                    delivered: crate::model::Delivered::new(filled),
                     source,
                 })
             }
         })?;
-        Ok(filled)
+        Ok(crate::model::Delivered::new(filled))
     }
 
     pub(crate) async fn write_at(
         &mut self,
         file: &RemoteFile,
-        offset: u64,
+        offset: crate::Offset,
         data: &[u8],
     ) -> Res<()> {
         self.settle().await?;
         self.check_file(file)?;
         // Append leaves placement entirely to the server. Use a representable
         // range for chunk arithmetic even if the caller passed u64::MAX.
-        let offset = if file.options.appends() { 0 } else { offset };
-        advance(offset, data.len() as u64)?;
+        let offset = if file.options.appends() {
+            crate::Offset::default()
+        } else {
+            offset
+        };
+        offset.advance(crate::ByteCount::new(data.len() as u64))?;
         // One entry for the whole call. Between the answer to one chunk and the
         // request for the next nothing waits.
         let mut entry = None;
         if data.is_empty() {
             return Ok(());
         }
-        for chunk in data.chunks(self.write_chunk(&file.handle)?) {
+        for chunk in data.chunks(self.write_chunk(&file.handle)?.get()) {
             let confirmed = match entry {
-                None => 0,
+                None => crate::Confirmed::new(0),
                 Some(id) => match self.changes.get(id).map(|entry| &entry.change) {
                     Some(Mutation::Write { progress, .. }) => progress.confirmed(),
                     _ => return Err(Error::Internal(crate::InternalFault::MissingEntry).into()),
                 },
             };
             let result = self
-                .write_part(file, offset, data.len(), confirmed, chunk, &mut entry)
+                .write_part(
+                    file,
+                    offset,
+                    crate::ByteCount::new(data.len() as u64),
+                    confirmed,
+                    chunk,
+                    &mut entry,
+                )
                 .await;
             match result {
                 Ok(()) => {}
                 Err(fault)
-                    if confirmed == 0 || matches!(fault.error, Error::Unconfirmed { .. }) =>
+                    if confirmed.get() == 0 || matches!(fault.error, Error::Unconfirmed { .. }) =>
                 {
                     return Err(fault);
                 }
@@ -271,17 +286,24 @@ impl<T: Transport> Client<T> {
     async fn write_part(
         &mut self,
         file: &RemoteFile,
-        offset: u64,
-        length: usize,
-        confirmed: u64,
+        offset: crate::Offset,
+        length: crate::ByteCount,
+        confirmed: crate::Confirmed,
         chunk: &[u8],
-        entry: &mut Option<u64>,
+        entry: &mut Option<crate::ChangeId>,
     ) -> Res<()> {
         let id = if let Some(id) = *entry {
-            let request = calls::write(&file.handle, offset + confirmed, chunk);
+            let request = calls::write(
+                &file.handle,
+                offset.advance(crate::ByteCount::new(confirmed.get()))?,
+                chunk,
+            );
             let ticket = self.admit(request.erase()).await?;
-            self.changes
-                .write_on(id, confirmed + chunk.len() as u64, ticket)?;
+            self.changes.write_on(
+                id,
+                crate::Submitted::new(confirmed.get() + chunk.len() as u64),
+                ticket,
+            )?;
             id
         } else {
             *entry.insert(

@@ -14,10 +14,18 @@ mod login;
 pub mod model;
 mod options;
 mod process;
-pub use process::{Capture, PipeStage, Stream, WatchFallback};
+pub use process::{Capture, PipeStage, Retention, Stream, WatchFallback};
 pub mod session;
 pub use options::RejectedOption;
 mod ssh;
+/// Which program the driver tried to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramChoice {
+    /// Default SSH command.
+    DefaultSsh,
+    /// Explicit program or custom command.
+    Configured,
+}
 mod text;
 #[cfg(feature = "tokio")]
 pub use driver::tokio;
@@ -27,10 +35,12 @@ mod types;
 #[cfg(windows)]
 mod windows_pipe;
 
-pub use change::{DroppedChange, DroppedChanges, Mutation, Outcome, Placement, WriteProgress};
+pub use change::{
+    ChangeId, DroppedChange, DroppedChanges, Mutation, Outcome, Placement, WriteProgress,
+};
 pub use client::transfer::{
-    ChangePolicy, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
-    Publication, UploadCheckpoint, UploadMode, UploadOptions,
+    ChangePolicy, DownloadCheckpoint, DownloadOptions, Durability, InterruptedUpload, Leftover,
+    Length, Overwrite, Provenance, Publication, UploadCheckpoint, UploadMode, UploadOptions,
 };
 pub use client::{FileEvidence, RemoteFile};
 pub use driver::blocking::Sftp;
@@ -40,9 +50,11 @@ pub use error::{
     SettingFault, StopFailure, StopOp, Timeout, Violation,
 };
 pub use local::LocalPath;
-pub use login::{LoginEvidence, LoginMarks};
+pub use login::{LoginEvidence, LoginGap, LoginMarks};
 pub use model::{
-    AttrPatch, Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatVfs, Times,
+    AttrPatch, Attrs, ByteCount, Confirmed, EntryLimit, FileType, Forgotten, Handle, Limits,
+    ListingBytes, Mode, Offset, OpenOptions, Owner, Port, ReadLength, ReplyCount, RequestId,
+    StatVfs, Submitted, Times, UnixSeconds, WriteLength,
 };
 pub use model::{PathPair, RemoteName, RemotePath, SymlinkTarget};
 pub use proto::{Extension, ExtensionRecord, Extensions};

@@ -45,8 +45,8 @@ fn a_failed_atomic_upload_removes_only_its_own_file() {
         assert_eq!(&log[after..], rest, "{bad}");
         if bad != OPEN {
             let record = sftp.interrupted_upload().unwrap();
-            assert_eq!(record.publication, Publication::NotPublished);
-            assert_eq!(record.leftover, Leftover::None);
+            assert_eq!(record.publication(), Publication::NotPublished);
+            assert_eq!(record.leftover(), Leftover::None);
             assert!(record.temporary.as_bytes().starts_with(b"/d/.straumr-"));
         }
     }
@@ -67,14 +67,14 @@ fn a_temporary_file_that_stays_is_reported() {
         .unwrap_err();
     assert!(error.is_permission_denied(), "{error}");
     assert!(matches!(
-        sftp.interrupted_upload().unwrap().cleanup,
+        sftp.interrupted_upload().unwrap().cleanup(),
         Some(straumr_sftp::Outcome::Refused {
             code: StatusCode::PermissionDenied,
             ..
         })
     ));
     assert_eq!(
-        sftp.interrupted_upload().unwrap().leftover,
+        sftp.interrupted_upload().unwrap().leftover(),
         Leftover::Present
     );
 }
@@ -93,7 +93,11 @@ fn a_refused_rename_without_a_file_to_remove_is_an_unknown_outcome() {
                 })
             });
             let options = UploadOptions {
-                exclusive,
+                overwrite: if exclusive {
+                    straumr_sftp::Overwrite::Exclusive
+                } else {
+                    straumr_sftp::Overwrite::Replace
+                },
                 ..UploadOptions::default()
             };
             let error = sftp
@@ -114,8 +118,8 @@ fn a_refused_rename_without_a_file_to_remove_is_an_unknown_outcome() {
             assert_eq!(source.status(), Some(code));
             let record = sftp.interrupted_upload().unwrap();
             assert_eq!(&record.temporary, temporary);
-            assert_eq!(record.publication, Publication::Unknown);
-            assert_eq!(record.leftover, Leftover::None);
+            assert_eq!(record.publication(), Publication::Unknown);
+            assert_eq!(record.leftover(), Leftover::None);
             assert!(sftp.is_usable());
             let rename = if exclusive { kind::RENAME } else { EXTENDED };
             assert!(log.lock().unwrap().ends_with(&[rename, REMOVE]));
@@ -135,8 +139,8 @@ fn a_refused_rename_without_a_file_to_remove_is_an_unknown_outcome() {
         .unwrap_err();
     assert_eq!(error.status(), Some(StatusCode::Failure));
     let record = sftp.interrupted_upload().unwrap();
-    assert_eq!(record.publication, Publication::NotPublished);
-    assert_eq!(record.leftover, Leftover::None);
+    assert_eq!(record.publication(), Publication::NotPublished);
+    assert_eq!(record.leftover(), Leftover::None);
 }
 
 #[test]
@@ -155,8 +159,8 @@ fn a_connection_lost_during_the_rename_is_an_unknown_outcome() {
     assert!(matches!(**source, Error::Closed(_)));
     let record = sftp.interrupted_upload().unwrap();
     assert_eq!(&record.temporary, temporary);
-    assert_eq!(record.publication, Publication::Unknown);
-    assert_eq!(record.leftover, Leftover::Unknown);
+    assert_eq!(record.publication(), Publication::Unknown);
+    assert_eq!(record.leftover(), Leftover::Unknown);
 
     // Lost earlier, the target is certainly untouched.
     let (mut sftp, _) = atomic(|r| (r.kind != WRITE).then_some(StatusCode::Ok));
@@ -165,6 +169,6 @@ fn a_connection_lost_during_the_rename_is_an_unknown_outcome() {
         .unwrap_err();
     assert!(matches!(error, Error::Closed(_)), "{error}");
     let record = sftp.interrupted_upload().unwrap();
-    assert_eq!(record.publication, Publication::NotPublished);
-    assert_eq!(record.leftover, Leftover::Present);
+    assert_eq!(record.publication(), Publication::NotPublished);
+    assert_eq!(record.leftover(), Leftover::Present);
 }

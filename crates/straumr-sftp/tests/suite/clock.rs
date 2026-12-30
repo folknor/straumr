@@ -84,7 +84,13 @@ fn a_clock_that_stands_still_ends_nothing() {
     })
     .unwrap();
     sftp.set_deadline(Duration::from_nanos(1));
-    assert_eq!(sftp.stat(remote("/a")).unwrap().size, Some(1));
+    assert_eq!(
+        sftp.stat(remote("/a"))
+            .unwrap()
+            .size
+            .map(straumr_sftp::ByteCount::get),
+        Some(1)
+    );
     assert_eq!(clock.sleeps(), 0, "the wait is over");
 }
 

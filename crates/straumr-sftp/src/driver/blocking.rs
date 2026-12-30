@@ -75,13 +75,13 @@ struct State {
     /// End offset and writer position of each run of received bytes.
     spans: Vec<(usize, Arrival)>,
     /// Allocated only when a read overlaps an unfinished write.
-    offer: Option<Arc<std::sync::OnceLock<u64>>>,
+    offer: Option<Arc<std::sync::OnceLock<crate::session::OutputPosition>>>,
     /// Nothing more will be received. Bytes already received still count.
     read_ended: bool,
     failure: Option<PipeFailure>,
     /// On its way to the writer.
     outgoing: Vec<u8>,
-    written: u64,
+    written: crate::session::OutputPosition,
     /// Offered in the one write whose result is still unknown.
     writing: usize,
     admission: Admission,
@@ -115,7 +115,7 @@ impl State {
     }
 
     fn resolve(&mut self, count: usize) {
-        self.written += count as u64;
+        self.written = self.written.after(count);
         self.writing = 0;
         if let Some(offer) = self.offer.take() {
             let _published = offer.set(self.written);
@@ -143,10 +143,7 @@ impl State {
     }
 
     fn position(&self) -> crate::session::WriterPosition {
-        crate::session::WriterPosition {
-            confirmed: self.written,
-            possible: self.written + self.writing as u64,
-        }
+        crate::session::WriterPosition::offering(self.written, self.writing)
     }
 }
 
@@ -226,7 +223,7 @@ impl Shared {
         if count != 0 && !state.write_failed && !state.read_ended {
             // Copied, so the session's output keeps its allocation.
             state.outgoing.extend_from_slice(&session.output()[..count]);
-            session.advance_output(count);
+            session.advance_output(crate::model::OutputBytes::new(count));
             self.changed.notify_all();
         }
     }
@@ -401,7 +398,7 @@ impl Shared {
     fn collect(&self, mut stderr: Stderr, tail: &KnownLock<ProcessFailure>) {
         let mut buf = [0; crate::limits::STDERR_BUFFER];
         while let Some(read) = self.attempt(|state| state.stop, || stderr.read(&mut buf)) {
-            if crate::process::record(tail, &buf, read) {
+            if crate::process::record(tail, &buf, read) == crate::process::CollectionStep::Stop {
                 return self.tell(|_| {});
             }
         }
@@ -427,7 +424,7 @@ impl Shared {
                 drop(self.changed.wait_timeout(state, delay));
                 continue;
             }
-            if crate::process::record(tail, &buf, read) {
+            if crate::process::record(tail, &buf, read) == crate::process::CollectionStep::Stop {
                 return self.tell(|_| {});
             }
         }
@@ -505,7 +502,7 @@ struct Pipes {
     /// Tells the thread that has the caller's interrupt to call it.
     interrupt: Option<SyncSender<()>>,
     /// What `State::written` was when `step` last returned.
-    written: u64,
+    written: crate::session::OutputPosition,
     /// The only writer of the pipe behind [`ChildPipe::wake`]. Dropping it in
     /// `stop` ends every wait there.
     #[cfg(unix)]
@@ -531,7 +528,7 @@ impl Pipes {
             process: None,
             messages: None,
             interrupt: None,
-            written: 0,
+            written: Default::default(),
             #[cfg(unix)]
             wake: None,
         }
@@ -578,12 +575,12 @@ impl Pipes {
         &mut self,
         session: &mut Session,
         mode: Drive,
-    ) -> std::result::Result<bool, TransportEnd> {
+    ) -> std::result::Result<Poll<()>, TransportEnd> {
         let mut state = self.shared.lock();
         let inspect = matches!(mode, Drive::Inspect);
         let ended = state.ended(session);
         if inspect && !ended {
-            return Ok(false);
+            return Ok(Poll::Pending);
         }
         let mut wrote = false;
         if !inspect {
@@ -597,11 +594,15 @@ impl Pipes {
             return if ended {
                 Err(TransportEnd::Ended)
             } else {
-                Ok(wrote)
+                Ok(if wrote {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                })
             };
         }
         if inspect && session.awaits_reply() {
-            return Ok(false);
+            return Ok(Poll::Pending);
         }
         if self.batch.bytes.is_empty() {
             std::mem::swap(&mut self.batch.bytes, &mut state.received);
@@ -612,7 +613,11 @@ impl Pipes {
         let before = session.completed();
         self.batch.deliver(session)?;
         if session.deferred() {
-            return Ok(wrote || session.completed() != before);
+            return Ok(if wrote || session.completed() != before {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            });
         }
         if !matches!(mode, Drive::Step) {
             let state = self.shared.lock();
@@ -620,7 +625,7 @@ impl Pipes {
                 return Err(TransportEnd::Ended);
             }
         }
-        Ok(true)
+        Ok(Poll::Ready(()))
     }
 
     /// Wait until a thread or the clock has something new, or `cap` of real
@@ -649,7 +654,11 @@ impl Pipes {
             if deadline.passed(self.now()) {
                 return Err(StepError::Deadline);
             }
-            if self.drive(session, Drive::Step).map_err(StepError::End)? {
+            if self
+                .drive(session, Drive::Step)
+                .map_err(StepError::End)?
+                .is_ready()
+            {
                 return Ok(());
             }
             self.wait(deadline, None);
@@ -663,13 +672,20 @@ impl Pipes {
     ) -> std::result::Result<crate::transport::Close, TransportEnd> {
         loop {
             self.sleeper.begin();
-            let late = deadline.passed(self.now());
+            let late = crate::transport::deadline_poll(deadline, self.now());
             let mut state = self.shared.lock();
             state.news = false;
             let failed = state.write_failed || state.read_ended && !session.output().is_empty();
-            if let Some(outcome) = crate::transport::close_output(failed, state.writer_gone, late)?
-            {
-                return Ok(outcome);
+            use crate::transport::Output;
+            let output = if failed {
+                Output::Failed
+            } else if state.writer_gone {
+                Output::Finished
+            } else {
+                Output::Pending
+            };
+            if output.check(late)?.is_break() {
+                return Ok(crate::transport::Close::Expired);
             }
             self.shared.hand_over(&mut state, session);
             if session.output().is_empty() && state.admission == Admission::Accepting {
@@ -683,13 +699,7 @@ impl Pipes {
             }
             self.wait(deadline, None);
         }
-        Ok(
-            if self.wait_for_process(deadline, ProcessFailure::has_ended) {
-                crate::transport::Close::Finished
-            } else {
-                crate::transport::Close::Expired
-            },
-        )
+        Ok(self.wait_for_process(deadline, |_| crate::process::WaitFor::Exit))
     }
 
     /// Wait until `enough` is known of the process or `deadline` has passed, and look at it once
@@ -699,8 +709,8 @@ impl Pipes {
     fn wait_for_process(
         &mut self,
         deadline: Deadline,
-        enough: impl Fn(&ProcessFailure) -> bool,
-    ) -> bool {
+        wait: impl Fn(&ProcessFailure) -> crate::process::WaitFor,
+    ) -> crate::transport::Close {
         let mut backoff = crate::process::Backoff::default();
         loop {
             self.sleeper.begin();
@@ -710,16 +720,17 @@ impl Pipes {
             drop(state);
             // Behind that, so whatever this does not see yet is told.
             let Some(process) = &mut self.process else {
-                return true;
+                return crate::transport::Close::Finished;
             };
             let known = process.observe();
-            let enough = enough(&known);
+            let observed = wait(&known).observed(&known);
             // Then only the end of its standard error is missing, which is always told.
             let ended = known.has_ended();
             drop(known);
-            if let Some(outcome) = crate::process::wait_outcome(enough, deadline.passed(self.now()))
+            if let Some(outcome) =
+                observed.outcome(crate::transport::deadline_poll(deadline, self.now()))
             {
-                return matches!(outcome, crate::transport::Close::Finished);
+                return outcome;
             }
             self.wait(deadline, (!told && !ended).then(|| backoff.next()));
         }
@@ -820,7 +831,7 @@ impl Transport for Pipes {
         self.drive(session, Drive::Inspect).err()
     }
 
-    fn bytes_written(&self) -> u64 {
+    fn bytes_written(&self) -> crate::session::OutputPosition {
         self.shared.lock().position().confirmed
     }
 
@@ -837,7 +848,7 @@ impl Transport for Pipes {
     }
 
     fn poll_failure(&mut self, _: &mut Context<'_>, deadline: Deadline) -> Poll<Failure> {
-        let _complete = self.wait_for_process(deadline, ProcessFailure::is_complete);
+        let _complete = self.wait_for_process(deadline, |_| crate::process::WaitFor::Complete);
         Poll::Ready(self.known_failure())
     }
 
@@ -1043,23 +1054,27 @@ impl Sftp {
     ) -> Result<Pipes> {
         let Prepared {
             mut command,
-            collects,
-            default_program,
-            login,
+            diagnostics,
+            program_choice,
         } = launch.prepare();
-        let tail = Arc::new(KnownLock::new(ProcessFailure::new(session, collects, None)));
+        let tail = Arc::new(KnownLock::new(ProcessFailure::new(
+            session,
+            diagnostics.before_spawn(),
+        )));
         let mut pipes = Pipes::new(clock, session);
         let reaper = crate::process::reaper()?;
-        let collector = collects.then(|| pipes.start_collector(&tail)).transpose()?;
+        let collector = diagnostics
+            .collects()
+            .then(|| pipes.start_collector(&tail))
+            .transpose()?;
         let (reader, writer) = pipes.start_io()?;
         if deadline.passed(pipes.sleeper.now()) {
             return Err(connect_expired(Some(session), options.connect_timeout));
         }
         let child = command
             .spawn()
-            .map_err(|source| crate::process::spawn_error(source, default_program))?;
-        #[cfg(target_os = "linux")]
-        let pid = child.id();
+            .map_err(|source| crate::process::spawn_error(source, program_choice))?;
+        let pid = crate::process::ProcessId(child.id());
         // From here `pipes` owns the child: an error below stops it.
         pipes.messages = Some(Arc::clone(&tail));
         let child = &mut pipes
@@ -1070,7 +1085,7 @@ impl Sftp {
                 reaper,
             })
             .child;
-        tail.lock().bind(login, child.id());
+        tail.lock().bind(diagnostics.bind(pid));
         let (stdin, stdout, stderr) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take());
         // Release the rendered environment and redirected handles before login.
@@ -1083,7 +1098,7 @@ impl Sftp {
             PipeStage::Missing(Stream::Stdout).error(io::Error::other("pipe missing"))
         })?;
 
-        if collects != stderr.is_some() {
+        if collector.is_some() != stderr.is_some() {
             return Err(PipeStage::Missing(Stream::Stderr)
                 .error(io::Error::other("the stderr pipe is missing")));
         }
@@ -1213,9 +1228,9 @@ impl Sftp {
         local: impl AsRef<Path>,
         options: &DownloadOptions,
         checkpoint: &mut DownloadCheckpoint,
-    ) -> Result<u64> {
+    ) -> Result<crate::ByteCount> {
         let local = local.as_ref();
-        let sink = BlockingFile::new(local, checkpoint.offset)
+        let sink = BlockingFile::new(local, checkpoint.offset())
             .map_err(|source| crate::Error::target_error(source, local))?;
         self.download_with(path, sink, options, checkpoint)
             .map_err(|error| error.with_local_path(local))
@@ -1228,7 +1243,7 @@ impl Sftp {
         path: impl std::borrow::Borrow<crate::RemotePath>,
         options: &UploadOptions,
         checkpoint: &mut UploadCheckpoint,
-    ) -> Result<u64> {
+    ) -> Result<crate::ByteCount> {
         let local = local.as_ref();
         let offset = checkpoint.offset();
         let open = |_: &mut Context<'_>| Poll::Ready(open_blocking_upload(local, offset));

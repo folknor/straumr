@@ -116,10 +116,10 @@ struct Told {
 
 impl Told {
     fn add(&mut self, dropped: &DroppedChanges) {
-        self.forgotten += dropped.forgotten;
+        self.forgotten += dropped.forgotten.get();
         for change in &dropped.changes {
-            let close = matches!(change.change, Mutation::CloseFile { .. });
-            if close && change.outcome == straumr_sftp::Outcome::Done {
+            let close = matches!(change.change(), Mutation::CloseFile { .. });
+            if close && change.outcome() == &straumr_sftp::Outcome::Done {
                 self.done += 1;
             } else {
                 self.other += 1;
@@ -320,12 +320,12 @@ fn refused_close(
         Err(Error::Unsettled {
             dropped,
             source: None,
-        }) if dropped.forgotten == 0
+        }) if dropped.forgotten.get() == 0
             && dropped.uploads.is_empty()
             && matches!(
                 &dropped.changes[..],
-                [change] if refused(&change.outcome)
-                    && matches!(&change.change, Mutation::CloseFile { path } if path == file)
+                [change] if refused(change.outcome())
+                    && matches!(change.change(), Mutation::CloseFile { path } if path == file)
             ) =>
         {
             Ok("reported")

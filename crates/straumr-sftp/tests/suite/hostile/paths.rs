@@ -25,7 +25,7 @@ fn caller_supplied_remote_name() {
 fn listing_budget_includes_the_filename() {
     let limit = size_of::<straumr_sftp::DirEntry>();
     let options = SessionOptions {
-        max_listing_bytes: limit,
+        max_listing_bytes: straumr_sftp::ListingBytes::new(limit),
         ..quick()
     };
     let mut sftp = answering(options, &[], |r| {
@@ -37,7 +37,7 @@ fn listing_budget_includes_the_filename() {
     });
     assert!(matches!(
         sftp.read_dir(common::remote("/")),
-        Err(Error::LimitExceeded(Limit::ListingBytes { limit: n, path })) if n == limit && path.as_bytes() == b"/"
+        Err(Error::LimitExceeded(Limit::ListingBytes { limit: n, path })) if n.get() == limit && path.as_bytes() == b"/"
     ));
     assert!(sftp.is_usable());
 }
@@ -51,7 +51,7 @@ fn an_endless_listing_is_cut_off() {
         (&ENTRIES[1], usize::MAX),
     ] {
         let options = SessionOptions {
-            max_entries: limit,
+            max_entries: straumr_sftp::EntryLimit::new(limit),
             ..quick()
         };
         let mut sftp = answering(options, &[], move |r| {
@@ -70,7 +70,7 @@ fn an_endless_listing_is_cut_off() {
         } else {
             assert!(matches!(
                 error,
-                Error::LimitExceeded(Limit::MaxEntries { limit: n, .. }) if n == limit
+                Error::LimitExceeded(Limit::MaxEntries { limit: n, .. }) if n.get() == limit
             ));
         }
         assert!(sftp.is_usable(), "the server kept to the protocol");

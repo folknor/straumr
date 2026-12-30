@@ -42,7 +42,7 @@ pub(super) struct Child {
 
 /// Our ends of the pipes, as far as there are any, and the number of the process.
 pub(super) struct Stdio {
-    pub(super) pid: u32,
+    pub(super) pid: crate::process::ProcessId,
     pub(super) stdin: Option<ChildStdin>,
     pub(super) stdout: Option<ChildStdout>,
     /// On Windows the driver makes this pipe itself.
@@ -62,7 +62,7 @@ impl Child {
         let runtime = Handle::try_current().map_err(io::Error::other)?;
         let mut process = command.spawn()?;
         let stdio = Stdio {
-            pid: process.id(),
+            pid: crate::process::ProcessId(process.id()),
             stdin: process.stdin.take(),
             stdout: process.stdout.take(),
             #[cfg(not(windows))]
@@ -185,7 +185,7 @@ fn end_of(
         .as_ref()
         .ok_or(crate::WatchFallback::Open)?
         .id();
-    let end = crate::process::end_of(pid)?;
+    let end = crate::process::end_of(crate::process::ProcessId(pid))?;
     // Tokio asks for this too, though nobody reads here. Asked for at the opening it would take
     // Linux 5.10.
     let flags = fcntl_getfl(&end).map_err(|_| crate::WatchFallback::Flags)?;
@@ -363,7 +363,7 @@ mod tests {
                     let reaper = crate::process::reaper().unwrap();
                     let (_child, stdio) =
                         Child::spawn(reaper, command, crate::session::next_id()).unwrap();
-                    Pid::from_raw(stdio.pid.cast_signed()).unwrap()
+                    Pid::from_raw(stdio.pid.0.cast_signed()).unwrap()
                 })
                 .collect()
         });

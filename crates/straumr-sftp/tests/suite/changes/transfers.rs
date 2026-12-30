@@ -38,15 +38,21 @@ fn a_write_that_fails_halfway_says_how_far_it_came() {
         let (mut sftp, stage) = third_write(peers, refuse).await;
         stage.go.notify_one();
         let file = open_for_writing(&mut sftp).await;
-        let error = sftp.write_at(&file, 7, b"12345").await.unwrap_err();
-        assert!(matches!(error, Error::PartialWrite { confirmed: 2, .. }));
+        let error = sftp
+            .write_at(&file, straumr_sftp::Offset::new(7), b"12345")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::PartialWrite { confirmed, .. } if confirmed.get() == 2));
         assert!(error.is_permission_denied());
         assert!(sftp.is_usable());
 
         let (mut sftp, stage) = third_write(peers, |_| None).await;
         stage.go.notify_one();
         let file = open_for_writing(&mut sftp).await;
-        let error = sftp.write_at(&file, 7, b"12345").await.unwrap_err();
+        let error = sftp
+            .write_at(&file, straumr_sftp::Offset::new(7), b"12345")
+            .await
+            .unwrap_err();
         let Error::Unconfirmed { change, .. } = error else {
             panic!("{error}");
         };
@@ -59,12 +65,15 @@ fn a_write_that_fails_halfway_says_how_far_it_came() {
             panic!("{change:?}")
         };
         assert_eq!(path, remote("/a"));
-        assert_eq!(placement, straumr_sftp::Placement::At(7));
+        assert_eq!(
+            placement,
+            straumr_sftp::Placement::At(straumr_sftp::Offset::new(7))
+        );
         assert_eq!(
             (
-                progress.length(),
-                progress.submitted(),
-                progress.confirmed()
+                progress.length().get(),
+                progress.submitted().get(),
+                progress.confirmed().get()
             ),
             (5, 3, 2)
         );
@@ -74,14 +83,14 @@ fn a_write_that_fails_halfway_says_how_far_it_came() {
         let (mut sftp, stage) = third_write(peers, end).await;
         stage.go.notify_one();
         let file = open_for_writing(&mut sftp).await;
-        let error = sftp.write_at(&file, 7, b"12345").await.unwrap_err();
-        let Error::PartialWrite {
-            confirmed: 3,
-            source,
-        } = error
-        else {
+        let error = sftp
+            .write_at(&file, straumr_sftp::Offset::new(7), b"12345")
+            .await
+            .unwrap_err();
+        let Error::PartialWrite { confirmed, source } = error else {
             panic!("{error}");
         };
+        assert_eq!(confirmed.get(), 3);
         assert!(is_break(&source));
         // That was the end of the session, and it is told once.
         assert!(matches!(stat(&mut sftp).await, Err(Error::Disconnected)));
@@ -97,20 +106,20 @@ fn a_dropped_write_stops_where_it_was() {
         let file = file.unwrap();
         tokio::select! {
             biased;
-            result = sftp.write_at(&file, 0, b"12345") => panic!("{result:?}"),
+            result = sftp.write_at(&file, straumr_sftp::Offset::new(0), b"12345") => panic!("{result:?}"),
             () = stage.asked.notified() => {}
         }
         stage.go.notify_one();
         stat(&mut sftp).await.unwrap();
         let dropped = only(sftp.take_dropped_changes());
-        assert_eq!(dropped.outcome, Outcome::Stopped);
+        assert_eq!(dropped.outcome(), &Outcome::Stopped);
         assert!(matches!(
-            dropped.change,
+            dropped.change(),
             Mutation::Write {
                 placement: straumr_sftp::Placement::Append,
                 progress,
                 ..
-            } if (progress.submitted(), progress.confirmed()) == (3, 3)
+            } if (progress.submitted().get(), progress.confirmed().get()) == (3, 3)
         ));
     });
 }
@@ -202,7 +211,7 @@ fn a_download_delivers_what_came_before_the_end() {
             .await;
         assert!(broken(result));
         assert_eq!(got, b"abcdef");
-        assert_eq!(checkpoint.offset(), 6);
+        assert_eq!(checkpoint.offset().get(), 6);
         assert!(matches!(stat(&mut sftp).await, Err(Error::Disconnected)));
     });
 }
@@ -253,7 +262,7 @@ fn a_refused_write_ends_the_wait_for_the_source() {
                 ),
                 "{result:?}"
             );
-            assert_eq!(checkpoint.offset(), if breaks { 0 } else { 8 });
+            assert_eq!(checkpoint.offset().get(), if breaks { 0 } else { 8 });
             assert_eq!(broken(stat(&mut sftp).await), breaks);
         });
     }
@@ -283,7 +292,7 @@ fn a_checkpoint_moves_while_the_source_is_waited_for() {
         paused::within(Duration::from_millis(200), upload)
             .await
             .unwrap_err();
-        assert_eq!(checkpoint.offset(), 12);
+        assert_eq!(checkpoint.offset().get(), 12);
     });
 }
 
@@ -310,7 +319,7 @@ fn an_answer_with_the_end_behind_it_moves_the_checkpoint() {
             .upload_with(remote("/a"), Stuck(1), &options, &mut checkpoint)
             .await;
         assert!(broken(result));
-        assert_eq!(checkpoint.offset(), 4);
+        assert_eq!(checkpoint.offset().get(), 4);
         assert!(matches!(stat(&mut sftp).await, Err(Error::Disconnected)));
     });
 }
@@ -350,7 +359,7 @@ fn a_download_that_cannot_be_checked_keeps_its_checkpoint() {
                 ),
                 "{result:?}"
             );
-            assert_eq!((checkpoint.offset(), got.len()), (3, 3));
+            assert_eq!((checkpoint.offset().get(), got.len()), (3, 3));
         }
     });
 }
@@ -366,16 +375,23 @@ fn a_server_that_begins_to_say_more_has_changed_no_file() {
             })
         })
         .await;
-        for size in [None, Some(6)] {
-            let mut checkpoint = DownloadCheckpoint::resume(remote("/a"), 3, size, None);
+        for size in [None, Some(straumr_sftp::ByteCount::new(6))] {
+            let mut checkpoint =
+                DownloadCheckpoint::resume(remote("/a"), straumr_sftp::Offset::new(3), size, None);
             let options = DownloadOptions::default();
             let mut got = Vec::new();
             let result = sftp
                 .download_with(remote("/a"), &mut got, &options, &mut checkpoint)
                 .await;
-            assert_eq!(result.unwrap(), 6);
+            assert_eq!(result.unwrap().get(), 6);
             assert_eq!(got, b"def");
-            assert_eq!((checkpoint.size(), checkpoint.mtime()), (Some(6), Some(7)));
+            assert_eq!(
+                (
+                    checkpoint.size().map(straumr_sftp::ByteCount::get),
+                    checkpoint.mtime().map(straumr_sftp::UnixSeconds::get)
+                ),
+                (Some(6), Some(7))
+            );
         }
     });
 }
@@ -411,7 +427,13 @@ fn a_checkpoint_learns_from_an_incomplete_answer() {
             .download_with(remote("/a"), &mut got, &options, &mut checkpoint)
             .await;
         assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
-        assert_eq!((checkpoint.size(), checkpoint.mtime()), (Some(3), Some(7)));
+        assert_eq!(
+            (
+                checkpoint.size().map(straumr_sftp::ByteCount::get),
+                checkpoint.mtime().map(straumr_sftp::UnixSeconds::get)
+            ),
+            (Some(3), Some(7))
+        );
         let result = sftp
             .download_with(remote("/a"), &mut got, &options, &mut checkpoint)
             .await;

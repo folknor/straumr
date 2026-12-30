@@ -124,7 +124,8 @@ fn the_host_in_the_question_for_a_password_is_that_of_ssh() {
         ("HostName", "a:b"),
         ("CanonicalizeHostname", "always"),
     ] {
-        let open = RequiredBy::UnforeseenPrompt(Setting::OptionValue(1));
+        let open =
+            RequiredBy::UnforeseenPrompt(Setting::OptionValue(crate::model::OptionIndex::new(1)));
         let options = [("Port", "1"), (name, value)];
         assert_eq!(asked("h", &options).unwrap_err(), open, "{name}={value}");
 
@@ -353,7 +354,7 @@ fn refused_settings_are_named_and_never_quoted() {
             (Setting::Host, Fault::NotAHost),
         ),
         (
-            refused(config().port(0)),
+            refused(config().port(crate::Port::new(0))),
             (Setting::Port, Fault::OutOfRange),
         ),
         (refused(config().user("")), (Setting::User, Fault::Empty)),
@@ -372,7 +373,12 @@ fn refused_settings_are_named_and_never_quoted() {
         ),
         (
             refused(secret(&PASTED.repeat(30))),
-            (Setting::Password, Fault::TooLong { max: 1023 }),
+            (
+                Setting::Password,
+                Fault::TooLong {
+                    max: crate::ByteCount::new(1023),
+                },
+            ),
         ),
         (
             refused(key(own)),
@@ -416,15 +422,24 @@ fn refused_settings_are_named_and_never_quoted() {
         ),
         (
             refused(config().option("", PASTED)),
-            (Setting::OptionName(0), Fault::Empty),
+            (
+                Setting::OptionName(crate::model::OptionIndex::new(0)),
+                Fault::Empty,
+            ),
         ),
         (
             refused(config().option("Good", PASTED).option(PASTED, PASTED)),
-            (Setting::OptionName(1), Fault::NotAlphanumeric),
+            (
+                Setting::OptionName(crate::model::OptionIndex::new(1)),
+                Fault::NotAlphanumeric,
+            ),
         ),
         (
             refused(config().option("t0ken", pasted_with("\n"))),
-            (Setting::OptionValue(0), Fault::LineBreakOrNul),
+            (
+                Setting::OptionValue(crate::model::OptionIndex::new(0)),
+                Fault::LineBreakOrNul,
+            ),
         ),
         (
             config().program("").validate().unwrap_err(),
@@ -481,16 +496,21 @@ fn refused_settings_are_named_and_never_quoted() {
                         .option("Good", PASTED)
                         .option("sendenv", PASTED),
                 ),
-                needs(RequiredBy::LeakingOption(1)),
+                needs(RequiredBy::LeakingOption(crate::model::OptionIndex::new(1))),
             ),
             (
                 refused(secret("pa55word").option("HostKeyAlias", PASTED)),
-                needs(RequiredBy::UnforeseenPrompt(Setting::OptionValue(0))),
+                needs(RequiredBy::UnforeseenPrompt(Setting::OptionValue(
+                    crate::model::OptionIndex::new(0),
+                ))),
             ),
             // An askpass would not help with this one.
             (
                 refused(secret("pa55word").option("HostName", pasted_with("\n"))),
-                (Setting::OptionValue(0), Fault::LineBreakOrNul),
+                (
+                    Setting::OptionValue(crate::model::OptionIndex::new(0)),
+                    Fault::LineBreakOrNul,
+                ),
             ),
         ]);
     }
@@ -572,8 +592,16 @@ fn marks_come_first_and_only_where_the_program_can_have_them() {
     let timeout = SessionTimeout::new(Duration::from_secs(1)).unwrap();
     let scratch = straumr_test_support::Scratch::new("sftp-marks");
     for (name, policy, marked) in [
-        ("ordinary", HostKeyPolicy::Strict, Some(false)),
-        ("accept", HostKeyPolicy::AcceptNew, Some(true)),
+        (
+            "ordinary",
+            HostKeyPolicy::Strict,
+            Some(HostKeyPolicy::Strict),
+        ),
+        (
+            "accept",
+            HostKeyPolicy::AcceptNew,
+            Some(HostKeyPolicy::AcceptNew),
+        ),
         ("100%s", HostKeyPolicy::Strict, None),
     ] {
         let directory = scratch.path().join(name);
@@ -592,7 +620,7 @@ fn marks_come_first_and_only_where_the_program_can_have_them() {
             .command(timeout)
             .unwrap()
             .launch();
-        assert_eq!(launch.login.marking, marked.is_some());
+        assert_eq!(launch.login.marking == Marking::Enabled, marked.is_some());
         let first = launch
             .command
             .get_args()
@@ -617,7 +645,7 @@ fn fixed_options_are_rejected_case_insensitively() {
     let timeout = SessionTimeout::new(Duration::from_secs(1)).unwrap();
     for name in ["port", "USER", "BatchMode", "ConnectTimeout", "LogVerbose"] {
         let error = SshConfig::new("example.invalid")
-            .port(2222)
+            .port(crate::Port::new(2222))
             .user("alice")
             .option(name, "ignored")
             .command(timeout)
@@ -746,7 +774,7 @@ fn pinned_search_and_child_agree_and_report_the_failed_candidate() {
         panic!()
     };
     let (index, cause) = e.candidate().unwrap();
-    assert_eq!(index, 0);
+    assert_eq!(index.get(), 0);
     assert_eq!(cause.fault(), SettingFault::Unreadable);
 }
 

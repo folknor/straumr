@@ -28,8 +28,11 @@ fn reaped_without_another_thread() {
     for (piped, given) in [(true, true), (false, false), (true, false)] {
         let tail = Arc::new(KnownLock::new(ProcessFailure::new(
             crate::session::next_id(),
-            piped,
-            None,
+            if piped {
+                crate::process::Stderr::Collect(None)
+            } else {
+                crate::process::Stderr::Redirected
+            },
         )));
         let mut pipes = Pipes::new(Arc::new(SystemClock), next_id());
         let collector = piped.then(|| pipes.start_collector(&tail).unwrap());
@@ -94,8 +97,11 @@ fn a_stop_ends_every_wait_on_a_pipe_that_stays_open() {
 fn pipes_of(stderr: Option<std::os::fd::OwnedFd>) -> (Pipes, io::PipeReader) {
     let tail = Arc::new(KnownLock::new(ProcessFailure::new(
         crate::session::next_id(),
-        stderr.is_some(),
-        None,
+        if stderr.is_some() {
+            crate::process::Stderr::Collect(None)
+        } else {
+            crate::process::Stderr::Redirected
+        },
     )));
     let mut pipes = Pipes::new(Arc::new(SystemClock), next_id());
     let (wake, writer) = io::pipe().unwrap();
@@ -128,19 +134,18 @@ fn drop_later<T: Send + 'static>(held: T) {
 }
 
 /// How often it looks at the process until it is `enough`, if `held` goes after the first look.
-fn looks<T: Send + 'static>(
-    pipes: &mut Pipes,
-    held: T,
-    enough: impl Fn(&ProcessFailure) -> bool,
-) -> usize {
+fn looks<T: Send + 'static>(pipes: &mut Pipes, held: T, enough: crate::process::WaitFor) -> usize {
     let (looks, held) = (std::cell::Cell::new(0), std::cell::Cell::new(Some(held)));
-    assert!(pipes.wait_for_process(Deadline::NEVER, |known| {
-        looks.set(looks.get() + 1);
-        if let Some(held) = held.take() {
-            drop_later(held);
-        }
-        enough(known)
-    }));
+    assert!(matches!(
+        pipes.wait_for_process(Deadline::NEVER, |_| {
+            looks.set(looks.get() + 1);
+            if let Some(held) = held.take() {
+                drop_later(held);
+            }
+            enough
+        }),
+        crate::transport::Close::Finished
+    ));
     looks.get()
 }
 
@@ -149,7 +154,7 @@ fn looks<T: Send + 'static>(
 fn end_of_input(pipes: &Pipes, wake: io::PipeReader) {
     straumr_test_support::require_process_descriptors();
     let (_, writer) = pipes.start_io::<io::Empty, io::Sink>().unwrap();
-    let process = pipes.process.as_ref().unwrap().child.id();
+    let process = crate::process::ProcessId(pipes.process.as_ref().unwrap().child.id());
     let wake = Arc::new(wake);
     pipes.shared.lock().admission = Admission::Draining;
     give(&writer, (io::sink(), Some(ProcessEnd { process, wake }))).unwrap();
@@ -169,7 +174,7 @@ fn an_end_that_is_told_is_not_asked_for() {
         end_of_input(&pipes, wake);
         let input = pipes.process.as_mut().unwrap().child.stdin.take();
         // At first, and when it is told.
-        assert_eq!(looks(&mut pipes, input, ProcessFailure::has_ended), 2);
+        assert_eq!(looks(&mut pipes, input, crate::process::WaitFor::Exit), 2);
         gives_up(&pipes);
     });
 }
@@ -213,9 +218,15 @@ fn the_last_words_of_a_process_that_has_ended_are_not_asked_for() {
         let (stderr, mut held) = io::pipe().unwrap();
         let (mut pipes, _wake) = pipes_of(Some(stderr.into()));
         drop(pipes.process.as_mut().unwrap().child.stdin.take());
-        assert!(pipes.wait_for_process(Deadline::NEVER, ProcessFailure::has_ended));
+        assert!(matches!(
+            pipes.wait_for_process(Deadline::NEVER, |_| crate::process::WaitFor::Exit),
+            crate::transport::Close::Finished
+        ));
         held.write_all(b"the end").unwrap();
-        assert_eq!(looks(&mut pipes, held, ProcessFailure::is_complete), 2);
+        assert_eq!(
+            looks(&mut pipes, held, crate::process::WaitFor::Complete),
+            2
+        );
         assert_eq!(pipes.known_failure().message, "the end");
     });
 }
@@ -225,11 +236,10 @@ fn an_earlier_stderr_error_survives_a_broken_input_pipe() {
     let (reader, _held) = io::pipe().unwrap();
     let (mut pipes, _wake) = pipes_of(Some(reader.into()));
     let process = pipes.process.as_ref().unwrap();
-    assert!(crate::process::record(
-        &process.stderr,
-        &[],
-        Err(io::ErrorKind::Other.into()),
-    ));
+    assert_eq!(
+        crate::process::record(&process.stderr, &[], Err(io::ErrorKind::Other.into()),),
+        crate::process::CollectionStep::Stop
+    );
     let write = PipeFailure::untold(PipeOp::WriteInput, io::ErrorKind::BrokenPipe.into());
     pipes.shared.fail(Some(write), |_| {});
     let first = pipes.known_failure().io.unwrap();
@@ -274,8 +284,14 @@ fn lost_workers_publish_failure_and_preserve_possible_bytes() {
         });
         let state = writer.lock();
         assert!(state.news && state.writer_gone && state.write_failed && state.failure.is_some());
-        assert_eq!(state.position().confirmed, 0);
-        assert_eq!(state.position().possible, u64::from(!destructor));
+        assert_eq!(
+            state.position().confirmed,
+            crate::session::OutputPosition::default()
+        );
+        assert_eq!(
+            state.position().possible(),
+            crate::session::OutputPosition::default().after(usize::from(!destructor))
+        );
     }
     let (send, receive) = mpsc::sync_channel(1);
     drop(receive);

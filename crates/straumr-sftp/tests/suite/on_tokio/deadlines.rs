@@ -75,7 +75,7 @@ fn the_last_instant_of_the_clock_is_a_usable_deadline() {
         let upload = sftp.upload(dir.remote("f"), source);
         let (sent, written) = straumr_test_support::join_woken!(upload, write);
         written.unwrap();
-        assert_eq!(sent.unwrap(), 1000);
+        assert_eq!(sent.unwrap().get(), 1000);
 
         let (sink, mut reader) = tokio::io::duplex(10);
         let mut got = Vec::new();

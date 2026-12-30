@@ -16,7 +16,7 @@ impl AttrPatch {
         }
         out.u32(flags)?;
         if let Some(size) = self.size {
-            out.u64(size)?;
+            out.u64(size.get())?;
         }
         if let Some(Owner { uid, gid }) = self.owner {
             out.u32(uid.get())?;
@@ -43,16 +43,18 @@ impl Attrs {
     pub(super) fn decode(r: &mut Reader<'_>) -> Result<Self> {
         let flags = r.u32()?;
         if flags & !ATTR_KNOWN != 0 {
-            return Err(protocol(Violation::AttributeFlags(flags)));
+            return Err(protocol(Violation::AttributeFlags(
+                crate::model::AttributeFlags::new(flags),
+            )));
         }
         let mut attrs = Self::default();
         if flags & ATTR_SIZE != 0 {
-            attrs.size = Some(r.u64()?);
+            attrs.size = Some(crate::ByteCount::new(r.u64()?));
         }
         if flags & ATTR_UIDGID != 0 {
             attrs.owner = Some(Owner {
-                uid: r.u32()?.into(),
-                gid: r.u32()?.into(),
+                uid: crate::model::UserId::new(r.u32()?),
+                gid: crate::model::GroupId::new(r.u32()?),
             });
         }
         if flags & ATTR_PERMISSIONS != 0 {
@@ -65,8 +67,8 @@ impl Attrs {
         }
         if flags & ATTR_ACMODTIME != 0 {
             attrs.times = Some(Times {
-                accessed: r.u32()?.into(),
-                modified: r.u32()?.into(),
+                accessed: crate::model::UnixSeconds::new(r.u32()?),
+                modified: crate::model::UnixSeconds::new(r.u32()?),
             });
         }
         if flags & ATTR_EXTENDED != 0 {
@@ -89,10 +91,10 @@ impl Limits {
         let mut r = Reader(payload);
         let mut next = || r.u64().map(std::num::NonZeroU64::new);
         let limits = Self {
-            packet: next()?.map(Into::into),
-            read: next()?.map(Into::into),
-            write: next()?.map(Into::into),
-            handles: next()?.map(Into::into),
+            packet: next()?.map(crate::model::PacketLimit::new),
+            read: next()?.map(crate::model::ReadLimit::new),
+            write: next()?.map(crate::model::WriteLimit::new),
+            handles: next()?.map(crate::model::HandleLimit::new),
         };
         r.finish()?;
         Ok(limits)
@@ -104,17 +106,17 @@ impl StatVfs {
     pub fn decode(payload: &[u8]) -> Result<Self> {
         let mut r = Reader(payload);
         let vfs = Self {
-            block_size: r.u64()?.into(),
-            fragment_size: r.u64()?.into(),
-            blocks: r.u64()?.into(),
-            blocks_free: r.u64()?.into(),
-            blocks_available: r.u64()?.into(),
-            files: r.u64()?.into(),
-            files_free: r.u64()?.into(),
-            files_available: r.u64()?.into(),
-            filesystem_id: r.u64()?,
-            flags: r.u64()?,
-            max_name_length: r.u64()?.into(),
+            block_size: crate::model::ByteCount::new(r.u64()?),
+            fragment_size: crate::model::ByteCount::new(r.u64()?),
+            blocks: crate::model::BlockCount::new(r.u64()?),
+            blocks_free: crate::model::BlockCount::new(r.u64()?),
+            blocks_available: crate::model::BlockCount::new(r.u64()?),
+            files: crate::model::FileCount::new(r.u64()?),
+            files_free: crate::model::FileCount::new(r.u64()?),
+            files_available: crate::model::FileCount::new(r.u64()?),
+            filesystem_id: crate::model::FilesystemId::new(r.u64()?),
+            flags: crate::model::MountFlags::new(r.u64()?),
+            max_name_length: crate::model::ByteCount::new(r.u64()?),
         };
         r.finish()?;
         Ok(vfs)

@@ -186,7 +186,7 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
         (
             "sftp",
             Box::new(straumr_sftp::Error::Spawn {
-                default_program: true,
+                program_choice: straumr_sftp::ProgramChoice::DefaultSsh,
                 source: make().into(),
             }),
         ),
@@ -256,9 +256,12 @@ fn a_foreign_cause_is_shown_if_somebody_vouches_for_it() {
 
 #[test]
 fn process_and_identity_errors_read_well() {
-    for default_program in [false, true] {
+    for program_choice in [
+        straumr_sftp::ProgramChoice::Configured,
+        straumr_sftp::ProgramChoice::DefaultSsh,
+    ] {
         reads_well(&straumr_sftp::Error::Spawn {
-            default_program,
+            program_choice,
             source: io::ErrorKind::PermissionDenied.into(),
         });
     }

@@ -71,12 +71,12 @@ transfer_setting!(TransferWindow, usize, limits::MAX_WINDOW);
 #[non_exhaustive]
 pub struct TransferLimits {
     /// Bytes asked for in one read request.
-    pub read_bytes: u32,
+    pub read_bytes: crate::ReadLength,
     /// Upper bound on data bytes per WRITE. The actual handle may reduce
     /// this further. Zero means no positive write fits.
-    pub write_bytes: usize,
+    pub write_bytes: crate::WriteLength,
     /// Requests in flight.
-    pub requests: usize,
+    pub requests: TransferWindow,
 }
 
 /// Limits that hold for a whole session.
@@ -92,8 +92,8 @@ pub struct TransferLimits {
 /// assert_eq!(options.last_words_timeout.get(), Duration::from_secs(2));
 /// assert_eq!(options.chunk_size.get(), 32_768);
 /// assert_eq!(options.window.get(), 64);
-/// assert_eq!(options.max_entries, 1_000_000);
-/// assert_eq!(options.max_listing_bytes, 256 * 1024 * 1024);
+/// assert_eq!(options.max_entries.get(), 1_000_000);
+/// assert_eq!(options.max_listing_bytes.get(), 256 * 1024 * 1024);
 /// assert!(ChunkSize::new(0).is_none());
 /// assert!(ChunkSize::new(255 * 1024 + 1).is_none());
 /// assert!(TransferWindow::new(0).is_none());
@@ -147,11 +147,11 @@ pub struct SessionOptions {
     pub window: TransferWindow,
     /// How many entries one directory listing may have. Defaults to 1,000,000.
     /// The scan allows two extra entries for `.` and `..` across all replies.
-    pub max_entries: usize,
+    pub max_entries: crate::EntryLimit,
     /// Byte budget per listing, default 256 MiB. Counts returned entry
     /// structures, filenames, extended attribute records and their names
     /// and data. Excludes spare capacity and allocator overhead.
-    pub max_listing_bytes: usize,
+    pub max_listing_bytes: crate::ListingBytes,
 }
 
 impl std::fmt::Debug for SessionOptions {
@@ -180,8 +180,8 @@ impl Default for SessionOptions {
             last_words_timeout: limits::LAST_WORDS,
             chunk_size: limits::CHUNK,
             window: limits::WINDOW,
-            max_entries: limits::DEFAULT_MAX_ENTRIES,
-            max_listing_bytes: limits::LISTING_BYTES,
+            max_entries: crate::EntryLimit::new(limits::DEFAULT_MAX_ENTRIES),
+            max_listing_bytes: crate::ListingBytes::new(limits::LISTING_BYTES),
         }
     }
 }

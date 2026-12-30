@@ -94,14 +94,14 @@ impl Process {
     fn poll_end(
         &mut self,
         cx: &mut Context<'_>,
-        enough: impl FnOnce(&ProcessFailure) -> bool,
-        late: bool,
+        wait: crate::process::WaitFor,
+        late: Poll<()>,
     ) -> Poll<crate::transport::Close> {
         // A waker is somebody else's code. It is cloned and dropped outside
         // the lock.
         let waker = CallerWaker::new(cx.waker());
         let mut state = crate::process::observe(&self.stderr, || self.child.try_wait());
-        if let Some(outcome) = crate::process::wait_outcome(enough(&state), late) {
+        if let Some(outcome) = wait.observed(&state).outcome(late) {
             return Poll::Ready(outcome);
         }
         let runs = !state.has_ended();
@@ -137,9 +137,9 @@ struct Pipes {
     /// So many bytes at the front of `buf` came before anybody had asked for them, and the session
     /// has yet to get them.
     unread: usize,
-    written: u64,
+    written: crate::session::OutputPosition,
     /// What `written` was when `poll_step` last returned.
-    reported: u64,
+    reported: crate::session::OutputPosition,
     failure: Option<PipeFailure>,
 }
 
@@ -199,8 +199,8 @@ impl Pipes {
             let result = ready!(poll_again(write.as_mut().poll_write(cx, chunk), cx));
             match result.and_then(|n| crate::transport::checked_write(n, chunk.len())) {
                 Ok(count) => {
-                    session.advance_output(count);
-                    self.written += count as u64;
+                    session.advance_output(crate::model::OutputBytes::new(count));
+                    self.written = self.written.after(count);
                     *dirty = true;
                     if !session.output().is_empty() {
                         // Neither a ready writer nor a pending local source has
@@ -341,7 +341,7 @@ impl Transport for Pipes {
         None
     }
 
-    fn bytes_written(&self) -> u64 {
+    fn bytes_written(&self) -> crate::session::OutputPosition {
         self.written
     }
 
@@ -358,9 +358,9 @@ impl Transport for Pipes {
     }
 
     fn poll_failure(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<Failure> {
-        let late = self.poll_deadline(cx, deadline).is_ready();
+        let late = self.poll_deadline(cx, deadline);
         if let Some(process) = &mut self.process {
-            let _outcome = ready!(process.poll_end(cx, ProcessFailure::is_complete, late));
+            let _outcome = ready!(process.poll_end(cx, crate::process::WaitFor::Complete, late));
         }
         Poll::Ready(self.known_failure())
     }
@@ -371,13 +371,15 @@ impl Transport for Pipes {
         session: &mut Session,
         deadline: Deadline,
     ) -> Poll<std::result::Result<crate::transport::Close, TransportEnd>> {
-        let late = self.poll_deadline(cx, deadline).is_ready();
-        if let Some(outcome) = crate::transport::close_output(
-            matches!(self.write, Writer::Stopped),
-            matches!(self.write, Writer::Finished),
-            late,
-        )? {
-            return Poll::Ready(Ok(outcome));
+        let late = self.poll_deadline(cx, deadline);
+        use crate::transport::Output as Status;
+        let status = match self.write {
+            Writer::Stopped => Status::Failed,
+            Writer::Finished => Status::Finished,
+            Writer::Open { .. } | Writer::Closing(_) => Status::Pending,
+        };
+        if status.check(late)?.is_break() {
+            return Poll::Ready(Ok(crate::transport::Close::Expired));
         }
         ready!(self.poll_output(cx, session));
         self.write = match std::mem::replace(&mut self.write, Writer::Stopped) {
@@ -399,7 +401,7 @@ impl Transport for Pipes {
         }
         if let Some(process) = &mut self.process {
             return process
-                .poll_end(cx, ProcessFailure::has_ended, late)
+                .poll_end(cx, crate::process::WaitFor::Exit, late)
                 .map(Ok);
         }
         Poll::Ready(Ok(crate::transport::Close::Finished))
@@ -674,15 +676,14 @@ impl Sftp {
         let spawn = move || {
             let Prepared {
                 command,
-                collects,
-                default_program,
-                login,
+                diagnostics,
+                program_choice,
             } = launch.prepare();
             let reaper = crate::process::reaper()?;
             #[cfg(windows)]
             let mut command = command;
             #[cfg(windows)]
-            let stderr = if collects {
+            let stderr = if diagnostics.collects() {
                 // Tokio's Windows process stderr uses a blocking thread. Own
                 // the parent pipe directly so the reader can be cancelled.
                 let (reader, writer) = crate::windows_pipe::ProcessStderr::pair()
@@ -697,12 +698,12 @@ impl Sftp {
                 return Err(connect_expired(Some(session), timeout));
             }
             let (child, stdio) = child::Child::spawn(reaper, command, session)
-                .map_err(|source| crate::process::spawn_error(source, default_program))?;
+                .map_err(|source| crate::process::spawn_error(source, program_choice))?;
             #[cfg(not(windows))]
             let stderr = ();
-            Ok((child, stdio, collects, login, stderr))
+            Ok((child, stdio, diagnostics, stderr))
         };
-        let (child, stdio, collects, login, stderr) =
+        let (child, stdio, diagnostics, stderr) =
             launch_step(timer, deadline, timeout, Some(session), spawn).await?;
         #[cfg(not(windows))]
         let () = stderr;
@@ -725,11 +726,11 @@ impl Sftp {
             .map(|pipe| TokioClock::register(|| ::tokio::process::ChildStderr::from_std(pipe)))
             .transpose()
             .map_err(|e| PipeStage::Register(Stream::Stderr).error(e))?;
-        if collects != stderr.is_some() {
+        if diagnostics.collects() != stderr.is_some() {
             return Err(PipeStage::Missing(Stream::Stderr)
                 .error(io::Error::other("the stderr pipe is missing")));
         }
-        let state = ProcessFailure::new(session, collects, login.map(|plan| plan.bind(stdio.pid)));
+        let state = ProcessFailure::new(session, diagnostics.bind(stdio.pid));
         let tail = Arc::new(KnownLock::new(state));
         let stderr_task = stderr.map(|stderr| {
             let state = Arc::clone(&tail);
@@ -792,8 +793,8 @@ impl Sftp {
             process,
             buf: vec![0; crate::limits::IO_BUFFER],
             unread: 0,
-            written: 0,
-            reported: 0,
+            written: Default::default(),
+            reported: Default::default(),
             failure: None,
         };
         let client = Client::start(pipes, options, deadline).await?;
@@ -833,9 +834,9 @@ impl Sftp {
         local: impl AsRef<Path>,
         options: &DownloadOptions,
         checkpoint: &mut DownloadCheckpoint,
-    ) -> Result<u64> {
+    ) -> Result<crate::ByteCount> {
         let local = local.as_ref();
-        let mut sink = TokioFile::new(local, checkpoint.offset)
+        let mut sink = TokioFile::new(local, checkpoint.offset())
             .map_err(|source| crate::Error::target_error(source, local))?;
         wait!(
             self.client,
@@ -851,7 +852,7 @@ impl Sftp {
         path: impl std::borrow::Borrow<crate::RemotePath>,
         options: &UploadOptions,
         checkpoint: &mut UploadCheckpoint,
-    ) -> Result<u64> {
+    ) -> Result<crate::ByteCount> {
         let local = local.as_ref();
         let mut opening = std::pin::pin!(open_tokio_upload(local.to_owned(), checkpoint.offset()));
         let open = |cx: &mut Context<'_>| opening.as_mut().poll(cx);
@@ -907,8 +908,8 @@ mod tests {
             messages: None,
             buf: Vec::new(),
             unread: 0,
-            written: 0,
-            reported: 0,
+            written: Default::default(),
+            reported: Default::default(),
             failure: None,
         };
         let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -1001,7 +1002,7 @@ mod tests {
         let result = sftp.remove_file(RemotePath::new("/b").unwrap()).await;
         assert!(matches!(result, Err(Error::Closed(_))), "{result:?}");
         let dropped = sftp.take_dropped_changes().changes;
-        assert!(matches!(&dropped[..], [change] if change.outcome == crate::Outcome::Done));
+        assert!(matches!(&dropped[..], [change] if change.outcome() == &crate::Outcome::Done));
         drop(sftp);
         let mut bytes = Vec::new();
         ::tokio::io::AsyncReadExt::read_to_end(&mut requests, &mut bytes)

@@ -25,7 +25,7 @@ fn the_server_offers_what_we_use() {
     assert!(
         sftp.limits()
             .read
-            .is_some_and(|n| n.0.get() >= u64::from(quick().chunk_size.get()))
+            .is_some_and(|n| n.get().get() >= u64::from(quick().chunk_size.get()))
     );
     for extension in [
         Extension::POSIX_RENAME,
@@ -45,8 +45,8 @@ fn files_of_every_awkward_size_survive_the_round_trip() {
     let dir = Scratch::new();
     let mut sftp = connect();
     let limits = sftp.transfer_limits();
-    let chunk = limits.write_bytes;
-    let window = limits.requests;
+    let chunk = limits.write_bytes.get();
+    let window = limits.requests.get();
     let mut sizes = vec![
         0,
         1,
@@ -57,7 +57,7 @@ fn files_of_every_awkward_size_survive_the_round_trip() {
         chunk * (window + 1) + 7,
         10_000_000,
     ];
-    let read = limits.read_bytes as usize;
+    let read = limits.read_bytes.get() as usize;
     sizes.extend([
         read - 1,
         read,
@@ -70,9 +70,17 @@ fn files_of_every_awkward_size_survive_the_round_trip() {
     for size in sizes {
         let content = pattern(size);
         let path = dir.remote("file");
-        assert_eq!(sftp.upload(&path, content.as_slice()).unwrap(), size as u64);
+        assert_eq!(
+            sftp.upload(&path, content.as_slice()).unwrap().get(),
+            size as u64
+        );
         assert!(fs::read(dir.path("file")).unwrap() == content, "{size}");
-        assert!(sftp.read(&path, u64::MAX).unwrap() == content, "{size}");
+        assert!(
+            sftp.read(&path, straumr_sftp::ByteCount::new(u64::MAX))
+                .unwrap()
+                == content,
+            "{size}"
+        );
         let options = DownloadOptions {
             length: Length::UntilEof,
             ..DownloadOptions::default()
@@ -112,7 +120,11 @@ fn transfers_work_up_to_the_chunk_and_window_maxima() {
             &content
         };
         sftp.upload(dir.remote("f"), content).unwrap();
-        assert!(sftp.read(dir.remote("f"), u64::MAX).unwrap() == content);
+        assert!(
+            sftp.read(dir.remote("f"), straumr_sftp::ByteCount::new(u64::MAX))
+                .unwrap()
+                == content
+        );
     }
 }
 
@@ -135,8 +147,11 @@ fn files_without_a_meaningful_size_can_be_read() {
     }
     let mut sftp = Sftp::from_command(server, quick()).unwrap();
     assert_eq!(
-        sftp.read(common::remote("/proc/self/status"), 1 << 20)
-            .unwrap(),
+        sftp.read(
+            common::remote("/proc/self/status"),
+            straumr_sftp::ByteCount::new(1 << 20)
+        )
+        .unwrap(),
         b"",
         "its size is zero"
     );
@@ -165,16 +180,19 @@ fn metadata_and_names() {
     sftp.set_permissions(&file, Mode::new(0o640)).unwrap();
     let times = AttrPatch {
         times: Some(Times {
-            accessed: 1_000_000_000u32.into(),
-            modified: 1_100_000_000u32.into(),
+            accessed: straumr_sftp::model::UnixSeconds::new(1_000_000_000u32),
+            modified: straumr_sftp::model::UnixSeconds::new(1_100_000_000u32),
         }),
         ..AttrPatch::default()
     };
     sftp.set_attrs(&file, &times).unwrap();
     let attrs = sftp.stat(&file).unwrap();
-    assert_eq!(attrs.size, Some(5));
+    assert_eq!(attrs.size.map(straumr_sftp::ByteCount::get), Some(5));
     assert_eq!(attrs.permissions, Some(Mode::new(0o640)));
-    assert_eq!(attrs.mtime(), Some(1_100_000_000));
+    assert_eq!(
+        attrs.mtime().map(straumr_sftp::UnixSeconds::get),
+        Some(1_100_000_000)
+    );
     assert_eq!(
         attrs.times.unwrap().modified_at(),
         Some(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_100_000_000))
@@ -193,8 +211,8 @@ fn metadata_and_names() {
         assert_eq!(
             owner,
             Some(Owner {
-                uid: uid.into(),
-                gid: gid.into()
+                uid: straumr_sftp::model::UserId::new(uid),
+                gid: straumr_sftp::model::GroupId::new(gid)
             }),
             "{path}"
         );
@@ -303,9 +321,15 @@ fn the_two_renames_differ_on_an_existing_target() {
     sftp.upload(&a, &b"a"[..]).unwrap();
     sftp.upload(&b, &b"b"[..]).unwrap();
     assert!(sftp.rename(PathPair { from: &a, to: &b }).is_err());
-    assert_eq!(sftp.read(&b, 1).unwrap(), b"b");
+    assert_eq!(
+        sftp.read(&b, straumr_sftp::ByteCount::new(1)).unwrap(),
+        b"b"
+    );
     sftp.posix_rename(PathPair { from: &a, to: &b }).unwrap();
-    assert_eq!(sftp.read(&b, 1).unwrap(), b"a");
+    assert_eq!(
+        sftp.read(&b, straumr_sftp::ByteCount::new(1)).unwrap(),
+        b"a"
+    );
     sftp.rename(PathPair { from: &b, to: &a }).unwrap();
     assert!(!dir.path("b").exists());
 }
@@ -319,15 +343,35 @@ fn open_files_are_read_and_written_in_place() {
     let file = sftp.open(dir.remote("f"), flags, &mode).unwrap();
     assert!(sftp.open(dir.remote("f"), flags, &mode).is_err());
     let content = pattern(100_000);
-    sftp.write_at(&file, 10, &content).unwrap();
+    sftp.write_at(&file, straumr_sftp::Offset::new(10), &content)
+        .unwrap();
     sftp.sync_file(&file).unwrap();
     let mut buf = vec![0; 100_000];
-    assert_eq!(sftp.read_at(&file, 10, &mut buf).unwrap(), 100_000);
+    assert_eq!(
+        sftp.read_at(&file, straumr_sftp::Offset::new(10), &mut buf)
+            .unwrap()
+            .get(),
+        100_000
+    );
     assert!(buf == content);
-    sftp.set_file_attrs(&file, &AttrPatch::with_size(12))
-        .unwrap();
-    assert_eq!(sftp.file_attrs(&file).unwrap().size, Some(12));
-    assert_eq!(sftp.read_at(&file, 10, &mut buf).unwrap(), 2);
+    sftp.set_file_attrs(
+        &file,
+        &AttrPatch::with_size(straumr_sftp::ByteCount::new(12)),
+    )
+    .unwrap();
+    assert_eq!(
+        sftp.file_attrs(&file)
+            .unwrap()
+            .size
+            .map(straumr_sftp::ByteCount::get),
+        Some(12)
+    );
+    assert_eq!(
+        sftp.read_at(&file, straumr_sftp::Offset::new(10), &mut buf)
+            .unwrap()
+            .get(),
+        2
+    );
     sftp.close_file(file).unwrap();
 }
 
@@ -338,7 +382,7 @@ fn an_atomic_upload_leaves_the_target_or_the_new_file() {
     let target = dir.remote("target");
     let options = UploadOptions {
         mode: UploadMode::Exact(Mode::new(0o604)),
-        fsync: true,
+        durability: straumr_sftp::Durability::Fsync,
         ..UploadOptions::default()
     };
     sftp.upload(&target, &b"old"[..]).unwrap();
@@ -353,7 +397,7 @@ fn an_atomic_upload_leaves_the_target_or_the_new_file() {
     assert_eq!(sftp.interrupted_upload(), None);
 
     let exclusive = UploadOptions {
-        exclusive: true,
+        overwrite: straumr_sftp::Overwrite::Exclusive,
         ..UploadOptions::default()
     };
     assert!(
@@ -446,17 +490,17 @@ fn transfers_resume_after_the_server_is_killed() {
         )
         .unwrap_err();
     assert!(
-        matches!(&error, Error::Closed(f) if f.signal() == Some(9)),
+        matches!(&error, Error::Closed(f) if f.signal() == Some(straumr_sftp::model::SignalNumber::new(9))),
         "{error}"
     );
     assert!(!sftp.is_usable());
-    assert!(down.offset() >= 5_000_000 && down.offset() < 20_000_000);
+    assert!(down.offset().get() >= 5_000_000 && down.offset().get() < 20_000_000);
 
     let (mut sftp, pid) = start();
     let size = sftp
         .download_file(dir.remote("remote"), dir.path("local"), &options, &mut down)
         .unwrap();
-    assert_eq!(size, 20_000_000);
+    assert_eq!(size.get(), 20_000_000);
     assert!(fs::read(dir.path("local")).unwrap() == content);
 
     let mut up = UploadCheckpoint::default();
@@ -472,13 +516,13 @@ fn transfers_resume_after_the_server_is_killed() {
         )
         .unwrap_err();
     assert!(matches!(error, Error::Closed(_)), "{error}");
-    assert!(up.offset() < 5_100_000);
+    assert!(up.offset().get() < 5_100_000);
 
     let (mut sftp, _) = start();
     let size = sftp
         .upload_file(dir.path("source"), dir.remote("up"), &options, &mut up)
         .unwrap();
-    assert_eq!(size, 20_000_000);
+    assert_eq!(size.get(), 20_000_000);
     assert!(fs::read(dir.path("up")).unwrap() == content);
 }
 
@@ -488,7 +532,11 @@ fn a_resume_drops_what_lies_beyond_the_checkpoint() {
     let content = pattern(50_000);
     // The end is wrong and too long, as after writes that overtook a lost one.
     fs::write(dir.path("up"), [&content[..30_000], &[0; 90_000]].concat()).unwrap();
-    let mut checkpoint = UploadCheckpoint::resume(dir.remote("up"), 30_000, true);
+    let mut checkpoint = UploadCheckpoint::resume(
+        dir.remote("up"),
+        straumr_sftp::Offset::new(30_000),
+        straumr_sftp::Provenance::MadeByThisUpload,
+    );
     let mut sftp = connect();
     fs::write(dir.path("short"), b"short").unwrap();
     let before = checkpoint.clone();
@@ -522,8 +570,8 @@ fn a_download_does_not_resume_onto_another_version() {
     let mut sftp = connect();
     let mut checkpoint = DownloadCheckpoint::resume(
         path.clone(),
-        500,
-        Some(999),
+        straumr_sftp::Offset::new(500),
+        Some(straumr_sftp::ByteCount::new(999)),
         sftp.stat(&path).unwrap().mtime(),
     );
     let options = DownloadOptions::default();
@@ -537,7 +585,7 @@ fn a_download_does_not_resume_onto_another_version() {
         ),
         "{error}"
     );
-    assert_eq!(checkpoint.offset(), 0);
+    assert_eq!(checkpoint.offset().get(), 0);
 }
 
 #[test]
@@ -551,7 +599,12 @@ fn a_refused_download_leaves_the_local_file_alone() {
     let mut fresh = DownloadCheckpoint::default();
     sftp.download_file(dir.remote("none"), &local, &options, &mut fresh)
         .unwrap_err();
-    let mut other = DownloadCheckpoint::resume(common::remote("/other"), 2, None, None);
+    let mut other = DownloadCheckpoint::resume(
+        common::remote("/other"),
+        straumr_sftp::Offset::new(2),
+        None,
+        None,
+    );
     sftp.download_file(dir.remote("remote"), &local, &options, &mut other)
         .unwrap_err();
     assert_eq!(fs::read(&local).unwrap(), b"precious");
@@ -630,10 +683,14 @@ fn resume_respects_exclusive_creation_even_with_a_saved_offset() {
     fs::write(dir.path("file"), b"original").unwrap();
     let mut sftp = connect();
     let options = UploadOptions {
-        exclusive: true,
+        overwrite: straumr_sftp::Overwrite::Exclusive,
         ..UploadOptions::default()
     };
-    let mut checkpoint = UploadCheckpoint::resume(path.clone(), 3, false);
+    let mut checkpoint = UploadCheckpoint::resume(
+        path.clone(),
+        straumr_sftp::Offset::new(3),
+        straumr_sftp::Provenance::Unknown,
+    );
     let before = checkpoint.clone();
     let result = sftp.upload_with(&path, &b"new"[..], &options, &mut checkpoint);
     assert!(
@@ -643,7 +700,11 @@ fn resume_respects_exclusive_creation_even_with_a_saved_offset() {
     assert_eq!(checkpoint, before);
     assert_eq!(fs::read(dir.path("file")).unwrap(), b"original");
 
-    let mut checkpoint = UploadCheckpoint::resume(path.clone(), 3, true);
+    let mut checkpoint = UploadCheckpoint::resume(
+        path.clone(),
+        straumr_sftp::Offset::new(3),
+        straumr_sftp::Provenance::MadeByThisUpload,
+    );
     sftp.upload_with(&path, &b"new"[..], &options, &mut checkpoint)
         .unwrap();
     assert_eq!(fs::read(dir.path("file")).unwrap(), b"orinew");
@@ -665,7 +726,8 @@ fn write_at_respects_append_even_at_the_largest_offset() {
             &AttrPatch::default(),
         )
         .unwrap();
-    sftp.write_at(&file, u64::MAX, b"second").unwrap();
+    sftp.write_at(&file, straumr_sftp::Offset::new(u64::MAX), b"second")
+        .unwrap();
     sftp.close_file(file).unwrap();
     assert_eq!(fs::read(dir.path("file")).unwrap(), b"firstsecond");
 }

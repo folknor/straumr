@@ -107,16 +107,16 @@ pub enum LocalFault {
     /// A checkpoint requires a longer prefix.
     ShortPrefix {
         /// Minimum required bytes.
-        required: u64,
+        required: crate::Offset,
         /// Observed length.
-        actual: u64,
+        actual: crate::ByteCount,
     },
     /// Adapter reported more bytes than its buffer.
     Count {
         /// Buffer length.
-        offered: usize,
+        offered: crate::model::Offered,
         /// Reported progress.
-        claimed: usize,
+        claimed: crate::model::Claimed,
     },
 }
 impl fmt::Display for LocalFault {
@@ -169,23 +169,23 @@ pub enum Limit {
     /// File size allowed by the caller.
     MaxSize {
         /// Maximum bytes, including any resumed prefix.
-        limit: u64,
+        limit: crate::ByteCount,
     },
     /// Directory entry count allowed by the caller.
     MaxEntries {
         /// The directory being listed.
         path: RemotePath,
         /// Maximum entries, excluding dot entries.
-        limit: usize,
+        limit: crate::EntryLimit,
     },
     /// Byte budget for directory listings.
     ListingBytes {
         /// The directory being listed.
         path: RemotePath,
         /// Maximum accounted bytes.
-        limit: usize,
+        limit: crate::ListingBytes,
     },
-    /// The listing cannot fit in local memory.
+    /// The file or directory listing cannot fit in local memory.
     Collection(RemotePath),
     /// Decoded replies waiting for collection.
     ReplyBytes,
@@ -213,7 +213,7 @@ impl fmt::Display for Limit {
             Self::ListingBytes { path, limit } => {
                 write!(f, "listing of {path} exceeds {limit} bytes")
             }
-            Self::Collection(path) => write!(f, "cannot allocate the listing of {path}"),
+            Self::Collection(path) => write!(f, "cannot collect the reply for {path}"),
             Self::ReplyBytes => f.write_str("decoded replies exceed the session byte budget"),
             Self::OpenFiles => f.write_str("too many open files"),
             Self::DirectoryDepth => f.write_str("too many directory ancestors or path bytes"),
@@ -262,17 +262,17 @@ pub enum Setting {
     /// The askpass program.
     Askpass,
     /// The name of an extra option, by its position, counting from 0.
-    OptionName(usize),
+    OptionName(crate::model::OptionIndex),
     /// Index of an additional inherited variable.
-    EnvironmentName(usize),
+    EnvironmentName(crate::model::EnvironmentIndex),
     /// Index in the supplied environment.
-    EnvironmentEntry(usize),
+    EnvironmentEntry(crate::model::EnvironmentIndex),
     /// Directory for relative SSH settings.
     BaseDirectory,
     /// Working directory of the child.
     WorkingDirectory,
     /// The value of an extra option, by its position, counting from 0.
-    OptionValue(usize),
+    OptionValue(crate::model::OptionIndex),
     /// A session timeout.
     Timeout,
 }
@@ -326,7 +326,7 @@ pub enum SettingFault {
     /// It has more than `max` bytes.
     TooLong {
         /// The most bytes there can be.
-        max: usize,
+        max: crate::ByteCount,
     },
     /// The number is zero or beyond its limit.
     OutOfRange,
@@ -403,7 +403,7 @@ pub enum RequiredBy {
     EqualsSign(Setting),
     /// A secret together with `SendEnv` or `Include` as the name of the extra
     /// option at this position, counting from 0.
-    LeakingOption(usize),
+    LeakingOption(crate::model::OptionIndex),
     /// A password where this setting, the host or the value of an extra option,
     /// leaves open which host `ssh` names in its question. The built-in askpass answers
     /// only the one that it expects.
@@ -439,7 +439,7 @@ impl fmt::Display for RequiredBy {
 /// end up in any setting by mistake.
 #[derive(Clone, Debug)]
 pub struct InvalidConfig {
-    candidate: Option<Box<(usize, InvalidConfig)>>,
+    candidate: Option<Box<(crate::model::CandidateIndex, InvalidConfig)>>,
     setting: Setting,
     fault: SettingFault,
     source: Option<IoCause>,
@@ -448,7 +448,7 @@ pub struct InvalidConfig {
 impl InvalidConfig {
     /// The first PATH or built-in helper candidate that failed for a reason other than absence,
     /// or the first missing candidate if all were missing. No path is retained.
-    pub fn candidate(&self) -> Option<(usize, &Self)> {
+    pub fn candidate(&self) -> Option<(crate::model::CandidateIndex, &Self)> {
         self.candidate
             .as_deref()
             .map(|(index, cause)| (*index, cause))
@@ -525,23 +525,14 @@ impl Expired {
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct Failure {
-    pub(crate) verdict: Option<crate::login::Verdict>,
+    pub(crate) login: Option<crate::login::LoginReport>,
     pub(crate) session: Option<straumr_diagnostics::SessionId>,
-    /// Evidence for recognizing SSH login messages. Absent for custom transports.
-    pub login_marks: Option<crate::LoginMarks>,
-    /// Lines that could not establish a verdict. Absent without SSH parsing.
-    pub login_evidence: Option<crate::LoginEvidence>,
-    /// An option refusal seen before any observed login success. Shared stderr
-    /// can contain remote text. This hint never determines the error category.
-    pub rejected_option: Option<crate::RejectedOption>,
-    /// Termination as observed by the driver.
-    pub exit: Option<std::process::ExitStatus>,
-    /// Failure to observe termination, even when another I/O failure came first.
-    pub wait_error: Option<IoCause>,
+    /// Exit status or failure to observe it. Absent while still waiting.
+    pub termination: Option<std::result::Result<std::process::ExitStatus, IoCause>>,
     /// Whether the stream was redirected, ended or still incomplete.
     pub capture: crate::Capture,
-    /// Earlier stderr bytes exceeded the retention limit.
-    pub clipped: bool,
+    /// How the stderr retention bound affected this report.
+    pub retention: crate::Retention,
     /// The end of what the process wrote to standard error, from the first whole
     /// line of it on, with plain line breaks and no blanks around it. Part of it
     /// can be text chosen by the server. The marks by which `ssh` was recognised
@@ -683,16 +674,36 @@ impl Failure {
         Ok(())
     }
 
+    /// Attribution of SSH diagnostics. Absent for custom transports.
+    pub fn login_marks(&self) -> Option<crate::LoginMarks> {
+        Some(self.login.as_ref()?.marks)
+    }
+
+    /// Lines that could not establish a verdict. Absent without SSH parsing.
+    pub fn login_evidence(&self) -> Option<crate::LoginEvidence> {
+        Some(self.login.as_ref()?.evidence)
+    }
+
+    /// An option refusal on shared stderr. This hint never determines the error category.
+    pub fn rejected_option(&self) -> Option<crate::RejectedOption> {
+        self.login.as_ref()?.hint
+    }
+
+    /// Exit status when observed.
+    pub fn exit(&self) -> Option<std::process::ExitStatus> {
+        self.termination.as_ref()?.as_ref().ok().copied()
+    }
+
     /// Exit code when the child exited normally.
-    pub fn exit_code(&self) -> Option<i32> {
-        self.exit?.code()
+    pub fn exit_code(&self) -> Option<crate::model::ExitCode> {
+        self.exit()?.code().map(crate::model::ExitCode::new)
     }
     /// Terminating signal on Unix.
-    pub fn signal(&self) -> Option<i32> {
+    pub fn signal(&self) -> Option<crate::model::SignalNumber> {
         #[cfg(unix)]
         {
             use std::os::unix::process::ExitStatusExt;
-            self.exit?.signal()
+            self.exit()?.signal().map(crate::model::SignalNumber::new)
         }
         #[cfg(not(unix))]
         {
@@ -757,8 +768,8 @@ impl fmt::Display for Failure {
         }
         let exit = self
             .exit_code()
-            .map(|code| ("exit status", code))
-            .or_else(|| self.signal().map(|signal| ("signal", signal)));
+            .map(|code| ("exit status", code.get()))
+            .or_else(|| self.signal().map(|signal| ("signal", signal.get())));
         match (exit, self.message.is_empty()) {
             (Some((kind, value)), true) => write!(f, "{kind}: {value}, with no message"),
             (Some((kind, value)), false) => write!(f, "{} ({kind}: {value})", self.message),
@@ -860,7 +871,7 @@ pub enum Error {
     /// A file operation was requested for a directory handle or conversely.
     HandleKind,
     /// The checkpoint was begun for another remote path, or with another
-    /// [`UploadOptions::exclusive`](crate::UploadOptions::exclusive), or lacks
+    /// [`UploadOptions::overwrite`](crate::UploadOptions::overwrite), or lacks
     /// confirmation of creation for a nonzero exclusive resume.
     CheckpointMismatch,
     /// A [`Session`](crate::session::Session) was given a request before the
@@ -877,7 +888,7 @@ pub enum Error {
     /// program that was is left out, as is every value in [`InvalidConfig`].
     Spawn {
         /// Whether the crate chose the default SSH program.
-        default_program: bool,
+        program_choice: crate::ProgramChoice,
         /// What the system said.
         source: IoCause,
     },
@@ -894,7 +905,7 @@ pub enum Error {
         /// The role that needed a place. The reaper holds one per child.
         role: straumr_diagnostics::ThreadRole,
         /// Number of places in the shared pool.
-        limit: usize,
+        limit: crate::model::WorkerLimit,
         /// The attempt that needed the place.
         session: Option<straumr_diagnostics::SessionId>,
     },
@@ -981,7 +992,7 @@ pub enum Error {
     /// A positional read failed after delivering a prefix.
     PartialRead {
         /// Number of bytes copied into the caller's buffer.
-        delivered: usize,
+        delivered: crate::model::Delivered,
         /// What prevented reading the rest.
         source: Box<Error>,
     },
@@ -991,7 +1002,7 @@ pub enum Error {
         /// a part that it refused it can have written the beginning: with
         /// [`Error::Status`] as the source that is the one after these. No other
         /// was sent.
-        confirmed: u64,
+        confirmed: crate::Confirmed,
         /// What the rest failed on.
         source: Box<Error>,
     },
@@ -1024,9 +1035,9 @@ pub enum Error {
         /// Remote file checked after writing.
         path: RemotePath,
         /// Bytes sent.
-        expected: u64,
+        expected: crate::Offset,
         /// Size the server reports.
-        actual: u64,
+        actual: crate::ByteCount,
     },
     /// The local source or sink failed.
     Local {
@@ -1066,7 +1077,11 @@ pub enum Error {
 }
 
 impl Error {
-    pub(crate) fn record_candidate(&mut self, index: usize, reason: InvalidConfig) {
+    pub(crate) fn record_candidate(
+        &mut self,
+        index: crate::model::CandidateIndex,
+        reason: InvalidConfig,
+    ) {
         let Self::InvalidConfig(error) = self else {
             return;
         };
@@ -1123,7 +1138,7 @@ impl Error {
     ) -> Self {
         Self::WorkerCapacity {
             role,
-            limit: full.limit,
+            limit: crate::model::WorkerLimit::new(full.limit),
             session: None,
         }
     }
@@ -1333,10 +1348,8 @@ impl fmt::Display for Error {
             Error::NotReady => f.write_str("the SFTP session has not begun yet"),
             Error::Internal(text) => write!(f, "internal SFTP error: {text}"),
             Error::Pipes { stage, .. } => write!(f, "cannot set up the SFTP pipes ({stage:?})"),
-            Error::Spawn {
-                default_program, ..
-            } => {
-                let program = if *default_program {
+            Error::Spawn { program_choice, .. } => {
+                let program = if *program_choice == crate::ProgramChoice::DefaultSsh {
                     "default SSH"
                 } else {
                     "configured SFTP"
@@ -1406,7 +1419,7 @@ impl fmt::Display for Error {
                 let mut changes = dropped.changes.iter().filter(|change| !change.is_done());
                 let mut uploads = dropped.uploads.iter().filter(|upload| !upload.is_settled());
                 for change in changes.by_ref().take(crate::limits::EXAMPLES) {
-                    write!(f, "{separator}{}", change.change)?;
+                    write!(f, "{separator}{}", change.change())?;
                     separator = ", ";
                 }
                 for upload in uploads.by_ref().take(crate::limits::EXAMPLES) {
@@ -1418,7 +1431,7 @@ impl fmt::Display for Error {
                     write!(f, "{separator}{omitted} more")?;
                     separator = ", ";
                 }
-                if dropped.forgotten != 0 {
+                if dropped.forgotten.get() != 0 {
                     write!(f, "{separator}{} forgotten", dropped.forgotten)?;
                 }
                 Ok(())

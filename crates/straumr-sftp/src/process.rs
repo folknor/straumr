@@ -13,7 +13,12 @@ use crate::ForeignText;
 use crate::error::{Failure, PipeFailure, PipeOp, StopFailure};
 use crate::limits::{REAP_BACKOFF_INITIAL, REAP_BACKOFF_MAX, REAP_BACKOFF_PART, STDERR_TAIL};
 use crate::locks::KnownLock;
-use crate::login::{Login, Verdict};
+use crate::login::Login;
+#[cfg(test)]
+use crate::login::Verdict;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProcessId(pub(crate) u32);
 
 /// How much of standard error had been collected when observation stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -37,6 +42,30 @@ enum Observation {
     Pending,
     Exited(ExitStatus),
     Failed(PipeFailure),
+}
+
+pub(crate) enum Stderr<L> {
+    Redirected,
+    Collect(Option<L>),
+}
+
+impl Stderr<crate::login::Plan> {
+    pub(crate) fn collects(&self) -> bool {
+        matches!(self, Self::Collect(_))
+    }
+    pub(crate) fn before_spawn(&self) -> Stderr<Login> {
+        if self.collects() {
+            Stderr::Collect(None)
+        } else {
+            Stderr::Redirected
+        }
+    }
+    pub(crate) fn bind(self, pid: ProcessId) -> Stderr<Login> {
+        match self {
+            Self::Redirected => Stderr::Redirected,
+            Self::Collect(plan) => Stderr::Collect(plan.map(|plan| plan.bind(pid))),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -80,22 +109,35 @@ pub(crate) struct ProcessFailure {
     pub(crate) waker: Option<CallerWaker>,
 }
 
+/// Which part of standard error had to be discarded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Retention {
+    /// No bytes lost to the retention bound.
+    #[default]
+    All,
+    /// The retained suffix starts at a line boundary.
+    WholeLines,
+    /// The retained suffix starts inside a line, so skip its first fragment.
+    PartialLine,
+}
+
 /// The last of what was written.
 #[derive(Clone, Default)]
 struct Tail {
     bytes: Vec<u8>,
-    /// Whether `bytes` begins inside a line.
-    cut: bool,
-    clipped: bool,
+    retention: Retention,
 }
 
 impl Tail {
     fn push(&mut self, bytes: &[u8]) {
         self.bytes.extend_from_slice(bytes);
         if self.bytes.len() > STDERR_TAIL {
-            self.clipped = true;
             let surplus = self.bytes.len() - STDERR_TAIL;
-            self.cut = self.bytes[surplus - 1] != b'\n';
+            self.retention = if self.bytes[surplus - 1] == b'\n' {
+                Retention::WholeLines
+            } else {
+                Retention::PartialLine
+            };
             self.bytes.drain(..surplus);
         }
     }
@@ -109,7 +151,7 @@ impl Tail {
             }
         }
         let mut text = text.as_slice();
-        if self.cut {
+        if self.retention == Retention::PartialLine {
             // The first line has lost its start and could now read as another.
             let end = text.iter().position(|&b| b == b'\n');
             text = end.map_or(&[], |end| &text[end + 1..]);
@@ -153,15 +195,46 @@ impl Drop for Worker {
 
 /// On the deadline wake a completed observation wins. The caller chooses
 /// whether it needs just the process exit or also the end of stderr.
-pub(crate) fn wait_outcome(enough: bool, late: bool) -> Option<crate::transport::Close> {
-    use crate::transport::Close;
-    if enough {
-        Some(Close::Finished)
-    } else if late {
-        Some(Close::Expired)
-    } else {
-        None
+#[derive(Clone, Copy)]
+pub(crate) enum WaitFor {
+    Exit,
+    Complete,
+}
+
+pub(crate) enum ObservationState {
+    Ready,
+    Pending,
+}
+impl WaitFor {
+    pub(crate) fn observed(self, state: &ProcessFailure) -> ObservationState {
+        let ready = match self {
+            Self::Exit => state.has_ended(),
+            Self::Complete => state.is_complete(),
+        };
+        if ready {
+            ObservationState::Ready
+        } else {
+            ObservationState::Pending
+        }
     }
+}
+impl ObservationState {
+    pub(crate) fn outcome(self, deadline: std::task::Poll<()>) -> Option<crate::transport::Close> {
+        use crate::transport::Close;
+        if matches!(self, Self::Ready) {
+            Some(Close::Finished)
+        } else if deadline.is_ready() {
+            Some(Close::Expired)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CollectionStep {
+    Continue,
+    Stop,
 }
 
 /// Record a read of standard error, and return whether it was the last.
@@ -172,46 +245,56 @@ pub(crate) fn record(
     state: &KnownLock<ProcessFailure>,
     buf: &[u8],
     result: io::Result<usize>,
-) -> bool {
+) -> CollectionStep {
     let result = result.map_err(|error| PipeFailure::untold(PipeOp::ReadStderr, error));
     let failure = result.as_ref().err().cloned();
     let mut state = state.lock();
     if state.phase != Phase::Running {
-        return true;
+        return CollectionStep::Stop;
     }
     let session = state.session;
-    let ended = state.record_read(buf, result);
+    let step = state.record_read(buf, result);
     #[cfg(all(test, unix, feature = "tokio"))]
-    if ended && let Some(flag) = state.collected.take() {
+    if step == CollectionStep::Stop
+        && let Some(flag) = state.collected.take()
+    {
         flag.store(true, std::sync::atomic::Ordering::Release);
     }
-    let (new_host_key, weak_key_exchange) = state.login.as_mut().map_or((false, false), |login| {
-        (login.take_new_host_key(), login.take_weak_key_exchange())
-    });
+    let events = state
+        .login
+        .as_mut()
+        .map(Login::take_events)
+        .unwrap_or_default();
     #[cfg(feature = "tokio")]
-    let waker = if ended { state.waker.take() } else { None };
-    drop(state);
-    let report = || {
-        if let Some(failure) = failure {
-            failure.report(session);
-        }
-        if new_host_key {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpHostKeyAccepted {
-                session
-            });
-        }
-        if weak_key_exchange {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpKeyExchangeWarned {
-                session
-            });
-        }
+    let waker = if step == CollectionStep::Stop {
+        state.waker.take()
+    } else {
+        None
     };
+    drop(state);
+    let report =
+        || {
+            if let Some(failure) = failure {
+                failure.report(session);
+            }
+            for event in events.into_iter().flatten() {
+                use crate::login::LoginEvent;
+                match event {
+                    LoginEvent::NewHostKey => straumr_diagnostics::report!(
+                        straumr_diagnostics::Event::SftpHostKeyAccepted { session }
+                    ),
+                    LoginEvent::WeakKeyExchange => straumr_diagnostics::report!(
+                        straumr_diagnostics::Event::SftpKeyExchangeWarned { session }
+                    ),
+                }
+            }
+        };
     // Nobody else has the waker any more, so it is woken even if the observer panics.
     run_both(report, || {
         #[cfg(feature = "tokio")]
         wake_all(waker);
     });
-    ended
+    step
 }
 
 /// Wake whoever waits for the end of the process.
@@ -281,26 +364,22 @@ pub(crate) fn retire(state: &KnownLock<ProcessFailure>) -> Disposition {
 #[cfg(test)]
 impl Default for ProcessFailure {
     fn default() -> Self {
-        Self::new(crate::session::next_id(), true, None)
+        Self::new(crate::session::next_id(), Stderr::Collect(None))
     }
 }
 
 impl ProcessFailure {
     /// Without a pipe there is no end of it to wait for.
-    pub(crate) fn new(
-        session: straumr_diagnostics::SessionId,
-        collects_stderr: bool,
-        login: Option<Login>,
-    ) -> Self {
+    pub(crate) fn new(session: straumr_diagnostics::SessionId, stderr: Stderr<Login>) -> Self {
+        let (stream, login) = match stderr {
+            Stderr::Redirected => (CaptureState::Redirected, None),
+            Stderr::Collect(login) => (CaptureState::Reading, login),
+        };
         Self {
             session,
             #[cfg(all(test, unix, feature = "tokio"))]
             collected: collection::NEXT.take(),
-            stream: if collects_stderr {
-                CaptureState::Reading
-            } else {
-                CaptureState::Redirected
-            },
+            stream,
             login,
             observation: Default::default(),
             tail: Default::default(),
@@ -310,28 +389,31 @@ impl ProcessFailure {
         }
     }
 
-    pub(crate) fn bind(&mut self, plan: Option<crate::login::Plan>, pid: u32) {
-        self.login = plan.map(|plan| plan.bind(pid));
+    pub(crate) fn bind(&mut self, stderr: Stderr<Login>) {
+        if let Stderr::Collect(login) = stderr {
+            self.login = login;
+        }
     }
 
+    #[cfg(test)]
     /// What `ssh` has said of the login so far.
     pub(crate) fn verdict(&self) -> Option<Verdict> {
         self.login.as_ref().and_then(Login::verdict)
     }
 
-    fn record_read(&mut self, buf: &[u8], result: Result<usize, PipeFailure>) -> bool {
+    fn record_read(&mut self, buf: &[u8], result: Result<usize, PipeFailure>) -> CollectionStep {
         if self.phase != Phase::Running || !matches!(self.stream, CaptureState::Reading) {
-            return true;
+            return CollectionStep::Stop;
         }
         match result {
             Ok(0) => self.stream = CaptureState::Eof,
             Ok(n) => {
                 self.push(&buf[..n]);
-                return false;
+                return CollectionStep::Continue;
             }
             Err(error) => self.stream = CaptureState::Failed(error),
         }
-        true
+        CollectionStep::Stop
     }
 
     fn push(&mut self, bytes: &[u8]) {
@@ -385,15 +467,13 @@ impl ProcessFailure {
         };
         Failure {
             session: Some(self.session),
-            verdict: self.verdict(),
-            exit,
-            wait_error: wait.as_ref().map(|error| error.source.clone()),
+            termination: exit
+                .map(Ok)
+                .or_else(|| wait.as_ref().map(|error| Err(error.source.clone()))),
             capture,
-            clipped: tail.clipped,
+            retention: tail.retention,
             message: tail.text(),
-            login_evidence: self.login.as_ref().map(Login::evidence),
-            login_marks: self.login.as_ref().map(|login| login.marks),
-            rejected_option: self.login.as_ref().and_then(|login| login.hint),
+            login: self.login.as_ref().map(Login::report),
             io: PipeFailure::first(read, wait).map(Box::new),
             cleanup: None,
         }
@@ -456,8 +536,8 @@ fn descriptor<T>(open: impl FnOnce() -> rustix::io::Result<T>) -> Result<T, Watc
 /// Readiness only advises another observation. The process number can
 /// already have been reused, so always check again after opening.
 #[cfg(target_os = "linux")]
-pub(crate) fn end_of(pid: u32) -> Result<std::os::fd::OwnedFd, WatchFallback> {
-    let pid = rustix::process::Pid::from_raw(pid.cast_signed()).ok_or(WatchFallback::Open)?;
+pub(crate) fn end_of(pid: ProcessId) -> Result<std::os::fd::OwnedFd, WatchFallback> {
+    let pid = rustix::process::Pid::from_raw(pid.0.cast_signed()).ok_or(WatchFallback::Open)?;
     descriptor(|| rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()))
 }
 
@@ -554,9 +634,12 @@ pub(crate) fn prepare_process(command: &mut std::process::Command, stderr: Optio
     }
 }
 
-pub(crate) fn spawn_error(source: std::io::Error, default_program: bool) -> crate::Error {
+pub(crate) fn spawn_error(
+    source: std::io::Error,
+    program_choice: crate::ProgramChoice,
+) -> crate::Error {
     crate::Error::Spawn {
-        default_program,
+        program_choice,
         source: source.into(),
     }
 }
@@ -646,9 +729,9 @@ mod tests {
             error,
             crate::Error::WorkerCapacity {
                 role: ThreadRole::Read,
-                limit: 3,
+                limit,
                 ..
-            }
+            } if limit.get() == 3
         ));
     }
 
@@ -670,8 +753,7 @@ mod tests {
         for retired in [false, true] {
             let state = std::sync::Arc::new(KnownLock::new(ProcessFailure::new(
                 crate::session::next_id(),
-                true,
-                None,
+                crate::process::Stderr::Collect(None),
             )));
             if retired {
                 retire(&state);
@@ -689,7 +771,7 @@ mod tests {
                 }
             );
             #[cfg(feature = "tokio")]
-            assert_eq!(report.wait_error.is_some(), !retired);
+            assert_eq!(matches!(report.termination, Some(Err(_))), !retired);
         }
     }
 
@@ -699,8 +781,10 @@ mod tests {
     fn a_verdict_outlives_the_text_it_was_read_from() {
         let mut state = ProcessFailure::new(
             crate::session::next_id(),
-            true,
-            Some(Login::new(true, true, false, 7)),
+            crate::process::Stderr::Collect(Some(
+                crate::login::Plan::marked(crate::HostKeyPolicy::AcceptNew)
+                    .bind(crate::process::ProcessId(7)),
+            )),
         );
 
         state.push(b"sshconnect2.c:verify_host_key_callback():1 (pid=7): no\r\n");
@@ -716,17 +800,19 @@ mod tests {
     fn an_option_hint_survives_the_stderr_tail() {
         let mut state = ProcessFailure::new(
             crate::session::next_id(),
-            true,
-            Some(Login::new(false, true, false, 7)),
+            crate::process::Stderr::Collect(Some(
+                crate::login::Plan::marked(crate::HostKeyPolicy::Strict)
+                    .bind(crate::process::ProcessId(7)),
+            )),
         );
         state.push(b"command-line: line 0: Bad configuration option: permitremoteopen\n");
         state.push(&vec![b'x'; STDERR_TAIL * 2]);
         state.push(b"\nthe end");
         let failure = state.last_words();
         assert_eq!(failure.message, "the end");
-        assert_eq!(failure.login_marks, Some(crate::LoginMarks::Unseen));
+        assert_eq!(failure.login_marks(), Some(crate::LoginMarks::Unseen));
         assert_eq!(
-            failure.rejected_option,
+            failure.rejected_option(),
             Some(crate::RejectedOption::PermitRemoteOpen)
         );
         assert_eq!(state.verdict(), None);
@@ -737,24 +823,32 @@ mod tests {
         let refusal = b"sshconnect2.c:verify_host_key_callback():1 (pid=7): no\r\n";
         let mut state = ProcessFailure::new(
             crate::session::next_id(),
-            true,
-            Some(Login::new(true, true, false, 7)),
+            crate::process::Stderr::Collect(Some(
+                crate::login::Plan::marked(crate::HostKeyPolicy::AcceptNew)
+                    .bind(crate::process::ProcessId(7)),
+            )),
         );
 
         assert_eq!(state.last_words().message, "");
-        assert!(state.record_read(refusal, Ok(refusal.len())));
-        assert!(state.record_read(
-            &[],
-            Err(PipeFailure::untold(
-                PipeOp::ReadStderr,
-                io::ErrorKind::Other.into()
-            ))
-        ));
+        assert_eq!(
+            state.record_read(refusal, Ok(refusal.len())),
+            CollectionStep::Stop
+        );
+        assert_eq!(
+            state.record_read(
+                &[],
+                Err(PipeFailure::untold(
+                    PipeOp::ReadStderr,
+                    io::ErrorKind::Other.into()
+                ))
+            ),
+            CollectionStep::Stop
+        );
         assert!(state.failure().io.is_none());
         assert_eq!(state.failure().capture, Capture::Incomplete);
         assert_eq!(state.verdict(), None);
         assert_eq!(state.failure().message, "");
-        assert!(state.record_read(&[], Ok(0)));
+        assert_eq!(state.record_read(&[], Ok(0)), CollectionStep::Stop);
     }
 
     /// The tail is not longer for the line that is still held back.
@@ -762,8 +856,10 @@ mod tests {
     fn a_line_without_an_end_counts_for_the_limit() {
         let mut state = ProcessFailure::new(
             crate::session::next_id(),
-            true,
-            Some(Login::new(true, true, false, 7)),
+            crate::process::Stderr::Collect(Some(
+                crate::login::Plan::marked(crate::HostKeyPolicy::AcceptNew)
+                    .bind(crate::process::ProcessId(7)),
+            )),
         );
         state.push(b"cut\n");
         for _ in 0..STDERR_TAIL / 16 - 1 {
@@ -782,20 +878,20 @@ mod tests {
         let until = straumr_time::Deadline::after(clock.time(), Duration::from_secs(1));
         let state = KnownLock::new(ProcessFailure::default());
         clock.advance(Duration::from_secs(1));
-        let late = until.passed(clock.time());
+        let late = crate::transport::deadline_poll(until, clock.time());
         let waiting = observe(&state, || Err(io::ErrorKind::Interrupted.into()));
         assert!(matches!(
-            wait_outcome(waiting.has_ended(), late),
+            WaitFor::Exit.observed(&waiting).outcome(late),
             Some(Close::Expired)
         ));
         drop(waiting);
         let exited = observe(&state, || Ok(Some(ExitStatus::default())));
         assert!(matches!(
-            wait_outcome(exited.has_ended(), late),
+            WaitFor::Exit.observed(&exited).outcome(late),
             Some(Close::Finished)
         ));
         assert!(matches!(
-            wait_outcome(exited.is_complete(), late),
+            WaitFor::Complete.observed(&exited).outcome(late),
             Some(Close::Expired)
         ));
     }
@@ -816,8 +912,11 @@ mod tests {
         let state = KnownLock::new(ProcessFailure::default());
         let mut state = observe(&state, || Err(io::ErrorKind::PermissionDenied.into()));
         assert!(!state.is_complete());
-        assert!(!state.record_read(b"detail", Ok(6)));
-        assert!(state.record_read(&[], Ok(0)));
+        assert_eq!(
+            state.record_read(b"detail", Ok(6)),
+            CollectionStep::Continue
+        );
+        assert_eq!(state.record_read(&[], Ok(0)), CollectionStep::Stop);
         assert!(state.is_complete());
         let failure = state.failure();
         assert_eq!(failure.message, "detail");
@@ -849,7 +948,10 @@ mod tests {
             if first == PipeOp::Wait {
                 wait();
             }
-            assert!(record(&state, &[], Err(io::ErrorKind::InvalidData.into())));
+            assert_eq!(
+                record(&state, &[], Err(io::ErrorKind::InvalidData.into())),
+                CollectionStep::Stop
+            );
             if first == PipeOp::ReadStderr {
                 wait();
             }
@@ -871,7 +973,10 @@ mod tests {
             heard.borrow_mut().push(event);
         };
         straumr_test_support::observe(observer, || {
-            assert!(record(&state, &[], Err(io::ErrorKind::InvalidData.into())));
+            assert_eq!(
+                record(&state, &[], Err(io::ErrorKind::InvalidData.into())),
+                CollectionStep::Stop
+            );
             assert!(observe(&state, || Err(io::ErrorKind::PermissionDenied.into())).has_ended());
             // It is known by now, and neither asked for nor told again.
             assert!(observe(&state, || unreachable!()).has_ended());
@@ -906,7 +1011,7 @@ mod tests {
         const RELEASED: ((usize, usize), bool) = ((1, 1), true);
 
         let (state, seen) = waited_for();
-        assert!(record(&state, &[], Ok(0)));
+        assert_eq!(record(&state, &[], Ok(0)), CollectionStep::Stop);
         assert_eq!(seen(), RELEASED);
 
         let (state, seen) = waited_for();

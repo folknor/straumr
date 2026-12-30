@@ -17,9 +17,8 @@ enum Launch {
 
 struct Prepared {
     command: Command,
-    collects: bool,
-    default_program: bool,
-    login: Option<crate::login::Plan>,
+    diagnostics: crate::process::Stderr<crate::login::Plan>,
+    program_choice: crate::ProgramChoice,
 }
 
 impl Launch {
@@ -29,17 +28,22 @@ impl Launch {
     }
 
     fn prepare(self) -> Prepared {
-        let (mut command, stderr, default_program, login) = match self {
-            Self::Ssh(plan) => (plan.command, None, plan.default_program, Some(plan.login)),
-            Self::Custom(command, stderr) => (command, stderr, false, None),
+        let (mut command, stderr, program_choice, login) = match self {
+            Self::Ssh(plan) => (plan.command, None, plan.program_choice, Some(plan.login)),
+            Self::Custom(command, stderr) => {
+                (command, stderr, crate::ProgramChoice::Configured, None)
+            }
         };
-        let collects = stderr.is_none();
+        let diagnostics = if stderr.is_none() {
+            crate::process::Stderr::Collect(login)
+        } else {
+            crate::process::Stderr::Redirected
+        };
         crate::process::prepare_process(&mut command, stderr);
         Prepared {
             command,
-            collects,
-            default_program,
-            login,
+            diagnostics,
+            program_choice,
         }
     }
 }

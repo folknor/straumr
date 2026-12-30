@@ -36,11 +36,19 @@ fn raw_foreign_and_wrong_kind_handles_are_not_queued() {
         Err(Error::ForeignHandle)
     ));
     assert!(matches!(
-        a.request(calls::read(&decoded(b"h"), 0, 1)),
+        a.request(calls::read(
+            &decoded(b"h"),
+            straumr_sftp::Offset::new(0),
+            straumr_sftp::ReadLength::new(1)
+        )),
         Err(Error::ForeignHandle)
     ));
     assert!(matches!(
-        a.request(calls::read(&dir, 0, 1)),
+        a.request(calls::read(
+            &dir,
+            straumr_sftp::Offset::new(0),
+            straumr_sftp::ReadLength::new(1)
+        )),
         Err(Error::HandleKind)
     ));
     assert!(matches!(
@@ -74,7 +82,7 @@ fn replies_may_come_in_any_order() {
     assert_eq!(session.take_reply(second).unwrap(), None);
     session.receive(&attrs(0, 1, 2)).unwrap();
     assert!(session.take_reply(first).unwrap().is_some());
-    assert_eq!(session.outstanding(), 0);
+    assert_eq!(session.outstanding().get(), 0);
 }
 
 /// Neither as text nor as the numbers of the bytes.
@@ -100,11 +108,20 @@ fn debug_shows_no_file_contents() {
     }
     let mut session = ready();
     let file = opened(&mut session, false, b"h");
-    let write = calls::write(&file, 0, secret);
+    let write = calls::write(&file, straumr_sftp::Offset::new(0), secret);
     let mut shown = format!("{write:?}");
     session.request(write).unwrap();
     shown += &format!("{session:?}");
-    let ticket = session.request(calls::read(&file, 0, 64).erase()).unwrap();
+    let ticket = session
+        .request(
+            calls::read(
+                &file,
+                straumr_sftp::Offset::new(0),
+                straumr_sftp::ReadLength::new(64),
+            )
+            .erase(),
+        )
+        .unwrap();
     session.take_output();
     session.receive(&data(2, secret)).unwrap();
     shown += &format!("{session:?}");
@@ -185,13 +202,15 @@ fn every_typed_call_takes_its_wire_reply() {
     }
     for call in [calls::stat(&p), calls::lstat(&p), calls::fstat(&file)] {
         assert_eq!(
-            check(&mut seen, &mut session, call, &attrs(0, 7, 1)).size,
+            check(&mut seen, &mut session, call, &attrs(0, 7, 1))
+                .size
+                .map(straumr_sftp::ByteCount::get),
             Some(7)
         );
     }
     for call in [
         calls::close(&file),
-        calls::write(&file, 0, b"a"),
+        calls::write(&file, straumr_sftp::Offset::new(0), b"a"),
         calls::set_stat(&p, &a),
         calls::fset_stat(&file, &a),
         calls::remove(&p),
@@ -209,7 +228,11 @@ fn every_typed_call_takes_its_wire_reply() {
         check(
             &mut seen,
             &mut session,
-            calls::read(&file, 1, 2),
+            calls::read(
+                &file,
+                straumr_sftp::Offset::new(1),
+                straumr_sftp::ReadLength::new(2)
+            ),
             &status(0, 1)
         ),
         None
@@ -236,7 +259,11 @@ fn every_typed_call_takes_its_wire_reply() {
         check(
             &mut seen,
             &mut session,
-            calls::read(&file, 1, 2),
+            calls::read(
+                &file,
+                straumr_sftp::Offset::new(1),
+                straumr_sftp::ReadLength::new(2)
+            ),
             &data(0, b"ab")
         )
         .unwrap(),
@@ -298,7 +325,12 @@ fn unfit_replies_end_the_session() {
         let mut session = ready();
         let file = opened(&mut session, false, b"h");
         let request = match operation {
-            Op::Read => calls::read(&file, 0, 4).erase(),
+            Op::Read => calls::read(
+                &file,
+                straumr_sftp::Offset::new(0),
+                straumr_sftp::ReadLength::new(4),
+            )
+            .erase(),
             Op::Close => calls::close(&file).erase(),
             Op::Stat => calls::stat(&path).erase(),
             Op::OpenDir => calls::open_dir(&path).erase(),
@@ -334,7 +366,9 @@ fn opening_uses_the_first_fragment_of_version() {
     for count in 0..=init {
         for split in 1..reply.len() {
             let mut session = Session::new();
-            session.consume_output(count).unwrap();
+            session
+                .consume_output(straumr_sftp::model::OutputBytes::new(count))
+                .unwrap();
             session.receive(&reply[..split]).unwrap();
             session.take_output();
             let result = session.receive(&reply[split..]);
@@ -378,7 +412,7 @@ fn only_version_three_will_do() {
         let mut session = Session::new();
         session.take_output();
         assert!(
-            matches!(session.receive(&fields().u32(other).message(2)), Err(Error::Protocol { violation: straumr_sftp::Violation::Version(n), .. }) if n == other)
+            matches!(session.receive(&fields().u32(other).message(2)), Err(Error::Protocol { violation: straumr_sftp::Violation::Version(n), .. }) if n.get() == other)
         );
     }
     let mut session = Session::new();
@@ -410,7 +444,7 @@ fn abandoned_handles_are_closed_whenever_they_arrive() {
     session
         .receive(&[status(2, 0), status(3, 4)].concat())
         .unwrap();
-    assert_eq!(session.outstanding(), 0);
+    assert_eq!(session.outstanding().get(), 0);
 }
 
 #[test]
@@ -432,7 +466,7 @@ fn outstanding_requests_are_bounded_but_cleanup_still_fits() {
         session.receive(&handle(id, b"h")).unwrap();
     }
     assert_eq!(
-        session.outstanding(),
+        session.outstanding().get(),
         straumr_sftp::session::MAX_OUTSTANDING
     );
 }
@@ -444,17 +478,25 @@ fn output_is_kept_until_it_is_consumed() {
         .request(calls::stat(&RemotePath::new(b"/a").unwrap()))
         .unwrap();
     let whole = session.output().to_vec();
-    assert!(session.consume_output(whole.len() + 1).is_err());
+    assert!(
+        session
+            .consume_output(straumr_sftp::model::OutputBytes::new(whole.len() + 1))
+            .is_err()
+    );
     assert_eq!(session.output(), whole);
     for at in 0..whole.len() {
         assert_eq!(session.output(), &whole[at..]);
-        session.consume_output(1).unwrap();
+        session
+            .consume_output(straumr_sftp::model::OutputBytes::new(1))
+            .unwrap();
     }
     assert!(session.output().is_empty());
     session
         .request(calls::stat(&RemotePath::new(b"/a").unwrap()))
         .unwrap();
-    session.consume_output(3).unwrap();
+    session
+        .consume_output(straumr_sftp::model::OutputBytes::new(3))
+        .unwrap();
     assert_eq!(session.take_output()[..1], whole[3..4]);
 }
 
@@ -474,7 +516,7 @@ proptest! {
                 session.request(calls::open_dir(&RemotePath::new(b"p").unwrap())).unwrap();
             }
             session.request(calls::read_dir(&dir)).unwrap();
-            session.request(calls::read(&file, 0, 9)).unwrap();
+            session.request(calls::read(&file, straumr_sftp::Offset::new(0), straumr_sftp::ReadLength::new(9))).unwrap();
             session.request(calls::stat(&RemotePath::new(b"p").unwrap())).unwrap();
             session.take_output();
             session
@@ -521,10 +563,14 @@ fn a_request_cannot_be_answered_before_it_is_sent() {
     };
     let length = start().output().len() / 2;
     let mut session = start();
-    session.consume_output(length - 1).unwrap();
+    session
+        .consume_output(straumr_sftp::model::OutputBytes::new(length - 1))
+        .unwrap();
     assert!(session.receive(&attrs(0, 1, 1)).is_err());
     let mut session = start();
-    session.consume_output(length).unwrap();
+    session
+        .consume_output(straumr_sftp::model::OutputBytes::new(length))
+        .unwrap();
     session.receive(&attrs(0, 1, 1)).unwrap();
     assert!(session.receive(&attrs(1, 1, 1)).is_err());
 }
@@ -541,7 +587,7 @@ fn extension_requests_require_the_advertised_version() {
             Err(Error::Unsupported(Capability::Extension(required))) if required == extension
         ));
         assert!(session.output().is_empty());
-        assert_eq!(session.outstanding(), 0);
+        assert_eq!(session.outstanding().get(), 0);
     }
 }
 
@@ -601,8 +647,8 @@ fn uncollected_replies_count_as_outstanding() {
         session.take_output();
         session.receive(&attrs(id, 1, 1)).unwrap();
     }
-    assert_eq!(session.outstanding(), 0);
-    assert_eq!(session.remaining_capacity(), 0);
+    assert_eq!(session.outstanding().get(), 0);
+    assert_eq!(session.remaining_capacity().get(), 0);
     assert!(
         session
             .request(calls::stat(&RemotePath::new(b"p").unwrap()))
@@ -641,5 +687,5 @@ fn cleanup_respects_slots_held_by_uncollected_handles() {
         Err(Error::LimitExceeded(Limit::Cleanup))
     ));
     session.abandon_all().unwrap();
-    assert_eq!(session.outstanding(), 2 * MAX_OUTSTANDING);
+    assert_eq!(session.outstanding().get(), 2 * MAX_OUTSTANDING);
 }

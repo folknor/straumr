@@ -61,10 +61,10 @@ impl RequestBody<'_> {
         Ok(())
     }
 
-    pub(super) fn head(&mut self, kind: u8, id: u32) -> Result<()> {
+    pub(super) fn head(&mut self, kind: u8, id: crate::RequestId) -> Result<()> {
         self.reserve_bytes(5)?;
         self.out.push(kind);
-        put_u32(self.out, id);
+        put_u32(self.out, id.get());
         Ok(())
     }
 

@@ -242,7 +242,8 @@ fn both_sides_writing_at_once_do_not_deadlock() {
     });
     assert_eq!(
         sftp.upload(common::remote("/a"), io::repeat(1).take(5_000_000))
-            .unwrap(),
+            .unwrap()
+            .get(),
         5_000_000
     );
 }
@@ -328,7 +329,7 @@ fn packet_budget_counts_the_actual_handle_and_only_request_bodies() {
                 _ => panic!("unexpected {r:?}"),
             })
         });
-        assert_eq!(sftp.transfer_limits().read_bytes, 32768);
+        assert_eq!(sftp.transfer_limits().read_bytes.get(), 32768);
         assert!(matches!(
             sftp.stat(RemotePath::new(vec![1; packet]).unwrap()),
             Err(Error::LimitExceeded(Limit::RequestTooLong))
@@ -340,7 +341,7 @@ fn packet_budget_counts_the_actual_handle_and_only_request_bodies() {
                 &AttrPatch::default(),
             )
             .unwrap();
-        let result = sftp.write_at(&file, 0, &vec![1; room.max(1)]);
+        let result = sftp.write_at(&file, straumr_sftp::Offset::new(0), &vec![1; room.max(1)]);
         if room == 0 {
             assert!(matches!(
                 result,
@@ -361,8 +362,11 @@ fn transfer_limits_without_an_extension() {
     };
     let sftp = answering(options, &[], |r| panic!("request {}", r.kind));
     let limits = sftp.transfer_limits();
-    assert_eq!((limits.read_bytes, limits.write_bytes), (32768, 32768));
-    assert_eq!(limits.requests, 64);
+    assert_eq!(
+        (limits.read_bytes.get(), limits.write_bytes.get()),
+        (32768, 32768)
+    );
+    assert_eq!(limits.requests.get(), 64);
 }
 
 #[test]

@@ -14,10 +14,10 @@ fn what_came_before_a_known_end_is_looked_at() {
         session.take_output();
         assert!(session.receive_input(VERSION).is_ok());
         let mut pipes = Pipes::new(Arc::new(SystemClock), next_id());
-        pipes
-            .shared
-            .lock()
-            .append(rest, Arrival::known(VERSION.len() as u64));
+        pipes.shared.lock().append(
+            rest,
+            Arrival::known(crate::session::OutputPosition::default().after(VERSION.len())),
+        );
         assert!(pipes.take_end(&mut session).is_none());
         pipes.shared.lock().read_ended = true;
         pipes.shared.lock().write_failed = mute;
@@ -336,16 +336,19 @@ fn opening_arrival_is_bound_to_the_original_write() {
         let arrival = state.arrival();
         state.append(VERSION, arrival);
         drop(state);
-        assert!(matches!(pipes.drive(&mut session, Drive::Step), Ok(false)));
+        assert!(matches!(
+            pipes.drive(&mut session, Drive::Step),
+            Ok(Poll::Pending)
+        ));
         assert!(!session.is_ready());
         let mut state = pipes.shared.lock();
         state.resolve(count);
         // A retry completes the rest before the caller gets another turn.
-        state.written = VERSION.len() as u64;
+        state.written = crate::session::OutputPosition::default().after(VERSION.len());
         drop(state);
         let result = pipes.drive(&mut session, Drive::Step);
         if count == VERSION.len() {
-            assert!(matches!(result, Ok(true)));
+            assert!(matches!(result, Ok(Poll::Ready(()))));
             assert!(session.is_ready());
         } else {
             assert!(matches!(result, Err(TransportEnd::Session(_))));
@@ -365,14 +368,14 @@ fn queued_request_cannot_confirm_a_change_even_after_the_writer_catches_up() {
         .unwrap();
     let mut pipes = Pipes::new(Arc::new(SystemClock), session.id());
     let mut state = pipes.shared.lock();
-    state.written = init as u64;
+    state.written = crate::session::OutputPosition::default().after(init);
     pipes.shared.hand_over(&mut state, &mut session);
     let reply = [
         0, 0, 0, 17, 101, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
     let first = state.arrival();
     state.append(&reply[..1], first);
-    state.written += state.outgoing.len() as u64;
+    state.written = state.written.after(state.outgoing.len());
     let rest = state.arrival();
     state.append(&reply[1..], rest);
     drop(state);
@@ -399,9 +402,12 @@ fn final_input_precedes_a_failed_writer_in_every_driver_entry() {
         session.receive(VERSION).unwrap();
         let mut pipes = Pipes::new(Arc::new(SystemClock), session.id());
         let mut state = pipes.shared.lock();
-        state.written = init as u64;
+        state.written = crate::session::OutputPosition::default().after(init);
         state.write_failed = true;
-        state.append(VERSION, Arrival::known(init as u64));
+        state.append(
+            VERSION,
+            Arrival::known(crate::session::OutputPosition::default().after(init)),
+        );
         drop(state);
         assert!(matches!(
             pipes.drive(&mut session, mode),

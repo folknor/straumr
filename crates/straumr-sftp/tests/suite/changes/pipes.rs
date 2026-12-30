@@ -184,7 +184,7 @@ fn nothing_waits_for_a_source_whose_data_cannot_be_sent() {
             () = answer => {}
         }
         assert_eq!(begun.elapsed(), Duration::ZERO, "the idle timeout");
-        assert_eq!(checkpoint.offset(), 0);
+        assert_eq!(checkpoint.offset().get(), 0);
     });
 }
 

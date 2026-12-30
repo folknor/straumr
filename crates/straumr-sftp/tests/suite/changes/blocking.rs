@@ -279,14 +279,11 @@ fn a_blocking_session_sends_nothing_behind_a_known_end() {
         .unwrap();
     assert!(sftp.is_usable());
     *clock.gate.lock().unwrap() = Some((waits, ended));
-    let result = sftp.write_at(&file, 0, b"abcd");
-    let Err(Error::PartialWrite {
-        confirmed: 2,
-        source,
-    }) = result
-    else {
+    let result = sftp.write_at(&file, straumr_sftp::Offset::new(0), b"abcd");
+    let Err(Error::PartialWrite { confirmed, source }) = result else {
         panic!("{result:?}");
     };
+    assert_eq!(confirmed.get(), 2);
     assert!(matches!(*source, Error::Closed(_)), "{source}");
     assert!(!sftp.is_usable());
     finished

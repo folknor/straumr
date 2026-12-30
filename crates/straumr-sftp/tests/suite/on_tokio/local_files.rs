@@ -7,7 +7,11 @@ fn named_transfer_preflight_precedes_io() {
         let scratch = Scratch::new();
         let mut sftp = connect().await;
         let remote = scratch.remote("remote");
-        let mut checkpoint = UploadCheckpoint::resume(scratch.remote("other"), 1, false);
+        let mut checkpoint = UploadCheckpoint::resume(
+            scratch.remote("other"),
+            straumr_sftp::Offset::new(1),
+            straumr_sftp::Provenance::Unknown,
+        );
         let result = sftp
             .upload_file(
                 scratch.path("absent"),
@@ -57,11 +61,16 @@ fn local_files_resume_and_preserve_unopened_destination() {
         let target = scratch.path("target");
         fs::write(&source, b"abcdef").unwrap();
         sftp.upload(&remote, &b"abc"[..]).await.unwrap();
-        let mut upload = UploadCheckpoint::resume(remote.clone(), 3, false);
+        let mut upload = UploadCheckpoint::resume(
+            remote.clone(),
+            straumr_sftp::Offset::new(3),
+            straumr_sftp::Provenance::Unknown,
+        );
         assert_eq!(
             sftp.upload_file(&source, &remote, &UploadOptions::default(), &mut upload)
                 .await
-                .unwrap(),
+                .unwrap()
+                .get(),
             6
         );
         fs::write(&source, b"ab").unwrap();
@@ -78,7 +87,12 @@ fn local_files_resume_and_preserve_unopened_destination() {
         sftp.download_file(&remote, &target, &DownloadOptions::default(), &mut download)
             .await
             .unwrap();
-        download = DownloadCheckpoint::resume(remote.clone(), 3, download.size(), download.mtime());
+        download = DownloadCheckpoint::resume(
+            remote.clone(),
+            straumr_sftp::Offset::new(3),
+            download.size(),
+            download.mtime(),
+        );
         fs::write(&target, b"abc stale bytes").unwrap();
         sftp.download_file(&remote, &target, &DownloadOptions::default(), &mut download)
             .await
@@ -196,7 +210,7 @@ fn a_write_of_a_call_given_up_does_not_land_in_the_next_one() {
             };
             let download = stuck(&clock, download, begun).await;
             give_up(&clock, download, late).await;
-            assert!(checkpoint.offset() < content.len() as u64);
+            assert!(checkpoint.offset().get() < content.len() as u64);
         });
         // Another file by now, in another session, on another runtime.
         let content = vec![b'x'; 100_000];
@@ -301,7 +315,7 @@ fn a_step_without_a_thread_is_not_waited_for() {
         drop(stuck(&clock, download, || true).await);
         go.send(()).unwrap();
         let ended = woken_within(patience(), blocking).await;
-        assert_eq!(ended.expect("a deadlock").unwrap(), 7);
+        assert_eq!(ended.expect("a deadlock").unwrap().get(), 7);
     });
     drain(&runtime);
     assert_eq!(fs::read(&path).unwrap(), b"content");

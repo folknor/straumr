@@ -33,7 +33,7 @@ use crate::transport::{Sink, retry};
 /// comes back.
 struct Work {
     place: Place,
-    offset: u64,
+    offset: crate::Offset,
     file: Option<File>,
     /// To write. Without anything the file is only opened.
     data: Vec<u8>,
@@ -101,7 +101,7 @@ enum State {
 }
 
 impl TokioFile {
-    pub(crate) fn new(path: &Path, offset: u64) -> io::Result<Self> {
+    pub(crate) fn new(path: &Path, offset: crate::Offset) -> io::Result<Self> {
         let work = Work {
             place: Place::new(path)?,
             offset,
@@ -155,7 +155,10 @@ impl Sink for TokioFile {
     }
 }
 
-pub(crate) async fn open_upload(path: PathBuf, offset: u64) -> io::Result<::tokio::fs::File> {
+pub(crate) async fn open_upload(
+    path: PathBuf,
+    offset: crate::Offset,
+) -> io::Result<::tokio::fs::File> {
     let place = Place::new(&path)?;
     place.gate.pass().await;
     let call = Arc::new(());

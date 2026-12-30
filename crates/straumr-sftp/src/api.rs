@@ -43,7 +43,7 @@ macro_rules! shared_methods {
             crate::TransferLimits {
                 read_bytes: self.client.read_chunk(),
                 write_bytes: self.client.write_ceiling(0),
-                requests: self.client.window(),
+                requests: self.client.transfer_window(),
             }
         }
 
@@ -256,9 +256,9 @@ macro_rules! shared_methods {
         pub $($async)? fn read_at(
             &mut self,
             file: &$crate::RemoteFile,
-            offset: u64,
+            offset: crate::Offset,
             buf: &mut [u8],
-        ) -> $crate::Result<usize> {
+        ) -> $crate::Result<$crate::model::Delivered> {
             $run!(self.client, read_at(file, offset, buf))
         }
 
@@ -271,7 +271,7 @@ macro_rules! shared_methods {
         pub $($async)? fn write_at(
             &mut self,
             file: &$crate::RemoteFile,
-            offset: u64,
+            offset: crate::Offset,
             data: &[u8],
         ) -> $crate::Result<()> {
             $run!(self.client, write_at(file, offset, data))
@@ -291,7 +291,7 @@ macro_rules! shared_methods {
             &mut self,
             path: impl std::borrow::Borrow<$crate::RemotePath>,
             sink: impl $($write)+,
-        ) -> Result<u64> {
+        ) -> Result<crate::ByteCount> {
             let mut sink = $adapter(sink);
             let options = DownloadOptions::default();
             let mut checkpoint = DownloadCheckpoint::default();
@@ -316,21 +316,14 @@ macro_rules! shared_methods {
             sink: impl $($write)+,
             options: &DownloadOptions,
             checkpoint: &mut DownloadCheckpoint,
-        ) -> Result<u64> {
+        ) -> Result<crate::ByteCount> {
             let mut sink = $adapter(sink);
             $run!(self.client, download(path.borrow(), &mut sink, options, checkpoint))
         }
 
         /// Read a whole remote file of at most `max_size` bytes.
-        pub $($async)? fn read(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>, max_size: u64) -> Result<Vec<u8>> {
-            let mut sink = $crate::transport::Collection::default();
-            let options = DownloadOptions {
-                max_size: Some(max_size),
-                ..DownloadOptions::default()
-            };
-            let mut checkpoint = DownloadCheckpoint::default();
-            $run!(self.client, download(path.borrow(), &mut sink, &options, &mut checkpoint))?;
-            Ok(sink.0)
+        pub $($async)? fn read(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>, max_size: crate::ByteCount) -> Result<Vec<u8>> {
+            $run!(self.client, read(path.borrow(), max_size))
         }
 
         /// Copy `source` to a remote file, created or replaced, and return the
@@ -340,7 +333,7 @@ macro_rules! shared_methods {
             &mut self,
             path: impl std::borrow::Borrow<$crate::RemotePath>,
             source: impl $($read)+,
-        ) -> Result<u64> {
+        ) -> Result<crate::ByteCount> {
             let mut source = $adapter(source);
             let options = UploadOptions::default();
             let mut checkpoint = UploadCheckpoint::default();
@@ -358,7 +351,7 @@ macro_rules! shared_methods {
             source: impl $($read)+,
             options: &UploadOptions,
             checkpoint: &mut UploadCheckpoint,
-        ) -> Result<u64> {
+        ) -> Result<crate::ByteCount> {
             let mut source = $adapter(source);
             $run!(self.client, upload(path.borrow(), &mut source, options, checkpoint))
         }
@@ -367,12 +360,12 @@ macro_rules! shared_methods {
         /// `path`, so that nobody who opens `path` sees part of the file, if the
         /// server renames in one step.
         ///
-        /// Replaces `path`. With [`UploadOptions::exclusive`] it relies on the
+        /// Replaces `path`. With [`crate::Overwrite::Exclusive`] it relies on the
         /// protocol's plain rename to refuse a `path` that exists, and promises no
         /// more than [`Sftp::rename`] does: some servers replace it, and OpenSSH, on
         /// a file system without hard links, can replace a file that was made at the
         /// last moment, or a symbolic link that leads nowhere. If that must not happen, use [`Sftp::upload_with`] with
-        /// `exclusive`. It creates `path` itself, and readers can see it grow.
+        /// `Overwrite::Exclusive`. It creates `path` itself, and readers can see it grow.
         ///
         /// Nobody else may write to, rename or replace the temporary file, whose
         /// name begins with `.straumr-` and ends in `.part`. The protocol renames
@@ -402,7 +395,7 @@ macro_rules! shared_methods {
             path: impl std::borrow::Borrow<$crate::RemotePath>,
             source: impl $($read)+,
             options: &UploadOptions,
-        ) -> Result<u64> {
+        ) -> Result<crate::ByteCount> {
             let mut source = $adapter(source);
             $run!(self.client, upload_atomic(path.borrow(), &mut source, options))
         }

@@ -173,29 +173,99 @@ macro_rules! unit {
     ($name:ident, $raw:ty, $doc:literal $(, $extra:ident)?) => {
         #[doc=$doc]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash $(, $extra)?)]
-        pub struct $name(pub $raw);
-        impl From<$raw> for $name {
-            fn from(value: $raw) -> Self {
-                Self(value)
+        pub struct $name($raw);
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.fmt(f)
             }
         }
         impl $name {
+            /// Interpret a number in this unit.
+            pub const fn new(value: $raw) -> Self { Self(value) }
             /// The numeric value in this unit.
-            pub fn get(self) -> $raw {
+            pub const fn get(self) -> $raw {
                 self.0
             }
         }
     };
 }
+unit!(OptionIndex, usize, "An extra SSH option index.");
+unit!(EnvironmentIndex, usize, "An SSH environment entry index.");
+unit!(CandidateIndex, usize, "A program search candidate index.");
+unit!(WorkerLimit, usize, "Capacity of a driver worker pool.");
+unit!(Offered, usize, "Bytes offered to a local I/O operation.");
+unit!(Claimed, usize, "Bytes claimed by a local I/O operation.");
+unit!(
+    Delivered,
+    usize,
+    "Bytes delivered into the caller's buffer."
+);
+unit!(RequestCount, usize, "A count of request slots.");
+unit!(
+    OutputBytes,
+    usize,
+    "Bytes consumed from the session output buffer."
+);
+unit!(ExitCode, i32, "Process exit code.");
+unit!(SignalNumber, i32, "Terminating signal number.");
+unit!(ProtocolVersion, u32, "SFTP protocol version.");
+unit!(MessageLength, u32, "Encoded SFTP body length.");
+unit!(MessageType, u8, "SFTP message tag.");
+unit!(AttributeFlags, u32, "SFTP metadata flags.");
+unit!(NameCount, usize, "Number of names in one reply.");
+unit!(RequestId, u32, "SFTP request number on the wire.", Default);
+unit!(
+    ReplyCount,
+    u64,
+    "Number of completed protocol messages.",
+    Default
+);
+unit!(
+    Forgotten,
+    u64,
+    "Number of omitted change receipts.",
+    Default
+);
+unit!(Port, u16, "SSH port, validated when preparing the command.");
+unit!(
+    Offset,
+    u64,
+    "Position in a file, measured from its start.",
+    Default
+);
+unit!(ReadLength, u32, "Data bytes requested in a READ.");
+unit!(FilesystemId, u64, "Remote filesystem identifier.", Default);
+unit!(MountFlags, u64, "Remote filesystem mount flags.", Default);
+unit!(EntryLimit, usize, "Maximum entries per directory listing.");
+unit!(
+    ListingBytes,
+    usize,
+    "Memory budget for a directory listing."
+);
+unit!(WriteLength, usize, "Data bytes available in one WRITE.");
+unit!(Submitted, u64, "Prefix of a write submitted to the server.");
+unit!(
+    Confirmed,
+    u64,
+    "Prefix of a write acknowledged by the server."
+);
+impl Offset {
+    /// Length of the prefix before this position.
+    pub const fn prefix(self) -> ByteCount {
+        ByteCount(self.0)
+    }
+
+    pub(crate) fn advance(self, bytes: ByteCount) -> crate::Result<Self> {
+        self.0
+            .checked_add(bytes.0)
+            .map(Self)
+            .ok_or(crate::Error::LimitExceeded(crate::Limit::Offset))
+    }
+}
 unit!(UserId, u32, "Remote numeric user ID.");
 unit!(GroupId, u32, "Remote numeric group ID.");
 unit!(UnixSeconds, u32, "Whole seconds since the Unix epoch.");
-unit!(
-    ByteCount,
-    u64,
-    "A byte length in filesystem statistics.",
-    Default
-);
+unit!(ByteCount, u64, "A length in bytes.", Default);
 unit!(BlockCount, u64, "A count of filesystem fragments.", Default);
 unit!(FileCount, u64, "A count of filesystem entries.", Default);
 unit!(
@@ -204,9 +274,14 @@ unit!(
     "Maximum encoded packet bytes."
 );
 unit!(
-    PayloadLimit,
+    ReadLimit,
     std::num::NonZeroU64,
-    "Maximum data payload bytes."
+    "Maximum read payload bytes."
+);
+unit!(
+    WriteLimit,
+    std::num::NonZeroU64,
+    "Maximum write payload bytes."
 );
 unit!(
     HandleLimit,
@@ -293,7 +368,7 @@ impl FileType {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AttrPatch {
     /// Size in bytes.
-    pub size: Option<u64>,
+    pub size: Option<ByteCount>,
     /// Numeric owner and group.
     pub owner: Option<Owner>,
     /// Permission and special bits.
@@ -321,7 +396,7 @@ impl AttrPatch {
     }
 
     /// Attributes holding only this size.
-    pub fn with_size(size: u64) -> Self {
+    pub fn with_size(size: ByteCount) -> Self {
         Self {
             size: Some(size),
             ..Self::default()
@@ -353,7 +428,7 @@ impl From<Attrs> for AttrPatch {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Attrs {
     /// Size in bytes.
-    pub size: Option<u64>,
+    pub size: Option<ByteCount>,
     /// Numeric owner and group.
     pub owner: Option<Owner>,
     /// Permission and special bits.
@@ -375,8 +450,8 @@ impl Attrs {
     }
 
     /// Modification time in seconds since the Unix epoch.
-    pub fn mtime(&self) -> Option<u32> {
-        self.times.map(|times| times.modified.get())
+    pub fn mtime(&self) -> Option<UnixSeconds> {
+        self.times.map(|times| times.modified)
     }
 
     /// Whether this is a directory. False if the server did not say.
@@ -401,9 +476,9 @@ pub struct Limits {
     /// enforce this after negotiation. It does not constrain server replies.
     pub packet: Option<PacketLimit>,
     /// The longest read it answers in full.
-    pub read: Option<PayloadLimit>,
+    pub read: Option<ReadLimit>,
     /// The longest write it accepts.
-    pub write: Option<PayloadLimit>,
+    pub write: Option<WriteLimit>,
     /// Reported handle allowance. Advisory, since only the server knows
     /// which opens and closes succeeded and what other users count against it.
     pub handles: Option<HandleLimit>,
@@ -423,16 +498,18 @@ pub struct StatVfs {
     pub files: FileCount,
     pub files_free: FileCount,
     pub files_available: FileCount,
-    pub filesystem_id: u64,
-    pub flags: u64,
+    pub filesystem_id: FilesystemId,
+    pub flags: MountFlags,
     pub max_name_length: ByteCount,
 }
 
 impl StatVfs {
     /// Bytes an unprivileged user may still write.
-    pub fn available_bytes(&self) -> u64 {
-        self.blocks_available
-            .get()
-            .saturating_mul(self.fragment_size.get())
+    pub fn available_bytes(&self) -> ByteCount {
+        ByteCount(
+            self.blocks_available
+                .get()
+                .saturating_mul(self.fragment_size.get()),
+        )
     }
 }

@@ -43,7 +43,7 @@ fn a_dropped_download_resumes_exactly() {
             let path = dir.remote("f");
             let download = sftp.download_with(&path, &mut got, &options, &mut checkpoint);
             let ended = drop_after(times, download).await;
-            assert_eq!(got.len() as u64, checkpoint.offset());
+            assert_eq!(got.len() as u64, checkpoint.offset().get());
             if ended.is_none() {
                 dropped += 1;
                 sftp.download_with(&path, &mut got, &options, &mut checkpoint)
@@ -70,7 +70,7 @@ fn a_dropped_upload_resumes_exactly() {
             let mut checkpoint = UploadCheckpoint::default();
             let upload = sftp.upload_with(&path, &content[..], &options, &mut checkpoint);
             if drop_after(times, upload).await.is_none() {
-                let rest = &content[usize::try_from(checkpoint.offset())
+                let rest = &content[usize::try_from(checkpoint.offset().get())
                     .expect("the offset is within the content")..];
                 sftp.upload_with(&path, rest, &options, &mut checkpoint)
                     .await
@@ -111,8 +111,8 @@ fn a_dropped_atomic_upload_is_cleaned_up_and_accounted_for() {
                 continue;
             }
             let record = sftp.interrupted_upload().unwrap();
-            assert_eq!(record.leftover, Leftover::None);
-            match record.publication {
+            assert_eq!(record.leftover(), Leftover::None);
+            match record.publication() {
                 Publication::Published => {
                     published += 1;
                     assert!(content == new);
@@ -163,14 +163,14 @@ fn a_rename_outlives_the_future_that_asked_for_it() {
                 () = at_rename.notified() => {}
             }
             let before = sftp.interrupted_upload().unwrap();
-            assert_eq!(before.publication, Publication::Unknown);
+            assert_eq!(before.publication(), Publication::Unknown);
             go.notify_one();
             assert_eq!(
                 sftp.stat(common::remote("/a")).await.is_ok(),
                 reply.is_some()
             );
             let record = sftp.interrupted_upload().unwrap();
-            assert_eq!(record.publication, expected);
+            assert_eq!(record.publication(), expected);
             assert_eq!(record.temporary, before.temporary);
         });
     }

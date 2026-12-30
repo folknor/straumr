@@ -53,7 +53,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         .map_err(|e| format!("download: {e}"))?;
     let window = phases.close_window();
 
-    if size != bytes || sink.position() != bytes {
+    if size.get() != bytes || sink.position() != bytes {
         return Err(format!(
             "downloaded {size} bytes, the sink took {}, the file has {bytes}",
             sink.position()

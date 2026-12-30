@@ -2811,15 +2811,6 @@ times) concerns the base directory and not the rule. One `Anchored` path type wi
 transfer methods take `impl AsRef<Path>`, so what it proves is dropped at the call and `Place::new`
 resolves again.
 
-## CON-176 - What if a reply cannot be allocated?
-
-*Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
-
-A listing that does not fit in memory is `Error::LimitExceeded(Limit::Collection(path))`.
-`Sftp::read` that does not fit is `Error::Local { operation: WriteSink, .. }` with `OutOfMemory`,
-although the caller gave no sink. `read` should be a client operation of its own rather than a
-`Collection` sink assembled in the `shared_methods!` macro.
-
 ## CON-177 - Where is the atomic upload? Step and phase both say
 
 *Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*

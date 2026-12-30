@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 #[derive(Clone, Copy)]
 struct PendingWrite {
     ticket: Ticket<()>,
-    bytes: u64,
+    end: crate::Offset,
 }
 
 enum Stop {
@@ -24,46 +24,46 @@ impl Stop {
 
 /// The writes on their way. Their replies are taken in the poll that brought
 /// them, so that a dropped upload has them in its checkpoint too.
-struct Writes<'a> {
-    window: usize,
+pub(in crate::client) struct Writes<'a> {
+    window: crate::TransferWindow,
     pending: VecDeque<PendingWrite>,
-    next: u64,
+    next: crate::Offset,
     /// The source has no more.
     ended: bool,
-    acknowledged: &'a mut u64,
+    acknowledged: &'a mut crate::Offset,
     stop: Stop,
     /// Replies the session had completed at the last look.
-    seen: u64,
+    seen: crate::ReplyCount,
 }
 
 impl Writes<'_> {
     fn can_queue(&self) -> bool {
-        !self.ended && matches!(self.stop, Stop::Running) && self.pending.len() < self.window
+        !self.ended && matches!(self.stop, Stop::Running) && self.pending.len() < self.window.get()
     }
 
-    /// Take in what has arrived, in order. Returns whether to stop sending.
-    fn absorb(&mut self, session: &mut Session) -> bool {
+    pub(in crate::client) fn stopped(&self) -> bool {
+        !matches!(self.stop, Stop::Running)
+    }
+
+    /// Take in what has arrived, in order.
+    pub(in crate::client) fn absorb(&mut self, session: &mut Session) {
         let completed = session.completed();
         if self.stop.final_failure() || self.seen == completed {
-            return !matches!(self.stop, Stop::Running);
+            return;
         }
         self.seen = completed;
-        while let Some(&PendingWrite {
-            ticket: id,
-            bytes: len,
-        }) = self.pending.front()
-        {
+        while let Some(&PendingWrite { ticket: id, end }) = self.pending.front() {
             let reply = match session.take_reply(id) {
                 Ok(None) => break,
                 Ok(Some(reply)) => reply,
                 Err(error) => {
                     self.stop = Stop::Projection(error);
-                    return true;
+                    return;
                 }
             };
             self.pending.pop_front();
             match reply {
-                Ok(()) => *self.acknowledged += len,
+                Ok(()) => *self.acknowledged = end,
                 Err(status) => {
                     self.stop = Stop::Refused(status);
                     break;
@@ -78,7 +78,6 @@ impl Writes<'_> {
         {
             self.stop = Stop::LaterRefusal;
         }
-        !matches!(self.stop, Stop::Running)
     }
 
     /// The first refusal there is, even with writes in front of it that will
@@ -110,48 +109,53 @@ impl<T: Transport> Client<T> {
         path: &RemotePath,
         source: &mut S,
         options: &UploadOptions,
-        checkpoint: &mut UploadCheckpoint,
-        start: StartUpload,
-    ) -> Res<u64> {
+        checkpoint: &mut super::UploadState,
+    ) -> Res<crate::ByteCount> {
         // Nothing may be acknowledged yet, but an exclusive open cannot be
         // repeated. This is asked after settling, which can bring the answer to
         // an open whose call was dropped. One without an answer counts for
         // nothing: the file may be somebody else's.
-        let resumed = start == StartUpload::Resume;
         let attrs = options.mode.creation_attrs();
         let access = OpenOptions::write();
-        if resumed {
-            // It creates nothing that attributes could be for.
-            let none = AttrPatch::default();
-            self.open_existing(path, access, &none).await?;
-        } else if start == StartUpload::Exclusive {
-            self.open_changing(path, access.create_new(), &attrs, Some(checkpoint))
-                .await?;
-        } else {
-            self.open_changing(path, access.truncate(), &attrs, None)
-                .await?;
+        match checkpoint.start() {
+            StartUpload::Resume => {
+                self.open_existing(path, access, &AttrPatch::default())
+                    .await?;
+                let handle = self.transient.last().ok_or(NO_HANDLE)?.handle.clone();
+                self.cut_back(path, &handle, checkpoint.offset).await?;
+            }
+            StartUpload::Exclusive(witness) => {
+                self.open_changing(path, access.create_new(), &attrs, Some(witness))
+                    .await?;
+            }
+            StartUpload::Truncate => {
+                self.open_changing(path, access.truncate(), &attrs, None)
+                    .await?;
+            }
         }
         let handle = self.transient.last().ok_or(NO_HANDLE)?.handle.clone();
-        if resumed {
-            self.cut_back(path, &handle, checkpoint.offset()).await?;
-        }
-        self.send_file(path, &handle, source, options, checkpoint.offset_mut())
+        self.send_file(path, &handle, source, options, &mut checkpoint.offset)
             .await?;
-        Ok(checkpoint.offset())
+        Ok(checkpoint.offset.prefix())
     }
 
     /// Writes past the checkpoint may have left gaps. Drop them.
-    async fn cut_back(&mut self, path: &RemotePath, handle: &Handle, offset: u64) -> Res<()> {
+    async fn cut_back(
+        &mut self,
+        path: &RemotePath,
+        handle: &Handle,
+        offset: crate::Offset,
+    ) -> Res<()> {
         let unsupported = Error::Unsupported(Capability::OpenFileSize);
         let size = self
             .fstat_if_possible(handle, path)
             .await?
             .size
             .ok_or(unsupported)?;
-        if size < offset {
+        if size < offset.prefix() {
             return Err(Error::Changed(path.clone(), Change::ShorterThanCheckpoint).into());
         }
-        self.set_handle_attrs(path, handle, AttrPatch::with_size(offset))
+        self.set_handle_attrs(path, handle, AttrPatch::with_size(offset.prefix()))
             .await
     }
 
@@ -171,10 +175,10 @@ impl<T: Transport> Client<T> {
         handle: &Handle,
         source: &mut S,
         options: &UploadOptions,
-        acknowledged: &mut u64,
+        acknowledged: &mut crate::Offset,
     ) -> Res<()> {
         let mut writes = Writes {
-            window: self.window(),
+            window: self.transfer_window(),
             pending: VecDeque::new(),
             next: *acknowledged,
             ended: false,
@@ -194,7 +198,7 @@ impl<T: Transport> Client<T> {
 
         let after = self.fstat_if_possible(handle, path).await?;
         if let Some(actual) = after.size
-            && actual != next
+            && actual != next.prefix()
         {
             return Err(Error::SizeMismatch {
                 path: path.clone(),
@@ -208,7 +212,7 @@ impl<T: Transport> Client<T> {
         if let Some(attrs) = options.mode.final_attrs() {
             self.set_handle_attrs(path, handle, attrs).await?;
         }
-        if options.fsync {
+        if options.durability == crate::Durability::Fsync {
             self.change(Prepared::fsync(path, handle)).await?;
         }
         // Some servers report a full disk or quota only here.
@@ -225,7 +229,7 @@ impl<T: Transport> Client<T> {
         source: &mut S,
         writes: &mut Writes<'_>,
     ) -> Res<()> {
-        let mut buf = vec![0; self.write_chunk(handle)?];
+        let mut buf = vec![0; self.write_chunk(handle)?.get()];
         loop {
             writes.absorb(&mut self.connection.session);
             if writes.can_queue() {
@@ -234,13 +238,10 @@ impl<T: Transport> Client<T> {
                 };
                 writes.ended = filled < buf.len();
                 if filled != 0 {
-                    let end = advance(writes.next, filled as u64)?;
+                    let end = writes.next.advance(crate::ByteCount::new(filled as u64))?;
                     let request = calls::write(handle, writes.next, &buf[..filled]);
                     let id = self.admit(request).await?;
-                    writes.pending.push_back(PendingWrite {
-                        ticket: id,
-                        bytes: filled as u64,
-                    });
+                    writes.pending.push_back(PendingWrite { ticket: id, end });
                     writes.next = end;
                 }
             } else if writes.stop.final_failure() || writes.pending.is_empty() {
@@ -270,11 +271,7 @@ impl<T: Transport> Client<T> {
             }
             let rest = &mut buf[filled..];
             let room = rest.len();
-            let read = self.local(
-                operation,
-                |session| writes.absorb(session),
-                |cx| source.poll_read(cx, rest),
-            );
+            let read = self.local(LocalWait::Source(writes), |cx| source.poll_read(cx, rest));
             let Some(count) = read.await? else {
                 return Ok(None);
             };

@@ -29,37 +29,37 @@ pub enum Placement {
     /// The server chooses the end of the file.
     Append,
     /// The first byte offset.
-    At(u64),
+    At(crate::Offset),
 }
 
 /// Ordered byte counts for a write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriteProgress {
-    length: u64,
-    submitted: u64,
-    confirmed: u64,
+    length: crate::ByteCount,
+    submitted: crate::Submitted,
+    confirmed: crate::Confirmed,
 }
 
 impl WriteProgress {
-    pub(crate) fn first(length: u64, submitted: u64) -> Self {
-        assert!(submitted <= length);
+    pub(crate) fn first(length: crate::ByteCount, submitted: crate::Submitted) -> Self {
+        assert!(submitted.get() <= length.get());
         Self {
             length,
             submitted,
-            confirmed: 0,
+            confirmed: crate::Confirmed::new(0),
         }
     }
 
     /// Total bytes requested by the caller.
-    pub fn length(self) -> u64 {
+    pub fn length(self) -> crate::ByteCount {
         self.length
     }
     /// Bytes that may have reached the server.
-    pub fn submitted(self) -> u64 {
+    pub fn submitted(self) -> crate::Submitted {
         self.submitted
     }
     /// Contiguous bytes acknowledged by the server.
-    pub fn confirmed(self) -> u64 {
+    pub fn confirmed(self) -> crate::Confirmed {
         self.confirmed
     }
 }
@@ -250,14 +250,29 @@ pub enum Outcome {
 pub struct DroppedChange {
     /// Tells apart changes of one session that look the same. A later one has a
     /// higher number.
-    pub id: u64,
+    pub id: crate::ChangeId,
     /// What was asked for. Dropping a file asks for [`Mutation::CloseFile`].
-    pub change: Mutation,
+    change: Mutation,
     /// What became of it.
-    pub outcome: Outcome,
+    outcome: Outcome,
 }
 
 impl DroppedChange {
+    /// What was asked for, including the confirmed prefix of a write.
+    pub fn change(&self) -> &Mutation {
+        &self.change
+    }
+
+    /// What became of this change. Only an incomplete write can be stopped.
+    pub fn outcome(&self) -> &Outcome {
+        &self.outcome
+    }
+
+    /// Take the outcome without retaining the request.
+    pub fn into_outcome(self) -> Outcome {
+        self.outcome
+    }
+
     pub(crate) fn is_done(&self) -> bool {
         self.outcome == Outcome::Done
     }
@@ -274,7 +289,7 @@ pub struct DroppedChanges {
     /// How many more there were. The session keeps about a thousand of each, and
     /// first lets go of changes that were made, and of uploads that were
     /// published or cleaned up without a trace.
-    pub forgotten: u64,
+    pub forgotten: crate::Forgotten,
 }
 
 impl std::fmt::Debug for DroppedChanges {
@@ -291,7 +306,7 @@ impl DroppedChanges {
     /// Whether somebody has to know. An upload that was dropped and cleaned up
     /// has left everything as it was.
     pub(crate) fn matters(&self) -> bool {
-        self.forgotten != 0
+        self.forgotten.get() != 0
             || self.changes.iter().any(|change| !change.is_done())
             || self.uploads.iter().any(|upload| !upload.is_settled())
     }
@@ -308,7 +323,8 @@ pub(crate) enum Fate {
 
 impl Fate {
     pub(crate) fn into_outcome(self, progress: Option<WriteProgress>) -> Outcome {
-        let partial = progress.is_some_and(|p| p.confirmed != 0 && p.confirmed != p.length);
+        let partial =
+            progress.is_some_and(|p| p.confirmed.get() != 0 && p.confirmed.get() != p.length.get());
         match self {
             Self::Done | Self::NotSent if partial => Outcome::Stopped,
             Self::Done => Outcome::Done,
@@ -337,13 +353,34 @@ pub(crate) enum Step {
     Remove,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloseDuty {
+    Discard,
+    Report,
+}
+impl CloseDuty {
+    pub(crate) fn for_file(options: crate::OpenOptions) -> Self {
+        if options.writes() {
+            Self::Report
+        } else {
+            Self::Discard
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CloseQueue {
+    Available,
+    Ended,
+}
+
 /// A file that was dropped without `close_file`.
 #[derive(Debug)]
 pub(crate) struct DroppedFile {
     pub(crate) handle: Handle,
     pub(crate) path: RemotePath,
     /// Whether it was open for writing.
-    pub(crate) writes: bool,
+    pub(crate) duty: CloseDuty,
 }
 
 /// Where the files of a session go when they are dropped, on any thread.
@@ -360,7 +397,7 @@ pub(crate) enum Purpose {
     /// The drop of a file. If it was open for writing its close is told of,
     /// until the server has accepted it.
     DroppedFile {
-        writes: bool,
+        duty: CloseDuty,
     },
 }
 
@@ -374,7 +411,7 @@ pub(crate) enum State {
 
 #[derive(Debug)]
 pub(crate) struct Entry {
-    id: u64,
+    id: crate::ChangeId,
     pub(crate) change: Mutation,
     purpose: Purpose,
     pub(crate) state: State,
@@ -403,8 +440,8 @@ impl Entry {
         } = &mut self.change
         {
             match fate {
-                Fate::Done => *confirmed = *submitted,
-                Fate::NotSent => *submitted = *confirmed,
+                Fate::Done => *confirmed = crate::Confirmed::new(submitted.get()),
+                Fate::NotSent => *submitted = crate::Submitted::new(confirmed.get()),
                 // A server can refuse a write after making part of it.
                 Fate::Refused(..) | Fate::Unknown => {}
             }
@@ -423,8 +460,8 @@ impl Entry {
         match self.purpose {
             Purpose::Internal | Purpose::Atomic(_) => false,
             Purpose::Report | Purpose::Creation(_) => true,
-            Purpose::DroppedFile { writes } => {
-                writes && !matches!(self.state, State::Final(Fate::Done))
+            Purpose::DroppedFile { duty } => {
+                duty == CloseDuty::Report && !matches!(self.state, State::Final(Fate::Done))
             }
         }
     }
@@ -455,7 +492,7 @@ impl Entry {
             0
         };
         let harmless = matches!(fate, Fate::Done)
-            && !matches!(self.change,Mutation::Write{progress,..} if progress.confirmed!=progress.length);
+            && !matches!(self.change,Mutation::Write{progress,..} if progress.confirmed.get()!=progress.length.get());
         Some(Charge {
             class: if harmless {
                 Class::Harmless
@@ -480,10 +517,10 @@ impl Entry {
     }
 
     /// The next part of a write is asked for.
-    fn write_on(&mut self, upto: u64, ticket: Ticket<Answer>) {
+    fn write_on(&mut self, upto: crate::Submitted, ticket: Ticket<Answer>) {
         assert!(matches!(self.state, State::Final(Fate::Done)));
         if let Mutation::Write { progress, .. } = &mut self.change {
-            assert!(progress.confirmed <= upto && upto <= progress.length);
+            assert!(progress.confirmed.get() <= upto.get() && upto.get() <= progress.length.get());
             progress.submitted = upto;
         } else {
             unreachable!("only a write can continue")
@@ -519,15 +556,30 @@ impl Entry {
     }
 }
 
+/// A change number within a session. An atomic upload uses its opening change.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ChangeId(u64);
+impl ChangeId {
+    /// Number used by diagnostics for this session.
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+impl std::fmt::Display for ChangeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// The changes of the running call and of dropped ones.
 #[derive(Debug, Default)]
 pub(crate) struct Changes {
-    next: u64,
+    next: ChangeId,
     /// All entries before this one are final.
-    settled: u64,
+    settled: ChangeId,
     /// By number, in ascending order.
     entries: VecDeque<Entry>,
-    uploads: VecDeque<(u64, InterruptedUpload)>,
+    uploads: VecDeque<InterruptedUpload>,
     forgotten: u64,
 }
 
@@ -574,7 +626,7 @@ fn compact<T>(
 
 /// Only the borrowing call can relinquish these receipts. Cancellation
 /// drops this token and leaves them available for settlement.
-pub(crate) struct Receipts(u64);
+pub(crate) struct Receipts(ChangeId);
 
 impl Changes {
     /// A call begins, so all there is belongs to dropped ones.
@@ -588,7 +640,7 @@ impl Changes {
         // A file can be dropped while a call runs that has nothing to do with it.
         self.entries
             .retain(|entry| entry.id < mark || entry.is_of_dropped_file());
-        self.uploads.retain(|(id, _)| *id < mark);
+        self.uploads.retain(|upload| upload.id < mark);
     }
 
     /// Bound what dropped calls have left. Not to be called while one runs,
@@ -601,27 +653,20 @@ impl Changes {
             crate::limits::HISTORY_BYTES,
             Entry::history,
         );
-        self.forgotten += compact(
-            &mut self.uploads,
-            crate::limits::HISTORY_BYTES,
-            |(_, record)| {
-                let text = match &record.cleanup {
-                    Some(Outcome::Refused { message, .. }) => message.as_bytes().len(),
-                    _ => 0,
-                };
-                Some(Charge {
-                    class: if record.is_settled() {
-                        Class::Harmless
-                    } else {
-                        Class::Important
-                    },
-                    bytes: size_of_val(record)
-                        + record.path.storage()
-                        + record.temporary.storage()
-                        + text,
-                })
-            },
-        );
+        self.forgotten += compact(&mut self.uploads, crate::limits::HISTORY_BYTES, |record| {
+            let text = record.cleanup_bytes();
+            Some(Charge {
+                class: if record.is_settled() {
+                    Class::Harmless
+                } else {
+                    Class::Important
+                },
+                bytes: size_of_val(record)
+                    + record.path.storage()
+                    + record.temporary.storage()
+                    + text,
+            })
+        });
     }
 
     /// Take what is known. An entry without an answer stays as well.
@@ -641,17 +686,18 @@ impl Changes {
         }
         DroppedChanges {
             changes,
-            uploads: self.uploads.drain(..).map(|(_, upload)| upload).collect(),
-            forgotten: std::mem::take(&mut self.forgotten),
+            uploads: self.uploads.drain(..).collect(),
+            forgotten: crate::Forgotten::new(std::mem::take(&mut self.forgotten)),
         }
     }
 
-    pub(crate) fn number(&mut self) -> u64 {
-        self.next += 1;
-        self.next - 1
+    pub(crate) fn number(&mut self) -> ChangeId {
+        let id = self.next;
+        self.next.0 += 1;
+        id
     }
 
-    pub(crate) fn push(&mut self, change: Mutation, purpose: Purpose, state: State) -> u64 {
+    pub(crate) fn push(&mut self, change: Mutation, purpose: Purpose, state: State) -> ChangeId {
         let id = self.number();
         self.entries.push_back(Entry {
             id,
@@ -664,15 +710,11 @@ impl Changes {
 
     /// The close of a dropped file waits for its turn, or never gets one if the
     /// session has ended.
-    pub(crate) fn file_dropped(&mut self, file: DroppedFile, usable: bool) {
-        let DroppedFile {
-            handle,
-            path,
-            writes,
-        } = file;
-        let state = if usable {
+    pub(crate) fn file_dropped(&mut self, file: DroppedFile, queue: CloseQueue) {
+        let DroppedFile { handle, path, duty } = file;
+        let state = if matches!(queue, CloseQueue::Available) {
             State::Queued(handle)
-        } else if writes {
+        } else if duty == CloseDuty::Report {
             State::Final(Fate::NotSent)
         } else {
             return;
@@ -681,22 +723,22 @@ impl Changes {
         self.entries.push_back(Entry {
             id,
             change: Mutation::CloseFile { path },
-            purpose: Purpose::DroppedFile { writes },
+            purpose: Purpose::DroppedFile { duty },
             state,
         });
     }
 
-    pub(crate) fn upload_ended(&mut self, id: u64, upload: InterruptedUpload) {
-        self.uploads.push_back((id, upload));
+    pub(crate) fn upload_ended(&mut self, upload: InterruptedUpload) {
+        self.uploads.push_back(upload);
     }
 
-    fn position(&self, id: u64) -> Option<usize> {
+    fn position(&self, id: crate::ChangeId) -> Option<usize> {
         self.entries
             .binary_search_by_key(&id, |entry| entry.id)
             .ok()
     }
 
-    pub(crate) fn get(&self, id: u64) -> Option<&Entry> {
+    pub(crate) fn get(&self, id: crate::ChangeId) -> Option<&Entry> {
         self.entries.get(self.position(id)?)
     }
 
@@ -724,7 +766,12 @@ impl Changes {
     }
 
     /// The next part of the write `id` is asked for.
-    pub(crate) fn write_on(&mut self, id: u64, upto: u64, ticket: Ticket<Answer>) -> Result<()> {
+    pub(crate) fn write_on(
+        &mut self,
+        id: crate::ChangeId,
+        upto: crate::Submitted,
+        ticket: Ticket<Answer>,
+    ) -> Result<()> {
         let at = self
             .position(id)
             .ok_or(crate::Error::Internal(crate::InternalFault::MissingEntry))?;
@@ -736,7 +783,7 @@ impl Changes {
     /// The close `id` was sent, if it was still waiting for its turn.
     pub(crate) fn send_one(
         &mut self,
-        id: u64,
+        id: crate::ChangeId,
         send: impl FnOnce(&Handle) -> Result<Ticket<Answer>>,
     ) -> Result<()> {
         let at = self
@@ -764,7 +811,7 @@ impl Changes {
     /// Dropped files can have a whole batch of closes in flight. Settlement
     /// before the next operation preserves ordering, but cannot prove that
     /// there is only one ticket here. Replies can also arrive out of order.
-    pub(crate) fn waiting(&mut self) -> impl Iterator<Item = (u64, Ticket<Answer>)> {
+    pub(crate) fn waiting(&mut self) -> impl Iterator<Item = (ChangeId, Ticket<Answer>)> {
         let at = self.first_open();
         self.entries
             .range(at..)
@@ -779,7 +826,7 @@ impl Changes {
     /// Returns how many.
     pub(crate) fn send_queued(
         &mut self,
-        end: Option<u64>,
+        end: Option<crate::ChangeId>,
         most: usize,
         mut send: impl FnMut(&Handle) -> Result<Ticket<Answer>>,
     ) -> Result<usize> {
@@ -815,7 +862,7 @@ impl Changes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Leftover, Publication};
+    use crate::client::transfer::AtomicResult;
 
     #[test]
     fn symlink_shows_both_operands() {
@@ -839,14 +886,15 @@ mod tests {
     #[test]
     fn the_close_message_respects_atomic_cleanup() {
         let mut dropped = DroppedChanges::default();
-        for (target, leftover) in [("/clean", Leftover::None), ("/retained", Leftover::Present)] {
+        for (target, result) in [
+            ("/clean", AtomicResult::OpenFailed),
+            ("/retained", AtomicResult::Owned),
+        ] {
             dropped.uploads.push(InterruptedUpload {
-                cleanup: None,
-                id: dropped.uploads.len() as u64,
+                id: ChangeId(dropped.uploads.len() as u64),
                 path: path(target),
                 temporary: path("/part"),
-                publication: Publication::NotPublished,
-                leftover,
+                result,
             });
         }
         assert!(dropped.matters());
@@ -870,7 +918,10 @@ mod tests {
             drop_one(&mut changes, "/x", Fate::Done);
         }
         let dropped = changes.take();
-        assert_eq!((dropped.changes.len(), dropped.forgotten), (MOST_KEPT, 1));
+        assert_eq!(
+            (dropped.changes.len(), dropped.forgotten.get()),
+            (MOST_KEPT, 1)
+        );
         assert!(!format!("{dropped:#?}").contains("/first"));
         assert!(format!("{dropped:?}").len() < 160);
         assert_eq!(*dropped.changes[0].change.path(), path("/first"));
@@ -879,20 +930,18 @@ mod tests {
         for _ in 0..MOST_KEPT + 2 {
             changes.begin();
             let id = changes.number();
-            changes.upload_ended(
+            changes.upload_ended(InterruptedUpload {
                 id,
-                InterruptedUpload {
-                    cleanup: None,
-                    id,
-                    path: path("/a"),
-                    temporary: path("/b"),
-                    publication: Publication::Unknown,
-                    leftover: Leftover::Unknown,
-                },
-            );
+                path: path("/a"),
+                temporary: path("/b"),
+                result: AtomicResult::Committing,
+            });
         }
         let dropped = changes.take();
-        assert_eq!((dropped.uploads.len(), dropped.forgotten), (MOST_KEPT, 2));
+        assert_eq!(
+            (dropped.uploads.len(), dropped.forgotten.get()),
+            (MOST_KEPT, 2)
+        );
     }
 
     #[test]
@@ -936,7 +985,7 @@ mod tests {
     #[test]
     fn a_close_requires_a_receipt() {
         assert!(matches!(
-            Changes::default().send_one(0, |_| unreachable!()),
+            Changes::default().send_one(ChangeId(0), |_| unreachable!()),
             Err(crate::Error::Internal(crate::InternalFault::MissingEntry))
         ));
     }
@@ -980,15 +1029,15 @@ mod tests {
         ] {
             let change = Mutation::Write {
                 path: path("/a"),
-                placement: Placement::At(0),
+                placement: Placement::At(crate::Offset::default()),
                 progress: WriteProgress {
-                    length: 9,
-                    submitted: before + 3,
-                    confirmed: before,
+                    length: crate::ByteCount::new(9),
+                    submitted: crate::Submitted::new(before + 3),
+                    confirmed: crate::Confirmed::new(before),
                 },
             };
             let mut entry = Entry {
-                id: 0,
+                id: ChangeId(0),
                 change,
                 purpose: Purpose::Report,
                 state: State::Final(Fate::Unknown),
@@ -996,7 +1045,7 @@ mod tests {
             entry.conclude(fate);
             assert_eq!(entry.outcome(), expected);
             assert!(matches!(entry.change, Mutation::Write { progress, .. }
-                if (progress.submitted(), progress.confirmed()) == bytes));
+                if (progress.submitted().get(), progress.confirmed().get()) == bytes));
         }
     }
 }

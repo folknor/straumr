@@ -184,15 +184,23 @@ fn each_mode_asks_for_its_permissions_and_no_more() {
         };
         let options = |exclusive| UploadOptions {
             mode,
-            exclusive,
-            fsync: true,
+            overwrite: if exclusive {
+                straumr_sftp::Overwrite::Exclusive
+            } else {
+                straumr_sftp::Overwrite::Replace
+            },
+            durability: straumr_sftp::Durability::Fsync,
         };
         let finish = [Extension::FSYNC.name, "close"];
 
         // A nonexclusive one that got nowhere starts over, and may create again.
         let open = format!("open 0x1a {created}");
         let fresh = Server::default();
-        let nowhere = UploadCheckpoint::resume(path.clone(), 0, true);
+        let nowhere = UploadCheckpoint::resume(
+            path.clone(),
+            straumr_sftp::Offset::new(0),
+            straumr_sftp::Provenance::MadeByThisUpload,
+        );
         for checkpoint in [UploadCheckpoint::default(), nowhere.clone()] {
             let before = [&open, "write", "fstat"];
             expect(&fresh, &options(false), Some(checkpoint), &before, &finish);
@@ -212,7 +220,15 @@ fn each_mode_asks_for_its_permissions_and_no_more() {
         };
         for exclusive in [false, true] {
             // Only an exclusive one has to know who made the file.
-            let checkpoint = UploadCheckpoint::resume(path.clone(), 3, exclusive);
+            let checkpoint = UploadCheckpoint::resume(
+                path.clone(),
+                straumr_sftp::Offset::new(3),
+                if exclusive {
+                    straumr_sftp::Provenance::MadeByThisUpload
+                } else {
+                    straumr_sftp::Provenance::Unknown
+                },
+            );
             let options = options(exclusive);
             expect(&begun, &options, Some(checkpoint), &before, &finish);
         }
@@ -228,7 +244,7 @@ fn each_mode_asks_for_its_permissions_and_no_more() {
 fn exact() -> UploadOptions {
     UploadOptions {
         mode: UploadMode::Exact(WANTED),
-        fsync: true,
+        durability: straumr_sftp::Durability::Fsync,
         ..UploadOptions::default()
     }
 }
@@ -276,7 +292,7 @@ fn a_mode_that_is_refused_fails_the_upload_after_all_of_its_data() {
         sftp.upload_with(remote("/a"), &b"x"[..], &exact(), &mut checkpoint)
             .unwrap_err(),
     );
-    assert_eq!(checkpoint.offset(), 1);
+    assert_eq!(checkpoint.offset().get(), 1);
     // The next attempt has only the mode to see to, or with another one nothing.
     refused(
         sftp.upload_with(remote("/a"), io::empty(), &exact(), &mut checkpoint)
@@ -292,8 +308,8 @@ fn a_mode_that_is_refused_fails_the_upload_after_all_of_its_data() {
     let result = sftp.upload_atomic(remote("/a"), &b"x"[..], &exact());
     refused(result.unwrap_err());
     let record = sftp.interrupted_upload().unwrap();
-    assert_eq!(record.publication, Publication::NotPublished);
-    assert_eq!(record.leftover, Leftover::None);
+    assert_eq!(record.publication(), Publication::NotPublished);
+    assert_eq!(record.leftover(), Leftover::None);
     sftp.close().unwrap();
     let resumed = ["open 0x2 nothing", "fstat", "size 1", "fstat"];
     let expected = [
@@ -324,7 +340,7 @@ fn a_file_that_has_its_mode_can_still_fail_in_the_flush_the_close_or_the_answer(
             Error::Status { operation: op, .. } => assert_eq!(op, operation),
             error => panic!("{error}"),
         }
-        assert_eq!(checkpoint.offset(), 1);
+        assert_eq!(checkpoint.offset().get(), 1);
         drop(sftp.close());
         let expected = [&done[..], &[Extension::FSYNC.name, "close"]].concat();
         assert_eq!(server.asked(), expected);
@@ -342,7 +358,7 @@ fn a_file_that_has_its_mode_can_still_fail_in_the_flush_the_close_or_the_answer(
     };
     assert!(matches!(change, Mutation::SetFileAttrs { attrs, .. }
         if attrs.permissions == Some(WANTED)));
-    assert_eq!(checkpoint.offset(), 1);
+    assert_eq!(checkpoint.offset().get(), 1);
     assert_eq!(server.asked(), done);
 }
 
@@ -362,8 +378,8 @@ fn a_temporary_file_that_gets_neither_its_mode_nor_its_removal_is_reported() {
         })
     ));
     let record = sftp.interrupted_upload().unwrap();
-    assert_eq!(record.publication, Publication::NotPublished);
-    assert_eq!(record.leftover, Leftover::Present);
+    assert_eq!(record.publication(), Publication::NotPublished);
+    assert_eq!(record.leftover(), Leftover::Present);
     assert_eq!(server.asked().last().unwrap(), "remove");
 }
 
@@ -375,8 +391,8 @@ fn an_exclusive_atomic_upload_needs_no_extension() {
         let mut sftp = answering(quick(), &[], move |r| scripted.answer(r));
         let options = UploadOptions {
             mode,
-            exclusive: true,
-            fsync: false,
+            overwrite: straumr_sftp::Overwrite::Exclusive,
+            durability: straumr_sftp::Durability::Close,
         };
         sftp.upload_atomic(remote("/a"), &b"x"[..], &options)
             .unwrap();
@@ -413,7 +429,11 @@ mod openssh {
     fn with(mode: UploadMode, exclusive: bool) -> UploadOptions {
         UploadOptions {
             mode,
-            exclusive,
+            overwrite: if exclusive {
+                straumr_sftp::Overwrite::Exclusive
+            } else {
+                straumr_sftp::Overwrite::Replace
+            },
             ..UploadOptions::default()
         }
     }
@@ -492,12 +512,15 @@ mod openssh {
                 .upload_with(&path, Broken, &options, &mut checkpoint)
                 .unwrap_err();
             assert!(matches!(error, Error::Local { .. }), "{error}");
-            assert_eq!((checkpoint.offset(), mode_of(&dir, name)), (0, between));
+            assert_eq!(
+                (checkpoint.offset().get(), mode_of(&dir, name)),
+                (0, between)
+            );
             #[expect(clippy::disallowed_methods, reason = "a regular file of this test")]
             let file = fs::OpenOptions::new().write(true).open(dir.path(name));
             let result = sftp.upload_with(&path, &b"x"[..], &options, &mut checkpoint);
             if file.is_ok() {
-                assert_eq!(result.unwrap(), 1);
+                assert_eq!(result.unwrap().get(), 1);
             } else {
                 assert_eq!(between, 0o440);
                 refused_open(&result.unwrap_err());
@@ -546,7 +569,7 @@ mod openssh {
                     .upload_with(&path, source, &with(first, exclusive), &mut checkpoint)
                     .unwrap_err();
                 assert!(matches!(error, Error::Local { .. }), "{error}");
-                let offset = usize::try_from(checkpoint.offset()).unwrap();
+                let offset = usize::try_from(checkpoint.offset().get()).unwrap();
                 assert!(0 < offset && offset < content.len(), "{offset}");
                 assert_eq!(mode_of(&dir, &name), between, "{name}");
 

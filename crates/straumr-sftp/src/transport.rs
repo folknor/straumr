@@ -13,19 +13,32 @@ use straumr_time::Deadline;
 use crate::error::Failure;
 use crate::session::{ReceiveError, Session};
 
+pub(crate) fn deadline_poll(deadline: Deadline, now: Instant) -> Poll<()> {
+    if deadline.passed(now) {
+        Poll::Ready(())
+    } else {
+        Poll::Pending
+    }
+}
+
 /// An observed failure wins even on the deadline wake. A finished writer
 /// still gets a last process observation. No new output starts once late.
-pub(crate) fn close_output(
-    failed: bool,
-    finished: bool,
-    late: bool,
-) -> Result<Option<Close>, TransportEnd> {
-    if failed {
-        Err(TransportEnd::Ended)
-    } else if late && !finished {
-        Ok(Some(Close::Expired))
-    } else {
-        Ok(None)
+pub(crate) enum Output {
+    Failed,
+    Finished,
+    Pending,
+}
+impl Output {
+    pub(crate) fn check(
+        self,
+        deadline: Poll<()>,
+    ) -> Result<std::ops::ControlFlow<()>, TransportEnd> {
+        use std::ops::ControlFlow;
+        match self {
+            Self::Failed => Err(TransportEnd::Ended),
+            Self::Pending if deadline.is_ready() => Ok(ControlFlow::Break(())),
+            Self::Pending | Self::Finished => Ok(ControlFlow::Continue(())),
+        }
     }
 }
 
@@ -112,7 +125,7 @@ pub(crate) trait Transport {
     }
 
     /// Bytes the server's side has accepted. Any change is progress.
-    fn bytes_written(&self) -> u64;
+    fn bytes_written(&self) -> crate::session::OutputPosition;
 
     /// What is known about the end so far. The process is stopped, and nothing
     /// is waited for.
@@ -143,6 +156,12 @@ pub(crate) trait Source {
 
 /// Where the bytes of a download go.
 pub(crate) trait Sink {
+    fn write_error(_: &crate::RemotePath, source: io::Error) -> crate::Error {
+        crate::Error::Local {
+            operation: crate::LocalOp::WriteSink,
+            source: source.into(),
+        }
+    }
     fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>>;
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
 }
@@ -169,6 +188,9 @@ pub(crate) fn reserve<T>(items: &mut Vec<T>, additional: usize) -> io::Result<()
 }
 
 impl Sink for Collection {
+    fn write_error(path: &crate::RemotePath, _: io::Error) -> crate::Error {
+        crate::Error::LimitExceeded(crate::Limit::Collection(path.clone()))
+    }
     fn poll_write(&mut self, _: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
         Poll::Ready(self.append(data, isize::MAX as usize))
     }
@@ -190,6 +212,9 @@ fn collection_failures_preserve_the_existing_prefix() {
         reserve(&mut sink.0, usize::MAX).unwrap_err().kind(),
         io::ErrorKind::OutOfMemory
     );
+    let path = crate::RemotePath::new("/file").unwrap();
+    let error = Collection::write_error(&path, sink.append(b"x", 3).unwrap_err());
+    assert!(matches!(error, crate::Error::LimitExceeded(crate::Limit::Collection(p)) if p == path));
     assert_eq!(sink.0, b"one");
 }
 
@@ -219,8 +244,8 @@ pub(crate) fn checked_write(count: usize, offered: usize) -> io::Result<usize> {
     }
     if count > offered {
         return Err(io::Error::other(crate::LocalFault::Count {
-            offered,
-            claimed: count,
+            offered: crate::model::Offered::new(offered),
+            claimed: crate::model::Claimed::new(count),
         }));
     }
     Ok(count)
@@ -231,8 +256,8 @@ pub(crate) fn checked_write(count: usize, offered: usize) -> io::Result<usize> {
 pub(crate) fn checked_read(count: usize, room: usize) -> io::Result<usize> {
     if count > room {
         return Err(io::Error::other(crate::LocalFault::Count {
-            offered: room,
-            claimed: count,
+            offered: crate::model::Offered::new(room),
+            claimed: crate::model::Claimed::new(count),
         }));
     }
     Ok(count)

@@ -23,7 +23,7 @@ fn exchange() -> Result<()> {
         let (true, Some(_)) = (entry.attrs.is_file(), entry.name.as_local()) else {
             continue;
         };
-        let data = sftp.read(inbox.join(&entry.name), 10_000_000)?;
+        let data = sftp.read(inbox.join(&entry.name), straumr_sftp::ByteCount::new(10_000_000))?;
         println!("{}: {} bytes", entry.name, data.len());
     }
     let order = RemotePath::new("/outbox/order.edi")?;
@@ -121,7 +121,12 @@ values can be returned too.
 - Keep `DownloadCheckpoint` or `UploadCheckpoint` to resume across attempts or
   sessions (`UploadCheckpoint::resume` reconstructs one from saved state).
   `UploadOptions` controls permissions (`UploadMode::ServerDefault`, `OnCreate`,
-  `Exact`), `exclusive` creation, and server-side `fsync`.
+  `Exact`), `Overwrite` and `Durability`. `Overwrite::Exclusive` asks for an
+  exclusive open on direct uploads and a non-replacing rename on atomic uploads.
+  `Durability::Fsync` requires server-side fsync before close.
+  Restore a checkpoint with an `Offset` and `Provenance::Unknown` unless you
+  can vouch for creation. `Provenance::MadeByThisUpload` authorizes truncation
+  even at offset zero when resuming an exclusive upload.
 
 ### Unconfirmed changes and dropped futures
 
@@ -137,7 +142,7 @@ server. Plain `upload` discards its private checkpoint.
 ```rust,no_run
 use straumr_sftp::{RemotePath, Result, Sftp, UploadCheckpoint, UploadOptions};
 
-fn send(sftp: &mut Sftp, path: &RemotePath, data: &[u8]) -> Result<u64> {
+fn send(sftp: &mut Sftp, path: &RemotePath, data: &[u8]) -> Result<straumr_sftp::ByteCount> {
     let mut checkpoint = UploadCheckpoint::default();
     let result = sftp.upload_with(path, data, &UploadOptions::default(), &mut checkpoint);
     eprintln!("Acknowledged {} bytes", checkpoint.offset());
@@ -145,13 +150,13 @@ fn send(sftp: &mut Sftp, path: &RemotePath, data: &[u8]) -> Result<u64> {
 }
 ```
 
-For `upload_atomic`, check `interrupted_upload()` for a leftover temporary
+For `upload_atomic`, check `interrupted_upload()` and its `leftover()` for a leftover temporary
 file. An unanswered final rename gives `Error::CommitUnknown`. This error also
 means that the server refused the rename but then had no temporary file to remove,
 so the target may have been replaced all the same.
 
 After `Error::SizeMismatch` or `Error::Changed` an upload starts over, and an
-`exclusive` one is refused while its file is there. `UploadCheckpoint` says how to
+exclusive one is refused while its file is there. `UploadCheckpoint` says how to
 go on in it.
 
 With `tokio`, dropping a future does not cancel an in-flight request. The next

@@ -11,7 +11,7 @@ fn a_dropped_open_closes_its_file_once() {
         stat(&mut sftp).await.unwrap();
         stat(&mut sftp).await.unwrap();
         assert_eq!(*stage.requests.lock().unwrap(), [OPEN, CLOSE, STAT, STAT]);
-        assert_eq!(only(sftp.take_dropped_changes()).outcome, Outcome::Done);
+        assert_eq!(only(sftp.take_dropped_changes()).outcome(), &Outcome::Done);
     });
 }
 
@@ -53,8 +53,8 @@ fn closes_dropped_before_they_were_sent_are_made_up_for_and_told() {
         assert_eq!(dropped.changes.len(), 2);
         assert!(dropped.changes[0].id < dropped.changes[1].id);
         for change in dropped.changes {
-            assert_eq!(change.change.operation(), Op::Close);
-            assert!(matches!(change.outcome, Outcome::Refused { .. }));
+            assert_eq!(change.change().operation(), Op::Close);
+            assert!(matches!(change.outcome(), Outcome::Refused { .. }));
         }
         let closes = log.lock().unwrap().iter().filter(|&&k| k == CLOSE).count();
         assert_eq!(closes, 2);
@@ -82,7 +82,7 @@ fn a_close_on_a_dead_session_is_not_sent() {
             .take_dropped_changes()
             .changes
             .into_iter()
-            .map(|change| change.outcome)
+            .map(DroppedChange::into_outcome)
             .collect();
         // The first was sent: a close is what the server hung up on.
         assert_eq!(outcomes, [Outcome::Unknown, Outcome::NotSent]);
@@ -150,7 +150,7 @@ fn an_outcome_survives_until_its_call_has_returned() {
         let changes = sftp.take_dropped_changes().changes;
         let outcomes: Vec<_> = changes
             .iter()
-            .map(|c| (c.change.operation(), &c.outcome))
+            .map(|c| (c.change().operation(), c.outcome()))
             .collect();
         assert!(
             matches!(
@@ -190,10 +190,10 @@ async fn closing(
 }
 
 fn closes(dropped: &DroppedChanges) -> Vec<(String, Outcome)> {
-    assert_eq!((dropped.uploads.len(), dropped.forgotten), (0, 0));
+    assert_eq!((dropped.uploads.len(), dropped.forgotten.get()), (0, 0));
     let told = |change: &DroppedChange| {
-        assert_eq!(change.change.operation(), Op::Close);
-        (change.change.path().to_string(), change.outcome.clone())
+        assert_eq!(change.change().operation(), Op::Close);
+        (change.change().path().to_string(), change.outcome().clone())
     };
     dropped.changes.iter().map(told).collect()
 }

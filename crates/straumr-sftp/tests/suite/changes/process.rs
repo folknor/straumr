@@ -24,7 +24,7 @@ fn a_short_reply_is_delivered_before_the_last_words() {
     };
     let command = || common::process(rest, &replies);
     let wants = DownloadOptions::default();
-    let check = |result: Result<u64>, got: &[u8], offset| {
+    let check = |result: Result<straumr_sftp::ByteCount>, got: &[u8], offset| {
         assert!(matches!(result, Err(Error::Closed(_))), "{result:?}");
         assert_eq!((got, offset), (&b"abcdef"[..], 6));
     };
@@ -32,13 +32,13 @@ fn a_short_reply_is_delivered_before_the_last_words() {
     let mut sftp = straumr_sftp::Sftp::from_command(command(), options()).unwrap();
     let (mut got, mut checkpoint) = (Vec::new(), DownloadCheckpoint::default());
     let result = sftp.download_with(remote("/a"), &mut got, &wants, &mut checkpoint);
-    check(result, &got, checkpoint.offset());
+    check(result, &got, checkpoint.offset().get());
     run(async {
         let mut sftp = Sftp::from_command(command(), options()).await.unwrap();
         let (mut got, mut checkpoint) = (Vec::new(), DownloadCheckpoint::default());
         let result = sftp
             .download_with(remote("/a"), &mut got, &wants, &mut checkpoint)
             .await;
-        check(result, &got, checkpoint.offset());
+        check(result, &got, checkpoint.offset().get());
     });
 }

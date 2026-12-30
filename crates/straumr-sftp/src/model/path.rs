@@ -12,7 +12,13 @@ pub struct RemotePath {
     // Share storage so keeping all missing ancestors costs linear space.
     bytes: Arc<[u8]>,
     end: usize,
-    peer: bool,
+    origin: Origin,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Local,
+    Peer,
 }
 
 impl PartialEq for RemotePath {
@@ -37,18 +43,18 @@ impl RemotePath {
         if bytes.contains(&0) {
             return Err(Error::InvalidPath(crate::PathFault::Nul));
         }
-        Ok(Self::from_valid(bytes.into(), false))
+        Ok(Self::from_valid(bytes.into(), Origin::Local))
     }
 
     pub(crate) fn from_server(bytes: impl AsRef<[u8]>) -> Result<Self> {
         let mut path = Self::new(bytes)?;
-        path.peer = true;
+        path.origin = Origin::Peer;
         Ok(path)
     }
 
-    fn from_valid(bytes: Arc<[u8]>, peer: bool) -> Self {
+    fn from_valid(bytes: Arc<[u8]>, origin: Origin) -> Self {
         Self {
-            peer,
+            origin,
             end: bytes.len(),
             bytes,
         }
@@ -74,7 +80,7 @@ impl RemotePath {
             .rposition(|&b| b != b'/')
             .map_or(separator + 1, |at| at + 1);
         Some(Self {
-            peer: self.peer,
+            origin: self.origin,
             bytes: Arc::clone(&self.bytes),
             end,
         })
@@ -100,7 +106,7 @@ impl RemotePath {
             bytes.push(b'/');
         }
         bytes.extend_from_slice(name.as_bytes());
-        Self::from_valid(bytes.into(), self.peer)
+        Self::from_valid(bytes.into(), self.origin)
     }
 
     pub(crate) fn temporary(&self, entropy: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<Self> {
@@ -118,13 +124,13 @@ impl RemotePath {
         }
         let mut bytes = self.as_bytes()[..self.end - file.len()].to_vec();
         bytes.extend_from_slice(tag.as_bytes());
-        Ok(Self::from_valid(bytes.into(), self.peer))
+        Ok(Self::from_valid(bytes.into(), self.origin))
     }
 }
 
 impl fmt::Display for RemotePath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.peer {
+        if self.origin == Origin::Peer {
             Line(self.as_bytes()).fmt(f)
         } else {
             WholeLine(self.as_bytes()).fmt(f)
