@@ -22,6 +22,11 @@ enum Life {
     Login {
         until: Deadline,
     },
+    /// The details of a timeout are still to be collected.
+    Expired {
+        until: Deadline,
+        limit: Expired,
+    },
     Over(End),
 }
 
@@ -120,9 +125,18 @@ impl Attempt {
         }
     }
 
+    /// The time ran out, `until` which the details can be waited for.
+    pub(super) fn expire(&mut self, limit: Expired, until: Deadline) {
+        if self.live() {
+            self.state = Life::Expired { until, limit };
+        }
+    }
+
     pub(super) fn waiting(&self) -> Option<Deadline> {
         match self.state {
-            Life::Login { until } | Life::Over(End::Waiting(until)) => Some(until),
+            Life::Login { until }
+            | Life::Expired { until, .. }
+            | Life::Over(End::Waiting(until)) => Some(until),
             _ => None,
         }
     }
@@ -140,6 +154,7 @@ impl Attempt {
                     _ => Error::Connect(failure),
                 });
             }
+            Life::Expired { limit, .. } => self.fail(limit.error(failure)),
             Life::Over(End::Waiting(_)) => {
                 self.state = Life::Over(End::Pending(Error::Closed(failure)));
             }

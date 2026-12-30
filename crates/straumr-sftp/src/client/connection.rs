@@ -323,7 +323,13 @@ impl<T: Transport> Connection<T> {
                 self.life.wait(until);
                 return;
             }
-            Reason::Timeout(limit) => limit.error(self.transport.known_failure()),
+            // What is known by now is taken, and nothing more is waited for than that the
+            // observer has heard of it.
+            Reason::Timeout(limit) => {
+                let now = Deadline::after(self.transport.now(), Duration::ZERO);
+                self.life.expire(limit, now);
+                return;
+            }
             Reason::Transport(TransportEnd::Session(error)) => {
                 self.transport.abort();
                 error.into_error()
@@ -361,6 +367,8 @@ impl<T: Transport> Connection<T> {
             poll_fn(|cx| wait.client.poll_words(cx)).await;
             wait.over = true;
         }
+        // Words that were cut short have not been waited for.
+        poll_fn(|cx| self.transport.poll_told(cx)).await;
         self.life.fault()
     }
 

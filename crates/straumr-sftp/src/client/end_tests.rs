@@ -79,6 +79,10 @@ impl Transport for Script {
         self.failure.clone()
     }
 
+    fn poll_told(&mut self, _: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
+    }
+
     fn poll_failure(&mut self, _: &mut Context<'_>, _: Deadline) -> Poll<Failure> {
         if self.lingers {
             Poll::Pending

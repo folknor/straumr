@@ -77,6 +77,84 @@ fn resolver_failure_does_not_bypass_a_system_script() {
     assert!(matches!(&routes[..], [Route::Proxy(p)] if p.host() == "recovered"));
 }
 
+/// Most networks have no host `wpad`, and that is no failure of the search. A resolver that
+/// cannot say whether there is one is: the script may be the one this machine is meant to use.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn a_search_for_a_name_that_does_not_exist_goes_on() {
+    use std::sync::Mutex;
+    use straumr_http::socket::LookupError;
+    struct Names(Mutex<Vec<String>>, fn(std::io::Error) -> LookupError);
+    impl straumr_http::Resolver for Names {
+        fn resolve(&self, host: &str, _: u16) -> straumr_http::Resolve {
+            self.0.lock().unwrap().push(host.into());
+            let answer = Err((self.1)(std::io::ErrorKind::NotFound.into()));
+            Box::pin(async move { answer })
+        }
+    }
+    let target = Target::parse("https://outside.example/").unwrap();
+    let ask = |names: &Arc<Names>, named: bool, manual: bool, policy| {
+        let mut rules = SystemRules::new(Origin::Application);
+        rules.discovery = straumr_proxy::Discovery::Search;
+        rules.pac = named.then(|| {
+            let script = "function FindProxyForURL() { return 'PROXY named:1'; }";
+            straumr_proxy::PacSource::inline(script)
+        });
+        if manual {
+            let proxy = straumr_proxy::Proxy::parse("manual:1").unwrap();
+            rules.proxies.https = straumr_proxy::ProxySlot::from(proxy);
+        }
+        let mut tuning = straumr_proxy::PacTuning::default();
+        let resolver: Arc<dyn straumr_http::Resolver> = Arc::<Names>::clone(names);
+        tuning.script.inputs = straumr_proxy::PacInputs::default()
+            .hostname(|_| Ok(Some("pc.office.corp.example.com".into())))
+            .fetch_resolver(resolver);
+        Resolver::builder()
+            .environment([("", ""); 0])
+            .settings(rules)
+            // Nobody there says what the lease has.
+            .helper_environment([("PATH", "/nowhere")])
+            .unwrap()
+            .pac_tuning(tuning)
+            .pac_failure(policy)
+            .build()
+            .lookup(&target)
+    };
+    for policy in [PacFailure::NextSource, PacFailure::Error] {
+        for (named, manual, next) in [
+            (true, true, Some("named")),
+            (false, true, Some("manual")),
+            (false, false, None),
+        ] {
+            let names = Arc::new(Names(Mutex::default(), LookupError::Missing));
+            let routes = ask(&names, named, manual, policy).unwrap();
+            let host = match &routes[..] {
+                [Route::Proxy(proxy)] => Some(proxy.host()),
+                [Route::Direct] => None,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(host.as_deref(), next);
+            let asked = names.0.lock().unwrap();
+            assert_eq!(
+                asked[..2],
+                ["wpad.office.corp.example.com", "wpad.corp.example.com"]
+            );
+        }
+        let names = Arc::new(Names(Mutex::default(), LookupError::Unknown));
+        let error = ask(&names, true, true, policy).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::PacLookup {
+                discovery: straumr_proxy::PacDiscovery::Wpad(Some(
+                    straumr_proxy::WpadCandidate::Guess { index }
+                )),
+                ..
+            } if index.get() == 0
+        ));
+        assert_eq!(*names.0.lock().unwrap(), ["wpad.office.corp.example.com"]);
+    }
+}
+
 #[test]
 fn a_script_picks_the_proxy() {
     let (https, _, policy) = https_origin();

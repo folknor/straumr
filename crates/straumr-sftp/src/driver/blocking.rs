@@ -880,7 +880,14 @@ impl Transport for Pipes {
     }
 
     fn known_failure(&mut self) -> Failure {
-        self.last_words()
+        let failure = self.last_words();
+        crate::reports::told(self.shared.session);
+        failure
+    }
+
+    /// [`Self::known_failure`] has waited for it.
+    fn poll_told(&mut self, _: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
     }
 
     fn poll_failure(&mut self, _: &mut Context<'_>, deadline: Deadline) -> Poll<Failure> {

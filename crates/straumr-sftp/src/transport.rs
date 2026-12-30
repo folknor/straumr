@@ -126,11 +126,17 @@ pub(crate) trait Transport {
     fn bytes_written(&self) -> crate::session::OutputPosition;
 
     /// What is known about the end so far. The process is stopped, and nothing
-    /// is waited for.
+    /// is waited for, except that a driver that blocks lets the observer hear of it first.
+    /// With any other, [`Transport::poll_told`] has to be waited for before the caller gets it.
     fn known_failure(&mut self) -> Failure;
 
-    /// Wait for what the process says before it ends, until `deadline`. The
-    /// rest is as [`Transport::known_failure`].
+    /// Ready once the observer has heard of every failure that is known. That takes as long as
+    /// the observer does, and no deadline ends it.
+    fn poll_told(&mut self, cx: &mut Context<'_>) -> Poll<()>;
+
+    /// Wait for what the process says before it ends, until `deadline`, and then until the
+    /// observer has heard of it. The rest is as [`Transport::known_failure`], which has the
+    /// same to give if this is not waited for to its end.
     fn poll_failure(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<Failure>;
 
     /// Send the rest of the output, close it, and let the other side finish.

@@ -120,6 +120,9 @@ struct Pipes {
     /// What `written` was when `poll_step` last returned.
     reported: crate::session::OutputPosition,
     failure: Option<PipeFailure>,
+    /// The last words, while the observer still hears of what is in them. The process is gone
+    /// by then, so nobody could ask for them again.
+    untold: Option<Failure>,
 }
 
 impl Pipes {
@@ -332,14 +335,23 @@ impl Transport for Pipes {
     }
 
     fn known_failure(&mut self) -> Failure {
-        self.last_words()
+        self.untold.take().unwrap_or_else(|| self.last_words())
+    }
+
+    fn poll_told(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        crate::reports::poll_told(self.session, cx)
     }
 
     fn poll_failure(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<Failure> {
-        let late = self.poll_deadline(cx, deadline);
-        if let Some(process) = &mut self.process {
-            let _outcome = ready!(process.poll_end(cx, crate::process::WaitFor::Complete, late));
+        if self.untold.is_none() {
+            let late = self.poll_deadline(cx, deadline);
+            if let Some(process) = &mut self.process {
+                let _outcome =
+                    ready!(process.poll_end(cx, crate::process::WaitFor::Complete, late));
+            }
+            self.untold = Some(self.last_words());
         }
+        ready!(self.poll_told(cx));
         Poll::Ready(self.known_failure())
     }
 
@@ -787,6 +799,7 @@ impl Sftp {
             written: Default::default(),
             reported: Default::default(),
             failure: None,
+            untold: None,
         };
         let client = Client::start(pipes, options, attempt).await?;
         Ok(Self { client })
@@ -902,6 +915,7 @@ mod tests {
             written: Default::default(),
             reported: Default::default(),
             failure: None,
+            untold: None,
         };
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(matches!(
@@ -951,6 +965,103 @@ mod tests {
             ),
             "{result:?}"
         );
+    }
+
+    /// The observer hears of a failure on another thread, and returns only when a task of this
+    /// runtime lets it. The session waits for that without its thread, whether its process
+    /// ended or its time, and whoever asks again after a dropped call waits too.
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_observer_does_not_stop_the_runtime() {
+        use std::sync::{atomic::AtomicBool, mpsc};
+        use straumr_test_support::{eventually_async, patience, watched, when_woken};
+
+        async fn case(expires: bool, dropped: bool) {
+            // The end comes with the first byte behind INIT.
+            const SERVER: &str = r"dd bs=1 count=9 >/dev/null 2>&1
+                printf '\000\000\000\005\002\000\000\000\003'
+                dd bs=1 count=1 >/dev/null 2>&1";
+            let mut command = straumr_test_support::HostTool::Sh.command();
+            command.args(["-c", SERVER]);
+            let options = SessionOptions::default();
+            let (mut timer, deadline) = begin(&options).unwrap();
+            let timeout = options.connect_timeout;
+            let attempt = crate::driver::Attempt::new(deadline, timeout);
+            let session = attempt.id();
+            let launch = Launch::Custom(command, None);
+            let (stdout, stdin, process) =
+                Sftp::prepare_process(launch, timeout, &mut timer, deadline, session)
+                    .await
+                    .unwrap();
+            let state = Arc::clone(&process.stderr);
+            let (stdout, stdin) = (Box::pin(stdout), Box::pin(stdin));
+            let mut sftp = Sftp::start(stdout, stdin, Some(process), options, timer, attempt)
+                .await
+                .unwrap();
+
+            let (called, call) = mpsc::channel();
+            let (go, wait) = mpsc::channel::<()>();
+            let heard = Arc::new(AtomicBool::new(false));
+            let hears = Arc::clone(&heard);
+            let teller = std::thread::spawn(move || {
+                let observer = move |_| {
+                    called.send(()).unwrap();
+                    wait.recv().unwrap();
+                    hears.store(true, Ordering::SeqCst);
+                };
+                straumr_test_support::observe(observer, || {
+                    let error = io::ErrorKind::InvalidData;
+                    crate::process::record(&state, &[], Err(error.into()));
+                });
+            });
+            call.recv().unwrap();
+
+            if expires {
+                sftp.set_deadline(Duration::ZERO);
+            }
+            let path = RemotePath::new("/file").unwrap();
+            let result = {
+                let mut asked = Box::pin(sftp.stat(path.clone()));
+                let waits = eventually_async("the session to wait for the observer", async || {
+                    crate::reports::awaited(session)
+                });
+                ::tokio::select! {
+                    result = when_woken(asked.as_mut()) => panic!("{result:?}"),
+                    () = waits => {}
+                }
+                if dropped {
+                    None
+                } else {
+                    go.send(()).unwrap();
+                    Some(asked.await)
+                }
+            };
+            let result = match result {
+                Some(result) => result,
+                None => {
+                    go.send(()).unwrap();
+                    sftp.stat(path).await
+                }
+            };
+            assert!(heard.load(Ordering::SeqCst));
+            let failure = match (result, expires) {
+                (Err(Error::Closed(failure)), false)
+                | (Err(Error::TimedOut { failure, .. }), true) => failure,
+                (other, _) => panic!("{other:?}"),
+            };
+            assert_eq!(failure.io().unwrap().operation, PipeOp::ReadStderr);
+            straumr_test_support::joined("the observer", patience(), teller);
+        }
+
+        for (expires, dropped) in [(false, false), (false, true), (true, false), (true, true)] {
+            watched(patience(), move || {
+                ::tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(case(expires, dropped));
+            });
+        }
     }
 
     #[::tokio::test]

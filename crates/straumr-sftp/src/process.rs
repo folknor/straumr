@@ -30,16 +30,14 @@ pub(crate) trait ProcessLink {
     fn interrupt(&mut self);
     fn reap(&mut self) -> Option<StopFailure>;
 
+    /// All that the caller gets passes here. The observer may still be hearing of it: the
+    /// driver waits for that afterwards, since the cleanup waits for nobody.
     fn last_words(&mut self) -> Failure {
         let mut failure = self.snapshot();
         failure.transport = self.pipe_failure().map(Box::new);
         let cleanup = self.stop();
         if let Some(process) = &mut failure.process {
             process.cleanup = cleanup;
-        }
-        // All that the caller gets passes here. Behind the cleanup, which waits for nobody.
-        if let Some(session) = failure.session {
-            crate::reports::told(session);
         }
         failure
     }
