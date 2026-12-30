@@ -19,6 +19,7 @@ import check_workspace as workspace
 import ci_doctest_runner as runner
 import ci_required_tests as required
 import fuzz_runner as fuzz
+import notes_entries as notes
 from check_vectors import crypto, mldsa_pin_errors
 import vectors
 
@@ -808,6 +809,124 @@ class Checks(unittest.TestCase):
                 file.write("| incomplete |\n")
             with self.assertRaisesRegex(SystemExit, "malformed row"):
                 run("x", "--seconds", "10", "--again")
+
+
+class NotesEntries(unittest.TestCase):
+    BUGS = (b"# Bugs\n\nRules.\n\n## BUG-001 - One\n\nSee CON-010, CON-0101.  \n\n"
+            b"## BUG-002 - Two\n\n- ```\n  a\n  ```\n\n```md\n## CON-001 - Quoted\n```\n\r\n\n\n## Plain\n\nCON-001\n")
+    CONS = b"# Cons\n\n## CON-001 - A\n\nBUG-002 \xff\n\n## CON-010 - B\n\nLast, with BUG-001."
+
+    def setUp(self):
+        # The script finds the notes beside its own directory, so a copy of it works on these.
+        # The directory is in the checkout, ignored by git.
+        parent = release.ROOT / "data/scratch"
+        parent.mkdir(parents=True, exist_ok=True)
+        directory = tempfile.TemporaryDirectory(dir=parent)
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        (root / "scripts").mkdir()
+        self.notes = root / "notes"
+        self.notes.mkdir()
+        self.script = root / "scripts/notes_entries.py"
+        self.script.write_bytes((release.ROOT / "scripts/notes_entries.py").read_bytes())
+        self.write(self.BUGS, self.CONS)
+
+    def write(self, bugs, cons):
+        (self.notes / "bugs.md").write_bytes(bugs)
+        (self.notes / "cons.md").write_bytes(cons)
+
+    def contents(self):
+        # Every file, so that one left behind shows too.
+        return {path.name: path.read_bytes() for path in self.notes.iterdir()}
+
+    def start(self, *args):
+        return subprocess.Popen([sys.executable, "-IB", str(self.script), *args], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def run_ok(self, *args, body=b""):
+        process = self.start(*args)
+        out, err = process.communicate(body, timeout=60)
+        self.assertEqual((process.returncode, err), (0, b""))
+        return out
+
+    def refused(self, message, *args, body=b"text"):
+        before = self.contents()
+        process = self.start(*args)
+        out, err = process.communicate(body, timeout=60)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertEqual(out, b"")
+        self.assertIn(message, err.decode())
+        self.assertEqual(self.contents(), before)
+
+    def test_show(self):
+        self.assertEqual(self.run_ok("show", "CON-001"), b"## CON-001 - A\n\nBUG-002 \xff\n\n")
+        two = self.run_ok("show", "BUG-002")
+        self.assertTrue(two.startswith(b"## BUG-002 - Two\n") and two.endswith(b"```\n\r\n\n\n"))
+        self.assertEqual(self.contents(), {"bugs.md": self.BUGS, "cons.md": self.CONS})
+
+    def test_drop_keeps_every_other_byte_and_names_references(self):
+        (self.notes / "bugs.md").chmod(0o640)
+        out = self.run_ok("drop", "CON-010", "BUG-002", "CON-010").decode()
+        start, end = self.BUGS.index(b"## BUG-002"), self.BUGS.index(b"## Plain")
+        self.assertEqual(self.contents(), {"bugs.md": self.BUGS[:start] + self.BUGS[end:],
+                                           "cons.md": self.CONS[:self.CONS.index(b"## CON-010")]})
+        self.assertEqual((self.notes / "bugs.md").stat().st_mode & 0o777, 0o640)
+        self.assertEqual(out, "notes/bugs.md: dropped BUG-002\nnotes/cons.md: dropped CON-010\n"
+                              "still refer to CON-010:\n  notes/bugs.md: BUG-001\n"
+                              "still refer to BUG-002:\n  notes/cons.md: CON-001\n")
+        self.assertIn("  notes/bugs.md: ## Plain\n", self.run_ok("drop", "CON-001").decode())
+        self.assertIn("nothing refers to BUG-001", self.run_ok("drop", "BUG-001").decode())
+
+    def test_rewrite(self):
+        self.run_ok("rewrite", "BUG-002", body=b"\n\n  New.\n\n```\n## CON-009 - Quoted\n```\n\n")
+        start, end = self.BUGS.index(b"## BUG-002"), self.BUGS.index(b"\n\r\n\n\n## Plain")
+        new = b"## BUG-002 - Two\n\n  New.\n\n```\n## CON-009 - Quoted\n```"
+        self.assertEqual(self.contents()["bugs.md"], self.BUGS[:start] + new + self.BUGS[end:])
+        self.run_ok("rewrite", "CON-010", "--title", "C \\1", body=b"End.\n")
+        self.assertEqual(self.contents()["cons.md"],
+                         self.CONS[:self.CONS.index(b"## CON-010")] + b"## CON-010 - C \\1\n\nEnd.")
+
+    def test_refusals_change_nothing(self):
+        self.refused("BUG-009: no such entry", "drop", "CON-001", "BUG-009")
+        self.refused("not an ID", "drop", "CON-001", "bug")
+        self.refused("no such entry", "rewrite", "BUG-009")
+        self.refused("empty", "rewrite", "BUG-001", body=b" \n")
+        self.refused("heading", "rewrite", "BUG-001", body=b"## BUG-001 - One\n\ntext")
+        self.refused("never closed", "rewrite", "BUG-001", body=b"```\ntext")
+        self.refused("title", "rewrite", "BUG-001", "--title", "a\nb")
+        self.write(self.BUGS, self.CONS + b"\n\n## BUG-001 - Again\n")
+        for command in ("show", "drop", "rewrite"):
+            self.refused("BUG-001: occurs 2 times, in notes/bugs.md, notes/cons.md", command, "BUG-001")
+        self.write(self.BUGS + b"```\n", self.CONS)
+        self.refused("never closed", "drop", "CON-001", "BUG-001")
+
+    def test_an_edit_by_hand_is_not_lost(self):
+        path = self.notes / "bugs.md"
+        with patch.object(notes, "NOTES", self.notes):
+            documents = notes.load(["BUG-001"])
+            path.write_bytes(self.BUGS + b"by hand\n")
+            with self.assertRaisesRegex(SystemExit, "edited while this ran"):
+                notes.replace(documents, {path: b"lost"})
+        self.assertEqual(self.contents(), {"bugs.md": self.BUGS + b"by hand\n", "cons.md": self.CONS})
+
+    def test_concurrent_runs_all_take_effect(self):
+        def entry(number, body):
+            return f"## BUG-{number:03} - T\n\n{body}\n\n".encode()
+        filler = "x" * 20_000
+        self.write(b"# Bugs\n\n" + b"".join(entry(number, filler) for number in range(40)), self.CONS)
+        started = [self.start("drop", f"BUG-{number:03}") if number % 2
+                   else self.start("rewrite", f"BUG-{number:03}") for number in range(40)]
+        # All of them run before the first is given its body.
+        for number, process in enumerate(started):
+            process.stdin.write(f"new {number}".encode())
+            process.stdin.close()
+            process.stdin = None
+        for process in started:
+            err = process.communicate(timeout=60)[1]
+            self.assertEqual((process.returncode, err), (0, b""))
+        self.assertEqual(self.contents(), {
+            "bugs.md": b"# Bugs\n\n" + b"".join(entry(number, f"new {number}") for number in range(0, 40, 2)),
+            "cons.md": self.CONS})
 
 
 if __name__ == "__main__":
