@@ -284,7 +284,7 @@ fn compiled_beyond(allowed: Features) -> std::vec::Vec<&'static str> {
 /// What this build was compiled to use that a Sandy Bridge lacks.
 #[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) fn compiled_beyond_sandy_bridge() -> std::vec::Vec<&'static str> {
-    compiled_beyond(levels::named("sandybridge").features)
+    compiled_beyond(levels::Level::SANDYBRIDGE.features.unwrap())
 }
 
 /// The detected features, minus what a test or bench run masks.
@@ -294,7 +294,7 @@ fn host() -> Features {
     *HOST.get_or_init(|| {
         let found = detect();
         #[cfg(any(test, straumr_bench, straumr_probe))]
-        let found = found.intersection(process::settings().cap().features);
+        let found = process::settings().cap().limit(found);
         found
     })
 }
@@ -565,7 +565,7 @@ pub(crate) fn assert_granted_on_a_mac(needed: Features, granted: bool) {
     assert!(
         granted
             || !cfg!(target_os = "macos")
-            || !process::settings().cap().features.contains(needed),
+            || !process::settings().cap().limit(needed).contains(needed),
         "a Mac without {needed:?}"
     );
 }
@@ -603,7 +603,7 @@ mod tests {
     #[test]
     fn sandy_bridge_has_what_it_has() {
         assert_eq!(
-            levels::named("sandybridge").features.names(),
+            levels::Level::SANDYBRIDGE.features.unwrap().names(),
             [
                 "sse2",
                 "sse3",
@@ -634,7 +634,7 @@ mod tests {
             for (i, (feature, _)) in FEATURES.iter().enumerate() {
                 let without = Features(all.0 & !(1 << i));
                 assert_eq!(
-                    levels::with_only(without, token.granted),
+                    levels::with_only(Some(without), token.granted),
                     host().contains(token.required) && token.required.0 & (1 << i) == 0,
                     "{} without {feature}",
                     token.name

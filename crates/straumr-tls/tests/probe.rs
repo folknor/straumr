@@ -167,7 +167,7 @@ fn mldsa87_fragmented_mutual_authentication_after_retry() {
 #[cfg(all(straumr_probe, target_arch = "x86_64"))]
 #[test]
 fn mldsa_on_baseline_and_avx2_without_aes() {
-    for level in ["sandybridge", "avx2-no-aes"] {
+    for level in [probe::Level::SANDYBRIDGE, probe::Level::AVX2_NO_AES] {
         probe::at_level(level, mldsa87_fragmented_mutual_authentication_after_retry);
     }
 }
@@ -287,13 +287,13 @@ fn the_suites_offered_do_not_vary() {
 #[test]
 fn a_level_ends_with_what_ran_under_it() {
     let before = suites_offered();
-    let portable = probe::at_level("portable", suites_offered);
+    let portable = probe::at_level(probe::Level::PORTABLE, suites_offered);
     assert_eq!(portable[0], Suite::ChaCha20Poly1305Sha256);
     assert_eq!(suites_offered(), before);
 
     let entered = std::cell::Cell::new(false);
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        probe::at_level("portable", || {
+        probe::at_level(probe::Level::PORTABLE, || {
             assert_eq!(suites_offered(), portable);
             entered.set(true);
             std::panic::panic_any(0x5eed_u32);

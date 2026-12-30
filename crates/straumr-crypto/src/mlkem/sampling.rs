@@ -61,8 +61,7 @@ fn gen_matrix_batched<P: Permute<L>, const K: usize, const L: usize>(
         let (x, y) = orientation.suffix::<K>(done + l);
         matrix_input(seed, x, y)
     });
-    let msgs_ref: [&[u8]; L] = core::array::from_fn(|l| &msgs[l][..]);
-    let mut xof = KeccakXn::shake128(kernel, msgs_ref);
+    let mut xof = KeccakXn::new::<crate::hash::Shake128, _>(kernel, &msgs);
     let mut blocks = [[0u8; XOF_BLOCK]; L];
     let mut ctrs = [0usize; L];
     while ctrs.iter().any(|&c| c < N) {
@@ -134,8 +133,7 @@ fn getnoise_xn<P: Permute<L>, const L: usize>(
     for (l, msg) in msgs.iter_mut().enumerate() {
         noise_input(seed, base + l as u8, msg);
     }
-    let refs: [&[u8]; L] = core::array::from_fn(|l| &msgs[l][..]);
-    let mut xof = KeccakXn::shake256(kernel, refs);
+    let mut xof = KeccakXn::new::<crate::hash::Shake256, _>(kernel, &msgs);
     let mut blocks = Zeroizing::new([[0; crate::hash::Shake256::BLOCK_LEN]; L]);
     xof.squeeze_blocks(&mut blocks);
     for (p, block) in out.iter_mut().zip(blocks.iter()) {

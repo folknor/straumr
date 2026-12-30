@@ -21,7 +21,7 @@ pub(crate) const LANES8: usize = 8;
 /// `[u64; 25 * L]` needs unstable generic-const-expressions to spell.
 const MAX_STATE: usize = 25 * LANES8;
 
-use super::ExtendableOutput;
+#[cfg(test)]
 use super::keccak::MAX_RATE;
 
 /// A CPU capability that permutes `L` states at a time. The lane count belongs
@@ -35,12 +35,7 @@ pub(crate) trait Permute<const L: usize>: Copy {
 impl Permute<LANES> for Avx2 {
     #[inline]
     fn permute(self, state: &mut [u64; MAX_STATE]) {
-        avx2::keccak_p_x4(
-            self,
-            state
-                .first_chunk_mut()
-                .expect("the widest state holds the narrower one"),
-        );
+        avx2::keccak_p_x4(self, &mut state.as_chunks_mut::<100>().0[0]);
     }
 }
 
@@ -307,66 +302,34 @@ pub(crate) struct KeccakXn<K: Permute<L>, const L: usize, const RATE: usize> {
     kernel: K,
     /// Interleaved states: lane `i` of stream `l` at `L * i + l`.
     state: [u64; MAX_STATE],
-    /// Whether the state still holds the first, not-yet-extracted block
-    /// (produced by the absorb permutation).
-    fresh: bool,
-}
-
-impl<K: Permute<L>, const L: usize> KeccakXn<K, L, { super::Shake128::BLOCK_LEN }> {
-    pub(crate) fn shake128(kernel: K, msgs: [&[u8]; L]) -> Self {
-        Self::new(kernel, msgs, super::shake::DOMAIN)
-    }
-}
-
-impl<K: Permute<L>, const L: usize> KeccakXn<K, L, { super::Shake256::BLOCK_LEN }> {
-    pub(crate) fn shake256(kernel: K, msgs: [&[u8]; L]) -> Self {
-        Self::new(kernel, msgs, super::shake::DOMAIN)
-    }
 }
 
 impl<K: Permute<L>, const L: usize, const RATE: usize> KeccakXn<K, L, RATE> {
-    /// Absorbs `msgs[l]` into stream `l` with domain-separation byte `pad`.
-    /// Each message must be shorter than `rate` (a single padded block).
-    ///
-    /// # Panics
-    ///
-    /// Panics unless `rate` is a multiple of 8 no larger than [`MAX_RATE`] and
-    /// every message is shorter than `rate`. These are real assertions, not
-    /// `debug_assert!`s: an over-long message would place the domain byte
-    /// outside the absorbed `block[..rate]` region, silently producing a sponge
-    /// with no domain separation and non-injective padding that diverges from
-    /// the scalar [`super::keccak::Keccak`] on AVX2/AVX-512 hosts only. They run
-    /// once per sponge, not per block, so the cost is nil.
-    fn new(kernel: K, msgs: [&[u8]; L], pad: u8) -> Self {
-        let rate = RATE;
-        assert!(
-            rate <= MAX_RATE && rate.is_multiple_of(8),
-            "Keccak rate must be a multiple of 8 and at most MAX_RATE"
-        );
-        assert!(
-            msgs.iter().all(|msg| msg.len() < rate),
-            "each absorbed message must be shorter than the rate"
-        );
+    /// Absorb a single padded block per lane. The first squeeze performs
+    /// the first permutation, just like every subsequent squeeze.
+    pub(crate) fn new<P: super::keccak::Parameters<RATE>, const N: usize>(
+        kernel: K,
+        msgs: &[[u8; N]; L],
+    ) -> Self {
+        const { assert!(N < RATE && L <= LANES8) };
         // Absorb straight into `me.state` (rather than a local array moved
         // in afterwards) so no stray copy of the un-permuted, secret-bearing
         // state is left behind on the stack; `me` is wiped on drop.
         let mut me = KeccakXn {
             kernel,
             state: [0u64; MAX_STATE],
-            fresh: true,
         };
         // `block` holds the last padded input in the clear (e.g. ML-KEM's
         // `sigma || nonce`): wiped before returning.
         let mut block = crate::Zeroizing::new([0u8; RATE]);
         for (l, msg) in msgs.iter().enumerate() {
             block[..msg.len()].copy_from_slice(msg);
-            super::keccak::pad_block(&mut block[..], msg.len(), pad);
-            for (i, chunk) in block[..rate].as_chunks::<8>().0.iter().enumerate() {
+            super::keccak::pad_block::<P, RATE>(&mut block, msg.len());
+            for (i, chunk) in block.as_chunks::<8>().0.iter().enumerate() {
                 me.state[L * i + l] = u64::from_le_bytes(*chunk);
             }
         }
         drop(block);
-        me.permute();
         me
     }
 
@@ -376,11 +339,7 @@ impl<K: Permute<L>, const L: usize, const RATE: usize> KeccakXn<K, L, RATE> {
 
     /// Squeezes the next `rate` bytes of every stream into `out[l][..rate]`.
     pub(crate) fn squeeze_blocks(&mut self, out: &mut [[u8; RATE]; L]) {
-        if self.fresh {
-            self.fresh = false;
-        } else {
-            self.permute();
-        }
+        self.permute();
         for (l, lane_out) in out.iter_mut().enumerate() {
             for (i, chunk) in lane_out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                 *chunk = self.state[L * i + l].to_le_bytes();
@@ -452,61 +411,28 @@ mod tests {
         }
     }
 
-    /// Stands in for a kernel where the checks before it must fire.
-    #[derive(Clone, Copy)]
-    struct Unreached;
-    impl Permute<LANES> for Unreached {
-        fn permute(self, _: &mut [u64; MAX_STATE]) {
-            unreachable!("the arguments are checked first");
-        }
-    }
-
-    /// A message at least as long as the rate would push the domain byte past
-    /// `block[..rate]`, dropping domain separation entirely. The check must
-    /// fire in release builds too, so it is a real `assert!`.
-    #[test]
-    #[should_panic(expected = "shorter than the rate")]
-    fn absorb_rejects_message_at_or_above_rate() {
-        let msg = [0u8; 136];
-        let msgs: [&[u8]; LANES] = [&msg[..]; LANES];
-        let _ = KeccakXn::shake256(Unreached, msgs);
-    }
-
-    #[test]
-    #[should_panic(expected = "shorter than the rate")]
-    fn absorb_rejects_invalid_last_lane() {
-        let mut msgs: [&[u8]; LANES] = [b"first"; LANES];
-        msgs[LANES - 1] = &[0; 136];
-        let _ = KeccakXn::shake256(Unreached, msgs);
-    }
-
-    /// Likewise for a rate the interleaved block buffer cannot hold.
-    #[test]
-    #[should_panic(expected = "multiple of 8")]
-    fn absorb_rejects_oversized_rate() {
-        let msg = [0u8; 4];
-        let msgs: [&[u8]; LANES] = [&msg[..]; LANES];
-        let _ = KeccakXn::<_, LANES, { MAX_RATE + 8 }>::new(Unreached, msgs, 0x1F);
-    }
-
     fn sponge_matches_scalar<K: Permute<L>, const L: usize>(kernel: K) {
-        check_rate::<_, L, 168>(kernel);
-        check_rate::<_, L, 136>(kernel);
+        check_rate::<_, L, 168, crate::hash::Shake128>(kernel);
+        check_rate::<_, L, 136, crate::hash::Shake256>(kernel);
     }
 
-    fn check_rate<K: Permute<L>, const L: usize, const RATE: usize>(kernel: K) {
+    fn check_rate<
+        K: Permute<L>,
+        const L: usize,
+        const RATE: usize,
+        P: crate::hash::keccak::Parameters<RATE>,
+    >(
+        kernel: K,
+    ) {
         let rate = RATE;
-        let pad = 0x1f;
         let msgs_buf: [[u8; 34]; L] =
             core::array::from_fn(|l| core::array::from_fn(|i| (l * 37 + i) as u8));
-        let msgs: [&[u8]; L] = core::array::from_fn(|l| &msgs_buf[l][..]);
-        let mut x = KeccakXn::<_, L, RATE>::new(kernel, msgs, pad);
+        let mut x = KeccakXn::<_, L, RATE>::new::<P, _>(kernel, &msgs_buf);
         let mut blocks = [[0u8; RATE]; L];
-        let mut scalars: [crate::hash::keccak::Keccak; L] = core::array::from_fn(|l| {
-            let mut k = crate::hash::keccak::Keccak::new(rate);
+        let mut scalars: [crate::hash::keccak::KeccakReader<RATE>; L] = core::array::from_fn(|l| {
+            let mut k = crate::hash::keccak::Keccak::<P, RATE>::new();
             k.update(&msgs_buf[l]);
-            k.finalize(pad);
-            k
+            k.finalize()
         });
         for block_idx in 0..5 {
             x.squeeze_blocks(&mut blocks);

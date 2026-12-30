@@ -168,7 +168,7 @@ fn launch<F: Fn()>(test: &str, suite: F, expected: Option<&str>) {
     let mut valgrind = straumr_test_support::require_peer("valgrind");
     // Valgrind 3.27 reports SHA and VAES as the CPU has them, and stops at the first
     // such instruction. Up to this level it has all of them.
-    crate::cpu::process::hold_child(&mut valgrind, crate::cpu::levels::named("haswell"));
+    crate::cpu::process::hold_child(&mut valgrind, crate::cpu::levels::Level::HASWELL);
     valgrind
         .args(["--tool=memcheck", "--quiet"])
         .arg(std::format!("--error-exitcode={REPORT}"))

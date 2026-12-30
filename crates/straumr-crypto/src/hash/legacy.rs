@@ -157,22 +157,24 @@ macro_rules! digest {
 
         #[doc = $doc]
         #[derive(Clone)]
-        pub struct $name(MdBuffer<64, $compression>);
-        impl super::sealed::Implementation<<Self as Digest>::Output> for $name {
-            type Mac = super::hmac::Streaming;
+        pub struct $name {
+            state: MdBuffer<64, $compression>,
         }
+        super::block::keyed_digest!($name, $compression, IV, 64, [u32; 4], 16);
 
         impl Digest for $name {
             type Output = [u8; 16];
             type Block = [u8; 64];
             fn new() -> Self {
-                Self(MdBuffer::new(IV))
+                Self {
+                    state: MdBuffer::new(IV),
+                }
             }
             fn update(&mut self, data: &[u8]) {
-                self.0.update(data)
+                self.state.update(data)
             }
             fn finalize(self) -> [u8; 16] {
-                self.0.finalize()
+                self.state.finalize()
             }
         }
     };

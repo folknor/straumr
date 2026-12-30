@@ -42,13 +42,13 @@ mod x86 {
         /// kernel loads the hash state into registers once and keeps it there
         /// across every block, so one call over many blocks avoids the
         /// spill, reload and dispatch that repeated one-block calls incur.
-        pub(in crate::hash) fn compress256_blocks(state: &mut [u32; 8], data: &[u8]) = compress256;
+        pub(in crate::hash) fn compress256_blocks(state: &mut [u32; 8], data: &[[u8; 64]]) = compress256;
     }
 
     cpu::entry! { ShaNi => @COMPRESS_SHA1_BLOCKS
         /// SHA-1 compression of the whole 64-byte blocks of `data`, the state
         /// kept in registers as in [`compress256_blocks`].
-        pub(in crate::hash) fn compress_sha1_blocks(state: &mut [u32; 5], data: &[u8]) = compress_sha1;
+        pub(in crate::hash) fn compress_sha1_blocks(state: &mut [u32; 5], data: &[[u8; 64]]) = compress_sha1;
     }
 
     /// The round constants, a vector's worth at a time.
@@ -63,7 +63,7 @@ mod x86 {
     /// through the macro arguments, so nothing in the schedule goes through a
     /// stack-resident array or a `g % 4` index.
     #[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
-    fn compress256(state: &mut [u32; 8], data: &[u8]) {
+    fn compress256(state: &mut [u32; 8], data: &[[u8; 64]]) {
         // Per-32-bit-word byte-reverse mask (block words are big-endian).
         let mask = _mm_set_epi64x(
             0x0c0d_0e0f_0809_0a0bu64 as i64,
@@ -78,7 +78,7 @@ mod x86 {
         let s1 = _mm_shuffle_epi32(s1_0, 0x1B); // h g f e
         let mut state0 = _mm_alignr_epi8(tmp, s1, 8); // ABEF
         let mut state1 = _mm_blend_epi16(s1, tmp, 0xF0); // CDGH
-        for block in data.as_chunks::<64>().0 {
+        for block in data {
             let words = block.as_chunks::<16>().0;
             let abef_save = state0;
             let cdgh_save = state1;
@@ -211,7 +211,7 @@ mod x86 {
     /// consumed by group `g + 1`. They run for groups 1..=16, 2..=17 and 3..=18
     /// respectively, stopping once the words for group 19 (round 79) exist.
     #[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
-    fn compress_sha1(state: &mut [u32; 5], data: &[u8]) {
+    fn compress_sha1(state: &mut [u32; 5], data: &[[u8; 64]]) {
         // Whole-vector byte reverse: SHA-1 message words are big-endian and
         // the instructions want them in reverse lane order.
         let mask = _mm_set_epi64x(
@@ -223,7 +223,7 @@ mod x86 {
         // d c b a (reverse lane order), `e` sits in lane 3 un-rotated.
         let mut abcd = _mm_shuffle_epi32(cpu::from_array(&state.as_chunks::<4>().0[0]), 0x1B);
         let mut e = _mm_set_epi32(state[4] as i32, 0, 0, 0);
-        for block in data.as_chunks::<64>().0 {
+        for block in data {
             let words = block.as_chunks::<16>().0;
             let abcd_save = abcd;
             let e_save = e;
@@ -358,13 +358,13 @@ mod arm {
         /// kernel loads the hash state into registers once and keeps it there
         /// across every block, so one call over many blocks avoids the
         /// spill, reload and dispatch that repeated one-block calls incur.
-        pub(in crate::hash) fn compress256_blocks(state: &mut [u32; 8], data: &[u8]) = compress256;
+        pub(in crate::hash) fn compress256_blocks(state: &mut [u32; 8], data: &[[u8; 64]]) = compress256;
     }
 
     cpu::entry! { ArmSha2 => @COMPRESS_SHA1_BLOCKS
         /// SHA-1 compression of the whole 64-byte blocks of `data`, the state
         /// kept in registers as in [`compress256_blocks`].
-        pub(in crate::hash) fn compress_sha1_blocks(state: &mut [u32; 5], data: &[u8]) = compress_sha1;
+        pub(in crate::hash) fn compress_sha1_blocks(state: &mut [u32; 5], data: &[[u8; 64]]) = compress_sha1;
     }
 
     /// The round constants, a vector's worth at a time.
@@ -378,10 +378,10 @@ mod arm {
     /// vectors are named registers rotated through the macro arguments rather
     /// than a `g % 4`-indexed array.
     #[target_feature(enable = "sha2")]
-    fn compress256(state: &mut [u32; 8], data: &[u8]) {
+    fn compress256(state: &mut [u32; 8], data: &[[u8; 64]]) {
         let mut abcd = cpu::from_array(&state.as_chunks::<4>().0[0]);
         let mut efgh = cpu::from_array(&state.as_chunks::<4>().0[1]);
-        for block in data.as_chunks::<64>().0 {
+        for block in data {
             let words = block.as_chunks::<16>().0;
             let abcd0 = abcd;
             let efgh0 = efgh;
@@ -451,14 +451,14 @@ mod arm {
     /// in the round goes through a stack array, a `g % 4` index or a `match`
     /// (the loop form cost ~2x: 45 ns/block vs 23 ns).
     #[target_feature(enable = "sha2")]
-    fn compress_sha1(state: &mut [u32; 5], data: &[u8]) {
+    fn compress_sha1(state: &mut [u32; 5], data: &[[u8; 64]]) {
         let mut abcd = cpu::from_array(&state.as_chunks::<4>().0[0]);
         let mut e = state[4];
         let k0 = vdupq_n_u32(K1[0]);
         let k1 = vdupq_n_u32(K1[1]);
         let k2 = vdupq_n_u32(K1[2]);
         let k3 = vdupq_n_u32(K1[3]);
-        for block in data.as_chunks::<64>().0 {
+        for block in data {
             let words = block.as_chunks::<16>().0;
             let abcd0 = abcd;
             let e0 = e;

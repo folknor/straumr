@@ -20,16 +20,16 @@ fn round_key(rk: &impl Schedule, i: usize) -> u128 {
     u128::from_le_bytes(rk.keys()[i])
 }
 
-/// SubBytes (`inv == false`) or InvSubBytes on one or two states.
+/// SubBytes or InvSubBytes on one or two states.
 #[inline(always)]
-pub(super) fn sub_layer(s: &mut [u128], inv: bool) {
-    debug_assert!(s.len() <= 2);
+pub(super) fn sub_layer<D: super::Transform, const N: usize>(s: &mut [u128; N]) {
+    const { assert!(N == 1 || N == 2) };
     let mut w = [0u64; 4];
     for (pair, &x) in w.as_chunks_mut::<2>().0.iter_mut().zip(s.iter()) {
         pair[0] = x as u64;
         pair[1] = (x >> 64) as u64;
     }
-    sub_words(&mut w, inv);
+    sub_words::<D>(&mut w);
     for (pair, x) in w.as_chunks::<2>().0.iter().zip(s.iter_mut()) {
         *x = pair[0] as u128 | (pair[1] as u128) << 64;
     }
@@ -96,31 +96,31 @@ pub(super) fn inv_mix_columns(s: u128) -> u128 {
 /// Encrypts one or two states with the expanded round keys. SubBytes is
 /// a byte-wise map and ShiftRows a byte permutation, so they commute; the
 /// S-box layer runs first so both states share one bitsliced evaluation.
-fn encrypt_n<S: Schedule>(rk: &S, s: &mut [u128]) {
+fn encrypt_n<S: Schedule, const N: usize>(rk: &S, s: &mut [u128; N]) {
     let k = round_key(rk, 0);
     s.iter_mut().for_each(|x| *x ^= k);
     for round in 1..S::NR {
-        sub_layer(s, false);
+        sub_layer::<crate::cipher::aes::Forward, _>(s);
         let k = round_key(rk, round);
         s.iter_mut()
             .for_each(|x| *x = mix_columns(shift_rows(*x)) ^ k);
     }
-    sub_layer(s, false);
+    sub_layer::<crate::cipher::aes::Forward, _>(s);
     let k = round_key(rk, S::NR);
     s.iter_mut().for_each(|x| *x = shift_rows(*x) ^ k);
 }
 
 /// Decrypts one or two states (FIPS-197 inverse cipher).
-fn decrypt_n<S: Schedule>(rk: &S, s: &mut [u128]) {
+fn decrypt_n<S: Schedule, const N: usize>(rk: &S, s: &mut [u128; N]) {
     let k = round_key(rk, S::NR);
     s.iter_mut().for_each(|x| *x ^= k);
     for round in (1..S::NR).rev() {
-        sub_layer(s, true);
+        sub_layer::<crate::cipher::aes::Inverse, _>(s);
         let k = round_key(rk, round);
         s.iter_mut()
             .for_each(|x| *x = inv_mix_columns(inv_shift_rows(*x) ^ k));
     }
-    sub_layer(s, true);
+    sub_layer::<crate::cipher::aes::Inverse, _>(s);
     let k = round_key(rk, 0);
     s.iter_mut().for_each(|x| *x = inv_shift_rows(*x) ^ k);
 }
@@ -143,15 +143,11 @@ pub(super) fn decrypt<S: Schedule>(rk: &S, block: &mut [u8; 16]) {
 
 /// Applies the software cipher to every 16-byte block of `blocks`, two at a
 /// time (one bitsliced S-box evaluation covers both), then the odd one.
-pub(super) fn crypt_blocks<S: Schedule, const INV: bool>(rk: &S, blocks: &mut [u8]) {
-    let (pairs, odd) = blocks.as_chunks_mut::<32>();
-    for pair in pairs {
-        let (a, b) = pair.split_at_mut(16);
-        let mut s = [
-            u128::from_le_bytes((&*a).try_into().expect("16-byte block")),
-            u128::from_le_bytes((&*b).try_into().expect("16-byte block")),
-        ];
-        if INV {
+pub(super) fn crypt_blocks<S: Schedule, D: super::Transform>(rk: &S, blocks: &mut [[u8; 16]]) {
+    let (pairs, odd) = blocks.as_chunks_mut::<2>();
+    for [a, b] in pairs {
+        let mut s = [u128::from_le_bytes(*a), u128::from_le_bytes(*b)];
+        if D::INVERSE {
             decrypt_n(rk, &mut s);
         } else {
             encrypt_n(rk, &mut s);
@@ -162,8 +158,8 @@ pub(super) fn crypt_blocks<S: Schedule, const INV: bool>(rk: &S, blocks: &mut [u
         // CBC decryption.
         s.zeroize();
     }
-    for b in odd.as_chunks_mut::<16>().0 {
-        if INV {
+    for b in odd {
+        if D::INVERSE {
             decrypt(rk, b);
         } else {
             encrypt(rk, b);
@@ -176,6 +172,6 @@ pub(super) fn crypt_blocks<S: Schedule, const INV: bool>(rk: &S, blocks: &mut [u
 /// ⊕ `round_key`, the AESENC primitive (the software arm of [`super::AesRounds::round`]).
 pub(super) fn aes_round_soft(state: [u8; 16], round_key: [u8; 16]) -> [u8; 16] {
     let mut s = [u128::from_le_bytes(state)];
-    sub_layer(&mut s, false);
+    sub_layer::<crate::cipher::aes::Forward, _>(&mut s);
     (mix_columns(shift_rows(s[0])) ^ u128::from_le_bytes(round_key)).to_le_bytes()
 }

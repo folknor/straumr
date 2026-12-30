@@ -191,14 +191,13 @@ macro_rules! round_x86 {
 /// path. Taking all blocks at once keeps the state in registers across blocks
 /// and lets the 256-bit kernels schedule two blocks per pass.
 #[inline]
-pub(crate) fn compress512_blocks(h: &mut [u64; 8], blocks: &[[u8; 128]]) {
-    let data = blocks.as_flattened();
+pub(crate) fn compress512_blocks(h: &mut [u64; 8], data: &[[u8; 128]]) {
     #[cfg(target_arch = "aarch64")]
     if let Some(isa) = crate::cpu::ArmSha512::get() {
         return super::sha512_arm::compress512_blocks(isa, h, data);
     }
     #[cfg(target_arch = "x86_64")]
-    match x86_backend(data.len() / 128) {
+    match x86_backend(data.len()) {
         X86Backend::Avx512(isa) => return x86::compress_blocks_avx512(isa, h, data),
         X86Backend::Avx2(isa) => return x86::compress_blocks_avx2(isa, h, data),
         X86Backend::Avx(isa) => return xmm::compress_blocks_avx(isa, h, data),
@@ -229,7 +228,7 @@ fn x86_backend(blocks: usize) -> X86Backend {
     use crate::tuning::x86::SHA512_AVX2_BLOCKS;
     if let Some(isa) = Avx512VlBmi::get() {
         X86Backend::Avx512(isa)
-    } else if blocks >= SHA512_AVX2_BLOCKS
+    } else if SHA512_AVX2_BLOCKS.admits(blocks)
         && let Some(isa) = Avx2Bmi::get()
     {
         X86Backend::Avx2(isa)
@@ -263,10 +262,10 @@ pub(super) fn selected_kernel(blocks: usize) -> &'static str {
 /// in a 16-word ring computed just ahead of its use. The ring holds message
 /// words (key material under HMAC) and is wiped once per call; register copies
 /// and compiler spills are not covered.
-pub(crate) fn compress512_soft_blocks(state: &mut [u64; 8], data: &[u8]) {
+pub(crate) fn compress512_soft_blocks(state: &mut [u64; 8], data: &[[u8; 128]]) {
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
     let mut w = [0u64; 16];
-    for block in data.as_chunks::<128>().0 {
+    for block in data {
         for (word, chunk) in w.iter_mut().zip(block.as_chunks::<8>().0) {
             *word = u64::from_be_bytes(*chunk);
         }
@@ -337,11 +336,11 @@ mod x86 {
 
     cpu::entry! { Avx2Bmi => @SHA512_X86_COMPRESS_BLOCKS_AVX2
         /// The AVX2 build of the kernel, over whole 128-byte blocks.
-        pub(super) fn compress_blocks_avx2(state: &mut [u64; 8], data: &[u8]) = blocks_avx2;
+        pub(super) fn compress_blocks_avx2(state: &mut [u64; 8], data: &[[u8; 128]]) = blocks_avx2;
     }
     cpu::entry! { Avx512VlBmi => @SHA512_X86_COMPRESS_BLOCKS_AVX512
         /// The AVX-512VL build of the kernel, over whole 128-byte blocks.
-        pub(super) fn compress_blocks_avx512(state: &mut [u64; 8], data: &[u8]) = blocks_avx512;
+        pub(super) fn compress_blocks_avx512(state: &mut [u64; 8], data: &[[u8; 128]]) = blocks_avx512;
     }
 
     /// Index into the `K + W` buffer of round `t` of block `blk` (0 or 1):
@@ -355,7 +354,7 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "avx2")]
     fn k2(t: usize) -> __m256i {
-        let k: &[u64; 2] = K512[t..t + 2].try_into().unwrap();
+        let k = &K512.as_chunks::<2>().0[t / 2];
         _mm256_broadcastsi128_si256(cpu::from_array(k))
     }
 
@@ -421,8 +420,7 @@ mod x86 {
         ($(#[$doc:meta])* $name:ident, $features:literal, $schedule:ident) => {
             $(#[$doc])*
             #[target_feature(enable = $features)]
-            fn $name(state: &mut [u64; 8], data: &[u8]) {
-                assert!(data.len().is_multiple_of(128));
+            fn $name(state: &mut [u64; 8], data: &[[u8; 128]]) {
                 // Byte-reverse each 64-bit word (big-endian load).
                 let bswap = _mm256_setr_epi8(
                     7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
@@ -432,12 +430,11 @@ mod x86 {
                 let mut wk = cpu::WordBuffer::<__m256i, 40>::zeroed();
                 let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
 
-                let mut rest = data;
-                while !rest.is_empty() {
-                    let two = rest.len() >= 256;
-                    let (first, second) = rest.split_at(128);
-                    let other = if two { second } else { first };
-                    rest = if two { &second[128..] } else { second };
+                let mut blocks = data.iter();
+                while let Some(first) = blocks.next() {
+                    let second = blocks.next();
+                    let two = second.is_some();
+                    let other = second.unwrap_or(first);
 
                     let mut x = [_mm256_setzero_si256(); 8];
                     let pairs = first
@@ -561,14 +558,14 @@ mod xmm {
 
     cpu::entry! { Avx => @SHA512_XMM_COMPRESS_BLOCKS_AVX
         /// Compresses the whole 128-byte blocks of `data` into `state`.
-        pub(super) fn compress_blocks_avx(state: &mut [u64; 8], data: &[u8]) = compress;
+        pub(super) fn compress_blocks_avx(state: &mut [u64; 8], data: &[[u8; 128]]) = compress;
     }
 
     /// `(K[t], K[t + 1])`.
     #[inline]
     #[target_feature(enable = "avx")]
     fn k2(t: usize) -> __m128i {
-        let k: &[u64; 2] = K512[t..t + 2].try_into().unwrap();
+        let k = &K512.as_chunks::<2>().0[t / 2];
         cpu::from_array(k)
     }
 
@@ -602,15 +599,15 @@ mod xmm {
     }
 
     #[target_feature(enable = "avx")]
-    fn compress(state: &mut [u64; 8], data: &[u8]) {
+    fn compress(state: &mut [u64; 8], data: &[[u8; 128]]) {
         // Byte-reverse each 64-bit word (big-endian load).
         let bswap = _mm_setr_epi8(7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
         let mut wk = cpu::WordBuffer::<__m128i, 40>::zeroed();
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
 
-        for block in data.as_chunks::<128>().0 {
+        for block in data {
             let mut x = [_mm_setzero_si128(); 8];
-            let words: &[[u8; 16]; 8] = block.as_chunks().0.try_into().unwrap();
+            let words = block.as_chunks::<16>().0;
             for (i, xi) in x.iter_mut().enumerate() {
                 *xi = _mm_shuffle_epi8(cpu::from_array(&words[i]), bswap);
                 wk.put(i, _mm_add_epi64(*xi, k2(2 * i)));
@@ -689,7 +686,7 @@ macro_rules! sha512_variant {
             state: MdBuffer<128, Sha512Compression>,
         }
 
-        super::hmac::block_mac!($name);
+        super::block::keyed_digest!($name, Sha512Compression, $iv, 128, [u64;8], $out);
 
         impl Digest for $name {
             type Output = [u8; $out];
@@ -763,8 +760,8 @@ mod tests {
     /// rounds shifting all eight variables. The reference every kernel and the
     /// portable path are compared with; it shares nothing with them but
     /// `K512`.
-    fn textbook(h: &mut [u64; 8], data: &[u8]) {
-        for block in data.as_chunks::<128>().0 {
+    fn textbook(h: &mut [u64; 8], data: &[[u8; 128]]) {
+        for block in data {
             let mut w = [0u64; 80];
             for (word, chunk) in w.iter_mut().zip(block.as_chunks::<8>().0) {
                 *word = u64::from_be_bytes(*chunk);
@@ -810,7 +807,7 @@ mod tests {
         }
         buf.extend_from_slice(&bitlen.to_be_bytes());
         for chunk in buf.as_chunks::<128>().0 {
-            compress512_soft_blocks(&mut h, chunk);
+            compress512_soft_blocks(&mut h, core::slice::from_ref(chunk));
         }
         let mut out = alloc::vec::Vec::new();
         for w in h {
@@ -938,7 +935,7 @@ mod tests {
         use crate::cpu::ArmSha512;
         #[cfg(target_arch = "x86_64")]
         use crate::cpu::{Avx, Avx2Bmi, Avx512VlBmi};
-        type Kernel = fn(&mut [u64; 8], &[u8]);
+        type Kernel = fn(&mut [u64; 8], &[[u8; 128]]);
         #[cfg(target_arch = "aarch64")]
         crate::cpu::assert_granted_on_a_mac(ArmSha512::REQUIRED, ArmSha512::get().is_some());
         let kernels: &[(&str, bool, Kernel)] = &[
@@ -982,7 +979,7 @@ mod tests {
             abc[127] = 24;
             for (iv, want) in [(H512, &sha512_of_abc()[..]), (H384, &sha384_of_abc()[..])] {
                 let mut h = iv;
-                kernel(&mut h, &abc);
+                kernel(&mut h, core::slice::from_ref(&abc));
                 let digest: alloc::vec::Vec<u8> = h.iter().flat_map(|w| w.to_be_bytes()).collect();
                 assert_eq!(&digest[..want.len()], want, "sha512 {name}, abc");
             }
@@ -994,9 +991,9 @@ mod tests {
                     (0..offset + 128 * blocks).map(|_| next() as u8).collect();
                 let iv: [u64; 8] = core::array::from_fn(|_| next());
                 let mut want = iv;
-                textbook(&mut want, &data[offset..]);
+                textbook(&mut want, data[offset..].as_chunks().0);
                 let mut got = iv;
-                kernel(&mut got, &data[offset..]);
+                kernel(&mut got, data[offset..].as_chunks().0);
                 assert_eq!(got, want, "sha512 {name}, {blocks} blocks at {offset}");
             }
         }

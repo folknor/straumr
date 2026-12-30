@@ -30,7 +30,7 @@ mod model;
 cpu::entry! { ArmSha512 => @SHA512_ARM_COMPRESS512_BLOCKS
     /// SHA-512 compression of the whole 128-byte blocks of `data`. The state
     /// is loaded and stored once, however many there are.
-    pub(super) fn compress512_blocks(state: &mut [u64; 8], data: &[u8]) = compress512;
+    pub(super) fn compress512_blocks(state: &mut [u64; 8], data: &[[u8; 128]]) = compress512;
 }
 
 /// The round constants: two for each step, eight steps for each time round the
@@ -97,7 +97,7 @@ fn two_rounds([ab, cd, ef, gh]: State, kw: uint64x2_t) -> State {
 /// The message window is eight named registers and every step is written out,
 /// so nothing is indexed by the round.
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "sha3"))]
-pub(super) fn compress512(state: &mut [u64; 8], data: &[u8]) {
+pub(super) fn compress512(state: &mut [u64; 8], data: &[[u8; 128]]) {
     let [first, later @ ..] = K;
     let pairs = state.as_chunks_mut::<2>().0;
     let mut s: State = [
@@ -106,7 +106,7 @@ pub(super) fn compress512(state: &mut [u64; 8], data: &[u8]) {
         cpu::from_array(&pairs[2]),
         cpu::from_array(&pairs[3]),
     ];
-    for block in data.as_chunks::<128>().0 {
+    for block in data {
         let before = s;
         let bytes = block.as_chunks::<16>().0;
 

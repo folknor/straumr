@@ -17,7 +17,24 @@
     reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
 )]
 
-use super::CounterOverflow;
+use super::{CounterOverflow, Nonce96, aead::Progress, chacha20poly1305::OneTimeKey};
+
+/// A payload cursor. The extra bit represents exhaustion after block u32::MAX.
+/// Only one_time_key constructs the reserved zero position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BlockCounter(u64);
+impl BlockCounter {
+    pub(super) const PAYLOAD: Self = Self(1);
+    pub(super) fn advance(self, blocks: u32) -> Self {
+        Self(self.0.saturating_add(u64::from(blocks)))
+    }
+}
+
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+type Remainder<'a> = Progress<'a, (), BlockCounter>;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 use crate::cpu::Neon;
 #[cfg(target_arch = "x86_64")]
@@ -47,7 +64,7 @@ fn quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
 /// # Counter overflow
 ///
 /// State word 12 holds the block counter and words 13..=15 the nonce (RFC
-/// 8439), so one (key, nonce) pair covers `2³²` blocks, 256 GiB. The counter
+/// 8439), leaving `2³² − 1` payload blocks after the one-time key. The counter
 /// never wraps silently, because a wrapped counter replays keystream already
 /// used for this (key, nonce): [`apply_keystream`](ChaCha20::apply_keystream)
 /// panics there and [`try_apply_keystream`](ChaCha20::try_apply_keystream)
@@ -75,22 +92,30 @@ impl ChaCha20 {
     }
 
     /// Builds the initial state matrix for a nonce and block counter.
-    fn state(&self, nonce: &[u8; crate::cipher::Nonce96::LEN], counter: u32) -> [u32; 16] {
+    fn state(&self, nonce: Nonce96, counter: BlockCounter) -> [u32; 16] {
         let mut s = [0u32; 16];
         s[0..4].copy_from_slice(&CONSTANTS);
         s[4..12].copy_from_slice(&self.key[..]);
-        s[12] = counter;
-        for (word, chunk) in s[13..16].iter_mut().zip(nonce.as_chunks::<4>().0) {
+        s[12] = counter.0 as u32;
+        for (word, chunk) in s[13..16].iter_mut().zip(nonce.0.as_chunks::<4>().0) {
             *word = u32::from_le_bytes(*chunk);
         }
         s
+    }
+
+    /// RFC 8439 section 2.6. Discard and wipe the unused half of block zero.
+    pub(super) fn one_time_key(&self, nonce: Nonce96) -> OneTimeKey {
+        let block = Zeroizing::new(self.block(nonce, BlockCounter(0)));
+        let mut key = Zeroizing::new([0; 32]);
+        key.copy_from_slice(&block[..32]);
+        OneTimeKey(key)
     }
 
     /// Generates the 64-byte keystream block for `(nonce, counter)`.
     ///
     /// Both matrices are wiped, since the key is in the one and can be computed from the
     /// other. The block is as good as the key for the bytes it covers, and the caller's to wipe.
-    pub fn block(&self, nonce: &[u8; crate::cipher::Nonce96::LEN], counter: u32) -> [u8; 64] {
+    fn block(&self, nonce: Nonce96, counter: BlockCounter) -> [u8; 64] {
         let initial = Zeroizing::new(self.state(nonce, counter));
         let mut s = Zeroizing::new(*initial);
         // 20 rounds = 10 double-rounds (column rounds then diagonal rounds).
@@ -125,12 +150,7 @@ impl ChaCha20 {
     /// silently produce a two-time pad. Use
     /// [`try_apply_keystream`](Self::try_apply_keystream) to get an error
     /// instead.
-    pub fn apply_keystream(
-        &self,
-        nonce: &[u8; crate::cipher::Nonce96::LEN],
-        counter: u32,
-        buf: &mut [u8],
-    ) {
+    pub fn apply_keystream(&self, nonce: Nonce96, counter: BlockCounter, buf: &mut [u8]) {
         self.try_apply_keystream(nonce, counter, buf)
             .expect("ChaCha20 counter overflow");
     }
@@ -143,8 +163,8 @@ impl ChaCha20 {
     /// the process in the same case.
     pub fn try_apply_keystream(
         &self,
-        nonce: &[u8; crate::cipher::Nonce96::LEN],
-        counter: u32,
+        nonce: Nonce96,
+        counter: BlockCounter,
         buf: &mut [u8],
     ) -> Result<(), CounterOverflow> {
         if buf.len() as u64 > capacity(counter) {
@@ -161,8 +181,8 @@ impl ChaCha20 {
     pub(super) fn keystream16<H: Interleave>(
         &self,
         isa: crate::cpu::Avx512f,
-        nonce: &[u8; crate::cipher::Nonce96::LEN],
-        counter: u32,
+        nonce: Nonce96,
+        counter: BlockCounter,
         between: &mut H,
     ) -> [core::arch::x86_64::__m512i; 16] {
         simd512::keystream16(isa, &self.key, &nonce_words(nonce), counter, between)
@@ -170,7 +190,7 @@ impl ChaCha20 {
 
     /// The RFC 8439 keystream XOR without the range check: the caller
     /// guarantees `counter + ⌈len/64⌉ ≤ 2³²`.
-    fn xor_ctr32(&self, nonce: &[u8; crate::cipher::Nonce96::LEN], counter: u32, buf: &mut [u8]) {
+    fn xor_ctr32(&self, nonce: Nonce96, counter: BlockCounter, buf: &mut [u8]) {
         // On x86_64, generate the keystream many blocks at a time - ChaCha20
         // blocks are independent, so the wide layout needs no diagonal
         // shuffles. AVX-512 does sixteen blocks per pass, AVX2 eight; both are
@@ -191,7 +211,11 @@ impl ChaCha20 {
         //
         // The scalar loop is the whole path on every other CPU. Every choice
         // here depends only on the CPU and the public buffer length.
-        let (done, mut block_counter) = match self.backend.kernel(buf.len()) {
+        let Progress {
+            tail,
+            next: mut block_counter,
+            ..
+        } = match self.backend.kernel(buf.len()) {
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx512f(isa) => simd512::apply_keystream(isa, &self.key, nonce, counter, buf),
             #[cfg(target_arch = "x86_64")]
@@ -202,14 +226,18 @@ impl ChaCha20 {
             Kernel::Ssse3(isa) => xmm::apply_ssse3(isa, &self.key, nonce, counter, buf),
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             Kernel::Neon(isa) => neon::apply_keystream(isa, &self.key, nonce, counter, buf),
-            Kernel::Scalar => (0, counter),
+            Kernel::Scalar => Progress {
+                prefix: (),
+                tail: buf,
+                next: counter,
+            },
         };
-        for block in buf[done..].chunks_mut(64) {
+        for block in tail.chunks_mut(64) {
             let ks = Zeroizing::new(self.block(nonce, block_counter));
             for (b, k) in block.iter_mut().zip(ks.iter()) {
                 *b ^= *k;
             }
-            block_counter = block_counter.wrapping_add(1);
+            block_counter = block_counter.advance(1);
         }
     }
 }
@@ -279,31 +307,31 @@ impl Backend {
     #[inline]
     fn kernel(&self, len: usize) -> Kernel {
         #[cfg(target_arch = "x86_64")]
-        if len > simd512::MAX_TAIL
+        if simd512::MIN_LEN.admits(len)
             && let Some(isa) = self.avx512f
         {
             return Kernel::Avx512f(isa);
         }
         #[cfg(target_arch = "x86_64")]
-        if len > simd::MAX_TAIL
+        if simd::MIN_LEN.admits(len)
             && let Some(isa) = self.avx2
         {
             return Kernel::Avx2(isa);
         }
         #[cfg(target_arch = "x86_64")]
-        if len > xmm::MAX_TAIL
+        if xmm::MIN_LEN.admits(len)
             && let Some(isa) = self.avx
         {
             return Kernel::Avx(isa);
         }
         #[cfg(target_arch = "x86_64")]
-        if len > xmm::MAX_TAIL
+        if xmm::MIN_LEN.admits(len)
             && let Some(isa) = self.ssse3
         {
             return Kernel::Ssse3(isa);
         }
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        if len > neon::MAX_TAIL
+        if neon::MIN_LEN.admits(len)
             && let Some(isa) = self.neon
         {
             return Kernel::Neon(isa);
@@ -324,8 +352,8 @@ pub(super) const PASS_BLOCKS: u32 = 16;
 pub(super) const PASS_BYTES: usize = PASS_BLOCKS as usize * BLOCK_BYTES;
 
 /// Bytes addressable by the remaining RFC 8439 counter values, inclusive.
-pub(super) const fn capacity(counter: u32) -> u64 {
-    ((1u64 << 32) - counter as u64) * BLOCK_BYTES as u64
+pub(super) const fn capacity(counter: BlockCounter) -> u64 {
+    (1u64 << 32).saturating_sub(counter.0) * BLOCK_BYTES as u64
 }
 
 /// Work run between the double rounds of a 16-block pass, so that its
@@ -389,17 +417,21 @@ mod simd;
 mod xmm;
 
 /// The three nonce words (state words 13-15).
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+struct NonceWords([u32; 3]);
+
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
 #[inline]
-fn nonce_words(nonce: &[u8; crate::cipher::Nonce96::LEN]) -> [u32; 3] {
-    core::array::from_fn(|i| {
-        u32::from_le_bytes([
-            nonce[4 * i],
-            nonce[4 * i + 1],
-            nonce[4 * i + 2],
-            nonce[4 * i + 3],
-        ])
-    })
+fn nonce_words(nonce: Nonce96) -> NonceWords {
+    NonceWords(core::array::from_fn(|i| {
+        u32::from_le_bytes(nonce.0.as_chunks::<4>().0[i])
+    }))
 }
 
 /// NEON 4-way ChaCha20 keystream (aarch64), two independent 4-block sets per

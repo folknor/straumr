@@ -130,7 +130,7 @@ fn all_lengths_match_reference() {
 
 #[cfg(target_arch = "x86_64")]
 fn thresholds() -> impl Iterator<Item = usize> {
-    [simd::MIN_LEN, ifma::MIN_LEN]
+    [simd::MIN_LEN.bytes(), ifma::MIN_LEN.bytes()]
         .into_iter()
         .flat_map(|n| [n - 1, n, n + 1, 2 * n + 7])
 }
@@ -140,9 +140,9 @@ fn thresholds() -> impl Iterator<Item = usize> {
 fn vector_thresholds_select_the_expected_kernel() {
     crate::cpu::levels::at_every_level("poly1305 thresholds", || {
         for len in thresholds() {
-            let expected = if len >= ifma::MIN_LEN && Avx512Ifma::get().is_some() {
+            let expected = if ifma::MIN_LEN.admits(len) && Avx512Ifma::get().is_some() {
                 "avx512ifma"
-            } else if len >= simd::MIN_LEN && Avx2::get().is_some() {
+            } else if simd::MIN_LEN.admits(len) && Avx2::get().is_some() {
                 "avx2"
             } else {
                 "scalar"
@@ -459,4 +459,24 @@ fn streaming_matches_one_shot() {
         split.finish(),
         from_hex::<16>("a8061dc1305136c6c22b8baf0c0127a9")
     );
+}
+
+#[cfg(any(target_arch = "x86_64", target_pointer_width = "64"))]
+#[test]
+fn empty_batches_preserve_the_accumulator() {
+    let key = [0x8b; 32];
+    let mut mac = Poly1305::new(OneTimeKey::from_test_vector(&key));
+    mac.update(&[42; 16]);
+    mac.st.blocks4(&[]);
+    mac.st.blocks2(&[]);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Some(isa) = Avx2::get() {
+            simd::blocks(isa, &mut mac.st, &[]);
+        }
+        if let Some(isa) = Avx512Ifma::get() {
+            ifma::blocks(isa, &mut mac.st, &[]);
+        }
+    }
+    assert_eq!(mac.finish(), reference_tag(&key, &[42; 16]));
 }

@@ -1,5 +1,5 @@
-/// Maximum scalar tail in bytes. The first longer input enters this kernel.
-pub(super) const MAX_TAIL: usize = crate::tuning::x86::CHACHA_XMM;
+/// Minimum input in bytes, including the partial pass.
+pub(super) const MIN_LEN: crate::tuning::MinBytes = crate::tuning::x86::CHACHA_XMM;
 
 use super::CONSTANTS;
 use crate::cpu::{self, Avx, Ssse3};
@@ -7,37 +7,37 @@ use core::arch::x86_64::__m128i;
 
 cpu::entry! { Ssse3 => @CHACHA_XMM_APPLY_SSSE3
     /// Applies the keystream to as much of `buf` as the kernel covers and
-    /// returns `(bytes done, next block counter)`. The remainder is at
+    /// returns `(untouched tail, next block counter)`. The remainder is at
     /// most 128 bytes, left for the caller's scalar loop (a 4-wide pass
     /// for a tail that short would mostly compute discarded blocks).
-    pub(super) fn apply_ssse3(
+    pub(super) fn apply_ssse3{'a}[](
         key: &[u32; 8],
-        nonce: &[u8; 12],
-        counter: u32,
-        buf: &mut [u8],
-    ) -> (usize, u32) => body;
+        nonce: super::Nonce96,
+        counter: super::BlockCounter,
+        buf: &'a mut [u8],
+    ) -> super::Remainder<'a> => body;
 }
 cpu::entry! { Avx => @CHACHA_XMM_APPLY_AVX
     /// Applies the keystream to as much of `buf` as the kernel covers and
-    /// returns `(bytes done, next block counter)`. The remainder is at
+    /// returns `(untouched tail, next block counter)`. The remainder is at
     /// most 128 bytes, left for the caller's scalar loop (a 4-wide pass
     /// for a tail that short would mostly compute discarded blocks).
-    pub(super) fn apply_avx(
+    pub(super) fn apply_avx{'a}[](
         key: &[u32; 8],
-        nonce: &[u8; 12],
-        counter: u32,
-        buf: &mut [u8],
-    ) -> (usize, u32) => body_avx;
+        nonce: super::Nonce96,
+        counter: super::BlockCounter,
+        buf: &'a mut [u8],
+    ) -> super::Remainder<'a> => body_avx;
 }
 
 #[inline(always)]
-fn body_avx(
+fn body_avx<'a>(
     isa: Avx,
     key: &[u32; 8],
-    nonce: &[u8; 12],
-    counter: u32,
-    buf: &mut [u8],
-) -> (usize, u32) {
+    nonce: super::Nonce96,
+    counter: super::BlockCounter,
+    buf: &'a mut [u8],
+) -> super::Remainder<'a> {
     body(*isa, key, nonce, counter, buf)
 }
 
@@ -68,7 +68,12 @@ fn qr(
 
 /// The initial state for blocks `ctr .. ctr + 4`, lane = block.
 #[inline(always)]
-fn init4(isa: Ssse3, key: &[u32; 8], n: &[u32; 3], ctr: u32) -> [__m128i; 16] {
+fn init4(
+    isa: Ssse3,
+    key: &[u32; 8],
+    n: &super::NonceWords,
+    ctr: super::BlockCounter,
+) -> [__m128i; 16] {
     let set = |w: u32| isa._mm_set1_epi32(w as i32);
     [
         set(CONSTANTS[0]),
@@ -83,10 +88,10 @@ fn init4(isa: Ssse3, key: &[u32; 8], n: &[u32; 3], ctr: u32) -> [__m128i; 16] {
         set(key[5]),
         set(key[6]),
         set(key[7]),
-        isa._mm_add_epi32(set(ctr), isa._mm_setr_epi32(0, 1, 2, 3)),
-        set(n[0]),
-        set(n[1]),
-        set(n[2]),
+        isa._mm_add_epi32(set(ctr.0 as u32), isa._mm_setr_epi32(0, 1, 2, 3)),
+        set(n.0[0]),
+        set(n.0[1]),
+        set(n.0[2]),
     ]
 }
 
@@ -151,34 +156,32 @@ fn emit4<const XOR: bool>(
 /// Inlined into each entry point, so it is compiled with that entry's
 /// features.
 #[inline(always)]
-fn body(
+fn body<'a>(
     isa: Ssse3,
     key: &[u32; 8],
-    nonce: &[u8; 12],
-    counter: u32,
-    buf: &mut [u8],
-) -> (usize, u32) {
+    nonce: super::Nonce96,
+    counter: super::BlockCounter,
+    buf: &'a mut [u8],
+) -> super::Remainder<'a> {
     let n = super::nonce_words(nonce);
     let mut ctr = counter;
     // Outside the loop so that one wipe at the end covers them; every
     // pass overwrites them fully.
     let mut init = [isa._mm_setzero_si128(); 16];
     let mut v = init;
-    let len = buf.len();
-    let (passes, rest) = buf.as_chunks_mut::<256>();
-    let mut done = len - rest.len();
+    let (passes, mut rest) = buf.as_chunks_mut::<256>();
     for pass in passes {
         init = init4(isa, key, &n, ctr);
         v = init;
         rounds(isa, &mut v);
         emit4::<true>(isa, &v, &init, pass);
-        ctr = ctr.wrapping_add(4);
+        ctr = ctr.advance(4);
     }
     // Tail of three or four blocks (129..256 bytes): a 4-block set
     // into scratch, XORed as far as needed. Blocks past the end of
     // `buf` are computed and discarded, so a counter wrap they could
     // incur is harmless.
-    if rest.len() > MAX_TAIL {
+    if MIN_LEN.admits(rest.len()) {
         init = init4(isa, key, &n, ctr);
         v = init;
         rounds(isa, &mut v);
@@ -188,12 +191,16 @@ fn body(
             *dst ^= *k;
         }
         crate::zeroize::Zeroize::zeroize(&mut ks);
-        done = len;
-        ctr = ctr.wrapping_add(rest.len().div_ceil(64) as u32);
+        ctr = ctr.advance(rest.len().div_ceil(64) as u32);
+        rest = &mut [];
     }
     // `init[4..12]` is the key broadcast across lanes and `v` the
     // pre-feed-forward state (key-equivalent).
     cpu::wipe(&mut v);
     cpu::wipe(&mut init);
-    (done, ctr)
+    super::Progress {
+        prefix: (),
+        tail: rest,
+        next: ctr,
+    }
 }

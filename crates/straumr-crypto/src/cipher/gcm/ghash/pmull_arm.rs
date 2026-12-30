@@ -27,10 +27,6 @@ impl HTable {
     pub(in crate::cipher::gcm) fn ascending(&self) -> &[u128; 8] {
         &self.0
     }
-    #[cfg(test)]
-    pub(in crate::cipher::gcm) fn zero() -> Self {
-        Self([0; 8])
-    }
 }
 
 #[target_feature(enable = "aes,neon")]

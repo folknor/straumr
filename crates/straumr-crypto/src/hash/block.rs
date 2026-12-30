@@ -28,6 +28,12 @@ pub(super) trait Compress<const B: usize>: Clone {
     fn output(state: &Self::State, out: &mut [u8]);
 }
 
+/// Only the pad compression can construct this state. Binding D keeps
+/// SHA-384 and SHA-512 separate even though they share the same words.
+#[derive(Clone)]
+pub struct Pad<D, T: Zeroize>(Zeroizing<T>, core::marker::PhantomData<fn() -> D>);
+impl<D, T: Zeroize> crate::ZeroizeOnDrop for Pad<D, T> {}
+
 #[derive(Clone)]
 pub(super) struct MdBuffer<const B: usize, S: Compress<B>> {
     state: S::State,
@@ -112,33 +118,34 @@ impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
         S::output(&self.state, out);
     }
 
-    /// The state has absorbed exactly the HMAC pad block and a buffered tail.
-    fn has_pad_and_tail(&self) -> bool {
-        self.msg_len == B as u128 + self.block_len as u128
+    pub(super) fn absorb_pad<D>(iv: S::State, block: &[u8; B]) -> Pad<D, S::State> {
+        let mut state = Zeroizing::new(iv);
+        S::block(&mut state, block);
+        Pad(state, core::marker::PhantomData)
     }
 
-    fn has_pad_only(&self) -> bool {
-        self.block_len == 0 && self.has_pad_and_tail()
+    pub(super) fn resume<D>(key: &Pad<D, S::State>) -> Self {
+        let mut stream = Self::new(*key.0);
+        stream.msg_len = B as u128;
+        stream
     }
 
-    pub(super) fn hmac_iterate<const N: usize>(
-        &self,
-        outer: &Self,
+    pub(super) fn iterate<D, const N: usize>(
+        inner: &Pad<D, S::State>,
+        outer: &Pad<D, S::State>,
         u: &mut [u8; N],
         acc: &mut [u8; N],
         rounds: u32,
-    ) -> bool {
-        if !self.has_pad_only() || !outer.has_pad_only() || N >= Self::LENGTH_START {
-            return false;
-        }
+    ) {
+        const { assert!(N < Self::LENGTH_START) };
         // Both compressions use the same template for every round.
         let mut block = Zeroizing::new([0; B]);
         block[..N].copy_from_slice(u);
         Self::pad(&mut block, N, (B + N) as u128);
-        let mut state = Zeroizing::new(self.state);
+        let mut state = inner.0.clone();
         for _ in 0..rounds {
-            for initial in [&self.state, &outer.state] {
-                *state = *initial;
+            for initial in [inner, outer] {
+                *state = *initial.0;
                 S::block(&mut state, &block);
                 S::output(&state, &mut block[..N]);
             }
@@ -147,43 +154,71 @@ impl<const B: usize, S: Compress<B>> MdBuffer<B, S> {
             }
         }
         u.copy_from_slice(&block[..N]);
-        true
     }
 
-    pub(super) fn hmac_short<const N: usize>(
+    pub(super) fn hmac_short<D, const N: usize>(
         &self,
-        outer: &Self,
+        outer: &Pad<D, S::State>,
         parts: &[&[u8]],
     ) -> Option<[u8; N]> {
-        if !self.has_pad_and_tail() || !outer.has_pad_only() {
-            return None;
-        }
         let total = short_len(
             self.block_len,
             parts.iter().map(|p| p.len()),
             Self::LENGTH_START - 1,
         )?;
-        if N >= Self::LENGTH_START {
-            return None;
-        }
+        const { assert!(N < Self::LENGTH_START) };
         let mut block = Zeroizing::new(self.block);
         let mut off = self.block_len;
         for part in parts {
             block[off..off + part.len()].copy_from_slice(part);
             off += part.len();
         }
-        Self::pad(&mut block, total, (B + total) as u128);
+        Self::pad(
+            &mut block,
+            total,
+            self.msg_len.wrapping_add((total - self.block_len) as u128),
+        );
         let mut state = Zeroizing::new(self.state);
         S::block(&mut state, &block);
         S::output(&state, &mut block[..N]);
         Self::pad(&mut block, N, (B + N) as u128);
-        *state = outer.state;
+        *state = *outer.0;
         S::block(&mut state, &block);
         let mut tag = [0; N];
         S::output(&state, &mut tag);
         Some(tag)
     }
 }
+
+/// Bind the digest to its compression, IV and exact chaining value.
+macro_rules! keyed_digest {
+    ($name:ident, $compression:ty, $iv:expr, $width:literal, $words:ty, $out:expr) => {
+        impl super::sealed::Implementation<[u8; $out], [u8; $width]> for $name {
+            type Keyed = super::block::Pad<Self, $words>;
+            fn absorb_pad(block: &[u8; $width]) -> Self::Keyed {
+                MdBuffer::<$width, $compression>::absorb_pad($iv, block)
+            }
+            fn resume(key: &Self::Keyed) -> Self {
+                Self {
+                    state: MdBuffer::resume(key),
+                }
+            }
+            fn short(&self, outer: &Self::Keyed, parts: &[&[u8]]) -> Option<[u8; $out]> {
+                self.state.hmac_short(outer, parts)
+            }
+            fn iterate(
+                inner: &Self::Keyed,
+                outer: &Self::Keyed,
+                u: &mut [u8; $out],
+                acc: &mut [u8; $out],
+                rounds: u32,
+            ) {
+                MdBuffer::<$width, $compression>::iterate(inner, outer, u, acc, rounds);
+            }
+        }
+    };
+}
+pub(super) use keyed_digest;
 
 #[cfg(test)]
 mod tests {

@@ -101,7 +101,7 @@ macro_rules! schedule {
 
             fn expand(key: &crate::Zeroizing<[u8; $bytes]>, backend: Backend) -> Self {
                 let mut keys = crate::Zeroizing::new([[0; 16]; $nr + 1]);
-                key_expansion(backend, &key[..], keys.as_flattened_mut());
+                key_expansion(backend, &**key, &mut *keys);
                 Self { keys, backend }
             }
         }
@@ -147,23 +147,35 @@ impl AesKey {
 
     #[inline]
     pub(crate) fn encrypt_block(&self, block: &mut [u8; 16]) {
-        with_schedule!(self, |s| crypt_block::<_, false>(s.backend, s, block));
+        with_schedule!(self, |s| crypt_block::<_, Forward>(s.backend, s, block));
     }
 
     #[cfg(test)]
     fn decrypt_block(&self, block: &mut [u8; 16]) {
-        with_schedule!(self, |s| crypt_block::<_, true>(s.backend, s, block));
+        with_schedule!(self, |s| crypt_block::<_, Inverse>(s.backend, s, block));
     }
 
     #[inline]
     pub(super) fn encrypt_blocks(&self, blocks: &mut [[u8; 16]]) {
-        with_schedule!(self, |s| crypt_blocks::<_, false>(s.backend, s, blocks));
+        with_schedule!(self, |s| crypt_blocks::<_, Forward>(s.backend, s, blocks));
     }
 
     #[inline]
     pub(super) fn decrypt_blocks(&self, blocks: &mut [[u8; 16]]) {
-        with_schedule!(self, |s| crypt_blocks::<_, true>(s.backend, s, blocks));
+        with_schedule!(self, |s| crypt_blocks::<_, Inverse>(s.backend, s, blocks));
     }
+}
+
+trait Transform {
+    const INVERSE: bool;
+}
+struct Forward;
+struct Inverse;
+impl Transform for Forward {
+    const INVERSE: bool = false;
+}
+impl Transform for Inverse {
+    const INVERSE: bool = true;
 }
 
 pub(super) fn whole_blocks(bytes: &mut [u8]) -> Result<&mut [[u8; 16]], super::InvalidLength> {
@@ -176,10 +188,10 @@ pub(super) fn whole_blocks(bytes: &mut [u8]) -> Result<&mut [[u8; 16]], super::I
 }
 
 #[inline]
-fn crypt_block<S: Schedule, const DEC: bool>(backend: Backend, s: &S, block: &mut [u8; 16]) {
+fn crypt_block<S: Schedule, D: Transform>(backend: Backend, s: &S, block: &mut [u8; 16]) {
     match backend {
         Backend::Software => {
-            if DEC {
+            if D::INVERSE {
                 soft::decrypt(s, block);
             } else {
                 soft::encrypt(s, block);
@@ -187,7 +199,7 @@ fn crypt_block<S: Schedule, const DEC: bool>(backend: Backend, s: &S, block: &mu
         }
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         Backend::Hardware { isa, .. } => {
-            if DEC {
+            if D::INVERSE {
                 hardware::decrypt_block(isa, s, block);
             } else {
                 hardware::encrypt_block(isa, s, block);
@@ -197,13 +209,12 @@ fn crypt_block<S: Schedule, const DEC: bool>(backend: Backend, s: &S, block: &mu
 }
 
 #[inline]
-fn crypt_blocks<S: Schedule, const DEC: bool>(backend: Backend, s: &S, blocks: &mut [[u8; 16]]) {
-    let blocks = blocks.as_flattened_mut();
+fn crypt_blocks<S: Schedule, D: Transform>(backend: Backend, s: &S, blocks: &mut [[u8; 16]]) {
     match backend {
-        Backend::Software => soft::crypt_blocks::<S, DEC>(s, blocks),
+        Backend::Software => soft::crypt_blocks::<S, D>(s, blocks),
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         Backend::Hardware { isa, .. } => {
-            if DEC {
+            if D::INVERSE {
                 hardware::decrypt_blocks(isa, s, blocks);
             } else {
                 hardware::encrypt_blocks(isa, s, blocks);
@@ -223,7 +234,7 @@ fn sub_word(backend: Backend, w: [u8; 4]) -> [u8; 4] {
     }
     let _ = backend;
     let mut s = [u32::from_le_bytes(w) as u128];
-    soft::sub_layer(&mut s, false);
+    soft::sub_layer::<crate::cipher::aes::Forward, _>(&mut s);
     let out = (s[0] as u32).to_le_bytes();
     crate::zeroize::Zeroize::zeroize(&mut s);
     out
@@ -234,9 +245,14 @@ fn sub_word(backend: Backend, w: [u8; 4]) -> [u8; 4] {
 /// Word-oriented (FIPS-197 §5.2 as written): the schedule is built as
 /// little-endian `u32` words - RotWord is a rotate, the XORs are one word
 /// each - and serialised once at the end, instead of byte loops per word.
-fn key_expansion(backend: Backend, key: &[u8], out: &mut [u8]) {
+fn key_expansion<const K: usize, const R: usize>(
+    backend: Backend,
+    key: &[u8; K],
+    out: &mut [[u8; 16]; R],
+) {
+    const { assert!(matches!((K, R), (16, 11) | (32, 15))) };
     let nk = key.len() / 4;
-    let total_words = out.len() / 4;
+    let total_words = R * 4;
     // At most 60 words (AES-256: 4 × 15).
     let mut w = [0u32; 60];
     for (wi, k) in w.iter_mut().zip(key.as_chunks::<4>().0) {
@@ -260,7 +276,13 @@ fn key_expansion(backend: Backend, key: &[u8], out: &mut [u8]) {
         }
         w[i] = w[i - nk] ^ t;
     }
-    for (o, wi) in out.as_chunks_mut::<4>().0.iter_mut().zip(w.iter()) {
+    for (o, wi) in out
+        .as_flattened_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(w.iter())
+    {
         *o = wi.to_le_bytes();
     }
     // The word array is a second copy of the whole schedule.
@@ -308,44 +330,16 @@ mod tests {
                 return;
             }
             let cipher = AesKey::from(Aes256::new(&crate::Zeroizing::new([0u8; 32])));
-            let mut buf = [0u8; 128];
+            let mut buf = [[0u8; 16]; 8];
             let encrypted = crate::cpu::count_wiped(|| {
-                cipher.encrypt_blocks(
-                    crate::cipher::aes::whole_blocks(&mut buf)
-                        .expect("encrypt_blocks needs whole blocks"),
-                );
+                cipher.encrypt_blocks(&mut buf);
             });
             let decrypted = crate::cpu::count_wiped(|| {
-                cipher.decrypt_blocks(
-                    crate::cipher::aes::whole_blocks(&mut buf)
-                        .expect("decrypt_blocks needs whole blocks"),
-                );
+                cipher.decrypt_blocks(&mut buf);
             });
             assert!(encrypted >= 15);
             assert!(decrypted >= 15);
         });
-    }
-
-    /// A buffer that is not a whole number of blocks is rejected outright
-    /// (in release builds too) instead of having its tail skipped.
-    #[test]
-    #[should_panic(expected = "encrypt_blocks needs whole blocks")]
-    fn encrypt_blocks_rejects_partial_block() {
-        let cipher = AesKey::from(Aes128::new(&crate::Zeroizing::new([0u8; 16])));
-        let mut buf = [0u8; 24];
-        cipher.encrypt_blocks(
-            crate::cipher::aes::whole_blocks(&mut buf).expect("encrypt_blocks needs whole blocks"),
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "decrypt_blocks needs whole blocks")]
-    fn decrypt_blocks_rejects_partial_block() {
-        let cipher = AesKey::from(Aes256::new(&crate::Zeroizing::new([0u8; 32])));
-        let mut buf = [0u8; 40];
-        cipher.decrypt_blocks(
-            crate::cipher::aes::whole_blocks(&mut buf).expect("decrypt_blocks needs whole blocks"),
-        );
     }
 
     #[test]
@@ -411,17 +405,26 @@ mod tests {
     #[test]
     fn gcm_acceleration_needs_aes_and_carryless_multiply() {
         use crate::cpu::levels::with_level;
-        for level in ["portable", "aes-only", "clmul-only"] {
+        for level in [
+            crate::cpu::levels::Level::PORTABLE,
+            crate::cpu::levels::Level::AES_ONLY,
+            crate::cpu::levels::Level::CLMUL_ONLY,
+        ] {
             assert!(
                 !with_level(level, crate::cipher::aes_gcm_accelerated),
-                "{level}"
+                "{level:?}"
             );
         }
-        for level in ["westmere", "sandybridge", "haswell", "host"] {
+        for level in [
+            crate::cpu::levels::Level::WESTMERE,
+            crate::cpu::levels::Level::SANDYBRIDGE,
+            crate::cpu::levels::Level::HASWELL,
+            crate::cpu::levels::Level::HOST,
+        ] {
             assert_eq!(
                 with_level(level, crate::cipher::aes_gcm_accelerated),
                 crate::cpu::WideXmm::get().is_some(),
-                "{level}"
+                "{level:?}"
             );
         }
     }
@@ -452,22 +455,13 @@ mod tests {
                 assert_eq!(h1, a, "{} dec_block roundtrip", stringify!($ty));
 
                 // Batched: 23 blocks, two groups of eight and seven left over.
-                let mut data = [0u8; 16 * 23];
-                Stream::seeded(0xDEAD_BEEF).fill(&mut data);
+                let mut data = [[0u8; 16]; 23];
+                Stream::seeded(0xDEAD_BEEF).fill(data.as_flattened_mut());
                 let (mut hb, mut sb) = (data, data);
-                hw.encrypt_blocks(
-                    crate::cipher::aes::whole_blocks(&mut hb)
-                        .expect("encrypt_blocks needs whole blocks"),
-                );
-                sw.encrypt_blocks(
-                    crate::cipher::aes::whole_blocks(&mut sb)
-                        .expect("encrypt_blocks needs whole blocks"),
-                );
+                hw.encrypt_blocks(&mut hb);
+                sw.encrypt_blocks(&mut sb);
                 assert_eq!(hb, sb, "{} encrypt_blocks", stringify!($ty));
-                hw.decrypt_blocks(
-                    crate::cipher::aes::whole_blocks(&mut hb)
-                        .expect("decrypt_blocks needs whole blocks"),
-                );
+                hw.decrypt_blocks(&mut hb);
                 assert_eq!(hb, data, "{} decrypt_blocks roundtrip", stringify!($ty));
             }};
         }
@@ -539,7 +533,7 @@ mod tests {
             s[0] = inv_mix_columns(s[0]);
             assert_eq!(reference_inv_round(fwd_xor(fwd, rk)), st, "ref inv {seed}");
             s[0] = inv_shift_rows(s[0]);
-            sub_layer(&mut s, true);
+            sub_layer::<crate::cipher::aes::Inverse, _>(&mut s);
             assert_eq!(s[0].to_le_bytes(), st, "inv seed {seed}");
         }
     }

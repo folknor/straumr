@@ -1,5 +1,5 @@
-/// Maximum scalar tail in bytes. The first longer input enters this kernel.
-pub(super) const MAX_TAIL: usize = crate::tuning::CHACHA_NEON;
+/// Minimum input in bytes, including the partial pass.
+pub(super) const MIN_LEN: crate::tuning::MinBytes = crate::tuning::CHACHA_NEON;
 
 use super::CONSTANTS;
 use crate::cpu::{self, Neon};
@@ -7,15 +7,15 @@ use core::arch::aarch64::{uint8x16_t, uint32x4_t};
 
 cpu::entry! { Neon => @CHACHA_NEON_APPLY_KEYSTREAM
     /// Applies the keystream to as much of `buf` as the wide kernels cover
-    /// and returns `(bytes done, next block counter)`. The remainder is at
+    /// and returns `(untouched tail, next block counter)`. The remainder is at
     /// most 128 bytes, left for the caller's scalar loop (for a tail that
     /// short, a 4-wide pass would mostly compute discarded blocks).
-    pub(super) fn apply_keystream(
+    pub(super) fn apply_keystream{'a}[](
         key: &[u32; 8],
-        nonce: &[u8; 12],
-        counter: u32,
-        buf: &mut [u8],
-    ) -> (usize, u32) => apply;
+        nonce: super::Nonce96,
+        counter: super::BlockCounter,
+        buf: &'a mut [u8],
+    ) -> super::Remainder<'a> => apply;
 }
 
 #[inline(always)]
@@ -73,7 +73,12 @@ fn double_round(isa: Neon, v: &mut [uint32x4_t; 16], tbl: uint8x16_t) {
 
 /// The initial state for blocks `ctr .. ctr + 4`, lane = block.
 #[inline(always)]
-fn init4(isa: Neon, key: &[u32; 8], n: &[u32; 3], ctr: u32) -> [uint32x4_t; 16] {
+fn init4(
+    isa: Neon,
+    key: &[u32; 8],
+    n: &super::NonceWords,
+    ctr: super::BlockCounter,
+) -> [uint32x4_t; 16] {
     let lanes = cpu::from_array(&[0u32, 1, 2, 3]);
     [
         isa.vdupq_n_u32(CONSTANTS[0]),
@@ -88,10 +93,10 @@ fn init4(isa: Neon, key: &[u32; 8], n: &[u32; 3], ctr: u32) -> [uint32x4_t; 16] 
         isa.vdupq_n_u32(key[5]),
         isa.vdupq_n_u32(key[6]),
         isa.vdupq_n_u32(key[7]),
-        isa.vaddq_u32(isa.vdupq_n_u32(ctr), lanes),
-        isa.vdupq_n_u32(n[0]),
-        isa.vdupq_n_u32(n[1]),
-        isa.vdupq_n_u32(n[2]),
+        isa.vaddq_u32(isa.vdupq_n_u32(ctr.0 as u32), lanes),
+        isa.vdupq_n_u32(n.0[0]),
+        isa.vdupq_n_u32(n.0[1]),
+        isa.vdupq_n_u32(n.0[2]),
     ]
 }
 
@@ -135,18 +140,17 @@ fn emit4<const XOR: bool>(
 }
 
 #[inline(always)]
-fn apply(
+fn apply<'a>(
     isa: Neon,
     key: &[u32; 8],
-    nonce: &[u8; 12],
-    counter: u32,
-    buf: &mut [u8],
-) -> (usize, u32) {
+    nonce: super::Nonce96,
+    counter: super::BlockCounter,
+    buf: &'a mut [u8],
+) -> super::Remainder<'a> {
     let n = super::nonce_words(nonce);
     let tbl = cpu::from_array(&[3u8, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14]);
 
     let mut ctr = counter;
-    let len = buf.len();
     // The two state sets live outside the loops so that one wipe at
     // the end covers them; every pass fully overwrites them.
     let mut ia = [isa.vdupq_n_u32(0); 16];
@@ -156,12 +160,11 @@ fn apply(
 
     // Eight blocks per pass: two independent 4-block sets whose round
     // computations interleave.
-    let (sets, rest) = buf.as_chunks_mut::<256>();
-    let mut done = len - rest.len();
+    let (sets, mut rest) = buf.as_chunks_mut::<256>();
     let (pairs, odd) = sets.as_chunks_mut::<2>();
-    for [first, second] in pairs {
+    for [first, second] in &mut *pairs {
         ia = init4(isa, key, &n, ctr);
-        ib = init4(isa, key, &n, ctr.wrapping_add(4));
+        ib = init4(isa, key, &n, ctr.advance(4));
         a = ia;
         b = ib;
         for _ in 0..10 {
@@ -170,7 +173,7 @@ fn apply(
         }
         emit4::<true>(isa, &a, &ia, first);
         emit4::<true>(isa, &b, &ib, second);
-        ctr = ctr.wrapping_add(8);
+        ctr = ctr.advance(8);
     }
     // At most one more full 4-block set.
     for set in odd {
@@ -180,13 +183,13 @@ fn apply(
             double_round(isa, &mut a, tbl);
         }
         emit4::<true>(isa, &a, &ia, set);
-        ctr = ctr.wrapping_add(4);
+        ctr = ctr.advance(4);
     }
     // Tail of three or four blocks (129..256 bytes): generate a
     // 4-block set into scratch and XOR what is needed. Blocks past the
     // end of `buf` are computed and discarded, so the counter wrap
     // they could incur is harmless.
-    if rest.len() > MAX_TAIL {
+    if MIN_LEN.admits(rest.len()) {
         ia = init4(isa, key, &n, ctr);
         a = ia;
         for _ in 0..10 {
@@ -198,17 +201,21 @@ fn apply(
             *dst ^= *k;
         }
         crate::zeroize::Zeroize::zeroize(&mut ks);
-        done = len;
-        ctr = ctr.wrapping_add(rest.len().div_ceil(64) as u32);
+        ctr = ctr.advance(rest.len().div_ceil(64) as u32);
+        rest = &mut [];
     }
     // The key broadcast across lanes, and key-equivalent state.
     cpu::wipe(&mut a);
     cpu::wipe(&mut ia);
     // The second set is only written by the 8-way loop (a public
     // length condition).
-    if len >= 512 {
+    if !pairs.is_empty() {
         cpu::wipe(&mut b);
         cpu::wipe(&mut ib);
     }
-    (done, ctr)
+    super::Progress {
+        prefix: (),
+        tail: rest,
+        next: ctr,
+    }
 }

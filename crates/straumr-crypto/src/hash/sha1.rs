@@ -35,14 +35,13 @@ pub(super) fn backend() -> Option<super::sha_hw::ShaIsa> {
 /// avoiding the per-block spill/reload of repeated single-block calls - and
 /// otherwise loops the software compression.
 #[inline]
-fn compress_blocks(state: &mut [u32; 5], blocks: &[[u8; 64]]) {
-    let data = blocks.as_flattened();
+fn compress_blocks(state: &mut [u32; 5], data: &[[u8; 64]]) {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if let Some(isa) = backend() {
         super::sha_hw::compress_sha1_blocks(isa, state, data);
         return;
     }
-    for block in data.as_chunks::<64>().0 {
+    for block in data {
         compress_soft(state, block);
     }
 }
@@ -150,7 +149,7 @@ pub struct Sha1 {
     state: MdBuffer<64, Sha1Compression>,
 }
 
-super::hmac::block_mac!(Sha1);
+super::block::keyed_digest!(Sha1, Sha1Compression, IV, 64, [u32; 5], 20);
 
 impl Digest for Sha1 {
     type Output = [u8; 20];
@@ -215,7 +214,7 @@ mod tests {
             let mut a = h_sw;
             let mut b = h_hw;
             compress_soft(&mut a, &block);
-            super::super::sha_hw::compress_sha1_blocks(isa, &mut b, &block);
+            super::super::sha_hw::compress_sha1_blocks(isa, &mut b, core::slice::from_ref(&block));
             assert_eq!(a, b, "HW/soft mismatch");
         }
         // Multi-block kernel: the register-resident `compress_sha1_blocks` over a
@@ -233,7 +232,7 @@ mod tests {
                 *b = (next() >> 24) as u8;
             }
             let mut h_hw = start;
-            super::super::sha_hw::compress_sha1_blocks(isa, &mut h_hw, &blocks);
+            super::super::sha_hw::compress_sha1_blocks(isa, &mut h_hw, blocks.as_chunks().0);
             let mut h_sw = start;
             for chunk in blocks.as_chunks::<64>().0 {
                 compress_soft(&mut h_sw, chunk);

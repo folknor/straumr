@@ -20,7 +20,9 @@ fn vector_state_is_wiped() {
         };
         // Three blocks force a partial pass on both wide kernels.
         let mut buf = [0; 192];
-        let wiped = crate::cpu::count_wiped(|| cipher.apply_keystream(&[0; 12], 0, &mut buf));
+        let wiped = crate::cpu::count_wiped(|| {
+            cipher.apply_keystream(Nonce96([0; 12]), BlockCounter::PAYLOAD, &mut buf);
+        });
         assert!(wiped >= minimum);
     });
 }
@@ -31,7 +33,7 @@ fn rfc8439_block_function() {
     let key = from_hex::<32>("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
     let nonce = from_hex::<12>("000000090000004a00000000");
     let c = ChaCha20::new(&crate::Zeroizing::new(key));
-    let block = c.block(&nonce, 1);
+    let block = c.block(Nonce96(nonce), BlockCounter::PAYLOAD);
     assert_eq!(
         block,
         from_hex::<64>(
@@ -49,7 +51,11 @@ fn rfc8439_encryption() {
     let plaintext = b"Ladies and Gentlemen of the class of '99: If I could offer you \
 only one tip for the future, sunscreen would be it.";
     let mut buf = plaintext.to_vec();
-    ChaCha20::new(&crate::Zeroizing::new(key)).apply_keystream(&nonce, 1, &mut buf);
+    ChaCha20::new(&crate::Zeroizing::new(key)).apply_keystream(
+        Nonce96(nonce),
+        BlockCounter::PAYLOAD,
+        &mut buf,
+    );
     let expected = from_hex::<114>(
         "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0b\
          f91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d8\
@@ -59,7 +65,11 @@ only one tip for the future, sunscreen would be it.";
     assert_eq!(buf, expected);
 
     // Keystream is its own inverse: re-applying recovers the plaintext.
-    ChaCha20::new(&crate::Zeroizing::new(key)).apply_keystream(&nonce, 1, &mut buf);
+    ChaCha20::new(&crate::Zeroizing::new(key)).apply_keystream(
+        Nonce96(nonce),
+        BlockCounter::PAYLOAD,
+        &mut buf,
+    );
     assert_eq!(buf, plaintext);
 }
 
@@ -81,7 +91,7 @@ fn ietf_matches_libsodium() {
     let n12: [u8; 12] = nonce[..12].try_into().unwrap();
     let mut buf = msg;
     ChaCha20::new(&crate::Zeroizing::new(key))
-        .try_apply_keystream(&n12, 7, &mut buf)
+        .try_apply_keystream(Nonce96(n12), BlockCounter(7), &mut buf)
         .unwrap();
     assert_eq!(
         buf,
@@ -99,27 +109,37 @@ fn ietf_matches_libsodium() {
 
 #[test]
 fn ietf_overflow() {
-    assert_eq!(capacity(0), 1u64 << 38);
-    assert_eq!(capacity(1), (1u64 << 38) - 64);
-    assert_eq!(capacity(u32::MAX), 64);
+    let exhausted = BlockCounter(u64::from(u32::MAX)).advance(1);
+    assert_eq!(capacity(exhausted), 0);
+    assert_eq!(capacity(BlockCounter::PAYLOAD), (1u64 << 38) - 64);
+    assert_eq!(capacity(BlockCounter(u64::from(u32::MAX))), 64);
     let (key, nonce, msg) = xcheck_inputs();
     let n12: [u8; 12] = nonce[..12].try_into().unwrap();
     let c = ChaCha20::new(&crate::Zeroizing::new(key));
 
     // The last block of the 32-bit range is fine ...
     let mut buf = [0u8; 64];
-    c.try_apply_keystream(&n12, u32::MAX, &mut buf).unwrap();
-    assert_eq!(buf, c.block(&n12, u32::MAX));
+    c.try_apply_keystream(Nonce96(n12), BlockCounter(u64::from(u32::MAX)), &mut buf)
+        .unwrap();
+    assert_eq!(
+        buf,
+        c.block(Nonce96(n12), BlockCounter(u64::from(u32::MAX)))
+    );
     // ... one byte more is not, and leaves the buffer alone.
     let mut buf = msg;
     assert_eq!(
-        c.try_apply_keystream(&n12, 0xffff_fffe, &mut buf),
+        c.try_apply_keystream(Nonce96(n12), BlockCounter(0xffff_fffe), &mut buf),
         Err(CounterOverflow)
     );
     assert_eq!(buf, msg);
     let mut short = [0u8; 65];
     assert_eq!(
-        c.try_apply_keystream(&n12, u32::MAX, &mut short),
+        c.try_apply_keystream(Nonce96(n12), exhausted, &mut short[..1]),
+        Err(CounterOverflow)
+    );
+    assert_eq!(short, [0; 65]);
+    assert_eq!(
+        c.try_apply_keystream(Nonce96(n12), BlockCounter(u64::from(u32::MAX)), &mut short),
         Err(CounterOverflow)
     );
 }
@@ -136,14 +156,17 @@ fn ietf_overflow() {
 #[test]
 fn every_kernel_matches_scalar() {
     use alloc::vec::Vec;
-    type Kernel<'a> = &'a dyn Fn(&[u32; 8], &[u8; 12], u32, &mut [u8]) -> (usize, u32);
+    type Kernel<'a> =
+        &'a dyn Fn(&[u32; 8], Nonce96, BlockCounter, &mut [u8]) -> (usize, BlockCounter);
     // Name, the longest tail it may leave to the scalar loop, the kernel.
     let mut kernels: Vec<(&str, usize, Kernel<'_>)> = Vec::new();
     macro_rules! kernel {
         ($token:ident, $tail:expr, $name:literal, $entry:path) => {
             let token = crate::cpu::$token::get();
-            let run = |key: &[u32; 8], nonce: &[u8; 12], ctr: u32, buf: &mut [u8]| {
-                $entry(token.unwrap(), key, nonce, ctr, buf)
+            let run = |key: &[u32; 8], nonce: Nonce96, ctr: BlockCounter, buf: &mut [u8]| {
+                let len = buf.len();
+                let progress = $entry(token.unwrap(), key, nonce, ctr, buf);
+                (len - progress.tail.len(), progress.next)
             };
             if crate::cpu::report_kernel(
                 "chacha20",
@@ -157,35 +180,35 @@ fn every_kernel_matches_scalar() {
     #[cfg(target_arch = "x86_64")]
     kernel!(
         Ssse3,
-        super::xmm::MAX_TAIL,
+        super::xmm::MIN_LEN.bytes() - 1,
         "ssse3 4-wide",
         super::xmm::apply_ssse3
     );
     #[cfg(target_arch = "x86_64")]
     kernel!(
         Avx,
-        super::xmm::MAX_TAIL,
+        super::xmm::MIN_LEN.bytes() - 1,
         "avx 4-wide",
         super::xmm::apply_avx
     );
     #[cfg(target_arch = "x86_64")]
     kernel!(
         Avx2,
-        super::simd::MAX_TAIL,
+        super::simd::MIN_LEN.bytes() - 1,
         "avx2 8-wide",
         super::simd::apply_keystream
     );
     #[cfg(target_arch = "x86_64")]
     kernel!(
         Avx512f,
-        super::simd512::MAX_TAIL,
+        super::simd512::MIN_LEN.bytes() - 1,
         "avx512 16-wide",
         super::simd512::apply_keystream
     );
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     kernel!(
         Neon,
-        super::neon::MAX_TAIL,
+        super::neon::MIN_LEN.bytes() - 1,
         "neon 2x4-wide",
         super::neon::apply_keystream
     );
@@ -194,16 +217,25 @@ fn every_kernel_matches_scalar() {
     let nonce: [u8; 12] = core::array::from_fn(|i| (i as u8).wrapping_mul(5).wrapping_add(3));
     let c = ChaCha20::new(&crate::Zeroizing::new(key));
     // Finishes `w[done..]` block by block from counter `ctr`.
-    let scalar = |w: &mut [u8], done: usize, mut ctr: u32| {
+    let scalar = |w: &mut [u8], done: usize, mut ctr: BlockCounter| {
         for block in w[done..].chunks_mut(64) {
-            for (b, k) in block.iter_mut().zip(c.block(&nonce, ctr)) {
+            for (b, k) in block.iter_mut().zip(c.block(Nonce96(nonce), ctr)) {
                 *b ^= k;
             }
-            ctr = ctr.wrapping_add(1);
+            ctr = ctr.advance(1);
         }
     };
     for len in (0usize..=1100).chain([1500, 2047, 4096 + 7, 16384 + 5, 65536 + 33]) {
-        for &ctr in &[0u32, 1, 100, u32::MAX - 20, u32::MAX - 16] {
+        for &ctr in &[
+            1u32,
+            2,
+            100,
+            u32::MAX - 20,
+            u32::MAX - 16,
+            u32::MAX - 15,
+            u32::MAX - 3,
+        ] {
+            let ctr = BlockCounter(u64::from(ctr));
             // Skip combinations that would legitimately overflow the counter.
             if len as u64 > capacity(ctr) {
                 continue;
@@ -213,18 +245,14 @@ fn every_kernel_matches_scalar() {
             scalar(&mut want, 0, ctr);
             for (name, max_tail, kernel) in &kernels {
                 let mut w = base.clone();
-                let (done, next) = kernel(&c.key, &nonce, ctr, &mut w);
+                let (done, next) = kernel(&c.key, Nonce96(nonce), ctr, &mut w);
                 if len <= *max_tail {
                     assert_eq!(done, 0, "{name} entered below threshold");
                 }
                 assert!(len - done <= *max_tail, "{name} tail len={len} done={done}");
-                assert_eq!(
-                    next,
-                    ctr.wrapping_add(done.div_ceil(64) as u32),
-                    "{name} ctr"
-                );
+                assert_eq!(next, ctr.advance(done.div_ceil(64) as u32), "{name} ctr");
                 scalar(&mut w, done, next);
-                assert_eq!(w, want, "{name} len={len} ctr={ctr}");
+                assert_eq!(w, want, "{name} len={len} ctr={ctr:?}");
             }
         }
     }
@@ -245,11 +273,14 @@ fn dispatch_matches_scalar_at_every_level() {
             let mut want = std::vec![0x5a_u8; len];
             let mut got = want.clone();
             for (i, block) in want.chunks_mut(64).enumerate() {
-                for (b, k) in block.iter_mut().zip(c.block(&nonce, 3 + i as u32)) {
+                for (b, k) in block
+                    .iter_mut()
+                    .zip(c.block(Nonce96(nonce), BlockCounter(u64::from(3 + i as u32))))
+                {
                     *b ^= k;
                 }
             }
-            c.apply_keystream(&nonce, 3, &mut got);
+            c.apply_keystream(Nonce96(nonce), BlockCounter(3), &mut got);
             assert_eq!(got, want, "len={len}");
         }
     });

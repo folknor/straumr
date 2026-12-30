@@ -179,8 +179,7 @@ pub(super) fn selected_kernel() -> &'static str {
 /// on aarch64), an x86_64 kernel with a vector message schedule, or the
 /// portable path. All produce identical state and are constant-time.
 #[inline]
-fn compress256_blocks(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
-    let data = blocks.as_flattened();
+fn compress256_blocks(h: &mut [u32; 8], data: &[[u8; 64]]) {
     match backend() {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         Backend::Hardware(isa) => super::sha_hw::compress256_blocks(isa, h, data),
@@ -197,10 +196,10 @@ fn compress256_blocks(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
 /// with the message schedule kept in a 16-word ring computed just ahead of its
 /// use. The ring holds message words (key material under HMAC) and is wiped
 /// once per call; register copies and compiler spills are not covered.
-fn compress256_soft_blocks(state: &mut [u32; 8], data: &[u8]) {
+fn compress256_soft_blocks(state: &mut [u32; 8], data: &[[u8; 64]]) {
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
     let mut w = [0u32; 16];
-    for block in data.as_chunks::<64>().0 {
+    for block in data {
         for (word, chunk) in w.iter_mut().zip(block.as_chunks::<4>().0) {
             *word = u32::from_be_bytes(*chunk);
         }
@@ -264,22 +263,22 @@ mod xmm {
 
     cpu::entry! { Ssse3 => @SHA256_XMM_COMPRESS_BLOCKS_SSSE3
         /// The kernel in the two-operand encoding.
-        pub(super) fn compress_blocks_ssse3(state: &mut [u32; 8], data: &[u8]) => body;
+        pub(super) fn compress_blocks_ssse3(state: &mut [u32; 8], data: &[[u8; 64]]) => body;
     }
     cpu::entry! { Avx => @SHA256_XMM_COMPRESS_BLOCKS_AVX
         /// The kernel in the three-operand encoding.
-        pub(super) fn compress_blocks_avx(state: &mut [u32; 8], data: &[u8]) => body_avx;
+        pub(super) fn compress_blocks_avx(state: &mut [u32; 8], data: &[[u8; 64]]) => body_avx;
     }
 
     #[inline(always)]
-    fn body_avx(isa: Avx, state: &mut [u32; 8], data: &[u8]) {
+    fn body_avx(isa: Avx, state: &mut [u32; 8], data: &[[u8; 64]]) {
         body(*isa, state, data);
     }
 
     /// `(K[t], .., K[t + 3])`.
     #[inline(always)]
     fn k4(t: usize) -> __m128i {
-        let k: &[u32; 4] = K256[t..t + 4].try_into().unwrap();
+        let k = &K256.as_chunks::<4>().0[t / 4];
         cpu::from_array(k)
     }
 
@@ -329,13 +328,13 @@ mod xmm {
     /// Inlined into each entry point, so it is compiled with that entry's
     /// features (at least SSSE3).
     #[inline(always)]
-    fn body(isa: Ssse3, state: &mut [u32; 8], data: &[u8]) {
+    fn body(isa: Ssse3, state: &mut [u32; 8], data: &[[u8; 64]]) {
         // Byte-reverse each 32-bit word (big-endian load).
         let bswap = isa._mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
         let mut wk = cpu::WordBuffer::<__m128i, 16>::zeroed();
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
 
-        for block in data.as_chunks::<64>().0 {
+        for block in data {
             let mut x = [isa._mm_setzero_si128(); 4];
             for (i, (xi, words)) in x.iter_mut().zip(block.as_chunks::<16>().0).enumerate() {
                 *xi = isa._mm_shuffle_epi8(cpu::from_array(words), bswap);
@@ -394,7 +393,7 @@ pub struct Sha256 {
     state: MdBuffer<64, Sha256Compression>,
 }
 
-super::hmac::block_mac!(Sha256);
+super::block::keyed_digest!(Sha256, Sha256Compression, H256, 64, [u32; 8], 32);
 
 impl Sha256 {
     /// Write a key-derived digest directly into guarded storage.
@@ -439,8 +438,8 @@ mod tests {
     /// FIPS 180-4 section 6.2.2 as written: the whole schedule first, then 64
     /// rounds shifting all eight variables. The reference every compression
     /// path is compared with; it shares nothing with them but `K256`.
-    fn textbook(h: &mut [u32; 8], data: &[u8]) {
-        for block in data.as_chunks::<64>().0 {
+    fn textbook(h: &mut [u32; 8], data: &[[u8; 64]]) {
+        for block in data {
             let mut w = [0u32; 64];
             for (word, chunk) in w.iter_mut().zip(block.as_chunks::<4>().0) {
                 *word = u32::from_be_bytes(*chunk);
@@ -479,7 +478,7 @@ mod tests {
     /// its heap allocation.
     #[test]
     fn every_kernel_matches_the_textbook_loop() {
-        type Kernel = fn(&mut [u32; 8], &[u8]);
+        type Kernel = fn(&mut [u32; 8], &[[u8; 64]]);
         /// A kernel behind its token's check.
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         macro_rules! kernel {
@@ -519,8 +518,8 @@ mod tests {
                     .collect();
                 let iv: [u32; 8] = core::array::from_fn(|_| next() as u32);
                 let (mut want, mut got) = (iv, iv);
-                textbook(&mut want, &data[offset..]);
-                kernel(&mut got, &data[offset..]);
+                textbook(&mut want, data[offset..].as_chunks().0);
+                kernel(&mut got, data[offset..].as_chunks().0);
                 assert_eq!(got, want, "sha256 {name}, {blocks} blocks at {offset}");
             }
         }
@@ -566,7 +565,7 @@ mod tests {
             }
             buf.extend_from_slice(&(len as u64 * 8).to_be_bytes());
             let mut h = H256;
-            textbook(&mut h, &buf);
+            textbook(&mut h, buf.as_chunks().0);
             let mut want = [0u8; 32];
             for (o, w) in want.as_chunks_mut::<4>().0.iter_mut().zip(h) {
                 *o = w.to_be_bytes();

@@ -1,5 +1,5 @@
-/// Maximum scalar tail in bytes. The first longer input enters this kernel.
-pub(super) const MAX_TAIL: usize = crate::tuning::x86::CHACHA_AVX512;
+/// Minimum input in bytes, including the partial pass.
+pub(super) const MIN_LEN: crate::tuning::MinBytes = crate::tuning::x86::CHACHA_AVX512;
 
 use super::CONSTANTS;
 use super::Interleave;
@@ -9,13 +9,13 @@ use core::arch::x86_64::__m512i;
 cpu::entry! { Avx512f => @CHACHA_SIMD512_APPLY_KEYSTREAM
     /// XORs the keystream from block `counter` into `buf`, except for a
     /// tail of at most one block, which is left for the caller's scalar
-    /// loop. Returns the bytes done and the counter to resume from.
-    pub(super) fn apply_keystream(
+    /// loop. Returns the untouched tail and the counter to resume from.
+    pub(super) fn apply_keystream{'a}[](
         key: &[u32; 8],
-        nonce: &[u8; 12],
-        counter: u32,
-        buf: &mut [u8],
-    ) -> (usize, u32) => apply;
+        nonce: super::Nonce96,
+        counter: super::BlockCounter,
+        buf: &'a mut [u8],
+    ) -> super::Remainder<'a> => apply;
 }
 
 #[inline(always)]
@@ -39,8 +39,8 @@ fn qr(isa: Avx512f, v: &mut [__m512i; 16], a: usize, b: usize, c: usize, d: usiz
 pub(super) fn keystream16<H: Interleave>(
     isa: Avx512f,
     key: &[u32; 8],
-    n: &[u32; 3],
-    ctr: u32,
+    n: &super::NonceWords,
+    ctr: super::BlockCounter,
     between: &mut H,
 ) -> [__m512i; 16] {
     #[rustfmt::skip]
@@ -48,7 +48,7 @@ pub(super) fn keystream16<H: Interleave>(
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
         );
     let set = |w: u32| isa._mm512_set1_epi32(w as i32);
-    let ctrv = isa._mm512_add_epi32(set(ctr), lanes);
+    let ctrv = isa._mm512_add_epi32(set(ctr.0 as u32), lanes);
     let init = [
         set(CONSTANTS[0]),
         set(CONSTANTS[1]),
@@ -63,9 +63,9 @@ pub(super) fn keystream16<H: Interleave>(
         set(key[6]),
         set(key[7]),
         ctrv,
-        set(n[0]),
-        set(n[1]),
-        set(n[2]),
+        set(n.0[0]),
+        set(n.0[1]),
+        set(n.0[2]),
     ];
     let mut v = init;
     for i in 0..10 {
@@ -146,25 +146,23 @@ fn xor_block(isa: Avx512f, k: __m512i, block: &mut [u8; 64]) {
 /// Scrubbing the spills too would take clearing the dead frame after the
 /// kernel returns.
 #[inline(always)]
-fn apply(
+fn apply<'a>(
     isa: Avx512f,
     key: &[u32; 8],
-    nonce: &[u8; 12],
-    counter: u32,
-    buf: &mut [u8],
-) -> (usize, u32) {
+    nonce: super::Nonce96,
+    counter: super::BlockCounter,
+    buf: &'a mut [u8],
+) -> super::Remainder<'a> {
     let n = super::nonce_words(nonce);
     let mut ctr = counter;
-    let len = buf.len();
-    let (passes, rest) = buf.as_chunks_mut::<{ super::PASS_BYTES }>();
+    let (passes, mut rest) = buf.as_chunks_mut::<{ super::PASS_BYTES }>();
     for pass in passes {
         let ks = keystream16(isa, key, &n, ctr, &mut ());
         xor_pass(isa, &ks, pass);
-        ctr = ctr.wrapping_add(16);
+        ctr = ctr.advance(16);
     }
     let rest_len = rest.len();
-    let mut done = len - rest_len;
-    if rest_len > MAX_TAIL {
+    if MIN_LEN.admits(rest_len) {
         // A partial pass: every whole block it covers, plus the
         // final partial block through a scratch block.
         let mut ks = keystream16(isa, key, &n, ctr, &mut ());
@@ -185,8 +183,12 @@ fn apply(
         // keystream is an array in the frame, lanes past the end of
         // the buffer included.
         cpu::wipe(&mut ks);
-        done = len;
-        ctr = ctr.wrapping_add(rest_len.div_ceil(64) as u32);
+        ctr = ctr.advance(rest_len.div_ceil(64) as u32);
+        rest = &mut [];
     }
-    (done, ctr)
+    super::Progress {
+        prefix: (),
+        tail: rest,
+        next: ctr,
+    }
 }

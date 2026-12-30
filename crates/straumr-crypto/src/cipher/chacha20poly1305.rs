@@ -13,7 +13,7 @@
 )]
 
 use super::aead::{Direction, Open, Progress, Seal};
-use super::chacha20::{self, ChaCha20};
+use super::chacha20::{self, BlockCounter, ChaCha20};
 #[cfg(target_arch = "x86_64")]
 use super::chacha20::{Interleave, PASS_BLOCKS, PASS_BYTES, simd512::xor_pass};
 #[cfg(target_arch = "x86_64")]
@@ -24,12 +24,9 @@ use super::{AeadError, AeadLengthError, AeadTag, Nonce96, TagMismatch};
 use crate::cpu::{self, Avx512Ifma};
 use crate::zeroize::Zeroizing;
 
-const KEY_BLOCK: u32 = 0;
-const PAYLOAD: u32 = KEY_BLOCK + 1;
-
 /// Per-message Poly1305 key. In production only the AEAD key derivation
 /// constructs it. A bench build has [`ChaChaPoly1305Parts`] beside that.
-pub(super) struct OneTimeKey(Zeroizing<[u8; 32]>);
+pub(super) struct OneTimeKey(pub(super) Zeroizing<[u8; 32]>);
 
 impl OneTimeKey {
     pub(super) fn bytes(&self) -> &[u8; 32] {
@@ -69,7 +66,9 @@ impl ChaChaPoly1305Parts {
 
     /// Encrypts `buffer` as the payload of a record: from block 1.
     pub fn chacha20(&self, nonce: Nonce96, buffer: &mut [u8]) {
-        self.0.cipher.apply_keystream(&nonce.0, PAYLOAD, buffer);
+        self.0
+            .cipher
+            .apply_keystream(nonce, BlockCounter::PAYLOAD, buffer);
     }
 
     /// The Poly1305 tag of `message`, from the key to the wiping of the state.
@@ -107,21 +106,6 @@ impl ChaCha20Poly1305 {
         }
     }
 
-    /// Derives the one-time Poly1305 key from the keystream block at counter 0.
-    /// The full 64-byte `block0` is zeroized after extracting the first 32
-    /// bytes (RFC 8439 §2.6) so the unused half-block of secret keystream
-    /// doesn't linger on the stack.
-    ///
-    /// Wiped through [`crate::zeroize::Zeroize`]. This runs once per AEAD
-    /// record, where a wipe by volatile bytes measured ~3% slower for 1 KiB.
-    /// One range is one fill.
-    fn poly_key(&self, nonce: &[u8; crate::cipher::Nonce96::LEN]) -> OneTimeKey {
-        let block0 = Zeroizing::new(self.cipher.block(nonce, KEY_BLOCK));
-        let mut otk = Zeroizing::new([0u8; 32]);
-        otk.copy_from_slice(&block0[..32]);
-        OneTimeKey(otk)
-    }
-
     /// A Poly1305 state for `otk` that has absorbed the padded `aad`.
     fn mac_with_aad(&self, otk: OneTimeKey, aad: &[u8]) -> Poly1305 {
         let mut mac = Poly1305::with_backend(otk, self.backend);
@@ -145,18 +129,18 @@ impl ChaCha20Poly1305 {
     fn stitched<'a, D: Direction<'a>>(
         &self,
         mac: &mut Poly1305,
-        nonce: &[u8; crate::cipher::Nonce96::LEN],
+        nonce: Nonce96,
         buf: &'a mut [u8],
         direction: D,
-    ) -> Progress<'a, D::Prefix, u32> {
+    ) -> Progress<'a, D::Prefix, BlockCounter> {
         #[cfg(target_arch = "x86_64")]
         if let Some(isa) = self.backend.stitching()
             && buf.len() >= PASS_BYTES
-            && mac.is_block_aligned()
+            && let Some(mut stitch) = mac.stitch(isa)
         {
             let (passes, tail) = buf.as_chunks_mut::<PASS_BYTES>();
-            let next = PAYLOAD + passes.len() as u32 * PASS_BLOCKS;
-            stitched_loop(isa, &self.cipher, mac, nonce, passes, D::OPEN);
+            let next = BlockCounter::PAYLOAD.advance(passes.len() as u32 * PASS_BLOCKS);
+            stitched_loop::<D>(isa, &self.cipher, &mut stitch, nonce, passes);
             let prefix = direction.completed(passes.as_flattened_mut());
             return Progress { prefix, tail, next };
         }
@@ -165,7 +149,7 @@ impl ChaCha20Poly1305 {
         Progress {
             prefix: direction.completed(&mut []),
             tail: buf,
-            next: PAYLOAD,
+            next: BlockCounter::PAYLOAD,
         }
     }
 
@@ -174,7 +158,7 @@ impl ChaCha20Poly1305 {
     /// Poly1305 OTK and counters 1..=2^32-1 are the keystream. Above this,
     /// the counter wraps to 0 and reuses the OTK block as keystream -
     /// catastrophic.
-    pub const MAX_PLAINTEXT_LEN: u64 = chacha20::capacity(PAYLOAD);
+    pub const MAX_PLAINTEXT_LEN: u64 = chacha20::capacity(BlockCounter::PAYLOAD);
 
     /// [`AeadLengthError`] past [`Self::MAX_PLAINTEXT_LEN`].
     fn check_len(len: u64) -> Result<(), AeadLengthError> {
@@ -194,16 +178,11 @@ impl ChaCha20Poly1305 {
         buffer: &mut [u8],
     ) -> Result<AeadTag, AeadLengthError> {
         Self::check_len(buffer.len() as u64)?;
-        Ok(AeadTag(self.encrypt_inner(&nonce.0, aad, buffer)))
+        Ok(AeadTag(self.encrypt_inner(nonce, aad, buffer)))
     }
 
-    fn encrypt_inner(
-        &self,
-        nonce: &[u8; crate::cipher::Nonce96::LEN],
-        aad: &[u8],
-        buffer: &mut [u8],
-    ) -> [u8; 16] {
-        let mut mac = self.mac_with_aad(self.poly_key(nonce), aad);
+    fn encrypt_inner(&self, nonce: Nonce96, aad: &[u8], buffer: &mut [u8]) -> [u8; 16] {
+        let mut mac = self.mac_with_aad(self.cipher.one_time_key(nonce), aad);
         let Progress {
             tail: rest, next, ..
         } = self.stitched(&mut mac, nonce, buffer, Seal);
@@ -227,24 +206,24 @@ impl ChaCha20Poly1305 {
         tag: &AeadTag,
     ) -> Result<(), AeadError> {
         Self::check_len(buffer.len() as u64)?;
-        Ok(self.decrypt_inner(&nonce.0, aad, buffer, tag)?)
+        Ok(self.decrypt_inner(nonce, aad, buffer, tag)?)
     }
 
     fn decrypt_inner(
         &self,
-        nonce: &[u8; crate::cipher::Nonce96::LEN],
+        nonce: Nonce96,
         aad: &[u8],
         buffer: &mut [u8],
         tag: &AeadTag,
     ) -> Result<(), TagMismatch> {
-        let mut mac = self.mac_with_aad(self.poly_key(nonce), aad);
+        let mut mac = self.mac_with_aad(self.cipher.one_time_key(nonce), aad);
         // The stitched loop decrypts its prefix while authenticating it. A
         // rollback armed on exactly that prefix as soon as the loop returns
         // re-encrypts it on a mismatch or an unwind, so the caller only ever
         // sees ciphertext or verified plaintext. The rest stays ciphertext
         // until the tag matched.
         let total_len = buffer.len();
-        let restore = |p: &mut [u8]| self.cipher.apply_keystream(nonce, PAYLOAD, p);
+        let restore = |p: &mut [u8]| self.cipher.apply_keystream(nonce, BlockCounter::PAYLOAD, p);
         let Progress {
             prefix: rollback,
             tail: rest,
@@ -291,44 +270,35 @@ cpu::entry! { Avx512Ifma => @CHACHA20POLY1305_STITCHED_LOOP
     /// overlap, measured slower than two passes: 0.710 / 0.660.)
     ///
     /// Invariant the open's [`Rollback`](super::aead::Rollback) rests on: nothing here
-    /// can unwind from the first keystream store until it returns. The check
-    /// that `mac` is block-aligned runs before any store, absorbing has one
-    /// `expect`, which holds because group 0 sets up the powers, and the
-    /// counters are bounded by the validated message cap. Keep it that way: a
-    /// panic added after the first store would leave plaintext the rollback
-    /// never covers.
-    ///
-    /// The 32-bit block counter must not wrap over `passes`.
-    fn stitched_loop(
+    /// can unwind after the first store. The aligned state already has its
+    /// powers, and the validated message cap bounds all counters.
+    fn stitched_loop{D: super::aead::Operation}[D](
         cipher: &ChaCha20,
-        mac: &mut Poly1305,
-        nonce: &[u8; crate::cipher::Nonce96::LEN],
+        stitch: &mut Stitch<'_>,
+        nonce: Nonce96,
         passes: &mut [[u8; PASS_BYTES]],
-        open: bool,
-    ) => stitched_body;
+    ) => stitched_body::<D>;
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn stitched_body(
+fn stitched_body<D: super::aead::Operation>(
     isa: Avx512Ifma,
     cipher: &ChaCha20,
-    mac: &mut Poly1305,
-    nonce: &[u8; crate::cipher::Nonce96::LEN],
+    stitch: &mut Stitch<'_>,
+    nonce: Nonce96,
     passes: &mut [[u8; PASS_BYTES]],
-    open: bool,
 ) {
-    let mut stitch = mac.stitch(isa);
-    let mut ctr = PAYLOAD;
-    if open {
+    let mut ctr = BlockCounter::PAYLOAD;
+    if D::OPEN {
         for pass in passes {
             let mut absorb = AbsorbBetweenRounds {
-                stitch: &mut stitch,
+                stitch,
                 source: pass,
             };
             let ks = cipher.keystream16(*isa, nonce, ctr, &mut absorb);
             xor_pass(*isa, &ks, pass);
-            ctr = ctr.wrapping_add(PASS_BLOCKS);
+            ctr = ctr.advance(PASS_BLOCKS);
         }
     } else {
         let Some((first, rest)) = passes.split_first_mut() else {
@@ -341,9 +311,9 @@ fn stitched_body(
         xor_pass(*isa, &ks, first);
         let mut previous = &*first;
         for pass in rest {
-            ctr = ctr.wrapping_add(PASS_BLOCKS);
+            ctr = ctr.advance(PASS_BLOCKS);
             let mut absorb = AbsorbBetweenRounds {
-                stitch: &mut stitch,
+                stitch,
                 source: previous,
             };
             let ks = cipher.keystream16(*isa, nonce, ctr, &mut absorb);
@@ -427,10 +397,8 @@ only one tip for the future, sunscreen would be it.",
         let cipher = ChaCha20::new(&crate::Zeroizing::new(key));
         let reference = |aad: &[u8], pt: &[u8]| -> (Vec<u8>, [u8; 16]) {
             let mut ct = pt.to_vec();
-            cipher.apply_keystream(&nonce, 1, &mut ct);
-            let block0 = cipher.block(&nonce, 0);
-            let otk: [u8; 32] = block0[..32].try_into().unwrap();
-            let mut mac = Poly1305::new(OneTimeKey::from_test_vector(&otk));
+            cipher.apply_keystream(Nonce96(nonce), BlockCounter::PAYLOAD, &mut ct);
+            let mut mac = Poly1305::new(cipher.one_time_key(Nonce96(nonce)));
             let mut feed = |data: &[u8]| {
                 for chunk in data.chunks(48) {
                     mac.update(chunk);
@@ -451,10 +419,10 @@ only one tip for the future, sunscreen would be it.",
                 #[cfg(target_arch = "x86_64")]
                 if [0, PASS_BYTES - 1, PASS_BYTES, PASS_BYTES + 1].contains(&len) {
                     let mut partial = pt.clone();
-                    let mut mac = aead.mac_with_aad(aead.poly_key(&nonce), aad);
+                    let mut mac = aead.mac_with_aad(aead.cipher.one_time_key(Nonce96(nonce)), aad);
                     let done = len
                         - aead
-                            .stitched(&mut mac, &nonce, &mut partial, Seal)
+                            .stitched(&mut mac, Nonce96(nonce), &mut partial, Seal)
                             .tail
                             .len();
                     let expected = if aead.backend.stitching().is_some() {

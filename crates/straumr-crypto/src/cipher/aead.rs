@@ -306,8 +306,17 @@ pub(super) struct Progress<'a, P, C> {
     pub next: C,
 }
 
-pub(super) trait Direction<'a> {
+pub(super) trait Operation {
     const OPEN: bool;
+}
+impl Operation for Seal {
+    const OPEN: bool = false;
+}
+impl<F> Operation for Open<F> {
+    const OPEN: bool = true;
+}
+
+pub(super) trait Direction<'a>: Operation {
     type Prefix;
     fn completed(self, region: &'a mut [u8]) -> Self::Prefix;
 }
@@ -316,13 +325,11 @@ pub(super) struct Seal;
 pub(super) struct Open<F>(pub F);
 
 impl<'a> Direction<'a> for Seal {
-    const OPEN: bool = false;
     type Prefix = ();
     fn completed(self, _: &'a mut [u8]) {}
 }
 
 impl<'a, F: FnMut(&mut [u8])> Direction<'a> for Open<F> {
-    const OPEN: bool = true;
     type Prefix = Rollback<'a, F>;
     fn completed(self, region: &'a mut [u8]) -> Self::Prefix {
         Rollback::new(region, self.0)

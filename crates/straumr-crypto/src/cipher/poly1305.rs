@@ -68,12 +68,12 @@ enum Kernel {
 impl Backend {
     #[cfg(target_arch = "x86_64")]
     fn kernel(self, len: usize) -> Option<Kernel> {
-        if len >= ifma::MIN_LEN
+        if ifma::MIN_LEN.admits(len)
             && let Some(isa) = self.ifma
         {
             return Some(Kernel::Ifma(isa));
         }
-        if len >= simd::MIN_LEN {
+        if simd::MIN_LEN.admits(len) {
             return self.avx2.map(Kernel::Avx2);
         }
         None
@@ -120,12 +120,12 @@ impl Poly1305 {
     pub(super) fn with_backend(key: OneTimeKey, backend: Backend) -> Self {
         #[cfg(not(target_arch = "x86_64"))]
         let _ = backend;
-        let (r, s) = key.bytes().split_at(16);
+        let halves = key.bytes().as_chunks::<16>().0;
         let mac = Poly1305 {
             #[cfg(target_arch = "x86_64")]
             backend,
-            st: imp::State::new(r.try_into().expect("16-byte r")),
-            pad: u128::from_le_bytes(s.try_into().expect("16-byte s")),
+            st: imp::State::new(&halves[0]),
+            pad: u128::from_le_bytes(halves[1]),
             buffer: [0; 16],
             leftover: 0,
         };
@@ -166,28 +166,29 @@ impl Poly1305 {
             data = rest;
         }
 
+        let (blocks, rem) = data.as_chunks::<16>();
         // 64-bit targets: interleaved Horner stripes - four (`h = (h + m)·r⁴`)
         // over runs of at least 512 bytes, where the `r³`/`r⁴` setup and
         // the fold amortise, two (`r²`) over runs of at least four blocks;
         // the odd blocks, if any, and anything shorter go through the
         // single-stripe step.
         #[cfg(any(target_arch = "x86_64", target_pointer_width = "64"))]
-        {
-            let quad_len = data.len() & !63;
-            // Amortize power setup over eight quads or two pairs.
+        let blocks = {
             use crate::tuning::stripes::{FOUR, TWO};
-            if quad_len >= FOUR {
-                self.st.blocks4(&data[..quad_len]);
-                data = &data[quad_len..];
+            let mut rest = blocks;
+            if FOUR.admits(data.len()) {
+                let (quads, tail) = rest.as_chunks::<4>();
+                self.st.blocks4(quads);
+                rest = tail;
             }
-            let pair_len = data.len() & !31;
-            if pair_len >= TWO {
-                self.st.blocks2(&data[..pair_len]);
-                data = &data[pair_len..];
+            if TWO.admits(core::mem::size_of_val(rest)) {
+                let (pairs, tail) = rest.as_chunks::<2>();
+                self.st.blocks2(pairs);
+                rest = tail;
             }
-        }
+            rest
+        };
 
-        let (blocks, rem) = data.as_chunks::<16>();
         for block in blocks {
             self.st.block(Block::complete(block));
         }
@@ -212,20 +213,10 @@ impl Poly1305 {
     }
 
     /// Starts ChaCha20-Poly1305's stitched loop (see [`ifma::Stitch`]).
-    ///
-    /// # Panics
-    /// Panics unless the state [is block-aligned](Self::is_block_aligned).
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    pub(super) fn stitch(&mut self, isa: Avx512Ifma) -> ifma::Stitch<'_> {
-        assert!(self.is_block_aligned(), "bytes wait for a full block");
-        ifma::Stitch::new(isa, &mut self.st)
-    }
-
-    /// Whether no byte waits for a full block. A public fact.
-    #[cfg(target_arch = "x86_64")]
-    pub(super) fn is_block_aligned(&self) -> bool {
-        self.leftover == 0
+    pub(super) fn stitch(&mut self, isa: Avx512Ifma) -> Option<ifma::Stitch<'_>> {
+        (self.leftover == 0).then(|| ifma::Stitch::new(isa, &mut self.st))
     }
 
     /// Finalizes and returns the 16-byte authentication tag.

@@ -8,12 +8,13 @@
 use core::arch::x86_64::__m128i;
 
 use super::GcmCounter;
+use crate::cipher::aead::Operation;
 use crate::cipher::{
     aes::{
         Schedule,
         x86_wide::{enc_keys, encrypt_n, round_fence},
     },
-    gcm::ghash::clmul_x86::{Acc, HTable, ghash_chunk, ghash_run, load_data, load_powers},
+    gcm::ghash::clmul_x86::{Acc, HTable, ghash_chunk, ghash_run, group_powers, load_data},
     wide_x86::*,
 };
 use crate::cpu;
@@ -219,35 +220,32 @@ const LAG: usize = 2;
 /// over the whole blocks of `buf` in place, and GHASH of the ciphertext into
 /// `x`. Returns the new GHASH accumulator.
 #[inline(always)]
-fn gcm_kernel<V: Lanes, S: Schedule, const ENC: bool>(
+fn gcm_kernel<V: Lanes, S: Schedule, D: Operation>(
     isa: V::Cpu,
     rk: &S,
-    ctr: u128,
+    ctr: GcmCounter,
     htab: &HTable,
     x: u128,
-    buf: &mut [u8],
+    buf: &mut [[u8; 16]],
 ) -> u128 {
-    // All validation precedes the first store, so that open can arm its
-    // rollback as soon as this returns.
-    assert!(buf.len().is_multiple_of(16), "whole blocks only");
     // SAFETY: the pointers stay inside `buf`, whose whole blocks are counted.
     unsafe {
         let l = V::L;
 
-        let mut p = buf.as_mut_ptr();
-        let mut n = buf.len() / 16;
+        let mut p = buf.as_mut_ptr().cast::<u8>();
+        let mut n = buf.len();
         // The register form of a big-endian counter block is the integer
         // itself, little-endian.
-        let mut c = cpu::from_array(&ctr.to_le_bytes());
+        let mut c = cpu::from_array(&ctr.0.to_le_bytes());
         let mut a = cpu::from_array(&x.to_le_bytes());
 
-        if n >= LAG * G * l + G * l || (!ENC && n >= G * l) {
+        if n >= LAG * G * l + G * l || (D::OPEN && n >= G * l) {
             let mut k = enc_keys::<V, S>(isa, rk);
             let mut hp = [V::zero(isa); G];
             let mut hk = [V::zero(isa); G];
-            load_powers(isa, htab, G * l, G, &mut hp, &mut hk);
+            group_powers(isa, htab, &mut hp, &mut hk);
             let mut cv = ctr_add::<V>(isa, V::splat(isa, c), lane_index());
-            if ENC {
+            if !D::OPEN {
                 // Encryption hashes the ciphertext of the group `LAG` groups
                 // back, so the GHASH loads never wait on the stores that end
                 // the group just before (two groups back measured a few
@@ -286,18 +284,18 @@ fn gcm_kernel<V: Lanes, S: Schedule, const ENC: bool>(
         // Fewer than one stitched group left: the two halves separately,
         // hashing the ciphertext (after encrypting, before decrypting).
         if n > 0 {
-            if !ENC {
+            if D::OPEN {
                 a = ghash_run::<V>(isa, htab, a, p, n);
             }
             ctr_run::<V, S>(isa, rk, c, p, n);
-            if ENC {
+            if !D::OPEN {
                 a = ghash_run::<V>(isa, htab, a, p, n);
             }
         }
         let mut out = [0u8; 16];
         cpu::to_array(&mut out, a);
         #[cfg(any(test, straumr_probe))]
-        completed::<V, ENC>(buf.len() / 16);
+        completed::<V, D>(buf.len());
         u128::from_le_bytes(out)
     }
 }
@@ -311,13 +309,13 @@ macro_rules! tier_entries {
             use super::*;
 
             cpu::entry! { $Token => @$gcm
-                pub(super) fn gcm{S: Schedule, const ENC: bool}[S, ENC](
+                pub(super) fn gcm{S: Schedule, D: Operation}[S, D](
                     rk: &S,
-                    ctr: u128,
+                    ctr: GcmCounter,
                     htab: &HTable,
                     x: u128,
-                    buf: &mut [u8],
-                ) -> u128 => gcm_kernel::<$V, S, ENC>;
+                    buf: &mut [[u8; 16]],
+                ) -> u128 => gcm_kernel::<$V, S, D>;
             }
         }
     };
@@ -327,23 +325,18 @@ for_each_tier!(tier_entries);
 
 /// The stitched GCM bulk over whole blocks, on the tier the key was expanded
 /// for.
-pub(super) fn gcm_crypt<S: Schedule>(
+pub(super) fn gcm_crypt<S: Schedule, D: Operation>(
     t: Tier,
     rk: &S,
     ctr: GcmCounter,
     htab: &HTable,
     x: u128,
-    buf: &mut [u8],
-    encrypt: bool,
+    buf: &mut [[u8; 16]],
 ) -> u128 {
-    let ctr = ctr.0;
-    match (t, encrypt) {
-        (Tier::Xmm(isa), true) => xmm::gcm::<S, true>(isa, rk, ctr, htab, x, buf),
-        (Tier::Xmm(isa), false) => xmm::gcm::<S, false>(isa, rk, ctr, htab, x, buf),
-        (Tier::Ymm(isa), true) => ymm::gcm::<S, true>(isa, rk, ctr, htab, x, buf),
-        (Tier::Ymm(isa), false) => ymm::gcm::<S, false>(isa, rk, ctr, htab, x, buf),
-        (Tier::Zmm(isa), true) => zmm::gcm::<S, true>(isa, rk, ctr, htab, x, buf),
-        (Tier::Zmm(isa), false) => zmm::gcm::<S, false>(isa, rk, ctr, htab, x, buf),
+    match t {
+        Tier::Xmm(isa) => xmm::gcm::<S, D>(isa, rk, ctr, htab, x, buf),
+        Tier::Ymm(isa) => ymm::gcm::<S, D>(isa, rk, ctr, htab, x, buf),
+        Tier::Zmm(isa) => zmm::gcm::<S, D>(isa, rk, ctr, htab, x, buf),
     }
 }
 
@@ -366,23 +359,23 @@ std::thread_local! {
 
 /// Where [`COMPLETED`] counts a tier of `lanes` blocks per vector.
 #[cfg(any(test, straumr_probe))]
-const fn slot(lanes: usize, encrypt: bool) -> usize {
+const fn slot<D: Operation>(lanes: usize) -> usize {
     let tier = match lanes {
         1 => 0,
         2 => 2,
         4 => 4,
         _ => panic!("no such tier"),
     };
-    tier + encrypt as usize
+    tier + (!D::OPEN) as usize
 }
 
 /// Counts what a kernel has done. An open has not armed its rollback yet when
 /// this runs, so nothing here may panic or allocate.
 #[cfg(any(test, straumr_probe))]
 #[inline(always)]
-fn completed<V: Lanes, const ENC: bool>(blocks: usize) {
+fn completed<V: Lanes, D: Operation>(blocks: usize) {
     let mut all = COMPLETED.get();
-    let one = &mut all[const { slot(V::L, ENC) }];
+    let one = &mut all[const { slot::<D>(V::L) }];
     one.runs = one.runs.saturating_add(1);
     one.blocks = one.blocks.saturating_add(blocks);
     COMPLETED.set(all);
@@ -406,7 +399,7 @@ impl GcmBlocks {
     /// that many blocks in one run and no other kernel did anything, or none
     /// did where there is no tier. Also if `op` observes for itself.
     pub fn seal<R>(&self, blocks: usize, op: impl FnOnce() -> R) -> R {
-        self.observe(true, blocks, op)
+        self.observe::<super::Seal, _>(blocks, op)
     }
 
     /// As [`seal`](Self::seal), for opening one message.
@@ -414,10 +407,10 @@ impl GcmBlocks {
     /// # Panics
     /// As [`seal`](Self::seal).
     pub fn open<R>(&self, blocks: usize, op: impl FnOnce() -> R) -> R {
-        self.observe(false, blocks, op)
+        self.observe::<super::Open<()>, _>(blocks, op)
     }
 
-    fn observe<R>(&self, encrypt: bool, blocks: usize, op: impl FnOnce() -> R) -> R {
+    fn observe<D: Operation, R>(&self, blocks: usize, op: impl FnOnce() -> R) -> R {
         struct Stop;
         impl Drop for Stop {
             fn drop(&mut self) {
@@ -433,7 +426,7 @@ impl GcmBlocks {
             Tier::Zmm(_) => Zmm::L,
         });
         if let Some(lanes) = lanes {
-            expected[slot(lanes, encrypt)] = Completions { runs: 1, blocks };
+            expected[slot::<D>(lanes)] = Completions { runs: 1, blocks };
         }
         OBSERVED.set(true);
         COMPLETED.take();
@@ -443,7 +436,7 @@ impl GcmBlocks {
         drop(stop);
         assert_eq!(
             done, expected,
-            "by tier, each opening before sealing (encrypt: {encrypt}, lanes: {lanes:?})"
+            "by tier, each opening before sealing (lanes: {lanes:?})"
         );
         self.checks.set(self.checks.get() + 1);
         result
@@ -549,7 +542,7 @@ fn one_run_even_without_a_whole_block() {
 #[test]
 fn portable_work_is_outside_the_fused_counter() {
     use crate::cipher::{Aead, AeadAlgorithm, Nonce96};
-    crate::cpu::levels::with_level("portable", || {
+    crate::cpu::levels::with_level(crate::cpu::levels::Level::PORTABLE, || {
         assert!(Tier::get().is_none());
         let blocks = GcmBlocks::default();
         let aead = Aead::new(&AeadAlgorithm::Aes128Gcm.import_key(&[0; 16]).unwrap());

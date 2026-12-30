@@ -5,12 +5,12 @@ use core::arch::x86_64::__m256i;
 
 /// Below this many bytes the scalar path wins (power precomputation and
 /// vector setup cost more than they save).
-pub(super) const MIN_LEN: usize = crate::tuning::x86::POLY_AVX2;
+pub(super) const MIN_LEN: crate::tuning::MinBytes = crate::tuning::x86::POLY_AVX2;
 
 const MASK26: u64 = 0x03ff_ffff;
 
 cpu::entry! { Avx2 => @POLY_SIMD_BLOCKS
-    /// Absorbs `groups` of eight blocks (at least one) into `st`.
+    /// Absorbs `groups` of eight blocks into `st`.
     pub(super) fn blocks(st: &mut imp::State, groups: &[[u8; 128]]) => absorb_all;
 }
 
@@ -167,7 +167,9 @@ fn multiplier(isa: Avx2, r: [&[u32; 5]; 4]) -> ([__m256i; 5], [__m256i; 4]) {
 
 #[inline(always)]
 fn absorb_all(isa: Avx2, st: &mut imp::State, groups: &[[u8; 128]]) {
-    let (first, rest) = groups.split_first().expect("at least one group");
+    let Some((first, rest)) = groups.split_first() else {
+        return;
+    };
 
     // Powers of the evaluation point: r¹..r⁸. Every one of these is
     // key-derived (r is half the Poly1305 one-time key), so they are

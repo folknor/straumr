@@ -135,8 +135,8 @@ impl Gcm {
     /// Computes the pre-counter block `J0` for a nonce of any length.
     #[cfg(test)]
     fn j0(&self, nonce: &[u8]) -> Initial {
-        if nonce.len() == Nonce96::LEN {
-            Self::j0_96(Nonce96(nonce.try_into().expect("96-bit nonce")))
+        if let Ok(bytes) = nonce.try_into() {
+            Self::j0_96(Nonce96(bytes))
         } else {
             // J0 = GHASH_H(IV padded ‖ 0⁶⁴ ‖ [len(IV)]₆₄).
             let x = self.ghash.padded_field(Accumulator::default(), nonce);
@@ -166,8 +166,8 @@ impl Gcm {
     /// identical to the scalar form.
     fn gctr(&self, mut counter: GcmCounter, buf: &mut [u8]) {
         use crate::zeroize::Zeroize;
-        const WINDOW: usize = 16 * crate::tuning::GCTR_BLOCKS;
-        let mut ks = [[0u8; 16]; crate::tuning::GCTR_BLOCKS];
+        const WINDOW: usize = 16 * crate::tuning::GCTR_BLOCKS.count();
+        let mut ks = [[0u8; 16]; crate::tuning::GCTR_BLOCKS.count()];
         for chunk in buf.chunks_mut(WINDOW) {
             let window = &mut ks[..chunk.len().div_ceil(16)];
             for block in &mut *window {
@@ -218,36 +218,24 @@ impl Gcm {
         let (x, progress) = {
             let (tier, table) = self.ghash.clmul()?;
             let x = self.ghash.padded_field(Accumulator::default(), aad);
-            let (bulk, tail) = buffer.split_at_mut(buffer.len() & !15);
-            let next = ctr0.advance(bulk.len() / 16);
-            let x = with_schedule!(&self.cipher, |s| fused_x86::gcm_crypt(
-                tier,
-                s,
-                ctr0,
-                table,
-                x.0,
-                bulk,
-                !D::OPEN
+            let (bulk, tail) = buffer.as_chunks_mut::<16>();
+            let next = ctr0.advance(bulk.len());
+            let x = with_schedule!(&self.cipher, |s| fused_x86::gcm_crypt::<_, D>(
+                tier, s, ctr0, table, x.0, bulk
             ));
-            let prefix = direction.completed(bulk);
+            let prefix = direction.completed(bulk.as_flattened_mut());
             (Accumulator(x), Progress { prefix, tail, next })
         };
         #[cfg(target_arch = "aarch64")]
         let (x, progress) = {
             let (isa, table) = self.ghash.pmull()?;
             let x = self.ghash.padded_field(Accumulator::default(), aad);
-            let (bulk, tail) = buffer.split_at_mut(buffer.len() & !127);
-            let next = ctr0.advance(bulk.len() / 16);
-            let x = with_schedule!(&self.cipher, |s| fused_arm::ctr_ghash_fused(
-                isa,
-                s,
-                ctr0,
-                table,
-                x.0,
-                bulk,
-                !D::OPEN
+            let (bulk, tail) = buffer.as_chunks_mut::<128>();
+            let next = ctr0.advance(bulk.len() * 8);
+            let x = with_schedule!(&self.cipher, |s| fused_arm::ctr_ghash_fused::<_, D>(
+                isa, s, ctr0, table, x.0, bulk
             ));
-            let prefix = direction.completed(bulk);
+            let prefix = direction.completed(bulk.as_flattened_mut());
             (Accumulator(x), Progress { prefix, tail, next })
         };
         Some((x, progress))
@@ -610,7 +598,7 @@ mod tests {
 
         let mut lens: Vec<usize> = (0..=300).collect();
         lens.extend([511, 512, 513, 1023, 1024, 1025, 4096, 8191]);
-        let window = 16 * crate::tuning::GCTR_BLOCKS;
+        let window = 16 * crate::tuning::GCTR_BLOCKS.count();
         lens.extend([window - 1, window, window + 1, 2 * window + 7]);
 
         fn check(fused: &Gcm, plain: &Gcm, nonce: &[u8; 12], aad: &[u8], len: usize) {
@@ -675,11 +663,16 @@ mod tests {
     #[test]
     fn gcm_keeps_key_tier() {
         use crate::cpu::levels::with_level;
-        for level in ["portable", "westmere", "alderlake", "host"] {
+        for level in [
+            crate::cpu::levels::Level::PORTABLE,
+            crate::cpu::levels::Level::WESTMERE,
+            crate::cpu::levels::Level::ALDERLAKE,
+            crate::cpu::levels::Level::HOST,
+        ] {
             let (tier, key) = with_level(level, || {
                 (Tier::get(), Aes256::new(&crate::Zeroizing::new([42; 32])))
             });
-            let gcm = with_level("portable", || Gcm::new(key));
+            let gcm = with_level(crate::cpu::levels::Level::PORTABLE, || Gcm::new(key));
             assert_eq!(
                 match gcm.cipher.plan() {
                     Plan::Clmul(t) => Some(t),
@@ -733,15 +726,23 @@ mod tests {
                             .0
                             .iter()
                             .fold(x0, |x, b| gf_mul(x ^ load_block(b), h));
-                        let x = with_schedule!(aes, |rk| fused_x86::gcm_crypt(
-                            t,
-                            rk,
-                            super::GcmCounter(ctr),
-                            &table,
-                            x0,
-                            &mut buf,
-                            encrypt,
-                        ));
+                        macro_rules! run_kernel {
+                            ($op:ty) => {
+                                with_schedule!(aes, |rk| fused_x86::gcm_crypt::<_, $op>(
+                                    t,
+                                    rk,
+                                    super::GcmCounter(ctr),
+                                    &table,
+                                    x0,
+                                    buf.as_chunks_mut().0,
+                                ))
+                            };
+                        }
+                        let x = if encrypt {
+                            run_kernel!(super::Seal)
+                        } else {
+                            run_kernel!(super::Open<()>)
+                        };
                         assert_eq!(buf, want, "{t:?} lo={lo:x} n={n} enc={encrypt}");
                         assert_eq!(x, want_x, "{t:?} lo={lo:x} n={n} enc={encrypt}");
                     }

@@ -46,9 +46,9 @@ fn mul(h: [u64; 3], r: [u64; 3], s: [u64; 2]) -> [u64; 3] {
 /// `full`, and adds it into `h`. `full` is derived from the public
 /// message length, so the branch-free form is for uniformity only.
 #[inline(always)]
-fn add_block(h: &mut [u64; 3], m: &[u8; 16], full: bool) {
-    let t0 = u64::from_le_bytes(m[..8].try_into().expect("8 bytes"));
-    let t1 = u64::from_le_bytes(m[8..].try_into().expect("8 bytes"));
+fn add_block(h: &mut [u64; 3], super::Block { bytes: m, full }: super::Block<'_>) {
+    let t0 = u64::from_le_bytes(m.as_chunks::<8>().0[0]);
+    let t1 = u64::from_le_bytes(m.as_chunks::<8>().0[1]);
     h[0] += t0 & M44;
     h[1] += ((t0 >> 44) | (t1 << 20)) & M44;
     h[2] += ((t1 >> 24) & M42) | (u64::from(full) << 40);
@@ -58,8 +58,8 @@ impl State {
     pub(super) fn new(key: &[u8; 16]) -> Self {
         // Clamp r (RFC 8439 §2.5): clear the high 4 bits of each r byte
         // group and the low 2 bits of the upper three words.
-        let t0 = u64::from_le_bytes(key[..8].try_into().expect("8 bytes")) & 0x0fff_fffc_0fff_ffff;
-        let t1 = u64::from_le_bytes(key[8..].try_into().expect("8 bytes")) & 0x0fff_fffc_0fff_fffc;
+        let t0 = u64::from_le_bytes(key.as_chunks::<8>().0[0]) & 0x0fff_fffc_0fff_ffff;
+        let t1 = u64::from_le_bytes(key.as_chunks::<8>().0[1]) & 0x0fff_fffc_0fff_fffc;
         let r = [t0 & M44, ((t0 >> 44) | (t1 << 20)) & M44, (t1 >> 24) & M42];
         let s = [r[1] * 20, r[2] * 20];
         let r2 = mul(r, r, s);
@@ -75,12 +75,12 @@ impl State {
 
     /// Absorbs one block: `h = (h + m) · r`.
     #[inline]
-    pub(super) fn block(&mut self, super::Block { bytes: m, full }: super::Block<'_>) {
-        add_block(&mut self.h, m, full);
+    pub(super) fn block(&mut self, block: super::Block<'_>) {
+        add_block(&mut self.h, block);
         self.h = mul(self.h, self.r, self.s);
     }
 
-    /// Absorbs `data` (a non-empty multiple of 64 bytes) with four
+    /// Absorbs groups of four blocks with four
     /// interleaved Horner stripes, each advancing by `r⁴` per 64-byte
     /// group with no data dependency between them. After the last group
     /// the stripes are folded as `ha·r⁴ + hb·r³ + hc·r² + hd·r` (four
@@ -89,8 +89,10 @@ impl State {
     /// call) rather than in `new`, so short messages do not pay for
     /// them.
     #[inline]
-    pub(super) fn blocks4(&mut self, data: &[u8]) {
-        assert!(!data.is_empty() && data.len().is_multiple_of(64));
+    pub(super) fn blocks4(&mut self, quads: &[[[u8; 16]; 4]]) {
+        let Some((last, quads)) = quads.split_last() else {
+            return;
+        };
         let mut r3 = mul(self.r2, self.r, self.s);
         let mut s3 = [r3[1] * 20, r3[2] * 20];
         let mut r4 = mul(self.r2, self.r2, self.s2);
@@ -99,22 +101,20 @@ impl State {
         let mut hb = [0u64; 3];
         let mut hc = [0u64; 3];
         let mut hd = [0u64; 3];
-        let (quads, _) = data.as_chunks::<64>();
-        let (last, quads) = quads.split_last().expect("at least one group");
         for q in quads {
-            add_block(&mut ha, q[..16].try_into().expect("16 bytes"), true);
-            add_block(&mut hb, q[16..32].try_into().expect("16 bytes"), true);
-            add_block(&mut hc, q[32..48].try_into().expect("16 bytes"), true);
-            add_block(&mut hd, q[48..].try_into().expect("16 bytes"), true);
+            add_block(&mut ha, super::Block::complete(&q[0]));
+            add_block(&mut hb, super::Block::complete(&q[1]));
+            add_block(&mut hc, super::Block::complete(&q[2]));
+            add_block(&mut hd, super::Block::complete(&q[3]));
             ha = mul(ha, r4, s4);
             hb = mul(hb, r4, s4);
             hc = mul(hc, r4, s4);
             hd = mul(hd, r4, s4);
         }
-        add_block(&mut ha, last[..16].try_into().expect("16 bytes"), true);
-        add_block(&mut hb, last[16..32].try_into().expect("16 bytes"), true);
-        add_block(&mut hc, last[32..48].try_into().expect("16 bytes"), true);
-        add_block(&mut hd, last[48..].try_into().expect("16 bytes"), true);
+        add_block(&mut ha, super::Block::complete(&last[0]));
+        add_block(&mut hb, super::Block::complete(&last[1]));
+        add_block(&mut hc, super::Block::complete(&last[2]));
+        add_block(&mut hd, super::Block::complete(&last[3]));
         ha = mul(ha, r4, s4);
         hb = mul(hb, r3, s3);
         hc = mul(hc, self.r2, self.s2);
@@ -134,27 +134,27 @@ impl State {
         hd.zeroize();
     }
 
-    /// Absorbs `data` (a non-empty multiple of 32 bytes) with two
+    /// Absorbs pairs of blocks with two
     /// interleaved Horner stripes: the odd blocks advance one
     /// accumulator by `r²` per pair, the even blocks the other, and the
     /// two chains have no data dependency until the final fold. The last
     /// pair multiplies the even stripe by `r` instead, so that
     /// `ha + hb` is exactly the serial Horner value.
     #[inline]
-    pub(super) fn blocks2(&mut self, data: &[u8]) {
-        assert!(!data.is_empty() && data.len().is_multiple_of(32));
+    pub(super) fn blocks2(&mut self, pairs: &[[[u8; 16]; 2]]) {
+        let Some((last, pairs)) = pairs.split_last() else {
+            return;
+        };
         let mut ha = self.h;
         let mut hb = [0u64; 3];
-        let (pairs, _) = data.as_chunks::<32>();
-        let (last, pairs) = pairs.split_last().expect("at least one pair");
         for pair in pairs {
-            add_block(&mut ha, pair[..16].try_into().expect("16 bytes"), true);
-            add_block(&mut hb, pair[16..].try_into().expect("16 bytes"), true);
+            add_block(&mut ha, super::Block::complete(&pair[0]));
+            add_block(&mut hb, super::Block::complete(&pair[1]));
             ha = mul(ha, self.r2, self.s2);
             hb = mul(hb, self.r2, self.s2);
         }
-        add_block(&mut ha, last[..16].try_into().expect("16 bytes"), true);
-        add_block(&mut hb, last[16..].try_into().expect("16 bytes"), true);
+        add_block(&mut ha, super::Block::complete(&last[0]));
+        add_block(&mut hb, super::Block::complete(&last[1]));
         ha = mul(ha, self.r2, self.s2);
         hb = mul(hb, self.r, self.s);
         self.h = [ha[0] + hb[0], ha[1] + hb[1], ha[2] + hb[2]];

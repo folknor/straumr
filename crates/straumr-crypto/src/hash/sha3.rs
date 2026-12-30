@@ -7,17 +7,50 @@
 use super::Digest;
 use super::keccak::Keccak;
 
-/// Generates a fixed-output Keccak hash with the given rate and domain byte.
+/// Generates a fixed-output Keccak hash with the SHA-3 domain byte and rate fixed by the output size.
 macro_rules! keccak_hash {
-    ($name:ident, $func:ident, $out:expr, $rate:expr, $pad:expr, $doc:literal) => {
+    ($name:ident, $func:ident, $out:expr, $rate:expr, $doc:literal) => {
         #[doc = $doc]
         #[derive(Clone)]
         pub struct $name {
-            keccak: Keccak,
+            keccak: Keccak<Self, $rate>,
         }
 
-        impl super::sealed::Implementation<<Self as Digest>::Output> for $name {
-            type Mac = super::hmac::Streaming;
+        impl super::keccak::Parameters<$rate> for $name {
+            const DOMAIN: u8 = 0x06;
+        }
+        impl super::sealed::Implementation<[u8; $out], [u8; $rate]> for $name {
+            type Keyed = super::keccak::SpongePad<Self>;
+            fn absorb_pad(block: &[u8; $rate]) -> Self::Keyed {
+                Keccak::<Self, $rate>::keyed(block)
+            }
+            fn resume(key: &Self::Keyed) -> Self {
+                Self {
+                    keccak: Keccak::resume(key),
+                }
+            }
+            fn short(&self, _: &Self::Keyed, _: &[&[u8]]) -> Option<[u8; $out]> {
+                None
+            }
+            fn iterate(
+                inner: &Self::Keyed,
+                outer: &Self::Keyed,
+                u: &mut [u8; $out],
+                acc: &mut [u8; $out],
+                rounds: u32,
+            ) {
+                for _ in 0..rounds {
+                    let mut hash = Self::resume(inner);
+                    hash.update(u);
+                    let digest = crate::Zeroizing::new(hash.finalize());
+                    let mut hash = Self::resume(outer);
+                    hash.update(&digest[..]);
+                    *u = hash.finalize();
+                    for (a, b) in acc.iter_mut().zip(u.iter()) {
+                        *a ^= b;
+                    }
+                }
+            }
         }
 
         impl Digest for $name {
@@ -27,7 +60,7 @@ macro_rules! keccak_hash {
             #[inline]
             fn new() -> Self {
                 $name {
-                    keccak: Keccak::new($rate),
+                    keccak: Keccak::new(),
                 }
             }
             #[inline]
@@ -35,10 +68,9 @@ macro_rules! keccak_hash {
                 self.keccak.update(data);
             }
             #[inline]
-            fn finalize(mut self) -> [u8; $out] {
+            fn finalize(self) -> [u8; $out] {
                 let mut out = [0u8; $out];
-                self.keccak.finalize($pad);
-                self.keccak.squeeze(&mut out);
+                self.keccak.finalize().squeeze(&mut out);
                 out
             }
         }
@@ -51,22 +83,8 @@ macro_rules! keccak_hash {
     };
 }
 
-keccak_hash!(
-    Sha3_256,
-    sha3_256,
-    32,
-    136,
-    0x06,
-    "The SHA3-256 hash function."
-);
-keccak_hash!(
-    Sha3_512,
-    sha3_512,
-    64,
-    72,
-    0x06,
-    "The SHA3-512 hash function."
-);
+keccak_hash!(Sha3_256, sha3_256, 32, 136, "The SHA3-256 hash function.");
+keccak_hash!(Sha3_512, sha3_512, 64, 72, "The SHA3-512 hash function.");
 #[cfg(test)]
 mod tests {
     use super::*;

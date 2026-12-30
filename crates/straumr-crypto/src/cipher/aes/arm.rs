@@ -41,11 +41,11 @@ cpu::entry! { ArmAes => @AES_DECRYPT_BLOCK
 }
 cpu::entry! { ArmAes => @AES_ENCRYPT_BLOCKS
     /// Forward permutation over the independent blocks of `blocks`.
-    pub(super) fn encrypt_blocks{S: Schedule}[S](round_keys: &S, blocks: &mut [u8]) = encrypt_many;
+    pub(super) fn encrypt_blocks{S: Schedule}[S](round_keys: &S, blocks: &mut [[u8; 16]]) = encrypt_many;
 }
 cpu::entry! { ArmAes => @AES_DECRYPT_BLOCKS
     /// Inverse permutation over the independent blocks of `blocks`.
-    pub(super) fn decrypt_blocks{S: Schedule}[S](round_keys: &S, blocks: &mut [u8]) = decrypt_many;
+    pub(super) fn decrypt_blocks{S: Schedule}[S](round_keys: &S, blocks: &mut [[u8; 16]]) = decrypt_many;
 }
 #[cfg(test)]
 cpu::entry! { ArmAes => @AES_AES_ROUND
@@ -168,10 +168,9 @@ fn decrypt_one<S: Schedule>(round_keys: &S, block: &mut [u8; 16]) {
 
 /// Forward permutation over independent 16-byte blocks, eight at a time
 /// round-major, then a four-block group and single blocks for the remainder.
-/// `blocks.len()` must be a multiple of 16.
 #[target_feature(enable = "aes")]
-fn encrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [u8]) {
-    let (groups, rest) = blocks.as_chunks_mut::<16>().0.as_chunks_mut::<8>();
+fn encrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [[u8; 16]]) {
+    let (groups, rest) = blocks.as_chunks_mut::<8>();
     // Hoisted so the wipe below covers the last group's outputs (raw
     // keystream when the caller is a CTR mode).
     let mut b = [vdupq_n_u8(0); 8];
@@ -197,10 +196,10 @@ fn encrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [u8]) {
 }
 
 /// Inverse permutation over independent 16-byte blocks, eight at a time
-/// round-major. `blocks.len()` must be a multiple of 16.
+/// round-major.
 #[target_feature(enable = "aes")]
-fn decrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [u8]) {
-    let (groups, rest) = blocks.as_chunks_mut::<16>().0.as_chunks_mut::<8>();
+fn decrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [[u8; 16]]) {
+    let (groups, rest) = blocks.as_chunks_mut::<8>();
     let mut b = [vdupq_n_u8(0); 8];
     for c in groups {
         b = load_n::<8>(c);

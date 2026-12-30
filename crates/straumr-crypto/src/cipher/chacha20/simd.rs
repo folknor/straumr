@@ -1,5 +1,5 @@
-/// Maximum scalar tail in bytes. The first longer input enters this kernel.
-pub(super) const MAX_TAIL: usize = crate::tuning::x86::CHACHA_AVX2;
+/// Minimum input in bytes, including the partial pass.
+pub(super) const MIN_LEN: crate::tuning::MinBytes = crate::tuning::x86::CHACHA_AVX2;
 
 use super::CONSTANTS;
 use crate::cpu::{self, Avx2};
@@ -8,13 +8,13 @@ use core::arch::x86_64::__m256i;
 cpu::entry! { Avx2 => @CHACHA_SIMD_APPLY_KEYSTREAM
     /// XORs the keystream from block `counter` into `buf`, except for a
     /// tail of at most two blocks, which is left for the caller's scalar
-    /// loop. Returns the bytes done and the counter to resume from.
-    pub(super) fn apply_keystream(
+    /// loop. Returns the untouched tail and the counter to resume from.
+    pub(super) fn apply_keystream{'a}[](
         key: &[u32; 8],
-        nonce: &[u8; 12],
-        counter: u32,
-        buf: &mut [u8],
-    ) -> (usize, u32) => apply;
+        nonce: super::Nonce96,
+        counter: super::BlockCounter,
+        buf: &'a mut [u8],
+    ) -> super::Remainder<'a> => apply;
 }
 
 /// Rotate-left each 32-bit lane by `N` (with `M = 32 - N`).
@@ -46,7 +46,12 @@ fn qr(
 /// Eight keystream blocks for counters `ctr..ctr + 8`, in block order:
 /// elements `2b` and `2b + 1` are the two halves of block `b`.
 #[inline(always)]
-fn keystream8(isa: Avx2, key: &[u32; 8], n: &[u32; 3], ctr: u32) -> [__m256i; 16] {
+fn keystream8(
+    isa: Avx2,
+    key: &[u32; 8],
+    n: &super::NonceWords,
+    ctr: super::BlockCounter,
+) -> [__m256i; 16] {
     #[rustfmt::skip]
         let r16 = isa._mm256_setr_epi8(
             2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
@@ -58,7 +63,10 @@ fn keystream8(isa: Avx2, key: &[u32; 8], n: &[u32; 3], ctr: u32) -> [__m256i; 16
             3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14,
         );
     let set = |w: u32| isa._mm256_set1_epi32(w as i32);
-    let ctrv = isa._mm256_add_epi32(set(ctr), isa._mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+    let ctrv = isa._mm256_add_epi32(
+        set(ctr.0 as u32),
+        isa._mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
+    );
     let init = [
         set(CONSTANTS[0]),
         set(CONSTANTS[1]),
@@ -73,9 +81,9 @@ fn keystream8(isa: Avx2, key: &[u32; 8], n: &[u32; 3], ctr: u32) -> [__m256i; 16
         set(key[6]),
         set(key[7]),
         ctrv,
-        set(n[0]),
-        set(n[1]),
-        set(n[2]),
+        set(n.0[0]),
+        set(n.0[1]),
+        set(n.0[2]),
     ];
     let mut v = init;
     for _ in 0..10 {
@@ -127,27 +135,25 @@ fn xor_half(isa: Avx2, k: __m256i, half: &mut [u8; 32]) {
 /// With sixteen registers this kernel spills more of its state than the
 /// AVX-512 one; see there for what the wipe can and cannot reach.
 #[inline(always)]
-fn apply(
+fn apply<'a>(
     isa: Avx2,
     key: &[u32; 8],
-    nonce: &[u8; 12],
-    counter: u32,
-    buf: &mut [u8],
-) -> (usize, u32) {
+    nonce: super::Nonce96,
+    counter: super::BlockCounter,
+    buf: &'a mut [u8],
+) -> super::Remainder<'a> {
     let n = super::nonce_words(nonce);
     let mut ctr = counter;
-    let len = buf.len();
-    let (passes, rest) = buf.as_chunks_mut::<512>();
+    let (passes, mut rest) = buf.as_chunks_mut::<512>();
     for pass in passes {
         let ks = keystream8(isa, key, &n, ctr);
         for (half, k) in pass.as_chunks_mut::<32>().0.iter_mut().zip(ks) {
             xor_half(isa, k, half);
         }
-        ctr = ctr.wrapping_add(8);
+        ctr = ctr.advance(8);
     }
     let rest_len = rest.len();
-    let mut done = len - rest_len;
-    if rest_len > MAX_TAIL {
+    if MIN_LEN.admits(rest_len) {
         let mut ks = keystream8(isa, key, &n, ctr);
         let (halves, tail) = rest.as_chunks_mut::<32>();
         for (half, k) in halves.iter_mut().zip(ks.iter()) {
@@ -164,8 +170,12 @@ fn apply(
         // An array in the frame here (see the AVX-512 kernel): this
         // pass's 512 bytes of raw keystream. Once per call.
         cpu::wipe(&mut ks);
-        done = len;
-        ctr = ctr.wrapping_add(rest_len.div_ceil(64) as u32);
+        ctr = ctr.advance(rest_len.div_ceil(64) as u32);
+        rest = &mut [];
     }
-    (done, ctr)
+    super::Progress {
+        prefix: (),
+        tail: rest,
+        next: ctr,
+    }
 }

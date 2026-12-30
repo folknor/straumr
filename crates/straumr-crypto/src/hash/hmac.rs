@@ -13,50 +13,6 @@ use super::Digest;
 use crate::Zeroizing;
 use crate::ct::{Choice, ConstantTimeEq};
 
-/// Keyed compression lives here so a digest only selects an implementation.
-pub trait Engine<D, O> {
-    fn iterate(inner: &D, outer: &D, u: &mut O, acc: &mut O, rounds: u32) -> bool;
-    fn short(inner: &D, outer: &D, parts: &[&[u8]]) -> Option<O>;
-}
-
-pub struct Streaming;
-impl<D, O> Engine<D, O> for Streaming {
-    fn iterate(_: &D, _: &D, _: &mut O, _: &mut O, _: u32) -> bool {
-        false
-    }
-    fn short(_: &D, _: &D, _: &[&[u8]]) -> Option<O> {
-        None
-    }
-}
-
-pub struct Blocks;
-macro_rules! block_mac {
-    ($name:ident) => {
-        impl super::sealed::Implementation<<Self as Digest>::Output> for $name {
-            type Mac = super::hmac::Blocks;
-        }
-        impl super::hmac::Engine<$name, <$name as Digest>::Output> for super::hmac::Blocks {
-            fn iterate(
-                inner: &$name,
-                outer: &$name,
-                u: &mut <$name as Digest>::Output,
-                acc: &mut <$name as Digest>::Output,
-                rounds: u32,
-            ) -> bool {
-                inner.state.hmac_iterate(&outer.state, u, acc, rounds)
-            }
-            fn short(
-                inner: &$name,
-                outer: &$name,
-                parts: &[&[u8]],
-            ) -> Option<<$name as Digest>::Output> {
-                inner.state.hmac_short(&outer.state, parts)
-            }
-        }
-    };
-}
-pub(super) use block_mac;
-
 const IPAD: u8 = 0x36;
 const OPAD: u8 = 0x5c;
 
@@ -110,7 +66,10 @@ impl<D: Digest> MacTag<D> {
 
 /// Keyed pads before any message has been absorbed.
 #[derive(Clone)]
-pub struct PreparedHmac<D: Digest>(Hmac<D>);
+pub struct PreparedHmac<D: Digest> {
+    inner: D::Keyed,
+    outer: D::Keyed,
+}
 
 /// HMAC keyed with a hash function `D`.
 ///
@@ -128,27 +87,17 @@ pub struct Hmac<D: Digest> {
     /// Hasher fed `K' ^ ipad`, then the message.
     inner: D,
     /// Hasher fed `K' ^ opad`, finalized over the inner digest at the end.
-    outer: D,
+    outer: D::Keyed,
 }
 
 impl<D: Digest> Hmac<D> {
     /// Creates an HMAC instance keyed with `key`.
-    pub fn new(mut key: HmacKey<D>) -> Self {
-        let mut mac = Self {
-            inner: D::new(),
-            outer: D::new(),
-        };
-        // Both pads are key-equivalent. Reuse the guarded block in place.
-        let pad = (*key.0).as_mut();
-        for b in &mut *pad {
-            *b ^= IPAD;
+    pub fn new(key: HmacKey<D>) -> Self {
+        let pads = PreparedHmac::new(key);
+        Self {
+            inner: D::resume(&pads.inner),
+            outer: pads.outer,
         }
-        mac.inner.update(pad);
-        for b in &mut *pad {
-            *b ^= IPAD ^ OPAD;
-        }
-        mac.outer.update(pad);
-        mac
     }
 
     /// Feeds `data` into the MAC. May be called any number of times.
@@ -166,17 +115,16 @@ impl<D: Digest> Hmac<D> {
 
     /// Consumes the MAC and returns the authentication tag.
     #[inline]
-    pub fn finalize(mut self) -> MacTag<D> {
-        // Short message entirely buffered behind the inner pad block: two
-        // bare compressions of one block template, no fresh hashers, no
-        // padding logic and one wipe (`self` is still dropped, which wipes
-        // the keyed states as usual).
-        if let Some(tag) = D::Mac::short(&self.inner, &self.outer, &[]) {
+    pub fn finalize(self) -> MacTag<D> {
+        // When the buffered suffix and padding fit, use a single block
+        // template for both compressions.
+        if let Some(tag) = self.inner.short(&self.outer, &[]) {
             return MacTag(tag);
         }
         let inner = Zeroizing::new(self.inner.finalize());
-        self.outer.update((*inner).as_ref());
-        MacTag(self.outer.finalize())
+        let mut outer = D::resume(&self.outer);
+        outer.update((*inner).as_ref());
+        MacTag(outer.finalize())
     }
 
     /// Consumes the MAC and checks it against `expected` in constant time.
@@ -205,7 +153,7 @@ impl<D: Digest> Hmac<D> {
     pub fn mac_parts(&self, parts: &[&[u8]]) -> MacTag<D> {
         // A message that fits one padded block takes the digest's bare compressions,
         // which also saves cloning and wiping a second pair of hashers.
-        if let Some(tag) = D::Mac::short(&self.inner, &self.outer, parts) {
+        if let Some(tag) = self.inner.short(&self.outer, parts) {
             return MacTag(tag);
         }
         let mut mac = self.clone();
@@ -218,34 +166,44 @@ impl<D: Digest> Hmac<D> {
 
 impl<D: Digest> PreparedHmac<D> {
     /// Absorb both keyed pad blocks once.
-    pub fn new(key: HmacKey<D>) -> Self {
-        Self(Hmac::new(key))
+    pub fn new(mut key: HmacKey<D>) -> Self {
+        for b in (*key.0).as_mut() {
+            *b ^= IPAD;
+        }
+        let inner = D::absorb_pad(&key.0);
+        for b in (*key.0).as_mut() {
+            *b ^= IPAD ^ OPAD;
+        }
+        Self {
+            inner,
+            outer: D::absorb_pad(&key.0),
+        }
     }
 
     /// Begin a new streaming message.
     pub fn start(&self) -> Hmac<D> {
-        self.0.clone()
+        Hmac {
+            inner: D::resume(&self.inner),
+            outer: self.outer.clone(),
+        }
     }
 
     /// Authenticate one message split into parts.
     pub fn mac_parts(&self, parts: &[&[u8]]) -> MacTag<D> {
-        self.0.mac_parts(parts)
+        let mut mac = self.start();
+        if let Some(tag) = mac.inner.short(&mac.outer, parts) {
+            return MacTag(tag);
+        }
+        for part in parts {
+            mac.update(part);
+        }
+        mac.finalize()
     }
 
-    /// Iterated HMAC, the PBKDF2 inner loop: `rounds` times sets
-    /// `u = HMAC(K, u)` and XORs the new `u` into `acc`. Uses the digest's
-    /// raw-compression fast path (`hmac_iterate`) when it has one,
-    /// else clones the keyed state per round.
+    /// PBKDF2 inner loop. Each round replaces u with its MAC and XORs
+    /// the result into acc, resuming from the two pad states.
     pub(crate) fn iterate_xor(&self, u: &mut D::Output, acc: &mut D::Output, rounds: u32) {
-        if D::Mac::iterate(&self.0.inner, &self.0.outer, u, acc, rounds) {
-            return;
-        }
-        for _ in 0..rounds {
-            *u = self.start().chain(u.as_ref()).finalize().into_bytes();
-            for (a, b) in acc.as_mut().iter_mut().zip(u.as_ref().iter()) {
-                *a ^= *b;
-            }
-        }
+        D::iterate(&self.inner, &self.outer, u, acc, rounds);
     }
 }
 
@@ -256,23 +214,28 @@ mod tests {
     use super::*;
     use straumr_test_support::from_hex;
 
-    /// The raw-compression `hmac_iterate` fast paths must equal repeated
-    /// one-shot HMACs bit for bit, for short and over-long keys,
-    /// several round counts and every digest that has the fast path (plus
-    /// one without it, to exercise the fallback through `iterate_xor`).
+    #[test]
+    fn prepared_hmac_stores_only_two_chaining_values() {
+        use crate::hash::{Sha1, Sha3_256, Sha3_512, Sha256, Sha384, Sha512};
+        assert_eq!(size_of::<PreparedHmac<Sha1>>(), 40);
+        assert_eq!(size_of::<PreparedHmac<Sha256>>(), 64);
+        assert_eq!(size_of::<PreparedHmac<Sha384>>(), 128);
+        assert_eq!(size_of::<PreparedHmac<Sha512>>(), 128);
+        assert_eq!(size_of::<PreparedHmac<Sha3_256>>(), 400);
+        assert_eq!(size_of::<PreparedHmac<Sha3_512>>(), 400);
+    }
+
+    /// Compare both the compression and sponge paths with repeated
+    /// one-shot HMACs using short and over-long keys.
     #[test]
     fn hmac_iterate_fast_paths_match_generic_loop() {
-        fn check<D: Digest>(has_fast_path: bool) {
+        fn check<D: Digest>() {
             let long_key = [0x5au8; 200];
             for key in [&b"pw"[..], &long_key[..]] {
                 let mac = PreparedHmac::<D>::new(HmacKey::new(key));
                 for rounds in [0u32, 1, 2, 7] {
                     let mut u = mac.start().chain(b"salt\0\0\0\x01").finalize().into_bytes();
                     let mut acc = u;
-                    let (mut raw, mut sum) = (u, acc);
-                    let taken =
-                        D::Mac::iterate(&mac.0.inner, &mac.0.outer, &mut raw, &mut sum, rounds);
-                    assert_eq!(taken, has_fast_path);
                     let (mut u_ref, mut acc_ref) = (u, acc);
                     for _ in 0..rounds {
                         u_ref = Hmac::<D>::mac(HmacKey::new(key), u_ref.as_ref()).into_bytes();
@@ -280,10 +243,6 @@ mod tests {
                             *a ^= *b;
                         }
                     }
-                    // A declined fast path must leave both inputs untouched.
-                    let (last, xor) = if taken { (u_ref, acc_ref) } else { (u, acc) };
-                    assert_eq!(raw.as_ref(), last.as_ref());
-                    assert_eq!(sum.as_ref(), xor.as_ref());
                     mac.iterate_xor(&mut u, &mut acc, rounds);
                     assert_eq!(u.as_ref(), u_ref.as_ref(), "{} r={rounds}", D::OUTPUT_LEN);
                     assert_eq!(
@@ -294,19 +253,18 @@ mod tests {
                     );
                 }
             }
-            // A state that is not right after the pad block must be refused.
-            let mut mac = Hmac::<D>::new(HmacKey::new(b"k"));
-            mac.update(b"x");
-            let (mut u, mut acc) = (D::zeroed_output(), D::zeroed_output());
-            assert!(!D::Mac::iterate(
-                &mac.inner, &mac.outer, &mut u, &mut acc, 1
-            ));
         }
-        check::<crate::hash::Sha1>(true);
-        check::<crate::hash::Sha256>(true);
-        check::<crate::hash::Sha384>(true);
-        check::<crate::hash::Sha512>(true);
-        check::<crate::hash::Sha3_256>(false);
+        check::<crate::hash::Sha1>();
+        check::<crate::hash::Sha256>();
+        check::<crate::hash::Sha384>();
+        check::<crate::hash::Sha512>();
+        check::<crate::hash::Sha3_256>();
+        check::<crate::hash::Sha3_512>();
+        #[cfg(feature = "legacy-digests")]
+        {
+            check::<crate::hash::legacy::Md4>();
+            check::<crate::hash::legacy::Md5>();
+        }
     }
 
     /// The raw-compression `hmac_short` fast path (behind `finalize` and
@@ -372,10 +330,10 @@ mod tests {
                             "{} len {len} cut {cut} mac_parts",
                             D::OUTPUT_LEN
                         );
-                        let direct = D::Mac::short(&fed.inner, &fed.outer, &[rest]);
+                        let direct = fed.inner.short(&fed.outer, &[rest]);
                         assert_eq!(
                             direct.is_some(),
-                            has_fast_path && len <= max,
+                            has_fast_path && cut % D::BLOCK_LEN + rest.len() <= max,
                             "{} len {len} cut {cut}: fast path taken?",
                             D::OUTPUT_LEN
                         );
@@ -388,6 +346,12 @@ mod tests {
         check::<crate::hash::Sha384>(true);
         check::<crate::hash::Sha512>(true);
         check::<crate::hash::Sha3_256>(false);
+        check::<crate::hash::Sha3_512>(false);
+        #[cfg(feature = "legacy-digests")]
+        {
+            check::<crate::hash::legacy::Md4>(true);
+            check::<crate::hash::legacy::Md5>(true);
+        }
     }
 
     // RFC 4231 test vectors.

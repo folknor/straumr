@@ -69,9 +69,9 @@ impl Settings {
             ));
         }
         // On targets without kernels for them the x86 names stand for nothing at all.
-        if features == HOST.features || features == Features(0) {
+        let Some(features) = features.filter(|f| *f != Features(0)) else {
             return Err(format!("{EXPECTED}={name} says nothing about this CPU"));
-        }
+        };
         if !compiled.is_empty() {
             return Err(format!(
                 "{EXPECTED}={name} needs a build for the baseline CPU, and this one was compiled \
@@ -94,10 +94,18 @@ impl Settings {
     #[cfg(all(test, target_arch = "x86_64"))]
     fn child_level(&self, most: Level) -> Result<Level, String> {
         match self.mask {
-            Some(mask) if !most.features.contains(mask.features) => Err(format!(
-                "{MASK}={} asks for more than {}, which is all that this tool can run",
-                mask.name, most.name
-            )),
+            Some(mask)
+                if !match (most.features, mask.features) {
+                    (None, _) => true,
+                    (_, None) => false,
+                    (Some(a), Some(b)) => a.contains(b),
+                } =>
+            {
+                Err(format!(
+                    "{MASK}={} asks for more than {}, which is all that this tool can run",
+                    mask.name, most.name
+                ))
+            }
             mask => Ok(mask.unwrap_or(most)),
         }
     }
@@ -156,8 +164,6 @@ pub(crate) fn hold_child(child: &mut std::process::Command, most: Level) {
 #[cfg(test)]
 mod tests {
     use super::super::levels::LEVELS;
-    #[cfg(target_arch = "x86_64")]
-    use super::super::levels::named;
     use super::*;
 
     fn read(set: &[(&str, &str)]) -> Result<Settings, String> {
@@ -217,7 +223,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn an_expected_cpu_is_the_detected_one() {
-        let sandy = named("sandybridge").features;
+        let sandy = Level::SANDYBRIDGE.features.unwrap();
         let check = |set: &[(&str, &str)], found: Features, compiled: &[&str]| {
             read(set).unwrap().check_machine(found, compiled)
         };
@@ -232,22 +238,27 @@ mod tests {
         };
         // A wider CPU, whether or not a mask makes it look like the one expected. Haswell
         // has the same AES-GCM kernels.
-        for wider in ["haswell", "alderlake", "icelake"] {
-            let found = named(wider).features;
+        for wider in [Level::HASWELL, Level::ALDERLAKE, Level::ICELAKE] {
+            let found = wider.features.unwrap();
             fails(&[expected], found, &[], "besides");
             fails(&[expected, (MASK, "sandybridge")], found, &[], MASK);
         }
-        fails(&[expected], named("westmere").features, &[], "[\"avx\"]");
+        fails(
+            &[expected],
+            Level::WESTMERE.features.unwrap(),
+            &[],
+            "[\"avx\"]",
+        );
         // Also on the right CPU a mask leaves doubt, even one that takes nothing away.
         for level in LEVELS {
             fails(&[expected, (MASK, level.name)], sandy, &[], level.name);
         }
         fails(&[expected], sandy, &["aes"], "[\"aes\"]");
         // Names that would let any CPU pass, or one of another target.
-        fails(&[(EXPECTED, "host")], HOST.features, &[], "says nothing");
+        fails(&[(EXPECTED, "host")], Features(0), &[], "says nothing");
         fails(&[(EXPECTED, "portable")], Features(0), &[], "says nothing");
         // All the features there are is a level like any other.
-        let all = named("icelake").features;
+        let all = Level::ICELAKE.features.unwrap();
         assert_eq!(check(&[(EXPECTED, "icelake")], all, &[]), Ok(()));
     }
 
@@ -257,31 +268,32 @@ mod tests {
     #[test]
     fn a_tool_is_not_asked_for_more_than_it_runs() {
         let verdicts = [
-            ("portable", true),
-            ("aes-only", true),
-            ("clmul-only", true),
-            ("westmere", true),
-            ("sandybridge", true),
-            ("avx2-no-aes", true),
-            ("avx2-only", true),
-            ("haswell", true),
-            ("alderlake", false),
-            ("avx512f-only", false),
-            ("skylake-x", false),
-            ("ifma-without-vl", false),
-            ("icelake", false),
-            ("host", false),
+            (Level::PORTABLE, true),
+            (Level::AES_ONLY, true),
+            (Level::CLMUL_ONLY, true),
+            (Level::WESTMERE, true),
+            (Level::SANDYBRIDGE, true),
+            (Level::AVX2_NO_AES, true),
+            (Level::AVX2_ONLY, true),
+            (Level::HASWELL, true),
+            (Level::ALDERLAKE, false),
+            (Level::AVX512F_ONLY, false),
+            (Level::SKYLAKE_X, false),
+            (Level::IFMA_WITHOUT_VL, false),
+            (Level::ICELAKE, false),
+            (Level::HOST, false),
         ];
         assert!(
-            LEVELS.iter().map(|l| l.name).eq(verdicts.map(|(n, _)| n)),
+            LEVELS.iter().copied().eq(verdicts.map(|(n, _)| n)),
             "a level without a verdict"
         );
-        let most = named("haswell");
+        let most = Level::HASWELL;
         assert_eq!(read(&[]).unwrap().child_level(most), Ok(most));
-        for (name, runs) in verdicts {
+        for (level, runs) in verdicts {
+            let name = level.name;
             let child = read(&[(MASK, name)]).unwrap().child_level(most);
             if runs {
-                assert_eq!(child, Ok(named(name)));
+                assert_eq!(child, Ok(level));
             } else {
                 let e = child.unwrap_err();
                 assert!(e.contains(name) && e.contains("haswell"), "{e}");

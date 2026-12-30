@@ -9,28 +9,30 @@ use super::{Features, required};
 
 /// A named CPU and all it has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Level {
+pub struct Level {
     pub(crate) name: &'static str,
-    pub(super) features: Features,
+    pub(super) features: Option<Features>,
 }
 
 const fn level(name: &'static str, features: &[&str]) -> Level {
     Level {
         name,
-        features: required(features),
+        features: Some(required(features)),
     }
 }
 
 pub(super) const HOST: Level = Level {
     name: "host",
-    features: Features(u32::MAX),
+    features: None,
 };
 
 // The typed constants and the list used by the environment parser share rows.
 macro_rules! profiles {
     ($($(#[$attr:meta])* $id:ident = $row:expr,)+) => {
         impl Level {
-            $($(#[$attr])* pub(crate) const $id: Self = $row;)+
+            #[cfg(any(test, straumr_probe))]
+            pub const HOST: Self = HOST;
+            $($(#[$attr])* pub const $id: Self = $row;)+
         }
         pub(super) const LEVELS: &[Level] = &[$($(#[$attr])* Level::$id,)+ HOST];
     };
@@ -127,10 +129,10 @@ pub(super) fn find(name: &str) -> Result<Level, std::string::String> {
     })
 }
 
-/// The level called `name`, which the code spells.
-#[cfg(any(test, straumr_probe))]
-pub(crate) fn named(name: &str) -> Level {
-    find(name).unwrap_or_else(|e| panic!("{e}"))
+impl Level {
+    pub(super) fn limit(self, host: Features) -> Features {
+        self.features.map_or(host, |mask| host.intersection(mask))
+    }
 }
 
 /// What a thread sees of the CPU.
@@ -140,7 +142,7 @@ mod cap {
     use core::cell::Cell;
 
     std::thread_local! {
-        static CAP: Cell<Features> = const { Cell::new(Features(u32::MAX)) };
+        static CAP: Cell<Option<Features>> = const { Cell::new(None) };
         static QUESTIONS: Cell<usize> = const { Cell::new(0) };
     }
 
@@ -148,11 +150,13 @@ mod cap {
     /// question.
     pub(super) fn capped(host: Features, needed: Features) -> bool {
         QUESTIONS.set(QUESTIONS.get().wrapping_add(1));
-        host.intersection(CAP.get()).contains(needed)
+        CAP.get()
+            .map_or(host, |mask| host.intersection(mask))
+            .contains(needed)
     }
 
-    /// The cap of this thread, `u32::MAX` where there is none.
-    pub(super) fn cap() -> Features {
+    /// The cap of this thread, None where there is none.
+    pub(super) fn cap() -> Option<Features> {
         CAP.get()
     }
 
@@ -175,14 +179,17 @@ mod cap {
 
     /// Runs `f` on this thread as if the CPU had nothing outside `features`,
     /// nor outside the cap there is already. What `f` spawns is not capped.
-    pub(in crate::cpu) fn with_only<R>(features: Features, f: impl FnOnce() -> R) -> R {
-        struct Restore(Features);
+    pub(in crate::cpu) fn with_only<R>(features: Option<Features>, f: impl FnOnce() -> R) -> R {
+        struct Restore(Option<Features>);
         impl Drop for Restore {
             fn drop(&mut self) {
                 CAP.set(self.0);
             }
         }
-        let _restore = Restore(CAP.replace(CAP.get().intersection(features)));
+        let _restore = Restore(CAP.replace(match (CAP.get(), features) {
+            (Some(a), Some(b)) => Some(a.intersection(b)),
+            (a, b) => a.or(b),
+        }));
         uncounted(f)
     }
 }
@@ -202,10 +209,10 @@ pub(super) fn answer(host: Features, needed: Features) -> bool {
     yes
 }
 
-/// Runs `f` on this thread as if the CPU were the level called `name`.
+/// Runs `f` on this thread as if the CPU were the given level.
 #[cfg(all(test, target_arch = "x86_64"))]
-pub(crate) fn with_level<R>(name: &str, f: impl FnOnce() -> R) -> R {
-    with_only(named(name).features, f)
+pub(crate) fn with_level<R>(level: Level, f: impl FnOnce() -> R) -> R {
+    with_only(level.features, f)
 }
 
 #[cfg(straumr_probe)]

@@ -89,15 +89,13 @@ impl Coverage {
             .iter()
             .find(|(l, _)| *l == required)
             .unwrap_or_else(|| panic!("no capability level {level:?}"));
-        // HOST is an unrestricted mask, including bits with no feature
-        // assigned. It always stands for this process's actual CPU.
-        let can_run = level == super::HOST.name || host().contains(*features);
+        let can_run = features.is_none_or(|mask| host().contains(mask));
         let entered = &self.runs[*run].entered;
         let reached = entered.contains(&entry);
         std::eprintln!(
             "{}: {kernel} at {level} with {:?}: {}",
             self.what,
-            host().intersection(*features),
+            required.limit(host()),
             evidence(can_run, reached),
         );
         assert!(
@@ -131,11 +129,11 @@ pub(crate) fn at_every_level(what: &'static str, suite: impl Fn()) -> Coverage {
         TRACE.with_borrow(Option::is_none),
         "{what}: a suite is already running on this thread"
     );
-    assert!(cap() == Features(u32::MAX), "{what}: started under a level");
+    assert!(cap().is_none(), "{what}: started under a level");
     let mut levels: Vec<(Level, usize)> = Vec::new();
     let mut runs: Vec<Trace> = Vec::new();
     for level in LEVELS {
-        let has = host().intersection(level.features);
+        let has = level.limit(host());
         let same = runs
             .iter()
             .position(|t| t.answers.iter().all(|&(q, yes)| has.contains(q) == yes));
@@ -164,14 +162,19 @@ pub(crate) fn at_every_level(what: &'static str, suite: impl Fn()) -> Coverage {
 /// The workspace invokes both CPU sweeps on every architecture.
 #[test]
 fn workspace_cpu_masks_resolve() {
-    let portable = super::named("portable").features;
+    let portable = Level::PORTABLE.features.unwrap();
     assert_eq!(portable, Features(0));
-    let sandy = super::named("sandybridge").features;
+    let sandy = Level::SANDYBRIDGE.features.unwrap();
 
     // The workspace checker verifies the configured subset against both tables.
     #[cfg(not(target_arch = "x86_64"))]
-    for name in ["westmere", "sandybridge", "haswell", "alderlake"] {
-        assert_eq!(super::named(name).features, portable);
+    for name in [
+        Level::WESTMERE,
+        Level::SANDYBRIDGE,
+        Level::HASWELL,
+        Level::ALDERLAKE,
+    ] {
+        assert_eq!(name.features.unwrap(), portable);
     }
     #[cfg(target_arch = "x86_64")]
     assert!(sandy.contains(super::super::WideXmm::REQUIRED));
@@ -186,9 +189,7 @@ fn cpu_profile_tier() {
     for token in super::super::TOKENS {
         assert_eq!(
             (token.granted)(),
-            super::super::detect()
-                .intersection(cap.features)
-                .contains(token.required),
+            cap.limit(super::super::detect()).contains(token.required),
             "{} under {}",
             token.name,
             cap.name
@@ -197,7 +198,7 @@ fn cpu_profile_tier() {
     // The CPU the crate is built for gets the 128-bit AES-GCM kernels and
     // nothing wider.
     #[cfg(target_arch = "x86_64")]
-    if cap.name == "sandybridge" {
+    if cap == Level::SANDYBRIDGE {
         assert!(super::super::Avx2::get().is_none());
         assert!(super::super::WideYmm::get().is_none());
     }
@@ -221,7 +222,7 @@ fn a_level_is_skipped_only_for_the_same_answers() {
     let mut distinct: Vec<Vec<bool>> = LEVELS
         .iter()
         .map(|l| {
-            let has = host().intersection(l.features);
+            let has = l.limit(host());
             super::super::TOKENS
                 .iter()
                 .map(|t| has.contains(t.required))
@@ -236,7 +237,7 @@ fn a_level_is_skipped_only_for_the_same_answers() {
         at_every_level("harness: panics", || panic!("expected"));
     });
     assert!(panicked.is_err());
-    assert_eq!(cap(), Features(u32::MAX));
+    assert_eq!(cap(), None);
     at_every_level("harness: after a panic", || ());
 }
 

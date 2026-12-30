@@ -137,46 +137,61 @@ pub(super) fn keccak_p(a: &mut [u64; 25]) {
 /// The maximum supported rate (SHAKE128), bounding the absorb buffer.
 pub(crate) const MAX_RATE: usize = <super::Shake128 as super::ExtendableOutput>::BLOCK_LEN;
 
-/// A Keccak sponge supporting absorption then (incremental) squeezing.
+/// Each algorithm implements this for exactly its rate.
+pub(crate) trait Parameters<const RATE: usize> {
+    const DOMAIN: u8;
+}
+
 #[derive(Clone)]
-pub(super) struct Keccak {
-    state: [u64; 25],
-    buf: [u8; MAX_RATE],
+pub struct SpongePad<P>(
+    crate::Zeroizing<[u64; 25]>,
+    core::marker::PhantomData<fn() -> P>,
+);
+impl<P> crate::ZeroizeOnDrop for SpongePad<P> {}
+
+/// Absorption owns a single rate block. Finalization consumes it.
+#[derive(Clone)]
+pub(super) struct Keccak<P: Parameters<R>, const R: usize> {
+    state: crate::Zeroizing<[u64; 25]>,
+    buf: crate::Zeroizing<[u8; R]>,
     buf_len: usize,
-    rate: usize,
-    /// Byte offset within the current rate block during squeezing.
-    squeeze_offset: usize,
+    algorithm: core::marker::PhantomData<fn() -> P>,
 }
 
-impl Drop for Keccak {
-    fn drop(&mut self) {
-        crate::Zeroize::zeroize(&mut self.state[..]);
-        crate::Zeroize::zeroize(&mut self.buf[..]);
-    }
-}
-
-/// Both callers supply a partial rate block with the message in its prefix.
-pub(super) fn pad_block(block: &mut [u8], used: usize, domain: u8) {
+pub(super) fn pad_block<P: Parameters<R>, const R: usize>(block: &mut [u8; R], used: usize) {
+    const { assert!(R > 0 && R <= MAX_RATE && R.is_multiple_of(8)) };
     block[used..].fill(0);
-    block[used] = domain;
-    block[block.len() - 1] ^= 0x80;
+    block[used] = P::DOMAIN;
+    block[R - 1] ^= 0x80;
 }
 
-impl Keccak {
-    pub(super) fn new(rate: usize) -> Self {
-        Keccak {
-            state: [0u64; 25],
-            buf: [0u8; MAX_RATE],
+impl<P: Parameters<R>, const R: usize> Keccak<P, R> {
+    pub(super) fn new() -> Self {
+        Self::from_state(crate::Zeroizing::new([0; 25]))
+    }
+
+    pub(super) fn resume(pad: &SpongePad<P>) -> Self {
+        Self::from_state(pad.0.clone())
+    }
+    fn from_state(state: crate::Zeroizing<[u64; 25]>) -> Self {
+        Self {
+            state,
+            buf: crate::Zeroizing::new([0; R]),
             buf_len: 0,
-            rate,
-            squeeze_offset: 0,
+            algorithm: core::marker::PhantomData,
         }
+    }
+
+    pub(super) fn keyed(block: &[u8; R]) -> SpongePad<P> {
+        let mut state = crate::Zeroizing::new([0; 25]);
+        Self::absorb_block(&mut state, block);
+        SpongePad(state, core::marker::PhantomData)
     }
 
     /// XORs one `rate`-byte block into the state and permutes. Every rate is
     /// a whole number of lanes.
     #[inline]
-    fn absorb_block(state: &mut [u64; 25], block: &[u8]) {
+    fn absorb_block(state: &mut [u64; 25], block: &[u8; R]) {
         for (lane, chunk) in state.iter_mut().zip(block.as_chunks::<8>().0) {
             *lane ^= u64::from_le_bytes(*chunk);
         }
@@ -185,25 +200,24 @@ impl Keccak {
 
     /// XORs the full `rate`-byte buffer into the state and permutes.
     fn absorb_buf(&mut self) {
-        Self::absorb_block(&mut self.state, &self.buf[..self.rate]);
+        Self::absorb_block(&mut self.state, &self.buf);
     }
 
     pub(super) fn update(&mut self, mut data: &[u8]) {
         if self.buf_len > 0 {
-            let take = (self.rate - self.buf_len).min(data.len());
+            let take = (R - self.buf_len).min(data.len());
             self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
             self.buf_len += take;
             data = &data[take..];
-            if self.buf_len == self.rate {
+            if self.buf_len == R {
                 self.absorb_buf();
                 self.buf_len = 0;
             }
         }
         // Whole blocks are XORed into the state straight from the input.
-        while data.len() >= self.rate {
-            let (block, rest) = data.split_at(self.rate);
+        let (blocks, data) = data.as_chunks::<R>();
+        for block in blocks {
             Self::absorb_block(&mut self.state, block);
-            data = rest;
         }
         if !data.is_empty() {
             self.buf[..data.len()].copy_from_slice(data);
@@ -211,15 +225,24 @@ impl Keccak {
         }
     }
 
-    /// Applies the `pad10*1` padding with domain byte `pad` and permutes, after
-    /// which [`squeeze`](Keccak::squeeze) yields the output stream.
-    pub(super) fn finalize(&mut self, pad: u8) {
-        pad_block(&mut self.buf[..self.rate], self.buf_len, pad);
+    pub(super) fn finalize(mut self) -> KeccakReader<R> {
+        pad_block::<P, R>(&mut self.buf, self.buf_len);
         self.absorb_buf();
-        self.buf_len = 0;
-        self.squeeze_offset = 0;
+        KeccakReader {
+            state: self.state,
+            squeeze_offset: 0,
+        }
     }
+}
 
+/// A finalized sponge can only squeeze.
+#[derive(Clone)]
+pub struct KeccakReader<const R: usize> {
+    state: crate::Zeroizing<[u64; 25]>,
+    squeeze_offset: usize,
+}
+
+impl<const R: usize> KeccakReader<R> {
     /// Squeezes `out.len()` bytes, continuing the stream across calls.
     pub(super) fn squeeze(&mut self, out: &mut [u8]) {
         let mut p = self.squeeze_offset;
@@ -227,7 +250,7 @@ impl Keccak {
             // Short reads (e.g. 3-byte rejection-sampling draws): the plain
             // byte loop, without the alignment test below.
             for b in out.iter_mut() {
-                if p == self.rate {
+                if p == R {
                     keccak_p(&mut self.state);
                     p = 0;
                 }
@@ -239,7 +262,7 @@ impl Keccak {
         }
         let mut i = 0;
         while i < out.len() {
-            if p == self.rate {
+            if p == R {
                 keccak_p(&mut self.state);
                 p = 0;
             }
@@ -261,24 +284,9 @@ impl Keccak {
     }
 }
 
-/// A [`XofReader`] over a finalized Keccak sponge, returned by the SHAKE
-/// functions.
-#[derive(Clone)]
-pub struct KeccakReader {
-    keccak: Keccak,
-}
-
-impl KeccakReader {
-    /// Finalizes `keccak` with domain byte `pad` and returns a reader.
-    pub(super) fn new(mut keccak: Keccak, pad: u8) -> Self {
-        keccak.finalize(pad);
-        KeccakReader { keccak }
-    }
-}
-
-impl XofReader for KeccakReader {
+impl<const R: usize> XofReader for KeccakReader<R> {
     fn read(&mut self, out: &mut [u8]) {
-        self.keccak.squeeze(out);
+        self.squeeze(out);
     }
 }
 
@@ -292,23 +300,28 @@ mod tests {
     #[test]
     fn chunked_absorb_and_squeeze_match_bytewise() {
         let input: [u8; 700] = core::array::from_fn(|i| (i as u8).wrapping_mul(29) ^ 0xa5);
-        for rate in [72, 104, 136, 144, 168] {
-            let mut bytewise = Keccak::new(rate);
-            for b in &input {
+        struct Test;
+        impl<const R: usize> Parameters<R> for Test {
+            const DOMAIN: u8 = 0x1f;
+        }
+        fn check<const R: usize>(input: &[u8]) {
+            let rate = R;
+            let mut bytewise = Keccak::<Test, R>::new();
+            for b in input {
                 bytewise.update(core::slice::from_ref(b));
             }
-            bytewise.finalize(0x1f);
+            let mut bytewise = bytewise.finalize();
             let mut expect = [0u8; 600];
             for b in &mut expect {
                 bytewise.squeeze(core::slice::from_mut(b));
             }
 
             for step in [1usize, 3, 7, 8, 13, 64, 167, 169, 600] {
-                let mut k = Keccak::new(rate);
+                let mut k = Keccak::<Test, R>::new();
                 for c in input.chunks(step) {
                     k.update(c);
                 }
-                k.finalize(0x1f);
+                let mut k = k.finalize();
                 let mut got = [0u8; 600];
                 let pattern = [step, 5, 8, 1, 200];
                 let mut sizes = pattern.iter().cycle();
@@ -322,5 +335,10 @@ mod tests {
                 assert_eq!(got, expect, "rate {rate} step {step}");
             }
         }
+        check::<72>(&input);
+        check::<104>(&input);
+        check::<136>(&input);
+        check::<144>(&input);
+        check::<168>(&input);
     }
 }

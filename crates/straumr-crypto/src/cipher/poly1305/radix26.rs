@@ -3,8 +3,9 @@ use crate::zeroize::Zeroize;
 
 /// Reads four bytes as a little-endian `u32`.
 #[inline]
-fn le32(b: &[u8]) -> u32 {
-    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+fn le32<const I: usize>(b: &[u8; 16]) -> u32 {
+    const { assert!(I <= 12) };
+    u32::from_le_bytes([b[I], b[I + 1], b[I + 2], b[I + 3]])
 }
 
 #[derive(Clone)]
@@ -21,11 +22,11 @@ impl State {
     pub(super) fn new(key: &[u8; 16]) -> Self {
         // Clamp r (RFC 8439 §2.5): clear the high 4 bits of each r byte
         // group and the low 2 bits of the upper three words.
-        let r0 = le32(&key[0..4]) & 0x03ff_ffff;
-        let r1 = (le32(&key[3..7]) >> 2) & 0x03ff_ff03;
-        let r2 = (le32(&key[6..10]) >> 4) & 0x03ff_c0ff;
-        let r3 = (le32(&key[9..13]) >> 6) & 0x03f0_3fff;
-        let r4 = (le32(&key[12..16]) >> 8) & 0x000f_ffff;
+        let r0 = le32::<0>(key) & 0x03ff_ffff;
+        let r1 = (le32::<3>(key) >> 2) & 0x03ff_ff03;
+        let r2 = (le32::<6>(key) >> 4) & 0x03ff_c0ff;
+        let r3 = (le32::<9>(key) >> 6) & 0x03f0_3fff;
+        let r4 = (le32::<12>(key) >> 8) & 0x000f_ffff;
         State {
             r: [r0, r1, r2, r3, r4],
             s: [r1 * 5, r2 * 5, r3 * 5, r4 * 5],
@@ -37,10 +38,10 @@ impl State {
     /// 2¹²⁸ bit (it is derived from the public message length).
     pub(super) fn block(&mut self, super::Block { bytes: m, full }: super::Block<'_>) {
         let hibit = u32::from(full) << 24;
-        let t0 = le32(&m[0..4]);
-        let t1 = le32(&m[4..8]);
-        let t2 = le32(&m[8..12]);
-        let t3 = le32(&m[12..16]);
+        let t0 = le32::<0>(m);
+        let t1 = le32::<4>(m);
+        let t2 = le32::<8>(m);
+        let t3 = le32::<12>(m);
 
         // h += m
         let h0 = (self.h[0] + (t0 & 0x03ff_ffff)) as u64;

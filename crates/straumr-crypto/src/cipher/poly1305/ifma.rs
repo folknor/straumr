@@ -6,7 +6,7 @@ use core::arch::x86_64::{__m512i, __mmask8};
 /// Below this many bytes the scalar path wins: the power vectors and the
 /// fold cost more than they save (measured on Zen 5: ~1.8 vs 1.5 cycles
 /// per byte at 256 bytes, 1.2 vs 1.4 at 384).
-pub(super) const MIN_LEN: usize = crate::tuning::x86::POLY_IFMA;
+pub(super) const MIN_LEN: crate::tuning::MinBytes = crate::tuning::x86::POLY_IFMA;
 
 /// Accumulators advancing in lockstep (each over every fourth group).
 const CHAINS: usize = 4;
@@ -18,7 +18,7 @@ const M42: i64 = 0x03ff_ffff_ffff;
 type Group = [u8; 128];
 
 cpu::entry! { Avx512Ifma => @POLY_IFMA_BLOCKS
-    /// Absorbs `groups` (at least one) into `st`.
+    /// Absorbs `groups` into `st`.
     pub(super) fn blocks(st: &mut imp::State, groups: &[Group]) => absorb_all;
 }
 
@@ -249,7 +249,9 @@ fn fold(
 
 #[inline(always)]
 fn absorb_all(isa: Avx512Ifma, st: &mut imp::State, groups: &[Group]) {
-    assert!(!groups.is_empty(), "the fold needs a final group");
+    if groups.is_empty() {
+        return;
+    }
     let mut pow = setup(isa, st);
     let (first, rest) = groups.split_at(groups.len().min(CHAINS));
     let mut acc = start(isa, st, first);
@@ -277,7 +279,7 @@ fn absorb_all(isa: Avx512Ifma, st: &mut imp::State, groups: &[Group]) {
 pub(in crate::cipher) struct Stitch<'a> {
     isa: Avx512Ifma,
     st: &'a mut imp::State,
-    pow: Option<Pow>,
+    pow: Pow,
     acc: [[__m512i; 3]; CHAINS],
     groups: usize,
 }
@@ -287,8 +289,8 @@ impl<'a> Stitch<'a> {
     pub(super) fn new(isa: Avx512Ifma, st: &'a mut imp::State) -> Self {
         Stitch {
             isa,
+            pow: setup(isa, st),
             st,
-            pow: None,
             acc: [[isa._mm512_setzero_si512(); 3]; CHAINS],
             groups: 0,
         }
@@ -302,13 +304,12 @@ impl<'a> Stitch<'a> {
         let c = g % CHAINS;
         if g < CHAINS {
             if g == 0 {
-                self.pow = Some(setup(isa, self.st));
                 self.acc = start(isa, self.st, core::slice::from_ref(group));
             } else {
                 self.acc[c] = load8(isa, group);
             }
         } else {
-            let pow = self.pow.as_ref().expect("set up on the first group");
+            let pow = &self.pow;
             self.acc[c] = mul_add(
                 isa,
                 &self.acc[c],
@@ -327,8 +328,8 @@ impl<'a> Stitch<'a> {
     /// only that copy.
     #[inline(always)]
     pub(in crate::cipher) fn finish(&mut self) {
-        if let Some(pow) = &self.pow {
-            fold(self.isa, self.st, pow, &self.acc, self.groups);
+        if self.groups != 0 {
+            fold(self.isa, self.st, &self.pow, &self.acc, self.groups);
         }
     }
 }
@@ -336,9 +337,7 @@ impl<'a> Stitch<'a> {
 impl Drop for Stitch<'_> {
     #[inline]
     fn drop(&mut self) {
-        if let Some(pow) = &mut self.pow {
-            pow.wipe();
-        }
+        self.pow.wipe();
         cpu::wipe(self.acc.as_flattened_mut());
     }
 }

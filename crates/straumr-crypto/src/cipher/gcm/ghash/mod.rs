@@ -106,9 +106,7 @@ impl Ghash {
                 .iter()
                 .fold(x, |x, b| soft::gf_mul(x ^ load_block(b), *h)),
             #[cfg(target_arch = "x86_64")]
-            Engine::Clmul { tier, table, .. } => {
-                hw::hash_blocks(*tier, table, x, blocks.as_flattened())
-            }
+            Engine::Clmul { tier, table, .. } => hw::hash_blocks(*tier, table, x, blocks),
             #[cfg(target_arch = "aarch64")]
             Engine::Pmull { isa, table } => hw::ghash_blocks(*isa, x, table, blocks),
         })
@@ -233,7 +231,7 @@ mod tests {
                     .0
                     .iter()
                     .fold(x0, |x, b| gf_mul(x ^ load_block(b), h));
-                let got = clmul_x86::hash_blocks(t, &table, x0, blocks);
+                let got = clmul_x86::hash_blocks(t, &table, x0, blocks.as_chunks().0);
                 assert_eq!(got, want, "{t:?} n={n}");
             }
         }

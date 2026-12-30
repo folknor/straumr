@@ -273,27 +273,25 @@ fn inv_affine_planes(q: &mut [u32; 8]) {
     q[2] = !q[2];
 }
 
-/// Applies the AES S-box (`inv == false`) or its inverse to every byte of
-/// `words` (four little-endian words, 32 bytes). `inv` is the public
-/// direction, so branching on it is fine. Deliberately one out-of-line copy:
-/// it is the bulk of the software AES code, shared by every caller.
+/// Applies the forward or inverse S-box to four little-endian words.
+/// Keep one out-of-line copy per direction, shared by all batch sizes.
 #[inline(never)]
-pub(crate) fn sub_words(words: &mut [u64; 4], inv: bool) {
+pub(super) fn sub_words<D: super::Transform>(words: &mut [u64; 4]) {
     let mut q = to_planes(words);
-    if inv {
+    if D::INVERSE {
         inv_affine_planes(&mut q);
     }
     sbox_planes(&mut q);
-    if inv {
+    if D::INVERSE {
         inv_affine_planes(&mut q);
     }
     from_planes(&q, words);
 }
 
-/// Applies the AES S-box (`INV == false`) or its inverse to all 16 bytes of
+/// Applies the AES S-box or its inverse to all 16 bytes of
 /// `state` (byte-array form, for the tests).
 #[cfg(test)]
-fn sub_bytes16<const INV: bool>(state: &mut [u8; 16]) {
+fn sub_bytes16<D: super::Transform>(state: &mut [u8; 16]) {
     let (lo, hi) = state.split_at_mut(8);
     let mut w = [
         u64::from_le_bytes((&*lo).try_into().expect("8 bytes")),
@@ -301,7 +299,7 @@ fn sub_bytes16<const INV: bool>(state: &mut [u8; 16]) {
         0,
         0,
     ];
-    sub_words(&mut w, INV);
+    sub_words::<D>(&mut w);
     lo.copy_from_slice(&w[0].to_le_bytes());
     hi.copy_from_slice(&w[1].to_le_bytes());
 }
@@ -366,8 +364,8 @@ mod tests {
                 fwd.rotate_left(rot);
                 let orig = fwd;
                 let mut inv = fwd;
-                sub_bytes16::<false>(&mut fwd);
-                sub_bytes16::<true>(&mut inv);
+                sub_bytes16::<crate::cipher::aes::Forward>(&mut fwd);
+                sub_bytes16::<crate::cipher::aes::Inverse>(&mut inv);
                 for j in 0..16 {
                     assert_eq!(fwd[j], sub_byte(orig[j]), "S({:#04x})", orig[j]);
                     assert_eq!(inv[j], inv_sub_byte(orig[j]), "S^-1({:#04x})", orig[j]);
@@ -384,8 +382,8 @@ mod tests {
                 *w = u64::from_le_bytes(*c);
             }
             let mut inv = words;
-            sub_words(&mut words, false);
-            sub_words(&mut inv, true);
+            sub_words::<crate::cipher::aes::Forward>(&mut words);
+            sub_words::<crate::cipher::aes::Inverse>(&mut inv);
             for ((w, v), c) in words.iter().zip(&inv).zip(bytes.as_chunks::<8>().0) {
                 for ((o, p), &i) in w.to_le_bytes().iter().zip(v.to_le_bytes()).zip(c) {
                     assert_eq!(*o, sub_byte(i));

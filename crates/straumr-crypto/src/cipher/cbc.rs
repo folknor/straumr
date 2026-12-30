@@ -65,8 +65,8 @@ impl Cbc {
         // keeps a copy of that (public) ciphertext, since decryption is in
         // place.
         use crate::tuning::CBC_BLOCKS;
-        let mut prev = [[0u8; Cbc::BLOCK_LEN]; CBC_BLOCKS];
-        for window in blocks.chunks_mut(CBC_BLOCKS) {
+        let mut prev = [[0u8; Cbc::BLOCK_LEN]; CBC_BLOCKS.count()];
+        for window in blocks.chunks_mut(CBC_BLOCKS.count()) {
             let last = window.len() - 1;
             prev[0] = self.chain;
             prev[1..=last].copy_from_slice(&window[..last]);
@@ -138,7 +138,7 @@ mod tests {
         let key = from_hex::<16>(KEY);
         let iv = from_hex::<16>(IV);
         use crate::tuning::CBC_BLOCKS;
-        const END: usize = 2 * CBC_BLOCKS + 8;
+        const END: usize = 2 * CBC_BLOCKS.count() + 8;
         let pt: [u8; 16 * END] =
             core::array::from_fn(|i| i.to_le_bytes()[0].wrapping_mul(13) ^ 0x3c);
         for blocks in 0..=END {
@@ -158,7 +158,8 @@ mod tests {
             data.copy_from_slice(&ct[..16 * blocks]);
             let mut dec = Cbc::new(Aes128::new(&crate::Zeroizing::new(key)), &iv);
             let (a, rest) = data.split_at_mut(16 * blocks.min(1));
-            let (b, c) = rest.split_at_mut(16 * (blocks.saturating_sub(1)).min(CBC_BLOCKS + 1));
+            let (b, c) =
+                rest.split_at_mut(16 * (blocks.saturating_sub(1)).min(CBC_BLOCKS.count() + 1));
             for part in [a, b, c] {
                 dec.decrypt(part).unwrap();
             }

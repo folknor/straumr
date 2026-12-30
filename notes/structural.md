@@ -20,57 +20,6 @@ entry with several accounts was reported from several scopes. `BUG`, `CON` and `
 are in `bugs.md`, `consolidations.md` and `structural.md`. The raw report of a scope is
 `git show 8c91961c:notes/hunt-SCOPE.md`.
 
-## STR-001 - Whole blocks should be a type down to the kernels
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-The fact "this is a whole number of blocks" is established, thrown away and established again:
-
-| Path | What happens |
-|---|---|
-| `AesKey::encrypt_blocks(&mut [[u8; 16]])` | `aes::crypt_blocks` flattens it to `&mut [u8]`. `soft`, `x86` and `arm` each rebuild it with `as_chunks` |
-| `Ghash::blocks(&[[u8; 16]])` | Flattened for x86, not for Arm (BUG-001). `ghash_kernel` asserts a multiple of 16 |
-| `Gcm::fused_bulk` | Masks with `!15` on x86 and `!127` on Arm. The kernels assert 16 and 128 |
-| `Compress::blocks(&[[u8; B]])` | `compress_blocks`, `compress256_blocks` and `compress512_blocks` flatten. `x86_backend(data.len() / 128)` divides to recover the count |
-| `poly1305::imp::State::{blocks2, blocks4}(&[u8])` | Assert multiples of 32 and 64, after the caller masked with `!31` and `!63` |
-
-What a kernel does with a ragged buffer is therefore decided per kernel, and the answers differ:
-
-- **Panics:** x86 GCM and GHASH, fused Arm GCM, SHA-512 AVX2 and AVX-512, Poly1305 stripes.
-- **Silently ignores the tail:** all AES batch kernels, Arm GHASH, every SHA-1 and SHA-256 kernel,
-  SHA-512 on AVX, on Arm and in portable code.
-
-Silently skipping a tail is the bad one for a cipher or a hash. The Poly1305 vector kernels
-(`&[[u8; 128]]`) and `stitched_loop` (`&mut [[u8; PASS_BYTES]]`) show the right form: a ragged buffer
-cannot be expressed, there is nothing to assert, and nothing can unwind.
-
-Do: every kernel entry takes `&[[u8; B]]`, or groups of them. Split with `as_chunks_mut` at the one place
-that has bytes. The asserts, the masks, the `encrypt_blocks needs whole blocks` tests and
-`ctr_ghash_fused_rejects_ragged_buffer` go. This also strengthens the `Rollback` argument, which
-depends on no kernel panicking after its first store.
-
-## STR-002 - The direction of a cipher should stay a type
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`cipher::aead::{Direction, Seal, Open}` is a type for sealing and opening. At the kernels it turns into
-booleans whose meanings are opposite:
-
-- `stitched_loop(.., open: bool)` gets `D::OPEN`.
-- `fused_x86::gcm_crypt(.., encrypt: bool)` and `fused_arm::ctr_ghash_fused(.., encrypt: bool)` get
-  `!D::OPEN`.
-- `gcm_kernel` has `const ENC: bool`, `aes::crypt_block` has `const DEC: bool`, `soft::crypt_blocks` has
-  `const INV: bool`, and `sub_layer` takes `inv: bool`.
-- `fused_x86::slot(lanes, encrypt)` and `GcmBlocks::observe(true, ..)` add two more.
-
-A swap here hashes plaintext instead of ciphertext. The differential tests would find it, but the type
-is already there. Pass `D: Direction` as the type parameter down to the kernels. For AES use
-`Forward` and `Inverse` markers, which are another fact than seal and open (GCM opens with the
-forward cipher).
-
-The same goes for `add_block(h, m, full: bool)` in `poly1305/imp.rs`, which takes apart the `Block` type
-that `poly1305.rs` made for this.
-
 ## STR-003 - Tags and other secret outputs
 
 *Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
@@ -120,53 +69,6 @@ A smaller step, if that is too much at once: split `SealNonce` (not `Copy`, cons
 
 Owner: one `Sealer { aead, nonce scheme, seq, bound }`, with `NonceScheme` as it is in `aead12.rs`. The versions keep their framing and additional data.
 
-## STR-005 - The ChaCha20 counter
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-GCM has `Initial`, `GcmCounter`, `Mask` and `LengthBlock`, so its counters cannot be mixed up. ChaCha20
-passes `counter: u32` everywhere: `block`, `apply_keystream`, `try_apply_keystream`, `keystream16` and
-five kernels, which also return `(usize, u32)` for "bytes done" and "next counter". Block 0 is the
-Poly1305 key, and only the constants `KEY_BLOCK` and `PAYLOAD` keep it apart from the payload.
-`apply_keystream(nonce, 0, buf)` compiles and gives that key away.
-
-The nonce loses its type too: `Nonce96` becomes `&[u8; Nonce96::LEN]` in every ChaCha20 signature and
-`&[u8; 12]` in the kernels.
-
-Do: a `BlockCounter` whose only public start is the payload, with `one_time_key(nonce)` as the one user of
-block 0. Kernels return the untouched tail and the next counter, which is what `Progress` already is.
-
-## STR-006 - Keccak's rate and domain
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`Keccak::new(rate: usize)` and `finalize(pad: u8)` take the two halves of one parameter set at different
-times. `0x06` is written twice in `sha3.rs`, SHAKE's `0x1F` is a constant, and 136 serves both SHA3-256
-and SHAKE256. `KeccakXn::new(kernel, msgs, pad: u8)` is a second copy of the pairing, and it checks its
-const parameter `RATE` with a run-time `assert!`.
-
-Do: sealed marker types such as `Sha3_256Params` with `RATE` and `DOMAIN`, used by `Keccak<P>`,
-`KeccakXn<K, L, P>` and `Digest`. The rate check becomes a `const` assertion. An unfinished sponge and a
-squeezing one become two types, which removes `squeeze_offset` from the first and the flag `fresh`
-from the batch.
-
-## STR-007 - A keyed HMAC state
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`MdBuffer::hmac_iterate` and `hmac_short` must know that a state has absorbed exactly one pad block. They
-infer it from arithmetic: `msg_len == B + block_len`. That tells how many bytes went in, not that they
-were a pad. `Engine::iterate` returns a `bool` for "I did it", and `short` returns an `Option`, because
-the caller cannot know in advance.
-
-`PreparedHmac` is by construction in that state, yet it stores a whole `Hmac`, that is two complete
-hashers with empty buffers.
-
-Do: `PreparedHmac<D>` holds `D::Keyed`, for Merkle-Damgård digests the two chaining values and for the
-sponges the two states. `iterate_xor` is then total and needs no fallback path or check. `Hmac` is
-`Keyed` plus a stream. The precondition is in the type, a clone copies 64 or 128 bytes instead of two
-whole hashers, and `Engine`, `Streaming`, `Blocks` and `block_mac!` go.
-
 ## STR-008 - The traits and errors of randomness
 
 *Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
@@ -192,35 +94,6 @@ to write as `DrbgInput`. Give it a constructor whose name says what is promised.
 
 `Salt` is a type, while `password`, `ikm` and `info` are `&[u8]`. `Password` exists, but in
 `keys::pbes2`. It belongs in `kdf`.
-
-## STR-010 - Thresholds without a unit or a sense
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`tuning.rs` is a good owner, but all of its values are `usize`:
-
-- `CHACHA_AVX512`, `CHACHA_AVX2`, `CHACHA_XMM` and `CHACHA_NEON` are the largest input left to scalar
-  code, compared with `>`.
-- `POLY_IFMA`, `POLY_AVX2`, `stripes::FOUR` and `stripes::TWO` are the smallest input for a kernel,
-  compared with `>=`.
-- `SHA512_AVX2_BLOCKS`, `CBC_BLOCKS` and `GCTR_BLOCKS` are in blocks.
-
-Someone tuning these will get one wrong by one unit or one byte. Two newtypes suffice, `MinBytes` and
-`MinBlocks`, each with `admits(len)`, and one sense throughout.
-
-## STR-011 - CPU levels by name
-
-*Hunter `crypto-symmetric`; paths relative to `crates/straumr-crypto/src/`.*
-
-`cpu/levels.rs` generates `Level::SANDYBRIDGE` and the other constants, and `Coverage::expect` takes
-them. But `with_level`, `named` and the probe's `at_level` take `&str` and panic on a typo, so
-`named("sandybridge")`, `named("haswell")`, `with_level("portable", ..)` and the lists in
-`aes/mod.rs`, `gcm/mod.rs` and the TLS probe are spelled by hand. Pass `Level`. For the probe, export the
-constants. Only the environment variable needs parsing.
-
-`Features(u32::MAX)` stands for "no cap" in `HOST`, in the thread's `CAP` and in four comparisons. It is
-a sentinel beside real sets, and `Coverage::expect` compares a level's name with `HOST.name` to deal with
-it. An `enum Cap { None, To(Level) }` says it.
 
 ## STR-012 - Untie AES from GCM
 

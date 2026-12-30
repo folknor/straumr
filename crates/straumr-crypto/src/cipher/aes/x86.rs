@@ -20,11 +20,11 @@ cpu::entry! { AesNi => @AES_DECRYPT_BLOCK
 }
 cpu::entry! { AesNi => @AES_ENCRYPT_BLOCKS
     /// Forward permutation over the independent blocks of `blocks`.
-    pub(super) fn encrypt_blocks{S: Schedule}[S](round_keys: &S, blocks: &mut [u8]) = encrypt_many;
+    pub(super) fn encrypt_blocks{S: Schedule}[S](round_keys: &S, blocks: &mut [[u8; 16]]) = encrypt_many;
 }
 cpu::entry! { AesNi => @AES_DECRYPT_BLOCKS
     /// Inverse permutation over the independent blocks of `blocks`.
-    pub(super) fn decrypt_blocks{S: Schedule}[S](round_keys: &S, blocks: &mut [u8]) = decrypt_many;
+    pub(super) fn decrypt_blocks{S: Schedule}[S](round_keys: &S, blocks: &mut [[u8; 16]]) = decrypt_many;
 }
 #[cfg(test)]
 cpu::entry! { AesNi => @AES_AES_ROUND
@@ -87,16 +87,16 @@ fn decrypt_one<S: Schedule>(round_keys: &S, block: &mut [u8; 16]) {
 }
 
 /// Forward permutation over independent 16-byte blocks, pipelining 8 at a time
-/// so the AESENC latency is hidden. `blocks.len()` must be a multiple of 16.
+/// so the AESENC latency is hidden.
 #[target_feature(enable = "aes,sse2")]
-fn encrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [u8]) {
+fn encrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [[u8; 16]]) {
     // Preload the schedule once (≤ 15 round keys for AES-256).
     let mut ks = [_mm_setzero_si128(); 15];
     for (i, k) in ks.iter_mut().enumerate().take(S::NR + 1) {
         *k = rk(round_keys, i);
     }
 
-    let (groups, rest) = blocks.as_chunks_mut::<16>().0.as_chunks_mut::<8>();
+    let (groups, rest) = blocks.as_chunks_mut::<8>();
     // Hoisted so the wipe below covers the last group's outputs (raw
     // keystream when the caller is a CTR mode).
     let mut b = [_mm_setzero_si128(); 8];
@@ -134,9 +134,8 @@ fn encrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [u8]) {
 }
 
 /// Inverse permutation over independent 16-byte blocks, pipelining 8 at a time.
-/// `blocks.len()` must be a multiple of 16.
 #[target_feature(enable = "aes,sse2")]
-fn decrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [u8]) {
+fn decrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [[u8; 16]]) {
     // Equivalent-inverse-cipher schedule: rk[0], imc(rk[1..S::NR]), rk[S::NR].
     let mut ks = [_mm_setzero_si128(); 15];
     ks[0] = rk(round_keys, 0);
@@ -145,7 +144,7 @@ fn decrypt_many<S: Schedule>(round_keys: &S, blocks: &mut [u8]) {
         *k = _mm_aesimc_si128(rk(round_keys, i));
     }
 
-    let (groups, rest) = blocks.as_chunks_mut::<16>().0.as_chunks_mut::<8>();
+    let (groups, rest) = blocks.as_chunks_mut::<8>();
     let mut b = [_mm_setzero_si128(); 8];
     for c in groups {
         for (bj, block) in b.iter_mut().zip(c.iter()) {
@@ -238,19 +237,10 @@ mod tests {
                 Stream::seeded(n as u64).fill(&mut buf);
                 let data = buf[3..].to_vec();
                 let mut a = data.clone();
-                sw.encrypt_blocks(
-                    crate::cipher::aes::whole_blocks(&mut a)
-                        .expect("encrypt_blocks needs whole blocks"),
-                );
-                hw.encrypt_blocks(
-                    crate::cipher::aes::whole_blocks(&mut buf[3..])
-                        .expect("encrypt_blocks needs whole blocks"),
-                );
+                sw.encrypt_blocks(a.as_chunks_mut().0);
+                hw.encrypt_blocks(buf[3..].as_chunks_mut().0);
                 assert_eq!(&buf[3..], &a[..], "{name} enc n={n}");
-                hw.decrypt_blocks(
-                    crate::cipher::aes::whole_blocks(&mut buf[3..])
-                        .expect("decrypt_blocks needs whole blocks"),
-                );
+                hw.decrypt_blocks(buf[3..].as_chunks_mut().0);
                 assert_eq!(&buf[3..], &data[..], "{name} dec n={n}");
             }
         }

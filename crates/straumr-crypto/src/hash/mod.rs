@@ -152,9 +152,13 @@ mod sealed {
         const ZERO: Self = [0; N];
     }
 
-    // Only digests whose state wipes itself on drop can select a keyed engine.
-    pub trait Implementation<O>: Sized {
-        type Mac: super::hmac::Engine<Self, O>;
+    // The chaining value immediately after a normalized HMAC pad.
+    pub trait Implementation<O, B>: Sized {
+        type Keyed: Clone + crate::ZeroizeOnDrop;
+        fn absorb_pad(block: &B) -> Self::Keyed;
+        fn resume(key: &Self::Keyed) -> Self;
+        fn short(&self, outer: &Self::Keyed, parts: &[&[u8]]) -> Option<O>;
+        fn iterate(inner: &Self::Keyed, outer: &Self::Keyed, u: &mut O, acc: &mut O, rounds: u32);
     }
 }
 use sealed::Array;
@@ -166,7 +170,9 @@ use sealed::Array;
 /// is identical regardless of how the input is chunked across `update` calls.
 ///
 /// Sealed to hashers that wipe their state on drop.
-pub trait Digest: Clone + sealed::Implementation<<Self as Digest>::Output> {
+pub trait Digest:
+    Clone + sealed::Implementation<<Self as Digest>::Output, <Self as Digest>::Block>
+{
     /// The fixed-size output type, e.g. `[u8; 32]` for SHA-256. Hold one that is
     /// secret, such as a derived key, in [`Zeroizing`](crate::Zeroizing), which wipes it.
     type Output: Array;
@@ -290,6 +296,6 @@ mod drop_tests {
         check::<Sha3_512>();
         assert!(core::mem::needs_drop::<Shake128>());
         assert!(core::mem::needs_drop::<Shake256>());
-        assert!(core::mem::needs_drop::<keccak::KeccakReader>());
+        assert!(core::mem::needs_drop::<keccak::KeccakReader<168>>());
     }
 }
