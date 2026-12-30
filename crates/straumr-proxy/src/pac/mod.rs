@@ -344,8 +344,24 @@ impl std::fmt::Debug for WinSource {
         }
     }
 }
-#[cfg(windows)]
 impl WinSource {
+    /// `ERROR_WINHTTP_AUTODETECTION_FAILED`.
+    pub(crate) const NOTHING_FOUND: u32 = 12180;
+
+    /// Whether what follows the script in the settings is tried after this error of WinHTTP.
+    ///
+    /// A search that found nothing has no script that traffic could go past, and that is the
+    /// normal state of a machine that is set to detect its settings. A script that has an
+    /// address is passed over only if its server could not be connected to: its name can be
+    /// unknown because no name server answers, and a download fails for many reasons.
+    #[cfg(any(windows, test))]
+    pub(crate) fn passed_over(&self, code: u32) -> bool {
+        /// `ERROR_WINHTTP_CANNOT_CONNECT` and `ERROR_WINHTTP_CONNECTION_ERROR`.
+        const NOT_CONNECTED: [u32; 2] = [12029, 12030];
+        NOT_CONNECTED.contains(&code) || matches!(self, Self::Detect) && code == Self::NOTHING_FOUND
+    }
+
+    #[cfg(windows)]
     pub(crate) fn native_failure(&self, why: crate::NativePacFailure) -> Error {
         let discovery = match self {
             Self::Location(_) => crate::PacDiscovery::Named,
@@ -658,6 +674,26 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_passes_over_an_empty_search_and_no_script_that_has_an_address() {
+        let named = WinSource::Location("http://w.test/p".into());
+        for (code, search, script) in [
+            (12180, true, false),
+            (12029, true, true),
+            (12030, true, true),
+            // Not downloaded, which a 404 is too, name not resolved, and timeout.
+            (12167, false, false),
+            (12007, false, false),
+            (12002, false, false),
+        ] {
+            assert_eq!(WinSource::Detect.passed_over(code), search, "{code}");
+            assert_eq!(named.passed_over(code), script, "{code}");
+        }
+        let empty = crate::PacUnreachable::WinHttp(WinSource::NOTHING_FOUND);
+        assert_eq!(empty.diagnostic(), DiscoveryCause::Empty);
+    }
+
     #[test]
     fn configured_locations_use_the_original_spelling_on_every_backend() {
         for backend in [Backend::WinHttp, Backend::CfNetwork, Backend::Portable] {

@@ -769,9 +769,13 @@ same for the resolver of a connector, which keeps what it knows of logins and pr
   answers, timeouts, and TLS failures never fall back.
   An inconclusive name lookup or a lack of routes on this host stops the search.
   A negative answer for the server name permits fallback.
-- **Windows** only permits fallback on a connection failure. WinHTTP name
-  resolution, auto-detection and download errors can hide a DNS outage.
-  They stop discovery, including download error 12167 for an HTTP 404.
+- **Windows** permits fallback when automatic detection finds nothing (WinHTTP
+  error 12180), since there is no script then. That is the normal state of a
+  machine that is set to detect its settings, and is reported as
+  `DiscoveryCause::Empty` at `Debug`. WinHTTP does not say whether its search
+  could ask a name server. A script with an address is passed over only on a
+  connection failure (12029, 12030). Name resolution and download errors can
+  hide a DNS outage and stop discovery, including error 12167 for an HTTP 404.
 - **macOS** permits fallback for host not found, failure to connect or a lost
   connection (URL and CFNetwork codes `-1003`, `-1004`, `-1005`, and CFNetwork
   code `1`). Resolver errors (`2` or `-1006`) and offline status (`-1009`)

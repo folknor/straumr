@@ -188,15 +188,13 @@ unsafe impl Send for Session {}
 // SAFETY: as above.
 unsafe impl Sync for Session {}
 fn failed(source: &Source, code: u32) -> Result<Pac> {
-    match code {
-        // A generic download, discovery or DNS failure can hide a
-        // resolver outage. Only a connection failure permits fallback.
-        ERROR_WINHTTP_CANNOT_CONNECT | ERROR_WINHTTP_CONNECTION_ERROR => Ok(Pac::Unreachable(
+    if source.passed_over(code) {
+        Ok(Pac::Unreachable(
             crate::PacUnreachable::WinHttp(code),
             Default::default(),
-        )),
-        // ERROR_WINHTTP_TIMEOUT and ERROR_WINHTTP_LOGIN_FAILURE among them.
-        code => Err(source.native_failure(crate::NativePacFailure::WinHttp(code))),
+        ))
+    } else {
+        Err(source.native_failure(crate::NativePacFailure::WinHttp(code)))
     }
 }
 
@@ -347,20 +345,26 @@ mod tests {
     use crate::{NativePacFailure, PacFailureCause};
 
     #[test]
-    fn only_connection_failures_permit_fallback() {
-        for code in [
-            ERROR_WINHTTP_AUTODETECTION_FAILED,
-            ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT,
-            ERROR_WINHTTP_NAME_NOT_RESOLVED,
-            ERROR_WINHTTP_TIMEOUT,
+    fn an_empty_search_and_connection_failures_permit_fallback() {
+        let named = || Source::Location("http://w.test/p".into());
+        for (source, code) in [
+            (named(), ERROR_WINHTTP_AUTODETECTION_FAILED),
+            (named(), ERROR_WINHTTP_NAME_NOT_RESOLVED),
+            (Source::Detect, ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT),
+            (Source::Detect, ERROR_WINHTTP_NAME_NOT_RESOLVED),
+            (Source::Detect, ERROR_WINHTTP_TIMEOUT),
         ] {
             assert!(
-                matches!(failed(&Source::Detect, code), Err(Error::PacLookup { cause, .. }) if matches!(*cause, PacFailureCause::Native(NativePacFailure::WinHttp(c)) if c == code))
+                matches!(failed(&source, code), Err(Error::PacLookup { cause, .. }) if matches!(*cause, PacFailureCause::Native(NativePacFailure::WinHttp(c)) if c == code))
             );
         }
-        for code in [ERROR_WINHTTP_CANNOT_CONNECT, ERROR_WINHTTP_CONNECTION_ERROR] {
+        for (source, code) in [
+            (Source::Detect, ERROR_WINHTTP_AUTODETECTION_FAILED),
+            (Source::Detect, ERROR_WINHTTP_CANNOT_CONNECT),
+            (named(), ERROR_WINHTTP_CONNECTION_ERROR),
+        ] {
             assert!(
-                matches!(failed(&Source::Detect, code), Ok(Pac::Unreachable(crate::PacUnreachable::WinHttp(c), _)) if c == code)
+                matches!(failed(&source, code), Ok(Pac::Unreachable(crate::PacUnreachable::WinHttp(c), _)) if c == code)
             );
         }
     }
