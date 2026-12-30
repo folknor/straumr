@@ -424,6 +424,8 @@ pub(crate) fn expectation_refusal(head: &RequestHead<'_>, route_unknown: bool) -
 #[cfg(feature = "web")]
 #[derive(Default)]
 pub(crate) struct UploadState {
+    #[cfg(test)]
+    pub(crate) duplicate_continue: bool,
     failure: std::sync::OnceLock<UploadFailure>,
     flow: crate::locks::UploadLock<UploadFlow>,
     /// The upload's total deadline, for bytes and an end the driver had
@@ -831,6 +833,10 @@ impl UploadState {
         conn: &mut ServerConn,
     ) -> Option<Result<Vec<u8>, Failed>> {
         let flow = self.flow();
+        #[cfg(test)]
+        if self.duplicate_continue {
+            conn.send_continue(&mut Vec::new()).unwrap();
+        }
         (!flow.closed).then(|| pump.interim(conn))
     }
     /// Whether anybody can still want the rest.

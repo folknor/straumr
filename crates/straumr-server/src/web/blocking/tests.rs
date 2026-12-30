@@ -173,11 +173,15 @@ fn a_refused_interim_response_is_not_the_connections_failure() {
             .header("expect", "100-continue")
             .body("x")
             .unwrap();
-        let state = Arc::new(UploadState::wire(
+        let mut state = UploadState::wire(
             BodyFraming::Length(1),
             Deadline::NEVER,
             cfg.transport.clocks.clock(),
-        ));
+        );
+        // The engine now decides whether to send Continue. Force a duplicate
+        // between that decision and the write to exercise an actual refusal.
+        state.duplicate_continue = true;
+        let state = Arc::new(state);
         let req = crate::web::request::Connection {
             info: &ContextInfo::default(),
             threads: &Threads::shared(),
@@ -188,8 +192,12 @@ fn a_refused_interim_response_is_not_the_connections_failure() {
         let (reading, writing) = crate::exchange::Reading::new(Some(Arc::clone(&state)));
         let cell = ParkCell::default();
         let wire = Direct { link, cell: &cell };
-        // It has seen no head, so there is nothing to go on with.
         let mut conn = ServerConn::new();
+        let head =
+            b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n";
+        assert_eq!(conn.feed(head), head.len());
+        assert!(matches!(conn.poll(), Ok(crate::ServerEvent::Request(_))));
+        assert!(conn.continue_due());
         let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let exchange = wire.exchange(&mut conn, &app, &cfg, req, state);
             futures_lite::future::block_on(exchange).map(drop)
