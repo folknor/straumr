@@ -327,7 +327,7 @@ fn an_answer_on_a_broken_connection_waits_for_its_reader() {
 /// Every stream gets what arrived for it.
 #[test]
 fn each_stream_of_a_broken_connection_ends_for_itself() {
-    let (mut p, mut first) = pumped_with(h2, Duration::MAX, Body::bytes(b"abcdefg"), |cfg| {
+    let (mut p, mut first) = pumped_with(h2, Duration::MAX, Body::bytes("abcdefg"), |cfg| {
         cfg.limits.h2_streams.0 = 3;
     });
     p.push(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3]);

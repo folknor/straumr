@@ -43,8 +43,7 @@ impl History {
             earlier.settled = Some(
                 earlier
                     .settled
-                    .unwrap_or(Dispatch::MaybeSent)
-                    .join(dispatch),
+                    .map_or(dispatch, |prior| prior.join(dispatch)),
             );
         } else {
             // The pump can still complete a write after the reader goes away.

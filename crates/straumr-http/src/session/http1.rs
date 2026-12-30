@@ -530,7 +530,7 @@ mod tests {
         let mut wire = H1Engine::new(&Settings::new(Config::default()).unwrap(), None);
         let mut request = Request::new(Method::POST, "http://example.com/")
             .unwrap()
-            .body(Body::bytes(b"abc"));
+            .body(Body::bytes("abc"));
         request.expect_continue = true;
         let host = OriginHost::from_url(request.url.clone()).unwrap();
         let token = wire.begin(&request, &host).unwrap().1.unwrap();

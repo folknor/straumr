@@ -106,7 +106,7 @@ fn a_frame_that_takes_two_reads_is_ready_too() {
 #[test]
 fn a_window_that_lies_ready_lets_the_upload_go_on() {
     for ready in [true, false] {
-        let body = Body::bytes(b"abcdefg");
+        let body = Body::bytes("abcdefg");
         let (mut p, mut call) = pumped(h2, Duration::MAX, body);
         // SETTINGS_INITIAL_WINDOW_SIZE = 3.
         p.push(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3]);
@@ -130,7 +130,7 @@ fn a_window_that_lies_ready_lets_the_upload_go_on() {
 /// is told that it took too long.
 #[test]
 fn a_request_without_an_answer_in_time_sends_no_more_of_its_body() {
-    let body = Body::bytes(b"abcdefg");
+    let body = Body::bytes("abcdefg");
     let (mut p, mut call) = pumped(h2, Duration::MAX, body);
     p.push(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3]);
     p.run();
@@ -179,7 +179,7 @@ fn an_answer_to_a_ping_that_lies_ready_counts() {
 /// The pump is held up in the very read that frees the window.
 #[test]
 fn an_upload_does_not_go_on_past_the_total() {
-    let body = Body::bytes(b"abcdefg");
+    let body = Body::bytes("abcdefg");
     let (mut p, mut call) = pumped(h2, Duration::from_secs(5), body);
     p.push(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3]);
     p.run();

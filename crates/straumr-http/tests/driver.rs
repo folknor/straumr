@@ -151,7 +151,7 @@ fn driver_expect() {
         });
         let mut req = Request::new(Method::POST, &url)
             .unwrap()
-            .body(Body::bytes(b"test"));
+            .body(Body::bytes("test"));
         req.expect_continue = true;
         let c = BlockingClient::try_new(Config {
             clock: Some(clock),
@@ -268,7 +268,7 @@ fn driver_policy() {
         2
     );
     assert!(resume::download("http://localhost", 3, "W/\"x\"").is_err());
-    assert!(resume::upload("http://localhost", u64::MAX, 10, Body::bytes(b"a")).is_err());
+    assert!(resume::upload("http://localhost", u64::MAX, 10, Body::bytes("a")).is_err());
     let form = Multipart::new().part("file", Some("bad\r\nInjected"), "text/plain", Body::empty());
     let request = Request::get("http://localhost").unwrap();
     assert!(request.multipart(form).is_err());
@@ -504,7 +504,7 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
     });
     let mut req = Request::new(Method::PUT, &url)
         .unwrap()
-        .body(Body::bytes(b"abc"));
+        .body(Body::bytes("abc"));
     req.expect_continue = true;
     let r = c.send(req).unwrap();
     assert!(r.upload_complete());

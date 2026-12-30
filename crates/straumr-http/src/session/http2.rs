@@ -25,7 +25,7 @@ pub(super) struct H2Engine {
 impl H2Engine {
     pub(super) fn new(cfg: &Settings, connection: ClientConnection, now: Instant) -> Self {
         Self {
-            conn: conn::ClientConn::new(cfg.h2.client_stream_limit(cfg.limits.h2_streams.0)),
+            conn: conn::ClientConn::new(cfg.h2),
             quiet: now,
             ping_timeout: cfg.ping_timeout,
             ping_interval: cfg.ping_interval,
@@ -476,7 +476,7 @@ mod tests {
         engine.consume(engine.output().len(), now);
         let mut request = Request::new(Method::POST, "https://example.com/")
             .unwrap()
-            .body(Body::bytes(b"abc"));
+            .body(Body::bytes("abc"));
         request.expect_continue = true;
         let mut secret = HeaderValue::from_static("private");
         secret.set_sensitive(true);
@@ -547,7 +547,7 @@ mod tests {
                 Instant::now(),
             );
             let request = Request::new(Method::POST, "https://example.com/").unwrap();
-            let request = request.body(Body::bytes(b"abc"));
+            let request = request.body(Body::bytes("abc"));
             let host = OriginHost::from_url(request.url.clone()).unwrap();
             let upload = engine.begin(&request, &host).unwrap().1.unwrap();
             (engine, upload)

@@ -389,7 +389,8 @@ impl Config {
             h2_response_header_list_size,
             H2ResponseHeaderListSize
         )?;
-        let h2 = apply!(h2, try_max_concurrent_streams, streams, H2Streams)?;
+        let h2 = apply!(h2, try_max_concurrent_streams, streams, H2Streams)?
+            .client_stream_limit(streams);
         let h2 = apply!(h2, try_stream_window, stream_window, H2StreamWindow)?;
         let h2 = apply!(
             h2,

@@ -47,6 +47,14 @@ impl BodyBudget {
         }
     }
 
+    fn range_first(&self, end: u64) -> bool {
+        self.exact.is_some_and(|exact| exact <= end)
+    }
+
+    pub(crate) fn needs_wire_limit(&self, wire: crate::WireBytes) -> bool {
+        !self.range_first(wire.0)
+    }
+
     pub(crate) fn collecting(&mut self) {
         let end = self.read.saturating_add(self.buffered.0);
         // If both end together it takes more than a larger buffer.
@@ -67,7 +75,7 @@ impl BodyBudget {
         // limit would help, unless the limit is below the range.
         let over = |end: u64| n > end - self.read;
         match self.exact {
-            Some(exact) if exact <= self.ceiling.end() && over(exact) => {
+            Some(exact) if self.range_first(self.ceiling.end()) && over(exact) => {
                 return Err(BodyFailure::Range(ResumeError::TooLong));
             }
             _ if over(self.ceiling.end()) => return Err(BodyFailure::Limit(self.ceiling.kind())),

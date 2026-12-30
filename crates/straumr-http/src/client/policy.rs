@@ -613,7 +613,7 @@ mod tests {
         let unknown = || Body::stream(futures_lite::io::empty(), None);
         for (request, reason) in [
             (
-                trace().body(Body::bytes(b"x")),
+                trace().body(Body::bytes("x")),
                 Some(InvalidRequest::TraceBody),
             ),
             (trace().body(unknown()), Some(InvalidRequest::TraceBody)),
@@ -870,7 +870,7 @@ mod tests {
                     || (matches!(code, 301 | 302) && method == Method::POST);
                 let mut req = Request::new(method.clone(), URL)
                     .unwrap()
-                    .body(Body::bytes(b"data"));
+                    .body(Body::bytes("data"));
                 req.expect_continue = true;
                 req.decoded_limit = Some(DecodedBytes(7));
                 req.head_timeout = Some(Duration::from_secs(2));
@@ -988,8 +988,8 @@ mod tests {
         for (request, status, location) in [
             (get(), 302, "/b"),
             (get(), 302, "https://other.test/?signature=c"),
-            (post(Body::bytes(b"x")), 303, "/b"),
-            (post(Body::bytes(b"x")), 307, "/b"),
+            (post(Body::bytes("x")), 303, "/b"),
+            (post(Body::bytes("x")), 307, "/b"),
         ] {
             let next = step(&mut follow(), marked(request), status, &[location]);
             let Ok(RedirectStep::Follow { next, .. }) = next else {

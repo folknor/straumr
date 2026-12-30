@@ -122,7 +122,7 @@ fn interop_payloads() {
         assert_eq!(result["url"], "/details?q=a+b");
         let r = c
             .send(
-                resume::upload(&(p.base.clone() + "/details"), 3, 7, Body::bytes(b"defg")).unwrap(),
+                resume::upload(&(p.base.clone() + "/details"), 3, 7, Body::bytes("defg")).unwrap(),
             )
             .unwrap()
             .json::<Value>()
@@ -349,7 +349,7 @@ fn interop_curl_and_node() {
         assert!(output.status.success(), "{:?}", output.stderr);
         let r = BlockingClient::try_new(peer.config())
             .unwrap()
-            .send(peer.post("/echo").body(Body::bytes(b"hello")))
+            .send(peer.post("/echo").body(Body::bytes("hello")))
             .unwrap();
         assert_eq!(r.bytes().unwrap(), output.stdout);
     }

@@ -111,19 +111,17 @@ impl ResponsePlan {
         };
         // An exact range can impose the tighter wire bound and gives a
         // more specific reason if another byte follows it.
-        let source = if exact.is_some_and(|n| n <= wire.0) {
-            source
-        } else {
+        let budget = crate::body::budget::BodyBudget::new(limit, exact, buffered);
+        let source = if budget.needs_wire_limit(wire) {
             bounded(source, wire)
+        } else {
+            source
         };
         let reader = match self.0 {
             Representation::Decode(codec) => decode(&mut head.headers, source, exchange, codec),
             _ => source,
         };
-        (
-            reader,
-            crate::body::budget::BodyBudget::new(limit, exact, buffered),
-        )
+        (reader, budget)
     }
 }
 

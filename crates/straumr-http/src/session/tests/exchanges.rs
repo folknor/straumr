@@ -245,7 +245,7 @@ fn a_body_of_known_length_ends_with_its_last_byte() {
     let long = vec![b'x'; UPLOAD_BLOCK];
     let (mut w, mut reservation) = wired(h1);
     for body in [
-        Body::bytes(b"abc"),
+        Body::bytes("abc"),
         Body::bytes(long),
         Body::stream(futures_lite::io::Cursor::new(b"a"), Some(1)),
     ] {
@@ -413,7 +413,7 @@ fn a_reader_that_panics_fails_its_own_request() {
     let (w, first) = wired_with(h2, |cfg| cfg.limits.h2_streams.0 = 2);
     let second = w.entry.reserve().unwrap();
     let mut broken = queued(first, Deadline::NEVER, panics());
-    let mut other = queued(second, Deadline::NEVER, Body::bytes(b"abc"));
+    let mut other = queued(second, Deadline::NEVER, Body::bytes("abc"));
     let mut p = pump_of(w);
     p.push(&SETTINGS);
     p.run();
@@ -482,7 +482,7 @@ fn h2_head_writes_are_progress_even_before_the_upload_window_opens() {
     // SETTINGS_INITIAL_WINDOW_SIZE = 0. Only HEADERS can go out.
     w.received(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0])
         .unwrap();
-    let mut call = w.queue(first, Deadline::NEVER, Body::bytes(b"abc"));
+    let mut call = w.queue(first, Deadline::NEVER, Body::bytes("abc"));
     let s = &mut w.work.session;
     s.written(s.wire.output().len(), w.now);
     assert!(s.take(w.now));
@@ -511,7 +511,7 @@ fn an_h2_upload_ends_with_its_last_byte_past_a_small_window() {
     // SETTINGS_INITIAL_WINDOW_SIZE = 3, before the stream is opened.
     w.received(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3])
         .unwrap();
-    let call = w.queue(first, Deadline::NEVER, Body::bytes(b"abcdefg"));
+    let call = w.queue(first, Deadline::NEVER, Body::bytes("abcdefg"));
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let s = &mut w.work.session;
     assert!(s.take(w.now));
@@ -547,7 +547,7 @@ fn a_refused_h2_upload_is_not_complete_when_its_queue_empties() {
     let (mut w, first) = wired(h2);
     w.received(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3])
         .unwrap();
-    let call = w.queue(first, Deadline::NEVER, Body::bytes(b"abcdefg"));
+    let call = w.queue(first, Deadline::NEVER, Body::bytes("abcdefg"));
     let s = &mut w.work.session;
     assert!(s.take(w.now));
     s.uploads(&mut Context::from_waker(std::task::Waker::noop()), &|| {

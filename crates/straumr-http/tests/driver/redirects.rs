@@ -100,7 +100,7 @@ fn driver_manual_redirect_and_cross_origin_secrets() {
         let body = if refusal == Some(RedirectRefusal::UnreplayableBody) {
             Body::stream(futures_lite::io::Cursor::new(b"secret"), Some(6))
         } else {
-            Body::bytes(b"secret")
+            Body::bytes("secret")
         };
         let r = c
             .send(Request::new(Method::POST, &url).unwrap().body(body))

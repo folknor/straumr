@@ -228,7 +228,7 @@ fn driver_h2_expect_rejected_and_cancel() {
     .unwrap();
     let mut r = Request::new(Method::PUT, &url)
         .unwrap()
-        .body(Body::bytes(b"secret"));
+        .body(Body::bytes("secret"));
     r.expect_continue = true;
     let response = c.send(r).unwrap();
     assert_eq!(response.status, 417);

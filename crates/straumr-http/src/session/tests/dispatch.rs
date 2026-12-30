@@ -58,7 +58,7 @@ fn multiplexed_uploads_track_each_request_past_the_preface() {
     for r in reservations {
         let request = Request::new(Method::POST, "http://example.test/")
             .unwrap()
-            .body(Body::bytes(b"x"));
+            .body(Body::bytes("x"));
         let mut receive = Box::pin(r.start(
             request,
             OriginHost::from_url(Url::parse("http://example.test/").unwrap()).unwrap(),

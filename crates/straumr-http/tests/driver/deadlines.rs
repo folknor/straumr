@@ -112,7 +112,7 @@ fn first_request(protocol: Protocol, url: &str) -> Request {
     }
     let mut request = Request::new(Method::POST, url)
         .unwrap()
-        .body(Body::bytes(b"test"));
+        .body(Body::bytes("test"));
     request.expect_continue = true;
     request
 }

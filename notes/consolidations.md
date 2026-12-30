@@ -1965,20 +1965,6 @@ local ones under `Connector`.
 **Wanted:** one method beside the kinds, `ErrorKind::party() -> Party { Request, Host, Peer, Proxy,
 Time }`, or two if time is orthogonal, with the three consumers built on it.
 
-## CON-104 - Smaller decisions of the HTTP client with two owners
-
-*Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-- *Which excess is reported, the range or a limit?* `ResponsePlan::open` lifts the wire limit when
-  `exact <= wire`, and `BodyBudget::accept` prefers the range when `exact <= ceiling`. The same
-  precedence twice, for two limits. Give the budget all three.
-- *What does a followed redirect imply for dispatch?* `History::redirect` starts from `MaybeSent`,
-  and `Evidence::redirect` joins `MaybeSent` again.
-
-*How are HTTP/2 streams limited?* `Config::derive` puts `h2_streams` into the core's
-configuration, and `H2Engine::new` applies the raw setting once more with
-`client_stream_limit`. The compiled settings should be complete.
-
 ## CON-105 - "Is this content in a coding?"
 
 *Hunter `server-web`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
@@ -3156,17 +3142,6 @@ although the caller gave no sink. `read` should be a client operation of its own
 See STR-308. `change::Step::{Open, Commit, Remove}` in the ledger and `atomic::Phase::{Opening, Owned,
 Committing, Removing}` in the client are two copies of where the upload is. They are kept in step by
 calling `ask_step(..)` and then `set_phase(..)` at three places.
-
-## CON-178 - "What failed, and in which order?" when stopping a process (held in step by a test)
-
-*Hunter `foundation`; paths relative to `crates/`.*
-
-`Stopped::first_failure` (`process.rs`) and the `errors` array at the end of `Desk::stop`
-(`observation.rs`) both derive the sequence reap, kill, reap from the same `Stopped` value. The test helper
-`stop` in `process.rs` asserts `ops.first() == stopped.first_failure()`. That is two copies and a
-check that catches drift in the first element only. Give `Stopped` one
-`failures(&self) -> impl Iterator<Item = (ProcessStopOp, &io::Error)>`. The events iterate it and
-`first_failure` is its first item.
 
 ## CON-179 - Which step of setting up a socket failed?
 

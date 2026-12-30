@@ -177,7 +177,7 @@ fn a_request_that_could_not_be_made_was_not_sent() {
             Why::ResumeOffset,
         ),
         invalid(resume::upload(URL, 0, 1, Body::empty()), Why::UploadChunk),
-        invalid(resume::upload("a", 0, 1, Body::bytes(*b"b")), Why::Url),
+        invalid(resume::upload("a", 0, 1, Body::bytes("b")), Why::Url),
         invalid(resume::probe("a", 1), Why::Url),
         (full(), None),
         (get().header(&"a".repeat(1 << 16), "").err().unwrap(), None),

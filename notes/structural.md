@@ -3583,16 +3583,6 @@ the finished value with accessors. That is also what STR-158 needs.
   process-wide. `straumr_diagnostics::gather` is per thread. If a client could be given an observer,
   those binaries would fold into `driver`, and applications with two clients would gain as well.
 
-## STR-168 - Uploads from memory are copied once too often
-
-*Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-**Uploads from memory are copied once too often.** `Body::bytes` takes `Into<Vec<u8>>` and stores an
-`Arc<[u8]>`. The conversion from `Vec<u8>` allocates and copies the whole body, so a large upload
-exists twice for a moment. `bytes::Bytes` is already a dependency and a public re-export of this
-crate. `Source::Bytes(Bytes)` takes a `Vec` without copying, clones cheaply for replay, and lets
-`Body::bytes` accept a `Bytes` as it is.
-
 ## STR-169 - A followed redirect usually costs an HTTP/1.1 connection
 
 *Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*

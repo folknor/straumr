@@ -136,7 +136,7 @@ impl<P: Process + Send + 'static> Desk<P> {
             });
             self.arrival.notify_one();
         };
-        let stopped = match look(&mut process) {
+        let mut stopped = match look(&mut process) {
             Probe::Exited => Stopped::AlreadyExited,
             Probe::Gone(e) => Stopped::OwnershipLost(e),
             Probe::Interrupted => {
@@ -168,32 +168,13 @@ impl<P: Process + Send + 'static> Desk<P> {
             }
         };
         drop(kept);
-        let mut errors = [None; 3];
-        match &stopped {
-            Stopped::AlreadyExited | Stopped::Deferred => {}
-            Stopped::OwnershipLost(e) => errors[0] = Some(e.kind()),
-            Stopped::Attempted {
-                before,
-                kill,
-                disposition,
-            } => {
-                errors[0] = before.as_ref().map(io::Error::kind);
-                errors[1] = kill.as_ref().err().map(std::io::Error::kind);
-                if let Disposition::Gone(e) | Disposition::HandedOff(Some(e)) = disposition {
-                    errors[2] = Some(e.kind());
-                }
-            }
-        }
-        use ProcessStopOp::{Kill, Reap};
-        straumr_base::panics::to_each([Reap, Kill, Reap].into_iter().zip(errors), |(op, kind)| {
-            if let Some(kind) = kind {
-                crate::report!(Event::ProcessStopFailed {
-                    owner,
-                    pid,
-                    op,
-                    kind
-                });
-            }
+        straumr_base::panics::to_each(stopped.failures(), |(op, error)| {
+            crate::report!(Event::ProcessStopFailed {
+                owner,
+                pid,
+                op,
+                kind: error.kind()
+            });
         });
         stopped
     }

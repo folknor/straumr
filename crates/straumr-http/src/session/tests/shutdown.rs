@@ -6,7 +6,7 @@ use super::*;
 fn a_connection_that_fails_tells_the_peer_why() {
     // The first turn writes nothing, or everything, before the fault comes.
     for written in [false, true] {
-        let (mut p, mut call) = pumped(h2, Duration::MAX, Body::bytes(b"abc"));
+        let (mut p, mut call) = pumped(h2, Duration::MAX, Body::bytes("abc"));
         p.script.0.lock().unwrap().writes = written;
         p.push(&SETTINGS);
         p.run();

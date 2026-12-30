@@ -128,23 +128,32 @@ impl Stopped {
     pub fn attempted(&self) -> bool {
         matches!(self, Self::Attempted { .. })
     }
-    pub fn first_failure(self) -> Option<(ProcessStopOp, io::Error)> {
+    fn failures(&mut self) -> impl Iterator<Item = (ProcessStopOp, &mut io::Error)> {
         use ProcessStopOp::{Kill, Reap};
-        match self {
-            Self::AlreadyExited | Self::Deferred => None,
-            Self::OwnershipLost(e) => Some((Reap, e)),
+        let (before, kill, after) = match self {
+            Self::AlreadyExited | Self::Deferred => (None, None, None),
+            Self::OwnershipLost(e) => (Some(e), None, None),
             Self::Attempted {
                 before,
                 kill,
                 disposition,
-            } => before
-                .map(|e| (Reap, e))
-                .or_else(|| kill.err().map(|e| (Kill, e)))
-                .or(match disposition {
-                    Disposition::Gone(e) | Disposition::HandedOff(Some(e)) => Some((Reap, e)),
-                    _ => None,
-                }),
-        }
+            } => {
+                let after = match disposition {
+                    Disposition::Gone(e) | Disposition::HandedOff(Some(e)) => Some(e),
+                    Disposition::Reaped | Disposition::HandedOff(None) => None,
+                };
+                (before.as_mut(), kill.as_mut().err(), after)
+            }
+        };
+        [(Reap, before), (Kill, kill), (Reap, after)]
+            .into_iter()
+            .filter_map(|(op, error)| error.map(|e| (op, e)))
+    }
+
+    pub fn first_failure(mut self) -> Option<(ProcessStopOp, io::Error)> {
+        self.failures()
+            .next()
+            .map(|(op, e)| (op, std::mem::replace(e, io::ErrorKind::Other.into())))
     }
 }
 

@@ -51,12 +51,12 @@ pub struct Body {
     source: Source,
 }
 enum Source {
-    Bytes(Arc<[u8]>),
+    Bytes(Bytes),
     Stream(Reader, Option<u64>),
 }
 /// A checked zero-length reader needs no upload but remains a one-shot source.
 pub(crate) enum Content {
-    Bytes(Arc<[u8]>),
+    Bytes(Bytes),
     VerifiedEmpty,
     Stream(Reader, Option<std::num::NonZeroU64>),
 }
@@ -68,9 +68,9 @@ impl Content {
             Self::Stream(_, n) => n.map(std::num::NonZeroU64::get),
         }
     }
-    fn replay_bytes(&self) -> Option<Arc<[u8]>> {
+    fn replay_bytes(&self) -> Option<Bytes> {
         match self {
-            Self::Bytes(bytes) => Some(Arc::clone(bytes)),
+            Self::Bytes(bytes) => Some(bytes.clone()),
             Self::VerifiedEmpty | Self::Stream(..) => None,
         }
     }
@@ -99,7 +99,7 @@ impl Content {
 /// Only the source can certify that a nonempty block is the last one.
 pub(crate) struct Producer(Producing);
 enum Producing {
-    Bytes(Cursor<Arc<[u8]>>),
+    Bytes(Cursor<Bytes>),
     Stream(Checked),
 }
 pub(crate) struct Block {
@@ -137,11 +137,10 @@ impl Body {
     pub fn empty() -> Self {
         Self::bytes(Vec::new())
     }
-    pub fn bytes(data: impl Into<Vec<u8>>) -> Self {
-        let bytes = data.into();
+    pub fn bytes(data: impl Into<Bytes>) -> Self {
         Self {
             upload_pin: None,
-            source: Source::Bytes(bytes.into()),
+            source: Source::Bytes(data.into()),
         }
     }
     /// Reads from `reader` as the connection takes it. That can happen in the task
@@ -575,7 +574,12 @@ impl Multipart {
         if self.parts.is_err() {
             return self;
         }
-        self.part(name, None, "text/plain; charset=utf-8", Body::bytes(value))
+        self.part(
+            name,
+            None,
+            "text/plain; charset=utf-8",
+            Body::bytes(value.into()),
+        )
     }
     pub fn part(mut self, name: &str, filename: Option<&str>, mime: &str, body: Body) -> Self {
         self.parts = self.parts.and_then(|mut parts| {

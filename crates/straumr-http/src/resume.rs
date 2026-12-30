@@ -291,7 +291,7 @@ mod tests {
     #[test]
     fn upload_pins_reject_edits_even_at_the_same_length() {
         for make in [
-            || upload("https://a/", 0, 2, Body::bytes(b"a")),
+            || upload("https://a/", 0, 2, Body::bytes("a")),
             || probe("https://a/", 2),
         ] {
             for edit in 0..5 {
@@ -317,7 +317,7 @@ mod tests {
             }
         }
         assert!(parse_acknowledgement(StatusCode::OK, &HeaderMap::new(), 2).is_err());
-        let last = upload("https://a/", u64::MAX - 1, u64::MAX, Body::bytes(b"x")).unwrap();
+        let last = upload("https://a/", u64::MAX - 1, u64::MAX, Body::bytes("x")).unwrap();
         assert_eq!(
             last.headers[CONTENT_RANGE],
             "bytes 18446744073709551614-18446744073709551614/18446744073709551615"

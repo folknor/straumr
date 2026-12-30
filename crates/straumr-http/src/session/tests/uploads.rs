@@ -12,7 +12,7 @@ fn expecting<E: Engine>(
 #[test]
 fn an_interrupted_read_releases_no_body() {
     for endless in [false, true] {
-        let (mut p, mut call) = expecting(h1, Body::bytes(b"~~~"));
+        let (mut p, mut call) = expecting(h1, Body::bytes("~~~"));
         p.run();
         p.pass(CONTINUE);
         p.push(b"HTTP/1.1 413 No\r\nContent-Length: 0\r\n\r\n");
@@ -32,7 +32,7 @@ fn an_interrupted_read_releases_no_body() {
 #[test]
 fn a_read_that_is_put_off_releases_no_body() {
     for endless in [false, true] {
-        let (mut p, mut call) = expecting(h1, Body::bytes(b"~~~"));
+        let (mut p, mut call) = expecting(h1, Body::bytes("~~~"));
         p.run();
         p.pass(CONTINUE);
         p.push(b"HTTP/1.1 413 No\r\nContent-Length: 0\r\n\r\n");
@@ -163,7 +163,7 @@ fn an_upload_cut_short_by_a_dead_writer_says_so() {
         // It was never asked for.
         (vec![ANSWER.to_vec()], false),
     ] {
-        let (mut p, mut call) = expecting(h1, Body::bytes(b"~~~"));
+        let (mut p, mut call) = expecting(h1, Body::bytes("~~~"));
         {
             // The head goes out and its flush fails.
             let mut script = p.script.0.lock().unwrap();

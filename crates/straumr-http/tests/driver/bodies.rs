@@ -335,7 +335,7 @@ fn early_success_preserves_status_and_reports_unsent_upload() {
         };
         let mut request = Request::new(Method::PUT, &url)
             .unwrap()
-            .body(Body::bytes(b"not sent"));
+            .body(Body::bytes("not sent"));
         request.expect_continue = true;
         let response = BlockingClient::try_new(Config {
             protocol: spoken(protocol),

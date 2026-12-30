@@ -101,11 +101,24 @@ vocabulary! { ConstraintRule {
     TextEmail => "Constraint.Text.Email",
     TextUri => "Constraint.Text.Uri",
 }}
-vocabulary! { TextName {
+macro_rules! text_names {
+    ($($variant:ident => $label:literal,)*) => {
+        vocabulary! { TextName { $($variant => $label,)* }}
+        impl TextName {
+            const fn blank(self) -> &'static str {
+                match self { $(Self::$variant => concat!("AltNameBlank.", $label),)* }
+            }
+            const fn text(self) -> &'static str {
+                match self { $(Self::$variant => concat!("AltNameText.", $label),)* }
+            }
+        }
+    };
+}
+text_names! {
     Dns => "Dns",
     Email => "Email",
     Uri => "Uri",
-}}
+}
 vocabulary! { PartyNameField {
     NameAssigner => "NameAssigner",
     PartyName => "PartyName",
@@ -217,30 +230,10 @@ macro_rules! faults {
                     Self::Constraint(field, rule) => (Some(field.name()), rule.name()),
                     Self::PartyName(field, rule) => (Some(field.name()), rule.name()),
                     Self::PssParameters(field, rule) => (Some(field.name()), rule.name()),
-                    Self::AltNameBlank(TextName::Dns) => (None,"AltNameBlank.Dns"),
-                    Self::AltNameBlank(TextName::Email) => (None,"AltNameBlank.Email"),
-                    Self::AltNameBlank(TextName::Uri) => (None,"AltNameBlank.Uri"),
-                    Self::AltNameText(TextName::Dns) => (None,"AltNameText.Dns"),
-                    Self::AltNameText(TextName::Email) => (None,"AltNameText.Email"),
-                    Self::AltNameText(TextName::Uri) => (None,"AltNameText.Uri"),
-                    Self::EmptyAltName(GeneralNameForm::Other) => (None,"EmptyAltName.Other"),
-                    Self::EmptyAltName(GeneralNameForm::Email) => (None,"EmptyAltName.Email"),
-                    Self::EmptyAltName(GeneralNameForm::Dns) => (None,"EmptyAltName.Dns"),
-                    Self::EmptyAltName(GeneralNameForm::X400) => (None,"EmptyAltName.X400"),
-                    Self::EmptyAltName(GeneralNameForm::Directory) => (None,"EmptyAltName.Directory"),
-                    Self::EmptyAltName(GeneralNameForm::EdiParty) => (None,"EmptyAltName.EdiParty"),
-                    Self::EmptyAltName(GeneralNameForm::Uri) => (None,"EmptyAltName.Uri"),
-                    Self::EmptyAltName(GeneralNameForm::Ip) => (None,"EmptyAltName.Ip"),
-                    Self::EmptyAltName(GeneralNameForm::RegisteredId) => (None,"EmptyAltName.RegisteredId"),
-                    Self::SctShort(SctField::List) => (None,"SctShort.List"),
-                    Self::SctShort(SctField::Entry) => (None,"SctShort.Entry"),
-                    Self::SctShort(SctField::Version) => (None,"SctShort.Version"),
-                    Self::SctShort(SctField::LogId) => (None,"SctShort.LogId"),
-                    Self::SctShort(SctField::Timestamp) => (None,"SctShort.Timestamp"),
-                    Self::SctShort(SctField::Extensions) => (None,"SctShort.Extensions"),
-                    Self::SctShort(SctField::HashAlgorithm) => (None,"SctShort.HashAlgorithm"),
-                    Self::SctShort(SctField::SignatureAlgorithm) => (None,"SctShort.SignatureAlgorithm"),
-                    Self::SctShort(SctField::Signature) => (None,"SctShort.Signature"),
+                    Self::AltNameBlank(form) => (None, form.blank()),
+                    Self::AltNameText(form) => (None, form.text()),
+                    Self::EmptyAltName(form) => (None, form.name()),
+                    Self::SctShort(field) => (None, field.name()),
                     Self::Limit(rule) => (None, rule.name()),
                     Self::Der(rule) => (None, rule.name()),
                     Self::Ec(rule) => (None, rule.name()),
