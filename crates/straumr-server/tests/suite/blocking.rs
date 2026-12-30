@@ -307,8 +307,9 @@ fn test_connection_cap_and_shutdown_drain_deadline_under_load() {
     assert_eq!(active.read(&mut [0]).unwrap(), 0);
 }
 
-/// Every byte that it takes costs time by the clock.
+/// Every partial write costs time by the clock.
 struct SlowWriter<'a> {
+    part: usize,
     request: &'a [u8],
     clock: Arc<HandClock>,
 }
@@ -317,13 +318,13 @@ impl Stream for SlowWriter<'_> {
     fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Remaining) -> io::Result<usize> {
         self.request.read(buf)
     }
-    fn write_within(&mut self, _: &[u8], left: Remaining) -> io::Result<usize> {
+    fn write_within(&mut self, bytes: &[u8], left: Remaining) -> io::Result<usize> {
         let cost = Duration::from_millis(5);
         self.clock.advance(left.capped(cost));
         if left < cost.into() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        Ok(1)
+        Ok(self.part.min(bytes.len()))
     }
     fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
         Ok(())
@@ -334,10 +335,11 @@ impl Stream for SlowWriter<'_> {
 }
 
 #[test]
-fn test_slow_response_progress_renews_only_the_write_deadline() {
-    for bounded in [false, true] {
+fn a_trickle_cannot_renew_the_write_deadline() {
+    for (bounded, part) in [(false, 1), (true, 1), (false, 2048)] {
         let clock = HandClock::new();
         let stream = SlowWriter {
+            part,
             request: GET,
             clock: Arc::clone(&clock),
         };
@@ -345,7 +347,7 @@ fn test_slow_response_progress_renews_only_the_write_deadline() {
         let mut config = Config::default();
         config.transport.write_timeout = straumr_time::Timeout::After(budget);
         if bounded {
-            config.transport.connection_timeout = straumr_time::Timeout::After(budget * 2);
+            config.transport.connection_timeout = straumr_time::Timeout::After(budget / 2);
         }
         config.transport.clocks.monotonic = Some(clock.handle());
         let start = clock.time();
@@ -357,11 +359,14 @@ fn test_slow_response_progress_renews_only_the_write_deadline() {
             |_| -> Answer {
                 Decision::Respond(Response::text(
                     straumr_server::FinalStatus::OK,
-                    &"x".repeat(4096),
+                    &"x".repeat(straumr_server::BLOCK * 4),
                 ))
             },
         );
-        if bounded {
+        if part > 1 {
+            result.unwrap();
+            assert!(clock.time() - start > budget * 2);
+        } else if bounded {
             let error = result.unwrap_err();
             assert_eq!(error.phase, Phase::Connection);
             assert_eq!(
@@ -370,10 +375,10 @@ fn test_slow_response_progress_renews_only_the_write_deadline() {
                     straumr_server::Cancelled::ConnectionDeadline
                 )
             );
-            assert_eq!(clock.time() - start, budget * 2);
+            assert_eq!(clock.time() - start, budget / 2);
         } else {
-            result.unwrap();
-            assert!(clock.time() - start >= Duration::from_millis(5) * 4096);
+            assert_eq!(result.unwrap_err().phase, Phase::Response);
+            assert_eq!(clock.time() - start, budget);
         }
     }
 }
@@ -449,6 +454,7 @@ fn a_setting_that_cannot_be_used_is_found_in_the_error() {
     }));
     let driven = serve_connection(
         SlowWriter {
+            part: 1,
             request: GET,
             clock: HandClock::new(),
         },

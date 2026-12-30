@@ -325,7 +325,7 @@ impl Conn {
     pub(crate) fn output(
         &self,
         stream: &mut impl Stream,
-        limit: crate::blocking::WriteLimit,
+        limit: &mut crate::blocking::WriteLimit,
         parts: &[&[u8]],
     ) -> Transfer<()> {
         for mut data in parts.iter().copied() {
@@ -342,6 +342,7 @@ impl Conn {
                 if n == 0 {
                     return Err(io::ErrorKind::WriteZero.into());
                 }
+                limit.moved(n);
                 data = &data[n..];
             }
         }
@@ -353,7 +354,9 @@ impl Conn {
                 stream.end_at(self.clock(), end);
                 stream.flush_within(left)
             },
-        )
+        )?;
+        limit.pause(self.now());
+        Ok(())
     }
 
     /// One write, which on a clock that cannot wake it comes back now and then. What was not
@@ -383,6 +386,13 @@ impl Conn {
         self.ended.get()
     }
 
+    #[cfg(feature = "web")]
+    pub(crate) fn write_policy(&self, timeout: straumr_time::Timeout) -> io::Result<()> {
+        if let Some(slot) = self.slot() {
+            slot.socket().write_policy(self.config.tcp, timeout)?;
+        }
+        Ok(())
+    }
     #[cfg(feature = "web")]
     pub(crate) fn write_timeout(&self) -> straumr_time::Timeout {
         self.config.write_timeout
@@ -848,7 +858,7 @@ impl Socket<Transport> {
         self.io
             .read_unless(&mut &self.stream, d, Some(stop), || true, buf)
     }
-    pub fn write(&self, data: &[u8], d: crate::blocking::WriteLimit) -> Transfer<()> {
+    pub fn write(&self, data: &[u8], d: &mut crate::blocking::WriteLimit) -> Transfer<()> {
         self.io.output(&mut &self.stream, d, &[data])
     }
     pub fn close(&self, goodbye: Goodbye) -> Result<(), Failed> {

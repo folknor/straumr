@@ -109,7 +109,7 @@ impl Rig {
         self.outbox.date();
         let state = self.outbox.lock();
         assert!(state.pumping && !state.queue.is_empty() && state.failed.is_none());
-        state.end
+        state.pace.end()
     }
     fn finish(self) {
         drop(self.watcher);
@@ -149,7 +149,7 @@ fn a_peer_that_takes_nothing_in_time_is_given_up() {
     let clock = HandClock::new();
     let mut rig = Rig::timed(clock.handle(), usize::MAX, HOUR * 4);
     rig.push(LOTS * 4);
-    // A little now and then is enough.
+    // Each read frees several full blocks.
     for _ in 0..3 {
         let end = rig.queue_end();
         clock.advance(HOUR * 3);
@@ -232,11 +232,11 @@ fn a_unix_peer_that_reads_no_more_is_found_without_any_timeout() {
 fn the_time_of_a_queue_stays_as_it_was() {
     let mut rig = Rig::new(usize::MAX, patience());
     rig.push(LOTS);
-    let end = rig.outbox.lock().end;
+    let end = rig.outbox.lock().pace.end();
     rig.outbox.set_timeout(Timeout::After(SHORT));
     rig.push(1);
     rig.take(LOTS + 1);
-    assert!(rig.outbox.lock().end >= end);
+    assert!(rig.outbox.lock().pace.end() >= end);
     assert!(matches!(rig.settled(), Rest::Sent));
     rig.outbox.begin().unwrap();
     rig.push(LOTS);
@@ -444,26 +444,44 @@ fn a_pump_that_comes_late_finds_the_failure() {
 }
 
 #[test]
-fn a_wait_for_room_begins_anew_as_the_queue_gets_shorter() {
+fn a_trickle_cannot_keep_a_parked_queue_alive() {
+    let clock = HandClock::new();
+    let rig = Rig::timed(clock.handle(), BLOCK * 3, SHORT);
+    {
+        let mut state = rig.outbox.lock();
+        state.queue.resize(BLOCK * 3, 1);
+        state.next_block();
+    }
+    let end = rig.outbox.date();
+    clock.slip(SHORT / 2);
+    rig.outbox.lock().sent(BLOCK - 1, clock.time()).unwrap();
+    assert_eq!(rig.outbox.date(), end);
+    rig.outbox.lock().sent(1, clock.time()).unwrap();
+    assert_eq!(rig.outbox.date(), Deadline::At(clock.time() + SHORT));
+    clock.slip(SHORT);
+    assert!(late(&rig.outbox.lock().sent(1, clock.time()).unwrap_err()));
+    rig.finish();
+}
+
+#[test]
+fn a_wait_for_room_renews_only_after_a_block() {
     let now = straumr_time::Reading::system();
     let at = |steps| now + SHORT * steps;
     let mut stall = Stall::default();
     let first = Deadline::At(at(4));
-    assert_eq!(stall.end(9, now, Timeout::After(SHORT * 4)), (first, true));
-    // It has the time that was set as it began.
-    assert_eq!(stall.end(9, at(1), Timeout::After(SHORT)), (first, false));
-    assert_eq!(stall.end(9, at(5), Timeout::Off), (first, false));
-    // Whoever has sent some.
-    let second = Deadline::At(at(7));
     assert_eq!(
-        stall.end(8, at(5), Timeout::After(SHORT * 2)),
-        (second, true)
+        stall.end(BLOCK + 1, now, Timeout::After(SHORT * 4)),
+        (first, true)
     );
     assert_eq!(
-        stall.end(8, at(6), Timeout::After(SHORT * 9)),
-        (second, false)
+        stall.end(BLOCK + 1, at(1), Timeout::After(SHORT)),
+        (first, false)
     );
-    assert_eq!(stall.end(1, at(6), Timeout::Off), (Deadline::Never, true));
+    assert_eq!(stall.end(2, at(2), Timeout::Off), (first, true));
+    assert_eq!(
+        stall.end(1, at(3), Timeout::Off),
+        (Deadline::At(at(7)), true)
+    );
 }
 
 /// The queue may wait for ever, but not whoever wants to add to it now.
@@ -836,14 +854,22 @@ fn a_queue_without_a_time_gets_one_from_whoever_comes_next() {
     // From here on that of the queue is the only time there is.
     rig.outbox.set_timeout(Timeout::Off);
     clock.slip(SHORT / 2);
-    rig.outbox.lock().moved();
+    {
+        let mut state = rig.outbox.lock();
+        state.pace.moved(BLOCK);
+        state.next_block();
+    }
     // Its time begins only now, and once.
     let end = rig.outbox.date();
     assert_eq!(end, Deadline::At(clock.time() + SHORT));
     clock.slip(SHORT / 2);
     assert_eq!(rig.outbox.date(), end);
     // By now that is up, but there was progress since.
-    rig.outbox.lock().moved();
+    {
+        let mut state = rig.outbox.lock();
+        state.pace.moved(BLOCK);
+        state.next_block();
+    }
     clock.slip(SHORT);
     let renewed = Deadline::At(clock.time() + SHORT);
     let (waiting, over) = mpsc::channel::<()>();
@@ -853,7 +879,7 @@ fn a_queue_without_a_time_gets_one_from_whoever_comes_next() {
             let start = Instant::now();
             let mut seen = false;
             while over.try_recv() != Err(mpsc::TryRecvError::Disconnected) {
-                seen |= outbox.lock().end == renewed;
+                seen |= outbox.lock().pace.end() == renewed;
                 // More than once, as the system may take some more, which renews it again. And
                 // without having seen it in the end, or the wait would never be over.
                 if seen || start.elapsed() > patience() {

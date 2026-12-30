@@ -475,9 +475,10 @@ impl Reply {
         }
     }
     /// Override the transport write timeout for this reply alone.
-    /// Each successful write starts a new allowance. On HTTP/2 this
-    /// governs the stream window. The shared socket and connection window
-    /// retain their own limits. Connection lifetime and shutdown still apply.
+    /// The allowance renews every 16 KiB. On HTTP/2 the shortest allowance
+    /// waiting for shared output applies. The kernel timer accommodates the
+    /// longest outstanding reply, including an indefinite pause.
+    /// Connection lifetime and shutdown still apply.
     #[must_use]
     pub fn write_timeout(mut self, timeout: impl Into<straumr_time::Timeout>) -> Self {
         self.beside().write_timeout = Some(timeout.into());
@@ -1186,7 +1187,7 @@ impl Reply {
     /// [`session_output`](blocking::Server::session_output) in one call. The
     /// server keeps what there is no room for, sends it when there is, and
     /// calls the session again once the system has all of it. A peer that
-    /// takes nothing for the write timeout has lost the connection. Other
+    /// fails to take a block or the rest of the queue in time has lost the connection. Other
     /// drivers answer 500, and `open` is dropped as the closure of a
     /// [`takeover`](Self::takeover) is.
     ///

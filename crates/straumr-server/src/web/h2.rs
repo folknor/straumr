@@ -73,6 +73,7 @@ use straumr_http_core::{
         frame::StreamId,
     },
 };
+use straumr_time::Timeout;
 
 /// How the server speaks HTTP/2: to the clients of a TLS listener that ask for
 /// it, on TLS 1.3 alone, and with [`prior_knowledge`](Self::prior_knowledge) to
@@ -677,7 +678,10 @@ struct Conn<'a> {
     flushed: bool,
     /// A write accepted reply bytes that the transport may still hold.
     buffered_reply: bool,
-    /// The client takes nothing of what the socket is offered.
+    /// Reply policies survive removal of a stream until its bytes leave the wire.
+    output_limits: std::collections::VecDeque<(OutputEnd, Timeout)>,
+    tcp_limit: Timeout,
+    /// Counts socket writes independently of flow control.
     stall: Pace,
     /// It has no window for the connection, though replies wait. Control frames go out all
     /// the same, answers to its own PINGs among them, so what is written is no progress here.
@@ -768,6 +772,8 @@ impl<'a> Conn<'a> {
             owed: OutputEnd::default(),
             flushed: true,
             buffered_reply: false,
+            output_limits: Default::default(),
+            tcp_limit: stall.timeout(),
             stall,
             starved,
             turns: [None; Urgency::COUNT],
@@ -1479,8 +1485,16 @@ impl<'a> Conn<'a> {
         };
         let window = self.engine.connection_send_window();
         let sent = stream.send(&mut self.engine);
-        if self.engine.connection_send_window() < window {
-            self.starved.renew();
+        self.starved
+            .moved(window - self.engine.connection_send_window());
+        let limit = stream.stall.timeout();
+        let end = self.engine.output_end();
+        if let Some((last, prior)) = self.output_limits.back_mut()
+            && *prior == limit
+        {
+            *last = end;
+        } else {
+            self.output_limits.push_back((end, limit));
         }
         match sent {
             Ok(false) => {
@@ -1531,6 +1545,26 @@ impl<'a> Conn<'a> {
     }
 
     fn write<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>) -> Transfer<bool> {
+        let ordinary = self.cfg.transport.write_timeout;
+        // TCP has one timer. A long or paused reply needs it even while
+        // waiting for its source or window. Finite siblings still enforce
+        // their own deadlines on the shared output.
+        let tcp = self
+            .output_limits
+            .iter()
+            .map(|&(_, limit)| limit)
+            .chain(
+                self.streams
+                    .values()
+                    .filter(|s| s.open)
+                    .map(|s| s.stall.timeout()),
+            )
+            .max()
+            .unwrap_or(ordinary);
+        if tcp != self.tcp_limit {
+            link.wire().write_policy(tcp)?;
+            self.tcp_limit = tcp;
+        }
         let mut any = false;
         for _ in 0..ROUNDS {
             if self.engine.output().is_empty() {
@@ -1541,7 +1575,15 @@ impl<'a> Conn<'a> {
                 Poll::Ready(Ok(Step::Done(n))) => {
                     self.buffered_reply |= self.engine.consumed() < self.owed;
                     self.engine.consume_output(n);
-                    self.stall.renew();
+                    self.stall.moved(n);
+                    while self.output_limits.len() > 1
+                        && self
+                            .output_limits
+                            .front()
+                            .is_some_and(|&(end, _)| end <= self.engine.consumed())
+                    {
+                        self.output_limits.pop_front();
+                    }
                     self.flushed = false;
                     any = true;
                 }
@@ -1561,6 +1603,7 @@ impl<'a> Conn<'a> {
                 Ok(Step::Done(())) => {
                     self.flushed = true;
                     self.buffered_reply = false;
+                    self.output_limits.clear();
                 }
                 Ok(Step::Interrupted) => {}
                 Err(error) => return Err(error),
@@ -1577,7 +1620,8 @@ impl<'a> Conn<'a> {
         let now = self.now();
         let silent = self.engine.output().is_empty() && self.flushed;
         let room = self.engine.connection_send_window() > 0;
-        let (mut blocked, mut starved) = (false, false);
+        let mut waiting: Option<Timeout> = None;
+        let mut wire = self.output_limits.iter().map(|&(_, limit)| limit).min();
         let mut end = Deadline::Never;
         let mut late = Vec::new();
         for (&number, stream) in &mut self.streams {
@@ -1590,8 +1634,15 @@ impl<'a> Conn<'a> {
             }
             let pending = stream.pending() > 0 && stream.head.is_none();
             let shut = pending && self.engine.stream_send_window(stream.reply_to.stream()) == 0;
-            blocked |= pending;
-            starved |= pending && !room;
+            let limit = stream.stall.timeout();
+            // A full engine can leave a ready reply behind a paused one
+            // before even its headers enter the output queue.
+            if !silent && stream.is_ready(&self.engine) {
+                wire = Some(wire.map_or(limit, |prior| prior.min(limit)));
+            }
+            if pending {
+                waiting = Some(waiting.map_or(limit, |prior| prior.min(limit)));
+            }
             stream.stall.watch(shut && room, now);
             let until = stream.stall.end();
             // Without its input there will never be room.
@@ -1606,15 +1657,20 @@ impl<'a> Conn<'a> {
             }
             return Turn::Again;
         }
-        if silent {
-            self.stall.renew();
-        } else {
-            self.stall.watch(true, now);
+        // Keep a partial block across source pauses, even on a server
+        // whose default differs from the current reply's allowance.
+        if !silent {
+            self.stall.set_timeout(wire.unwrap_or(self.tcp_limit));
         }
-        self.starved.watch(starved, now);
-        // A client that opens its window for a moment, while there is still a reply
-        // that waits, has taken nothing yet and gets no new time for that.
-        if silent && !blocked {
+        self.stall.watch(!silent, now);
+        if let Some(limit) = waiting {
+            self.starved.set_timeout(limit);
+        }
+        self.starved.watch(waiting.is_some() && !room, now);
+        // A brief opening, a source pause or a drained socket does not
+        // complete a block. Discard partial counts between exchanges.
+        if silent && !self.streams.values().any(|s| s.open) {
+            self.stall.renew();
             self.starved.renew();
         }
         let mut until = self.stall.end();
@@ -2088,7 +2144,7 @@ impl Stream<'_> {
                 .map_err(Some)?;
             let n = progress.accepted();
             self.at += n;
-            self.stall.renew();
+            self.stall.moved(n);
             match progress {
                 SendProgress::Partial(_) => return Ok(false),
                 SendProgress::Ended(_) => {

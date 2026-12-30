@@ -23,6 +23,7 @@ pub(crate) const WAKE_SETUP: Duration = Duration::from_secs(1);
 
 // The defaults of `TransportConfig`. Its `read_slice` is `SAMPLE`.
 
+pub(crate) const DEFAULT_USER_TIMEOUT_FLOOR: Duration = Duration::from_secs(90);
 pub(crate) const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const DEFAULT_LINGER_TIMEOUT: Duration =
     straumr_http_core::RefusalDrain::DEFAULT.timeout;
@@ -60,6 +61,7 @@ pub(crate) const DEFAULT_DISCONNECT_POLL: Duration = Duration::from_millis(5);
 pub(crate) const DEFAULT_TAKEN_OVER_TIMEOUT: Duration = MAX_WAIT;
 
 #[cfg(any(feature = "web", feature = "tls"))]
+#[derive(Clone, Copy)]
 pub(crate) struct StreamTimeouts {
     pub(crate) read: straumr_time::Timeout,
     pub(crate) write: straumr_time::Timeout,

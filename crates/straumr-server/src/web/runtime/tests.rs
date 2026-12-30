@@ -244,6 +244,7 @@ async fn a_reply_that_waits_for_its_end_is_not_over() {
         let place = Held::alone(crate::test_key(1, 0), system());
         let (mut phase, mut ended) = (Phase::Setup, Ending::Active);
         let host = Host {
+            tcp: None,
             total: Deadline::Never,
             place: &place,
             ends: Arc::default(),
@@ -476,7 +477,7 @@ async fn web_driver_cancelling_the_listener_signals_its_workers() {
 }
 
 #[tokio::test]
-async fn web_driver_each_partial_write_spends_the_same_time() {
+async fn web_driver_partial_writes_share_one_block_budget() {
     use std::{
         pin::Pin,
         task::{Context, Poll},
@@ -502,7 +503,7 @@ async fn web_driver_each_partial_write_spends_the_same_time() {
     for total in [true, false] {
         let mut cfg = Config::default();
         cfg.transport.clocks = hand::clocks();
-        let budget = Duration::from_secs(1);
+        let budget = Duration::from_secs(3);
         if total {
             cfg.transport.connection_timeout = straumr_time::Timeout::After(budget);
         } else {
@@ -520,7 +521,7 @@ async fn web_driver_each_partial_write_spends_the_same_time() {
         .await
         .err()
         .unwrap();
-        assert_eq!(output.0, 1);
+        assert_eq!(output.0, 3);
         assert_eq!(
             failed.phase,
             if total {
@@ -774,6 +775,7 @@ async fn an_interruption_is_no_error_to_http2() {
     let info = ContextInfo::default();
     let place = Held::alone(info.connection.seat_key(), system());
     let socket = Socket {
+        tcp: None,
         stream: Fickle(false),
         cfg: &Config::default(),
         total: Deadline::Never,
@@ -815,6 +817,7 @@ async fn h2_eviction_is_visible_before_notification() {
     let mut cfg = Config::default();
     cfg.transport.clocks = hand::clocks();
     let socket = Socket {
+        tcp: None,
         stream: tokio::io::duplex(1).0,
         cfg: &cfg,
         total: Deadline::Never,
@@ -855,6 +858,7 @@ async fn idle_buffers_go_once_a_read_has_to_wait() {
     let place = Held::alone(info.connection.seat_key(), system());
     let (mut peer, stream) = tokio::io::duplex(16);
     let mut socket = Socket {
+        tcp: None,
         stream,
         cfg: &Config::default(),
         total: Deadline::Never,

@@ -90,7 +90,7 @@ fn reject(_: &RequestHead<'_>, _: &Context<'_>) -> Answer {
 }
 
 #[test]
-fn each_partial_write_renews_the_stall_budget() {
+fn partial_writes_and_flush_share_the_block_budget() {
     for (size, delay) in [(1, [ms(0), ms(3), ms(0)]), (999, [ms(0), ms(6), ms(5)])] {
         hand::reset();
         let mut stream = Script::new(GET);
@@ -105,10 +105,14 @@ fn each_partial_write_renews_the_stall_budget() {
             ..Config::default()
         };
         let result = driver(config, clock()).drive(&mut stream, &reject);
-        result.unwrap();
-        assert!(stream.output.starts_with(b"HTTP/1.1 403 "));
-        let writes = stream.output.len().div_ceil(size);
-        assert_eq!(stream.attempts[1..=writes + 1], vec![ms(10); writes + 1]);
+        assert_eq!(result.unwrap_err().cause, crate::FailureCause::Timeout);
+        if size == 1 {
+            assert_eq!(stream.output, b"HTT");
+            assert_eq!(&stream.attempts[1..], &[ms(10), ms(7), ms(4), ms(1)]);
+        } else {
+            assert!(stream.output.starts_with(b"HTTP/1.1 403 "));
+            assert_eq!(&stream.attempts[1..], &[ms(10), ms(4)]);
+        }
     }
 }
 

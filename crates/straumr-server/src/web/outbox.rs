@@ -23,7 +23,7 @@
 //! the lock, and that goes for the clock it configured too: that may come back
 //! here, or wait for somebody who does. So each step is judged by a time that
 //! was asked for before the lock was taken, and the time of the queue, which
-//! begins anew with whatever the peer takes, is set in a step of its own
+//! begins anew for each block the peer takes, is set in a step of its own
 //! ([`Outbox::date`]).
 //!
 //! Whoever finds a failure may be any thread of the application's. It ends the
@@ -99,14 +99,11 @@ pub(crate) struct State {
     over: bool,
     /// How long the peer may take nothing.
     timeout: straumr_time::Timeout,
-    /// The same for what is queued now. It stays as it is for as long as there
-    /// is a queue, so `end` only ever moves away.
-    window: straumr_time::Timeout,
-    end: Deadline,
-    /// Counts what the peer has taken, and the queues there were.
+    /// The queue keeps its allowance until it drains.
+    pace: crate::pace::Pace,
+    /// Changes at a new queue or a new block, invalidating a clock
+    /// sample made outside the lock.
     progress: u64,
-    /// `end` knows of the last of that. Nobody is late before.
-    dated: bool,
     /// Why the queue was not sent.
     failed: Option<Failure>,
     /// The connection, waiting for the end of the queue.
@@ -171,10 +168,8 @@ impl Outbox {
                 shut: false,
                 over: false,
                 timeout,
-                window: timeout,
-                end: Deadline::Never,
+                pace: crate::pace::Pace::new(timeout),
                 progress: 0,
-                dated: true,
                 failed: None,
                 after: None,
             }),
@@ -343,7 +338,7 @@ impl Outbox {
     /// otherwise find the queue full again with each write.
     ///
     /// The queue keeps the time it was given, and this wait has its own, which
-    /// is what the timeout is now: the peer may take nothing for as long.
+    /// is what the timeout is now, per block drained.
     pub fn room(&self) -> Transfer<usize> {
         let mut vain = Vain::new(PACE);
         let mut stall = Stall::default();
@@ -363,6 +358,10 @@ impl Outbox {
             if len < self.limit && !(helping && len > 1) {
                 return Ok(self.limit - len);
             }
+            let (end, moved) = stall.end(len, now, state.timeout);
+            if end.passed(now) {
+                return Err(self.fail_locked(state, Halt::Budget(Budget::Write), now));
+            }
             let left = match self.offer(&mut state, 1, now) {
                 Ok(Offer::Moved | Offer::Undated) => {
                     drop(state);
@@ -374,12 +373,11 @@ impl Outbox {
                 Ok(Offer::Full) if len < self.limit => return Ok(self.limit - len),
                 Ok(Offer::Full) => {
                     // Nobody adds to it meanwhile.
-                    let (end, moved) = stall.end(len, now, state.timeout);
                     if moved {
                         // Another thread may have had the room.
                         vain.moved();
                     }
-                    let window = state.end.left(now);
+                    let window = state.pace.end().left(now);
                     crate::time::left(end, now, Budget::Write)
                         .and_then(|left| Ok(self.cutoff(now)?.min(window).min(left).capped(SAMPLE)))
                 }
@@ -464,7 +462,10 @@ impl Outbox {
                 .and_then(|()| Ok(self.cutoff(now)?))
                 .and_then(|_| self.socket.try_write(&data[sent..]).map_err(Halt::Lost));
             match wrote {
-                Ok(Some(n)) => sent += n,
+                Ok(Some(n)) => {
+                    state.pace.moved(n);
+                    sent += n;
+                }
                 Ok(None) => break,
                 Err(_) if sent > 0 => return Ok(Some(sent)),
                 Err(error) => return Err(error),
@@ -488,8 +489,9 @@ impl Outbox {
         state.queue.extend(&data[sent..]);
         if !state.pumping {
             state.pumping = true;
-            state.window = state.timeout;
-            state.moved();
+            let timeout = state.timeout;
+            state.pace.set_timeout(timeout);
+            state.next_block();
             // It is there before anything can go wrong with the time.
             let pump = Pump {
                 outbox: Arc::downgrade(self),
@@ -541,77 +543,85 @@ impl Outbox {
     }
 
     /// Offer the socket the queue but for the last `keep` bytes, once. There are
-    /// more than that. If it has no room although all of the peer's time was up
-    /// by `now`, before it was asked, that is an error.
+    /// more than that. At expiry only completing the block or emptying
+    /// the queue can save it.
     fn offer(&self, state: &mut State, keep: usize, now: straumr_time::Reading) -> Transfer<Offer> {
         self.cutoff(now)?;
         let (front, _) = state.queue.as_slices();
         let front = &front[..front.len().min(state.queue.len() - keep)];
         if let Some(n) = self.socket.try_write(front)? {
-            state.queue.drain(..n);
-            state.moved();
+            state.sent(n, now)?;
             return Ok(Offer::Moved);
         }
-        if !state.dated {
+        if state.pace.since().is_none() {
             return Ok(Offer::Undated);
         }
-        if state.end.passed(now) {
+        if state.pace.end().passed(now) {
             return Err(Halt::Budget(Budget::Write));
         }
         Ok(Offer::Full)
     }
 
-    /// When the peer's time for the queue is up. If it has taken some since that
+    /// When the peer's time for the queue is up. If it has taken a block since that
     /// was set, it is set anew, by a time asked for after that. Whoever comes by
     /// does this, for the one that saw it may have been kept from it.
     fn date(&self) -> Deadline {
         loop {
             let seen = {
                 let state = self.lock();
-                if state.dated {
-                    return state.end;
+                if state.queue.is_empty() || state.pace.since().is_some() {
+                    return state.pace.end();
                 }
                 state.progress
             };
             let now = self.now();
             let mut state = self.lock();
             // Only the first to do it for this progress may.
-            if !state.dated && state.progress == seen {
-                state.end = Deadline::after(now, state.window);
-                state.dated = true;
+            if state.progress == seen && !state.queue.is_empty() {
+                state.pace.watch(true, now);
             }
         }
     }
 }
 
-/// How long whoever waits for room in a full queue lets it stay as it is: what the queue was
-/// when it last got shorter, and the end of the time from then.
+/// Nobody adds to the queue during this call, so a shorter queue tells
+/// exactly how much the peer took, even if the pump helped.
 #[derive(Default)]
-struct Stall(Option<(usize, Deadline)>);
+struct Stall(Option<(usize, crate::pace::Pace)>);
 impl Stall {
-    /// The end of the wait, with `len` in the queue at `now`, and whether it is a new one. Whoever
-    /// has sent some of the queue, that begins the time anew, with the timeout there is by then.
     fn end(
         &mut self,
         len: usize,
         now: straumr_time::Reading,
         timeout: straumr_time::Timeout,
     ) -> (Deadline, bool) {
-        if let Some((before, end)) = self.0
-            && before == len
-        {
-            return (end, false);
-        }
-        let end = Deadline::after(now, timeout);
-        self.0 = Some((len, end));
-        (end, true)
+        let first = self.0.is_none();
+        let (before, pace) = self
+            .0
+            .get_or_insert_with(|| (len, crate::pace::Pace::new(timeout)));
+        let moved = *before - len;
+        *before = len;
+        pace.moved(moved);
+        pace.watch(true, now);
+        (pace.end(), first || moved > 0)
     }
 }
 
 impl State {
-    fn moved(&mut self) {
+    fn sent(&mut self, n: usize, now: straumr_time::Reading) -> Transfer<()> {
+        self.queue.drain(..n);
+        let full = self.pace.moved(n);
+        if self.queue.is_empty() {
+            self.pace.watch(false, now);
+        } else if full {
+            self.next_block();
+        } else if self.pace.end().passed(now) {
+            return Err(Halt::Budget(Budget::Write));
+        }
+        Ok(())
+    }
+    fn next_block(&mut self) {
         self.progress = self.progress.wrapping_add(1);
-        self.dated = false;
     }
     fn called_here(&self) -> bool {
         self.caller == Some(thread::current().id())

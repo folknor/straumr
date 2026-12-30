@@ -70,7 +70,7 @@ fn the_defaults_are_those_of_the_configuration() {
             tcp.keepalive,
             straumr_time::Timeout::After(Duration::from_secs(60))
         );
-        assert_eq!(tcp.user_timeout_floor, straumr_time::Timeout::Off);
+        assert_eq!(tcp.user_timeout_floor, Duration::from_secs(90));
     }
 }
 
@@ -114,4 +114,78 @@ async fn an_accepted_socket_has_the_keepalive_asked_for() {
         let on = socket2::SockRef::from(&socket).keepalive().unwrap();
         assert_eq!(on.then(|| idle(&socket)), expected, "{asked:?}");
     }
+}
+
+/// Look below the hook at the very moment each reply is written.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn only_the_paused_reply_clears_the_kernel_timer() {
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use straumr_server::{BodyLimit, FinalStatus, Method, Response, web::Reply};
+    use straumr_time::Timeout;
+    use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+    struct Watch(
+        tokio::net::tcp::OwnedWriteHalf,
+        tokio::sync::mpsc::UnboundedSender<Option<Duration>>,
+    );
+    impl AsyncWrite for Watch {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let sent = Pin::new(&mut self.0).poll_write(cx, data);
+            if matches!(sent, Poll::Ready(Ok(n)) if n > 0) && data.starts_with(b"HTTP/1.1") {
+                let time = socket2::SockRef::from(self.0.as_ref()).tcp_user_timeout()?;
+                let _sent = self.1.send(time);
+            }
+            sent
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    let mut app = App::default();
+    app.route(Method::GET, "/pause", BodyLimit(0), |_| async {
+        Reply::from(Response::new(FinalStatus::OK)).write_timeout(Timeout::Off)
+    });
+    app.route(Method::GET, "/long", BodyLimit(0), |_| async {
+        Reply::from(Response::new(FinalStatus::OK)).write_timeout(Duration::from_secs(130))
+    });
+    let listener = TcpListener::loopback();
+    let mut peer = TcpStream::dial(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let serving = Server::new(app).tcp_with(listener, std::future::pending(), move |socket| {
+        let (r, w) = socket.into_split();
+        std::future::ready(Ok(tokio::io::join(r, Watch(w, tx.clone()))))
+    });
+    let check = async {
+        peer.write_all(b"GET /pause HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\nGET /long HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(rx.recv().await, Some(None));
+        for seconds in [90, 130, 90] {
+            assert_eq!(rx.recv().await, Some(Some(Duration::from_secs(seconds))));
+        }
+    };
+    let run = async {
+        tokio::select! {
+            ended = serving => panic!("{ended:?}"),
+            () = check => {}
+        }
+    };
+    straumr_test_support::woken_within(straumr_test_support::patience(), run)
+        .await
+        .unwrap();
 }

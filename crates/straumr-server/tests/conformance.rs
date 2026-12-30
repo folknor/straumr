@@ -698,9 +698,10 @@ fn transport(row: &Row) -> TransportConfig {
         connection_timeout: row.budgets.unwrap_or(straumr_time::Timeout::Off),
         tcp: straumr_server::TcpOptions {
             // The kernel takes neither as it is.
-            user_timeout_floor: row.budgets.map_or(straumr_time::Timeout::Off, |_| {
-                straumr_time::Timeout::After(Duration::from_nanos(1))
-            }),
+            user_timeout_floor: row.budgets.map_or_else(
+                || straumr_server::TcpOptions::default().user_timeout_floor,
+                |_| Duration::from_nanos(1),
+            ),
             keepalive: row.budgets.unwrap_or(straumr_time::Timeout::Off),
         },
         ..TransportConfig::default()

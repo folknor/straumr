@@ -77,7 +77,7 @@ impl<W: io::Write + Send> Wire for Memory<'_, W> {
         // there is never an idle wait to free the buffers for.
         self.read(b, deadline).await
     }
-    async fn write(&mut self, b: &[u8], _: crate::blocking::WriteLimit) -> Transfer<()> {
+    async fn write(&mut self, b: &[u8], _: &mut crate::blocking::WriteLimit) -> Transfer<()> {
         self.append(b).map_err(Halt::Lost)
     }
     async fn close(&mut self, _: Goodbye) -> Result<(), Failed> {

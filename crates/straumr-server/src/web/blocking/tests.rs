@@ -150,6 +150,44 @@ fn link(socket: std::net::TcpStream, cfg: &Config) -> Socket<Transport> {
     }
 }
 
+#[test]
+fn takeover_waits_accumulate_across_calls_but_exclude_the_application() {
+    use straumr_time::Timeout;
+    let clock = HandClock::new();
+    let mut cfg = Config::default();
+    cfg.transport.clocks.monotonic = Some(clock.handle());
+    let second = Duration::from_secs(1);
+    cfg.transport.write_timeout = Timeout::After(10 * second);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _peer = straumr_test_support::Peer::connect(
+        listener.local_addr().unwrap(),
+        straumr_test_support::patience(),
+    );
+    let mut stream = Stream::new(
+        link(listener.accept().unwrap().0, &cfg),
+        crate::tuning::StreamTimeouts::upgraded(&cfg.transport),
+    );
+    for left in [10, 5] {
+        stream
+            .paced(|_, timeout| {
+                assert_eq!(timeout, Timeout::After(left * second));
+                clock.advance(5 * second);
+                Ok(())
+            })
+            .unwrap();
+        stream.pace.moved(1);
+        clock.advance(100 * second);
+    }
+    let missed = stream.paced::<()>(|_, _| panic!("the block is late"));
+    assert_eq!(missed.unwrap_err().kind(), ErrorKind::WouldBlock);
+    stream
+        .paced(|_, timeout| {
+            assert_eq!(timeout, Timeout::After(10 * second));
+            Ok(())
+        })
+        .unwrap();
+}
+
 /// The engine refuses to ask for the body, by a fault of this server's own. That is
 /// nothing the connection said, and everybody hears so, unless the exchange ends by
 /// a panic.
@@ -587,6 +625,41 @@ fn a_session_that_has_failed_says_so_whatever_ends_its_output() {
     }
 }
 
+#[cfg(all(feature = "tls", any(target_os = "linux", target_os = "android")))]
+#[test]
+fn a_taken_socket_tracks_the_write_allowance() {
+    use straumr_time::Timeout;
+    let (slot, _events, _peer) = admitted();
+    let cfg = Config::default();
+    let link = Socket::open(
+        &slot,
+        crate::Admission::default(),
+        cfg.transport.clocks.now(),
+        &cfg,
+    )
+    .map_err(Failed::into_error)
+    .unwrap();
+    let mut stream = Stream::new(
+        link,
+        crate::tuning::StreamTimeouts::upgraded(&cfg.transport),
+    );
+    let endpoint::Endpoint::Tcp(socket, _) = slot.socket() else {
+        panic!("TCP listener")
+    };
+    let socket = socket2::SockRef::from(&**socket);
+    for (timeout, expected) in [
+        (
+            Timeout::After(Duration::from_secs(135)),
+            Some(Duration::from_secs(135)),
+        ),
+        (Timeout::Off, None),
+        (cfg.transport.write_timeout, Some(Duration::from_secs(90))),
+    ] {
+        stream.try_set_write_timeout(timeout).unwrap();
+        assert_eq!(socket.tcp_user_timeout().unwrap(), expected);
+    }
+}
+
 /// The server shuts the socket between the look and the attempt, which then fails for that. The
 /// session hears of the abort and not of a peer that has left.
 #[cfg(feature = "tls")]
@@ -596,8 +669,8 @@ fn an_upgraded_stream_is_told_of_the_abort_that_broke_its_output() {
     let stream = || {
         let (slot, _events, peer) = admitted();
         let cfg = Config::default();
-        let stream = Stream {
-            link: Socket {
+        let stream = Stream::new(
+            Socket {
                 stream: Transport::Plain(slot.socket().clone()),
                 io: Conn::attached(
                     cfg.transport.clone(),
@@ -608,12 +681,8 @@ fn an_upgraded_stream_is_told_of_the_abort_that_broke_its_output() {
                 on_disconnect: cfg.on_disconnect,
                 ahead: Ahead::default(),
             },
-            timeouts: crate::tuning::StreamTimeouts::upgraded(&cfg.transport),
-            told: false,
-            read_slice: Duration::from_millis(1),
-            waits: TransportWaits::default(),
-            outbox: None,
-        };
+            crate::tuning::StreamTimeouts::upgraded(&cfg.transport),
+        );
         (slot, stream, peer)
     };
     let abort = |slot: &Slot| slot.meet(Fate::Forced);
@@ -627,7 +696,7 @@ fn an_upgraded_stream_is_told_of_the_abort_that_broke_its_output() {
 
     let (slot, some, _peer) = stream();
     let wrote = some.call().write_some(
-        some.timeouts.write,
+        some.pace.timeout(),
         || Ok(some.link.io.end()?),
         &mut &some.link,
         |link| {
@@ -639,7 +708,7 @@ fn an_upgraded_stream_is_told_of_the_abort_that_broke_its_output() {
     told(wrote.unwrap_err());
 
     let (slot, stream, _peer) = stream();
-    let put = stream.put_out(|| {
+    let put = stream.put_out(stream.pace.timeout(), || {
         abort(&slot);
         stream.link.write_at_once(b"x")
     });

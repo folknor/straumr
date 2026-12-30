@@ -109,8 +109,7 @@ impl OnDisconnect {
 }
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// By default with a TCP keepalive after 60 seconds. The kernel user timeout
-    /// stays at its system default so it does not impose a shorter server-wide stall limit. `TransportConfig::default()` has neither.
+    /// Uses the same TCP timers as the callback server.
     pub transport: crate::TransportConfig,
     pub exchange: crate::ExchangeConfig,
     /// What each buffer of a connection may keep while that waits for its next request. A
@@ -152,10 +151,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            transport: crate::TransportConfig {
-                tcp: crate::TcpOptions::WEB,
-                ..crate::TransportConfig::default()
-            },
+            transport: crate::TransportConfig::default(),
             exchange: crate::ExchangeConfig::streaming(),
             idle_buffer_bytes: tuning::DEFAULT_IDLE_BUFFER_BYTES,
             upload_timeout: Timeout::After(tuning::DEFAULT_UPLOAD_TIMEOUT),
@@ -261,7 +257,12 @@ pub(crate) trait Wire: Runs + Sized {
     async fn read_arrived(&mut self, _b: &mut [u8]) -> Option<Transfer<usize>> {
         None
     }
-    async fn write(&mut self, b: &[u8], deadline: crate::blocking::WriteLimit) -> Transfer<()>;
+    /// Only a server that accepted the socket owns its TCP policy.
+    fn write_policy(&self, _: straumr_time::Timeout) -> io::Result<()> {
+        Ok(())
+    }
+    async fn write(&mut self, b: &[u8], deadline: &mut crate::blocking::WriteLimit)
+    -> Transfer<()>;
     /// See [`goodbye::close`](crate::goodbye::close).
     async fn close(&mut self, goodbye: Goodbye) -> Result<(), Failed>;
     /// Wait for the application's part of a request. A driver may end that with
@@ -654,7 +655,7 @@ impl<S: Stream> Wire for &mut Socket<S> {
         }
         self.io.read(&mut self.stream, d, b)
     }
-    async fn write(&mut self, b: &[u8], d: crate::blocking::WriteLimit) -> Transfer<()> {
+    async fn write(&mut self, b: &[u8], d: &mut crate::blocking::WriteLimit) -> Transfer<()> {
         self.io.output(&mut self.stream, d, &[b])
     }
     async fn close(&mut self, goodbye: Goodbye) -> Result<(), Failed> {
@@ -831,7 +832,7 @@ impl Upload {
         };
         let interim = interim.map_err(|failed| self.astray(failed.at(Phase::Continue)))?;
         let sent = w
-            .write(&interim, crate::blocking::WriteLimit::Until(d))
+            .write(&interim, &mut crate::blocking::WriteLimit::Until(d))
             .await;
         sent.map_err(|e| self.state.lose_wire(Phase::Continue, e.into()))?;
         Ok(true)
@@ -1035,7 +1036,7 @@ struct Sink<'a, W> {
     w: &'a mut W,
     c: &'a mut ServerConn,
     token: BodyToken,
-    limit: crate::blocking::WriteLimit,
+    limit: &'a mut crate::blocking::WriteLimit,
     /// Behind what the producer has written, sent or not.
     owed: Owed,
     buf: Vec<u8>,
@@ -1054,10 +1055,7 @@ impl<W: Wire> Sink<'_, W> {
         let framed = self.c.send_body(self.token, &self.buf, &mut self.out);
         let sent = match framed {
             Err(error) => Err(engine(error)),
-            Ok(()) => {
-                let end = self.limit;
-                block_on(self.w.write(&self.out, end)).map_err(Failed::from)
-            }
+            Ok(()) => block_on(self.w.write(&self.out, self.limit)).map_err(Failed::from),
         };
         self.outcome.returned(sent)?;
         self.buf.clear();
@@ -1409,7 +1407,12 @@ async fn answer<W: Wire>(
             (plan, None)
         }
     };
-    let limit = crate::blocking::WriteLimit::Stall(reply.write_limit(cfg));
+    let timeout = reply.write_limit(cfg);
+    let ordinary = cfg.transport.write_timeout;
+    if timeout != ordinary {
+        w.write_policy(timeout).map_err(Failed::wire)?;
+    }
+    let limit = &mut crate::blocking::WriteLimit::Reply(crate::pace::Pace::new(timeout));
     let rest = match plan {
         BodyPlan::Raw(n) => with_head(out, crate::exchange::raw_body(reply.body_bytes(), n)?),
         _ => &[],
@@ -1476,12 +1479,15 @@ async fn answer<W: Wire>(
             }
         }
     }
+    if timeout != ordinary {
+        w.write_policy(ordinary).map_err(Failed::wire)?;
+    }
     Ok(())
 }
 
 async fn send(
     w: &mut impl Wire,
-    end: crate::blocking::WriteLimit,
+    end: &mut crate::blocking::WriteLimit,
     bytes: &[u8],
 ) -> Result<(), Failed> {
     w.write(bytes, end).await.map_err(Failed::from)

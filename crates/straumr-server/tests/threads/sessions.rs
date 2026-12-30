@@ -291,7 +291,9 @@ fn a_parked_session_holds_no_thread_for_a_peer_that_takes_nothing() {
 fn a_parked_session_ends_with_a_write_that_has_no_time_left() {
     use straumr_server::FailureCause;
     let spend = |stream: &mut Stream, how: &str| {
-        stream.set_write_timeout(straumr_time::Timeout::After(Duration::ZERO));
+        stream
+            .try_set_write_timeout(straumr_time::Timeout::After(Duration::ZERO))
+            .unwrap();
         let error = match how {
             "write" => stream.write(b"x").unwrap_err(),
             "flush" => stream.flush().unwrap_err(),
@@ -370,7 +372,9 @@ fn a_parked_session_keeps_the_reason_it_had_before_its_output_failed() {
                 let mut stream = up.stream;
                 Ok(move |_: Event| -> io::Result<Next> {
                     let own = io::Error::other("out of news");
-                    stream.set_write_timeout(straumr_time::Timeout::After(Duration::ZERO));
+                    stream
+                        .try_set_write_timeout(straumr_time::Timeout::After(Duration::ZERO))
+                        .unwrap();
                     let output = stream.write(b"no more").unwrap_err();
                     Err(if passed_on {
                         io::Error::other(output)

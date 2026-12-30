@@ -308,6 +308,18 @@ impl Endpoint {
     pub(crate) fn reset_on_close(&self) -> io::Result<()> {
         each!(self, s => linger(&s.into(), Some(Duration::ZERO)))
     }
+    #[cfg(feature = "web")]
+    pub(crate) fn write_policy(
+        &self,
+        tcp: crate::TcpOptions,
+        timeout: straumr_time::Timeout,
+    ) -> io::Result<()> {
+        match self {
+            Self::Tcp(socket, _) => tcp.apply_write(&socket2::SockRef::from(&**socket), timeout),
+            #[cfg(unix)]
+            Self::Unix(_) => Ok(()),
+        }
+    }
     pub(super) fn setup(
         &self,
         tcp: crate::TcpOptions,
@@ -903,7 +915,7 @@ mod tests {
         );
         let tcp = crate::TcpOptions {
             keepalive: straumr_time::Timeout::After(limit),
-            user_timeout_floor: straumr_time::Timeout::After(limit),
+            user_timeout_floor: limit,
         };
         let endpoint = Endpoint::Tcp(Arc::new(socket.0.release()), Security::Plain);
         endpoint

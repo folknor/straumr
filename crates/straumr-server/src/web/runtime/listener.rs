@@ -128,7 +128,7 @@ impl Setup for Accepted {
         &self,
         tcp: crate::TcpOptions,
         write_timeout: straumr_time::Timeout,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<socket2::Socket>> {
         match self {
             #[cfg(feature = "tls")]
             Self::Tcp(s) | Self::Tls(s, _) => s.setup(tcp, write_timeout),
@@ -201,21 +201,34 @@ impl crate::admission::AcceptedSocket for UnixStream {
 }
 
 pub(super) trait Setup: crate::admission::AcceptedSocket {
-    fn setup(&self, tcp: crate::TcpOptions, write_timeout: straumr_time::Timeout)
-    -> io::Result<()>;
+    fn setup(
+        &self,
+        tcp: crate::TcpOptions,
+        write_timeout: straumr_time::Timeout,
+    ) -> io::Result<Option<socket2::Socket>>;
 }
 impl Setup for TcpStream {
     fn setup(
         &self,
         tcp: crate::TcpOptions,
         write_timeout: straumr_time::Timeout,
-    ) -> io::Result<()> {
-        tcp.apply(&socket2::SockRef::from(self), write_timeout)
+    ) -> io::Result<Option<socket2::Socket>> {
+        let socket = socket2::SockRef::from(self);
+        tcp.apply(&socket, write_timeout)?;
+        // The handshake hook can wrap the stream in an opaque transport.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        return socket.try_clone().map(Some);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        Ok(None)
     }
 }
 #[cfg(unix)]
 impl Setup for UnixStream {
-    fn setup(&self, _: crate::TcpOptions, _: straumr_time::Timeout) -> io::Result<()> {
-        Ok(())
+    fn setup(
+        &self,
+        _: crate::TcpOptions,
+        _: straumr_time::Timeout,
+    ) -> io::Result<Option<socket2::Socket>> {
+        Ok(None)
     }
 }

@@ -126,6 +126,10 @@ async fn a_route_says_who_takes_its_connection_on_every_listener() {
                         early.push(stream.read_u8().await?);
                     }
                     assert_eq!(early, b"ab");
+                    if kind <= 1 {
+                        stream = stream.downcast::<TcpStream>().unwrap_err();
+                    }
+                    stream.try_set_write_timeout(straumr_time::Timeout::Off)?;
                     let Err(stream) = stream.downcast::<tokio::io::DuplexStream>() else {
                         panic!("nobody has that")
                     };

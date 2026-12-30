@@ -228,6 +228,7 @@ struct Socket<'a, S, O> {
     stop: Stopped,
     place: &'a Held,
     ends: Arc<Ends>,
+    tcp: Option<socket2::Socket>,
     owner: O,
     head: bool,
     inlet: Inlet,
@@ -631,7 +632,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
             Err(e) => Some(Err(e)),
         }
     }
-    async fn write(&mut self, mut b: &[u8], d: crate::blocking::WriteLimit) -> Transfer<()> {
+    fn write_policy(&self, timeout: straumr_time::Timeout) -> io::Result<()> {
+        if let Some(socket) = &self.tcp {
+            self.cfg.transport.tcp.apply_write(socket, timeout)?;
+        }
+        Ok(())
+    }
+    async fn write(&mut self, mut b: &[u8], d: &mut crate::blocking::WriteLimit) -> Transfer<()> {
         let clock = self.cfg.transport.clocks.clock();
         let stream = &mut self.stream;
         while !b.is_empty() {
@@ -646,6 +653,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
             if n == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
+            d.moved(n);
             b = &b[n..];
         }
         timed(
@@ -654,7 +662,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
             Wait(d.end(straumr_time::now(clock.as_ref())), Budget::Write),
             |cx| Pin::new(&mut *stream).poll_flush(cx),
         )
-        .await
+        .await?;
+        d.pause(straumr_time::now(clock.as_ref()));
+        Ok(())
     }
     async fn close(&mut self, goodbye: Goodbye) -> Result<(), Failed> {
         let cfg = &self.cfg.transport;
@@ -926,6 +936,7 @@ struct Host<'a, O> {
     total: Deadline,
     place: &'a Held,
     ends: Arc<Ends>,
+    tcp: Option<socket2::Socket>,
     owner: O,
     threads: &'a Threads,
     phase: &'a mut Phase,
@@ -933,7 +944,7 @@ struct Host<'a, O> {
     whose: Whose,
 }
 /// A connection that is to be handed over, if it is.
-type Over<S, O> = Option<(Upgraded<S>, <O as Owner>::Handoff)>;
+type Over<S, O> = Option<(Upgraded<S>, <O as Owner>::Handoff, Option<socket2::Socket>)>;
 fn connection<'a, S: AsyncRead + AsyncWrite + Unpin, O: Owner>(
     stream: S,
     app: &'a App,
@@ -948,6 +959,7 @@ fn connection<'a, S: AsyncRead + AsyncWrite + Unpin, O: Owner>(
         stop: info.stop.stopped(),
         place: host.place,
         ends: host.ends,
+        tcp: host.tcp,
         owner: host.owner,
         head: true,
         inlet: Inlet::default(),
@@ -964,7 +976,7 @@ fn connection<'a, S: AsyncRead + AsyncWrite + Unpin, O: Owner>(
                 leftover,
                 info,
             };
-            (up, handoff)
+            (up, handoff, wire.tcp)
         }))
     }
 }
@@ -1013,6 +1025,7 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let ends = Arc::<Ends>::default();
     let served = {
         let host = Host {
+            tcp: None,
             total,
             place: &place,
             ends: Arc::clone(&ends),
@@ -1028,12 +1041,14 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     if let Some(ended) = ended.result() {
         return ended.map(|()| None).map_err(|failed| failed.ended(phase));
     }
-    served.or_else(
-        |unfinished| match unfinished.failure(phase, stop.stopping()) {
-            Some(failed) => Err(failed.ended(phase)),
-            None => Ok(None),
-        },
-    )
+    served
+        .map(|up| up.map(|(stream, state, _)| (stream, state)))
+        .or_else(
+            |unfinished| match unfinished.failure(phase, stop.stopping()) {
+                Some(failed) => Err(failed.ended(phase)),
+                None => Ok(None),
+            },
+        )
 }
 
 impl App {
@@ -1386,7 +1401,7 @@ impl Server {
                 let result = std::panic::AssertUnwindSafe(async {
                     let task = std::pin::pin!(async {
                         let setup = stream.setup(tcp, cfg.transport.write_timeout);
-                        setup.map_err(Failed::wire)?;
+                        let tcp = setup.map_err(Failed::wire)?;
                         *phase = Phase::Handshake;
                         // The hook goes no further once it is not wanted any more.
                         let ready = tokio::select! {
@@ -1415,6 +1430,7 @@ impl Server {
                             ..info
                         };
                         let host = Host {
+                            tcp,
                             total,
                             place: &place,
                             ends: Arc::clone(&ends),
@@ -1428,11 +1444,11 @@ impl Server {
                             whose: whose.clone(),
                         };
                         let served = connection(ready.stream, &app, &cfg, info, host).await?;
-                        if let Some((up, session)) = served {
+                        if let Some((up, session, tcp)) = served {
                             connected(total, straumr_time::now(clock.as_ref()))?;
                             *phase = Phase::Upgrade;
                             let up = Upgraded {
-                                stream: Stream::new(up.stream),
+                                stream: Stream::new(up.stream).taken(&cfg.transport, tcp),
                                 leftover: up.leftover,
                                 info: up.info,
                             };

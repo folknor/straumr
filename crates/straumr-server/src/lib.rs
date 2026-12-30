@@ -180,7 +180,7 @@ pub struct TransportConfig {
     /// Cutting that write short at a slice boundary would lose the stream,
     /// so it keeps the full time left for the operation.
     pub read_slice: NonZeroDuration,
-    /// Maximum wait for write progress. A successful partial write renews it.
+    /// Maximum time waiting for the peer per 16 KiB of output, including a final partial block.
     /// On HTTP/2 the connection and each stream have independent timers.
     /// A web reply can override its own timer with `Reply::write_timeout`.
     /// Interim replies also obey the upload deadline.
@@ -341,26 +341,28 @@ pub struct TcpOptions {
     /// A finite setting fails as unsupported on OpenBSD, Haiku and Vita.
     /// An OS error setting the idle time can leave probes enabled.
     pub keepalive: Timeout,
-    /// On Linux and Android, bound unacknowledged data using the larger of this floor
-    /// and the HTTP write timeout, or 24 days, the longest the kernel takes,
-    /// if that is longer or there is none. [`straumr_time::Timeout::Off`] keeps
-    /// the kernel default, which gives up after a quarter of an hour or so.
-    /// A configured bound rounds up to at least one millisecond.
-    pub user_timeout_floor: Timeout,
+    /// On Linux and Android, bound unacknowledged data by the larger of
+    /// this floor (90 seconds by default) and the current write timeout.
+    /// Rounded up to positive milliseconds and capped at i32::MAX ms.
+    /// Turning off the write timeout clears TCP_USER_TIMEOUT.
+    pub user_timeout_floor: Duration,
 }
-/// Both are left to the system.
 impl Default for TcpOptions {
     fn default() -> Self {
         Self {
-            keepalive: Timeout::Off,
-            user_timeout_floor: Timeout::Off,
+            keepalive: if straumr_time::tcp::Keepalive::SUPPORTS_IDLE {
+                Timeout::After(straumr_time::tcp::DEFAULT_TCP_KEEPALIVE)
+            } else {
+                Timeout::Off
+            },
+            user_timeout_floor: tuning::DEFAULT_USER_TIMEOUT_FLOOR,
         }
     }
 }
 /// How the host handles a TCP user timeout request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UserTimeout {
-    Inherit,
+    Clear,
     Unsupported,
     Set(Duration),
 }
@@ -378,30 +380,17 @@ impl TcpOptions {
     /// This describes the platform policy before any socket option error.
     #[must_use]
     pub fn effective_user_timeout(self, write_timeout: Timeout) -> UserTimeout {
-        let Timeout::After(floor) = self.user_timeout_floor else {
-            return UserTimeout::Inherit;
-        };
         if !cfg!(any(target_os = "linux", target_os = "android")) {
             return UserTimeout::Unsupported;
         }
+        let Timeout::After(write) = write_timeout else {
+            return UserTimeout::Clear;
+        };
         let longest = Duration::from_millis(i32::MAX as u64);
-        let time = floor
-            .max(write_timeout.budget().capped(longest))
-            .min(longest);
+        let time = self.user_timeout_floor.max(write).min(longest);
         let millis = time.as_secs() * 1000 + u64::from(time.subsec_nanos().div_ceil(1_000_000));
         UserTimeout::Set(Duration::from_millis(millis.max(1)))
     }
-
-    /// The defaults of `web::Config`, for both of its servers. A client that is
-    /// gone without a word could else hold an upgraded session for as long as
-    /// nothing is sent. The user timeout stays the system's, or it would cut off a reply
-    /// whose own write timeout is longer. `TransportConfig` alone, which the callback server
-    /// goes by, leaves both to the system.
-    #[cfg(feature = "web")]
-    pub(crate) const WEB: Self = Self {
-        keepalive: Timeout::After(straumr_time::tcp::DEFAULT_TCP_KEEPALIVE),
-        user_timeout_floor: Timeout::Off,
-    };
 
     /// What is capped or ignored here is no diagnostic. Only Linux and Android know the floor, so every start elsewhere would
     /// warn of nothing anybody can change. The caps are hours or weeks long and
@@ -419,19 +408,26 @@ impl TcpOptions {
             OptionName::Keepalive,
             straumr_time::tcp::Keepalive::new(self.keepalive).apply(socket),
         )?;
+        self.apply_write(socket, write_timeout)
+    }
+
+    fn apply_write(self, socket: &socket2::Socket, write_timeout: Timeout) -> std::io::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if let UserTimeout::Set(bound) = self.effective_user_timeout(write_timeout) {
+        {
+            use straumr_time::sockets::{OptionName, set_option};
+            let bound = match self.effective_user_timeout(write_timeout) {
+                UserTimeout::Set(bound) => Some(bound),
+                UserTimeout::Clear => None,
+                UserTimeout::Unsupported => return Ok(()),
+            };
             #[expect(
                 clippy::disallowed_methods,
                 reason = "Linux takes it whatever the peer has done"
             )]
-            set_option(
-                OptionName::UserTimeout,
-                socket.set_tcp_user_timeout(Some(bound)),
-            )?;
+            set_option(OptionName::UserTimeout, socket.set_tcp_user_timeout(bound))?;
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let _ = write_timeout;
+        let _ = (socket, write_timeout);
         Ok(())
     }
 }
@@ -440,7 +436,7 @@ impl TcpOptions {
 fn tcp_options_describe_host_policy() {
     let options = TcpOptions {
         keepalive: Timeout::After(Duration::ZERO),
-        user_timeout_floor: Timeout::After(Duration::ZERO),
+        user_timeout_floor: Duration::ZERO,
     };
     assert_eq!(
         options.effective_keepalive(),
@@ -459,8 +455,12 @@ fn tcp_options_describe_host_policy() {
         }
     );
     assert_eq!(
-        TcpOptions::default().effective_user_timeout(Timeout::After(Duration::ZERO)),
-        UserTimeout::Inherit
+        TcpOptions::default().effective_user_timeout(Timeout::Off),
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            UserTimeout::Clear
+        } else {
+            UserTimeout::Unsupported
+        }
     );
 }
 
@@ -477,7 +477,6 @@ fn tcp_timers_take_every_budget() {
     let ms = Duration::from_millis;
     let longest = ms(i32::MAX as u64);
     for (floor, write, set) in [
-        (Timeout::Off, Timeout::After(ms(5)), None),
         (Timeout::After(ms(9)), Timeout::After(ms(5)), Some(ms(9))),
         (Timeout::After(ms(5)), Timeout::After(ms(9)), Some(ms(9))),
         (
@@ -500,20 +499,21 @@ fn tcp_timers_take_every_budget() {
             Timeout::After(longest + ms(1)),
             Some(longest),
         ),
-        (Timeout::After(ms(5)), Timeout::Off, Some(longest)),
+        (Timeout::After(ms(5)), Timeout::Off, None),
     ] {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let socket = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let socket = socket2::SockRef::from(&socket);
         let options = TcpOptions {
             keepalive: Timeout::Off,
-            user_timeout_floor: floor,
+            user_timeout_floor: floor.expect("finite floor"),
         };
         assert_eq!(
             options.effective_user_timeout(write),
-            set.map_or(UserTimeout::Inherit, UserTimeout::Set)
+            set.map_or(UserTimeout::Clear, UserTimeout::Set)
         );
-        options.apply(&socket, write).unwrap();
+        options.apply(&socket, ms(99).into()).unwrap();
+        options.apply_write(&socket, write).unwrap();
         assert_eq!(
             socket.tcp_user_timeout().unwrap(),
             set,

@@ -254,7 +254,7 @@ impl Reply {
         let output = |stream: &mut &Endpoint, data: &[u8]| {
             let sent = driver.io.output(
                 stream,
-                crate::blocking::WriteLimit::Until(deadline),
+                &mut crate::blocking::WriteLimit::Until(deadline),
                 &[data],
             );
             sent.map_err(Failed::from)

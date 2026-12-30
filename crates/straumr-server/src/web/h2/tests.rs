@@ -172,9 +172,9 @@ pub(super) fn parts(method: Method) -> RequestParts<'static> {
 }
 
 /// Replies wait while the client has no window for the connection. That it
-/// takes even one byte renews the budget. After that, a full stall expires.
+/// takes one byte leaves the original deadline in force.
 #[test]
-fn a_byte_of_progress_renews_the_time() {
+fn a_byte_of_progress_does_not_renew_the_time() {
     let mut app = App::default();
     app.route(Method::GET, "/", BodyLimit(0), |_| async {
         Response::new(FinalStatus::OK).body(vec![7; 200_000])
@@ -189,7 +189,7 @@ fn a_byte_of_progress_renews_the_time() {
         crate::h2::conn::Config::default()
             .try_stream_window(65_535)
             .unwrap()
-            .try_connection_window(65_535)
+            .try_connection_window(65_536)
             .unwrap(),
     );
     for _ in 0..2 {
@@ -231,12 +231,147 @@ fn a_byte_of_progress_renews_the_time() {
     assert!(matches!(step(&mut conn, &window(65_535)), Turn::Wait(_)));
     assert_eq!(conn.engine.connection_send_window(), 0);
 
-    hand::pass(Duration::from_secs(6));
-    assert!(matches!(step(&mut conn, &[]), Turn::Wait(_)));
     hand::pass(Duration::from_secs(4));
     assert!(matches!(
         step(&mut conn, &[]),
         Turn::Over(Over { result: Err(_), .. })
+    ));
+}
+
+#[test]
+fn a_stream_window_that_takes_one_byte_still_expires() {
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), |_| async {
+        Response::new(FinalStatus::OK).body(vec![7; 200_000])
+    });
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut cfg = clocked();
+    cfg.transport.write_timeout = Duration::from_secs(10).into();
+    let mut conn = conn(&app, cfg, &info, &threads, hand::now());
+    let mut link = Script::open();
+    let mut client = ClientConn::new(
+        crate::h2::conn::Config::default()
+            .try_stream_window(65_536)
+            .unwrap()
+            .try_connection_window(1_000_000)
+            .unwrap(),
+    );
+    let stream = client
+        .send_request(&parts(Method::GET), AfterHeaders::End)
+        .unwrap();
+    link.give(said(&mut client));
+    assert!(run(&mut conn, &mut link).is_pending());
+    let before = link.wrote.len();
+    hand::pass(Duration::from_secs(9));
+    let mut more = Vec::new();
+    frame::encode(
+        &Frame::WindowUpdate {
+            stream: frame::FlowTarget::Stream(stream),
+            increment: frame::Increment::new(1).unwrap(),
+        },
+        16_384,
+        &mut more,
+    )
+    .unwrap();
+    link.give(more);
+    assert!(run(&mut conn, &mut link).is_pending());
+    assert!(link.wrote.len() > before);
+    assert_eq!(conn.streams.len(), 1);
+    hand::pass(Duration::from_secs(1));
+    assert!(run(&mut conn, &mut link).is_pending());
+    assert!(conn.streams.is_empty());
+}
+
+#[test]
+fn a_paused_reply_can_wait_for_the_connection_and_socket() {
+    for socket in [true, false] {
+        let mut app = App::default();
+        app.route(Method::GET, "/", BodyLimit(0), |_| async {
+            crate::web::Reply::from(Response::new(FinalStatus::OK).body(vec![7; 200_000]))
+                .write_timeout(Timeout::Off)
+        });
+        let (info, threads) = (ContextInfo::default(), Threads::shared());
+        let mut cfg = clocked();
+        cfg.transport.write_timeout = Duration::from_secs(10).into();
+        let mut conn = conn(&app, cfg, &info, &threads, hand::now());
+        let mut link = Script::open();
+        let mut client = ClientConn::new(
+            crate::h2::conn::Config::default()
+                .try_stream_window(1_000_000)
+                .unwrap()
+                .try_connection_window(65_535)
+                .unwrap(),
+        );
+        let _stream = client
+            .send_request(&parts(Method::GET), AfterHeaders::End)
+            .unwrap();
+        if socket {
+            link.room = Room::None;
+        }
+        link.give(said(&mut client));
+        assert!(run(&mut conn, &mut link).is_pending());
+        assert_eq!(conn.tcp_limit, Timeout::Off);
+        if socket {
+            assert!(link.stuck > 0);
+        } else {
+            assert_eq!(conn.engine.connection_send_window(), 0);
+        }
+        hand::pass(Duration::from_secs(120));
+        assert!(run(&mut conn, &mut link).is_pending());
+        assert_eq!(conn.streams.len(), 1);
+    }
+}
+
+/// A small reply can leave the stream map before any of it reaches TCP.
+/// Its override ends with that output. The next reply must make a block.
+#[test]
+fn a_paused_socket_resumes_and_the_next_reply_expires_despite_one_byte() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let first = AtomicBool::new(true);
+    let mut app = App::default();
+    app.route(Method::GET, "/", BodyLimit(0), move |_| {
+        let pause = first.swap(false, Ordering::Relaxed);
+        async move {
+            let reply = crate::web::Reply::from(Response::new(FinalStatus::OK));
+            if pause {
+                reply.write_timeout(Timeout::Off)
+            } else {
+                reply
+            }
+        }
+    });
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut cfg = clocked();
+    cfg.transport.write_timeout = Duration::from_secs(10).into();
+    let mut conn = conn(&app, cfg, &info, &threads, hand::now());
+    let mut link = Script::open();
+    let mut client = ClientConn::new(crate::h2::conn::Config::default());
+    let mut ask = |link: &mut Script| {
+        let _stream = client
+            .send_request(&parts(Method::GET), AfterHeaders::End)
+            .unwrap();
+        link.room = Room::None;
+        link.give(said(&mut client));
+    };
+    ask(&mut link);
+    assert!(run(&mut conn, &mut link).is_pending());
+    assert_eq!(conn.tcp_limit, Timeout::Off);
+    hand::pass(Duration::from_secs(100));
+    assert!(run(&mut conn, &mut link).is_pending());
+    link.room = Room::All;
+    assert!(run(&mut conn, &mut link).is_pending());
+    ask(&mut link);
+    assert!(run(&mut conn, &mut link).is_pending());
+    assert_eq!(conn.tcp_limit, Timeout::After(Duration::from_secs(10)));
+    hand::pass(Duration::from_secs(9));
+    let before = link.wrote.len();
+    link.byte = true;
+    assert!(run(&mut conn, &mut link).is_pending());
+    assert_eq!(link.wrote.len(), before + 1);
+    hand::pass(Duration::from_secs(1));
+    assert!(matches!(
+        run(&mut conn, &mut link),
+        Poll::Ready(Over { result: Err(_), .. })
     ));
 }
 
@@ -480,6 +615,8 @@ struct Script {
     reads: VecDeque<io::Result<Vec<u8>>>,
     room: Room,
     wrote: Vec<u8>,
+    /// Permit exactly one byte even if the socket otherwise has no room.
+    byte: bool,
     /// How many writes found no room.
     stuck: usize,
     over: Option<Cancelled>,
@@ -526,7 +663,7 @@ impl Wire for Script {
     async fn read(&mut self, _: &mut [u8], _: crate::time::Wait) -> Transfer<usize> {
         Ok(0)
     }
-    async fn write(&mut self, _: &[u8], _: crate::blocking::WriteLimit) -> Transfer<()> {
+    async fn write(&mut self, _: &[u8], _: &mut crate::blocking::WriteLimit) -> Transfer<()> {
         Ok(())
     }
     async fn close(&mut self, _: Goodbye) -> Result<(), Failed> {
@@ -580,6 +717,10 @@ impl Link for Script {
         })))
     }
     fn poll_write(&mut self, _: &mut Context<'_>, data: &[u8]) -> Operation<usize> {
+        if std::mem::take(&mut self.byte) {
+            self.wrote.push(data[0]);
+            return Poll::Ready(Ok(Step::Done(1)));
+        }
         let wrote = self.room(data.len());
         if let Poll::Ready(Ok(_)) = wrote {
             self.wrote.extend_from_slice(data);

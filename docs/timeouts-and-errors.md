@@ -16,9 +16,11 @@ the server charges idle time to the head deadline.
 The same rule applies to socket adapters, blocking proxy tunnels and
 WebSocket dial streams. Use `Readiness::wait()` for an indefinite signer wait.
 For a media reply use `reply.write_timeout(Timeout::Off)`. Other replies
-keep the server setting. The connection lifetime, TCP user timeout and
-shutdown deadlines still apply. An explicit TCP user timeout can end the
-connection even while the reply allows a pause.
+keep the server setting. A server that owns the TCP socket clears its
+Linux or Android user timeout for the pause and restores it afterwards.
+The connection lifetime, shutdown and source silence limits still apply.
+On HTTP/2 the longest live reply allowance sets the kernel timer. A finite
+reply can still time out the whole connection if the peer blocks shared output.
 
 For a blocking driver choose a clock that can advance while its thread
 sleeps. A current-thread Tokio clock depends on its executor and is
@@ -150,9 +152,9 @@ ALPN list, and a driver of a single connection give an `io::Error` of the kind
 | Setting | Default | What it counts |
 | --- | --- | --- |
 | `TransportConfig::connection_timeout` | off | Whole connection lifetime from acceptance through queueing, TLS handshake, every exchange, and upgrades. The web servers and `web::serve_connection` drop an async handler that still waits then. Synchronous code cannot be interrupted. |
-| `TransportConfig::write_timeout` | 10 s | Maximum wait for output progress. Each successful write renews the budget. `web::Reply::write_timeout` overrides it for one HTTP/1.1 reply or one HTTP/2 stream waiting on its own window. Shared HTTP/2 socket and connection window stalls still use the transport setting. Interim responses also obey the upload deadline. |
+| `TransportConfig::write_timeout` | 10 s | Time waiting for the peer per 16 KiB of output or final partial block. The count spans partial writes and flushes. Time producing the body is excluded. `web::Reply::write_timeout` overrides it for one reply. HTTP/2 measures stream and connection windows separately from the socket. Only DATA counts towards window progress. The shortest waiting reply allowance governs a shared resource. Interim responses also obey the upload deadline. |
 | `TransportConfig::linger_timeout` | 1 s | Time to drain suspected unread client bytes during closing. `Duration::ZERO` disables discarding. On HTTP/2 also the time a client has to answer the `PING` that asks if it has read everything, see [below](#the-end-of-an-http2-connection). |
-| `TransportConfig::tcp` (`keepalive`, `user_timeout_floor`) | off (`TransportConfig::default`) / 60 s, off (`web::Config::default`, both web servers) | OS TCP keepalive idle time and Linux/Android `TCP_USER_TIMEOUT` floor. Setting either to `Timeout::Off` leaves that option to the OS. With a finite floor the server rounds the larger of the floor and `write_timeout` up to a positive whole millisecond and caps it at 2,147,483,647 ms. Turning off `write_timeout` selects that cap. |
+| `TransportConfig::tcp` (`keepalive`, `user_timeout_floor`) | 60 s, 90 s | TCP keepalive idle time and Linux/Android `TCP_USER_TIMEOUT` floor. `keepalive: Timeout::Off` leaves keepalive to the OS. For finite writes the server rounds the larger of the floor and the write timeout up to a positive whole millisecond and caps it at 2,147,483,647 ms. Turning off the write timeout clears the user timeout. |
 | `HeadTimeouts::head` | 10 s (`ExchangeConfig::default`) / 30 s (`ExchangeConfig::streaming`, used by `web::Config`) | Time to receive a complete request head once the connection has its slot and any handshake is done. On HTTP/2, the time to the first request, and for each field block that comes in parts, until the server takes no more requests. A block that is late ends the connection, but not the requests that are open on it: see [below](#the-end-of-an-http2-connection). |
 | `HeadTimeouts::idle` | `None` / `Some(60 s)` (`streaming`) | Separate wait for the first byte between keep-alive requests. When `None`, `head` covers that wait too. On HTTP/2 it runs while the connection is [idle](#the-end-of-an-http2-connection) and no field block is on its way, and only a request starts it again: a `PING` does not. |
 | `Admission::admission_timeout` | 5 s | Time an accepted connection may wait in the queue for a slot (capped by `connection_timeout`). |
@@ -163,7 +165,7 @@ ALPN list, and a driver of a single connection give an `io::Error` of the kind
 | `web::Config::upload_timeout` | 30 s | Wait for each `straumr_server::BLOCK` bytes (16 KiB) of decoded request body progress. It runs from a read that finds nothing until the next bytes or the end of the body come, also if that read was given up, for example by a `select`. It is checked when something comes or the body is read again. On HTTP/2 it no longer counts once the handler has answered. |
 | `web::Config::upload_total` | off | Total time to read a request body. |
 | `web::App::request_timeout` | not installed | The rest of the layers, the upload and the handler of one request, from where it is registered. On expiry the layer returns a 503 marked by `Reply::timed_out()`. Futures must yield. A running synchronous handler keeps its worker slot until it returns. A reply that streams and an upgraded connection have their own time. Only the Tokio server and `App::call` in the process can keep it. `web::blocking::Server` and `web::serve_connection` refuse to serve an app that has it, also one with `Timeout::Off`. An app that is called by a handler or layer of another one is not seen then: if the request came by one of those two, or by `App::call_blocking`, the layer answers with a 500 and runs nothing behind it. `Reply::error()` has `InvalidSetting::RequestTimeoutWithoutTokio`. |
-| `web::blocking::Stream::set_read_timeout` | 1 day | Each read of a connection that was taken over with `Reply::takeover`. Zero only looks for input. The reads of a parked session (`Reply::session`) do not wait. For both kinds of stream, `set_write_timeout` defaults to `TransportConfig::write_timeout`. It bounds writes and close on a takeover. For parked output it bounds how long the peer can take nothing before the session ends. Output already waiting keeps its previous deadline. |
+| `web::blocking::Stream::set_read_timeout` | 1 day | Each read of a connection that was taken over with `Reply::takeover`. Zero only looks for input. The reads of a parked session (`Reply::session`) do not wait. For both kinds of stream, `try_set_write_timeout` defaults to `TransportConfig::write_timeout`. It bounds the wait per 16 KiB across writes and flushes including close. A takeover can retry on timeout. A parked session ends on timeout. Already queued output keeps its own allowance. The setter returns an I/O result because it also updates TCP. |
 | `tls::Stream` (`set_read_timeout`, `set_write_timeout`) | 1 day | Each read, and each write or the close, of a stream from `tls::Acceptor::accept`. |
 | `web::Concurrency::queue` (`timeout`) | set by the caller | Wait for a place under the limit, until one is given to this caller. If none is in time, the answer is 503, and the server reports [`Refused`](#requests-without-room). `connection_timeout` and `drain_timeout` count this wait as well. |
 | `web::Config::silence` | 60 s | Per-read silence limit for async response body sources (including filters). |
@@ -172,6 +174,13 @@ ALPN list, and a driver of a single connection give an `io::Error` of the kind
 | `web::blocking::Server::worker_idle_timeout` | 10 s | How long to keep an idle worker available for reuse. |
 | `web::runtime::Server::worker_idle_timeout` | 10 s | How long to keep an idle worker for synchronous work. |
 | `web::Threads::new` | 10 s (`Threads::default`, and `Threads::shared` of the process) | The same for work that no server drives. |
+
+A Tokio takeover inherits the same per-block write budget. An outstanding
+write counts until completion or timeout, even if the application pauses
+polling. Expiry returns `TimedOut`. Use `web::runtime::Stream::try_set_write_timeout`
+to change it. Taking the raw transport with `downcast` requires `Timeout::Off`.
+On OpenBSD, Haiku and Vita the default leaves keepalive to the OS because
+the idle time cannot be set.
 
 These intervals control how often the server checks or retries something.
 `Duration::MAX` does not turn off the checks.

@@ -153,7 +153,9 @@ fn a_record_that_is_not_sent_in_time_ends_a_parked_session() {
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n")
         .unwrap();
     let mut stream = lent.recv_timeout(patience()).unwrap();
-    stream.set_write_timeout(straumr_time::Timeout::After(budget));
+    stream
+        .try_set_write_timeout(straumr_time::Timeout::After(budget))
+        .unwrap();
     // real-time: it is parked by then, most likely, and ends the same if not.
     thread::sleep(Duration::from_millis(50));
     let limit = Instant::now() + patience() * 2;
@@ -198,7 +200,9 @@ fn a_parked_session_over_tls_passes_on_why_its_output_failed() {
     app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
         Reply::session(Response::switching_protocols("demo"), |up, _| {
             let mut stream = up.stream;
-            stream.set_write_timeout(straumr_time::Timeout::After(Duration::from_millis(100)));
+            stream
+                .try_set_write_timeout(straumr_time::Timeout::After(Duration::from_millis(100)))
+                .unwrap();
             Ok(move |_: Event| -> io::Result<Next> {
                 // It is no more than the server keeps for the peer. It fails here, before TLS is
                 // asked, or later.

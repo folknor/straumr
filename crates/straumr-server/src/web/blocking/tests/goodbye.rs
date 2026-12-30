@@ -132,7 +132,7 @@ fn the_close_timeout_ends_the_wait_of_a_stream() {
 /// Over TCP there can be room for the goodbye after all, and then it has to be there.
 fn without_room<S: Read + Write>(
     accept: fn(&Acceptor, std::net::TcpStream, &Arc<HandClock>) -> S,
-    set_write_timeout: fn(&mut S, Timeout),
+    set_write_timeout: fn(&mut S, Timeout, bool),
     close: fn(&mut S) -> io::Result<()>,
 ) {
     let identity = Identity::self_signed(&["localhost"]).unwrap();
@@ -150,7 +150,7 @@ fn without_room<S: Read + Write>(
         let stream = accept(&acceptor, near, &clock);
         let mut client = connecting.join().unwrap();
         let goodbye = Goodbye::say(stream, &clock, |stream| {
-            set_write_timeout(stream, Timeout::After(Duration::ZERO));
+            set_write_timeout(stream, Timeout::After(Duration::ZERO), held);
             let full = io::copy(&mut io::repeat(7), stream).unwrap_err();
             assert_eq!(full.kind(), ErrorKind::WouldBlock);
             // A blocked write need not mean a blocked goodbye. Try the goodbye
@@ -159,7 +159,7 @@ fn without_room<S: Read + Write>(
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {}
                 done => return done,
             }
-            set_write_timeout(stream, Timeout::Off);
+            set_write_timeout(stream, Timeout::Off, held);
             thread::scope(|scope| {
                 scope.spawn(|| {
                     // The deadline also holds if the thread resumes later.
@@ -188,7 +188,7 @@ fn the_close_timeout_ends_a_goodbye_without_room() {
                 let accepted = acceptor.accept_with_clock(socket, patience(), clock.handle());
                 accepted.unwrap()
             },
-            Stream::set_write_timeout,
+            |stream, timeout, _| stream.set_write_timeout(timeout),
             Stream::close,
         );
     });
@@ -209,19 +209,23 @@ fn the_close_timeout_ends_a_goodbye_of_a_session_without_room() {
                 let admission = crate::Admission::default();
                 let link = Socket::open(&slot, admission, clock.time(), &config);
                 let link = link.map_err(Failed::into_error).unwrap();
-                Stream {
-                    read_slice: link.io.read_slice(),
+                Stream::new(
                     link,
-                    timeouts: crate::tuning::StreamTimeouts {
+                    crate::tuning::StreamTimeouts {
                         read: Timeout::Off,
                         write: Timeout::Off,
                     },
-                    told: false,
-                    waits: TransportWaits::default(),
-                    outbox: None,
+                )
+            },
+            |stream, timeout, held| {
+                if held {
+                    // The held pair is Unix in a TcpStream for the TLS fixture.
+                    // Only the application timer exists on a Unix socket.
+                    stream.pace.set_timeout(timeout);
+                } else {
+                    stream.try_set_write_timeout(timeout).unwrap();
                 }
             },
-            Stream::set_write_timeout,
             Stream::close,
         );
     });

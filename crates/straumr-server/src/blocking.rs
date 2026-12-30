@@ -121,18 +121,30 @@ use std::time::{Duration, Instant};
 use straumr_time::Clock;
 use transport::{Conn, Transport};
 
-/// Interim output shares the upload deadline. A reply renews its stall
-/// timer after every successful write, including before the final flush.
-#[derive(Clone, Copy)]
+/// Interim output shares the upload deadline. A reply carries one pace
+/// across the head, body, trailers and flushes.
 pub(crate) enum WriteLimit {
     Until(Deadline),
-    Stall(straumr_time::Timeout),
+    Reply(crate::pace::Pace),
 }
 impl WriteLimit {
-    pub(crate) fn end(self, now: straumr_time::Reading) -> Deadline {
+    pub(crate) fn end(&mut self, now: straumr_time::Reading) -> Deadline {
         match self {
-            Self::Until(end) => end,
-            Self::Stall(timeout) => timeout.starting(now),
+            Self::Until(end) => *end,
+            Self::Reply(pace) => {
+                pace.watch(true, now);
+                pace.end()
+            }
+        }
+    }
+    pub(crate) fn moved(&mut self, n: usize) {
+        if let Self::Reply(pace) = self {
+            pace.moved(n);
+        }
+    }
+    pub(crate) fn pause(&mut self, now: straumr_time::Reading) {
+        if let Self::Reply(pace) = self {
+            pace.watch(false, now);
         }
     }
 }
@@ -438,7 +450,9 @@ impl Driver {
                     self.io.phase(Phase::Continue);
                     // A partial interim response forbids any final response.
                     let interim = pump.interim(conn)?;
-                    let sent = self.io.output(stream, WriteLimit::Until(d), &[&interim]);
+                    let sent = self
+                        .io
+                        .output(stream, &mut WriteLimit::Until(d), &[&interim]);
                     sent.map_err(Failed::from)?;
                     self.io.phase(Phase::Body);
                 }
@@ -452,7 +466,8 @@ impl Driver {
         conn: &mut ServerConn,
         response: Response,
     ) -> Result<(), Failed> {
-        let deadline = WriteLimit::Stall(self.config.transport.write_timeout);
+        let mut deadline =
+            WriteLimit::Reply(crate::pace::Pace::new(self.config.transport.write_timeout));
         let mut out = Vec::new();
         let date = self.io.date();
         let candidate = crate::exchange::handoff(conn, response.status(), false, false)
@@ -473,7 +488,7 @@ impl Driver {
         if out.len() + body.len() <= crate::tuning::COPY_REPLY {
             out.extend_from_slice(std::mem::take(&mut body));
         }
-        let sent = self.io.output(stream, deadline, &[&out, body]);
+        let sent = self.io.output(stream, &mut deadline, &[&out, body]);
         sent.map_err(Failed::from)
     }
 

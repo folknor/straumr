@@ -30,12 +30,16 @@ impl Pace {
     }
     /// Count bytes that have moved. Where they complete a block, the wait there was is over, and
     /// what is left of it is that for the next.
-    pub fn moved(&mut self, n: usize) {
+    /// Returns whether the count crossed a block boundary.
+    pub fn moved(&mut self, n: usize) -> bool {
         self.moved += n;
         if self.moved >= BLOCK {
             self.moved %= BLOCK;
             self.spent = Duration::ZERO;
             self.since = None;
+            true
+        } else {
+            false
         }
     }
     /// The end of a wait that begins at `since`. Asking begins none.
@@ -46,10 +50,7 @@ impl Pace {
             Timeout::Off => Deadline::Never,
         }
     }
-}
 
-#[cfg(feature = "web")]
-impl Pace {
     /// Say whether the peer is what is waited for from `now` on. A wait that goes on keeps its
     /// start, and one that ends is added to the time spent.
     pub fn watch(&mut self, waits: bool, now: Reading) {
@@ -60,6 +61,7 @@ impl Pace {
         }
     }
     /// Since when the peer is waited for. One without a limit is waited for all the same.
+    #[cfg(feature = "web")]
     pub fn since(&self) -> Option<Reading> {
         self.since
     }
@@ -67,7 +69,20 @@ impl Pace {
     pub fn end(&self) -> Deadline {
         self.since.map_or(Deadline::Never, |since| self.from(since))
     }
+    #[cfg(feature = "web")]
+    pub fn timeout(&self) -> Timeout {
+        self.budget
+    }
+    #[cfg(feature = "web")]
+    pub fn set_timeout(&mut self, timeout: Timeout) {
+        if (self.budget == Timeout::Off) != (timeout == Timeout::Off) {
+            *self = Self::new(timeout);
+        } else {
+            self.budget = timeout;
+        }
+    }
     /// Begin anew, with nothing waited for and nothing moved.
+    #[cfg(feature = "web")]
     pub fn renew(&mut self) {
         *self = Self::new(self.budget);
     }

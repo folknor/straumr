@@ -445,8 +445,8 @@ fn guide_server() {
         ExchangeConfig::streaming().limits,
         Limits::new().with_max_body(BodyLimit(u64::MAX))
     );
-    assert_eq!(t.tcp.keepalive, Timeout::Off);
-    assert_eq!(t.tcp.user_timeout_floor, Timeout::Off);
+    assert_eq!(t.tcp.keepalive, Timeout::After(Duration::from_secs(60)));
+    assert_eq!(t.tcp.user_timeout_floor, Duration::from_secs(90));
     let tcp = w.transport.tcp;
     for config in [&w, &sync.config, &runtime.config] {
         assert_eq!(config.transport.tcp.keepalive, tcp.keepalive);
@@ -584,7 +584,7 @@ fn guide_server() {
                     (
                         "`TransportConfig::tcp` (`keepalive`, `user_timeout_floor`)",
                         format!(
-                            "off (`TransportConfig::default`) / {}, {} (`web::Config::default`, both web servers)",
+                            "{}, {}",
                             time(tcp.keepalive),
                             time(tcp.user_timeout_floor)
                         ),
