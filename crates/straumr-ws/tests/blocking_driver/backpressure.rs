@@ -32,24 +32,27 @@ struct Wire {
 struct BothWays {
     wire: Rc<Wire>,
     waits: TransportWaits,
-    read_timeout: Duration,
+    read_timeout: straumr_time::Timeout,
 }
 
 struct Watching(Rc<Wire>);
 impl Watch for Watching {
-    fn now(&self) -> Instant {
+    fn now(&self) -> straumr_time::Reading {
         self.0.now.time()
     }
     fn pause(&self, length: Duration) {
-        self.0.now.set(self.now() + length);
+        self.0.now.advance(length);
     }
     fn wait(&self, end: straumr_time::Deadline) -> io::Result<bool> {
         let event = self.0.waits.borrow_mut().pop_front();
         let ready = event.is_some();
-        match (event, end.instant()) {
+        match (event, end) {
             (Some(event), _) => event(&self.0),
-            (None, Some(end)) => self.0.now.set(end),
-            (None, None) => panic!("this waits for ever"),
+            (None, straumr_time::Deadline::At(end)) => self
+                .0
+                .now
+                .set(end.on(straumr_time::Clock::base(&*self.0.now))),
+            (None, straumr_time::Deadline::Never) => panic!("this waits for ever"),
         }
         Ok(ready)
     }
@@ -114,7 +117,7 @@ impl Write for BothWays {
 }
 
 /// With a message of eight bytes sent, of which three have left.
-fn stuck(read_timeout: Duration) -> (WebSocket<BothWays>, Rc<Wire>) {
+fn stuck(read_timeout: straumr_time::Timeout) -> (WebSocket<BothWays>, Rc<Wire>) {
     let wire = Rc::new(Wire {
         now: HandClock::new(),
         room: Cell::new(3),
@@ -152,7 +155,7 @@ fn events(wire: &Wire, events: impl IntoIterator<Item = Event>) {
     wire.waits.borrow_mut().extend(events);
 }
 
-const FOREVER: Duration = Duration::MAX;
+const FOREVER: straumr_time::Timeout = straumr_time::Timeout::Off;
 
 /// The peer says nothing until it has the whole message, which goes out in pieces, and
 /// no read timeout is set.
@@ -184,9 +187,9 @@ fn test_blocking_read_sends_the_rest_of_a_message() {
 #[test]
 fn test_blocking_read_timeout_holds_while_output_is_stuck() {
     let second = Duration::from_secs(1);
-    let (mut ws, wire) = stuck(second * 3);
+    let (mut ws, wire) = stuck(straumr_time::Timeout::After(second * 3));
     let start = wire.now.time();
-    let nothing = || Box::new(move |wire: &Wire| wire.now.set(wire.now.time() + second)) as Event;
+    let nothing = || Box::new(move |wire: &Wire| wire.now.advance(second)) as Event;
     events(&wire, [nothing(), nothing()]);
     assert!(ws.read().unwrap_err().is_timeout());
     assert_eq!(wire.now.time() - start, second * 3);
@@ -200,7 +203,7 @@ fn test_blocking_read_timeout_holds_while_output_is_stuck() {
 #[test]
 fn test_blocking_last_look_comes_after_the_last_write() {
     for timeout in [Duration::ZERO, Duration::from_secs(1)] {
-        let (ws, wire) = stuck(timeout);
+        let (ws, wire) = stuck(straumr_time::Timeout::After(timeout));
         let clock = HandClock::new();
         let time = Arc::clone(&clock);
         // An idle timeout that has passed for anybody who takes this for silence.
@@ -210,7 +213,7 @@ fn test_blocking_last_look_comes_after_the_last_write() {
         assert!(ws.send_text("x").unwrap_err().is_timeout());
         clock.advance(Duration::from_secs(60));
         *wire.after_read.borrow_mut() = Some(Box::new(|wire| {
-            wire.now.set(wire.now.time() + Duration::from_secs(9));
+            wire.now.advance(Duration::from_secs(9));
             let input = client_frame(1, true, b"here");
             wire.input.borrow_mut().push_back(input);
             // A write in the last look would show.

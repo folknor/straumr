@@ -41,7 +41,10 @@ fn every_setting_of_the_server_is_known() {
         events: _,
     } = Server::new(App::default());
     assert_eq!(listener, 0);
-    assert_eq!(worker_idle_timeout, Duration::from_secs(10));
+    assert_eq!(
+        worker_idle_timeout,
+        straumr_time::Timeout::After(Duration::from_secs(10))
+    );
     assert_eq!(poll_retry.get(), Duration::from_millis(25));
     assert_eq!(session_output, 32 << 20);
 }
@@ -63,21 +66,23 @@ fn listener_settings_and_effective_intervals() {
         (10, 9, Some(5)),
         (10, 2, Some(2)),
     ] {
-        server.config.silence = Duration::from_nanos(silence);
-        server.config.heartbeat =
-            crate::NonZeroDuration::new(Duration::from_nanos(heartbeat)).unwrap();
+        server.config.silence = straumr_time::Timeout::After(Duration::from_nanos(silence));
+        server.config.heartbeat = straumr_time::Timeout::After(
+            crate::NonZeroDuration::new(Duration::from_nanos(heartbeat)).unwrap(),
+        );
         server.validate().unwrap();
         assert_eq!(
             server.config.effective_heartbeat(),
-            expected.map(Duration::from_nanos)
+            expected.map_or(straumr_time::Timeout::Off, |n| Duration::from_nanos(n)
+                .into())
         );
     }
-    server.config.heartbeat = crate::NonZeroDuration::new(Duration::MAX).unwrap();
-    assert_eq!(server.config.effective_heartbeat(), None);
-    server.admission.accept_retry = Duration::ZERO;
-    server.shutdown_handle().shutdown();
-    let refused = InvalidSetting::of(&server.serve().unwrap_err());
-    assert_eq!(refused, Some(InvalidSetting::NoAcceptRetry));
+    server.config.heartbeat = straumr_time::Timeout::Off;
+    assert_eq!(
+        server.config.effective_heartbeat(),
+        straumr_time::Timeout::Off
+    );
+    assert!(crate::NonZeroDuration::new(Duration::ZERO).is_none());
 }
 
 #[test]
@@ -89,7 +94,7 @@ fn stop_before_the_final_clock_accepts_nobody() {
     stop.shutdown();
     server.config.transport.clocks.monotonic =
         Some(HandClock::at(Instant::now() + Duration::from_secs(3600)));
-    server.admission.drain_timeout = Duration::ZERO;
+    server.admission.drain_timeout = straumr_time::Timeout::After(Duration::ZERO);
     assert_eq!(server.serve().unwrap().survivors, 0);
     assert_eq!(stop.stats().connections().open, 0);
     assert_eq!(stop.stats().rejected(), 0);
@@ -99,7 +104,7 @@ fn stop_before_the_final_clock_accepts_nobody() {
 #[test]
 fn request_deadline_is_rejected_before_accepting() {
     let mut app = App::default();
-    app.request_timeout(Duration::from_secs(1));
+    app.request_timeout(straumr_time::Timeout::After(Duration::from_secs(1)));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let server = Server::new(app).tcp(listener);
     server.shutdown_handle().shutdown();
@@ -111,7 +116,7 @@ fn request_deadline_is_rejected_before_accepting() {
 #[test]
 fn request_deadline_is_rejected_before_reading() {
     let mut app = App::default();
-    app.request_timeout(Duration::ZERO);
+    app.request_timeout(straumr_time::Timeout::After(Duration::ZERO));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (socket, _) = listener.accept().unwrap();
@@ -175,7 +180,7 @@ fn a_refused_interim_response_is_not_the_connections_failure() {
             .unwrap();
         let mut state = UploadState::wire(
             BodyFraming::Length(1),
-            Deadline::NEVER,
+            Deadline::Never,
             cfg.transport.clocks.clock(),
         );
         // The engine now decides whether to send Continue. Force a duplicate
@@ -252,7 +257,7 @@ fn uploading(length: u64, cfg: &Config) -> (Borrowed, straumr_test_support::Peer
     assert!(matches!(conn.poll(), Ok(crate::ServerEvent::Request(_))));
     let clock = cfg.transport.clocks.clock();
     let framing = crate::BodyFraming::Length(length);
-    let state = Arc::new(UploadState::wire(framing, Deadline::NEVER, clock));
+    let state = Arc::new(UploadState::wire(framing, Deadline::Never, clock));
     let upload = Upload {
         link: link(socket, cfg),
         conn,
@@ -360,7 +365,7 @@ fn an_upload_that_makes_room_for_others_comes_before_a_look() {
 fn a_wait_for_an_upload_begins_with_the_read_that_found_nothing() {
     let clock = HandClock::new();
     let mut cfg = Config {
-        upload_timeout: Duration::from_secs(1),
+        upload_timeout: straumr_time::Timeout::After(Duration::from_secs(1)),
         ..Config::default()
     };
     cfg.transport.clocks.monotonic = Some(clock.handle());
@@ -397,7 +402,7 @@ fn admitted() -> (Arc<Slot>, Heard, straumr_test_support::Peer) {
     let socket = endpoint::Endpoint::Tcp(Arc::new(socket), Security::Plain);
     let (tx, events) = std::sync::mpsc::sync_channel(4);
     let sink = crate::EventSink::new(tx);
-    let mut slot = Slot::register(socket, false);
+    let mut slot = Slot::register(socket, false, crate::clock::system());
     slot.whose = crate::web::Whose {
         events: sink.weak(),
         ..slot.whose.clone()
@@ -441,14 +446,18 @@ fn a_connection_that_waits_too_late_tells_what_it_knows() {
         )
         .unwrap();
         let cell = Arc::new(ParkCell::default());
-        let life = Life::new(&Config::default().transport, Instant::now(), Some(&slot));
+        let life = Life::new(
+            &Config::default().transport,
+            straumr_time::TimeBase::System.reading(Instant::now()),
+            Some(&slot),
+        );
         let outbox = Outbox::new(
             (slot.socket().clone(), 1.into()),
             &poller,
             slot.handle(),
-            Deadline::NEVER,
+            Deadline::Never,
             system(),
-            (usize::MAX, Duration::MAX),
+            (usize::MAX, straumr_time::Timeout::Off),
         );
         let (owned, inner) = (Arc::clone(&slot), Arc::clone(&cell));
         let future = Box::pin(async move {
@@ -485,7 +494,7 @@ fn a_connection_that_waits_too_late_tells_what_it_knows() {
             }),
             poller,
             leave: crate::web::sync::Scope::new(),
-            end: Deadline::NEVER,
+            end: Deadline::Never,
             crowd: Crowd::default(),
             slot: Arc::clone(&slot),
         };
@@ -516,21 +525,21 @@ fn a_session_that_has_failed_says_so_whatever_ends_its_output() {
             (slot.socket().clone(), 1.into()),
             &poller,
             slot.handle(),
-            Deadline::NEVER,
+            Deadline::Never,
             system(),
-            (usize::MAX, Duration::MAX),
+            (usize::MAX, straumr_time::Timeout::Off),
         );
         let output = Arc::clone(&outbox);
         let open = move || {
             // More than the system keeps for a peer.
             output
-                .push(&vec![1; 16 << 20], Deadline::NEVER)
+                .push(&vec![1; 16 << 20], Deadline::Never)
                 .map_err(|e| output.reported(e))?;
             Err(io::Error::other("the session's own"))
         };
         let cell = ParkCell::default();
         let clock = system();
-        let times = (Deadline::NEVER, &*clock);
+        let times = (Deadline::Never, &*clock);
         let session = parked(
             &slot,
             open,
@@ -590,7 +599,11 @@ fn an_upgraded_stream_is_told_of_the_abort_that_broke_its_output() {
         let stream = Stream {
             link: Socket {
                 stream: Transport::Plain(slot.socket().clone()),
-                io: Conn::attached(cfg.transport.clone(), Instant::now(), &slot),
+                io: Conn::attached(
+                    cfg.transport.clone(),
+                    straumr_time::TimeBase::System.reading(Instant::now()),
+                    &slot,
+                ),
                 patience: crate::web::quiet::Patience::of(&cfg),
                 on_disconnect: cfg.on_disconnect,
                 ahead: Ahead::default(),
@@ -654,7 +667,11 @@ fn a_connection_that_is_dropped_with_a_request_is_told_whatever_it_was_at() {
     ] {
         let (slot, events, _peer) = admitted();
         slot.phase(phase);
-        let life = Life::new(&Config::default().transport, Instant::now(), Some(&slot));
+        let life = Life::new(
+            &Config::default().transport,
+            straumr_time::TimeBase::System.reading(Instant::now()),
+            Some(&slot),
+        );
         let ending = Ending {
             slot: &slot,
             cut: Cut::Life(life),

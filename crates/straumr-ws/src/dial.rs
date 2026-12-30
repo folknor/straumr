@@ -11,6 +11,7 @@ use std::{
     task::{Context, Poll, Waker},
     time::Duration,
 };
+use straumr_time::Timeout;
 
 use futures_lite::{AsyncRead, AsyncWrite, future};
 use straumr_crypto::rng::{EntropySource, OsRng};
@@ -71,7 +72,7 @@ where
 /// use std::time::Duration;
 /// use straumr_ws::{ClientHandshake, Dialer, blocking};
 ///
-/// let dialer = Dialer::new().with_timeout(Duration::from_secs(10));
+/// let dialer = Dialer::new().with_timeout(Duration::from_secs(10).into());
 /// let request = ClientHandshake::template()
 ///     .with_protocols(&["jmap"])?
 ///     .with_header("authorization", b"Bearer t0k3n")?;
@@ -85,7 +86,7 @@ pub struct Dialer {
     route: Route,
     clock: Option<Arc<dyn Clock>>,
     entropy: Arc<dyn EntropySource>,
-    timeout: Duration,
+    timeout: Timeout,
     options: DialOptions,
     address: Option<SocketAddr>,
 }
@@ -162,7 +163,7 @@ impl Dialer {
             clock: None,
             // budget: fixed
             entropy: Arc::new(OsRng),
-            timeout: Self::DEFAULT_TIMEOUT,
+            timeout: Timeout::After(Self::DEFAULT_TIMEOUT),
             options: DialOptions::default(),
             address: None,
         }
@@ -198,13 +199,13 @@ impl Dialer {
 
     /// The time for everything from the name lookup to the verified `101`,
     /// proxies and TLS included. A connector may have a shorter limit of its
-    /// own: `ProxyConnector` does. [`Duration::MAX`] turns it off.
+    /// own: `ProxyConnector` does. [`straumr_time::Timeout::Off`] turns it off.
     ///
     /// # Examples
     ///
     /// See [`Dialer`].
     #[must_use]
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+    pub fn with_timeout(mut self, timeout: Timeout) -> Self {
         self.timeout = timeout;
         self
     }
@@ -272,17 +273,17 @@ impl Dialer {
 
     /// Idle time before TCP probes the peer. Not the WebSocket
     /// [`Keepalive`](crate::Keepalive), which the handshake carries.
-    /// [`Duration::MAX`] leaves the setting of the system as it is. Any other time is
+    /// [`straumr_time::Timeout::Off`] leaves the setting of the system as it is. Any other time is
     /// rounded and capped as in [`DialOptions::keepalive`](straumr_http::DialOptions::keepalive).
     ///
     /// # Examples
     ///
     /// ```
-    /// let dialer = straumr_ws::Dialer::new().with_tcp_keepalive(std::time::Duration::MAX);
+    /// let dialer = straumr_ws::Dialer::new().with_tcp_keepalive(straumr_time::Timeout::Off);
     /// # let _ = dialer;
     /// ```
     #[must_use]
-    pub fn with_tcp_keepalive(mut self, idle: Duration) -> Self {
+    pub fn with_tcp_keepalive(mut self, idle: Timeout) -> Self {
         self.options.keepalive = idle;
         self
     }
@@ -337,18 +338,18 @@ impl Dialer {
     }
 
     /// Time between the starts of two attempts at different addresses, 250 ms
-    /// by default. [`Duration::MAX`] waits for one to fail before the next.
+    /// by default. [`straumr_time::Timeout::Off`] waits for one to fail before the next.
     ///
     /// # Examples
     ///
     /// ```
     /// use std::time::Duration;
     ///
-    /// let dialer = straumr_ws::Dialer::new().with_attempt_delay(Duration::from_millis(100));
+    /// let dialer = straumr_ws::Dialer::new().with_attempt_delay(straumr_ws::Timeout::After(Duration::from_millis(100)));
     /// # let _ = dialer;
     /// ```
     #[must_use]
-    pub fn with_attempt_delay(mut self, delay: Duration) -> Self {
+    pub fn with_attempt_delay(mut self, delay: Timeout) -> Self {
         self.options.attempt_delay = delay;
         self
     }
@@ -425,6 +426,16 @@ impl Dialer {
         url: &str,
         handshake: &crate::ClientOptions,
     ) -> Result<Opened, DialFailure> {
+        if self
+            .clock
+            .as_deref()
+            .is_some_and(|clock| !straumr_time::BlockingClock::supports(clock))
+        {
+            return Err(DialFailure {
+                connection: None,
+                reason: DialError::BlockingClock,
+            });
+        }
         let opening = self.prepare(url, handshake, Driver::Blocking)?;
         future::block_on(self.attempt(opening))
     }
@@ -568,6 +579,8 @@ pub enum Stage {
 /// `Debug` quotes no foreign error, see [`crate::Error`].
 #[non_exhaustive]
 pub enum DialError {
+    /// The configured clock depends on an executor.
+    BlockingClock,
     /// A Tokio dial requires a current runtime.
     Runtime,
     /// The URL cannot be used. Nothing was dialled.
@@ -635,6 +648,7 @@ impl DialError {
 impl fmt::Debug for DialError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (name, field): (_, &dyn fmt::Debug) = match self {
+            Self::BlockingClock => return f.write_str("BlockingClock"),
             Self::Runtime => return f.write_str("Runtime"),
             Self::Url(e) => ("Url", e),
             Self::Config(e) => ("Config", e),
@@ -657,6 +671,7 @@ impl fmt::Debug for DialError {
 impl fmt::Display for DialError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::BlockingClock => f.write_str("a blocking dial needs an independent clock"),
             Self::Runtime => f.write_str("a Tokio runtime is required"),
             Self::Url(_) => f.write_str("the URL cannot be used"),
             Self::Config(_) => f.write_str("the request cannot be sent"),
@@ -697,7 +712,7 @@ where
             | Self::Connector(e) => Some(e),
             Self::ConnectionSetup(e) => Some(e),
             Self::Io(_, e) => Some(e),
-            Self::Runtime | Self::UpgradeTimeout => None,
+            Self::BlockingClock | Self::Runtime | Self::UpgradeTimeout => None,
             Self::ConnectorTimeout(error) => Some(error),
             Self::Refused(_) => None,
         }
@@ -757,7 +772,7 @@ fn connector_origin(url: &WsUrl) -> Result<straumr_http::OriginHost, crate::UrlE
 fn settings_dialer() {
     let d = Dialer::new();
     let defaults = DialOptions::default();
-    assert_eq!(d.timeout, Dialer::DEFAULT_TIMEOUT);
+    assert_eq!(d.timeout, Timeout::After(Dialer::DEFAULT_TIMEOUT));
     assert_eq!(d.options.keepalive, defaults.keepalive);
     assert_eq!(d.options.attempt_delay, defaults.attempt_delay);
 }

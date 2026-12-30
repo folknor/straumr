@@ -350,7 +350,7 @@ fn a_late_timeout_and_a_failed_upload_are_both_known() {
             reply
         }
     });
-    app.request_timeout(SHORT);
+    app.request_timeout(straumr_time::Timeout::After(SHORT));
     app.route(Method::POST, "/", BodyLimit(9), |req| async {
         assert!(req.body().collect(BodyLimit(9)).await.is_err());
         std::future::pending::<Response>().await
@@ -468,7 +468,7 @@ fn a_source_that_fails_is_the_applications() {
                 BodyLimit(0),
                 move |_| async move { reply() },
             );
-            let set = |config: &mut Config| config.silence = SHORT;
+            let set = |config: &mut Config| config.silence = straumr_time::Timeout::After(SHORT);
             let (out, events) = serve(tokio, app, set, |addr| ask(addr, GET.as_bytes(), false));
             let failed = failures(events);
             let at = format!("{nth} tokio={tokio}");
@@ -504,13 +504,18 @@ impl Memory {
     }
 }
 impl Stream for Memory {
-    fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Duration) -> io::Result<usize> {
+    fn read_within(
+        &mut self,
+        buf: &mut [u8],
+        _: Duration,
+        _: straumr_time::Remaining,
+    ) -> io::Result<usize> {
         let n = buf.len().min(self.input.len());
         buf[..n].copy_from_slice(&self.input[..n]);
         self.input.drain(..n);
         Ok(n)
     }
-    fn write_within(&mut self, data: &[u8], _: Duration) -> io::Result<usize> {
+    fn write_within(&mut self, data: &[u8], _: straumr_time::Remaining) -> io::Result<usize> {
         let mut out = self
             .out
             .lock()
@@ -521,10 +526,10 @@ impl Stream for Memory {
         out.push(data.to_vec());
         Ok(data.len())
     }
-    fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+    fn flush_within(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
         Ok(())
     }
-    fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+    fn finish_writing(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
         Ok(())
     }
 }
@@ -798,14 +803,14 @@ fn a_fatal_accept_error_is_told_before_the_drain_ends() {
                 rt.block_on(async {
                     let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                     let mut server = runtime::Server::new(app).with_events(tx);
-                    server.admission.drain_timeout = BEYOND;
+                    server.admission.drain_timeout = straumr_time::Timeout::After(BEYOND);
                     server.tcp(listener, std::future::pending()).await.map(drop)
                 })
             } else {
                 let mut server = web::blocking::Server::new(app)
                     .tcp(listener)
                     .with_events(tx);
-                server.admission.drain_timeout = BEYOND;
+                server.admission.drain_timeout = straumr_time::Timeout::After(BEYOND);
                 server.serve().map(drop)
             }
         });
@@ -911,11 +916,11 @@ fn a_broken_listener_leaves_the_others_serving() {
 fn what_ends_an_upload_names_its_phase() {
     for (total, expected) in [
         (
-            Duration::MAX,
+            straumr_time::Timeout::Off,
             (Phase::Body, FailureCause::Cancelled(Cancelled::Forced)),
         ),
         (
-            SHORT,
+            straumr_time::Timeout::After(SHORT),
             (
                 Phase::Connection,
                 FailureCause::Cancelled(Cancelled::ConnectionDeadline),
@@ -933,7 +938,7 @@ fn what_ends_an_upload_names_its_phase() {
             entered.send(()).unwrap();
             req.body().blocking().collect(BodyLimit(9)).map(|_| ok())
         });
-        let failed = if total != Duration::MAX {
+        let failed = if total != straumr_time::Timeout::Off {
             // The standalone driver has nobody to stop it.
             let mut config = Config::default();
             let clock = HandClock::new();
@@ -942,7 +947,7 @@ fn what_ends_an_upload_names_its_phase() {
             // This thread is the connection's.
             let ends = thread::spawn(move || {
                 let begun = reading.recv_timeout(patience());
-                clock.advance(total);
+                clock.advance(total.expect("finite test budget"));
                 begun.expect("it was the upload that ended");
             });
             let stream = blocking::Socket::new(listener.accept().unwrap().0).unwrap();
@@ -1199,7 +1204,7 @@ fn a_listener_that_panics_takes_no_parked_session_along() {
             .unwrap()
             .is_err()
     );
-    assert_eq!(stop.wait(patience()), 0);
+    assert_eq!(stop.wait(straumr_time::Timeout::After(patience())), 0);
     let (told, end) = split(events.try_iter());
     assert_eq!(end, [End::Forced]);
     let mut told: Vec<_> = told

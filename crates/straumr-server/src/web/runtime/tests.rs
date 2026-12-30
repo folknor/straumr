@@ -1,5 +1,6 @@
 use super::*;
 use crate::StopSource;
+use std::time::Duration;
 use {
     crate::clock::{hand, system},
     straumr_test_support::AskedClock,
@@ -19,7 +20,10 @@ fn every_setting_of_the_server_is_known() {
         events: _,
     } = Server::new(App::default());
     assert_eq!(listener, 0);
-    assert_eq!(worker_idle_timeout, Duration::from_secs(10));
+    assert_eq!(
+        worker_idle_timeout,
+        straumr_time::Timeout::After(Duration::from_secs(10))
+    );
 }
 
 #[tokio::test]
@@ -29,8 +33,8 @@ async fn an_interruption_retries_inside_the_original_wait() {
         let until = hand::now() + Duration::from_secs(1);
         let result = timed(
             &hand::clock(),
-            Deadline::NEVER,
-            Wait(Deadline::at(until), Budget::Head),
+            Deadline::Never,
+            Wait(Deadline::At(until), Budget::Head),
             |_| {
                 attempts += 1;
                 if attempts == 1 {
@@ -214,7 +218,7 @@ async fn a_stop_excuses_what_goes_wrong_behind_the_goodbye() {
             ends: Arc::default(),
         };
         let mut config = Config::default();
-        config.transport.linger_timeout = Duration::from_millis(20);
+        config.transport.linger_timeout = straumr_time::Timeout::After(Duration::from_millis(20));
         let (tx, events) = std::sync::mpsc::sync_channel(4);
         let served = serve_connection(stream, &app, config, info, EventSink::new(tx).into()).await;
         assert!(served.is_ok());
@@ -240,7 +244,7 @@ async fn a_reply_that_waits_for_its_end_is_not_over() {
         let place = Held::alone((1, 0), system());
         let (mut phase, mut ended) = (Phase::Setup, Ending::Active);
         let host = Host {
-            total: Deadline::NEVER,
+            total: Deadline::Never,
             place: &place,
             ends: Arc::default(),
             owner: Caller,
@@ -285,7 +289,7 @@ async fn a_source_in_the_middle_of_an_event_is_polled_again_and_keeps_nobody() {
         Reply::sse(sse::Unfinished::default())
     });
     let mut config = Config {
-        silence: Duration::from_nanos(1),
+        silence: straumr_time::Timeout::After(Duration::from_nanos(1)),
         ..Config::default()
     };
     config.transport.clocks = hand::clocks();
@@ -363,7 +367,7 @@ async fn web_driver_expiry_inside_a_handler_prevents_output() {
     use crate::{BodyLimit, FailureCause, FinalStatus, Method, Response};
     let mut cfg = Config::default();
     cfg.transport.clocks = hand::clocks();
-    cfg.transport.connection_timeout = Duration::from_secs(1);
+    cfg.transport.connection_timeout = straumr_time::Timeout::After(Duration::from_secs(1));
     let mut app = App::default();
     app.route(Method::GET, "/", BodyLimit(0), |_| async {
         hand::pass(Duration::from_secs(1));
@@ -412,7 +416,7 @@ async fn a_connection_that_expires_in_a_source_poll_is_neither_silent_nor_discon
     for ready in [true, false] {
         let mut cfg = Config {
             on_disconnect: crate::web::OnDisconnect::EndReply,
-            silence: Duration::from_secs(1),
+            silence: straumr_time::Timeout::After(Duration::from_secs(1)),
             ..Config::default()
         };
         cfg.transport.clocks = hand::clocks();
@@ -500,9 +504,9 @@ async fn web_driver_each_partial_write_spends_the_same_time() {
         cfg.transport.clocks = hand::clocks();
         let budget = Duration::from_secs(1);
         if total {
-            cfg.transport.connection_timeout = budget;
+            cfg.transport.connection_timeout = straumr_time::Timeout::After(budget);
         } else {
-            cfg.transport.write_timeout = budget;
+            cfg.transport.write_timeout = straumr_time::Timeout::After(budget);
         }
         let mut output = Partial(0);
         let stream = tokio::io::join(&b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..], &mut output);
@@ -772,7 +776,7 @@ async fn an_interruption_is_no_error_to_http2() {
     let socket = Socket {
         stream: Fickle(false),
         cfg: &Config::default(),
-        total: Deadline::NEVER,
+        total: Deadline::Never,
         stop: info.stop.stopped(),
         place: &place,
         ends: Arc::default(),
@@ -813,7 +817,7 @@ async fn h2_eviction_is_visible_before_notification() {
     let socket = Socket {
         stream: tokio::io::duplex(1).0,
         cfg: &cfg,
-        total: Deadline::NEVER,
+        total: Deadline::Never,
         stop: info.stop.stopped(),
         place: &place,
         ends: Arc::default(),
@@ -831,7 +835,8 @@ async fn h2_eviction_is_visible_before_notification() {
     assert!(line.poll_evicted(&mut cx).is_pending());
     hand::pass(Duration::from_secs(1));
     let now = hand::now();
-    let mut pending = crate::admission::AdmissionQueue::new(Default::default(), Duration::MAX);
+    let mut pending =
+        crate::admission::AdmissionQueue::new(Default::default(), straumr_time::Timeout::Off);
     pending.push(now, now, ()).unwrap();
     // Split the two operations that Hall::evict normally performs together.
     assert_eq!(place.seat.mark_evicted(pending.demand(), now), 1);
@@ -852,7 +857,7 @@ async fn idle_buffers_go_once_a_read_has_to_wait() {
     let mut socket = Socket {
         stream,
         cfg: &Config::default(),
-        total: Deadline::NEVER,
+        total: Deadline::Never,
         stop: info.stop.stopped(),
         place: &place,
         ends: Arc::default(),
@@ -871,7 +876,7 @@ async fn idle_buffers_go_once_a_read_has_to_wait() {
         }
         {
             let mut shrink = || shrunk.store(true, Ordering::Relaxed);
-            let read = socket.idle_read(&mut buf, Wait(Deadline::NEVER, Budget::Idle), &mut shrink);
+            let read = socket.idle_read(&mut buf, Wait(Deadline::Never, Budget::Idle), &mut shrink);
             let mut read = std::pin::pin!(read);
             let done = poll_once(read.as_mut()).await;
             assert_eq!(done.is_some(), early);
@@ -919,8 +924,7 @@ fn listener_settings_use_the_last_number() {
     assert_eq!(server.validate(0), Err(InvalidSetting::NoListener));
     assert_eq!(server.validate(2), Err(InvalidSetting::ListenerNumbers));
     server.validate(1).unwrap();
-    server.admission.accept_retry = Duration::ZERO;
-    assert_eq!(server.validate(1), Err(InvalidSetting::NoAcceptRetry));
+    assert!(crate::NonZeroDuration::new(Duration::ZERO).is_none());
 }
 
 /// A server with a handler that never ends, and no time for the drain. Its events come in this
@@ -945,7 +949,7 @@ async fn a_server_says_that_it_has_drained_once_it_has_ended_everything() {
         });
         let (tx, events) = std::sync::mpsc::sync_channel(16);
         let mut server = Server::new(app).with_events(tx);
-        server.admission.drain_timeout = Duration::ZERO;
+        server.admission.drain_timeout = straumr_time::Timeout::After(Duration::ZERO);
         let mut serving = Box::pin(server.tcp(listener, async { entered.await.unwrap() }));
         let mut told = Vec::new();
         let forced =

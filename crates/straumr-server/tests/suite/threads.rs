@@ -196,7 +196,7 @@ fn a_socket_path_goes_with_its_listener_and_not_after_the_drain() {
     let scratch = straumr_test_support::Scratch::new("drain-path");
     let path = scratch.path().join("s.sock");
     let mut server = Server::new(app).bind_unix(&path).unwrap();
-    server.admission.drain_timeout = BEYOND;
+    server.admission.drain_timeout = straumr_time::Timeout::After(BEYOND);
     let server = Running::start(server);
     let mut peer = server.connect();
     peer.write_all(&get("/")).unwrap();
@@ -337,7 +337,7 @@ fn drain_ends_on_time() {
         Response::new(straumr_server::FinalStatus::NO_CONTENT)
     });
     let mut server = Server::new(app);
-    server.admission.drain_timeout = SHORT;
+    server.admission.drain_timeout = straumr_time::Timeout::After(SHORT);
     let server = Running::start(server);
     let mut stuck = server.connect();
     stuck.write_all(&get("/stuck")).unwrap();
@@ -360,7 +360,7 @@ fn drain_ends_on_time() {
         assert_eq!(support::until_over(peer), b"");
     }
     release.send(()).unwrap();
-    assert_eq!(stop.wait(patience()), 0);
+    assert_eq!(stop.wait(straumr_time::Timeout::After(patience())), 0);
 }
 
 #[test]
@@ -385,11 +385,11 @@ fn slow_clients() {
     });
     let (events, failures) = mpsc::sync_channel(16);
     let mut server = Server::new(app).with_events(events);
-    server.config.exchange.head_timeouts.head = SHORT;
-    server.config.upload_timeout = SHORT;
+    server.config.exchange.head_timeouts.head = straumr_time::Timeout::After(SHORT);
+    server.config.upload_timeout = straumr_time::Timeout::After(SHORT);
     // The clock goes on while a 408 is written.
-    server.config.transport.write_timeout = BEYOND;
-    server.config.transport.linger_timeout = SHORT;
+    server.config.transport.write_timeout = straumr_time::Timeout::After(BEYOND);
+    server.config.transport.linger_timeout = straumr_time::Timeout::After(SHORT);
     let clock = HandClock::new();
     server.config.transport.clocks.monotonic = Some(clock.handle());
     let server = Running::start(server);
@@ -470,7 +470,7 @@ fn idle_peers_make_room_and_busy_ones_do_not() {
     let mut server = Server::new(app).with_events(tx);
     server.admission.max_connections = 1;
     server.admission.max_pending = 1;
-    server.admission.admission_timeout = SHORT;
+    server.admission.admission_timeout = straumr_time::Timeout::After(SHORT);
     let clock = HandClock::new();
     server.config.transport.clocks.monotonic = Some(clock.handle());
     let server = Running::start(server);
@@ -652,7 +652,7 @@ fn a_body_does_not_outlive_its_handler() {
         },
     );
     let mut server = Server::new(app);
-    server.config.transport.linger_timeout = SHORT;
+    server.config.transport.linger_timeout = straumr_time::Timeout::After(SHORT);
     let server = Running::start(server);
     let mut peer = server.connect();
     let start = Instant::now();
@@ -864,7 +864,7 @@ fn compressed_writer_silence_ends_a_connection_that_needs_a_worker() {
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n")
         .unwrap();
     let config = straumr_server::web::Config {
-        silence: Duration::from_millis(50),
+        silence: straumr_time::Timeout::After(Duration::from_millis(50)),
         ..Default::default()
     };
     let socket = straumr_server::blocking::Socket::new(listener.accept().unwrap().0).unwrap();
@@ -923,7 +923,7 @@ fn connection_deadline_ends_upload_without_retrying_the_read_slice() {
     });
     let (tx, events) = mpsc::sync_channel(4);
     let mut server = Server::new(app).with_events(tx);
-    server.config.transport.connection_timeout = SHORT;
+    server.config.transport.connection_timeout = straumr_time::Timeout::After(SHORT);
     let server = Running::start(server);
     let mut peer = server.connect();
     peer.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n")
@@ -957,10 +957,10 @@ fn connection_timeout_ends_the_wait_for_a_slot() {
     );
     let (tx, events) = mpsc::sync_channel(8);
     let mut server = Server::new(app).with_events(tx);
-    server.config.transport.connection_timeout = SHORT;
+    server.config.transport.connection_timeout = straumr_time::Timeout::After(SHORT);
     server.admission.max_connections = 1;
     server.admission.max_pending = 1;
-    server.admission.admission_timeout = Duration::from_secs(3600);
+    server.admission.admission_timeout = straumr_time::Timeout::After(Duration::from_secs(3600));
     let clock = HandClock::new();
     server.config.transport.clocks.monotonic = Some(clock.handle());
     let server = Running::start(server);
@@ -1034,7 +1034,10 @@ fn a_silent_source_ends_with_its_budget_or_the_connection() {
         blocking::Socket,
         web::{Config, ContextInfo, serve_connection},
     };
-    for (silence, total) in [(SHORT, Duration::MAX), (BEYOND, SHORT)] {
+    for (silence, total) in [
+        (SHORT, straumr_time::Timeout::Off),
+        (BEYOND, straumr_time::Timeout::After(SHORT)),
+    ] {
         let mut app = App::default();
         app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
             Reply::stream(straumr_server::FinalStatus::OK, None, Silent)
@@ -1047,7 +1050,7 @@ fn a_silent_source_ends_with_its_budget_or_the_connection() {
         .unwrap();
         peer.write_all(&get("/")).unwrap();
         let mut cfg = Config {
-            silence,
+            silence: straumr_time::Timeout::After(silence),
             ..Config::default()
         };
         cfg.transport.connection_timeout = total;
@@ -1063,7 +1066,7 @@ fn a_silent_source_ends_with_its_budget_or_the_connection() {
         .err()
         .expect("the source never ends");
         // The application's in the one case, and nobody's in the other.
-        let cause = if total == Duration::MAX {
+        let cause = if total == straumr_time::Timeout::Off {
             FailureCause::Application
         } else {
             FailureCause::Cancelled(Cancelled::ConnectionDeadline)

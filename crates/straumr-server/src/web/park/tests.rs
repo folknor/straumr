@@ -2,6 +2,7 @@ use super::*;
 use crate::clock::system;
 use std::{io::Write, net::TcpStream, thread};
 use straumr_test_support::{AskedClock, Connection, HandClock, Peer, eventually, fill, patience};
+use straumr_time::Timeout;
 
 fn tcp(socket: &Endpoint) -> &TcpStream {
     match socket {
@@ -10,10 +11,10 @@ fn tcp(socket: &Endpoint) -> &TcpStream {
         Endpoint::Unix(_) => unreachable!("there are only TCP sockets here"),
     }
 }
-fn until(end: Instant) -> Times {
+fn until(end: straumr_time::Reading) -> Times {
     Times {
-        wake: None,
-        end: Some(end),
+        wake: Deadline::Never,
+        end: Deadline::At(end),
         look: None,
     }
 }
@@ -78,7 +79,8 @@ fn whoever_is_hurried_runs_on_a_thread_of_the_server() {
         }
         let tx = tx.clone();
         let task = Box::new(move |_| tx.send(thread::current().id()).unwrap());
-        let end = until(Instant::now() + Duration::from_secs(60));
+        let end =
+            until(straumr_time::TimeBase::System.reading(Instant::now()) + Duration::from_secs(60));
         poller.park(1, socket, interest, end, task);
         poller.hurry(1);
         let ran = rx.recv_timeout(patience()).unwrap();
@@ -93,7 +95,13 @@ fn whoever_is_hurried_runs_on_a_thread_of_the_server() {
     let poller = Poller::idle(Threads::default(), Duration::from_secs(60)).unwrap();
     let (_peer, socket) = pair();
     let past = Instant::now();
-    poller.park(1, socket, Interest::Later, until(past), Box::new(drop));
+    poller.park(
+        1,
+        socket,
+        Interest::Later,
+        until(straumr_time::TimeBase::System.reading(past)),
+        Box::new(drop),
+    );
     poller.hurry(1);
     assert_eq!(poller.table().roused, [1]);
     poller.forget(1);
@@ -116,7 +124,7 @@ fn a_wait_for_room_in_a_unix_socket_is_looked_at_again() {
     let both = |room| Interest::Duplex { input: true, room };
     let start = clock.time();
     let later = Duration::from_secs(5);
-    let end = Some(start + later);
+    let end = Deadline::At(start + later);
     for (socket, interest, steps) in [
         (&unix, Interest::Room, true),
         (&unix, both(true), true),
@@ -126,14 +134,18 @@ fn a_wait_for_room_in_a_unix_socket_is_looked_at_again() {
         (&unix, Interest::Later, false),
         (&tcp, Interest::Room, false),
     ] {
-        for wake in [None, Some(start), Some(start + later)] {
+        for wake in [
+            Deadline::Never,
+            Deadline::At(start),
+            Deadline::At(start + later),
+        ] {
             let look = None;
             let times = Times { wake, end, look };
             let before = Instant::now();
             poller.park(1, socket.clone(), interest, times, Box::new(drop));
             let parked = poller.take_if(1, |_| true).unwrap();
             assert_eq!((parked.times.wake, parked.times.end), (wake, end));
-            let sample = |at: SystemInstant| at.0 - before < later;
+            let sample = |at: SystemWake| at.instant() - before < later;
             assert_eq!(parked.times.look.is_some_and(sample), steps, "{interest:?}");
             let table = poller.table();
             assert!(table.timers.is_empty() && table.looks.is_empty());
@@ -253,7 +265,7 @@ fn parks_expires_notifies_and_stops() {
         2,
         quiet.clone(),
         Interest::Input,
-        until(soon),
+        until(straumr_time::TimeBase::System.reading(soon)),
         task(tx.clone(), 2),
     );
     poller.park(
@@ -368,8 +380,8 @@ fn whoever_is_roused_runs_on_a_thread_of_the_server() {
     assert_eq!(poller.table().roused, [1]);
     let now = Instant::now();
     assert_eq!(
-        poller.table().due(SystemInstant(now), None).system,
-        Some(SystemInstant(now))
+        poller.table().due(SystemWake::at(now), None).system,
+        Some(SystemWake::at(now))
     );
     poller.finish();
 }
@@ -378,7 +390,7 @@ fn whoever_is_roused_runs_on_a_thread_of_the_server() {
 /// It starts none, and leaves whoever is marked already, or left at the end, to the watcher.
 #[test]
 fn a_waker_gives_a_connection_an_idle_thread() {
-    let threads = Threads::new(Duration::from_secs(3600));
+    let threads = Threads::new(Timeout::After(Duration::from_secs(3600)));
     let poller = Poller::idle(threads.clone(), Duration::from_secs(60)).unwrap();
     let (tx, rx) = mpsc::channel();
     let (_peer, socket) = pair();
@@ -436,6 +448,11 @@ fn the_clock_does_not_go_with_a_waker() {
     struct Told(Arc<dyn Clock>, mpsc::Sender<thread::ThreadId>);
     // own clock: says where it is dropped, which `HandClock` cannot.
     impl Clock for Told {
+        fn base(&self) -> straumr_time::TimeBase {
+            static ID: std::sync::LazyLock<straumr_time::Timeline> =
+                std::sync::LazyLock::new(straumr_time::Timeline::unique);
+            straumr_time::TimeBase::Independent(*ID)
+        }
         fn now(&self) -> Instant {
             self.0.now()
         }
@@ -533,7 +550,13 @@ fn the_poller_never_calls_the_clock_under_its_table_lock() {
             let (_peer, socket) = pair();
             let tx = tx.clone();
             let task = Box::new(move |_| tx.send(()).unwrap());
-            poller.park(1, socket, interest, until(Instant::now()), task);
+            poller.park(
+                1,
+                socket,
+                interest,
+                until(straumr_time::TimeBase::System.reading(Instant::now())),
+                task,
+            );
             poller.hurry(1);
             rx.recv_timeout(patience()).unwrap();
         }
@@ -581,7 +604,7 @@ fn a_clock_that_panics_costs_a_pause_and_nobody_the_poller() {
     });
     let (events, heard) = mpsc::sync_channel(16);
     let sink = crate::EventSink::new(events);
-    let threads = Threads::of_server(Duration::ZERO, sink.weak());
+    let threads = Threads::of_server(Timeout::After(Duration::ZERO), sink.weak());
     let (poller, watcher) =
         Poller::start(clock, threads, crate::tuning::web::DEFAULT_POLL_RETRY).unwrap();
     let (tx, rx) = mpsc::channel();
@@ -686,7 +709,7 @@ fn a_wait_always_ends_when_the_table_says() {
         assert!(start.elapsed() < patience());
         thread::yield_now();
     };
-    assert_eq!((next.clock, next.system), (Deadline::NEVER, None));
+    assert_eq!((next.clock, next.system), (Deadline::Never, None));
     drop(watcher);
 }
 
@@ -712,7 +735,7 @@ fn a_socket_nobody_watches_is_looked_at_in_turn() {
         1,
         socket,
         Interest::Input,
-        until(start + Duration::from_secs(60)),
+        until(straumr_time::TimeBase::System.reading(start) + Duration::from_secs(60)),
         task,
     );
     let (why, after) = rx.recv_timeout(patience()).unwrap();
@@ -730,7 +753,13 @@ fn a_socket_nobody_watches_is_looked_at_in_turn() {
         let tx = tx.clone();
         let end = Instant::now() + Duration::from_millis(if key == 3 { 20 } else { 30_000 });
         let task = Box::new(move |why| tx.send((why, Duration::ZERO)).unwrap());
-        poller.park(key, socket, Interest::Input, until(end), task);
+        poller.park(
+            key,
+            socket,
+            Interest::Input,
+            until(straumr_time::TimeBase::System.reading(end)),
+            task,
+        );
         match key {
             1 => assert!(poller.notify(1)),
             2 => poller.stopping(),
@@ -749,7 +778,7 @@ fn a_socket_nobody_watches_is_looked_at_in_turn() {
 fn refused_sockets_are_told_once_per_streak() {
     let (tx, events) = mpsc::sync_channel(8);
     let sink = crate::EventSink::new(tx);
-    let threads = Threads::of_server(Duration::ZERO, sink.weak());
+    let threads = Threads::of_server(Timeout::After(Duration::ZERO), sink.weak());
     let (poller, watcher) =
         Poller::start(system(), threads.clone(), Duration::from_secs(60)).unwrap();
     drop(sink);
@@ -843,11 +872,11 @@ fn a_poller_on_a_clock_that_stands_still_looks_and_expires() {
     )
     .unwrap();
     let (tx, rx) = mpsc::channel();
-    let end = Some(clock.time() + HOUR);
-    for (key, look) in [(1, Some(SystemInstant(Instant::now()))), (2, None)] {
+    let end = Deadline::At(clock.time() + HOUR);
+    for (key, look) in [(1, Some(SystemWake::at(Instant::now()))), (2, None)] {
         let (peer, socket) = pair();
         let times = Times {
-            wake: None,
+            wake: Deadline::Never,
             end,
             look,
         };
@@ -966,7 +995,7 @@ fn web_diagnostics_reach_the_observer() {
                 .unwrap();
             next.run(replacement).await
         });
-        app.request_timeout(Duration::ZERO);
+        app.request_timeout(Timeout::After(Duration::ZERO));
         let request = crate::web::Request::build(crate::Method::GET, "/")
             .header("host", "a")
             .info(crate::web::ContextInfo {
@@ -1060,7 +1089,7 @@ fn web_diagnostics_reach_the_observer() {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        let threads = Threads::of_server(Duration::ZERO, sink.weak());
+        let threads = Threads::of_server(Timeout::After(Duration::ZERO), sink.weak());
         let poller = Poller::idle(threads, Duration::ZERO).unwrap();
         let (_peer, refused) = pair();
         poller.sys.add(&refused, 99, Interest::Input).unwrap();

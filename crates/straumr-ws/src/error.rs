@@ -78,10 +78,7 @@ impl fmt::Debug for Error {
 /// Whether `e` says "not now" rather than "broken". A socket's read timeout
 /// is `WouldBlock` on Unix and `TimedOut` on Windows.
 pub(crate) fn is_timeout(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-    )
+    straumr_time::terminal_timeout(e.kind()).is_some()
 }
 
 /// Whether the stream says that the peer gave the reason, as a `TlsStream` does of an alert. That

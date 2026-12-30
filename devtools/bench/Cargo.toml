@@ -31,6 +31,7 @@ pac = ["straumr-proxy/pac"]
 observer = ["straumr-diagnostics/observer"]
 
 [dependencies]
+straumr-time.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 straumr-crypto.workspace = true

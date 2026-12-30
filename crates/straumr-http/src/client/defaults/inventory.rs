@@ -4,8 +4,8 @@ use super::*;
 pub(super) enum Value {
     Bytes(u64),
     Count(u64),
-    Time(Duration),
-    PositiveTime(NonZeroDuration),
+    Time(straumr_time::Timeout),
+    PositiveTime(straumr_time::Timeout<NonZeroDuration>),
     Description(String),
 }
 

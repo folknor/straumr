@@ -1,5 +1,5 @@
 //! Resolver precedence and budgets. Only the scheduler owns futures and alarms.
-use super::{Arc, ConnectError, Error, FailedRoute, Instant, Plan, Position, Share, Start};
+use super::{Arc, ConnectError, Error, FailedRoute, Plan, Position, Share, Start};
 
 pub(super) struct Allocation {
     pub plan: Plan,
@@ -30,7 +30,7 @@ impl Policy {
     pub fn pending(&self) -> bool {
         !self.waiting.is_empty()
     }
-    pub fn stop_at(&self, limit: &Plan, now: Instant) -> Plan {
+    pub fn stop_at(&self, limit: &Plan, now: straumr_time::Reading) -> Plan {
         limit.share(now, self.count)
     }
     pub fn next(&mut self) -> Option<(Start, Position)> {
@@ -41,7 +41,7 @@ impl Policy {
         self.begun += 1;
         Some((order, self.waiting.remove(0)))
     }
-    pub fn allocate(&mut self, limit: &Plan, now: Instant) -> Option<Allocation> {
+    pub fn allocate(&mut self, limit: &Plan, now: straumr_time::Reading) -> Option<Allocation> {
         let plan = match self.decided {
             Some(_) => self.stop_at(limit, now),
             None => limit.whole(),

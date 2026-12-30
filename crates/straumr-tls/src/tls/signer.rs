@@ -28,6 +28,7 @@ use crate::signature_registry::SignatureScheme;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+#[cfg(all(test, unix))]
 use core::time::Duration;
 use straumr_base::Shown;
 use straumr_crypto::rng::EntropySource;
@@ -249,27 +250,31 @@ impl Readiness {
     /// their reactor via the [`AsFd`](std::os::fd::AsFd) /
     /// [`AsRawFd`](std::os::fd::AsRawFd) impls instead.
     pub fn wait(&self) -> std::io::Result<()> {
-        self.wait_timeout(Duration::MAX).map(drop)
+        // real-time: this is the blocking descriptor adapter.
+        self.wait_timeout(straumr_time::Timeout::Off).map(drop)
     }
 
-    /// [`wait`](Self::wait) no longer than `limit`, which `Duration::MAX` turns
+    /// [`wait`](Self::wait) no longer than `limit`, which `straumr_time::Timeout::Off` turns
     /// off. Any other limit is finite and bounds the whole call, `EINTR`
     /// retries included, though the system may return a little late. Whether the
     /// descriptor became ready, which is asked at least once, also with a zero limit.
-    pub fn wait_timeout(&self, limit: Duration) -> std::io::Result<bool> {
+    pub fn wait_timeout(&self, limit: impl Into<straumr_time::Timeout>) -> std::io::Result<bool> {
         #[cfg(unix)]
         {
             // real-time: the system does the waiting.
-            poll_until_ready(limit, std::time::Instant::now, |timeout| {
+            poll_until_ready(limit, straumr_time::Reading::system, |timeout| {
                 use rustix::event::poll;
 
                 // SignOp interprets readability, errors and hangups on resume().
                 let mut fds = [self.poll_fd()];
-                let timespec = timeout
-                    .map(rustix::event::Timespec::try_from)
-                    .transpose()
-                    // A wait of a day at most fits.
-                    .map_err(std::io::Error::other)?;
+                let timespec = match timeout {
+                    straumr_time::Remaining::For(span) => Some(span),
+                    straumr_time::Remaining::Unlimited => None,
+                }
+                .map(rustix::event::Timespec::try_from)
+                .transpose()
+                // A wait of a day at most fits.
+                .map_err(std::io::Error::other)?;
                 // real-time: as above.
                 Ok(poll(&mut fds, timespec.as_ref())? > 0)
             })
@@ -284,12 +289,12 @@ impl Readiness {
 
 /// Asks `poll`, which waits no longer than it is told and says whether the
 /// descriptor is ready, until it is or `limit` has passed on `clock`. A
-/// distant deadline takes several polls, and `None` is no limit.
+/// distant deadline takes several polls, and an unlimited wait needs no timer.
 #[cfg(unix)]
 fn poll_until_ready(
-    limit: Duration,
-    mut clock: impl FnMut() -> std::time::Instant,
-    mut poll: impl FnMut(Option<Duration>) -> std::io::Result<bool>,
+    limit: impl Into<straumr_time::Timeout>,
+    mut clock: impl FnMut() -> straumr_time::Reading,
+    mut poll: impl FnMut(straumr_time::Remaining) -> std::io::Result<bool>,
 ) -> std::io::Result<bool> {
     let mut now = clock();
     let deadline = straumr_time::Deadline::after(now, limit);
@@ -400,7 +405,6 @@ mod tests {
     use core::cell::Cell;
     use std::io::{ErrorKind, Write};
     use std::os::unix::net::UnixStream;
-    use std::time::Instant;
 
     const DAY: Duration = straumr_time::MAX_WAIT;
 
@@ -413,8 +417,11 @@ mod tests {
 
     /// Runs the wait against scripted polls. Returns its answer and the
     /// timeouts it polled with. Every poll in the script must be used.
-    fn scripted(limit: Duration, script: Vec<(Duration, Then)>) -> (bool, Vec<Option<Duration>>) {
-        let start = Instant::now();
+    fn scripted(
+        limit: impl Into<straumr_time::Timeout>,
+        script: Vec<(Duration, Then)>,
+    ) -> (bool, Vec<straumr_time::Remaining>) {
+        let start = straumr_time::Reading::system();
         let elapsed = Cell::new(Duration::ZERO);
         let mut timeouts = Vec::new();
         let mut script = script.into_iter();
@@ -441,15 +448,15 @@ mod tests {
     fn a_limit_that_is_off_waits_until_ready() {
         assert_eq!(
             scripted(
-                Duration::MAX,
+                straumr_time::Timeout::Off,
                 alloc::vec![(DAY * 400, Then::Interrupted), (DAY, Then::Ready)]
             ),
-            (true, alloc::vec![None, None])
+            (true, alloc::vec![straumr_time::Remaining::Unlimited;2])
         );
         let (device, mut peer) = UnixStream::pair().unwrap();
         peer.write_all(b"x").unwrap();
         let readiness = Readiness::new(device.into());
-        assert!(readiness.wait_timeout(Duration::MAX).unwrap());
+        assert!(readiness.wait_timeout(straumr_time::Timeout::Off).unwrap());
         readiness.wait().unwrap();
     }
 
@@ -460,15 +467,15 @@ mod tests {
         let polls = (0..30).map(|_| (DAY, Then::Idle)).collect();
         assert_eq!(
             scripted(DAY * 30, polls),
-            (false, alloc::vec![Some(DAY); 30])
+            (false, alloc::vec![straumr_time::Remaining::For(DAY); 30])
         );
         // The longest finite limit is no different, and does not overflow.
         assert_eq!(
             scripted(
-                Duration::MAX - Duration::from_nanos(1),
+                Duration::MAX,
                 alloc::vec![(DAY, Then::Idle), (DAY, Then::Ready)]
             ),
-            (true, alloc::vec![Some(DAY); 2])
+            (true, alloc::vec![straumr_time::Remaining::For(DAY); 2])
         );
     }
 
@@ -482,18 +489,24 @@ mod tests {
                 ms * 10,
                 alloc::vec![(ms * 4, Then::Interrupted), (ms * 6, Then::Interrupted)]
             ),
-            (false, alloc::vec![Some(ms * 10), Some(ms * 6)])
+            (
+                false,
+                alloc::vec![
+                    straumr_time::Remaining::For(ms * 10),
+                    straumr_time::Remaining::For(ms * 6)
+                ]
+            )
         );
         // Less than a millisecond is waited for as it is, and is no spin with a timeout
         // of zero.
         let ns = Duration::from_nanos(1);
         assert_eq!(
             scripted(ns, alloc::vec![(ms, Then::Idle)]),
-            (false, alloc::vec![Some(ns)])
+            (false, alloc::vec![straumr_time::Remaining::For(ns)])
         );
         assert_eq!(
             scripted(ms + ns, alloc::vec![(ms * 2, Then::Idle)]),
-            (false, alloc::vec![Some(ms + ns)])
+            (false, alloc::vec![straumr_time::Remaining::For(ms + ns)])
         );
     }
 
@@ -506,15 +519,20 @@ mod tests {
         assert!(readiness.wait_timeout(Duration::ZERO).unwrap());
         assert_eq!(
             scripted(Duration::ZERO, alloc::vec![(Duration::ZERO, Then::Idle)]),
-            (false, alloc::vec![Some(Duration::ZERO)])
+            (
+                false,
+                alloc::vec![straumr_time::Remaining::For(Duration::ZERO)]
+            )
         );
     }
 
     #[test]
     fn another_failure_of_poll_is_returned_at_once() {
-        let error = poll_until_ready(Duration::MAX, Instant::now, |_| {
-            Err(ErrorKind::InvalidInput.into())
-        });
+        let error = poll_until_ready(
+            straumr_time::Timeout::Off,
+            straumr_time::Reading::system,
+            |_| Err(ErrorKind::InvalidInput.into()),
+        );
         assert_eq!(error.unwrap_err().kind(), ErrorKind::InvalidInput);
     }
 }

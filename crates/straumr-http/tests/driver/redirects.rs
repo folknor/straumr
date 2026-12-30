@@ -141,7 +141,7 @@ fn driver_duplicate_locations_are_refused_only_for_followed_statuses() {
         });
         let client = BlockingClient::try_new(Config {
             redirects: policy,
-            total_timeout: Duration::from_secs(1),
+            total_timeout: straumr_time::Timeout::After(Duration::from_secs(1)),
             ..setup()
         })
         .unwrap();

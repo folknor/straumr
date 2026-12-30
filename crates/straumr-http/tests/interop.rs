@@ -51,7 +51,7 @@ impl Peer {
                 Protocol::Http1 => ProtocolPolicy::Http1,
                 Protocol::Http2 => ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             },
-            total_timeout: Duration::from_secs(5),
+            total_timeout: straumr_time::Timeout::After(Duration::from_secs(5)),
             redirects: Redirect::Follow(std::num::NonZeroUsize::new(3).unwrap()),
             ..Config::default()
         }
@@ -190,7 +190,9 @@ fn interop_pool_race_keepalive() {
     };
     let p = Peer::new(&node, Protocol::Http2);
     let c = BlockingClient::try_new(Config {
-        ping_interval: NonZeroDuration::new(Duration::from_millis(30)).unwrap(),
+        ping_interval: straumr_time::Timeout::After(
+            NonZeroDuration::new(Duration::from_millis(30)).unwrap(),
+        ),
         ..p.config()
     })
     .unwrap();
@@ -292,7 +294,7 @@ fn interop_public_https() {
     ] {
         let cfg = Config {
             protocol: policy,
-            total_timeout: Duration::from_secs(20),
+            total_timeout: straumr_time::Timeout::After(Duration::from_secs(20)),
             ..Config::default()
         };
         let response = BlockingClient::try_new(cfg.clone())

@@ -3,16 +3,13 @@
 //! It is no public object that is checked as a whole. No value of one setting forbids one of
 //! another, a deadline belongs to one opening, and the clock is chosen with the driver.
 
-use core::time::Duration;
-
 use crate::{Connection, Keepalive, Limits};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ConnectionSettings {
     pub(crate) limits: Limits,
     pub(crate) keepalive: Keepalive,
-    /// None is off.
-    pub(crate) write_timeout: Option<Duration>,
+    pub(crate) write_timeout: straumr_time::Timeout,
 }
 
 impl Default for ConnectionSettings {
@@ -26,7 +23,7 @@ impl ConnectionSettings {
         Self {
             limits: Limits::new(),
             keepalive: Keepalive::new(),
-            write_timeout: None,
+            write_timeout: straumr_time::Timeout::Off,
         }
     }
 

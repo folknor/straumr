@@ -1,5 +1,8 @@
 use super::*;
 use std::cell::Cell;
+#[cfg(test)]
+use std::time::Duration;
+use straumr_time::Timeout;
 
 #[test]
 fn guide_default_thread_pools() {
@@ -8,7 +11,7 @@ fn guide_default_thread_pools() {
     for threads in [Threads::default(), shared] {
         assert_eq!(
             threads.0.idle_timeout,
-            crate::tuning::DEFAULT_WORKER_IDLE_TIMEOUT
+            Timeout::After(crate::tuning::DEFAULT_WORKER_IDLE_TIMEOUT)
         );
     }
     assert_eq!(
@@ -40,7 +43,10 @@ fn witness() -> (Job, mpsc::Receiver<&'static str>) {
 /// However long it may be idle, given its reservation back or not.
 #[test]
 fn an_idle_thread_ends_with_its_pool() {
-    for idle in [Duration::MAX, Duration::MAX - Duration::from_nanos(1)] {
+    for idle in [
+        Timeout::Off,
+        Timeout::After(Duration::MAX - Duration::from_nanos(1)),
+    ] {
         let threads = Threads::new(idle);
         let (job, seen) = witness();
         assert!(threads.submit(job).is_ok());
@@ -66,7 +72,7 @@ fn an_idle_thread_ends_with_its_pool() {
 fn a_reservation_given_back_starts_the_idle_time_again() {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     static ELAPSED: AtomicU64 = AtomicU64::new(0);
-    let mut threads = Threads::new(Duration::from_secs(3600));
+    let mut threads = Threads::new(Timeout::After(Duration::from_secs(3600)));
     let start = *START.get_or_init(Instant::now);
     Arc::get_mut(&mut threads.0).unwrap().host.sample =
         Some(|| *START.get().unwrap() + Duration::from_secs(ELAPSED.load(Ordering::Relaxed)));
@@ -77,13 +83,16 @@ fn a_reservation_given_back_starts_the_idle_time_again() {
     assert_eq!(threads.started(), 1);
     let end = start + Duration::from_secs(3620);
     let mut spare = threads.spare();
-    assert_eq!(spare.workers[0].until, Deadline::at(end));
+    assert_eq!(
+        spare.workers[0].until,
+        Deadline::At(straumr_time::TimeBase::System.reading(end))
+    );
     assert!(spare.take(0, end).is_none());
 }
 
 #[test]
 fn a_reserved_thread_outlives_its_idle_time_and_then_ends() {
-    let threads = Threads::new(Duration::ZERO);
+    let threads = Threads::new(Timeout::After(Duration::ZERO));
     let reserved = threads.reserve().unwrap();
     // real-time: that is what the pool goes by. Nothing tells that the thread stays.
     std::thread::sleep(Duration::from_millis(20));
@@ -101,7 +110,7 @@ fn a_reserved_thread_outlives_its_idle_time_and_then_ends() {
 
 #[test]
 fn zero_idle_time_also_applies_to_unused_reservations() {
-    let threads = Threads::new(Duration::ZERO);
+    let threads = Threads::new(Timeout::After(Duration::ZERO));
     drop(threads.reserve().unwrap());
     threads.set_barren(true);
     assert!(threads.reserve().is_err());
@@ -109,17 +118,17 @@ fn zero_idle_time_also_applies_to_unused_reservations() {
 
 #[test]
 fn an_expired_spare_cannot_be_reassigned() {
-    let threads = Threads::new(Duration::from_secs(3600));
+    let threads = Threads::new(Timeout::After(Duration::from_secs(3600)));
     drop(threads.reserve().unwrap());
     // Simulate the worker still waiting to take the pool lock at expiry.
-    threads.spare().workers[0].until = Deadline::at(Instant::now());
+    threads.spare().workers[0].until = Deadline::At(straumr_time::Reading::system());
     threads.set_barren(true);
     assert!(threads.reserve().is_err());
 }
 
 #[test]
 fn a_thread_reserved_in_vain_is_free_again_at_once() {
-    let threads = Threads::new(Duration::from_secs(60));
+    let threads = Threads::new(Timeout::After(Duration::from_secs(60)));
     let reserved = threads.reserve().unwrap();
     threads.set_barren(true);
     assert!(threads.reserve().is_err());
@@ -134,7 +143,7 @@ fn a_thread_reserved_in_vain_is_free_again_at_once() {
 #[cfg(feature = "web")]
 #[test]
 fn a_new_connection_leaves_a_thread_to_each_who_is_owed_one() {
-    let threads = Threads::new(Duration::from_secs(3600));
+    let threads = Threads::new(Timeout::After(Duration::from_secs(3600)));
     let all = [(); 3].map(|()| threads.reserve().unwrap());
     drop(all);
     threads.set_barren(true);
@@ -152,7 +161,7 @@ fn a_new_connection_leaves_a_thread_to_each_who_is_owed_one() {
     // One whose time is over is left to nobody.
     let _owed = threads.owe();
     for spare in &mut threads.spare().workers[..2] {
-        spare.until = Deadline::at(Instant::now());
+        spare.until = Deadline::At(straumr_time::Reading::system());
     }
     assert!(threads.reserve_new().is_err());
     assert!(threads.reserve_spare().is_some());
@@ -160,7 +169,7 @@ fn a_new_connection_leaves_a_thread_to_each_who_is_owed_one() {
 
 #[test]
 fn waiting_workers_keep_one_notice_and_room_for_work() {
-    let threads = Threads::new(Duration::MAX);
+    let threads = Threads::new(Timeout::Off);
     let (tx, rx) = mpsc::sync_channel(2);
     let worker = Worker {
         id: 1,

@@ -1,12 +1,10 @@
 //! Socket selection and setup for the shared Tokio admission loop.
-use super::{
-    Door, Duration, Failed, Handshake, Instant, Peer, Ready, Stream, TcpListener, TcpStream, Tokio,
-    io,
-};
+use super::{Door, Failed, Handshake, Peer, Ready, Stream, TcpListener, TcpStream, Tokio, io};
 #[cfg(unix)]
 use super::{Local, UnixStream};
 use crate::{ListenerTransport, ListensOn, Security};
 use std::task::{Context, Poll};
+use std::time::Instant;
 
 /// One listener or a group with the same transport and hooks. Pass a single
 /// socket, an array or a vector to the server. All sockets share admission,
@@ -126,7 +124,11 @@ impl Listen for Listener {
 }
 
 impl Setup for Accepted {
-    fn setup(&self, tcp: crate::TcpOptions, write_timeout: Duration) -> io::Result<()> {
+    fn setup(
+        &self,
+        tcp: crate::TcpOptions,
+        write_timeout: straumr_time::Timeout,
+    ) -> io::Result<()> {
         match self {
             #[cfg(feature = "tls")]
             Self::Tcp(s) | Self::Tls(s, _) => s.setup(tcp, write_timeout),
@@ -199,16 +201,21 @@ impl crate::admission::AcceptedSocket for UnixStream {
 }
 
 pub(super) trait Setup: crate::admission::AcceptedSocket {
-    fn setup(&self, tcp: crate::TcpOptions, write_timeout: Duration) -> io::Result<()>;
+    fn setup(&self, tcp: crate::TcpOptions, write_timeout: straumr_time::Timeout)
+    -> io::Result<()>;
 }
 impl Setup for TcpStream {
-    fn setup(&self, tcp: crate::TcpOptions, write_timeout: Duration) -> io::Result<()> {
+    fn setup(
+        &self,
+        tcp: crate::TcpOptions,
+        write_timeout: straumr_time::Timeout,
+    ) -> io::Result<()> {
         tcp.apply(&socket2::SockRef::from(self), write_timeout)
     }
 }
 #[cfg(unix)]
 impl Setup for UnixStream {
-    fn setup(&self, _: crate::TcpOptions, _: Duration) -> io::Result<()> {
+    fn setup(&self, _: crate::TcpOptions, _: straumr_time::Timeout) -> io::Result<()> {
         Ok(())
     }
 }

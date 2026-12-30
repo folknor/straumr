@@ -13,7 +13,6 @@ use std::{
     pin::pin,
     sync::mpsc,
     thread,
-    time::Duration,
 };
 use straumr_http::{
     Cutoff, Driver,
@@ -65,7 +64,7 @@ fn no_wait_for_a_socket_is_missed() {
             }
         }
     });
-    let never = Cutoff::after(Driver::Blocking.clock(), Duration::MAX);
+    let never = Cutoff::after(Driver::Blocking.clock(), straumr_time::Timeout::Off);
     let chunk = vec![0; 1 << 16];
     for i in 0..ROUNDS {
         block_on(async {

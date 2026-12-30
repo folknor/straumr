@@ -4,8 +4,9 @@ use crate::{
     FileFailure, PacFetchFailure, TlsPolicy,
     work::aside::{aside, bounded::read_within},
 };
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use straumr_time::Cutoff;
+use straumr_time::Timeout;
 // File reads retain their permit even if the lookup gives up.
 static FILE_READS: async_lock::Semaphore = async_lock::Semaphore::new(limits::fetch::READERS);
 
@@ -128,8 +129,8 @@ pub(super) fn fetch(
 ) -> Result<Document, FetchFailure> {
     use FetchFailure::Failed;
     use straumr_http::{
-        BlockingClient, Config, DecodedBytes, ErrorKind, LimitKind, NonZeroDuration,
-        ProtocolPolicy, Redirect, Replay, Request, SchemePolicy, http::header,
+        BlockingClient, Config, DecodedBytes, ErrorKind, LimitKind, ProtocolPolicy, Redirect,
+        Replay, Request, SchemePolicy, http::header,
     };
     if budget.expired() {
         return Err(Failed(PacFetchFailure::Deadline));
@@ -153,12 +154,12 @@ pub(super) fn fetch(
         connector: Arc::new(DocumentConnector(straumr_http::Direct(tls.clone()))),
         clock: Some(Arc::clone(budget.clock())),
         // The budget is the only limit, also when it is long or off.
-        connect_timeout: NonZeroDuration::MAX,
-        head_timeout: Duration::MAX,
-        idle_timeout: Duration::MAX,
-        total_timeout: Duration::MAX,
-        ping_interval: NonZeroDuration::MAX,
-        ping_timeout: NonZeroDuration::MAX,
+        connect_timeout: Timeout::Off,
+        head_timeout: Timeout::Off,
+        idle_timeout: Timeout::Off,
+        total_timeout: Timeout::Off,
+        ping_interval: Timeout::Off,
+        ping_timeout: Timeout::Off,
         // These two end no request that could go on: one lets a body begin, and the other
         // finds out that the host of the server is gone.
         continue_timeout: usual.continue_timeout,
@@ -262,7 +263,7 @@ mod tests {
             Http::from(straumr_http::ConnectError::from_dial(
                 straumr_http::ConnectorStage::Dial,
                 source,
-                straumr_time::Deadline::NEVER,
+                straumr_time::Deadline::Never,
             ))
         };
         for (error, expected) in [

@@ -151,7 +151,7 @@ fn driver_h2_total_deadline_keeps_the_assigned_stream() {
         let client = BlockingClient::try_new(Config {
             clock: Some(clock.handle()),
             protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
-            total_timeout: T * 2,
+            total_timeout: straumr_time::Timeout::After(T * 2),
             ..setup()
         })
         .unwrap();
@@ -180,7 +180,7 @@ fn driver_h2_ping_timeout() {
         // The peer's SETTINGS can restart the idle interval. Wait for
         // the acknowledgement before moving past it.
         while read_frame(s).0 != 4 {}
-        let ping = timer.now() + T;
+        let ping = timer.time() + T;
         until("the ping interval", || waiting_for(&timer, ping) > 0, || {});
         timer.advance(T);
         loop {
@@ -197,8 +197,8 @@ fn driver_h2_ping_timeout() {
     let c = BlockingClient::try_new(Config {
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         clock: Some(clock),
-        ping_timeout: NonZeroDuration::new(T).unwrap(),
-        ping_interval: NonZeroDuration::new(T).unwrap(),
+        ping_timeout: straumr_time::Timeout::After(NonZeroDuration::new(T).unwrap()),
+        ping_interval: straumr_time::Timeout::After(NonZeroDuration::new(T).unwrap()),
         ..setup()
     })
     .unwrap();

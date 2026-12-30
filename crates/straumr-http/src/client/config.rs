@@ -1,5 +1,6 @@
 //! Configuration and compilation of the protocol settings.
 use super::*;
+use straumr_time::Timeout;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Redirect {
@@ -121,7 +122,7 @@ impl ProtocolPolicy {
 /// blocking driver keeps its own system thread with the default stack.
 #[derive(Debug, Clone, Copy)]
 pub struct IdlePool {
-    pub timeout: NonZeroDuration,
+    pub timeout: Timeout<NonZeroDuration>,
     /// How many idle connections one origin keeps, whatever route or runtime they
     /// are for. One that becomes idle beyond that stays for a second, for the next
     /// of several requests at once, and is closed then if the limit still leaves no
@@ -138,7 +139,7 @@ pub struct IdlePool {
 /// Pool, connector and timeout policy shared by clones. The total deadline
 /// spans queueing, DNS, redirects, headers and the last read of the body.
 ///
-/// [`Duration::MAX`] turns off any of the times here, in [`IdlePool`], in
+/// [`straumr_time::Timeout::Off`] turns off any of the times here, in [`IdlePool`], in
 /// [`DialOptions::attempt_delay`] and in
 /// a [`Request`], and nothing else does. Any other value is a limit, however
 /// large. A time that cannot be zero is a [`NonZeroDuration`].
@@ -157,39 +158,38 @@ pub struct Config {
     /// [`Target::deadline`](crate::Target::deadline).
     ///
     /// A blocking client needs timers that advance while its thread waits.
-    /// Avoid a Tokio runtime's clock here for blocking calls, since the
-    /// waiting thread may be the one that has to drive that runtime.
+    /// A blocking client rejects a clock that needs its runtime to advance.
     /// Default: system clock for blocking, current runtime clock for Tokio.
     pub clock: Option<Arc<dyn Clock>>,
     /// Default: HTTP/1.1.
     pub protocol: ProtocolPolicy,
     /// Every request needs a connection, so there has to be some time for it.
     /// Default: 10 s.
-    pub connect_timeout: NonZeroDuration,
+    pub connect_timeout: Timeout<NonZeroDuration>,
     /// Default: 120 s.
-    pub head_timeout: Duration,
+    pub head_timeout: Timeout,
     /// Default: 30 s.
-    pub idle_timeout: Duration,
+    pub idle_timeout: Timeout,
     /// Default: 600 s.
-    pub total_timeout: Duration,
+    pub total_timeout: Timeout,
     /// With `Request::expect_continue`, wait this long for `100 Continue` from
     /// when the connection takes the request. If the head is still being sent
     /// when the wait expires, the body can follow it immediately.
     /// Default: 1 s.
-    pub continue_timeout: Duration,
+    pub continue_timeout: Timeout,
     /// Options shared by origin and proxy dials. Pinned addresses take precedence.
     /// Default: `DialOptions::default()`.
     pub dial: DialOptions,
     /// How long an HTTP/2 connection is silent before it is sent a `PING`. With
-    /// [`Duration::MAX`] there are none.
+    /// [`straumr_time::Timeout::Off`] there are none.
     /// Default: 30 s.
-    pub ping_interval: NonZeroDuration,
-    /// How long the answer to a `PING` may take. With [`Duration::MAX`] one is
+    pub ping_interval: Timeout<NonZeroDuration>,
+    /// How long the answer to a `PING` may take. With [`straumr_time::Timeout::Off`] one is
     /// sent, and nothing ends the connection for want of an answer.
     /// Default: 10 s.
-    pub ping_timeout: NonZeroDuration,
+    pub ping_timeout: Timeout<NonZeroDuration>,
     /// Idle connection retention. `None` disables reuse, while a timeout of
-    /// [`Duration::MAX`] keeps connections for ever.
+    /// [`straumr_time::Timeout::Off`] keeps connections for ever.
     /// Default: 60 s, up to 8 idle connections per host.
     pub idle_pool: Option<IdlePool>,
     /// Connections to one origin that wait to be dialed, are being dialed,
@@ -384,17 +384,19 @@ impl Default for Config {
             clock: None,
             protocol: ProtocolPolicy::default(),
             connect_timeout: const {
-                NonZeroDuration::new(crate::socket::DEFAULT_CONNECT_TIMEOUT).unwrap()
+                Timeout::After(
+                    NonZeroDuration::new(crate::socket::DEFAULT_CONNECT_TIMEOUT).unwrap(),
+                )
             },
-            head_timeout: defaults::HEAD_TIMEOUT,
-            idle_timeout: defaults::IDLE_TIMEOUT,
-            total_timeout: defaults::TOTAL_TIMEOUT,
-            continue_timeout: defaults::CONTINUE_TIMEOUT,
+            head_timeout: Timeout::After(defaults::HEAD_TIMEOUT),
+            idle_timeout: Timeout::After(defaults::IDLE_TIMEOUT),
+            total_timeout: Timeout::After(defaults::TOTAL_TIMEOUT),
+            continue_timeout: Timeout::After(defaults::CONTINUE_TIMEOUT),
             dial: DialOptions::default(),
-            ping_interval: NonZeroDuration::new(defaults::PING_INTERVAL).unwrap(),
-            ping_timeout: NonZeroDuration::new(defaults::PING_TIMEOUT).unwrap(),
+            ping_interval: Timeout::After(NonZeroDuration::new(defaults::PING_INTERVAL).unwrap()),
+            ping_timeout: Timeout::After(NonZeroDuration::new(defaults::PING_TIMEOUT).unwrap()),
             idle_pool: Some(IdlePool {
-                timeout: NonZeroDuration::new(defaults::IDLE_RETENTION).unwrap(),
+                timeout: Timeout::After(NonZeroDuration::new(defaults::IDLE_RETENTION).unwrap()),
                 max_per_host: NonZeroUsize::new(defaults::IDLE_PER_HOST).unwrap(),
             }),
             max_connections_per_host: ConnectionsPerHost::new(defaults::PER_HOST).unwrap(),

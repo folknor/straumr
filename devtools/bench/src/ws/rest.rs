@@ -144,7 +144,11 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let mut threads = Vec::new();
     for i in 0..quiet.connections {
         let mut socket = TimedSocket::new(peer.dial()?).map_err(|e| e.to_string())?;
-        socket.set_read_timeout((read_timeout > 0).then(|| Duration::from_millis(read_timeout)));
+        socket.set_read_timeout(if read_timeout > 0 {
+            Duration::from_millis(read_timeout).into()
+        } else {
+            straumr_time::Timeout::Off
+        });
         let connection = match quiet.side {
             Side::Server => Connection::server(),
             // A client as a dial makes one.

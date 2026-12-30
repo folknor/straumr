@@ -19,8 +19,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = ClientConfig::builder(ClientPolicy::public(), trust)
         .server_name("example.com").alpn(vec![b"http/1.1".to_vec()]).build()?;
     let mut tcp = TimedSocket::new(TcpStream::connect("example.com:443")?)?;
-    tcp.set_read_timeout(Some(Duration::from_secs(30)));
-    tcp.set_write_timeout(Some(Duration::from_secs(30)));
+    tcp.set_read_timeout(straumr_time::Timeout::After(Duration::from_secs(30)));
+    tcp.set_write_timeout(straumr_time::Timeout::After(Duration::from_secs(30)));
     let mut tls = TlsStream::new(tcp, Connection::client(&config)?)?;
     tls.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")?;
     std::io::copy(&mut tls, &mut std::io::stdout())?;

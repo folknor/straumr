@@ -142,8 +142,10 @@ fn blocking_origin() -> (SocketAddr, RootCertStore, thread::JoinHandle<()>) {
         )
         .unwrap()
         {
-            up.stream.set_read_timeout(patience());
-            up.stream.set_write_timeout(patience());
+            up.stream
+                .set_read_timeout(straumr_time::Timeout::After(patience()));
+            up.stream
+                .set_write_timeout(straumr_time::Timeout::After(patience()));
             let mut socket = ws::blocking::WebSocket::from_upgraded(
                 up.stream,
                 &up.leftover,
@@ -172,7 +174,7 @@ fn client_config(roots: RootCertStore, proxy: Option<SocketAddr>) -> http::Confi
     };
     http::Config {
         connector,
-        total_timeout: patience(),
+        total_timeout: straumr_time::Timeout::After(patience()),
         ..http::Config::default()
     }
 }
@@ -511,7 +513,7 @@ fn client_consumes_server_framing() {
             bytes
         });
         let client = http::BlockingClient::try_new(http::Config {
-            total_timeout: patience(),
+            total_timeout: straumr_time::Timeout::After(patience()),
             ..http::Config::default()
         })
         .unwrap();

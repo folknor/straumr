@@ -32,7 +32,7 @@ fn a_reported_failure_keeps_its_progress() {
         ClientPurpose::Application,
     )));
     let url = Url::parse("http://a.test/").unwrap();
-    let cutoff = Cutoff::after(Driver::Blocking.clock(), Duration::MAX);
+    let cutoff = Cutoff::after(Driver::Blocking.clock(), straumr_time::Timeout::Off);
     let limit = crate::BufferedBytes(1);
     let mut response = Response {
         coding: BodyCoding::Identity,

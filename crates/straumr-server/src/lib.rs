@@ -53,7 +53,10 @@ use straumr_http_core::{
 };
 #[cfg(feature = "web")]
 use straumr_http_core::{BodyToken, OutgoingBody};
-pub use straumr_time::{Clock, Deadline, NonZeroDuration, SystemClock, WallClock};
+pub use straumr_time::{
+    Clock, Deadline, NonZeroDuration, Reading, Remaining, SystemClock, TimeBase, Timeline, Timeout,
+    WallClock,
+};
 
 #[cfg(not(any(unix, windows)))]
 compile_error!("straumr-server requires Unix or Windows sockets");
@@ -136,11 +139,17 @@ pub mod web;
 #[test]
 fn server_timeouts_and_retries() {
     let blocking = blocking::Config::default();
-    assert_eq!(blocking.body_timeout, Duration::from_secs(30));
-    assert_eq!(blocking.admission.accept_retry, Duration::from_millis(25));
+    assert_eq!(
+        blocking.body_timeout,
+        Timeout::After(Duration::from_secs(30))
+    );
+    assert_eq!(
+        blocking.admission.accept_retry.get(),
+        Duration::from_millis(25)
+    );
     assert_eq!(
         web::Config::default().upload_timeout,
-        Duration::from_secs(30)
+        Timeout::After(Duration::from_secs(30))
     );
     assert_eq!(BLOCK, 16 * 1024);
 }
@@ -149,7 +158,7 @@ fn server_timeouts_and_retries() {
 /// disables discarding, while finishing writes retains its write budget.
 ///
 /// Here and in every other configuration of this crate, a timeout of
-/// [`Duration::MAX`] is off. A pause before another try, such as
+/// [`straumr_time::Timeout::Off`] is off. A pause before another try, such as
 /// [`Admission::accept_retry`], always ends, after a day at most.
 #[derive(Clone, Debug)]
 pub struct TransportConfig {
@@ -162,7 +171,7 @@ pub struct TransportConfig {
     /// handlers and upgrades. Application code on a thread cannot be
     /// interrupted. It finds out when it next uses the connection. If that is
     /// the connection's own thread, the slot stays taken until it returns.
-    pub connection_timeout: Duration,
+    pub connection_timeout: Timeout,
     /// Time between two looks of a blocking read for what cannot end its wait,
     /// capped at one day: a stop of your own on a connection that you drive
     /// yourself, the calls of a stream that was taken over, and a clock that does not
@@ -171,17 +180,12 @@ pub struct TransportConfig {
     /// Cutting that write short at a slice boundary would lose the stream,
     /// so it keeps the full time left for the operation.
     pub read_slice: NonZeroDuration,
-    /// The blocking server and the stub allow this for a whole final
-    /// response, an interim one included in the time to collect the body. The
-    /// web servers, whose bodies have no bounded size, allow it for the head
-    /// and again for each [`BLOCK`] bytes. The odd bytes of a buffered body go
-    /// out with the head if both fit in one block, and share its time.
-    ///
-    /// On HTTP/2 each block of a connection's output has it, for as long as the
-    /// client takes none of what waits for it. A reply that waits for its own
-    /// window alone has it by itself, and is reset after that. The others go on.
-    pub write_timeout: Duration,
-    pub linger_timeout: Duration,
+    /// Maximum wait for write progress. A successful partial write renews it.
+    /// On HTTP/2 the connection and each stream have independent timers.
+    /// A web reply can override its own timer with `Reply::write_timeout`.
+    /// Interim replies also obey the upload deadline.
+    pub write_timeout: Timeout,
+    pub linger_timeout: Timeout,
     pub linger_bytes: usize,
     pub tcp: TcpOptions,
 }
@@ -190,10 +194,10 @@ impl Default for TransportConfig {
     fn default() -> Self {
         Self {
             clocks: Clocks::default(),
-            connection_timeout: Duration::MAX,
+            connection_timeout: Timeout::Off,
             read_slice: NonZeroDuration::new(straumr_time::SAMPLE).unwrap(),
-            write_timeout: tuning::DEFAULT_WRITE_TIMEOUT,
-            linger_timeout: tuning::DEFAULT_LINGER_TIMEOUT,
+            write_timeout: Timeout::After(tuning::DEFAULT_WRITE_TIMEOUT),
+            linger_timeout: Timeout::After(tuning::DEFAULT_LINGER_TIMEOUT),
             linger_bytes: tuning::DEFAULT_LINGER_BYTES,
             tcp: TcpOptions::default(),
         }
@@ -229,8 +233,8 @@ impl ExchangeConfig {
         Self {
             limits: Limits::new().with_max_body(BodyLimit(u64::MAX)),
             head_timeouts: HeadTimeouts {
-                head: tuning::STREAMING_HEAD_TIMEOUT,
-                idle: Some(tuning::STREAMING_IDLE_TIMEOUT),
+                head: Timeout::After(tuning::STREAMING_HEAD_TIMEOUT),
+                idle: Some(Timeout::After(tuning::STREAMING_IDLE_TIMEOUT)),
             },
             keep_alive: true,
             ..Self::default()
@@ -250,12 +254,12 @@ pub struct Admission {
     pub max_pending: usize,
     /// Time an accepted peer may wait for a slot, if `connection_timeout` is
     /// not shorter.
-    pub admission_timeout: Duration,
+    pub admission_timeout: Timeout,
     /// Time to complete the TLS handshake, or the accept hook of the Tokio
     /// listeners. It starts once the connection has its slot and is taken up
     /// there, so waiting for one costs nothing of it. Plain connections have
     /// no handshake and ignore it.
-    pub handshake_timeout: Duration,
+    pub handshake_timeout: Timeout,
     /// How long a peer may take for a request head before it can lose its
     /// place to one that waits. For the first head it starts once the
     /// connection has its slot, a handshake included, and for a later one with
@@ -272,32 +276,32 @@ pub struct Admission {
     ///
     /// Without a queue ([`max_pending`](Self::max_pending) or
     /// [`admission_timeout`](Self::admission_timeout) of zero) nobody waits,
-    /// and so nobody makes room. `Duration::MAX` lets only idle connections go.
-    pub head_grace: Duration,
+    /// and so nobody makes room. `straumr_time::Timeout::Off` lets only idle connections go.
+    pub head_grace: Timeout,
     /// How long a listener pauses after an accept that failed for want of a resource of the
     /// host or for an unknown reason, by the time of the system. A single connection that
     /// failed before it was accepted pauses nothing, and a listener that is broken itself
     /// is retired.
-    pub accept_retry: Duration,
+    pub accept_retry: NonZeroDuration,
     /// Server-wide pause when polling blocking listeners fails.
     pub listener_poll_retry: NonZeroDuration,
     /// Server-wide pause after failing to reserve a blocking worker.
     pub worker_retry: NonZeroDuration,
     /// Time for admitted exchanges to finish after the listener stops.
-    pub drain_timeout: Duration,
+    pub drain_timeout: Timeout,
 }
 impl Default for Admission {
     fn default() -> Self {
         Self {
             max_connections: tuning::DEFAULT_MAX_CONNECTIONS,
             max_pending: tuning::DEFAULT_MAX_PENDING,
-            admission_timeout: tuning::DEFAULT_ADMISSION_TIMEOUT,
-            handshake_timeout: tuning::DEFAULT_HANDSHAKE_TIMEOUT,
-            head_grace: tuning::DEFAULT_HEAD_GRACE,
-            accept_retry: tuning::DEFAULT_ACCEPT_RETRY,
+            admission_timeout: Timeout::After(tuning::DEFAULT_ADMISSION_TIMEOUT),
+            handshake_timeout: Timeout::After(tuning::DEFAULT_HANDSHAKE_TIMEOUT),
+            head_grace: Timeout::After(tuning::DEFAULT_HEAD_GRACE),
+            accept_retry: NonZeroDuration::new(tuning::DEFAULT_ACCEPT_RETRY).unwrap(),
             listener_poll_retry: const { NonZeroDuration::new(tuning::DEFAULT_ACCEPT_RETRY).unwrap() },
             worker_retry: const { NonZeroDuration::new(tuning::DEFAULT_ACCEPT_RETRY).unwrap() },
-            drain_timeout: tuning::DEFAULT_DRAIN_TIMEOUT,
+            drain_timeout: Timeout::After(tuning::DEFAULT_DRAIN_TIMEOUT),
         }
     }
 }
@@ -309,17 +313,17 @@ pub struct HeadTimeouts {
     /// server is ready to read it, on every driver: the connection has its
     /// slot and any handshake is done. Neither counts against the peer here,
     /// see [`Admission`]. For each later head it starts once reading begins.
-    pub head: Duration,
+    pub head: Timeout,
     /// Separate budget for the first byte between requests. With `None`,
     /// the head budget also covers the wait for that byte. An empty line, as
     /// old clients send after a request, is not one and extends nothing.
     // None means: the head budget
-    pub idle: Option<Duration>,
+    pub idle: Option<Timeout>,
 }
 impl Default for HeadTimeouts {
     fn default() -> Self {
         Self {
-            head: tuning::DEFAULT_HEAD_TIMEOUT,
+            head: Timeout::After(tuning::DEFAULT_HEAD_TIMEOUT),
             idle: None,
         }
     }
@@ -328,7 +332,7 @@ impl Default for HeadTimeouts {
 /// Kernel TCP timers for accepted connections. Unix sockets ignore these options.
 #[derive(Clone, Copy, Debug)]
 pub struct TcpOptions {
-    /// Enable keepalive after this much idle time. [`Duration::MAX`] leaves
+    /// Enable keepalive after this much idle time. [`straumr_time::Timeout::Off`] leaves
     /// the setting of the system as it is. Rounded up to a positive
     /// whole second on Unix or millisecond on Windows, and down to 32767
     /// seconds, a little over nine hours, since Linux takes no more. The
@@ -336,20 +340,20 @@ pub struct TcpOptions {
     /// on Windows.
     /// A finite setting fails as unsupported on OpenBSD, Haiku and Vita.
     /// An OS error setting the idle time can leave probes enabled.
-    pub keepalive: Duration,
+    pub keepalive: Timeout,
     /// On Linux and Android, bound unacknowledged data using the larger of this floor
     /// and the HTTP write timeout, or 24 days, the longest the kernel takes,
-    /// if that is longer or there is none. [`Duration::MAX`] keeps
+    /// if that is longer or there is none. [`straumr_time::Timeout::Off`] keeps
     /// the kernel default, which gives up after a quarter of an hour or so.
     /// A configured bound rounds up to at least one millisecond.
-    pub user_timeout_floor: Duration,
+    pub user_timeout_floor: Timeout,
 }
 /// Both are left to the system.
 impl Default for TcpOptions {
     fn default() -> Self {
         Self {
-            keepalive: Duration::MAX,
-            user_timeout_floor: Duration::MAX,
+            keepalive: Timeout::Off,
+            user_timeout_floor: Timeout::Off,
         }
     }
 }
@@ -361,27 +365,29 @@ pub enum UserTimeout {
     Set(Duration),
 }
 impl TcpOptions {
-    /// Rounded keepalive idle time. None leaves the socket setting unchanged.
+    /// Rounded keepalive idle time. Off leaves the socket setting unchanged.
     #[must_use]
-    pub fn effective_keepalive(self) -> Option<Duration> {
+    pub fn effective_keepalive(self) -> Timeout {
         use straumr_time::tcp::Keepalive;
         match Keepalive::new(self.keepalive) {
-            Keepalive::Inherit => None,
-            Keepalive::Set(idle) => Some(idle.duration()),
+            Keepalive::Inherit => Timeout::Off,
+            Keepalive::Set(idle) => Timeout::After(idle.duration()),
         }
     }
     /// The TCP user timeout this server will request for an accepted socket.
     /// This describes the platform policy before any socket option error.
     #[must_use]
-    pub fn effective_user_timeout(self, write_timeout: Duration) -> UserTimeout {
-        let Some(floor) = straumr_time::limit(self.user_timeout_floor) else {
+    pub fn effective_user_timeout(self, write_timeout: Timeout) -> UserTimeout {
+        let Timeout::After(floor) = self.user_timeout_floor else {
             return UserTimeout::Inherit;
         };
         if !cfg!(any(target_os = "linux", target_os = "android")) {
             return UserTimeout::Unsupported;
         }
         let longest = Duration::from_millis(i32::MAX as u64);
-        let time = floor.max(write_timeout).min(longest);
+        let time = floor
+            .max(write_timeout.budget().capped(longest))
+            .min(longest);
         let millis = time.as_secs() * 1000 + u64::from(time.subsec_nanos().div_ceil(1_000_000));
         UserTimeout::Set(Duration::from_millis(millis.max(1)))
     }
@@ -392,17 +398,16 @@ impl TcpOptions {
     /// goes by, leaves both to the system.
     #[cfg(feature = "web")]
     pub(crate) const WEB: Self = Self {
-        keepalive: straumr_time::tcp::DEFAULT_TCP_KEEPALIVE,
-        user_timeout_floor: tuning::web::DEFAULT_USER_TIMEOUT_FLOOR,
+        keepalive: Timeout::After(straumr_time::tcp::DEFAULT_TCP_KEEPALIVE),
+        user_timeout_floor: Timeout::Off,
     };
 
-    /// What is capped or ignored here is no diagnostic. The floor is on by default
-    /// in the web servers and only Linux knows it, so every start elsewhere would
+    /// What is capped or ignored here is no diagnostic. Only Linux and Android know the floor, so every start elsewhere would
     /// warn of nothing anybody can change. The caps are hours or weeks long and
     /// harmless, and the options say so themselves.
     ///
     /// A connection that is over takes no option on macOS. There it goes on without them.
-    fn apply(self, socket: &socket2::SockRef<'_>, write_timeout: Duration) -> std::io::Result<()> {
+    fn apply(self, socket: &socket2::SockRef<'_>, write_timeout: Timeout) -> std::io::Result<()> {
         use straumr_time::sockets::{OptionName, set_option};
         #[expect(
             clippy::disallowed_methods,
@@ -433,19 +438,19 @@ impl TcpOptions {
 #[test]
 fn tcp_options_describe_host_policy() {
     let options = TcpOptions {
-        keepalive: Duration::ZERO,
-        user_timeout_floor: Duration::ZERO,
+        keepalive: Timeout::After(Duration::ZERO),
+        user_timeout_floor: Timeout::After(Duration::ZERO),
     };
     assert_eq!(
         options.effective_keepalive(),
-        Some(if cfg!(windows) {
+        Timeout::After(if cfg!(windows) {
             Duration::from_millis(1)
         } else {
             Duration::from_secs(1)
         })
     );
     assert_eq!(
-        options.effective_user_timeout(Duration::ZERO),
+        options.effective_user_timeout(Timeout::After(Duration::ZERO)),
         if cfg!(any(target_os = "linux", target_os = "android")) {
             UserTimeout::Set(Duration::from_millis(1))
         } else {
@@ -453,7 +458,7 @@ fn tcp_options_describe_host_policy() {
         }
     );
     assert_eq!(
-        TcpOptions::default().effective_user_timeout(Duration::ZERO),
+        TcpOptions::default().effective_user_timeout(Timeout::After(Duration::ZERO)),
         UserTimeout::Inherit
     );
 }
@@ -471,20 +476,36 @@ fn tcp_timers_take_every_budget() {
     let ms = Duration::from_millis;
     let longest = ms(i32::MAX as u64);
     for (floor, write, set) in [
-        (Duration::MAX, ms(5), None),
-        (ms(9), ms(5), Some(ms(9))),
-        (ms(5), ms(9), Some(ms(9))),
-        (ms(5), Duration::from_micros(9100), Some(ms(10))),
-        (Duration::ZERO, Duration::ZERO, Some(ms(1))),
-        (Duration::ZERO, Duration::from_nanos(1), Some(ms(1))),
-        (ms(5), longest + ms(1), Some(longest)),
-        (ms(5), Duration::MAX, Some(longest)),
+        (Timeout::Off, Timeout::After(ms(5)), None),
+        (Timeout::After(ms(9)), Timeout::After(ms(5)), Some(ms(9))),
+        (Timeout::After(ms(5)), Timeout::After(ms(9)), Some(ms(9))),
+        (
+            Timeout::After(ms(5)),
+            Timeout::After(Duration::from_micros(9100)),
+            Some(ms(10)),
+        ),
+        (
+            Timeout::After(Duration::ZERO),
+            Timeout::After(Duration::ZERO),
+            Some(ms(1)),
+        ),
+        (
+            Timeout::After(Duration::ZERO),
+            Timeout::After(Duration::from_nanos(1)),
+            Some(ms(1)),
+        ),
+        (
+            Timeout::After(ms(5)),
+            Timeout::After(longest + ms(1)),
+            Some(longest),
+        ),
+        (Timeout::After(ms(5)), Timeout::Off, Some(longest)),
     ] {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let socket = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let socket = socket2::SockRef::from(&socket);
         let options = TcpOptions {
-            keepalive: Duration::MAX,
+            keepalive: Timeout::Off,
             user_timeout_floor: floor,
         };
         assert_eq!(
@@ -518,10 +539,10 @@ fn tcp_keepalive_rounds_up_to_what_the_kernel_takes() {
         (u64::MAX, 32_767),
     ] {
         TcpOptions {
-            keepalive: Duration::from_millis(millis),
+            keepalive: Timeout::After(Duration::from_millis(millis)),
             ..TcpOptions::default()
         }
-        .apply(&socket, tuning::DEFAULT_WRITE_TIMEOUT)
+        .apply(&socket, Timeout::After(tuning::DEFAULT_WRITE_TIMEOUT))
         .unwrap();
         assert!(socket.keepalive().unwrap());
         assert_eq!(

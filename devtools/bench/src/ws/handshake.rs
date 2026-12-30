@@ -406,7 +406,8 @@ impl Work {
         offers: &[&str],
     ) -> Result<blocking::WebSocket<S>, Failure> {
         let handshake = Plan::client(offers, self.nonce)?;
-        let deadline = Deadline::after(Instant::now(), straumr_ws::OPENING_TIMEOUT);
+        let deadline =
+            Deadline::after(straumr_time::Reading::system(), straumr_ws::OPENING_TIMEOUT);
         let (ws, protocol) = blocking::connect_over(stream, HOST, PATH, &handshake, deadline)
             .map_err(|e| e.to_string())?;
         self.selected(protocol.as_deref())?;

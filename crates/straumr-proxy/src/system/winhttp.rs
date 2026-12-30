@@ -11,7 +11,7 @@ use crate::{
     pac::{Pac, WinSource as Source},
     secret::SecretText,
 };
-use std::{collections::HashMap, ffi::c_void, ptr, time::Duration};
+use std::{collections::HashMap, ffi::c_void, ptr};
 use straumr_base::RankedGuard;
 use straumr_crypto::Zeroize;
 use windows_sys::Win32::{
@@ -189,7 +189,7 @@ fn start_error(source: &Source) -> Error {
 }
 
 impl Session {
-    pub fn new(timeout: Duration, source: &Source) -> Result<Self> {
+    pub fn new(timeout: straumr_time::Timeout, source: &Source) -> Result<Self> {
         let agent = wide("straumr-proxy");
         // SAFETY: `agent` outlives the call and the null pointers are what
         // this access type asks for.
@@ -208,10 +208,13 @@ impl Session {
         let handle = Handle(handle);
         // Zero is no limit to WinHTTP, so it stands for one that is off and
         // never for one that is short.
-        let ms = straumr_time::limit(timeout).map_or(0, |timeout| {
-            let ms = timeout.as_nanos().div_ceil(1_000_000).max(1);
-            i32::try_from(ms).unwrap_or(i32::MAX)
-        });
+        let ms = match timeout {
+            straumr_time::Timeout::Off => 0,
+            straumr_time::Timeout::After(timeout) => {
+                let ms = timeout.as_nanos().div_ceil(1_000_000).max(1);
+                i32::try_from(ms).unwrap_or(i32::MAX)
+            }
+        };
         // SAFETY: the handle is open.
         if unsafe { WinHttpSetTimeouts(handle.0, ms, ms, ms, ms) } == 0 {
             return Err(start_error(source));

@@ -1533,6 +1533,7 @@ dependencies = [
  "straumr-server",
  "straumr-sftp",
  "straumr-test-support",
+ "straumr-time",
  "straumr-tls",
  "straumr-ws",
  "tokio",
@@ -1665,6 +1666,7 @@ dependencies = [
  "straumr-base",
  "straumr-test-http1",
  "straumr-test-support",
+ "straumr-time",
 ]
 
 [[package]]

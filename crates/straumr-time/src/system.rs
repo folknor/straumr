@@ -28,6 +28,11 @@ use straumr_base::{
 pub struct SystemClock;
 
 impl SystemClock {
+    pub(crate) fn sample() -> Instant {
+        // real-time: this is the system clock itself, with no application callbacks.
+        Instant::now()
+    }
+
     /// A cancellable, one-shot callback for a queue with no polling task.
     /// Also wakes on keeper failure. The caller checks the time again.
     #[doc(hidden)]
@@ -51,18 +56,16 @@ impl SystemClock {
 }
 
 impl Clock for SystemClock {
+    fn base(&self) -> crate::TimeBase {
+        crate::TimeBase::System
+    }
     fn now(&self) -> Instant {
-        // real-time: this is the clock.
-        Instant::now()
+        Self::sample()
     }
 
     fn sleep_until(&self, at: Instant) -> Sleep {
         // real-time: this is the clock.
         Box::pin(SystemSleep::on(&TIMERS, at))
-    }
-
-    fn keeps_system_time(&self) -> bool {
-        true
     }
 }
 
@@ -669,7 +672,7 @@ mod tests {
         let huge = Duration::MAX - Duration::from_nanos(1);
         let end = Cutoff::after(Arc::new(SystemClock), huge);
         assert!(block_on(poll_once(end.wait())).is_none());
-        assert!(end.left() > MAX_WAIT);
+        assert!(end.left() > crate::Remaining::For(MAX_WAIT));
     }
 
     #[test]

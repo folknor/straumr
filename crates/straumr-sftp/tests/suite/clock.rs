@@ -47,13 +47,14 @@ fn a_moved_clock_ends_every_blocking_wait_for_a_reply() {
         );
 
         for (deadline, expected) in [
-            (Duration::MAX, Timeout::Idle),
-            (4 * SECOND, Timeout::Deadline),
+            (straumr_time::Timeout::Off, Timeout::Idle),
+            (straumr_time::Timeout::After(Duration::MAX), Timeout::Idle),
+            (straumr_time::Timeout::After(4 * SECOND), Timeout::Deadline),
         ] {
             let clock = HandClock::new();
             let mut sftp = mute(on(&clock));
             sftp.set_deadline(deadline);
-            clock.run_out(deadline.min(5 * SECOND), || true);
+            clock.run_out(deadline.budget().capped(5 * SECOND), || true);
             let error = sftp.stat(remote("/a")).unwrap_err();
             assert!(
                 matches!(error, Error::TimedOut { limit, .. } if limit.kind() == expected),
@@ -99,10 +100,9 @@ fn a_clock_that_stands_still_ends_nothing() {
 fn a_session_can_begin_at_the_end_of_the_clock() {
     straumr_test_support::watched(straumr_test_support::patience(), || {
         let nearly = Duration::MAX - Duration::from_nanos(1);
-        let last = straumr_time::Deadline::after(Instant::now(), nearly)
-            .instant()
-            .unwrap();
-        let clock = HandClock::at(last - SECOND);
+        let last = straumr_time::Deadline::after(straumr_time::Reading::system(), nearly)
+            .expect("finite deadline");
+        let clock = HandClock::at(last.on(straumr_time::TimeBase::System) - SECOND);
         let mut sftp = scripted(on(&clock), |read, write| {
             write.write_all(&version(&[]))?;
             let request = expect_request(read)?;
@@ -230,6 +230,11 @@ struct Tricky(Arc<Mutex<Instant>>, Trick);
 
 // own clock: the tricks are of its sleeps.
 impl Clock for Tricky {
+    fn base(&self) -> straumr_time::TimeBase {
+        static ID: std::sync::LazyLock<straumr_time::Timeline> =
+            std::sync::LazyLock::new(straumr_time::Timeline::unique);
+        straumr_time::TimeBase::Independent(*ID)
+    }
     fn now(&self) -> Instant {
         *self.0.lock().unwrap()
     }

@@ -3,6 +3,7 @@
 //! For private defaults we check the source of the initializer and its inputs.
 //! That checks the binding, not what happens on the wire.
 use std::time::Duration;
+use straumr_time::Timeout;
 
 const GUIDE: &str = include_str!("../../../docs/timeouts-and-errors.md");
 const SECURITY: &str = include_str!("../../../docs/security.md");
@@ -56,10 +57,10 @@ fn tables(name: &str, expected: &[(&str, &[Row])]) {
     );
 }
 
-fn time(d: Duration) -> String {
-    if d == Duration::MAX {
+fn time(d: impl Into<Timeout>) -> String {
+    let Timeout::After(d) = d.into() else {
         return "off".into();
-    }
+    };
     assert_eq!(d.subsec_nanos() % 1_000_000, 0, "{d:?}");
     if d.subsec_nanos() == 0 {
         format!("{} s", d.as_secs())
@@ -68,7 +69,7 @@ fn time(d: Duration) -> String {
     }
 }
 
-fn optional(d: Option<Duration>) -> String {
+fn optional(d: Option<Timeout>) -> String {
     d.map_or_else(|| "`None`".into(), |d| format!("`Some({})`", time(d)))
 }
 
@@ -94,6 +95,10 @@ fn contains_once(text: &str, claim: &str) {
 
 // Bind the printed name to the same tokens Rust resolves.
 macro_rules! method {
+    ($path:path, $arg:ty) => {{
+        let _: fn(Keepalive, $arg) -> Keepalive = $path;
+        concat!("`", stringify!($path), "`")
+    }};
     ($path:path) => {{
         let _ = $path;
         concat!("`", stringify!($path), "`")
@@ -440,8 +445,8 @@ fn guide_server() {
         ExchangeConfig::streaming().limits,
         Limits::new().with_max_body(BodyLimit(u64::MAX))
     );
-    assert_eq!(t.tcp.keepalive, Duration::MAX);
-    assert_eq!(t.tcp.user_timeout_floor, Duration::MAX);
+    assert_eq!(t.tcp.keepalive, Timeout::Off);
+    assert_eq!(t.tcp.user_timeout_floor, Timeout::Off);
     let tcp = w.transport.tcp;
     for config in [&w, &sync.config, &runtime.config] {
         assert_eq!(config.transport.tcp.keepalive, tcp.keepalive);
@@ -566,7 +571,7 @@ fn guide_server() {
         tls::Stream::set_write_timeout,
     );
     let workers = 256;
-    let _: fn(web::Concurrency, usize, Duration) -> web::Concurrency = web::Concurrency::queue;
+    let _: fn(web::Concurrency, usize, Timeout) -> web::Concurrency = web::Concurrency::queue;
     tables(
         "server",
         &[
@@ -639,7 +644,7 @@ fn guide_server() {
                 "| Interval | Default | What it controls |",
                 &[
                     field!(TransportConfig, read_slice.get()),
-                    field!(Admission, accept_retry),
+                    field!(Admission, accept_retry.get()),
                     field!(Admission, listener_poll_retry.get()),
                     field!(Admission, worker_retry.get()),
                     field!(blocking::Config, disconnect_poll_interval.get()),
@@ -718,10 +723,11 @@ fn guide_signer() {
         GUIDE,
         "| Signer polling | 50 µs to 10 ms | Without a descriptor the driver waits 50 µs before asking again. Each pause grows by an eighth up to 10 ms. |",
     );
-    let _ = straumr_tls::tls::Readiness::wait_timeout;
+    let _ = straumr_tls::tls::Readiness::wait_timeout
+        as fn(&straumr_tls::tls::Readiness, Duration) -> _;
     contains_once(
         GUIDE,
-        "`Readiness::wait_timeout(Duration::MAX)` waits indefinitely for the signer.",
+        "`Readiness::wait_timeout(straumr_time::Timeout::Off)` waits indefinitely for the signer.",
     );
 }
 
@@ -733,12 +739,15 @@ fn guide_websocket() {
     };
     let dial = straumr_http::socket::DialOptions::default();
     let keep = Keepalive::default();
-    assert_eq!(keep.ping_interval(), None);
-    assert_eq!(keep.idle_timeout(), None);
-    assert_eq!(keep.close_timeout(), Some(Keepalive::DEFAULT_CLOSE_TIMEOUT));
+    assert_eq!(keep.ping_interval(), Timeout::Off);
+    assert_eq!(keep.idle_timeout(), Timeout::Off);
+    assert_eq!(
+        keep.close_timeout(),
+        Timeout::After(Keepalive::DEFAULT_CLOSE_TIMEOUT)
+    );
     assert_eq!(
         keep.message_timeout(),
-        Some(Keepalive::DEFAULT_MESSAGE_TIMEOUT)
+        Timeout::After(Keepalive::DEFAULT_MESSAGE_TIMEOUT)
     );
     macro_rules! dialer {
         ($name:ident) => {{
@@ -768,7 +777,10 @@ fn guide_websocket() {
     );
     let drain = straumr_http_core::RefusalDrain::DEFAULT;
     let transport = straumr_server::TransportConfig::default();
-    assert_eq!(drain.timeout, transport.linger_timeout);
+    assert_eq!(
+        drain.timeout,
+        transport.linger_timeout.expect("finite default")
+    );
     assert_eq!(drain.bytes, transport.linger_bytes);
     let refusal = GUIDE
         .lines()
@@ -778,11 +790,11 @@ fn guide_websocket() {
     let _ = (
         AcceptPolicy::with_write_timeout,
         straumr_ws::ClientOptions::with_write_timeout,
-        Connection::with_write_timeout,
+        Connection::with_write_timeout::<Duration>,
     );
     assert_eq!(
         AcceptPolicy::new(),
-        AcceptPolicy::new().with_write_timeout(Duration::MAX)
+        AcceptPolicy::new().with_write_timeout(Timeout::Off)
     );
     let (policy, client) = (AcceptPolicy::new(), ClientHandshake::template());
     assert_eq!(policy.max_request_head(), client.max_request_head());
@@ -826,10 +838,16 @@ fn guide_websocket() {
                     ),
                     (dialer!(with_tcp_keepalive), time(dial.keepalive)),
                     (dialer!(with_attempt_delay), time(dial.attempt_delay)),
-                    (method!(Keepalive::with_ping_interval), "off".into()),
-                    (method!(Keepalive::with_idle_timeout), "off".into()),
                     (
-                        method!(Keepalive::with_close_timeout),
+                        method!(Keepalive::with_ping_interval, straumr_time::NonZeroDuration),
+                        "off".into(),
+                    ),
+                    (
+                        method!(Keepalive::with_idle_timeout, Duration),
+                        "off".into(),
+                    ),
+                    (
+                        method!(Keepalive::with_close_timeout, Duration),
                         format!(
                             "{} (`Keepalive::DEFAULT_CLOSE_TIMEOUT`)",
                             time(Keepalive::DEFAULT_CLOSE_TIMEOUT)
@@ -840,7 +858,7 @@ fn guide_websocket() {
                         "off".into(),
                     ),
                     (
-                        method!(Keepalive::with_message_timeout),
+                        method!(Keepalive::with_message_timeout, Duration),
                         format!(
                             "{} (`Keepalive::DEFAULT_MESSAGE_TIMEOUT`)",
                             time(Keepalive::DEFAULT_MESSAGE_TIMEOUT)
@@ -907,8 +925,11 @@ fn guide_proxy() {
     let config = ProxyConnector::new(builder.build()).settings();
     let margin = Duration::from_secs(1);
     let timeout = config.timeout;
-    assert_eq!(timeout, DEFAULT_CONNECT_TIMEOUT.saturating_sub(margin));
-    assert_eq!(config.keepalive, DEFAULT_TCP_KEEPALIVE);
+    assert_eq!(
+        timeout,
+        Timeout::After(DEFAULT_CONNECT_TIMEOUT.saturating_sub(margin))
+    );
+    assert_eq!(config.keepalive, Timeout::After(DEFAULT_TCP_KEEPALIVE));
     let down = config.down_ttl;
     let backoff = config.login_backoff;
     let lookup = times.lookup_timeout;
@@ -977,7 +998,7 @@ fn guide_proxy() {
         CONNECTOR,
         &format!(
             "For everything from the lookup to the open stream, {} seconds by /// default.",
-            timeout.as_secs()
+            timeout.expect("finite test budget").as_secs()
         ),
     );
     contains_once(
@@ -991,36 +1012,48 @@ fn guide_proxy() {
         RESOLVER,
         "How long successful settings reads are kept, one minute by default.",
     );
-    assert_eq!(refresh, Duration::from_secs(60));
+    assert_eq!(refresh, Timeout::After(Duration::from_secs(60)));
     contains_once(
         RESOLVER,
         &format!(
             "after at most {} seconds by default. pub fn refresh",
-            failure.as_secs()
+            failure.expect("finite test budget").as_secs()
         ),
     );
     contains_once(
         RESOLVER,
         &format!(
             "For reading settings or getting a script, {} seconds by default.",
-            lookup.as_secs()
+            lookup.expect("finite test budget").as_secs()
         ),
     );
-    assert_eq!(script.quarantine.subsec_nanos(), 0);
+    assert_eq!(
+        script
+            .quarantine
+            .expect("finite test budget")
+            .subsec_nanos(),
+        0
+    );
     for claim in [
-        format!("`refresh`, default {} seconds", refresh.as_secs()),
+        format!(
+            "`refresh`, default {} seconds",
+            refresh.expect("finite test budget").as_secs()
+        ),
         format!(
             "`settings_failure_ttl`, default {} seconds",
-            failure.as_secs()
+            failure.expect("finite test budget").as_secs()
         ),
         format!(
             "`PacScriptTuning::quarantine`, default {} seconds",
-            script.quarantine.as_secs()
+            script.quarantine.expect("finite test budget").as_secs()
         ),
-        format!("`with_down_ttl` (default {} seconds)", down.as_secs()),
+        format!(
+            "`with_down_ttl` (default {} seconds)",
+            down.expect("finite test budget").as_secs()
+        ),
         format!(
             "`ProxyConnector::with_login_backoff` (default {} seconds)",
-            backoff.as_secs()
+            backoff.expect("finite test budget").as_secs()
         ),
     ] {
         contains_once(DISCOVERY, &claim);
@@ -1062,4 +1095,62 @@ fn guide_proxy_limits() {
     ] {
         contains_once(DISCOVERY, claim);
     }
+}
+
+/// These drivers must refuse the clock before spawning work, opening a connection
+/// or parking the only thread that can run its timers.
+#[tokio::test(flavor = "current_thread")]
+async fn a_blocking_driver_refuses_a_clock_that_needs_its_executor() {
+    use std::sync::Arc;
+    use straumr_http::{BlockingClient, ContextError};
+    use straumr_proxy::{Resolver, Target, UnsupportedFeature};
+    use straumr_sftp::{SessionOptions, SettingFault, Sftp};
+    use straumr_ws::{ClientHandshake, DialError, Dialer, blocking};
+
+    let clock: Arc<dyn straumr_time::Clock> = Arc::new(straumr_time::TokioClock::current());
+    let config = straumr_http::Config {
+        clock: Some(Arc::clone(&clock)),
+        ..Default::default()
+    };
+    let error = BlockingClient::try_new(config).err().unwrap();
+    assert_eq!(
+        std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<ContextError>(),
+        Some(&ContextError::BlockingClock)
+    );
+
+    let mut server = straumr_server::blocking::Config::default();
+    server.transport.clocks.monotonic = Some(Arc::clone(&clock));
+    assert_eq!(
+        server.validate(),
+        Err(straumr_server::InvalidSetting::BlockingClock)
+    );
+
+    let resolver = Resolver::builder().clock(Arc::clone(&clock)).build();
+    let target = Target::parse("http://example.invalid/").unwrap();
+    assert!(matches!(
+        resolver.lookup(&target),
+        Err(straumr_proxy::Error::Unsupported(
+            UnsupportedFeature::BlockingClock
+        ))
+    ));
+
+    let dialer = Dialer::new().with_clock(Arc::clone(&clock));
+    let failure = blocking::dial(
+        "ws://example.invalid/",
+        &ClientHandshake::template(),
+        &dialer,
+    )
+    .unwrap_err();
+    assert!(matches!(failure.reason, DialError::BlockingClock));
+
+    let options = SessionOptions {
+        clock: Some(clock),
+        ..Default::default()
+    };
+    let result = Sftp::from_io(std::io::empty(), std::io::sink(), None, options);
+    assert!(
+        matches!(result, Err(straumr_sftp::Error::InvalidConfig(error)) if error.fault()==SettingFault::BlockingClock)
+    );
 }

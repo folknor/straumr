@@ -10,7 +10,6 @@ use super::super::{
 use std::{
     sync::{Arc, atomic::AtomicBool},
     task::Poll,
-    time::Instant,
 };
 
 /// What a connection that waits asks of its executor.
@@ -34,7 +33,7 @@ pub(super) enum Ask {
     Duplex {
         input: bool,
         room: bool,
-        wake: Option<Instant>,
+        wake: straumr_time::Deadline,
         told: bool,
         /// Something went either way since the last time it asked.
         moved: bool,

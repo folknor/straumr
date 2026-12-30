@@ -4,8 +4,10 @@ use super::{
 };
 use crate::clock::system;
 use crate::{blocking::endpoint::Security, time::expired};
+use std::time::Duration;
 use std::{io::Read, sync::mpsc};
 use straumr_test_support::{AskedClock, Connection, HandClock, Peer, eventually, patience};
+use straumr_time::Timeout;
 
 const SHORT: Duration = Duration::from_millis(100);
 const KEY: u64 = 7;
@@ -24,14 +26,19 @@ impl Rig {
     fn after(&self, time: Duration) -> Deadline {
         Deadline::after(self.outbox.now(), time)
     }
-    fn new(limit: usize, timeout: Duration) -> Self {
+    fn new(limit: usize, timeout: impl Into<Timeout>) -> Self {
         Self::timed(system(), limit, timeout)
     }
-    fn timed(clock: Arc<dyn Clock>, limit: usize, timeout: Duration) -> Self {
+    fn timed(clock: Arc<dyn Clock>, limit: usize, timeout: impl Into<Timeout>) -> Self {
         let retry = crate::tuning::web::DEFAULT_POLL_RETRY;
         Self::retrying(clock, limit, timeout, retry)
     }
-    fn retrying(clock: Arc<dyn Clock>, limit: usize, timeout: Duration, retry: Duration) -> Self {
+    fn retrying(
+        clock: Arc<dyn Clock>,
+        limit: usize,
+        timeout: impl Into<Timeout>,
+        retry: Duration,
+    ) -> Self {
         // On Unix a full socket stays full until the peer reads. Where
         // only TCP is available, bound both buffers before the first write.
         #[cfg(unix)]
@@ -61,9 +68,9 @@ impl Rig {
             (socket.clone(), KEY.into()),
             &poller,
             ShutdownHandle::detached(),
-            Deadline::NEVER,
+            Deadline::Never,
             clock,
-            (limit, timeout),
+            (limit, timeout.into()),
         );
         outbox.begin().unwrap();
         Self {
@@ -76,7 +83,7 @@ impl Rig {
         }
     }
     fn push(&self, n: usize) {
-        let pushed = self.outbox.push(&vec![1; n], Deadline::NEVER);
+        let pushed = self.outbox.push(&vec![1; n], Deadline::Never);
         assert_eq!(pushed.unwrap(), Some(n));
     }
     /// The state of the outbox once the connection may go on.
@@ -123,10 +130,10 @@ fn a_queue_goes_out_by_itself_and_in_order() {
     // For as long as the peer takes nothing it waits on the poller.
     rig.wait_for("nothing is registered", |rig| rig.poller.parked() == 1);
     rig.outbox.begin().unwrap();
-    let tail = rig.outbox.push(b"tail", Deadline::NEVER).unwrap();
+    let tail = rig.outbox.push(b"tail", Deadline::Never).unwrap();
     assert_eq!(tail, Some(4));
     rig.outbox.finish().unwrap();
-    let late = rig.outbox.push(b"x", Deadline::NEVER).unwrap_err();
+    let late = rig.outbox.push(b"x", Deadline::Never).unwrap_err();
     assert_eq!(late.kind(), ErrorKind::BrokenPipe);
     let mut got = Vec::new();
     rig.peer.read_to_end(&mut got).unwrap();
@@ -179,14 +186,14 @@ fn a_unix_peer_that_reads_no_more_is_found_without_any_timeout() {
             .unwrap();
         near.set_nonblocking(true).unwrap();
         let socket = Endpoint::Unix(Arc::new(near));
-        let mut rig = Rig::new(usize::MAX, Duration::MAX);
+        let mut rig = Rig::new(usize::MAX, Timeout::Off);
         rig.outbox = Outbox::new(
             (socket.clone(), KEY.into()),
             &rig.poller,
             ShutdownHandle::detached(),
-            Deadline::NEVER,
+            Deadline::Never,
             system(),
-            (usize::MAX, Duration::MAX),
+            (usize::MAX, Timeout::Off),
         );
         rig.outbox.begin().unwrap();
         rig.push(LOTS);
@@ -226,7 +233,7 @@ fn the_time_of_a_queue_stays_as_it_was() {
     let mut rig = Rig::new(usize::MAX, patience());
     rig.push(LOTS);
     let end = rig.outbox.lock().end;
-    rig.outbox.set_timeout(SHORT);
+    rig.outbox.set_timeout(Timeout::After(SHORT));
     rig.push(1);
     rig.take(LOTS + 1);
     assert!(rig.outbox.lock().end >= end);
@@ -291,7 +298,7 @@ fn a_writer_makes_room_itself_when_there_is_no_thread() {
 /// nothing.
 #[test]
 fn a_pump_without_a_thread_does_not_keep_an_abandoned_socket() {
-    let rig = Rig::new(usize::MAX, Duration::MAX);
+    let rig = Rig::new(usize::MAX, Timeout::Off);
     rig.threads.set_barren(true);
     rig.push(LOTS);
     rig.poller.stopping();
@@ -315,7 +322,7 @@ fn a_pump_without_a_thread_does_not_keep_an_abandoned_socket() {
 /// Although the queue is full, which a write has to wait for otherwise.
 #[test]
 fn a_write_after_the_close_fails_at_once() {
-    let rig = Rig::new(BLOCK, Duration::MAX);
+    let rig = Rig::new(BLOCK, Timeout::Off);
     rig.push(LOTS);
     rig.outbox.finish().unwrap();
     let error = rig.outbox.room().unwrap_err();
@@ -355,14 +362,17 @@ fn a_write_outside_of_a_call_waits_for_the_queue() {
 #[test]
 fn a_write_behind_the_queue_goes_by_the_end_of_the_driver() {
     use crate::blocking::{Stream as _, transport::Transport};
-    let rig = Rig::new(usize::MAX, Duration::MAX);
+    let rig = Rig::new(usize::MAX, Timeout::Off);
     rig.push(LOTS);
     assert!(matches!(rig.outbox.rest(), Rest::Queued));
     let link = Transport::Plain(rig.socket.clone()).queue(Arc::clone(&rig.outbox));
     let mut stream = &link;
     stream.end_at(&system(), rig.after(SHORT));
     let error = stream
-        .write_within(b"x", Duration::from_secs(3600))
+        .write_within(
+            b"x",
+            straumr_time::Remaining::For(Duration::from_secs(3600)),
+        )
         .unwrap_err();
     assert!(rig.outbox.is_behind(&error));
     assert!(late(&rig.outbox.check().unwrap_err()));
@@ -374,7 +384,7 @@ fn a_write_behind_the_queue_goes_by_the_end_of_the_driver() {
 #[test]
 fn a_write_outside_of_a_call_that_runs_out_ends_the_connection() {
     for (barren, closed) in [(false, false), (true, false), (false, true), (true, true)] {
-        let mut rig = Rig::new(usize::MAX, Duration::MAX);
+        let mut rig = Rig::new(usize::MAX, Timeout::Off);
         rig.threads.set_barren(barren);
         rig.push(LOTS);
         if closed {
@@ -411,7 +421,7 @@ fn a_write_outside_of_a_call_that_runs_out_ends_the_connection() {
 #[test]
 fn a_pump_that_comes_late_finds_the_failure() {
     // Nobody looks at a paused one by himself for a while.
-    let rig = Rig::retrying(system(), usize::MAX, Duration::MAX, patience() * 12);
+    let rig = Rig::retrying(system(), usize::MAX, Timeout::Off, patience() * 12);
     let mut state = rig.outbox.lock();
     state.pumping = true;
     state.queue.extend([1; 8]);
@@ -435,19 +445,25 @@ fn a_pump_that_comes_late_finds_the_failure() {
 
 #[test]
 fn a_wait_for_room_begins_anew_as_the_queue_gets_shorter() {
-    let now = Instant::now();
+    let now = straumr_time::Reading::system();
     let at = |steps| now + SHORT * steps;
     let mut stall = Stall::default();
-    let first = Deadline::at(at(4));
-    assert_eq!(stall.end(9, now, SHORT * 4), (first, true));
+    let first = Deadline::At(at(4));
+    assert_eq!(stall.end(9, now, Timeout::After(SHORT * 4)), (first, true));
     // It has the time that was set as it began.
-    assert_eq!(stall.end(9, at(1), SHORT), (first, false));
-    assert_eq!(stall.end(9, at(5), Duration::MAX), (first, false));
+    assert_eq!(stall.end(9, at(1), Timeout::After(SHORT)), (first, false));
+    assert_eq!(stall.end(9, at(5), Timeout::Off), (first, false));
     // Whoever has sent some.
-    let second = Deadline::at(at(7));
-    assert_eq!(stall.end(8, at(5), SHORT * 2), (second, true));
-    assert_eq!(stall.end(8, at(6), SHORT * 9), (second, false));
-    assert_eq!(stall.end(1, at(6), Duration::MAX), (Deadline::NEVER, true));
+    let second = Deadline::At(at(7));
+    assert_eq!(
+        stall.end(8, at(5), Timeout::After(SHORT * 2)),
+        (second, true)
+    );
+    assert_eq!(
+        stall.end(8, at(6), Timeout::After(SHORT * 9)),
+        (second, false)
+    );
+    assert_eq!(stall.end(1, at(6), Timeout::Off), (Deadline::Never, true));
 }
 
 /// The queue may wait for ever, but not whoever wants to add to it now.
@@ -455,9 +471,9 @@ fn a_wait_for_room_begins_anew_as_the_queue_gets_shorter() {
 fn a_wait_for_room_has_the_time_that_is_set_now() {
     const HOUR: Duration = Duration::from_secs(3600);
     let clock = HandClock::new();
-    let rig = Rig::timed(clock.handle(), BLOCK, Duration::MAX);
+    let rig = Rig::timed(clock.handle(), BLOCK, Timeout::Off);
     rig.push(LOTS);
-    rig.outbox.set_timeout(HOUR * 10);
+    rig.outbox.set_timeout(Timeout::After(HOUR * 10));
     thread::scope(|scope| {
         let (mut peer, clock) = (rig.peer.try_clone().unwrap(), &clock);
         scope.spawn(move || {
@@ -470,9 +486,9 @@ fn a_wait_for_room_has_the_time_that_is_set_now() {
         assert!(rig.outbox.room().unwrap() > 0);
     });
     // Whether or not this is a new queue, it may wait for ever as well.
-    rig.outbox.set_timeout(Duration::MAX);
+    rig.outbox.set_timeout(Timeout::Off);
     rig.push(LOTS);
-    rig.outbox.set_timeout(HOUR * 4);
+    rig.outbox.set_timeout(Timeout::After(HOUR * 4));
     let socket = rig.socket.clone();
     let (waiting, over) = mpsc::channel::<()>();
     let (error, waited) = thread::scope(|scope| {
@@ -515,9 +531,9 @@ fn a_failure_is_named_once_and_for_what_ended_the_connection() {
             (rig.socket.clone(), KEY.into()),
             &rig.poller,
             ShutdownHandle::detached(),
-            Deadline::at(Instant::now()),
+            Deadline::At(straumr_time::Reading::system()),
             system(),
-            (usize::MAX, patience()),
+            (usize::MAX, Timeout::After(patience())),
         );
         for error in [outbox.fail(found), outbox.check().unwrap_err()] {
             assert!(matches!(error,Halt::Over(r) if r==reason));
@@ -556,9 +572,9 @@ fn a_failure_that_does_not_count_is_dropped_without_the_lock() {
         (rig.socket.clone(), KEY.into()),
         &rig.poller,
         ShutdownHandle::detached(),
-        Deadline::at(Instant::now()),
+        Deadline::At(straumr_time::Reading::system()),
         system(),
-        (usize::MAX, patience()),
+        (usize::MAX, Timeout::After(patience())),
     );
     drop(rig.outbox.fail(ErrorKind::BrokenPipe.into()));
     let (dropped, drops) = mpsc::channel();
@@ -635,18 +651,18 @@ fn a_failure_is_known_again_as_a_cause_and_by_nothing_else() {
 #[test]
 fn a_stop_shortens_the_wait_and_an_abort_ends_it() {
     for force in [false, true] {
-        let rig = Rig::new(usize::MAX, Duration::MAX);
-        rig.outbox.stop.set_drain(SHORT);
+        let rig = Rig::new(usize::MAX, Timeout::Off);
+        rig.outbox.stop.set_drain(Timeout::After(SHORT));
         let outbox = Outbox::new(
             (rig.socket.clone(), KEY.into()),
             &rig.poller,
             rig.outbox.stop.clone(),
-            Deadline::NEVER,
+            Deadline::Never,
             system(),
-            (usize::MAX, Duration::MAX),
+            (usize::MAX, Timeout::Off),
         );
         outbox.begin().unwrap();
-        outbox.push(&vec![1; LOTS], Deadline::NEVER).unwrap();
+        outbox.push(&vec![1; LOTS], Deadline::Never).unwrap();
         if force {
             outbox.stop.abort();
         } else {
@@ -674,19 +690,19 @@ fn a_stop_shortens_the_wait_and_an_abort_ends_it() {
 /// there is nothing to claim yet.
 #[test]
 fn an_abandoned_queue_leaves_nothing_behind() {
-    let rig = Rig::new(usize::MAX, Duration::MAX);
+    let rig = Rig::new(usize::MAX, Timeout::Off);
     for registered in [true, false] {
         let outbox = Outbox::new(
             (rig.socket.clone(), KEY.into()),
             &rig.poller,
             ShutdownHandle::detached(),
-            Deadline::NEVER,
+            Deadline::Never,
             system(),
-            (usize::MAX, Duration::MAX),
+            (usize::MAX, Timeout::Off),
         );
         outbox.begin().unwrap();
         if registered {
-            outbox.push(&vec![1; LOTS], Deadline::NEVER).unwrap();
+            outbox.push(&vec![1; LOTS], Deadline::Never).unwrap();
             drop(Owner(Arc::clone(&outbox)));
         } else {
             let mut state = outbox.lock();
@@ -719,7 +735,7 @@ fn a_pump_that_finds_the_poller_finished_leaves_the_reason() {
         state.queue.extend([1; 8]);
         drop(state);
         if reason == Cancelled::DrainExpired {
-            rig.outbox.stop.set_drain(Duration::ZERO);
+            rig.outbox.stop.set_drain(Timeout::After(Duration::ZERO));
             rig.outbox.stop.shutdown();
         }
         rig.outbox.stop.abort();
@@ -773,7 +789,7 @@ fn the_outbox_never_calls_the_clock_under_its_lock() {
     let clock = AskedClock::new(|| {
         let outbox = OUTBOX.lock().clone();
         if let Some(outbox) = outbox.and_then(|outbox| outbox.upgrade()) {
-            outbox.set_timeout(SHORT * 2);
+            outbox.set_timeout(Timeout::After(SHORT * 2));
         }
     });
     let (done, waits) = mpsc::channel();
@@ -783,9 +799,9 @@ fn the_outbox_never_calls_the_clock_under_its_lock() {
             (rig.socket.clone(), KEY.into()),
             &rig.poller,
             ShutdownHandle::detached(),
-            Deadline::NEVER,
+            Deadline::Never,
             clock,
-            (BLOCK, SHORT * 2),
+            (BLOCK, Timeout::After(SHORT * 2)),
         );
         *OUTBOX.lock() = Some(Arc::downgrade(&outbox));
         let rig = Rig { outbox, ..rig };
@@ -818,18 +834,18 @@ fn a_queue_without_a_time_gets_one_from_whoever_comes_next() {
     rig.threads.set_barren(true);
     rig.push(LOTS);
     // From here on that of the queue is the only time there is.
-    rig.outbox.set_timeout(Duration::MAX);
+    rig.outbox.set_timeout(Timeout::Off);
     clock.slip(SHORT / 2);
     rig.outbox.lock().moved();
     // Its time begins only now, and once.
     let end = rig.outbox.date();
-    assert_eq!(end, Deadline::at(clock.time() + SHORT));
+    assert_eq!(end, Deadline::At(clock.time() + SHORT));
     clock.slip(SHORT / 2);
     assert_eq!(rig.outbox.date(), end);
     // By now that is up, but there was progress since.
     rig.outbox.lock().moved();
     clock.slip(SHORT);
-    let renewed = Deadline::at(clock.time() + SHORT);
+    let renewed = Deadline::At(clock.time() + SHORT);
     let (waiting, over) = mpsc::channel::<()>();
     let (error, seen) = thread::scope(|scope| {
         let (outbox, clock) = (&rig.outbox, &clock);

@@ -223,18 +223,19 @@ async fn answer(
             head(reply).map_err(|error| Failed::internal(usage(error)))?
         }
     };
+    let timeout = reply.write_limit(page.cfg);
     let trailers = reply.take_trailers(head.has_body());
     if !head.has_body() {
         return page
             .publish(Part {
-                head: Some(head),
+                head: Some((head, timeout)),
                 end: Some(End::Whole(None)),
                 ..Part::default()
             })
             .await;
     }
     if let Some(bytes) = reply.body_bytes() {
-        return buffered(page, head, bytes, trailers).await;
+        return buffered(page, (head, timeout), bytes, trailers).await;
     }
     // On its worker before the head is out.
     let (source, announced) = match stage.start() {
@@ -242,7 +243,7 @@ async fn answer(
         None => return Err(disagree(crate::DriverFault::NotPrepared)),
     };
     page.publish(Part {
-        head: Some(head),
+        head: Some((head, timeout)),
         ..Part::default()
     })
     .await?;
@@ -296,7 +297,7 @@ async fn trailing(
 
 async fn buffered(
     page: &mut Page<'_>,
-    head: ResponseHead,
+    head: (ResponseHead, straumr_time::Timeout),
     bytes: &[u8],
     trailers: Option<super::super::reply::Pending>,
 ) -> Result<(), Failed> {

@@ -36,10 +36,8 @@ use std::{
     task::{self, Poll},
     thread,
 };
-use std::{
-    num::NonZeroUsize,
-    time::{Duration, Instant},
-};
+use std::{num::NonZeroUsize, time::Instant};
+use straumr_time::Timeout;
 use straumr_time::{Clock, Sleeper};
 
 /// What a client that leaves before it has its answer takes along.
@@ -111,8 +109,8 @@ impl OnDisconnect {
 }
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// By default with a TCP keepalive after 60 seconds, and a floor of 90 seconds
-    /// for the TCP user timeout. `TransportConfig::default()` has neither.
+    /// By default with a TCP keepalive after 60 seconds. The kernel user timeout
+    /// stays at its system default so it does not impose a shorter server-wide stall limit. `TransportConfig::default()` has neither.
     pub transport: crate::TransportConfig,
     pub exchange: crate::ExchangeConfig,
     /// What each buffer of a connection may keep while that waits for its next request. A
@@ -125,9 +123,9 @@ pub struct Config {
     /// Time waiting for each [`crate::BLOCK`] bytes of decoded upload progress.
     /// It runs from a read
     /// that finds nothing until more comes, also if that read is given up.
-    pub upload_timeout: Duration,
+    pub upload_timeout: Timeout,
     /// For the whole body of a request, however it comes.
-    pub upload_total: Duration,
+    pub upload_total: Timeout,
     /// Parser events between cooperative yields on the async upload path. On
     /// [`blocking::Server`](super::blocking::Server) it is reads that find something.
     pub upload_yield_every: NonZeroUsize,
@@ -135,16 +133,16 @@ pub struct Config {
     /// sources on the blocking drivers. It covers the filters too: what counts is
     /// that something comes out of them. In an event stream that is quiet
     /// between two events that can be a [`heartbeat`](Self::heartbeat).
-    pub silence: Duration,
+    pub silence: Timeout,
     /// How often the server aims to send a [`HEARTBEAT`](sse::HEARTBEAT) in an
     /// asynchronous event stream that is quiet between two events: one of
     /// [`Reply::sse`], [`Reply::sse_chunks`] or `runtime::sse`. One
     /// that goes out begins the `silence` anew, shows whatever is between the
     /// server and the client that the connection is in use, and finds out if the
     /// client is gone. If half of `silence` is
-    /// shorter, that counts. With [`Duration::MAX`] there are none, and
+    /// shorter, that counts. With [`straumr_time::Timeout::Off`] there are none, and
     /// `silence` ends such a stream as it does any other reply.
-    pub heartbeat: crate::NonZeroDuration,
+    pub heartbeat: Timeout<crate::NonZeroDuration>,
     /// Whether a client that leaves ends the work on its request.
     pub on_disconnect: OnDisconnect,
     /// HTTP/2, for the clients that want it. `None` leaves everybody with
@@ -160,11 +158,13 @@ impl Default for Config {
             },
             exchange: crate::ExchangeConfig::streaming(),
             idle_buffer_bytes: tuning::DEFAULT_IDLE_BUFFER_BYTES,
-            upload_timeout: tuning::DEFAULT_UPLOAD_TIMEOUT,
-            upload_total: Duration::MAX,
+            upload_timeout: Timeout::After(tuning::DEFAULT_UPLOAD_TIMEOUT),
+            upload_total: Timeout::Off,
             upload_yield_every: const { NonZeroUsize::new(tuning::DEFAULT_UPLOAD_YIELD_EVERY).unwrap() },
-            silence: tuning::DEFAULT_SILENCE,
-            heartbeat: const { crate::NonZeroDuration::new(tuning::DEFAULT_HEARTBEAT).unwrap() },
+            silence: Timeout::After(tuning::DEFAULT_SILENCE),
+            heartbeat: const {
+                Timeout::After(crate::NonZeroDuration::new(tuning::DEFAULT_HEARTBEAT).unwrap())
+            },
             on_disconnect: OnDisconnect::Ignore,
             http2: Some(Http2::default()),
         }
@@ -261,7 +261,7 @@ pub(crate) trait Wire: Runs + Sized {
     async fn read_arrived(&mut self, _b: &mut [u8]) -> Option<Transfer<usize>> {
         None
     }
-    async fn write(&mut self, b: &[u8], deadline: Deadline) -> Transfer<()>;
+    async fn write(&mut self, b: &[u8], deadline: crate::blocking::WriteLimit) -> Transfer<()>;
     /// See [`goodbye::close`](crate::goodbye::close).
     async fn close(&mut self, goodbye: Goodbye) -> Result<(), Failed>;
     /// Wait for the application's part of a request. A driver may end that with
@@ -333,7 +333,7 @@ pub(crate) trait Wire: Runs + Sized {
     }
     /// Between requests, `since` then, another peer may have the place. False
     /// if one has it, and the connection has to close.
-    fn idle(&mut self, _since: Instant) -> bool {
+    fn idle(&mut self, _since: straumr_time::Reading) -> bool {
         true
     }
     /// A request has begun after that, and another peer has to wait for longer.
@@ -413,7 +413,10 @@ pub fn serve_connection<S: Stream>(
     resources: Resources,
 ) -> Result<Option<Handoff<S>>, ConnectionError> {
     let Resources { threads, events } = resources;
-    app.check_blocking()
+    cfg.transport
+        .clocks
+        .check_blocking()
+        .and_then(|()| app.check_blocking())
         .map_err(|refused| Failed::from(refused).ended(Phase::Setup))?;
     let whose = Whose {
         events: events.weak(),
@@ -468,8 +471,7 @@ impl<S> Socket<S> {
             io.until(Wait(silence, Budget::Source))
                 .map_err(Failed::from)
         };
-        let mut sleeper =
-            Sleeper::alone(straumr_time::BlockingClock::independent(Arc::clone(&clock)));
+        let mut sleeper = Sleeper::alone(straumr_time::BlockingClock::require(Arc::clone(&clock)));
         let waker = sleeper.waker();
         let mut cx = task::Context::from_waker(&waker);
         loop {
@@ -525,7 +527,7 @@ impl<S> Socket<S> {
     pub(super) fn look(
         &mut self,
         owes: Option<u64>,
-        left: impl Fn(&Conn) -> Result<(Duration, Deadline), Failed>,
+        left: impl Fn(&Conn) -> Result<(straumr_time::Remaining, Deadline), Failed>,
         arrived: &mut impl Glance<S>,
     ) -> Result<Found, Failed> {
         // A read of the request body may have found that before.
@@ -565,14 +567,19 @@ impl<S> Socket<S> {
 /// Reads a stream with no wait worth mentioning, past what is [`Ahead`]. It gets
 /// the time that is left and when that ends, and how many reads of the socket.
 pub(super) trait Glance<S>:
-    FnMut(&mut Socket<S>, &mut [u8], (Duration, Deadline), &mut usize) -> Transfer<Attempt<usize>>
+    FnMut(
+    &mut Socket<S>,
+    &mut [u8],
+    (straumr_time::Remaining, Deadline),
+    &mut usize,
+) -> Transfer<Attempt<usize>>
 {
 }
 impl<S, F> Glance<S> for F where
     F: FnMut(
         &mut Socket<S>,
         &mut [u8],
-        (Duration, Deadline),
+        (straumr_time::Remaining, Deadline),
         &mut usize,
     ) -> Transfer<Attempt<usize>>
 {
@@ -585,14 +592,14 @@ pub(super) fn gone() -> Failed {
 fn glance<S: Stream>(
     socket: &mut Socket<S>,
     buf: &mut [u8],
-    (left, end): (Duration, Deadline),
+    (left, end): (straumr_time::Remaining, Deadline),
     _: &mut usize,
 ) -> Transfer<Attempt<usize>> {
-    let write = left.min(socket.io.write_timeout());
+    let write = left.min(socket.io.write_timeout().budget());
     socket.stream.end_at(socket.io.clock(), end);
     let read = socket
         .stream
-        .read_within(buf, left.min(tuning::GLANCE), write);
+        .read_within(buf, left.capped(tuning::GLANCE), write);
     socket.io.note(&read);
     crate::time::attempt(read).map_err(|e| socket.io.resolve(e))
 }
@@ -615,7 +622,7 @@ impl<S: Stream> Wire for &mut Socket<S> {
         mut owes: impl FnMut(&task::Context<'_>) -> Option<u64>,
         work: impl Future<Output = T>,
     ) -> Result<T, Failed> {
-        let mut sleeper = Sleeper::alone(straumr_time::BlockingClock::independent(Arc::clone(
+        let mut sleeper = Sleeper::alone(straumr_time::BlockingClock::require(Arc::clone(
             self.io.clock(),
         )));
         let waker = sleeper.waker();
@@ -647,7 +654,7 @@ impl<S: Stream> Wire for &mut Socket<S> {
         }
         self.io.read(&mut self.stream, d, b)
     }
-    async fn write(&mut self, b: &[u8], d: Deadline) -> Transfer<()> {
+    async fn write(&mut self, b: &[u8], d: crate::blocking::WriteLimit) -> Transfer<()> {
         self.io.output(&mut self.stream, d, &[b])
     }
     async fn close(&mut self, goodbye: Goodbye) -> Result<(), Failed> {
@@ -683,7 +690,7 @@ pub(super) use crate::exchange::BLOCK;
 #[cfg(test)]
 pub(super) use memory::memory_link;
 impl Config {
-    pub(super) fn budget(&self, duration: Duration) -> Deadline {
+    pub(super) fn budget(&self, duration: impl Into<Timeout>) -> Deadline {
         Deadline::after(self.transport.clocks.now(), duration)
     }
 }
@@ -823,7 +830,9 @@ impl Upload {
             return Ok(false);
         };
         let interim = interim.map_err(|failed| self.astray(failed.at(Phase::Continue)))?;
-        let sent = w.write(&interim, d).await;
+        let sent = w
+            .write(&interim, crate::blocking::WriteLimit::Until(d))
+            .await;
         sent.map_err(|e| self.state.lose_wire(Phase::Continue, e.into()))?;
         Ok(true)
     }
@@ -1026,7 +1035,7 @@ struct Sink<'a, W> {
     w: &'a mut W,
     c: &'a mut ServerConn,
     token: BodyToken,
-    cfg: &'a Config,
+    limit: crate::blocking::WriteLimit,
     /// Behind what the producer has written, sent or not.
     owed: Owed,
     buf: Vec<u8>,
@@ -1046,7 +1055,7 @@ impl<W: Wire> Sink<'_, W> {
         let sent = match framed {
             Err(error) => Err(engine(error)),
             Ok(()) => {
-                let end = self.cfg.budget(self.cfg.transport.write_timeout);
+                let end = self.limit;
                 block_on(self.w.write(&self.out, end)).map_err(Failed::from)
             }
         };
@@ -1400,16 +1409,17 @@ async fn answer<W: Wire>(
             (plan, None)
         }
     };
+    let limit = crate::blocking::WriteLimit::Stall(reply.write_limit(cfg));
     let rest = match plan {
         BodyPlan::Raw(n) => with_head(out, crate::exchange::raw_body(reply.body_bytes(), n)?),
         _ => &[],
     };
-    send(w, cfg, out).await?;
+    send(w, limit, out).await?;
     match plan {
         BodyPlan::None => {}
         BodyPlan::Raw(_) => {
             for part in rest.chunks(BLOCK) {
-                send(w, cfg, part).await?;
+                send(w, limit, part).await?;
             }
         }
         BodyPlan::Stream(token) => {
@@ -1422,7 +1432,7 @@ async fn answer<W: Wire>(
                         w: &mut *w,
                         c: &mut *c,
                         token,
-                        cfg,
+                        limit,
                         owed: Owed::new(announced),
                         buf: Vec::new(),
                         out: Vec::new(),
@@ -1445,7 +1455,7 @@ async fn answer<W: Wire>(
                         if n > 0 {
                             out.clear();
                             c.send_body(token, &buf[..n], out).map_err(engine)?;
-                            send(w, cfg, out).await?;
+                            send(w, limit, out).await?;
                         }
                         if last {
                             break;
@@ -1462,15 +1472,18 @@ async fn answer<W: Wire>(
             c.end_body_with_trailers(token, &trailers, out)
                 .map_err(engine)?;
             if !out.is_empty() {
-                send(w, cfg, out).await?;
+                send(w, limit, out).await?;
             }
         }
     }
     Ok(())
 }
 
-async fn send(w: &mut impl Wire, cfg: &Config, bytes: &[u8]) -> Result<(), Failed> {
-    let end = cfg.budget(cfg.transport.write_timeout);
+async fn send(
+    w: &mut impl Wire,
+    end: crate::blocking::WriteLimit,
+    bytes: &[u8],
+) -> Result<(), Failed> {
     w.write(bytes, end).await.map_err(Failed::from)
 }
 

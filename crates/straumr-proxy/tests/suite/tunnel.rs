@@ -40,10 +40,11 @@ fn resolver(routes: &[&str]) -> Resolver {
 }
 const CONNECT_TIME: Duration = Duration::from_secs(10);
 fn through(routes: &[&str]) -> ProxyConnector {
-    ProxyConnector::new(resolver(routes)).with_timeout(CONNECT_TIME)
+    ProxyConnector::new(resolver(routes)).with_timeout(straumr_time::Timeout::After(CONNECT_TIME))
 }
 fn through_on(clock: &Arc<HandClock>, routes: &[&str]) -> ProxyConnector {
-    ProxyConnector::new_with_clock(resolver(routes), clock.handle()).with_timeout(CONNECT_TIME)
+    ProxyConnector::new_with_clock(resolver(routes), clock.handle())
+        .with_timeout(straumr_time::Timeout::After(CONNECT_TIME))
 }
 /// Wakes the thread that polls, and says that it did.
 struct Woken(Thread, AtomicBool);
@@ -113,7 +114,7 @@ fn silent_after(
     let count = Arc::clone(&asked);
     let addr = serve(move |mut s| {
         // Real time has no say in when it ends.
-        s.set_read_timeout(None);
+        s.set_read_timeout(straumr_time::Timeout::Off);
         hear(&mut s);
         count.fetch_add(1, SeqCst);
         drop(std::io::copy(&mut s, &mut std::io::sink()));

@@ -95,16 +95,21 @@ impl<S: straumr_time::Socket> Socket<S> {
 }
 
 impl<S: straumr_time::Socket> Stream for Socket<S> {
-    fn read_within(&mut self, buf: &mut [u8], wait: Duration, _: Duration) -> io::Result<usize> {
+    fn read_within(
+        &mut self,
+        buf: &mut [u8],
+        wait: Duration,
+        _: straumr_time::Remaining,
+    ) -> io::Result<usize> {
         read(self.get_ref(), buf, wait)
     }
-    fn write_within(&mut self, data: &[u8], left: Duration) -> io::Result<usize> {
-        write(self.get_ref(), data, left)
+    fn write_within(&mut self, data: &[u8], left: straumr_time::Remaining) -> io::Result<usize> {
+        write(self.get_ref(), data, left.capped(straumr_time::MAX_WAIT))
     }
-    fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+    fn flush_within(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
         Ok(())
     }
-    fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+    fn finish_writing(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
         crate::goodbye::WriteEnd::send(|| self.0.end_writing())
     }
     fn steps(&self) -> bool {
@@ -272,11 +277,13 @@ impl Endpoint {
     /// be none, see [`room_step`](straumr_time::sockets::room_step). For a TCP socket
     /// the poller needs no such look: whoever of this server ends one tells it.
     #[cfg(feature = "web")]
-    pub(crate) fn room_look(&self) -> Option<Duration> {
+    pub(crate) fn room_look(&self) -> straumr_time::Timeout {
         match self {
-            Self::Tcp(..) => None,
+            Self::Tcp(..) => straumr_time::Timeout::Off,
             #[cfg(unix)]
-            Self::Unix(socket) => Some(straumr_time::sockets::room_step(&**socket)),
+            Self::Unix(socket) => {
+                straumr_time::Timeout::After(straumr_time::sockets::room_step(&**socket))
+            }
         }
     }
     #[cfg(feature = "web")]
@@ -301,7 +308,11 @@ impl Endpoint {
     pub(crate) fn reset_on_close(&self) -> io::Result<()> {
         each!(self, s => linger(&s.into(), Some(Duration::ZERO)))
     }
-    pub(super) fn setup(&self, tcp: crate::TcpOptions, write_timeout: Duration) -> io::Result<()> {
+    pub(super) fn setup(
+        &self,
+        tcp: crate::TcpOptions,
+        write_timeout: straumr_time::Timeout,
+    ) -> io::Result<()> {
         each!(self, s => s.set_nonblocking(true))?;
         match self {
             Self::Tcp(socket, _) => tcp.apply(&socket2::SockRef::from(&**socket), write_timeout),
@@ -322,16 +333,21 @@ impl crate::admission::AcceptedSocket for Endpoint {
 }
 
 impl Stream for &Endpoint {
-    fn read_within(&mut self, buf: &mut [u8], wait: Duration, _: Duration) -> io::Result<usize> {
+    fn read_within(
+        &mut self,
+        buf: &mut [u8],
+        wait: Duration,
+        _: straumr_time::Remaining,
+    ) -> io::Result<usize> {
         each!(self, s => read(s, buf, wait))
     }
-    fn write_within(&mut self, data: &[u8], left: Duration) -> io::Result<usize> {
-        each!(self, s => write(s, data, left))
+    fn write_within(&mut self, data: &[u8], left: straumr_time::Remaining) -> io::Result<usize> {
+        each!(self, s => write(s, data, left.capped(straumr_time::MAX_WAIT)))
     }
-    fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+    fn flush_within(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
         Ok(())
     }
-    fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+    fn finish_writing(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
         crate::goodbye::WriteEnd::send(|| self.shutdown(Shutdown::Write))
     }
     fn steps(&self) -> bool {
@@ -660,13 +676,14 @@ fn wake_socket_error_names_the_operation_and_keeps_the_system_error() {
 
 #[cfg(any(windows, test))]
 fn wake_setup<T>(
-    now: impl Fn() -> std::time::Instant,
+    now: impl Fn() -> straumr_time::Reading,
     connect: impl FnOnce(Duration) -> io::Result<T>,
     wait: impl FnOnce(Duration) -> io::Result<bool>,
 ) -> crate::time::Transfer<T> {
     use crate::time::{Budget, Deadline, Halt, left};
     let end = Deadline::after(now(), crate::tuning::WAKE_SETUP);
-    let remaining = || left(end, now(), Budget::WakeSetup);
+    let remaining =
+        || left(end, now(), Budget::WakeSetup).map(|t| t.capped(straumr_time::MAX_WAIT));
     let writer = connect(remaining()?)?;
     if !wait(remaining()?)? {
         return Err(Halt::Budget(Budget::WakeSetup));
@@ -719,7 +736,7 @@ mod tests {
 
     #[test]
     fn waiting_for_accept_uses_only_the_remainder() {
-        let now = std::cell::Cell::new(Instant::now());
+        let now = std::cell::Cell::new(straumr_time::Reading::system());
         let budget = crate::tuning::WAKE_SETUP;
         wake_setup(
             || now.get(),
@@ -760,23 +777,40 @@ mod tests {
         let short = Duration::from_millis(30);
         let (mut peer, mut socket) = pair();
         let mut buf = [0; 8];
-        let end = crate::time::Deadline::after(Instant::now(), short);
-        let left = || crate::time::left(end, Instant::now(), crate::time::Budget::Write);
+        let end = crate::time::Deadline::after(straumr_time::Reading::system(), short);
+        let left = || {
+            crate::time::left(
+                end,
+                straumr_time::Reading::system(),
+                crate::time::Budget::Write,
+            )
+        };
         let error = crate::time::retry(left, |left| {
-            crate::time::attempt(socket.read_within(&mut buf, left, left))
+            crate::time::attempt(socket.read_within(
+                &mut buf,
+                left.capped(straumr_time::MAX_WAIT),
+                left,
+            ))
         })
         .unwrap_err();
-        assert!(matches!(error, crate::time::Halt::Budget(_)) && end.passed(Instant::now()));
+        assert!(
+            matches!(error, crate::time::Halt::Budget(_))
+                && end.passed(straumr_time::Reading::system())
+        );
         peer.write_all(b"in").unwrap();
         let n = socket
-            .read_within(&mut buf, Duration::MAX, Duration::MAX)
+            .read_within(
+                &mut buf,
+                straumr_time::MAX_WAIT,
+                straumr_time::Remaining::Unlimited,
+            )
             .unwrap();
         assert_eq!(&buf[..n], b"in");
 
         let block = vec![7; 1 << 16];
         let mut sent = 0;
         let error = loop {
-            match socket.write_within(&block, short) {
+            match socket.write_within(&block, straumr_time::Remaining::For(short)) {
                 Ok(n) => sent += n,
                 Err(error) => break error,
             }
@@ -787,12 +821,14 @@ mod tests {
             peer.read_to_end(&mut got).unwrap();
             got
         });
-        let left = || Ok(Duration::MAX);
+        let left = || Ok(straumr_time::Remaining::Unlimited);
         sent += crate::time::retry(left, |left| {
             crate::time::attempt(socket.write_within(&block, left))
         })
         .unwrap();
-        socket.finish_writing(Duration::MAX).unwrap();
+        socket
+            .finish_writing(straumr_time::Remaining::Unlimited)
+            .unwrap();
         let got = reader.join().unwrap();
         assert!(got.len() == sent && got.iter().all(|b| *b == 7));
     }
@@ -859,13 +895,20 @@ mod tests {
         // Or macOS has refused nothing, and this shows nothing there.
         let lingers = socket2::SockRef::from(socket.get_ref()).linger().unwrap();
         assert_eq!(lingers.is_some(), cfg!(target_vendor = "apple"));
-        assert_eq!(socket.read_within(&mut [0], limit, limit).unwrap(), 0);
+        assert_eq!(
+            socket
+                .read_within(&mut [0], limit, straumr_time::Remaining::For(limit))
+                .unwrap(),
+            0
+        );
         let tcp = crate::TcpOptions {
-            keepalive: limit,
-            user_timeout_floor: limit,
+            keepalive: straumr_time::Timeout::After(limit),
+            user_timeout_floor: straumr_time::Timeout::After(limit),
         };
         let endpoint = Endpoint::Tcp(Arc::new(socket.0.release()), Security::Plain);
-        endpoint.setup(tcp, limit).unwrap();
+        endpoint
+            .setup(tcp, straumr_time::Timeout::After(limit))
+            .unwrap();
         #[cfg(feature = "stub")]
         endpoint.reset_on_close().unwrap();
     }
@@ -878,10 +921,18 @@ mod tests {
         peer.shutdown(Shutdown::Write).unwrap();
         let limit = straumr_test_support::patience();
         let within = move || {
-            let end = crate::time::Deadline::after(Instant::now(), limit);
-            move || crate::time::left(end, Instant::now(), crate::time::Budget::Write)
+            let end = crate::time::Deadline::after(straumr_time::Reading::system(), limit);
+            move || {
+                crate::time::left(
+                    end,
+                    straumr_time::Reading::system(),
+                    crate::time::Budget::Write,
+                )
+            }
         };
-        let read = |left| crate::time::attempt((&socket).read_within(&mut [0], left, left));
+        let read = |left: straumr_time::Remaining| {
+            crate::time::attempt((&socket).read_within(&mut [0], left.capped(limit), left))
+        };
         assert_eq!(crate::time::retry(within(), read).unwrap(), 0);
         let writer = socket.clone();
         let (full, blocked) = std::sync::mpsc::channel();
@@ -890,7 +941,7 @@ mod tests {
             // The peer's system may go on taking some of it.
             loop {
                 let short = Duration::from_millis(90);
-                match (&writer).write_within(&block, short) {
+                match (&writer).write_within(&block, straumr_time::Remaining::For(short)) {
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                     result => assert!(result.unwrap() > 0),
                 }
@@ -913,7 +964,11 @@ mod tests {
         assert!(socket.wake(true).unwrap());
         let error = waiting.join().unwrap();
         assert!(!matches!(error, crate::time::Halt::Budget(_)), "{error:?}");
-        assert!((&socket).write_within(b"x", Duration::ZERO).is_err());
+        assert!(
+            (&socket)
+                .write_within(b"x", straumr_time::Remaining::For(Duration::ZERO))
+                .is_err()
+        );
         // Whoever comes second finds it done.
         assert!(socket.wake(true).unwrap());
     }
@@ -932,7 +987,9 @@ mod tests {
             let clone = near.try_clone().unwrap();
             let mut socket = Socket::new(near).unwrap();
             let full = loop {
-                if let Err(error) = socket.write_within(&[0; 1 << 16], Duration::ZERO) {
+                if let Err(error) =
+                    socket.write_within(&[0; 1 << 16], straumr_time::Remaining::For(Duration::ZERO))
+                {
                     break error;
                 }
             };
@@ -940,8 +997,17 @@ mod tests {
             let (begin, begun) = std::sync::mpsc::channel();
             let waiting = std::thread::spawn(move || {
                 begin.send(()).unwrap();
-                let end = crate::time::Deadline::after(Instant::now(), Duration::from_secs(10));
-                let left = || crate::time::left(end, Instant::now(), crate::time::Budget::Write);
+                let end = crate::time::Deadline::after(
+                    straumr_time::Reading::system(),
+                    Duration::from_secs(10),
+                );
+                let left = || {
+                    crate::time::left(
+                        end,
+                        straumr_time::Reading::system(),
+                        crate::time::Budget::Write,
+                    )
+                };
                 loop {
                     let write =
                         |left| crate::time::attempt(socket.write_within(&[0; 1 << 16], left));
@@ -968,8 +1034,14 @@ mod tests {
         let handle = socket.get_ref().try_clone().unwrap();
         let waiting = std::thread::spawn(move || {
             crate::time::retry(
-                || Ok(Duration::MAX),
-                |left| crate::time::attempt(socket.read_within(&mut [0; 8], left, left)),
+                || Ok(straumr_time::Remaining::Unlimited),
+                |left| {
+                    crate::time::attempt(socket.read_within(
+                        &mut [0; 8],
+                        left.capped(straumr_time::MAX_WAIT),
+                        left,
+                    ))
+                },
             )
         });
         // real-time: as in the tests above.

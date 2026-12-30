@@ -35,7 +35,7 @@
 //! that has said goodbye itself may get it all the same, as the answer to that.
 use crate::locks::OffersLock;
 use aging::Aging;
-use std::{error::Error, io, net::TcpStream, sync::Arc, time::Duration};
+use std::{error::Error, io, net::TcpStream, sync::Arc};
 /// The cryptography, for the source of randomness that [`Identity::self_signed_with_sources`]
 /// takes, and for keys.
 pub use straumr_crypto;
@@ -613,21 +613,28 @@ impl Acceptor {
     /// `web::blocking::Server` does it for you, and speaks HTTP/2 as well, which
     /// is not offered here. Call it on the connection's
     /// thread, not in the accept loop.
-    pub fn accept(&self, socket: TcpStream, budget: Duration) -> io::Result<Stream> {
+    pub fn accept(
+        &self,
+        socket: TcpStream,
+        budget: impl Into<straumr_time::Timeout>,
+    ) -> io::Result<Stream> {
         self.accept_with_clock(socket, budget, Arc::new(straumr_time::SystemClock))
     }
 
     /// Performs a blocking handshake using the caller's monotonic clock. The stream keeps to
     /// it as well, until a driver such as `web::serve_connection` serves it: from then on it
     /// goes by that of the driver, also if the driver gives it back. On one that does not
-    /// [keep the system's time](straumr_time::Clock::keeps_system_time), whatever waits for the
+    /// [keep the system's time](straumr_time::keeps_system_time), whatever waits for the
     /// socket looks at it every tenth of a second.
     pub fn accept_with_clock(
         &self,
         socket: TcpStream,
-        budget: Duration,
+        budget: impl Into<straumr_time::Timeout>,
         clock: Arc<dyn straumr_time::Clock>,
     ) -> io::Result<Stream> {
+        if !straumr_time::BlockingClock::supports(clock.as_ref()) {
+            return Err(crate::InvalidSetting::BlockingClock.into());
+        }
         let end = crate::time::Deadline::after(straumr_time::now(clock.as_ref()), budget);
         let socket = crate::blocking::Socket::new(socket)?.release();
         Stream::accept(

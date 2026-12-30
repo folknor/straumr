@@ -89,17 +89,20 @@ impl<'a> Context<'a> {
     }
 
     /// The time by the clock of the server, for the deadline of a [`wait`](Self::wait).
-    pub fn now(&self) -> Instant {
+    pub fn now(&self) -> straumr_time::Reading {
         self.driver.io.now()
     }
 
     /// Remaining connection and shutdown budget, or MAX when unbounded.
-    pub fn remaining(&self) -> Duration {
-        self.driver.io.remaining().unwrap_or_default()
+    pub fn remaining(&self) -> straumr_time::Remaining {
+        self.driver
+            .io
+            .remaining()
+            .unwrap_or(straumr_time::Remaining::For(Duration::ZERO))
     }
 
     /// The time, and when the connection ends.
-    fn live(&self) -> Result<(Instant, Deadline), Cancelled> {
+    fn live(&self) -> Result<(straumr_time::Reading, Deadline), Cancelled> {
         if let Some(reason) = self.cancelled.get() {
             return Err(reason);
         }
@@ -259,7 +262,7 @@ impl<'a> Context<'a> {
 fn probe_failure_survives_callback_cancellation() {
     let driver = Driver::standalone(
         Config::default(),
-        Instant::now(),
+        straumr_time::Reading::system(),
         crate::events::Whose::default(),
     );
     for ignored in [true, false] {

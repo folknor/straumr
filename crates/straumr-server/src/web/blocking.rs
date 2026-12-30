@@ -49,7 +49,7 @@
 //!         .tcp(TcpListener::bind("127.0.0.1:8080")?)
 //!         .tcp(TcpListener::bind("[::1]:8080")?);
 //!     server.admission.max_connections = 128;
-//!     server.admission.drain_timeout = Duration::from_secs(5);
+//!     server.admission.drain_timeout = straumr_server::Timeout::After(Duration::from_secs(5));
 //!     let stop = server.shutdown_handle();
 //!     std::thread::spawn(move || {
 //!         let _ = io::stdin().read_line(&mut String::new());
@@ -129,7 +129,7 @@ pub struct Server {
     /// How long an idle thread of this server remains available for reuse.
     /// One setting for every thread the server runs work on: connections the
     /// poller hands over and offloaded synchronous work alike.
-    pub worker_idle_timeout: Duration,
+    pub worker_idle_timeout: straumr_time::Timeout,
     /// Delay before retrying poll failures or deferred worker dispatch, and
     /// between two looks at a connection the poller cannot watch. A deferred
     /// dispatch is tried sooner if a time of the connection's own comes first.
@@ -157,7 +157,9 @@ impl Server {
             config: Config::default(),
             admission: crate::Admission::default(),
             listener: 0,
-            worker_idle_timeout: crate::tuning::web::DEFAULT_WORKER_IDLE_TIMEOUT,
+            worker_idle_timeout: straumr_time::Timeout::After(
+                crate::tuning::web::DEFAULT_WORKER_IDLE_TIMEOUT,
+            ),
             poll_retry: const {
                 crate::NonZeroDuration::new(crate::tuning::web::DEFAULT_POLL_RETRY).unwrap()
             },
@@ -240,6 +242,7 @@ impl Server {
     /// Zero workers can deliberately exclude synchronous work. Zero timeouts
     /// expire immediately, even when only one kind of reply needs the budget.
     pub fn validate(&self) -> Result<(), InvalidSetting> {
+        self.config.transport.clocks.check_blocking()?;
         self.app.check_blocking()?;
         self.admission
             .validate_listeners(self.listener, self.places.len())
@@ -530,7 +533,7 @@ async fn parked(
             Rest::Queued => {
                 // If the connection has to wait for a thread after that.
                 let times = Times {
-                    end: end.instant(),
+                    end,
                     ..Times::default()
                 };
                 let ask = Ask::Sent(times, Arc::clone(outbox));
@@ -582,7 +585,7 @@ async fn parked(
             resumed = false;
             let ask = Ask::Input {
                 times: Times {
-                    end: end.instant(),
+                    end,
                     ..Times::default()
                 },
                 session: Some((Arc::clone(&rung), Arc::clone(outbox))),
@@ -774,7 +777,7 @@ impl Exec {
         if self.crowd.waits(now, reason) {
             return interest;
         }
-        times.look_at(Some(super::park::SystemInstant(now + endpoint::PACE)));
+        times.look_at(super::park::SystemWake::at(now + endpoint::PACE));
         Interest::Duplex { input, room: false }
     }
     fn go(mut self, reason: Option<Reason>) {
@@ -801,8 +804,8 @@ impl Exec {
                 self.crowd = Crowd::default();
             }
             let mut times = Times {
-                wake: None,
-                end: self.end.instant(),
+                wake: Deadline::Never,
+                end: self.end,
                 look: None,
             };
             let (interest, told) = match ask {
@@ -897,10 +900,10 @@ impl Exec {
 fn arrived(
     link: &mut Socket<Transport>,
     buf: &mut [u8],
-    (left, end): (Duration, Deadline),
+    (left, end): (straumr_time::Remaining, Deadline),
     reads: &mut usize,
 ) -> Transfer<Probe<usize>> {
-    link.arrived(buf, (left.min(link.write_timeout()), end), reads)
+    link.arrived(buf, (left.min(link.write_timeout().budget()), end), reads)
 }
 /// Look whether the peer is still there, which `owes` so much of a request body,
 /// and what to wait for before the next look. None if that is to come at once.
@@ -1020,8 +1023,8 @@ impl Wire for Direct<'_> {
             let link = &self.link;
             let ask = Ask::Input {
                 times: Times {
-                    wake: None,
-                    end: d.0.min(link.total()).instant(),
+                    wake: Deadline::Never,
+                    end: d.0.min(link.total()),
                     look: None,
                 },
                 session: None,
@@ -1031,7 +1034,7 @@ impl Wire for Direct<'_> {
             self.cell.park(ask).await;
         }
     }
-    async fn write(&mut self, b: &[u8], d: Deadline) -> Transfer<()> {
+    async fn write(&mut self, b: &[u8], d: crate::blocking::WriteLimit) -> Transfer<()> {
         self.link.write(b, d)
     }
     async fn close(&mut self, goodbye: Goodbye) -> Result<(), Failed> {
@@ -1147,7 +1150,7 @@ impl Wire for Direct<'_> {
     fn head(&mut self, head: bool) -> bool {
         self.slot().transition(head)
     }
-    fn idle(&mut self, since: Instant) -> bool {
+    fn idle(&mut self, since: straumr_time::Reading) -> bool {
         self.slot().idle(since)
     }
     fn resume(&mut self) {
@@ -1197,7 +1200,7 @@ impl h2::Stay for Line<'_> {
             input: self.input,
             room: self.room,
 
-            wake: end.instant(),
+            wake: end,
             told: self.told,
             moved: std::mem::take(&mut self.moved),
         })
@@ -1296,7 +1299,7 @@ impl h2::Stay for Ashore<'_> {
             input: false,
             room: false,
 
-            wake: end.instant(),
+            wake: end,
             told: self.told,
             moved: false,
         })
@@ -1313,7 +1316,7 @@ impl h2::Stay for Ashore<'_> {
 /// A wait for the peer that has begun, with a read that found nothing.
 #[derive(Clone, Copy)]
 struct ReadWait {
-    start: Instant,
+    start: straumr_time::Reading,
     end: Deadline,
     limit: crate::UploadLimit,
 }
@@ -1458,7 +1461,7 @@ impl Upload {
                         Ok(out) => out,
                         Err(failed) => return self.astray(failed.at(Phase::Continue)),
                     };
-                    if let Err(e) = self.link.write(&out, d) {
+                    if let Err(e) = self.link.write(&out, crate::blocking::WriteLimit::Until(d)) {
                         self.lost(Phase::Continue, e.into());
                     } else {
                         continue;
@@ -1769,10 +1772,10 @@ pub struct Stream {
     outbox: Option<Arc<Outbox>>,
 }
 impl Stream {
-    /// Bound every later read. The default is a day, and [`Duration::MAX`] is
+    /// Bound every later read. The default is a day, and [`straumr_time::Timeout::Off`] is
     /// no limit. With zero it only looks for input. A parked session's reads wait for nothing to arrive, so this
     /// is not for them.
-    pub fn set_read_timeout(&mut self, timeout: Duration) {
+    pub fn set_read_timeout(&mut self, timeout: straumr_time::Timeout) {
         self.timeouts.read = timeout;
     }
     /// Bound every later write and the close, which say
@@ -1781,7 +1784,7 @@ impl Stream {
     /// keeps the time it had, but a write that has to wait for room behind it
     /// has this one. The default is the server's
     /// `transport.write_timeout`.
-    pub fn set_write_timeout(&mut self, timeout: Duration) {
+    pub fn set_write_timeout(&mut self, timeout: straumr_time::Timeout) {
         self.timeouts.write = timeout;
         if let Some(outbox) = &self.outbox {
             outbox.set_timeout(timeout);
@@ -1802,7 +1805,7 @@ impl Stream {
         Taken {
             waits: &self.waits,
             socket: self.link.slot().socket().clone(),
-            slice: self.read_slice.min(crate::clock::look(&*clock)),
+            slice: crate::clock::look(&*clock).capped(self.read_slice),
             clock,
         }
     }
@@ -1818,7 +1821,10 @@ impl Stream {
     fn output<T>(
         &self,
         outbox: &Outbox,
-        mut op: impl FnMut(&mut &Transport, Duration) -> Transfer<crate::time::Attempt<T>>,
+        mut op: impl FnMut(
+            &mut &Transport,
+            straumr_time::Remaining,
+        ) -> Transfer<crate::time::Attempt<T>>,
     ) -> io::Result<T> {
         let end = Deadline::after(self.link.now(), self.timeouts.write);
         let io = &self.link.io;
@@ -1859,7 +1865,7 @@ impl Read for Stream {
             }
             let result = self.link.try_read(
                 buf,
-                Wait(Deadline::NEVER, Budget::Write),
+                Wait(Deadline::Never, Budget::Write),
                 self.timeouts.write,
             );
             // This server's own end of the socket is not the peer's.

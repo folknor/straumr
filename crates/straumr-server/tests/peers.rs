@@ -6,13 +6,14 @@ use std::{
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use straumr_server::{
     BodyLimit, Deadline, Response,
     blocking::{Socket, Stream},
     web::*,
 };
+use straumr_time::Remaining;
 
 fn socket() -> (TcpListener, std::net::SocketAddr) {
     let l = TcpListener::loopback();
@@ -179,8 +180,11 @@ struct Bounded {
 impl Read for Bounded {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         loop {
-            let left = self.read_end.left(Instant::now());
-            match self.socket.read_within(b, left, left) {
+            let left = self.read_end.left(straumr_time::Reading::system());
+            match self
+                .socket
+                .read_within(b, left.capped(straumr_time::MAX_WAIT), left)
+            {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock && !left.is_zero() => {}
                 result => return result,
             }
@@ -190,7 +194,7 @@ impl Read for Bounded {
 impl Write for Bounded {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         loop {
-            let left = self.write_end.left(Instant::now());
+            let left = self.write_end.left(straumr_time::Reading::system());
             match self.socket.write_within(b, left) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     // Half a record is the end of the stream, so it says so.
@@ -207,26 +211,29 @@ impl Write for Bounded {
     }
 }
 impl Tls {
-    fn within(&mut self, wait: Duration, left: Duration) -> &mut TlsStream<Bounded> {
+    fn within(&mut self, wait: Duration, left: Remaining) -> &mut TlsStream<Bounded> {
         let io = self.0.get_mut();
-        let now = Instant::now();
+        let now = straumr_time::Reading::system();
         io.read_end = Deadline::after(now, wait);
-        io.write_end = Deadline::after(now, left);
+        io.write_end = Deadline::after(now, left.timeout());
         &mut self.0
     }
 }
 impl Stream for Tls {
-    fn read_within(&mut self, b: &mut [u8], wait: Duration, left: Duration) -> io::Result<usize> {
+    fn read_within(&mut self, b: &mut [u8], wait: Duration, left: Remaining) -> io::Result<usize> {
         self.within(wait, left).read(b)
     }
-    fn write_within(&mut self, b: &[u8], left: Duration) -> io::Result<usize> {
-        self.within(left, left).write(b)
+    fn write_within(&mut self, b: &[u8], left: Remaining) -> io::Result<usize> {
+        self.within(left.capped(straumr_time::MAX_WAIT), left)
+            .write(b)
     }
-    fn flush_within(&mut self, left: Duration) -> io::Result<()> {
-        self.within(left, left).flush()
+    fn flush_within(&mut self, left: Remaining) -> io::Result<()> {
+        self.within(left.capped(straumr_time::MAX_WAIT), left)
+            .flush()
     }
-    fn finish_writing(&mut self, left: Duration) -> io::Result<()> {
-        self.within(left, left).close()
+    fn finish_writing(&mut self, left: Remaining) -> io::Result<()> {
+        self.within(left.capped(straumr_time::MAX_WAIT), left)
+            .close()
     }
 }
 #[test]
@@ -237,7 +244,10 @@ fn tls_callback() {
         .unwrap();
     let (l, a) = socket();
     let task = thread::spawn(move || {
-        let handshake = Deadline::after(Instant::now(), straumr_test_support::patience());
+        let handshake = Deadline::after(
+            straumr_time::Reading::system(),
+            straumr_test_support::patience(),
+        );
         let socket = Bounded {
             socket: Socket::new(l.accept().unwrap().0).unwrap(),
             read_end: handshake,

@@ -52,7 +52,7 @@ impl Two {
             };
             let later = |ask: Dial, millis: u64, peer: Peer| -> Dialling {
                 let left = ask.cutoff().left();
-                let left = left.saturating_sub(Duration::from_millis(millis));
+                let left = left.spend(Duration::from_millis(millis));
                 Box::pin(async move {
                     ask.trying(straumr_proxy::Coverage::All)?;
                     std::future::poll_fn(|_| match ask.cutoff().left() > left {
@@ -133,7 +133,7 @@ impl Two {
         });
         let connector =
             ProxyConnector::new_with_clock(Resolver::routes(routes.collect()), clock.handle())
-                .with_timeout(Duration::from_secs(10))
+                .with_timeout(straumr_time::Timeout::After(Duration::from_secs(10)))
                 .with_network(Arc::<Fake>::clone(&fake) as Arc<dyn Network>);
         Self {
             clock,
@@ -203,7 +203,10 @@ fn a_proxy_that_does_not_answer_for_a_target_goes_behind_for_it() {
         assert_eq!(two.asked("o", HALF), "a b");
         if answers {
             two.now(Refuse, Open);
-            let first = two.connector.clone().with_down_ttl(Duration::ZERO);
+            let first = two
+                .connector
+                .clone()
+                .with_down_ttl(straumr_time::Timeout::After(Duration::ZERO));
             let target = Target::new("x", "o", 25).unwrap();
             why(block_on(first.connect(&target)));
             assert_eq!(two.fake.dialled(), ["a.test:80"]);
@@ -300,7 +303,9 @@ fn a_turn_with_a_login_comes_before_the_wait_for_the_proxy() {
     use Does::*;
     for ms in [499, 500] {
         let mut two = Two::new(&["http://u:p@a.test", HTTP[1]], Silent, Open);
-        two.connector = two.connector.with_timeout(Duration::from_secs(2));
+        two.connector = two
+            .connector
+            .with_timeout(straumr_time::Timeout::After(Duration::from_secs(2)));
         let target = origin();
         {
             let mut first = Box::pin(two.connector.connect(&target));
@@ -327,7 +332,9 @@ fn a_turn_with_a_login_comes_before_the_wait_for_the_proxy() {
         assert_eq!(two.asked("o", &[]), "b");
         // The next class still asks A. Its answer clears the shorter mark.
         let short = two.connector.clone();
-        two.connector = short.clone().with_timeout(Duration::from_millis(2500));
+        two.connector = short
+            .clone()
+            .with_timeout(straumr_time::Timeout::After(Duration::from_millis(2500)));
         assert_eq!(two.asked("o", &[]), "a");
         two.connector = short;
         assert_eq!(two.asked("o", &[]), "a");
@@ -338,7 +345,9 @@ fn a_turn_with_a_login_comes_before_the_wait_for_the_proxy() {
 fn a_turn_spent_entirely_waiting_for_a_login_keeps_the_remaining_time() {
     use Does::*;
     let mut two = Two::new(&["http://u:p@a.test", HTTP[1]], Silent, Open);
-    two.connector = two.connector.with_timeout(Duration::from_secs(2));
+    two.connector = two
+        .connector
+        .with_timeout(straumr_time::Timeout::After(Duration::from_secs(2)));
     let target = origin();
     let mut owner = Box::pin(two.connector.connect(&target));
     let mut waiting = Box::pin(two.connector.connect(&target));
@@ -394,7 +403,8 @@ fn silence_for_a_target_needs_another_proxy_that_does_better() {
 /// So many milliseconds for all of the routes.
 fn limited(routes: &[&str], a: Does, b: Does, millis: u64) -> Two {
     let mut two = Two::new(routes, a, b);
-    two.connector = (two.connector).with_timeout(Duration::from_millis(millis));
+    two.connector =
+        (two.connector).with_timeout(straumr_time::Timeout::After(Duration::from_millis(millis)));
     two
 }
 fn is_proxy(route: &RouteTaken, url: &str) -> bool {
@@ -720,7 +730,9 @@ fn a_socks_proxy_that_does_not_greet_is_down() {
     // has accepted a connection in between. For whoever has more time it is not down.
     let mut two = new("socks5h", Mute);
     let ten = two.connector.clone();
-    two.connector = ten.clone().with_timeout(Duration::from_secs(2));
+    two.connector = ten
+        .clone()
+        .with_timeout(straumr_time::Timeout::After(Duration::from_secs(2)));
     assert_eq!(two.asked("o", &[1000]), "a.test:1080 b");
     assert_eq!(two.asked("other", &[1000]), "a.test:1080 b");
     assert_eq!(two.asked("third", &[]), "b");
@@ -813,7 +825,7 @@ fn no_address_is_tried_too_late() {
     });
     let routes = HTTP.map(|p| Route::Proxy(Proxy::parse(p).unwrap()));
     let c = ProxyConnector::new_with_clock(Resolver::routes(routes.to_vec()), clock.handle())
-        .with_timeout(Duration::from_secs(10))
+        .with_timeout(straumr_time::Timeout::After(Duration::from_secs(10)))
         .with_network(Arc::<Fake>::clone(&fake) as Arc<dyn Network>);
     let target = origin();
     for _ in 0..2 {

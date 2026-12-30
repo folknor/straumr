@@ -477,6 +477,11 @@ struct Counting {
 }
 // own clock: that of the target.
 impl Clock for Counting {
+    fn base(&self) -> straumr_time::TimeBase {
+        static ID: std::sync::LazyLock<straumr_time::Timeline> =
+            std::sync::LazyLock::new(straumr_time::Timeline::unique);
+        straumr_time::TimeBase::Independent(*ID)
+    }
     fn now(&self) -> Instant {
         self.clock.now()
     }
@@ -772,10 +777,10 @@ fn pump(data: &[u8], marks: &mut Marks) {
             protocol,
         }),
         protocol: policy,
-        head_timeout: ms(HEAD),
-        idle_timeout: ms(IDLE),
-        total_timeout: ms(TOTAL),
-        continue_timeout: ms(CONTINUE),
+        head_timeout: straumr_time::Timeout::After(ms(HEAD)),
+        idle_timeout: straumr_time::Timeout::After(ms(IDLE)),
+        total_timeout: straumr_time::Timeout::After(ms(TOTAL)),
+        continue_timeout: straumr_time::Timeout::After(ms(CONTINUE)),
         limits,
         ..Config::default()
     };

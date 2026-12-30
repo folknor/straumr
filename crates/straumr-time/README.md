@@ -3,10 +3,9 @@
 Timeout and deadline rules shared by the straumr networking stack, with no
 `unsafe` code.
 
-- `Duration::MAX` turns a timeout off. The read and write setters on `TimedSocket`,
-  blocking WebSocket dial streams and blocking proxy tunnels also accept `None`.
-  They store either spelling as `None` and arm nothing.
-- Any other duration is finite, however large. A deadline past the end of the
+- Use `Timeout::Off` to disable a limit. `Timeout::After(span)` sets a finite
+  budget. For a timer that must be positive use `Timeout<NonZeroDuration>`.
+- Every span is finite, including `Duration::MAX`. A deadline past the end of the
   clock clamps to the last instant the clock can represent.
 - No driver is asked for a longer wait than it can arm. Timers wait for a
   distant deadline at most `MAX_WAIT` (one day) at a time. An operating system
@@ -19,20 +18,25 @@ Timeout and deadline rules shared by the straumr networking stack, with no
 `NonZeroDuration` represents a non-zero interval for periodic work.
 
 ```rust
-use std::time::{Duration, Instant};
-use straumr_time::Deadline;
+use std::time::Duration;
+use straumr_time::{Deadline, Reading, Remaining, Timeout};
 
-let now = Instant::now();
-let off = Deadline::after(now, Duration::MAX);
-assert_eq!(off, Deadline::NEVER);
+let now = Reading::system();
+let off = Deadline::after(now, Timeout::Off);
+assert_eq!(off, Deadline::Never);
 
 let soon = Deadline::after(now, Duration::from_secs(5));
-assert_eq!(soon.left(now), Duration::from_secs(5));
+assert_eq!(soon.left(now), Remaining::For(Duration::from_secs(5)));
 assert_eq!(soon.min(off), soon);
 ```
 
-A deadline means something only on the clock that created it. `Cutoff` pairs a
-`Deadline` with its `Clock` and is what crosses between crates or tasks;
+`now(clock)` produces a `Reading` with a time base. Ordering deadlines from
+different clocks or arming one on the wrong clock panics. Use `Cutoff::project`
+to transfer the remaining budget. Custom clocks allocate a `Timeline::unique()`
+once and share it across clones. Choose `TimeBase::Runtime` if the clock needs
+its executor to advance. `BlockingClock::new` rejects such clocks.
+
+`Cutoff` pairs a `Deadline` with its `Clock` and is what crosses between crates or tasks;
 `Alarm` drives waits for a `Cutoff`. A bare `Deadline` is for state machines
 that are fed timestamps from a single known clock.
 

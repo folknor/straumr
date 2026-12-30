@@ -45,7 +45,7 @@ fn choked(addr: SocketAddr, full: io::ErrorKind) -> blocking::WebSocket<TlsStrea
     };
     let tls = TlsStream::new(choked, Connection::client(&config).unwrap()).unwrap();
     let hs = ClientHandshake::template();
-    let never = straumr_ws::Deadline::NEVER;
+    let never = straumr_ws::Deadline::Never;
     let (mut ws, _) = blocking::connect_over(tls, "localhost", "/", &hs, never).unwrap();
     assert_eq!(ws.read().unwrap(), Message::text("/"));
     ws
@@ -170,7 +170,8 @@ fn test_a_dialled_read_sends_what_is_stuck() {
             .with_connector(Arc::new(straumr_ws::Direct(policy.clone())))
             .with_address(server.address());
         let (mut ws, _) = blocking::dial(&url, &request(), &dialer).unwrap();
-        ws.get_mut().set_write_timeout(Some(SHORT));
+        ws.get_mut()
+            .set_write_timeout(straumr_time::Timeout::After(SHORT));
         let mut sent = 1;
         while ws.send_binary(&vec![7; BLOCK]).is_ok() {
             sent += 1;

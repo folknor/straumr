@@ -30,7 +30,7 @@ fn told() -> Vec<Event> {
 
 fn client(change: impl FnOnce(&mut Config)) -> Client {
     let mut config = Config {
-        total_timeout: Duration::from_secs(10),
+        total_timeout: straumr_time::Timeout::After(Duration::from_secs(10)),
         ..Config::default()
     };
     change(&mut config);
@@ -158,7 +158,7 @@ async fn a_dial_that_is_given_up() {
         let connector = failing();
         let client = client(|config| {
             config.clock = Some(clock.handle());
-            config.total_timeout = TOTAL;
+            config.total_timeout = straumr_time::Timeout::After(TOTAL);
             config.connector = if dial_first {
                 Arc::new(ExpiresDuringPoll(
                     Arc::clone(&connector),

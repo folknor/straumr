@@ -381,7 +381,7 @@ fn queued_request_cannot_confirm_a_change_even_after_the_writer_catches_up() {
     state.append(&reply[1..], rest);
     drop(state);
     let Err(StepError::End(TransportEnd::Session(error))) =
-        pipes.step(&mut session, Deadline::NEVER)
+        pipes.step(&mut session, Deadline::Never)
     else {
         panic!("expected protocol error");
     };

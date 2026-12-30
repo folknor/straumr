@@ -6,7 +6,7 @@ use straumr_test_support::HandClock;
 fn alarm(clock: &HandClock) -> std::time::Instant {
     let ends = clock.pending();
     assert_eq!(ends.len(), 1, "{ends:?}");
-    ends[0]
+    ends[0].on(straumr_time::Clock::base(clock))
 }
 
 /// No Tokio timer or runtime. The sender outlives the receiver's earlier
@@ -162,6 +162,11 @@ fn test_async_a_used_up_timer_does_not_strand_the_other_half() {
     }
     // own clock: a sleep moves it up to one time and no further.
     impl Clock for Passing {
+        fn base(&self) -> straumr_time::TimeBase {
+            static ID: std::sync::LazyLock<straumr_time::Timeline> =
+                std::sync::LazyLock::new(straumr_time::Timeline::unique);
+            straumr_time::TimeBase::Independent(*ID)
+        }
         fn now(&self) -> std::time::Instant {
             *self.now.lock().unwrap()
         }
@@ -241,6 +246,11 @@ fn a_close_that_expires_while_arming_needs_no_timer_wake() {
     struct Slow(Mutex<std::time::Instant>);
     // own clock: the time is over before the sleep says so.
     impl Clock for Slow {
+        fn base(&self) -> straumr_time::TimeBase {
+            static ID: std::sync::LazyLock<straumr_time::Timeline> =
+                std::sync::LazyLock::new(straumr_time::Timeline::unique);
+            straumr_time::TimeBase::Independent(*ID)
+        }
         fn now(&self) -> std::time::Instant {
             *self.0.lock().unwrap()
         }
@@ -263,11 +273,11 @@ fn a_close_that_expires_while_arming_needs_no_timer_wake() {
 #[test]
 fn a_finite_close_timeout_stops_at_the_end_of_the_clock() {
     let last = straumr_time::Deadline::after(
-        std::time::Instant::now(),
+        straumr_time::Reading::system(),
         Duration::MAX - Duration::from_nanos(1),
     )
-    .instant()
-    .unwrap();
+    .expect("finite deadline")
+    .on(straumr_time::TimeBase::System);
     let clock = HandClock::at(last - Duration::from_secs(1));
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
@@ -378,7 +388,7 @@ async fn test_async_sender_keeps_the_receivers_timer() {
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
     let keepalive = Keepalive::new()
-        .with_close_timeout(Duration::MAX)
+        .with_close_timeout(straumr_time::Timeout::Off)
         .with_idle_timeout(Duration::from_secs(10));
     let conn = Connection::server().with_keepalive(keepalive);
     let (mut recv, mut send) = WebSocket::from_upgraded(stream, &[], conn).split();

@@ -15,6 +15,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use straumr_time::Timeout;
 use straumr_time::{Clock, TransportWaits, Until, Watch, Way, sockets::Vain};
 
 /// What came of an attempt, or what the socket has to be ready for before the next.
@@ -46,7 +47,7 @@ impl Taken<'_> {
     /// why it has, or that the read is to end for another reason.
     pub fn read<T>(
         &self,
-        timeout: Duration,
+        timeout: Timeout,
         mut look: impl FnMut() -> Transfer<Deadline>,
         mut attempt: impl FnMut() -> Transfer<Attempt<T>>,
     ) -> io::Result<T> {
@@ -70,7 +71,7 @@ impl Taken<'_> {
                 }
             };
         }
-        match self.complete(&until, Deadline::NEVER, look, attempt)? {
+        match self.complete(&until, Deadline::Never, look, attempt)? {
             Some(done) => Ok(done),
             None if until.bounded() => Err(self.waits.nothing_by(&until)),
             None => Err(expired()),
@@ -81,7 +82,7 @@ impl Taken<'_> {
     /// made again.
     pub fn write<T>(
         &self,
-        timeout: Duration,
+        timeout: Timeout,
         mut look: impl FnMut() -> Transfer<Deadline>,
         mut attempt: impl FnMut() -> Transfer<Attempt<T>>,
     ) -> io::Result<T> {
@@ -103,7 +104,7 @@ impl Taken<'_> {
     /// says whether there is still something to send.
     pub fn write_some<S>(
         &self,
-        timeout: Duration,
+        timeout: Timeout,
         look: impl FnMut() -> Transfer<Deadline>,
         stream: &mut S,
         write: impl Fn(&mut S) -> Transfer<Option<usize>>,
@@ -120,7 +121,7 @@ impl Taken<'_> {
         taken.map_or(written, Ok)
     }
 
-    fn until(&self, way: Way, timeout: Duration) -> Until {
+    fn until(&self, way: Way, timeout: Timeout) -> Until {
         let own = Deadline::after(straumr_time::now(self.clock.as_ref()), timeout);
         self.waits.until(way, own, &self.clock)
     }
@@ -129,7 +130,7 @@ impl Taken<'_> {
     fn begin(
         &self,
         look: &mut impl FnMut() -> Transfer<Deadline>,
-    ) -> io::Result<(Instant, Deadline)> {
+    ) -> io::Result<(straumr_time::Reading, Deadline)> {
         loop {
             let outer = look().map_err(for_application)?;
             let now = straumr_time::now(self.clock.as_ref());
@@ -176,7 +177,7 @@ impl Taken<'_> {
                 .end()
                 .min(outer)
                 .left(straumr_time::now(self.clock.as_ref()));
-            let mut step = left.min(self.slice);
+            let mut step = left.capped(self.slice);
             if vain.failed() {
                 // real-time: it is about a thread that would spin.
                 thread::sleep(PAUSE.min(step));
@@ -211,17 +212,19 @@ struct BothWays {
 
 impl BothWays {
     fn step(&self, end: Deadline) -> Duration {
-        self.left(end.min(self.outer)).min(self.slice).min(SAMPLE)
+        self.left(end.min(self.outer))
+            .capped(self.slice)
+            .min(SAMPLE)
     }
 }
 
 impl Watch for BothWays {
-    fn now(&self) -> Instant {
+    fn now(&self) -> straumr_time::Reading {
         straumr_time::now(self.clock.as_ref())
     }
     /// The step behind it looks at the server too, so it comes as soon as after a wait.
     fn pause(&self, length: Duration) {
-        let most = self.left(self.outer).min(self.slice).min(PAUSE);
+        let most = self.left(self.outer).capped(self.slice).min(PAUSE);
         // real-time: as above.
         thread::sleep(length.min(most));
     }
@@ -287,8 +290,12 @@ mod tests {
         };
         let attempt = || -> Transfer<Attempt<()>> { panic!("it was begun") };
         let calls = || {
-            assert!(is_over(&call.read(HOUR, look, attempt).unwrap_err()));
-            assert!(is_over(&call.write(HOUR, look, attempt).unwrap_err()));
+            assert!(is_over(
+                &call.read(Timeout::After(HOUR), look, attempt).unwrap_err()
+            ));
+            assert!(is_over(
+                &call.write(Timeout::After(HOUR), look, attempt).unwrap_err()
+            ));
         };
         calls();
         straumr_time::without_waiting(&waits.no_room(), calls).unwrap();
@@ -307,8 +314,8 @@ mod tests {
         let read = || {
             let error = call
                 .read(
-                    Duration::ZERO,
-                    || Ok(Deadline::NEVER),
+                    Timeout::After(Duration::ZERO),
+                    || Ok(Deadline::Never),
                     || {
                         straumr_time::sockets::at_once(|| {
                             Err::<Attempt<()>, _>(ErrorKind::Interrupted.into())
@@ -338,8 +345,8 @@ mod tests {
         let tries = Cell::new(0);
         let read = || {
             call.read(
-                HOUR,
-                || Ok(Deadline::NEVER),
+                Timeout::After(HOUR),
+                || Ok(Deadline::Never),
                 || {
                     straumr_time::say_loss(|| ErrorKind::BrokenPipe.into());
                     tries.set(tries.get() + 1);
@@ -387,8 +394,8 @@ mod tests {
         let mut attempts = 0;
         let start = Instant::now();
         call.write(
-            HOUR,
-            || Ok(Deadline::NEVER),
+            Timeout::After(HOUR),
+            || Ok(Deadline::Never),
             || {
                 attempts += 1;
                 Ok(if attempts == 41 {
@@ -411,13 +418,13 @@ mod tests {
         let short = SAMPLE / 4;
         let after = |time| Deadline::after(clock.time(), time);
         for (end, outer, slice, step) in [
-            (short, HOUR, HOUR, short),
-            (HOUR, short, HOUR, short),
-            (HOUR, HOUR, short, short),
-            (HOUR, HOUR, HOUR, SAMPLE),
-            (Duration::MAX, Duration::MAX, HOUR, SAMPLE),
-            (Duration::MAX, short, HOUR, short),
-            (HOUR, Duration::ZERO, HOUR, Duration::ZERO),
+            (short.into(), HOUR.into(), HOUR, short),
+            (HOUR.into(), short.into(), HOUR, short),
+            (HOUR.into(), HOUR.into(), short, short),
+            (HOUR.into(), HOUR.into(), HOUR, SAMPLE),
+            (Timeout::Off, Timeout::Off, HOUR, SAMPLE),
+            (Timeout::Off, short.into(), HOUR, short),
+            (HOUR.into(), Duration::ZERO.into(), HOUR, Duration::ZERO),
         ] {
             let watch = BothWays {
                 socket: socket.clone(),
@@ -444,9 +451,9 @@ mod tests {
             socket: Endpoint::Tcp(Arc::new(near), Security::Plain),
             clock: system(),
             slice: HOUR,
-            outer: Deadline::after(start, short),
+            outer: Deadline::after(straumr_time::TimeBase::System.reading(start), short),
         };
-        assert!(!watch.wait(Deadline::NEVER).unwrap(), "there is room");
+        assert!(!watch.wait(Deadline::Never).unwrap(), "there is room");
         assert!(start.elapsed() >= short);
     }
 
@@ -471,16 +478,16 @@ mod tests {
                 let write = |timeout| {
                     call.write(
                         timeout,
-                        || Ok(Deadline::NEVER),
+                        || Ok(Deadline::Never),
                         || {
                             let sent = writer.try_write(&[0; 1 << 16])?;
                             Ok(sent.map_or(Attempt::Later(PollFlags::OUT), Attempt::Done))
                         },
                     )
                 };
-                while write(Duration::ZERO).is_ok() {}
+                while write(Timeout::After(Duration::ZERO)).is_ok() {}
                 full.send(()).unwrap();
-                write(Duration::MAX).unwrap_err().kind()
+                write(Timeout::Off).unwrap_err().kind()
             });
             is_full.recv().unwrap();
             // It waits at the socket by then, and ends the same if not.
@@ -516,7 +523,7 @@ mod tests {
                             tried.fetch_add(1, Ordering::SeqCst);
                             Ok(Attempt::<()>::Later(input(false)))
                         };
-                        call.read(HOUR, || Ok(Deadline::NEVER), nothing)
+                        call.read(Timeout::After(HOUR), || Ok(Deadline::Never), nothing)
                             .unwrap_err()
                             .kind()
                     };

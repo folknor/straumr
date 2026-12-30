@@ -130,7 +130,7 @@ pub enum Found {
 #[derive(Clone, Copy, Debug)]
 pub struct Full {
     pub after: usize,
-    pub until: Duration,
+    pub until: straumr_time::Timeout,
 }
 
 /// How often the caller got each answer that is not the plain one.
@@ -263,7 +263,10 @@ impl Wire {
             Some((at, _)) => Some(*at),
             None => self.end.map(|(at, _)| at),
         };
-        let room = self.full.map(|full| full.until);
+        let room = self.full.and_then(|full| match full.until {
+            straumr_time::Timeout::After(t) => Some(t),
+            straumr_time::Timeout::Off => None,
+        });
         [input, room]
             .into_iter()
             .flatten()
@@ -400,8 +403,9 @@ impl Wire {
     }
 
     fn is_full(&self, now: Duration) -> bool {
-        self.full
-            .is_some_and(|full| self.output.len() >= full.after && now < full.until)
+        self.full.is_some_and(|full| {
+            self.output.len() >= full.after && straumr_time::Timeout::After(now) < full.until
+        })
     }
 
     pub fn read(&mut self, now: Duration, buf: &mut [u8]) -> Answer<usize> {
@@ -466,7 +470,9 @@ impl Wire {
         // What is about to change is a boundary of a write.
         let left = |after: usize| after.checked_sub(self.output.len()).filter(|&n| n > 0);
         let broken = self.breaks.filter(|breaks| breaks.found == Found::Writing);
-        let full = self.full.filter(|full| now < full.until);
+        let full = self
+            .full
+            .filter(|full| straumr_time::Timeout::After(now) < full.until);
         let most = [
             broken.and_then(|b| left(b.after)),
             full.and_then(|f| left(f.after)),
@@ -694,7 +700,7 @@ mod tests {
         let mut wire = Wire::new(&[]);
         wire.full = Some(Full {
             after: 2,
-            until: SECOND,
+            until: SECOND.into(),
         });
         assert!(matches!(
             wire.write(Duration::ZERO, b"abc"),

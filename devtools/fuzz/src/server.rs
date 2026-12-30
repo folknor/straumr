@@ -39,7 +39,7 @@ use std::{
         mpsc,
     },
     task::{Context, Poll, Wake, Waker},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use futures_lite::{AsyncReadExt as _, Stream};
@@ -112,11 +112,11 @@ impl Setup {
         self.0[1] / 3
     }
     /// How long the connection may go on in the last run.
-    fn time(&self) -> Duration {
+    fn time(&self) -> straumr_time::Timeout {
         match self.0[2] / 8 {
-            0 => Duration::MAX,
-            n @ 1..16 => Duration::from_millis(125) * u32::from(n),
-            n => SECOND * 5 * u32::from(n - 15),
+            0 => straumr_time::Timeout::Off,
+            n @ 1..16 => (Duration::from_millis(125) * u32::from(n)).into(),
+            n => (SECOND * 5 * u32::from(n - 15)).into(),
         }
     }
     fn answers(&self) -> &[u8] {
@@ -211,16 +211,24 @@ impl Setup {
                 script.wire.breaks = Some(fails(after, Found::Writing));
                 script.zero = true;
             }
-            5 => script.wire.full = Some(Full { after, until: at }),
+            5 => {
+                script.wire.full = Some(Full {
+                    after,
+                    until: at.into(),
+                });
+            }
             6 => {
                 script.wire.full = Some(Full {
                     after,
-                    until: Duration::MAX,
+                    until: straumr_time::Timeout::Off,
                 });
             }
             7 => {
                 // It waits for room, and fails when that would come.
-                script.wire.full = Some(Full { after, until: at });
+                script.wire.full = Some(Full {
+                    after,
+                    until: at.into(),
+                });
                 script.arm = Some((at, fails(0, Found::Writing)));
             }
             _ => {}
@@ -241,7 +249,7 @@ struct Script {
     arm: Option<(Duration, Break)>,
     stop: Option<Duration>,
     /// All that the connection may take.
-    time: Duration,
+    time: straumr_time::Timeout,
 }
 impl Script {
     fn of(wire: Wire) -> Self {
@@ -250,7 +258,7 @@ impl Script {
             zero: false,
             arm: None,
             stop: None,
-            time: Duration::MAX,
+            time: straumr_time::Timeout::Off,
         }
     }
 }
@@ -631,7 +639,7 @@ struct Line {
     wire: Wire,
     zero: bool,
     clock: Arc<HandClock>,
-    start: Instant,
+    start: straumr_time::Reading,
     reader: Option<Waker>,
     writer: Option<Waker>,
     flushed: usize,
@@ -832,7 +840,7 @@ fn run(setup: &Setup, script: Script, peer: &mut dyn Peer) -> Outcome {
             }
             // Nothing happens at this moment any more.
             let scripted = [
-                line.wire.next(now).filter(|&at| at < Duration::MAX),
+                line.wire.next(now),
                 arm.map(|(at, _)| at.max(now)),
                 stop_at.map(|at| at.max(now)),
             ];
@@ -845,7 +853,7 @@ fn run(setup: &Setup, script: Script, peer: &mut dyn Peer) -> Outcome {
             assert!(next < PATIENCE, "it goes on for ever: {:?}", locked(&log));
             // Whatever comes at that time is there before anybody looks. Only the wire wakes
             // whoever waits for the wire, or a wake that is lost elsewhere would not show.
-            let mut room = line.wire.full.is_some_and(|full| full.until == next);
+            let mut room = line.wire.full.is_some_and(|full| full.until == next.into());
             if let Some((_, breaks)) = arm.take_if(|(at, _)| *at <= next) {
                 line.wire.breaks = Some(breaks);
                 room = true;
@@ -864,12 +872,15 @@ fn run(setup: &Setup, script: Script, peer: &mut dyn Peer) -> Outcome {
         }
     };
     let took = clock.time() - start;
-    assert!(took <= time, "{took:?} is more than {time:?}");
+    assert!(
+        straumr_time::Timeout::After(took) <= time,
+        "{took:?} is more than {time:?}"
+    );
     if served
         .as_ref()
         .is_err_and(|ended| matches!(ended.cause, OVER))
     {
-        assert_eq!(took, time, "its time was not up");
+        assert_eq!(took, time.expect("expired deadline"), "its time was not up");
     }
     let result = match served {
         Ok(None) => Ok(None),

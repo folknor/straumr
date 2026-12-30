@@ -1,4 +1,5 @@
 use super::*;
+use straumr_time::Reading;
 
 #[test]
 fn idle_eof_retires_both_protocols_without_a_goaway() {
@@ -51,7 +52,7 @@ fn a_failed_connection_is_retired_before_its_exchange_is_released() {
     let (mut w, first) = wired(h1);
     let mut call = w.sent(first, Body::empty());
     assert!(w.released_first(&mut call, |w| {
-        let late = w.now + w.work.session.cfg.head_timeout;
+        let late = w.now + w.work.session.cfg.head_timeout.expect("finite test budget");
         assert!(w.work.session.judge(PollInterval::at(late)).unwrap().acted);
     }));
     assert_eq!(call.refusal(), ErrorKind::HeadTimeout);
@@ -129,9 +130,9 @@ fn a_lost_pump_answers_every_queued_request() {
     let (w, first) = wired(h1);
     w.entry.capacity().set_max(3);
     let others = [(); 2].map(|()| w.entry.reserve().unwrap());
-    let mut waiting = vec![w.queue(first, Deadline::NEVER, body_bomb())];
+    let mut waiting = vec![w.queue(first, Deadline::Never, body_bomb())];
     for r in others {
-        waiting.push(w.queue(r, Deadline::NEVER, Body::empty()));
+        waiting.push(w.queue(r, Deadline::Never, Body::empty()));
     }
     let Wired { entry, work, .. } = w;
     // The first of the readers panics, which stays with it.
@@ -158,8 +159,8 @@ fn a_lost_pump_answers_every_queued_request() {
         request,
         host,
         Deadlines {
-            connect: Deadline::at(now),
-            total: Deadline::at(now),
+            connect: Deadline::At(now),
+            total: Deadline::At(now),
         },
     ));
     let Poll::Ready(Err(error)) = poll(&mut late) else {
@@ -191,7 +192,7 @@ fn a_withdrawn_request_drops_after_its_place_is_free() {
     let (w, first) = wired(h1);
     let (woken, free) = (Arc::<Woken>::default(), Arc::<AtomicBool>::default());
     let body = Body::stream(Notes(Arc::clone(&woken), Arc::clone(&free)), None);
-    let call = w.queue(first, Deadline::NEVER, body);
+    let call = w.queue(first, Deadline::Never, body);
     w.work.session.cap.wake.register(&Arc::clone(&woken).into());
     drop(call);
     assert!(free.load(SeqCst));
@@ -206,7 +207,7 @@ fn a_request_given_up_before_it_is_admitted_leaves_no_trace() {
         if unsent {
             drop(reservation);
         } else {
-            drop(w.queue(reservation, Deadline::NEVER, Body::empty()));
+            drop(w.queue(reservation, Deadline::Never, Body::empty()));
         }
         assert_eq!(pipe.progress.dispatch(), Dispatch::NotSent);
         assert!(w.entry.idle());
@@ -260,7 +261,7 @@ fn an_abandoned_h2_stream_ends_before_the_next_begins() {
     assert!(w.entry.idle());
     let second = w.entry.reserve().unwrap();
     assert!(w.entry.reserve().is_none());
-    let call = w.queue(second, Deadline::NEVER, Body::empty());
+    let call = w.queue(second, Deadline::Never, Body::empty());
     let quiet = w.work.session.wire.output().len();
     // The pump is past its tick when all of this happens.
     let s = &mut w.work.session;
@@ -285,7 +286,7 @@ fn a_panic_ending_an_abandoned_exchange_loses_no_queued_request() {
     let (mut w, first) = wired(h2);
     drop(w.sent(first, body_bomb()));
     let second = w.entry.reserve().unwrap();
-    let call = w.queue(second, Deadline::NEVER, Body::empty());
+    let call = w.queue(second, Deadline::Never, Body::empty());
     let s = &mut w.work.session;
     assert!(s.take(w.now));
     s.tick(w.now).unwrap();
@@ -301,7 +302,7 @@ fn a_request_that_cannot_go_out_is_refused_behind_a_full_queue() {
     w.entry.capacity().set_max(2);
     let _busy = w.queue(
         first,
-        Deadline::NEVER,
+        Deadline::Never,
         Body::bytes(vec![b'x'; UPLOAD_BLOCK]),
     );
     let second = w.entry.reserve().unwrap();
@@ -311,7 +312,7 @@ fn a_request_that_cannot_go_out_is_refused_behind_a_full_queue() {
         w.now
     });
     assert!(s.wire.output().len() >= OUTPUT_HIGH_WATER);
-    let mut call = w.queue(second, Deadline::NEVER, Body::empty());
+    let mut call = w.queue(second, Deadline::Never, Body::empty());
     let s = &mut w.work.session;
     assert!(!s.take(w.now), "there is no room for it yet");
     s.cap.drain(Retirement::GoAway);
@@ -333,7 +334,7 @@ fn a_request_does_not_wait_forever_behind_a_full_queue() {
         let second = w.entry.reserve().unwrap();
         let _busy = w.queue(
             first,
-            Deadline::NEVER,
+            Deadline::Never,
             Body::bytes(vec![b'x'; UPLOAD_BLOCK]),
         );
         let start = w.now;
@@ -343,15 +344,16 @@ fn a_request_does_not_wait_forever_behind_a_full_queue() {
         s.uploads(&mut Context::from_waker(std::task::Waker::noop()), &|| {
             start
         });
-        let mut call = w.queue(second, Deadline::NEVER, Body::empty());
+        let mut call = w.queue(second, Deadline::Never, Body::empty());
         let s = &mut w.work.session;
         assert!(!s.take(start), "there is no room for it yet");
-        let step = s.cfg.idle_timeout / 2;
+        let step = s.cfg.idle_timeout.expect("finite test budget") / 2;
         let limit = if drips {
             s.cfg.head_timeout
         } else {
             s.cfg.idle_timeout
-        };
+        }
+        .expect("finite test budget");
         let mut now = start;
         while now < start + limit {
             assert!(!s.judge(PollInterval::at(now)).unwrap().acted);
@@ -384,7 +386,7 @@ fn a_full_queue_leaves_what_is_under_way_alone() {
     let (mut w, first) = wired(h2);
     let mut call = w.queue(
         first,
-        Deadline::NEVER,
+        Deadline::Never,
         Body::bytes(vec![b'x'; UPLOAD_BLOCK]),
     );
     let start = w.now;
@@ -398,7 +400,7 @@ fn a_full_queue_leaves_what_is_under_way_alone() {
         .unwrap();
     let _response = call.answer().unwrap();
     assert!(!s.take(start));
-    let late = start + s.cfg.idle_timeout;
+    let late = start + s.cfg.idle_timeout.expect("finite test budget");
     s.received(&[0, 0, 1, 0, 0, 0, 0, 0, 1, b'a'], late)
         .unwrap();
     assert!(s.judge(PollInterval::at(late)).unwrap().acted);
@@ -408,7 +410,7 @@ fn a_full_queue_leaves_what_is_under_way_alone() {
     let (mut w, first) = wired(h2);
     let _call = w.queue(
         first,
-        Deadline::NEVER,
+        Deadline::Never,
         Body::bytes(vec![b'x'; UPLOAD_BLOCK]),
     );
     let start = w.now;
@@ -418,7 +420,7 @@ fn a_full_queue_leaves_what_is_under_way_alone() {
         start
     });
     assert!(!s.take(start));
-    let late = start + s.cfg.idle_timeout;
+    let late = start + s.cfg.idle_timeout.expect("finite test budget");
     s.written(s.wire.output().len(), late);
     s.judge(PollInterval::at(late)).unwrap();
     assert!(!s.cap.drained());
@@ -474,7 +476,7 @@ fn a_connection_that_can_open_no_more_streams_is_retired() {
     // The request that finds out is not told before the pool can know.
     let (mut w, first) = wired(h2);
     w.work.session.wire.use_up();
-    let mut call = w.queue(first, Deadline::NEVER, Body::empty());
+    let mut call = w.queue(first, Deadline::Never, Body::empty());
     assert!(w.released_first(&mut call, |w| assert!(w.work.session.take(w.now))));
     assert_eq!(call.refusal(), ErrorKind::ConnectionClosed);
     assert!(w.entry.leaving());
@@ -512,23 +514,28 @@ impl Engine for Last {
         Ok(0)
     }
     fn reset(&mut self, (): ()) {}
-    fn feed(&mut self, bytes: &[u8], _: bool, _: Instant) -> Result<usize> {
+    fn feed(&mut self, bytes: &[u8], _: bool, _: Reading) -> Result<usize> {
         Ok(bytes.len())
     }
-    fn poll<'a>(&'a mut self, _: bool, _: Instant, _: &mut dyn FnMut(())) -> Result<Step<'a, ()>> {
+    fn poll<'a>(&'a mut self, _: bool, _: Reading, _: &mut dyn FnMut(())) -> Result<Step<'a, ()>> {
         Ok(Step::NeedInput)
     }
     fn output(&self) -> &[u8] {
         &[]
     }
-    fn consume(&mut self, _: usize, _: Instant) {}
+    fn consume(&mut self, _: usize, _: Reading) {}
 }
 
 #[test]
 fn idle_expiry_never_retires_a_reserved_connection() {
     let cfg = Arc::new(Settings::new(Config::default()).unwrap());
-    let timeout = cfg.idle_pool.unwrap().timeout.get();
-    let start = Instant::now();
+    let timeout = cfg
+        .idle_pool
+        .unwrap()
+        .timeout
+        .get()
+        .expect("finite test budget");
+    let start = Reading::system();
     let step = Duration::from_secs(1);
     let wire = http1::H1Engine::new(&cfg, None);
     let (entry, first, _line) =
@@ -536,8 +543,8 @@ fn idle_expiry_never_retires_a_reserved_connection() {
     let mut s = Session::new(wire, cfg, entry.capacity(), Security::Hop(Hop::Plain));
     // Nothing to expire while the first caller holds the connection. Its
     // reservation is dropped unused, and only then does the time run.
-    let until = |at: Instant| Some(Deadline::at(at));
-    let never = Some(Deadline::NEVER);
+    let until = |at: Reading| Some(Deadline::At(at));
+    let never = Some(Deadline::Never);
     assert_eq!(s.tick(start + timeout * 2).unwrap(), never);
     // The pump now sleeps without a timer. Only the last lease's drop can
     // wake it to start one.
@@ -564,8 +571,8 @@ fn idle_expiry_never_retires_a_reserved_connection() {
         Request::get("http://example.test/").unwrap(),
         OriginHost::from_url(Url::parse("http://example.test/").unwrap()).unwrap(),
         Deadlines {
-            connect: Deadline::NEVER,
-            total: Deadline::at(late + timeout)
+            connect: Deadline::Never,
+            total: Deadline::At(late + timeout)
         },
     ));
     let mut cx = Context::from_waker(std::task::Waker::noop());

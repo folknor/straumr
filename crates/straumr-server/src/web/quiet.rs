@@ -2,12 +2,13 @@
 use super::{Config, Reader};
 use crate::{failure::Failed, time::Deadline};
 use futures_lite::AsyncRead as _;
+#[cfg(test)]
+use std::time::Duration;
 use std::{
     io,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
-    time::{Duration, Instant},
 };
 use straumr_time::Clock;
 
@@ -16,8 +17,8 @@ use crate::tuning::web::{JOINED_READS, JOINING};
 /// What an application has set for its sources. Nobody else reads those settings.
 #[derive(Clone, Copy)]
 pub(crate) struct Patience {
-    silence: Duration,
-    heartbeat: Option<Duration>,
+    silence: straumr_time::Timeout,
+    heartbeat: straumr_time::Timeout,
 }
 
 impl Patience {
@@ -26,17 +27,24 @@ impl Patience {
         let (silence, every) = (cfg.silence, cfg.heartbeat.get());
         Self {
             silence,
-            heartbeat: (every != Duration::MAX).then(|| every.min(silence / 2)),
+            heartbeat: match every {
+                straumr_time::Timeout::Off => every,
+                _ => every.min(silence.share(const { std::num::NonZeroU32::new(2).unwrap() })),
+            },
         }
     }
     /// How long a source may be quiet before it is asked for a heartbeat.
-    pub fn interval(self) -> Option<Duration> {
+    pub fn interval(self) -> straumr_time::Timeout {
         self.heartbeat
     }
     /// For one read of `reader`, whose time begins now.
     pub fn read<'a>(self, reader: &'a mut Reader, clock: &'a Arc<dyn Clock>) -> Quiet<'a> {
         let now = straumr_time::now(clock.as_ref());
-        let every = self.heartbeat.filter(|_| reader.beats());
+        let every = if reader.beats() {
+            self.heartbeat
+        } else {
+            straumr_time::Timeout::Off
+        };
         Quiet {
             reader,
             clock,
@@ -54,7 +62,7 @@ pub(crate) struct Joining {
     /// None for a driver that knows no time.
     clock: Option<(Patience, Arc<dyn Clock>)>,
     /// When the first read began, and when the next one does.
-    times: Option<(Instant, Instant)>,
+    times: Option<(straumr_time::Reading, straumr_time::Reading)>,
     left: usize,
 }
 impl Joining {
@@ -107,8 +115,8 @@ impl Joining {
     }
 }
 
-fn tick(every: Option<Duration>, now: Instant) -> Deadline {
-    every.map_or(Deadline::NEVER, |every| Deadline::after(now, every))
+fn tick(every: straumr_time::Timeout, now: straumr_time::Reading) -> Deadline {
+    every.starting(now)
 }
 
 pub(crate) use crate::Silent;
@@ -129,7 +137,7 @@ pub(crate) struct Quiet<'a> {
     reader: &'a mut Reader,
     clock: &'a Arc<dyn Clock>,
     end: Deadline,
-    every: Option<Duration>,
+    every: straumr_time::Timeout,
     tick: Deadline,
 }
 
@@ -206,10 +214,16 @@ mod tests {
         }
     }
 
-    fn patience(silence: Duration, heartbeat: Duration) -> Patience {
+    fn patience(
+        silence: straumr_time::Timeout,
+        heartbeat: impl Into<straumr_time::Timeout>,
+    ) -> Patience {
         Patience::of(&Config {
             silence,
-            heartbeat: NonZeroDuration::new(heartbeat).unwrap(),
+            heartbeat: match heartbeat.into() {
+                straumr_time::Timeout::After(t) => NonZeroDuration::new(t).unwrap().into(),
+                straumr_time::Timeout::Off => straumr_time::Timeout::Off,
+            },
             ..Config::default()
         })
     }
@@ -235,7 +249,8 @@ mod tests {
         ] {
             let mut source = Reader::plain(Slow(vec![(takes, says)].into_iter()));
             let clock = hand::clock();
-            let mut quiet = patience(SECOND * 5, Duration::MAX).read(&mut source, &clock);
+            let mut quiet =
+                patience((SECOND * 5).into(), straumr_time::Timeout::Off).read(&mut source, &clock);
             let read = quiet.poll(&mut Context::from_waker(Waker::noop()), &mut [0]);
             let Poll::Ready(read) = read else {
                 panic!("it was ready")
@@ -256,7 +271,8 @@ mod tests {
         for (first, second, beats) in [(1, 0, true), (1, 4, false), (5, 0, false)] {
             let mut source = events(vec![(first, Poll::Pending), (second, Poll::Pending)]);
             let clock = hand::clock();
-            let mut quiet = patience(SECOND * 5, SECOND).read(&mut source, &clock);
+            let mut quiet = patience(straumr_time::Timeout::After(SECOND * 5), SECOND)
+                .read(&mut source, &clock);
             let mut out = [0; 64];
             assert!(quiet.poll(&mut cx, &mut out).is_pending());
             assert!(matches!(quiet.wait(), Wait::Again));
@@ -273,8 +289,14 @@ mod tests {
     fn a_heartbeat_can_always_be_due_but_for_event_streams_only() {
         let mut source = Reader::plain(Slow(Vec::new().into_iter()));
         let clock = hand::clock();
-        let shortest = patience(Duration::from_nanos(1), SECOND);
-        assert_eq!(shortest.interval(), Some(Duration::ZERO));
+        let shortest = patience(
+            straumr_time::Timeout::After(Duration::from_nanos(1)),
+            SECOND,
+        );
+        assert_eq!(
+            shortest.interval(),
+            straumr_time::Timeout::After(Duration::ZERO)
+        );
         // Nothing but an event stream has any.
         let mut quiet = shortest.read(&mut source, &clock);
         assert!(matches!(quiet.wait(), Wait::Until(end) if end == quiet.end()));
@@ -290,7 +312,8 @@ mod tests {
         let mut source = events(Vec::new());
         let clock = hand::clock();
         let start = clock.now();
-        let mut quiet = patience(SECOND * 5, SECOND * 2).read(&mut source, &clock);
+        let mut quiet = patience(straumr_time::Timeout::After(SECOND * 5), SECOND * 2)
+            .read(&mut source, &clock);
         for (after, until) in [
             (0, Some(2)),
             (2, None),
@@ -302,7 +325,10 @@ mod tests {
             match (quiet.wait(), until) {
                 (Wait::Again, None) => {}
                 (Wait::Until(end), Some(until)) => {
-                    assert_eq!(end, Deadline::at(start + SECOND * until));
+                    assert_eq!(
+                        end,
+                        Deadline::At(clock.base().reading(start) + SECOND * until)
+                    );
                 }
                 _ => panic!("{until:?}"),
             }

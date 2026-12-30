@@ -94,8 +94,8 @@ async fn test_async_deadline_survives_every_budget_boundary() {
 async fn test_async_flush_ends_with_the_connection() {
     let stream = Eager::default();
     stream.set(|s| s.stuck_write = true);
-    let conn =
-        Connection::server().with_keepalive(Keepalive::new().with_close_timeout(Duration::MAX));
+    let conn = Connection::server()
+        .with_keepalive(Keepalive::new().with_close_timeout(straumr_time::Timeout::Off));
     let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn).split();
     let sender = tokio::spawn(async move { (send.send("stuck").await, send) });
     paused::settle().await;
@@ -305,7 +305,7 @@ async fn a_receive_waits_a_second_for_the_peers_close() {
 /// Also if the close timeout is off, and one half finds out while the other one waits.
 #[tokio::test(start_paused = true)]
 async fn a_loss_beside_a_read_ends_both_halves() {
-    let off = Keepalive::new().with_close_timeout(Duration::MAX);
+    let off = Keepalive::new().with_close_timeout(straumr_time::Timeout::Off);
     let stream = Eager::default();
     let conn = Connection::server().with_keepalive(off);
     let (mut recv, mut send) = WebSocket::from_upgraded(stream.clone(), &[], conn).split();
@@ -339,7 +339,7 @@ async fn a_finish_does_not_wait_for_an_answer() {
         // A Pong each time, for ever.
         s.endless = client_frame(0xA, true, b"");
     });
-    let off = Keepalive::new().with_close_timeout(Duration::MAX);
+    let off = Keepalive::new().with_close_timeout(straumr_time::Timeout::Off);
     let conn = Connection::server().with_keepalive(off);
     let mut ws = WebSocket::from_upgraded(stream, &[], conn);
     let start = Instant::now();

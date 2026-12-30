@@ -34,7 +34,6 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     task::{Context, Poll},
-    time::Duration,
 };
 use straumr_diagnostics::ClientConnection;
 

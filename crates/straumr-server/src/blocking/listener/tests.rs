@@ -1,6 +1,7 @@
 use super::*;
 #[cfg(feature = "web")]
 use std::task::Wake;
+use straumr_time::Reading;
 
 #[cfg(unix)]
 #[test]
@@ -47,10 +48,13 @@ fn the_listener_never_calls_the_clock_under_the_registry_lock() {
     HANDLE.with(|handle| assert!(handle.set(stop.clone()).is_ok()));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let seat = stop.0.enter((1, 0), Instant::now(), busy(socket)).unwrap();
+    let seat = stop
+        .0
+        .enter((1, 0), Reading::system(), busy(socket))
+        .unwrap();
     assert!(seat.claim());
     stop.shutdown();
-    assert_eq!(stop.wait(Duration::ZERO), 1);
+    assert_eq!(stop.wait(straumr_time::Timeout::After(Duration::ZERO)), 1);
 }
 
 #[cfg(test)]
@@ -73,7 +77,10 @@ fn draining() -> (ShutdownHandle, straumr_test_support::Peer, Seat<Blocking>) {
     let peer = straumr_test_support::Peer::connect(address, patience());
     let socket = listener.accept().unwrap().0;
     let stop = ShutdownHandle::detached();
-    let seat = stop.0.enter((1, 0), Instant::now(), busy(socket)).unwrap();
+    let seat = stop
+        .0
+        .enter((1, 0), Reading::system(), busy(socket))
+        .unwrap();
     assert!(seat.claim());
     stop.shutdown();
     (stop, peer, seat)
@@ -82,7 +89,7 @@ fn draining() -> (ShutdownHandle, straumr_test_support::Peer, Seat<Blocking>) {
 #[cfg(test)]
 #[test]
 fn everybody_hears_the_first_reason() {
-    let now = Instant::now();
+    let now = Reading::system();
     let late = now + Duration::from_secs(3600);
 
     // An abort comes while a connection asks its clock, which is late.
@@ -107,7 +114,7 @@ fn everybody_hears_the_first_reason() {
 
     // Nobody has found it before the abort itself.
     let (stop, _peer, _seat) = draining();
-    stop.set_drain(Duration::ZERO);
+    stop.set_drain(straumr_time::Timeout::After(Duration::ZERO));
     stop.abort();
     assert_eq!(stop.check(|| now), Err(Cancelled::DrainExpired));
 }
@@ -123,7 +130,7 @@ fn a_listener_that_sleeps_hears_that_the_drain_time_has_ended() {
         let mut sleeper = listener.sleeper(listener.0.clock());
         let first = std::cell::Cell::new(true);
         // The lock is free again only once it sleeps.
-        let _late = sleeper.sleep(Deadline::NEVER, None, |_| {
+        let _late = sleeper.sleep(Deadline::Never, None, |_| {
             if first.take() {
                 tx.send(None).unwrap();
                 return true;
@@ -134,7 +141,7 @@ fn a_listener_that_sleeps_hears_that_the_drain_time_has_ended() {
         tx.send(Some(over.survivors)).unwrap();
     });
     assert_eq!(told.recv_timeout(patience()), Ok(None));
-    let late = Instant::now() + Duration::from_secs(3600);
+    let late = Reading::system() + Duration::from_secs(3600);
     assert!(stop.check(|| late).is_err());
     assert_eq!(told.recv_timeout(patience()), Ok(Some(1)));
     listens.join().unwrap();
@@ -146,7 +153,7 @@ fn a_worker_that_left_after_expiry_is_not_counted() {
     let (stop, _peer, seat) = draining();
     let stats = stop.stats();
     assert_eq!(stats.connections().open, 1);
-    let late = Instant::now() + Duration::from_secs(3600);
+    let late = Reading::system() + Duration::from_secs(3600);
     assert_eq!(stop.check(|| late), Err(Cancelled::DrainExpired));
     assert_eq!(stats.connections().open, 1);
     drop(seat);
@@ -237,10 +244,14 @@ fn graceful_wake_follows_head_idle_resume_and_claim() {
         let stop = ShutdownHandle::detached();
         let seat = stop
             .0
-            .enter((1, 0), Instant::now(), busy(listener.accept().unwrap().0))
+            .enter(
+                (1, 0),
+                Reading::system(),
+                busy(listener.accept().unwrap().0),
+            )
             .unwrap();
         if step >= 1 {
-            assert!(seat.idle(Instant::now()));
+            assert!(seat.idle(Reading::system()));
         }
         if step >= 2 {
             seat.resume();

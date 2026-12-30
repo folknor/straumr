@@ -93,7 +93,7 @@ fn protocol_contract_opening_retries_flush_without_replaying_request() {
             flushes: 0,
             overreport,
         };
-        blocking::connect_over(stream, "example.com", "/", &client, Deadline::NEVER)
+        blocking::connect_over(stream, "example.com", "/", &client, Deadline::Never)
     };
     let (mut ws, _) = connect(None).unwrap();
     let mut request = Vec::new();
@@ -182,7 +182,7 @@ fn refusal_keeps_order_case_and_bytes_without_disclosing_values() {
 fn incomplete_response_at_eof_and_failed_refusal_write() {
     let handshake = sample_options();
     let stream = Scripted(Cursor::new(INTERIM.to_vec()));
-    let err = blocking::connect_over(stream, "example.com", "/", &handshake, Deadline::NEVER)
+    let err = blocking::connect_over(stream, "example.com", "/", &handshake, Deadline::Never)
         .unwrap_err();
     assert!(matches!(err, Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof));
 
@@ -205,7 +205,7 @@ fn test_blocking_opening_responses() {
     let handshake = sample_options();
     for (reply, switches) in cases() {
         let stream = Scripted(Cursor::new(reply));
-        match blocking::connect_over(stream, "example.com", "/", &handshake, Deadline::NEVER) {
+        match blocking::connect_over(stream, "example.com", "/", &handshake, Deadline::Never) {
             Ok((mut ws, _)) if switches => assert_eq!(ws.read().unwrap(), Message::text("hi")),
             Err(error) if !switches => assert_refused(error),
             _ => panic!("unexpected handshake outcome"),
@@ -234,17 +234,14 @@ async fn test_tokio_opening_responses() {
 
 #[test]
 fn test_tcp_opening_deadline() {
-    use std::{
-        net::{TcpListener, TcpStream},
-        time::Instant,
-    };
+    use std::net::{TcpListener, TcpStream};
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let stream = listener.accept().unwrap().0;
     let error = blocking::accept_until(
         TimedSocket::new(stream).unwrap(),
         &straumr_ws::AcceptPolicy::new(),
-        Deadline::at(Instant::now()),
+        Deadline::At(straumr_time::Reading::system()),
     )
     .err()
     .unwrap();
@@ -379,13 +376,16 @@ fn an_opening_by_a_deadline_passes_over_the_timeouts() {
         blocking::accept(TimedSocket::new(stream).unwrap()).unwrap()
     });
     let mut client = TimedSocket::new(client).unwrap();
-    client.set_read_timeout(Some(Duration::ZERO));
-    client.set_write_timeout(Some(Duration::ZERO));
+    client.set_read_timeout(straumr_time::Timeout::After(Duration::ZERO));
+    client.set_write_timeout(straumr_time::Timeout::After(Duration::ZERO));
     let handshake = ClientHandshake::template();
     let (mut ws, _) =
-        blocking::connect_until(client, "localhost", "/", &handshake, Deadline::NEVER).unwrap();
+        blocking::connect_until(client, "localhost", "/", &handshake, Deadline::Never).unwrap();
     assert!(ws.read().unwrap_err().is_timeout());
-    assert_eq!(ws.get_ref().write_timeout(), Some(Duration::ZERO));
+    assert_eq!(
+        ws.get_ref().write_timeout(),
+        straumr_time::Timeout::After(Duration::ZERO)
+    );
     drop(straumr_test_support::joined(
         "the server",
         straumr_test_support::patience(),
@@ -400,12 +400,12 @@ fn test_opening_deadline_can_be_the_last_instant() {
     use std::{
         net::{TcpListener, TcpStream},
         thread,
-        time::{Duration, Instant},
+        time::Duration,
     };
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let addr = listener.local_addr().unwrap();
     let huge = Duration::MAX - Duration::from_nanos(1);
-    let last = Deadline::after(Instant::now(), huge);
+    let last = Deadline::after(straumr_time::Reading::system(), huge);
     let peer = thread::spawn(move || {
         for _ in 0..2 {
             let stream = TimedSocket::new(TcpStream::connect(addr).unwrap()).unwrap();
@@ -514,7 +514,7 @@ fn a_large_refusal_is_read_up_to_the_budget() {
     for (handshake, most) in [(default, 64 * 1024), (raised, 100_000)] {
         let connect = |wire| {
             let stream = Scripted(Cursor::new(wire));
-            blocking::connect_over(stream, "example.com", "/", &handshake, Deadline::NEVER)
+            blocking::connect_over(stream, "example.com", "/", &handshake, Deadline::Never)
                 .unwrap_err()
         };
         assert!(matches!(connect(refusal(most)), Error::Refused(r) if r.status() == 403));
@@ -572,7 +572,7 @@ fn a_server_reads_a_large_request_if_it_is_told_to() {
 fn an_opening_by_a_deadline_leaves_the_options_of_the_socket_alone() {
     use std::{
         net::{TcpListener, TcpStream},
-        time::{Duration, Instant},
+        time::Duration,
     };
 
     for accepting in [true, false] {
@@ -595,7 +595,7 @@ fn an_opening_by_a_deadline_leaves_the_options_of_the_socket_alone() {
                 .unwrap();
             (observer, peer)
         });
-        let deadline = Deadline::after(Instant::now(), Duration::from_secs(60));
+        let deadline = Deadline::after(straumr_time::Reading::system(), Duration::from_secs(60));
         if accepting {
             let error = blocking::accept_until(
                 TimedSocket::new(stream).unwrap(),
@@ -1036,7 +1036,7 @@ async fn failed_opening_write_searches_past_reads_that_say_nothing() {
     for how in [&[false][..], &[true], &[false, true]] {
         for (times, found) in [(3, true), (usize::MAX, false)] {
             let clock = straumr_test_support::HandClock::new();
-            let never = straumr_ws::Cutoff::after(clock.handle(), std::time::Duration::MAX);
+            let never = straumr_ws::Cutoff::after(clock.handle(), straumr_time::Timeout::Off);
             let stream = Broken(how, times, clock);
             let opening =
                 straumr_ws::tokio::connect_until(stream, "a.test", "/", &handshake, &never);
@@ -1205,9 +1205,12 @@ fn an_opening_over_any_stream_has_the_deadline_and_the_timeouts() {
     for (timeout, deadline) in [(None, Some(short)), (Some(short), None)] {
         let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let mut stream = TimedSocket::new(stream).unwrap();
-        stream.set_read_timeout(timeout);
+        stream.set_read_timeout(timeout.map_or(straumr_time::Timeout::Off, Into::into));
         let start = Instant::now();
-        let deadline = Deadline::after(start, deadline.unwrap_or(Duration::MAX));
+        let deadline = Deadline::after(
+            straumr_time::TimeBase::System.reading(start),
+            deadline.map_or(straumr_time::Timeout::Off, Into::into),
+        );
         let opened = blocking::connect_over(stream, "a.example", "/", &handshake, deadline);
         assert!(opened.unwrap_err().is_timeout());
         assert!(start.elapsed() >= short);
@@ -1265,7 +1268,7 @@ fn test_stream_options_draw_nonce_then_masks_each_time() {
     ));
     for _ in 0..2 {
         let stream = Scripted(Cursor::new(Vec::new()));
-        assert!(blocking::connect_over(stream, "a", "/", &options, Deadline::NEVER).is_err());
+        assert!(blocking::connect_over(stream, "a", "/", &options, Deadline::Never).is_err());
     }
     let log = draws.lock().unwrap();
     assert_eq!(log.len(), 4);

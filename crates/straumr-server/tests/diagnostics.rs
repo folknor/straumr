@@ -230,7 +230,7 @@ fn a_channel_that_is_full_is_told_to_the_diagnostics() {
         peer.write_all(GET).unwrap();
         // Closed or reset, and in any case over.
         let _end = peer.read_to_end(&mut Vec::new());
-        assert_eq!(stop.wait(patience()), 0);
+        assert_eq!(stop.wait(straumr_time::Timeout::After(patience())), 0);
     }
     assert_eq!(stop.stats().dropped_events(), 5);
     let server = stop.stats().server();

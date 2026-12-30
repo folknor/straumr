@@ -308,7 +308,9 @@ impl Case {
             return;
         }
         let full = self.faults.full.filter(|full| full.after <= len);
-        let room = full.map_or(0, |full| u64::try_from(full.until.as_millis()).unwrap());
+        let room = full.map_or(0, |full| {
+            u64::try_from(full.until.expect("finite scripted pause").as_millis()).unwrap()
+        });
         let room = from.max(room);
         if let Some(at) = sent.or(loss) {
             assert!(
@@ -584,7 +586,7 @@ fn openings(data: &[u8], marks: &mut Marks) {
         Mode::TimedConnect | Mode::TimedAccept => {
             let stream = drivers::open(line.clone(), shared(), keepalive()).into_inner();
             // Each has a form with a time of its own and one with the default.
-            let (until, end) = (how & 1 == 0, Deadline::NEVER);
+            let (until, end) = (how & 1 == 0, Deadline::Never);
             let opened = opened(match mode {
                 Mode::TimedConnect if until => {
                     blocking::connect_until(stream, HOST, "/", &options(), end).map(|(ws, _)| ws)
@@ -600,14 +602,16 @@ fn openings(data: &[u8], marks: &mut Marks) {
         Mode::BlockingDial | Mode::Over => futures_lite::future::block_on(async {
             if mode == Mode::Over {
                 let stream = Blocking(line.clone());
-                let end = Deadline::NEVER;
+                let end = Deadline::Never;
                 let over = blocking::connect_over(stream, HOST, "/", &options(), end);
                 return done(&line, opened(over).map(|(ws, _)| ws)).await;
             }
-            let dialer = drivers::dialer(line.clone(), false, shared()).with_timeout(ms(deadline));
+            let dialer = drivers::dialer(line.clone(), false, shared())
+                .with_timeout(straumr_time::Timeout::After(ms(deadline)));
             let dial = dialled(blocking::dial(drivers::URL, &options(), &dialer));
             let socket = dial.map(|(mut ws, _)| {
-                ws.get_mut().set_write_timeout(Some(ms(10_000)));
+                ws.get_mut()
+                    .set_write_timeout(straumr_time::Timeout::After(ms(10_000)));
                 ws
             });
             done(&line, socket).await
@@ -627,7 +631,8 @@ fn openings(data: &[u8], marks: &mut Marks) {
                     _ => {
                         let clock: Arc<dyn Clock> = shared();
                         let dialer = drivers::dialer(line.clone(), false, clock);
-                        let dialer = dialer.with_timeout(ms(deadline));
+                        let dialer =
+                            dialer.with_timeout(straumr_time::Timeout::After(ms(deadline)));
                         let work = ws::dial(drivers::URL, &options(), &dialer).await;
                         done(&line, dialled(work).map(|(ws, _)| ws)).await
                     }

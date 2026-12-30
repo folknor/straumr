@@ -3,7 +3,8 @@
 use super::{DEFAULT_ATTEMPT_DELAY, DEFAULT_TCP_KEEPALIVE, DialError, DnsPool, Driver, Socket};
 use super::{DialWaitObserver, Resolver};
 use crate::{ClientConnection, ClientPurpose, Cutoff};
-use std::{fmt, sync::Arc, time::Duration};
+use std::{fmt, sync::Arc};
+use straumr_time::Timeout;
 
 /// How names are looked up and sockets are opened. A connector is given these with its
 /// target and passes them on to whatever it dials.
@@ -16,24 +17,24 @@ pub struct DialOptions {
     /// Default: the 16 that are shared.
     pub dns: DnsPool,
     /// Time between the starts of two attempts at different addresses.
-    /// [`Duration::MAX`] waits for one to fail before the next.
+    /// [`straumr_time::Timeout::Off`] waits for one to fail before the next.
     /// Default: 250 ms.
-    pub attempt_delay: Duration,
-    /// Idle time before TCP probes the peer. [`Duration::MAX`] leaves the setting of the
+    pub attempt_delay: Timeout,
+    /// Idle time before TCP probes the peer. [`straumr_time::Timeout::Off`] leaves the setting of the
     /// system as it is. Any other time is rounded up to a positive whole second on Unix or
     /// millisecond on Windows, and down to 32767 seconds.
     /// Default: 60 s.
     /// A finite setting fails as unsupported on OpenBSD, Haiku and Vita.
     /// An OS error setting the idle time can leave probes enabled.
-    pub keepalive: Duration,
+    pub keepalive: Timeout,
 }
 impl Default for DialOptions {
     fn default() -> Self {
         Self {
             resolver: None,
             dns: DnsPool::default(),
-            attempt_delay: DEFAULT_ATTEMPT_DELAY,
-            keepalive: DEFAULT_TCP_KEEPALIVE,
+            attempt_delay: Timeout::After(DEFAULT_ATTEMPT_DELAY),
+            keepalive: Timeout::After(DEFAULT_TCP_KEEPALIVE),
         }
     }
 }

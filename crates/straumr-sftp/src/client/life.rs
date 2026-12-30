@@ -84,7 +84,7 @@ impl Attempt {
         }
     }
 
-    pub(super) fn bound(&self, start: Instant, hard: Deadline) -> Bound {
+    pub(super) fn bound(&self, start: straumr_time::Reading, hard: Deadline) -> Bound {
         match self.state {
             Life::Opening { until, timeout } => Bound {
                 until,
@@ -222,9 +222,9 @@ mod tests {
     fn cancellation_keeps_the_end_until_delivery() {
         let options = SessionOptions::default();
         let ((), events) = straumr_test_support::observed(|| {
-            let mut life = Attempt::new(Deadline::NEVER, options.connect_timeout);
+            let mut life = Attempt::new(Deadline::Never, options.connect_timeout);
             life.start(options.idle_timeout, Progress::default());
-            life.wait(Deadline::NEVER);
+            life.wait(Deadline::Never);
             life.words(Failure::of(life.id()), true);
             drop(
                 life.fault()
@@ -250,12 +250,12 @@ mod tests {
 
     #[test]
     fn phase_wins_ties_and_progress_restores_idle_budget() {
-        let now = Instant::now();
+        let now = straumr_time::Reading::system();
         let options = SessionOptions::default();
         let idle = options.idle_timeout;
         let connect = Deadline::after(now, options.connect_timeout.get());
         let mut life = Attempt::new(connect, options.connect_timeout);
-        let opening = life.bound(now, Deadline::NEVER);
+        let opening = life.bound(now, Deadline::Never);
         assert_eq!(opening.until, connect);
         assert_eq!(opening.winner, Expired::Connect(options.connect_timeout));
         life.start(idle, Progress::default());
@@ -266,7 +266,7 @@ mod tests {
             Expired::Deadline
         );
         life.account(idle.get(), Progress::default());
-        assert!(life.bound(now, Deadline::NEVER).until.passed(now));
+        assert!(life.bound(now, Deadline::Never).until.passed(now));
         life.account(
             Duration::ZERO,
             Progress {
@@ -274,6 +274,6 @@ mod tests {
                 ..Progress::default()
             },
         );
-        assert_eq!(life.bound(now, Deadline::NEVER).until, tie);
+        assert_eq!(life.bound(now, Deadline::Never).until, tie);
     }
 }

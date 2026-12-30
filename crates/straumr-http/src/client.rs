@@ -82,6 +82,15 @@ impl Client {
         Self::for_purpose(cfg, driver, ClientPurpose::Application)
     }
     fn for_purpose(cfg: Config, driver: Driver, purpose: ClientPurpose) -> Result<Self> {
+        #[cfg(feature = "blocking")]
+        if matches!(driver, Driver::Blocking)
+            && cfg
+                .clock
+                .as_deref()
+                .is_some_and(|clock| !straumr_time::BlockingClock::supports(clock))
+        {
+            return Err(Error::context(ContextError::BlockingClock));
+        }
         let cfg = Settings::new(cfg)?;
         Ok(Self {
             pool: Pool::new(&cfg, purpose),

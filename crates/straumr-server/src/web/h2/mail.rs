@@ -17,7 +17,6 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, Wake},
-    time::{Duration, Instant},
 };
 use straumr_base::{
     RankedGuard,
@@ -64,7 +63,7 @@ impl Bell {
 /// The next part of a response, in this order: a head, bytes and an end.
 #[derive(Default)]
 pub(super) struct Part {
-    pub head: Option<ResponseHead>,
+    pub head: Option<(ResponseHead, straumr_time::Timeout)>,
     pub block: Vec<u8>,
     pub end: Option<End>,
 }
@@ -147,7 +146,7 @@ impl Inner {
     }
     /// The reader is done waiting, for whatever reason.
     fn stop_waiting(&mut self) -> Option<CallerWaker> {
-        self.give_up = Deadline::NEVER;
+        self.give_up = Deadline::Never;
         self.reader.take()
     }
     /// Nobody takes what is left, and it goes back to the client's window.
@@ -164,7 +163,7 @@ impl Mail {
         bell: Arc<Bell>,
         state: Arc<UploadState>,
         clock: Arc<dyn Clock>,
-        pace: Duration,
+        pace: straumr_time::Timeout,
     ) -> Arc<Self> {
         Arc::new(Self {
             stream,
@@ -175,7 +174,7 @@ impl Mail {
                 listed: false,
                 due: false,
                 done: false,
-                armed: Deadline::NEVER,
+                armed: Deadline::Never,
                 phase: Phase::Handler,
                 waiting_for_source: false,
                 end_on_wait: false,
@@ -190,12 +189,12 @@ impl Mail {
                 parks: None,
                 reader: None,
                 pace: Pace::new(pace),
-                give_up: Deadline::NEVER,
+                give_up: Deadline::Never,
                 part: None,
                 sending: false,
                 spare: Vec::new(),
                 writer: None,
-                alarm: Deadline::NEVER,
+                alarm: Deadline::Never,
             }),
         })
     }
@@ -306,7 +305,7 @@ impl Mail {
         }
     }
     /// Wake whoever has waited for long enough. When to come back.
-    pub fn tick(&self, now: Instant) -> Deadline {
+    pub fn tick(&self, now: straumr_time::Reading) -> Deadline {
         let mut inner = self.inner.lock();
         let reader = if inner.give_up.passed(now) {
             inner.stop_waiting()
@@ -314,7 +313,7 @@ impl Mail {
             None
         };
         let writer = if inner.alarm.passed(now) {
-            inner.alarm = Deadline::NEVER;
+            inner.alarm = Deadline::Never;
             inner.writer.take()
         } else {
             None
@@ -639,9 +638,9 @@ mod tests {
         for expired in [false, true] {
             let clock = crate::clock::system();
             let total = if expired {
-                Deadline::at(clock.now())
+                Deadline::At(straumr_time::now(&*clock))
             } else {
-                Deadline::NEVER
+                Deadline::Never
             };
             let state = Arc::new(UploadState::duplex(BodyFraming::Chunked, total, &clock));
             let mail = Mail::new(
@@ -649,7 +648,7 @@ mod tests {
                 Arc::default(),
                 Arc::clone(&state),
                 clock,
-                Duration::MAX,
+                straumr_time::Timeout::Off,
             );
             let mut body = Body::new(Box::new(Incoming(Arc::clone(&mail))), state);
             body.enter(BodyLimit(0)).unwrap();

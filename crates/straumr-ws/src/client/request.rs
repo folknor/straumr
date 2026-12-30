@@ -1,6 +1,6 @@
 use crate::fields;
 use crate::limits::HeadBudget;
-use core::{fmt, time::Duration};
+use core::fmt;
 use std::sync::Arc;
 use straumr_crypto::rng::{EntropySource, OsRng};
 
@@ -292,12 +292,12 @@ impl<K> ClientRequest<K> {
     /// ```
     /// use std::time::Duration;
     ///
-    /// let request = straumr_ws::ClientHandshake::template().with_write_timeout(Duration::from_secs(10));
+    /// let request = straumr_ws::ClientHandshake::template().with_write_timeout(Duration::from_secs(10).into());
     /// # let _ = request;
     /// ```
     #[must_use]
-    pub fn with_write_timeout(mut self, timeout: Duration) -> Self {
-        self.settings.write_timeout = straumr_time::limit(timeout);
+    pub fn with_write_timeout(mut self, timeout: straumr_time::Timeout) -> Self {
+        self.settings.write_timeout = timeout;
         self
     }
 

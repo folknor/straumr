@@ -15,19 +15,19 @@
 //!     let config = Config {
 //!         exchange: straumr_server::ExchangeConfig {
 //!             head_timeouts: straumr_server::HeadTimeouts {
-//!                 head: Duration::from_secs(10),
+//!                 head: straumr_server::Timeout::After(Duration::from_secs(10)),
 //!                 idle: None,
 //!             },
 //!             limits: Limits::new().with_max_body(BodyLimit(u64::MAX)),
 //!             ..Default::default()
 //!         },
 //!         transport: straumr_server::TransportConfig {
-//!             connection_timeout: Duration::from_secs(300),
-//!             write_timeout: Duration::from_secs(300),
+//!             connection_timeout: straumr_time::Timeout::After(Duration::from_secs(300)),
+//!             write_timeout: straumr_time::Timeout::After(Duration::from_secs(300)),
 //!             ..Default::default()
 //!         },
 //!         cancel_on_disconnect: true,
-//!         body_timeout: Duration::from_secs(120),
+//!         body_timeout: straumr_time::Timeout::After(Duration::from_secs(120)),
 //!         collection_limit: BodyLimit(1024),
 //!         ..Config::default()
 //!     };
@@ -121,6 +121,22 @@ use std::time::{Duration, Instant};
 use straumr_time::Clock;
 use transport::{Conn, Transport};
 
+/// Interim output shares the upload deadline. A reply renews its stall
+/// timer after every successful write, including before the final flush.
+#[derive(Clone, Copy)]
+pub(crate) enum WriteLimit {
+    Until(Deadline),
+    Stall(straumr_time::Timeout),
+}
+impl WriteLimit {
+    pub(crate) fn end(self, now: straumr_time::Reading) -> Deadline {
+        match self {
+            Self::Until(end) => end,
+            Self::Stall(timeout) => timeout.starting(now),
+        }
+    }
+}
+
 /// A stream whose operations can be bounded in time. [`Socket`] makes one of a
 /// TCP or Unix socket.
 ///
@@ -136,16 +152,21 @@ use transport::{Conn, Transport};
 /// the answer of a handler that was told of the failure, and a stream that
 /// cannot send it says so again.
 ///
-/// A time of [`Duration::MAX`] is no limit.
+/// A time of [`straumr_time::Timeout::Off`] is no limit.
 pub trait Stream {
     /// Wait for input for as long as `wait`, a day at most. What has to be
     /// sent before there is any, by TLS for one, has until `left`.
-    fn read_within(&mut self, buf: &mut [u8], wait: Duration, left: Duration) -> io::Result<usize>;
-    fn write_within(&mut self, data: &[u8], left: Duration) -> io::Result<usize>;
-    fn flush_within(&mut self, left: Duration) -> io::Result<()>;
+    fn read_within(
+        &mut self,
+        buf: &mut [u8],
+        wait: Duration,
+        left: straumr_time::Remaining,
+    ) -> io::Result<usize>;
+    fn write_within(&mut self, data: &[u8], left: straumr_time::Remaining) -> io::Result<usize>;
+    fn flush_within(&mut self, left: straumr_time::Remaining) -> io::Result<()>;
     /// Half-close the write side. Called once, so this one waits for all of
     /// `left` if it has to. Reads must remain usable for lingering close.
-    fn finish_writing(&mut self, left: Duration) -> io::Result<()>;
+    fn finish_writing(&mut self, left: straumr_time::Remaining) -> io::Result<()>;
     /// When the next operation has to end, by this clock of the driver's. A stream of this
     /// crate that asks a clock goes on by that one, or an operation could wait for one that
     /// stands still while the driver's runs out.
@@ -169,11 +190,11 @@ pub struct Config {
     pub exchange: crate::ExchangeConfig,
     pub admission: crate::Admission,
     /// How long an unused connection worker stays available for reuse.
-    pub worker_idle_timeout: Duration,
+    pub worker_idle_timeout: straumr_time::Timeout,
     /// Independent maximum bytes to collect after admission.
     pub collection_limit: BodyLimit,
     /// Time to collect an admitted body, including interim output.
-    pub body_timeout: Duration,
+    pub body_timeout: straumr_time::Timeout,
     /// Treat EOF after successful collection as cancellation. Requires
     /// [Server::serve_with_context] and a single exchange per connection.
     pub cancel_on_disconnect: bool,
@@ -191,9 +212,11 @@ impl Default for Config {
             transport: crate::TransportConfig::default(),
             exchange: crate::ExchangeConfig::default(),
             admission: crate::Admission::default(),
-            worker_idle_timeout: crate::tuning::DEFAULT_WORKER_IDLE_TIMEOUT,
+            worker_idle_timeout: straumr_time::Timeout::After(
+                crate::tuning::DEFAULT_WORKER_IDLE_TIMEOUT,
+            ),
             collection_limit: crate::tuning::DEFAULT_COLLECTION,
-            body_timeout: crate::tuning::DEFAULT_BODY_TIMEOUT,
+            body_timeout: straumr_time::Timeout::After(crate::tuning::DEFAULT_BODY_TIMEOUT),
             cancel_on_disconnect: false,
             disconnect_poll_interval: const {
                 crate::NonZeroDuration::new(crate::tuning::DEFAULT_DISCONNECT_POLL).unwrap()
@@ -235,11 +258,9 @@ impl Config {
     // Listener admission and persistence precede handler compatibility.
     // A caller-owned stream has no admission policy or context handler.
     pub(crate) fn validate_for(&self, mode: Mode) -> Result<(), InvalidSetting> {
-        if mode != Mode::Standalone {
-            self.admission.validate()?;
-            if self.cancel_on_disconnect && self.exchange.keep_alive {
-                return Err(InvalidSetting::CancelWithKeepAlive);
-            }
+        self.transport.clocks.check_blocking()?;
+        if mode != Mode::Standalone && self.cancel_on_disconnect && self.exchange.keep_alive {
+            return Err(InvalidSetting::CancelWithKeepAlive);
         }
         if mode != Mode::ContextListener && self.cancel_on_disconnect {
             return Err(InvalidSetting::CancelWithoutContext);
@@ -344,14 +365,18 @@ pub(crate) struct Driver {
 }
 
 impl Driver {
-    fn standalone(config: Config, start: Instant, whose: Whose) -> Self {
+    fn standalone(config: Config, start: straumr_time::Reading, whose: Whose) -> Self {
         Self {
             io: Conn::standalone(config.transport.clone(), start, whose),
             config,
         }
     }
 
-    pub(crate) fn attached(config: Config, start: Instant, slot: &std::sync::Arc<Slot>) -> Self {
+    pub(crate) fn attached(
+        config: Config,
+        start: straumr_time::Reading,
+        slot: &std::sync::Arc<Slot>,
+    ) -> Self {
         Self {
             io: Conn::attached(config.transport.clone(), start, slot),
             config,
@@ -387,8 +412,11 @@ impl Driver {
         deadline: Deadline,
         mut budget: BodyBudget,
     ) -> Result<Collected, Failed> {
-        let mut pump =
-            UploadPump::new(deadline, Duration::MAX, self.config.transport.write_timeout);
+        let mut pump = UploadPump::new(
+            deadline,
+            straumr_time::Timeout::Off,
+            self.config.transport.write_timeout,
+        );
         let mut body = Vec::new();
         loop {
             self.io.remaining()?;
@@ -418,7 +446,7 @@ impl Driver {
                     self.io.phase(Phase::Continue);
                     // A partial interim response forbids any final response.
                     let interim = pump.interim(conn)?;
-                    let sent = self.io.output(stream, d, &[&interim]);
+                    let sent = self.io.output(stream, WriteLimit::Until(d), &[&interim]);
                     sent.map_err(Failed::from)?;
                     self.io.phase(Phase::Body);
                 }
@@ -432,7 +460,7 @@ impl Driver {
         conn: &mut ServerConn,
         response: Response,
     ) -> Result<(), Failed> {
-        let deadline = self.io.write_deadline();
+        let deadline = WriteLimit::Stall(self.config.transport.write_timeout);
         let mut out = Vec::new();
         let date = self.io.date();
         let candidate = crate::exchange::handoff(conn, response.status(), false, false)

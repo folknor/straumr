@@ -12,11 +12,12 @@ use crate::{
     work::grant::Helped,
 };
 use futures_lite::future;
+#[cfg(test)]
+use std::time::Duration;
 use std::{
     fmt,
     net::SocketAddr,
     sync::{Arc, OnceLock, Weak, atomic::Ordering::Relaxed},
-    time::Duration,
 };
 use straumr_http::{DialContext, DialOptions};
 use straumr_time::{Clock, Cutoff, Socks5Reply, SocksReply};
@@ -114,12 +115,12 @@ pub struct ProxyConnector {
     /// Of the connections opened here. An HTTP client brings its own.
     clock: Option<Arc<dyn Clock>>,
     resolver: Resolver,
-    timeout: Duration,
-    keepalive: Duration,
+    timeout: straumr_time::Timeout,
+    keepalive: straumr_time::Timeout,
     limits: Limits,
-    down_ttl: Duration,
+    down_ttl: straumr_time::Timeout,
     socks_addresses: std::num::NonZeroUsize,
-    login_backoff: Duration,
+    login_backoff: straumr_time::Timeout,
     proxy_tls: TlsPolicy,
     pub(crate) origin_tls: TlsPolicy,
     provider: Option<Arc<dyn LoginProvider>>,
@@ -175,12 +176,12 @@ enum Reached {
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct ConnectorSettings {
-    pub timeout: Duration,
-    pub keepalive: Duration,
+    pub timeout: straumr_time::Timeout,
+    pub keepalive: straumr_time::Timeout,
     pub limits: Limits,
-    pub down_ttl: Duration,
+    pub down_ttl: straumr_time::Timeout,
     pub socks_addresses: usize,
-    pub login_backoff: Duration,
+    pub login_backoff: straumr_time::Timeout,
 }
 
 #[cfg(feature = "system-trust")]
@@ -363,14 +364,16 @@ impl ProxyConnector {
             resolver,
             entropy: Arc::new(straumr_crypto::rng::OsRng),
             // Let the proxy report its own timeout before the HTTP client does.
-            timeout: straumr_http::socket::DEFAULT_CONNECT_TIMEOUT
-                .saturating_sub(crate::tuning::CONNECT_MARGIN),
-            keepalive: straumr_http::socket::DEFAULT_TCP_KEEPALIVE,
+            timeout: straumr_time::Timeout::After(
+                straumr_http::socket::DEFAULT_CONNECT_TIMEOUT
+                    .saturating_sub(crate::tuning::CONNECT_MARGIN),
+            ),
+            keepalive: straumr_time::Timeout::After(straumr_http::socket::DEFAULT_TCP_KEEPALIVE),
             limits: Limits::default(),
-            down_ttl: crate::tuning::health::DOWN_TTL,
+            down_ttl: straumr_time::Timeout::After(crate::tuning::health::DOWN_TTL),
             socks_addresses: std::num::NonZeroUsize::new(crate::tuning::SOCKS_ADDRESSES)
                 .expect("positive address limit"),
-            login_backoff: crate::tuning::login::LOGIN_BACKOFF,
+            login_backoff: straumr_time::Timeout::After(crate::tuning::login::LOGIN_BACKOFF),
             proxy_tls: TlsPolicy::default(),
             origin_tls: TlsPolicy::default(),
             provider: None,
@@ -404,15 +407,15 @@ impl ProxyConnector {
     /// request waits for a connection of others. The login of a request that is forwarded has
     /// as much for itself, on a new connection and on one that is used again. Routes share the time remaining under this and the HTTP deadline: each has
     /// an equal part of it before the next begins, and goes on beside that one.
-    /// `Duration::MAX` turns it off. If nothing else limits the attempt either,
+    /// `straumr_time::Timeout::Off` turns it off. If nothing else limits the attempt either,
     /// a route that never answers and never fails is waited for without end,
     /// and the routes after it are not tried.
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+    pub fn with_timeout(mut self, timeout: straumr_time::Timeout) -> Self {
         self.timeout = timeout;
         self
     }
     /// Idle time before TCP probes the peer, 60 seconds by default.
-    /// [`Duration::MAX`] leaves it to the system. Any other time is rounded and
+    /// [`straumr_time::Timeout::Off`] leaves it to the system. Any other time is rounded and
     /// capped as in `Config::dial.keepalive` of straumr-http.
     /// An HTTP client's own setting takes precedence.
     ///
@@ -420,9 +423,9 @@ impl ProxyConnector {
     /// use std::time::Duration;
     /// use straumr_proxy::{ProxyConnector, Resolver};
     ///
-    /// let connector = ProxyConnector::new(Resolver::direct()).with_keepalive(Duration::MAX);
+    /// let connector = ProxyConnector::new(Resolver::direct()).with_keepalive(straumr_time::Timeout::Off);
     /// ```
-    pub fn with_keepalive(mut self, keepalive: Duration) -> Self {
+    pub fn with_keepalive(mut self, keepalive: straumr_time::Timeout) -> Self {
         self.keepalive = keepalive;
         self
     }
@@ -440,7 +443,7 @@ impl ProxyConnector {
     /// An `http`, `socks4` or `socks4a` proxy that was connected is there and is not moved
     /// for being silent then. If another proxy opens a tunnel to the same target in less time,
     /// that is remembered for as long, and that one is preferred for this target.
-    pub fn with_down_ttl(mut self, ttl: Duration) -> Self {
+    pub fn with_down_ttl(mut self, ttl: straumr_time::Timeout) -> Self {
         self.down_ttl = ttl;
         self
     }
@@ -457,7 +460,7 @@ impl ProxyConnector {
 
     /// Maximum wait after attempts with a password that is not known to work and
     /// received no verdict.
-    pub fn with_login_backoff(mut self, maximum: Duration) -> Self {
+    pub fn with_login_backoff(mut self, maximum: straumr_time::Timeout) -> Self {
         self.login_backoff = maximum;
         self
     }
@@ -600,7 +603,7 @@ impl ProxyConnector {
         asked: &Target,
         routes: &[Route],
         mode: Mode,
-        left: Duration,
+        left: straumr_time::Remaining,
     ) -> (Reader, Vec<usize>, Vec<Choice>) {
         let down = &self.shared.down;
         let reader = self.reader(left, routes);
@@ -611,11 +614,11 @@ impl ProxyConnector {
     }
 
     /// `left` is for all of `routes`.
-    fn reader(&self, left: Duration, routes: &[Route]) -> Reader {
-        let count = attempt::divisor(routes.len()).get();
+    fn reader(&self, left: straumr_time::Remaining, routes: &[Route]) -> Reader {
+        let count = attempt::divisor(routes.len());
         Reader {
             ttl: self.down_ttl,
-            share: left / count,
+            share: left.timeout().share(count).budget(),
         }
     }
 
@@ -683,6 +686,18 @@ impl ProxyConnector {
         &self,
         target: &Target,
     ) -> std::result::Result<BlockingTunnel, ConnectError> {
+        self.resolver
+            .check_blocking()
+            .map_err(ConnectError::without_route)?;
+        if self
+            .clock
+            .as_deref()
+            .is_some_and(|clock| !straumr_time::BlockingClock::supports(clock))
+        {
+            return Err(ConnectError::without_route(Error::Unsupported(
+                crate::UnsupportedFeature::BlockingClock,
+            )));
+        }
         // A losing route may own the next lookup permit or root load. Let the
         // search drop every such claim before a synchronous logger can join it.
         let (tunnel, events) = straumr_diagnostics::gather(|| {
@@ -741,7 +756,7 @@ impl ProxyConnector {
         }
     }
     #[cfg(feature = "http-connector")]
-    pub(crate) fn capped(outer: &Cutoff, own: Duration) -> (Cutoff, TimeLimit) {
+    pub(crate) fn capped(outer: &Cutoff, own: straumr_time::Timeout) -> (Cutoff, TimeLimit) {
         let (end, first) = outer.cap(own);
         let limit = match first {
             straumr_time::CutoffSource::Added => TimeLimit::Connector,
@@ -926,7 +941,8 @@ mod tests {
 
     #[test]
     fn check_observes_the_lookup_deadline() {
-        let connector = ProxyConnector::new(Resolver::direct()).with_timeout(Duration::ZERO);
+        let connector = ProxyConnector::new(Resolver::direct())
+            .with_timeout(straumr_time::Timeout::After(Duration::ZERO));
         let target = Target::parse("http://o.example/").unwrap();
         let error = future::block_on(connector.check(&target)).unwrap_err();
         assert!(matches!(
@@ -954,7 +970,7 @@ mod tests {
         ];
         let target = Target::parse("http://o.example/").unwrap();
         let c = ProxyConnector::new_with_clock(Resolver::routes(routes.clone()), clock.handle());
-        let reader = c.reader(c.timeout, &routes);
+        let reader = c.reader(c.timeout.budget(), &routes);
         c.shared
             .down
             .opened(&target, &winner, [(&first, ())].into_iter(), reader);
@@ -965,7 +981,7 @@ mod tests {
             preferred_protocol: Protocol::Http1,
             context: DialContext::new(Default::default()),
             driver: Driver::Blocking,
-            deadline: Cutoff::after(clock.handle(), Duration::MAX),
+            deadline: Cutoff::after(clock.handle(), straumr_time::Timeout::Off),
             requirement: RouteRequirement::Any,
         };
         let refuse = |proxy: &Proxy| {
@@ -1051,6 +1067,11 @@ mod tests {
         struct Tick(Instant, std::sync::atomic::AtomicUsize);
         // own clock: every reading advances by one second, including the first cap.
         impl Clock for Tick {
+            fn base(&self) -> straumr_time::TimeBase {
+                static ID: std::sync::LazyLock<straumr_time::Timeline> =
+                    std::sync::LazyLock::new(straumr_time::Timeline::unique);
+                straumr_time::TimeBase::Independent(*ID)
+            }
             fn now(&self) -> Instant {
                 self.0 + Duration::from_secs(self.1.fetch_add(1, Relaxed) as u64)
             }
@@ -1061,10 +1082,11 @@ mod tests {
         let start = Instant::now();
         let clock = Arc::new(Tick(start, Default::default()));
         let outer = Cutoff::from_engine(
-            clock,
-            straumr_time::Deadline::after(start, Duration::from_millis(1500)),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            straumr_time::Deadline::after(clock.base().reading(start), Duration::from_millis(1500)),
         );
-        let c = ProxyConnector::new(Resolver::direct()).with_timeout(Duration::from_secs(1));
+        let c = ProxyConnector::new(Resolver::direct())
+            .with_timeout(straumr_time::Timeout::After(Duration::from_secs(1)));
         let (own, end, first) = c.lookup_budget(&outer);
         assert_eq!(own.end(), end.end());
         assert!(first == TimeLimit::Connector);
@@ -1077,17 +1099,41 @@ mod tests {
         let clock = straumr_test_support::HandClock::new();
         let second = Duration::from_secs(1);
         for (own, outer, limit) in [
-            (second, second * 2, TimeLimit::Connector),
-            (second, second, TimeLimit::Connector),
-            (second * 2, second, TimeLimit::Caller),
-            (second, Duration::MAX, TimeLimit::Connector),
-            (Duration::MAX, second, TimeLimit::Caller),
-            (Duration::MAX, Duration::MAX, TimeLimit::Connector),
+            (
+                straumr_time::Timeout::After(second),
+                straumr_time::Timeout::After(second * 2),
+                TimeLimit::Connector,
+            ),
+            (
+                straumr_time::Timeout::After(second),
+                straumr_time::Timeout::After(second),
+                TimeLimit::Connector,
+            ),
+            (
+                straumr_time::Timeout::After(second * 2),
+                straumr_time::Timeout::After(second),
+                TimeLimit::Caller,
+            ),
+            (
+                straumr_time::Timeout::After(second),
+                straumr_time::Timeout::Off,
+                TimeLimit::Connector,
+            ),
+            (
+                straumr_time::Timeout::Off,
+                straumr_time::Timeout::After(second),
+                TimeLimit::Caller,
+            ),
+            (
+                straumr_time::Timeout::Off,
+                straumr_time::Timeout::Off,
+                TimeLimit::Connector,
+            ),
         ] {
             let c = ProxyConnector::new(Resolver::direct()).with_timeout(own);
             let (end, first) = c.within(&Cutoff::after(clock.handle(), outer));
             assert!(first == limit, "{own:?} {outer:?}");
-            assert_eq!(end.left(), own.min(outer));
+            assert_eq!(end.left(), own.min(outer).budget());
         }
     }
 
@@ -1148,6 +1194,11 @@ mod tests {
         }
         // own clock: a sleep is over at once if its time has come, and never otherwise.
         impl Clock for Jump {
+            fn base(&self) -> straumr_time::TimeBase {
+                static ID: std::sync::LazyLock<straumr_time::Timeline> =
+                    std::sync::LazyLock::new(straumr_time::Timeline::unique);
+                straumr_time::TimeBase::Independent(*ID)
+            }
             fn now(&self) -> Instant {
                 let mut reads = self.reads.lock().unwrap();
                 *reads += 1;
@@ -1183,8 +1234,8 @@ mod tests {
         let proxy = Proxy::parse(&format!("http://localhost:{}", second.address().port())).unwrap();
         let untried = (1..60).any(|at| {
             let routes = vec![Route::Proxy(proxy.clone()), Route::Direct];
-            let mut c =
-                ProxyConnector::new(Resolver::routes(routes)).with_timeout(Duration::from_secs(10));
+            let mut c = ProxyConnector::new(Resolver::routes(routes))
+                .with_timeout(straumr_time::Timeout::After(Duration::from_secs(10)));
             c.clock = Some(Arc::new(Jump {
                 start: crate::testing::monotonic_now(),
                 reads: Mutex::default(),

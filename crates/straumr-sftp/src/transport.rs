@@ -6,14 +6,13 @@
 
 use std::io::{self, Read, Write};
 use std::task::{Context, Poll};
-use std::time::Instant;
 
 use straumr_time::Deadline;
 
 use crate::error::Failure;
 use crate::session::{Managed as Session, ReceiveError};
 
-pub(crate) fn deadline_poll(deadline: Deadline, now: Instant) -> Poll<()> {
+pub(crate) fn deadline_poll(deadline: Deadline, now: straumr_time::Reading) -> Poll<()> {
     if deadline.passed(now) {
         Poll::Ready(())
     } else {
@@ -78,7 +77,7 @@ pub(crate) trait Transport {
     fn messages(&self) -> crate::ForeignText;
 
     /// The time of the session. Nothing else says when a deadline has passed.
-    fn now(&self) -> Instant;
+    fn now(&self) -> straumr_time::Reading;
 
     /// Let go of the timer behind the last wait, which is over.
     fn disarm(&mut self);

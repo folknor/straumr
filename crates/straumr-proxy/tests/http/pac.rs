@@ -25,7 +25,7 @@ fn system(url: &str, failure: PacFailure) -> Resolver {
         .environment([("", ""); 0])
         .settings(s)
         .pac_failure(failure)
-        .lookup_timeout(Duration::from_secs(1))
+        .lookup_timeout(straumr_time::Timeout::After(Duration::from_secs(1)))
         .build()
 }
 #[test]
@@ -224,7 +224,7 @@ fn a_pinned_environment_reaches_the_lease() {
                 ("LEASED", leased),
             ])
             .unwrap()
-            .lookup_timeout(Duration::from_secs(10))
+            .lookup_timeout(straumr_time::Timeout::After(Duration::from_secs(10)))
             .build()
     };
     let ask = |leased: &str| resolver(leased).lookup(&target);

@@ -19,9 +19,9 @@ pub struct Request<T = Url> {
     pub headers: HeaderMap,
     pub body: Body,
     // None means: that of the configuration
-    pub timeout: Option<Duration>,
+    pub timeout: Option<straumr_time::Timeout>,
     // None means: that of the configuration
-    pub head_timeout: Option<Duration>,
+    pub head_timeout: Option<straumr_time::Timeout>,
     pub expect_continue: bool,
     pub redirects: Option<Redirect>,
     /// Override [`Config::replay`], for the redirects that are followed as well.

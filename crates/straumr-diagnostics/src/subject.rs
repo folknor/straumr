@@ -384,6 +384,7 @@ impl Event {
             | Self::ProxyBypassEntrySkipped { .. }
             | Self::ProxyDiscovery { .. }
             | Self::ProxyPacShortage { .. }
+            | Self::ProxyPacWorkerRetired
             | Self::ProxyPacWorkerQuarantined { .. }
             | Self::ProxySspiCleanupFailed { .. }
             | Self::ProxySettingsReadFailed { .. }

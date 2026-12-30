@@ -58,7 +58,7 @@ connection, that wait also ends when the client leaves.
 Listeners share `Admission` (256 active
 connections and 16 queued by default). Call `shutdown_handle()` before serving
 to stop a blocking listener from another thread. Throughout this crate, a
-timeout of `Duration::MAX` disables that limit. To drive a connection of your
+timeout of `Timeout::Off` disables that limit. To drive a connection of your
 own, use `blocking::serve_connection` or `web::serve_connection`.
 
 ## Web application on threads

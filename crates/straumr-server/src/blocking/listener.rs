@@ -193,7 +193,7 @@ impl ShutdownHandle {
         self.0.configure(clock, admission);
     }
 
-    pub(crate) fn now(&self) -> Instant {
+    pub(crate) fn now(&self) -> straumr_time::Reading {
         self.0.now()
     }
 
@@ -237,7 +237,7 @@ impl ShutdownHandle {
     /// Give the connections `drain` for the rest of their work after a stop,
     /// also after one that has come already.
     #[cfg(test)]
-    pub(crate) fn set_drain(&self, drain: Duration) {
+    pub(crate) fn set_drain(&self, drain: straumr_time::Timeout) {
         self.lock().drain = drain;
     }
 
@@ -250,8 +250,8 @@ impl ShutdownHandle {
     /// See [`Hall::check`].
     pub(crate) fn check(
         &self,
-        clock: impl FnOnce() -> Instant,
-    ) -> Result<(Instant, Deadline), Cancelled> {
+        clock: impl FnOnce() -> straumr_time::Reading,
+    ) -> Result<(straumr_time::Reading, Deadline), Cancelled> {
         self.0.check(clock)
     }
 
@@ -292,7 +292,7 @@ impl ShutdownHandle {
     /// Wait without stopping. Returns remaining registered connections.
     /// Zero is final only after stop. A handler counts itself, so wait from
     /// outside handlers. Application-owned worker threads need their own join.
-    pub fn wait(&self, timeout: Duration) -> usize {
+    pub fn wait(&self, timeout: straumr_time::Timeout) -> usize {
         let Some(clock) = self.0.configured() else {
             // Registration cannot begin until the clock is published.
             return 0;
@@ -302,12 +302,12 @@ impl ShutdownHandle {
 
     /// The same by the system's time, whatever that of the server says.
     #[cfg(feature = "stub")]
-    pub(crate) fn wait_really(&self, timeout: Duration) -> usize {
+    pub(crate) fn wait_really(&self, timeout: straumr_time::Timeout) -> usize {
         let clock: Arc<dyn Clock> = Arc::new(straumr_time::SystemClock);
         self.wait_on(&clock, timeout)
     }
 
-    fn wait_on(&self, clock: &Arc<dyn Clock>, timeout: Duration) -> usize {
+    fn wait_on(&self, clock: &Arc<dyn Clock>, timeout: straumr_time::Timeout) -> usize {
         let deadline = Deadline::after(straumr_time::now(clock.as_ref()), timeout);
         let mut sleeper = self.sleeper(clock);
         loop {
@@ -328,7 +328,7 @@ impl ShutdownHandle {
     pub(crate) fn sleeper(&self, clock: &Arc<dyn Clock>) -> Sleeper {
         Sleeper::new(
             Connections(self.clone()),
-            straumr_time::BlockingClock::independent(Arc::clone(clock)),
+            straumr_time::BlockingClock::require(Arc::clone(clock)),
         )
     }
 
@@ -509,7 +509,7 @@ impl Slot {
 
     /// Between requests, `since` then, anybody may have the place. False if
     /// somebody has it.
-    pub fn idle(&self, since: Instant) -> bool {
+    pub fn idle(&self, since: straumr_time::Reading) -> bool {
         self.seat.idle(since)
     }
 
@@ -571,13 +571,13 @@ impl Slot {
     /// See [`ShutdownHandle::check`].
     pub(crate) fn check(
         &self,
-        clock: impl FnOnce() -> Instant,
-    ) -> Result<(Instant, Deadline), Cancelled> {
+        clock: impl FnOnce() -> straumr_time::Reading,
+    ) -> Result<(straumr_time::Reading, Deadline), Cancelled> {
         self.stop().check(clock)
     }
 
     #[cfg(feature = "tls")]
-    pub fn remaining(&self) -> Result<Duration, Cancelled> {
+    pub fn remaining(&self) -> Result<straumr_time::Remaining, Cancelled> {
         let (now, end) = self.check(|| self.stop().now())?;
         Ok(end.left(now))
     }
@@ -593,19 +593,14 @@ pub(crate) enum Fate {
 }
 #[cfg(all(test, feature = "tls"))]
 impl Slot {
-    pub fn register(socket: Endpoint, reading_head: bool) -> Self {
-        let events = Events {
-            stop: ShutdownHandle::detached(),
-            sink: EventSink::default(),
-        };
+    pub fn register(socket: Endpoint, reading_head: bool, clock: Arc<dyn Clock>) -> Self {
+        let now = straumr_time::now(clock.as_ref());
+        let events = Events::default();
+        events.stop.configure(clock, crate::Admission::default());
         let seat = events
             .stop
             .0
-            .enter(
-                (1, 0),
-                Instant::now(),
-                Entry::new(&socket, Whose::default()),
-            )
+            .enter((1, 0), now, Entry::new(&socket, Whose::default()))
             .expect("nobody has stopped it");
         if !reading_head {
             assert!(seat.claim());
@@ -622,7 +617,7 @@ impl Slot {
             phase: PhaseLock::new(Phase::Setup),
         }
     }
-    pub fn set_drain(&self, drain: Duration) {
+    pub fn set_drain(&self, drain: straumr_time::Timeout) {
         self.stop().set_drain(drain);
     }
     pub fn meet(&self, fate: Fate) {
@@ -937,7 +932,7 @@ where
     ) -> io::Result<()> {
         let Events { stop, sink } = &self.events;
         let mut timer = Timer::new(
-            straumr_time::BlockingClock::independent(Arc::clone(stop.0.clock())),
+            straumr_time::BlockingClock::require(Arc::clone(stop.0.clock())),
             wake.waker(),
         );
         let mut waits = Failing::default();

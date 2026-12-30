@@ -378,16 +378,16 @@ fn the_total_timeout_keeps_what_it_replaces() {
     let total = Error::from(ConnectError::from_dial(
         ConnectorStage::Dial,
         refused(),
-        Deadline::NEVER,
+        Deadline::Never,
     ))
-    .behind_total(Deadline::NEVER);
+    .behind_total(Deadline::Never);
     assert_eq!(total.kind(), ErrorKind::TotalTimeout);
     assert_eq!(total.connect_stage(), Some(ConnectStage::Dial));
     let cause = total.source().unwrap().downcast_ref::<Error>().unwrap();
     assert_eq!(cause.kind(), ErrorKind::Connect);
 
     let certificate = io::Error::other(TlsError::Certificate(Reason::Expired.into()));
-    let total = Error::from_tls(TlsPeer::Origin, certificate).behind_total(Deadline::NEVER);
+    let total = Error::from_tls(TlsPeer::Origin, certificate).behind_total(Deadline::Never);
     assert_eq!(total.tls().unwrap().0, TlsPeer::Origin);
 
     let slow = |limit| {
@@ -395,7 +395,11 @@ fn the_total_timeout_keeps_what_it_replaces() {
         Error::from(ConnectError::timeout(ConnectorStage::Tls, limit).with_source(cause))
     };
     let start = std::time::Instant::now();
-    let [end, earlier] = [2, 1].map(|s| Deadline::at(start + std::time::Duration::from_secs(s)));
+    let [end, earlier] = [2, 1].map(|s| {
+        Deadline::At(
+            straumr_time::TimeBase::System.reading(start) + std::time::Duration::from_secs(s),
+        )
+    });
     let wait = crate::socket::DialWait::Local;
     let expired = ConnectError::from_dial(ConnectorStage::Resolve, DialError::Expired(wait), end);
     let total = Error::from(expired).behind_total(end);
@@ -440,7 +444,7 @@ fn an_error_can_do_without_its_origin() {
         &[],
     );
     let whole = of(
-        inner.behind_total(Deadline::NEVER),
+        inner.behind_total(Deadline::Never),
         std::slice::from_ref(&lost),
     );
     let known = |error: &Error| {
@@ -507,7 +511,7 @@ fn a_dial_is_named_by_whose_failure_it_was() {
         let error = Error::from(ConnectError::from_dial(
             ConnectorStage::Dial,
             error,
-            Deadline::NEVER,
+            Deadline::Never,
         ));
         assert_eq!(error.kind(), kind);
         assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));

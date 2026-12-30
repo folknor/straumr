@@ -79,7 +79,7 @@ mod reentry {
         let hold = Mutex::new(hold);
         let script = PacScript::with_date_sources(
             "function FindProxyForURL() { Date.now(); return 'DIRECT'; }",
-            Duration::from_secs(1),
+            straumr_time::Timeout::After(Duration::from_secs(1)),
             Arc::new(straumr_http::SystemClock),
             PacScriptTuning::default(),
             move || {
@@ -163,7 +163,7 @@ fn failures_before_and_after_route_attempts() {
     });
     assert!(
         ProxyConnector::new(Resolver::direct())
-            .with_timeout(Duration::ZERO)
+            .with_timeout(straumr_time::Timeout::After(Duration::ZERO))
             .connect_blocking(&target)
             .is_err()
     );
@@ -346,7 +346,7 @@ fn settings_that_change(target: &Target, events: impl Fn() -> Vec<Event>) {
     let reading = Arc::clone(&next);
     let resolver = Resolver::builder()
         .environment([] as [(&str, &str); 0])
-        .refresh(Duration::ZERO)
+        .refresh(straumr_time::Timeout::After(Duration::ZERO))
         .settings(straumr_proxy::SettingsSource::reader(move |_| {
             reading.lock().unwrap().take().unwrap()
         }))
@@ -558,7 +558,7 @@ fn proxies_that_come_and_go(events: impl Fn() -> Vec<Event>) {
                     )),
                     UNREACHED => std::future::pending().await,
                     SLOW => {
-                        std::future::poll_fn(|_| match ask.cutoff().left() > SECOND {
+                        std::future::poll_fn(|_| match ask.cutoff().left() > SECOND.into() {
                             true => std::task::Poll::Pending,
                             false => std::task::Poll::Ready(()),
                         })
@@ -581,8 +581,10 @@ fn proxies_that_come_and_go(events: impl Fn() -> Vec<Event>) {
     let routes = ["http://a.test", "http://b.test"].map(|p| Route::Proxy(Proxy::parse(p).unwrap()));
     let ten = ProxyConnector::new_with_clock(Resolver::routes(routes.to_vec()), clock.handle())
         .with_network(Arc::new(Net(Arc::clone(&does))))
-        .with_timeout(Duration::from_secs(10));
-    let two = ten.clone().with_timeout(Duration::from_secs(2));
+        .with_timeout(straumr_time::Timeout::After(Duration::from_secs(10)));
+    let two = ten
+        .clone()
+        .with_timeout(straumr_time::Timeout::After(Duration::from_secs(2)));
     // Half of the time is that of the first one.
     let connect = |connector: &ProxyConnector, waits: Option<u64>| {
         let target = Target::new("x", "o.test", 25).unwrap();
@@ -762,7 +764,7 @@ fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
             .environment([("XDG_CURRENT_DESKTOP", "GNOME")])
             .helper_environment([("PATH", path)])
             .unwrap()
-            .lookup_timeout(Duration::from_secs(20))
+            .lookup_timeout(straumr_time::Timeout::After(Duration::from_secs(20)))
             .build();
         reentry::check(resolver, target);
         let mut events = events();
@@ -796,7 +798,7 @@ fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
         .environment([("XDG_CURRENT_DESKTOP", "GNOME")])
         .helper_environment([("PATH", scratch.path().to_str().unwrap())])
         .unwrap()
-        .refresh(Duration::ZERO)
+        .refresh(straumr_time::Timeout::After(Duration::ZERO))
         .build();
     assert!(resolver.settings().unwrap().is_none());
     assert_eq!(events().len(), 3);
@@ -995,7 +997,7 @@ fn a_helper_that_somebody_else_reaped_gives_no_settings() {
             .environment([("XDG_CURRENT_DESKTOP", "GNOME")])
             .helper_environment([("PATH", scratch.path().to_str().unwrap())])
             .unwrap()
-            .lookup_timeout(Duration::from_secs(20))
+            .lookup_timeout(straumr_time::Timeout::After(Duration::from_secs(20)))
             .build()
             .settings()
     };
@@ -1030,10 +1032,15 @@ fn the_scripts_of_a_process_share_their_places() {
     let text = "function FindProxyForURL() { return 'DIRECT'; }";
     let time = Duration::from_secs(20);
     let load = |n: usize| match n % 2 {
-        0 => PacScript::new(text, time),
+        0 => PacScript::new(text, straumr_time::Timeout::After(time)),
         _ => {
             let clock = Arc::new(straumr_http::SystemClock);
-            PacScript::with_runtime(text, time, clock, PacScriptTuning::default())
+            PacScript::with_runtime(
+                text,
+                straumr_time::Timeout::After(time),
+                clock,
+                PacScriptTuning::default(),
+            )
         }
     };
     let scripts: Vec<_> = (0..64).map(|n| load(n).unwrap()).collect();

@@ -273,7 +273,7 @@ fn a_client_in_a_reader_of_settings() {
     let origin = origin.address();
     let resolver = Resolver::builder()
         .environment([("", ""); 0])
-        .lookup_timeout(Duration::from_secs(20))
+        .lookup_timeout(straumr_time::Timeout::After(Duration::from_secs(20)))
         .settings(SettingsSource::reader(move |_| {
             let asked = Request::get(&format!("http://{origin}/")).unwrap();
             let answer = BlockingClient::default().send(asked).unwrap();

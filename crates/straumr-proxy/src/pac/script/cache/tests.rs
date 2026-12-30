@@ -4,8 +4,11 @@ use crate::{FileFailure, PacFetchFailure as Fetch};
 use futures_lite::future::{block_on, poll_once};
 use std::sync::Mutex;
 use std::thread;
+#[cfg(test)]
+use std::time::Duration;
 use std::time::Instant;
 use straumr_test_support::{HandClock, Server};
+use straumr_time::Timeout;
 
 // Runs the search corpus against the same controlled origins as the cache.
 #[path = "../load/discovery_tests.rs"]
@@ -99,7 +102,11 @@ fn a_foreign_error_is_dropped_without_the_lock() {
     // By its age.
     fill(&Source::Detect, failure());
     assert!(dropped.try_recv().is_err());
-    clock.advance(crate::PacTuning::default().failure_ttl);
+    clock.advance(
+        crate::PacTuning::default()
+            .failure_ttl
+            .expect("finite test budget"),
+    );
     let other = |i: usize| {
         Source::Location(crate::ScriptLocation::from(
             format!("http://{i}.test/").as_str(),
@@ -188,7 +195,7 @@ fn abandoned_loads_do_not_fill_the_cache() {
 #[test]
 fn an_abandoned_caller_leaves_the_queue() {
     let text = "var n = 0; function FindProxyForURL(u, h) { return '' + ++n; }";
-    let script = PacScript::new(text, Duration::from_secs(5)).unwrap();
+    let script = PacScript::new(text, Timeout::After(Duration::from_secs(5))).unwrap();
     let clock: Arc<dyn straumr_time::Clock> = Arc::new(straumr_time::SystemClock);
     let time = || Allowance::new(Arc::clone(&clock), Duration::from_secs(5));
     let target = Target::parse("https://example.test/").unwrap();
@@ -215,7 +222,7 @@ fn an_abandoned_caller_leaves_the_queue() {
 fn an_abandoned_caller_leaves_the_queue_behind_a_synchronous_one() {
     let text = "var n = 0; function FindProxyForURL(u, h) { return '' + ++n; }";
     let limit = Duration::from_secs(5);
-    let script = PacScript::new(text, limit).unwrap();
+    let script = PacScript::new(text, Timeout::After(limit)).unwrap();
     let clock: Arc<dyn straumr_time::Clock> = Arc::new(straumr_time::SystemClock);
     let time = || Allowance::new(Arc::clone(&clock), limit);
     let target = Target::parse("https://example.test/").unwrap();
@@ -639,7 +646,8 @@ fn whoever_is_told_of_a_quarantine_can_ask_again() {
     // The script has the same clock, so its quarantine lasts for the whole test.
     let clock = HandClock::new();
     let tuning = crate::PacScriptTuning::default();
-    let script = PacScript::with_runtime(text, SCRIPT_TIME, clock.handle(), tuning).unwrap();
+    let script =
+        PacScript::with_runtime(text, Timeout::After(SCRIPT_TIME), clock.handle(), tuning).unwrap();
     let script = Arc::new(script);
     // A worker that hangs.
     let (hung, questions) = mpsc::channel();
@@ -687,7 +695,7 @@ fn a_panic_ends_one_question() {
     let script = PacScript::with_date_sources(
         "var asked = 0;
          function FindProxyForURL(u, h) { if (h == 'bad.x') Date.now(); return 'n' + ++asked; }",
-        SCRIPT_TIME,
+        Timeout::After(SCRIPT_TIME),
         Arc::new(straumr_time::SystemClock),
         crate::PacScriptTuning::default(),
         move || {
@@ -724,13 +732,18 @@ fn a_panic_ends_one_question() {
 #[test]
 fn a_thread_that_was_left_with_a_question_gets_no_other() {
     let text = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
-    let script = PacScript::new(text, SCRIPT_TIME).unwrap();
+    let script = PacScript::new(text, Timeout::After(SCRIPT_TIME)).unwrap();
     let (busy, questions) = mpsc::channel();
     block_on(script.shared.worker.enter()).state = State::Running(busy);
     let target = Target::parse("http://a.x/").unwrap();
     struct Broken;
     // own clock: whoever would sleep on it panics.
     impl straumr_time::Clock for Broken {
+        fn base(&self) -> straumr_time::TimeBase {
+            static ID: std::sync::LazyLock<straumr_time::Timeline> =
+                std::sync::LazyLock::new(straumr_time::Timeline::unique);
+            straumr_time::TimeBase::Independent(*ID)
+        }
         fn now(&self) -> Instant {
             crate::testing::monotonic_now()
         }
@@ -751,8 +764,8 @@ fn a_thread_that_was_left_with_a_question_gets_no_other() {
 fn a_network_change_detaches_pending_and_completed_loads() {
     let clock = HandClock::new();
     let mut cache = cache(clock.handle());
-    cache.failure_ttl = Duration::MAX;
-    cache.script_ttl = Duration::MAX;
+    cache.failure_ttl = Timeout::Off;
+    cache.script_ttl = Timeout::Off;
     for source in [
         Source::Detect,
         Source::Location("http://proxy.test/script".into()),
@@ -762,7 +775,7 @@ fn a_network_change_detaches_pending_and_completed_loads() {
         let fresh = cache.entry(&source).unwrap();
         assert!(!Arc::ptr_eq(&old, &fresh));
         for flight in [&fresh, &old] {
-            let mut time = Allowance::new(clock.handle(), Duration::MAX);
+            let mut time = Allowance::new(clock.handle(), Timeout::Off);
             let discovery = source.discovery();
             block_on(flight.join(&Runner::Caller, &mut time, move |_| Judged {
                 generation: Default::default(),
@@ -800,7 +813,12 @@ fn portable_runtime_inputs_survive_cache_replacement() {
 fn standalone_script_rejects_discovery_callbacks_before_loading() {
     let mut tuning = crate::PacScriptTuning::default();
     tuning.inputs = tuning.inputs.hostname(|_| panic!("unexpected discovery"));
-    let result = PacScript::with_runtime("", SCRIPT_TIME, HandClock::new().handle(), tuning);
+    let result = PacScript::with_runtime(
+        "",
+        Timeout::After(SCRIPT_TIME),
+        HandClock::new().handle(),
+        tuning,
+    );
     assert!(matches!(
         result,
         Err(Error::Script(ScriptFailure::DiscoveryInputs))

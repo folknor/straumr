@@ -12,6 +12,7 @@ use std::{
     task::{self, Poll, Waker},
 };
 use straumr_time::Clock;
+use straumr_time::Reading;
 
 /// What ends a connection whatever it does: a stop of the server, or its own
 /// time. It can be asked without the connection.
@@ -22,7 +23,7 @@ pub(crate) struct Life {
     clock: Arc<dyn Clock>,
 }
 impl Life {
-    pub(crate) fn new(config: &TransportConfig, start: Instant, slot: Option<&Arc<Slot>>) -> Self {
+    pub(crate) fn new(config: &TransportConfig, start: Reading, slot: Option<&Arc<Slot>>) -> Self {
         Self {
             slot: slot.cloned(),
             total: Deadline::after(start, config.connection_timeout),
@@ -35,13 +36,13 @@ impl Life {
         self.total
     }
     /// The time, and the end by what is known now, from one clock sample.
-    pub(crate) fn budget(&self) -> Result<(Instant, Deadline), Cancelled> {
+    pub(crate) fn budget(&self) -> Result<(Reading, Deadline), Cancelled> {
         let sample = || straumr_time::now(self.clock.as_ref());
         crate::time::budget(
             self.total,
             match &self.slot {
                 Some(slot) => slot.check(sample),
-                None => Ok((sample(), Deadline::NEVER)),
+                None => Ok((sample(), Deadline::Never)),
             },
         )
     }
@@ -50,7 +51,7 @@ impl Life {
 pub(crate) struct Conn {
     config: TransportConfig,
     /// See [`Clocks::look`](crate::Clocks::look).
-    look: Duration,
+    look: straumr_time::Remaining,
     life: Life,
     /// Whom to report for.
     whose: Whose,
@@ -67,11 +68,11 @@ pub(crate) struct Conn {
 }
 
 impl Conn {
-    pub(crate) fn attached(config: TransportConfig, start: Instant, slot: &Arc<Slot>) -> Self {
+    pub(crate) fn attached(config: TransportConfig, start: Reading, slot: &Arc<Slot>) -> Self {
         let life = Life::new(&config, start, Some(slot));
         Self::new(config, life, slot.whose.clone())
     }
-    pub(crate) fn standalone(config: TransportConfig, start: Instant, whose: Whose) -> Self {
+    pub(crate) fn standalone(config: TransportConfig, start: Reading, whose: Whose) -> Self {
         let life = Life::new(&config, start, None);
         Self::new(config, life, whose)
     }
@@ -112,7 +113,7 @@ impl Conn {
     fn heeds_stop(&self) -> bool {
         self.life.slot.is_none() && self.head.get() && self.stop.can_stop()
     }
-    pub(crate) fn now(&self) -> Instant {
+    pub(crate) fn now(&self) -> Reading {
         self.config.clocks.now()
     }
 
@@ -147,7 +148,7 @@ impl Conn {
     }
 
     /// Take one clock sample for all the deadlines on an operation.
-    pub(super) fn budget(&self) -> Result<(Instant, Deadline), Cancelled> {
+    pub(super) fn budget(&self) -> Result<(Reading, Deadline), Cancelled> {
         self.life.budget()
     }
     #[cfg(feature = "web")]
@@ -165,24 +166,24 @@ impl Conn {
         self.config.clocks.clock()
     }
 
-    pub(crate) fn remaining(&self) -> Result<Duration, Cancelled> {
+    pub(crate) fn remaining(&self) -> Result<straumr_time::Remaining, Cancelled> {
         let (now, end) = self.budget()?;
         Ok(end.left(now))
     }
 
     /// The same, and when that is.
     #[cfg(feature = "web")]
-    pub(crate) fn rest(&self) -> Result<(Duration, Deadline), Cancelled> {
+    pub(crate) fn rest(&self) -> Result<(straumr_time::Remaining, Deadline), Cancelled> {
         let (now, end) = self.budget()?;
         Ok((end.left(now), end))
     }
 
-    pub(crate) fn left(&self, deadline: Wait) -> Transfer<Duration> {
+    pub(crate) fn left(&self, deadline: Wait) -> Transfer<straumr_time::Remaining> {
         self.until(deadline).map(|(left, _)| left)
     }
 
     /// The same, and when it ends.
-    pub(crate) fn until(&self, deadline: Wait) -> Transfer<(Duration, Deadline)> {
+    pub(crate) fn until(&self, deadline: Wait) -> Transfer<(straumr_time::Remaining, Deadline)> {
         let (now, end) = self.budget()?;
         let end = deadline.0.min(end);
         Ok((left(end, now, deadline.1)?, end))
@@ -217,7 +218,7 @@ impl Conn {
         deadline: Wait,
         step: Duration,
         stop: Option<&dyn Fn() -> bool>,
-        mut op: impl FnMut(Duration, Deadline) -> io::Result<T>,
+        mut op: impl FnMut(straumr_time::Remaining, Deadline) -> io::Result<T>,
     ) -> Transfer<T> {
         let end = Cell::new(deadline.0);
         let check = || {
@@ -295,12 +296,12 @@ impl Conn {
         let step = self.read_slice();
         self.attempt(deadline, step, stop, |left, end| {
             stream.end_at(self.clock(), end);
-            let slice = if watched() || self.look != MAX_WAIT {
+            let slice = if watched() || self.look != straumr_time::Remaining::Unlimited {
                 step
             } else {
                 MAX_WAIT
             };
-            let result = stream.read_within(buf, left.min(slice), left);
+            let result = stream.read_within(buf, left.capped(slice), left);
             if !buf.is_empty() || result.is_err() {
                 self.note(&result);
             }
@@ -324,13 +325,13 @@ impl Conn {
     pub(crate) fn output(
         &self,
         stream: &mut impl Stream,
-        deadline: Deadline,
+        limit: crate::blocking::WriteLimit,
         parts: &[&[u8]],
     ) -> Transfer<()> {
         for mut data in parts.iter().copied() {
             while !data.is_empty() {
                 let n = self.attempt(
-                    Wait(deadline, Budget::Write),
+                    Wait(limit.end(self.now()), Budget::Write),
                     MAX_WAIT,
                     None,
                     |left, end| {
@@ -345,7 +346,7 @@ impl Conn {
             }
         }
         self.attempt(
-            Wait(deadline, Budget::Write),
+            Wait(limit.end(self.now()), Budget::Write),
             MAX_WAIT,
             None,
             |left, end| {
@@ -361,7 +362,7 @@ impl Conn {
         &self,
         stream: &mut impl Stream,
         data: &[u8],
-        left: Duration,
+        left: straumr_time::Remaining,
     ) -> io::Result<usize> {
         let steps = stream.steps();
         stream.write_within(data, if steps { left.min(self.look) } else { left })
@@ -383,7 +384,7 @@ impl Conn {
     }
 
     #[cfg(feature = "web")]
-    pub(crate) fn write_timeout(&self) -> Duration {
+    pub(crate) fn write_timeout(&self) -> straumr_time::Timeout {
         self.config.write_timeout
     }
 
@@ -412,7 +413,7 @@ impl<S: Stream> Closes for Closing<'_, S> {
         self.0.head.set(false);
         self.0.slot().map_or(Place::Kept, Slot::closing)
     }
-    fn now(&self) -> Instant {
+    fn now(&self) -> Reading {
         self.0.now()
     }
     fn whose(&self) -> &Whose {
@@ -432,7 +433,7 @@ impl<S: Stream> Closes for Closing<'_, S> {
     fn over(&self, _: &Halt) -> Option<Cancelled> {
         self.0.remaining().err()
     }
-    async fn finish(&mut self, time: Duration) -> Transfer<Instant> {
+    async fn finish(&mut self, time: straumr_time::Timeout) -> Transfer<Reading> {
         let Self(conn, stream) = self;
         // One sample for all of it, or no time would be left of a very short one.
         let (now, outer) = conn.budget()?;
@@ -445,7 +446,7 @@ impl<S: Stream> Closes for Closing<'_, S> {
         Ok(now)
     }
     /// The TLS stream of a connection that has lost its place waits for no room.
-    async fn finish_now(&mut self, time: Duration) {
+    async fn finish_now(&mut self, time: straumr_time::Timeout) {
         let _gone = self.finish(time).await;
     }
     async fn skip(&mut self, buf: &mut [u8], end: Deadline) -> Transfer<usize> {
@@ -483,16 +484,21 @@ impl Transport {
     }
 }
 impl Stream for &Transport {
-    fn read_within(&mut self, buf: &mut [u8], wait: Duration, left: Duration) -> io::Result<usize> {
+    fn read_within(
+        &mut self,
+        buf: &mut [u8],
+        wait: Duration,
+        left: straumr_time::Remaining,
+    ) -> io::Result<usize> {
         self.with(|s| s.read_within(buf, wait, left))
     }
-    fn write_within(&mut self, data: &[u8], left: Duration) -> io::Result<usize> {
+    fn write_within(&mut self, data: &[u8], left: straumr_time::Remaining) -> io::Result<usize> {
         self.with(|s| s.write_within(data, left))
     }
-    fn flush_within(&mut self, left: Duration) -> io::Result<()> {
+    fn flush_within(&mut self, left: straumr_time::Remaining) -> io::Result<()> {
         self.with(|s| s.flush_within(left))
     }
-    fn finish_writing(&mut self, left: Duration) -> io::Result<()> {
+    fn finish_writing(&mut self, left: straumr_time::Remaining) -> io::Result<()> {
         self.with(|s| s.finish_writing(left))
     }
     fn end_at(&mut self, clock: &Arc<dyn Clock>, end: Deadline) {
@@ -511,12 +517,18 @@ struct Queued<'a>(
 );
 #[cfg(feature = "web")]
 impl Stream for Queued<'_> {
-    fn read_within(&mut self, buf: &mut [u8], wait: Duration, left: Duration) -> io::Result<usize> {
+    fn read_within(
+        &mut self,
+        buf: &mut [u8],
+        wait: Duration,
+        left: straumr_time::Remaining,
+    ) -> io::Result<usize> {
         let mut socket = self.0;
         socket.read_within(buf, wait, left)
     }
-    fn write_within(&mut self, data: &[u8], left: Duration) -> io::Result<usize> {
-        let end = Deadline::after(self.1.now(), left).min(self.2.replace(Deadline::NEVER));
+    fn write_within(&mut self, data: &[u8], left: straumr_time::Remaining) -> io::Result<usize> {
+        let end =
+            Deadline::after(self.1.now(), left.timeout()).min(self.2.replace(Deadline::Never));
         if let Some(n) = self.1.push(data, end).map_err(|e| self.1.reported(e))? {
             return Ok(n);
         }
@@ -528,10 +540,10 @@ impl Stream for Queued<'_> {
             self.2.set(end);
         }
     }
-    fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+    fn flush_within(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
         self.1.check().map_err(|e| self.1.reported(e))
     }
-    fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+    fn finish_writing(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
         self.1.finish().map_err(|e| self.1.reported(e))
     }
 }
@@ -542,7 +554,7 @@ impl Transport {
     pub(crate) fn queue(self, outbox: Arc<crate::web::outbox::Outbox>) -> Self {
         match self {
             Self::Plain(socket) | Self::Queued(socket, ..) => {
-                Self::Queued(socket, outbox, Cell::new(Deadline::NEVER))
+                Self::Queued(socket, outbox, Cell::new(Deadline::Never))
             }
             #[cfg(feature = "tls")]
             Self::Tls(stream, info) => {
@@ -556,7 +568,7 @@ impl Transport {
     pub(super) fn open(
         conn: &Conn,
         slot: &Arc<Slot>,
-        _handshake: Duration,
+        _handshake: straumr_time::Timeout,
         _http2: crate::exchange::Protocols,
     ) -> Result<Self, Failed> {
         #[cfg(feature = "tls")]
@@ -614,7 +626,7 @@ impl Transport {
     fn try_read(
         &self,
         buf: &mut [u8],
-        _left: Duration,
+        _left: straumr_time::Remaining,
         _reads: &mut usize,
     ) -> io::Result<Option<usize>> {
         match self {
@@ -685,7 +697,7 @@ impl Socket<Transport> {
     pub(crate) fn open(
         slot: &Arc<Slot>,
         admission: crate::Admission,
-        start: Instant,
+        start: Reading,
         web: &crate::web::Config,
     ) -> Result<Self, Failed> {
         let io = Conn::attached(web.transport.clone(), start, slot);
@@ -706,13 +718,13 @@ impl Socket<Transport> {
     pub fn slot(&self) -> &Slot {
         self.io.slot().expect("admitted connection")
     }
-    pub fn now(&self) -> Instant {
+    pub fn now(&self) -> Reading {
         self.io.now()
     }
-    pub fn remaining(&self) -> Result<Duration, Cancelled> {
+    pub fn remaining(&self) -> Result<straumr_time::Remaining, Cancelled> {
         self.io.remaining()
     }
-    pub fn write_timeout(&self) -> Duration {
+    pub fn write_timeout(&self) -> straumr_time::Timeout {
         self.io.write_timeout()
     }
     pub fn total(&self) -> Deadline {
@@ -726,12 +738,12 @@ impl Socket<Transport> {
         &mut self,
         buf: &mut [u8],
         end: Wait,
-        write: Duration,
+        write: straumr_time::Timeout,
     ) -> Transfer<Attempt<usize>> {
         match self.held(buf, end)? {
             None => {
                 let (left, end) = self.io.until(end)?;
-                self.arrived(buf, (left.min(write), end), &mut {
+                self.arrived(buf, (left.min(write.budget()), end), &mut {
                     crate::tuning::PROBE_READS
                 })
             }
@@ -743,7 +755,7 @@ impl Socket<Transport> {
     pub fn arrived(
         &self,
         buf: &mut [u8],
-        (left, end): (Duration, Deadline),
+        (left, end): (straumr_time::Remaining, Deadline),
         reads: &mut usize,
     ) -> Transfer<Attempt<usize>> {
         (&mut &self.stream).end_at(self.io.clock(), end);
@@ -836,7 +848,7 @@ impl Socket<Transport> {
         self.io
             .read_unless(&mut &self.stream, d, Some(stop), || true, buf)
     }
-    pub fn write(&self, data: &[u8], d: Deadline) -> Transfer<()> {
+    pub fn write(&self, data: &[u8], d: crate::blocking::WriteLimit) -> Transfer<()> {
         self.io.output(&mut &self.stream, d, &[data])
     }
     pub fn close(&self, goodbye: Goodbye) -> Result<(), Failed> {

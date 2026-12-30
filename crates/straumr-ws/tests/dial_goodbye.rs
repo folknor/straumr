@@ -160,7 +160,7 @@ fn a_server_over_tls_hears_that_the_end_is_meant() {
             };
             let dialer = Dialer::new()
                 .with_connector(connector)
-                .with_timeout(DIAL_TIME)
+                .with_timeout(straumr_time::Timeout::After(DIAL_TIME))
                 .with_clock(clock.handle());
             let url = format!("wss://localhost:{port}/");
             let request = ClientHandshake::template();
@@ -506,7 +506,7 @@ fn given_as(then: Then, closing: Closing, forwards: bool, impatient: bool) -> Gi
     };
     let dialer = Dialer::new()
         .with_connector(Arc::new(lines))
-        .with_timeout(DIAL_TIME)
+        .with_timeout(straumr_time::Timeout::After(DIAL_TIME))
         .with_clock(clock.handle());
     Given {
         dialer,

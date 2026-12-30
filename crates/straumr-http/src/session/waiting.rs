@@ -298,7 +298,7 @@ impl Waiting {
         cap: &Weak<dyn Room>,
         opened: Stamp,
         free: usize,
-        now: Instant,
+        now: straumr_time::Reading,
     ) -> (Calls, Deadline) {
         let mut table = self.lock();
         let Table {
@@ -312,7 +312,7 @@ impl Waiting {
             !over
         });
         let calls = table.align(cap, opened, free);
-        let mut next = Deadline::NEVER;
+        let mut next = Deadline::Never;
         for offer in table.offers.values_mut() {
             if offer.cap.ptr_eq(cap) {
                 let end = offer
@@ -490,7 +490,7 @@ mod tests {
         }
     }
     fn look(entry: &Entry, waiter: &Waiter) -> Option<Reservation> {
-        entry.reserve_at(Instant::now(), Claim::Waiter(waiter))
+        entry.reserve_at(straumr_time::Reading::system(), Claim::Waiter(waiter))
     }
 
     #[test]
@@ -579,7 +579,7 @@ mod tests {
         drop(held);
         entry.capacity().set_max(2);
         assert_eq!(route.offers(), [waiter.id]);
-        let come = || entry.reserve_at(Instant::now(), Claim::Newcomer);
+        let come = || entry.reserve_at(straumr_time::Reading::system(), Claim::Newcomer);
         let _one = come().expect("one of the two is offered to nobody");
         assert!(come().is_none());
         assert_eq!(route.offers(), [waiter.id]);
@@ -635,7 +635,7 @@ mod tests {
         let [parked, second] = [(); 2].map(|()| route.join());
         drop(held);
         let cap = entry.capacity();
-        let start = Instant::now();
+        let start = straumr_time::Reading::system();
         let end = Deadline::after(start, OFFER_TIME);
         assert_eq!(cap.lapse(start), end);
         assert_eq!(cap.lapse(start + OFFER_TIME / 2), end);
@@ -644,7 +644,7 @@ mod tests {
         assert_eq!(cap.lapse(late), Deadline::after(late, OFFER_TIME));
         assert_eq!(route.offers(), [second.id]);
         // With nobody else there it is free for all, and the pump has no more to do.
-        assert_eq!(cap.lapse(late + OFFER_TIME), Deadline::NEVER);
+        assert_eq!(cap.lapse(late + OFFER_TIME), Deadline::Never);
         assert!(route.offers().is_empty());
         // Polled again, it is before the other as it was.
         let held = entry.reserve().unwrap();

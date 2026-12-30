@@ -617,12 +617,12 @@ mod tests {
         const SILENCE: std::time::Duration = std::time::Duration::from_secs(5);
         let clock = || {
             let cfg = crate::web::Config {
-                silence: SILENCE,
+                silence: straumr_time::Timeout::After(SILENCE),
                 ..crate::web::Config::default()
             };
             Some((Patience::of(&cfg), hand::clock()))
         };
-        struct Limited(std::time::Instant);
+        struct Limited(straumr_time::Reading);
         impl Runs for Limited {
             type Inline = std::convert::Infallible;
             fn alive(&self) -> Result<(), crate::Cancelled> {

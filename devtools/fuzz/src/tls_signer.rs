@@ -50,6 +50,11 @@ const LEAVES: AlertDescription = AlertDescription::HandshakeFailure;
 struct Still(Instant);
 // own clock: it only ever stands for itself.
 impl Clock for Still {
+    fn base(&self) -> straumr_time::TimeBase {
+        static ID: std::sync::LazyLock<straumr_time::Timeline> =
+            std::sync::LazyLock::new(straumr_time::Timeline::unique);
+        straumr_time::TimeBase::Independent(*ID)
+    }
     fn now(&self) -> Instant {
         self.0
     }

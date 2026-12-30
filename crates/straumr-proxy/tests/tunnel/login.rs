@@ -97,7 +97,8 @@ fn half_a_reply_to_a_password_slows_the_next_attempt() {
     let addr = addr.address();
     let clock = HandClock::new();
     let half = Duration::from_millis(500);
-    let c = through_on(&clock, &[&format!("http://u:p@{addr}")]).with_timeout(half);
+    let c = through_on(&clock, &[&format!("http://u:p@{addr}")])
+        .with_timeout(straumr_time::Timeout::After(half));
     let target = Target::new("x", "o.x", 1).unwrap();
     assert!(matches!(why(c.connect_blocking(&target)), Error::Closed));
     let mut attempt = Attempt::new(c.connect(&target));
@@ -427,7 +428,7 @@ fn a_provider_does_not_make_the_nonces_forgotten() {
         .unwrap();
         let c = through(&[&format!("http://u:p@{addr}")])
             .with_limits(limits)
-            .with_login_backoff(Duration::ZERO)
+            .with_login_backoff(straumr_time::Timeout::After(Duration::ZERO))
             .with_login(Arc::new(Idle { own }));
         let target = Target::new("x", "o.x", 1).unwrap();
         let with = |scheme: &str| {

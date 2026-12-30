@@ -23,7 +23,6 @@ use std::{
     format,
     io::{Read, Write},
     string::ToString,
-    time::Instant,
     vec,
 };
 use straumr_crypto::rng::EntropySource;
@@ -139,7 +138,7 @@ struct Watching {
     watches: Rc<Cell<usize>>,
 }
 impl straumr_time::Watch for Watching {
-    fn now(&self) -> Instant {
+    fn now(&self) -> straumr_time::Reading {
         self.clock.time()
     }
     fn pause(&self, _: Duration) {
@@ -186,7 +185,7 @@ impl Pipe {
             numbered: false,
             alert: None,
             waits: None,
-            ends: Deadline::NEVER,
+            ends: Deadline::Never,
             clock: HandClock::new(),
             watches: Rc::default(),
             script: Default::default(),

@@ -32,7 +32,7 @@ pub(super) struct Beside<'a> {
 
 impl<'a> Rest<'a> {
     pub fn alone(clock: &Arc<dyn Clock>) -> Self {
-        Self::Alone(Sleeper::alone(straumr_time::BlockingClock::independent(
+        Self::Alone(Sleeper::alone(straumr_time::BlockingClock::require(
             Arc::clone(clock),
         )))
     }
@@ -43,7 +43,7 @@ impl<'a> Rest<'a> {
         };
         Self::Beside(Beside {
             timer: Timer::new(
-                straumr_time::BlockingClock::independent(Arc::clone(clock)),
+                straumr_time::BlockingClock::require(Arc::clone(clock)),
                 bell.bell.waker(),
             ),
             bell,

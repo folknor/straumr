@@ -42,7 +42,7 @@ impl Turn {
 async fn wait_for_signer(schedule: Schedule, clock: &dyn Clock) -> Result<(), Error> {
     match schedule {
         Schedule::RetryAt(next) => {
-            let end = straumr_time::Deadline::at(next);
+            let end = straumr_time::Deadline::At(next);
             let mut arm = straumr_time::Arm::new(clock, end, straumr_time::now(clock))
                 .ok_or(Error::Worker(TlsWorkerFailure::MissingDeadline))?;
             poll_fn(|cx| arm.poll(cx)).await;

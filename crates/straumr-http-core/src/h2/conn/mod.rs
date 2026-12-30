@@ -142,10 +142,7 @@ impl ReplyTo {
     }
 }
 
-use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    time::Instant,
-};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::{
     frame::{FrameSize, Parameter, WindowSize},
@@ -2088,11 +2085,14 @@ impl<R: Role> Connection<R> {
     /// # Errors
     ///
     /// As [`poll`](Self::poll).
-    pub fn poll_at(&mut self, now: Instant) -> Result<Option<Event<'_>>, ConnError> {
+    pub fn poll_at(&mut self, now: straumr_time::Reading) -> Result<Option<Event<'_>>, ConnError> {
         self.next_event(Some(now))
     }
 
-    fn next_event(&mut self, now: Option<Instant>) -> Result<Option<Event<'_>>, ConnError> {
+    fn next_event(
+        &mut self,
+        now: Option<straumr_time::Reading>,
+    ) -> Result<Option<Event<'_>>, ConnError> {
         if let Some(e) = self.error {
             return Err(e);
         }
@@ -2512,7 +2512,7 @@ impl<R: Role> Connection<R> {
 
     /// Reads and handles one frame; `None` when the input holds no whole
     /// frame.
-    fn step(&mut self, now: Option<Instant>) -> Result<Option<Step>, Fail> {
+    fn step(&mut self, now: Option<straumr_time::Reading>) -> Result<Option<Step>, Fail> {
         if self.state == State::Closed {
             return Ok(None);
         }
@@ -2536,7 +2536,11 @@ impl<R: Role> Connection<R> {
         result
     }
 
-    fn frame_step(&mut self, input: &[u8], now: Option<Instant>) -> Result<Option<Step>, Fail> {
+    fn frame_step(
+        &mut self,
+        input: &[u8],
+        now: Option<straumr_time::Reading>,
+    ) -> Result<Option<Step>, Fail> {
         let rest = input.get(self.input.start..).unwrap_or_default();
         let decoded =
             frame::decode(rest, self.config.get_max_frame_size()).map_err(ConnErrorKind::Frame)?;
@@ -2606,7 +2610,13 @@ impl<R: Role> Connection<R> {
 
     /// What a frame costs is paid before anything goes out for it.
     #[allow(clippy::too_many_lines)]
-    fn handle(&mut self, f: Frame<'_>, at: usize, now: Option<Instant>, first: bool) -> Handled {
+    fn handle(
+        &mut self,
+        f: Frame<'_>,
+        at: usize,
+        now: Option<straumr_time::Reading>,
+        first: bool,
+    ) -> Handled {
         match f {
             Frame::Data {
                 stream,

@@ -71,7 +71,7 @@ fn test_blocking_message_and_close_timeouts_need_no_read_timeout() {
 #[test]
 fn test_blocking_read_timeout_is_kept_across_a_ping() {
     let (mut near, _far) = unlimited();
-    near.set_read_timeout(Some(TICK * 3));
+    near.set_read_timeout(straumr_time::Timeout::After(TICK * 3));
     guarded(near, |near| {
         let conn = Connection::server().with_keepalive(pings(TICK));
         let mut ws = WebSocket::from_upgraded(near, &[], conn);

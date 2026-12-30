@@ -7,11 +7,12 @@ use crate::{
     unclaimed::{Leave, last_words},
 };
 use futures_lite::{AsyncRead, AsyncWrite};
+#[cfg(test)]
+use std::time::Duration;
 use std::{
     fmt, io,
     pin::Pin,
     task::{Context, Poll},
-    time::Duration,
 };
 use straumr_time::TimedSocket;
 
@@ -248,13 +249,11 @@ impl BlockingTunnel {
         &self.way.others
     }
     /// See [`TimedSocket::set_read_timeout`].
-    // None means: no limit, as on the sockets of the standard library
-    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+    pub fn set_read_timeout(&mut self, timeout: straumr_time::Timeout) {
         self.timed().set_read_timeout(timeout);
     }
     /// See [`TimedSocket::set_write_timeout`].
-    // None means: no limit, as on the sockets of the standard library
-    pub fn set_write_timeout(&mut self, timeout: Option<Duration>) {
+    pub fn set_write_timeout(&mut self, timeout: straumr_time::Timeout) {
         self.timed().set_write_timeout(timeout);
     }
     fn timed(&mut self) -> &mut TimedSocket {
@@ -387,7 +386,7 @@ fn a_blocking_close_without_room_goes_on_later() {
             }),
             end: End::Open,
         };
-        tunnel.set_write_timeout(Some(Duration::ZERO));
+        tunnel.set_write_timeout(straumr_time::Timeout::After(Duration::ZERO));
         let mut sent = 0;
         let full = loop {
             match tunnel.write(&[7; 1 << 14]) {
@@ -407,7 +406,7 @@ fn a_blocking_close_without_room_goes_on_later() {
             assert_ne!(late.kind(), io::ErrorKind::WouldBlock);
         }
         go.send(()).unwrap();
-        tunnel.set_write_timeout(Some(patience()));
+        tunnel.set_write_timeout(straumr_time::Timeout::After(patience()));
         for _ in 0..2 {
             tunnel.close().unwrap();
         }

@@ -297,7 +297,7 @@ unsafe fn run(
         if remaining.is_zero() {
             break;
         }
-        let slice = remaining.min(straumr_time::SAMPLE);
+        let slice = remaining.capped(straumr_time::SAMPLE);
         // SAFETY: this runs the loop of this thread, in a constant mode.
         // real-time: no other clock ends this wait, so there is a look at it in between.
         let ended = unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, slice.as_secs_f64(), 1) };

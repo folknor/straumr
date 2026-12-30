@@ -120,6 +120,11 @@ impl Virtual {
 
 // own clock: the target moves it.
 impl Clock for Virtual {
+    fn base(&self) -> straumr_time::TimeBase {
+        static ID: std::sync::LazyLock<straumr_time::Timeline> =
+            std::sync::LazyLock::new(straumr_time::Timeline::unique);
+        straumr_time::TimeBase::Independent(*ID)
+    }
     fn now(&self) -> Instant {
         self.state().now
     }
@@ -456,7 +461,14 @@ impl Inner {
     /// The time at which a call of this kind can come to something.
     fn next(&mut self, way: Way, now: Duration) -> Option<Duration> {
         if way != Way::Read {
-            return self.wire.full.map(|full| full.until).filter(|&at| at > now);
+            return self
+                .wire
+                .full
+                .and_then(|full| match full.until {
+                    straumr_time::Timeout::After(t) => Some(t),
+                    straumr_time::Timeout::Off => None,
+                })
+                .filter(|&at| at > now);
         }
         let full = self.wire.full.take();
         let next = self.wire.next(now);
@@ -699,7 +711,7 @@ impl Faults {
         let (after, until) = (usize::from(input.byte()), input.time());
         let full = (until > 0).then_some(Full {
             after,
-            until: ms(until),
+            until: ms(until).into(),
         });
         let (last, last_after) = (Last::of(input.byte()), input.time());
         let (how, from) = (input.byte(), u16::from(input.byte()));

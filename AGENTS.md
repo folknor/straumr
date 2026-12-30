@@ -62,7 +62,7 @@ So do not be timid:
 | `crates/straumr-test-ws` | Unpublished WebSocket client with masks that are the same in every run, for the tests of straumr-ws and its fuzzers |
 | `crates/straumr-test-tls` | Unpublished certificates of loopback servers, for the tests of the crates above straumr-tls |
 | `crates/straumr-test-wait` | Unpublished: how a test waits, with the one patience, guards against hanging, child processes, the peers of a Tokio test, wakes and Tokio time that stands still. Also wakers and payloads that panic in every way. It depends on no other crate here, so the tests of all of them can use it |
-| `crates/straumr-time` | What a timeout means: `Duration::MAX` is off, and how far ahead a driver arms. Also the TCP keepalive of dialled and accepted sockets |
+| `crates/straumr-time` | Timeouts (`Timeout::Off` disables one), remaining budgets, clock readings and deadlines. Also the TCP keepalive of dialled and accepted sockets |
 | `devtools/` | Unpublished workspace members for working on the crates: the fuzzers `fuzz` and `fuzz-ws`, run from the root with `devtools/fuzz-runner/fuzz_runner.py`, their engine and their runner beside them, and `bench`, the instruments behind the script benches (`brokkr bench`; `brokkr.d/benches.toml` says how they measure) |
 | `docs/`, `reference/`, `notes/` | see Document folders below |
 | `research/` | upstream sources to read and copy from, and research notes; gitignored, never edit the sources. Written from reading, not running: leads, not facts |

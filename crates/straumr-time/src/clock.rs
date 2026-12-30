@@ -1,5 +1,7 @@
 //! Clocks, and deadlines that carry theirs.
-use crate::{Deadline, limit};
+#[cfg(feature = "tokio")]
+use crate::Timeline;
+use crate::{Deadline, Reading, Remaining, TimeBase, Timeout};
 use std::{
     fmt,
     future::{Future, poll_fn},
@@ -17,6 +19,9 @@ pub type Sleep = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// An instance has one time, whatever thread asks. Async sleeps may depend
 /// on an executor. A blocking wait additionally requires [`crate::BlockingClock`].
 pub trait Clock: Send + Sync {
+    /// Stable across calls. A runtime clock cannot drive blocking waits.
+    fn base(&self) -> TimeBase;
+
     /// A nondecreasing timestamp.
     fn now(&self) -> Instant;
 
@@ -26,27 +31,20 @@ pub trait Clock: Send + Sync {
     /// For a whole deadline use [`Cutoff::wait`], [`Cutoff::race`] or an
     /// [`Alarm`]. They split distant waits into steps the timer can handle.
     fn sleep_until(&self, at: Instant) -> Sleep;
-
-    /// Whether [`now`](Self::now) is always [`Instant::now`], so that a wait with a timeout
-    /// of the system's ends on time by itself. A thread that waits then needs no sleep, see
-    /// [`Timer`](crate::Timer). To say no is right for every clock, and only costs that.
-    fn keeps_system_time(&self) -> bool {
-        false
-    }
 }
 
 /// Read [`Clock::now`] with the debug check that no lock is held.
 #[must_use]
 #[track_caller]
-pub fn now(clock: &dyn Clock) -> Instant {
-    straumr_base::ambient::foreign(|| clock.now())
+pub fn now(clock: &dyn Clock) -> Reading {
+    straumr_base::ambient::foreign(|| clock.base().reading(clock.now()))
 }
 
-/// Ask [`Clock::keeps_system_time`] with the same check as [`now`].
+/// Ask [`crate::keeps_system_time`] with the same check as [`now`].
 #[must_use]
 #[track_caller]
 pub fn keeps_system_time(clock: &dyn Clock) -> bool {
-    straumr_base::ambient::foreign(|| clock.keeps_system_time())
+    TimeBase::of(clock) == TimeBase::System
 }
 
 /// Read [`WallClock::unix`] with the same check as [`now`].
@@ -56,13 +54,10 @@ pub fn unix(clock: &dyn WallClock) -> Option<Duration> {
     straumr_base::ambient::foreign(|| clock.unix())
 }
 
-/// Whether an instant of one clock is known to be the same time on the other: they are one
-/// and the same, or both [keep the system's time](Clock::keeps_system_time). No otherwise,
-/// also if they only look alike.
+/// Whether the two clocks report interchangeable readings on the same timeline.
 #[must_use]
 pub fn same_time(one: &Arc<dyn Clock>, other: &Arc<dyn Clock>) -> bool {
-    Arc::ptr_eq(one, other)
-        || (keeps_system_time(one.as_ref()) && keeps_system_time(other.as_ref()))
+    TimeBase::of(one.as_ref()) == TimeBase::of(other.as_ref())
 }
 
 /// The time by the calendar, for certificates, dates in messages and the like. It can
@@ -93,10 +88,11 @@ pub trait WallClock: Send + Sync {
 ///
 /// ```
 /// use std::{sync::Arc, time::{Duration, Instant}};
-/// use straumr_time::{Clock, Cutoff, Deadline, Sleep};
+/// use straumr_time::{Clock, Cutoff, Remaining, Sleep, TimeBase, Timeline, Timeout};
 ///
-/// struct Stopped(Instant);
+/// struct Stopped(Instant, Timeline);
 /// impl Clock for Stopped {
+///     fn base(&self) -> TimeBase { TimeBase::Independent(self.1) }
 ///     fn now(&self) -> Instant {
 ///         self.0
 ///     }
@@ -105,11 +101,11 @@ pub trait WallClock: Send + Sync {
 ///     }
 /// }
 ///
-/// let clock = Arc::new(Stopped(Instant::now()));
+/// let clock = Arc::new(Stopped(Instant::now(), Timeline::unique()));
 /// let all = Cutoff::after(clock, Duration::from_secs(4));
-/// assert_eq!(all.within(Duration::MAX).left(), Duration::from_secs(4));
-/// assert_eq!(all.within(Duration::from_secs(1)).left(), Duration::from_secs(1));
-/// assert_eq!(all.share(std::num::NonZeroU32::new(2).unwrap()).left(), Duration::from_secs(2));
+/// assert_eq!(all.within(Timeout::Off).left(), Remaining::For(Duration::from_secs(4)));
+/// assert_eq!(all.within(Duration::from_secs(1)).left(), Remaining::For(Duration::from_secs(1)));
+/// assert_eq!(all.share(std::num::NonZeroU32::new(2).unwrap()).left(), Remaining::For(Duration::from_secs(2)));
 /// assert!(all.within(Duration::ZERO).expired());
 /// ```
 #[derive(Clone)]
@@ -138,11 +134,11 @@ impl fmt::Debug for Cutoff {
 impl Cutoff {
     /// `timeout` from now, as [`Deadline::after`].
     #[must_use]
-    pub fn after(clock: Arc<dyn Clock>, timeout: Duration) -> Self {
+    pub fn after(clock: Arc<dyn Clock>, timeout: impl Into<Timeout>) -> Self {
         // A timeout that is off needs no reading.
-        let end = match limit(timeout) {
-            None => Deadline::NEVER,
-            Some(timeout) => Deadline::after(now(&*clock), timeout),
+        let end = match timeout.into() {
+            Timeout::Off => Deadline::Never,
+            Timeout::After(timeout) => Deadline::after(now(&*clock), timeout),
         };
         Self { end, clock }
     }
@@ -151,6 +147,7 @@ impl Cutoff {
     /// does not move with a second reading.
     #[must_use]
     pub fn from_engine(clock: Arc<dyn Clock>, end: Deadline) -> Self {
+        end.check(clock.as_ref());
         Self { end, clock }
     }
 
@@ -159,7 +156,7 @@ impl Cutoff {
     /// a pause between readings can extend the wait. Independent clocks must
     /// advance at comparable rates. Only a shared time base preserves the instant.
     pub fn project(&self, clock: &Arc<dyn Clock>) -> Self {
-        let end = if let Some(at) = self.end.instant()
+        let end = if let Deadline::At(at) = self.end
             && !same_time(&self.clock, clock)
         {
             let left = at.saturating_duration_since(now(self.clock.as_ref()));
@@ -186,26 +183,19 @@ impl Cutoff {
 
     #[must_use]
     pub fn expired(&self) -> bool {
-        self.end != Deadline::NEVER && self.end.passed(now(&*self.clock))
+        self.end != Deadline::Never && self.end.passed(now(&*self.clock))
     }
 
-    /// As [`Deadline::left`]: [`Duration::MAX`] if it never ends.
-    ///
-    /// Pass the cutoff itself to the next operation. Starting this duration
-    /// again gives back any time spent between readings, even on the same
-    /// clock. To divide the remaining time use [`Self::share`], so an
-    /// unlimited wait stays unlimited.
-    #[must_use]
-    pub fn left(&self) -> Duration {
-        if self.end == Deadline::NEVER {
-            return Duration::MAX;
+    pub fn left(&self) -> Remaining {
+        if self.end == Deadline::Never {
+            return Remaining::Unlimited;
         }
         self.end.left(now(&*self.clock))
     }
 
     /// This, or `timeout` from now unless this ends before it, and which of them it is.
     #[must_use]
-    pub fn cap(&self, timeout: Duration) -> (Self, CutoffSource) {
+    pub fn cap(&self, timeout: impl Into<Timeout>) -> (Self, CutoffSource) {
         let added = Self::after(Arc::clone(&self.clock), timeout);
         if added.end <= self.end {
             (added, CutoffSource::Added)
@@ -216,21 +206,21 @@ impl Cutoff {
 
     /// This, or `timeout` from now if that is first.
     #[must_use]
-    pub fn within(&self, timeout: Duration) -> Self {
+    pub fn within(&self, timeout: impl Into<Timeout>) -> Self {
         self.cap(timeout).0
     }
 
     /// The first of `count` equal parts of the time left.
     #[must_use]
     pub fn share(&self, count: std::num::NonZeroU32) -> Self {
-        if self.end == Deadline::NEVER {
+        if self.end == Deadline::Never {
             return self.clone();
         }
         self.share_at(now(&*self.clock), count)
     }
 
     /// Divide at a reading from this cutoff's clock, shared with the route planner.
-    pub fn share_at(&self, reading: Instant, count: std::num::NonZeroU32) -> Self {
+    pub fn share_at(&self, reading: Reading, count: std::num::NonZeroU32) -> Self {
         Self {
             end: self.end.share(reading, count),
             clock: Arc::clone(&self.clock),
@@ -292,7 +282,7 @@ pub struct Alarm {
 /// [`Clock::sleep_until`]'s contract. A driver can also observe passage by
 /// sampling its clock, even when the sleep has yet to wake.
 pub struct Arm {
-    at: Instant,
+    at: Reading,
     sleep: Option<Sleep>,
 }
 impl Arm {
@@ -303,15 +293,18 @@ impl Arm {
     }
 
     /// Arm one step from a reading on this clock. An infinite deadline has no step.
-    pub fn new(clock: &dyn Clock, end: Deadline, reading: Instant) -> Option<Self> {
-        let at = end.wake(reading)?;
-        let sleep = straumr_base::ambient::foreign(|| clock.sleep_until(at));
+    pub fn new(clock: &dyn Clock, end: Deadline, reading: Reading) -> Option<Self> {
+        reading.check(TimeBase::of(clock));
+        let Deadline::At(at) = end.wake(reading) else {
+            return None;
+        };
+        let sleep = straumr_base::ambient::foreign(|| clock.sleep_until(at.at));
         Some(Self {
             at,
             sleep: Some(sleep),
         })
     }
-    pub fn target(&self) -> Instant {
+    pub fn target(&self) -> Reading {
         self.at
     }
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
@@ -325,6 +318,39 @@ impl Drop for Arm {
 }
 
 impl Alarm {
+    /// Start with no timer armed and retain the clock for future waits.
+    #[must_use]
+    pub fn off(clock: Arc<dyn Clock>) -> Self {
+        Cutoff::from_engine(clock, Deadline::Never).alarm()
+    }
+    /// A reading on the clock that drives this alarm.
+    #[must_use]
+    pub fn reading(&self) -> Reading {
+        now(self.cutoff.clock.as_ref())
+    }
+
+    /// Retire any outstanding sleep without changing the clock.
+    pub fn disarm(&mut self) {
+        self.set(Deadline::Never);
+    }
+
+    /// Wait until the given deadline. An earlier wake can be reused when
+    /// a deadline moves later. Use [disarm](Self::disarm) to cancel the wait.
+    pub fn poll_until(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()> {
+        end.check(self.cutoff.clock.as_ref());
+        // Keep an earlier wake while a moving deadline recedes.
+        if end < self.cutoff.end {
+            self.set(end);
+        }
+        loop {
+            ready!(self.poll(cx));
+            if self.cutoff.end == end {
+                return Poll::Ready(());
+            }
+            self.set(end);
+        }
+    }
+
     #[must_use]
     pub fn cutoff(&self) -> &Cutoff {
         &self.cutoff
@@ -333,6 +359,7 @@ impl Alarm {
     /// Moves the end, for a driver that works out its deadlines from the time
     /// of this alarm's own clock. One of another clock means nothing here.
     pub fn set(&mut self, end: Deadline) {
+        end.check(self.cutoff.clock.as_ref());
         if self.cutoff.end != end {
             self.cutoff.end = end;
             self.armed = None;
@@ -342,7 +369,7 @@ impl Alarm {
     /// Ready once the end has passed. Ready also leaves the alarm unarmed.
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         let Cutoff { end, clock } = &self.cutoff;
-        if *end == Deadline::NEVER {
+        if *end == Deadline::Never {
             return Poll::Pending;
         }
         let now = now(&**clock);
@@ -359,7 +386,7 @@ impl Alarm {
         // A timer can lag the clock, and even making or polling it can
         // spend the remaining time. Never wait for a late wakeup.
         if arm.poll(cx).is_ready() {
-            let last = *end == Deadline::at(arm.target());
+            let last = *end == Deadline::At(arm.target());
             self.armed = None;
             if last {
                 return Poll::Ready(());
@@ -399,6 +426,7 @@ pub struct TokioClock {
     runtime: tokio::runtime::Handle,
     /// Only the time of a current-thread runtime can be paused.
     pausable: bool,
+    timeline: Timeline,
 }
 
 #[cfg(feature = "tokio")]
@@ -433,6 +461,7 @@ impl TokioClock {
             })?;
         }
         Ok(Self {
+            timeline: Timeline::unique(),
             pausable: runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread,
             runtime,
         })
@@ -489,8 +518,12 @@ impl Clock for TokioClock {
         tokio::time::Instant::now().into_std()
     }
 
-    fn keeps_system_time(&self) -> bool {
-        !self.pausable
+    fn base(&self) -> TimeBase {
+        if self.pausable {
+            TimeBase::Runtime(self.timeline)
+        } else {
+            TimeBase::System
+        }
     }
 
     fn sleep_until(&self, at: Instant) -> Sleep {
@@ -517,6 +550,11 @@ mod tests {
         late: Duration,
     }
     impl Clock for Leaping {
+        fn base(&self) -> crate::TimeBase {
+            static ID: std::sync::LazyLock<crate::Timeline> =
+                std::sync::LazyLock::new(crate::Timeline::unique);
+            crate::TimeBase::Independent(*ID)
+        }
         fn now(&self) -> Instant {
             *self.now.lock().unwrap()
         }
@@ -536,8 +574,11 @@ mod tests {
     }
 
     /// Moved by hand. Its sleeps never end.
-    struct Manual(Mutex<Instant>);
+    struct Manual(Mutex<Instant>, crate::Timeline);
     impl Clock for Manual {
+        fn base(&self) -> crate::TimeBase {
+            crate::TimeBase::Independent(self.1)
+        }
         fn now(&self) -> Instant {
             *self.0.lock().unwrap()
         }
@@ -547,8 +588,29 @@ mod tests {
     }
 
     #[test]
+    fn equal_coordinates_require_projection_between_independent_clocks() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let at = Instant::now();
+        let make =
+            || -> Arc<dyn Clock> { Arc::new(Manual(Mutex::new(at), crate::Timeline::unique())) };
+        let (one, two) = (make(), make());
+        assert!(!same_time(&one, &two));
+        let limit = Cutoff::after(one, HOUR);
+        let other = limit.project(&two);
+        assert_eq!(other.left(), crate::Remaining::For(HOUR));
+        assert_ne!(limit.end(), other.end());
+        let mut alarm = Alarm::off(Arc::clone(&two));
+        assert!(catch_unwind(AssertUnwindSafe(|| alarm.set(limit.end()))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| Cutoff::from_engine(two, limit.end()))).is_err());
+        alarm.set(other.end());
+    }
+
+    #[test]
     fn a_wait_ends_on_the_clock_even_if_the_timer_lags() {
-        let clock = Arc::new(Manual(Mutex::new(Instant::now())));
+        let clock = Arc::new(Manual(
+            Mutex::new(Instant::now()),
+            crate::Timeline::unique(),
+        ));
         let end = Cutoff::after(Arc::<Manual>::clone(&clock), HOUR);
         block_on(async {
             let mut wait = pin!(end.wait());
@@ -571,7 +633,10 @@ mod tests {
     /// The timer of a clock that was moved can still pend.
     #[test]
     fn what_the_clock_says_ends_a_race() {
-        let clock = Arc::new(Manual(Mutex::new(Instant::now())));
+        let clock = Arc::new(Manual(
+            Mutex::new(Instant::now()),
+            crate::Timeline::unique(),
+        ));
         let second = Duration::from_secs(1);
         let pass = || *clock.0.lock().unwrap() += second;
         for (result, expected) in [(Ok(1), Err("late")), (Err("broken"), Err("broken"))] {
@@ -596,6 +661,11 @@ mod tests {
     fn work_does_not_begin_behind_a_timer_that_took_too_long() {
         struct Slow(Mutex<Instant>);
         impl Clock for Slow {
+            fn base(&self) -> crate::TimeBase {
+                static ID: std::sync::LazyLock<crate::Timeline> =
+                    std::sync::LazyLock::new(crate::Timeline::unique);
+                crate::TimeBase::Independent(*ID)
+            }
             fn now(&self) -> Instant {
                 *self.0.lock().unwrap()
             }
@@ -616,6 +686,11 @@ mod tests {
     fn a_cap_reads_the_clock_once() {
         struct Counting(Instant, Mutex<u32>);
         impl Clock for Counting {
+            fn base(&self) -> crate::TimeBase {
+                static ID: std::sync::LazyLock<crate::Timeline> =
+                    std::sync::LazyLock::new(crate::Timeline::unique);
+                crate::TimeBase::Independent(*ID)
+            }
             fn now(&self) -> Instant {
                 *self.1.lock().unwrap() += 1;
                 self.0
@@ -637,6 +712,11 @@ mod tests {
     fn a_cutoff_that_is_off_asks_nothing() {
         struct Silent;
         impl Clock for Silent {
+            fn base(&self) -> crate::TimeBase {
+                static ID: std::sync::LazyLock<crate::Timeline> =
+                    std::sync::LazyLock::new(crate::Timeline::unique);
+                crate::TimeBase::Independent(*ID)
+            }
             fn now(&self) -> Instant {
                 panic!("nothing to compare")
             }
@@ -644,30 +724,33 @@ mod tests {
                 panic!("nothing to wait for")
             }
         }
-        let off = Cutoff::after(Arc::new(Silent), Duration::MAX);
+        let off = Cutoff::after(Arc::new(Silent), Timeout::Off);
         assert!(!off.expired());
-        assert_eq!(off.left(), Duration::MAX);
+        assert_eq!(off.left(), Remaining::Unlimited);
         assert_eq!(
             off.share(std::num::NonZeroU32::new(2).unwrap()).end(),
-            Deadline::NEVER
+            Deadline::Never
         );
         assert_eq!(block_on(off.race(ready(Ok::<_, ()>(1)), ())), Ok(1));
         assert!(block_on(poll_once(off.wait())).is_none());
-        assert_eq!(off.cap(Duration::MAX).1, CutoffSource::Added);
+        assert_eq!(off.cap(Timeout::Off).1, CutoffSource::Added);
     }
 
     #[test]
     fn a_cap_says_which_limit_is_first() {
-        let clock = Arc::new(Manual(Mutex::new(Instant::now())));
+        let clock = Arc::new(Manual(
+            Mutex::new(Instant::now()),
+            crate::Timeline::unique(),
+        ));
         let outer = Cutoff::after(clock, HOUR);
         for (timeout, first, left) in [
-            (HOUR * 2, CutoffSource::Outer, HOUR),
-            (Duration::MAX, CutoffSource::Outer, HOUR),
-            (HOUR, CutoffSource::Added, HOUR),
-            (HOUR / 2, CutoffSource::Added, HOUR / 2),
+            (Timeout::After(HOUR * 2), CutoffSource::Outer, HOUR),
+            (Timeout::Off, CutoffSource::Outer, HOUR),
+            (Timeout::After(HOUR), CutoffSource::Added, HOUR),
+            (Timeout::After(HOUR / 2), CutoffSource::Added, HOUR / 2),
         ] {
             let (capped, which) = outer.cap(timeout);
-            assert_eq!((which, capped.left()), (first, left));
+            assert_eq!((which, capped.left()), (first, Remaining::For(left)));
         }
     }
 
@@ -711,6 +794,11 @@ mod tests {
     fn a_moved_alarm_lets_its_sleep_go() {
         struct Counted(Instant, Arc<()>);
         impl Clock for Counted {
+            fn base(&self) -> crate::TimeBase {
+                static ID: std::sync::LazyLock<crate::Timeline> =
+                    std::sync::LazyLock::new(crate::Timeline::unique);
+                crate::TimeBase::Independent(*ID)
+            }
             fn now(&self) -> Instant {
                 self.0
             }
@@ -730,7 +818,7 @@ mod tests {
         assert!(alarm.poll(&mut cx).is_pending());
         alarm.set(alarm.cutoff().end());
         assert_eq!(Arc::strong_count(&armed), 3, "the same end keeps it");
-        alarm.set(Deadline::NEVER);
+        alarm.set(Deadline::Never);
         assert_eq!(Arc::strong_count(&armed), 2);
         assert!(alarm.poll(&mut cx).is_pending());
         assert_eq!(Arc::strong_count(&armed), 2);
@@ -773,14 +861,15 @@ mod tests {
             .build()
             .unwrap();
         let many = TokioClock::from(many.handle().clone());
-        assert!(many.keeps_system_time());
+        assert!(keeps_system_time(&many));
         let one = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .start_paused(true)
             .build()
             .unwrap();
         one.block_on(async {
-            assert!(!TokioClock::current().keeps_system_time());
+            assert!(!keeps_system_time(&TokioClock::current()));
+            assert!(crate::BlockingClock::new(Arc::new(TokioClock::current())).is_none());
             tokio::time::advance(HOUR).await;
             let before = Instant::now();
             let now = many.now();

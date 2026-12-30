@@ -1,8 +1,11 @@
 use super::*;
+#[cfg(test)]
+use std::time::Duration;
+use straumr_time::Timeout;
 
 fn run(body: &str, url: &str) -> Result<String> {
     let text = format!("function FindProxyForURL(url, host) {{ {body} }}");
-    PacScript::new(&text, Duration::from_secs(5))?.find_proxy(&Target::parse(url)?)
+    PacScript::new(&text, Timeout::After(Duration::from_secs(5)))?.find_proxy(&Target::parse(url)?)
 }
 #[test]
 fn script_dates_use_the_same_sources_on_load_calls_and_restart() {
@@ -19,7 +22,7 @@ fn script_dates_use_the_same_sources_on_load_calls_and_restart() {
                    dateRange('DEC','GMT'), dateRange('JAN'), dateRange('DEC','JAN'),
                    new Date().getTimezoneOffset(), new Date(1640973600000).getTimezoneOffset()].join(' ');
          }",
-        SCRIPT_TIME,
+        Timeout::After(SCRIPT_TIME),
         Arc::clone(&clock),
         crate::PacScriptTuning::default(),
         move || *wall.lock().unwrap(),
@@ -119,11 +122,11 @@ fn functions() {
     ] {
         assert!(run(bad, "http://a.x/").is_err(), "{bad}");
     }
-    assert!(PacScript::new("var x = 1;", Duration::from_secs(5)).is_err());
+    assert!(PacScript::new("var x = 1;", Timeout::After(Duration::from_secs(5))).is_err());
     assert!(
         PacScript::new(
             &" ".repeat(limits::SCRIPT_BYTES + 1),
-            Duration::from_secs(5)
+            Timeout::After(Duration::from_secs(5))
         )
         .is_err()
     );
@@ -132,7 +135,7 @@ fn functions() {
 #[test]
 fn runaway_scripts_are_left_behind() {
     let text = "function FindProxyForURL(u, h) { while (true) {} }";
-    let script = PacScript::new(text, SCRIPT_TIME).unwrap();
+    let script = PacScript::new(text, Timeout::After(SCRIPT_TIME)).unwrap();
     assert!(
         script
             .find_proxy(&Target::parse("http://a.x/").unwrap())
@@ -148,8 +151,13 @@ fn a_call_waits_for_its_turn_no_longer_than_its_time() {
         let target = Target::parse("http://a.x/").unwrap();
         let clock = HandClock::new();
         let text = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
-        let script =
-            PacScript::with_runtime(text, SCRIPT_TIME, clock.handle(), Default::default()).unwrap();
+        let script = PacScript::with_runtime(
+            text,
+            Timeout::After(SCRIPT_TIME),
+            clock.handle(),
+            Default::default(),
+        )
+        .unwrap();
         let mut held = block_on(script.shared.worker.enter());
         thread::scope(|scope| {
             let call = scope.spawn(|| script.find_proxy(&target));
@@ -177,7 +185,11 @@ fn a_call_waits_for_its_turn_no_longer_than_its_time() {
             Err(Error::Script(ScriptFailure::Quarantined))
         ));
         assert_eq!(block_on(script.shared.worker.enter()).starts, 1);
-        clock.advance(crate::PacScriptTuning::default().quarantine);
+        clock.advance(
+            crate::PacScriptTuning::default()
+                .quarantine
+                .expect("finite test budget"),
+        );
         assert_eq!(script.find_proxy(&target).unwrap(), "DIRECT");
         assert_eq!(block_on(script.shared.worker.enter()).starts, 2);
     });
@@ -185,7 +197,10 @@ fn a_call_waits_for_its_turn_no_longer_than_its_time() {
 #[test]
 fn script_limits_can_be_off_or_huge() {
     let target = Target::parse("http://a.x/").unwrap();
-    for long in [Duration::MAX, Duration::MAX - Duration::from_nanos(1)] {
+    for long in [
+        Timeout::Off,
+        Timeout::After(Duration::MAX - Duration::from_nanos(1)),
+    ] {
         let text = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
         let script = PacScript::new(text, long).unwrap();
         assert_eq!(script.find_proxy(&target).unwrap(), "DIRECT");
@@ -196,7 +211,7 @@ fn script_limits_can_be_off_or_huge() {
         };
         let clock = Arc::new(straumr_time::SystemClock);
         let timeout = Duration::from_secs(1);
-        let script = PacScript::with_runtime(text, timeout, clock, tuning).unwrap();
+        let script = PacScript::with_runtime(text, Timeout::After(timeout), clock, tuning).unwrap();
         // A worker that hangs. A script that loops can reach its iteration
         // limit first, and that is an answer.
         let (hung, _questions) = mpsc::channel();
@@ -246,7 +261,13 @@ fn host_function_budget() {
         [IpAddr::from([192, 0, 2, 1])]
     );
     let now = crate::testing::monotonic_now();
-    NAMES.with_borrow_mut(|names| names.know("cached.x", now, Vec::new()));
+    NAMES.with_borrow_mut(|names| {
+        names.know(
+            "cached.x",
+            straumr_time::TimeBase::System.reading(now),
+            Vec::new(),
+        );
+    });
     assert!(resolve("cached.x").unwrap().is_empty());
     // A spent budget throws before asking the resolver.
     assert!(resolve("never.asked.invalid").is_err());
@@ -278,7 +299,7 @@ fn no_host_function_begins_past_the_deadline() {
     });
     NAMES.with_borrow_mut(|names| {
         let list = vec![IpAddr::from([192, 0, 2, 1])];
-        names.know("cached.x", clock.now(), list);
+        names.know("cached.x", straumr_time::now(&*clock), list);
     });
     arm(time(long), false);
     let mut program = load(
@@ -329,7 +350,7 @@ fn a_loop_at_load_hits_a_cacheable_execution_limit() {
 fn limits_are_per_call() {
     let text = "function FindProxyForURL(u, h) {
         for (var i = 0; i < 1000; i++) {} return 'DIRECT'; }";
-    let script = PacScript::new(text, Duration::from_secs(5)).unwrap();
+    let script = PacScript::new(text, Timeout::After(Duration::from_secs(5))).unwrap();
     let target = Target::parse("http://a.x/").unwrap();
     for _ in 0..200 {
         assert_eq!(script.find_proxy(&target).unwrap(), "DIRECT");

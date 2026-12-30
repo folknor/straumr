@@ -30,7 +30,8 @@ fn exercise() {
         "function FindProxyForURL() {{
         try {{ return '' + isResolvableEx('{name}'); }} catch (e) {{ return 'no answer'; }} }}"
     );
-    let script = PacScript::new(&text, Duration::from_secs(20)).unwrap();
+    let script =
+        PacScript::new(&text, straumr_time::Timeout::After(Duration::from_secs(20))).unwrap();
     let ask = |url| script.find_proxy(&Target::parse(url).unwrap()).unwrap();
     let without = straumr_test_support::limits::without_descriptors(|| ask("http://a.test/"));
     assert_eq!(without, "no answer");

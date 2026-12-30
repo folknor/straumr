@@ -107,7 +107,8 @@ impl<S> Plain<S> {
             return Error::NotReady(error);
         }
         match (error.kind(), during) {
-            (io::ErrorKind::WouldBlock, _) | (io::ErrorKind::TimedOut, During::Read) => {
+            (io::ErrorKind::WouldBlock, _) => Error::NotReady(error),
+            (kind, During::Read) if straumr_time::terminal_timeout(kind).is_some() => {
                 Error::NotReady(error)
             }
             _ => Error::Io(error),

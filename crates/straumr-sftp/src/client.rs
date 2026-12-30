@@ -27,7 +27,7 @@ pub(crate) mod transfer;
 
 use std::future::poll_fn;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use straumr_diagnostics::{Event, SftpEnd, report};
 
 use straumr_time::Deadline;
@@ -177,7 +177,7 @@ impl<T: Transport> Client<T> {
         &self.limits
     }
 
-    pub(crate) fn set_deadline(&mut self, timeout: Duration) {
+    pub(crate) fn set_deadline(&mut self, timeout: impl Into<straumr_time::Timeout>) {
         self.connection.set_deadline(timeout);
     }
 

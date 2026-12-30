@@ -158,7 +158,7 @@ fn a_dialled_stream_that_calls_its_end_a_timeout_is_not_out_of_time() {
             Box::new(Fails(kind)),
             Cutoff::after(
                 Arc::clone(straumr_time::SystemClock::shared()),
-                Duration::MAX,
+                straumr_time::Timeout::Off,
             ),
             crate::conn::fresh_id(),
         );

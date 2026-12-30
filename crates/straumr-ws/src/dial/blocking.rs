@@ -1,7 +1,8 @@
 use super::*;
 use crate::blocking::{Punctual, Sealed, WebSocket};
-use std::{task::Wake, time::Instant};
+use std::task::Wake;
 use straumr_base::wakers::{CallerWaker, wake_all};
+use straumr_time::Timeout;
 use straumr_time::{Asked, BoundedIo, Budget, Deadline, TransportWaits, Until, Watch, Way, ask};
 
 /// Opens a connection to a `ws://` or `wss://` URL and returns it ready
@@ -52,8 +53,8 @@ pub fn dial(
     let stream = Stream {
         connected: opened.stream,
         clock: Arc::clone(&opened.clock),
-        read_timeout: None,
-        write_timeout: None,
+        read_timeout: Timeout::Off,
+        write_timeout: Timeout::Off,
         output_end: crate::driver::OutputEnd::default(),
         waits: TransportWaits::default(),
         wakes: Arc::default(),
@@ -73,7 +74,7 @@ pub fn dial(
 /// use std::time::Duration;
 ///
 /// let (mut ws, _) = blocking::dial("ws://a.example/", &ClientHandshake::template(), &Dialer::new())?;
-/// ws.get_mut().set_read_timeout(Some(Duration::from_secs(5)));
+/// ws.get_mut().set_read_timeout(straumr_time::Timeout::After(Duration::from_secs(5)));
 /// match ws.read() {
 ///     Err(e) if e.is_timeout() => println!("nothing yet"),
 ///     other => println!("{other:?}"),
@@ -83,8 +84,8 @@ pub fn dial(
 pub struct Stream {
     connected: Connected,
     clock: Arc<dyn Clock>,
-    read_timeout: Option<Duration>,
-    write_timeout: Option<Duration>,
+    read_timeout: Timeout,
+    write_timeout: Timeout,
     output_end: crate::driver::OutputEnd,
     waits: TransportWaits,
     wakes: Arc<Wakes>,
@@ -147,7 +148,7 @@ struct Woken {
 }
 
 impl Watch for Woken {
-    fn now(&self) -> Instant {
+    fn now(&self) -> straumr_time::Reading {
         straumr_time::now(self.clock.as_ref())
     }
 
@@ -157,7 +158,7 @@ impl Watch for Woken {
     }
 
     fn wait(&self, end: Deadline) -> io::Result<bool> {
-        let mut alarm = Cutoff::after(Arc::clone(&self.clock), Duration::MAX).alarm();
+        let mut alarm = straumr_time::Alarm::off(Arc::clone(&self.clock));
         alarm.set(end);
         Ok(future::block_on(poll_fn(|cx| {
             if self.wakes.poll_new(cx).is_ready() {
@@ -197,7 +198,7 @@ impl Stream {
     /// The longest one read waits on the clock of the
     /// [`Dialer`](Dialer::with_clock), after which it is
     /// [`TimedOut`](io::ErrorKind::TimedOut) and can be made again.
-    /// `None` and [`Duration::MAX`] both wait without a limit.
+    /// `straumr_time::Timeout::Off` waits without a limit.
     ///
     /// A stream of a [`Connector`] may be interrupted, or pend and wake itself to give others
     /// a turn, though it has input. When the time is up a read looks once more, and again
@@ -207,9 +208,8 @@ impl Stream {
     /// # Examples
     ///
     /// See [`Stream`].
-    // None means: no limit, as on the sockets of the standard library
-    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
-        self.read_timeout = timeout.and_then(straumr_time::limit);
+    pub fn set_read_timeout(&mut self, timeout: Timeout) {
+        self.read_timeout = timeout;
     }
 
     /// The same for one write or flush, which is then
@@ -219,9 +219,8 @@ impl Stream {
     /// # Examples
     ///
     /// See [`Stream`].
-    // None means: no limit, as on the sockets of the standard library
-    pub fn set_write_timeout(&mut self, timeout: Option<Duration>) {
-        self.write_timeout = timeout.and_then(straumr_time::limit);
+    pub fn set_write_timeout(&mut self, timeout: Timeout) {
+        self.write_timeout = timeout;
     }
 
     /// Ends the stream: a TLS close, then that of the socket, within the
@@ -265,8 +264,7 @@ impl Stream {
         result
     }
 
-    fn until(&self, way: Way, timeout: Option<Duration>) -> Until {
-        let timeout = timeout.unwrap_or(Duration::MAX);
+    fn until(&self, way: Way, timeout: Timeout) -> Until {
         let own = Cutoff::after(Arc::clone(&self.clock), timeout).end();
         self.waits.until(way, own, &self.clock)
     }
@@ -351,11 +349,11 @@ fn wait<T>(
     news: impl Fn() -> Option<io::Error>,
     mut poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
 ) -> Option<io::Result<T>> {
-    let mut alarm = Cutoff::after(Arc::clone(clock), Duration::MAX).alarm();
+    let mut alarm = straumr_time::Alarm::off(Arc::clone(clock));
     alarm.set(end);
     use straumr_time::Opportunity;
     let turn = |may_wait| {
-        if end == Deadline::NEVER && bar == Deadline::NEVER {
+        if end == Deadline::Never && bar == Deadline::Never {
             return if may_wait {
                 Opportunity::AttemptAndWait
             } else {
@@ -452,7 +450,7 @@ impl io::Read for Stream {
         } else {
             // What has come by the end is found, whatever may be written then.
             let end = until.end();
-            wait(&self.wakes, &self.clock, end, Deadline::NEVER, news, poll)
+            wait(&self.wakes, &self.clock, end, Deadline::Never, news, poll)
         };
         done.unwrap_or_else(|| {
             Err(if suspended || until.bounded() {
@@ -516,8 +514,8 @@ fn only_its_own_time_can_be_waited_out() {
                 handshake: None,
             },
             clock: Driver::Blocking.clock(),
-            read_timeout: Some(Duration::from_millis(1)),
-            write_timeout: Some(Duration::from_millis(1)),
+            read_timeout: Timeout::After(Duration::from_millis(1)),
+            write_timeout: Timeout::After(Duration::from_millis(1)),
             output_end: crate::driver::OutputEnd::default(),
             waits: TransportWaits::default(),
             wakes: Arc::default(),
@@ -541,8 +539,8 @@ pub(super) fn stream(io: impl Duplex + 'static) -> Stream {
             handshake: None,
         },
         clock: Driver::Blocking.clock(),
-        read_timeout: None,
-        write_timeout: Some(Duration::ZERO),
+        read_timeout: Timeout::Off,
+        write_timeout: Timeout::After(Duration::ZERO),
         output_end: crate::driver::OutputEnd::default(),
         waits: TransportWaits::default(),
         wakes: Arc::default(),
@@ -605,12 +603,15 @@ impl AsyncWrite for Yields {
 #[test]
 fn unlimited_waits_have_one_representation() {
     let mut stream = stream(Yields(0, Off::Silent));
-    stream.set_write_timeout(None);
+    stream.set_write_timeout(Timeout::Off);
     let before = format!("{stream:?}");
-    stream.set_read_timeout(Some(Duration::MAX));
-    stream.set_write_timeout(Some(Duration::MAX));
+    stream.set_read_timeout(Timeout::Off);
+    stream.set_write_timeout(Timeout::Off);
     assert_eq!(format!("{stream:?}"), before);
-    assert_eq!((stream.read_timeout, stream.write_timeout), (None, None));
+    assert_eq!(
+        (stream.read_timeout, stream.write_timeout),
+        (Timeout::Off, Timeout::Off)
+    );
 }
 
 /// A stream that gives up its turn has said nothing yet, and one that does
@@ -642,7 +643,7 @@ fn a_read_that_was_put_off_is_no_silence_at_the_end() {
     for off in [Off::Silent, Off::Said, Off::Cut] {
         for (times, found) in [(3, Ok(1)), (usize::MAX, Err(ErrorKind::Other))] {
             let mut stream = stream(Yields(times, off));
-            stream.set_read_timeout(Some(Duration::ZERO));
+            stream.set_read_timeout(Timeout::After(Duration::ZERO));
             assert_eq!(stream.read(&mut [0]).map_err(|e| e.kind()), found);
         }
     }
@@ -686,7 +687,7 @@ fn a_loss_below_ends_one_read() {
     let start = hand.time();
     let mut stream = stream(Lost(Arc::clone(&hand)));
     stream.clock = hand.handle();
-    stream.read_timeout = Some(Duration::from_secs(5));
+    stream.read_timeout = Timeout::After(Duration::from_secs(5));
     let mut read = straumr_time::Operation::default();
     let (told, loss) = read
         .within(None, || read_until_loss(|| stream.read(&mut [0])))
@@ -710,13 +711,13 @@ fn a_loss_below_ends_one_read() {
 fn what_came_by_the_end_is_found_there() {
     let hand = straumr_test_support::HandClock::new();
     let clock = hand.handle();
-    let end = Deadline::after(clock.now(), Duration::from_secs(1));
+    let end = Deadline::after(straumr_time::now(&*clock), Duration::from_secs(1));
     let mut looks = 0;
     let done = wait(
         &Arc::default(),
         &clock,
         end,
-        Deadline::NEVER,
+        Deadline::Never,
         || None,
         |_| {
             looks += 1;
@@ -735,7 +736,7 @@ fn what_came_by_the_end_is_found_there() {
 fn an_interrupted_write_is_not_made_again_past_the_bar() {
     let hand = straumr_test_support::HandClock::new();
     let clock = hand.handle();
-    let end = Deadline::after(clock.now(), Duration::from_secs(1));
+    let end = Deadline::after(straumr_time::now(&*clock), Duration::from_secs(1));
     let mut calls = 0;
     let done = wait(
         &Arc::default(),
@@ -816,7 +817,7 @@ fn a_bound_that_bars_writes_bars_no_read() {
     };
     // budget: fixed: one byte of a test
     let mut stream = stream(futures_lite::io::Cursor::new(vec![42]));
-    stream.write_timeout = None;
+    stream.write_timeout = Timeout::Off;
     let mut operation = straumr_time::Operation::default();
     let mut byte = [0];
     let read = operation
@@ -843,8 +844,8 @@ fn ready_io_wins_even_with_zero_time_left() {
             handshake: None,
         },
         clock: Driver::Blocking.clock(),
-        read_timeout: Some(Duration::ZERO),
-        write_timeout: Some(Duration::ZERO),
+        read_timeout: Timeout::After(Duration::ZERO),
+        write_timeout: Timeout::After(Duration::ZERO),
         output_end: crate::driver::OutputEnd::default(),
         waits: TransportWaits::default(),
         wakes: Arc::default(),

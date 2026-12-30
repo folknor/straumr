@@ -2,6 +2,7 @@ use super::*;
 use crate::limits::EXCESS_TIME;
 use RoutePartition::{Chosen, Shared};
 use futures_lite::future::poll_once;
+use std::time::Instant;
 use straumr_test_support::paused;
 
 fn key(host: &str) -> Arc<url::Origin> {
@@ -69,9 +70,14 @@ async fn a_dial_error_drops_with_the_gate_open_as_soon_as_nobody_waits() {
                     preferred: Protocol::Http2,
                     after: None,
                 };
-                let entered =
-                    self.pool
-                        .enter(&self.key, route, None, &home, Instant::now(), &mut None);
+                let entered = self.pool.enter(
+                    &self.key,
+                    route,
+                    None,
+                    &home,
+                    straumr_time::TimeBase::System.reading(Instant::now()),
+                    &mut None,
+                );
                 matches!(entered, Ok(Entered::Ahead(Checkout::Dial(ticket))) if ticket.granted())
             });
         }

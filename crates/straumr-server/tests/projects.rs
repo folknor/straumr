@@ -20,7 +20,9 @@ use tokio::{
 #[tokio::test(flavor = "current_thread")]
 async fn shared_receiver_on_two_listeners() {
     let mut app = App::default();
-    app.request_timeout(std::time::Duration::from_secs(5));
+    app.request_timeout(straumr_time::Timeout::After(
+        std::time::Duration::from_secs(5),
+    ));
     app.layer(|req, next| async move {
         assert!(matches!(req.info().peer,Peer::Tcp(addr) if addr.ip().is_loopback()));
         assert_ne!(req.info().id, 0);

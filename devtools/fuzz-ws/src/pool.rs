@@ -386,7 +386,7 @@ fn pool(data: &[u8], marks: &mut Marks) {
         clock: Some(Arc::<Virtual>::clone(&clock)),
         connector: Arc::new(Dialer(Arc::clone(&world))),
         idle_pool: Some(IdlePool {
-            timeout: NonZeroDuration::new(ms(IDLE)).unwrap(),
+            timeout: straumr_time::Timeout::After(NonZeroDuration::new(ms(IDLE)).unwrap()),
             max_per_host: NonZeroUsize::new(LIMIT).unwrap(),
         }),
         max_connections_per_host: straumr_http::ConnectionsPerHost::new(LIMIT).unwrap(),

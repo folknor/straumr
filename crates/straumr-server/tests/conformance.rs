@@ -172,14 +172,14 @@ struct Row {
     ends: Option<Failure>,
     /// The application panics in this phase, which ends the connection.
     panics: Option<Phase>,
-    write_timeout: Duration,
+    write_timeout: straumr_time::Timeout,
     /// Bytes handed over with the connection.
     leftover: Option<&'static str>,
     /// Another connection holds the only slot first, with an upload that
     /// takes longer than this one has to send its head.
     queued: bool,
     /// What every budget is set to, instead of what the row says.
-    budgets: Option<Duration>,
+    budgets: Option<straumr_time::Timeout>,
 }
 
 const fn row(
@@ -206,7 +206,7 @@ const fn row(
         over: false,
         ends: None,
         panics: None,
-        write_timeout: UNUSED_BUDGET,
+        write_timeout: straumr_time::Timeout::After(UNUSED_BUDGET),
         leftover: None,
         queued: false,
         budgets: None,
@@ -274,7 +274,7 @@ const ROWS: &[Row] = &[
         ..row("a handler that passes a failed upload on failed as well",
         &["POST /pass HTTP/1.1\nHost: a\nTransfer-Encoding: chunked\n\nZ\n"],
         "HTTP/1.1 400 Bad Request\ncontent-length: 0\nconnection: close\nDATE\n\n", 1) },
-    Row { needs: Needs::Listener, write_timeout: Duration::ZERO, ends: Some((Phase::Continue, ErrorKind::TimedOut)),
+    Row { needs: Needs::Listener, write_timeout: straumr_time::Timeout::After(Duration::ZERO), ends: Some((Phase::Continue, ErrorKind::TimedOut)),
         ..row("an interim that cannot be written ends the connection",
         &["POST /echo HTTP/1.1\nHost: a\nContent-Length: 5\nExpect: 100-continue\n\n"], "", 1) },
     Row { needs: Needs::Listener, end: End::Reset, ends: Some((Phase::Body, ErrorKind::ConnectionReset)),
@@ -346,14 +346,14 @@ const ROWS: &[Row] = &[
         &["GET /text HTTP/1.1\nHost: a\n\n\nGET /te"],
         "HTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhelloHTTP/1.1 408 Request Timeout\ncontent-length: 0\nconnection: close\nDATE\n\n", 1) },
 
-    Row { needs: Needs::Admission, queued: true, upload: Some(Duration::from_secs(60)), write_timeout: Duration::from_secs(60), ..row("waiting for a slot costs nothing of the time for a head",
+    Row { needs: Needs::Admission, queued: true, upload: Some(Duration::from_secs(60)), write_timeout: straumr_time::Timeout::After(Duration::from_secs(60)), ..row("waiting for a slot costs nothing of the time for a head",
         &["GET /text HTTP/1.1\nHost: a\n\n"], "HTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 2) },
 
     // Budgets that are off, or end past the end of the clock.
-    Row { budgets: Some(Duration::MAX), ..row("no budget runs out if all of them are off",
+    Row { budgets: Some(straumr_time::Timeout::Off), ..row("no budget runs out if all of them are off",
         &["POST /echo HTTP/1.1\nHost: a\nContent-Length: 2\nExpect: 100-continue\n\n", "abGET /text HTTP/1.1\nHost: a\n\n"],
         "HTTP/1.1 100 Continue\n\nHTTP/1.1 200 OK\ncontent-length: 2\nDATE\n\nabHTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 2) },
-    Row { budgets: Some(Duration::MAX.saturating_sub(Duration::from_nanos(1))), ..row("nor if all of them are as long as can be",
+    Row { budgets: Some(straumr_time::Timeout::After(Duration::MAX)), ..row("nor if all of them are as long as can be",
         &["POST /echo HTTP/1.1\nHost: a\nContent-Length: 2\nExpect: 100-continue\n\n", "abGET /text HTTP/1.1\nHost: a\n\n"],
         "HTTP/1.1 100 Continue\n\nHTTP/1.1 200 OK\ncontent-length: 2\nDATE\n\nabHTTP/1.1 200 OK\ncontent-length: 5\nDATE\n\nhello", 2) },
 
@@ -580,8 +580,8 @@ impl Row {
             head_errors: self.head_errors,
             route_unknown_expectations: self.route_expect,
             head_timeouts: HeadTimeouts {
-                head: wait(Phase::Head),
-                idle: Some(wait(Phase::Setup)),
+                head: straumr_time::Timeout::After(wait(Phase::Head)),
+                idle: Some(straumr_time::Timeout::After(wait(Phase::Setup))),
             },
             ..ExchangeConfig::streaming()
         };
@@ -599,7 +599,7 @@ impl Row {
             return Admission {
                 admission_timeout: all,
                 handshake_timeout: all,
-                accept_retry: all,
+
                 drain_timeout: all,
                 ..usual
             };
@@ -610,9 +610,9 @@ impl Row {
         Admission {
             max_connections: 1,
             max_pending: 1,
-            admission_timeout: Duration::from_secs(3600),
+            admission_timeout: straumr_time::Timeout::After(Duration::from_secs(3600)),
             // Nothing here shakes hands.
-            handshake_timeout: Duration::ZERO,
+            handshake_timeout: straumr_time::Timeout::After(Duration::ZERO),
             ..usual
         }
     }
@@ -623,7 +623,10 @@ impl Row {
             transport: transport(self),
             exchange: self.exchange(),
             collection_limit: BodyLimit(LIMIT),
-            body_timeout: self.budgets.or(self.upload).unwrap_or(UNUSED_BUDGET),
+            body_timeout: self
+                .budgets
+                .or(self.upload.map(Into::into))
+                .unwrap_or(UNUSED_BUDGET.into()),
             ..usual
         }
     }
@@ -631,11 +634,17 @@ impl Row {
         web::Config {
             transport: transport(self),
             exchange: self.exchange(),
-            upload_timeout: self.budgets.or(self.upload).unwrap_or(UNUSED_BUDGET),
-            upload_total: self.budgets.or(self.upload).unwrap_or(Duration::MAX),
+            upload_timeout: self
+                .budgets
+                .or(self.upload.map(Into::into))
+                .unwrap_or(UNUSED_BUDGET.into()),
+            upload_total: self
+                .budgets
+                .or(self.upload.map(Into::into))
+                .unwrap_or(straumr_time::Timeout::Off),
             // Nothing is kept, so rows that wait also cover starting over.
             idle_buffer_bytes: 0,
-            silence: self.budgets.unwrap_or(UNUSED_BUDGET),
+            silence: self.budgets.unwrap_or(UNUSED_BUDGET.into()),
             ..web::Config::default()
         }
     }
@@ -686,13 +695,13 @@ fn transport(row: &Row) -> TransportConfig {
             })),
         },
         write_timeout: row.budgets.unwrap_or(row.write_timeout),
-        connection_timeout: row.budgets.unwrap_or(Duration::MAX),
+        connection_timeout: row.budgets.unwrap_or(straumr_time::Timeout::Off),
         tcp: straumr_server::TcpOptions {
             // The kernel takes neither as it is.
-            user_timeout_floor: row
-                .budgets
-                .map_or(Duration::MAX, |_| Duration::from_nanos(1)),
-            keepalive: row.budgets.unwrap_or(Duration::MAX),
+            user_timeout_floor: row.budgets.map_or(straumr_time::Timeout::Off, |_| {
+                straumr_time::Timeout::After(Duration::from_nanos(1))
+            }),
+            keepalive: row.budgets.unwrap_or(straumr_time::Timeout::Off),
         },
         ..TransportConfig::default()
     }
@@ -1140,7 +1149,12 @@ impl Script {
     }
 }
 impl Stream for Script {
-    fn read_within(&mut self, buf: &mut [u8], wait: Duration, _: Duration) -> io::Result<usize> {
+    fn read_within(
+        &mut self,
+        buf: &mut [u8],
+        wait: Duration,
+        _: straumr_time::Remaining,
+    ) -> io::Result<usize> {
         if self.segments.front().is_some_and(Vec::is_empty) {
             self.segments.pop_front();
             if !self.segments.is_empty() && !self.finished {
@@ -1164,14 +1178,14 @@ impl Stream for Script {
         next.drain(..n);
         Ok(n)
     }
-    fn write_within(&mut self, data: &[u8], _: Duration) -> io::Result<usize> {
+    fn write_within(&mut self, data: &[u8], _: straumr_time::Remaining) -> io::Result<usize> {
         self.output().extend_from_slice(data);
         Ok(data.len())
     }
-    fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+    fn flush_within(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
         Ok(())
     }
-    fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+    fn finish_writing(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
         self.finished = true;
         Ok(())
     }
@@ -1427,7 +1441,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             server.admission = row.admission(server.admission);
             if let Some(all) = row.budgets {
                 server.worker_idle_timeout = all;
-                server.poll_retry = straumr_server::NonZeroDuration::new(all).unwrap();
+                server.poll_retry = straumr_server::NonZeroDuration::new(Duration::MAX).unwrap();
             }
             let stop = server.shutdown_handle();
             let task = thread::spawn(move || server.serve());

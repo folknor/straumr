@@ -23,6 +23,7 @@ use straumr_base::{
 };
 use straumr_diagnostics::{HttpConnectionEnd, HttpFailure, HttpRetirement as Retirement};
 use straumr_http_core::h2::{conn::PeerGoAway, frame::StreamId};
+use straumr_time::Reading;
 use straumr_time::{Asked, LAST_ANSWER_TIME, ask_past_loss};
 
 use crate::socket::tuning::{FAREWELL_BYTES, FAREWELL_TIME, PUMP_STEPS_PER_POLL};
@@ -138,7 +139,7 @@ impl<Upload: Copy> Exchange<Upload> {
     fn new(
         mut job: Job,
         upload: Option<Upload>,
-        now: Instant,
+        now: Reading,
         cfg: &Config,
         head: std::ops::Range<usize>,
     ) -> Self {
@@ -178,7 +179,7 @@ impl<Upload: Copy> Exchange<Upload> {
             wait_until,
             head_end,
             idle_end: Deadline::after(now, cfg.idle_timeout),
-            last_wait: Deadline::NEVER,
+            last_wait: Deadline::Never,
             stop: UploadStop::Active,
         }
     }
@@ -202,7 +203,7 @@ impl<Upload: Copy> Exchange<Upload> {
         &mut self,
         cx: &mut Context<'_>,
         wire: &mut E,
-        time: &dyn Fn() -> Instant,
+        time: &dyn Fn() -> Reading,
     ) -> Poll<Result<usize>> {
         let Some((upload, reader)) = &mut self.upload else {
             return Poll::Pending;
@@ -322,7 +323,7 @@ impl<Upload: Copy> Exchange<Upload> {
     /// time to find the final head is fixed then, or a peer could put off the word of the
     /// failure with interim responses or a few bytes. An answer that has begun has as long again
     /// each time that it goes on.
-    fn heard(&mut self, now: Instant, idle: Duration, searching: bool) {
+    fn heard(&mut self, now: Reading, idle: straumr_time::Timeout, searching: bool) {
         self.idle_end = Deadline::after(now, idle);
         if searching && self.final_status.is_some() {
             self.last_wait = Deadline::after(now, LAST_ANSWER_TIME);
@@ -332,7 +333,7 @@ impl<Upload: Copy> Exchange<Upload> {
     fn patience(&self) -> Timed {
         let head = Timed {
             end: if self.final_status.is_some() {
-                Deadline::NEVER
+                Deadline::Never
             } else {
                 self.head_end
             },
@@ -364,12 +365,12 @@ struct Backlog {
 
 #[derive(Clone, Copy)]
 struct PollInterval {
-    asked: Instant,
-    now: Instant,
+    asked: Reading,
+    now: Reading,
 }
 #[cfg(test)]
 impl PollInterval {
-    fn at(now: Instant) -> Self {
+    fn at(now: Reading) -> Self {
         Self { asked: now, now }
     }
 }
@@ -490,7 +491,7 @@ trait Engine: Send + 'static {
     fn stop_upload(&mut self) {}
     fn release(&mut self, _key: Self::Key, _n: usize) {}
     /// Nonempty input, including control frames between requests.
-    fn feed(&mut self, bytes: &[u8], idle: bool, now: Instant) -> Result<usize>;
+    fn feed(&mut self, bytes: &[u8], idle: bool, now: Reading) -> Result<usize>;
     /// EOF with exchanges still active. Only a close-delimited response
     /// can complete this way.
     fn feed_eof(&mut self) -> Result<()> {
@@ -510,7 +511,7 @@ trait Engine: Send + 'static {
     fn poll<'a>(
         &'a mut self,
         idle: bool,
-        now: Instant,
+        now: Reading,
         seen: &mut dyn FnMut(Self::Key),
     ) -> Result<Step<'a, Self::Key>>;
     // `excess`: the last read holds bytes `feed` has not taken yet.
@@ -519,17 +520,17 @@ trait Engine: Send + 'static {
     }
     /// As [`Session::judge`].
     fn tick(&mut self, _interval: PollInterval) -> Result<Deadline> {
-        Ok(Deadline::NEVER)
+        Ok(Deadline::Never)
     }
     /// The peer owes a sign of life, and is about to be given up without it.
-    fn overdue(&self, _now: Instant) -> bool {
+    fn overdue(&self, _now: Reading) -> bool {
         false
     }
     fn output(&self) -> &[u8];
     fn before_write(&mut self) -> Result<()> {
         Ok(())
     }
-    fn consume(&mut self, n: usize, now: Instant);
+    fn consume(&mut self, n: usize, now: Reading);
     /// A write of the output failed, and may have taken some of it all the same.
     fn write_failed(&mut self) {}
     /// The connection ends over `error`, which this side has found. Whether there
@@ -615,7 +616,7 @@ impl<E: Engine> Session<E> {
             backlog: None,
             recovery: Recovery {
                 dead: None,
-                search_end: Deadline::NEVER,
+                search_end: Deadline::Never,
                 held: false,
             },
             broken: false,
@@ -657,19 +658,19 @@ impl<E: Engine> Session<E> {
     /// one, which has to wait for the next step. It has woken the pump for it.
     fn poll_next(&mut self, cx: &mut Context<'_>, clock: &Arc<dyn Clock>) -> (Ready, Deadline) {
         if self.wire.serial().is_none() {
-            return (Ready::Anybody, Deadline::NEVER);
+            return (Ready::Anybody, Deadline::Never);
         }
         let Some(next) = self.cap.queued() else {
-            return (Ready::Nobody, Deadline::NEVER);
+            return (Ready::Nobody, Deadline::Never);
         };
         if self.wire.poll_ready(cx, &next, clock).is_pending() {
             return (Ready::Nobody, next.end);
         }
         let ready = self.wire.prepared().map_or(Ready::Anybody, Ready::Only);
-        (ready, Deadline::NEVER)
+        (ready, Deadline::Never)
     }
     /// Take one request from the queue, if it is `ready`. Returns whether anything was done.
-    fn begin_next(&mut self, now: Instant, ready: Ready) -> bool {
+    fn begin_next(&mut self, now: Reading, ready: Ready) -> bool {
         // A request that waits here can still be sent elsewhere.
         let full = self.wire.output().len() >= OUTPUT_HIGH_WATER;
         // A request with the wire to itself has times that cover this.
@@ -696,12 +697,12 @@ impl<E: Engine> Session<E> {
         true
     }
     #[cfg(test)]
-    fn take(&mut self, now: Instant) -> bool {
+    fn take(&mut self, now: Reading) -> bool {
         let mut cx = Context::from_waker(Waker::noop());
         let (ready, _) = self.poll_next(&mut cx, straumr_time::SystemClock::shared());
         self.begin_next(now, ready)
     }
-    fn admit(&mut self, job: Job, now: Instant) {
+    fn admit(&mut self, job: Job, now: Reading) {
         let ahead = self.wire.output().len();
         let begun = self.wire.begin_prepared(job.number, &job.req.head);
         // Also after a success, which can be the last one.
@@ -790,7 +791,7 @@ impl<E: Engine> Session<E> {
             self.unsent(&x.span);
         }
     }
-    fn received(&mut self, mut bytes: &[u8], now: Instant) -> Result<()> {
+    fn received(&mut self, mut bytes: &[u8], now: Reading) -> Result<()> {
         self.io_progress(now);
         loop {
             let n = self.wire.feed(bytes, self.active.is_empty(), now)?;
@@ -812,7 +813,7 @@ impl<E: Engine> Session<E> {
         }
     }
 
-    fn drain(&mut self, now: Instant, excess: bool) -> Result<()> {
+    fn drain(&mut self, now: Reading, excess: bool) -> Result<()> {
         loop {
             let active = &self.active;
             let mut seen = |key: E::Key| {
@@ -893,8 +894,8 @@ impl<E: Engine> Session<E> {
     /// but its wakers: every input read in either that changes from outside
     /// (cancel, release, capacity, jobs) wakes it, and every time-driven one
     /// is a deadline.
-    fn tick(&mut self, now: Instant) -> Result<Option<Deadline>> {
-        let mut next = Deadline::NEVER;
+    fn tick(&mut self, now: Reading) -> Result<Option<Deadline>> {
+        let mut next = Deadline::Never;
         let mut failed = Vec::new();
         if self.cap.take_reap() {
             let given_up = |(&key, x): (&E::Key, &Exchange<E::Upload>)| {
@@ -964,7 +965,7 @@ impl<E: Engine> Session<E> {
         let queued = self.wire.output().len();
         // No ping can go out on a dead connection, and none be answered.
         let mut next = match self.recovery.dead {
-            Some(_) => Deadline::NEVER,
+            Some(_) => Deadline::Never,
             None => self.wire.tick(interval)?,
         };
         let mut failed = Vec::new();
@@ -1013,8 +1014,8 @@ impl<E: Engine> Session<E> {
             if end.passed(asked) {
                 // Once is enough: the connection takes no more requests.
                 *backlog = Backlog {
-                    byte: Deadline::NEVER,
-                    room: Deadline::NEVER,
+                    byte: Deadline::Never,
+                    room: Deadline::Never,
                 };
                 let refusal = self.refusal(&Error::new(kind));
                 self.cap
@@ -1033,7 +1034,7 @@ impl<E: Engine> Session<E> {
         })
     }
 
-    fn uploads(&mut self, cx: &mut Context<'_>, time: &dyn Fn() -> Instant) -> bool {
+    fn uploads(&mut self, cx: &mut Context<'_>, time: &dyn Fn() -> Reading) -> bool {
         let mut changed = false;
         let mut failed = Vec::new();
         // Start after the last writer. A continuously ready first stream
@@ -1077,7 +1078,7 @@ impl<E: Engine> Session<E> {
         &mut self,
         cx: &mut Context<'_>,
         io: &mut Box<dyn Duplex>,
-        time: &dyn Fn() -> Instant,
+        time: &dyn Fn() -> Reading,
     ) -> Poll<Offer> {
         self.offered = true;
         let bytes = self.wire.output();
@@ -1117,7 +1118,7 @@ impl<E: Engine> Session<E> {
         &mut self,
         cx: &mut Context<'_>,
         io: &mut Box<dyn Duplex>,
-        time: &dyn Fn() -> Instant,
+        time: &dyn Fn() -> Reading,
     ) -> Poll<Offer> {
         match std::task::ready!(Pin::new(io).poll_flush(cx)) {
             Ok(()) => Poll::Ready(Offer::Taken),
@@ -1133,7 +1134,7 @@ impl<E: Engine> Session<E> {
     }
 
     /// The transport took `n` bytes of the output queue.
-    fn written(&mut self, n: usize, now: Instant) {
+    fn written(&mut self, n: usize, now: Reading) {
         let idle_end = Deadline::after(now, self.cfg.idle_timeout);
         for x in self.active.values_mut() {
             x.written(n, idle_end);
@@ -1170,7 +1171,7 @@ impl<E: Engine> Session<E> {
     /// The request that has the wire to itself is answered, out of time or given
     /// up, and no more of it may go out. Several requests share the output queue of
     /// HTTP/2, where what is in it cannot be taken back.
-    fn withdrawn(&self, now: Instant) -> bool {
+    fn withdrawn(&self, now: Reading) -> bool {
         self.wire.serial().is_some_and(|key| {
             self.active
                 .get(&key)
@@ -1193,7 +1194,7 @@ impl<E: Engine> Session<E> {
     /// Nothing more goes out. An answer is still waited for: a fixed time for its head, and as
     /// long again whenever the rest of it goes on. That holds for every failed write alike.
     /// Which of them leave the other direction open, nobody can tell from the error.
-    fn die(&mut self, error: io::Error, now: Instant) {
+    fn die(&mut self, error: io::Error, now: Reading) {
         self.broken = true;
         self.silence_ruled_out |= !is_reset(&error);
         for x in self.active.values_mut() {
@@ -1214,7 +1215,7 @@ impl<E: Engine> Session<E> {
 
     /// The peer sends no more: an idle close, the end of a body that goes on
     /// until then, or something is missing.
-    fn ended(&mut self, now: Instant) -> Result<()> {
+    fn ended(&mut self, now: Reading) -> Result<()> {
         let fed = if self.active.is_empty() {
             Ok(())
         } else {
@@ -1254,7 +1255,7 @@ impl<E: Engine> Session<E> {
 
     /// [`Self::read_room`] for this step. Whoever could not be read for has all of its time
     /// again when that goes on.
-    fn room(&mut self, now: Instant) -> usize {
+    fn room(&mut self, now: Reading) -> usize {
         let room = self.read_room();
         if std::mem::replace(&mut self.recovery.held, room == 0)
             && room > 0
@@ -1267,7 +1268,7 @@ impl<E: Engine> Session<E> {
         room
     }
 
-    fn io_progress(&mut self, now: Instant) {
+    fn io_progress(&mut self, now: Reading) {
         if let Some(key) = self.wire.serial()
             && let Some(x) = self.active.get_mut(&key)
         {
@@ -1278,8 +1279,7 @@ impl<E: Engine> Session<E> {
 /// Whether a socket says with this that the peer has gone. After a time without an answer, for one,
 /// it says something else. An error with a payload is no socket's, but one of what lies over it.
 fn is_reset(error: &io::Error) -> bool {
-    use io::ErrorKind::{BrokenPipe, ConnectionReset};
-    error.get_ref().is_none() && matches!(error.kind(), ConnectionReset | BrokenPipe)
+    error.get_ref().is_none() && straumr_time::departed(error)
 }
 fn was_interrupted(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::Interrupted
@@ -1457,7 +1457,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
         bin,
     } = &mut *work;
     let io = &mut **io;
-    let mut alarm = Cutoff::after(Arc::clone(&clock), Duration::MAX).alarm();
+    let mut alarm = straumr_time::Alarm::off(Arc::clone(&clock));
     let mut buf = vec![0; READ_BLOCK];
     let mut flush = false;
     // Steps since the peer was judged. They count across polls, or a transport that puts
@@ -1568,7 +1568,7 @@ async fn pump<E: Engine>(mut work: Pump<E>, clock: Arc<dyn Clock>) {
                 s.wire.serial().is_none() || turn == ReadTurn::Clear || s.recovery.dead.is_some();
             // An upload that was refused dropped its reader, which is one of
             // the caller's too.
-            let mut waits = Deadline::NEVER;
+            let mut waits = Deadline::Never;
             if clear {
                 let ready;
                 // Its caller need not be there to see that it is too late.

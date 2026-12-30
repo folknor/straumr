@@ -9,17 +9,7 @@ use straumr_test_support::{Peer, patience};
 
 fn allow_disconnect(result: io::Result<()>) -> io::Result<()> {
     match result {
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::NotConnected
-            ) =>
-        {
-            Ok(())
-        }
+        Err(error) if straumr_time::departed(&error) => Ok(()),
         result => result,
     }
 }

@@ -1,6 +1,8 @@
 use super::*;
 use crate::Origin;
 use std::sync::Mutex;
+#[cfg(test)]
+use std::time::Duration;
 
 fn show(result: Result<Vec<Route>>) -> String {
     match result {
@@ -425,7 +427,10 @@ fn system_read_failure_is_shared_and_expires() {
             } else {
                 Ok(None)
             };
-            assert_eq!(end.left(), crate::tuning::LOOKUP_TIMEOUT);
+            assert_eq!(
+                end.left(),
+                straumr_time::Remaining::For(crate::tuning::LOOKUP_TIMEOUT)
+            );
             result
         }))
         .build();
@@ -458,7 +463,7 @@ fn a_read_is_shared_and_only_what_needs_it_waits() {
     let hold = Mutex::new(hold);
     let resolver = Resolver::builder()
         .environment([("NO_PROXY", "near.example")])
-        .refresh(Duration::ZERO)
+        .refresh(straumr_time::Timeout::After(Duration::ZERO))
         .settings(SettingsSource::reader(move |_| {
             count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             hold.lock().unwrap().recv().unwrap();

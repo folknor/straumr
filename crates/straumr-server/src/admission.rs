@@ -1,8 +1,10 @@
-use crate::{Admission, InvalidSetting, events::Counts, time::Deadline};
+use crate::{Admission, events::Counts, time::Deadline};
+#[cfg(test)]
+use std::time::Duration;
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 mod door;
@@ -15,25 +17,13 @@ pub(crate) use hall::Stop;
 pub(crate) use hall::{Change, Drain, Driver, Hall, Registry, Seat, Term, Why};
 
 impl Admission {
-    /// Check listener settings before binding or serving. Zero time budgets
-    /// expire immediately, and zero capacities refuse work. A retry pause
-    /// must be positive so a persistent accept error cannot spin the listener.
-    pub fn validate(&self) -> Result<(), InvalidSetting> {
-        self.accept_pause().map(drop)
-    }
-
-    fn accept_pause(&self) -> Result<crate::NonZeroDuration, InvalidSetting> {
-        crate::NonZeroDuration::new(self.accept_retry).ok_or(InvalidSetting::NoAcceptRetry)
-    }
-
     #[cfg(feature = "web")]
     pub(crate) fn validate_listeners(
         &self,
         first: usize,
         count: usize,
-    ) -> Result<(), InvalidSetting> {
-        ListenerNumbers::check(first, count)?;
-        self.validate()
+    ) -> Result<(), crate::InvalidSetting> {
+        ListenerNumbers::check(first, count)
     }
 }
 
@@ -63,7 +53,7 @@ impl AcceptBackoff {
 pub(crate) struct AdmissionQueue<T> {
     waiting: VecDeque<(Deadline, T)>,
     capacity: usize,
-    timeout: Duration,
+    timeout: straumr_time::Timeout,
     /// How many have ever waited, which numbers them.
     joined: u64,
 }
@@ -72,7 +62,7 @@ use straumr_diagnostics::AdmissionRejection;
 impl<T> AdmissionQueue<T> {
     /// Both budgets count from acceptance, so whichever is shorter ends the
     /// wait, and the oldest waiter is always the next to expire.
-    pub(crate) fn new(config: Admission, connection_timeout: Duration) -> Self {
+    pub(crate) fn new(config: Admission, connection_timeout: straumr_time::Timeout) -> Self {
         let timeout = connection_timeout.min(config.admission_timeout);
         let capacity = if config.max_connections == 0 || timeout.is_zero() {
             0
@@ -90,8 +80,8 @@ impl<T> AdmissionQueue<T> {
     /// One that has come at `start` waits from then on, unless that is over by `now`.
     pub(crate) fn push(
         &mut self,
-        start: Instant,
-        now: Instant,
+        start: straumr_time::Reading,
+        now: straumr_time::Reading,
         peer: T,
     ) -> Result<(), (T, AdmissionRejection)> {
         let end = Deadline::after(start, self.timeout);
@@ -113,7 +103,7 @@ impl<T> AdmissionQueue<T> {
     pub(crate) fn next_deadline(&self) -> Deadline {
         self.waiting
             .front()
-            .map_or(Deadline::NEVER, |(end, _)| *end)
+            .map_or(Deadline::Never, |(end, _)| *end)
     }
 
     /// Releasing a socket and reporting its rejection can take time. Check
@@ -122,9 +112,9 @@ impl<T> AdmissionQueue<T> {
     /// two panics, whoever is still in time stays.
     pub(crate) fn expire(
         &mut self,
-        mut clock: impl FnMut() -> Instant,
+        mut clock: impl FnMut() -> straumr_time::Reading,
         mut reject: impl FnMut(T),
-    ) -> Instant {
+    ) -> straumr_time::Reading {
         let mut now = clock();
         while self.waiting.front().is_some_and(|(end, _)| end.passed(now)) {
             let (_, peer) = self.waiting.pop_front().expect("checked the front");
@@ -168,7 +158,7 @@ pub(crate) enum Stage {
     /// another peer may have its place from then on.
     Head(Deadline),
     /// Between two requests since then. Another peer may have its place.
-    Idle(Instant),
+    Idle(straumr_time::Reading),
     /// The application has a request of it or the connection itself, or it is
     /// about to close.
     Busy,
@@ -207,7 +197,7 @@ struct Places<W> {
     /// Where the application reads how many there are.
     counts: Arc<Counts>,
     /// How long a peer may take for a head before another one is preferred.
-    pub grace: Duration,
+    pub grace: straumr_time::Timeout,
     /// Somebody waits whom nobody makes room for yet.
     uncovered: bool,
 }
@@ -231,7 +221,7 @@ impl Entered {
 /// connection number breaks ties within each class.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Priority {
-    Idle(Instant),
+    Idle(straumr_time::Reading),
     LateHead(Deadline),
 }
 
@@ -241,7 +231,7 @@ impl<W> Places<W> {
             held: HashMap::new(),
             idle: 0,
             counts,
-            grace: Duration::MAX,
+            grace: straumr_time::Timeout::Off,
             uncovered: false,
         }
     }
@@ -280,11 +270,11 @@ impl<W> Places<W> {
             .map(|(id, place)| (*id, place.stage != Stage::Busy, &mut place.holder))
     }
     /// The stage of whoever waits for a head from `now` on.
-    pub fn head(&self, now: Instant) -> Stage {
+    pub fn head(&self, now: straumr_time::Reading) -> Stage {
         Stage::Head(Deadline::after(now, self.grace))
     }
     /// The time for the first head starts here, any handshake included.
-    pub fn admit(&mut self, id: u64, listener: usize, now: Instant, holder: W) {
+    pub fn admit(&mut self, id: u64, listener: usize, now: straumr_time::Reading, holder: W) {
         let place = Place {
             listener,
             stage: self.head(now),
@@ -359,11 +349,11 @@ impl<W> Places<W> {
         &mut self,
         demand: Option<Demand>,
         limit: usize,
-        now: Instant,
+        now: straumr_time::Reading,
     ) -> (Vec<Victim>, Deadline) {
         self.uncovered = false;
         let Some(demand) = demand else {
-            return (Vec::new(), Deadline::NEVER);
+            return (Vec::new(), Deadline::Never);
         };
         // Free places go to the front of the queue. Behind that each mark counts for one
         // peer, and only one that was there when it was made.
@@ -378,16 +368,16 @@ impl<W> Places<W> {
         let wanted =
             usize::try_from((demand.last.0 + 1).saturating_sub(uncovered)).unwrap_or(usize::MAX);
         if wanted == 0 {
-            return (Vec::new(), Deadline::NEVER);
+            return (Vec::new(), Deadline::Never);
         }
-        let mut next = Deadline::NEVER;
+        let mut next = Deadline::Never;
         let mut ready = Vec::new();
         for (&id, place) in &self.held {
             match place.stage {
                 _ if place.evicted.is_some() => {}
                 Stage::Busy => {}
                 // The sample may be older than this, and the peers of that time gone.
-                Stage::Idle(since) if since > now => next = next.min(Deadline::at(since)),
+                Stage::Idle(since) if since > now => next = next.min(Deadline::At(since)),
                 Stage::Idle(since) => ready.push((Priority::Idle(since), id)),
                 Stage::Head(from) if from.passed(now) => ready.push((Priority::LateHead(from), id)),
                 Stage::Head(from) => next = next.min(from),
@@ -410,7 +400,7 @@ impl<W> Places<W> {
         let next = if self.uncovered {
             next
         } else {
-            Deadline::NEVER
+            Deadline::Never
         };
         (victims, next)
     }
@@ -423,7 +413,7 @@ mod tests {
 
     fn admit<T>(
         queue: &mut AdmissionQueue<T>,
-        clock: impl FnMut() -> Instant,
+        clock: impl FnMut() -> straumr_time::Reading,
         reject: impl FnMut(T),
     ) -> Option<T> {
         queue.expire(clock, reject);
@@ -432,14 +422,18 @@ mod tests {
 
     #[test]
     fn queue_is_bounded_fifo_and_expires_at_deadline() {
-        let now = Instant::now();
+        let now = straumr_time::Reading::system();
         let step = Duration::from_millis(10);
         // The shorter budget counts, whichever it is.
-        for (admission, connection) in [(2, Duration::MAX), (2, step * 3), (3, step * 2)] {
+        for (admission, connection) in [
+            (2, straumr_time::Timeout::Off),
+            (2, straumr_time::Timeout::After(step * 3)),
+            (3, straumr_time::Timeout::After(step * 2)),
+        ] {
             let config = Admission {
                 max_connections: 1,
                 max_pending: 2,
-                admission_timeout: step * admission,
+                admission_timeout: straumr_time::Timeout::After(step * admission),
                 ..Admission::default()
             };
             let mut queue = AdmissionQueue::new(config, connection);
@@ -450,7 +444,7 @@ mod tests {
                 Err((3, AdmissionRejection::QueueFull))
             );
             assert_eq!(queue.expire(|| now, |_| panic!()), now);
-            assert_eq!(queue.next_deadline(), Deadline::at(now + step * 2));
+            assert_eq!(queue.next_deadline(), Deadline::At(now + step * 2));
             let mut rejected = Vec::new();
             let next = admit(&mut queue, || now + step * 2, |peer| rejected.push(peer));
             assert_eq!(rejected, [1]);
@@ -461,7 +455,10 @@ mod tests {
                 Err((4, AdmissionRejection::AlreadyExpired))
             );
         }
-        let mut queue = AdmissionQueue::new(Admission::default(), Duration::ZERO);
+        let mut queue = AdmissionQueue::new(
+            Admission::default(),
+            straumr_time::Timeout::After(Duration::ZERO),
+        );
         assert_eq!(
             queue.push(now, now, 1),
             Err((1, AdmissionRejection::QueueDisabled))
@@ -473,12 +470,12 @@ mod tests {
         let step = Duration::from_millis(1);
         let mut queue = AdmissionQueue::new(
             Admission {
-                admission_timeout: step * 3,
+                admission_timeout: straumr_time::Timeout::After(step * 3),
                 ..Admission::default()
             },
-            Duration::MAX,
+            straumr_time::Timeout::Off,
         );
-        let start = Instant::now();
+        let start = straumr_time::Reading::system();
         for i in 0..3 {
             queue.push(start + step * i, start + step * i, i).unwrap();
         }
@@ -500,14 +497,14 @@ mod tests {
     fn listener_and_worker_pauses_are_independent() {
         let now = Instant::now();
         let config = Admission {
-            accept_retry: STEP,
+            accept_retry: crate::NonZeroDuration::new(STEP).unwrap(),
             listener_poll_retry: crate::NonZeroDuration::new(STEP * 2).unwrap(),
             worker_retry: crate::NonZeroDuration::new(STEP * 3).unwrap(),
             ..Admission::default()
         };
         let mut first = AcceptBackoff::default();
         let second = AcceptBackoff::default();
-        first.fail(now, config.accept_pause().unwrap());
+        first.fail(now, config.accept_retry);
         assert_eq!(first.until(now), Some(now + STEP));
         assert_eq!(second.until(now), None);
         assert_eq!(retry_at(now, config.listener_poll_retry), now + STEP * 2);
@@ -516,20 +513,24 @@ mod tests {
 
     #[test]
     fn a_wait_without_a_limit_is_not_timed_but_a_pause_ends() {
-        let now = Instant::now();
+        let now = straumr_time::Reading::system();
         let almost = Duration::MAX - Duration::from_nanos(1);
-        for (timeout, ends) in [(Duration::MAX, false), (almost, true)] {
+        for (timeout, ends) in [
+            (straumr_time::Timeout::Off, false),
+            (straumr_time::Timeout::After(almost), true),
+        ] {
             let config = Admission {
                 admission_timeout: timeout,
                 ..Admission::default()
             };
-            let mut queue = AdmissionQueue::new(config, Duration::MAX);
+            let mut queue = AdmissionQueue::new(config, straumr_time::Timeout::Off);
             assert_eq!(queue.push(now, now, 1), Ok(()));
-            assert_eq!(queue.next_deadline() != Deadline::NEVER, ends);
+            assert_eq!(queue.next_deadline() != Deadline::Never, ends);
             queue.expire(|| now + MAX_WAIT * 9, |_| panic!("expired early"));
         }
         let mut backoff = AcceptBackoff::default();
-        backoff.fail(now, crate::NonZeroDuration::MAX);
+        let now = Instant::now();
+        backoff.fail(now, crate::NonZeroDuration::new(Duration::MAX).unwrap());
         assert_eq!(backoff.until(now), Some(now + MAX_WAIT));
         assert_eq!(backoff.until(now + MAX_WAIT), None);
     }
@@ -537,9 +538,9 @@ mod tests {
     const STEP: Duration = Duration::from_secs(1);
 
     /// Two seconds of grace, and connections 1 to `n` admitted at `now`.
-    fn places(now: Instant, n: u64) -> Places<()> {
+    fn places(now: straumr_time::Reading, n: u64) -> Places<()> {
         let mut places = Places {
-            grace: STEP * 2,
+            grace: straumr_time::Timeout::After(STEP * 2),
             ..Places::new(Arc::default())
         };
         for id in 1..=n {
@@ -552,7 +553,7 @@ mod tests {
         places: &mut Places<()>,
         demand: Option<Demand>,
         limit: usize,
-        now: Instant,
+        now: straumr_time::Reading,
     ) -> (Vec<u64>, Deadline) {
         let (victims, next) = places.evict(demand, limit, now);
         (victims.into_iter().map(|victim| victim.id).collect(), next)
@@ -566,7 +567,7 @@ mod tests {
 
     #[test]
     fn whoever_is_idle_goes_first_and_then_who_is_late() {
-        let now = Instant::now();
+        let now = straumr_time::Reading::system();
         let mut places = places(now, 5);
         assert!(places.enter(3, Stage::Idle(now + STEP)).kept());
         assert!(places.enter(4, Stage::Idle(now)).kept());
@@ -574,11 +575,11 @@ mod tests {
         let limit = 5;
         assert_eq!(
             evict(&mut places, None, limit, now),
-            (vec![], Deadline::NEVER)
+            (vec![], Deadline::Never)
         );
         // Free places come first.
         let covered = evict(&mut places, waiting(0, 1), limit + 2, now);
-        assert_eq!(covered, (vec![], Deadline::NEVER));
+        assert_eq!(covered, (vec![], Deadline::Never));
 
         // Although the others have been there for longer.
         let late = now + STEP * 3;
@@ -592,7 +593,7 @@ mod tests {
     /// Several are idle all along, so that one that is counted twice, or not at all, shows.
     #[test]
     fn the_numbers_follow_every_place() {
-        let now = Instant::now();
+        let now = straumr_time::Reading::system();
         let mut places = places(now, 5);
         let stats = crate::ServerStats::new(Arc::clone(&places.counts));
         let mut are = |open: u32, idle: u32, change: &mut dyn FnMut(&mut Places<()>)| {
@@ -612,7 +613,7 @@ mod tests {
             are(5, idle, &mut enter(id, Stage::Idle(now)));
         }
         are(5, 3, &mut enter(3, Stage::Idle(now + STEP)));
-        are(5, 2, &mut enter(3, Stage::Head(Deadline::NEVER)));
+        are(5, 2, &mut enter(3, Stage::Head(Deadline::Never)));
         are(5, 3, &mut enter(3, Stage::Idle(now)));
         are(5, 2, &mut enter(3, Stage::Busy));
         are(5, 3, &mut enter(3, Stage::Idle(now)));
@@ -642,46 +643,46 @@ mod tests {
     /// A peer that has just come has its request on the way.
     #[test]
     fn nobody_goes_before_the_grace_is_over() {
-        let now = Instant::now();
+        let now = straumr_time::Reading::system();
         let mut places = places(now, 1);
-        let from = Deadline::at(now + STEP * 2);
+        let from = Deadline::At(now + STEP * 2);
         let none = |places: &mut Places<()>, at| evict(places, waiting(0, 0), 1, at);
         assert_eq!(none(&mut places, now), (vec![], from));
         // Handing it to the application ends that, and it is asked for the next.
         let entered = places.enter(1, Stage::Busy);
         assert_eq!(entered, Entered::Kept { wake: false });
         let later = now + STEP * 9;
-        assert_eq!(none(&mut places, later), (vec![], Deadline::NEVER));
+        assert_eq!(none(&mut places, later), (vec![], Deadline::Never));
         let entered = places.enter(1, Stage::Idle(later));
         assert_eq!(entered, Entered::Kept { wake: true });
         // The first byte of the next one: that has a time of its own.
         assert!(places.enter(1, places.head(later)).kept());
-        assert_eq!(none(&mut places, later).1, Deadline::at(later + STEP * 2));
+        assert_eq!(none(&mut places, later).1, Deadline::At(later + STEP * 2));
         assert_eq!(none(&mut places, later + STEP * 2).0, [1]);
 
-        places.grace = Duration::MAX;
+        places.grace = straumr_time::Timeout::Off;
         places.admit(2, 0, now, ());
         let far = now + MAX_WAIT * 99;
         let left = evict(&mut places, waiting(5, 5), 2, far);
-        assert_eq!(left, (vec![], Deadline::NEVER));
+        assert_eq!(left, (vec![], Deadline::Never));
     }
 
     /// Who waited at the time that is asked about may be gone by then.
     #[test]
     fn whoever_is_idle_only_later_is_asked_again() {
-        let now = Instant::now();
+        let now = straumr_time::Reading::system();
         let mut places = places(now, 1);
         let later = now + STEP;
         assert!(places.enter(1, Stage::Idle(later)).kept());
         let asked = evict(&mut places, waiting(0, 0), 1, now);
-        assert_eq!(asked, (vec![], Deadline::at(later)));
+        assert_eq!(asked, (vec![], Deadline::At(later)));
         assert_eq!(evict(&mut places, waiting(0, 0), 1, later).0, [1]);
     }
 
     /// One that never leaves would otherwise count for everybody to come.
     #[test]
     fn an_eviction_covers_those_that_waited_for_it() {
-        let now = Instant::now();
+        let now = straumr_time::Reading::system();
         let late = now + STEP * 2;
         let mut places = places(now, 3);
         assert_eq!(evict(&mut places, waiting(0, 1), 3, late).0, [1, 2]);
@@ -698,7 +699,7 @@ mod tests {
     /// a third has come since: it is not covered by the mark that is left over.
     #[test]
     fn a_mark_that_is_left_over_covers_nobody_new() {
-        let now = Instant::now();
+        let now = straumr_time::Reading::system();
         let late = now + STEP * 2;
         let mut places = places(now, 4);
         assert_eq!(evict(&mut places, waiting(0, 1), 4, late).0, [1, 2]);
@@ -718,7 +719,7 @@ mod tests {
     /// does not wait for 1, and what that leaves in the end is for the third.
     #[test]
     fn a_place_that_comes_late_is_for_the_next_peer() {
-        let now = Instant::now();
+        let now = straumr_time::Reading::system();
         let late = now + STEP * 2;
         // Whoever has to go besides may be idle or late with a head.
         for idle in [true, false] {
@@ -737,7 +738,7 @@ mod tests {
             assert!(places.remove(1).is_some());
             assert!(places.enter(4, Stage::Idle(late)).kept());
             let third = evict(&mut places, waiting(2, 2), 3, late);
-            assert_eq!(third, (vec![], Deadline::NEVER));
+            assert_eq!(third, (vec![], Deadline::Never));
         }
     }
 
@@ -745,7 +746,7 @@ mod tests {
     /// end. If those who waited have given up, all can.
     #[test]
     fn places_that_come_late_add_up() {
-        let now = Instant::now();
+        let now = straumr_time::Reading::system();
         let limit = 4;
         let idle = |places: &mut Places<()>, id: u64| {
             let since = now + Duration::from_secs(id);
@@ -795,8 +796,8 @@ mod tests {
 
     #[test]
     fn the_queue_numbers_whoever_waits() {
-        let now = Instant::now();
-        let mut queue = AdmissionQueue::new(Admission::default(), Duration::MAX);
+        let now = straumr_time::Reading::system();
+        let mut queue = AdmissionQueue::new(Admission::default(), straumr_time::Timeout::Off);
         assert!(queue.demand().is_none());
         for i in 0..3 {
             queue.push(now, now, i).unwrap();

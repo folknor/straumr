@@ -36,7 +36,7 @@ fn a_reused_worker_enters_the_runtime_of_each_request_and_keeps_none() {
         tx.send(seen()).unwrap();
         Response::new(FinalStatus::OK)
     });
-    let threads = Threads::new(Duration::from_secs(60));
+    let threads = Threads::new(straumr_time::Timeout::After(Duration::from_secs(60)));
     let request = || {
         // The last job has given its thread back.
         while threads.started() != 0 && threads.idle() == 0 {
@@ -262,16 +262,21 @@ fn a_connection_of_ones_own_has_the_threads_it_is_given() {
     const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
     struct Wire(&'static [u8], Vec<u8>);
     impl crate::blocking::Stream for &mut Wire {
-        fn read_within(&mut self, b: &mut [u8], _: Duration, _: Duration) -> io::Result<usize> {
+        fn read_within(
+            &mut self,
+            b: &mut [u8],
+            _: Duration,
+            _: straumr_time::Remaining,
+        ) -> io::Result<usize> {
             io::Read::read(&mut self.0, b)
         }
-        fn write_within(&mut self, data: &[u8], _: Duration) -> io::Result<usize> {
+        fn write_within(&mut self, data: &[u8], _: straumr_time::Remaining) -> io::Result<usize> {
             self.1.write(data)
         }
-        fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+        fn flush_within(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
             Ok(())
         }
-        fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+        fn finish_writing(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
             Ok(())
         }
     }
@@ -280,7 +285,7 @@ fn a_connection_of_ones_own_has_the_threads_it_is_given() {
         Response::text(FinalStatus::OK, "done")
     });
     let resources = Resources {
-        threads: Threads::new(Duration::MAX),
+        threads: Threads::new(straumr_time::Timeout::Off),
         ..Resources::default()
     };
     let started = || resources.threads.started();
@@ -331,7 +336,7 @@ fn a_body_runs_on_the_workers_it_is_given() {
         )
     };
     let (tx, ran) = mpsc::channel();
-    let threads = Threads::new(Duration::MAX);
+    let threads = Threads::new(straumr_time::Timeout::Off);
     let started = || threads.started();
     let (none, one) = (
         Workers::new(0, threads.clone()),

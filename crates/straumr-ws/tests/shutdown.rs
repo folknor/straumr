@@ -114,10 +114,12 @@ fn a_client_ends_its_stream_behind_the_server() {
         assert_eq!(ws.read().unwrap(), Message::text("last words"));
         assert!(ws.read().unwrap().is_close());
         // The Close is answered, and the client is still there.
-        far.get_mut().set_read_timeout(Some(SHORT));
+        far.get_mut()
+            .set_read_timeout(straumr_time::Timeout::After(SHORT));
         let quiet = far.read(&mut [0]).unwrap_err();
         assert_eq!(quiet.kind(), io::ErrorKind::WouldBlock);
-        far.get_mut().set_read_timeout(Some(patience()));
+        far.get_mut()
+            .set_read_timeout(straumr_time::Timeout::After(patience()));
         far.close().unwrap();
         // Its close_notify, and the end of its socket.
         assert_eq!(far.read(&mut [0]).unwrap(), 0);
@@ -221,7 +223,7 @@ fn a_violation_is_told_to_both_ends() {
 #[test]
 fn a_shutdown_goes_on_after_a_timeout_of_the_stream() {
     let (mut near, far, _held) = sockets();
-    near.set_read_timeout(Some(SHORT / 10));
+    near.set_read_timeout(straumr_time::Timeout::After(SHORT / 10));
     let (near, mut far) = secured(near, far);
     let mut ws = WebSocket::from_upgraded(near, &[], server());
     assert!(ws.shutdown().unwrap_err().is_timeout());

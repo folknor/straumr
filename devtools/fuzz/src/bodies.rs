@@ -200,6 +200,11 @@ struct Still {
     looks: AtomicU64,
 }
 impl Clock for Still {
+    fn base(&self) -> straumr_time::TimeBase {
+        static ID: std::sync::LazyLock<straumr_time::Timeline> =
+            std::sync::LazyLock::new(straumr_time::Timeline::unique);
+        straumr_time::TimeBase::Independent(*ID)
+    }
     fn now(&self) -> Instant {
         let looks = self.looks.fetch_add(1, SeqCst);
         assert!(looks < MAX_STEPS, "the connection does not come to an end");

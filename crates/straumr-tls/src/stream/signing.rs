@@ -52,7 +52,7 @@ impl SignerInput<'_> {
 
 pub(super) enum Schedule {
     Descriptor(Readiness),
-    RetryAt(std::time::Instant),
+    RetryAt(straumr_time::Reading),
 }
 impl Schedule {
     pub(super) fn new(

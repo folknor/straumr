@@ -3,6 +3,7 @@
 
 // Test helpers return values most calls drop.
 #![allow(unused_results)]
+use std::time::Instant;
 
 use super::*;
 use crate::h2::tests::{deliver, feed_all, initial_encoder, sid};
@@ -72,7 +73,7 @@ fn drain_client_at(c: &mut ClientConn, now: Option<Instant>) -> Vec<C> {
     let mut out = vec![];
     loop {
         let event = match now {
-            Some(now) => c.poll_at(now),
+            Some(now) => c.poll_at(straumr_time::TimeBase::System.reading(now)),
             None => c.poll(),
         };
         match event {

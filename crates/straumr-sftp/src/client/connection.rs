@@ -20,7 +20,7 @@ impl<T: Transport> Client<T> {
                 session: Session::numbered(life.id()),
                 transport,
                 life,
-                deadline: Deadline::NEVER,
+                deadline: Deadline::Never,
                 patience: options.last_words_timeout.get(),
             },
             limits: crate::LimitNegotiation::Absent,
@@ -80,7 +80,7 @@ impl<T: Transport> Client<T> {
 /// the future ends that: what is known by then is kept, and the process stopped.
 struct Wait<'a, T: Transport> {
     client: &'a mut Connection<T>,
-    since: Option<Instant>,
+    since: Option<straumr_time::Reading>,
     /// Whether the wait came to its own end.
     over: bool,
 }
@@ -111,11 +111,11 @@ impl<T: Transport> Connection<T> {
     pub(super) fn transport_mut(&mut self) -> &mut T {
         &mut self.transport
     }
-    pub(super) fn set_deadline(&mut self, timeout: Duration) {
+    pub(super) fn set_deadline(&mut self, timeout: impl Into<straumr_time::Timeout>) {
         self.deadline = Deadline::after(self.transport.now(), timeout);
     }
     pub(super) fn late(&self) -> bool {
-        self.deadline != Deadline::NEVER && self.deadline.passed(self.transport.now())
+        self.deadline != Deadline::Never && self.deadline.passed(self.transport.now())
     }
     /// Requests can be admitted only while the session is live. The
     /// last replies can still be consumed after this stops succeeding.
@@ -202,7 +202,7 @@ impl<T: Transport> Connection<T> {
             Mute,
         }
         let hard = self.deadline;
-        let limited = hard != Deadline::NEVER;
+        let limited = hard != Deadline::Never;
         let result = {
             let mut wait = Wait {
                 client: self,
@@ -402,7 +402,7 @@ impl<T: Transport> Connection<T> {
         if late {
             straumr_diagnostics::report!(straumr_diagnostics::Event::SftpShutdownTimedOut {
                 session,
-                timeout: until.left(start),
+                timeout: until.left(start).capped(timeout),
             });
         }
         Ok(report)

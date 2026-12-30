@@ -1490,16 +1490,14 @@ fn test_driver_adopts_time_and_requires_flush_evidence() {
     conn.send_text("x").unwrap();
     let len = conn.output().len();
     conn.advance_output(len).unwrap();
-    let start = std::time::Instant::now();
+    let start = straumr_time::Reading::system();
     let epoch = Epoch::new(&conn, start);
     let driver = Pump::new(conn, &[]);
     assert!(driver.conn.unflushed());
     let due = driver.conn.next_deadline().unwrap();
     assert_eq!(
-        epoch
-            .deadline(Duration::from_millis(due.as_u64()))
-            .instant(),
-        Some(start + Duration::from_secs(5))
+        epoch.deadline(Duration::from_millis(due.as_u64())),
+        straumr_time::Deadline::At(start + Duration::from_secs(5))
     );
     assert_eq!(epoch.elapsed(start), Duration::from_secs(60));
 }

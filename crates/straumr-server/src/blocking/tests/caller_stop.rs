@@ -9,17 +9,22 @@ struct Own<'a> {
 }
 #[cfg(feature = "web")]
 impl Stream for Own<'_> {
-    fn read_within(&mut self, buf: &mut [u8], wait: Duration, _: Duration) -> io::Result<usize> {
+    fn read_within(
+        &mut self,
+        buf: &mut [u8],
+        wait: Duration,
+        _: straumr_time::Remaining,
+    ) -> io::Result<usize> {
         (self.read)(buf, wait)
     }
-    fn write_within(&mut self, data: &[u8], _: Duration) -> io::Result<usize> {
+    fn write_within(&mut self, data: &[u8], _: straumr_time::Remaining) -> io::Result<usize> {
         self.output.borrow_mut().extend_from_slice(data);
         Ok(data.len())
     }
-    fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+    fn flush_within(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
         Ok(())
     }
-    fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+    fn finish_writing(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
         (self.finish)()
     }
 }
@@ -31,7 +36,7 @@ fn serve_own(
 ) -> (Option<ConnectionError>, Vec<crate::ListenerEvent>) {
     let mut config = crate::web::Config::default();
     config.transport.clocks = clocks();
-    config.transport.connection_timeout = Duration::from_secs(1000);
+    config.transport.connection_timeout = straumr_time::Timeout::After(Duration::from_secs(1000));
     let info = crate::web::ContextInfo {
         stop,
         ..Default::default()
@@ -63,7 +68,7 @@ fn a_stop_of_the_callers_ends_a_connection_that_waits_for_a_head() {
     for (read, failed) in [(nothing, false), (all, false), (half, false), (fails, true)] {
         // In time, too late for a head, and too late for the connection.
         for late in [0, 100, 2000] {
-            hand::set(Instant::now());
+            hand::reset();
             let (source, output) = (StopSource::new(), Default::default());
             let reads = Cell::new(0);
             let stream = Own {
@@ -124,7 +129,7 @@ fn a_stop_of_the_callers_lets_a_request_finish() {
             }
             async { Reply::reader(crate::FinalStatus::OK, None, &b"whole"[..]) }
         });
-        hand::set(Instant::now());
+        hand::reset();
         let (reads, output) = (Cell::new(0), Default::default());
         let stream = Own {
             read: &|buf, _| {
@@ -181,7 +186,7 @@ fn a_connection_that_nobody_can_stop_waits_in_one_go() {
             output: &output,
         };
         let mut config = crate::web::Config::default();
-        config.exchange.head_timeouts.head = Duration::MAX;
+        config.exchange.head_timeouts.head = straumr_time::Timeout::Off;
         let info = crate::web::ContextInfo {
             stop,
             ..Default::default()

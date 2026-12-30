@@ -21,9 +21,9 @@ impl Plan {
         write: WritePolicy,
     ) {
         if transport == TransportTimeout::Ignore {
-            self.until.end = Deadline::NEVER;
+            self.until.end = Deadline::Never;
         }
-        if end == Deadline::NEVER {
+        if end == Deadline::Never {
             return;
         }
         if write == WritePolicy::HardStop {
@@ -52,12 +52,12 @@ impl Plan {
 
 #[test]
 fn an_outer_bound_wins_only_after_configured_and_given_ties() {
-    let end = Deadline::at(Instant::now());
+    let end = Deadline::At(crate::Reading::system());
     let outer = NonZeroU64::MIN;
     let inner = NonZeroU64::new(2).unwrap();
     for (given, transport, owner) in [
-        (Deadline::NEVER, TransportTimeout::Keep, None),
-        (Deadline::NEVER, TransportTimeout::Ignore, Some(outer)),
+        (Deadline::Never, TransportTimeout::Keep, None),
+        (Deadline::Never, TransportTimeout::Ignore, Some(outer)),
         (end, TransportTimeout::Ignore, None),
     ] {
         let mut plan = Plan::new(Until {

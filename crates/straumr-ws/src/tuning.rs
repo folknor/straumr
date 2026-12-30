@@ -1,5 +1,7 @@
 //! Internal resource limits and scheduling defaults.
 
+/// Large enough to distinguish a saturated clock from a rounded sample.
+pub(crate) const CLOCK_STEP: std::time::Duration = std::time::Duration::from_secs(1);
 /// So many events are told of one turn with the connection that each is about. A
 /// turn is that of one connection, and only a transport that drives others adds to it.
 #[cfg(feature = "tokio")]

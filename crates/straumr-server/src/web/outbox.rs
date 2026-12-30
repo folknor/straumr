@@ -59,7 +59,7 @@ use std::{
     net::Shutdown,
     sync::{Arc, Weak},
     thread::{self, ThreadId},
-    time::{Duration, Instant},
+    time::Instant,
 };
 #[cfg(test)]
 use straumr_base::nothing_locked;
@@ -97,10 +97,10 @@ pub(crate) struct State {
     /// Nobody waits for the queue any more.
     over: bool,
     /// How long the peer may take nothing.
-    timeout: Duration,
+    timeout: straumr_time::Timeout,
     /// The same for what is queued now. It stays as it is for as long as there
     /// is a queue, so `end` only ever moves away.
-    window: Duration,
+    window: straumr_time::Timeout,
     end: Deadline,
     /// Counts what the peer has taken, and the queues there were.
     progress: u64,
@@ -150,7 +150,7 @@ impl Outbox {
         stop: ShutdownHandle,
         total: Deadline,
         clock: Arc<dyn Clock>,
-        (limit, timeout): (usize, Duration),
+        (limit, timeout): (usize, straumr_time::Timeout),
     ) -> Arc<Self> {
         Arc::new(Self {
             socket,
@@ -171,7 +171,7 @@ impl Outbox {
                 over: false,
                 timeout,
                 window: timeout,
-                end: Deadline::NEVER,
+                end: Deadline::Never,
                 progress: 0,
                 dated: true,
                 failed: None,
@@ -186,7 +186,7 @@ impl Outbox {
     }
 
     /// For what is queued once the queue has been empty.
-    pub fn set_timeout(&self, timeout: Duration) {
+    pub fn set_timeout(&self, timeout: straumr_time::Timeout) {
         self.lock().timeout = timeout;
     }
 
@@ -206,7 +206,12 @@ impl Outbox {
         let now = self.now();
         self.fail_locked(self.lock(), error, now)
     }
-    fn fail_locked(&self, mut state: RankedGuard<'_, State>, error: Halt, now: Instant) -> Halt {
+    fn fail_locked(
+        &self,
+        mut state: RankedGuard<'_, State>,
+        error: Halt,
+        now: straumr_time::Reading,
+    ) -> Halt {
         let (first, counts, lost) = self.record(&mut state, error, now);
         drop(state);
         let_go(lost);
@@ -218,7 +223,12 @@ impl Outbox {
     /// Whether this is the first failure, as of `now`, the failure that counts, and `error`
     /// if that is another. Call [`end`](Self::end) after the first, and drop the other two,
     /// without the lock: an error can be the application's.
-    fn record(&self, state: &mut State, error: Halt, now: Instant) -> (bool, Halt, Option<Halt>) {
+    fn record(
+        &self,
+        state: &mut State,
+        error: Halt,
+        now: straumr_time::Reading,
+    ) -> (bool, Halt, Option<Halt>) {
         if let Err(earlier) = state.usable() {
             return (false, earlier, Some(error));
         }
@@ -274,7 +284,7 @@ impl Outbox {
         self.lock().usable()
     }
 
-    pub fn now(&self) -> Instant {
+    pub fn now(&self) -> straumr_time::Reading {
         straumr_time::now(self.clock.as_ref())
     }
 
@@ -283,7 +293,7 @@ impl Outbox {
         straumr_time::same_time(clock, &self.clock)
     }
     /// See [`Clocks::look`](crate::Clocks::look).
-    pub fn look(&self) -> Duration {
+    pub fn look(&self) -> straumr_time::Remaining {
         crate::clock::look(&*self.clock)
     }
 
@@ -370,7 +380,7 @@ impl Outbox {
                     }
                     let window = state.end.left(now);
                     crate::time::left(end, now, Budget::Write)
-                        .and_then(|left| Ok(self.cutoff(now)?.min(window).min(left).min(SAMPLE)))
+                        .and_then(|left| Ok(self.cutoff(now)?.min(window).min(left).capped(SAMPLE)))
                 }
                 Err(error) => Err(error),
             };
@@ -433,13 +443,13 @@ impl Outbox {
             let sleeper = sleeper.get_or_insert_with(|| {
                 Sleeper::new(
                     Arc::clone(self),
-                    straumr_time::BlockingClock::independent(Arc::clone(&self.clock)),
+                    straumr_time::BlockingClock::require(Arc::clone(&self.clock)),
                 )
             });
             // real-time: a stop can cut the time short, and tells nobody here.
             let look = Instant::now() + SAMPLE;
             let _late = sleeper.sleep(
-                Deadline::after(now, left),
+                Deadline::after(now, left.timeout()),
                 Some(straumr_time::SystemWake::at(look)),
                 |state| state.pumping && !state.fin && !state.over && state.failed.is_none(),
             );
@@ -524,7 +534,7 @@ impl Outbox {
 
     /// What is left of the time that ends the connection however fast the peer
     /// reads.
-    fn cutoff(&self, now: Instant) -> Result<Duration, Cancelled> {
+    fn cutoff(&self, now: straumr_time::Reading) -> Result<straumr_time::Remaining, Cancelled> {
         let (now, end) = crate::time::budget(self.total, self.stop.check(|| now))?;
         Ok(end.left(now))
     }
@@ -532,7 +542,7 @@ impl Outbox {
     /// Offer the socket the queue but for the last `keep` bytes, once. There are
     /// more than that. If it has no room although all of the peer's time was up
     /// by `now`, before it was asked, that is an error.
-    fn offer(&self, state: &mut State, keep: usize, now: Instant) -> Transfer<Offer> {
+    fn offer(&self, state: &mut State, keep: usize, now: straumr_time::Reading) -> Transfer<Offer> {
         self.cutoff(now)?;
         let (front, _) = state.queue.as_slices();
         let front = &front[..front.len().min(state.queue.len() - keep)];
@@ -580,7 +590,12 @@ struct Stall(Option<(usize, Deadline)>);
 impl Stall {
     /// The end of the wait, with `len` in the queue at `now`, and whether it is a new one. Whoever
     /// has sent some of the queue, that begins the time anew, with the timeout there is by then.
-    fn end(&mut self, len: usize, now: Instant, timeout: Duration) -> (Deadline, bool) {
+    fn end(
+        &mut self,
+        len: usize,
+        now: straumr_time::Reading,
+        timeout: straumr_time::Timeout,
+    ) -> (Deadline, bool) {
         if let Some((before, end)) = self.0
             && before == len
         {
@@ -717,7 +732,7 @@ impl Pump {
         let stop = outbox.stop.deadline();
         let end = match stop {
             Ok(end) => outbox.date().min(end).min(outbox.total),
-            Err(_) => Deadline::at(outbox.now()),
+            Err(_) => Deadline::At(outbox.now()),
         };
         let interest = if self.paused {
             Interest::Later
@@ -725,7 +740,7 @@ impl Pump {
             Interest::Room
         };
         let times = Times {
-            end: end.instant(),
+            end,
             ..Times::default()
         };
         let socket = outbox.socket.clone();

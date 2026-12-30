@@ -3,6 +3,7 @@
 use super::*;
 use crate::locks::QueueTimeLock;
 use std::task::{Wake, Waker};
+use straumr_time::Reading;
 
 pub(super) type Registration = Box<dyn Send>;
 
@@ -11,16 +12,19 @@ pub(super) type Registration = Box<dyn Send>;
 #[derive(Clone)]
 pub struct ManualQueueClock(Arc<QueueTimeLock<Manual>>);
 struct Manual {
-    now: Instant,
-    due: BTreeMap<(Instant, u64), Waker>,
+    base: straumr_time::TimeBase,
+    now: Reading,
+    due: BTreeMap<(Reading, u64), Waker>,
     next: u64,
     #[cfg(test)]
     refuse: bool,
 }
 impl ManualQueueClock {
     pub fn new(now: Instant) -> Self {
+        let base = straumr_time::TimeBase::Independent(straumr_time::Timeline::unique());
         Self(Arc::new(QueueTimeLock::new(Manual {
-            now,
+            base,
+            now: base.reading(now),
             due: BTreeMap::new(),
             next: 0,
             #[cfg(test)]
@@ -31,7 +35,7 @@ impl ManualQueueClock {
     /// Move forward to an instant. Earlier readings have no effect.
     pub fn advance_to(&self, at: Instant) {
         let mut clock = self.0.lock();
-        clock.now = clock.now.max(at);
+        clock.now = clock.now.max(clock.base.reading(at));
         let mut wakes = Vec::new();
         while clock
             .due
@@ -62,7 +66,7 @@ impl ManualQueueClock {
         self.0.lock().due.len()
     }
 }
-struct Cancel(ManualQueueClock, (Instant, u64));
+struct Cancel(ManualQueueClock, (Reading, u64));
 impl Drop for Cancel {
     fn drop(&mut self) {
         let old = self.0.0.lock().due.remove(&self.1);
@@ -90,17 +94,20 @@ impl Wake for Due {
     }
 }
 impl Shared {
-    pub(super) fn queue_time(&self) -> Instant {
+    pub(super) fn queue_time(&self) -> Reading {
         match &self.clock {
             Some(clock) => clock.0.lock().now,
             // real-time: shared queue deadlines run on the system timer service.
-            None => Instant::now(),
+            None => Reading::system(),
         }
     }
-    pub(super) fn register(self: &Arc<Self>, id: u64, at: Instant) -> io::Result<Registration> {
+    pub(super) fn register(self: &Arc<Self>, id: u64, at: Reading) -> io::Result<Registration> {
         let wake = Waker::from(Arc::new(Due(Arc::downgrade(self), id)));
         let Some(clock) = &self.clock else {
-            return straumr_time::SystemClock::register(at, wake);
+            return straumr_time::SystemClock::register(
+                at.on(straumr_time::TimeBase::System),
+                wake,
+            );
         };
         let mut state = clock.0.lock();
         #[cfg(test)]

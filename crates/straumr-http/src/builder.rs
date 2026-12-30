@@ -84,8 +84,8 @@ impl<C> RequestBuilder<C> {
         self.step(|request| request.range(start, end))
     }
     /// Sets [`Request::timeout`].
-    pub fn timeout(self, timeout: Duration) -> Self {
-        self.edit(|request| request.timeout = Some(timeout))
+    pub fn timeout(self, timeout: impl Into<straumr_time::Timeout>) -> Self {
+        self.edit(|request| request.timeout = Some(timeout.into()))
     }
     /// For all that is a field of [`Request`] and has no method here, such as
     /// `builder.edit(|request| request.replay = Some(Replay::Never))`. Not called after a
@@ -243,7 +243,10 @@ mod tests {
             request.headers[CONTENT_TYPE],
             "application/x-www-form-urlencoded"
         );
-        assert_eq!(request.timeout, Some(Duration::from_secs(3)));
+        assert_eq!(
+            request.timeout,
+            Some(straumr_time::Timeout::After(Duration::from_secs(3)))
+        );
         assert_eq!(request.replay, Some(Replay::StaleConnection));
     }
 }

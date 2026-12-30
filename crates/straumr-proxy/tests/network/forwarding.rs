@@ -361,7 +361,7 @@ fn a_request_that_never_left_does_not_slow_the_next() {
     let c = client(HttpConnector::new(routes).forward_http());
     for _ in 0..2 {
         let mut request = get("http://o.test/");
-        request.head_timeout = Some(Duration::from_millis(20));
+        request.head_timeout = Some(straumr_time::Timeout::After(Duration::from_millis(20)));
         let error = c.send(request).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::HeadTimeout);
         assert_eq!(fake.dialled().len(), 1);
@@ -376,7 +376,8 @@ fn an_early_refusal_is_not_remembered() {
         takes: 5,
         ..Peer::new(REFUSED)
     });
-    let routes = through(&["http://u:p@proxy.test"], &fake).with_login_backoff(Duration::ZERO);
+    let routes = through(&["http://u:p@proxy.test"], &fake)
+        .with_login_backoff(straumr_time::Timeout::After(Duration::ZERO));
     let c = client(
         HttpConnector::new(routes)
             .forward_http()

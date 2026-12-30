@@ -89,13 +89,15 @@ fn a_half_close_differs_from_a_lost_socket() {
     for kind in [
         ErrorKind::BrokenPipe,
         ErrorKind::NotConnected,
-        ErrorKind::ConnectionAborted,
         ErrorKind::ConnectionReset,
     ] {
-        assert!(is_gone(kind));
+        assert!(straumr_time::departed(&kind.into()));
     }
-    assert!(!is_gone(ErrorKind::UnexpectedEof));
-    assert!(!is_gone(ErrorKind::TimedOut));
+    assert!(!straumr_time::departed(
+        &ErrorKind::ConnectionAborted.into()
+    ));
+    assert!(!straumr_time::departed(&ErrorKind::UnexpectedEof.into()));
+    assert!(!straumr_time::departed(&ErrorKind::TimedOut.into()));
 }
 
 /// An application can return the very error it received from another server.
@@ -163,7 +165,9 @@ fn neither_a_timeout_nor_this_servers_own_end_is_a_departure() {
         UnexpectedEof, WouldBlock,
     };
     let leaves = |error| Failed::wire(error).departure();
-    for kind in [BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected] {
+    assert_eq!(leaves(ConnectionAborted.into()), None);
+    assert!(goodbye(Err(ConnectionAborted.into())).is_err());
+    for kind in [BrokenPipe, ConnectionReset, NotConnected] {
         assert_eq!(leaves(kind.into()), Some(kind));
         assert!(goodbye(Err(kind.into())).is_ok());
     }

@@ -200,7 +200,7 @@ impl Shared {
     /// Retires a connection that nobody holds and whose time is up. The pump asks, and so does
     /// every reservation, since the pump can be late. A permit can have come free by the end of
     /// an excess connection's time.
-    fn over(&mut self, now: Instant) -> bool {
+    fn over(&mut self, now: straumr_time::Reading) -> bool {
         let passed = |end: Option<Deadline>| end.is_some_and(|end| end.passed(now));
         if passed(self.idle_end) {
             self.drain(Retirement::IdleTimeout);
@@ -362,10 +362,10 @@ impl Capacity {
         calls
     }
     /// Sees to the offers whose time is over. Returns when the next one's is.
-    pub(super) fn lapse(&self, now: Instant) -> Deadline {
+    pub(super) fn lapse(&self, now: straumr_time::Reading) -> Deadline {
         let shared = self.lock();
         let Some(site) = &shared.site else {
-            return Deadline::NEVER;
+            return Deadline::Never;
         };
         let (calls, next) = site
             .waiting
@@ -379,7 +379,7 @@ impl Capacity {
     ///
     /// Whoever gives up a request before this admits it can be sure that
     /// nothing of it is sent, and the connection does not suffer.
-    pub(super) fn next(&self, now: Instant, ready: Ready) -> Next {
+    pub(super) fn next(&self, now: straumr_time::Reading, ready: Ready) -> Next {
         let mut shared = self.lock();
         if shared.reap {
             return Next::Reap;
@@ -534,7 +534,11 @@ impl Capacity {
     /// Retire the connection if nobody has leased it for `timeout`, or if it has been idle beyond
     /// the limit of its origin for [`EXCESS_TIME`]. Each time runs from when the pump first saw
     /// that, which the wake of the last lease, or of the last reader, asks it to do at once.
-    pub(super) fn expire(&self, now: Instant, timeout: Duration) -> Expiry {
+    pub(super) fn expire(
+        &self,
+        now: straumr_time::Reading,
+        timeout: impl Into<straumr_time::Timeout>,
+    ) -> Expiry {
         let mut shared = self.lock();
         if shared.leases != 0 {
             return Expiry::Leased;
@@ -829,13 +833,16 @@ impl Entry {
     }
     #[cfg(test)]
     pub fn reserve(&self) -> Option<Reservation> {
-        self.reserve_at(Instant::now(), Claim::Any)
+        self.reserve_at(
+            super::tests::script_base().reading(std::time::Instant::now()),
+            Claim::Any,
+        )
     }
     /// Whether a place is free, for whomever.
     pub fn has_room(&self) -> bool {
         self.cap.lock().free() > 0
     }
-    pub fn reserve_at(&self, now: Instant, claim: Claim<'_>) -> Option<Reservation> {
+    pub fn reserve_at(&self, now: straumr_time::Reading, claim: Claim<'_>) -> Option<Reservation> {
         let mut shared = self.cap.lock();
         if shared.state != ConnState::Open {
             return None;

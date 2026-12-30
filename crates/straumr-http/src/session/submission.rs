@@ -21,7 +21,7 @@ pub(crate) struct Prepared {
     pub host: OriginHost,
     pub headers: HeaderMap,
     pub upload: Option<UploadPlan>,
-    pub head_timeout: Option<Duration>,
+    pub head_timeout: Option<straumr_time::Timeout>,
     pub never_index_target: bool,
 }
 impl Prepared {

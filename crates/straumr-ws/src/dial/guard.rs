@@ -126,7 +126,7 @@ impl OpeningIo for DialIo {
         self.failed();
     }
 
-    fn cap(&mut self, time: Duration) -> Option<Cutoff> {
+    fn cap(&mut self, time: straumr_time::Timeout) -> Option<Cutoff> {
         self.deadline = self.deadline.within(time);
         Some(self.deadline.clone())
     }

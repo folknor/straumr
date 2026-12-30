@@ -5,6 +5,7 @@ use futures_lite::future::{block_on, poll_once};
 use std::sync::atomic::AtomicUsize;
 use straumr_base::Lock;
 use straumr_test_support::{eventually, patience, paused, watched};
+use straumr_time::Timeout;
 use tokio::{io::DuplexStream, sync::Semaphore};
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
@@ -140,7 +141,7 @@ impl Scene {
             connector: Arc::<Steps>::clone(&steps),
             protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             max_connections_per_host: crate::ConnectionsPerHost::new(1).unwrap(),
-            connect_timeout: NonZeroDuration::new(Duration::from_secs(10)).unwrap(),
+            connect_timeout: Timeout::After(NonZeroDuration::new(Duration::from_secs(10)).unwrap()),
             ..Config::default()
         };
         cfg.limits.h2_streams(crate::StreamCount(1)).unwrap();
@@ -149,9 +150,9 @@ impl Scene {
         Self { steps, client }
     }
     fn caller(&self) -> Caller {
-        self.at("a.test", None, Duration::MAX)
+        self.at("a.test", None, straumr_time::Timeout::Off)
     }
-    fn at(&self, host: &'static str, after: Option<Stamp>, total: Duration) -> Caller {
+    fn at(&self, host: &'static str, after: Option<Stamp>, total: Timeout) -> Caller {
         let client = self.client.clone();
         Box::pin(async move {
             let home = Home::current(Driver::Tokio).unwrap();
@@ -239,7 +240,7 @@ fn a_wake_during_the_last_poll_is_heard() {
         let home = Home::Runtime(runtime.handle().clone());
         let pool = Pool::new(&Config::default(), ClientPurpose::Application);
         let key = Arc::new(Url::parse("http://a.test/").unwrap().origin());
-        let end = Cutoff::after(home.clock().unwrap(), Duration::MAX);
+        let end = Cutoff::after(home.clock().unwrap(), Timeout::Off);
         let checkout = || {
             pool.checkout(
                 &key,
@@ -295,9 +296,14 @@ async fn a_total_timeout_says_how_far_the_dial_came_without_its_caller() {
         cfg.limits.connections = crate::ConnectionCount::new(1).unwrap();
     });
     scene.go();
-    drop(scene.at("b.test", None, Duration::MAX).await.unwrap());
+    drop(
+        scene
+            .at("b.test", None, straumr_time::Timeout::Off)
+            .await
+            .unwrap(),
+    );
     let mut request = Request::get("http://a.test/").unwrap();
-    request.timeout = Some(Duration::from_secs(1));
+    request.timeout = Some(Timeout::After(Duration::from_secs(1)));
     let mut first = Box::pin(scene.client.send(request));
     assert!(poll_once(&mut first).await.is_none());
     let mut second = scene.parked().await;
@@ -375,7 +381,12 @@ async fn a_wait_for_a_slot_goes_on_without_its_caller() {
         cfg.limits.connections = crate::ConnectionCount::new(1).unwrap();
     });
     scene.go();
-    drop(scene.at("b.test", None, Duration::MAX).await.unwrap());
+    drop(
+        scene
+            .at("b.test", None, straumr_time::Timeout::Off)
+            .await
+            .unwrap(),
+    );
     let _first = scene.parked().await;
     assert_eq!(scene.dials(), 1);
     let second = scene.parked().await;
@@ -387,7 +398,7 @@ async fn a_wait_for_a_slot_goes_on_without_its_caller() {
 #[tokio::test(start_paused = true)]
 async fn a_dial_ends_with_the_time_of_its_caller_though_nobody_polls_that() {
     let scene = Scene::new(&[Ends::Connects]);
-    let mut first = scene.at("a.test", None, Duration::from_secs(1));
+    let mut first = scene.at("a.test", None, Timeout::After(Duration::from_secs(1)));
     assert!(poll_once(&mut first).await.is_none());
     let mut second = scene.parked().await;
     // Before the time of the first is up, and then past it.
@@ -493,7 +504,7 @@ async fn what_nobody_takes_over_is_not_kept() {
     let mut second = scene.parked().await;
     scene.go();
     paused::pass(OFFER_TIME * 4).await;
-    let other = || scene.at("b.test", None, Duration::MAX);
+    let other = || scene.at("b.test", None, straumr_time::Timeout::Off);
     let full = ErrorKind::PoolFull(crate::PoolLimit::Connections);
     assert_eq!(kind(other().await), full);
     paused::pass(HANDOVER_TIME).await;
@@ -518,7 +529,7 @@ async fn a_second_attempt_takes_over_nothing_from_before_the_loss() {
         if !lost_before {
             after = scene.client.pool.lost();
         }
-        let mut again = scene.at("a.test", Some(after), Duration::MAX);
+        let mut again = scene.at("a.test", Some(after), straumr_time::Timeout::Off);
         assert_eq!(poll_once(&mut again).await.is_some(), lost_before);
         assert_eq!(scene.dials(), if lost_before { 1 } else { 2 });
     }
@@ -571,7 +582,7 @@ async fn an_origin_stays_while_anybody_waits_there() {
     let parked = [scene.parked().await, scene.parked().await];
     drop(first);
     paused::pass(OFFER_TIME * 4).await;
-    let other = || scene.at("b.test", None, Duration::MAX);
+    let other = || scene.at("b.test", None, straumr_time::Timeout::Off);
     let full = ErrorKind::PoolFull(crate::PoolLimit::Origins);
     assert_eq!(kind(other().await), full);
     drop(parked);
@@ -589,7 +600,7 @@ fn a_runtime_that_is_gone_strands_nobody() {
     let clock = straumr_test_support::HandClock::new();
     let pool = Pool::new(&Config::default(), ClientPurpose::Application);
     let key = Arc::new(Url::parse("http://a.test/").unwrap().origin());
-    let end = Cutoff::after(clock.handle(), Duration::MAX);
+    let end = Cutoff::after(clock.handle(), Timeout::Off);
     let checkout = || {
         let shared = RoutePartition::Shared;
         Box::pin(pool.checkout(&key, Protocol::Http2, shared.into(), &home, None, &end))

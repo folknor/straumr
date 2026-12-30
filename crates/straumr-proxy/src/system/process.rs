@@ -200,7 +200,7 @@ fn supervise(helper: HelperInvocation, mut command: Command, slot: Lease, end: &
     // stdout by ending, and are usually over before this thread has heard of it. Back off
     // for one that closed it early, and wake on the caller's clock even when the next exit
     // check would come much later.
-    let mut sleeper = straumr_time::Sleeper::alone(straumr_time::BlockingClock::independent(
+    let mut sleeper = straumr_time::Sleeper::alone(straumr_time::BlockingClock::require(
         Arc::clone(end.clock()),
     ));
     let mut pauses = helper::backoff();
@@ -395,7 +395,7 @@ mod tests {
         assert!(matches!(shell, Ok(None)));
     }
 
-    fn run(program: &'static str, args: &[&str], time: Duration) -> Ran {
+    fn run(program: &'static str, args: &[&str], time: impl Into<straumr_time::Timeout>) -> Ran {
         run_at(program, args, &Cutoff::after(Arc::new(SystemClock), time))
     }
     #[test]
@@ -408,7 +408,10 @@ mod tests {
                 .map(|s| s.as_str()),
             Some("C.UTF-8 UTF-8\n")
         );
-        for unbounded in [Duration::MAX, Duration::MAX - Duration::from_nanos(1)] {
+        for unbounded in [
+            straumr_time::Timeout::Off,
+            straumr_time::Timeout::After(Duration::MAX - Duration::from_nanos(1)),
+        ] {
             let out = run("sh", &["-c", "echo x"], unbounded).unwrap();
             assert_eq!(out.as_ref().map(|s| s.as_str()), Some("x\n"));
         }

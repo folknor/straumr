@@ -135,7 +135,7 @@ impl ContextInfo {
     /// Have synchronous code sleep for `timeout`, or less when the server stops. Whether it
     /// does. This is [`StopToken::wait`](crate::StopToken::wait) by the [`clocks`](Self::clocks)
     /// here.
-    pub fn wait_stop(&self, timeout: std::time::Duration) -> bool {
+    pub fn wait_stop(&self, timeout: impl Into<straumr_time::Timeout>) -> bool {
         self.stop.wait(timeout, &self.clocks)
     }
 }

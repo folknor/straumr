@@ -13,6 +13,8 @@
 //!
 //! With a named local file it is the same: see [`local_file_at_rest`].
 
+#[cfg(test)]
+use std::time::Duration;
 mod child;
 mod stderr;
 
@@ -25,13 +27,13 @@ use std::pin::Pin;
 use std::process::Command;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
-use std::time::{Duration, Instant};
+
 use straumr_base::wakers::CallerWaker;
 
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use ::tokio::process::{ChildStdin, ChildStdout};
 pub use straumr_time::TokioClock;
-use straumr_time::{Alarm, Clock, Cutoff, Deadline, poll_again};
+use straumr_time::{Alarm, Deadline, poll_again};
 
 use super::{Launch, Prepared, connect_expired};
 use crate::api::shared_methods;
@@ -44,30 +46,6 @@ use crate::session::Managed as Session;
 use crate::ssh::{SshConfig, ValidatedSshConfig};
 use crate::transport::{Sink, Source, StepError, Transport, TransportEnd};
 use crate::{DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions};
-
-/// A clock, and the one wait on it that is going on.
-struct Timer(Alarm);
-
-impl Timer {
-    fn new(clock: Arc<dyn Clock>) -> Self {
-        Self(Cutoff::after(clock, Duration::MAX).alarm())
-    }
-
-    fn now(&self) -> Instant {
-        straumr_time::now(self.0.cutoff().clock().as_ref())
-    }
-
-    /// Ready once `deadline` has passed. Otherwise `cx` is woken then, or
-    /// earlier for a distant one.
-    fn poll(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<()> {
-        self.0.set(deadline);
-        self.0.poll(cx)
-    }
-
-    fn disarm(&mut self) {
-        self.0.set(Deadline::NEVER);
-    }
-}
 
 struct Process {
     /// Killed when this is dropped, unless it is gone.
@@ -127,7 +105,7 @@ enum Writer {
 struct Pipes {
     /// The number of the session.
     session: crate::session::SessionId,
-    timer: Timer,
+    timer: Alarm,
     /// Both are dropped when the session ends, which closes them, and the writer
     /// as soon as it fails.
     read: Option<Pin<Box<dyn AsyncRead + Send>>>,
@@ -254,8 +232,8 @@ impl Transport for Pipes {
             .unwrap_or_default()
     }
 
-    fn now(&self) -> Instant {
-        self.timer.now()
+    fn now(&self) -> straumr_time::Reading {
+        self.timer.reading()
     }
 
     fn disarm(&mut self) {
@@ -312,7 +290,7 @@ impl Transport for Pipes {
     }
 
     fn poll_deadline(&mut self, cx: &mut Context<'_>, deadline: Deadline) -> Poll<()> {
-        self.timer.poll(cx, deadline)
+        self.timer.poll_until(cx, deadline)
     }
 
     fn stop_output(&mut self, _: &mut Session) {
@@ -461,7 +439,7 @@ impl Drop for Pipes {
 /// Resolution and spawning share the same bound, including work left
 /// behind after cancellation. Only spawning belongs to a numbered attempt.
 async fn launch_step<T: Send + 'static>(
-    timer: &mut Timer,
+    timer: &mut Alarm,
     deadline: Deadline,
     timeout: crate::SessionTimeout,
     session: Option<crate::session::SessionId>,
@@ -488,7 +466,7 @@ async fn launch_step<T: Send + 'static>(
             return Poll::Ready(done);
         }
         timer
-            .poll(cx, deadline)
+            .poll_until(cx, deadline)
             .map(|()| Err(connect_expired(session, timeout)))
     })
     .await;
@@ -498,13 +476,13 @@ async fn launch_step<T: Send + 'static>(
 
 /// The clock of a new session and the end of its connect timeout, from before
 /// anything else is done.
-fn begin(options: &SessionOptions) -> Result<(Timer, Deadline)> {
+fn begin(options: &SessionOptions) -> Result<(Alarm, Deadline)> {
     let clock = match &options.clock {
         Some(clock) => Arc::clone(clock),
         None => Arc::new(TokioClock::try_current().map_err(|e| PipeStage::Launch.error(e))?),
     };
-    let timer = Timer::new(clock);
-    let deadline = Deadline::after(timer.now(), options.connect_timeout.get());
+    let timer = Alarm::off(clock);
+    let deadline = Deadline::after(timer.reading(), options.connect_timeout.get());
     Ok((timer, deadline))
 }
 
@@ -661,7 +639,7 @@ impl Sftp {
     async fn from_process(
         launch: Launch,
         options: SessionOptions,
-        timer: Timer,
+        timer: Alarm,
         deadline: Deadline,
     ) -> Result<Self> {
         let attempt = super::Attempt::new(deadline, options.connect_timeout);
@@ -690,11 +668,11 @@ impl Sftp {
     async fn prepare_process(
         launch: Launch,
         timeout: crate::SessionTimeout,
-        timer: &mut Timer,
+        timer: &mut Alarm,
         deadline: Deadline,
         session: crate::session::SessionId,
     ) -> Result<(ChildStdout, ChildStdin, Process)> {
-        let clock = Arc::clone(timer.0.cutoff().clock());
+        let clock = Arc::clone(timer.cutoff().clock());
         let interested = Arc::new(());
         let caller = Arc::downgrade(&interested);
         let spawn = move || {
@@ -791,7 +769,7 @@ impl Sftp {
         write: Pin<Box<dyn AsyncWrite + Send>>,
         process: Option<Process>,
         options: SessionOptions,
-        timer: Timer,
+        timer: Alarm,
         attempt: super::Attempt,
     ) -> Result<Self> {
         let session = attempt.id();
@@ -912,7 +890,7 @@ mod tests {
         session.take_output();
         let mut pipes = Pipes {
             session: session.id(),
-            timer: Timer::new(clock.handle()),
+            timer: Alarm::off(clock.handle()),
             read: None,
             write: Writer::Open {
                 stream: Box::pin(::tokio::io::sink()),

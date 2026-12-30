@@ -1,6 +1,8 @@
 //! PAC scripts on the Boa engine. Each script has its own thread, so one that
 //! does not finish is left behind and its caller goes on.
 // CFNetwork runs even inline scripts on macOS.
+#[cfg(test)]
+use std::time::Duration;
 #[cfg(any(test, not(target_os = "macos")))]
 pub(super) mod cache;
 #[cfg(any(test, not(any(windows, target_os = "macos"))))]
@@ -31,7 +33,6 @@ use std::{
         Arc,
         mpsc::{self, Receiver, Sender},
     },
-    time::Duration,
 };
 
 use crate::ScriptFailure;
@@ -228,7 +229,7 @@ use worker::Worker;
 /// Boa offers no limit, so a hostile script can exhaust it.
 pub struct PacScript {
     callers: crate::work::Callers,
-    timeout: Duration,
+    timeout: straumr_time::Timeout,
     clock: Arc<dyn straumr_time::Clock>,
     shared: Shared,
 }
@@ -245,7 +246,7 @@ impl std::fmt::Debug for PacScript {
 impl PacScript {
     /// Load a script that defines `FindProxyForURL`. The timeout holds for
     /// loading and for each call.
-    pub fn new(text: &str, timeout: Duration) -> Result<Self> {
+    pub fn new(text: &str, timeout: straumr_time::Timeout) -> Result<Self> {
         Self::load_inline(text, timeout, Runtime::default())
     }
 
@@ -256,7 +257,7 @@ impl PacScript {
     /// its caller has already supplied the entire script.
     pub fn with_runtime(
         text: &str,
-        timeout: Duration,
+        timeout: straumr_time::Timeout,
         clock: Arc<dyn straumr_time::Clock>,
         tuning: crate::PacScriptTuning,
     ) -> Result<Self> {
@@ -277,7 +278,7 @@ impl PacScript {
     /// These sources apply at load and on restart. Deadlines still use `clock`.
     pub fn with_date_sources(
         text: &str,
-        timeout: Duration,
+        timeout: straumr_time::Timeout,
         clock: Arc<dyn straumr_time::Clock>,
         tuning: crate::PacScriptTuning,
         unix_millis: impl Fn() -> i64 + Send + Sync + 'static,
@@ -288,9 +289,14 @@ impl PacScript {
         Self::with_runtime(text, timeout, clock, tuning)
     }
 
-    fn load_inline(text: &str, timeout: Duration, runtime: Runtime) -> Result<Self> {
+    fn load_inline(text: &str, timeout: straumr_time::Timeout, runtime: Runtime) -> Result<Self> {
         let text = crate::ScriptText::checked(text, crate::pac::Backend::Portable)
             .ok_or(Error::Script(crate::ScriptFailure::TooLong))?;
+        if !straumr_time::BlockingClock::supports(runtime.clock.as_ref()) {
+            return Err(crate::Error::Unsupported(
+                crate::UnsupportedFeature::BlockingClock,
+            ));
+        }
         let budget = Cutoff::after(Arc::clone(&runtime.clock), timeout);
         Ok(Self {
             clock: Arc::clone(&runtime.clock),
@@ -474,5 +480,5 @@ fn spend<T>(work: impl FnOnce(&mut WorkBudget) -> Option<T>) -> std::result::Res
 #[cfg(test)]
 fn ask_once(text: &str) -> Result<String> {
     let target = Target::parse("https://secret.x/")?;
-    PacScript::new(text, Duration::from_secs(20))?.find_proxy(&target)
+    PacScript::new(text, straumr_time::Timeout::After(Duration::from_secs(20)))?.find_proxy(&target)
 }

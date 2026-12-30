@@ -1,4 +1,5 @@
 use super::*;
+use straumr_time::Remaining;
 
 /// A client that asks for something and whose end the test decides on.
 struct Leaver<'a> {
@@ -9,25 +10,25 @@ struct Leaver<'a> {
     finish: &'a dyn Fn(Duration) -> io::Result<()>,
 }
 impl Stream for Leaver<'_> {
-    fn read_within(&mut self, buf: &mut [u8], _: Duration, left: Duration) -> io::Result<usize> {
+    fn read_within(&mut self, buf: &mut [u8], _: Duration, left: Remaining) -> io::Result<usize> {
         match self.then {
             Some(kind) if self.input.is_empty() => {
                 if kind == io::ErrorKind::WouldBlock {
-                    hand::pass(left);
+                    hand::pass(left.capped(straumr_time::MAX_WAIT));
                 }
                 Err(kind.into())
             }
             _ => self.input.read(buf),
         }
     }
-    fn write_within(&mut self, data: &[u8], _: Duration) -> io::Result<usize> {
+    fn write_within(&mut self, data: &[u8], _: Remaining) -> io::Result<usize> {
         Ok(data.len())
     }
-    fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+    fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
         Ok(())
     }
-    fn finish_writing(&mut self, left: Duration) -> io::Result<()> {
-        (self.finish)(left)
+    fn finish_writing(&mut self, left: Remaining) -> io::Result<()> {
+        (self.finish)(left.capped(straumr_time::MAX_WAIT))
     }
 }
 const GONE: [io::ErrorKind; 3] = [
@@ -89,6 +90,9 @@ fn only_its_own_time_ends_a_connection_that_discards() {
     struct Later(std::sync::atomic::AtomicUsize);
     // own clock: it moves the one of the thread, which the stream here waits on.
     impl Clock for Later {
+        fn base(&self) -> straumr_time::TimeBase {
+            hand::clock().base()
+        }
         fn now(&self) -> Instant {
             let asked = &self.0;
             if asked.load(std::sync::atomic::Ordering::Relaxed) > 0
@@ -97,9 +101,9 @@ fn only_its_own_time_ends_a_connection_that_discards() {
                 // This one is still in time.
                 let now = hand::now();
                 hand::pass(ms(1000));
-                return now;
+                return now.on(self.base());
             }
-            hand::now()
+            hand::now().on(self.base())
         }
         fn sleep_until(&self, _: Instant) -> straumr_time::Sleep {
             Box::pin(std::future::pending())
@@ -107,24 +111,27 @@ fn only_its_own_time_ends_a_connection_that_discards() {
     }
     struct Reads(std::sync::Arc<Later>, fn() -> io::Error);
     impl Stream for Reads {
-        fn read_within(&mut self, _: &mut [u8], _: Duration, _: Duration) -> io::Result<usize> {
+        fn read_within(&mut self, _: &mut [u8], _: Duration, _: Remaining) -> io::Result<usize> {
             self.0.0.store(1, std::sync::atomic::Ordering::Relaxed);
             Err((self.1)())
         }
-        fn write_within(&mut self, data: &[u8], _: Duration) -> io::Result<usize> {
+        fn write_within(&mut self, data: &[u8], _: Remaining) -> io::Result<usize> {
             Ok(data.len())
         }
-        fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+        fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
             Ok(())
         }
-        fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+        fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
             Ok(())
         }
     }
     let gone: fn() -> io::Error = || io::ErrorKind::ConnectionReset.into();
     let other: fn() -> io::Error = || Cancelled::ConnectionDeadline.into();
-    for (error, total, told) in [(gone, ms(500), 0), (other, Duration::MAX, 1)] {
-        hand::set(Instant::now());
+    for (error, total, told) in [
+        (gone, straumr_time::Timeout::After(ms(500)), 0),
+        (other, straumr_time::Timeout::Off, 1),
+    ] {
+        hand::reset();
         let clock = std::sync::Arc::new(Later(0.into()));
         let config = Config {
             transport: crate::TransportConfig {
@@ -163,10 +170,10 @@ fn a_stop_excuses_what_goes_wrong_behind_the_goodbye() {
         let endpoint = endpoint::Endpoint::Tcp(socket, endpoint::Security::Plain);
         let (tx, events) = mpsc::sync_channel(4);
         let sink = EventSink::new(tx);
-        let mut slot = Slot::register(endpoint, true);
+        let mut slot = Slot::register(endpoint, true, hand::clock());
         slot.whose.events = sink.weak();
         let slot = Arc::new(slot);
-        hand::set(Instant::now());
+        hand::reset();
         let config = Config {
             transport: crate::TransportConfig {
                 clocks: clocks(),
@@ -213,7 +220,7 @@ fn an_end_that_a_reply_needs_fails_as_the_reply_does() {
         });
     }
     let mut config = Config::default();
-    config.transport.linger_timeout = ms(1000);
+    config.transport.linger_timeout = straumr_time::Timeout::After(ms(1000));
     config.transport.clocks = clocks();
     let serve = |input, finish: &dyn Fn(Duration) -> io::Result<()>| {
         let stream = Leaver {
@@ -223,7 +230,7 @@ fn an_end_that_a_reply_needs_fails_as_the_reply_does() {
                 .then_some(io::ErrorKind::WouldBlock),
             finish,
         };
-        hand::set(Instant::now());
+        hand::reset();
         let (info, sink) = (ContextInfo::default(), EventSink::default());
         crate::web::serve_connection(stream, &app, config.clone(), info, sink.into()).err()
     };
@@ -235,7 +242,7 @@ fn an_end_that_a_reply_needs_fails_as_the_reply_does() {
         assert_eq!((ended.phase, ended.cause), (Phase::Response, cause));
     }
     // Longer than there would be for a mere goodbye, but not for ever.
-    let (given, done) = (Cell::new(Duration::ZERO), Cell::new(Instant::now()));
+    let (given, done) = (Cell::new(Duration::ZERO), Cell::new(clock()));
     let slow = |left| {
         given.set(left);
         hand::pass(ms(2000));
@@ -245,7 +252,10 @@ fn an_end_that_a_reply_needs_fails_as_the_reply_does() {
     assert_eq!(serve(GET, &slow).unwrap().phase, Phase::Linger);
     assert_eq!(given.get(), ms(1000));
     assert!(serve(old, &slow).is_none());
-    assert_eq!(given.get(), config.transport.write_timeout);
+    assert_eq!(
+        given.get(),
+        config.transport.write_timeout.expect("finite test budget")
+    );
     let endless = |left| {
         hand::pass(left);
         Ok(())

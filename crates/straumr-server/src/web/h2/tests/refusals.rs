@@ -27,7 +27,7 @@ fn a_431_also_needs_confirmation() {
         whose: Whose::default(),
         threads: &threads,
         input: said(&mut client),
-        since: Instant::now(),
+        since: straumr_time::Reading::system(),
     });
     digest(&mut conn, &mut crate::web::drive::memory_link());
     assert!(conn.fill());
@@ -101,7 +101,7 @@ fn h2_an_oversized_request_that_comes_late_is_refused() {
             assert!(matches!(settle(&mut conn, &mut link), Turn::Wait(_)));
             let linger = Deadline::after(hand::now(), cfg.transport.linger_timeout);
             assert_eq!(conn.farewell, Some(linger));
-            later(cfg.transport.linger_timeout / 2);
+            later(cfg.transport.linger_timeout.expect("finite test budget") / 2);
         } else {
             client
                 .send_request(&parts(Method::GET), AfterHeaders::End)

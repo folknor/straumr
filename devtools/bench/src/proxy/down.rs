@@ -49,8 +49,10 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let connector = ProxyConnector::new(Resolver::routes(routes))
         .with_network(Arc::new(Counted(Arc::clone(&dials))));
     let client = client(Config {
-        connect_timeout: straumr_http::NonZeroDuration::new(Duration::from_millis(deadline))
-            .ok_or("zero deadline")?,
+        connect_timeout: straumr_time::Timeout::After(
+            straumr_http::NonZeroDuration::new(Duration::from_millis(deadline))
+                .ok_or("zero deadline")?,
+        ),
         ..config(HttpConnector::new(connector))
     })?;
     let url = format!("http://127.0.0.1:{}{CLOSE}0", ports.origin);

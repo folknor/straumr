@@ -21,6 +21,7 @@ use straumr_http::{
     Protocol, ProtocolPolicy, Request, Target, Transport,
 };
 use straumr_test_support::{Peer, patience, read_head};
+use straumr_time::Timeout;
 
 static EVENTS: Mutex<Option<mpsc::Sender<Event>>> = Mutex::new(None);
 
@@ -77,7 +78,12 @@ fn a_connection_that_fails_while_idle_tells_why() {
             None,
         ),
         // It says nothing any more.
-        (Vec::new(), short, failed(HttpFailure::PingTimeout), None),
+        (
+            Vec::new(),
+            Timeout::After(short),
+            failed(HttpFailure::PingTimeout),
+            None,
+        ),
     ] {
         let (tx, events) = mpsc::channel();
         *EVENTS.lock().unwrap() = Some(tx);
@@ -111,9 +117,9 @@ fn a_connection_that_fails_while_idle_tells_why() {
         });
         let client = BlockingClient::try_new(Config {
             protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
-            total_timeout: patience(),
+            total_timeout: Timeout::After(patience()),
             ping_interval,
-            ping_timeout: NonZeroDuration::new(Duration::from_millis(500)).unwrap(),
+            ping_timeout: Timeout::After(NonZeroDuration::new(Duration::from_millis(500)).unwrap()),
             ..Config::default()
         })
         .unwrap();
@@ -155,7 +161,7 @@ fn a_connection_that_fails_while_idle_tells_why() {
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     });
     let client = BlockingClient::try_new(Config {
-        total_timeout: patience(),
+        total_timeout: Timeout::After(patience()),
         ..Config::default()
     })
     .unwrap();
@@ -263,7 +269,7 @@ fn a_failed_write_that_nobody_waits_for() {
     let client = BlockingClient::try_new(Config {
         connector: Arc::new(wire.clone()),
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
-        total_timeout: patience(),
+        total_timeout: Timeout::After(patience()),
         ..Config::default()
     })
     .unwrap();

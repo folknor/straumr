@@ -147,7 +147,7 @@ fn stub_finish_returns_ownership_of_a_held_callback() {
     let gate = Mutex::new(gate);
     let mut config = straumr_server::blocking::Config::default();
     config.transport.clocks.monotonic = Some(HandClock::new().handle());
-    config.admission.drain_timeout = Duration::MAX;
+    config.admission.drain_timeout = straumr_time::Timeout::Off;
     let rule = Rule::new(
         1,
         |_| true,
@@ -164,7 +164,9 @@ fn stub_finish_returns_ownership_of_a_held_callback() {
         .unwrap();
     ready.recv_timeout(patience()).unwrap();
     assert_eq!(stub.verification().running, 1);
-    let pending = stub.finish(Duration::ZERO).unwrap_err();
+    let pending = stub
+        .finish(straumr_time::Timeout::After(Duration::ZERO))
+        .unwrap_err();
     assert_eq!(pending.active, 1);
     assert!(pending.start_error.is_none());
     release.send(()).unwrap();
@@ -190,7 +192,7 @@ fn stub_finish_reports_a_bad_stream_length_without_a_drop_panic() {
         .unwrap();
     drop(support::until_over(&mut client));
     let result = stub
-        .finish(patience())
+        .finish(straumr_time::Timeout::After(patience()))
         .unwrap_or_else(|_| panic!("fixture failed to finish"));
     result.listener.unwrap();
     assert_eq!(result.verification.outstanding_rules, 0);

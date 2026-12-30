@@ -12,7 +12,7 @@ pub(super) struct Known {
     pub(super) lookup: Stamp,
     /// The last use in the same order, which holds across runtimes, and on the clock of its own.
     used: Stamp,
-    at: Instant,
+    at: straumr_time::Reading,
 }
 pub(super) type PathKey = (session::HomeId, Arc<str>);
 
@@ -63,7 +63,8 @@ impl Pool {
         origin.last_checkout = number;
         let known = origin.paths.get(&path).filter(|known| {
             let idle = now.saturating_duration_since(known.at);
-            self.idle_time.is_some_and(|time| idle < time)
+            self.idle_time
+                .is_some_and(|time| straumr_time::Timeout::After(idle) < time)
         });
         let Some(route) = known.and_then(|known| known.route.upgrade()) else {
             return ask(path);
@@ -95,7 +96,7 @@ impl Pool {
         asked: Asked,
         route: &RouteId,
         used: Stamp,
-        now: Instant,
+        now: straumr_time::Reading,
     ) {
         let Asked { path, lookup, .. } = asked;
         if self.idle_time.is_none() || path.1.len() > KNOWN_PATH_BYTES {
@@ -130,7 +131,7 @@ impl Pool {
         key: &url::Origin,
         way: &RoutePartition,
         asked: Option<Asked>,
-        now: Instant,
+        now: straumr_time::Reading,
     ) {
         let (Some(asked), RoutePartition::Chosen(way)) = (asked, way) else {
             return;

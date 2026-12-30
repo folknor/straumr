@@ -65,14 +65,14 @@ fn through(
 fn failures(connector: &Arc<dyn straumr_http::Connector>, http: &str) -> (Error, ws::DialError) {
     let client = BlockingClient::try_new(Config {
         connector: Arc::clone(connector),
-        total_timeout: patience(),
+        total_timeout: straumr_time::Timeout::After(patience()),
         ..Config::default()
     })
     .unwrap();
     let request = Request::get(&format!("{http}/{SECRET}")).unwrap();
     let failure = client.send(request).err().unwrap();
     let dialer = ws::Dialer::new()
-        .with_timeout(patience())
+        .with_timeout(straumr_time::Timeout::After(patience()))
         .with_connector(Arc::clone(connector));
     let url = format!("{}/{SECRET}", http.replacen("http", "ws", 1));
     let handshake = ws::ClientHandshake::template();
@@ -162,7 +162,7 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
             Box::new(Error::from(ConnectError::from_dial(
                 straumr_http::ConnectorStage::Dial,
                 DialError::Unreachable(make()),
-                straumr_http::Deadline::NEVER,
+                straumr_http::Deadline::Never,
             ))),
         ),
         ("proxy", Box::new(straumr_proxy::Error::Io(make()))),
@@ -595,7 +595,7 @@ fn connect_refusals_reach_the_client_with_the_proxy_cause() {
         let (_, connector) = through(addr, TlsPolicy::default(), false);
         let client = BlockingClient::try_new(Config {
             connector,
-            total_timeout: patience(),
+            total_timeout: straumr_time::Timeout::After(patience()),
             ..Config::default()
         })
         .unwrap();
@@ -632,7 +632,7 @@ fn a_proxy_that_wants_a_login() {
         let (way, connector) = through(proxy, TlsPolicy::default(), forward);
         let client = BlockingClient::try_new(Config {
             connector,
-            total_timeout: patience(),
+            total_timeout: straumr_time::Timeout::After(patience()),
             ..Config::default()
         })
         .unwrap();

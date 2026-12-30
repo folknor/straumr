@@ -62,7 +62,9 @@ impl<S: Read + Write> Port<S> for Blocking {
             },
         };
         result.map_err(|error| match error.kind() {
-            ErrorKind::WouldBlock | ErrorKind::TimedOut => Stop::Later(unmistaken(error)),
+            kind if straumr_time::terminal_timeout(kind).is_some() => {
+                Stop::Later(unmistaken(error))
+            }
             _ if straumr_time::is_deferred(&error) => Stop::Later(error),
             _ => Stop::Failed(error),
         })

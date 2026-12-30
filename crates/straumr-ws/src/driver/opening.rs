@@ -1,11 +1,12 @@
 //! Transport adapters supply only single reads, writes and flushes. Both sides
 //! stop on a complete head before asking the transport for another byte.
 
+#[cfg(test)]
+use std::time::Duration;
 use std::{
     future::poll_fn,
     io,
     task::{Context, Poll, ready},
-    time::Duration,
 };
 
 use straumr_time::{
@@ -42,7 +43,7 @@ pub(crate) trait OpeningIo {
 
     /// From here on everything has `time` at most, and never more than it had. What is polled has
     /// to be [raced](within) against the cutoff that this gives.
-    fn cap(&mut self, time: Duration) -> Option<Cutoff>;
+    fn cap(&mut self, time: straumr_time::Timeout) -> Option<Cutoff>;
 
     /// Whether the time that [`cap`](Self::cap) gave is over, if no cutoff sees to that. A blocking
     /// read looks once more behind its end, so what it has found can have come too late.
@@ -289,14 +290,14 @@ pub(crate) async fn refuse(
     connection: crate::conn::Id,
     drain: straumr_http_core::RefusalDrain,
 ) {
-    let end = io.cap(Duration::MAX);
+    let end = io.cap(straumr_time::Timeout::Off);
     let sent = within(end, send(io, response)).await;
     let sent = sent
         .filter(|_| !io.expired())
         .map(|result| result.map_err(|(_, e)| e));
     let sent = sent.unwrap_or_else(|| Err(io::ErrorKind::TimedOut.into()));
     if told(&sent, connection) {
-        let end = io.cap(drain.timeout);
+        let end = io.cap(drain.timeout.into());
         use straumr_diagnostics::WsCleanup;
         let report = |outcome| crate::reports::Report::Cleanup(outcome).send(connection);
         if let Err(e) = io.goodbye() {
@@ -430,7 +431,7 @@ pub(crate) async fn drive_client(
         Err((op, e)) if !io.bounded() => return Err(AnswerError::Io(op, e)),
         Err(e) => e,
     };
-    let end = io.cap(LAST_ANSWER_TIME);
+    let end = io.cap(LAST_ANSWER_TIME.into());
     let heard = within(end, receive(io, Listen::PastLoss, &mut parse)).await;
     let explained = match heard.filter(|_| !io.expired()) {
         Some(Ok((reply, _))) => refusal(reply),
@@ -512,14 +513,14 @@ fn settings_refusal_stops_at_the_injected_allowance() {
 
     #[derive(Default)]
     struct Peer {
-        caps: Vec<Duration>,
+        caps: Vec<straumr_time::Timeout>,
         ended: bool,
         discarded: usize,
         response: Vec<u8>,
         eof: bool,
     }
     impl OpeningIo for Peer {
-        fn cap(&mut self, time: Duration) -> Option<Cutoff> {
+        fn cap(&mut self, time: straumr_time::Timeout) -> Option<Cutoff> {
             self.caps.push(time);
             None
         }
@@ -567,7 +568,13 @@ fn settings_refusal_stops_at_the_injected_allowance() {
             outcome: straumr_diagnostics::WsCleanup::DrainLimit
         }]
     );
-    assert_eq!(peer.caps, [Duration::MAX, drain.timeout]);
+    assert_eq!(
+        peer.caps,
+        [
+            straumr_time::Timeout::Off,
+            straumr_time::Timeout::After(drain.timeout)
+        ]
+    );
     assert_eq!(peer.discarded, drain.bytes);
 
     let mut peer = Peer {

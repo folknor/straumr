@@ -6,10 +6,7 @@ use crate::{
     pace::{self, Pace},
     time::Deadline,
 };
-use std::{
-    io,
-    time::{Duration, Instant},
-};
+use std::io;
 
 /// How much of one body may be read, counted from its first byte whoever reads
 /// it. `consumed` exceeds `ceiling` only after a refusal.
@@ -107,7 +104,7 @@ pub(crate) fn declared_length(framing: BodyFraming) -> Option<u64> {
 pub(crate) struct UploadPump {
     pace: Pace,
     total: Deadline,
-    write: Duration,
+    write: straumr_time::Timeout,
 }
 pub(crate) enum UploadStep<'a> {
     Need(UploadNeed),
@@ -121,7 +118,11 @@ pub(crate) enum UploadNeed {
 }
 
 impl UploadPump {
-    pub fn new(total: Deadline, window: Duration, write: Duration) -> Self {
+    pub fn new(
+        total: Deadline,
+        window: straumr_time::Timeout,
+        write: straumr_time::Timeout,
+    ) -> Self {
         Self {
             pace: Pace::new(window),
             total,
@@ -131,7 +132,7 @@ impl UploadPump {
     pub fn poll<'a>(
         &mut self,
         conn: &'a mut ServerConn,
-        now: Instant,
+        now: straumr_time::Reading,
     ) -> Result<UploadStep<'a>, BodyError> {
         if self.total.passed(now) {
             return Err(BodyError::Timeout(UploadLimit::Total));
@@ -154,7 +155,7 @@ impl UploadPump {
     /// What to do for the parser once it has asked for input, with its time
     /// counted from now. Asking changes nothing, so whoever may not wait can
     /// leave it to somebody else.
-    pub fn need(&self, now: Instant, due: bool) -> Result<UploadNeed, BodyError> {
+    pub fn need(&self, now: straumr_time::Reading, due: bool) -> Result<UploadNeed, BodyError> {
         if self.total.passed(now) {
             return Err(BodyError::Timeout(UploadLimit::Total));
         }
@@ -175,7 +176,7 @@ impl UploadPump {
     }
     /// The client was waited for, from `start` until `now`.
     #[cfg(feature = "web")]
-    pub fn waited(&mut self, start: Instant, now: Instant) {
+    pub fn waited(&mut self, start: straumr_time::Reading, now: straumr_time::Reading) {
         self.pace.watch(true, start);
         self.pace.watch(false, now);
     }
@@ -237,7 +238,9 @@ impl UploadPump {
             },
             Halt::Lost(error) if matches!(origin, ReadOrigin::Callback) => {
                 let kind = crate::time::said(error).kind();
-                if !(crate::failure::is_gone(kind) || kind == io::ErrorKind::TimedOut) {
+                if !(straumr_time::departed(crate::time::said(error))
+                    || kind == io::ErrorKind::TimedOut)
+                {
                     return ReadFailure::Body(BodyError::Io(std::sync::Arc::new(
                         failed.into_error(),
                     )));

@@ -31,7 +31,7 @@ impl Drop for Work {
 /// get as far as the dial. `tests/send_depth.rs` keeps an eye on how much is left.
 pub(super) trait Driven: Send + Sync {
     /// See [`Dial::help`].
-    fn help(&self, now: Instant, turn: Duration) -> Option<Deadline>;
+    fn help(&self, now: straumr_time::Reading, turn: Duration) -> Option<Deadline>;
     /// See [`Dial::lost`].
     fn lost(&self, error: Error);
     /// For its caller.
@@ -229,10 +229,10 @@ impl Dial {
     ///
     /// If the work ends in this poll, that holds for all who wait, also if the caller goes
     /// meanwhile. If it does not, it goes with the caller.
-    fn help(&self, now: Instant, turn: Duration) -> Option<Deadline> {
+    fn help(&self, now: straumr_time::Reading, turn: Duration) -> Option<Deadline> {
         let mut state = self.state.lock();
         if !state.ready || !matches!(state.stage, Stage::Stored(_)) {
-            return Some(Deadline::NEVER);
+            return Some(Deadline::Never);
         }
         if !state.absent {
             let end = state.end.get_or_insert_with(|| Deadline::after(now, turn));
@@ -274,7 +274,7 @@ impl Dial {
 }
 
 impl Driven for Dial {
-    fn help(&self, now: Instant, turn: Duration) -> Option<Deadline> {
+    fn help(&self, now: straumr_time::Reading, turn: Duration) -> Option<Deadline> {
         Self::help(self, now, turn)
     }
 

@@ -1,4 +1,5 @@
 use super::*;
+use straumr_time::Remaining;
 
 #[test]
 fn a_deadline_checks_the_driver_even_in_a_nested_app() {
@@ -18,7 +19,7 @@ fn a_deadline_checks_the_driver_even_in_a_nested_app() {
             Some(InvalidSetting::RequestTimeoutWithoutTokio)
         );
     };
-    for budget in [Duration::ZERO, Duration::MAX] {
+    for budget in [Duration::ZERO.into(), straumr_time::Timeout::Off] {
         let mut inner = App::default();
         inner.request_timeout(budget);
         inner.route(Method::GET, "/ok", BodyLimit(0), |_| async { ok() });
@@ -62,7 +63,7 @@ fn a_deadline_checks_the_driver_even_in_a_nested_app() {
 /// The error of another connection, whose budget has run out.
 fn spent() -> io::Error {
     let mut config = Config::default();
-    config.transport.write_timeout = Duration::ZERO;
+    config.transport.write_timeout = straumr_time::Timeout::After(Duration::ZERO);
     let other = Memory::new(GET.as_bytes());
     let info = ContextInfo::default();
     let served = web::serve_connection(other, &App::default(), config, info, Default::default());
@@ -79,7 +80,9 @@ struct Relay {
 impl Relay {
     fn next(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if !self.wire.input.is_empty() {
-            return self.wire.read_within(buf, patience(), patience());
+            return self
+                .wire
+                .read_within(buf, patience(), Remaining::For(patience()));
         }
         if self.fails {
             return Err(spent());
@@ -89,16 +92,16 @@ impl Relay {
     }
 }
 impl Stream for Relay {
-    fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Duration) -> io::Result<usize> {
+    fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Remaining) -> io::Result<usize> {
         self.next(buf)
     }
-    fn write_within(&mut self, data: &[u8], left: Duration) -> io::Result<usize> {
+    fn write_within(&mut self, data: &[u8], left: Remaining) -> io::Result<usize> {
         self.wire.write_within(data, left)
     }
-    fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+    fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
         Ok(())
     }
-    fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+    fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
         Ok(())
     }
 }
@@ -124,7 +127,7 @@ impl tokio::io::AsyncWrite for Relay {
         _: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Poll::Ready(self.wire.write_within(data, patience()))
+        Poll::Ready(self.wire.write_within(data, Remaining::For(patience())))
     }
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
@@ -162,10 +165,14 @@ fn the_expired_budget_of_another_connection_is_a_failure_of_the_stream() {
                 config.transport.clocks.monotonic = Some(clock.handle());
                 let relay = Relay { wire, clock, fails };
                 // No budget of this connection can be up if the stream fails.
-                let budget = if fails { Duration::MAX } else { SHORT };
+                let budget = if fails {
+                    straumr_time::Timeout::Off
+                } else {
+                    straumr_time::Timeout::After(SHORT)
+                };
                 config.exchange.head_timeouts.head = budget;
                 config.upload_timeout = budget;
-                config.transport.linger_timeout = Duration::ZERO;
+                config.transport.linger_timeout = straumr_time::Timeout::After(Duration::ZERO);
                 let mut app = App::default();
                 app.route(Method::POST, "/", BodyLimit(9), |req| async {
                     req.body().collect(BodyLimit(9)).await.map(|_| ok())

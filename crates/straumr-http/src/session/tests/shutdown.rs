@@ -1,4 +1,5 @@
 use super::*;
+use straumr_time::Timeout;
 
 /// The callers know at once. The peer is told after them and gets a moment to
 /// read it. A request whose caller was told that it was not sent is not sent.
@@ -6,7 +7,7 @@ use super::*;
 fn a_connection_that_fails_tells_the_peer_why() {
     // The first turn writes nothing, or everything, before the fault comes.
     for written in [false, true] {
-        let (mut p, mut call) = pumped(h2, Duration::MAX, Body::bytes("abc"));
+        let (mut p, mut call) = pumped(h2, straumr_time::Timeout::Off, Body::bytes("abc"));
         p.script.0.lock().unwrap().writes = written;
         p.push(&SETTINGS);
         p.run();
@@ -41,7 +42,7 @@ fn a_connection_that_fails_tells_the_peer_why() {
 #[test]
 fn a_goodbye_has_an_end() {
     let failed = |writes| {
-        let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+        let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
         p.push(&SETTINGS);
         p.run();
         p.script.0.lock().unwrap().writes = writes;
@@ -80,7 +81,7 @@ fn a_goodbye_has_an_end() {
 /// A short first read leaves less than a block for the last one.
 #[test]
 fn farewell_reads_only_the_remaining_allowance() {
-    let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
     p.push(&SETTINGS);
     p.run();
     p.push(&BAD);
@@ -98,7 +99,7 @@ fn farewell_reads_only_the_remaining_allowance() {
 #[test]
 fn farewell_stops_when_its_time_is_up_even_with_ready_io() {
     for stalled in [false, true] {
-        let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+        let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
         p.push(&SETTINGS);
         p.run();
         p.script.0.lock().unwrap().writes = false;
@@ -127,7 +128,7 @@ fn farewell_stops_when_its_time_is_up_even_with_ready_io() {
 
 #[test]
 fn a_ping_timeout_is_told_to_the_peer() {
-    let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
     p.push(&SETTINGS);
     p.run();
     for wait in [PING_INTERVAL, PING_TIMEOUT] {
@@ -143,7 +144,7 @@ fn a_ping_timeout_is_told_to_the_peer() {
 const NO_CONTENT: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
 /// One request was answered, and nobody uses the connection.
 fn pooled() -> Pumped {
-    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
     p.run();
     p.push(NO_CONTENT);
     p.run();
@@ -172,7 +173,12 @@ fn an_interrupted_close_is_not_retried_after_the_deadline() {
 }
 
 fn idle_time() -> Duration {
-    Config::default().idle_pool.unwrap().timeout.get()
+    Config::default()
+        .idle_pool
+        .unwrap()
+        .timeout
+        .get()
+        .expect("finite test budget")
 }
 
 /// Over TLS that is what tells the peer that nothing is missing. It asks for no
@@ -203,20 +209,20 @@ fn every_end_closes_a_transport_that_still_works() {
     let p = pooled();
     p.script.0.lock().unwrap().ends = Some(TlsError::BadRecordMac);
     assert_eq!(ended(p, 0, "a failed read"), sent);
-    let (mut p, call) = pumped(h1, Duration::MAX, Body::empty());
+    let (mut p, call) = pumped(h1, Timeout::Off, Body::empty());
     p.run();
     drop(call);
     assert_eq!(ended(p, 1, "given up"), sent);
     // The answer is read all the same, and what comes behind it changes nothing.
     for behind in [&b""[..], b"x"] {
-        let (p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        let (p, mut call) = pumped(h1, Timeout::Off, Body::empty());
         p.script.0.lock().unwrap().breaks = Some(vec![NO_CONTENT.to_vec(), behind.to_vec()]);
         assert!(ended(p, 0, "a failed write").is_empty());
         call.answer().unwrap();
     }
 
     // Nothing of it goes to a peer that has ended in the middle of a frame.
-    let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
     p.push(&SETTINGS);
     p.run();
     p.push(&H2_HEAD[..4]);
@@ -224,7 +230,7 @@ fn every_end_closes_a_transport_that_still_works() {
     let output = ended(p, 1, "cut off");
     assert!(frames(&output).iter().all(|frame| frame.0 != 7));
     assert_eq!(call.refusal(), ErrorKind::Truncated);
-    let (mut p, call) = pumped(h2, Duration::MAX, Body::empty());
+    let (mut p, call) = pumped(h2, Timeout::Off, Body::empty());
     p.push(&SETTINGS);
     p.push(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x89]);
     p.run();
@@ -343,8 +349,8 @@ fn a_request_that_comes_between_two_looks_waits_for_the_proxy_too() {
     let asked = Arc::<Asked>::default();
     let (mut w, first) = wired(|cfg, _, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
     let mut cx = Context::from_waker(Waker::noop());
-    let now = w.now;
     let clock: Arc<dyn Clock> = straumr_test_support::HandClock::new();
+    let now = straumr_time::now(clock.as_ref());
     let (ready, _) = w.work.session.poll_next(&mut cx, &clock);
     let end = Deadline::after(now, Duration::from_secs(5));
     let _call = w.queue(first, end, Body::empty());
@@ -353,7 +359,7 @@ fn a_request_that_comes_between_two_looks_waits_for_the_proxy_too() {
     assert_eq!(s.poll_next(&mut cx, &clock), (Ready::Nobody, end));
     asked.ready.store(true, SeqCst);
     let ready = Ready::Only(JobId::FIRST);
-    assert_eq!(s.poll_next(&mut cx, &clock), (ready, Deadline::NEVER));
+    assert_eq!(s.poll_next(&mut cx, &clock), (ready, Deadline::Never));
     assert!(s.begin_next(now, ready));
     assert_eq!(s.active.len(), 1);
 }
@@ -367,12 +373,12 @@ fn what_is_ready_for_one_request_is_never_used_for_another() {
     let (mut w, first) = wired(|cfg, _, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
     let clock: Arc<dyn Clock> = straumr_test_support::HandClock::new();
     let mut cx = Context::from_waker(Waker::noop());
-    let gone = w.queue(first, Deadline::NEVER, Body::empty());
+    let gone = w.queue(first, Deadline::Never, Body::empty());
     let (ready, _) = w.work.session.poll_next(&mut cx, &clock);
     assert_eq!((ready, asked.held()), (Ready::Only(JobId::FIRST), 1));
     drop(gone);
     let next = w.entry.reserve().unwrap();
-    let _call = w.queue(next, Deadline::NEVER, Body::empty());
+    let _call = w.queue(next, Deadline::Never, Body::empty());
     let s = &mut w.work.session;
     assert!(!s.begin_next(w.now, ready), "that one was not asked for");
     assert_eq!(asked.held(), 1);
@@ -441,7 +447,7 @@ fn a_refusal_in_the_place_of_another_request_finds_the_turn_free() {
     asked.ready.store(true, SeqCst);
     let (mut w, first) = wired(|cfg, _, _| http1::H1Engine::new(cfg, Some(hook(&asked))));
     let clock: Arc<dyn Clock> = straumr_test_support::HandClock::new();
-    let gone = w.queue(first, Deadline::NEVER, Body::empty());
+    let gone = w.queue(first, Deadline::Never, Body::empty());
     let mut cx = Context::from_waker(Waker::noop());
     let (ready, _) = w.work.session.poll_next(&mut cx, &clock);
     drop(gone);
@@ -464,7 +470,7 @@ fn a_forwarding_connection_takes_one_request_after_the_other() {
     let mut p = pump_of(w);
     let mut place = Some(first);
     for number in 1..=3 {
-        let mut call = queued(place.take().unwrap(), Deadline::NEVER, Body::empty());
+        let mut call = queued(place.take().unwrap(), Deadline::Never, Body::empty());
         p.run();
         let output = String::from_utf8(p.output()).unwrap();
         assert_eq!(output.matches("POST http://example.test/ ").count(), number);
@@ -597,7 +603,7 @@ fn a_goodbye_does_not_keep_what_a_proxy_login_holds() {
             script.room = taken.unwrap_or(0);
             script.early = usize::MAX;
         }
-        let call = taken.map(|_| queued(first, Deadline::NEVER, Body::empty()));
+        let call = taken.map(|_| queued(first, Deadline::Never, Body::empty()));
         p.run();
         assert!(!p.done && dropped.get().is_none());
         let output = p.output();

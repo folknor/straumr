@@ -1,4 +1,5 @@
 use super::*;
+use straumr_time::Reading;
 
 #[test]
 fn a_partial_head_has_its_own_deadline_across_other_replies() {
@@ -6,7 +7,7 @@ fn a_partial_head_has_its_own_deadline_across_other_replies() {
     let info = ContextInfo::default();
     let threads = Threads::shared();
     let cfg = Config::default();
-    let since = Instant::now();
+    let since = Reading::system();
     let mut conn = Conn::new(Start {
         timed_sources: true,
         app: &app,
@@ -188,7 +189,7 @@ fn refused_trailers_leave_the_next_head_its_time() {
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let cfg = Config::default();
-    let since = Instant::now();
+    let since = Reading::system();
     let mut conn = conn(&app, cfg.clone(), &info, &threads, since);
     let mut link = crate::web::drive::memory_link();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
@@ -231,7 +232,7 @@ fn late_trailers_of_a_reset_request_leave_the_next_head_its_time() {
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let cfg = Config::default();
-    let since = Instant::now();
+    let since = Reading::system();
     let mut conn = conn(&app, cfg.clone(), &info, &threads, since);
     let mut link = crate::web::drive::memory_link();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
@@ -270,7 +271,7 @@ fn h2_head_budget_includes_idle_time_without_a_separate_idle_timeout() {
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = Config::default();
     cfg.exchange.head_timeouts.idle = None;
-    let since = Instant::now();
+    let since = Reading::system();
     let mut conn = conn(&app, cfg.clone(), &info, &threads, since);
     let mut link = crate::web::drive::memory_link();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
@@ -314,7 +315,7 @@ fn h2_head_budget_expires_before_a_late_completion_is_dispatched() {
     let mut link = Stuck(crate::web::drive::memory_link(), false);
     let mut cx = Context::from_waker(Waker::noop());
     assert!(conn.poll(&mut link, &mut cx, Conn::turn).is_pending());
-    hand::pass(cfg.exchange.head_timeouts.head);
+    hand::pass(cfg.exchange.head_timeouts.head.expect("finite test budget"));
     conn.input.extend(&[last]);
     conn.turn(&mut link, &mut cx);
     assert!(!conn.served);
@@ -325,7 +326,7 @@ fn h2_head_budget_expires_before_a_late_completion_is_dispatched() {
 fn h2_head_budget_ends_when_the_peer_finishes_sending() {
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
-    let since = Instant::now();
+    let since = Reading::system();
     for eof in [false, true] {
         let cfg = Config::default();
         let mut conn = conn(&app, cfg, &info, &threads, since);
@@ -352,7 +353,7 @@ fn h2_head_budget_ends_when_the_peer_finishes_sending() {
             assert!(conn.block().is_some());
             conn.end_of_input();
         }
-        assert_eq!(heads(&mut conn, &mut link, since), Some(Deadline::NEVER));
+        assert_eq!(heads(&mut conn, &mut link, since), Some(Deadline::Never));
     }
 }
 
@@ -378,7 +379,7 @@ fn h2_a_late_head_leaves_the_last_reply_its_time() {
     answer(&mut conn, &mut link, &wire[..wire.len() - 1]);
     assert!(conn.owed > OutputEnd::default() && conn.idle.is_none());
 
-    let now = later(cfg.exchange.head_timeouts.head);
+    let now = later(cfg.exchange.head_timeouts.head.expect("finite test budget"));
     conn.head_timeout(&mut link, &mut Context::from_waker(Waker::noop()), now);
     assert!(conn.last.is_none());
     assert!(matches!(settle(&mut conn, &mut link), Turn::Wait(_)));
@@ -430,11 +431,11 @@ fn h2_a_late_head_lets_an_open_request_finish() {
         let mut turn = |conn: &mut Conn<'_>| conn.poll(&mut link, &mut cx, Conn::turn);
         assert!(turn(&mut conn).is_pending());
 
-        later(cfg.exchange.head_timeouts.head);
+        later(cfg.exchange.head_timeouts.head.expect("finite test budget"));
         assert!(turn(&mut conn).is_pending());
         assert!(conn.draining && conn.last.is_none() && conn.farewell.is_none());
         // Nothing more has a time while the request is open.
-        later(cfg.exchange.head_timeouts.head * 2);
+        later(cfg.exchange.head_timeouts.head.expect("finite test budget") * 2);
         if !stays {
             conn.input.extend(&[last]);
         }
@@ -445,7 +446,7 @@ fn h2_a_late_head_lets_an_open_request_finish() {
         let end = Deadline::after(hand::now(), cfg.transport.linger_timeout);
         assert_eq!(conn.farewell, Some(end));
         assert!(conn.streams.is_empty());
-        later(cfg.transport.linger_timeout);
+        later(cfg.transport.linger_timeout.expect("finite test budget"));
         assert!(matches!(
             turn(&mut conn),
             Poll::Ready(Over { result: Ok(()), .. })
@@ -504,7 +505,7 @@ fn h2_a_head_is_not_late_once_the_server_does_not_wait_for_it() {
                 let (stopped, evicted) = (Arc::clone(&link.stopped), Arc::clone(&link.evicted));
                 move |clock| {
                     if armed.swap(false, Ordering::SeqCst) {
-                        clock.advance(head);
+                        clock.advance(head.expect("finite test budget"));
                         stopped.store(meanwhile == Meanwhile::Stopped, Ordering::SeqCst);
                         evicted.store(meanwhile == Meanwhile::Evicted, Ordering::SeqCst);
                     }
@@ -580,7 +581,7 @@ fn h2_an_idle_head_timeout_does_not_wait_for_room_for_goaway() {
     app.route(Method::GET, "/", BodyLimit(0), endless);
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = clocked();
-    cfg.transport.write_timeout = Duration::MAX;
+    cfg.transport.write_timeout = straumr_time::Timeout::Off;
     // The work on a request that its client has cancelled may still go on.
     for works in [false, true] {
         let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
@@ -606,7 +607,7 @@ fn h2_an_idle_head_timeout_does_not_wait_for_room_for_goaway() {
         assert!(waits.is_pending());
         assert_eq!(conn.idle.is_none(), works);
 
-        later(cfg.exchange.head_timeouts.head);
+        later(cfg.exchange.head_timeouts.head.expect("finite test budget"));
         assert!(matches!(
             conn.poll(&mut stuck, &mut cx, Conn::turn),
             Poll::Ready(Over { result: Ok(()), .. })

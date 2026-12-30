@@ -517,7 +517,7 @@ mod tests {
         let clock = std::sync::Arc::new(straumr_time::SystemClock);
         let end = straumr_time::Cutoff::after(
             std::sync::Arc::<straumr_time::SystemClock>::clone(&clock),
-            std::time::Duration::MAX,
+            straumr_time::Timeout::Off,
         );
         let ask = |query| read_name(&end, Some(query), &FULL);
         let dotted = |buf: &mut [u8]| {

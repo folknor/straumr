@@ -3,6 +3,7 @@
 //! caller, a peer that misbehaves.
 
 use crate::common;
+use straumr_time::Timeout;
 
 #[path = "../blocking_driver/backpressure.rs"]
 mod backpressure;
@@ -164,15 +165,15 @@ const SOON: Duration = Duration::from_millis(150);
 
 impl Deadline {
     /// None without a deadline.
-    fn left(&self) -> io::Result<Option<Duration>> {
+    fn left(&self) -> io::Result<Timeout> {
         let Some(until) = self.until else {
-            return Ok(None);
+            return Ok(Timeout::Off);
         };
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        Ok(Some(left))
+        Ok(left.into())
     }
 }
 
@@ -209,7 +210,7 @@ fn test_blocking_stream_deadline_ends_the_read() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        let mut ws = blocking::accept(Peer::accept(&listener, None).into_timed()).unwrap();
+        let mut ws = blocking::accept(Peer::accept(&listener, Timeout::Off).into_timed()).unwrap();
         assert_eq!(ws.read().unwrap(), Message::text("one"));
         // Half of the answer, then nothing until the client speaks again.
         let reply = server_frame(0x1, true, &[b'r'; 300]);
@@ -220,7 +221,7 @@ fn test_blocking_stream_deadline_ends_the_read() {
     });
     let url = WsUrl::parse(&format!("ws://{addr}/devtools/page/1")).unwrap();
     let stream = Deadline {
-        stream: Peer::connect((url.host(), url.port()), None),
+        stream: Peer::connect((url.host(), url.port()), Timeout::Off),
         until: None,
         then_soon: None,
     };
@@ -235,7 +236,7 @@ fn test_blocking_stream_deadline_ends_the_read() {
         url.authority(),
         url.target(),
         &hs,
-        straumr_ws::Deadline::NEVER,
+        straumr_ws::Deadline::Never,
     )
     .unwrap();
     assert_eq!(ws.connection().limits().max_message(), 1 << 30);
@@ -454,8 +455,8 @@ fn test_blocking_close_waits_for_its_echo() {
 fn test_blocking_unanswered_close_times_out() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let mut stream = Peer::accept(&listener, None);
-    stream.set_read_timeout(Some(Duration::from_millis(20)));
+    let mut stream = Peer::accept(&listener, Timeout::Off);
+    stream.set_read_timeout(Timeout::After(Duration::from_millis(20)));
     let conn = Connection::server()
         .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_millis(200)));
     let mut ws = WebSocket::from_upgraded(stream, &[], conn);
@@ -631,14 +632,14 @@ fn test_blocking_client_head_cut_anywhere() {
         let (a, b) = response.split_at(cut);
         let script = Script::reads([a.to_vec(), b.to_vec()]);
         let (mut ws, protocol) =
-            blocking::connect_over(script, "a", "/", &hs, straumr_ws::Deadline::NEVER).unwrap();
+            blocking::connect_over(script, "a", "/", &hs, straumr_ws::Deadline::Never).unwrap();
         assert_eq!(protocol, None);
         assert_eq!(ws.read().unwrap(), Message::text("first"), "cut {cut}");
         assert_eq!(ws.read().unwrap(), Message::text("second"), "cut {cut}");
     }
     let script = Script::reads([b"HTTP/1.1 503 Busy\r\nRetry-After: 5\r\n\r\n".to_vec()]);
     assert!(matches!(
-        blocking::connect_over(script, "a", "/", &hs, straumr_ws::Deadline::NEVER),
+        blocking::connect_over(script, "a", "/", &hs, straumr_ws::Deadline::Never),
         Err(Error::Refused(ref reply)) if reply.status() == 503
     ));
 }

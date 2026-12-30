@@ -333,7 +333,7 @@ fn a_kioslaverc_that_cannot_be_read_in_time_is_left_behind() {
                 ),
             ] as [(std::ffi::OsString, std::ffi::OsString); 3])
             .clock(clock.handle())
-            .lookup_timeout(budget)
+            .lookup_timeout(straumr_time::Timeout::After(budget))
             .build();
         resolver.lookup(&Target::parse("http://a.x/").unwrap())
     });

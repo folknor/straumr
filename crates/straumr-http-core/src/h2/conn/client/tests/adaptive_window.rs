@@ -1,5 +1,6 @@
 use super::*;
 use std::time::Duration;
+use std::time::Instant;
 
 /// Moves the client's output into the server, and drains the server.
 fn to_server(c: &mut ClientConn, s: &mut ServerConn) {

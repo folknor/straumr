@@ -6,12 +6,13 @@ use std::sync::{
     mpsc,
 };
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use straumr_server::{
     BodyError, Cancelled, FailureCause, ListenerEvent, NonZeroDuration, PeerError, Phase, Response,
     blocking::*,
 };
 use straumr_test_support::{AskedClock, HandClock, Peer, eventually, patience};
+use straumr_time::Timeout;
 
 use crate::support;
 
@@ -92,9 +93,9 @@ fn exercise(end: End, claim: bool) {
         Config {
             transport: straumr_server::TransportConfig {
                 connection_timeout: if end == End::Deadline {
-                    Duration::from_secs(1)
+                    Timeout::After(Duration::from_secs(1))
                 } else {
-                    Duration::MAX
+                    Timeout::Off
                 },
                 ..Default::default()
             },
@@ -139,7 +140,7 @@ fn exercise(end: End, claim: bool) {
                 let _waiting = Waiting(jobs, drop_tx);
                 enqueue.send(()).unwrap();
                 assert_eq!(
-                    ctx.wait(&rx, Instant::now() + support::BEYOND)?,
+                    ctx.wait(&rx, straumr_time::Reading::system() + support::BEYOND)?,
                     Wait::Ready(())
                 );
                 Ok(Response::new(straumr_server::FinalStatus::OK))
@@ -175,7 +176,7 @@ fn exercise(end: End, claim: bool) {
     assert!(!held.load(Ordering::SeqCst));
     stop.shutdown();
     straumr_test_support::joined("server", patience(), join);
-    assert_eq!(stop.wait(patience()), 0);
+    assert_eq!(stop.wait(Timeout::After(patience())), 0);
     use std::io::ErrorKind;
     let expected = match end {
         End::Fin | End::BufferedFin => Some((Phase::Completion, ErrorKind::ConnectionAborted)),
@@ -249,7 +250,10 @@ fn swallowed_cancellation_cannot_send_a_response() {
             Decision::ReadBody(move |_, ctx: &Context<'_>| {
                 let (_send, rx) = reply_channel::<()>();
                 tx.send(()).unwrap();
-                assert!(ctx.wait(&rx, Instant::now() + support::BEYOND).is_err());
+                assert!(
+                    ctx.wait(&rx, straumr_time::Reading::system() + support::BEYOND)
+                        .is_err()
+                );
                 Ok(Response::new(straumr_server::FinalStatus::OK))
             })
         })
@@ -277,7 +281,7 @@ fn wait_distinguishes_reply_expiry_and_worker_side_discard() {
         s.serve_with_context(|_, _| -> Answer {
             Decision::ReadBody(|_, ctx| {
                 let (tx, rx) = reply_channel();
-                let deadline = Instant::now();
+                let deadline = straumr_time::Reading::system();
                 assert_eq!(ctx.wait(&rx, deadline)?, Wait::Expired);
                 tx.send(1).unwrap();
                 assert_eq!(ctx.wait(&rx, deadline)?, Wait::Ready(1));
@@ -347,7 +351,7 @@ impl Waits {
     #[track_caller]
     fn over(self) {
         self.server.stop();
-        assert_eq!(self.server.stop.wait(patience()), 0);
+        assert_eq!(self.server.stop.wait(Timeout::After(patience())), 0);
         let _left = self.server.ended();
     }
 }
@@ -379,7 +383,7 @@ fn whoever_waits_or_rests_sleeps_until_there_is_something() {
         let mut config = watching(watched);
         config.disconnect_poll_interval = Config::default().disconnect_poll_interval;
         config.transport.clocks.monotonic = Some(clock.handle());
-        config.exchange.head_timeouts.head = support::BEYOND;
+        config.exchange.head_timeouts.head = Timeout::After(support::BEYOND);
         let waits = Waits::start(config, support::BEYOND);
         let (mut peer, reply) = waits.enter();
         sleeps("a handler that sleeps");
@@ -423,8 +427,8 @@ fn a_wait_ends_by_the_clock_of_the_server() {
             let clock = HandClock::new();
             let mut config = watching(watched);
             config.transport.clocks.monotonic = Some(clock.handle());
-            config.transport.connection_timeout = connection;
-            config.admission.drain_timeout = drain;
+            config.transport.connection_timeout = Timeout::After(connection);
+            config.admission.drain_timeout = Timeout::After(drain);
             let waits = Waits::start(config, deadline);
             let (_peer, _reply) = waits.enter();
             if drain == SOON {
@@ -447,7 +451,7 @@ fn an_abort_ends_a_wait_that_a_stop_has_left_its_time() {
         let mut config = watching(watched);
         let clock = HandClock::new();
         config.transport.clocks.monotonic = Some(clock.handle());
-        config.admission.drain_timeout = support::BEYOND;
+        config.admission.drain_timeout = Timeout::After(support::BEYOND);
         let waits = Waits::start(config, support::BEYOND * 2);
         let (_peer, _reply) = waits.enter();
         eventually("a wait", || clock.waits(support::BEYOND * 2));
@@ -521,7 +525,7 @@ fn an_answer_that_comes_after_an_abort_is_too_late() {
     let server = support::Running::on_thread(addr, stop, serve);
     let _peer = server.send(POST);
     assert_eq!(told.recv_timeout(patience()), Ok(Some(Cancelled::Forced)));
-    assert_eq!(server.stop.wait(patience()), 0);
+    assert_eq!(server.stop.wait(Timeout::After(patience())), 0);
     let _left = server.ended();
 }
 

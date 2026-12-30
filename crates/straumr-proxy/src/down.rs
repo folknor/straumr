@@ -20,12 +20,9 @@ use crate::{
     proxy::ProxyAddress,
     tuning::health::{BUDGETS, DOWN_CAPACITY, FAIR_WAIT, SHORT_GAP},
 };
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use straumr_time::Clock;
+use straumr_time::Reading;
 
 /// On the list's own clock: the attempts that report and ask need not be on the same one.
 /// So how long a wait was is told by whoever waited, and which wait came after which by
@@ -39,10 +36,10 @@ pub(crate) struct DownList {
 /// For whom the memory is read. Clones share it and can differ in both.
 #[derive(Clone, Copy)]
 pub(crate) struct Reader {
-    pub ttl: Duration,
+    pub ttl: straumr_time::Timeout,
     /// Time left after lookup divided by the original route count. Local waits
     /// and changes to later turns affect the evidence, never this class.
-    pub share: Duration,
+    pub share: straumr_time::Remaining,
 }
 
 #[derive(Default)]
@@ -71,7 +68,7 @@ struct Record {
     /// that with time.
     marked: bool,
     /// It failed, or was silent for `FAIR_WAIT` at once.
-    down: Option<Instant>,
+    down: Option<Reading>,
     /// Waits too short for that, by the share that the request had for each route. Every
     /// class needs evidence of its own: a proxy that takes 200 ms is of no use to who has
     /// 100 ms, and of use to everybody with more.
@@ -83,13 +80,13 @@ struct Record {
 struct Chain {
     id: u64,
     silent: Duration,
-    last: Instant,
+    last: Reading,
 }
 impl Chain {
     /// Nobody asked for so long that the next silence is not a continuation. One that has
     /// come to `FAIR_WAIT` stays, and it is for each reader to say how long it counts.
     /// So one more silent wait confirms it.
-    fn is_over(&self, now: Instant) -> bool {
+    fn is_over(&self, now: Reading) -> bool {
         self.silent < FAIR_WAIT && now.saturating_duration_since(self.last) >= SHORT_GAP
     }
 }
@@ -116,27 +113,27 @@ fn place(target: &Target) -> Place {
 struct Rival {
     winner: ProxyAddress,
     beaten: ProxyAddress,
-    at: Instant,
+    at: Reading,
 }
 
-fn class(share: Duration) -> usize {
-    BUDGETS.partition_point(|most| *most <= share)
+fn class(share: straumr_time::Remaining) -> usize {
+    BUDGETS.partition_point(|most| straumr_time::Remaining::For(*most) <= share)
 }
 
 impl Reader {
-    fn is_fresh(self, at: Instant, now: Instant) -> bool {
-        now.saturating_duration_since(at) < self.ttl
+    fn is_fresh(self, at: Reading, now: Reading) -> bool {
+        straumr_time::Timeout::After(now.saturating_duration_since(at)) < self.ttl
     }
 }
 
 impl Record {
-    fn is_behind(&self, reader: Reader, now: Instant) -> bool {
+    fn is_behind(&self, reader: Reader, now: Reading) -> bool {
         // Who was silent for a second at a time was so for half a second too.
         let mut chains = self.short[class(reader.share)..].iter().flatten();
         self.down.is_some_and(|at| reader.is_fresh(at, now))
             || chains.any(|c| c.silent >= FAIR_WAIT && reader.is_fresh(c.last, now))
     }
-    fn last(&self) -> Option<Instant> {
+    fn last(&self) -> Option<Reading> {
         let chains = self.short.iter().flatten().map(|chain| chain.last);
         chains.chain(self.down).max()
     }
@@ -148,7 +145,7 @@ impl Known {
         &mut self,
         key: ProxyAddress,
         reader: Reader,
-        now: Instant,
+        now: Reading,
         change: impl FnOnce(&mut Record),
     ) -> bool {
         if self.proxies.len() >= DOWN_CAPACITY && !self.proxies.contains_key(&key) {
@@ -200,7 +197,7 @@ impl Known {
         routes: &[Route],
         group: &mut [usize],
         reader: Reader,
-        now: Instant,
+        now: Reading,
     ) {
         let Some(rivals) = self.rivals.get(&place(target.to)) else {
             return;
@@ -276,7 +273,7 @@ impl DownList {
     }
 
     /// Asked right before the proxy is dialled.
-    pub fn before(&self, proxy: &Proxy, share: Duration) -> Wait {
+    pub fn before(&self, proxy: &Proxy, share: straumr_time::Remaining) -> Wait {
         let (now, proxy, class) = (
             straumr_time::now(self.clock.as_ref()),
             proxy.address().clone(),

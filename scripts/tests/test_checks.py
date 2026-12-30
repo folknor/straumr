@@ -485,7 +485,7 @@ class Checks(unittest.TestCase):
             # By a clock that was given, without a limit, or of our own.
             ("sleeper.sleep(end, None, |()| true)", 0), ("straumr_time::sleep_until(clock, at)", 0),
             ("clock.sleep_until(at)", 0), ("Timer::new(clock, waker)", 0), ("timer.wait(end).left(None)", 0),
-            ("poll(&mut fds, None)", 0), ("rx.recv()", 0), ("readiness.wait_timeout(Duration::MAX)", 0),
+            ("poll(&mut fds, None)", 0), ("rx.recv()", 0), ("readiness.wait_timeout(Duration::MAX)", 1),
             ("kqueue::kevent(&self.kqueue, &change, &mut none, None)?;", 0), ("work.poll(&mut cx, buf)", 0),
             ("fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {", 0), ("pub fn wait_timeout(&self, limit: Duration)", 0),
             ("fn CFRunLoopRunInMode(mode: Ref, seconds: f64, once: u8) -> i32;", 0),
@@ -499,6 +499,12 @@ class Checks(unittest.TestCase):
             ("peers.start(async { Ok(()) });", 0), ("Command::new(ssh).spawn()", 0), ("use std::thread::{self, JoinHandle};", 0),
         ]
         for names, examples in [
+            (["one-way-off"], [
+                ("pub timeout: Option<Duration>", 1),
+                ("pub fn set_read_timeout(&mut self, limit: Option<std::time::Duration>)", 1),
+                ("pub idle: Option<Timeout>", 0),
+                ("pub fn set_read_timeout(&mut self, limit: Timeout)", 0),
+            ]),
             (["real-clock-wait"], real),
             (["sftp-test-spawn-owner"], spawns),
             (["tests-no-sleep", "unit-tests-no-sleep"], sleeps),

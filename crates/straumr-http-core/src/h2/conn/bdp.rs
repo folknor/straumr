@@ -28,7 +28,8 @@
 //! Every acknowledgment schedules the next sample, whether or not it grew
 //! the window, so sampling never stops after the first one (rama #1362).
 use crate::tuning::{FIRST_SAMPLE_DELAY, LONGEST_SAMPLE_DELAY, WIDEST_WINDOW};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use straumr_time::Reading;
 
 #[derive(Debug)]
 pub(super) struct Bdp {
@@ -40,8 +41,8 @@ pub(super) struct Bdp {
     stable: u32,
     /// Bytes counted in the sample that is out.
     bytes: usize,
-    sent_at: Option<Instant>,
-    next_at: Option<Instant>,
+    sent_at: Option<Reading>,
+    next_at: Option<Reading>,
 }
 
 use crate::tuning::STABLE_SAMPLES;
@@ -59,7 +60,7 @@ impl Bdp {
 
     /// `len` body bytes arrived at `now`. True when a `PING` should go out
     /// to start a sample.
-    pub(super) fn data(&mut self, len: usize, now: Instant) -> bool {
+    pub(super) fn data(&mut self, len: usize, now: Reading) -> bool {
         if len == 0 || self.next_at.is_some_and(|at| now < at) {
             return false;
         }
@@ -87,7 +88,7 @@ impl Bdp {
 
     /// The sample's `PING` was acknowledged at `now`. A larger window to
     /// move to, if the sample earned one.
-    pub(super) fn pong(&mut self, now: Instant) -> Option<u32> {
+    pub(super) fn pong(&mut self, now: Reading) -> Option<u32> {
         let sent = self.sent_at.take()?;
         let bytes = std::mem::take(&mut self.bytes);
         // With both ends on one tick of the driver's clock there is no sign that the
@@ -132,7 +133,7 @@ mod tests {
     fn keeps_sampling_after_a_pong_without_growth() {
         // rama's regression: the second sample must still count, and only
         // its own bytes.
-        let t0 = Instant::now();
+        let t0 = Reading::system();
         let rtt = Duration::from_millis(20);
         let mut b = Bdp::new(65_535);
         assert!(b.data(16 * 1024, t0));
@@ -146,7 +147,7 @@ mod tests {
     fn grows_over_many_samples_and_stops_at_the_limit() {
         // A link that delivers whatever the window allows each round trip.
         let rtt = Duration::from_millis(100);
-        let mut now = Instant::now();
+        let mut now = Reading::system();
         let mut b = Bdp::new(65_535);
         let mut windows = vec![65_535u32];
         for _ in 0..40 {
@@ -166,7 +167,7 @@ mod tests {
 
     #[test]
     fn one_sample_at_a_time_and_none_before_the_delay() {
-        let t0 = Instant::now();
+        let t0 = Reading::system();
         let mut b = Bdp::new(65_535);
         assert!(b.data(10, t0));
         assert!(!b.data(10, t0), "a second ping while one is out");
@@ -183,7 +184,7 @@ mod tests {
     /// Both ends of a sample on one tick of a coarse clock.
     #[test]
     fn a_sample_that_took_no_time_does_not_count() {
-        let now = Instant::now();
+        let now = Reading::system();
         let mut b = Bdp::new(65_536);
         assert!(b.data(65_536, now));
         assert_eq!(b.pong(now), None);
@@ -194,7 +195,7 @@ mod tests {
 
     #[test]
     fn sampling_observes_the_threshold_and_delay_cap() {
-        let mut now = Instant::now();
+        let mut now = Reading::system();
         let mut b = Bdp::new(65_536);
         assert!(!b.data(0, now));
         let mut sample = |bytes| {
@@ -219,7 +220,7 @@ mod tests {
     /// in less time before.
     #[test]
     fn a_longer_round_trip_does_not_end_the_growth() {
-        let mut now = Instant::now();
+        let mut now = Reading::system();
         let mut b = Bdp::new(65_535);
         let mut window = 65_535;
         for trip in [10, 100, 100, 1000] {
@@ -245,7 +246,7 @@ mod tests {
             2 << 20,
             5 << 20,
         ] {
-            let mut now = Instant::now();
+            let mut now = Reading::system();
             let mut b = Bdp::new(65_535);
             let mut window = 65_535u32;
             for _ in 0..40 {
@@ -262,7 +263,7 @@ mod tests {
 
     #[test]
     fn a_slow_sample_does_not_grow_it() {
-        let t0 = Instant::now();
+        let t0 = Reading::system();
         let mut b = Bdp::new(1 << 20);
         assert!(b.data(1000, t0));
         assert_eq!(b.pong(t0 + Duration::from_millis(50)), None);

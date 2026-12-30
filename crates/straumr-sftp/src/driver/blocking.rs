@@ -30,7 +30,9 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::Instant;
 use straumr_base::{RankedGuard, Signal};
 
 use straumr_diagnostics::process::Reaper;
@@ -543,7 +545,7 @@ impl Pipes {
             batch: Batch::default(),
             sleeper: Sleeper::new(
                 Arc::clone(&shared),
-                straumr_time::BlockingClock::independent(clock),
+                straumr_time::BlockingClock::require(clock),
             ),
             shared,
             process: None,
@@ -655,9 +657,13 @@ impl Pipes {
     /// The caller clears `news` and looks at the state under one lock, so
     /// whatever changes after that look ends this wait. Before anything else it has
     /// the sleeper begin, so a wake of the clock does as well.
-    fn wait(&mut self, deadline: Deadline, cap: Option<Duration>) {
+    fn wait(&mut self, deadline: Deadline, cap: straumr_time::Timeout) {
         // real-time: a pause between two looks at a process, which knows no other.
-        let cap = cap.map(|cap| Instant::now() + cap);
+        let cap = match cap {
+            straumr_time::Timeout::Off => None,
+            // real-time: child process polling uses the host clock.
+            straumr_time::Timeout::After(span) => Some(Instant::now() + span),
+        };
         let _late = self
             .sleeper
             .sleep(deadline, cap.map(straumr_time::SystemWake::at), |state| {
@@ -682,7 +688,7 @@ impl Pipes {
             {
                 return Ok(());
             }
-            self.wait(deadline, None);
+            self.wait(deadline, straumr_time::Timeout::Off);
         }
     }
 
@@ -718,7 +724,7 @@ impl Pipes {
             if gone {
                 break;
             }
-            self.wait(deadline, None);
+            self.wait(deadline, straumr_time::Timeout::Off);
         }
         Ok(self.wait_for_process(deadline, |_| crate::process::WaitFor::Exit))
     }
@@ -753,7 +759,14 @@ impl Pipes {
             {
                 return outcome;
             }
-            self.wait(deadline, (!told && !ended).then(|| backoff.next()));
+            self.wait(
+                deadline,
+                if told || ended {
+                    straumr_time::Timeout::Off
+                } else {
+                    straumr_time::Timeout::After(backoff.next())
+                },
+            );
         }
     }
 }
@@ -811,7 +824,7 @@ impl Transport for Pipes {
             .unwrap_or_default()
     }
 
-    fn now(&self) -> Instant {
+    fn now(&self) -> straumr_time::Reading {
         self.sleeper.now()
     }
 
@@ -890,14 +903,20 @@ impl Transport for Pipes {
 
 /// The clock of a new session and the end of its connect timeout, from before
 /// anything else is done.
-fn begin(options: &SessionOptions) -> (Arc<dyn Clock>, Deadline) {
+fn begin(options: &SessionOptions) -> Result<(Arc<dyn Clock>, Deadline)> {
     let clock = options.clock.clone();
     let clock = clock.unwrap_or_else(|| Arc::new(SystemClock));
+    if !straumr_time::BlockingClock::supports(clock.as_ref()) {
+        return Err(Error::config(
+            crate::Setting::Clock,
+            crate::SettingFault::BlockingClock,
+        ));
+    }
     let deadline = Deadline::after(
         straumr_time::now(clock.as_ref()),
         options.connect_timeout.get(),
     );
-    (clock, deadline)
+    Ok((clock, deadline))
 }
 
 /// Start a thread that waits for what it works on. It ends without calling `body`
@@ -1000,14 +1019,14 @@ impl Sftp {
 
     /// Connect with `ssh`.
     pub fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
-        let (clock, deadline) = begin(&options);
+        let (clock, deadline) = begin(&options)?;
         let launch = Launch::resolve(config, options.connect_timeout)?;
         Self::from_process(launch, options, clock, deadline)
     }
 
     /// Connect using settings resolved by [`SshConfig::validate`].
     pub fn connect_validated(config: &ValidatedSshConfig, options: SessionOptions) -> Result<Self> {
-        let (clock, deadline) = begin(&options);
+        let (clock, deadline) = begin(&options)?;
         let launch = Launch::Ssh(config.command(options.connect_timeout).launch());
         Self::from_process(launch, options, clock, deadline)
     }
@@ -1019,7 +1038,7 @@ impl Sftp {
     /// On Windows one of those that holds its standard input or output can also
     /// keep a thread of this session for as long as it runs.
     pub fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
-        let (clock, deadline) = begin(&options);
+        let (clock, deadline) = begin(&options)?;
         Self::from_process(Launch::Custom(command, None), options, clock, deadline)
     }
 
@@ -1042,7 +1061,7 @@ impl Sftp {
         stderr: File,
         options: SessionOptions,
     ) -> Result<Self> {
-        let (clock, deadline) = begin(&options);
+        let (clock, deadline) = begin(&options)?;
         Self::from_process(
             Launch::Custom(command, Some(stderr)),
             options,
@@ -1168,7 +1187,7 @@ impl Sftp {
         interrupt: Option<Interrupt>,
         options: SessionOptions,
     ) -> Result<Self> {
-        let (clock, deadline) = begin(&options);
+        let (clock, deadline) = begin(&options)?;
         let attempt = super::Attempt::new(deadline, options.connect_timeout);
         let session = attempt.id();
         let setup = || {

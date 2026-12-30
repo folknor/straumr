@@ -6,7 +6,7 @@ fn a_connection_that_has_ended_waits_for_room_and_tries_again_if_interrupted() {
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cx = Context::from_waker(Waker::noop());
-    let since = Instant::now();
+    let since = straumr_time::Reading::system();
     let mut conn = conn(&app, Config::default(), &info, &threads, since);
     // It has read something that it will not look at any more.
     conn.input = vec![0].into();
@@ -29,7 +29,7 @@ fn h2_farewell_deadline_survives_a_blocked_control_frame() {
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = Config::default();
     cfg.transport.clocks = hand::clocks();
-    cfg.transport.write_timeout = Duration::MAX;
+    cfg.transport.write_timeout = straumr_time::Timeout::Off;
     let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
     let mut cx = Context::from_waker(Waker::noop());
     let mut link = crate::web::drive::memory_link();
@@ -48,7 +48,7 @@ fn h2_farewell_deadline_survives_a_blocked_control_frame() {
     let mut stuck = Stuck(link, false);
     assert!(conn.poll(&mut stuck, &mut cx, Conn::turn).is_pending());
     assert!(!conn.engine.output().is_empty());
-    hand::pass(cfg.transport.linger_timeout);
+    hand::pass(cfg.transport.linger_timeout.expect("finite test budget"));
     assert!(matches!(
         conn.poll(&mut stuck, &mut cx, Conn::turn),
         Poll::Ready(Over { result: Ok(()), .. })
@@ -60,14 +60,14 @@ fn h2_a_goodbye_that_finds_no_room_has_no_more_time() {
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = clocked();
-    cfg.transport.write_timeout = Duration::MAX;
+    cfg.transport.write_timeout = straumr_time::Timeout::Off;
     let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
     let mut stuck = Stuck(crate::web::drive::memory_link(), false);
     let mut cx = Context::from_waker(Waker::noop());
     conn.drain();
     let pending = conn.poll(&mut stuck, &mut cx, Conn::turn);
     assert!(pending.is_pending());
-    later(cfg.transport.linger_timeout);
+    later(cfg.transport.linger_timeout.expect("finite test budget"));
     assert!(matches!(
         conn.poll(&mut stuck, &mut cx, Conn::turn),
         Poll::Ready(Over { result: Ok(()), .. })
@@ -217,7 +217,13 @@ fn h2_what_follows_a_failure_that_was_told_is_excused() {
 fn h2_a_stop_after_eof_sends_the_reply_without_a_probe() {
     let app = App::default();
     let (info, threads) = (ContextInfo::default(), Threads::shared());
-    let mut conn = conn(&app, Config::default(), &info, &threads, Instant::now());
+    let mut conn = conn(
+        &app,
+        Config::default(),
+        &info,
+        &threads,
+        straumr_time::Reading::system(),
+    );
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     let stream = client
         .send_request(&parts(Method::GET), AfterHeaders::End)

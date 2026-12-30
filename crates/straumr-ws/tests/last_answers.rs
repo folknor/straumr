@@ -238,7 +238,7 @@ fn a_blocking_opening_hears_a_late_refusal() {
             far
         });
         let handshake = ClientHandshake::template();
-        let error = blocking::connect_until(near, "a.example", "/", &handshake, Deadline::NEVER)
+        let error = blocking::connect_until(near, "a.example", "/", &handshake, Deadline::Never)
             .unwrap_err();
         assert!(
             matches!(&error, Error::Refused(reply) if reply.status() == 503),

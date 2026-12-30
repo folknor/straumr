@@ -127,7 +127,7 @@ impl<S: Read + Write> OpeningIo for By<'_, S> {
         self.call(Way::Write, S::flush)
     }
 
-    fn cap(&mut self, time: Duration) -> Option<Cutoff> {
+    fn cap(&mut self, time: straumr_time::Timeout) -> Option<Cutoff> {
         self.end = self.whole.min(Deadline::after(
             straumr_time::now(self.mode.clock().as_ref()),
             time,
@@ -255,7 +255,7 @@ fn by_default() -> Deadline {
 }
 
 /// As [`accept_with`], with one absolute deadline for all of it, on the clock of
-/// `Instant::now`. [`Deadline::after`] makes one of a timeout, also of [`Duration::MAX`], which is
+/// `Instant::now`. [`Deadline::after`] makes one of a timeout, also of [`straumr_time::Timeout::Off`], which is
 /// no limit at all. Over the stream of `dial`, which waits by the clock of its
 /// `Dialer`, that clock has to go on together with the system's. The timeouts of the
 /// stream play no part and are as they were afterwards. Once this has seen that `deadline`
@@ -278,7 +278,7 @@ fn by_default() -> Deadline {
 /// let listener = TcpListener::bind("127.0.0.1:0")?;
 /// let _silent = TcpStream::connect(listener.local_addr()?)?;
 /// let socket = TimedSocket::new(listener.accept()?.0)?;
-/// let deadline = Deadline::after(Instant::now(), Duration::from_millis(10));
+/// let deadline = Deadline::after(straumr_time::Reading::system(), Duration::from_millis(10));
 /// let accepted = blocking::accept_until(socket, &AcceptPolicy::new(), deadline);
 /// assert!(accepted.unwrap_err().is_timeout());
 /// # Ok::<(), std::io::Error>(())
@@ -448,7 +448,7 @@ pub fn connect_until<S: Punctual>(
 /// also has until `deadline`. Over any other, such as a bare `TcpStream`, that is looked at between
 /// the calls, and a server that says nothing keeps this thread for as long as the stream does. The
 /// timeouts of the stream hold as well, so give it some. The clock is that of `Instant::now`, and
-/// [`Deadline::NEVER`] leaves it all to the stream.
+/// [`Deadline::Never`] leaves it all to the stream.
 ///
 /// # Errors
 ///
@@ -470,7 +470,7 @@ pub fn connect_until<S: Punctual>(
 /// let stream = TcpStream::connect(&addr)?;
 /// stream.set_read_timeout(Some(Duration::from_secs(5)))?;
 /// stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-/// let deadline = Deadline::after(Instant::now(), Duration::from_secs(10));
+/// let deadline = Deadline::after(straumr_time::Reading::system(), Duration::from_secs(10));
 /// let hs = ClientHandshake::template();
 /// let (ws, _) = blocking::connect_over(stream, &addr, "/", &hs, deadline)?;
 /// # drop(ws);
@@ -567,7 +567,7 @@ mod tests {
                 let end = if expired {
                     Deadline::after(clock.time(), Duration::from_secs(1))
                 } else {
-                    Deadline::NEVER
+                    Deadline::Never
                 };
                 let error = connect_by(
                     &mut stream,
@@ -654,7 +654,7 @@ mod tests {
                         reply,
                         slow: Duration::ZERO,
                     };
-                    let end = Deadline::NEVER;
+                    let end = Deadline::Never;
                     let opened = connect_by(
                         stream,
                         crate::Destination::new("a", "/").unwrap(),
@@ -700,10 +700,14 @@ mod tests {
         clock.advance(Duration::from_secs(2));
         for limit in [1, 8] {
             let mut opening = By::new(&mut stream, end, &mode);
-            assert!(opening.cap(Duration::from_secs(limit)).is_none());
+            assert!(
+                opening
+                    .cap(straumr_time::Timeout::After(Duration::from_secs(limit)))
+                    .is_none()
+            );
             assert_eq!(
                 opening.end.left(clock.time()),
-                Duration::from_secs(limit.min(3))
+                straumr_time::Remaining::For(Duration::from_secs(limit.min(3)))
             );
         }
     }
@@ -715,8 +719,11 @@ mod tests {
         const SHORT: Duration = Duration::from_millis(50);
         let handshake = sample_options();
         for (whole, slow) in [
-            (SHORT, SHORT * 2),
-            (Duration::MAX, straumr_time::LAST_ANSWER_TIME + SHORT),
+            (SHORT.into(), SHORT * 2),
+            (
+                straumr_time::Timeout::Off,
+                straumr_time::LAST_ANSWER_TIME + SHORT,
+            ),
         ] {
             let clock = straumr_test_support::HandClock::new();
             let stream = Broken {
@@ -735,7 +742,7 @@ mod tests {
                 Mode::Scripted(clock.handle(), true),
             );
             let error = opened.map(drop).unwrap_err();
-            if whole == SHORT {
+            if whole == SHORT.into() {
                 assert!(error.is_timeout(), "{error:?}");
             } else {
                 assert!(matches!(&error, Error::Io(e) if e.kind() == io::ErrorKind::BrokenPipe));
@@ -797,7 +804,7 @@ mod tests {
         let error = accept_by(
             socket,
             &AcceptPolicy::new(),
-            Deadline::at(soon),
+            Deadline::At(straumr_time::TimeBase::System.reading(soon)),
             Mode::Punctual(BoundedIo::bounded),
         );
         assert!(error.unwrap_err().is_timeout());

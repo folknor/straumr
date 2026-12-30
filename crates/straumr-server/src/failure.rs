@@ -869,7 +869,7 @@ impl Failed {
                 match crate::time::said(error).kind() {
                     // TLS without a close_notify. Whoever leaves need not send one.
                     io::ErrorKind::UnexpectedEof => Some(io::ErrorKind::ConnectionAborted),
-                    kind => is_gone(kind).then_some(kind),
+                    kind => straumr_time::departed(crate::time::said(error)).then_some(kind),
                 }
             }
             _ => None,
@@ -924,15 +924,6 @@ impl From<BodyError> for Failed {
     }
 }
 
-/// Socket errors that preclude a reply. EOF can still leave the write half open.
-pub(crate) fn is_gone(kind: io::ErrorKind) -> bool {
-    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected};
-    matches!(
-        kind,
-        BrokenPipe | ConnectionAborted | ConnectionReset | NotConnected
-    )
-}
-
 /// What a look at the peer has found, where its end means that it has left. An
 /// error that says anything else keeps its cause.
 pub(crate) fn departed(halt: impl Into<Halt>) -> Failed {
@@ -970,7 +961,7 @@ pub(crate) fn stands(error: &Halt) -> bool {
         return true;
     }
     let error = crate::time::said(error);
-    error.raw_os_error().is_some() && !is_gone(error.kind())
+    error.raw_os_error().is_some() && !straumr_time::departed(error)
 }
 /// What a read of a head comes to on a socket that this server may have shut.
 /// Ask last, after every look at a clock: if the server has called the

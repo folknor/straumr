@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 use straumr_base::RankedGuard;
 
@@ -44,7 +44,7 @@ pub(crate) type Job = Box<dyn FnOnce() + Send>;
 pub struct Threads(Arc<Pool>);
 struct Pool {
     host: crate::clock::HostTime,
-    idle_timeout: Duration,
+    idle_timeout: straumr_time::Timeout,
     spare: SpareLock<Idle>,
     ids: AtomicU64,
     /// Those of the server whose threads these are. The process-wide default has none.
@@ -69,7 +69,10 @@ impl Idle {
     fn take(&mut self, left: usize, now: Instant) -> Option<Worker> {
         let last = self.workers.len().checked_sub(left + 1)?;
         // real-time: see `Threads::rest`.
-        if self.workers[last].until.passed(now) {
+        if self.workers[last]
+            .until
+            .passed(straumr_time::TimeBase::System.reading(now))
+        {
             return None;
         }
         self.workers.pop().map(|spare| spare.worker)
@@ -102,7 +105,9 @@ struct Work {
 impl Default for Threads {
     /// New ones, which end after ten idle seconds.
     fn default() -> Self {
-        Self::new(crate::tuning::DEFAULT_WORKER_IDLE_TIMEOUT)
+        Self::new(straumr_time::Timeout::After(
+            crate::tuning::DEFAULT_WORKER_IDLE_TIMEOUT,
+        ))
     }
 }
 impl Threads {
@@ -110,11 +115,11 @@ impl Threads {
     /// [`ListenerEvent::NoThread`](crate::ListenerEvent::NoThread) tells of them, since they are
     /// no server's.
     #[cfg(feature = "web")]
-    pub fn new(idle_timeout: Duration) -> Self {
+    pub fn new(idle_timeout: straumr_time::Timeout) -> Self {
         Self::of_server(idle_timeout, WeakSink::default())
     }
     /// The server hears if the system gives it no threads.
-    pub(crate) fn of_server(idle_timeout: Duration, events: WeakSink) -> Self {
+    pub(crate) fn of_server(idle_timeout: straumr_time::Timeout, events: WeakSink) -> Self {
         Self(Arc::new(Pool {
             host: Default::default(),
             idle_timeout,
@@ -166,7 +171,10 @@ impl Threads {
     fn rest(&self, worker: Worker, notify: bool) -> Deadline {
         let mut spare = self.spare();
         // real-time: servers with clocks of their own can share the threads.
-        let until = Deadline::after(self.0.host.host_time(), self.0.idle_timeout);
+        let until = Deadline::after(
+            straumr_time::TimeBase::System.reading(self.0.host.host_time()),
+            self.0.idle_timeout,
+        );
         // The deadline lives here. One outstanding notice suffices until the
         // receiver asks for the latest deadline under this same lock.
         if !self.0.idle_timeout.is_zero()
@@ -281,13 +289,13 @@ impl Threads {
         host: crate::clock::HostTime,
     ) {
         // A reservation lasts until its owner sends a job or gives it back.
-        let mut until = Deadline::NEVER;
+        let mut until = Deadline::Never;
         loop {
             // real-time: see `rest`.
-            let next = match until.step(host.host_time()) {
-                None => jobs.recv().map_err(Into::into),
+            let next = match until.step(straumr_time::TimeBase::System.reading(host.host_time())) {
+                straumr_time::Remaining::Unlimited => jobs.recv().map_err(Into::into),
                 // real-time: as above.
-                Some(step) => jobs.recv_timeout(step),
+                straumr_time::Remaining::For(step) => jobs.recv_timeout(step),
             };
             match next {
                 Ok(Message::Run(Work {
@@ -310,12 +318,12 @@ impl Threads {
                     }
                     let listed = spare.workers.iter().position(|spare| spare.worker.id == id);
                     let Some(at) = listed else {
-                        until = Deadline::NEVER;
+                        until = Deadline::Never;
                         continue;
                     };
                     until = spare.workers[at].until;
                     // real-time: see `rest`.
-                    if until.passed(host.host_time()) {
+                    if until.passed(straumr_time::TimeBase::System.reading(host.host_time())) {
                         spare.workers.remove(at);
                         return;
                     }

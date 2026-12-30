@@ -4,6 +4,7 @@
 //! when to call again, so an idle connection costs no CPU.
 
 use core::{ops::Add, time::Duration};
+use straumr_time::Timeout;
 
 /// A point on the caller's monotonic clock, in milliseconds. Only
 /// differences matter; the origin is the caller's. Arithmetic saturates. Adding a duration rounds it up to whole milliseconds.
@@ -79,7 +80,7 @@ impl Add<Duration> for Millis {
 /// The write timeout is no part of this, so that a change of these settings leaves it as it
 /// is: see [`Connection::with_write_timeout`](crate::Connection::with_write_timeout).
 ///
-/// Pass [`Duration::MAX`] to turn a timer off; its getter then returns `None`.
+/// Pass [`straumr_time::Timeout::Off`] to turn a timer off.
 /// The engine rounds configured delays up to whole milliseconds. Drivers
 /// round timer starts up and observations down, so a fractional millisecond
 /// cannot shorten the wait.
@@ -98,17 +99,17 @@ impl Add<Duration> for Millis {
 /// let k = Keepalive::new()
 ///     .with_ping_interval(straumr_ws::NonZeroDuration::new(Duration::from_secs(30)).unwrap())
 ///     .with_idle_timeout(Duration::from_secs(75));
-/// assert_eq!(k.close_timeout(), Some(Keepalive::DEFAULT_CLOSE_TIMEOUT));
-/// assert_eq!(k.message_timeout(), Some(Keepalive::DEFAULT_MESSAGE_TIMEOUT));
-/// assert_eq!(k.with_message_timeout(Duration::MAX).message_timeout(), None);
+/// assert_eq!(k.close_timeout(), straumr_time::Timeout::After(Keepalive::DEFAULT_CLOSE_TIMEOUT));
+/// assert_eq!(k.message_timeout(), straumr_time::Timeout::After(Keepalive::DEFAULT_MESSAGE_TIMEOUT));
+/// assert_eq!(k.with_message_timeout(straumr_time::Timeout::Off).message_timeout(), straumr_time::Timeout::Off);
 /// ```
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Keepalive {
-    ping: Option<straumr_time::Interval>,
-    idle: Option<Duration>,
-    close: Option<Duration>,
-    message: Option<Duration>,
+    ping: Timeout<straumr_time::NonZeroDuration>,
+    idle: Timeout,
+    close: Timeout,
+    message: Timeout,
 }
 
 impl Default for Keepalive {
@@ -134,17 +135,17 @@ impl Keepalive {
     /// use straumr_ws::Keepalive;
     ///
     /// let k = Keepalive::new();
-    /// assert_eq!((k.ping_interval(), k.idle_timeout()), (None, None));
-    /// assert_eq!(k.close_timeout(), Some(Keepalive::DEFAULT_CLOSE_TIMEOUT));
-    /// assert_eq!(k.message_timeout(), Some(Keepalive::DEFAULT_MESSAGE_TIMEOUT));
+    /// assert_eq!((k.ping_interval(), k.idle_timeout()), (straumr_time::Timeout::Off, straumr_time::Timeout::Off));
+    /// assert_eq!(k.close_timeout(), straumr_time::Timeout::After(Keepalive::DEFAULT_CLOSE_TIMEOUT));
+    /// assert_eq!(k.message_timeout(), straumr_time::Timeout::After(Keepalive::DEFAULT_MESSAGE_TIMEOUT));
     /// ```
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            ping: None,
-            idle: None,
-            close: Some(Self::DEFAULT_CLOSE_TIMEOUT),
-            message: Some(Self::DEFAULT_MESSAGE_TIMEOUT),
+            ping: Timeout::Off,
+            idle: Timeout::Off,
+            close: Timeout::After(Self::DEFAULT_CLOSE_TIMEOUT),
+            message: Timeout::After(Self::DEFAULT_MESSAGE_TIMEOUT),
         }
     }
 
@@ -159,12 +160,15 @@ impl Keepalive {
     /// use straumr_ws::{Keepalive, NonZeroDuration};
     /// use core::time::Duration;
     /// assert!(NonZeroDuration::new(Duration::ZERO).is_none());
-    /// let off = NonZeroDuration::new(Duration::MAX).unwrap();
-    /// assert_eq!(Keepalive::new().with_ping_interval(off).ping_interval(), None);
+    /// let off = straumr_time::Timeout::Off;
+    /// assert_eq!(Keepalive::new().with_ping_interval(off).ping_interval(), straumr_time::Timeout::Off);
     /// ```
     #[must_use]
-    pub const fn with_ping_interval(mut self, interval: straumr_time::NonZeroDuration) -> Self {
-        self.ping = straumr_time::Interval::new(interval);
+    pub fn with_ping_interval(
+        mut self,
+        interval: impl Into<Timeout<straumr_time::NonZeroDuration>>,
+    ) -> Self {
+        self.ping = interval.into();
         self
     }
 
@@ -186,8 +190,8 @@ impl Keepalive {
     ///
     /// See [`Keepalive`].
     #[must_use]
-    pub const fn with_idle_timeout(mut self, timeout: Duration) -> Self {
-        self.idle = straumr_time::limit(timeout);
+    pub fn with_idle_timeout(mut self, timeout: impl Into<Timeout>) -> Self {
+        self.idle = timeout.into();
         self
     }
 
@@ -198,11 +202,11 @@ impl Keepalive {
     /// ```
     /// use core::time::Duration;
     /// let k = straumr_ws::Keepalive::new().with_close_timeout(Duration::from_secs(1));
-    /// assert_eq!(k.close_timeout(), Some(Duration::from_secs(1)));
+    /// assert_eq!(k.close_timeout(), straumr_time::Timeout::After(Duration::from_secs(1)));
     /// ```
     #[must_use]
-    pub const fn with_close_timeout(mut self, timeout: Duration) -> Self {
-        self.close = straumr_time::limit(timeout);
+    pub fn with_close_timeout(mut self, timeout: impl Into<Timeout>) -> Self {
+        self.close = timeout.into();
         self
     }
 
@@ -216,18 +220,18 @@ impl Keepalive {
     /// with a message ahead of it. The [`default deadline`](Self::DEFAULT_MESSAGE_TIMEOUT)
     /// takes a full default message at 2.3 Mbit/s or
     /// faster; raise it for larger or slower messages, or pass
-    /// [`Duration::MAX`] to never time a message out.
+    /// [`straumr_time::Timeout::Off`] to never time a message out.
     ///
     /// # Examples
     ///
     /// ```
     /// use core::time::Duration;
     /// let k = straumr_ws::Keepalive::new().with_message_timeout(Duration::from_secs(10));
-    /// assert_eq!(k.message_timeout(), Some(Duration::from_secs(10)));
+    /// assert_eq!(k.message_timeout(), straumr_time::Timeout::After(Duration::from_secs(10)));
     /// ```
     #[must_use]
-    pub const fn with_message_timeout(mut self, timeout: Duration) -> Self {
-        self.message = straumr_time::limit(timeout);
+    pub fn with_message_timeout(mut self, timeout: impl Into<Timeout>) -> Self {
+        self.message = timeout.into();
         self
     }
 
@@ -237,11 +241,8 @@ impl Keepalive {
     ///
     /// See [`Keepalive::new`].
     #[must_use]
-    pub const fn ping_interval(&self) -> Option<Duration> {
-        match self.ping {
-            Some(period) => Some(period.get()),
-            None => None,
-        }
+    pub const fn ping_interval(&self) -> Timeout {
+        self.ping.get()
     }
 
     /// The idle timeout.
@@ -250,7 +251,7 @@ impl Keepalive {
     ///
     /// See [`Keepalive::new`].
     #[must_use]
-    pub const fn idle_timeout(&self) -> Option<Duration> {
+    pub const fn idle_timeout(&self) -> Timeout {
         self.idle
     }
 
@@ -260,7 +261,7 @@ impl Keepalive {
     ///
     /// See [`Keepalive`].
     #[must_use]
-    pub const fn close_timeout(&self) -> Option<Duration> {
+    pub const fn close_timeout(&self) -> Timeout {
         self.close
     }
 
@@ -270,7 +271,7 @@ impl Keepalive {
     ///
     /// See [`Keepalive::new`].
     #[must_use]
-    pub const fn message_timeout(&self) -> Option<Duration> {
+    pub const fn message_timeout(&self) -> Timeout {
         self.message
     }
 }
@@ -298,21 +299,21 @@ pub enum Tick {
 /// synthetic start far enough in the past.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Epoch {
-    start: std::time::Instant,
+    start: straumr_time::Reading,
     offset: Duration,
 }
 
 impl Epoch {
-    pub(crate) fn new(conn: &crate::Connection, start: std::time::Instant) -> Self {
+    pub(crate) fn new(conn: &crate::Connection, start: straumr_time::Reading) -> Self {
         Self {
             start,
             offset: conn.last_sample(),
         }
     }
-    pub(crate) fn elapsed(self, now: std::time::Instant) -> Duration {
+    pub(crate) fn elapsed(self, now: straumr_time::Reading) -> Duration {
         // Use Deadline's own saturation search, with a whole clock second
         // so sub-tick rounding cannot be confused with the end of time.
-        if straumr_time::Deadline::after(now, Duration::from_secs(1)).instant() == Some(now) {
+        if now.saturating_add(crate::tuning::CLOCK_STEP) == now {
             Duration::MAX
         } else {
             self.offset

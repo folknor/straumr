@@ -172,9 +172,9 @@ fn ending(end: Ends, clock: &Arc<HandClock>) -> impl Fn(&mut Setup) {
     let clock = clock.handle();
     move |setup| match end {
         Ends::Broken | Ends::Left => {}
-        Ends::Slow => setup.config.transport.write_timeout = MOMENT,
+        Ends::Slow => setup.config.transport.write_timeout = straumr_time::Timeout::After(MOMENT),
         Ends::Time => {
-            setup.config.transport.connection_timeout = MOMENT;
+            setup.config.transport.connection_timeout = straumr_time::Timeout::After(MOMENT);
             setup.config.transport.clocks.monotonic = Some(Arc::clone(&clock));
         }
         Ends::Drain => setup.expire_after(MOMENT),
@@ -394,7 +394,7 @@ fn a_read_that_was_given_up_leaves_the_time_running() {
                 }
             });
             let server = start_with(at, app, |setup| {
-                setup.config.upload_timeout = MOMENT;
+                setup.config.upload_timeout = straumr_time::Timeout::After(MOMENT);
             });
             let kept: Box<dyn std::any::Any> = if http2 {
                 let mut client = server.client();
@@ -683,7 +683,7 @@ fn a_producer_that_was_silent_for_too_long_hears_that() {
                 async { reply }
             });
             let server = start_with(at, app, |setup| {
-                setup.config.silence = MOMENT;
+                setup.config.silence = straumr_time::Timeout::After(MOMENT);
                 setup.config.transport.clocks.monotonic = Some(clock.handle());
             });
             let error = thread::scope(|scope| {
@@ -767,10 +767,11 @@ fn a_failed_upload_is_told_if_its_handler_does_not_come_back() {
             });
             let server = start_with(at, app, |setup| {
                 if late {
-                    setup.config.upload_timeout = MOMENT;
+                    setup.config.upload_timeout = straumr_time::Timeout::After(MOMENT);
                 }
                 if fate == Fate::Time {
-                    setup.config.transport.connection_timeout = BEYOND;
+                    setup.config.transport.connection_timeout =
+                        straumr_time::Timeout::After(BEYOND);
                     setup.config.transport.clocks.monotonic = Some(clock.handle());
                 }
                 if fate == Fate::Goes {
@@ -883,7 +884,7 @@ fn whoever_reads_a_body_hears_that_its_reply_was_given_up() {
             async { ok().body(vec![7; LARGE]) }
         });
         let server = start_with(at, app, |setup| {
-            setup.config.transport.write_timeout = MOMENT;
+            setup.config.transport.write_timeout = straumr_time::Timeout::After(MOMENT);
         });
         let config = conn::Config::default()
             .try_stream_window(100_000)

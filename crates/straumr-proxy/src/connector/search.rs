@@ -27,7 +27,7 @@ use std::{
     future::poll_fn,
     sync::Arc,
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use straumr_diagnostics::{Event, ProxyRoute, report};
 use straumr_time::{Alarm, Deadline};
@@ -92,7 +92,7 @@ struct Running {
     order: Start,
     /// Of its route.
     index: Position,
-    begun: Instant,
+    begun: straumr_time::Reading,
     attempt: Arc<Attempt>,
     /// `None` for a direct connection.
     proxy: Option<Arc<AttemptProgress>>,
@@ -257,7 +257,7 @@ impl<'a> Search<'a> {
         place(self.means.context.connection(), self.routes, index.0)
     }
 
-    fn now(&self) -> Instant {
+    fn now(&self) -> straumr_time::Reading {
         straumr_time::now(self.plan.end.clock().as_ref())
     }
 
@@ -422,9 +422,9 @@ impl<'a> Search<'a> {
 
     /// Whoever still runs under a verdict comes before it, as one does that has yet to begin,
     /// and has as much time.
-    fn end_early(&mut self, now: Instant) {
+    fn end_early(&mut self, now: straumr_time::Reading) {
         let end = self.plan.end.end();
-        if end == Deadline::NEVER {
+        if end == Deadline::Never {
             return;
         }
         let stop = self.policy.stop_at(self.plan, now);
@@ -439,7 +439,11 @@ impl<'a> Search<'a> {
     /// Those among `which` whose turn is over, and what speaks against each at `now`. For all
     /// of them before anything is told or dropped: that runs code of others, and until then
     /// what they wait for can still change.
-    fn take_over(&mut self, now: Instant, which: impl Fn(&Running) -> bool) -> Vec<Over> {
+    fn take_over(
+        &mut self,
+        now: straumr_time::Reading,
+        which: impl Fn(&Running) -> bool,
+    ) -> Vec<Over> {
         let mut over = Vec::new();
         for mut running in std::mem::take(&mut self.running) {
             if which(&running)

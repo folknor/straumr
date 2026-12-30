@@ -7,6 +7,8 @@ use crate::{
     error::Evidence,
     testing::{forwards, forwards_one},
 };
+use std::time::Instant;
+use straumr_time::{Reading, Timeout};
 use straumr_tls::tls::{AlertDescription, Error as TlsError};
 
 mod deadlines;
@@ -35,18 +37,18 @@ struct Wired<E: Engine> {
     entry: Entry,
     work: Pump<E>,
     slots: Arc<Slots>,
-    now: Instant,
+    now: Reading,
 }
 fn wired<E: Engine>(
-    engine: impl FnOnce(&Settings, ClientConnection, Instant) -> E,
+    engine: impl FnOnce(&Settings, ClientConnection, Reading) -> E,
 ) -> (Wired<E>, Reservation) {
     wired_with(engine, |_| {})
 }
 fn wired_with<E: Engine>(
-    engine: impl FnOnce(&Settings, ClientConnection, Instant) -> E,
+    engine: impl FnOnce(&Settings, ClientConnection, Reading) -> E,
     configure: impl FnOnce(&mut Config),
 ) -> (Wired<E>, Reservation) {
-    let now = Instant::now();
+    let now = script_base().reading(Instant::now());
     let slots = Slots::new(
         crate::ConnectionCount::new(1).unwrap(),
         ClientPurpose::Application,
@@ -54,11 +56,11 @@ fn wired_with<E: Engine>(
     let slot = slots.claim().unwrap();
     let connection = slot.connection();
     let mut cfg = Config {
-        head_timeout: HEAD,
-        idle_timeout: IDLE,
-        continue_timeout: CONTINUE,
-        ping_interval: NonZeroDuration::new(PING_INTERVAL).unwrap(),
-        ping_timeout: NonZeroDuration::new(PING_TIMEOUT).unwrap(),
+        head_timeout: Timeout::After(HEAD),
+        idle_timeout: Timeout::After(IDLE),
+        continue_timeout: Timeout::After(CONTINUE),
+        ping_interval: Timeout::After(NonZeroDuration::new(PING_INTERVAL).unwrap()),
+        ping_timeout: Timeout::After(NonZeroDuration::new(PING_TIMEOUT).unwrap()),
         ..Config::default()
     };
     cfg.limits.h2_streams(crate::StreamCount(1)).unwrap();
@@ -83,10 +85,10 @@ fn wired_with<E: Engine>(
     };
     (wired, first)
 }
-fn h1(cfg: &Settings, _: ClientConnection, _: Instant) -> http1::H1Engine {
+fn h1(cfg: &Settings, _: ClientConnection, _: Reading) -> http1::H1Engine {
     http1::H1Engine::new(cfg, None)
 }
-fn h2(cfg: &Settings, connection: ClientConnection, now: Instant) -> http2::H2Engine {
+fn h2(cfg: &Settings, connection: ClientConnection, now: Reading) -> http2::H2Engine {
     http2::H2Engine::new(cfg, connection, now)
 }
 fn poll(sending: &mut Sending) -> Poll<Result<(Head, Reader)>> {
@@ -177,7 +179,7 @@ impl<E: Engine> Wired<E> {
         s.wire.consume(n, self.now);
     }
     fn sent(&mut self, r: Reservation, body: Body) -> Call {
-        let call = self.queue(r, Deadline::NEVER, body);
+        let call = self.queue(r, Deadline::Never, body);
         self.step();
         call
     }
@@ -242,7 +244,7 @@ struct Interruptions {
 }
 
 struct Scripted {
-    now: Instant,
+    now: Reading,
     /// Each is one read, or more if it is larger than that.
     input: std::collections::VecDeque<Vec<u8>>,
     output: Vec<u8>,
@@ -289,7 +291,7 @@ struct Scripted {
     /// Every read says that the output is lost, with this.
     loses: Option<io::ErrorKind>,
     /// The end of the last sleep that was asked for.
-    sleeps: Option<Instant>,
+    sleeps: Option<Reading>,
 }
 impl Scripted {
     fn interrupt(&mut self, way: fn(&mut Interruptions) -> &mut usize) -> io::Result<()> {
@@ -321,15 +323,23 @@ impl Scripted {
         })
     }
 }
-// own clock: its time is a part of the script, under one lock with the stream.
+pub(super) fn script_base() -> straumr_time::TimeBase {
+    static ID: std::sync::LazyLock<straumr_time::Timeline> =
+        std::sync::LazyLock::new(straumr_time::Timeline::unique);
+    straumr_time::TimeBase::Independent(*ID)
+}
+// own clock: its time is part of the script, under one lock with the stream.
 impl Clock for Script {
+    fn base(&self) -> straumr_time::TimeBase {
+        script_base()
+    }
     fn now(&self) -> Instant {
-        self.0.lock().unwrap().now
+        self.0.lock().unwrap().now.on(self.base())
     }
     /// Wakes nobody: the test runs the pump when the time has moved.
     fn sleep_until(&self, at: Instant) -> Sleep {
         let script = self.clone();
-        script.0.lock().unwrap().sleeps = Some(at);
+        script.0.lock().unwrap().sleeps = Some(self.base().reading(at));
         Box::pin(std::future::poll_fn(move |_| {
             if script.now() < at {
                 return Poll::Pending;
@@ -492,15 +502,15 @@ impl Pumped {
 }
 /// A pump that has not run yet, with one request in its queue.
 fn pumped<E: Engine>(
-    engine: impl FnOnce(&Settings, ClientConnection, Instant) -> E,
-    total: Duration,
+    engine: impl FnOnce(&Settings, ClientConnection, Reading) -> E,
+    total: impl Into<Timeout>,
     body: Body,
 ) -> (Pumped, Call) {
     pumped_with(engine, total, body, |_| {})
 }
 fn pumped_with<E: Engine>(
-    engine: impl FnOnce(&Settings, ClientConnection, Instant) -> E,
-    total: Duration,
+    engine: impl FnOnce(&Settings, ClientConnection, Reading) -> E,
+    total: impl Into<Timeout>,
     body: Body,
     configure: impl FnOnce(&mut Config),
 ) -> (Pumped, Call) {
@@ -615,8 +625,8 @@ impl AsyncRead for Gated {
 fn impossible_transport_counts_end_both_session_pumps() {
     for writing in [false, true] {
         for (mut pump, mut call) in [
-            pumped(h1, Duration::MAX, Body::empty()),
-            pumped(h2, Duration::MAX, Body::empty()),
+            pumped(h1, Timeout::Off, Body::empty()),
+            pumped(h2, Timeout::Off, Body::empty()),
         ] {
             pump.script.0.lock().unwrap().excess = Some(writing);
             pump.search();

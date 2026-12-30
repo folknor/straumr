@@ -81,7 +81,7 @@ pub(super) fn expired_bound() -> Option<Mark> {
 /// let listener = TcpListener::bind("127.0.0.1:0")?;
 /// let mut socket = TimedSocket::new(TcpStream::connect(listener.local_addr()?)?)?;
 /// let mut peer = listener.accept()?.0;
-/// socket.set_write_timeout(Some(Duration::from_millis(20)));
+/// socket.set_write_timeout(straumr_time::Timeout::After(Duration::from_millis(20)));
 /// let no_room = io::copy(&mut io::repeat(0), &mut socket).unwrap_err();
 ///
 /// // No read timeout is set, and the peer says nothing. But it reads.
@@ -123,7 +123,7 @@ pub fn exchange<T>(error: &io::Error, mut step: impl FnMut(bool) -> Step<T>) -> 
             drop(silence.merge(&mut observed));
         }
         let watch = observed.as_ref().map(|s| &s.watch);
-        let end = observed.as_ref().map_or(Deadline::NEVER, |s| s.end);
+        let end = observed.as_ref().map_or(Deadline::Never, |s| s.end);
         let mark = outer
             .clone()
             .or_else(|| observed.as_ref().and_then(|s| s.mark.clone()));
@@ -152,7 +152,7 @@ pub fn exchange<T>(error: &io::Error, mut step: impl FnMut(bool) -> Step<T>) -> 
                 let left = || {
                     watch
                         .as_ref()
-                        .map_or(Duration::MAX, |watch| watch.left(end))
+                        .map_or(crate::Remaining::Unlimited, |watch| watch.left(end))
                 };
                 if let Some(watch) = &watch {
                     let length = left();
@@ -161,7 +161,7 @@ pub fn exchange<T>(error: &io::Error, mut step: impl FnMut(bool) -> Step<T>) -> 
                         continue;
                     }
                     if vain.failed() {
-                        watch.pause(PACE.min(length));
+                        watch.pause(length.capped(PACE));
                         // What came meanwhile is found by a step, and not waited for.
                         last = left().is_zero();
                         continue;

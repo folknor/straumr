@@ -10,7 +10,7 @@ use crate::{
     work::{Allowance, Flight, Runner},
 };
 use futures_lite::future::block_on;
-use std::{ffi::OsString, fmt, sync::Arc, time::Duration};
+use std::{ffi::OsString, fmt, sync::Arc};
 use straumr_diagnostics::ProxyBypassList;
 use straumr_time::Cutoff;
 
@@ -338,7 +338,18 @@ impl Resolver {
     /// If a connector has begun one, this thread waits for it. That work has a
     /// thread of its own and is never queued in a pool of the application.
     pub fn lookup(&self, target: &Target) -> Result<Vec<Route>> {
+        self.check_blocking()?;
         block_on(self.lookup_with(target, &Runner::Caller))
+    }
+
+    pub(crate) fn check_blocking(&self) -> Result<()> {
+        if straumr_time::BlockingClock::supports(self.0.clock.as_ref()) {
+            Ok(())
+        } else {
+            Err(crate::Error::Unsupported(
+                crate::UnsupportedFeature::BlockingClock,
+            ))
+        }
     }
 
     /// The same with what blocks on threads of its own. Only that needs a
@@ -473,11 +484,11 @@ impl Resolver {
 #[derive(Default)]
 struct Options {
     ignored: Vec<ConfigOption>,
-    refresh: Option<Duration>,
-    failure_ttl: Option<Duration>,
+    refresh: Option<straumr_time::Timeout>,
+    failure_ttl: Option<straumr_time::Timeout>,
     failure: Option<PacFailure>,
     clock: Option<Arc<dyn straumr_time::Clock>>,
-    lookup_timeout: Option<Duration>,
+    lookup_timeout: Option<straumr_time::Timeout>,
     auto_logon: Option<bool>,
     helpers: HelperEnvironment,
     #[cfg(feature = "pac")]
@@ -485,15 +496,19 @@ struct Options {
     logins: ConfiguredLogins,
 }
 impl Options {
-    fn lookup_timeout(&self) -> Duration {
-        self.lookup_timeout.unwrap_or(crate::tuning::LOOKUP_TIMEOUT)
+    fn lookup_timeout(&self) -> straumr_time::Timeout {
+        self.lookup_timeout
+            .unwrap_or(straumr_time::Timeout::After(crate::tuning::LOOKUP_TIMEOUT))
     }
-    fn refresh(&self) -> Duration {
-        self.refresh.unwrap_or(crate::tuning::SETTINGS_REFRESH)
+    fn refresh(&self) -> straumr_time::Timeout {
+        self.refresh.unwrap_or(straumr_time::Timeout::After(
+            crate::tuning::SETTINGS_REFRESH,
+        ))
     }
-    fn failure_ttl(&self) -> Duration {
-        self.failure_ttl
-            .unwrap_or(crate::tuning::SETTINGS_FAILURE_TTL)
+    fn failure_ttl(&self) -> straumr_time::Timeout {
+        self.failure_ttl.unwrap_or(straumr_time::Timeout::After(
+            crate::tuning::SETTINGS_FAILURE_TTL,
+        ))
     }
     fn build(mut self, plan: Plan) -> Resolver {
         if !plan.helpers() {
@@ -595,9 +610,9 @@ pub struct ResolverBuilder {
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct DiscoveryTimes {
-    pub lookup_timeout: Duration,
-    pub refresh: Duration,
-    pub failure_ttl: Duration,
+    pub lookup_timeout: straumr_time::Timeout,
+    pub refresh: straumr_time::Timeout,
+    pub failure_ttl: straumr_time::Timeout,
 }
 
 impl ResolverBuilder {
@@ -670,15 +685,15 @@ impl ResolverBuilder {
     }
 
     /// How long successful settings reads are kept, one minute by default.
-    /// [`Duration::MAX`] keeps the first successful reading. Failed reads are
+    /// [`straumr_time::Timeout::Off`] keeps the first successful reading. Failed reads are
     /// retried after at most 30 seconds by default.
-    pub fn refresh(mut self, refresh: Duration) -> Self {
+    pub fn refresh(mut self, refresh: straumr_time::Timeout) -> Self {
         self.options.refresh = Some(refresh);
         self
     }
     /// Maximum cache lifetime of a failed system settings read. A shortage of
     /// readers or a worker that failed to start allows an immediate retry.
-    pub fn settings_failure_ttl(mut self, ttl: Duration) -> Self {
+    pub fn settings_failure_ttl(mut self, ttl: straumr_time::Timeout) -> Self {
         self.options.failure_ttl = Some(ttl);
         self
     }
@@ -688,7 +703,7 @@ impl ResolverBuilder {
         self
     }
     /// For reading settings or getting a script, 3 seconds by default.
-    /// `Duration::MAX` turns it off. Waiting for other lookups does not count.
+    /// `straumr_time::Timeout::Off` turns it off. Waiting for other lookups does not count.
     ///
     /// Such work goes on after the connection that asked for it was given up,
     /// so that the next one finds the result. All connections of a resolver
@@ -702,7 +717,7 @@ impl ResolverBuilder {
     /// ends. There can be only so many in a process: past that, reads fail at
     /// once with a [`WorkerFailure::Capacity`](crate::WorkerFailure::Capacity). A reader given with
     /// [`SettingsSource::reader`] has to keep to the time itself.
-    pub fn lookup_timeout(mut self, timeout: Duration) -> Self {
+    pub fn lookup_timeout(mut self, timeout: straumr_time::Timeout) -> Self {
         self.options.lookup_timeout = Some(timeout);
         self
     }

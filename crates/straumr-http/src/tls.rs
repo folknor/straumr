@@ -448,7 +448,7 @@ fn unusable(e: straumr_tls::tls::ConfigError) -> TlsSetupError {
 mod tests {
     use super::*;
     #[cfg(feature = "blocking")]
-    use std::{net::TcpListener, sync::mpsc, thread, time::Duration};
+    use std::{net::TcpListener, sync::mpsc, thread};
     #[cfg(feature = "blocking")]
     use straumr_tls::tls::{
         AlertDescription, CertificateVerifier, Error, PeerCertificates, ServerConfig, ServerPolicy,
@@ -568,7 +568,7 @@ mod tests {
     #[cfg(feature = "blocking")]
     async fn dial(address: std::net::SocketAddr) -> crate::socket::Socket {
         use crate::{Cutoff, Driver, socket};
-        let long = Cutoff::after(Driver::Blocking.clock(), Duration::MAX);
+        let long = Cutoff::after(Driver::Blocking.clock(), straumr_time::Timeout::Off);
         let observer = socket::DialWaitObserver::default();
         socket::DialContext::new(socket::DialOptions::default())
             .dial(

@@ -1,13 +1,15 @@
 use super::{memory::Memory, *};
 use crate::clock::hand;
 use crate::{BodyLimit, FailureCause, FinalStatus, ListenerEvent, Method, Response};
+#[cfg(test)]
+use std::time::Duration;
 
 #[test]
 fn parser_failure_reaches_the_body_and_stays_internal() {
     for phase in [Phase::Continue, Phase::Body] {
         let state = UploadState::wire(
             crate::BodyFraming::Length(1),
-            Deadline::NEVER,
+            Deadline::Never,
             &crate::clock::system(),
         );
         let state = Arc::new(state);
@@ -17,12 +19,12 @@ fn parser_failure_reaches_the_body_and_stays_internal() {
         let mut conn = ServerConn::new();
         let failed = if phase == Phase::Continue {
             // No head has been parsed, so the parser refuses 100 Continue.
-            block_on(upload.interim(&mut wire, &mut conn, Deadline::NEVER)).unwrap_err()
+            block_on(upload.interim(&mut wire, &mut conn, Deadline::Never)).unwrap_err()
         } else {
             let full = block_on(receive(
                 &mut wire,
                 &mut conn,
-                Wait(Deadline::NEVER, Budget::Body(crate::UploadLimit::Total)),
+                Wait(Deadline::Never, Budget::Body(crate::UploadLimit::Total)),
                 0,
             ))
             .unwrap_err();
@@ -52,7 +54,7 @@ fn a_body_whose_thread_cannot_be_started_is_a_503() {
     app.max_workers(1);
     let (tx, events) = std::sync::mpsc::sync_channel(16);
     let sink = EventSink::new(tx);
-    let threads = Threads::of_server(Duration::ZERO, sink.weak());
+    let threads = Threads::of_server(straumr_time::Timeout::After(Duration::ZERO), sink.weak());
     threads.set_barren(true);
     let later = threads.clone();
     app.route(Method::GET, "/:nth", BodyLimit(0), move |req| {
@@ -150,7 +152,7 @@ fn web_driver_a_late_success_is_still_silence() {
         }
     }
     let cfg = Config {
-        silence: Duration::from_secs(1),
+        silence: straumr_time::Timeout::After(Duration::from_secs(1)),
         ..Config::default()
     };
     let mut transport = cfg.transport.clone();
@@ -191,8 +193,8 @@ fn web_driver_a_late_heartbeat_is_still_silence() {
     }
     for (takes, beats) in [(vec![1, 0], true), (vec![1, 4], false), (vec![5], false)] {
         let cfg = Config {
-            silence: SECOND * 5,
-            heartbeat: crate::NonZeroDuration::new(SECOND).unwrap(),
+            silence: straumr_time::Timeout::After(SECOND * 5),
+            heartbeat: straumr_time::Timeout::After(crate::NonZeroDuration::new(SECOND).unwrap()),
             ..Config::default()
         };
         let mut transport = cfg.transport.clone();
@@ -376,7 +378,7 @@ fn no_upload_thread_counts_once_even_without_a_reply() {
         let sink = EventSink::new(tx);
         let state = Arc::new(UploadState::wire(
             crate::BodyFraming::Length(1),
-            Deadline::NEVER,
+            Deadline::Never,
             &crate::clock::system(),
         ));
         let whose = Whose {

@@ -1,6 +1,8 @@
 //! A poll owns the boxed connection. Only the handoff and the last
 //! observations are shared. In particular a sleep can run its destructor
 //! or a transport can open another socket without holding either lock.
+#[cfg(test)]
+use std::time::Instant;
 
 use super::*;
 
@@ -657,6 +659,11 @@ mod tests {
     struct Brittle(AtomicBool);
     // own clock: the time is Tokio's, and nobody may sleep on it.
     impl Clock for Brittle {
+        fn base(&self) -> straumr_time::TimeBase {
+            static ID: std::sync::LazyLock<straumr_time::Timeline> =
+                std::sync::LazyLock::new(straumr_time::Timeline::unique);
+            straumr_time::TimeBase::Independent(*ID)
+        }
         fn now(&self) -> Instant {
             assert!(!self.0.load(Ordering::Relaxed), "clock retired");
             ::tokio::time::Instant::now().into_std()

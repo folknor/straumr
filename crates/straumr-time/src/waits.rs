@@ -10,7 +10,7 @@ use std::{
     io::{self, ErrorKind},
     sync::Arc,
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// How long to leave a transport alone that says it is ready and is not. A wait that
@@ -369,7 +369,7 @@ impl Operation {
         {
             let left = end.left();
             if !left.is_zero() {
-                pause(PACE.min(left));
+                pause(left.capped(PACE));
             }
         }
         true
@@ -402,7 +402,7 @@ pub enum Opportunity {
 impl Opportunity {
     /// A hard barrier takes precedence over the ordinary last look.
     #[must_use]
-    pub fn at(now: Instant, end: Deadline, bar: Deadline, may_wait: bool) -> Self {
+    pub fn at(now: crate::Reading, end: Deadline, bar: Deadline, may_wait: bool) -> Self {
         if bar.passed(now) {
             Self::Barred
         } else if !may_wait || end.passed(now) {
@@ -478,15 +478,15 @@ impl Until {
 /// [`TransportWaits::no_input`]. It is used on the thread it was made on, and not kept.
 pub trait Watch {
     /// The time until `end` on the clock of the transport, as [`Deadline::left`].
-    fn left(&self, end: Deadline) -> Duration {
+    fn left(&self, end: Deadline) -> crate::Remaining {
         end.left(self.now())
     }
 
     /// Time on the transport clock. Override this and [`Self::pause`] together
     /// for virtual time, including waits without a deadline.
-    fn now(&self) -> Instant {
+    fn now(&self) -> crate::Reading {
         // real-time: for a transport that waits in the system. Any other says its own.
-        Instant::now()
+        crate::Reading::system()
     }
 
     /// Lets time pass after repeated immediate wakeups without progress. It may take less than
@@ -551,7 +551,7 @@ impl TransportWaits {
     pub fn until(&self, way: Way, own: Deadline, clock: &Arc<dyn Clock>) -> Until {
         let own = Own {
             timeout: own,
-            given: Deadline::NEVER,
+            given: Deadline::Never,
         };
         self.until_by(way, own, clock)
     }
@@ -561,13 +561,14 @@ impl TransportWaits {
     #[cfg(any(feature = "socket", test))]
     pub(crate) fn until_given(&self, way: Way, given: Deadline, clock: &Arc<dyn Clock>) -> Until {
         let own = Own {
-            timeout: Deadline::NEVER,
+            timeout: Deadline::Never,
             given,
         };
         self.until_by(way, own, clock)
     }
 
     fn until_by(&self, way: Way, own: Own, clock: &Arc<dyn Clock>) -> Until {
+        own.end().check(clock.as_ref());
         let mut until = Until {
             transport: std::sync::Arc::clone(&self.0),
             end: own.end(),

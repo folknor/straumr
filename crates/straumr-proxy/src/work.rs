@@ -17,11 +17,12 @@ use std::{
     sync::{Arc, OnceLock},
     task::Poll,
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use straumr_base::{RankedGuard, panics::Contained};
 use straumr_diagnostics::NamedThread;
 use straumr_time::{Clock, Cutoff};
+use straumr_time::{Remaining, Timeout};
 
 /// Runs `work` and lets go of all that it has, and only then reports what happened. A logger
 /// can ask for the very thing that `work` holds, and would wait for itself.
@@ -53,14 +54,14 @@ impl<T> Owned<T> {
     }
 }
 
-/// What is left of the time for one lookup, `Duration::MAX` without a limit.
+/// What is left of the time for one lookup, `straumr_time::Timeout::Off` without a limit.
 /// Only blocking work counts, one's own or shared. Waiting for a place or for
 /// a script's turn does not, so a busy process is not taken for a slow source.
 #[derive(Clone)]
 pub(crate) struct Allowance {
     clock: Arc<dyn Clock>,
-    all: Duration,
-    left: Duration,
+    all: Remaining,
+    left: Remaining,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +76,8 @@ pub(crate) enum Retention {
 }
 
 impl Allowance {
-    pub(crate) fn new(clock: Arc<dyn Clock>, all: Duration) -> Self {
+    pub(crate) fn new(clock: Arc<dyn Clock>, all: impl Into<Timeout>) -> Self {
+        let all = all.into().budget();
         Self {
             clock,
             all,
@@ -95,12 +97,10 @@ impl Allowance {
         self.left.is_zero()
     }
     fn budget(&self) -> Cutoff {
-        Cutoff::after(Arc::clone(&self.clock), self.left)
+        Cutoff::after(Arc::clone(&self.clock), self.left.timeout())
     }
     fn charge(&mut self, spent: Duration) {
-        if let Some(left) = straumr_time::limit(self.left) {
-            self.left = left.saturating_sub(spent);
-        }
+        self.left = self.left.spend(spent);
     }
 }
 
@@ -468,8 +468,8 @@ async fn on_a_thread<A: Send + 'static>(
 }
 
 struct Done<T> {
-    started: Instant,
-    at: Instant,
+    started: straumr_time::Reading,
+    at: straumr_time::Reading,
     value: T,
 }
 
@@ -553,7 +553,7 @@ impl<T> Default for Flight<T> {
 
 impl<T: Send + Sync + 'static> Flight<T> {
     /// The result and when it was there.
-    pub(crate) fn done(&self) -> Option<(Instant, &T)> {
+    pub(crate) fn done(&self) -> Option<(straumr_time::Reading, &T)> {
         self.done.get().map(|done| (done.at, &done.value))
     }
 
@@ -672,7 +672,7 @@ mod tests {
         let (release, hold) = mpsc::channel::<()>();
         let hold = Arc::new(Mutex::new(hold));
         let clock: Arc<dyn Clock> = Arc::new(straumr_time::SystemClock);
-        let time = Allowance::new(clock, Duration::MAX);
+        let time = Allowance::new(clock, Timeout::Off);
         let work = || {
             let (runs, started, hold) = (Arc::clone(&runs), started_tx.clone(), Arc::clone(&hold));
             move |_: &Cutoff| {
@@ -714,7 +714,7 @@ mod tests {
         let runner = Runner::apart();
         let free = places(&runner);
         let clock: Arc<dyn Clock> = Arc::new(straumr_time::SystemClock);
-        let time = Allowance::new(clock, Duration::MAX);
+        let time = Allowance::new(clock, Timeout::Off);
         let flight = Arc::new(Flight::default());
         block_on(async {
             let held: Vec<_> = std::iter::from_fn(|| free.try_take()).collect();
@@ -759,7 +759,7 @@ mod tests {
     fn a_panicking_waiter_cannot_interrupt_publication() {
         let flight = Arc::new(Flight::default());
         let pool = Runner::with_places(0);
-        let mut time = Allowance::new(HandClock::new().handle(), Duration::MAX);
+        let mut time = Allowance::new(HandClock::new().handle(), Timeout::Off);
         let mut other = time.clone();
         let mut waiting = std::pin::pin!(flight.join(&pool, &mut other, |_| 1));
         let (waker, seen) = straumr_test_support::hostile::waker();
@@ -947,7 +947,7 @@ mod tests {
         let clock = HandClock::asked(move |_| {
             assert!(!breaks.load(SeqCst), "a clock of a test");
         });
-        let time = Allowance::new(clock.handle(), Duration::MAX);
+        let time = Allowance::new(clock.handle(), Timeout::Off);
         let flight = Arc::new(Flight::default());
         let kept = Arc::new(Mutex::new(Vec::new()));
         let read = |value: u8, breaks: bool| {
@@ -1060,7 +1060,7 @@ mod tests {
                         Runner::Caller
                     }
                 };
-                let time = Allowance::new(HandClock::new().handle(), Duration::MAX);
+                let time = Allowance::new(HandClock::new().handle(), Timeout::Off);
                 let flight = Arc::new(Flight::default());
                 let (own, mut nested) = (Arc::clone(&flight), time.clone());
                 let inner = runner();
@@ -1087,7 +1087,7 @@ mod tests {
         let runner = Runner::apart();
         let free = places(&runner);
         let clock: Arc<dyn Clock> = Arc::new(straumr_time::SystemClock);
-        let time = Allowance::new(clock, Duration::MAX);
+        let time = Allowance::new(clock, Timeout::Off);
         let flight = Arc::new(Flight::default());
         let (started_tx, started) = mpsc::channel();
         let (release, hold) = mpsc::channel::<()>();
@@ -1116,7 +1116,7 @@ mod tests {
     #[test]
     fn waiting_for_admission_has_its_own_end() {
         let clock = HandClock::new();
-        let time = Allowance::new(clock.handle(), Duration::MAX);
+        let time = Allowance::new(clock.handle(), Timeout::Off);
         let mut waiting = Box::pin(time.admit(&Runner::Caller, std::future::pending::<()>()));
         assert!(block_on(poll_once(&mut waiting)).is_none());
         clock.advance(Duration::from_secs(120));
@@ -1162,9 +1162,9 @@ mod tests {
             second.await.unwrap();
             third.await.unwrap();
         });
-        assert_eq!(*asked.lock().unwrap(), Some(seconds(10)));
-        assert_eq!(times.map(|t| t.left), [seconds(6), seconds(6)]);
-        assert_eq!(late.left, seconds(9));
+        assert_eq!(*asked.lock().unwrap(), Some(Remaining::For(seconds(10))));
+        assert_eq!(times.map(|t| t.left), [Remaining::For(seconds(6)); 2]);
+        assert_eq!(late.left, Remaining::For(seconds(9)));
     }
 }
 

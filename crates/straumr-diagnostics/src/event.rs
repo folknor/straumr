@@ -330,6 +330,8 @@ events! {
     ProxyPacWorkerQuarantined {
         wait: std::time::Duration,
     },
+    /// Quarantine has no expiry.
+    ProxyPacWorkerRetired,
     /// The supplied clock panicked. The next login may proceed immediately.
     ProxyPasswordBackoffSkipped { route: ProxyRoute, },
     /// A password got no verdict, and is not sent again for this long.

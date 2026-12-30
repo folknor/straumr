@@ -1,11 +1,11 @@
 use super::*;
 
 fn expecting<E: Engine>(
-    engine: impl FnOnce(&Settings, ClientConnection, Instant) -> E,
+    engine: impl FnOnce(&Settings, ClientConnection, straumr_time::Reading) -> E,
     body: Body,
 ) -> (Pumped, Call) {
     let (w, first) = wired(engine);
-    let call = queued_as(first, Deadline::NEVER, body, true);
+    let call = queued_as(first, Deadline::Never, body, true);
     (pump_of(w), call)
 }
 /// The time to wait for a 100 is up, and the refusal is there behind an interruption.
@@ -141,7 +141,7 @@ fn a_cancelled_stream_does_not_queue_what_its_reader_returns() {
 
     let response = Arc::default();
     let body = Body::stream(Cancel(Arc::clone(&response)), None);
-    let (mut p, mut call) = pumped(h2, Duration::MAX, body);
+    let (mut p, mut call) = pumped(h2, straumr_time::Timeout::Off, body);
     p.push(&SETTINGS);
     p.run();
     p.push(&H2_HEAD);
@@ -201,8 +201,8 @@ fn readers_that_panic_cost_nobody_an_answer() {
         let (w, first) = wired(h2);
         w.entry.capacity().set_max(3);
         let others = [(); 2].map(|()| w.entry.reserve().unwrap());
-        let mut calls = vec![queued(first, Deadline::NEVER, bombs())];
-        calls.extend(others.map(|r| queued(r, Deadline::NEVER, bombs())));
+        let mut calls = vec![queued(first, Deadline::Never, bombs())];
+        calls.extend(others.map(|r| queued(r, Deadline::Never, bombs())));
         let mut p = pump_of(w);
         p.script.0.lock().unwrap().breaks = Some(vec![frame.to_vec()]);
         p.search();
@@ -223,7 +223,7 @@ fn readers_that_panic_cost_nobody_an_answer() {
         cfg.limits.h2_streams(crate::StreamCount(2)).unwrap();
     });
     let second = w.entry.reserve().unwrap();
-    let calls = [first, second].map(|r| queued(r, Deadline::NEVER, bombs()));
+    let calls = [first, second].map(|r| queued(r, Deadline::Never, bombs()));
     let mut p = pump_of(w);
     p.push(&SETTINGS);
     p.run();
@@ -237,7 +237,7 @@ fn readers_that_panic_cost_nobody_an_answer() {
 /// Bytes behind the end of an answer are a fault too, but not the first.
 #[test]
 fn excess_after_a_failed_write_does_not_hide_it() {
-    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h1, straumr_time::Timeout::Off, Body::empty());
     p.script.0.lock().unwrap().flushes = false;
     p.run();
     {
@@ -309,9 +309,9 @@ fn a_cause_is_dropped_when_the_place_is_free() {
         let cfg = Arc::new(Settings::new(Config::default()).unwrap());
         let (entry, first, line) = Entry::open(slot.connection(), Protocol::Http1, 1, None, None);
         let slot = slot.grant().unwrap().serve(entry.capacity());
-        let call = (!idle).then(|| queued(first, Deadline::NEVER, Body::empty()));
+        let call = (!idle).then(|| queued(first, Deadline::Never, Body::empty()));
         let session = Session::new(
-            h1(&cfg, slot.connection(), Instant::now()),
+            h1(&cfg, slot.connection(), straumr_time::Reading::system()),
             cfg,
             entry.capacity(),
             Security::Hop(Hop::Plain),

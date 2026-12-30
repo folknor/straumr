@@ -18,6 +18,7 @@ use straumr_base::{
     RankedGuard,
     wakers::{CallerWaker, wake_all},
 };
+use straumr_time::Timeout;
 pub use timers::ManualQueueClock;
 
 /// So many at once, and the others wait or are turned away. A clone is the same
@@ -48,7 +49,7 @@ struct Shared {
     parallel: usize,
     /// How many may wait. None do if there is no time or no place to wait for.
     queue: usize,
-    timeout: Duration,
+    timeout: Timeout,
     clock: Option<ManualQueueClock>,
     line: TurnsLock<Line>,
 }
@@ -86,7 +87,7 @@ enum Outcome {
 }
 impl Line {
     /// Settle ties in FIFO order using the clock sampled with the line locked.
-    fn expire(&mut self, now: Instant, wakes: &mut Vec<CallerWaker>) {
+    fn expire(&mut self, now: straumr_time::Reading, wakes: &mut Vec<CallerWaker>) {
         while let Some(first) = self.waiting.first_entry()
             && first.get().end.passed(now)
         {
@@ -97,7 +98,7 @@ impl Line {
         }
     }
     /// A place is given back, and goes to the first who waits.
-    fn release(&mut self, now: Instant, wakes: &mut Vec<CallerWaker>) {
+    fn release(&mut self, now: straumr_time::Reading, wakes: &mut Vec<CallerWaker>) {
         self.expire(now, wakes);
         if let Some((_, waiter)) = self.waiting.pop_first() {
             assert!(waiter.outcome.set(Outcome::Granted).is_ok());
@@ -137,24 +138,24 @@ impl Concurrency {
         Self(Arc::new(Shared {
             parallel,
             queue: 0,
-            timeout: Duration::ZERO,
+            timeout: Timeout::After(Duration::ZERO),
             clock: None,
             line: TurnsLock::default(),
         }))
     }
     /// Make a fresh limit with the same parallelism. Up to `waiting` callers
-    /// may wait for a place for at most `timeout`. [`Duration::MAX`] is unlimited.
+    /// may wait for a place for at most `timeout`. [`straumr_time::Timeout::Off`] is unlimited.
     /// A zero timeout or zero parallelism disables waiting.
     #[must_use]
-    pub fn queue(self, waiting: usize, timeout: Duration) -> Self {
+    pub fn queue(self, waiting: usize, timeout: Timeout) -> Self {
         self.queue_on(None, waiting, timeout)
     }
     /// Like [`Self::queue`] with a manually advanced scheduler.
     #[must_use]
-    pub fn queue_clock(self, clock: ManualQueueClock, waiting: usize, timeout: Duration) -> Self {
+    pub fn queue_clock(self, clock: ManualQueueClock, waiting: usize, timeout: Timeout) -> Self {
         self.queue_on(Some(clock), waiting, timeout)
     }
-    fn queue_on(self, clock: Option<ManualQueueClock>, waiting: usize, timeout: Duration) -> Self {
+    fn queue_on(self, clock: Option<ManualQueueClock>, waiting: usize, timeout: Timeout) -> Self {
         let parallel = self.0.parallel;
         let none = parallel == 0 || timeout.is_zero();
         Self(Arc::new(Shared {
@@ -376,7 +377,9 @@ impl Future for Turn<'_> {
             line.joined += 1;
             // real-time: as in `expire`. Read here, whoever comes later also ends later.
             let end = Deadline::after(now, shared.timeout);
-            arm = end.instant().map(|at| (id, at));
+            if let Deadline::At(at) = end {
+                arm = Some((id, at));
+            }
             self.arrive(&mut line);
             // With the ticket, so that nobody who waits is without.
             if matches!(self.stake, Stake::Unread) {
@@ -563,7 +566,7 @@ mod tests {
 
     #[test]
     fn places_go_round_in_the_order_of_the_line() {
-        let limit = Concurrency::new(1).queue(2, Duration::MAX);
+        let limit = Concurrency::new(1).queue(2, Timeout::Off);
         let first = limit.acquire_blocking().unwrap();
         let bells = [Arc::<Bell>::default(), Arc::default()];
         let mut a = join(&limit, &bells[0]);
@@ -594,7 +597,7 @@ mod tests {
 
     #[test]
     fn whoever_leaves_the_line_takes_no_place_along() {
-        let limit = Concurrency::new(1).queue(3, Duration::MAX);
+        let limit = Concurrency::new(1).queue(3, Timeout::Off);
         let place = limit.acquire_blocking().unwrap();
         let bell = Arc::<Bell>::default();
         let (a, b) = (join(&limit, &bell), join(&limit, &bell));
@@ -615,7 +618,7 @@ mod tests {
     fn waiting_turns_keep_their_own_expired_outcomes() {
         let mut at = Instant::now();
         let clock = ManualQueueClock::new(at);
-        let limit = Concurrency::new(1).queue_clock(clock.clone(), 1, SHORT);
+        let limit = Concurrency::new(1).queue_clock(clock.clone(), 1, Timeout::After(SHORT));
         let place = limit.acquire_blocking().unwrap();
         let bell = Arc::default();
         let mut old = Vec::new();
@@ -638,7 +641,7 @@ mod tests {
 
     #[test]
     fn a_caller_that_moves_is_woken_where_it_is() {
-        let limit = Concurrency::new(1).queue(1, Duration::MAX);
+        let limit = Concurrency::new(1).queue(1, Timeout::Off);
         let place = limit.acquire_blocking().unwrap();
         let (old, new) = (Arc::<Bell>::default(), Arc::<Bell>::default());
         let mut turn = join(&limit, &old);
@@ -653,7 +656,7 @@ mod tests {
         let start = Instant::now();
         let clock = ManualQueueClock::new(start);
         let limits: Vec<_> = (0..128)
-            .map(|_| Concurrency::new(1).queue_clock(clock.clone(), 2, SHORT))
+            .map(|_| Concurrency::new(1).queue_clock(clock.clone(), 2, Timeout::After(SHORT)))
             .collect();
         let places: Vec<_> = limits
             .iter()
@@ -674,7 +677,7 @@ mod tests {
 
     #[test]
     fn a_wait_ends_on_time_and_cancellation_disarms_it() {
-        let limit = Concurrency::new(1).queue(2, SHORT);
+        let limit = Concurrency::new(1).queue(2, Timeout::After(SHORT));
         for _ in 0..2 {
             let place = limit.acquire_blocking().unwrap();
             let start = Instant::now();
@@ -691,7 +694,11 @@ mod tests {
             drop(place);
         }
         let clock = ManualQueueClock::new(Instant::now());
-        let limit = Concurrency::new(1).queue_clock(clock.clone(), 1, Duration::from_secs(9999));
+        let limit = Concurrency::new(1).queue_clock(
+            clock.clone(),
+            1,
+            Timeout::After(Duration::from_secs(9999)),
+        );
         let place = limit.acquire_blocking().unwrap();
         let turn = join(&limit, &Arc::default());
         assert_eq!(clock.pending(), 1);
@@ -703,14 +710,14 @@ mod tests {
     /// Whatever the keeper is doing, a place that comes too late is not theirs.
     #[test]
     fn nobody_gets_a_place_or_keeps_one_out_after_its_time() {
-        let limit = Concurrency::new(1).queue(1, Duration::from_secs(9999));
+        let limit = Concurrency::new(1).queue(1, Timeout::After(Duration::from_secs(9999)));
         let place = limit.acquire_blocking().unwrap();
         let bell = Arc::<Bell>::default();
         let mut late = join(&limit, &bell);
         // The keeper has not noticed.
         let mut line = limit.0.line();
         let mut first = line.waiting.first_entry().unwrap();
-        first.get_mut().end = Deadline::at(Instant::now());
+        first.get_mut().end = Deadline::At(straumr_time::Reading::system());
         drop(line);
         assert!(limit.seat().is_some());
         assert_eq!(bell.rung(), 1);
@@ -747,7 +754,7 @@ mod tests {
     /// Whoever comes in between, an upload that was let in gets its turn.
     #[test]
     fn a_seat_is_room_to_wait_later() {
-        let limit = Concurrency::new(1).queue(1, Duration::MAX);
+        let limit = Concurrency::new(1).queue(1, Timeout::Off);
         let two = [limit.seat().unwrap(), limit.seat().unwrap()];
         assert!(limit.seat().is_none());
         // They have no place yet, and take none from anybody.
@@ -777,12 +784,12 @@ mod tests {
     /// late.
     #[test]
     fn an_upload_counts_until_somebody_lets_go_of_it() {
-        let limit = Concurrency::new(1).queue(1, Duration::from_secs(9999));
+        let limit = Concurrency::new(1).queue(1, Timeout::After(Duration::from_secs(9999)));
         let place = limit.acquire_blocking().unwrap();
         let expire = || {
             let mut line = limit.0.line();
             let mut first = line.waiting.first_entry().unwrap();
-            first.get_mut().end = Deadline::at(Instant::now());
+            first.get_mut().end = Deadline::At(straumr_time::Reading::system());
         };
         let mut turns = Vec::new();
         for _ in 0..2 {
@@ -824,10 +831,10 @@ mod tests {
     #[test]
     fn a_queue_with_no_room_or_no_time_is_none() {
         for (parallel, waiting, timeout) in [
-            (0, 5, straumr_test_support::patience()),
-            (0, 5, Duration::MAX),
-            (1, 0, straumr_test_support::patience()),
-            (1, 5, Duration::ZERO),
+            (0, 5, straumr_test_support::patience().into()),
+            (0, 5, Timeout::Off),
+            (1, 0, straumr_test_support::patience().into()),
+            (1, 5, Duration::ZERO.into()),
         ] {
             let limit = Concurrency::new(parallel).queue(waiting, timeout);
             let place = now(&limit).expect("no wait").ok();
@@ -839,7 +846,7 @@ mod tests {
     #[test]
     fn a_timer_that_stops_releases_the_waiter_and_names_the_refusal() {
         let clock = ManualQueueClock::new(Instant::now());
-        let limit = Concurrency::new(1).queue_clock(clock.clone(), 1, SHORT);
+        let limit = Concurrency::new(1).queue_clock(clock.clone(), 1, Timeout::After(SHORT));
         let place = limit.acquire_blocking().unwrap();
         let bell = Arc::default();
         let mut turn = join(&limit, &bell);
@@ -871,8 +878,11 @@ mod tests {
     fn without_a_thread_to_keep_the_time_nobody_waits() {
         let clock = ManualQueueClock::new(Instant::now());
         clock.refuse(true);
-        let limit =
-            Concurrency::new(1).queue_clock(clock.clone(), 5, straumr_test_support::patience());
+        let limit = Concurrency::new(1).queue_clock(
+            clock.clone(),
+            5,
+            Timeout::After(straumr_test_support::patience()),
+        );
         let place = limit.acquire_blocking().unwrap();
         let error = now(&limit).unwrap().unwrap_err();
         let cause = std::error::Error::source(&error).unwrap();
@@ -906,7 +916,7 @@ mod tests {
             }
         }
 
-        let limit = Concurrency::new(1).queue(1, Duration::MAX);
+        let limit = Concurrency::new(1).queue(1, Timeout::Off);
         let place = limit.acquire_blocking().unwrap();
         for replace in [false, true] {
             let mut turn = Box::pin(limit.acquire());
@@ -928,7 +938,7 @@ mod tests {
 
     #[test]
     fn a_waker_that_panics_strands_nobody() {
-        let limit = Concurrency::new(1).queue(2, SHORT);
+        let limit = Concurrency::new(1).queue(2, Timeout::After(SHORT));
         let place = limit.acquire_blocking().unwrap();
         let (bad, good) = (Arc::new(Bell(AtomicUsize::new(0), true)), Arc::default());
         let _a = join(&limit, &bad);
@@ -949,7 +959,7 @@ mod tests {
     /// the end every place is back.
     #[test]
     fn a_crowd_never_has_more_places_than_there_are() {
-        let limit = Concurrency::new(3).queue(64, straumr_test_support::patience());
+        let limit = Concurrency::new(3).queue(64, Timeout::After(straumr_test_support::patience()));
         let (inside, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let (tx, served) = mpsc::channel();
         thread::scope(|scope| {

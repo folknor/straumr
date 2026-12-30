@@ -231,6 +231,11 @@ fn a_blocking_session_sends_nothing_behind_a_known_end() {
     }
     // own clock: making a sleep on it lets others go on and waits for them.
     impl straumr_sftp::Clock for Gated {
+        fn base(&self) -> straumr_time::TimeBase {
+            static ID: std::sync::LazyLock<straumr_time::Timeline> =
+                std::sync::LazyLock::new(straumr_time::Timeline::unique);
+            straumr_time::TimeBase::Independent(*ID)
+        }
         fn now(&self) -> std::time::Instant {
             self.time
         }

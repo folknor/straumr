@@ -1031,8 +1031,8 @@ impl From<Error> for io::Error {
         };
         let kind = error.kind().classification().terminal.unwrap_or_else(|| {
             match below().unwrap_or(Io::Other) {
-                Io::TimedOut | Io::WouldBlock | Io::Interrupted => Io::ConnectionAborted,
-                kind => kind,
+                Io::Interrupted => Io::ConnectionAborted,
+                kind => straumr_time::terminal_timeout(kind).unwrap_or(kind),
             }
         });
         Self::new(kind, error)

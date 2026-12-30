@@ -107,7 +107,7 @@ fn foreign_upgrades_and_abort() {
     assert!(ws.read().is_err());
     let stop = server.stop.clone();
     server.ended();
-    assert_eq!(stop.wait(patience()), 0);
+    assert_eq!(stop.wait(straumr_time::Timeout::After(patience())), 0);
 }
 
 fn parked(subscribers: std::sync::Arc<std::sync::Mutex<Vec<Notify>>>) -> App {
@@ -250,7 +250,7 @@ fn a_parked_session_holds_no_thread_for_a_peer_that_takes_nothing() {
     let (tx, ended) = mpsc::channel();
     let (server, connect) = demo(
         // The only end of a write that waits for its peer.
-        |server| server.config.transport.write_timeout = BEYOND,
+        |server| server.config.transport.write_timeout = straumr_time::Timeout::After(BEYOND),
         move |up, _| {
             let (tx, mut stream) = (tx.clone(), up.stream);
             let mut first = true;
@@ -291,7 +291,7 @@ fn a_parked_session_holds_no_thread_for_a_peer_that_takes_nothing() {
 fn a_parked_session_ends_with_a_write_that_has_no_time_left() {
     use straumr_server::FailureCause;
     let spend = |stream: &mut Stream, how: &str| {
-        stream.set_write_timeout(Duration::ZERO);
+        stream.set_write_timeout(straumr_time::Timeout::After(Duration::ZERO));
         let error = match how {
             "write" => stream.write(b"x").unwrap_err(),
             "flush" => stream.flush().unwrap_err(),
@@ -370,7 +370,7 @@ fn a_parked_session_keeps_the_reason_it_had_before_its_output_failed() {
                 let mut stream = up.stream;
                 Ok(move |_: Event| -> io::Result<Next> {
                     let own = io::Error::other("out of news");
-                    stream.set_write_timeout(Duration::ZERO);
+                    stream.set_write_timeout(straumr_time::Timeout::After(Duration::ZERO));
                     let output = stream.write(b"no more").unwrap_err();
                     Err(if passed_on {
                         io::Error::other(output)
@@ -580,19 +580,22 @@ fn a_session_that_is_done_with_has_sent_everything() {
 #[test]
 fn a_parked_session_ends_when_its_peer_takes_nothing_for_the_write_timeout() {
     use straumr_server::{Cancelled, FailureCause};
-    for total in [Duration::MAX, SHORT] {
+    for total in [
+        straumr_time::Timeout::Off,
+        straumr_time::Timeout::After(SHORT),
+    ] {
         let clock = HandClock::new();
         let (opens, opened) = mpsc::channel();
         let (tx, events) = mpsc::sync_channel(4);
         let (server, connect) = demo(
             |server| {
-                server.config.transport.write_timeout = if total == Duration::MAX {
-                    SHORT
+                server.config.transport.write_timeout = if total == straumr_time::Timeout::Off {
+                    straumr_time::Timeout::After(SHORT)
                 } else {
-                    Duration::MAX
+                    straumr_time::Timeout::Off
                 };
                 server.config.transport.connection_timeout = total;
-                if total != Duration::MAX {
+                if total != straumr_time::Timeout::Off {
                     server.config.transport.clocks.monotonic = Some(clock.handle());
                 }
                 server.admission.max_connections = 1;
@@ -612,7 +615,7 @@ fn a_parked_session_ends_when_its_peer_takes_nothing_for_the_write_timeout() {
         let ListenerEvent::Failure { phase, cause, .. } = support::next(&events) else {
             panic!("another event");
         };
-        let expected = if total == Duration::MAX {
+        let expected = if total == straumr_time::Timeout::Off {
             (Phase::Upgrade, FailureCause::Timeout)
         } else {
             (
@@ -696,7 +699,7 @@ fn the_time_of_a_connection_can_end_in_a_call_of_its_session() {
     let hand = std::sync::Arc::clone(&clock);
     let (server, connect) = demo(
         |server| {
-            server.config.transport.connection_timeout = SHORT;
+            server.config.transport.connection_timeout = straumr_time::Timeout::After(SHORT);
             server.config.transport.clocks.monotonic = Some(clock.handle());
             *server = std::mem::replace(server, Server::new(App::default())).with_events(tx);
         },
@@ -731,11 +734,11 @@ fn connection_timeout_ends_the_waits_of_a_silent_peer() {
     let opened = std::sync::Arc::default();
     let mut server = Server::new(parked(std::sync::Arc::clone(&opened))).with_events(tx);
     let clock = HandClock::new();
-    server.config.transport.connection_timeout = SHORT;
+    server.config.transport.connection_timeout = straumr_time::Timeout::After(SHORT);
     server.config.transport.clocks.monotonic = Some(clock.handle());
     server.admission.max_connections = 1;
     server.admission.max_pending = 1;
-    server.admission.admission_timeout = Duration::from_secs(3600);
+    server.admission.admission_timeout = straumr_time::Timeout::After(Duration::from_secs(3600));
     let server = Running::start(server);
     let mut session =
         straumr_ws::blocking::connect(server.connect().into_timed(), "a", "/ws").unwrap();
@@ -781,7 +784,8 @@ fn a_session_that_took_over_hears_that_its_time_is_up() {
                 .unwrap();
             let (head, connection) = upgrade.into_parts();
             Reply::takeover(head, move |mut up| {
-                up.stream.set_read_timeout(SHORT / 8);
+                up.stream
+                    .set_read_timeout(straumr_time::Timeout::After(SHORT / 8));
                 let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, connection);
                 let mut timeouts = 0;
                 let error = loop {
@@ -814,7 +818,7 @@ fn a_session_that_took_over_hears_that_its_time_is_up() {
     let (tx, events) = mpsc::sync_channel(8);
     let mut server = Server::new(app).with_events(tx);
     let clock = HandClock::new();
-    server.config.transport.connection_timeout = BEYOND;
+    server.config.transport.connection_timeout = straumr_time::Timeout::After(BEYOND);
     server.config.transport.clocks.monotonic = Some(clock.handle());
     let server = Running::start(server);
     let _session =

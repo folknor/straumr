@@ -114,6 +114,8 @@
 //! its deadline at that point, with the rules then in force. A refusal
 //! (including a peer Close that got there first) reaches the next sending
 //! operation, even after [`RecvHalf::reunite`]. Flush to learn the outcome.
+#[cfg(test)]
+use std::time::Instant;
 
 use std::{
     fmt,
@@ -124,7 +126,7 @@ use std::{
     pin::{Pin, pin},
     sync::Arc,
     task::{Context, Poll, Wake, Waker, ready},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use straumr_base::{
     RankedGuard, nothing_locked,
@@ -260,8 +262,6 @@ impl Turn<'_, '_> {
 // The connection and its stream
 
 struct Timer {
-    /// What the sleep is armed for, not always what a side wants.
-    at: Instant,
     /// Only reached through `&mut`: the wrapper keeps a [`WebSocket`] `Sync`
     /// without asking that of a clock's sleep, and adds nothing to its size,
     /// which every idle connection pays for.
@@ -281,7 +281,7 @@ struct Core<S> {
     start: crate::keepalive::Epoch,
     timer: Option<Timer>,
     /// Both halves share the timer for the earlier deadline.
-    wanted: [Option<Instant>; 2],
+    wanted: [Option<straumr_time::Reading>; 2],
 }
 
 impl<S> Core<S> {
@@ -337,15 +337,19 @@ impl<S> Core<S> {
         // The clock and its sleep, which is polled or dropped.
         nothing_locked();
         let (own, other) = (turn.side.index(), turn.side.other().index());
-        self.wanted[own] = at.and_then(|ms| {
+        self.wanted[own] = at.map(|ms| {
             self.start
                 .deadline(Duration::from_millis(ms.as_u64()))
-                .instant()
+                .expect("finite delay")
         });
         while let Some(first) = self.wanted.into_iter().flatten().min() {
             // Keep an earlier timer through a burst of traffic. Its one
             // extra wake costs less than rearming on every message.
-            if self.timer.as_ref().is_some_and(|timer| timer.at > first) {
+            if self
+                .timer
+                .as_mut()
+                .is_some_and(|timer| timer.sleep.get_mut().target() > first)
+            {
                 self.retire_timer();
             }
             ready!(turn.active());
@@ -354,10 +358,9 @@ impl<S> Core<S> {
                 let reading = straumr_time::now(self.clock.as_ref());
                 ready!(turn.active());
                 let sleep =
-                    straumr_time::Arm::new(self.clock.as_ref(), Deadline::at(first), reading)
+                    straumr_time::Arm::new(self.clock.as_ref(), Deadline::At(first), reading)
                         .expect("finite deadline");
                 self.timer = Some(Timer {
-                    at: sleep.target(),
                     sleep: SyncWrapper::new(sleep),
                 });
             }
@@ -366,7 +369,7 @@ impl<S> Core<S> {
             let pending = timer.sleep.get_mut().poll(turn.cx).is_pending();
             ready!(turn.active());
             let now = straumr_time::now(self.clock.as_ref());
-            if pending && now < timer.at {
+            if pending && now < timer.sleep.get_mut().target() {
                 return Poll::Pending;
             }
             self.retire_timer();
@@ -1194,6 +1197,11 @@ fn observer_can_access_the_other_half_after_a_turn() {
     struct Inspect;
     // own clock: it looks from inside each reading, sleep and drop.
     impl Clock for Inspect {
+        fn base(&self) -> straumr_time::TimeBase {
+            static ID: std::sync::LazyLock<straumr_time::Timeline> =
+                std::sync::LazyLock::new(straumr_time::Timeline::unique);
+            straumr_time::TimeBase::Independent(*ID)
+        }
         fn now(&self) -> Instant {
             inspect();
             ::tokio::time::Instant::now().into_std()

@@ -908,7 +908,7 @@ mod tests {
                     .body(Body::bytes("data"));
                 req.expect_continue = true;
                 req.decoded_limit = Some(DecodedBytes(7));
-                req.head_timeout = Some(Duration::from_secs(2));
+                req.head_timeout = Some(straumr_time::Timeout::After(Duration::from_secs(2)));
                 let fields = [
                     CONTENT_TYPE,
                     CONTENT_DISPOSITION,
@@ -937,7 +937,10 @@ mod tests {
                 assert_eq!(request.expect_continue, !rewrite);
                 assert_eq!(request.body.is_empty(), rewrite);
                 assert_eq!(request.decoded_limit, Some(DecodedBytes(7)));
-                assert_eq!(request.head_timeout, Some(Duration::from_secs(2)));
+                assert_eq!(
+                    request.head_timeout,
+                    Some(straumr_time::Timeout::After(Duration::from_secs(2)))
+                );
                 assert_eq!(request.headers["want-content-digest"], "sha-256=1");
                 for k in fields {
                     assert_eq!(request.headers.contains_key(k), !rewrite);

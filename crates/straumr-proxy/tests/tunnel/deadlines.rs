@@ -286,7 +286,7 @@ fn an_answer_that_comes_too_late_is_not_followed_up() {
     let asked = Asked::default();
     let greeted = Arc::clone(&asked);
     let addr = serve(move |mut s| {
-        s.set_read_timeout(None);
+        s.set_read_timeout(straumr_time::Timeout::Off);
         socks_greeting(&mut s);
         greeted.fetch_add(1, SeqCst);
         late.lock().unwrap().recv().unwrap();
@@ -317,8 +317,11 @@ fn a_lookup_that_hangs_leaves_places_for_other_connectors() {
     let hangs = Arc::clone(&entered);
     let clock = HandClock::new();
     let with = |b: straumr_proxy::ResolverBuilder| {
-        let b = b.environment([("", ""); 0]).lookup_timeout(Duration::MAX);
-        ProxyConnector::new_with_clock(b.build(), clock.handle()).with_timeout(CONNECT_TIME)
+        let b = b
+            .environment([("", ""); 0])
+            .lookup_timeout(straumr_time::Timeout::Off);
+        ProxyConnector::new_with_clock(b.build(), clock.handle())
+            .with_timeout(straumr_time::Timeout::After(CONNECT_TIME))
     };
     let hung = with(
         Resolver::builder().settings(straumr_proxy::SettingsSource::reader(move |_| {
@@ -359,7 +362,10 @@ fn a_timeout_can_be_off_or_huge() {
     });
     let slow = slow.address();
     let closed = ClosedPort::new();
-    for timeout in [Duration::MAX, Duration::MAX - Duration::from_nanos(1)] {
+    for timeout in [
+        straumr_time::Timeout::Off,
+        straumr_time::Timeout::After(Duration::MAX - Duration::from_nanos(1)),
+    ] {
         let routes = [closed.address(), slow].map(|a| format!("http://{a}"));
         let c = through(&[&routes[0], &routes[1]]).with_timeout(timeout);
         let hello = |s: &mut dyn Read| {
@@ -397,7 +403,12 @@ fn a_timeout_can_be_off_or_huge() {
             let c = through(&[&routes[0], &format!("http://{proxy}")]).with_timeout(timeout);
             let client = BlockingClient::try_new(Config {
                 connector: Arc::new(straumr_proxy::HttpConnector::new(c)),
-                connect_timeout: straumr_http::NonZeroDuration::new(timeout).unwrap(),
+                connect_timeout: match timeout {
+                    straumr_time::Timeout::After(span) => {
+                        straumr_http::NonZeroDuration::new(span).unwrap().into()
+                    }
+                    straumr_time::Timeout::Off => straumr_time::Timeout::Off,
+                },
                 total_timeout: timeout,
                 ..Config::default()
             })

@@ -3,6 +3,8 @@ use crate::{
     Cancelled, ListensOn,
     admission::{Change, Drain, Stage, Term, Why},
 };
+#[cfg(test)]
+use std::time::Duration;
 use std::{
     cell::Cell,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -102,11 +104,11 @@ fn server(
     let admission = Admission {
         max_connections: limits.0,
         max_pending: limits.1,
-        admission_timeout: STEP * 2,
-        head_grace: STEP,
+        admission_timeout: straumr_time::Timeout::After(STEP * 2),
+        head_grace: straumr_time::Timeout::After(STEP),
         // Longer than any test takes.
-        accept_retry: STEP * 3600,
-        drain_timeout: STEP * 5,
+        accept_retry: crate::NonZeroDuration::new(STEP * 3600).unwrap(),
+        drain_timeout: straumr_time::Timeout::After(STEP * 5),
         ..Admission::default()
     };
     let hall = Arc::new(Hall::new(Nobody, Arc::default()));
@@ -118,7 +120,7 @@ fn server(
     let door = Door::new(
         (Arc::clone(&hall), sink.clone()),
         admission,
-        Duration::MAX,
+        straumr_time::Timeout::Off,
         (
             ListenerNumbers::new(7, sockets.len()).unwrap(),
             sockets.collect(),
@@ -192,7 +194,7 @@ fn who_comes_is_let_in_waits_or_is_turned_away() {
     assert!(door.accepted(Position(0), Ok(("third", PEER))).is_none());
     assert_eq!(server.rejected(), 1);
     // The grace of the first ends before the wait of the second.
-    assert_eq!(wait(&mut door).until, Deadline::at(clock.time() + STEP));
+    assert_eq!(wait(&mut door).until, Deadline::At(clock.time() + STEP));
 
     // Its place comes free as somebody new connects. Whoever has waited gets it.
     drop(first);
@@ -221,14 +223,14 @@ fn nobody_gets_a_place_whose_time_is_up() {
                 .kept()
         );
         assert!(door.accepted(Position(0), Ok(("second", PEER))).is_none());
-        assert_eq!(wait(&mut door).until, Deadline::at(clock.time() + STEP * 2));
+        assert_eq!(wait(&mut door).until, Deadline::At(clock.time() + STEP * 2));
         clock.advance(STEP * 2);
         drop(first);
         if fresh {
             let third = door.accepted(Position(0), Ok(("third", PEER)));
             assert_eq!(who(third.as_ref()), Some("third"));
         } else {
-            assert_eq!(wait(&mut door).until, Deadline::NEVER);
+            assert_eq!(wait(&mut door).until, Deadline::Never);
         }
         assert_eq!(server.rejected(), 1);
     }
@@ -279,7 +281,7 @@ fn whoever_was_told_of_too_late_does_not_wait() {
     let _first = door.accepted(Position(0), Ok(("first", PEER))).unwrap();
     assert!(door.accepted(Position(0), Ok(("second", PEER))).is_none());
     assert_eq!(server.rejected(), 1);
-    assert_eq!(door.next_deadline(), Deadline::NEVER);
+    assert_eq!(door.next_deadline(), Deadline::Never);
 }
 
 /// Without a queue there is still the place that is free right now, and without a place nobody.
@@ -425,7 +427,7 @@ fn the_clock_can_start_or_end_the_drain_during_a_budget_check() {
         hall.shutdown();
         now
     });
-    assert_eq!(draining, Ok((now, Deadline::at(now + STEP * 5))));
+    assert_eq!(draining, Ok((now, Deadline::At(now + STEP * 5))));
     let aborted = hall.check(|| {
         hall.abort();
         now
@@ -496,7 +498,7 @@ fn a_drain_ends_with_the_last_connection_or_cuts_it_off() {
         term.close(door).unwrap();
         assert_eq!(server.closed.get(), 1);
         assert!(server.hall.token().stopping());
-        let end = Deadline::at(clock.time() + STEP * 5);
+        let end = Deadline::At(clock.time() + STEP * 5);
         let Drain::Wait { until, count: 1 } = term.drain(clock.time()) else {
             panic!("there is one, and time")
         };
@@ -527,7 +529,7 @@ fn a_drain_ends_with_the_last_connection_or_cuts_it_off() {
             if late {
                 Err(Cancelled::DrainExpired)
             } else {
-                Ok(Deadline::NEVER)
+                Ok(Deadline::Never)
             }
         );
         assert_eq!(

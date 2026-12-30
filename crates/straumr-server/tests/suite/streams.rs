@@ -41,10 +41,13 @@ const DRIVERS: &[Driver] = &[
     Driver::Tokio,
 ];
 
-fn config(silence: Duration, heartbeat: Duration) -> Config {
+fn config(silence: straumr_time::Timeout, heartbeat: impl Into<straumr_time::Timeout>) -> Config {
     let mut config = Config {
         silence,
-        heartbeat: NonZeroDuration::new(heartbeat).unwrap(),
+        heartbeat: match heartbeat.into() {
+            straumr_time::Timeout::After(t) => NonZeroDuration::new(t).unwrap().into(),
+            straumr_time::Timeout::Off => straumr_time::Timeout::Off,
+        },
         ..Config::default()
     };
     // Nothing else is to wake a thread in time for a heartbeat.
@@ -229,9 +232,9 @@ fn led_by_heartbeats(
 fn a_quiet_event_stream_goes_on_with_heartbeats() {
     for &driver in DRIVERS {
         for config in [
-            config(BEYOND, SHORT),
+            config(straumr_time::Timeout::After(BEYOND), SHORT),
             // Half of the silence comes first.
-            config(SHORT * 10, BEYOND),
+            config(straumr_time::Timeout::After(SHORT * 10), BEYOND),
         ] {
             let body = led_by_heartbeats(driver, config, |rx| Reply::sse_chunks(rx.map(Ok)));
             assert!(beaten(&body, &EVENTS), "{driver:?} {body:?}");
@@ -266,7 +269,12 @@ fn heartbeats_go_through_the_filters() {
             }
         };
         let reply = move || Reply::sse_chunks(rx.clone().map(Ok)).filter_body(Loud);
-        let (body, whole, ended) = get_seen(driver, config(BEYOND, SHORT), reply, seen);
+        let (body, whole, ended) = get_seen(
+            driver,
+            config(straumr_time::Timeout::After(BEYOND), SHORT),
+            reply,
+            seen,
+        );
         assert!(whole && ended.is_none());
         let body = body.replace(&changed, beat());
         assert!(beaten(&body, &[EVENT]), "{driver:?} {body:?}");
@@ -278,22 +286,26 @@ fn heartbeats_go_through_the_filters() {
 #[test]
 fn a_pipe_has_heartbeats_between_events_only() {
     let (worker, started) = mpsc::channel();
-    let body = led_by_heartbeats(Driver::Tokio, config(BEYOND, SHORT), move |rx| {
-        let (mut tx, reply) = runtime::sse();
-        let writer = tokio::spawn(async move {
-            while let Ok(event) = rx.recv().await {
-                for byte in event.bytes() {
-                    tx.write_all(&[byte]).await.unwrap();
-                    if byte == b':' {
-                        // real-time: long enough for a heartbeat at the wrong place.
-                        tokio::time::sleep(SHORT * 3).await;
+    let body = led_by_heartbeats(
+        Driver::Tokio,
+        config(straumr_time::Timeout::After(BEYOND), SHORT),
+        move |rx| {
+            let (mut tx, reply) = runtime::sse();
+            let writer = tokio::spawn(async move {
+                while let Ok(event) = rx.recv().await {
+                    for byte in event.bytes() {
+                        tx.write_all(&[byte]).await.unwrap();
+                        if byte == b':' {
+                            // real-time: long enough for a heartbeat at the wrong place.
+                            tokio::time::sleep(SHORT * 3).await;
+                        }
                     }
                 }
-            }
-        });
-        worker.send(writer).unwrap();
-        reply
-    });
+            });
+            worker.send(writer).unwrap();
+            reply
+        },
+    );
     // The runtime has ended, so the writer must be complete.
     let writer = started.recv_timeout(patience()).unwrap();
     futures_lite::future::block_on(writer).unwrap();
@@ -330,16 +342,23 @@ fn silence_still_ends_what_should_not_be_quiet() {
     for &driver in DRIVERS {
         let silence = SHORT * 4;
         for case in 0..6 {
-            let heartbeat = if case == 0 { Duration::MAX } else { SHORT };
-            let (body, whole, ended) =
-                get(driver, config(silence, heartbeat), move || match case {
+            let heartbeat = if case == 0 {
+                straumr_time::Timeout::Off
+            } else {
+                straumr_time::Timeout::After(SHORT)
+            };
+            let (body, whole, ended) = get(
+                driver,
+                config(straumr_time::Timeout::After(silence), heartbeat),
+                move || match case {
                     0 => quiet(&[EVENT]),
                     1 => quiet(&["data: x\n"]),
                     2 => quiet(&[EVENT]).filter_body(Swallow),
                     3 => quiet(&[]).filter_body(Nine).filter_body(Hide),
                     4 => quiet(&[]).filter_body(Nine),
                     _ => Reply::chunks(FinalStatus::OK, None, stuck(&[EVENT])),
-                });
+                },
+            );
             let expected = match case {
                 1 => "data: x\n",
                 2..=4 => "",
@@ -358,7 +377,7 @@ fn silence_still_ends_what_should_not_be_quiet() {
 fn a_busy_source_that_says_nothing_is_silent() {
     for &driver in DRIVERS {
         for case in 0..2 {
-            let config = config(SHORT, Duration::from_nanos(1));
+            let config = config(straumr_time::Timeout::After(SHORT), Duration::from_nanos(1));
             let (body, whole, ended) = get(driver, config, move || match case {
                 0 => Reply::chunks(FinalStatus::OK, None, stream::repeat_with(|| Ok(""))),
                 _ => Reply::sse_chunks(stuck(&["data: x\n"])),
@@ -396,7 +415,7 @@ fn a_heartbeat_notices_that_the_client_is_gone() {
     });
     let (events_tx, events) = mpsc::sync_channel(8);
     let mut server = web::blocking::Server::new(app).with_events(events_tx);
-    server.config = config(Duration::MAX, SHORT);
+    server.config = config(straumr_time::Timeout::Off, SHORT);
     let running = support::Running::start(server);
     let mut peer = running.send(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     let mut out = Vec::new();

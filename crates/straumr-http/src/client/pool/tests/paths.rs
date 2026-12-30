@@ -16,7 +16,7 @@ impl Ways {
             pool: Pool::new(&cfg, ClientPurpose::Application),
             key: key("a.test"),
             home: home(),
-            end: Cutoff::after(clock.handle(), Duration::MAX),
+            end: Cutoff::after(clock.handle(), straumr_time::Timeout::Off),
             clock,
             cfg,
         }
@@ -41,7 +41,7 @@ impl Ways {
         let mut origins = self.pool.lock();
         let used = self.pool.number(&mut origins);
         let origin = origins.get_mut(&self.key).unwrap();
-        self.pool.learn(origin, asked, way, used, self.clock.now());
+        self.pool.learn(origin, asked, way, used, self.clock.time());
     }
     /// A connection that goes this way, and is idle from then on.
     async fn open(&self, way: &RouteId) {
@@ -278,7 +278,13 @@ async fn an_answer_that_is_older_than_what_was_forgotten_is_not_kept() {
 #[tokio::test]
 async fn a_route_is_remembered_from_its_last_use() {
     let ways = Ways::new(Config::default());
-    let timeout = ways.cfg.idle_pool.unwrap().timeout.get();
+    let timeout = ways
+        .cfg
+        .idle_pool
+        .unwrap()
+        .timeout
+        .get()
+        .expect("finite test budget");
     let [way, other] = two_ways();
     let asked = ways.ask("/a");
     ways.open(&way).await;

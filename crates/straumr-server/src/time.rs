@@ -11,8 +11,8 @@ pub(crate) use straumr_time::{Deadline, MAX_WAIT};
 /// with that timer and is never re-arbitrated here.
 pub(crate) fn budget(
     total: Deadline,
-    observed: Result<(Instant, Deadline), Cancelled>,
-) -> Result<(Instant, Deadline), Cancelled> {
+    observed: Result<(straumr_time::Reading, Deadline), Cancelled>,
+) -> Result<(straumr_time::Reading, Deadline), Cancelled> {
     let (now, drain) = observed?;
     if total.passed(now) {
         return Err(Cancelled::ConnectionDeadline);
@@ -126,7 +126,11 @@ pub(crate) fn said(error: &io::Error) -> &io::Error {
 }
 
 /// What is left until `end`, or the error for a budget that ran out.
-pub(crate) fn left(end: Deadline, now: Instant, b: Budget) -> Transfer<Duration> {
+pub(crate) fn left(
+    end: Deadline,
+    now: straumr_time::Reading,
+    b: Budget,
+) -> Transfer<straumr_time::Remaining> {
     if end.passed(now) {
         Err(Halt::Budget(b))
     } else {
@@ -177,18 +181,18 @@ pub(crate) fn attempt<T>(result: io::Result<T>) -> Transfer<Attempt<T>> {
 /// can fire ahead of the caller's clock.
 #[cfg(any(test, feature = "web"))]
 pub(crate) fn retry<T>(
-    left: impl FnMut() -> Transfer<Duration>,
-    op: impl FnMut(Duration) -> Transfer<Attempt<T>>,
+    left: impl FnMut() -> Transfer<straumr_time::Remaining>,
+    op: impl FnMut(straumr_time::Remaining) -> Transfer<Attempt<T>>,
 ) -> Transfer<T> {
-    retry_in_steps(|| Duration::MAX, left, op)
+    retry_in_steps(|| PAUSE, left, op)
 }
 
 /// [`retry`] for an `op` that waits for less than it is given: `step` says how long it may at the
 /// moment. No pause is longer than that either, for the sake of what is looked at in between.
 pub(crate) fn retry_in_steps<T>(
     step: impl Fn() -> Duration,
-    mut left: impl FnMut() -> Transfer<Duration>,
-    mut op: impl FnMut(Duration) -> Transfer<Attempt<T>>,
+    mut left: impl FnMut() -> Transfer<straumr_time::Remaining>,
+    mut op: impl FnMut(straumr_time::Remaining) -> Transfer<Attempt<T>>,
 ) -> Transfer<T> {
     loop {
         let budget = left()?;
@@ -204,7 +208,7 @@ pub(crate) fn retry_in_steps<T>(
                     // takes time too.
                     let left = left()?;
                     // real-time: as above.
-                    thread::sleep(owed(step(), start.elapsed()).min(left));
+                    thread::sleep(left.capped(owed(step(), start.elapsed())));
                 }
             }
         }
@@ -244,7 +248,7 @@ mod tests {
         ] {
             let mut calls = 0;
             let result = retry(
-                || Ok(Duration::MAX),
+                || Ok(straumr_time::Remaining::Unlimited),
                 |_| {
                     calls += 1;
                     attempt(if calls == 3 { Ok(()) } else { Err(kind.into()) })
@@ -264,7 +268,11 @@ mod tests {
 
     #[test]
     fn the_budget_is_asked_for_before_every_try() {
-        let mut budgets = [Duration::MAX, Duration::from_nanos(1)].into_iter();
+        let mut budgets = [
+            straumr_time::Remaining::Unlimited,
+            straumr_time::Remaining::For(Duration::from_nanos(1)),
+        ]
+        .into_iter();
         let error = retry(
             || budgets.next().ok_or(Halt::Budget(Budget::Write)),
             |_| attempt(Err::<(), _>(io::ErrorKind::WouldBlock.into())),

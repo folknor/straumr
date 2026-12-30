@@ -3,6 +3,7 @@
 use super::{Connection, GiveUp, State};
 use crate::{Keepalive, Millis, Tick, WsError};
 use core::time::Duration;
+use straumr_time::Timeout;
 
 /// Byte alignment lets optional points and finite delays keep all 64 bits
 /// without seven bytes of padding per timer. Native order, never on the wire.
@@ -19,17 +20,18 @@ impl Point {
 }
 
 /// A configured delay in milliseconds.
-#[derive(Clone, Copy, Debug)]
-enum Timeout {
-    Off,
-    After([u8; 8]),
+type PackedDelay = Timeout<[u8; 8]>;
+
+trait Delay {
+    fn from_duration(duration: Timeout) -> Self;
+    fn deadline(self, start: Millis) -> Option<Millis>;
 }
 
-impl Timeout {
-    fn from_duration(duration: Option<Duration>) -> Self {
+impl Delay for PackedDelay {
+    fn from_duration(duration: Timeout) -> Self {
         match duration {
-            None => Self::Off,
-            Some(duration) => Self::After(Millis::ceiling(duration).0.to_ne_bytes()),
+            Timeout::Off => Self::Off,
+            Timeout::After(duration) => Self::After(Millis::ceiling(duration).0.to_ne_bytes()),
         }
     }
 
@@ -45,7 +47,7 @@ impl Timeout {
 /// survives both a change of keepalive and a change of connection phase.
 #[derive(Clone, Copy, Debug)]
 enum CloseTimer {
-    Waiting(Timeout),
+    Waiting(PackedDelay),
     Running(Option<Point>),
 }
 
@@ -53,11 +55,11 @@ enum CloseTimer {
 /// can also supply the instant of a Close or failure between ticks.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Clock {
-    ping: Timeout,
-    idle: Timeout,
+    ping: PackedDelay,
+    idle: PackedDelay,
     close: CloseTimer,
-    message: Timeout,
-    write: Timeout,
+    message: PackedDelay,
+    write: PackedDelay,
     /// When the transport first had no room for output, with none taken since.
     stuck: Option<Point>,
     /// Last input, or the first time sample before any input.
@@ -74,11 +76,11 @@ pub(super) struct Clock {
 impl Default for Clock {
     fn default() -> Self {
         let mut clock = Self {
-            ping: Timeout::Off,
-            idle: Timeout::Off,
-            close: CloseTimer::Waiting(Timeout::Off),
-            message: Timeout::Off,
-            write: Timeout::Off,
+            ping: PackedDelay::Off,
+            idle: PackedDelay::Off,
+            close: CloseTimer::Waiting(PackedDelay::Off),
+            message: PackedDelay::Off,
+            write: PackedDelay::Off,
             stuck: None,
             last_rx: None,
             ping_attempted: false,
@@ -141,9 +143,9 @@ impl Clock {
     }
 
     fn set(&mut self, k: Keepalive) {
-        self.ping = Timeout::from_duration(k.ping_interval());
-        self.idle = Timeout::from_duration(k.idle_timeout());
-        let close = Timeout::from_duration(k.close_timeout());
+        self.ping = PackedDelay::from_duration(k.ping_interval());
+        self.idle = PackedDelay::from_duration(k.idle_timeout());
+        let close = PackedDelay::from_duration(k.close_timeout());
         match self.close {
             CloseTimer::Waiting(_) => self.close = CloseTimer::Waiting(close),
             // The connection is ending with the timeout off. The new one
@@ -154,11 +156,11 @@ impl Clock {
             }
             CloseTimer::Running(Some(_)) => {}
         }
-        self.message = Timeout::from_duration(k.message_timeout());
+        self.message = PackedDelay::from_duration(k.message_timeout());
     }
 }
 /// The deadline of an armed timer.
-fn due(at: Option<Point>, timeout: Timeout) -> Option<Millis> {
+fn due(at: Option<Point>, timeout: PackedDelay) -> Option<Millis> {
     timeout.deadline(at?.load())
 }
 
@@ -212,7 +214,7 @@ impl Connection {
 
     /// Ends the connection with [`WsError::WriteTimeout`] once the transport has taken
     /// no output for `timeout`, though there was some all the time. Off without this, and
-    /// with [`Duration::MAX`].
+    /// with [`straumr_time::Timeout::Off`].
     ///
     /// It covers all that is sent: messages, and the Pongs, Pings and Closes that the
     /// connection sends by itself. Every byte that the transport takes, and every flush that
@@ -232,12 +234,12 @@ impl Connection {
     ///
     /// See [`output_blocked`](Self::output_blocked).
     #[must_use]
-    pub fn with_write_timeout(self, timeout: Duration) -> Self {
-        self.write_limit(straumr_time::limit(timeout))
+    pub fn with_write_timeout<T: Into<Timeout>>(self, timeout: T) -> Self {
+        self.write_limit(timeout.into())
     }
 
-    pub(super) fn write_limit(mut self, timeout: Option<Duration>) -> Self {
-        self.writer.clock.write = Timeout::from_duration(timeout);
+    pub(super) fn write_limit(mut self, timeout: Timeout) -> Self {
+        self.writer.clock.write = PackedDelay::from_duration(timeout);
         self
     }
 
@@ -311,7 +313,7 @@ impl Connection {
             self.flushing();
         }
 
-        if matches!(self.writer.clock.write, Timeout::Off) {
+        if matches!(self.writer.clock.write, PackedDelay::Off) {
             return false;
         }
         if self.write_overdue(begun) {
@@ -543,12 +545,8 @@ impl Plan {
 }
 #[test]
 fn guide_write_timer_starts_off() {
-    assert!(matches!(Clock::default().write, Timeout::Off));
-    assert!(
-        super::settings::ConnectionSettings::new()
-            .write_timeout
-            .is_none()
-    );
+    assert!(matches!(Clock::default().write, PackedDelay::Off));
+    assert!(super::settings::ConnectionSettings::new().write_timeout == Timeout::Off);
 }
 
 #[cfg(test)]
@@ -560,10 +558,13 @@ mod tests {
         let part = Duration::from_nanos(1);
         assert_eq!(Millis::from_duration(part), Millis(0));
         assert_eq!(Millis::ceiling(part) + part, Millis(2));
-        assert_eq!(Timeout::from_duration(None).deadline(Millis(0)), None);
+        assert_eq!(
+            PackedDelay::from_duration(Timeout::Off).deadline(Millis(0)),
+            None
+        );
         for at in [Millis(u64::MAX - 1), Millis(u64::MAX)] {
             assert_eq!(
-                due(Some(Point::store(at)), Timeout::After([0; 8])),
+                due(Some(Point::store(at)), PackedDelay::After([0; 8])),
                 Some(at)
             );
             assert_eq!(at + part, Millis(u64::MAX));

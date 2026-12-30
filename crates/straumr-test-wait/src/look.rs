@@ -9,22 +9,37 @@ use std::{
 /// Between two looks.
 pub const PAUSE: Duration = Duration::from_millis(1);
 
-/// The end of a time that begins now. None is no end, for a time that is off or beyond the clock.
-pub fn until(limit: Duration) -> Option<Instant> {
-    Instant::now().checked_add(limit)
+/// Only the host clock is used in this crate, which has no workspace dependencies.
+/// Keep the start and span separately so even the largest span is finite.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum LookDeadline {
+    After(Instant, Duration),
+    Off,
+}
+
+pub fn until(limit: Duration) -> LookDeadline {
+    LookDeadline::After(Instant::now(), limit)
+}
+
+impl LookDeadline {
+    pub fn expired(self) -> bool {
+        matches!(self,Self::After(start,limit) if start.elapsed() >= limit)
+    }
 }
 
 /// The pause before another look, or None if the time is up.
-fn pause(end: Option<Instant>) -> Option<Duration> {
-    let Some(end) = end else { return Some(PAUSE) };
-    let left = end.saturating_duration_since(Instant::now());
+fn pause(end: LookDeadline) -> Option<Duration> {
+    let LookDeadline::After(start, limit) = end else {
+        return Some(PAUSE);
+    };
+    let left = limit.saturating_sub(start.elapsed());
     (!left.is_zero()).then(|| left.min(PAUSE))
 }
 
 /// Look until something is found. None if the time ends before that, and never without an `end`.
 /// The last look comes after the end, so what was there in time is found however late this thread
 /// gets its turn. Each look has to return: this asks for the time only between two of them.
-pub fn look_until<T>(end: Option<Instant>, mut look: impl FnMut() -> Option<T>) -> Option<T> {
+pub fn look_until<T>(end: LookDeadline, mut look: impl FnMut() -> Option<T>) -> Option<T> {
     loop {
         let pause = pause(end);
         if let Some(found) = look() {
@@ -69,20 +84,20 @@ mod tests {
 
     #[test]
     fn there_is_a_look_after_the_end() {
-        let past = Some(Instant::now());
+        let past = until(Duration::ZERO);
         assert_eq!(look_until(past, || Some(1)), Some(1));
         assert_eq!(look_until(past, || None::<()>), None);
         // What comes during the last pause is found.
-        let end = until(Duration::from_millis(20)).unwrap();
-        let found = look_until(Some(end), || (Instant::now() >= end).then_some(()));
+        let end = until(Duration::from_millis(20));
+        let found = look_until(end, || end.expired().then_some(()));
         assert_eq!(found, Some(()));
     }
 
     #[test]
     fn without_an_end_it_goes_on() {
-        assert_eq!(until(Duration::MAX), None);
+        assert_ne!(until(Duration::MAX), LookDeadline::Off);
         let mut looks = 0;
-        let found = look_until(None, || {
+        let found = look_until(LookDeadline::Off, || {
             looks += 1;
             (looks == 5).then_some(looks)
         });

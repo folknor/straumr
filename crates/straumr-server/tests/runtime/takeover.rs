@@ -282,7 +282,7 @@ async fn what_a_takeover_holds_is_dropped_if_it_never_comes_about() {
             });
         }
         let mut server = Server::new(app);
-        server.admission.drain_timeout = SHORT;
+        server.admission.drain_timeout = straumr_time::Timeout::After(SHORT);
         let listener = TcpListener::loopback();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel::<()>();

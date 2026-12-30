@@ -33,6 +33,9 @@ impl<F: Fn() + Send + Sync + 'static> AskedClock<F> {
 }
 
 impl<F: Fn() + Send + Sync> Clock for AskedClock<F> {
+    fn base(&self) -> straumr_time::TimeBase {
+        straumr_time::TimeBase::System
+    }
     fn now(&self) -> Instant {
         (self.0)();
         Instant::now()
@@ -42,19 +45,15 @@ impl<F: Fn() + Send + Sync> Clock for AskedClock<F> {
         // real-time: it is the time of the system.
         SystemClock.sleep_until(at)
     }
-
-    fn keeps_system_time(&self) -> bool {
-        true
-    }
 }
 
 /// The time of the system and what a function adds to that, which can grow at any time. Nobody
 /// hears of that, so its sleeps look at it every few milliseconds.
-pub struct SkewedClock<F>(Arc<F>);
+pub struct SkewedClock<F>(Arc<F>, straumr_time::Timeline);
 
 impl<F: Fn() -> Duration + Send + Sync + 'static> SkewedClock<F> {
     pub fn new(skew: F) -> Arc<Self> {
-        Arc::new(Self(Arc::new(skew)))
+        Arc::new(Self(Arc::new(skew), straumr_time::Timeline::unique()))
     }
 
     /// For whoever takes a clock.
@@ -64,6 +63,9 @@ impl<F: Fn() -> Duration + Send + Sync + 'static> SkewedClock<F> {
 }
 
 impl<F: Fn() -> Duration + Send + Sync + 'static> Clock for SkewedClock<F> {
+    fn base(&self) -> straumr_time::TimeBase {
+        straumr_time::TimeBase::Independent(self.1)
+    }
     fn now(&self) -> Instant {
         Instant::now()
             .checked_add((self.0)())
@@ -71,7 +73,7 @@ impl<F: Fn() -> Duration + Send + Sync + 'static> Clock for SkewedClock<F> {
     }
 
     fn sleep_until(&self, at: Instant) -> Sleep {
-        let clock = Self(Arc::clone(&self.0));
+        let clock = Self(Arc::clone(&self.0), self.1);
         Box::pin(async move {
             loop {
                 let left = at.saturating_duration_since(clock.now());
@@ -94,6 +96,7 @@ impl<F: Fn() -> Duration + Send + Sync + 'static> Clock for SkewedClock<F> {
 /// A clock that is moved by hand, and its calendar with it. Waker callbacks run outside
 /// the lock. One that nobody moves stands still.
 pub struct HandClock {
+    timeline: straumr_time::Timeline,
     hand: Arc<Mutex<Hand>>,
     asked: Option<Asked>,
     movers: Mutex<Vec<Mover>>,
@@ -125,6 +128,7 @@ impl HandClock {
 
     fn made_of(now: Instant, unix: Option<Duration>, asked: Option<Asked>) -> Self {
         Self {
+            timeline: straumr_time::Timeline::unique(),
             hand: Arc::new(Mutex::new(Hand {
                 now,
                 unix,
@@ -217,8 +221,8 @@ impl HandClock {
         self.hand.lock().unwrap().pass(by);
     }
 
-    pub fn time(&self) -> Instant {
-        self.hand.lock().unwrap().now
+    pub fn time(&self) -> straumr_time::Reading {
+        self.base().reading(self.hand.lock().unwrap().now)
     }
 
     /// How often it was asked for the time.
@@ -233,9 +237,13 @@ impl HandClock {
     }
 
     /// The ends of the sleeps that are waited for, in their order.
-    pub fn pending(&self) -> Vec<Instant> {
+    pub fn pending(&self) -> Vec<straumr_time::Reading> {
         let hand = self.hand.lock().unwrap();
-        let mut ends: Vec<_> = hand.sleeps.values().map(|(end, _)| *end).collect();
+        let mut ends: Vec<_> = hand
+            .sleeps
+            .values()
+            .map(|(end, _)| self.base().reading(*end))
+            .collect();
         ends.sort_unstable();
         ends
     }
@@ -306,7 +314,7 @@ impl HandClock {
             let end = until(limit);
             // real-time: the pause between two looks, which the drop of the clock ends.
             while stopped.recv_timeout(PAUSE) == Err(RecvTimeoutError::Timeout) {
-                let late = end.is_some_and(|end| Instant::now() >= end);
+                let late = end.expired();
                 match catch_unwind(AssertUnwindSafe(&ready)) {
                     Ok(true) => {
                         let hand = hand.lock().unwrap();
@@ -432,6 +440,9 @@ impl Hand {
 }
 
 impl Clock for HandClock {
+    fn base(&self) -> straumr_time::TimeBase {
+        straumr_time::TimeBase::Independent(self.timeline)
+    }
     fn now(&self) -> Instant {
         if let Some(asked) = &self.asked {
             asked(self);
@@ -519,7 +530,7 @@ mod tests {
             }
         }
         let clock = HandClock::new();
-        let mut sleep = clock.sleep_until(clock.time() + SECOND);
+        let mut sleep = clock.sleep_until((clock.time() + SECOND).on(clock.base()));
         for _ in 0..2 {
             let waker = Waker::from(Arc::new(Reader(Arc::clone(&clock))));
             assert!(
@@ -532,7 +543,7 @@ mod tests {
         clock.advance(SECOND);
         drop(sleep);
         for _ in 0..5000 {
-            drop(clock.sleep_until(clock.time()));
+            drop(clock.sleep_until((clock.time()).on(clock.base())));
         }
         assert_eq!(clock.made(), 5001);
         assert_eq!(clock.armed().len(), 4096);
@@ -565,7 +576,7 @@ mod tests {
             let start = clock.time();
             clock.run_out(SECOND, || true);
             for n in 1..=3 {
-                wait(&mut clock.sleep_until(start + SECOND * n));
+                wait(&mut clock.sleep_until((start + SECOND * n).on(clock.base())));
             }
             assert_eq!(clock.time(), start + SECOND * 3);
         });
@@ -578,7 +589,7 @@ mod tests {
         let said = crate::watched(crate::patience(), || {
             let clock = HandClock::new();
             clock.run_out_within(SHORT, SECOND, || true);
-            let mut other = clock.sleep_until(clock.time() + SECOND * 2);
+            let mut other = clock.sleep_until((clock.time() + SECOND * 2).on(clock.base()));
             let said = panic_text(|| wait(&mut other));
             assert_eq!(panic_text(|| _ = clock.now()), said);
             drop(other);
@@ -614,7 +625,7 @@ mod tests {
         crate::watched(crate::patience(), || {
             let clock = HandClock::new();
             clock.run_out(SECOND, || panic!("the condition"));
-            let mut sleep = clock.sleep_until(clock.time() + SECOND);
+            let mut sleep = clock.sleep_until((clock.time() + SECOND).on(clock.base()));
             let said = panic_text(|| wait(&mut sleep));
             assert!(said.contains("the condition panicked"), "{said}");
             assert!(panic_text(|| drop(clock)).contains("the condition panicked"));
@@ -631,7 +642,8 @@ mod tests {
     fn a_sleep_is_there_until_it_is_over_or_dropped() {
         let clock = HandClock::new();
         let start = clock.time();
-        let mut sleeps = [2, 1, 1].map(|n| clock.sleep_until(start + SECOND * n));
+        let mut sleeps =
+            [2, 1, 1].map(|n| clock.sleep_until((start + SECOND * n).on(clock.base())));
         assert_eq!((clock.made(), clock.sleeps()), (3, 0));
         for sleep in &mut sleeps {
             assert!(poll(sleep).is_pending());
@@ -664,9 +676,9 @@ mod tests {
     fn setting_the_hand_moves_the_calendar_too() {
         let clock = HandClock::dated(SECOND);
         let start = clock.time();
-        clock.set(start + SECOND);
+        clock.set((start + SECOND).on(clock.base()));
         assert_eq!(clock.unix(), Some(SECOND * 2));
-        clock.set(start);
+        clock.set(start.on(clock.base()));
         assert_eq!(clock.unix(), Some(SECOND));
         clock.date(Some(Duration::MAX));
         clock.advance(SECOND);
@@ -685,7 +697,7 @@ mod tests {
         }
 
         let clock = HandClock::ticking(SECOND);
-        let mut sleep = clock.sleep_until(clock.time() + SECOND);
+        let mut sleep = clock.sleep_until((clock.time() + SECOND).on(clock.base()));
         let bell = Arc::new(Bell(false.into()));
         let waker = Waker::from(Arc::clone(&bell));
         let mut cx = Context::from_waker(&waker);
@@ -700,20 +712,20 @@ mod tests {
         let clock = HandClock::ticking(SECOND);
         let start = clock.time();
         assert_eq!(
-            [clock.now(), clock.now()],
+            [straumr_time::now(&*clock), straumr_time::now(&*clock)],
             [1, 2].map(|n| start + SECOND * n)
         );
         assert_eq!((clock.time(), clock.readings()), (start + SECOND * 2, 2));
 
         let clock = HandClock::leaping();
         let end = clock.time() + SECOND;
-        let mut sleep = clock.sleep_until(end);
-        assert_eq!(clock.now(), end);
+        let mut sleep = clock.sleep_until((end).on(clock.base()));
+        assert_eq!(straumr_time::now(&*clock), end);
         assert!(poll(&mut sleep).is_ready());
 
         let clock = HandClock::asked(|clock| clock.slip(SECOND));
         let start = clock.time();
-        assert_eq!(clock.now(), start + SECOND);
+        assert_eq!(straumr_time::now(&*clock), start + SECOND);
         assert_eq!(clock.time(), start + SECOND);
     }
 }

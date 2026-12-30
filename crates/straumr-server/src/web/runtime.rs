@@ -22,14 +22,14 @@
 //!
 //! async fn serve(listener: TcpListener, stop: impl Future<Output = ()>) -> std::io::Result<straumr_server::DrainReport> {
 //!     let mut app = App::default();
-//!     app.request_timeout(Duration::from_secs(15));
+//!     app.request_timeout(straumr_server::Timeout::After(Duration::from_secs(15)));
 //!     app.route(straumr_server::Method::POST, "/heartbeat", BodyLimit(1 << 20), |req| async move {
 //!         let read = req.body().collect(BodyLimit(1 << 20)).await;
 //!         read.map(|_| Response::new(straumr_server::FinalStatus::NO_CONTENT))
 //!     });
 //!     let mut server = Server::new(app);
 //!     server.admission.max_connections = 256;
-//!     server.admission.admission_timeout = Duration::from_secs(1);
+//!     server.admission.admission_timeout = straumr_server::Timeout::After(Duration::from_secs(1));
 //!     server.tcp(listener, stop).await
 //! }
 //! ```
@@ -67,10 +67,9 @@ use std::{
         mpsc::SyncSender,
     },
     task::{Context, Poll},
-    time::{Duration, Instant},
 };
 use straumr_base::{nothing_locked, panics::discard};
-use straumr_time::{Alarm, Clock, Cutoff, SystemClock, TokioClock};
+use straumr_time::{Alarm, Clock, SystemClock, TokioClock};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
@@ -115,9 +114,10 @@ impl Driver for Tokio {
 #[cfg(test)]
 pub(super) fn evict_idle_connection() {
     let held = Held::alone((1, 3), crate::clock::system());
-    let now = Instant::now();
+    let now = straumr_time::Reading::system();
     assert!(held.seat.idle(now));
-    let mut pending = crate::admission::AdmissionQueue::new(Default::default(), Duration::MAX);
+    let mut pending =
+        crate::admission::AdmissionQueue::new(Default::default(), straumr_time::Timeout::Off);
     pending.push(now, now, ()).unwrap();
     let (evicted, _) = held.seat.hall.evict(pending.demand(), 1, now);
     EventSink::default().evicted(&evicted);
@@ -280,7 +280,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> Closes for Socket<'_, S, O> {
             Place::Kept
         }
     }
-    fn now(&self) -> Instant {
+    fn now(&self) -> straumr_time::Reading {
         self.cfg.transport.clocks.now()
     }
     fn whose(&self) -> &Whose {
@@ -298,7 +298,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> Closes for Socket<'_, S, O> {
             _ => None,
         }
     }
-    async fn finish(&mut self, time: Duration) -> Transfer<Instant> {
+    async fn finish(&mut self, time: straumr_time::Timeout) -> Transfer<straumr_time::Reading> {
         let clock = self.cfg.transport.clocks.clock();
         let start = straumr_time::now(clock.as_ref());
         // Nobody wants it, and it is out of the peer's way.
@@ -313,7 +313,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> Closes for Socket<'_, S, O> {
         .await?;
         Ok(start)
     }
-    async fn finish_now(&mut self, _: Duration) {
+    async fn finish_now(&mut self, _: straumr_time::Timeout) {
         drop(futures_lite::future::poll_once(self.stream.shutdown()).await);
     }
     async fn skip(&mut self, buf: &mut [u8], end: Deadline) -> Transfer<usize> {
@@ -334,11 +334,11 @@ async fn within<T>(
     end: Deadline,
     task: impl Future<Output = T>,
 ) -> Option<T> {
-    if end == Deadline::NEVER {
+    if end == Deadline::Never {
         return Some(task.await);
     }
     let mut task = std::pin::pin!(task);
-    let mut alarm = alarm_of(clock);
+    let mut alarm = Alarm::off(Arc::clone(clock));
     alarm.set(end);
     poll_fn(|cx| {
         // Check expiry before starting work. A result from that poll wins,
@@ -356,12 +356,9 @@ async fn within<T>(
     })
     .await
 }
-/// That goes off once it has been set.
-fn alarm_of(clock: &Arc<dyn Clock>) -> Alarm {
-    Cutoff::after(Arc::clone(clock), Duration::MAX).alarm()
-}
-fn connected(total: Deadline, now: Instant) -> Result<(), Cancelled> {
-    crate::time::budget(total, Ok((now, Deadline::NEVER))).map(drop)
+
+fn connected(total: Deadline, now: straumr_time::Reading) -> Result<(), Cancelled> {
+    crate::time::budget(total, Ok((now, Deadline::Never))).map(drop)
 }
 
 async fn timed<T>(
@@ -394,7 +391,7 @@ async fn timed<T>(
 /// that shakes hands spends it, so a plain connection cannot run out of it.
 struct Handshake {
     clock: Arc<dyn Clock>,
-    budget: Duration,
+    budget: straumr_time::Timeout,
     /// Whether to offer HTTP/2.
     #[cfg(feature = "tls")]
     protocols: crate::exchange::Protocols,
@@ -619,25 +616,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
             Err(e) => Some(Err(e)),
         }
     }
-    async fn write(&mut self, mut b: &[u8], d: Deadline) -> Transfer<()> {
+    async fn write(&mut self, mut b: &[u8], d: crate::blocking::WriteLimit) -> Transfer<()> {
         let clock = self.cfg.transport.clocks.clock();
         let stream = &mut self.stream;
-        // A sequence of ready partial writes can span the whole budget
-        // without once returning Pending to the timer.
         while !b.is_empty() {
             let part = crate::blocking::endpoint::first(b);
-            let n = timed(clock, self.total, Wait(d, Budget::Write), |cx| {
-                Pin::new(&mut *stream).poll_write(cx, part)
-            })
+            let n = timed(
+                clock,
+                self.total,
+                Wait(d.end(straumr_time::now(clock.as_ref())), Budget::Write),
+                |cx| Pin::new(&mut *stream).poll_write(cx, part),
+            )
             .await?;
             if n == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
             b = &b[n..];
         }
-        timed(clock, self.total, Wait(d, Budget::Write), |cx| {
-            Pin::new(&mut *stream).poll_flush(cx)
-        })
+        timed(
+            clock,
+            self.total,
+            Wait(d.end(straumr_time::now(clock.as_ref())), Budget::Write),
+            |cx| Pin::new(&mut *stream).poll_flush(cx),
+        )
         .await
     }
     async fn close(&mut self, goodbye: Goodbye) -> Result<(), Failed> {
@@ -686,7 +687,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> Wire for Socket<'_, S, O> {
     fn woken(&self) -> bool {
         self.place.woken(&self.stop)
     }
-    fn idle(&mut self, since: Instant) -> bool {
+    fn idle(&mut self, since: straumr_time::Reading) -> bool {
         self.place.seat.idle(since)
     }
     fn resume(&mut self) {
@@ -718,7 +719,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Runs for Socket<'_, S, O> {
             .watches(super::drive::WorkPhase::Source);
         let total = self.total;
         let alive = || {
-            if total != Deadline::NEVER {
+            if total != Deadline::Never {
                 connected(total, straumr_time::now(clock.as_ref()))?;
             }
             Ok::<_, Cancelled>(())
@@ -747,7 +748,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O> drive::Runs for Socket<'_, S, O> {
             let again = match quiet.wait() {
                 QuietWait::Again => true,
                 QuietWait::Until(end) => {
-                    let alarm = alarm.get_or_insert_with(|| alarm_of(clock));
+                    let alarm = alarm.get_or_insert_with(|| Alarm::off(Arc::clone(clock)));
                     alarm.set(end);
                     // The source is polled before it, and may use up the budget of the task every
                     // time. The timer would never be seen to end then.
@@ -776,7 +777,7 @@ struct Line<'p, S, O> {
 impl<'p, S, O> Line<'p, S, O> {
     fn new(socket: Socket<'p, S, O>) -> Self {
         let wake = Arc::clone(&socket.place.wake);
-        let alarm = alarm_of(socket.cfg.transport.clocks.clock());
+        let alarm = Alarm::off(Arc::clone(socket.cfg.transport.clocks.clock()));
         Self {
             socket,
             evicted: Box::pin(async move { wake.notified().await }),
@@ -801,26 +802,13 @@ impl h2::Stay for Ashore<'_> {
         *self.phase = phase;
     }
     fn poll_wait(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()> {
-        poll_until(&mut self.alarm, cx, end)
+        self.alarm.poll_until(cx, end)
     }
     fn poll_stop(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         Pin::new(&mut self.stop).poll(cx)
     }
 }
-fn poll_until(alarm: &mut Alarm, cx: &mut Context<'_>, end: Deadline) -> Poll<()> {
-    // Most ends move away with every frame. The timer stays as it is then, and goes off
-    // too early once.
-    if end < alarm.cutoff().end() {
-        alarm.set(end);
-    }
-    loop {
-        std::task::ready!(alarm.poll(cx));
-        if alarm.cutoff().end() == end {
-            return Poll::Ready(());
-        }
-        alarm.set(end);
-    }
-}
+
 /// The connection has a bound of its own on how long it goes on. The budget of
 /// its task may be used up by a request that is polled before the socket, every
 /// time.
@@ -839,7 +827,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, O: Owner> h2::Stay for Line<'_, S, O> {
         *self.socket.phase = phase;
     }
     fn poll_wait(&mut self, cx: &mut Context<'_>, end: Deadline) -> Poll<()> {
-        poll_until(&mut self.alarm, cx, end)
+        self.alarm.poll_until(cx, end)
     }
     fn poll_stop(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         Pin::new(&mut self.socket.stop).poll(cx)
@@ -1051,7 +1039,7 @@ impl App {
     /// Futures must yield. An interim Continue write has its own write deadline
     /// and can delay the timeout response. A running sync handler keeps its
     /// slot until it returns.
-    pub fn request_timeout(&mut self, budget: Duration) {
+    pub fn request_timeout(&mut self, budget: straumr_time::Timeout) {
         self.has_deadline = true;
         self.layer(move |req, next| async move {
             if next.blocking {
@@ -1116,7 +1104,7 @@ pub struct Server {
     /// It runs offloaded synchronous handlers, layers and body sources; how
     /// many may run at once is the [`App`]'s
     /// [`max_workers`](App::max_workers), shared with every server of the app.
-    pub worker_idle_timeout: Duration,
+    pub worker_idle_timeout: straumr_time::Timeout,
     counts: Arc<Counts>,
     events: EventSink,
 }
@@ -1128,7 +1116,9 @@ impl Server {
             config: Config::default(),
             admission: crate::Admission::default(),
             listener: 0,
-            worker_idle_timeout: crate::tuning::web::DEFAULT_WORKER_IDLE_TIMEOUT,
+            worker_idle_timeout: straumr_time::Timeout::After(
+                crate::tuning::web::DEFAULT_WORKER_IDLE_TIMEOUT,
+            ),
             events: EventSink::counting(Arc::clone(&counts)),
             counts,
         }
@@ -1298,7 +1288,7 @@ impl Server {
             |_, _| Arc::default(),
         );
         let threads = Threads::of_server(self.worker_idle_timeout, self.events.weak());
-        let mut alarm = alarm_of(&clock);
+        let mut alarm = Alarm::off(Arc::clone(&clock));
         loop {
             // A queue that gets many places at once would hold up the runtime. Nobody is
             // accepted here whom nothing is decided of.

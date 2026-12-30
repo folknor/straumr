@@ -303,12 +303,19 @@ impl<S: Read + Write> WebSocket<S> {
     /// one, give that very handle: the stream sees that it is the same, and ends its waits
     /// exactly when a timer is due. With another clock a wait can end late, by as long as this
     /// thread is held up between two looks. It is only read, since the stream is what waits here.
+    ///
+    /// # Panics
+    /// If the clock depends on an executor to advance.
     pub fn from_upgraded_with_clock(
         stream: S,
         leftover: &[u8],
         connection: Connection,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        assert!(
+            straumr_time::BlockingClock::supports(clock.as_ref()),
+            "a blocking WebSocket needs an independent clock"
+        );
         Self {
             stream,
             start: crate::keepalive::Epoch::new(&connection, straumr_time::now(clock.as_ref())),

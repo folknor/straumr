@@ -1,6 +1,7 @@
 //! Output that a read finds to be lost, as TLS does when it answers the peer in a read.
 use super::*;
 use io::ErrorKind::BrokenPipe;
+use straumr_time::Timeout;
 
 const REFUSAL: &[u8] = b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\n\r\nno";
 const EMPTY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
@@ -28,7 +29,7 @@ fn is_the_loss(error: &Error) {
 fn an_answer_is_waited_for_after_a_read_that_found_a_loss() {
     for answered in [true, false] {
         for put_off in [false, true] {
-            let (mut p, mut call) = pumped(h1, Duration::MAX, stuck());
+            let (mut p, mut call) = pumped(h1, Timeout::Off, stuck());
             p.run();
             lose(&p);
             p.put_off(if put_off { 3 } else { 0 });
@@ -53,7 +54,7 @@ fn an_answer_is_waited_for_after_a_read_that_found_a_loss() {
         }
     }
     // A transport that never says anything else.
-    let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
     p.run();
     lose(&p);
     p.put_off(usize::MAX);
@@ -70,7 +71,7 @@ fn an_answer_is_waited_for_after_a_read_that_found_a_loss() {
 #[test]
 fn an_answer_beside_a_loss_knows_why_the_upload_was_cut_short() {
     for parts in [&[EMPTY][..], &[b"HTTP/1.1 200 OK\r\n\r\n", b""]] {
-        let (mut p, mut call) = pumped(h1, Duration::MAX, stuck());
+        let (mut p, mut call) = pumped(h1, Timeout::Off, stuck());
         p.run();
         if let [head, _] = parts {
             p.push(head);
@@ -91,7 +92,7 @@ fn an_answer_beside_a_loss_knows_why_the_upload_was_cut_short() {
 /// What comes with the loss is wrong as well, and that is not the first failure.
 #[test]
 fn a_fault_beside_a_loss_does_not_hide_it() {
-    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
     p.run();
     lose(&p);
     p.push(&[EMPTY, b"X"].concat());
@@ -105,7 +106,7 @@ fn a_fault_beside_a_loss_does_not_hide_it() {
 #[test]
 fn an_idle_connection_that_finds_a_loss_is_over_at_once() {
     for waiting in [false, true] {
-        let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
         p.run();
         p.push(b"HTTP/1.1 204 No Content\r\n\r\n");
         p.run();
@@ -113,7 +114,7 @@ fn an_idle_connection_that_finds_a_loss_is_over_at_once() {
         let sent = p.output();
         let next = waiting.then(|| {
             let place = p.entry.reserve().unwrap();
-            queued(place, Deadline::NEVER, Body::empty())
+            queued(place, Deadline::Never, Body::empty())
         });
         lose(&p);
         p.run();
@@ -138,7 +139,7 @@ fn a_connection_that_lost_its_output_is_retired_before_its_answer_is_told() {
             self.1.get_or_init(|| self.0.drained());
         }
     }
-    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
     p.run();
     let caller = Arc::new(Looks(p.entry.capacity(), std::sync::OnceLock::new()));
     let waker = Arc::clone(&caller).into();
@@ -155,7 +156,7 @@ fn a_connection_that_lost_its_output_is_retired_before_its_answer_is_told() {
 /// reads never say anything else does not put off the end.
 #[test]
 fn a_loss_beside_an_interrupted_read_counts() {
-    let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
     lose(&p);
     p.interrupt(Interruptions {
         read: usize::MAX,
@@ -179,15 +180,15 @@ fn a_loss_beside_an_interrupted_read_counts() {
 /// One read ends an exchange whose upload is not over and another one, while a third waits.
 #[test]
 fn every_stream_knows_of_a_loss_that_came_beside_its_answer() {
-    let (mut p, mut first) = pumped_with(h2, Duration::MAX, stuck(), |cfg| {
+    let (mut p, mut first) = pumped_with(h2, Timeout::Off, stuck(), |cfg| {
         cfg.limits.h2_streams(crate::StreamCount(3)).unwrap();
     });
     p.push(&SETTINGS);
     p.run();
     let [second, late] = [(); 2].map(|()| p.entry.reserve().unwrap());
-    let mut second = queued(second, Deadline::NEVER, Body::empty());
+    let mut second = queued(second, Deadline::Never, Body::empty());
     p.run();
-    let mut late = queued(late, Deadline::NEVER, Body::empty());
+    let mut late = queued(late, Deadline::Never, Body::empty());
     let sent = p.output();
     lose(&p);
     // `:status: 200` and `:status: 404`, each with the end of its stream.

@@ -2,13 +2,15 @@
 //! blocking adapter and final drain notifications by the fake door.
 use super::*;
 use crate::admission::Stop;
+#[cfg(test)]
+use std::time::Duration;
 #[test]
 fn configuration_and_stop_have_a_single_order() {
     let clock = HandClock::at(Instant::now() + Duration::from_secs(3600));
     let ahead = || clock.time();
     let admission = crate::Admission {
-        drain_timeout: Duration::from_secs(7),
-        head_grace: Duration::from_secs(3),
+        drain_timeout: straumr_time::Timeout::After(Duration::from_secs(7)),
+        head_grace: straumr_time::Timeout::After(Duration::from_secs(3)),
         ..Default::default()
     };
     for forced in [false, true] {

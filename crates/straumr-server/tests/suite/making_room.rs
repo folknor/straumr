@@ -227,13 +227,13 @@ fn gone(stream: &mut dyn Stream) {
     assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
 }
 
-fn full(places: usize, head_grace: Duration) -> Admission {
+fn full(places: usize, head_grace: straumr_time::Timeout) -> Admission {
     Admission {
         max_connections: places,
         max_pending: 4,
         // None of these may be what ends anything here.
-        admission_timeout: QUEUE,
-        handshake_timeout: BEYOND,
+        admission_timeout: straumr_time::Timeout::After(QUEUE),
+        handshake_timeout: straumr_time::Timeout::After(BEYOND),
         head_grace,
         ..Admission::default()
     }
@@ -266,7 +266,8 @@ fn a_peer_that_sends_no_request_makes_room() {
             ] {
                 scope.spawn(move || {
                     let at = format!("{kind:?} tls={tls} {late:?}");
-                    let (server, clock) = start(kind, tls, full(1, GRACE));
+                    let (server, clock) =
+                        start(kind, tls, full(1, straumr_time::Timeout::After(GRACE)));
                     let mut left = GRACE;
                     let mut old: Box<dyn Stream> = match late {
                         Late::Silent => Box::new(server.tcp()),
@@ -325,7 +326,7 @@ fn a_peer_that_sends_no_request_makes_room() {
 #[test]
 fn a_request_on_its_way_is_waited_for() {
     everywhere(|kind, tls| {
-        let mut admission = full(1, GRACE);
+        let mut admission = full(1, straumr_time::Timeout::After(GRACE));
         admission.max_pending = 3;
         let (server, clock) = start(kind, tls, admission);
         let [a, b, c] = [(); 3].map(|()| server.tcp());
@@ -359,7 +360,7 @@ fn a_request_on_its_way_is_waited_for() {
 #[test]
 fn an_idle_connection_goes_before_a_late_one() {
     everywhere(|kind, tls| {
-        let (server, clock) = start(kind, tls, full(2, GRACE));
+        let (server, clock) = start(kind, tls, full(2, straumr_time::Timeout::After(GRACE)));
         let mut late = server.client();
         late.write_all(PART).unwrap();
         let mut idle = server.client();
@@ -388,7 +389,7 @@ fn an_idle_connection_goes_before_a_late_one() {
 fn a_request_in_progress_keeps_its_place() {
     everywhere(|kind, tls| {
         for late in [false, true] {
-            let (server, clock) = start(kind, tls, full(1, GRACE));
+            let (server, clock) = start(kind, tls, full(1, straumr_time::Timeout::After(GRACE)));
             let mut busy = server.client();
             busy.write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 .unwrap();
@@ -432,7 +433,7 @@ fn an_accept_hook_makes_room() {
     });
     let (tx, events) = mpsc::sync_channel(8);
     let mut server = runtime::Server::new(app).with_events(tx);
-    server.admission = full(1, GRACE);
+    server.admission = full(1, straumr_time::Timeout::After(GRACE));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -476,8 +477,15 @@ fn every_server_has_a_queue_unless_told_otherwise() {
 fn making_room_can_be_turned_off() {
     everywhere(|kind, tls| {
         for queue in [false, true] {
-            let mut admission = full(1, if queue { Duration::MAX } else { GRACE / 10 });
-            admission.admission_timeout = GRACE;
+            let mut admission = full(
+                1,
+                if queue {
+                    straumr_time::Timeout::Off
+                } else {
+                    straumr_time::Timeout::After(GRACE / 10)
+                },
+            );
+            admission.admission_timeout = straumr_time::Timeout::After(GRACE);
             if !queue {
                 admission.max_pending = 0;
             }
@@ -522,11 +530,15 @@ fn a_stop_that_is_noticed_late_is_no_failure() {
     });
     for kind in ALL {
         for tls in [false, true] {
-            for total in [Duration::MAX, BEYOND / 2] {
+            for total in [
+                straumr_time::Timeout::Off,
+                straumr_time::Timeout::After(BEYOND / 2),
+            ] {
                 *WATCHED.lock().unwrap() = None;
-                let mut admission = full(9, GRACE);
+                let mut admission = full(9, straumr_time::Timeout::After(GRACE));
                 // The server has yet to see them go.
-                admission.drain_timeout = Duration::from_secs(2 * 3600);
+                admission.drain_timeout =
+                    straumr_time::Timeout::After(Duration::from_secs(2 * 3600));
                 let server = start_with(kind, tls, admission, |transport| {
                     transport.clocks.monotonic = Some(clock.handle());
                     transport.connection_timeout = total;

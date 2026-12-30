@@ -1,11 +1,12 @@
 use super::*;
+use straumr_time::Timeout;
 
 /// Linux would refuse so many seconds, so the longest it takes is set.
 #[test]
 fn a_keepalive_of_any_length_works() {
     let cfg = Config {
         dial: straumr_http::DialOptions {
-            keepalive: Duration::from_secs(40_000),
+            keepalive: Timeout::After(Duration::from_secs(40_000)),
             ..Default::default()
         },
         ..setup()
@@ -182,10 +183,10 @@ fn driver_accepts_immediate_request_timeouts() {
     let never = Arc::new(Never(AtomicUsize::new(0)));
     let client = BlockingClient::try_new(Config {
         connector: Arc::<Never>::clone(&never),
-        head_timeout: Duration::ZERO,
-        idle_timeout: Duration::ZERO,
-        total_timeout: Duration::ZERO,
-        continue_timeout: Duration::ZERO,
+        head_timeout: Timeout::After(Duration::ZERO),
+        idle_timeout: Timeout::After(Duration::ZERO),
+        total_timeout: Timeout::After(Duration::ZERO),
+        continue_timeout: Timeout::After(Duration::ZERO),
         ..setup()
     })
     .unwrap();

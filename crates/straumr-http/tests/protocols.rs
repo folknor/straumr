@@ -59,7 +59,7 @@ fn answer_h2(s: &mut (impl Read + Write), block: &[u8]) {
 fn config(protocol: ProtocolPolicy) -> Config {
     Config {
         protocol,
-        total_timeout: patience(),
+        total_timeout: straumr_time::Timeout::After(patience()),
         ..Config::default()
     }
 }

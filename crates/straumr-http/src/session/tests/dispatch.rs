@@ -5,7 +5,7 @@ use super::*;
 fn a_request_that_was_answered_early_does_not_go_out() {
     for body in [&b""[..], b"abc"] {
         for (status, rest) in [(408, ""), (408, "n"), (200, "y")] {
-            let (mut p, mut call) = pumped(h1, Duration::MAX, Body::bytes(body));
+            let (mut p, mut call) = pumped(h1, straumr_time::Timeout::Off, Body::bytes(body));
             p.script.0.lock().unwrap().writes = false;
             p.run();
             p.script.0.lock().unwrap().writes = true;
@@ -38,7 +38,7 @@ fn a_stream_limit_lowered_after_the_reservation_is_a_full_pool() {
     // SETTINGS_MAX_CONCURRENT_STREAMS = 1.
     w.received(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1])
         .unwrap();
-    let mut call = w.queue(second, Deadline::NEVER, Body::empty());
+    let mut call = w.queue(second, Deadline::Never, Body::empty());
     assert!(w.work.session.take(w.now));
     assert_eq!(call.refusal(), ErrorKind::PoolFull(PoolLimit::Streams));
     assert!(evidence(&call).unprocessed);
@@ -65,7 +65,7 @@ fn multiplexed_uploads_track_each_request_past_the_preface() {
             request,
             OriginHost::from_url(Url::parse("http://example.test/").unwrap()).unwrap(),
             Deadlines {
-                connect: Deadline::NEVER,
+                connect: Deadline::Never,
                 total: Deadline::after(now, Duration::from_secs(1)),
             },
         ));
@@ -79,13 +79,13 @@ fn multiplexed_uploads_track_each_request_past_the_preface() {
     assert!(!pump.uploads(&mut cx, &|| now));
     assert!(pump.active.values().all(|x| x.upload.is_none()));
     for x in pump.active.values_mut() {
-        x.written(prefix, Deadline::NEVER);
+        x.written(prefix, Deadline::Never);
         assert!(!x.span.started);
         // Writing even the preface moves every queued upload closer
         // to the socket, so it resets each one's idle timer.
-        assert_eq!(x.idle_end, Deadline::NEVER);
+        assert_eq!(x.idle_end, Deadline::Never);
         assert!(!x.job.pipe().progress.upload_complete());
-        x.written(1, Deadline::NEVER);
+        x.written(1, Deadline::Never);
     }
     assert_eq!(pump.active.values().filter(|x| x.span.started).count(), 1);
     let first_end = pump
@@ -98,7 +98,7 @@ fn multiplexed_uploads_track_each_request_past_the_preface() {
         .pending()
         .unwrap();
     for x in pump.active.values_mut() {
-        x.written(first_end, Deadline::NEVER);
+        x.written(first_end, Deadline::Never);
     }
     assert_eq!(
         pump.active
@@ -110,7 +110,7 @@ fn multiplexed_uploads_track_each_request_past_the_preface() {
     for x in pump.active.values_mut() {
         x.written(
             pump.wire.output().len() - prefix - 1 - first_end,
-            Deadline::NEVER,
+            Deadline::Never,
         );
         assert_eq!(x.job.pipe().progress.dispatch(), Dispatch::Sent);
     }

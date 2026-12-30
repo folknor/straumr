@@ -2,6 +2,7 @@
 use super::*;
 use crate::{ForwardExchange, ForwardProxy, ForwardRequest, PreparedForward};
 use straumr_http_core as h1;
+use straumr_time::Reading;
 
 #[derive(Default)]
 struct Output {
@@ -202,7 +203,7 @@ impl Engine for H1Engine {
         Ok(())
     }
 
-    fn feed(&mut self, bytes: &[u8], idle: bool, _: Instant) -> Result<usize> {
+    fn feed(&mut self, bytes: &[u8], idle: bool, _: Reading) -> Result<usize> {
         if idle {
             return Err(unsolicited());
         }
@@ -245,7 +246,7 @@ impl Engine for H1Engine {
         Ok(())
     }
 
-    fn consume(&mut self, n: usize, _: Instant) {
+    fn consume(&mut self, n: usize, _: Reading) {
         if self.head_left > 0 && n > 0 {
             self.head = if n < self.head_left {
                 Dispatch::MaybeSent
@@ -374,7 +375,7 @@ impl Engine for H1Engine {
     fn poll<'a>(
         &'a mut self,
         idle: bool,
-        _: Instant,
+        _: Reading,
         seen: &mut dyn FnMut(()),
     ) -> Result<Step<'a, ()>> {
         if idle {
@@ -484,8 +485,8 @@ mod tests {
         let next = Queued {
             number: JobId::FIRST,
             host: host.clone(),
-            connect_end: Deadline::NEVER,
-            end: Deadline::NEVER,
+            connect_end: Deadline::Never,
+            end: Deadline::Never,
         };
         let clock = straumr_time::SystemClock::shared();
         let ready = wire.poll_ready(&mut Context::from_waker(Waker::noop()), &next, clock);
@@ -517,7 +518,7 @@ mod tests {
             }
         );
         let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n";
-        let now = Instant::now();
+        let now = Reading::system();
         wire.feed(answer, false, now).unwrap();
         wire.poll(false, now, &mut |()| {}).unwrap();
         let declined = h1::UsageError::InvalidState(h1::InvalidState::UploadRefused);
@@ -600,7 +601,7 @@ mod tests {
             let request = Request::get("http://example.com/").unwrap();
             let host = OriginHost::from_url(request.url.clone()).unwrap();
             begin(&mut wire, &request, &host).unwrap();
-            let now = Instant::now();
+            let now = Reading::system();
             for step in steps {
                 match step {
                     Part => wire.consume(3, now),
@@ -667,7 +668,7 @@ mod tests {
                 Ok(())
             }
         }
-        let now = Instant::now();
+        let now = Reading::system();
         let invariant = ErrorKind::Local(LocalKind::Invariant);
         for (end, method, failure) in [
             (
@@ -749,7 +750,7 @@ mod tests {
     #[test]
     fn nothing_answers_an_unsent_request_on_a_reused_connection() {
         const ANSWER: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
-        let now = Instant::now();
+        let now = Reading::system();
         let request = Request::get("http://example.com/").unwrap();
         let host = OriginHost::from_url(request.url.clone()).unwrap();
         for sent in [0, 1] {
@@ -777,7 +778,7 @@ mod tests {
 
     #[test]
     fn reusable_responses_release_the_input_storage() {
-        let now = Instant::now();
+        let now = Reading::system();
         let request = Request::get("http://example.com/").unwrap();
         let host = OriginHost::from_url(request.url.clone()).unwrap();
         for size in [0, 8192] {
@@ -810,7 +811,7 @@ mod tests {
     #[test]
     fn idle_http1_rejects_unsolicited_bytes() {
         let mut wire = H1Engine::new(&Settings::new(Config::default()).unwrap(), None);
-        let now = Instant::now();
+        let now = Reading::system();
         assert_eq!(
             wire.feed(b"x", true, now).unwrap_err().kind(),
             ErrorKind::Protocol

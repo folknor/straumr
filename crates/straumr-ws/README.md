@@ -42,11 +42,11 @@ use straumr_ws::{ClientHandshake, Dialer, Message, blocking};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // For everything from the lookup to the server's answer.
-    let dialer = Dialer::new().with_timeout(Duration::from_secs(10));
+    let dialer = Dialer::new().with_timeout(Duration::from_secs(10).into());
     let request = ClientHandshake::template();
     let (mut ws, _protocol) = blocking::dial("wss://echo.example/", &request, &dialer)?;
-    ws.get_mut().set_read_timeout(Some(Duration::from_secs(30)));
-    ws.get_mut().set_write_timeout(Some(Duration::from_secs(30)));
+    ws.get_mut().set_read_timeout(Duration::from_secs(30).into());
+    ws.get_mut().set_write_timeout(Duration::from_secs(30).into());
 
     ws.send_text("hello")?;
     loop {
@@ -92,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_endpoint(Endpoint::Known(Transport::Plain))
         // A client that is silent for longer is let go, and one that does not read.
         .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(300)))
-        .with_write_timeout(Duration::from_secs(30));
+        .with_write_timeout(straumr_ws::Timeout::After(Duration::from_secs(30)));
     let listener = TcpListener::bind("127.0.0.1:8081")?;
     for stream in listener.incoming() {
         // The timers cannot interrupt a bare `TcpStream`.

@@ -13,10 +13,10 @@ use std::{
         atomic::{AtomicBool, Ordering::SeqCst},
     },
     task::Poll,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use straumr_base::panics::contain;
-use straumr_time::{Clock, Cutoff, Deadline};
+use straumr_time::{Clock, Deadline};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Key {
@@ -131,7 +131,7 @@ impl Entry {
     /// somebody. [`Arc::get_mut`] also sees what the last one of them wrote, and takes a
     /// `Weak` for somebody who can come back. The entry comes before its nonces: who has
     /// the entry can take those from it and let go of it.
-    fn is_needed(this: &mut Arc<Self>, now: Instant) -> bool {
+    fn is_needed(this: &mut Arc<Self>, now: straumr_time::Reading) -> bool {
         let Some(entry) = Arc::get_mut(this) else {
             return true;
         };
@@ -227,7 +227,7 @@ impl Logins {
         &self,
         route: straumr_diagnostics::ProxyRoute,
         key: &Key,
-        max_backoff: Duration,
+        max_backoff: straumr_time::Timeout,
         attempt: Option<Weak<dyn Helped>>,
     ) -> Result<Permit> {
         loop {
@@ -293,7 +293,7 @@ impl Logins {
             Until(Deadline),
         }
         let mut watch = entry.login.watch();
-        let mut pause = Cutoff::after(Arc::clone(&self.clock), Duration::MAX).alarm();
+        let mut pause = straumr_time::Alarm::off(Arc::clone(&self.clock));
         std::future::poll_fn(|cx| {
             let mut helped = false;
             loop {
@@ -349,7 +349,7 @@ pub(crate) struct Permit {
     /// That of the list. The permit of a forwarded request ends in the task
     /// of its connection.
     clock: Arc<dyn Clock>,
-    max_backoff: Duration,
+    max_backoff: straumr_time::Timeout,
     entry: Arc<Entry>,
     /// The number of the turn, while nobody else may try this password.
     holder: Option<Holder>,
@@ -562,9 +562,14 @@ mod tests {
             let Some(key) = Key::configured(proxy) else {
                 return Ok(None);
             };
-            self.admit(test_route(), &key, LOGIN_BACKOFF, None)
-                .await
-                .map(Some)
+            self.admit(
+                test_route(),
+                &key,
+                straumr_time::Timeout::After(LOGIN_BACKOFF),
+                None,
+            )
+            .await
+            .map(Some)
         }
     }
 
@@ -898,7 +903,7 @@ mod tests {
                     .admit(
                         test_route(),
                         &Key::configured(&proxy).unwrap(),
-                        Duration::MAX,
+                        straumr_time::Timeout::Off,
                         None,
                     )
                     .await
@@ -911,12 +916,13 @@ mod tests {
                     .login
                     .with(|login| login.unknown().not_before)
                     .unwrap();
-                assert!(end < Deadline::NEVER);
-                let left = end.left(crate::testing::monotonic_now());
+                assert!(end < Deadline::Never);
+                let left = end
+                    .left(straumr_time::TimeBase::System.reading(crate::testing::monotonic_now()));
                 if doubts == 0 {
-                    assert!(left <= Duration::from_secs(2));
+                    assert!(left <= straumr_time::Remaining::For(Duration::from_secs(2)));
                 } else {
-                    assert!(left > Duration::from_secs(1 << 40));
+                    assert!(left > straumr_time::Remaining::For(Duration::from_secs(1 << 40)));
                 }
                 assert!(poll_once(logins.ask(&proxy)).await.is_none());
             }

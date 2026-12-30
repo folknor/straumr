@@ -126,7 +126,7 @@ fn config(on_disconnect: OnDisconnect) -> Config {
         on_disconnect,
         ..Config::default()
     };
-    config.transport.linger_timeout = Duration::from_millis(200);
+    config.transport.linger_timeout = straumr_time::Timeout::After(Duration::from_millis(200));
     config
 }
 
@@ -169,7 +169,7 @@ impl Served {
         let (tx, events) = std_mpsc::sync_channel(8);
         let mut server = web::blocking::Server::new(app).with_events(tx);
         server.config = config;
-        server.admission.drain_timeout = Duration::from_millis(100);
+        server.admission.drain_timeout = straumr_time::Timeout::After(Duration::from_millis(100));
         Self::new(Running::start(server).any(), events)
     }
     /// What ended the connection is told as a listener would.
@@ -205,7 +205,7 @@ impl Served {
         let (tx, events) = std_mpsc::sync_channel(8);
         let mut server = runtime::Server::new(app).with_events(tx);
         server.config = config;
-        server.admission.drain_timeout = Duration::from_millis(100);
+        server.admission.drain_timeout = straumr_time::Timeout::After(Duration::from_millis(100));
         let running = Running::on_runtime(addr, |stopped| async move {
             server.tcp(support::on_tokio(listener), stopped).await
         });
@@ -283,7 +283,7 @@ fn a_quiet_source_is_dropped_when_the_client_leaves() {
         for end in ENDS {
             let (app, _finish, mut dropped) = quiet(None);
             let mut config = config(mode);
-            config.silence = Duration::MAX;
+            config.silence = straumr_time::Timeout::Off;
             let server = Served::start(app, config);
             let mut peer = end.connect(server.addr);
             peer.write_all(GET).unwrap();
@@ -782,7 +782,7 @@ fn a_handler_on_a_blocking_stream_ends_with_the_connection() {
             }
             let mut config = config(mode);
             let (clock, total) = (HandClock::new(), Duration::from_millis(100));
-            config.transport.connection_timeout = total;
+            config.transport.connection_timeout = straumr_time::Timeout::After(total);
             config.transport.clocks.monotonic = Some(clock.handle());
             let server = Served::stream(app, config);
             let mut peer = server.connect();
@@ -807,7 +807,7 @@ fn a_pipelined_request_is_kept() {
     paused::run(|| async {
         let (app, finish, _dropped) = quiet(None);
         let mut config = config(OnDisconnect::EndRequest);
-        config.exchange.head_timeouts.idle = Some(Duration::ZERO);
+        config.exchange.head_timeouts.idle = Some(straumr_time::Timeout::After(Duration::ZERO));
         let (mut peer, serving) = in_memory(app, config, 1024);
         peer.write_all(GET).await.unwrap();
         head(&mut peer).await;
@@ -908,7 +908,7 @@ fn the_blocking_drivers_drop_a_quiet_source_as_well() {
         for end in ENDS {
             let (app, _finish, mut dropped) = quiet(None);
             let mut config = config(OnDisconnect::EndReply);
-            config.silence = Duration::MAX;
+            config.silence = straumr_time::Timeout::Off;
             let (socket, addr) = support::loopback();
             let mut peer = end.connect(addr);
             let (stop, serving) = if listener {
@@ -982,7 +982,12 @@ fn an_end_that_was_read_is_not_read_again() {
             clippy::unwrap_in_result,
             reason = "A broken fixture must not look like a broken stream"
         )]
-        fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Duration) -> io::Result<usize> {
+        fn read_within(
+            &mut self,
+            buf: &mut [u8],
+            _: Duration,
+            _: straumr_time::Remaining,
+        ) -> io::Result<usize> {
             assert!(!self.1, "read past the end");
             let n = self.0.read(buf)?;
             self.1 = n == 0;
@@ -993,13 +998,13 @@ fn an_end_that_was_read_is_not_read_again() {
             }
             Ok(n)
         }
-        fn write_within(&mut self, data: &[u8], _: Duration) -> io::Result<usize> {
+        fn write_within(&mut self, data: &[u8], _: straumr_time::Remaining) -> io::Result<usize> {
             Ok(data.len())
         }
-        fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+        fn flush_within(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
             Ok(())
         }
-        fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+        fn finish_writing(&mut self, _: straumr_time::Remaining) -> io::Result<()> {
             Ok(())
         }
     }
@@ -1024,7 +1029,7 @@ fn an_end_that_was_read_is_not_read_again() {
     let request = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\n".to_vec();
     let stream = Once(io::Cursor::new(request), false, body);
     let mut config = config(OnDisconnect::EndReply);
-    config.silence = BEYOND;
+    config.silence = straumr_time::Timeout::After(BEYOND);
     let (info, events) = (ContextInfo::default(), EventSink::default());
     let ended = web::serve_connection(stream, &app, config, info, events.into());
     let left = Cancelled::InputEnded;
@@ -1082,7 +1087,7 @@ async fn leaves_tls_and_reads_no_answer() {
     let acceptor = Acceptor::new(identity).unwrap();
     let (app, _finish, mut dropped) = quiet(None);
     let mut config = config(OnDisconnect::EndReply);
-    config.silence = Duration::MAX;
+    config.silence = straumr_time::Timeout::Off;
     let full = Arc::new(AtomicBool::new(false));
     let (near, far) = tokio::io::duplex(1 << 16);
     let near = Gate(near, Arc::clone(&full));

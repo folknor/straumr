@@ -595,7 +595,7 @@ fn plain_http_never_runs_out_of_time_in_tls() {
     let c = BlockingClient::try_new(Config {
         connector: Arc::new(HttpConnector::new(
             ProxyConnector::new(explicit("http://127.0.0.1:9"))
-                .with_timeout(std::time::Duration::ZERO),
+                .with_timeout(straumr_time::Timeout::After(std::time::Duration::ZERO)),
         )),
         ..Config::default()
     })

@@ -2102,81 +2102,6 @@ enough. Sending has the same shape (`send_data`, `mark_stream_output`, `end_loca
 **`Encoder::encode`, the public one, collects all fields into a `Vec`** to check string lengths before it
 changes the table. `begin` is the path the connection uses, and has no such cost.
 
-## STR-154 - A timeout is a `Duration` with a magic value, though a type exists
-
-*Hunter `foundation`; paths relative to `crates/`.*
-
-`straumr_time::Timeout { Off, After(Duration) }` is the right type, with `starting`, `share`,
-`decode` and `encode`. No crate outside `straumr-time` uses it (`straumr-ws` has an unrelated private
-`Timeout`). In its place:
-
-- **Every public setting is `Duration` with `Duration::MAX` as off.** The decision is then decoded
-  at each use: `straumr_time::limit` in `straumr-proxy` (`work.rs`, `resolver/store.rs`,
-  `system/winhttp.rs`), `straumr-server` (`lib.rs`, `pace.rs`) and `straumr-ws` (`keepalive.rs`,
-  `conn/timers.rs`, `client/request.rs`, `server/policy.rs`, `dial/blocking.rs`), or by hand as
-  `every != Duration::MAX` in `straumr-server/src/web/quiet.rs`.
-- **Arithmetic is legal and wrong.** `Deadline::left` and `Cutoff::left` return the encoded form,
-  and their docs have to warn that a fraction of it is no longer off. `encode` also has to shave
-  a nanosecond from a finite `MAX`. `Allowance { all, left }` in `straumr-proxy/src/work.rs` is a
-  budget with the same sentinel and its own guarded subtraction.
-- **`Option<Duration>` means opposite things.** `Deadline::step` returns `None` for "wait without
-  limit". `TimerWait::left` returns `None` for "the time is up, do not wait". Both are the length
-  of the next wait, in the same crate. `TimedSocket::set_read_timeout(None)` and `Some(MAX)`
-  both mean off, and four comments saying `None means: no limit` mark where the reader has to be told.
-- **`NonZeroDuration::MAX` is "off" too**, so `Interval::new(NonZeroDuration)` has to be a third
-  wrapper to exclude it.
-
-Fix: make `Timeout` the type of every setting and return value (`impl From<Duration>` treating
-the value as finite, and a named `Timeout::Off`). Drop `limit`, `Deadline::left -> Duration` and
-`encode` from the public API. The adapters to the system encode at the edge, as `Keepalive`
-already does. Replace both `step` and `TimerWait::left` with one
-`enum NextWait { Expired, For(Duration), Indefinite }`.
-
-*Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`Config::{head_timeout, idle_timeout, total_timeout, continue_timeout}`,
-`Request::{timeout, head_timeout}` and `DialOptions::{attempt_delay, keepalive}` are bare
-`Duration`s with a magic value. `connect_timeout`, `ping_interval`, `ping_timeout` and
-`IdlePool::timeout` are `NonZeroDuration`, whose `MAX` is magic too. Off does not mean the same
-for each: `ping_interval` off sends no pings, `ping_timeout` off sends one and waits for ever,
-`keepalive` off leaves the system's setting.
-
-`straumr_time::Timeout { Off, After(Duration) }` exists, is public, and is used only inside
-`straumr-time`, to decode the magic value and to divide a deadline. `straumr-ws` has a second type
-of that name in `conn/timers.rs`. Take it in the configuration, plus a non-zero variant. In
-`Request` the `Option` then reads "inherit, off, or after" with no convention to remember. The
-rule holds for the whole family (`straumr-server` documents the same magic), so change it
-everywhere at once.
-
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-`straumr-time` has `Timeout::{Off, After}`, public. By search, no other crate uses it. `DialOptions::{attempt_delay, keepalive}`, `Config`'s times and `NonZeroDuration::MAX` all encode "off" as a magic value, which the documentation has to repeat each time. This is the clearest case of an internal API that is ready and not taken up.
-
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`TransportConfig`, `Admission`, `HeadTimeouts`, `TcpOptions`, `blocking::Config` and the public
-`Stream` trait all say "off" with `Duration::MAX`. `straumr_time::Timeout { Off, After(Duration) }`
-exists, with `decode`, `encode` and `starting`, and outside of its own crate I found no user of it.
-The server stays with the encoding.
-
-Consequences in this scope:
-
-- `HeadTimeouts::idle: Option<Duration>` has three states in two encodings. `None` means "use the head
-  budget", `Some(MAX)` means "off". That should be `IdleBudget::{ WithHead, Own(Timeout) }`.
-- `MAX_WAIT` serves as a second sentinel. `Conn::read_unless` tests `self.look != MAX_WAIT` to ask
-  "does this clock not keep the system's time", and `Channel::read_within` tests `wait < MAX_WAIT` to
-  ask "does the driver want this read back early". Both are facts that a caller had and flattened.
-  `clock::look` should return `enum Looks { Never, Every(Duration) }`.
-- "A budget of zero expires at once" and "a pause of zero spins" are both `Duration`. Pauses got
-  `NonZeroDuration`, except `Admission::accept_retry`. That one is a plain `Duration` between two
-  `NonZeroDuration` siblings (`listener_poll_retry`, `worker_retry`), which is why
-  `InvalidSetting::NoAcceptRetry`, `Admission::validate`, `accept_pause` and an `expect("validated
-  admission")` in `Door::new` exist. Change the field and all four go away.
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-`straumr_time::Timeout::{Off, After}` exists. `TimedSocket` and `dial::blocking::Stream` store `Option<Duration>`. The server's taken-over `Stream` takes a raw `Duration` with `MAX` as off. `Dialer::with_timeout`, `with_tcp_keepalive` and `with_attempt_delay` use the sentinel. `conn/timers.rs` defines its own `Timeout`. The three blocking streams are alternatives for the same `WebSocket<S>`, yet `set_read_timeout` has two signatures. Use `straumr_time::Timeout` throughout.
-
 ## STR-160 - Carry the checked request target into the HTTP/1 writer
 
 `straumr-http::OriginHost` retains the parsed authority and origin form for the
@@ -2236,7 +2161,7 @@ upward edge from `socket/connect.rs` to `InvalidRequest` all come from it.
 
 **Recommendation: extract `straumr-connect`**, with sockets and both Unix streams, address racing, the one resolver (CON-107), offloading, `TlsPolicy` and roots, `OriginHost`, `Connector`/`Target`/`Transport`, and a `ConnectError` with only connect kinds. `straumr-http` keeps the client, and its `Error` wraps `ConnectError`. `straumr-ws` and `straumr-proxy` stop depending on an HTTP client, except for the proxy's PAC fetch. `straumr-time::{tcp, sockets, unix}` are candidates to move there too, since the server also wants them without the word "time".
 
-This is the largest item, and it makes CON-107, CON-108, CON-110 and CON-113 easy, because each gets an obvious home.
+This is the largest item, and it makes CON-107, CON-108 and CON-113 easy, because each gets an obvious home.
 
 *Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
 
@@ -2901,25 +2826,6 @@ These cost a reader more than they look, and the code already works around them:
 - `src/blocking/tests.rs`, `tests/suite/blocking.rs`, `suite/failures.rs`, `tests/conformance.rs` and
   `tests/tls.rs` each define scripted `blocking::Stream`s with the same four methods. One scripted
   stream in a support module would do, and would follow a change of the trait (STR-186) once.
-
-## STR-201 - Two timelines in one `Instant`
-
-*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-The server's clock is the application's and may stand still. The system's is not. Both are
-`Instant`, and which one a value belongs to is said in comments (`// real-time:`).
-
-- `park::SystemInstant` is a type for it, but private to the poller and with a public field.
-- `straumr_time::SystemWake` is another one, in the crate where it belongs. `Poller::watch`
-  converts between the two.
-- Everywhere else it is a bare `Instant`: `admission::door::Wait` has `until: Deadline` (server)
-  beside `retry` and `now` (system), and `next_accept(&door, wait.now)` would accept `hall.now()`.
-  So do `HostTime::host_time`, `drive::Socket::glance_at`, `Crowd::since`, `Poller::retry_at` and
-  `admission::retry_at`.
-
-One `SystemInstant` in `straumr-time`, with arithmetic, returned by the one function that may call
-`Instant::now()`, and no conversion to `Deadline`. The `// real-time:` comments then become
-unnecessary, because the type says it.
 
 ## STR-202 - Bools of the web runtime that decide something
 
@@ -4187,39 +4093,6 @@ unit types, on the other hand, are only in `model`, though root types have them 
   `set_deadline` takes a `Duration` with `Duration::MAX` as off. Two conventions meet in one
   options type and its session.
 
-## STR-314 - Instants do not say whose clock they are from
-
-*Hunter `foundation`; paths relative to `crates/`.*
-
-`Cutoff` carries its clock and `SystemWake` marks an instant of the system. That is the right
-idea, applied halfway. `Deadline` wraps a bare `Instant`, and the ways out are open:
-`Cutoff::from_engine(clock, end)`, `Alarm::set(end)`, `Timer::wait(end)`, `Sleeper::sleep(end, ..)`,
-`Cutoff::share_at(reading, ..)`. The docs say that they "cannot verify the origin of an instant".
-A `Deadline` from `TimedSocket` (always the system's) and one from a paused Tokio clock are
-interchangeable to the compiler. `Watch::left` and `Until::end` depend on the caller knowing that
-the end is "on the clock of the transport".
-
-A sans-IO engine that is fed one timeline does not need a lifetime or a generic for this. It needs
-two types: a `Reading` that only `Clock` can mint (through `straumr_time::now`), with an identity of the
-clock's time base, and deadlines derived only from a `Reading`. Then `same_time` is a comparison of
-identities, `from_engine` can check in every build, and `project` is the only way across.
-
-## STR-315 - `BlockingClock` proves nothing
-
-*Hunter `foundation`; paths relative to `crates/`.*
-
-`BlockingClock::independent(clock)` is a type for "this clock goes on while my thread blocks". The
-constructor accepts any clock and all call sites wrap whatever they were given
-(`straumr-server/src/{stop.rs, blocking/listener.rs, blocking/rest.rs, web/drive.rs,
-web/outbox.rs, web/park.rs}`, `straumr-sftp/src/driver/blocking.rs`,
-`straumr-proxy/src/system/process.rs`). `TokioClock` documents that it is unusable for that from
-the thread that runs its runtime, and `Clocks::monotonic` accepts it. The result is a hang.
-
-Let the clock say it. Add a required method on `Clock`, such as `fn progress(&self) -> Progress`
-with `Independent` and `NeedsItsRuntime`, and make `BlockingClock::new` fallible, with
-`BlockingClock::vouched_for` as the greppable exception. `TokioClock` knows the flavour of its
-runtime already (`pausable`).
-
 ## STR-316 - Unix time has no type
 
 *Hunter `foundation`; paths relative to `crates/`.*
@@ -4425,17 +4298,11 @@ Coherent, small modules, well tested. Three remarks:
   `connector/bridge.rs`) uses the unranked `Lock` outside of tests, so `nothing_locked` cannot see
   those locks. Make `Lock` private to the crate and tests, or have a `unranked!` declaration that states why.
 
-## STR-323 - A missing constructor for an alarm that is off
+## STR-323 - Deliver gathered events together with the work
 
 *Hunter `foundation`; paths relative to `crates/`.*
 
-`Cutoff::after(clock, Duration::MAX).alarm()` is written at seven sites outside the crate to get an
-alarm that is not armed (`straumr-http` `gate.rs` and `session.rs`, `straumr-proxy` `logins.rs`,
-`straumr-server` `web/runtime.rs`, `straumr-sftp` `driver/tokio.rs`, `straumr-ws` `dial/blocking.rs`
-twice) and once in `Timer::new`. The server and sftp have wrapped it. Add `Alarm::off(clock)`, and move the
-server's `poll_until(alarm, cx, end)` onto `Alarm`.
-
-`gather(work)` followed by `events.deliver()` is likewise written out in several places, and
+`gather(work)` followed by `events.deliver()` is written out in several places, and
 `straumr-proxy/src/work.rs` has the name for it, `told_after`. It belongs beside `gather`, since
 forgetting the second half loses events silently (`#[must_use]` on `PendingEvents` does not help
 once it is in a tuple pattern).

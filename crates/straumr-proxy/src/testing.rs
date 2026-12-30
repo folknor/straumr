@@ -35,6 +35,11 @@ impl Late {
 }
 // own clock: it counts a reading and gives the time in one step, whatever thread asks.
 impl straumr_time::Clock for Late {
+    fn base(&self) -> straumr_time::TimeBase {
+        static ID: std::sync::LazyLock<straumr_time::Timeline> =
+            std::sync::LazyLock::new(straumr_time::Timeline::unique);
+        straumr_time::TimeBase::Independent(*ID)
+    }
     fn now(&self) -> Instant {
         let mut readings = self.readings.lock().unwrap();
         *readings += 1;

@@ -225,12 +225,12 @@ impl AcceptPolicy {
     /// ```
     /// use std::time::Duration;
     ///
-    /// let policy = straumr_ws::AcceptPolicy::new().with_write_timeout(Duration::from_secs(10));
+    /// let policy = straumr_ws::AcceptPolicy::new().with_write_timeout(Duration::from_secs(10).into());
     /// # let _ = policy;
     /// ```
     #[must_use]
-    pub fn with_write_timeout(mut self, timeout: std::time::Duration) -> Self {
-        self.settings.write_timeout = straumr_time::limit(timeout);
+    pub fn with_write_timeout(mut self, timeout: straumr_time::Timeout) -> Self {
+        self.settings.write_timeout = timeout;
         self
     }
 

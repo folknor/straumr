@@ -106,7 +106,7 @@ impl Sessions {
         let socket = self.running.connect().into_timed();
         let stream = secured(socket, self.tls.as_ref());
         let handshake = ClientHandshake::template();
-        let end = Deadline::NEVER;
+        let end = Deadline::Never;
         blocking::connect_over(stream, "localhost", "/ws", &handshake, end)
             .unwrap()
             .0
@@ -206,12 +206,13 @@ fn a_session_goes_on_with_output_that_was_cut() {
     for tls in kinds() {
         let (cut, was_cut) = mpsc::channel();
         let server = Sessions::start(tls, move |mut ws, _| {
-            ws.get_mut().set_write_timeout(SHORT);
+            ws.get_mut()
+                .set_write_timeout(straumr_time::Timeout::After(SHORT));
             let (sent, error) = flood(&mut ws);
             assert!(error.is_timeout() && ws.connection().is_open(), "{error:?}");
             cut.send(sent).unwrap();
             assert_eq!(ws.read().unwrap(), Message::text("all of it"));
-            ws.get_mut().set_write_timeout(Duration::MAX);
+            ws.get_mut().set_write_timeout(straumr_time::Timeout::Off);
             ws.send_text("so it is").unwrap();
             ws.shutdown_with(Stream::close).unwrap();
         });
@@ -237,7 +238,7 @@ fn a_write_timeout_of_the_connection_ends_a_send() {
         let server = Sessions::start(tls, move |ws, conn| {
             let mut ws =
                 WebSocket::from_upgraded(ws.into_inner(), &[], conn.with_write_timeout(SHORT));
-            ws.get_mut().set_write_timeout(Duration::MAX);
+            ws.get_mut().set_write_timeout(straumr_time::Timeout::Off);
             ended.send(flood(&mut ws).1).unwrap();
         });
         let client = server.connect();
@@ -258,7 +259,8 @@ fn a_stop_is_told_wherever_a_session_reads() {
             let server = Sessions::start(tls, move |mut ws, _| {
                 let mut sent = 0;
                 if stuck {
-                    ws.get_mut().set_write_timeout(SHORT);
+                    ws.get_mut()
+                        .set_write_timeout(straumr_time::Timeout::After(SHORT));
                     let (all, error) = flood(&mut ws);
                     assert!(error.is_timeout());
                     sent = all;
@@ -270,7 +272,7 @@ fn a_stop_is_told_wherever_a_session_reads() {
                 };
                 tell.send(straumr_time::is_recalled(&error)).unwrap();
                 // The client takes what is left, in its own time.
-                ws.get_mut().set_write_timeout(Duration::MAX);
+                ws.get_mut().set_write_timeout(straumr_time::Timeout::Off);
                 assert_eq!(ws.read().unwrap(), Message::text("one more"));
                 ws.shutdown_with(Stream::close).unwrap();
                 tell.send(true).unwrap();
@@ -305,11 +307,12 @@ fn the_time_of_the_connection_ends_a_read_whose_output_is_stuck() {
         let (stuck, late) = mpsc::channel();
         let (ended, end) = mpsc::channel();
         let limit = |server: &mut Server| {
-            server.config.transport.connection_timeout = BEYOND;
+            server.config.transport.connection_timeout = straumr_time::Timeout::After(BEYOND);
             server.config.transport.clocks.monotonic = Some(clock.handle());
         };
         let server = Sessions::start_with(tls, limit, move |mut ws, _| {
-            ws.get_mut().set_write_timeout(SHORT);
+            ws.get_mut()
+                .set_write_timeout(straumr_time::Timeout::After(SHORT));
             assert!(flood(&mut ws).1.is_timeout());
             stuck.send(()).unwrap();
             ended.send(ws.read().unwrap_err()).unwrap();
@@ -380,8 +383,8 @@ fn a_websocket_over_an_accepted_tls_stream_keeps_its_timers() {
             let mut stream = acceptor
                 .accept(listener.accept().unwrap().0, patience())
                 .unwrap();
-            stream.set_read_timeout(Duration::MAX);
-            stream.set_write_timeout(Duration::MAX);
+            stream.set_read_timeout(straumr_time::Timeout::Off);
+            stream.set_write_timeout(straumr_time::Timeout::Off);
             let conn = Connection::server();
             let told = match case {
                 "silence" => {
@@ -421,8 +424,8 @@ fn a_stream_with_no_time_takes_what_is_there() {
     for tls in kinds() {
         let server = Sessions::start(tls, |ws, _| {
             let mut stream = ws.into_inner();
-            stream.set_read_timeout(Duration::ZERO);
-            stream.set_write_timeout(Duration::ZERO);
+            stream.set_read_timeout(straumr_time::Timeout::After(Duration::ZERO));
+            stream.set_write_timeout(straumr_time::Timeout::After(Duration::ZERO));
             assert_eq!(stream.read(&mut []).unwrap(), 0);
             stream.write_all(b"\x81\x02go").unwrap();
             let mut got = Vec::new();

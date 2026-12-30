@@ -5,6 +5,7 @@ use super::*;
 use crate::tls::{Acceptor, Identity};
 use std::cell::Cell;
 use straumr_test_support::{Connection as Ends, patience, watched};
+use straumr_time::Timeout;
 use straumr_tls::{
     TlsStream,
     tls::{ClientConfig, ClientPolicy, Connection as Tls, RootCertStore, Trust},
@@ -78,7 +79,7 @@ impl Stuck {
         let call = Taken {
             waits: &self.waits,
             socket: self.socket.clone(),
-            slice: crate::clock::look(&*clock),
+            slice: crate::clock::look(&*clock).capped(straumr_time::MAX_WAIT),
             clock,
         };
         let attempt = || {
@@ -88,7 +89,7 @@ impl Stuck {
             }
             Ok(Attempt::Later(endpoint::READABLE))
         };
-        call.write(Duration::MAX, || Ok(Deadline::NEVER), attempt)
+        call.write(Timeout::Off, || Ok(Deadline::Never), attempt)
     }
 }
 impl Read for Stuck {
@@ -131,7 +132,7 @@ fn the_close_timeout_ends_the_wait_of_a_stream() {
 /// Over TCP there can be room for the goodbye after all, and then it has to be there.
 fn without_room<S: Read + Write>(
     accept: fn(&Acceptor, std::net::TcpStream, &Arc<HandClock>) -> S,
-    set_write_timeout: fn(&mut S, Duration),
+    set_write_timeout: fn(&mut S, Timeout),
     close: fn(&mut S) -> io::Result<()>,
 ) {
     let identity = Identity::self_signed(&["localhost"]).unwrap();
@@ -149,7 +150,7 @@ fn without_room<S: Read + Write>(
         let stream = accept(&acceptor, near, &clock);
         let mut client = connecting.join().unwrap();
         let goodbye = Goodbye::say(stream, &clock, |stream| {
-            set_write_timeout(stream, Duration::ZERO);
+            set_write_timeout(stream, Timeout::After(Duration::ZERO));
             let full = io::copy(&mut io::repeat(7), stream).unwrap_err();
             assert_eq!(full.kind(), ErrorKind::WouldBlock);
             // A blocked write need not mean a blocked goodbye. Try the goodbye
@@ -158,7 +159,7 @@ fn without_room<S: Read + Write>(
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {}
                 done => return done,
             }
-            set_write_timeout(stream, Duration::MAX);
+            set_write_timeout(stream, Timeout::Off);
             thread::scope(|scope| {
                 scope.spawn(|| {
                     // The deadline also holds if the thread resumes later.
@@ -202,7 +203,7 @@ fn the_close_timeout_ends_a_goodbye_of_a_session_without_room() {
                 socket.set_nonblocking(true).unwrap();
                 let security = Security::Tls(acceptor.clone());
                 let socket = endpoint::Endpoint::Tcp(Arc::new(socket), security);
-                let slot = Arc::new(Slot::register(socket, false));
+                let slot = Arc::new(Slot::register(socket, false, clock.handle()));
                 let mut config = Config::default();
                 config.transport.clocks.monotonic = Some(clock.handle());
                 let admission = crate::Admission::default();
@@ -212,8 +213,8 @@ fn the_close_timeout_ends_a_goodbye_of_a_session_without_room() {
                     read_slice: link.io.read_slice(),
                     link,
                     timeouts: crate::tuning::StreamTimeouts {
-                        read: Duration::MAX,
-                        write: Duration::MAX,
+                        read: Timeout::Off,
+                        write: Timeout::Off,
                     },
                     told: false,
                     waits: TransportWaits::default(),

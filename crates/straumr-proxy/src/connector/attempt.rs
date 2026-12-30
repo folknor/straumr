@@ -16,11 +16,12 @@ use std::{
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     task::Poll,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use straumr_diagnostics::{Event, ProxyRoute, report};
 use straumr_http::socket::{Coverage, known_host};
 use straumr_time::Cutoff;
+use straumr_time::{Reading, Remaining};
 
 pub(crate) struct Plan {
     pub end: Cutoff,
@@ -42,24 +43,24 @@ pub(super) struct Share {
     pub beyond: Duration,
 }
 impl Share {
-    pub fn at(limit: straumr_time::Deadline, now: Instant, count: usize) -> Self {
+    pub fn at(limit: straumr_time::Deadline, now: Reading, count: usize) -> Self {
         Self::between(limit, limit.share(now, divisor(count)), now)
     }
 
     pub fn between(
         limit: straumr_time::Deadline,
         end: straumr_time::Deadline,
-        now: Instant,
+        now: Reading,
     ) -> Self {
         Self {
             end,
-            beyond: limit.left(now).saturating_sub(end.left(now)),
+            beyond: limit.left(now).spent_since(end.left(now)),
         }
     }
 }
 
 impl Plan {
-    pub fn share(&self, now: Instant, count: usize) -> Self {
+    pub fn share(&self, now: Reading, count: usize) -> Self {
         Self {
             end: self.end.share_at(now, divisor(count)),
             shared_out: self.shared_out || count > 1,
@@ -139,7 +140,7 @@ struct Waiting {
     step: ConnectStep,
     /// How much time there was for the peer when it began to be what is waited for. If
     /// the time runs out on this, the peer was silent for that long.
-    given: Duration,
+    given: Remaining,
     /// Published with the wait under a single lock.
     early: Option<Share>,
 }
@@ -189,7 +190,7 @@ impl Attempt {
             waiting: WaitingLock::new(Waiting {
                 phase: Some(Phase::Local),
                 step: ConnectStep::Routes,
-                given: Duration::ZERO,
+                given: Remaining::For(Duration::ZERO),
                 early: None,
             }),
         }
@@ -208,7 +209,7 @@ impl Attempt {
     /// The same, or that it is about to be given up: see [`Self::end_early`].
     pub fn is_late(&self) -> bool {
         let left = self.plan.end.left();
-        left <= self.waiting.lock().beyond()
+        left <= Remaining::For(self.waiting.lock().beyond())
     }
     /// Asked before each operation of the attempt. If it is too late for this one,
     /// the one before is what took the time.
@@ -222,7 +223,7 @@ impl Attempt {
     fn admit(&self, phase: Phase, step: ConnectStep) -> Result<()> {
         let left = self.plan.end.left();
         let mut wait = self.waiting.lock();
-        if left <= wait.beyond() || wait.phase.is_none() {
+        if left <= Remaining::For(wait.beyond()) || wait.phase.is_none() {
             wait.phase = None;
             return Err(self.plan.timeout(wait.step));
         }
@@ -232,7 +233,7 @@ impl Attempt {
             given: if phase == Phase::Network {
                 left
             } else {
-                Duration::ZERO
+                Remaining::For(Duration::ZERO)
             },
             early: wait.early,
         };
@@ -267,12 +268,12 @@ impl Attempt {
         // As in `network`, the clock is not asked under a lock.
         self.here(self.plan.end.left());
     }
-    fn here(&self, left: Duration) {
+    fn here(&self, left: Remaining) {
         let mut wait = self.waiting.lock();
-        let late = !wait.beyond().is_zero() && left <= wait.beyond();
+        let late = !wait.beyond().is_zero() && left <= Remaining::For(wait.beyond());
         if !late && wait.phase.is_some() {
             wait.phase = Some(Phase::Local);
-            wait.given = Duration::ZERO;
+            wait.given = Remaining::For(Duration::ZERO);
         }
     }
     pub fn network(&self) {
@@ -281,23 +282,23 @@ impl Attempt {
             self.begun(self.plan.end.left());
         }
     }
-    fn begun(&self, left: Duration) {
+    fn begun(&self, left: Remaining) {
         let mut wait = self.waiting.lock();
         if wait.phase == Some(Phase::Local) {
-            wait.phase = (left > wait.beyond()).then_some(Phase::Network);
+            wait.phase = (left > Remaining::For(wait.beyond())).then_some(Phase::Network);
             wait.given = left;
         }
     }
     /// The dial already checked its deadline. Only weigh the supplied time,
     /// once for the first address and again when all have been tried.
-    fn peer(&self, all_tried: bool, left: Duration) {
+    fn peer(&self, all_tried: bool, left: Remaining) {
         let next = if all_tried {
             Phase::Network
         } else {
             Phase::PartialDial
         };
         let mut wait = self.waiting.lock();
-        let late = !wait.beyond().is_zero() && left <= wait.beyond();
+        let late = !wait.beyond().is_zero() && left <= Remaining::For(wait.beyond());
         if !late && wait.phase.is_some() && wait.phase != Some(next) {
             wait.phase = Some(next);
             wait.given = left;
@@ -407,7 +408,10 @@ impl Attempt {
         Judged(
             interrupted(error.unwrap_or_else(timeout), phase),
             phase,
-            WaitTime::Allowed(wait.given),
+            WaitTime::Allowed(match wait.given {
+                Remaining::For(span) => span,
+                Remaining::Unlimited => Duration::ZERO,
+            }),
         )
     }
     /// It is given up at `end`, when `beyond` of its time is left, and not polled after that,
@@ -422,18 +426,22 @@ impl Attempt {
     /// then. A wait counts only if it began before that, however late this is asked.
     pub fn turn_over(&self, beyond: Duration) -> (Error, Phase) {
         let wait = *self.waiting.lock();
-        let phase = wait.phase.filter(|_| wait.given > beyond);
+        let phase = wait.phase.filter(|_| wait.given > Remaining::For(beyond));
         {
             let phase = phase.unwrap_or(Phase::Local);
             (interrupted(self.part_over(wait.step), phase), phase)
         }
     }
     /// The same if nobody waits for it any more at `now`.
-    pub fn given_up(&self, now: Instant) -> Judged {
+    pub fn given_up(&self, now: Reading) -> Judged {
         let wait = *self.waiting.lock();
         let left = self.plan.end.end().left(now);
-        let waited = wait.given.saturating_sub(left);
         let phase = wait.phase.unwrap_or(Phase::Local);
+        let waited = if phase == Phase::Local {
+            Duration::ZERO
+        } else {
+            wait.given.spent_since(left)
+        };
         Judged(
             interrupted(self.part_over(wait.step), phase),
             phase,
@@ -463,8 +471,12 @@ impl Attempt {
         });
         let (mut last, mut end) = (self.plan.end.alarm(), self.plan.end.alarm());
         std::future::poll_fn(|cx| {
-            let early = self.waiting.lock().early.and_then(|cut| cut.end.instant());
-            if let Some(early) = early {
+            let early = self
+                .waiting
+                .lock()
+                .early
+                .map_or(straumr_time::Deadline::Never, |cut| cut.end);
+            if let straumr_time::Deadline::At(early) = early {
                 last.set(early.into());
                 if last.poll(cx).is_ready() {
                     // However late this is.
@@ -485,8 +497,12 @@ impl Attempt {
         &self,
         done: std::result::Result<T, Judged>,
     ) -> std::result::Result<T, Judged> {
-        let early = self.waiting.lock().early.and_then(|cut| cut.end.instant());
-        if let Some(early) = early
+        let early = self
+            .waiting
+            .lock()
+            .early
+            .map_or(straumr_time::Deadline::Never, |cut| cut.end);
+        if let straumr_time::Deadline::At(early) = early
             && matches!(done, Ok(_) | Err(Judged(Error::Timeout { .. }, ..)))
             && early <= straumr_time::now(self.plan.end.clock().as_ref())
         {
@@ -574,14 +590,17 @@ mod tests {
     #[test]
     fn shares_keep_the_remainder_and_never_extend_an_expired_budget() {
         use straumr_time::Deadline;
-        let now = crate::testing::monotonic_now();
-        let end = Deadline::at(now + Duration::from_nanos(11));
+        let now = Reading::system();
+        let end = Deadline::At(now + Duration::from_nanos(11));
         for (n, part) in [(2, 5), (3, 3), (usize::MAX, 0)] {
             let split = Share::at(end, now, n);
-            assert_eq!(split.end.left(now), Duration::from_nanos(part));
+            assert_eq!(
+                split.end.left(now),
+                Remaining::For(Duration::from_nanos(part))
+            );
             assert_eq!(split.beyond, Duration::from_nanos(11 - part));
         }
-        for end in [Deadline::at(now), Deadline::NEVER] {
+        for end in [Deadline::At(now), Deadline::Never] {
             let split = Share::at(end, now, 2);
             assert_eq!(split.end, end);
             assert_eq!(split.beyond, Duration::ZERO);
@@ -648,7 +667,10 @@ mod tests {
             Error::Timeout { step, .. } => step,
             error => panic!("{error:?}"),
         };
-        let mut attempt = attempt_until(Cutoff::after(Arc::clone(&clock), Duration::MAX));
+        let mut attempt = attempt_until(Cutoff::after(
+            Arc::clone(&clock),
+            straumr_time::Timeout::Off,
+        ));
         attempt.start(ConnectStep::ProxyTls).unwrap();
         attempt.plan.end = Cutoff::after(clock, Duration::ZERO);
         let lookup = ConnectStep::Dial(DialTarget::Proxy, DialStep::Lookup);
@@ -738,8 +760,8 @@ mod tests {
             }
         ));
         attempt.start(ConnectStep::Login).unwrap();
-        attempt.begun(Duration::ZERO);
-        attempt.peer(true, Duration::MAX);
+        attempt.begun(Remaining::For(Duration::ZERO));
+        attempt.peer(true, Remaining::Unlimited);
         assert!(attempt.start_message().is_err());
         assert_eq!(attempt.step(), ConnectStep::Login);
         assert_eq!(attempt.judge(None).1, Phase::Local);
@@ -771,7 +793,7 @@ mod tests {
         let clock = Arc::new(straumr_time::SystemClock);
         let attempt = Arc::new(attempt_until(Cutoff::after(clock, Duration::from_secs(60))));
         let waits = |wait: Option<bool>| match wait {
-            Some(all_tried) => attempt.peer(all_tried, Duration::MAX),
+            Some(all_tried) => attempt.peer(all_tried, Remaining::Unlimited),
             None => attempt.local(),
         };
         let phase = || attempt.judge(None).1;

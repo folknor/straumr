@@ -21,7 +21,7 @@ use straumr_time::Cutoff;
 use straumr_time::Deadline;
 use straumr_tls::failure_cause;
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 /// A [`ProxyConnector`] for the HTTP client and the WebSocket dialer. CONNECT by default.
 /// Opt into absolute form with [Self::forward_http].
@@ -72,7 +72,7 @@ struct OnRoutes {
     connector: HttpConnector,
     routes: Arc<[Route]>,
     /// What the lookup has left of the connector's own time.
-    left: Duration,
+    left: straumr_time::Remaining,
 }
 impl Connector for OnRoutes {
     fn connect(&self, target: straumr_http::Target) -> Connect<'_> {
@@ -185,14 +185,14 @@ impl HttpConnector {
     async fn open(
         &self,
         request: straumr_http::Target,
-        given: Option<(&[Route], Duration)>,
+        given: Option<(&[Route], straumr_time::Remaining)>,
     ) -> straumr_http::ConnectResult<Transport> {
         let end = request.deadline.end();
         let failed = |error| connector_error(error, end);
         let target = Target::from_url(request.origin.url())
             .map_err(|e| failed(ConnectError::without_route(e)))?;
         let (cutoff, limit) = match given {
-            Some((_, left)) => ProxyConnector::capped(&request.deadline, left),
+            Some((_, left)) => ProxyConnector::capped(&request.deadline, left.timeout()),
             None => self.routes.within(&request.deadline),
         };
         let given = given.map(|(routes, _)| routes);
@@ -612,7 +612,7 @@ mod tests {
                 shared_out: true,
                 waiting: None,
             });
-            let error = connector_error(error, Deadline::NEVER);
+            let error = connector_error(error, Deadline::Never);
             assert_eq!(error.kind(), ErrorKind::ConnectTimeout);
             assert_eq!(Some(error.stage()), Some(stage), "{step:?}");
         }
@@ -621,7 +621,7 @@ mod tests {
             SocksReply::V5(straumr_time::Socks5Reply::decode(5).unwrap_err()),
         ] {
             let error = ConnectError::without_route(Error::Socks(reply));
-            let error = connector_error(error, Deadline::NEVER);
+            let error = connector_error(error, Deadline::Never);
             assert_eq!(error.kind(), ErrorKind::Socks(reply));
             assert_eq!(Some(error.stage()), Some(ConnectorStage::Connector));
             let own = std::error::Error::source(&error).unwrap();

@@ -6,7 +6,7 @@ use crate::{
     system::HelperEnvironment,
     work::{Allowance, Runner},
 };
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 #[cfg(feature = "pac")]
 mod script;
@@ -547,7 +547,7 @@ pub(crate) struct Engine {
     #[cfg(windows)]
     session: std::sync::OnceLock<crate::system::winhttp::Session>,
     #[cfg(windows)]
-    timeout: Duration,
+    timeout: straumr_time::Timeout,
     #[cfg(windows)]
     auto_logon: bool,
     #[cfg(all(feature = "pac", not(target_os = "macos")))]
@@ -555,7 +555,7 @@ pub(crate) struct Engine {
 }
 impl Engine {
     pub fn new(
-        timeout: Duration,
+        timeout: straumr_time::Timeout,
         auto_logon: bool,
         #[cfg(feature = "pac")] clock: std::sync::Arc<dyn straumr_time::Clock>,
         #[cfg(feature = "pac")] tuning: crate::PacTuning,

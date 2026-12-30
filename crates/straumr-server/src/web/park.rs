@@ -152,43 +152,50 @@ impl From<u64> for Key {
 
 pub(crate) type Task = Box<dyn FnOnce(Reason) + Send>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct SystemInstant(pub Instant);
+pub(crate) use straumr_time::SystemWake;
 
 /// When a parked connection runs again by itself. The first two are of the server's clock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Times {
     /// It has something to do in between.
-    pub wake: Option<Instant>,
+    pub wake: Deadline,
     /// Its time is up. Kept apart, so that a wake that found no thread does
     /// not take this along.
-    pub end: Option<Instant>,
+    pub end: Deadline,
     /// By the time of the system: when to look again at what that may not tell of. A clock
     /// that stands still must not keep anybody from it.
-    pub look: Option<SystemInstant>,
+    pub look: Option<SystemWake>,
 }
 impl Times {
-    fn next(self) -> Option<Instant> {
-        self.wake.into_iter().chain(self.end).min()
+    fn next(self) -> Deadline {
+        self.wake.min(self.end)
     }
     fn after(self, now: Now) -> Self {
         Self {
-            wake: self.wake.filter(|at| *at > now.clock),
-            end: self.end.filter(|at| *at > now.clock),
+            wake: if self.wake.passed(now.clock) {
+                Deadline::Never
+            } else {
+                self.wake
+            },
+            end: if self.end.passed(now.clock) {
+                Deadline::Never
+            } else {
+                self.end
+            },
             look: self.look.filter(|at| *at > now.system),
         }
     }
     /// Look at `at` at the latest.
-    pub(super) fn look_at(&mut self, at: Option<SystemInstant>) {
-        self.look = self.look.into_iter().chain(at).min();
+    pub(super) fn look_at(&mut self, at: SystemWake) {
+        self.look = Some(self.look.map_or(at, |old| old.min(at)));
     }
 }
 
 /// One look at both times: that of the server's clock, and the system's.
 #[derive(Clone, Copy, Debug)]
 struct Now {
-    clock: Instant,
-    system: SystemInstant,
+    clock: straumr_time::Reading,
+    system: SystemWake,
 }
 impl Now {
     /// Do not ask the clock with the table locked: it is the application's, and may stop
@@ -197,7 +204,7 @@ impl Now {
         Self {
             clock: straumr_time::now(clock),
             // real-time: for what the system does not tell of.
-            system: SystemInstant(Instant::now()),
+            system: SystemWake::at(Instant::now()),
         }
     }
 }
@@ -206,7 +213,7 @@ impl Now {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Until {
     clock: Deadline,
-    system: Option<SystemInstant>,
+    system: Option<SystemWake>,
 }
 
 /// Whose time it is. Simultaneous retries keep their order.
@@ -273,9 +280,9 @@ struct Table {
     parked: HashMap<u64, Parked>,
     /// The next time of each of the parked and the deferred by the server's clock, and no
     /// others: a session parks again for every message, always with the same one.
-    timers: BTreeSet<(Instant, Due)>,
+    timers: BTreeSet<(straumr_time::Reading, Due)>,
     /// The same for the system's time.
-    looks: BTreeSet<(SystemInstant, Due)>,
+    looks: BTreeSet<(SystemWake, Due)>,
     /// Those the watcher is to run, on somebody's word. Each is there once for
     /// a registration, which may be gone by now. All words are the same, so
     /// whoever has the mark under that key is meant.
@@ -312,11 +319,13 @@ impl Table {
         Some(deferred)
     }
     fn list(&mut self, due: Due, times: Times) {
-        self.timers.extend(times.next().map(|at| (at, due)));
+        if let Deadline::At(at) = times.next() {
+            self.timers.insert((at, due));
+        }
         self.looks.extend(times.look.map(|at| (at, due)));
     }
     fn unlist(&mut self, due: Due, times: Times) {
-        if let Some(at) = times.next() {
+        if let Deadline::At(at) = times.next() {
             self.timers.remove(&(at, due));
         }
         if let Some(at) = times.look {
@@ -324,10 +333,10 @@ impl Table {
         }
     }
     /// The next moment something is due, `cap` at the latest. `system` is the time now.
-    fn due(&self, system: SystemInstant, cap: Option<SystemInstant>) -> Until {
+    fn due(&self, system: SystemWake, cap: Option<SystemWake>) -> Until {
         if self.stopping || !self.roused.is_empty() {
             return Until {
-                clock: Deadline::NEVER,
+                clock: Deadline::Never,
                 system: Some(system),
             };
         }
@@ -336,7 +345,7 @@ impl Table {
             clock: self
                 .timers
                 .first()
-                .map_or(Deadline::NEVER, |(at, _)| Deadline::at(*at)),
+                .map_or(Deadline::Never, |(at, _)| Deadline::At(*at)),
             system: look.into_iter().chain(cap).min(),
         }
     }
@@ -449,11 +458,9 @@ impl Poller {
     }
 
     /// When the system may have what it has just refused.
-    pub fn retry_at(&self) -> Option<SystemInstant> {
+    pub fn retry_at(&self) -> SystemWake {
         // real-time: it is the system's own.
-        Deadline::after(Instant::now(), self.retry)
-            .instant()
-            .map(SystemInstant)
+        SystemWake::after(self.retry)
     }
 
     /// Wait for what `interest` says of `socket`, for one of `times` or for
@@ -508,13 +515,11 @@ impl Poller {
         // out by its next write, and `end` stays what it is.
         if !unwatched
             && interest.room()
-            && let Some(step) = socket.room_look()
+            && let straumr_time::Timeout::After(step) = socket.room_look()
         {
             times.look_at(
                 // real-time: it samples the socket.
-                Deadline::after(Instant::now(), step)
-                    .instant()
-                    .map(SystemInstant),
+                SystemWake::after(step),
             );
         }
         table.serial += 1;
@@ -532,7 +537,7 @@ impl Poller {
         };
         table.list(Due::Parked(key), times);
         let sooner = |next: Until| {
-            times.next().is_some_and(|at| Deadline::at(at) < next.clock)
+            times.next() < next.clock
                 || times
                     .look
                     .is_some_and(|at| next.system.is_none_or(|next| at < next))
@@ -784,9 +789,9 @@ impl Poller {
             table.list(Due::Deferred(serial), deferred.times);
             table.backlog.insert(serial, deferred);
         }
-        let cap = if failed { self.retry_at() } else { None };
+        let cap = failed.then(|| self.retry_at());
         // real-time: for whoever is called for right now.
-        let next = table.due(SystemInstant(Instant::now()), cap);
+        let next = table.due(SystemWake::at(Instant::now()), cap);
         table.next = Some(next);
         Some(next)
     }
@@ -818,15 +823,15 @@ impl Poller {
     fn pause(&self) {
         let pause = self.retry.min(crate::tuning::web::POLLER_PAUSE);
         // real-time: it is the clock that has failed.
-        let end = Deadline::after(Instant::now(), pause);
+        let end = Deadline::after(straumr_time::Reading::system(), pause);
         loop {
             self.rung.clear();
             // real-time: as above.
-            let left = end.left(Instant::now());
+            let left = end.left(straumr_time::Reading::system());
             if left.is_zero() || self.table().done {
                 return;
             }
-            self.rung.wait(left);
+            self.rung.wait(left.capped(straumr_time::MAX_WAIT));
         }
     }
 
@@ -879,15 +884,10 @@ impl Poller {
     ) {
         let waker = Waker::from(Arc::new(Stir(Arc::downgrade(self))));
         let mut timer = Timer::new(
-            straumr_time::BlockingClock::independent(Arc::clone(clock)),
+            straumr_time::BlockingClock::require(Arc::clone(clock)),
             waker,
         );
-        let mut left = |next: Until| {
-            timer
-                .wait(next.clock)
-                .left(next.system.map(|at| straumr_time::SystemWake::at(at.0)))
-                .unwrap_or_default()
-        };
+        let mut left = |next: Until| timer.wait(next.clock).left(next.system).unwrap_or_default();
         while let Some(next) = self.plan(false) {
             // Retry the batch left by a panic before asking the system again.
             // In particular, poll reports the same ready sockets on every try,

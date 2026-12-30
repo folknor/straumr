@@ -1,4 +1,5 @@
 use super::*;
+use straumr_time::Timeout;
 
 const REFUSED: TlsError = TlsError::AlertReceived(AlertDescription::CertificateRequired);
 
@@ -17,8 +18,8 @@ fn told_late(reservation: Reservation) -> Error {
         request,
         host,
         Deadlines {
-            connect: Deadline::NEVER,
-            total: Deadline::NEVER,
+            connect: Deadline::Never,
+            total: Deadline::Never,
         },
     );
     futures_lite::future::block_on(late).err().unwrap()
@@ -31,7 +32,7 @@ fn an_alert_on_a_fresh_connection_is_told_to_its_request() {
     for submitted in [true, false] {
         let (w, first) = wired(h1);
         let (mut call, late) = if submitted {
-            (Some(queued(first, Deadline::NEVER, Body::empty())), None)
+            (Some(queued(first, Deadline::Never, Body::empty())), None)
         } else {
             (None, Some(first))
         };
@@ -55,14 +56,14 @@ fn an_alert_on_a_fresh_connection_is_told_to_its_request() {
 /// It has nothing to do with a request that never began on it.
 #[test]
 fn a_pooled_connection_that_fails_is_closed_to_the_next_request() {
-    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
     p.run();
     p.push(b"HTTP/1.1 204 No Content\r\n\r\n");
     p.run();
     drop(call.answer().unwrap());
     let next = p.entry.reserve().unwrap();
     p.script.0.lock().unwrap().ends = Some(REFUSED);
-    let mut next = queued(next, Deadline::NEVER, Body::empty());
+    let mut next = queued(next, Deadline::Never, Body::empty());
     p.run();
     let error = next.answer().err().unwrap();
     assert_eq!(
@@ -109,7 +110,7 @@ fn a_failed_preface_waits_for_what_the_peer_said() {
             }
             let error = if busy {
                 assert!(p.turn());
-                let mut call = queued(first, Deadline::NEVER, Body::empty());
+                let mut call = queued(first, Deadline::Never, Body::empty());
                 assert!(p.entry.reserve().is_none());
                 p.search();
                 call.answer().err().unwrap()
@@ -139,7 +140,7 @@ fn a_failure_behind_a_goaway_is_nobodys_reason() {
     let others = [(); 2].map(|()| w.entry.reserve().unwrap());
     let mut p = pump_of(w);
     let [second, late] = others;
-    let calls = [first, second].map(|r| queued(r, Deadline::NEVER, Body::empty()));
+    let calls = [first, second].map(|r| queued(r, Deadline::Never, Body::empty()));
     p.push(&[&SETTINGS[..], &GOAWAY].concat());
     {
         let mut script = p.script.0.lock().unwrap();
@@ -210,7 +211,7 @@ fn every_end_has_the_last_goaway_before_it() {
     ]
         as [(Parts, Option<Parts>, Duration, ErrorKind, u32); 5]
     {
-        let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+        let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
         p.script.0.lock().unwrap().breaks = breaks;
         p.run();
         for part in input {
@@ -229,7 +230,7 @@ fn every_end_has_the_last_goaway_before_it() {
     let [second, third] = [(); 2].map(|()| w.entry.reserve().unwrap());
     let [early, late] = [&second, &third].map(Reservation::progress);
     let mut p = pump_of(w);
-    let mut call = queued(first, Deadline::NEVER, Body::empty());
+    let mut call = queued(first, Deadline::Never, Body::empty());
     p.push(&SETTINGS);
     p.run();
     let code = |progress: &Progress| {
@@ -263,7 +264,7 @@ fn every_end_has_the_last_goaway_before_it() {
 #[test]
 fn requests_are_told_that_the_task_is_gone() {
     let (w, first) = wired(h1);
-    let mut call = queued(first, Deadline::NEVER, Body::empty());
+    let mut call = queued(first, Deadline::Never, Body::empty());
     drop(pump_of(w).pump);
     let error = call.answer().err().unwrap();
     assert_eq!(error.kind(), ErrorKind::ConnectionClosed);
@@ -271,7 +272,7 @@ fn requests_are_told_that_the_task_is_gone() {
     assert_eq!(source(&error).unwrap().kind(), task);
 
     // One that had begun, and one behind a failure that is known already.
-    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
     p.run();
     drop(p.pump);
     assert_eq!(call.refusal(), task);
@@ -294,7 +295,7 @@ fn an_alert_explains_a_write_that_failed() {
         (None, TlsError::BadRecordMac, false),
         (Some(TlsError::BadRecordMac), REFUSED, false),
     ] {
-        let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
         {
             let mut script = p.script.0.lock().unwrap();
             script.breaks = Some(Vec::new());
@@ -379,7 +380,7 @@ fn an_end_without_input_is_told_only_if_it_was_seen() {
             let case = format!("{security:?} {write:?} {input:?} {fails:?} {interrupted}");
             let (mut w, first) = wired(h1);
             w.work.session.security = security;
-            let mut call = queued(first, Deadline::NEVER, Body::empty());
+            let mut call = queued(first, Deadline::Never, Body::empty());
             let mut p = pump_of(w);
             let parts: Vec<Vec<u8>> = input.iter().map(|part| part.to_vec()).collect();
             if let Fails(kind) = write {
@@ -406,7 +407,7 @@ fn an_end_without_input_is_told_only_if_it_was_seen() {
             assert_eq!(evidence(&call).ended_without_input, expected, "{case}");
         }
     }
-    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
     p.run();
     p.script.0.lock().unwrap().ends = Some(TlsError::Truncated);
     p.run();
@@ -422,7 +423,7 @@ fn a_request_that_never_began_learns_of_an_end_without_input() {
             let (w, first) = wired(h1);
             let progress = first.progress();
             let (call, late) = if submitted {
-                let call = queued(first, Deadline::NEVER, Body::empty());
+                let call = queued(first, Deadline::Never, Body::empty());
                 (Some(call), None)
             } else {
                 (None, Some(first))
@@ -453,7 +454,7 @@ fn quiet_end(progress: &Progress) -> bool {
 #[test]
 fn nobody_is_told_of_an_end_that_is_still_looked_for() {
     for left in [true, false] {
-        let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
         p.script.0.lock().unwrap().breaks = Some(Vec::new());
         assert!(!p.turn() && !p.done);
         assert!(p.script.0.lock().unwrap().broke);
@@ -490,7 +491,7 @@ fn nobody_is_told_of_an_end_that_is_still_looked_for() {
 #[test]
 fn what_came_for_others_is_input() {
     for settings in [true, false] {
-        let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+        let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
         if settings {
             p.push(&SETTINGS);
         }
@@ -500,12 +501,12 @@ fn what_came_for_others_is_input() {
         assert_eq!(call.refusal(), ErrorKind::Truncated);
         assert_eq!(evidence(&call).ended_without_input, !settings);
     }
-    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
     p.run();
     p.push(b"HTTP/1.1 204 No Content\r\n\r\n");
     p.run();
     drop(call.answer().unwrap());
-    let mut next = queued(p.entry.reserve().unwrap(), Deadline::NEVER, Body::empty());
+    let mut next = queued(p.entry.reserve().unwrap(), Deadline::Never, Body::empty());
     p.run();
     p.push(b"");
     p.run();

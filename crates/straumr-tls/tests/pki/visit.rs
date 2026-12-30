@@ -2,8 +2,9 @@
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{IpAddr, TcpStream, ToSocketAddrs},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use straumr_time::{Deadline, Reading, Remaining};
 use straumr_tls::tls::{Error, ReferenceName};
 
 const VISIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -106,19 +107,22 @@ fn reply(from: &mut impl BufRead, code: &[u8; 3], phase: &'static str) -> io::Re
     }
 }
 
-pub(super) struct Socket(straumr_time::TimedSocket<TcpStream>, Instant);
+pub(super) struct Socket(straumr_time::TimedSocket<TcpStream>, Reading);
 
-fn remaining(end: Instant, now: Instant) -> io::Result<Duration> {
-    end.checked_duration_since(now)
-        .filter(|left| !left.is_zero())
-        .ok_or(io::ErrorKind::TimedOut.into())
+fn remaining(end: Reading, now: Reading) -> io::Result<Remaining> {
+    let left = Deadline::At(end).left(now);
+    if left.is_zero() {
+        Err(io::ErrorKind::TimedOut.into())
+    } else {
+        Ok(left)
+    }
 }
 
 impl Read for Socket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // real-time: one deadline for all socket operations of the live visit.
         self.0
-            .set_read_timeout(Some(remaining(self.1, Instant::now())?));
+            .set_read_timeout(remaining(self.1, Reading::system())?.timeout());
         self.0.read(buf)
     }
 }
@@ -126,7 +130,7 @@ impl Write for Socket {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         // real-time: writes share the read deadline.
         self.0
-            .set_write_timeout(Some(remaining(self.1, Instant::now())?));
+            .set_write_timeout(remaining(self.1, Reading::system())?.timeout());
         self.0.write(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -151,24 +155,24 @@ impl Target {
         connection: straumr_tls::tls::Connection,
     ) -> io::Result<straumr_tls::TlsStream<Socket>> {
         // real-time: a live peer has one allowance for the whole visit.
-        let end = Instant::now() + VISIT_TIMEOUT;
+        let end = Reading::system() + VISIT_TIMEOUT;
         let worker = std::thread::spawn(move || {
             let socket = self.connect(end)?;
             straumr_tls::TlsStream::new(socket, connection)
         });
         straumr_test_support::joined(
             "public handshake",
-            end.saturating_duration_since(Instant::now()),
+            end.saturating_duration_since(Reading::system()),
             worker,
         )
     }
 
-    fn connect(&self, end: Instant) -> io::Result<Socket> {
+    fn connect(&self, end: Reading) -> io::Result<Socket> {
         let addresses = (self.host.as_str(), self.port).to_socket_addrs()?;
         let mut last = io::ErrorKind::NotFound.into();
         for address in addresses {
-            let left = remaining(end, Instant::now())?;
-            match TcpStream::connect_timeout(&address, left) {
+            let left = remaining(end, Reading::system())?;
+            match TcpStream::connect_timeout(&address, left.timeout().expect("finite visit")) {
                 Ok(tcp) => {
                     let mut socket = Socket(straumr_time::TimedSocket::new(tcp)?, end);
                     if self.smtp {
@@ -239,7 +243,7 @@ fn survey_starttls() {
         io.write_all(b"220 ready\r\n").unwrap();
     });
     // real-time: the loopback peer uses a real TCP socket.
-    drop(target.connect(Instant::now() + patience()).unwrap());
+    drop(target.connect(Reading::system() + patience()).unwrap());
     joined("SMTP peer", patience(), peer);
 }
 
@@ -275,11 +279,11 @@ fn survey_limits() {
     assert!(smtp(format!("220 {}\r\n", "x".repeat(LINE)).as_bytes()).is_err());
     assert!(smtp(format!("{}220 done\r\n", "220-a\r\n".repeat(REPLY / 7 + 1)).as_bytes()).is_err());
     // real-time: origin only, time advances by arithmetic.
-    let now = Instant::now();
+    let now = Reading::system();
     let end = now + VISIT_TIMEOUT;
     assert_eq!(
         remaining(end, now + VISIT_TIMEOUT / 2).unwrap(),
-        VISIT_TIMEOUT / 2
+        Remaining::For(VISIT_TIMEOUT / 2)
     );
     assert_eq!(
         remaining(end, end).unwrap_err().kind(),

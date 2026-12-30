@@ -216,7 +216,7 @@ pub(super) async fn connect(
     addr: SocketAddr,
     attempt: super::AddressAttempt,
     reactor: Driver,
-    keepalive: Duration,
+    keepalive: straumr_time::Timeout,
     cutoff: Cutoff,
 ) -> Result<Socket, DialError> {
     with_a_port(&cutoff, attempt, || async move {
@@ -305,10 +305,13 @@ mod tests {
     fn a_keepalive_of_the_maximum_is_off() {
         let addr = SocketAddr::from(([127, 0, 0, 1], 1));
         for (keepalive, on) in [
-            (Duration::MAX, false),
-            (Duration::ZERO, true),
-            (Duration::from_secs(40_000), true),
-            (Duration::from_secs(60), true),
+            (straumr_time::Timeout::Off, false),
+            (straumr_time::Timeout::After(Duration::ZERO), true),
+            (
+                straumr_time::Timeout::After(Duration::from_secs(40_000)),
+                true,
+            ),
+            (straumr_time::Timeout::After(Duration::from_secs(60)), true),
         ] {
             let socket = prepare(addr, Keepalive::new(keepalive));
             if on && !Keepalive::SUPPORTS_IDLE {
@@ -497,7 +500,7 @@ mod tests {
     #[test]
     fn a_socket_connected_to_itself_is_no_connection() {
         let any = SocketAddr::from(([127, 0, 0, 1], 0));
-        let socket = prepare(any, Keepalive::new(Duration::MAX)).unwrap();
+        let socket = prepare(any, Keepalive::new(straumr_time::Timeout::Off)).unwrap();
         socket.set_nonblocking(false).unwrap();
         socket.bind(&any.into()).unwrap();
         let own = socket.local_addr().unwrap();
@@ -508,10 +511,10 @@ mod tests {
         ));
         drop(socket);
         // The port is free at once, without `SO_REUSEADDR`.
-        let server = prepare(any, Keepalive::new(Duration::MAX)).unwrap();
+        let server = prepare(any, Keepalive::new(straumr_time::Timeout::Off)).unwrap();
         server.bind(&own).unwrap();
         server.listen(1).unwrap();
-        let client = prepare(any, Keepalive::new(Duration::MAX)).unwrap();
+        let client = prepare(any, Keepalive::new(straumr_time::Timeout::Off)).unwrap();
         client.set_nonblocking(false).unwrap();
         client.connect(&own).unwrap();
         assert!(check(&(&client).into(), &own).is_ok());

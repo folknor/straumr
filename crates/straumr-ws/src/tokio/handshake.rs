@@ -29,7 +29,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> OpeningIo for TokioIo<'_, S> {
         Some(&self.1)
     }
 
-    fn cap(&mut self, time: Duration) -> Option<Cutoff> {
+    fn cap(&mut self, time: straumr_time::Timeout) -> Option<Cutoff> {
         self.1 = self.1.within(time);
         Some(self.1.clone())
     }
@@ -278,10 +278,15 @@ fn guide_opening_cap_respects_the_remaining_budget() {
     clock.advance(Duration::from_secs(2));
     for limit in [1, 8] {
         let mut opening = TokioIo(&mut stream, end.clone(), straumr_time::Budget::default());
-        let capped = opening.cap(Duration::from_secs(limit)).unwrap();
+        let capped = opening
+            .cap(straumr_time::Timeout::After(Duration::from_secs(limit)))
+            .unwrap();
         let expected = Duration::from_secs(limit.min(3));
-        assert_eq!(capped.left(), expected);
-        assert_eq!(opening.cutoff().unwrap().left(), expected);
+        assert_eq!(capped.left(), straumr_time::Remaining::For(expected));
+        assert_eq!(
+            opening.cutoff().unwrap().left(),
+            straumr_time::Remaining::For(expected)
+        );
     }
 }
 

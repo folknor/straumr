@@ -1,5 +1,5 @@
 //! How a thread that sleeps on something of its own hears that a time is up.
-use crate::{Alarm, Clock, Cutoff, Deadline, wait_step};
+use crate::{Alarm, Clock, Deadline, wait_step};
 use std::{
     fmt,
     sync::Arc,
@@ -9,20 +9,37 @@ use std::{
 use straumr_base::nothing_locked;
 
 /// A clock whose timers progress independently of the thread being blocked.
-/// The driver vouches for this for the duration of the wait. In particular a
-/// runtime clock needs another thread driving that runtime until the wait ends.
+/// Clocks that depend on a runtime making progress cannot be used here.
 #[derive(Clone)]
 pub struct BlockingClock(Arc<dyn Clock>);
 impl BlockingClock {
+    /// Whether this clock can advance while the calling thread is blocked.
     #[must_use]
-    pub fn independent(clock: Arc<dyn Clock>) -> Self {
-        Self(clock)
+    pub fn supports(clock: &dyn Clock) -> bool {
+        !matches!(crate::TimeBase::of(clock), crate::TimeBase::Runtime(_))
+    }
+    #[must_use]
+    pub fn new(clock: Arc<dyn Clock>) -> Option<Self> {
+        Self::supports(clock.as_ref()).then_some(Self(clock))
+    }
+    /// # Panics
+    /// If the clock requires a runtime to advance. Use [new](Self::new)
+    /// to validate an application-supplied clock before starting work.
+    #[track_caller]
+    pub fn require(clock: Arc<dyn Clock>) -> Self {
+        Self::new(clock).expect("a runtime-dependent clock cannot drive a blocking wait")
     }
 }
 /// An absolute wake on the operating system's monotonic clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SystemWake(Instant);
 impl SystemWake {
+    pub fn after(span: Duration) -> Self {
+        Self(crate::Reading::system().saturating_add(span).at)
+    }
+    pub fn instant(self) -> Instant {
+        self.0
+    }
     #[must_use]
     pub fn at(system: Instant) -> Self {
         Self(system)
@@ -32,7 +49,7 @@ impl SystemWake {
 /// Bounds the wait of a thread in a poll of the system's or the like by a [`Clock`]. A thread
 /// that waits on a condition variable, or for a waker alone, has a [`Sleeper`](crate::Sleeper).
 ///
-/// A clock that [keeps the system's time](Clock::keeps_system_time) costs no timer: the thread
+/// A clock that [keeps the system's time](crate::keeps_system_time) costs no timer: the thread
 /// waits with a timeout. For any other one a sleep is armed whose waker has to end the wait.
 /// It can do so before the wait begins, so it leaves a mark that the thread looks at under
 /// the lock of whatever it waits on, or rings something that stays rung.
@@ -42,12 +59,12 @@ impl SystemWake {
 ///
 /// ```
 /// use std::{sync::Arc, task::Waker, time::Duration};
-/// use straumr_time::{Clock, Deadline, SystemClock, Timer};
+/// use straumr_time::{Deadline, SystemClock, Timer};
 ///
 /// let clock = Arc::new(SystemClock);
-/// let end = Deadline::after(clock.now(), Duration::from_millis(1));
+/// let end = Deadline::after(straumr_time::now(&*clock), Duration::from_millis(1));
 /// // It has nothing to wake on this clock.
-/// let mut timer = Timer::new(straumr_time::BlockingClock::independent(clock), Waker::noop().clone());
+/// let mut timer = Timer::new(straumr_time::BlockingClock::require(clock), Waker::noop().clone());
 /// while let Some(left) = timer.wait(end).left(None) {
 ///     std::thread::sleep(left);
 /// }
@@ -83,7 +100,7 @@ impl TimerWait {
             // real-time: both are.
             end.0.saturating_duration_since(Instant::now())
         });
-        Some(wait_step(left.unwrap_or(Duration::MAX)))
+        Some(wait_step(left.unwrap_or(crate::MAX_WAIT)))
     }
 }
 
@@ -91,21 +108,21 @@ impl Timer {
     #[must_use]
     pub fn new(clock: BlockingClock, waker: Waker) -> Self {
         Self {
-            alarm: Cutoff::after(clock.0, Duration::MAX).alarm(),
+            alarm: Alarm::off(clock.0),
             waker,
         }
     }
 
     #[must_use]
-    pub fn now(&self) -> Instant {
-        crate::now(self.alarm.cutoff().clock().as_ref())
+    pub fn now(&self) -> crate::Reading {
+        self.alarm.reading()
     }
 
     /// Get ready for a wait until `end`, on the clock of this timer. Once it is over, ask
     /// again.
     pub fn wait(&mut self, end: Deadline) -> TimerWait {
         nothing_locked();
-        if end == Deadline::NEVER {
+        if end == Deadline::Never {
             // No clock is asked for that.
             self.disarm();
             return TimerWait::Signalled;
@@ -116,10 +133,7 @@ impl Timer {
             if end.passed(now) {
                 return TimerWait::Expired;
             }
-            return end
-                .wake(now)
-                .map(SystemWake::at)
-                .map_or(TimerWait::Signalled, TimerWait::Until);
+            return TimerWait::Until(SystemWake::at(end.wake(now).expect("finite deadline").at));
         }
         self.alarm.set(end);
         let polled = self.alarm.poll(&mut Context::from_waker(&self.waker));
@@ -132,7 +146,7 @@ impl Timer {
 
     /// Nothing is waited for any more.
     pub fn disarm(&mut self) {
-        self.alarm.set(Deadline::NEVER);
+        self.alarm.disarm();
     }
 }
 
@@ -169,20 +183,25 @@ mod tests {
     /// The system's time, and no sleep may be asked of it.
     struct Unarmed;
     impl Clock for Unarmed {
+        fn base(&self) -> crate::TimeBase {
+            crate::TimeBase::System
+        }
         fn now(&self) -> Instant {
             Instant::now()
         }
         fn sleep_until(&self, _: Instant) -> Sleep {
             panic!("the thread can wait by itself")
         }
-        fn keeps_system_time(&self) -> bool {
-            true
-        }
     }
 
     /// Its sleeps are over once polled with the time that was set.
     struct Hand(Arc<Mutex<Instant>>);
     impl Clock for Hand {
+        fn base(&self) -> crate::TimeBase {
+            static ID: std::sync::LazyLock<crate::Timeline> =
+                std::sync::LazyLock::new(crate::Timeline::unique);
+            crate::TimeBase::Independent(*ID)
+        }
         fn now(&self) -> Instant {
             *self.0.lock().unwrap()
         }
@@ -202,34 +221,35 @@ mod tests {
     #[test]
     fn the_time_of_the_system_arms_nothing() {
         let mut timer = Timer::new(
-            crate::BlockingClock::independent(Arc::new(Unarmed)),
+            crate::BlockingClock::require(Arc::new(Unarmed)),
             Waker::noop().clone(),
         );
-        let now = Instant::now();
-        assert_eq!(timer.wait(Deadline::NEVER), TimerWait::Signalled);
-        assert_eq!(timer.wait(Deadline::at(now)), TimerWait::Expired);
+        let now = timer.now();
+        assert_eq!(timer.wait(Deadline::Never), TimerWait::Signalled);
+        assert_eq!(timer.wait(Deadline::At(now)), TimerWait::Expired);
         let end = now + HOUR;
-        let wait = timer.wait(Deadline::at(end));
-        assert_eq!(wait, TimerWait::Until(SystemWake::at(end)));
+        let wait = timer.wait(Deadline::At(end));
+        assert_eq!(wait, TimerWait::Until(SystemWake::at(end.at)));
         let left = wait.left(None).unwrap();
         assert!(left <= HOUR && left > HOUR / 2);
         let far = timer.wait(Deadline::after(now, MAX_WAIT * 3));
         assert!(matches!(far, TimerWait::Until(at) if at.0 <= Instant::now() + MAX_WAIT));
-        assert!(SystemClock.keeps_system_time());
+        assert!(crate::keeps_system_time(&SystemClock));
     }
 
     #[test]
     fn another_clock_wakes_the_thread() {
         let time = Arc::new(Mutex::new(Instant::now()));
-        let start = *time.lock().unwrap();
+
         let woken = Arc::new(Woken::default());
         let clock = Arc::new(Hand(Arc::clone(&time)));
         let mut timer = Timer::new(
-            crate::BlockingClock::independent(clock),
+            crate::BlockingClock::require(clock),
             Arc::clone(&woken).into(),
         );
-        assert_eq!(timer.wait(Deadline::NEVER), TimerWait::Signalled);
+        assert_eq!(timer.wait(Deadline::Never), TimerWait::Signalled);
         assert_eq!(woken.0.load(Ordering::Relaxed), 0);
+        let start = timer.now();
         let end = Deadline::after(start, HOUR);
         assert_eq!(timer.wait(end), TimerWait::Signalled);
         assert_eq!(woken.0.load(Ordering::Relaxed), 1);

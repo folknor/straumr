@@ -151,7 +151,7 @@ impl Gate {
     }
 
     /// What the attendant is to do next. It is called for all that comes later.
-    fn duty(&self, now: Instant, waker: &Waker, turn: Duration) -> Duty {
+    fn duty(&self, now: straumr_time::Reading, waker: &Waker, turn: Duration) -> Duty {
         let mut state = self.0.lock();
         state.attendant = Some(waker.clone());
         let open = !matches!(
@@ -203,8 +203,8 @@ impl Gate {
             Some(Turn {
                 hold: Hold::Working,
                 ..
-            }) => return Duty::Wait(Deadline::NEVER),
-            None => Deadline::NEVER,
+            }) => return Duty::Wait(Deadline::Never),
+            None => Deadline::Never,
         };
         Duty::Wait(kept.map_or(end, |kept| kept.min(end)))
     }
@@ -316,7 +316,7 @@ impl Grant<'_> {
     /// With the turn. Takes down a finished dial that this caller cannot use, so that its
     /// room is there for a new one. Call it without the lock of the pool. This is where the
     /// end is judged, as of `now`: what is left is this caller's as long as it has the turn.
-    pub fn sort_out(&self, after: Option<Stamp>, now: Instant) {
+    pub fn sort_out(&self, after: Option<Stamp>, now: straumr_time::Reading) {
         let mut state = self.0.gate.0.lock();
         if !state.holds(self.0.id) {
             return;
@@ -328,7 +328,11 @@ impl Grant<'_> {
         discard(useless);
     }
 
-    pub fn take_over(&self, after: Option<Stamp>, now: Instant) -> Option<(Transport, DialLease)> {
+    pub fn take_over(
+        &self,
+        after: Option<Stamp>,
+        now: straumr_time::Reading,
+    ) -> Option<(Transport, DialLease)> {
         let mut state = self.0.gate.0.lock();
         if !state.holds(self.0.id) {
             return None;
@@ -397,7 +401,7 @@ impl Spot {
             Some(Attendant {
                 turn,
                 gate: Arc::downgrade(&self.gate),
-                alarm: Cutoff::after(Arc::clone(clock), Duration::MAX).alarm(),
+                alarm: straumr_time::Alarm::off(Arc::clone(clock)),
                 over: false,
             })
         });

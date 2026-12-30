@@ -8,8 +8,8 @@ use std::{error::Error, fmt, io};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InvalidSetting {
-    /// A pause of zero would try a failed accept again and again without a rest.
-    NoAcceptRetry,
+    /// The selected clock requires an executor to advance.
+    BlockingClock,
     /// The end of the client's input cannot mean both that it has left and that it sends
     /// no further request.
     CancelWithKeepAlive,
@@ -42,7 +42,7 @@ impl InvalidSetting {
     /// together it is the one that is in the way.
     pub fn setting(self) -> &'static str {
         match self {
-            Self::NoAcceptRetry => "Admission::accept_retry",
+            Self::BlockingClock => "Clocks::monotonic",
             Self::CancelWithKeepAlive | Self::CancelWithoutContext => {
                 "blocking::Config::cancel_on_disconnect"
             }
@@ -58,7 +58,7 @@ impl InvalidSetting {
 impl fmt::Display for InvalidSetting {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::NoAcceptRetry => "the pause before another accept must be positive",
+            Self::BlockingClock => "a blocking server needs an independent clock",
             Self::CancelWithKeepAlive => {
                 "cancel_on_disconnect requires exchange.keep_alive to be false"
             }

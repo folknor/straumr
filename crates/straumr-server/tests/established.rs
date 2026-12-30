@@ -112,7 +112,7 @@ fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Serve
         Kind::Simple => {
             let mut config = blocking::Config::default();
             config.transport.clocks.monotonic = clock;
-            config.admission.handshake_timeout = BEYOND;
+            config.admission.handshake_timeout = straumr_time::Timeout::After(BEYOND);
             let server = blocking::Server::from_listener(secure, config).unwrap();
             let server = server.with_tls(acceptor).with_listener(FIRST);
             let stop = server.shutdown_handle();
@@ -132,7 +132,7 @@ fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Serve
                 .tls(secure, acceptor);
             server.listener = FIRST;
             server.config.transport.clocks.monotonic = clock;
-            server.admission.handshake_timeout = BEYOND;
+            server.admission.handshake_timeout = straumr_time::Timeout::After(BEYOND);
             let running = Running::serving(on_secure, server);
             let number = running.stop.stats().server();
             served(number, Some(on_plain), running.any())
@@ -141,7 +141,7 @@ fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Serve
             let mut server = runtime::Server::new(app);
             server.listener = FIRST;
             server.config.transport.clocks.monotonic = clock;
-            server.admission.handshake_timeout = BEYOND;
+            server.admission.handshake_timeout = straumr_time::Timeout::After(BEYOND);
             let number = server.stats().server();
             let running = Running::on_runtime(on_secure, move |stop| async move {
                 let [plain, secure] = [plain, secure].map(support::on_tokio);

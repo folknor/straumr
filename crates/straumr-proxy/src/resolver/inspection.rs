@@ -272,6 +272,9 @@ impl Resolver {
     pub fn validate_with_settings(&self) -> (Vec<ConfigIssue>, Result<()>) {
         let mut issues = self.validate();
         if self.0.plan.live().is_some() {
+            if let Err(error) = self.check_blocking() {
+                return (issues, Err(error));
+            }
             let _caller = match self.0.callers.enter() {
                 Ok(c) => c,
                 Err(e) => return (issues, Err(e)),

@@ -5,12 +5,13 @@ use straumr_http_core::h2::{
     ErrorCode,
     conn::{self, Event, PeerGoAway, Receiving, ResetCause},
 };
+use straumr_time::Reading;
 
 pub(super) struct H2Engine {
     conn: conn::ClientConn,
-    quiet: Instant,
-    ping_timeout: NonZeroDuration,
-    ping_interval: NonZeroDuration,
+    quiet: Reading,
+    ping_timeout: straumr_time::Timeout<NonZeroDuration>,
+    ping_interval: straumr_time::Timeout<NonZeroDuration>,
     /// Set while a probe is unanswered, even one that is given forever.
     ping_end: Option<Deadline>,
     /// The peer raised the last stream ID. The core keeps the last valid
@@ -22,7 +23,7 @@ pub(super) struct H2Engine {
 }
 
 impl H2Engine {
-    pub(super) fn new(cfg: &Settings, connection: ClientConnection, now: Instant) -> Self {
+    pub(super) fn new(cfg: &Settings, connection: ClientConnection, now: Reading) -> Self {
         Self {
             conn: conn::ClientConn::new(cfg.limits.http2()),
             quiet: now,
@@ -44,7 +45,7 @@ impl H2Engine {
     pub(super) fn goaway_connection(&self) -> ClientConnection {
         self.connection
     }
-    fn tick_at(&mut self, now: Instant) -> Result<Deadline> {
+    fn tick_at(&mut self, now: Reading) -> Result<Deadline> {
         self.tick(PollInterval::at(now))
     }
 }
@@ -58,7 +59,7 @@ impl Engine for H2Engine {
     fn limit(&self) -> usize {
         self.conn.stream_limit() as usize
     }
-    fn feed(&mut self, bytes: &[u8], _: bool, now: Instant) -> Result<usize> {
+    fn feed(&mut self, bytes: &[u8], _: bool, now: Reading) -> Result<usize> {
         self.quiet = now;
         Ok(self.conn.feed(bytes))
     }
@@ -77,7 +78,7 @@ impl Engine for H2Engine {
     fn output(&self) -> &[u8] {
         self.conn.output()
     }
-    fn consume(&mut self, n: usize, now: Instant) {
+    fn consume(&mut self, n: usize, now: Reading) {
         // A partial write toward a queued probe is still progress.
         if self
             .conn
@@ -217,7 +218,7 @@ impl Engine for H2Engine {
     fn poll<'a>(
         &'a mut self,
         _: bool,
-        now: Instant,
+        now: Reading,
         seen: &mut dyn FnMut(StreamId),
     ) -> Result<Step<'a, StreamId>> {
         let Some(event) = self.conn.poll_at(now).map_err(|e| {
@@ -314,7 +315,7 @@ impl Engine for H2Engine {
         })
     }
 
-    fn overdue(&self, now: Instant) -> bool {
+    fn overdue(&self, now: Reading) -> bool {
         // An answer that was just read is known to the core only.
         self.conn.pending_ping().is_some() && self.ping_end.is_some_and(|end| end.passed(now))
     }
@@ -341,7 +342,7 @@ impl Engine for H2Engine {
                 self.ping_end = Some(end);
                 Ok(end)
             }
-            conn::Probe::Finished => Ok(Deadline::NEVER),
+            conn::Probe::Finished => Ok(Deadline::Never),
             // A probe is only ever sent above, with its deadline.
             conn::Probe::Outstanding => Err(Error::invariant()),
         }
@@ -381,7 +382,7 @@ mod tests {
             .unwrap();
         let settings = Settings::new(cfg).unwrap();
         assert_eq!(settings.limits.http2().get_max_output(), 256 * 1024);
-        let engine = H2Engine::new(&settings, connection(), Instant::now());
+        let engine = H2Engine::new(&settings, connection(), Reading::system());
         let output = &engine.output()[straumr_http_core::H2_PREFACE.len()..];
         let Decoded::Frame {
             frame: Frame::Settings(settings),
@@ -406,12 +407,12 @@ mod tests {
     #[test]
     fn a_ping_deadline_is_never_in_the_past() {
         let cfg = Settings::new(Config::default()).unwrap();
-        let interval = cfg.ping_interval.get();
-        let start = Instant::now();
+        let interval = cfg.ping_interval.get().expect("finite test budget");
+        let start = Reading::system();
         let mut engine = H2Engine::new(&cfg, connection(), start);
         let due = start + interval;
         assert_eq!(engine.tick_at(start).unwrap(), due.into());
-        let end = due + cfg.ping_timeout.get();
+        let end = due + cfg.ping_timeout.get().expect("finite test budget");
         assert_eq!(engine.tick_at(due).unwrap(), end.into());
         assert_eq!(engine.tick_at(due).unwrap(), end.into());
         assert_eq!(
@@ -421,20 +422,20 @@ mod tests {
 
         let mut engine = H2Engine::new(&cfg, connection(), start);
         engine.conn.close(ErrorCode::NO_ERROR);
-        assert_eq!(engine.tick_at(due).unwrap(), Deadline::NEVER);
+        assert_eq!(engine.tick_at(due).unwrap(), Deadline::Never);
 
         // With forever to answer in, one probe is sent and none after it.
         let patient = Config {
-            ping_timeout: NonZeroDuration::MAX,
+            ping_timeout: straumr_time::Timeout::Off,
             ..Config::default()
         };
         let patient = Settings::new(patient).unwrap();
         let mut engine = H2Engine::new(&patient, connection(), start);
         let quiet = engine.output().len();
-        assert_eq!(engine.tick_at(due).unwrap(), Deadline::NEVER);
+        assert_eq!(engine.tick_at(due).unwrap(), Deadline::Never);
         let probe = engine.output()[quiet..].to_vec();
         assert_eq!((probe.len(), probe[3]), (17, 6), "one PING");
-        assert_eq!(engine.tick_at(due + interval).unwrap(), Deadline::NEVER);
+        assert_eq!(engine.tick_at(due + interval).unwrap(), Deadline::Never);
         assert_eq!(engine.output().len(), quiet + probe.len());
         // Its answer, after the peer's SETTINGS, lets the next one go.
         engine.consume(quiet + probe.len(), due);
@@ -450,24 +451,24 @@ mod tests {
         let next = answered + interval;
         assert_eq!(engine.tick_at(answered).unwrap(), next.into());
         let quiet = engine.output().len();
-        assert_eq!(engine.tick_at(next).unwrap(), Deadline::NEVER);
+        assert_eq!(engine.tick_at(next).unwrap(), Deadline::Never);
         assert_eq!(engine.output()[quiet + 3], 6);
 
         // An interval that is off sends no probe.
         let off = Config {
-            ping_interval: NonZeroDuration::MAX,
+            ping_interval: straumr_time::Timeout::Off,
             ..Config::default()
         };
         let off = Settings::new(off).unwrap();
         let mut engine = H2Engine::new(&off, connection(), start);
         let quiet = engine.output().len();
-        assert_eq!(engine.tick_at(end).unwrap(), Deadline::NEVER);
+        assert_eq!(engine.tick_at(end).unwrap(), Deadline::Never);
         assert_eq!(engine.output().len(), quiet);
     }
 
     #[test]
     fn sensitivity_follows_each_value_past_generated_fields() {
-        let now = Instant::now();
+        let now = Reading::system();
         let mut engine = H2Engine::new(
             &Settings::new(Config::default()).unwrap(),
             connection(),
@@ -521,7 +522,11 @@ mod tests {
     fn a_request_larger_than_the_engine_section_limit_keeps_the_limit_error() {
         let mut cfg = Config::default();
         cfg.limits.request_field_bytes = crate::RequestFieldBytes(1 << 20);
-        let mut engine = H2Engine::new(&Settings::new(cfg).unwrap(), connection(), Instant::now());
+        let mut engine = H2Engine::new(
+            &Settings::new(cfg).unwrap(),
+            connection(),
+            Reading::system(),
+        );
         let request = Request::new(Method::GET, "https://example.com/")
             .unwrap()
             .header("x", vec![b'a'; 300 * 1024])
@@ -544,7 +549,7 @@ mod tests {
             let mut engine = H2Engine::new(
                 &Settings::new(Config::default()).unwrap(),
                 connection(),
-                Instant::now(),
+                Reading::system(),
             );
             let request = Request::new(Method::POST, "https://example.com/").unwrap();
             let request = request.body(Body::bytes("abc"));
@@ -586,7 +591,7 @@ mod tests {
             (&b"b"[..], b"\x7f", ErrorKind::Protocol),
             (&long, b"", limit),
         ] {
-            let now = Instant::now();
+            let now = Reading::system();
             let mut cfg = Config::default();
             cfg.limits
                 .h2_response_header_list_size(crate::H2ResponseHeaderListSize(1 << 20))
@@ -671,7 +676,7 @@ mod tests {
     /// other request goes on.
     #[test]
     fn too_many_bad_responses_retire_the_connection() {
-        let now = Instant::now();
+        let now = Reading::system();
         let cfg = Settings::new(Config::default()).unwrap();
         let burst = cfg.limits.http2().get_reset_budget().burst;
         let mut engine = H2Engine::new(&cfg, connection(), now);
@@ -744,7 +749,7 @@ mod tests {
     /// The server asks for answers and takes none.
     #[test]
     fn answers_that_nobody_takes_are_over_a_limit() {
-        let now = Instant::now();
+        let now = Reading::system();
         let cfg = Settings::new(Config::default()).unwrap();
         let limit = cfg.limits.http2().get_max_unread_answers();
         let mut engine = H2Engine::new(&cfg, connection(), now);
@@ -765,7 +770,7 @@ mod tests {
     /// A larger list budget also allows a long block split at the default frame size.
     #[test]
     fn a_long_head_within_its_limit_is_taken() {
-        let now = Instant::now();
+        let now = Reading::system();
         let mut cfg = Config::default();
         cfg.limits
             .h2_response_header_list_size(crate::H2ResponseHeaderListSize(1 << 20))
@@ -841,7 +846,7 @@ mod tests {
 
     #[test]
     fn a_url_is_sent_never_indexed_when_asked() {
-        let now = Instant::now();
+        let now = Reading::system();
         for never in [false, true] {
             let mut engine = H2Engine::new(
                 &Settings::new(Config::default()).unwrap(),

@@ -7,6 +7,8 @@ use crate::{
     locks::{StopLineLock, StopPlaceLock},
     time::Deadline,
 };
+#[cfg(test)]
+use std::time::Duration;
 use std::{
     collections::BTreeMap,
     fmt,
@@ -17,7 +19,6 @@ use std::{
         atomic::{AtomicU8, Ordering},
     },
     task::{Context, Poll, Waker},
-    time::Duration,
 };
 use straumr_base::{nothing_locked, panics::discard, wakers::wake_all};
 use straumr_time::Sleeper;
@@ -209,9 +210,12 @@ impl StopToken {
     /// Have this thread sleep for `timeout`, or less if the stop comes. Whether that is there.
     /// It goes by the monotonic one of these clocks. In a request that is what
     /// `web::ContextInfo::wait_stop` does with the clocks of its server.
-    pub fn wait(&self, timeout: Duration, clocks: &Clocks) -> bool {
+    ///
+    /// # Panics
+    /// If the monotonic clock needs its runtime to advance.
+    pub fn wait(&self, timeout: impl Into<straumr_time::Timeout>, clocks: &Clocks) -> bool {
         let end = Deadline::after(clocks.now(), timeout);
-        let mut sleeper = Sleeper::alone(straumr_time::BlockingClock::independent(Arc::clone(
+        let mut sleeper = Sleeper::alone(straumr_time::BlockingClock::require(Arc::clone(
             clocks.clock(),
         )));
         let waker = sleeper.waker();

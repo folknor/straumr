@@ -4,25 +4,33 @@ Conventions shared across the straumr crates, and where they differ from other
 Rust networking stacks. For the full error contract that binds every crate, see
 [the error model](../reference/error-model.md).
 
-## `Duration::MAX` means off
+## Setting a time limit
 
-In `straumr-time`, `straumr-http`, `straumr-server`, `straumr-ws`, and
-`straumr-proxy`, setting a timeout to `Duration::MAX` disables it without arming
-a timer. Any smaller duration is finite: deadlines past the end of the clock
-clamp to the clock's last representable instant, and drivers wait at most
-`straumr_time::MAX_WAIT` (one day) at a time so distant deadlines never overflow
-a timer. A `Request` with no timeout inherits its client's setting, and without
-`HeadTimeouts::idle` the head timeout covers the wait as well. The read and write
-setters of `TimedSocket`, blocking WebSocket dial streams and blocking proxy tunnels
-also accept `None` for off. They normalize both spellings to `None` at entry.
-In `straumr-tls`, `Readiness::wait_timeout(Duration::MAX)` waits
-indefinitely for the signer.
+Use `straumr_time::Timeout::Off` to turn a timer off. Every
+`Timeout::After(duration)` is finite, including `Duration::MAX`. A deadline
+beyond the clock's range clamps to its last representable point. A driver
+waits at most `straumr_time::MAX_WAIT` at a time and checks again. A request
+with no override inherits the client setting. With no separate idle budget
+the server charges idle time to the head deadline.
+
+The same rule applies to socket adapters, blocking proxy tunnels and
+WebSocket dial streams. Use `Readiness::wait()` for an indefinite signer wait.
+For a media reply use `reply.write_timeout(Timeout::Off)`. Other replies
+keep the server setting. The connection lifetime, TCP user timeout and
+shutdown deadlines still apply. An explicit TCP user timeout can end the
+connection even while the reply allows a pause.
+
+For a blocking driver choose a clock that can advance while its thread
+sleeps. A current-thread Tokio clock depends on its executor and is
+rejected for blocking waits. For an async driver use the same clock
+handle to create and arm a deadline. Use `Cutoff::project` to move the
+remaining budget onto a different clock.
 
 There are two exceptions to keep in mind:
 
 - **`straumr-sftp` session timeouts.** `SessionOptions` takes `SessionTimeout`
   values, which must be positive and at most one day; `Duration::MAX` is
-  rejected. (`Sftp::set_deadline(Duration::MAX)` does remove a session's overall
+  rejected. (`Sftp::set_deadline(Timeout::Off)` does remove a session's overall
   deadline.)
 - **Retry pauses in `straumr-server`.** A backoff delay such as
   `Admission::accept_retry` is a pause, not a timeout: it always ends, after one
@@ -36,7 +44,7 @@ the sizes of its buffers, is in a file `tuning.rs` or `limits.rs` of its source.
 ### `straumr-http`
 
 Configured on `Config` (validated with `Config::validate`, `BlockingClient::try_new`,
-or `Client::try_tokio`). Set a timeout to `Duration::MAX` to turn it off.
+or `Client::try_tokio`). Set a timeout to `Timeout::Off` to turn it off.
 `connect_timeout`, `ping_interval`, `ping_timeout` and `IdlePool::timeout` are of the type
 `NonZeroDuration`, so none of them can be zero.
 
@@ -47,10 +55,10 @@ or `Client::try_tokio`). Set a timeout to `Duration::MAX` to turn it off.
 | `idle_timeout` | 30 s | Time without progress during a request upload or response body (bytes sent, received, or released by the body reader). Waiting only for the final head uses `head_timeout`. |
 | `total_timeout` | 600 s | Whole call: queueing, DNS, dial, redirects, response head, and reading the response body to EOF. Overridable per request with `Request::timeout`. |
 | `continue_timeout` | 1 s | With `Request::expect_continue`, the wait for `100 Continue` starts when the connection takes the request. If the wait expires while the head is still going out, the body can follow immediately. |
-| `ping_interval` / `ping_timeout` | 30 s / 10 s | HTTP/2 only, on idle pooled connections too. After `ping_interval` without any incoming byte the client sends a `PING`. `ping_timeout` is the time for its answer, and starts again with each write until the `PING` has gone out. Nothing else that comes in counts as the answer. Without one the connection ends (`ErrorKind::PingTimeout`). A `ping_interval` of `Duration::MAX` sends none. |
-| `idle_pool` (`IdlePool::timeout`) | 60 s | How long an idle connection may stay in the pool. `Duration::MAX` removes this time limit. Pool limits still apply. A connection over `IdlePool::max_per_host` has at most one second to find room or be used again. Setting `idle_pool` to `None` disables reuse. |
-| `dial.keepalive` | 60 s | OS TCP keepalive idle time (not on `Config::clock`). `Duration::MAX` keeps the OS default. Finite settings fail as unsupported on OpenBSD, Haiku and Vita. Elsewhere the idle time is rounded up to a positive whole second (Windows: millisecond) and capped at 32,767 s, the most that Linux takes. Windows also sets a one-second probe interval. A failed idle setter can leave probes enabled. |
-| `dial.attempt_delay` | 250 ms | Delay before starting the next concurrent attempt at another address of the origin or, through `HttpConnector`, of a proxy. With `Duration::MAX` the next attempt waits for a failure. |
+| `ping_interval` / `ping_timeout` | 30 s / 10 s | HTTP/2 only, on idle pooled connections too. After `ping_interval` without any incoming byte the client sends a `PING`. `ping_timeout` is the time for its answer, and starts again with each write until the `PING` has gone out. Nothing else that comes in counts as the answer. Without one the connection ends (`ErrorKind::PingTimeout`). A `ping_interval` of `Timeout::Off` sends none. |
+| `idle_pool` (`IdlePool::timeout`) | 60 s | How long an idle connection may stay in the pool. `Timeout::Off` removes this time limit. Pool limits still apply. A connection over `IdlePool::max_per_host` has at most one second to find room or be used again. Setting `idle_pool` to `None` disables reuse. |
+| `dial.keepalive` | 60 s | OS TCP keepalive idle time (not on `Config::clock`). `Timeout::Off` keeps the OS default. Finite settings fail as unsupported on OpenBSD, Haiku and Vita. Elsewhere the idle time is rounded up to a positive whole second (Windows: millisecond) and capped at 32,767 s, the most that Linux takes. Windows also sets a one-second probe interval. A failed idle setter can leave probes enabled. |
+| `dial.attempt_delay` | 250 ms | Delay before starting the next concurrent attempt at another address of the origin or, through `HttpConnector`, of a proxy. With `Timeout::Off` the next attempt waits for a failure. |
 
 While the body reader has buffered bytes to take, the idle limit does not
 end the exchange. The total limit still applies. On HTTP/2, bytes of an
@@ -123,7 +131,7 @@ is for, and what the client and the servers use in place of these defaults.
 
 ### `straumr-server`
 
-Every timeout in the first table accepts `Duration::MAX` to disable it.
+Every timeout in the first table accepts `Timeout::Off` to disable it.
 A zero budget expires immediately when the operation needs it. For example,
 a zero body budget still lets a request through if it has no body.
 
@@ -140,24 +148,24 @@ ALPN list, and a driver of a single connection give an `io::Error` of the kind
 | Setting | Default | What it counts |
 | --- | --- | --- |
 | `TransportConfig::connection_timeout` | off | Whole connection lifetime from acceptance through queueing, TLS handshake, every exchange, and upgrades. The web servers and `web::serve_connection` drop an async handler that still waits then. Synchronous code cannot be interrupted. |
-| `TransportConfig::write_timeout` | 10 s | Whole final response on `blocking::Server` and `stub`; on `web` servers, the response head and again each block of `straumr_server::BLOCK` bytes (16 KiB). On HTTP/2, each such block that the connection sends, and each one of a reply for as long as only its own window holds it up (it is then reset with `CANCEL`). |
+| `TransportConfig::write_timeout` | 10 s | Maximum wait for output progress. Each successful write renews the budget. `web::Reply::write_timeout` overrides it for one HTTP/1.1 reply or one HTTP/2 stream waiting on its own window. Shared HTTP/2 socket and connection window stalls still use the transport setting. Interim responses also obey the upload deadline. |
 | `TransportConfig::linger_timeout` | 1 s | Time to drain suspected unread client bytes during closing. `Duration::ZERO` disables discarding. On HTTP/2 also the time a client has to answer the `PING` that asks if it has read everything, see [below](#the-end-of-an-http2-connection). |
-| `TransportConfig::tcp` (`keepalive`, `user_timeout_floor`) | off (`TransportConfig::default`) / 60 s, 90 s (`web::Config::default`, both web servers) | OS TCP keepalive idle time and Linux/Android `TCP_USER_TIMEOUT` floor. Setting either to `Duration::MAX` leaves that option to the OS. With a finite floor the server rounds the larger of the floor and `write_timeout` up to a positive whole millisecond and caps it at 2,147,483,647 ms. Turning off `write_timeout` selects that cap. |
+| `TransportConfig::tcp` (`keepalive`, `user_timeout_floor`) | off (`TransportConfig::default`) / 60 s, off (`web::Config::default`, both web servers) | OS TCP keepalive idle time and Linux/Android `TCP_USER_TIMEOUT` floor. Setting either to `Timeout::Off` leaves that option to the OS. With a finite floor the server rounds the larger of the floor and `write_timeout` up to a positive whole millisecond and caps it at 2,147,483,647 ms. Turning off `write_timeout` selects that cap. |
 | `HeadTimeouts::head` | 10 s (`ExchangeConfig::default`) / 30 s (`ExchangeConfig::streaming`, used by `web::Config`) | Time to receive a complete request head once the connection has its slot and any handshake is done. On HTTP/2, the time to the first request, and for each field block that comes in parts, until the server takes no more requests. A block that is late ends the connection, but not the requests that are open on it: see [below](#the-end-of-an-http2-connection). |
 | `HeadTimeouts::idle` | `None` / `Some(60 s)` (`streaming`) | Separate wait for the first byte between keep-alive requests. When `None`, `head` covers that wait too. On HTTP/2 it runs while the connection is [idle](#the-end-of-an-http2-connection) and no field block is on its way, and only a request starts it again: a `PING` does not. |
 | `Admission::admission_timeout` | 5 s | Time an accepted connection may wait in the queue for a slot (capped by `connection_timeout`). |
 | `Admission::handshake_timeout` | 10 s | TLS handshake (or Tokio accept hook), starting once the connection has its slot. |
-| `Admission::head_grace` | 2 s | Time a peer waiting for a head may hold its slot before being evicted for a queued peer. `Duration::MAX` evicts only idle connections. More may be evicted than were needed in the end, because one that is slow to leave is not counted on for peers that come later; the places are free for the next ones. |
+| `Admission::head_grace` | 2 s | Time a peer waiting for a head may hold its slot before being evicted for a queued peer. `Timeout::Off` evicts only idle connections. More may be evicted than were needed in the end, because one that is slow to leave is not counted on for peers that come later; the places are free for the next ones. |
 | `Admission::drain_timeout` | 30 s | Time for admitted exchanges to finish after graceful `shutdown()`, or after the `shutdown` future of a Tokio server. It counts from the stop on every server. |
 | `blocking::Config::body_timeout` | 30 s | Total time to collect an admitted request body, including interim responses. |
 | `web::Config::upload_timeout` | 30 s | Wait for each `straumr_server::BLOCK` bytes (16 KiB) of decoded request body progress. It runs from a read that finds nothing until the next bytes or the end of the body come, also if that read was given up, for example by a `select`. It is checked when something comes or the body is read again. On HTTP/2 it no longer counts once the handler has answered. |
 | `web::Config::upload_total` | off | Total time to read a request body. |
-| `web::App::request_timeout` | not installed | The rest of the layers, the upload and the handler of one request, from where it is registered. On expiry the layer returns a 503 marked by `Reply::timed_out()`. Futures must yield. A running synchronous handler keeps its worker slot until it returns. A reply that streams and an upgraded connection have their own time. Only the Tokio server and `App::call` in the process can keep it. `web::blocking::Server` and `web::serve_connection` refuse to serve an app that has it, also one with `Duration::MAX`. An app that is called by a handler or layer of another one is not seen then: if the request came by one of those two, or by `App::call_blocking`, the layer answers with a 500 and runs nothing behind it. `Reply::error()` has `InvalidSetting::RequestTimeoutWithoutTokio`. |
+| `web::App::request_timeout` | not installed | The rest of the layers, the upload and the handler of one request, from where it is registered. On expiry the layer returns a 503 marked by `Reply::timed_out()`. Futures must yield. A running synchronous handler keeps its worker slot until it returns. A reply that streams and an upgraded connection have their own time. Only the Tokio server and `App::call` in the process can keep it. `web::blocking::Server` and `web::serve_connection` refuse to serve an app that has it, also one with `Timeout::Off`. An app that is called by a handler or layer of another one is not seen then: if the request came by one of those two, or by `App::call_blocking`, the layer answers with a 500 and runs nothing behind it. `Reply::error()` has `InvalidSetting::RequestTimeoutWithoutTokio`. |
 | `web::blocking::Stream::set_read_timeout` | 1 day | Each read of a connection that was taken over with `Reply::takeover`. Zero only looks for input. The reads of a parked session (`Reply::session`) do not wait. For both kinds of stream, `set_write_timeout` defaults to `TransportConfig::write_timeout`. It bounds writes and close on a takeover. For parked output it bounds how long the peer can take nothing before the session ends. Output already waiting keeps its previous deadline. |
 | `tls::Stream` (`set_read_timeout`, `set_write_timeout`) | 1 day | Each read, and each write or the close, of a stream from `tls::Acceptor::accept`. |
 | `web::Concurrency::queue` (`timeout`) | set by the caller | Wait for a place under the limit, until one is given to this caller. If none is in time, the answer is 503, and the server reports [`Refused`](#requests-without-room). `connection_timeout` and `drain_timeout` count this wait as well. |
 | `web::Config::silence` | 60 s | Per-read silence limit for async response body sources (including filters). |
-| `web::Config::heartbeat` | 15 s | Interval for automatic SSE heartbeats on quiet async event streams (shortened to half of `silence` if smaller; `Duration::MAX` disables heartbeats). |
+| `web::Config::heartbeat` | 15 s | Interval for automatic SSE heartbeats on quiet async event streams (shortened to half of `silence` if smaller; `Timeout::Off` disables heartbeats). |
 | `blocking::Config::worker_idle_timeout` | 10 s | How long an idle connection worker remains available for reuse. |
 | `web::blocking::Server::worker_idle_timeout` | 10 s | How long to keep an idle worker available for reuse. |
 | `web::runtime::Server::worker_idle_timeout` | 10 s | How long to keep an idle worker for synchronous work. |
@@ -209,7 +217,7 @@ A TLS stream has no timeout, for its handshake or after it. The caller limits bo
 - On a blocking transport the timeouts of the transport hold for single reads and writes, so a peer
   that sends a little at a time can draw out a handshake. `TlsStream::new` also waits for a
   signer that works elsewhere for as long as it takes. `TlsStream::new_awaiting` leaves that wait to
-  you, and `Readiness::wait_timeout` bounds one.
+  you, and `Readiness::wait_timeout` bounds one. `Readiness::wait_timeout(straumr_time::Timeout::Off)` waits indefinitely for the signer.
 - On an async driver put your timeout around the future of the whole handshake. If that ends it, a
   check by a verifier that blocks [goes on by itself](tls-trust.md#checks-that-hang).
 
@@ -297,8 +305,8 @@ single fields (`ServerHandshake::from_request`, `ClientHandshake::verify`) may h
 
 `Dialer::with_timeout` covers only the opening handshake. On the blocking driver
 `accept_until`, `connect_until` and `connect_over` take a `Deadline` on the clock of
-`Instant::now`. The clock of a stream of `blocking::dial` has to go on together with the system's. On Tokio they
-take a `Cutoff`. `Deadline::after(Instant::now(), timeout)` is no limit for a `Duration::MAX`. After
+`Reading::system`. The clock of a stream of `blocking::dial` has to go on together with the system's. On Tokio they
+take a `Cutoff`. Use `Deadline::Never` to wait indefinitely. After
 opening:
 
 - `set_keepalive` replaces the `Keepalive` of an open connection, in both drivers. On
@@ -350,10 +358,10 @@ opening:
 | `ProxyConnector::with_socks_addresses` | 4 | Origin addresses actually tried with local DNS and SOCKS 5. A skipped family costs no attempts. |
 | `ProxyConnector::with_keepalive` | 60 s | OS TCP keepalive idle time (overridden by `straumr-http`'s `dial.keepalive` when used through `HttpConnector`). |
 | `ResolverBuilder::lookup_timeout` | 3 s | Time allowed for system proxy settings reads and PAC lookups, including script fetching and evaluation. |
-| `ResolverBuilder::refresh` | 60 s | How long to cache a successful read of system proxy settings. `Duration::MAX` keeps the first one. |
+| `ResolverBuilder::refresh` | 60 s | How long to cache a successful read of system proxy settings. `Timeout::Off` keeps the first one. |
 | `ResolverBuilder::settings_failure_ttl` | 30 s | How long a failed system-settings read is cached. A read that failed for want of a reader or a thread is tried again at once. |
-| `PacScriptTuning` (`straumr-proxy/pac` feature) | `dns_timeout` 2 s, `dns_ttl` 30 s, `quarantine` 30 s | Name lookups and the quarantine of one script on the portable PAC engine, for a `PacScript` and as `PacTuning::script`; any field may be `Duration::MAX`. |
-| `PacTuning` (`straumr-proxy/pac` feature) | `script_ttl` 300 s, `failure_ttl` 30 s | How long a resolver keeps a script on that engine, and a failure to load one; both may be `Duration::MAX`. |
+| `PacScriptTuning` (`straumr-proxy/pac` feature) | `dns_timeout` 2 s, `dns_ttl` 30 s, `quarantine` 30 s | Name lookups and the quarantine of one script on the portable PAC engine, for a `PacScript` and as `PacTuning::script`; any field may be `Timeout::Off`. |
+| `PacTuning` (`straumr-proxy/pac` feature) | `script_ttl` 300 s, `failure_ttl` 30 s | How long a resolver keeps a script on that engine, and a failure to load one; both may be `Timeout::Off`. |
 
 ### `straumr-sftp`
 
@@ -371,7 +379,7 @@ opening:
 to `idle_timeout`. Time between calls counts, but an unused session only notices expiry
 when asked to do work. The deadline can wake a pending async transfer. It cannot
 interrupt a blocking local read or write. Calling it again replaces the deadline.
-Pass `Duration::MAX` to remove it.
+Pass `Timeout::Off` to remove it.
 
 ### HTTP client defaults
 
@@ -423,10 +431,10 @@ Pass `Duration::MAX` to remove it.
 
 `straumr-time` provides the shared time types:
 
-- **`Deadline`** is an optional monotonic end (`Deadline::at`, `Deadline::after`,
-  `Deadline::NEVER`). A bare `Deadline` is meaningful only on one known clock.
+- **`Deadline`** is an optional monotonic end (`Deadline::At`, `Deadline::after`,
+  `Deadline::Never`). A bare `Deadline` is meaningful only on one known clock.
   Divide remaining time with `Deadline::share` rather than dividing a duration,
-  so `Deadline::NEVER` stays unlimited.
+  so `Deadline::Never` stays unlimited.
 - **`Clock`** supplies monotonic timestamps (`now`) and wakeups (`sleep_until`,
   called at most `MAX_WAIT` ahead). Drivers provide defaults:
   `straumr_time::SystemClock` (OS clock, with one timer thread for the process) for

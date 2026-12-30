@@ -306,6 +306,8 @@ pub enum Capability {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Setting {
+    /// The monotonic session clock.
+    Clock,
     /// The host.
     Host,
     /// The port.
@@ -345,6 +347,7 @@ pub enum Setting {
 impl fmt::Display for Setting {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Clock => "the session clock",
             Self::Host => "the host",
             Self::Port => "the port",
             Self::User => "the user name",
@@ -370,6 +373,8 @@ impl fmt::Display for Setting {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SettingFault {
+    /// A blocking call would prevent this clock from advancing.
+    BlockingClock,
     /// It is empty.
     Empty,
     /// It is neither a host name nor an address. A URL, `user@host` and
@@ -422,6 +427,7 @@ impl fmt::Display for SettingFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Empty => "is empty",
+            Self::BlockingClock => "requires a running executor",
             Self::NotAHost => "is not a host name or address",
             Self::UnsafeText => "is not one that ssh accepts",
             Self::InvalidEnvironment => "has an empty name, an equals sign in the name, or a NUL",

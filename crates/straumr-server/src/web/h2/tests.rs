@@ -16,6 +16,7 @@ use straumr_http_core::{
         frame::{self, Frame, Parameter, WindowSize},
     },
 };
+use straumr_time::Reading;
 
 impl Input {
     fn extend(&mut self, more: &[u8]) {
@@ -117,7 +118,7 @@ fn memory_sources_ignore_silence_on_both_protocols() {
         crate::web::Reply::stream(FinalStatus::OK, Some(1), Delayed(0))
     });
     let mut cfg = clocked();
-    cfg.silence = Duration::ZERO;
+    cfg.silence = straumr_time::Timeout::After(Duration::ZERO);
     cfg.http2 = Some(Http2::default().with_prior_knowledge(true));
     let wire = block_on(app.exchange(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", cfg.clone()))
         .unwrap();
@@ -142,7 +143,7 @@ fn conn<'a>(
     cfg: Config,
     info: &'a ContextInfo,
     threads: &'a Threads,
-    since: Instant,
+    since: Reading,
 ) -> Conn<'a> {
     Conn::new(Start {
         timed_sources: true,
@@ -171,9 +172,9 @@ pub(super) fn parts(method: Method) -> RequestParts<'static> {
 }
 
 /// Replies wait while the client has no window for the connection. That it
-/// opens one for as long as no stream can use it, or for a byte, is no progress.
+/// takes even one byte renews the budget. After that, a full stall expires.
 #[test]
-fn a_window_opened_for_a_moment_does_not_renew_the_time() {
+fn a_byte_of_progress_renews_the_time() {
     let mut app = App::default();
     app.route(Method::GET, "/", BodyLimit(0), |_| async {
         Response::new(FinalStatus::OK).body(vec![7; 200_000])
@@ -181,7 +182,7 @@ fn a_window_opened_for_a_moment_does_not_renew_the_time() {
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut cfg = Config::default();
     cfg.transport.clocks = hand::clocks();
-    cfg.transport.write_timeout = Duration::from_secs(10);
+    cfg.transport.write_timeout = straumr_time::Timeout::After(Duration::from_secs(10));
     let mut conn = conn(&app, cfg.clone(), &info, &threads, hand::now());
     let mut link = crate::web::drive::memory_link();
     let mut client = ClientConn::new(
@@ -231,10 +232,54 @@ fn a_window_opened_for_a_moment_does_not_renew_the_time() {
     assert_eq!(conn.engine.connection_send_window(), 0);
 
     hand::pass(Duration::from_secs(6));
+    assert!(matches!(step(&mut conn, &[]), Turn::Wait(_)));
+    hand::pass(Duration::from_secs(4));
     assert!(matches!(
         step(&mut conn, &[]),
         Turn::Over(Over { result: Err(_), .. })
     ));
+}
+
+#[test]
+fn a_reply_can_wait_for_its_window_without_extending_the_next_reply() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut app = App::default();
+    let count = AtomicUsize::new(0);
+    app.route(Method::GET, "/", BodyLimit(0), move |_| {
+        let n = count.fetch_add(1, Ordering::Relaxed);
+        async move {
+            let reply =
+                crate::web::Reply::from(Response::new(FinalStatus::OK).body(vec![7; 100_000]));
+            match n {
+                0 => reply.write_timeout(straumr_time::Timeout::Off),
+                1 => reply.write_timeout(Duration::from_secs(2)),
+                _ => reply,
+            }
+        }
+    });
+    let (info, threads) = (ContextInfo::default(), Threads::shared());
+    let mut cfg = clocked();
+    cfg.transport.write_timeout = Duration::from_secs(10).into();
+    let mut conn = conn(&app, cfg, &info, &threads, hand::now());
+    let mut link = Script::open();
+    let mut client = ClientConn::new(
+        crate::h2::conn::Config::default()
+            .try_stream_window(65_535)
+            .unwrap()
+            .try_connection_window(1_000_000)
+            .unwrap(),
+    );
+    for _ in 0..3 {
+        let _stream = client
+            .send_request(&parts(Method::GET), AfterHeaders::End)
+            .unwrap();
+    }
+    link.give(said(&mut client));
+    for (seconds, live) in [(0, 3), (2, 2), (8, 1), (30, 1)] {
+        hand::pass(Duration::from_secs(seconds));
+        assert!(run(&mut conn, &mut link).is_pending());
+        assert_eq!(conn.streams.len(), live);
+    }
 }
 
 /// The window comes as the time for it is up, and with it the reply goes on. A client is not
@@ -263,7 +308,7 @@ fn a_window_that_comes_just_in_time_counts() {
         let before = link.wrote.len();
         assert!((65_535..200_000).contains(&before));
 
-        later(cfg.transport.write_timeout);
+        later(cfg.transport.write_timeout.expect("finite test budget"));
         let mut more = Vec::new();
         let update = Frame::WindowUpdate {
             stream: frame::FlowTarget::Stream(stream),
@@ -390,7 +435,7 @@ struct Script {
     kept: bool,
     told: Vec<&'static str>,
     /// Since when it was idle, each time that it was told so.
-    idle: Vec<Instant>,
+    idle: Vec<Reading>,
     /// One for each read. Behind them there is nothing yet. An empty one is the end.
     reads: VecDeque<io::Result<Vec<u8>>>,
     room: Room,
@@ -441,7 +486,7 @@ impl Wire for Script {
     async fn read(&mut self, _: &mut [u8], _: crate::time::Wait) -> Transfer<usize> {
         Ok(0)
     }
-    async fn write(&mut self, _: &[u8], _: Deadline) -> Transfer<()> {
+    async fn write(&mut self, _: &[u8], _: crate::blocking::WriteLimit) -> Transfer<()> {
         Ok(())
     }
     async fn close(&mut self, _: Goodbye) -> Result<(), Failed> {
@@ -454,7 +499,7 @@ impl Wire for Script {
         self.told.push(if head { "head" } else { "busy" });
         self.kept
     }
-    fn idle(&mut self, since: Instant) -> bool {
+    fn idle(&mut self, since: Reading) -> bool {
         self.told.push("idle");
         self.idle.push(since);
         self.kept
@@ -586,8 +631,8 @@ fn h2_reply_remains_busy_until_flushed() {
     let mut cx = Context::from_waker(Waker::noop());
     for oversized in [false, true] {
         let mut cfg = Config::default();
-        cfg.transport.write_timeout = Duration::ZERO;
-        let mut conn = conn(&app, cfg.clone(), &info, &threads, Instant::now());
+        cfg.transport.write_timeout = straumr_time::Timeout::After(Duration::ZERO);
+        let mut conn = conn(&app, cfg.clone(), &info, &threads, Reading::system());
         if oversized {
             conn.engine = ServerConn::new(
                 crate::h2::conn::Config::default()
@@ -611,7 +656,7 @@ fn h2_reply_remains_busy_until_flushed() {
         conn.write(&mut link, &mut cx).unwrap();
         assert!(conn.engine.output().is_empty());
         assert!(!conn.flushed);
-        conn.heads(&mut link, &mut cx, Instant::now()).unwrap();
+        conn.heads(&mut link, &mut cx, Reading::system()).unwrap();
         assert!(conn.idle.is_none());
         let Turn::Over(Over {
             result: Err(failed),
@@ -630,7 +675,7 @@ fn clocked() -> Config {
     cfg.transport.clocks = hand::clocks();
     cfg
 }
-fn later(time: Duration) -> Instant {
+fn later(time: Duration) -> Reading {
     hand::pass(time);
     hand::now()
 }
@@ -638,7 +683,7 @@ fn digest(conn: &mut Conn<'_>, link: &mut impl Link) {
     let mut cx = Context::from_waker(Waker::noop());
     conn.digest(link, &mut cx).unwrap();
 }
-fn heads(conn: &mut Conn<'_>, link: &mut impl Link, now: Instant) -> Option<Deadline> {
+fn heads(conn: &mut Conn<'_>, link: &mut impl Link, now: Reading) -> Option<Deadline> {
     conn.heads(link, &mut Context::from_waker(Waker::noop()), now)
 }
 fn settle(conn: &mut Conn<'_>, link: &mut impl Link) -> Turn<Over> {

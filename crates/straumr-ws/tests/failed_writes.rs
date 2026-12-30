@@ -229,7 +229,7 @@ fn connect(fault: Fault<'_>, input: Result<&'static [u8], Fault<'_>>) -> Vec<(Er
             "a.example",
             "/",
             &handshake,
-            straumr_ws::Deadline::NEVER,
+            straumr_ws::Deadline::Never,
         )
         .unwrap_err();
         let error = io_error(error);
@@ -426,7 +426,7 @@ fn a_failure_of_tls_has_the_kind_of_no_broken_connection() {
             "localhost",
             "/",
             &handshake,
-            straumr_ws::Deadline::NEVER,
+            straumr_ws::Deadline::Never,
         )
         .unwrap_err();
         let error = io_error(error);

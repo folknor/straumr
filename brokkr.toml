@@ -1301,8 +1301,8 @@ pattern = '''(?x)
   | \bkevent\s*\([^;]*?\bSome\b
   | \bCFRunLoopRunInMode\s*\(\s*k
 '''
-# A time that is off is no limit, and a definition waits for nobody.
-except = ['\bwait_timeout\(Duration::MAX\)', '\bfn poll\(']
+# A definition waits for nobody.
+except = ['\bfn poll\(']
 require_live_paths = true
 paths = ["crates/*/src/**/*.rs"]
 region = "code"
@@ -1312,8 +1312,7 @@ allow_marker = "// real-time:"
 allow_marker_above = 1
 message = "wait by the clock that was injected, with a Sleeper of straumr_time, or say with // real-time: on the line above why it has to be the system's"
 
-# A setting that is a time is off with `Duration::MAX`. With an `Option` around it `None` would be a
-# second way to say so. Allow inherited budgets and socket-style setters only.
+# Inheritance wraps Timeout. Socket adapters take Timeout as well.
 [[textlint]]
 name = "one-way-off"
 pattern = '\bpub\s+(?:(?:const|async)\s+)*(?:fn\s+\w+[^{};]*?\b)?\w+\s*:\s*(?:impl\s+Into\s*<\s*)?(?:Option\s*<\s*)+(?:\w+\s*::\s*)*(?:NonZero)?Duration\b'
@@ -1323,8 +1322,7 @@ exclude = ["crates/straumr-family-tests/src/**", "crates/straumr-test-support/sr
 region = "code"
 multiline = true
 test_code = "skip"
-except = ['pub (?:timeout|head_timeout|idle): Option<Duration', 'pub fn set_(?:read|write)_timeout\(&mut self, timeout: Option<Duration']
-message = "take a Duration or NonZeroDuration unless inheriting a budget or setting a socket timeout"
+message = "use Timeout for an optional limit and Option<Timeout> for inheritance"
 
 # One clock of the system for the family, with one timer thread. A clock of Boa is not one of
 # ours, and is only a face of the one it is given.
@@ -1843,7 +1841,7 @@ message = "declare proxy bounds and defaults in crates/straumr-proxy/src/tuning.
 [[textlint]]
 name = "ws-tuning-owner"
 pattern = '^\s*(?:pub(?:\([^)]*\))? )?const \w+: (?:u8|u16|u32|u64|usize|(?:\w+::)*Duration) = (?:[0-9]|(?:\w+::)*Duration::from_)|\bwith_capacity\(\d|\bDuration::from_(?:secs|millis|micros)\(\d'
-except = ['const (?:SHORT: u8 = 126|LONG: u8 = 127);', 'Deadline::after\(now, Duration::from_secs\(1\)\)\.instant\(\) == Some\(now\)', 'pub const (?:MAX_HEADER_LEN|MAX_CONTROL_PAYLOAD): usize =']
+except = ['const (?:SHORT: u8 = 126|LONG: u8 = 127);', 'pub const (?:MAX_HEADER_LEN|MAX_CONTROL_PAYLOAD): usize =']
 require_live_paths = true
 paths = ["crates/straumr-ws/src/**/*.rs"]
 exclude = ["crates/straumr-ws/src/tuning.rs"]

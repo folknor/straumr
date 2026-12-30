@@ -59,7 +59,6 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker},
-    time::Instant,
 };
 use straumr_base::panics::discard;
 use straumr_http_core::{
@@ -371,7 +370,7 @@ pub(crate) struct Start<'a> {
     /// What has been read already.
     pub input: Vec<u8>,
     /// Since when the client can send its first request.
-    pub since: Instant,
+    pub since: straumr_time::Reading,
 }
 
 /// Serve the connection to its end, which includes the goodbye.
@@ -524,6 +523,10 @@ impl Stream<'_> {
         let Some(Part { head, block, end }) = self.mail.collect() else {
             return false;
         };
+        let head = head.map(|(head, timeout)| {
+            self.stall = Pace::new(timeout);
+            head
+        });
         (self.head, self.end, self.at) = (head, end, 0);
         let old = std::mem::replace(&mut self.block, block);
         if old.capacity() > 0 {
@@ -685,12 +688,12 @@ struct Conn<'a> {
     /// Another peer is to have the place.
     evicted: bool,
     /// Since when nothing is asked of the server.
-    idle: Option<Instant>,
+    idle: Option<straumr_time::Reading>,
     /// Not before the first request: there is a time for that.
     served: bool,
     /// The field block on its way, by the number of those before it, and since
     /// when it is.
-    head: Option<(BlockId, Instant)>,
+    head: Option<(BlockId, straumr_time::Reading)>,
     /// The place was told that a head has begun, since it was last told of a request or that it
     /// is idle.
     resumed: bool,
@@ -779,7 +782,7 @@ impl<'a> Conn<'a> {
             cut: Cut::Dropped,
         }
     }
-    fn now(&self) -> Instant {
+    fn now(&self) -> straumr_time::Reading {
         self.cfg.transport.clocks.now()
     }
     /// Go on for as long as anything moves, but not for ever. This alone waits, so that
@@ -1255,7 +1258,7 @@ impl<'a> Conn<'a> {
             at: 0,
             end: None,
             stall: Pace::new(cfg.transport.write_timeout),
-            until: Deadline::NEVER,
+            until: Deadline::Never,
             next: None,
         })
     }
@@ -1532,7 +1535,7 @@ impl<'a> Conn<'a> {
                 Poll::Ready(Ok(Step::Done(n))) => {
                     self.buffered_reply |= self.engine.consumed() < self.owed;
                     self.engine.consume_output(n);
-                    self.stall.moved(n);
+                    self.stall.renew();
                     self.flushed = false;
                     any = true;
                 }
@@ -1569,7 +1572,7 @@ impl<'a> Conn<'a> {
         let silent = self.engine.output().is_empty() && self.flushed;
         let room = self.engine.connection_send_window() > 0;
         let (mut blocked, mut starved) = (false, false);
-        let mut end = Deadline::NEVER;
+        let mut end = Deadline::Never;
         let mut late = Vec::new();
         for (&number, stream) in &mut self.streams {
             if stream.until.passed(now) {
@@ -1677,7 +1680,7 @@ impl<'a> Conn<'a> {
     }
     /// How long to wait for that. One that has just been given a reply has the time
     /// that it has for any block of one.
-    fn farewell(&mut self, now: Instant) -> Deadline {
+    fn farewell(&mut self, now: straumr_time::Reading) -> Deadline {
         let transport = &self.cfg.transport;
         let unread = !self.confirmed();
         let since = self.idle.unwrap_or(now);
@@ -1700,7 +1703,7 @@ impl<'a> Conn<'a> {
         &mut self,
         link: &mut L,
         cx: &mut Context<'_>,
-        now: Instant,
+        now: straumr_time::Reading,
     ) -> Option<Deadline> {
         let mut kept = true;
         let ended = self.idle.is_none() && !self.busy_now();
@@ -1739,7 +1742,7 @@ impl<'a> Conn<'a> {
     }
     /// Go by what has been parsed. Once a head is known to have begun nobody else gets the place
     /// for a connection between two requests, so this comes before anything else is done.
-    fn track_head<L: Link>(&mut self, link: &mut L, now: Instant) {
+    fn track_head<L: Link>(&mut self, link: &mut L, now: straumr_time::Reading) {
         let Some(block) = self.block() else {
             self.head = None;
             return;
@@ -1758,11 +1761,11 @@ impl<'a> Conn<'a> {
     fn head_deadline(&self) -> Deadline {
         // Nobody waits for a request of a client that leaves.
         if self.eof || self.draining || self.farewell.is_some() || self.engine.is_done() {
-            return Deadline::NEVER;
+            return Deadline::Never;
         }
         let timeouts = self.cfg.exchange.head_timeouts;
         let head = |since| Deadline::after(since, timeouts.head);
-        let block = self.head.map_or(Deadline::NEVER, |(_, since)| head(since));
+        let block = self.head.map_or(Deadline::Never, |(_, since)| head(since));
         match (self.idle, timeouts.idle) {
             (Some(since), Some(idle)) if self.served => {
                 if self.head.is_some() {
@@ -1779,7 +1782,12 @@ impl<'a> Conn<'a> {
     /// waited: a stop or an eviction can have come since this turn asked for them, and has a
     /// goodbye of its own. Both are asked for behind the clock, so none that was there as it was
     /// read is missed.
-    fn head_timeout<L: Link>(&mut self, link: &mut L, cx: &mut Context<'_>, now: Instant) {
+    fn head_timeout<L: Link>(
+        &mut self,
+        link: &mut L,
+        cx: &mut Context<'_>,
+        now: straumr_time::Reading,
+    ) {
         // Once either is known there is no time for a head.
         debug_assert!(!self.evicted && !self.stopped);
         if link.evicted() {
@@ -1839,7 +1847,7 @@ impl<'a> Conn<'a> {
     /// open. Those go on under their own times: the time for a head is there to
     /// free a place that nobody uses, and the client may still finish that head, to
     /// go on with their bodies and windows. That request is refused then.
-    fn dismiss(&mut self, now: Instant) {
+    fn dismiss(&mut self, now: straumr_time::Reading) {
         let linger = self.cfg.transport.linger_timeout;
         self.dismissed = true;
         let open = self.streams.values().any(|stream| stream.open);
@@ -1857,7 +1865,7 @@ impl<'a> Conn<'a> {
                 // Try the GOAWAY, but do not wait out a fresh write budget for
                 // it. Work that goes on for a cancelled request keeps the
                 // connection from being idle, and changes nothing here.
-                self.farewell = Some(Deadline::at(now));
+                self.farewell = Some(Deadline::At(now));
                 self.engine.close(ErrorCode::NO_ERROR);
                 self.finish(Ok(()));
             }
@@ -1989,7 +1997,7 @@ impl<'a> Conn<'a> {
             return Turn::Again;
         }
         let now = self.now();
-        let mut end = Deadline::NEVER;
+        let mut end = Deadline::Never;
         for stream in self.streams.values_mut() {
             if stream.until.passed(now) {
                 stream.until = stream.mail.tick(now);
@@ -2067,7 +2075,7 @@ impl Stream<'_> {
                 .map_err(Some)?;
             let n = progress.accepted();
             self.at += n;
-            self.stall.moved(n);
+            self.stall.renew();
             match progress {
                 SendProgress::Partial(_) => return Ok(false),
                 SendProgress::Ended(_) => {

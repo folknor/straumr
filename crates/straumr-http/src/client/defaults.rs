@@ -8,10 +8,11 @@ type Row = (String, String);
 
 const DOCUMENT: &str = include_str!("../../../../docs/timeouts-and-errors.md");
 
-fn time(time: Duration) -> String {
-    if time == Duration::MAX {
-        "off".to_owned()
-    } else if time.subsec_nanos() == 0 {
+fn time(time: straumr_time::Timeout) -> String {
+    let straumr_time::Timeout::After(time) = time else {
+        return "off".to_owned();
+    };
+    if time.subsec_nanos() == 0 {
         format!("{} s", time.as_secs())
     } else {
         format!("{} ms", time.as_millis())

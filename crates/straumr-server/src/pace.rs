@@ -1,6 +1,7 @@
 //! How fast a peer has to go on, whichever way the bytes go.
 use crate::{UploadLimit, exchange::BLOCK, time::Deadline};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use straumr_time::{Reading, Timeout};
 
 /// The time a peer has for each [`BLOCK`] bytes. It is counted only while the peer is what is
 /// waited for, and starts again with every block. Bytes beyond a block count towards the next.
@@ -9,9 +10,9 @@ use std::time::{Duration, Instant};
 /// since is for whoever asks for the [`end`](Self::end): afterwards, as for output, or before the
 /// bytes are counted, as for an upload.
 pub(crate) struct Pace {
-    budget: Duration,
+    budget: Timeout,
     /// Since when the peer is waited for, if it is.
-    since: Option<Instant>,
+    since: Option<Reading>,
     /// What was waited for this block before that.
     spent: Duration,
     /// Bytes of this block.
@@ -19,7 +20,7 @@ pub(crate) struct Pace {
 }
 
 impl Pace {
-    pub fn new(budget: Duration) -> Self {
+    pub fn new(budget: Timeout) -> Self {
         Self {
             budget,
             since: None,
@@ -38,11 +39,11 @@ impl Pace {
         }
     }
     /// The end of a wait that begins at `since`. Asking begins none.
-    pub fn from(&self, since: Instant) -> Deadline {
-        match straumr_time::limit(self.budget) {
-            Some(budget) => Deadline::after(since, budget.saturating_sub(self.spent)),
+    pub fn from(&self, since: Reading) -> Deadline {
+        match self.budget {
+            Timeout::After(budget) => Deadline::after(since, budget.saturating_sub(self.spent)),
             // Less than no limit is still none.
-            None => Deadline::NEVER,
+            Timeout::Off => Deadline::Never,
         }
     }
 }
@@ -51,7 +52,7 @@ impl Pace {
 impl Pace {
     /// Say whether the peer is what is waited for from `now` on. A wait that goes on keeps its
     /// start, and one that ends is added to the time spent.
-    pub fn watch(&mut self, waits: bool, now: Instant) {
+    pub fn watch(&mut self, waits: bool, now: Reading) {
         if waits {
             self.since.get_or_insert(now);
         } else if let Some(since) = self.since.take() {
@@ -59,12 +60,12 @@ impl Pace {
         }
     }
     /// Since when the peer is waited for. One without a limit is waited for all the same.
-    pub fn since(&self) -> Option<Instant> {
+    pub fn since(&self) -> Option<Reading> {
         self.since
     }
     /// The end of the wait there is.
     pub fn end(&self) -> Deadline {
-        self.since.map_or(Deadline::NEVER, |since| self.from(since))
+        self.since.map_or(Deadline::Never, |since| self.from(since))
     }
     /// Begin anew, with nothing waited for and nothing moved.
     pub fn renew(&mut self) {
@@ -87,38 +88,38 @@ mod tests {
 
     #[test]
     fn it_counts_the_wait_alone_and_until_the_next_block() {
-        let start = Instant::now();
+        let start = Reading::system();
         let at = |ms| start + Duration::from_millis(ms);
-        let mut pace = Pace::new(Duration::from_millis(100));
-        assert_eq!(pace.end(), Deadline::NEVER);
+        let mut pace = Pace::new(Timeout::After(Duration::from_millis(100)));
+        assert_eq!(pace.end(), Deadline::Never);
         pace.watch(true, at(0));
-        assert_eq!(pace.end(), Deadline::at(at(100)));
+        assert_eq!(pace.end(), Deadline::At(at(100)));
         // Less than a block changes nothing.
         pace.moved(BLOCK - 1);
         pace.watch(true, at(10));
-        assert_eq!(pace.end(), Deadline::at(at(100)));
+        assert_eq!(pace.end(), Deadline::At(at(100)));
         // This side is what holds it up, and that time is not the peer's.
         pace.watch(false, at(40));
-        assert_eq!((pace.end(), pace.since()), (Deadline::NEVER, None));
+        assert_eq!((pace.end(), pace.since()), (Deadline::Never, None));
         // Asking for the end of a wait begins none.
-        assert_eq!(pace.from(at(500)), Deadline::at(at(560)));
-        assert_eq!(pace.end(), Deadline::NEVER);
+        assert_eq!(pace.from(at(500)), Deadline::At(at(560)));
+        assert_eq!(pace.end(), Deadline::Never);
         pace.watch(true, at(1000));
-        assert_eq!(pace.end(), Deadline::at(at(1060)));
+        assert_eq!(pace.end(), Deadline::At(at(1060)));
         pace.moved(1);
         pace.watch(true, at(1050));
-        assert_eq!(pace.end(), Deadline::at(at(1150)));
+        assert_eq!(pace.end(), Deadline::At(at(1150)));
     }
 
     #[test]
     fn what_crosses_a_block_counts_towards_the_next() {
-        let start = Instant::now();
-        let mut pace = Pace::new(Duration::from_secs(1));
+        let start = Reading::system();
+        let mut pace = Pace::new(Timeout::After(Duration::from_secs(1)));
         pace.moved(BLOCK - 1);
         pace.moved(BLOCK);
         pace.watch(true, start);
         pace.moved(1);
-        assert_eq!(pace.end(), Deadline::NEVER);
+        assert_eq!(pace.end(), Deadline::Never);
         // Unless all of it begins anew.
         pace.moved(BLOCK - 1);
         pace.renew();
@@ -129,15 +130,15 @@ mod tests {
 
     #[test]
     fn a_wait_without_a_limit_is_a_wait() {
-        let start = Instant::now();
-        let mut pace = Pace::new(Duration::MAX);
+        let start = Reading::system();
+        let mut pace = Pace::new(Timeout::Off);
         for second in 1..3 {
             pace.watch(true, start);
-            assert_eq!((pace.end(), pace.since()), (Deadline::NEVER, Some(start)));
+            assert_eq!((pace.end(), pace.since()), (Deadline::Never, Some(start)));
             pace.watch(false, start + Duration::from_secs(second));
         }
-        let end = Deadline::at(start);
+        let end = Deadline::At(start);
         assert_eq!(first(end, end), (end, UploadLimit::Total));
-        assert_eq!(first(end, Deadline::NEVER), (end, UploadLimit::Progress));
+        assert_eq!(first(end, Deadline::Never), (end, UploadLimit::Progress));
     }
 }

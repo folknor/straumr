@@ -399,7 +399,7 @@ fn windows_read_checks_its_budget_before_calling_the_system() {
         native_read(&end, WinHttpSettings, || panic!("expired")),
         Err(WinHttpSettings(Deadline))
     ));
-    let end = Cutoff::after(clock.handle(), std::time::Duration::MAX);
+    let end = Cutoff::after(clock.handle(), straumr_time::Timeout::Off);
     assert!(
         native_read(&end, WinHttpSettings, || Ok(None))
             .unwrap()

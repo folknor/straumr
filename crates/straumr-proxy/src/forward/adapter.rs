@@ -209,7 +209,7 @@ mod tests {
         let url = format!("http://{}.test/", "a".repeat(64));
         let origin = OriginHost::from_url(url.parse().unwrap()).unwrap();
         let clock = straumr_test_support::HandClock::new();
-        let deadline = Cutoff::after(clock.handle(), std::time::Duration::MAX);
+        let deadline = Cutoff::after(clock.handle(), straumr_time::Timeout::Off);
         let fresh = futures_lite::future::block_on(connector.connect(straumr_http::Target {
             origin: origin.clone(),
             address: None,

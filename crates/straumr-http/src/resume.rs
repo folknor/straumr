@@ -105,12 +105,12 @@ impl ResumeRequest {
         self.0.request = self.0.request.basic(user, password)?;
         Ok(self)
     }
-    pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.0.request.timeout = Some(timeout);
+    pub fn timeout(mut self, timeout: impl Into<straumr_time::Timeout>) -> Self {
+        self.0.request.timeout = Some(timeout.into());
         self
     }
-    pub fn head_timeout(mut self, timeout: Duration) -> Self {
-        self.0.request.head_timeout = Some(timeout);
+    pub fn head_timeout(mut self, timeout: impl Into<straumr_time::Timeout>) -> Self {
+        self.0.request.head_timeout = Some(timeout.into());
         self
     }
     pub fn never_index_target(mut self) -> Self {

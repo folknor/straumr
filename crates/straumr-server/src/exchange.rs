@@ -6,7 +6,7 @@ use crate::{BodyPlan, HttpDate, PeerError, PreparedResponse, Progress, Response,
 use crate::{
     ExchangeConfig, RequestHead, ServerEvent, failure::Failed, goodbye::Goodbye, time::Deadline,
 };
-use std::{io, sync::Arc, time::Instant};
+use std::{io, sync::Arc};
 #[cfg(feature = "web")]
 use std::{
     sync::{
@@ -219,7 +219,7 @@ pub(crate) struct Exchange {
     idle: bool,
     /// When the last request was done with, since when the connection may
     /// have been idle. Set whether or not that has a budget of its own.
-    since: Option<Instant>,
+    since: Option<straumr_time::Reading>,
 }
 
 pub(crate) enum Head<'a> {
@@ -299,7 +299,11 @@ impl Exchange {
         }
     }
 
-    pub fn resumed(since: Option<Instant>, read: &Result<(), Failed>, conn: &ServerConn) -> bool {
+    pub fn resumed(
+        since: Option<straumr_time::Reading>,
+        read: &Result<(), Failed>,
+        conn: &ServerConn,
+    ) -> bool {
         since.is_some() && read.is_ok() && conn.progress() != Progress::Idle
     }
 
@@ -369,7 +373,7 @@ impl Exchange {
     /// Since when a connection that waits for its next request has done so.
     /// Another peer may have its place meanwhile. None before the first
     /// request, and once one has begun.
-    pub fn idle_since(&self, conn: &ServerConn) -> Option<Instant> {
+    pub fn idle_since(&self, conn: &ServerConn) -> Option<straumr_time::Reading> {
         self.since.filter(|_| conn.progress() == Progress::Idle)
     }
 
@@ -591,13 +595,13 @@ impl UploadState {
         self.flow().left
     }
     pub fn total(&self) -> Deadline {
-        self.total.as_ref().map_or(Deadline::NEVER, |(end, _)| *end)
+        self.total.as_ref().map_or(Deadline::Never, |(end, _)| *end)
     }
     /// Without a limit the clock is not asked.
     fn is_late(&self) -> bool {
         let total = self.total.as_ref();
         total.is_some_and(|(end, clock)| {
-            *end != Deadline::NEVER && end.passed(straumr_time::now(clock.as_ref()))
+            *end != Deadline::Never && end.passed(straumr_time::now(clock.as_ref()))
         })
     }
     fn flow(&self) -> straumr_base::RankedGuard<'_, UploadFlow> {
@@ -879,7 +883,7 @@ mod tests {
         ] {
             let state = UploadState::wire(
                 BodyFraming::Chunked,
-                Deadline::NEVER,
+                Deadline::Never,
                 &crate::clock::system(),
             );
             drop(state.fail(BodyError::Peer(PeerError::UnexpectedEof)));
@@ -894,7 +898,7 @@ mod tests {
         for n in [0, 1] {
             let state = UploadState::wire(
                 BodyFraming::Chunked,
-                Deadline::NEVER,
+                Deadline::Never,
                 &crate::clock::system(),
             );
             assert!(state.open(true).unwrap());
@@ -903,7 +907,7 @@ mod tests {
 
             let state = UploadState::wire(
                 BodyFraming::Chunked,
-                Deadline::at(Instant::now()),
+                Deadline::At(straumr_time::Reading::system()),
                 &crate::clock::system(),
             );
             assert!(matches!(
@@ -927,7 +931,7 @@ mod tests {
         let state = || {
             Arc::new(UploadState::wire(
                 BodyFraming::None,
-                Deadline::NEVER,
+                Deadline::Never,
                 &crate::clock::system(),
             ))
         };
@@ -999,7 +1003,7 @@ mod tests {
         for whole in [false, true] {
             let state = UploadState::wire(
                 BodyFraming::Length(2),
-                Deadline::NEVER,
+                Deadline::Never,
                 &crate::clock::system(),
             );
             state.delivered(if whole { 2 } else { 1 }).unwrap();
@@ -1033,7 +1037,7 @@ mod tests {
         for closed in [false, true] {
             let state = UploadState::wire(
                 BodyFraming::Chunked,
-                Deadline::NEVER,
+                Deadline::Never,
                 &crate::clock::system(),
             );
             if closed {
@@ -1052,10 +1056,10 @@ mod tests {
     fn a_driver_hears_that_an_upload_is_wanted_no_more() {
         type End = fn(&UploadState);
         let ends: [(Deadline, End); 4] = [
-            (Deadline::NEVER, UploadState::close),
-            (Deadline::NEVER, |s| drop(s.fail(BodyError::TooLarge))),
-            (Deadline::NEVER, |s| assert!(s.delivered(1).unwrap())),
-            (Deadline::at(Instant::now()), |s| {
+            (Deadline::Never, UploadState::close),
+            (Deadline::Never, |s| drop(s.fail(BodyError::TooLarge))),
+            (Deadline::Never, |s| assert!(s.delivered(1).unwrap())),
+            (Deadline::At(straumr_time::Reading::system()), |s| {
                 assert!(s.delivered(1).is_err());
             }),
         ];
@@ -1086,7 +1090,7 @@ mod tests {
         let state = || {
             UploadState::wire(
                 BodyFraming::Chunked,
-                Deadline::NEVER,
+                Deadline::Never,
                 &crate::clock::system(),
             )
         };
@@ -1132,7 +1136,7 @@ mod tests {
         }
         let state = UploadState::wire(
             BodyFraming::Chunked,
-            Deadline::NEVER,
+            Deadline::Never,
             &crate::clock::system(),
         );
         let driver = Arc::new(Count::default());
@@ -1158,7 +1162,7 @@ mod tests {
     fn a_waker_that_panics_keeps_the_other_side_no_longer() {
         let state = UploadState::wire(
             BodyFraming::Chunked,
-            Deadline::NEVER,
+            Deadline::Never,
             &crate::clock::system(),
         );
         let driver = Arc::new(Count::default());

@@ -1,5 +1,7 @@
 //! A thread that sleeps until it is woken or a time comes, by whatever clock.
 use crate::{BlockingClock, Deadline, SystemWake, Timer, locks::AloneLock};
+#[cfg(test)]
+use std::time::Instant;
 use std::{
     fmt,
     sync::{
@@ -7,7 +9,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Wake, Waker},
-    time::Instant,
 };
 use straumr_base::{RankedGuard, Signal};
 
@@ -48,14 +49,14 @@ impl<W: Watched> Watched for Arc<W> {
 /// use straumr_time::{Clock, Deadline, Sleeper, SystemClock};
 ///
 /// let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-/// let mut sleeper = Sleeper::alone(straumr_time::BlockingClock::independent(Arc::clone(&clock)));
+/// let mut sleeper = Sleeper::alone(straumr_time::BlockingClock::require(Arc::clone(&clock)));
 /// let (waker, done) = (sleeper.waker(), Arc::new(AtomicBool::new(false)));
 /// let does = Arc::clone(&done);
 /// std::thread::spawn(move || {
 ///     does.store(true, Ordering::Release);
 ///     waker.wake();
 /// });
-/// let end = Deadline::after(clock.now(), Duration::from_secs(60));
+/// let end = Deadline::after(straumr_time::now(&*clock), Duration::from_secs(60));
 /// loop {
 ///     sleeper.begin();
 ///     if done.load(Ordering::Acquire) {
@@ -145,7 +146,7 @@ impl<W: Watched> Sleeper<W> {
 
     /// By the clock of this sleeper.
     #[must_use]
-    pub fn now(&self) -> Instant {
+    pub fn now(&self) -> crate::Reading {
         self.timer.now()
     }
 
@@ -264,6 +265,11 @@ mod tests {
         }
     }
     impl Clock for Hand {
+        fn base(&self) -> crate::TimeBase {
+            static ID: std::sync::LazyLock<crate::Timeline> =
+                std::sync::LazyLock::new(crate::Timeline::unique);
+            crate::TimeBase::Independent(*ID)
+        }
         fn now(&self) -> Instant {
             self.0.lock().unwrap().0
         }
@@ -288,12 +294,12 @@ mod tests {
     #[test]
     fn a_predicate_can_wake_itself_without_locking_twice() {
         ends(|| {
-            let mut sleep = Sleeper::alone(BlockingClock::independent(Arc::new(SystemClock)));
+            let mut sleep = Sleeper::alone(BlockingClock::require(Arc::new(SystemClock)));
             let waker = sleep.waker();
             sleep.begin();
             assert_eq!(
                 // real-time: Exercise a synchronous self-wake inside the sleeper.
-                sleep.sleep(Deadline::NEVER, None, |_| {
+                sleep.sleep(Deadline::Never, None, |_| {
                     waker.wake_by_ref();
                     true
                 }),
@@ -304,15 +310,14 @@ mod tests {
     #[test]
     fn a_wake_before_the_sleep_ends_it_and_one_before_that_does_not() {
         ends(|| {
-            let mut sleeper =
-                Sleeper::alone(crate::BlockingClock::independent(Arc::new(SystemClock)));
+            let mut sleeper = Sleeper::alone(crate::BlockingClock::require(Arc::new(SystemClock)));
             // Whether it would have slept. The state is not asked if it was woken.
             let sleeps = |sleeper: &mut Sleeper<Alone>| {
                 let mut asked = false;
                 assert!(
                     sleeper
                         // real-time: The predicate returns immediately unless a stored wake bypasses it.
-                        .sleep(Deadline::NEVER, None, |()| {
+                        .sleep(Deadline::Never, None, |()| {
                             asked = true;
                             false
                         })
@@ -333,12 +338,11 @@ mod tests {
     #[test]
     fn the_token_of_the_thread_is_left_alone() {
         ends(|| {
-            let mut sleeper =
-                Sleeper::alone(crate::BlockingClock::independent(Arc::new(SystemClock)));
+            let mut sleeper = Sleeper::alone(crate::BlockingClock::require(Arc::new(SystemClock)));
             thread::current().unpark();
             sleeper.waker().wake();
             // real-time: The predicate returns immediately unless a stored wake bypasses it.
-            assert!(sleeper.sleep(Deadline::NEVER, None, |()| true).recheck());
+            assert!(sleeper.sleep(Deadline::Never, None, |()| true).recheck());
             thread::park();
         });
     }
@@ -346,7 +350,7 @@ mod tests {
     #[test]
     fn a_cap_that_has_passed_is_no_end() {
         let hand = Hand::new();
-        let mut sleeper = Sleeper::alone(crate::BlockingClock::independent(Arc::new(hand.clone())));
+        let mut sleeper = Sleeper::alone(crate::BlockingClock::require(Arc::new(hand.clone())));
         let end = Deadline::after(sleeper.now(), HOUR);
         assert!(
             sleeper
@@ -362,8 +366,7 @@ mod tests {
     fn a_clock_that_moves_wakes_who_sleeps() {
         ends(|| {
             let hand = Hand::new();
-            let mut sleeper =
-                Sleeper::alone(crate::BlockingClock::independent(Arc::new(hand.clone())));
+            let mut sleeper = Sleeper::alone(crate::BlockingClock::require(Arc::new(hand.clone())));
             let end = Deadline::after(sleeper.now(), HOUR);
             let (asleep, sleeps) = mpsc::channel();
             let moving = thread::spawn(move || {
@@ -410,7 +413,7 @@ mod tests {
             let sleeps = |name: &'static str| {
                 let mut sleeper = Sleeper::new(
                     Arc::clone(&count),
-                    crate::BlockingClock::independent(Arc::new(SystemClock)),
+                    crate::BlockingClock::require(Arc::new(SystemClock)),
                 );
                 let (waker, tells) = (sleeper.waker(), tells.clone());
                 let thread = thread::spawn(move || {
@@ -418,7 +421,7 @@ mod tests {
                     assert!(
                         sleeper
                             // real-time: Check that a state change wakes the blocked thread.
-                            .sleep(Deadline::NEVER, None, |n| {
+                            .sleep(Deadline::Never, None, |n| {
                                 if !std::mem::replace(&mut asleep, true) {
                                     tells.send((name, None)).unwrap();
                                 }
@@ -453,7 +456,7 @@ mod tests {
         let count = Arc::<Count>::default();
         let mut sleeper = Sleeper::new(
             Arc::clone(&count),
-            crate::BlockingClock::independent(Arc::new(hand.clone())),
+            crate::BlockingClock::require(Arc::new(hand.clone())),
         );
         let end = Deadline::after(sleeper.now(), HOUR);
         assert!(sleeper.sleep(end, None, |_| false).recheck());
@@ -469,8 +472,7 @@ mod tests {
     fn whatever_was_done_before_a_wake_is_seen() {
         ends(|| {
             let done = Arc::new(AtomicBool::new(false));
-            let mut sleeper =
-                Sleeper::alone(crate::BlockingClock::independent(Arc::new(SystemClock)));
+            let mut sleeper = Sleeper::alone(crate::BlockingClock::require(Arc::new(SystemClock)));
             for _ in 0..500 {
                 done.store(false, Ordering::Relaxed);
                 let (sets, waker) = (Arc::clone(&done), sleeper.waker());
@@ -485,7 +487,7 @@ mod tests {
                         break;
                     }
                     // real-time: The predicate returns immediately unless a stored wake bypasses it.
-                    assert!(sleeper.sleep(Deadline::NEVER, None, |()| true).recheck());
+                    assert!(sleeper.sleep(Deadline::Never, None, |()| true).recheck());
                 }
                 sets.join().unwrap();
             }

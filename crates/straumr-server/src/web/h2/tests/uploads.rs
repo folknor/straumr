@@ -8,13 +8,13 @@ use crate::web::body::ReadMode;
 fn a_body_is_read_in_other_parts_than_it_comes() {
     let clock = system();
     let framing = BodyFraming::Length(1 << 20);
-    let state = Arc::new(UploadState::duplex(framing, Deadline::NEVER, &clock));
+    let state = Arc::new(UploadState::duplex(framing, Deadline::Never, &clock));
     let mail = Mail::new(
         StreamId::new(1).unwrap(),
         Arc::default(),
         state,
         Arc::clone(&clock),
-        Duration::MAX,
+        straumr_time::Timeout::Off,
     );
     let mut body = Incoming(Arc::clone(&mail));
     let mut cx = Context::from_waker(Waker::noop());
@@ -71,13 +71,13 @@ fn a_body_that_is_let_go_of_gives_back_the_rest() {
     let framing = BodyFraming::Length(100);
     let mut cx = Context::from_waker(Waker::noop());
     for over in [false, true] {
-        let state = Arc::new(UploadState::duplex(framing, Deadline::NEVER, &clock));
+        let state = Arc::new(UploadState::duplex(framing, Deadline::Never, &clock));
         let mail = Mail::new(
             StreamId::new(1).unwrap(),
             Arc::default(),
             state,
             Arc::clone(&clock),
-            Duration::MAX,
+            straumr_time::Timeout::Off,
         );
         let mut body = Incoming(Arc::clone(&mail));
         let mut out = [0; 10];
@@ -128,7 +128,7 @@ fn a_failed_upload_cannot_park_a_new_reader() {
     let clock = system();
     let state = Arc::new(UploadState::duplex(
         BodyFraming::Chunked,
-        Deadline::NEVER,
+        Deadline::Never,
         &clock,
     ));
     let mail = Mail::new(
@@ -136,7 +136,7 @@ fn a_failed_upload_cannot_park_a_new_reader() {
         Arc::default(),
         state,
         Arc::clone(&clock),
-        Duration::MAX,
+        straumr_time::Timeout::Off,
     );
     let mut body = Incoming(Arc::clone(&mail));
     let mut cx = Context::from_waker(Waker::noop());
@@ -159,7 +159,7 @@ fn an_upload_must_make_progress_before_its_deadline() {
     for (delay, answered) in [(1, false), (2, true), (2, false)] {
         let state = Arc::new(UploadState::duplex(
             BodyFraming::Chunked,
-            Deadline::NEVER,
+            Deadline::Never,
             &clock,
         ));
         let mail = Mail::new(
@@ -167,7 +167,7 @@ fn an_upload_must_make_progress_before_its_deadline() {
             Arc::default(),
             state,
             Arc::clone(&clock),
-            pace,
+            straumr_time::Timeout::After(pace),
         );
         let mut body = Incoming(Arc::clone(&mail));
         let mut cx = Context::from_waker(Waker::noop());
@@ -205,7 +205,7 @@ fn short_reads_return_shared_credit_without_another_poll() {
         let clock = system();
         let state = Arc::new(UploadState::duplex(
             BodyFraming::Chunked,
-            Deadline::NEVER,
+            Deadline::Never,
             &clock,
         ));
         let mail = Mail::new(
@@ -213,7 +213,7 @@ fn short_reads_return_shared_credit_without_another_poll() {
             Arc::clone(&bell),
             state,
             Arc::clone(&clock),
-            Duration::MAX,
+            straumr_time::Timeout::Off,
         );
         assert!(mail.deliver(&buf, false));
         let mut body = Incoming(mail);
@@ -236,7 +236,7 @@ fn a_body_that_has_failed_holds_no_shared_credit() {
     let clock = system();
     let state = Arc::new(UploadState::duplex(
         BodyFraming::Chunked,
-        Deadline::NEVER,
+        Deadline::Never,
         &clock,
     ));
     let mail = Mail::new(
@@ -244,7 +244,7 @@ fn a_body_that_has_failed_holds_no_shared_credit() {
         Arc::default(),
         state,
         Arc::clone(&clock),
-        Duration::MAX,
+        straumr_time::Timeout::Off,
     );
     let _kept = Incoming(Arc::clone(&mail));
     assert!(mail.deliver(&[0; 10], false));
@@ -350,13 +350,13 @@ fn h2_what_is_left_of_a_whole_upload_stays_if_there_is_room() {
         (Retention::Remaining(0), 100, false),
     ] {
         let framing = BodyFraming::Length(100);
-        let state = Arc::new(UploadState::duplex(framing, Deadline::NEVER, &clock));
+        let state = Arc::new(UploadState::duplex(framing, Deadline::Never, &clock));
         let mail = Mail::new(
             StreamId::new(1).unwrap(),
             Arc::default(),
             Arc::clone(&state),
             Arc::clone(&clock),
-            Duration::MAX,
+            straumr_time::Timeout::Off,
         );
         let mut body = Incoming(Arc::clone(&mail));
         let mut out = [0; 200];

@@ -35,11 +35,7 @@ fn serve(f: impl Fn(Peer) + Send + Sync + 'static) -> Server {
 }
 
 fn disconnected(e: &io::Error) -> bool {
-    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected};
-    matches!(
-        e.kind(),
-        BrokenPipe | ConnectionAborted | ConnectionReset | NotConnected
-    )
+    straumr_time::departed(e)
 }
 
 /// Once the answer is out, a client may leave without reading the rest.
@@ -129,13 +125,13 @@ fn proxy() -> (Server, Arc<Mutex<Vec<String>>>) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let seen = std::sync::Arc::<_>::clone(&log);
     let addr = serve(move |mut client| {
-        client.set_read_timeout(None);
+        client.set_read_timeout(straumr_time::Timeout::Off);
         let head = read_head(&mut client);
         let place = head.split(' ').nth(1).unwrap_or_default().to_owned();
         let connect = head.starts_with("CONNECT ");
         seen.lock().unwrap().push(head);
         let up = match TcpStream::connect(place.replace("localhost", "127.0.0.1")) {
-            Ok(up) if connect => Peer::new(up, None),
+            Ok(up) if connect => Peer::new(up, straumr_time::Timeout::Off),
             _ => {
                 client
                     .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
@@ -212,9 +208,10 @@ fn works_blocking(url: &str, dialer: &Dialer) {
         assert_eq!(protocol.as_deref(), Some("jmap"));
         assert_eq!(ws.read().unwrap(), Message::text("/ws?v=1"));
         ws.get_mut()
-            .set_read_timeout(Some(Duration::from_millis(20)));
+            .set_read_timeout(straumr_time::Timeout::After(Duration::from_millis(20)));
         assert!(ws.read().unwrap_err().is_timeout());
-        ws.get_mut().set_read_timeout(Some(patience()));
+        ws.get_mut()
+            .set_read_timeout(straumr_time::Timeout::After(patience()));
         ws.send_text(&large).unwrap();
         assert_eq!(ws.read().unwrap(), Message::text(large.as_str()));
         ws.shutdown().unwrap();

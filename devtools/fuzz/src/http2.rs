@@ -1,6 +1,6 @@
 //! HTTP/2 without a stream under it: the blocks of HPACK, and either end of a connection.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use straumr_fuzz_engine::{Marks, Seed, Target};
 use straumr_http_core::Scheme;
@@ -69,7 +69,7 @@ fn pieces(mut rest: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
 
 fn drive(c: &mut ClientConn, data: &[u8], marks: &mut Marks) {
     // It has to move, or no sample of the round trip can grow a window.
-    let mut now = Instant::now();
+    let mut now = straumr_time::Reading::system();
     let mut settled = false;
     for (action, mut piece) in pieces(data) {
         now += Duration::from_millis(1 + u64::from(action));

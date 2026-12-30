@@ -1,4 +1,5 @@
 use super::*;
+use straumr_time::Timeout;
 
 #[test]
 fn a_fixed_unix_socket_cannot_be_bypassed_by_loopback_tcp() {
@@ -63,7 +64,7 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
         .unwrap();
     assert_eq!(body, b"ok");
     let mut quiet = Request::get(url).unwrap();
-    quiet.head_timeout = Some(T);
+    quiet.head_timeout = Some(Timeout::After(T));
     assert_eq!(
         c.send(quiet).err().map(|e| e.kind()),
         Some(ErrorKind::HeadTimeout)
@@ -251,10 +252,10 @@ fn an_upload_ends_if_a_unix_server_reads_no_more() {
         let error = straumr_test_support::watched(straumr_test_support::patience(), move || {
             let config = Config {
                 connector: Arc::new(Unix::new(&path).unwrap()),
-                connect_timeout: NonZeroDuration::MAX,
-                head_timeout: Duration::MAX,
-                idle_timeout: Duration::MAX,
-                total_timeout: Duration::MAX,
+                connect_timeout: Timeout::Off,
+                head_timeout: Timeout::Off,
+                idle_timeout: Timeout::Off,
+                total_timeout: Timeout::Off,
                 ..Config::default()
             };
             let request = Request::new(Method::POST, "http://daemon/")

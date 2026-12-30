@@ -61,8 +61,8 @@ pub(crate) const DEFAULT_TAKEN_OVER_TIMEOUT: Duration = MAX_WAIT;
 
 #[cfg(any(feature = "web", feature = "tls"))]
 pub(crate) struct StreamTimeouts {
-    pub(crate) read: Duration,
-    pub(crate) write: Duration,
+    pub(crate) read: straumr_time::Timeout,
+    pub(crate) write: straumr_time::Timeout,
 }
 
 #[cfg(any(feature = "web", feature = "tls"))]
@@ -70,15 +70,15 @@ impl StreamTimeouts {
     #[cfg(feature = "tls")]
     pub(crate) fn standalone() -> Self {
         Self {
-            read: DEFAULT_TAKEN_OVER_TIMEOUT,
-            write: DEFAULT_TAKEN_OVER_TIMEOUT,
+            read: straumr_time::Timeout::After(DEFAULT_TAKEN_OVER_TIMEOUT),
+            write: straumr_time::Timeout::After(DEFAULT_TAKEN_OVER_TIMEOUT),
         }
     }
 
     #[cfg(feature = "web")]
     pub(crate) fn upgraded(transport: &crate::TransportConfig) -> Self {
         Self {
-            read: DEFAULT_TAKEN_OVER_TIMEOUT,
+            read: straumr_time::Timeout::After(DEFAULT_TAKEN_OVER_TIMEOUT),
             write: transport.write_timeout,
         }
     }
@@ -88,19 +88,19 @@ impl StreamTimeouts {
 #[test]
 fn guide_standalone_stream_timeouts() {
     let limits = StreamTimeouts::standalone();
-    assert_eq!(limits.read, MAX_WAIT);
-    assert_eq!(limits.write, MAX_WAIT);
+    assert_eq!(limits.read, straumr_time::Timeout::After(MAX_WAIT));
+    assert_eq!(limits.write, straumr_time::Timeout::After(MAX_WAIT));
 }
 
 #[cfg(all(test, feature = "web"))]
 #[test]
 fn guide_upgraded_stream_timeouts() {
     let transport = crate::TransportConfig {
-        write_timeout: Duration::from_secs(17),
+        write_timeout: straumr_time::Timeout::After(Duration::from_secs(17)),
         ..crate::TransportConfig::default()
     };
     let limits = StreamTimeouts::upgraded(&transport);
-    assert_eq!(limits.read, MAX_WAIT);
+    assert_eq!(limits.read, straumr_time::Timeout::After(MAX_WAIT));
     assert_eq!(limits.write, transport.write_timeout);
 }
 
@@ -110,7 +110,7 @@ pub const DEFAULT_RETAINED_CALLS: usize = 64;
 
 // Without a setting.
 
-/// Bytes per block for web upload progress and response write deadlines.
+/// Bytes per block for web upload progress and response buffering.
 pub const BLOCK: usize = 16 * 1024;
 /// Socket reads one disconnect probe may spend on a peer that keeps sending.
 pub(crate) const PROBE_READS: usize = 16;
@@ -142,8 +142,6 @@ pub(crate) mod web {
 
     // The defaults of `web::Config`.
 
-    /// For `TcpOptions`, beside the keepalive that every crate has.
-    pub(crate) const DEFAULT_USER_TIMEOUT_FLOOR: Duration = Duration::from_secs(90);
     /// With more, up to the 4 KiB that the HTTP/1.1 parser begins with, busy connections gained
     /// nothing that could be measured, and with none those of HTTP/2 lost several percent.
     pub(crate) const DEFAULT_IDLE_BUFFER_BYTES: usize = 1024;
@@ -282,7 +280,10 @@ fn settings_callback_docs() {
     assert_eq!(DEFAULT_WORKER_IDLE_TIMEOUT, Duration::from_secs(10));
     assert!(listener.contains("[`Config::worker_idle_timeout`]"));
     let cfg = crate::blocking::Config::default();
-    assert_eq!(cfg.worker_idle_timeout, DEFAULT_WORKER_IDLE_TIMEOUT);
+    assert_eq!(
+        cfg.worker_idle_timeout,
+        straumr_time::Timeout::After(DEFAULT_WORKER_IDLE_TIMEOUT)
+    );
     let n = cfg.admission.max_connections;
     let mb = cfg.collection_limit.0 >> 20;
     let docs = include_str!("blocking.rs");

@@ -321,7 +321,7 @@ fn a_handshake_is_told_if_the_time_ends_with_it() {
         let connector = ProxyConnector::new_with_clock(Resolver::routes(routes), clock.handle())
             .with_network(Arc::new(net))
             .with_proxy_tls(trust)
-            .with_timeout(CONNECT_TIME);
+            .with_timeout(straumr_time::Timeout::After(CONNECT_TIME));
         let told = Rc::new(RefCell::new(Vec::new()));
         let heard = Rc::clone(&told);
         let observer = move |event| {

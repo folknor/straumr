@@ -45,6 +45,11 @@ impl straumr_http::Resolver for Known {
 struct Timers(Mutex<Vec<Duration>>);
 // own clock: the time is the system's, and only what is slept for is kept.
 impl Clock for Timers {
+    fn base(&self) -> straumr_time::TimeBase {
+        static ID: std::sync::LazyLock<straumr_time::Timeline> =
+            std::sync::LazyLock::new(straumr_time::Timeline::unique);
+        straumr_time::TimeBase::Independent(*ID)
+    }
     fn now(&self) -> Instant {
         SystemClock.now()
     }
@@ -196,7 +201,7 @@ fn resolver_endpoints_change_only_the_local_dial() {
                 resolver: Some(Arc::new(Endpoint(address))),
                 ..Default::default()
             },
-            total_timeout: patience(),
+            total_timeout: straumr_time::Timeout::After(patience()),
             ..Config::default()
         })
         .unwrap();
@@ -222,9 +227,9 @@ fn every_connector_asks_the_clients_resolver_and_keeps_its_delay() {
                 let dialer = ws::Dialer::new()
                     .with_connector(connector)
                     .with_resolver(Arc::<Known>::clone(&known))
-                    .with_attempt_delay(DELAY)
+                    .with_attempt_delay(straumr_time::Timeout::After(DELAY))
                     .with_clock(Arc::<Timers>::clone(&timers))
-                    .with_timeout(patience());
+                    .with_timeout(straumr_time::Timeout::After(patience()));
                 let url = format!("ws://origin.test:{}/", address.port());
                 let request = ws::ClientHandshake::template();
                 let refused = ws::blocking::dial(&url, &request, &dialer).unwrap_err();
@@ -242,11 +247,11 @@ fn every_connector_asks_the_clients_resolver_and_keeps_its_delay() {
                         ..Default::default()
                     },
                     clock: Some(Arc::<Timers>::clone(&timers)),
-                    total_timeout: patience(),
+                    total_timeout: straumr_time::Timeout::After(patience()),
                     idle_pool: None,
                     ..Config::default()
                 };
-                config.dial.attempt_delay = DELAY;
+                config.dial.attempt_delay = straumr_time::Timeout::After(DELAY);
                 let url = format!("http://origin.test:{}/", address.port());
                 let sent = BlockingClient::try_new(config)
                     .unwrap()
@@ -361,7 +366,7 @@ fn every_connector_waits_for_the_clients_pool() {
         let dialer = ws::Dialer::new()
             .with_connector(Arc::clone(&way.connector))
             .with_dns_pool(pool.clone())
-            .with_timeout(short);
+            .with_timeout(straumr_time::Timeout::After(short));
         let request = ws::ClientHandshake::template();
         let error = ws::blocking::dial("ws://a.invalid/", &request, &dialer).unwrap_err();
         let stage = ws::Stage::Transport(straumr_http::ConnectorStage::Resolve);
@@ -372,8 +377,10 @@ fn every_connector_waits_for_the_clients_pool() {
         );
         let mut config = Config {
             connector: way.connector,
-            connect_timeout: straumr_http::NonZeroDuration::new(short).unwrap(),
-            total_timeout: patience(),
+            connect_timeout: straumr_time::Timeout::After(
+                straumr_http::NonZeroDuration::new(short).unwrap(),
+            ),
+            total_timeout: straumr_time::Timeout::After(patience()),
             ..Config::default()
         };
         config.dial.dns = pool.clone();

@@ -11,6 +11,7 @@ use std::sync::{
 };
 use straumr_base::{RankedGuard, panics::discard, wakers::wake_all};
 use straumr_diagnostics::{Event, HttpRetirement as Retirement, report};
+use straumr_time::Reading;
 
 use crate::socket::tuning::{KNOWN_PATH_BYTES, KNOWN_PATHS, OFFER_TIME};
 
@@ -31,7 +32,7 @@ pub(super) struct Pool {
     max_idle: Option<NonZeroUsize>,
     /// For how long a route is remembered. If there is none, no connection can be used by others
     /// than the caller it was opened for.
-    idle_time: Option<Duration>,
+    idle_time: Option<straumr_time::Timeout>,
     /// The highest [`Known::lookup`] of all that were forgotten, or zero.
     /// Pool-wide to bound storage even after origins are evicted. Forgetting
     /// one origin can make an older answer for another uncached path unusable.
@@ -89,7 +90,7 @@ struct Wanted {
 /// through for `Send` in whoever has a client: see `session::pipe::Room`. The box is made once for
 /// each connection.
 trait Pooled: Send + Sync {
-    fn reserve_at(&self, now: Instant, claim: Claim<'_>) -> Option<Reservation>;
+    fn reserve_at(&self, now: Reading, claim: Claim<'_>) -> Option<Reservation>;
     fn has_room(&self) -> bool;
     fn busy(&self) -> bool;
     fn excess(&self) -> bool;
@@ -97,7 +98,7 @@ trait Pooled: Send + Sync {
     fn retire(self: Box<Self>, reason: Retirement);
 }
 impl Pooled for Entry {
-    fn reserve_at(&self, now: Instant, claim: Claim<'_>) -> Option<Reservation> {
+    fn reserve_at(&self, now: Reading, claim: Claim<'_>) -> Option<Reservation> {
         Self::reserve_at(self, now, claim)
     }
     fn has_room(&self) -> bool {
@@ -213,7 +214,7 @@ impl Origin {
             .filter(|c| c.route == route.key && c.opened.newer_than(route.after))
     }
 
-    fn reserve(&self, route: &Wanted, now: Instant, claim: Claim<'_>) -> Option<Reservation> {
+    fn reserve(&self, route: &Wanted, now: Reading, claim: Claim<'_>) -> Option<Reservation> {
         self.of(route).find_map(|c| c.entry.reserve_at(now, claim))
     }
 
@@ -487,7 +488,7 @@ impl Pool {
         route: Wanted,
         asked: Option<Asked>,
         home: &Home,
-        now: Instant,
+        now: Reading,
         evicted: &mut Option<usize>,
     ) -> Result<Entered> {
         // The guard lives only inside the closure. Releasing a waiter or
@@ -751,7 +752,7 @@ impl Pool {
         route: &Wanted,
         home: &Home,
         spot: Option<Spot>,
-        now: Instant,
+        now: Reading,
         origins: RankedGuard<'_, Origins>,
     ) -> Result<Checkout> {
         match self.decide(key, route, now, origins)? {
@@ -775,7 +776,7 @@ impl Pool {
         &self,
         key: &Arc<url::Origin>,
         route: &Wanted,
-        now: Instant,
+        now: Reading,
         mut origins: RankedGuard<'_, Origins>,
     ) -> Result<Decision> {
         let Some(origin) = origins.get_mut(key) else {

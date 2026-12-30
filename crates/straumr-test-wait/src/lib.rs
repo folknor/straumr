@@ -17,7 +17,7 @@ mod woken;
 pub use guard::{Guard, Progress, guarded, panic_text};
 #[cfg(feature = "tokio")]
 pub use look::eventually_async;
-pub use look::{PAUSE, eventually, look_until, until};
+pub use look::{LookDeadline, PAUSE, eventually, look_until, until};
 pub use patience::patience;
 #[cfg(feature = "tokio")]
 pub use supervised::{Supervised, supervised, with_peers};

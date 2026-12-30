@@ -61,9 +61,9 @@ async fn check(driver: Driver) {
     // Linux takes no more than the last.
     let longest = Duration::from_secs(32_767);
     for (keepalive, set) in [
-        (Duration::MAX, None),
-        (IDLE, Some(IDLE)),
-        (longest + IDLE, Some(longest)),
+        (straumr_time::Timeout::Off, None),
+        (straumr_time::Timeout::After(IDLE), Some(IDLE)),
+        (straumr_time::Timeout::After(longest + IDLE), Some(longest)),
     ] {
         let options = DialOptions {
             keepalive,
@@ -81,7 +81,7 @@ async fn check(driver: Driver) {
             .into_std()
             .unwrap();
         let (mut peer, _) = listener.accept().unwrap();
-        if keepalive == IDLE {
+        if keepalive == IDLE.into() {
             use std::io::{Read, Write};
             std::thread::scope(|scope| {
                 let start = std::time::Instant::now();

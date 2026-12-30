@@ -7,7 +7,7 @@ use super::*;
 fn a_request_is_sent_with_its_last_byte_also_when_its_exchange_is_over() {
     let (mut w, first) = wired(h2);
     w.received(&SETTINGS).unwrap();
-    let mut call = w.queue(first, Deadline::NEVER, Body::bytes("abc"));
+    let mut call = w.queue(first, Deadline::Never, Body::bytes("abc"));
     let s = &mut w.work.session;
     assert!(s.take(w.now));
     s.uploads(&mut Context::from_waker(std::task::Waker::noop()), &|| {
@@ -114,7 +114,7 @@ fn a_request_given_up_before_it_began_learns_what_became_of_it() {
                 give_up(&mut call);
             }
             let place = p.entry.reserve().unwrap();
-            let mut other = queued(place, Deadline::NEVER, Body::empty());
+            let mut other = queued(place, Deadline::Never, Body::empty());
             p.run();
             assert_eq!(evidence(&other).reused(), Some(true));
             for call in [&call, &other] {
@@ -184,7 +184,7 @@ fn a_request_begins_with_the_first_byte_of_its_own() {
 /// before it.
 fn departed(body: Body) -> (Wired<http2::H2Engine>, Call, usize) {
     let (mut w, first) = wired(h2);
-    let mut call = w.queue(first, Deadline::NEVER, body);
+    let mut call = w.queue(first, Deadline::Never, body);
     let (s, now) = (&mut w.work.session, w.now);
     let ahead = s.wire.output().len();
     assert!(s.take(now));
@@ -200,7 +200,7 @@ fn departed(body: Body) -> (Wired<http2::H2Engine>, Call, usize) {
 #[test]
 fn a_failed_write_is_remembered_when_the_request_is_given_up() {
     for failed in [false, true] {
-        let (mut p, mut call) = pumped(h1, Duration::MAX, Body::bytes("abc"));
+        let (mut p, mut call) = pumped(h1, straumr_time::Timeout::Off, Body::bytes("abc"));
         {
             let mut script = p.script.0.lock().unwrap();
             script.writes = failed;
@@ -284,7 +284,7 @@ fn what_is_known_of_a_request_does_not_wait_for_its_end() {
                     .unwrap();
             },
         );
-        let mut call = w.queue(first, Deadline::NEVER, Body::empty());
+        let mut call = w.queue(first, Deadline::Never, Body::empty());
         assert!(pipe.set(Arc::clone(&call.pipe)).is_ok());
         assert!(w.work.session.take(w.now));
         let error = w

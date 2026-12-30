@@ -9,7 +9,7 @@ fn retirement_blocks_reservations_and_preserves_the_first_reason() {
         assert!(entry.reserve().is_none());
         // Looking at an empty queue does not use up the one request.
         assert!(matches!(
-            cap.next(Instant::now(), Ready::Anybody),
+            cap.next(straumr_time::Reading::system(), Ready::Anybody),
             Next::Idle
         ));
         assert!(!cap.drained() && !cap.leaving() && entry.busy());
@@ -86,7 +86,7 @@ fn excess() -> (Entry, Line, Permits) {
 fn an_excess_connection_stays_for_a_moment_after_each_use() {
     let (entry, _line, _room) = excess();
     let (cap, idle) = (entry.capacity(), IDLE);
-    let mut now = Instant::now();
+    let mut now = straumr_time::Reading::system();
     for _ in 0..3 {
         assert_eq!(
             cap.expire(now, idle),
@@ -112,7 +112,7 @@ fn a_permit_that_came_back_keeps_an_excess_connection() {
     for asked in [false, true] {
         let (entry, _line, room) = excess();
         let (cap, idle) = (entry.capacity(), IDLE);
-        let now = Instant::now();
+        let now = straumr_time::Reading::system();
         cap.expire(now, idle);
         room.set_available(1);
         let late = now + EXCESS_TIME;
@@ -184,7 +184,7 @@ fn the_connection_is_free_before_its_reader_sees_the_end() {
 #[test]
 fn the_connection_is_free_before_a_head_without_content_is_told() {
     fn check<E: Engine>(
-        engine: impl FnOnce(&Settings, ClientConnection, Instant) -> E,
+        engine: impl FnOnce(&Settings, ClientConnection, straumr_time::Reading) -> E,
         responses: &[&[u8]],
     ) {
         let (mut w, mut reservation) = wired(engine);
@@ -269,7 +269,7 @@ fn an_upload_goes_on_until_its_last_byte_is_written() {
         let (mut w, first) = wired(h1);
         let call = w.queue(
             first,
-            Deadline::NEVER,
+            Deadline::Never,
             Body::bytes(vec![b'x'; UPLOAD_BLOCK]),
         );
         let s = &mut w.work.session;
@@ -281,13 +281,13 @@ fn an_upload_goes_on_until_its_last_byte_is_written() {
         let x = s.active.get_mut(&()).unwrap();
         assert!(x.upload.is_none());
         x.written(head, Deadline::after(w.now, s.cfg.idle_timeout));
-        x.head_end = Deadline::NEVER;
+        x.head_end = Deadline::Never;
         s.wire.consume(head, w.now);
         assert_eq!(s.wire.output().len(), UPLOAD_BLOCK);
         (w, call)
     };
     let (mut w, mut call) = stuck();
-    let late = w.now + w.work.session.cfg.idle_timeout;
+    let late = w.now + w.work.session.cfg.idle_timeout.expect("finite test budget");
     assert!(w.work.session.judge(PollInterval::at(late)).unwrap().acted);
     assert_eq!(call.refusal(), ErrorKind::IdleTimeout);
 
@@ -414,8 +414,8 @@ fn a_reader_that_panics_fails_its_own_request() {
         cfg.limits.h2_streams(crate::StreamCount(2)).unwrap();
     });
     let second = w.entry.reserve().unwrap();
-    let mut broken = queued(first, Deadline::NEVER, panics());
-    let mut other = queued(second, Deadline::NEVER, Body::bytes("abc"));
+    let mut broken = queued(first, Deadline::Never, panics());
+    let mut other = queued(second, Deadline::Never, Body::bytes("abc"));
     let mut p = pump_of(w);
     p.push(&SETTINGS);
     p.run();
@@ -441,7 +441,7 @@ fn a_reader_that_panics_fails_its_own_request() {
     assert_eq!(evidence(&other).dispatch, Dispatch::Sent);
     assert_eq!(asked.load(SeqCst), 1);
 
-    let (mut p, mut call) = pumped(h1, Duration::MAX, panics());
+    let (mut p, mut call) = pumped(h1, straumr_time::Timeout::Off, panics());
     p.run();
     assert!(p.done);
     assert_eq!(call.refusal(), ErrorKind::RequestBody);
@@ -464,7 +464,7 @@ fn h2_partial_data_keeps_only_its_own_exchange_alive() {
     let _first = one.answer().unwrap();
     let _second = two.answer().unwrap();
     let s = &mut w.work.session;
-    let step = s.cfg.idle_timeout / 2;
+    let step = s.cfg.idle_timeout.expect("finite test budget") / 2;
     let mut now = w.now;
     s.received(&[0, 0, 4, 0, 1, 0], now).unwrap();
     for bytes in [&[0, 0, 1, b'a'][..], b"b", b"c"] {
@@ -486,13 +486,13 @@ fn h2_head_writes_are_progress_even_before_the_upload_window_opens() {
     // SETTINGS_INITIAL_WINDOW_SIZE = 0. Only HEADERS can go out.
     w.received(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0])
         .unwrap();
-    let mut call = w.queue(first, Deadline::NEVER, Body::bytes("abc"));
+    let mut call = w.queue(first, Deadline::Never, Body::bytes("abc"));
     let s = &mut w.work.session;
     s.written(s.wire.output().len(), w.now);
     assert!(s.take(w.now));
     let mut cx = Context::from_waker(std::task::Waker::noop());
     assert!(!s.uploads(&mut cx, &|| w.now));
-    let idle = s.cfg.idle_timeout;
+    let idle = s.cfg.idle_timeout.expect("finite test budget");
     let mut now = w.now;
     for n in [1, s.wire.output().len() - 1] {
         now += idle;
@@ -515,7 +515,7 @@ fn an_h2_upload_ends_with_its_last_byte_past_a_small_window() {
     // SETTINGS_INITIAL_WINDOW_SIZE = 3, before the stream is opened.
     w.received(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3])
         .unwrap();
-    let call = w.queue(first, Deadline::NEVER, Body::bytes("abcdefg"));
+    let call = w.queue(first, Deadline::Never, Body::bytes("abcdefg"));
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let s = &mut w.work.session;
     assert!(s.take(w.now));
@@ -532,16 +532,16 @@ fn an_h2_upload_ends_with_its_last_byte_past_a_small_window() {
     // One byte short of the end is not the end.
     let progress = Arc::clone(&call.pipe.progress);
     let x = s.active.values_mut().next().unwrap();
-    x.head_end = Deadline::NEVER;
+    x.head_end = Deadline::Never;
     x.span.ahead = 0;
-    let idle = s.cfg.idle_timeout;
+    let idle = s.cfg.idle_timeout.expect("finite test budget");
     assert_eq!(x.patience().end, Deadline::after(w.now, idle));
     let later = Deadline::after(w.now, idle * 2);
     x.written(12, later);
     assert_eq!(x.patience().end, later, "the write is progress");
     assert!(!progress.upload_complete());
     assert!(x.span.end.pending().is_some());
-    x.written(1, Deadline::NEVER);
+    x.written(1, Deadline::Never);
     assert!(progress.upload_complete());
     assert_eq!(progress.dispatch(), Dispatch::Sent);
 }
@@ -551,7 +551,7 @@ fn a_refused_h2_upload_is_not_complete_when_its_queue_empties() {
     let (mut w, first) = wired(h2);
     w.received(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3])
         .unwrap();
-    let call = w.queue(first, Deadline::NEVER, Body::bytes("abcdefg"));
+    let call = w.queue(first, Deadline::Never, Body::bytes("abcdefg"));
     let s = &mut w.work.session;
     assert!(s.take(w.now));
     s.uploads(&mut Context::from_waker(std::task::Waker::noop()), &|| {
@@ -564,7 +564,7 @@ fn a_refused_h2_upload_is_not_complete_when_its_queue_empties() {
     let n = s.wire.output().len();
     let x = s.active.values_mut().next().unwrap();
     assert!(x.stop.stopped() && x.tail > 0);
-    x.written(n, Deadline::NEVER);
+    x.written(n, Deadline::Never);
     assert!(!x.uploading());
     assert!(!call.pipe.progress.upload_complete());
     assert_eq!(call.pipe.progress.dispatch(), Dispatch::MaybeSent);

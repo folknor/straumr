@@ -22,7 +22,7 @@ fn unrelated_events_do_not_retry_a_failed_dispatch_early() {
         let system = if second == 10 { passed * 2 } else { passed };
         poller.run_due(Now {
             clock: start.clock + passed,
-            system: SystemInstant(start.system.0 + system),
+            system: SystemWake::at(start.system.instant() + system),
         });
         match second {
             4 => assert_eq!(rx.recv_timeout(patience()).unwrap(), 2),
@@ -44,9 +44,9 @@ fn a_failed_dispatch_keeps_the_times_still_ahead() {
     // Without its thread, so that nobody empties the backlog.
     let poller = Poller::idle(threads, HOUR * 2).unwrap();
     let now = Now::by(&*HandClock::new().handle());
-    let end = Some(now.clock + HOUR);
+    let end = Deadline::At(now.clock + HOUR);
     let times = Times {
-        wake: Some(now.clock),
+        wake: Deadline::At(now.clock),
         end,
         look: Some(now.system),
     };
@@ -61,10 +61,10 @@ fn a_failed_dispatch_keeps_the_times_still_ahead() {
     };
     // The look is the usual retry by now.
     let times = left(&poller);
-    assert_eq!((times.wake, times.end), (None, end));
-    assert!(times.look.unwrap() > SystemInstant(now.system.0 + HOUR));
+    assert_eq!((times.wake, times.end), (Deadline::Never, end));
+    assert!(times.look.unwrap() > SystemWake::at(now.system.instant() + HOUR));
     let due = poller.table().due(now.system, None);
-    assert_eq!(due.clock, Deadline::at(now.clock + HOUR));
+    assert_eq!(due.clock, Deadline::At(now.clock + HOUR));
     assert_eq!(due.system, times.look);
     // Tried after its end as well, it gets the usual retry alone.
     let later = Now {
@@ -76,9 +76,9 @@ fn a_failed_dispatch_keeps_the_times_still_ahead() {
     assert_eq!(poller.threads.owed(), 1);
     poller.plan(false);
     let times = left(&poller);
-    assert_eq!((times.wake, times.end), (None, None));
-    assert!(times.look.unwrap() > SystemInstant(now.system.0 + HOUR));
-    assert_eq!(poller.table().due(now.system, None).clock, Deadline::NEVER);
+    assert_eq!((times.wake, times.end), (Deadline::Never, Deadline::Never));
+    assert!(times.look.unwrap() > SystemWake::at(now.system.instant() + HOUR));
+    assert_eq!(poller.table().due(now.system, None).clock, Deadline::Never);
 }
 
 #[test]
@@ -90,7 +90,7 @@ fn parking_again_and_again_leaves_one_timer() {
     )
     .unwrap();
     let (_client, socket) = pair();
-    let late = until(Instant::now() + Duration::from_secs(3600));
+    let late = until(straumr_time::Reading::system() + Duration::from_secs(3600));
     for _ in 0..100 {
         poller.park(1, socket.clone(), Interest::Input, late, Box::new(drop));
         assert_eq!(poller.table().timers.len(), 1);

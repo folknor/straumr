@@ -2,13 +2,34 @@
 #![forbid(unsafe_code)]
 
 use std::num::NonZeroU32;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+mod reading;
+pub use reading::{Reading, TimeBase, Timeline};
 
 #[cfg(feature = "stream")]
 mod ask;
 #[cfg(feature = "stream")]
 pub use context::apart;
 mod clock;
+
+/// A socket reset can arrive as an abort on Windows. A synthetic abort
+/// may instead carry our own cancellation or a terminal timeout.
+#[must_use]
+pub fn departed(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(error.kind(), BrokenPipe | ConnectionReset | NotConnected)
+        || (error.kind() == ConnectionAborted && error.raw_os_error().is_some())
+}
+
+#[cfg(all(test, feature = "stream"))]
+#[test]
+fn local_aborts_are_not_departures() {
+    use std::io::ErrorKind;
+    assert!(!departed(&over(ErrorKind::TimedOut.into())));
+    assert!(!departed(&ErrorKind::ConnectionAborted.into()));
+    assert!(departed(&ErrorKind::ConnectionReset.into()));
+}
+
 mod context;
 pub use context::repoll;
 mod locks;
@@ -79,25 +100,6 @@ pub const MAX_WAIT: Duration = crate::tuning::MAX_WAIT;
 #[doc(hidden)]
 pub const SAMPLE: Duration = crate::tuning::SAMPLE;
 
-/// The timeout, or None for [`Duration::MAX`], which turns it off.
-///
-/// ```
-/// use std::time::Duration;
-///
-/// assert_eq!(straumr_time::limit(Duration::MAX), None);
-/// let long = Duration::from_secs(u64::MAX);
-/// assert_eq!(straumr_time::limit(long), Some(long));
-/// ```
-#[must_use]
-pub const fn limit(timeout: Duration) -> Option<Duration> {
-    if timeout.as_nanos() == Duration::MAX.as_nanos() {
-        None
-    } else {
-        Some(timeout)
-    }
-}
-
-/// One bounded wait, including when an indefinite wait needs periodic polling.
 #[must_use]
 pub fn wait_step(left: Duration) -> Duration {
     left.min(MAX_WAIT)
@@ -152,9 +154,6 @@ impl Backoff {
 pub struct NonZeroDuration(Duration);
 
 impl NonZeroDuration {
-    /// Off, as a timeout: that of [`Duration::MAX`].
-    pub const MAX: Self = Self(Duration::MAX);
-
     #[must_use]
     pub const fn new(duration: Duration) -> Option<Self> {
         if duration.is_zero() {
@@ -171,32 +170,96 @@ impl NonZeroDuration {
 }
 
 /// An optional timeout. A measured span can use the entire duration range.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Timeout {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Timeout<T = Duration> {
+    After(T),
     Off,
-    After(Duration),
+}
+
+impl<T> Timeout<T> {
+    #[track_caller]
+    pub fn expect(self, reason: &str) -> T {
+        match self {
+            Self::After(value) => value,
+            Self::Off => panic!("{reason}"),
+        }
+    }
+}
+impl<T> From<T> for Timeout<T> {
+    fn from(value: T) -> Self {
+        Self::After(value)
+    }
+}
+
+impl Timeout<NonZeroDuration> {
+    pub const fn get(self) -> Timeout {
+        match self {
+            Self::Off => Timeout::Off,
+            Self::After(t) => Timeout::After(t.get()),
+        }
+    }
+}
+
+/// Time still available on a running budget. Only a bounded step is a span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Remaining {
+    For(Duration),
+    Unlimited,
+}
+
+impl From<Duration> for Remaining {
+    fn from(span: Duration) -> Self {
+        Self::For(span)
+    }
+}
+impl Remaining {
+    /// Elapsed time inferred from two samples of the same countdown.
+    /// An unlimited budget carries no evidence of a wait.
+    pub fn spent_since(self, later: Self) -> Duration {
+        match (self, later) {
+            (Self::For(before), Self::For(after)) => before.saturating_sub(after),
+            (Self::Unlimited, Self::Unlimited) => Duration::ZERO,
+            _ => panic!("different budgets"),
+        }
+    }
+
+    pub fn is_zero(self) -> bool {
+        self == Self::For(Duration::ZERO)
+    }
+    pub fn capped(self, cap: Duration) -> Duration {
+        match self {
+            Self::For(t) => t.min(cap),
+            Self::Unlimited => cap,
+        }
+    }
+    pub fn timeout(self) -> Timeout {
+        match self {
+            Self::For(t) => Timeout::After(t),
+            Self::Unlimited => Timeout::Off,
+        }
+    }
+    pub fn spend(self, elapsed: Duration) -> Self {
+        match self {
+            Self::For(t) => Self::For(t.saturating_sub(elapsed)),
+            Self::Unlimited => self,
+        }
+    }
 }
 
 impl Timeout {
-    pub const fn decode(value: Duration) -> Self {
-        match limit(value) {
-            None => Self::Off,
-            Some(value) => Self::After(value),
+    pub fn is_zero(self) -> bool {
+        self == Self::After(Duration::ZERO)
+    }
+    pub fn budget(self) -> Remaining {
+        match self {
+            Self::Off => Remaining::Unlimited,
+            Self::After(t) => Remaining::For(t),
         }
     }
 
-    /// Encode for duration-based settings. Only here must the largest
-    /// measured span round down a nanosecond to remain finite.
-    pub fn encode(self) -> Duration {
+    pub fn starting(self, start: Reading) -> Deadline {
         match self {
-            Self::Off => Duration::MAX,
-            Self::After(span) => span.min(Duration::MAX - Duration::from_nanos(1)),
-        }
-    }
-
-    pub fn starting(self, start: Instant) -> Deadline {
-        match self {
-            Self::Off => Deadline::NEVER,
+            Self::Off => Deadline::Never,
             Self::After(span) => Deadline::after_finite(start, span),
         }
     }
@@ -209,142 +272,98 @@ impl Timeout {
     }
 }
 
-/// A recurring timer has a positive, finite period.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Interval(Duration);
-
-impl Interval {
-    pub const fn new(period: NonZeroDuration) -> Option<Self> {
-        match limit(period.get()) {
-            None => None,
-            Some(value) => Some(Self(value)),
-        }
-    }
-
-    pub const fn get(self) -> Duration {
-        self.0
-    }
-}
-
-/// When something ends, if ever. [`Deadline::NEVER`] is later than every
+/// When something ends, if ever. [`Deadline::Never`] is later than every
 /// instant.
 ///
 /// ```
-/// use std::time::{Duration, Instant};
-/// use straumr_time::Deadline;
+/// use std::time::Duration;
+/// use straumr_time::{Deadline, Reading, Timeout, Remaining};
 ///
-/// let now = Instant::now();
+/// let now = Reading::system();
 /// let soon = Deadline::after(now, Duration::from_secs(1));
-/// let off = Deadline::after(now, Duration::MAX);
-/// assert_eq!(off, Deadline::NEVER);
+/// let off = Deadline::after(now, Timeout::Off);
+/// assert_eq!(off, Deadline::Never);
 /// assert_eq!(soon.min(off), soon);
-/// assert_eq!(soon.left(now), Duration::from_secs(1));
+/// assert_eq!(soon.left(now), Remaining::For(Duration::from_secs(1)));
 /// assert!(!off.passed(now));
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Deadline(End);
-
-// The derived order makes `Never` the latest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum End {
-    At(Instant),
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum Deadline {
+    At(Reading),
+    /// Later than every finite deadline.
+    #[default]
     Never,
 }
 
 impl Deadline {
-    /// Nothing ends.
-    pub const NEVER: Self = Self(End::Never);
-
-    #[must_use]
-    pub const fn at(end: Instant) -> Self {
-        Self(End::At(end))
+    pub fn check(self, clock: &dyn Clock) {
+        if let Self::At(at) = self {
+            at.check(TimeBase::of(clock));
+        }
     }
 
-    /// `timeout` after `start`: never for [`Duration::MAX`], and for a finite
-    /// timeout past the end of the clock the last instant it can represent.
-    #[must_use]
-    pub fn after(start: Instant, timeout: Duration) -> Self {
-        Timeout::decode(timeout).starting(start)
+    pub fn after(start: Reading, timeout: impl Into<Timeout>) -> Self {
+        timeout.into().starting(start)
     }
 
-    // A measured interval between two instants is finite even at Duration::MAX.
-    fn after_finite(start: Instant, span: Duration) -> Self {
-        Self::at(
-            start
-                .checked_add(span)
-                .unwrap_or_else(|| last_instant(start, span)),
-        )
+    fn after_finite(start: Reading, span: Duration) -> Self {
+        Self::At(start.saturating_add(span))
     }
 
-    /// None if it never ends.
-    #[must_use]
-    pub const fn instant(self) -> Option<Instant> {
-        match self.0 {
-            End::At(end) => Some(end),
-            End::Never => None,
+    #[track_caller]
+    pub fn expect(self, reason: &str) -> Reading {
+        match self {
+            Self::At(at) => at,
+            Self::Never => panic!("{reason}"),
         }
     }
 
     #[must_use]
-    pub fn passed(self, now: Instant) -> bool {
-        self.instant().is_some_and(|end| now >= end)
+    pub fn passed(self, now: Reading) -> bool {
+        matches!(self, Self::At(end) if now >= end)
     }
 
-    /// The time left, as a timeout: [`Duration::MAX`] if it never ends, and
-    /// zero once it has passed. A finite span of exactly [`Duration::MAX`]
-    /// is rounded down one nanosecond to keep the timeout finite.
-    /// Divide a deadline with [`share`](Self::share),
-    /// since a fraction of `Duration::MAX` is no longer off.
-    #[must_use]
-    pub fn left(self, now: Instant) -> Duration {
-        self.remaining(now).encode()
+    pub fn left(self, now: Reading) -> Remaining {
+        match self {
+            Self::Never => Remaining::Unlimited,
+            Self::At(at) => Remaining::For(at.saturating_duration_since(now)),
+        }
     }
-
-    /// Exact remaining span, before encoding for a duration-based setting.
-    pub fn remaining(self, now: Instant) -> Timeout {
-        match self.instant() {
-            None => Timeout::Off,
-            Some(end) => Timeout::After(end.saturating_duration_since(now)),
+    pub fn share(self, now: Reading, count: NonZeroU32) -> Self {
+        match self {
+            Self::Never => self,
+            Self::At(end) if end <= now => self,
+            Self::At(_) => self.left(now).timeout().share(count).starting(now),
         }
     }
 
-    /// The first of `count` equal parts of the time left. Every part of never
-    /// is never.
+    /// One bounded wait. Expired deadlines yield zero, disabled limits yield Remaining::Unlimited.
     #[must_use]
-    pub fn share(self, now: Instant, count: NonZeroU32) -> Self {
-        match self.instant() {
-            None => self,
-            Some(end) if end <= now => self,
-            Some(_) => self.remaining(now).share(count).starting(now),
+    pub fn step(self, now: Reading) -> Remaining {
+        match self.left(now) {
+            Remaining::For(t) => Remaining::For(wait_step(t)),
+            left => left,
         }
     }
 
-    /// One bounded wait, zero after expiry and None for an indefinite wait.
-    #[must_use]
-    pub fn step(self, now: Instant) -> Option<Duration> {
-        self.instant()
-            .map(|end| wait_step(end.saturating_duration_since(now)))
-    }
-
-    /// The instant to arm a timer for, at most [`MAX_WAIT`] ahead of `now`,
-    /// or None if there is nothing to arm. Ask again when that instant comes
-    /// before the deadline does.
-    #[must_use]
-    pub fn wake(self, now: Instant) -> Option<Instant> {
-        let end = self.instant()?;
-        Some(now.checked_add(MAX_WAIT).map_or(end, |far| far.min(end)))
+    pub fn wake(self, now: Reading) -> Self {
+        let Self::At(end) = self else {
+            return Self::Never;
+        };
+        now.check(end.base);
+        Self::At(now.checked_add(MAX_WAIT).map_or(end, |far| far.min(end)))
     }
 }
 
-impl From<Instant> for Deadline {
-    fn from(end: Instant) -> Self {
-        Self::at(end)
+impl From<Reading> for Deadline {
+    fn from(end: Reading) -> Self {
+        Self::At(end)
     }
 }
 
 /// The last instant the clock can represent, given that `start + beyond` is
 /// not one.
-fn last_instant(start: Instant, beyond: Duration) -> Instant {
+fn last_instant(start: Reading, beyond: Duration) -> Reading {
     let mut fits = Duration::ZERO;
     let mut overflows = beyond;
     let mut last = start;
@@ -412,13 +431,13 @@ mod tests {
     const TICK: Duration = Duration::from_nanos(1);
 
     #[test]
-    fn only_the_maximum_is_off() {
-        let now = Instant::now();
-        assert_eq!(Deadline::after(now, Duration::MAX), Deadline::NEVER);
+    fn even_the_maximum_is_finite() {
+        let now = Reading::system();
+        assert_ne!(Deadline::after(now, Duration::MAX), Deadline::Never);
         let almost = Deadline::after(now, Duration::MAX - TICK);
-        let last = almost.instant().unwrap();
+        let last = almost.expect("finite deadline");
         assert!(last > now + MAX_WAIT);
-        assert!(almost < Deadline::NEVER);
+        assert!(almost < Deadline::Never);
         // The same end from a later start, and nothing beyond it. The platform
         // clock can be coarser than a nanosecond, so step by a microsecond.
         assert!(last.checked_add(Duration::from_micros(1)).is_none());
@@ -426,20 +445,20 @@ mod tests {
             Deadline::after(now + MAX_WAIT, Duration::MAX - TICK),
             almost
         );
-        assert_eq!(Deadline::after(now, Duration::ZERO), Deadline::at(now));
+        assert_eq!(Deadline::after(now, Duration::ZERO), Deadline::At(now));
     }
 
     #[test]
     fn never_does_not_pass_or_divide() {
-        let now = Instant::now();
-        let never = Deadline::NEVER;
+        let now = Reading::system();
+        let never = Deadline::Never;
         assert!(!never.passed(now));
-        assert_eq!(never.left(now), Duration::MAX);
+        assert_eq!(never.left(now), Remaining::Unlimited);
         assert_eq!(never.share(now, NonZeroU32::new(3).unwrap()), never);
-        assert_eq!(never.step(now), None);
-        assert_eq!(never.wake(now), None);
+        assert_eq!(never.step(now), Remaining::Unlimited);
+        assert_eq!(never.wake(now), Deadline::Never);
         // What is left makes the same deadline again.
-        assert_eq!(Deadline::after(now, never.left(now)), never);
+        assert_eq!(Deadline::after(now, never.left(now).timeout()), never);
     }
 
     #[test]
@@ -449,22 +468,28 @@ mod tests {
             Timeout::After(Duration::MAX).share(half),
             Timeout::After(Duration::MAX / 2)
         );
-        assert_eq!(Timeout::decode(Duration::MAX).share(half), Timeout::Off);
-        assert_eq!(Interval::new(NonZeroDuration::MAX), None);
-        let last = Deadline::after(Instant::now(), Duration::MAX - TICK);
-        let end = last.instant().unwrap();
+        assert_eq!(Timeout::Off.share(half), Timeout::Off);
+        assert_eq!(
+            Timeout::After(NonZeroDuration::new(Duration::MAX).unwrap()).get(),
+            Timeout::After(Duration::MAX)
+        );
+        let last = Deadline::after(Reading::system(), Duration::MAX - TICK);
+        let end = last.expect("finite deadline");
         // Only clocks with the full range of signed seconds and nanoseconds
         // can have two instants this far apart.
         if let Some(first) = end.checked_sub(Duration::MAX) {
-            assert_eq!(last.left(first), Duration::MAX - TICK);
-            assert_ne!(Deadline::after(first, last.left(first)), Deadline::NEVER);
+            assert_eq!(last.left(first), Remaining::For(Duration::MAX));
+            assert_ne!(
+                Deadline::after(first, last.left(first).timeout()),
+                Deadline::Never
+            );
             assert_eq!(last.share(first, NonZeroU32::new(1).unwrap()), last);
         }
     }
 
     #[test]
     fn a_finite_deadline_passes_and_divides() {
-        let now = Instant::now();
+        let now = Reading::system();
         let end = Deadline::after(now, Duration::from_secs(6));
         assert_eq!(
             end.share(now, NonZeroU32::new(3).unwrap()),
@@ -474,27 +499,27 @@ mod tests {
         let late = now + Duration::from_secs(6);
         assert!(!end.passed(late - Duration::from_micros(1)));
         assert!(end.passed(late));
-        assert_eq!(end.left(late + MAX_WAIT), Duration::ZERO);
+        assert_eq!(end.left(late + MAX_WAIT), Remaining::For(Duration::ZERO));
         assert_eq!(end.share(late + MAX_WAIT, NonZeroU32::new(2).unwrap()), end);
         let half =
             Deadline::after(now, Duration::MAX - TICK).share(now, NonZeroU32::new(2).unwrap());
-        assert!(half < Deadline::NEVER && half > end);
+        assert!(half < Deadline::Never && half > end);
     }
 
     #[test]
     fn a_wake_is_never_more_than_one_wait_ahead() {
-        let now = Instant::now();
+        let now = Reading::system();
         let near = Deadline::after(now, Duration::from_secs(1));
-        assert_eq!(near.wake(now), near.instant());
+        assert_eq!(near.wake(now), near);
         let far = Deadline::after(now, MAX_WAIT * 2);
-        assert_eq!(far.step(now), Some(MAX_WAIT));
-        assert_eq!(near.step(now + MAX_WAIT), Some(Duration::ZERO));
-        assert_eq!(far.wake(now), Some(now + MAX_WAIT));
-        assert_eq!(far.wake(now + MAX_WAIT), far.instant());
+        assert_eq!(far.step(now), Remaining::For(MAX_WAIT));
+        assert_eq!(near.step(now + MAX_WAIT), Remaining::For(Duration::ZERO));
+        assert_eq!(far.wake(now), Deadline::At(now + MAX_WAIT));
+        assert_eq!(far.wake(now + MAX_WAIT), far);
         // Close to the end of the clock a whole wait does not fit.
         let last = Deadline::after(now, Duration::MAX - TICK);
-        let end = last.instant().unwrap();
-        assert_eq!(last.wake(end - Duration::from_secs(1)), Some(end));
-        assert_eq!(last.wake(now), Some(now + MAX_WAIT));
+        let end = last.expect("finite deadline");
+        assert_eq!(last.wake(end - Duration::from_secs(1)), Deadline::At(end));
+        assert_eq!(last.wake(now), Deadline::At(now + MAX_WAIT));
     }
 }

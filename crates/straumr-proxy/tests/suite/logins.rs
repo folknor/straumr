@@ -21,7 +21,8 @@ use support::*;
 
 fn through(url: &str) -> ProxyConnector {
     let route = Route::Proxy(Proxy::parse(url).unwrap());
-    ProxyConnector::new(Resolver::routes(vec![route])).with_timeout(Duration::from_secs(10))
+    ProxyConnector::new(Resolver::routes(vec![route]))
+        .with_timeout(straumr_time::Timeout::After(Duration::from_secs(10)))
 }
 fn at(port: u16) -> Target {
     Target::new("smtp", "localhost", port).unwrap()

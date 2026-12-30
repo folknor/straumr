@@ -584,7 +584,7 @@ mod tests {
         }
         let state = Arc::new(UploadState::wire(
             BodyFraming::Chunked,
-            Deadline::NEVER,
+            Deadline::Never,
             &system(),
         ));
         let mut body = Body::new(Box::new(WaitingFeed), state);
@@ -610,7 +610,7 @@ mod tests {
         }
         let state = Arc::new(UploadState::wire(
             BodyFraming::Chunked,
-            Deadline::NEVER,
+            Deadline::Never,
             &system(),
         ));
         let mut body = Body::new(Box::new(Cursor::new(vec![1])), state);
@@ -644,7 +644,7 @@ mod tests {
         }
         let state = Arc::new(UploadState::wire(
             BodyFraming::Chunked,
-            Deadline::NEVER,
+            Deadline::Never,
             &system(),
         ));
         let gone = Arc::default();

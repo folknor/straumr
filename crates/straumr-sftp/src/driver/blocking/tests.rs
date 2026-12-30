@@ -137,7 +137,7 @@ fn drop_later<T: Send + 'static>(held: T) {
 fn looks<T: Send + 'static>(pipes: &mut Pipes, held: T, enough: crate::process::WaitFor) -> usize {
     let (looks, held) = (std::cell::Cell::new(0), std::cell::Cell::new(Some(held)));
     assert!(matches!(
-        pipes.wait_for_process(Deadline::NEVER, |_| {
+        pipes.wait_for_process(Deadline::Never, |_| {
             looks.set(looks.get() + 1);
             if let Some(held) = held.take() {
                 drop_later(held);
@@ -219,7 +219,7 @@ fn the_last_words_of_a_process_that_has_ended_are_not_asked_for() {
         let (mut pipes, _wake) = pipes_of(Some(stderr.into()));
         drop(pipes.process.as_mut().unwrap().child.stdin.take());
         assert!(matches!(
-            pipes.wait_for_process(Deadline::NEVER, |_| crate::process::WaitFor::Exit),
+            pipes.wait_for_process(Deadline::Never, |_| crate::process::WaitFor::Exit),
             crate::transport::Close::Finished
         ));
         held.write_all(b"the end").unwrap();

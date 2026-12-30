@@ -53,7 +53,8 @@ async fn scale_idle_tokio() {
     });
     let mut server = Server::new(app);
     server.admission.max_connections = 10000;
-    server.config.exchange.head_timeouts.idle = Some(Duration::from_secs(180));
+    server.config.exchange.head_timeouts.idle =
+        Some(straumr_time::Timeout::After(Duration::from_secs(180)));
     let (tx, rx) = oneshot::channel();
     let running = tokio::spawn(server.tcp(listener, async { rx.await.unwrap() }));
     let mut clients = Vec::new();

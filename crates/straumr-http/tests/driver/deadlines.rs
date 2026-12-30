@@ -1,4 +1,5 @@
 use super::*;
+use straumr_time::Timeout;
 
 /// Advance between peer actions, while arming the driver's own timers
 /// for the requested durations. These timers are all off or days away.
@@ -18,10 +19,10 @@ impl Recorder {
     fn step(&self) {
         self.offset.fetch_add(1, Ordering::SeqCst);
     }
-    /// None for a timeout that is off. A finite one is armed, in steps.
-    fn check(&self, timeout: Duration) {
+    /// No timer for a timeout that is off. A finite one is armed, in steps.
+    fn check(&self, timeout: Timeout) {
         let armed = self.armed.lock().unwrap();
-        assert_eq!(armed.is_empty(), timeout == Duration::MAX, "{armed:?}");
+        assert_eq!(armed.is_empty(), timeout == Timeout::Off, "{armed:?}");
         assert!(
             armed.iter().all(|ahead| *ahead <= straumr_time::MAX_WAIT),
             "{armed:?}"
@@ -30,6 +31,11 @@ impl Recorder {
 }
 // own clock: the time of the driver, moved on, whose sleeps are the driver's.
 impl Clock for Recorder {
+    fn base(&self) -> straumr_time::TimeBase {
+        static ID: std::sync::LazyLock<straumr_time::Timeline> =
+            std::sync::LazyLock::new(straumr_time::Timeline::unique);
+        straumr_time::TimeBase::Independent(*ID)
+    }
     fn now(&self) -> std::time::Instant {
         self.clock.now() + T * self.offset.load(Ordering::SeqCst)
     }
@@ -41,8 +47,11 @@ impl Clock for Recorder {
 }
 
 /// Every timeout off, or as long as a finite one can be.
-fn patient(protocol: Protocol, timeout: Duration, clock: &Arc<Recorder>) -> Config {
-    let positive = NonZeroDuration::new(timeout).unwrap();
+fn patient(protocol: Protocol, timeout: Timeout, clock: &Arc<Recorder>) -> Config {
+    let positive = match timeout {
+        Timeout::Off => Timeout::Off,
+        Timeout::After(t) => Timeout::After(NonZeroDuration::new(t).unwrap()),
+    };
     let mut cfg = Config {
         clock: Some(Arc::<Recorder>::clone(clock)),
         protocol: spoken(protocol),
@@ -52,7 +61,7 @@ fn patient(protocol: Protocol, timeout: Duration, clock: &Arc<Recorder>) -> Conf
         total_timeout: timeout,
         continue_timeout: timeout,
         dial: straumr_http::DialOptions {
-            keepalive: Duration::MAX,
+            keepalive: Timeout::Off,
             ..Default::default()
         },
         ping_interval: positive,
@@ -66,20 +75,17 @@ fn patient(protocol: Protocol, timeout: Duration, clock: &Arc<Recorder>) -> Conf
     cfg.dial.attempt_delay = timeout;
     cfg
 }
-const PATIENT: [Duration; 2] = [
-    Duration::MAX,
-    Duration::MAX.saturating_sub(Duration::from_nanos(1)),
-];
+const PATIENT: [Timeout; 2] = [Timeout::Off, Timeout::After(Duration::MAX)];
 /// Move the clock between stages of the exchange and before reuse.
 fn late_h1_peer(clock: Arc<Recorder>) -> (String, thread::JoinHandle<()>) {
     server(move |mut s| {
         assert!(head(&mut s).contains("expect: 100-continue"));
         // Nothing but the peer's word releases the upload.
         clock.step();
-        s.set_read_timeout(Some(Duration::ZERO));
+        s.set_read_timeout(Timeout::After(Duration::ZERO));
         let early = s.read(&mut [0]).map_err(|e| e.kind());
         assert_eq!(early, Err(io::ErrorKind::WouldBlock));
-        s.set_read_timeout(Some(patience()));
+        s.set_read_timeout(Timeout::After(patience()));
         s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
         let mut body = [0; 4];
         s.read_exact(&mut body).unwrap();
@@ -197,12 +203,12 @@ fn callers_share_a_dial(protocol: ProtocolPolicy, url: &str) {
     let c = BlockingClient::try_new(Config {
         protocol,
         connector: Arc::<Never>::clone(&never),
-        connect_timeout: NonZeroDuration::new(T).unwrap(),
+        connect_timeout: Timeout::After(NonZeroDuration::new(T).unwrap()),
         clock: Some(clock.handle()),
         ..setup()
     })
     .unwrap();
-    let end = clock.now() + T;
+    let end = clock.time() + T;
     thread::scope(|s| {
         let callers = [(); 4].map(|()| {
             s.spawn(|| {
@@ -265,7 +271,7 @@ fn driver_a_timeout_is_shared_only_if_it_is_the_connectors_own() {
         let c = BlockingClient::try_new(Config {
             protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
             connector: Arc::<Slow>::clone(&slow),
-            connect_timeout: NonZeroDuration::new(T).unwrap(),
+            connect_timeout: Timeout::After(NonZeroDuration::new(T).unwrap()),
             clock: Some(clock.handle()),
             ..setup()
         })
@@ -288,7 +294,7 @@ fn driver_a_timeout_is_shared_only_if_it_is_the_connectors_own() {
                 },
             );
             clock.advance(T / 2);
-            let end = clock.now() + T;
+            let end = clock.time() + T;
             s.spawn(send);
             until(
                 "the shared deadline to arm",
@@ -324,7 +330,7 @@ fn driver_a_failure_behind_the_total_is_shared_as_it_was() {
                 Err(ConnectError::from_dial(
                     ConnectorStage::Dial,
                     error,
-                    Deadline::NEVER,
+                    Deadline::Never,
                 ))
             })
         }
@@ -339,7 +345,7 @@ fn driver_a_failure_behind_the_total_is_shared_as_it_was() {
     let c = BlockingClient::try_new(Config {
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         connector: Arc::<Refused>::clone(&route),
-        connect_timeout: NonZeroDuration::MAX,
+        connect_timeout: Timeout::Off,
         clock: Some(clock.handle()),
         ..setup()
     })
@@ -351,9 +357,9 @@ fn driver_a_failure_behind_the_total_is_shared_as_it_was() {
         assert_eq!(error.connect_stage(), Some(ConnectStage::Dial));
         error
     };
-    let start = clock.now();
+    let start = clock.time();
     let (first, second) = thread::scope(|s| {
-        let first = s.spawn(|| send(T));
+        let first = s.spawn(|| send(Timeout::After(T)));
         until(
             "the route to start dialing",
             || route.dials.load(Ordering::SeqCst) == 1,
@@ -361,7 +367,7 @@ fn driver_a_failure_behind_the_total_is_shared_as_it_was() {
                 let _closed = go.close();
             },
         );
-        let second = s.spawn(|| send(T * 9));
+        let second = s.spawn(|| send(Timeout::After(T * 9)));
         // The request itself, and behind the gate of the dial.
         until(
             "both timers at the connector deadline",
@@ -390,7 +396,7 @@ fn driver_a_total_timeout_says_what_it_ended() {
     let c = BlockingClient::try_new(Config {
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         connector: Arc::<Never>::clone(&never),
-        connect_timeout: NonZeroDuration::MAX,
+        connect_timeout: Timeout::Off,
         clock: Some(clock.handle()),
         ..setup()
     })
@@ -402,15 +408,15 @@ fn driver_a_total_timeout_says_what_it_ended() {
         assert_eq!(error.kind(), ErrorKind::TotalTimeout);
         assert_eq!(error.connect_stage(), Some(stage));
     };
-    let start = clock.now();
+    let start = clock.time();
     thread::scope(|s| {
-        let first = s.spawn(|| send(T * 2, ConnectStage::Connector));
+        let first = s.spawn(|| send(Timeout::After(T * 2), ConnectStage::Connector));
         until(
             "the stalled dial to start",
             || never.0.load(Ordering::SeqCst) == 1,
             || clock.advance(PAST_ALL),
         );
-        let second = s.spawn(|| send(T, ConnectStage::Pool));
+        let second = s.spawn(|| send(Timeout::After(T), ConnectStage::Pool));
         // The second is armed behind the gate of the dial.
         until(
             "both timers at the request deadline",
@@ -471,7 +477,7 @@ fn driver_admission_to_the_pool_counts_against_the_deadlines() {
         clock: Some(clock.handle()),
         connector: Arc::<Asked>::clone(&route),
         addresses: [("a.test", address)].try_into().unwrap(),
-        connect_timeout: NonZeroDuration::new(T).unwrap(),
+        connect_timeout: Timeout::After(NonZeroDuration::new(T).unwrap()),
         ..setup()
     })
     .unwrap();
@@ -487,11 +493,11 @@ fn driver_admission_to_the_pool_counts_against_the_deadlines() {
         error.kind()
     };
     for dials in [0, 1] {
-        assert_eq!(late(T * 20), ErrorKind::ConnectTimeout);
+        assert_eq!(late(Timeout::After(T * 20)), ErrorKind::ConnectTimeout);
         // Both are over, and the connect timeout was never the limit.
-        assert_eq!(late(T / 2), ErrorKind::TotalTimeout);
+        assert_eq!(late(Timeout::After(T / 2)), ErrorKind::TotalTimeout);
         assert_eq!(route.dials.load(Ordering::SeqCst), dials);
-        assert_eq!(ask(Duration::ZERO, T * 20).unwrap(), 200);
+        assert_eq!(ask(Duration::ZERO, Timeout::After(T * 20)).unwrap(), 200);
     }
     assert_eq!(route.dials.load(Ordering::SeqCst), 1);
     drop(client);
@@ -513,8 +519,8 @@ fn driver_total_deadline_holds_while_the_peer_goes_on() {
     });
     let mut response = BlockingClient::try_new(Config {
         clock: Some(clock.handle()),
-        total_timeout: T * 2,
-        idle_timeout: T,
+        total_timeout: Timeout::After(T * 2),
+        idle_timeout: Timeout::After(T),
         ..setup()
     })
     .unwrap()
@@ -547,7 +553,7 @@ fn driver_deadlines() {
     });
     let client = BlockingClient::try_new(Config {
         clock: Some(clock.handle()),
-        idle_timeout: T,
+        idle_timeout: Timeout::After(T),
         ..setup()
     })
     .unwrap();
@@ -555,7 +561,7 @@ fn driver_deadlines() {
     let mut first = [0];
     response.read_exact(&mut first).unwrap();
     assert_eq!(first, [b'a']);
-    let expiry = clock.now() + T;
+    let expiry = clock.time() + T;
     until(
         "the body idle timer",
         || waiting_for(&clock, expiry) > 0,
@@ -572,11 +578,11 @@ fn driver_deadlines() {
         exchange(
             Config {
                 clock: Some(clock),
-                head_timeout: T,
+                head_timeout: Timeout::After(T),
                 ..setup()
             },
             move |s| {
-                let at = timer.now() + T;
+                let at = timer.time() + T;
                 until("the head timer", || waiting_for(&timer, at) > 0, || {});
                 timer.advance(T);
                 hold(s);
@@ -595,8 +601,8 @@ fn driver_head_and_idle_are_separate() {
     let result = exchange(
         Config {
             clock: Some(clock),
-            idle_timeout: T,
-            head_timeout: T * 6,
+            idle_timeout: Timeout::After(T),
+            head_timeout: Timeout::After(T * 6),
             ..setup()
         },
         move |s| {
@@ -610,13 +616,13 @@ fn driver_head_and_idle_are_separate() {
     let timer = Arc::clone(&clock);
     let (url, t) = server(move |mut s| {
         head(&mut s);
-        let at = timer.now() + T;
+        let at = timer.time() + T;
         until("the head timer", || waiting_for(&timer, at) > 0, || {});
         timer.advance(T);
         hold(&mut s);
     });
     let mut req = Request::get(&url).unwrap();
-    req.head_timeout = Some(T);
+    req.head_timeout = Some(Timeout::After(T));
     let client = BlockingClient::try_new(Config {
         clock: Some(clock),
         ..setup()
@@ -634,7 +640,7 @@ fn driver_deadline_reaches_connector_and_late_success_is_dropped() {
     struct Slow(Arc<HandClock>);
     impl Connector for Slow {
         fn connect(&self, target: Target) -> Connect<'_> {
-            assert!(target.deadline.left() <= T);
+            assert!(target.deadline.left() <= straumr_time::Remaining::For(T));
             let clock = Arc::clone(&self.0);
             Box::pin(async move {
                 clock.advance(T * 2);
@@ -649,7 +655,7 @@ fn driver_deadline_reaches_connector_and_late_success_is_dropped() {
     let c = BlockingClient::try_new(Config {
         connector: Arc::new(Slow(Arc::clone(&clock))),
         clock: Some(clock),
-        connect_timeout: NonZeroDuration::new(T).unwrap(),
+        connect_timeout: Timeout::After(NonZeroDuration::new(T).unwrap()),
         ..setup()
     })
     .unwrap();

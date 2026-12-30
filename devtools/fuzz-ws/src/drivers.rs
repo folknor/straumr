@@ -328,8 +328,10 @@ pub fn refused(url: &str) {
 fn dialled(line: Line) {
     let clock = Virtual::new(false);
     let mut ws = open(line, clock, Keepalive::new());
-    ws.get_mut().set_read_timeout(Some(Duration::ZERO));
-    ws.get_mut().set_write_timeout(Some(Duration::ZERO));
+    ws.get_mut()
+        .set_read_timeout(straumr_time::Timeout::After(Duration::ZERO));
+    ws.get_mut()
+        .set_write_timeout(straumr_time::Timeout::After(Duration::ZERO));
     for _ in 0..128 {
         match ws.read() {
             Ok(_) => {}

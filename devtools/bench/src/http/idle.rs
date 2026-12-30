@@ -86,15 +86,15 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let cfg = straumr_http::Config {
         clock: Some(Arc::new(CountingClock::new(&timers))),
         idle_pool: Some(IdlePool {
-            timeout: pool_timeout,
+            timeout: straumr_time::Timeout::After(pool_timeout),
             max_per_host: pool_size,
         }),
         max_connections_per_host: straumr_http::ConnectionsPerHost::new(opened_usize)
             .map_err(|error| error.to_string())?,
-        idle_timeout: beyond,
-        total_timeout: TOTAL,
+        idle_timeout: straumr_time::Timeout::After(beyond),
+        total_timeout: straumr_time::Timeout::After(TOTAL),
         dial: straumr_http::DialOptions {
-            keepalive: Duration::MAX,
+            keepalive: straumr_time::Timeout::Off,
             ..Default::default()
         },
         limits: {
@@ -163,10 +163,19 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.measure(field::LIVE_CONNECTIONS, live);
     report.measure(field::LIVE_CONNECTIONS_AFTER, live_after);
     report.measure(field::OBSERVATION_S, window.as_secs_f64());
-    report.measure(field::KNOB_TOTAL_TIMEOUT_MS, knob_total.as_millis());
-    report.measure(field::KNOB_IDLE_TIMEOUT_MS, knob_idle_timeout.as_millis());
+    report.measure(
+        field::KNOB_TOTAL_TIMEOUT_MS,
+        knob_total.expect("finite test budget").as_millis(),
+    );
+    report.measure(
+        field::KNOB_IDLE_TIMEOUT_MS,
+        knob_idle_timeout.expect("finite test budget").as_millis(),
+    );
     if let Some(pool) = knob_idle_pool {
-        report.measure(field::KNOB_IDLE_POOL_TIMEOUT_MS, pool.as_millis());
+        report.measure(
+            field::KNOB_IDLE_POOL_TIMEOUT_MS,
+            pool.expect("finite test budget").as_millis(),
+        );
     }
     report.measure(field::TIMERS_ARMED, timers_window.armed);
     report.measure(field::TIMERS_CANCELLED, timers_window.cancelled);
@@ -205,7 +214,7 @@ fn open(client: &BlockingClient, url: &str, count: usize, wire: Wire) -> Outcome
                     let sent = Request::get(url)
                         .map_err(|e| format!("{url}: {e}"))
                         .and_then(|mut request| {
-                            request.timeout = Some(SETUP_TIMEOUT);
+                            request.timeout = Some(straumr_time::Timeout::After(SETUP_TIMEOUT));
                             client.send(request).map_err(|e| format!("open: {e}"))
                         });
                     // Every opener reaches the barrier, failed or not, so
@@ -234,8 +243,8 @@ struct Hold {
 impl Hold {
     fn start(client: &BlockingClient, url: &str, observation: Duration) -> Result<Self, Failure> {
         let mut request = Request::get(url).map_err(|e| format!("{url}: {e}"))?;
-        request.head_timeout = Some(observation / 2);
-        request.timeout = Some(observation + BACKSTOP);
+        request.head_timeout = Some(straumr_time::Timeout::After(observation / 2));
+        request.timeout = Some(straumr_time::Timeout::After(observation + BACKSTOP));
         let client = client.clone();
         let thread = std::thread::Builder::new()
             .name("held-request".into())

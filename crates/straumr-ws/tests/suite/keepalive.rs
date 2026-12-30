@@ -3,6 +3,7 @@
 //! `should_close_transport`.
 
 use crate::common;
+use straumr_time::Timeout;
 
 use core::time::Duration;
 
@@ -153,7 +154,7 @@ fn test_keepalive_clock_backwards_and_saturation() {
     assert_eq!(conn.on_time(Millis(0)), Ok(Tick::Nothing));
     assert_eq!(conn.next_deadline(), Some(Millis(60_000)));
     let mut conn =
-        Connection::server().with_keepalive(Keepalive::new().with_idle_timeout(Duration::MAX));
+        Connection::server().with_keepalive(Keepalive::new().with_idle_timeout(Timeout::Off));
     let _on_time_result = conn.on_time(Millis(u64::MAX - 1));
     assert_eq!(conn.on_time(Millis(u64::MAX - 1)), Ok(Tick::Nothing));
 }
@@ -189,7 +190,7 @@ fn test_should_close_transport_client_waits_for_eof() {
 fn test_stalled_message_times_out_by_default() {
     assert_eq!(
         Keepalive::new().message_timeout(),
-        Some(Duration::from_secs(60))
+        Timeout::After(Duration::from_secs(60))
     );
     let mut conn = Connection::server();
     let part = client_frame(0x2, false, b"part of a message");
@@ -202,9 +203,9 @@ fn test_stalled_message_times_out_by_default() {
     // Close 1008 is queued.
     assert_eq!(conn.output(), [0x88, 0x02, 0x03, 0xF0]);
 
-    // `Duration::MAX` turns it off.
+    // `straumr_time::Timeout::Off` turns it off.
     let mut conn =
-        Connection::server().with_keepalive(Keepalive::new().with_message_timeout(Duration::MAX));
+        Connection::server().with_keepalive(Keepalive::new().with_message_timeout(Timeout::Off));
     assert_eq!(conn.at(secs(1)).feed(&part), part.len());
     assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
     assert!(conn.on_time(Millis(0)).is_ok());
@@ -336,7 +337,7 @@ fn test_write_timeout_needs_a_failed_attempt() {
     assert_eq!(conn.state(), State::Closed);
     assert!(conn.output().is_empty());
     // Off is off.
-    let mut conn = Connection::server().with_write_timeout(Duration::MAX);
+    let mut conn = Connection::server().with_write_timeout(Timeout::Off);
     conn.send_text("x").unwrap();
     conn.output_blocked(Millis(0)).unwrap();
     conn.output_blocked(Millis(u64::MAX)).unwrap();

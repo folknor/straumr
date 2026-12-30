@@ -12,7 +12,7 @@ fn ahead() -> Arc<HandClock> {
 fn silent(clock: &Arc<HandClock>, time: Duration) -> straumr_test_support::Server {
     let clock = Arc::clone(clock);
     serve(move |mut s| {
-        s.set_read_timeout(None);
+        s.set_read_timeout(straumr_time::Timeout::Off);
         assert!(head_so_far(&mut s).ends_with(b"\r\n\r\n"));
         clock.advance(time);
         drop(std::io::copy(&mut s, &mut std::io::sink()));
@@ -22,7 +22,9 @@ fn silent(clock: &Arc<HandClock>, time: Duration) -> straumr_test_support::Serve
 fn config(resolver: Resolver, timeout: Duration) -> Config {
     Config {
         connector: Arc::new(HttpConnector::new(ProxyConnector::new(resolver))),
-        connect_timeout: straumr_http::NonZeroDuration::new(timeout).unwrap(),
+        connect_timeout: straumr_time::Timeout::After(
+            straumr_http::NonZeroDuration::new(timeout).unwrap(),
+        ),
         ..Config::default()
     }
 }
@@ -133,9 +135,13 @@ fn only_the_connectors_own_limit_ends_the_wait_of_others() {
         let routes = ProxyConnector::new(explicit(&format!("http://{silent}")));
         let c = BlockingClient::try_new(Config {
             clock: Some(clock.handle()),
-            connector: Arc::new(HttpConnector::new(routes.with_timeout(own))),
+            connector: Arc::new(HttpConnector::new(
+                routes.with_timeout(straumr_time::Timeout::After(own)),
+            )),
             protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
-            connect_timeout: straumr_http::NonZeroDuration::new(client).unwrap(),
+            connect_timeout: straumr_time::Timeout::After(
+                straumr_http::NonZeroDuration::new(client).unwrap(),
+            ),
             ..Config::default()
         })
         .unwrap();

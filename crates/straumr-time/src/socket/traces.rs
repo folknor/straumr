@@ -18,7 +18,7 @@ enum Does {
 use Does::{Attempt, Gap, Pause, Wait};
 
 struct Script<'a> {
-    now: &'a Cell<Instant>,
+    now: &'a Cell<crate::Reading>,
     steps: &'a mut VecDeque<Does>,
     limits: &'a mut Vec<Duration>,
 }
@@ -36,7 +36,7 @@ impl Script<'_> {
     }
 }
 impl Steps<u8> for Script<'_> {
-    fn now(&self) -> Instant {
+    fn now(&self) -> crate::Reading {
         self.now.get()
     }
     fn attempt(&mut self) -> io::Result<u8> {
@@ -82,7 +82,7 @@ fn run_as(
     may_wait: bool,
     steps: &[Does],
 ) -> (Result<u8, ErrorKind>, Vec<u128>) {
-    let start = Instant::now();
+    let start = crate::Reading::system();
     let now = Cell::new(start);
     let mut steps = steps.iter().copied().collect();
     let mut limits = Vec::new();
@@ -92,7 +92,7 @@ fn run_as(
         limits: &mut limits,
     };
     let end = Deadline::after(start, MS * timeout);
-    let bar = if look_again { Deadline::NEVER } else { end };
+    let bar = if look_again { Deadline::Never } else { end };
     let result = complete(script, end, bar, may_wait).map_err(|error| error.kind());
     assert!(steps.is_empty(), "left over: {steps:?}");
     (result, limits.iter().map(Duration::as_millis).collect())

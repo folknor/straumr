@@ -1,6 +1,8 @@
 use super::*;
 use std::sync::Mutex;
+use std::time::Instant;
 use straumr_test_support::HandClock;
+use straumr_time::Timeout;
 
 struct TestClock {
     time: Arc<Mutex<Instant>>,
@@ -8,6 +10,11 @@ struct TestClock {
 }
 // own clock: a sleep moves the time at its first poll, and not when it is made.
 impl Clock for TestClock {
+    fn base(&self) -> straumr_time::TimeBase {
+        static ID: std::sync::LazyLock<straumr_time::Timeline> =
+            std::sync::LazyLock::new(straumr_time::Timeline::unique);
+        straumr_time::TimeBase::Independent(*ID)
+    }
     fn now(&self) -> Instant {
         *self.time.lock().unwrap()
     }
@@ -30,7 +37,7 @@ fn request_deadline_uses_supplied_clock_and_wakeup() {
             time: Arc::new(Mutex::new(time)),
             armed: Arc::clone(&armed),
         })),
-        total_timeout: Duration::from_secs(2),
+        total_timeout: Timeout::After(Duration::from_secs(2)),
         ..Config::default()
     };
     let client = Client::new(cfg, Driver::Blocking).unwrap();
@@ -71,7 +78,7 @@ fn total_keeps_the_failure_of_a_late_upload_probe() {
     let clock = HandClock::new();
     let client = BlockingClient::try_new(Config {
         clock: Some(clock.handle()),
-        total_timeout: Duration::from_secs(1),
+        total_timeout: Timeout::After(Duration::from_secs(1)),
         ..Config::default()
     })
     .unwrap();
@@ -149,11 +156,12 @@ fn a_request_within_a_cutoff_ends_with_it() {
     let secs = Duration::from_secs;
     let start = Instant::now();
     let clock = HandClock::at(start);
+    let start = clock.time();
     let asked = Arc::new(Asked(Mutex::default()));
     let client = BlockingClient::try_new(Config {
         clock: Some(clock.handle()),
         connector: Arc::<Asked>::clone(&asked),
-        connect_timeout: NonZeroDuration::MAX,
+        connect_timeout: Timeout::Off,
         ..Config::default()
     })
     .unwrap();
@@ -164,13 +172,13 @@ fn a_request_within_a_cutoff_ends_with_it() {
     };
     let cutoff = Cutoff::after(clock.handle(), secs(5));
     clock.advance(secs(2));
-    assert_eq!(send(Duration::MAX, &cutoff), ErrorKind::Connect);
-    assert_eq!(send(secs(1), &cutoff), ErrorKind::Connect);
+    assert_eq!(send(Timeout::Off, &cutoff), ErrorKind::Connect);
+    assert_eq!(send(Timeout::After(secs(1)), &cutoff), ErrorKind::Connect);
     clock.advance(secs(3));
-    assert_eq!(send(Duration::MAX, &cutoff), ErrorKind::TotalTimeout);
+    assert_eq!(send(Timeout::Off, &cutoff), ErrorKind::TotalTimeout);
     let other = Cutoff::after(Driver::Blocking.clock(), secs(5));
-    assert_eq!(send(Duration::MAX, &other), ErrorKind::Invalid);
-    let ends = [5, 3].map(|s| straumr_time::Deadline::at(start + secs(s)));
+    assert_eq!(send(Timeout::Off, &other), ErrorKind::Invalid);
+    let ends = [5, 3].map(|s| straumr_time::Deadline::At(start + secs(s)));
     assert_eq!(*asked.0.lock().unwrap(), ends);
 
     // Without a clock of its own the client is on its driver's.

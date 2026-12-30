@@ -4,7 +4,7 @@ use straumr_test_support::read_head;
 /// The socket is a peer of the tests, which has timeouts of its own.
 fn websocket<S: Read + Write>(stream: S, path: &str) -> straumr_ws::blocking::WebSocket<S> {
     let handshake = straumr_ws::ClientHandshake::template();
-    let end = straumr_ws::Deadline::NEVER;
+    let end = straumr_ws::Deadline::Never;
     straumr_ws::blocking::connect_over(stream, "localhost", path, &handshake, end)
         .unwrap()
         .0
@@ -153,7 +153,7 @@ fn a_record_that_is_not_sent_in_time_ends_a_parked_session() {
     peer.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n")
         .unwrap();
     let mut stream = lent.recv_timeout(patience()).unwrap();
-    stream.set_write_timeout(budget);
+    stream.set_write_timeout(straumr_time::Timeout::After(budget));
     // real-time: it is parked by then, most likely, and ends the same if not.
     thread::sleep(Duration::from_millis(50));
     let limit = Instant::now() + patience() * 2;
@@ -198,7 +198,7 @@ fn a_parked_session_over_tls_passes_on_why_its_output_failed() {
     app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
         Reply::session(Response::switching_protocols("demo"), |up, _| {
             let mut stream = up.stream;
-            stream.set_write_timeout(Duration::from_millis(100));
+            stream.set_write_timeout(straumr_time::Timeout::After(Duration::from_millis(100)));
             Ok(move |_: Event| -> io::Result<Next> {
                 // It is no more than the server keeps for the peer. It fails here, before TLS is
                 // asked, or later.
@@ -289,7 +289,7 @@ fn websocket_over_a_blocking_stream() {
         let info = up.info.tls.as_ref().unwrap();
         assert_eq!(info.server_name.as_deref(), Some("localhost"));
         let mut stream = up.stream;
-        stream.set_read_timeout(patience());
+        stream.set_read_timeout(straumr_time::Timeout::After(patience()));
         let mut ws = straumr_ws::blocking::WebSocket::from_upgraded(
             stream,
             &up.leftover,

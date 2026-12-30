@@ -309,7 +309,7 @@ mod tests {
                     .admit(
                         crate::logins::test_route(),
                         &crate::logins::Key::configured(&proxy).unwrap(),
-                        LOGIN_BACKOFF,
+                        straumr_time::Timeout::After(LOGIN_BACKOFF),
                         own,
                     )
                     .await
@@ -388,9 +388,10 @@ mod tests {
         // It polls the attempt, and then waits for the pause that this leaves.
         assert!(poll(&mut waiting, &woken).is_pending());
         assert!(owner.lock().is_none());
-        login
-            .1
-            .advance(crate::tuning::login::login_delay(1, LOGIN_BACKOFF));
+        login.1.advance(crate::tuning::login::login_delay(
+            1,
+            straumr_time::Timeout::After(LOGIN_BACKOFF),
+        ));
         assert!(woken.take() > 0);
         assert!(poll(&mut waiting, &woken).is_ready());
     }

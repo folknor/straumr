@@ -11,7 +11,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use straumr_test_wait::{PAUSE, end_of, until};
+use straumr_test_wait::{PAUSE, end_of};
 
 /// A serial or bounded concurrent server drains pending connections on
 /// drop. A counted one instead requires an explicit successful finish.
@@ -95,7 +95,10 @@ impl Server {
                         ));
                     }
                 }
-                match next_client(&listener, until(PAUSE))? {
+                match next_client(
+                    &listener,
+                    straumr_time::Deadline::after(straumr_time::Reading::system(), PAUSE),
+                )? {
                     Some(socket) => {
                         serve(socket)?;
                         left = left.map(|n| n - 1);

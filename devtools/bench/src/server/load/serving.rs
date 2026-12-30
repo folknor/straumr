@@ -32,7 +32,7 @@ impl Serving {
         let acceptor = common.tls.then(|| identity(common)).transpose()?;
         let mut config = Config::default();
         // Only an eviction ends a connection that is idle.
-        config.exchange.head_timeouts.idle = Some(Duration::MAX);
+        config.exchange.head_timeouts.idle = Some(straumr_time::Timeout::Off);
         config.http2 = common
             .h2
             .then(|| Http2::default().with_prior_knowledge(!common.tls));
@@ -323,8 +323,8 @@ pub fn admission(places: u64, clients: u64) -> Result<Admission, Failure> {
         max_connections: super::size(places)?,
         max_pending: super::size(clients)?,
         // Whoever waits stays, and only idle connections make room.
-        admission_timeout: Duration::MAX,
-        head_grace: Duration::MAX,
+        admission_timeout: straumr_time::Timeout::Off,
+        head_grace: straumr_time::Timeout::Off,
         ..Admission::default()
     })
 }

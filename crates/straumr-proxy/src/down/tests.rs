@@ -1,5 +1,6 @@
 use super::*;
 use straumr_test_support::HandClock;
+use straumr_time::{Remaining, Timeout};
 
 const TTL: Duration = Duration::from_secs(300);
 const SECOND: Duration = Duration::from_secs(1);
@@ -14,8 +15,11 @@ fn fixture() -> Fixture {
     let list = DownList::new(clock.handle());
     Fixture { clock, list }
 }
-fn with(share: Duration) -> Reader {
-    Reader { ttl: TTL, share }
+fn with(share: impl Into<Remaining>) -> Reader {
+    Reader {
+        ttl: Timeout::After(TTL),
+        share: share.into(),
+    }
 }
 fn proxy(host: &str) -> Proxy {
     Proxy::parse(host).unwrap()
@@ -46,8 +50,8 @@ impl Fixture {
     fn is_behind(&self, reader: Reader) -> bool {
         self.order("p q", None, reader) == "q p"
     }
-    fn before(&self, share: Duration) -> Wait {
-        self.list.before(&proxy("p"), share)
+    fn before(&self, share: impl Into<Remaining>) -> Wait {
+        self.list.before(&proxy("p"), share.into())
     }
     /// All of the share, after whatever was before.
     fn waits(&self, share: Duration) -> bool {
@@ -88,11 +92,11 @@ fn one_connectors_ttl_does_not_erase_anothers_history() {
     let f = fixture();
     let mut reader = with(SECOND);
     assert!(f.list.failed(&proxy("p"), reader));
-    reader.ttl = Duration::ZERO;
+    reader.ttl = Timeout::After(Duration::ZERO);
     assert!(!f.is_behind(reader));
     f.clock.advance(TTL * 2);
     assert!(!f.is_behind(with(SECOND)));
-    reader.ttl = Duration::MAX;
+    reader.ttl = Timeout::Off;
     assert!(f.is_behind(reader));
 }
 
@@ -139,8 +143,8 @@ fn an_answer_is_news_after_a_mark() {
     assert!(answered() && !answered());
     // Nobody was told of what does not count for whoever found out.
     let never = Reader {
-        ttl: Duration::ZERO,
-        share: SECOND,
+        ttl: Timeout::After(Duration::ZERO),
+        share: Remaining::For(SECOND),
     };
     assert!(!f.list.failed(&p, never));
     assert!(!answered());
@@ -159,8 +163,8 @@ fn a_win_is_news_once() {
     f.clock.advance(TTL);
     assert_eq!(f.opens("o", "q", "p"), "p");
     let never = Reader {
-        ttl: Duration::ZERO,
-        share: SECOND,
+        ttl: Timeout::After(Duration::ZERO),
+        share: Remaining::For(SECOND),
     };
     for target in ["o", "new"] {
         assert_eq!(f.opens_for(never, target, "q", "p"), "");
@@ -181,13 +185,13 @@ fn short_waits_count_for_requests_with_as_little_time() {
         (SECOND + MOMENT, true),
         (SECOND * 5 / 4, false),
         (FAIR_WAIT, false),
-        (Duration::MAX, false),
     ] {
         assert_eq!(f.is_behind(with(share)), behind, "{share:?}");
     }
+    assert!(!f.is_behind(with(Remaining::Unlimited)));
     // One wait that is long enough is for all.
     assert!(f.waits(FAIR_WAIT));
-    assert!(f.is_behind(with(Duration::MAX)));
+    assert!(f.is_behind(with(Remaining::Unlimited)));
 
     // The time that a request had and what was left of it for the proxy are two things.
     // Little is left of a lot after a wait for a login: then it takes as much silence as
@@ -323,8 +327,8 @@ fn silence_gets_old() {
     }
     assert!(f.waits(SECOND));
     let forever = Reader {
-        ttl: Duration::MAX,
-        share: SECOND,
+        ttl: Timeout::Off,
+        share: Remaining::For(SECOND),
     };
     f.clock.advance(TTL * 10);
     assert!(!f.is_behind(with(SECOND)) && f.is_behind(forever));
@@ -476,12 +480,12 @@ fn settings_short_history() {
     for (gap, marked) in [(SHORT_GAP - MOMENT, true), (SHORT_GAP, false)] {
         let f = fixture();
         let a = Reader {
-            ttl: SECOND,
-            share: SECOND,
+            ttl: Timeout::After(SECOND),
+            share: Remaining::For(SECOND),
         };
         let b = Reader {
-            ttl: SHORT_GAP * 2,
-            share: SECOND,
+            ttl: Timeout::After(SHORT_GAP * 2),
+            share: Remaining::For(SECOND),
         };
         assert!(f.before(SECOND).silent(a, SECOND).is_none());
         f.clock.advance(gap);
@@ -495,9 +499,9 @@ fn settings_short_history() {
 fn settings_classes() {
     let tick = Duration::from_nanos(1);
     for (i, t) in BUDGETS.into_iter().enumerate() {
-        assert_eq!(class(t - tick), i);
-        assert_eq!(class(t), i + 1);
-        assert_eq!(class(t + tick), i + 1);
+        assert_eq!(class(Remaining::For(t - tick)), i);
+        assert_eq!(class(Remaining::For(t)), i + 1);
+        assert_eq!(class(Remaining::For(t + tick)), i + 1);
     }
     let guide = include_str!("../../../../docs/proxy-discovery.md");
     let list = BUDGETS.map(|t| t.as_millis().to_string()).join(", ");

@@ -11,7 +11,7 @@ use crate::{
     tuning::pac as limits,
     work::{Allowance, Flight, Retention, Runner},
 };
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc};
 use straumr_time::Cutoff;
 
 type CachedScript = Arc<Flight<Judged>>;
@@ -19,8 +19,8 @@ pub(in crate::pac) struct Cache {
     entries: crate::locks::ScriptsLock<HashMap<Source, CachedScript>>,
     /// Of each script.
     runtime: Runtime,
-    script_ttl: Duration,
-    failure_ttl: Duration,
+    script_ttl: straumr_time::Timeout,
+    failure_ttl: straumr_time::Timeout,
     /// For the lease that a search begins with.
     helpers: HelperEnvironment,
     /// For every script that is fetched. Its clones share the roots once they are loaded.
@@ -69,7 +69,7 @@ impl Cache {
             let stays = match entry.done() {
                 Some((_, judged)) if judged.retention == Retention::Retry => false,
                 Some((at, judged)) => {
-                    now.saturating_duration_since(at)
+                    straumr_time::Timeout::After(now.saturating_duration_since(at))
                         < match judged.loaded {
                             Loaded::Script(_) => self.script_ttl,
                             _ => self.failure_ttl,
@@ -110,7 +110,7 @@ impl Cache {
     #[cfg(all(test, not(any(windows, target_os = "macos"))))]
     pub fn searched(&self, failure: Option<Cause>) {
         let entry = self.entry(&Source::Detect).unwrap();
-        let mut time = Allowance::new(Arc::clone(&self.runtime.clock), Duration::MAX);
+        let mut time = Allowance::new(Arc::clone(&self.runtime.clock), straumr_time::Timeout::Off);
         let loaded = move |_: &Cutoff| Judged {
             generation: Default::default(),
             retention: Retention::Keep,

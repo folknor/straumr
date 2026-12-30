@@ -1,5 +1,6 @@
 use super::*;
 use crate::dial::Dial as _;
+use straumr_time::Timeout;
 
 /// What still goes on when the drain time ends is reported as cut off, and so
 /// is all of it if somebody drops the server. A connection that waits for a
@@ -32,7 +33,7 @@ fn a_tokio_server_says_what_it_has_cut_off() {
         });
         let (tx, events) = mpsc::sync_channel(8);
         let mut server = runtime::Server::new(app).with_events(tx);
-        server.admission.drain_timeout = SHORT;
+        server.admission.drain_timeout = Timeout::After(SHORT);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -164,7 +165,7 @@ fn a_tokio_server_that_is_dropped_says_that_it_ends() {
         });
         let (tx, events) = mpsc::sync_channel(8);
         let mut server = runtime::Server::new(app).with_events(tx);
-        server.admission.drain_timeout = BEYOND;
+        server.admission.drain_timeout = Timeout::After(BEYOND);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -395,7 +396,7 @@ fn an_upload_that_is_cut_off_names_what_was_waited_for() {
             let (tx, events) = mpsc::sync_channel(8);
             let (marks, mut seen) = Marks::new();
             let mut server = runtime::Server::new(waiting(&marks)).with_events(tx);
-            server.admission.drain_timeout = SHORT;
+            server.admission.drain_timeout = Timeout::After(SHORT);
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -464,7 +465,7 @@ fn an_upload_that_is_cut_off_names_what_was_waited_for() {
         let mut server = web::blocking::Server::new(waiting(&marks))
             .tcp(listener)
             .with_events(tx);
-        server.admission.drain_timeout = SHORT;
+        server.admission.drain_timeout = Timeout::After(SHORT);
         let stop = server.shutdown_handle();
         let serving = thread::spawn(move || server.serve().unwrap());
         peer.write_all(head(path, "").as_bytes()).unwrap();
@@ -532,7 +533,7 @@ fn a_blocking_server_says_why_it_has_cut_off_what_is_left() {
             let mut server = web::blocking::Server::new(app)
                 .tcp(listener)
                 .with_events(tx);
-            server.admission.drain_timeout = drain;
+            server.admission.drain_timeout = Timeout::After(drain);
             server.config.transport.clocks.monotonic = Some(clock.handle());
             let stop = server.shutdown_handle();
             let serving = thread::spawn(move || {
@@ -542,7 +543,7 @@ fn a_blocking_server_says_why_it_has_cut_off_what_is_left() {
             (stop, serving)
         } else {
             let mut config = blocking::Config::default();
-            config.admission.drain_timeout = drain;
+            config.admission.drain_timeout = Timeout::After(drain);
             config.transport.clocks.monotonic = Some(clock.handle());
             let server = blocking::Server::from_listener(listener, config).unwrap();
             let server = server.with_events(tx);
@@ -603,6 +604,6 @@ fn a_blocking_server_says_why_it_has_cut_off_what_is_left() {
             Cancelled::Forced
         };
         assert_eq!(failed[0].1, FailureCause::Cancelled(reason), "{at}");
-        assert_eq!(stop.wait(patience()), 0, "{at}");
+        assert_eq!(stop.wait(Timeout::After(patience())), 0, "{at}");
     }
 }

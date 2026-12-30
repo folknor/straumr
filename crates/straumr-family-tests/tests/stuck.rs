@@ -11,6 +11,7 @@ use std::{
 use straumr_test_support::{HandClock, Peer};
 use straumr_test_tls::ServerCertificate;
 use straumr_time::TimedSocket;
+use straumr_time::Timeout;
 use straumr_tls::{
     TlsStream,
     tls::{ClientConfig, ClientPolicy, Connection, ServerConfig, ServerPolicy, Trust},
@@ -98,7 +99,7 @@ fn talk<C, P>(
     socket: &TcpStream,
     client: C,
     server: P,
-    patience: impl Fn(&mut C, Option<Duration>),
+    patience: impl Fn(&mut C, Timeout),
     nudge: impl FnOnce(&mut P),
 ) where
     C: Read + Write,
@@ -111,11 +112,11 @@ fn talk<C, P>(
     let mut peer = WebSocket::from_upgraded(server, &[], straumr_ws::Connection::server());
 
     let sent = fill(&mut ws);
-    patience(ws.get_mut(), Some(WRITE));
+    patience(ws.get_mut(), WRITE.into());
     assert!(ws.read().unwrap_err().is_timeout(), "nothing has come");
     nudge(peer.get_mut());
     assert!(ws.read().unwrap_err().is_timeout(), "no message has come");
-    patience(ws.get_mut(), None);
+    patience(ws.get_mut(), Timeout::Off);
     for text in ["one", "two"] {
         peer.send_text(text).unwrap();
         arrived(socket);
@@ -144,7 +145,7 @@ fn talk<C, P>(
 #[test]
 fn a_peer_that_takes_nothing_is_heard_over_a_socket() {
     let (mut client, server) = sockets();
-    client.set_write_timeout(Some(WRITE));
+    client.set_write_timeout(Timeout::After(WRITE));
     let socket = client.get_ref().try_clone().unwrap();
     let seen = socket.try_clone().unwrap();
     guarded(socket, || {
@@ -156,8 +157,8 @@ fn a_peer_that_takes_nothing_is_heard_over_a_socket() {
 #[test]
 fn two_ends_that_are_stuck_get_each_other_going() {
     let (mut client, mut server) = sockets();
-    client.set_write_timeout(Some(WRITE));
-    server.set_write_timeout(Some(WRITE));
+    client.set_write_timeout(Timeout::After(WRITE));
+    server.set_write_timeout(Timeout::After(WRITE));
     let socket = client.get_ref().try_clone().unwrap();
     guarded(socket, || {
         let (client, server) = secured(client, server);
@@ -184,7 +185,7 @@ fn two_ends_that_are_stuck_get_each_other_going() {
 #[test]
 fn a_peer_that_takes_nothing_is_heard_over_tls() {
     let (mut client, server) = sockets();
-    client.set_write_timeout(Some(WRITE));
+    client.set_write_timeout(Timeout::After(WRITE));
     let socket = client.get_ref().try_clone().unwrap();
     let seen = socket.try_clone().unwrap();
     guarded(socket, || {
@@ -203,7 +204,7 @@ fn a_peer_that_takes_nothing_is_heard_over_tls() {
 #[test]
 fn a_peer_that_takes_nothing_is_heard_over_tls_within_tls() {
     let (mut client, server) = sockets();
-    client.set_write_timeout(Some(WRITE));
+    client.set_write_timeout(Timeout::After(WRITE));
     let socket = client.get_ref().try_clone().unwrap();
     let seen = socket.try_clone().unwrap();
     guarded(socket, || {

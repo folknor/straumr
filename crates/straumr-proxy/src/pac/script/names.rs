@@ -11,10 +11,10 @@ use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
     sync::Arc,
-    time::{Duration, Instant},
 };
 use straumr_diagnostics::ProxyPacShortage as Shortage;
 use straumr_time::Cutoff;
+use straumr_time::Reading;
 
 pub(super) mod system;
 use system::{Found, Unresolved};
@@ -25,7 +25,7 @@ thread_local! {
 }
 
 /// What the resolver said, and when.
-type Answer = (Instant, Found);
+type Answer = (Reading, Found);
 
 /// Until then the script is made to wait for it, by whichever call asks.
 struct Asked {
@@ -39,10 +39,10 @@ struct Asked {
 /// server answers.
 enum Entry {
     /// Since then. Without an address it does not exist.
-    Known(Instant, Vec<IpAddr>),
+    Known(Reading, Vec<IpAddr>),
     Asked(Asked),
     /// The resolver could not say, since then.
-    Failed(Instant),
+    Failed(Reading),
 }
 
 /// What a script makes of a name that nobody knows.
@@ -141,16 +141,16 @@ impl Names {
         }
     }
 
-    fn refresh(&mut self, now: Instant, ttl: Duration) {
+    fn refresh(&mut self, now: Reading, ttl: straumr_time::Timeout) {
         self.harvest();
-        let pause = ttl.min(limits::UNKNOWN_NAME_PAUSE);
+        let pause = ttl.min(straumr_time::Timeout::After(limits::UNKNOWN_NAME_PAUSE));
         let old = self.entries.iter().filter(|(_, entry)| {
             let (at, lasts) = match entry {
                 Entry::Known(at, _) => (at, ttl),
                 Entry::Failed(at) => (at, pause),
                 Entry::Asked(_) => return false,
             };
-            now.saturating_duration_since(*at) >= lasts
+            straumr_time::Timeout::After(now.saturating_duration_since(*at)) >= lasts
         });
         let old: Vec<_> = old.map(|(host, _)| host.clone()).collect();
         for host in old {
@@ -192,7 +192,7 @@ impl Names {
     }
 
     #[cfg(test)]
-    pub(super) fn know(&mut self, host: &str, at: Instant, list: Vec<IpAddr>) {
+    pub(super) fn know(&mut self, host: &str, at: Reading, list: Vec<IpAddr>) {
         self.entries.insert(host.into(), Entry::Known(at, list));
     }
 

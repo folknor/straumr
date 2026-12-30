@@ -775,7 +775,7 @@ impl App {
     /// use straumr_server::{BodyLimit, FinalStatus, Method, Response, web::{App, Concurrency}};
     ///
     /// // Four at once, for both routes together. Another 64 wait for ten seconds.
-    /// let queries = Concurrency::new(4).queue(64, Duration::from_secs(10));
+    /// let queries = Concurrency::new(4).queue(64, straumr_server::Timeout::After(Duration::from_secs(10)));
     /// let mut app = App::default();
     /// for path in ["/query", "/batch"] {
     ///     app.collected_route(Method::POST, path, BodyLimit(1 << 20), &queries, |_, body| {

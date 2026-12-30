@@ -22,8 +22,8 @@ impl Transport for Script {
         Default::default()
     }
 
-    fn now(&self) -> Instant {
-        Instant::now()
+    fn now(&self) -> straumr_time::Reading {
+        straumr_time::Reading::system()
     }
 
     fn disarm(&mut self) {}
@@ -113,7 +113,7 @@ fn open(mut script: Script, ssh: Option<&'static [u8]>) -> Option<Result<Client<
         script.failure = state.lock().last_words();
     }
     let options = SessionOptions::default();
-    let attempt = Attempt::new(Deadline::NEVER, options.connect_timeout);
+    let attempt = Attempt::new(Deadline::Never, options.connect_timeout);
     let start = Client::start(script, options, attempt);
     match pin!(start).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(result) => Some(result),

@@ -2,6 +2,7 @@ use super::*;
 use crate::{blocking::listener::Fate, clock::system};
 use std::net::TcpListener;
 use straumr_test_support::Connection as Ends;
+use straumr_time::{Reading, Timeout};
 
 const DRAIN: Duration = Duration::from_secs(60);
 
@@ -59,7 +60,7 @@ fn a_goodbye_without_room_is_said_once_behind_all_that_was_taken() {
         let held = ends.held;
         let version = straumr_tls::tls::ProtocolVersion::TLSv1_3;
         let (mut stream, mut client) = accepted_over(ends, version);
-        stream.set_write_timeout(Duration::ZERO);
+        stream.set_write_timeout(Timeout::After(Duration::ZERO));
         let mut sent = 0;
         let full = loop {
             match stream.write(&[7; 1 << 14]) {
@@ -70,7 +71,7 @@ fn a_goodbye_without_room_is_said_once_behind_all_that_was_taken() {
         assert_eq!(full.kind(), ErrorKind::WouldBlock);
         let mut closed = false;
         for timeout in [Duration::ZERO, Duration::from_millis(20), Duration::ZERO] {
-            stream.set_write_timeout(timeout);
+            stream.set_write_timeout(Timeout::After(timeout));
             match stream.close() {
                 Ok(()) => closed = true,
                 Err(error) => assert!(!closed && error.kind() == ErrorKind::WouldBlock),
@@ -78,7 +79,7 @@ fn a_goodbye_without_room_is_said_once_behind_all_that_was_taken() {
             assert!(!(held && closed), "there is room");
         }
         assert!(stream.write(b"late").is_err());
-        stream.set_write_timeout(Duration::MAX);
+        stream.set_write_timeout(Timeout::Off);
         let reading = std::thread::spawn(move || {
             let mut got = Vec::new();
             client.read_to_end(&mut got).unwrap();
@@ -122,7 +123,8 @@ fn a_socket_that_cannot_be_shut_is_told_again() {
     // Also to a driver, and although it would work now.
     stream.channel.tls.get_mut().socket = socket;
     assert_eq!(stream.close().unwrap_err().raw_os_error(), failed);
-    let again = blocking::Stream::finish_writing(&mut stream, DRAIN).unwrap_err();
+    let again = blocking::Stream::finish_writing(&mut stream, straumr_time::Remaining::For(DRAIN))
+        .unwrap_err();
     assert_eq!(again.raw_os_error(), failed);
     assert_eq!(client.read(&mut [0]).unwrap(), 0);
 }
@@ -174,9 +176,9 @@ fn wire_to<P>(reading_head: bool, connect: impl FnOnce(std::net::SocketAddr) -> 
         opening: None,
         clock: system(),
         socket,
-        slot: Some(Arc::new(Slot::register(endpoint, reading_head))),
-        read_end: Deadline::NEVER,
-        write_end: Deadline::NEVER,
+        slot: Some(Arc::new(Slot::register(endpoint, reading_head, system()))),
+        read_end: Deadline::Never,
+        write_end: Deadline::Never,
         slice: None,
         probe: None,
         restless: false,
@@ -187,7 +189,7 @@ fn wire_to<P>(reading_head: bool, connect: impl FnOnce(std::net::SocketAddr) -> 
     (peer, wire)
 }
 fn soon() -> Deadline {
-    Deadline::after(Instant::now(), Duration::from_millis(250))
+    Deadline::after(Reading::system(), Duration::from_millis(250))
 }
 /// Write until the peer's buffers are full and more.
 fn fill(wire: &mut Wire) -> ErrorKind {
@@ -201,7 +203,7 @@ fn fill(wire: &mut Wire) -> ErrorKind {
 #[test]
 fn only_the_wires_own_wait_expires_the_handshake() {
     let (_peer, mut wire) = wire(false);
-    let end = Deadline::at(Instant::now());
+    let end = Deadline::At(Reading::system());
     wire.read_end = end;
     wire.write_end = end;
     for read in [true, false] {
@@ -278,7 +280,7 @@ fn a_read_goes_on_after_its_time_but_a_record_does_not() {
     // Output has its own time, although that of the read is over.
     assert_eq!(wire.write(b"out").unwrap(), 3);
     peer.write_all(b"in").unwrap();
-    wire.read_end = Deadline::NEVER;
+    wire.read_end = Deadline::Never;
     assert_eq!(wire.read(&mut buf).unwrap(), 2);
 
     wire.write_end = soon();
@@ -339,7 +341,7 @@ fn a_stop_ends_the_wait_for_output_unless_that_is_the_goodbye() {
         let at = format!("{fate:?} head={head} closing={closing}");
         let (_peer, mut wire) = wire(head);
         wire.closing = closing;
-        wire.write_end = Deadline::after(Instant::now(), WRITE_TIME);
+        wire.write_end = Deadline::after(Reading::system(), WRITE_TIME);
         let slot = Arc::clone(wire.slot.as_ref().unwrap());
         let end = std::thread::scope(|scope| {
             let writing = scope.spawn(|| fill(&mut wire));
@@ -389,7 +391,7 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
             acceptor.connection(crate::exchange::Protocols::Http1),
             Arc::new(socket.release()),
             None,
-            Deadline::after(Instant::now(), LOOK_TIME),
+            Deadline::after(Reading::system(), LOOK_TIME),
             system(),
         )
         .unwrap();
@@ -415,7 +417,9 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
         // Until it has heard the end or the update, whatever became of the answer.
         while ends || stream.tls.connection().peer_key_updates() == 0 {
             assert!(start.elapsed() < LOOK_TIME / 2, "{at}: not heard");
-            let read = stream.try_read(&mut buf, LOOK_TIME, &mut { crate::tuning::PROBE_READS });
+            let read = stream.try_read(&mut buf, straumr_time::Remaining::For(LOOK_TIME), &mut {
+                crate::tuning::PROBE_READS
+            });
             if ends && read.as_ref().is_ok_and(Option::is_some) {
                 assert_eq!(read.unwrap(), Some(0));
                 break;
@@ -464,7 +468,7 @@ fn a_stream_goes_by_the_clock_of_whoever_drives_it() {
             (
                 hand.handle(),
                 system(),
-                Deadline::after(Instant::now(), SHORT),
+                Deadline::after(Reading::system(), SHORT),
             ),
             (system(), hand.handle(), Deadline::after(hand.time(), HOUR)),
         ] {
@@ -478,7 +482,7 @@ fn a_stream_goes_by_the_clock_of_whoever_drives_it() {
                 acceptor.connection(crate::exchange::Protocols::Http1),
                 Arc::new(socket.release()),
                 None,
-                Deadline::NEVER,
+                Deadline::Never,
                 own,
             )
             .unwrap();
@@ -486,9 +490,14 @@ fn a_stream_goes_by_the_clock_of_whoever_drives_it() {
             blocking::Stream::end_at(&mut stream, &drivers, end);
             let read = std::thread::scope(|scope| {
                 let reading = scope.spawn(|| {
-                    blocking::Stream::read_within(&mut stream, &mut [0], MAX_WAIT, HOUR * 9)
+                    blocking::Stream::read_within(
+                        &mut stream,
+                        &mut [0],
+                        straumr_time::MAX_WAIT,
+                        straumr_time::Remaining::For(HOUR * 9),
+                    )
                 });
-                if !drivers.keeps_system_time() {
+                if !straumr_time::keeps_system_time(&*drivers) {
                     let asked = hand.readings();
                     eventually("more waits", || hand.readings() > asked + 4);
                     assert!(!reading.is_finished(), "by the system's time");
@@ -507,7 +516,7 @@ fn a_stream_goes_by_the_clock_of_whoever_drives_it() {
 fn an_evicted_peer_gets_what_it_takes_at_once() {
     let (_peer, mut wire) = wire(true);
     wire.closing = true;
-    wire.write_end = Deadline::after(Instant::now(), Duration::from_secs(5));
+    wire.write_end = Deadline::after(Reading::system(), Duration::from_secs(5));
     let slot = Arc::clone(wire.slot.as_ref().unwrap());
     slot.meet(Fate::Evicted);
     assert_eq!(wire.write(b"goodbye").unwrap(), 7);
@@ -528,7 +537,7 @@ fn a_connection_cut_off_did_not_lose_its_peer() {
             let (_peer, mut wire) = wire(head);
             wire.closing = true;
             let slot = wire.slot.as_ref().unwrap();
-            slot.set_drain(drain);
+            slot.set_drain(Timeout::After(drain));
             slot.meet(fate);
             let expected = match fate {
                 Fate::Forced => crate::Cancelled::Forced,
@@ -570,9 +579,9 @@ fn a_record_not_sent_in_time_fails_the_outbox() {
         ),
         &poller,
         blocking::ShutdownHandle::detached(),
-        Deadline::NEVER,
+        Deadline::Never,
         system(),
-        (1, DRAIN),
+        (1, Timeout::After(DRAIN)),
     );
     wire.outbox = Some(Arc::clone(&outbox));
     // No call of a session goes on, so it waits for the socket itself. Each write has its own
@@ -606,9 +615,9 @@ fn a_failed_queue_is_not_taken_for_the_end_of_the_peer() {
         (Endpoint::Tcp(Arc::clone(&wire.socket), security), 1.into()),
         &poller,
         blocking::ShutdownHandle::detached(),
-        Deadline::NEVER,
+        Deadline::Never,
         system(),
-        (1, DRAIN),
+        (1, Timeout::After(DRAIN)),
     );
     wire.outbox = Some(Arc::clone(&outbox));
     drop(outbox.fail(Halt::Budget(Budget::Write)));

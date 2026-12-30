@@ -1,6 +1,8 @@
 //! What the connector asks of the network, and who answers.
 use crate::{DialError, DialTarget, locks::TermLock};
 use futures_lite::{AsyncRead, AsyncWrite};
+#[cfg(test)]
+use std::time::Duration;
 use std::{
     fmt, io,
     net::{SocketAddr, TcpStream},
@@ -10,7 +12,6 @@ use std::{
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     task::{Context, Poll},
-    time::Duration,
 };
 use straumr_http::{
     DialContext, Driver,
@@ -300,7 +301,7 @@ impl fmt::Debug for Dial {
     }
 }
 impl Peer {
-    fn begin(&self, news: impl FnOnce(Duration) -> News) -> Option<()> {
+    fn begin(&self, news: impl FnOnce(straumr_time::Remaining) -> News) -> Option<()> {
         let left = self.end.left();
         if left.is_zero() {
             return None;
@@ -322,13 +323,16 @@ pub(crate) struct Means {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum News {
     /// Something on this side.
-    Here { left: Duration },
+    Here { left: straumr_time::Remaining },
     /// A worker thread is about to ask the resolver. Too late if nothing is left.
-    Resolver { left: Duration },
+    Resolver { left: straumr_time::Remaining },
     /// A resolver is asked, in time.
-    Asked { left: Duration },
+    Asked { left: straumr_time::Remaining },
     /// An address is tried, in time.
-    Peer { all_tried: bool, left: Duration },
+    Peer {
+        all_tried: bool,
+        left: straumr_time::Remaining,
+    },
 }
 
 /// Tells the attempt what is waited on, for as long as the [`Term`] lasts. A worker
@@ -533,9 +537,15 @@ mod tests {
         let whole = Term::with_sink(Sink::Log(log));
         let part = whole.report().part();
         let left_over = Duration::from_secs(1);
-        let resolver = News::Resolver { left: left_over };
-        let asked = News::Asked { left: left_over };
-        let here = News::Here { left: left_over };
+        let resolver = News::Resolver {
+            left: straumr_time::Remaining::For(left_over),
+        };
+        let asked = News::Asked {
+            left: straumr_time::Remaining::For(left_over),
+        };
+        let here = News::Here {
+            left: straumr_time::Remaining::For(left_over),
+        };
         let (left, ask) = (part.report(), whole.report());
         left.say(here);
         drop(part);

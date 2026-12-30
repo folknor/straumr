@@ -560,7 +560,12 @@ mod drive {
         output: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
     }
     impl straumr_server::blocking::Stream for Chunks {
-        fn read_within(&mut self, buf: &mut [u8], _: Wait, _: Wait) -> std::io::Result<usize> {
+        fn read_within(
+            &mut self,
+            buf: &mut [u8],
+            _: Wait,
+            _: straumr_time::Remaining,
+        ) -> std::io::Result<usize> {
             let Some(next) = self.input.front_mut() else {
                 return Ok(0);
             };
@@ -571,14 +576,18 @@ mod drive {
             }
             Ok(n)
         }
-        fn write_within(&mut self, data: &[u8], _: Wait) -> std::io::Result<usize> {
+        fn write_within(
+            &mut self,
+            data: &[u8],
+            _: straumr_time::Remaining,
+        ) -> std::io::Result<usize> {
             self.output.borrow_mut().extend_from_slice(data);
             Ok(data.len())
         }
-        fn flush_within(&mut self, _: Wait) -> std::io::Result<()> {
+        fn flush_within(&mut self, _: straumr_time::Remaining) -> std::io::Result<()> {
             Ok(())
         }
-        fn finish_writing(&mut self, _: Wait) -> std::io::Result<()> {
+        fn finish_writing(&mut self, _: straumr_time::Remaining) -> std::io::Result<()> {
             Ok(())
         }
     }

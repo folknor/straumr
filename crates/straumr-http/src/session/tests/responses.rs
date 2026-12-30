@@ -1,4 +1,5 @@
 use super::*;
+use straumr_time::Timeout;
 
 /// A server that refuses an upload may answer and close. The write that
 /// finds out comes after the read that found nothing yet.
@@ -17,7 +18,7 @@ fn an_answer_that_came_before_the_connection_broke_is_read() {
         (torn, false),
     ] {
         let body = Body::bytes(vec![b'x'; UPLOAD_BLOCK * 4]);
-        let (mut p, mut call) = pumped(h1, Duration::MAX, body);
+        let (mut p, mut call) = pumped(h1, Timeout::Off, body);
         p.script.0.lock().unwrap().breaks = Some(parts.iter().map(|part| part.to_vec()).collect());
         p.search();
         let (head, mut reader) = call.answer().unwrap();
@@ -52,7 +53,7 @@ fn broken(p: &mut Pumped) {
 /// A server can say that it reads no more, and what it thinks of the request only after that.
 #[test]
 fn an_answer_that_comes_after_a_failed_write_is_waited_for() {
-    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::bytes(vec![b'x'; UPLOAD_BLOCK * 4]));
+    let (mut p, mut call) = pumped(h1, Timeout::Off, Body::bytes(vec![b'x'; UPLOAD_BLOCK * 4]));
     broken(&mut p);
     assert!(!call.pipe.finished());
     p.pass(ALMOST);
@@ -71,7 +72,7 @@ fn an_answer_that_comes_after_a_failed_write_is_waited_for() {
     assert!(p.done && p.output().is_empty());
 
     // One that does not go on.
-    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
     broken(&mut p);
     p.push(&[REFUSAL, b"n"].concat());
     p.run();
@@ -99,9 +100,9 @@ fn the_wait_for_an_answer_after_a_failed_write_has_an_end() {
         &[b"HTTP/1.1 103 Early\r\n\r\n", b"HTTP/1.1 103 Early\r\n\r\n"],
     ] {
         let (w, first) = wired_with(h1, |cfg| {
-            (cfg.head_timeout, cfg.idle_timeout) = (Duration::MAX, Duration::MAX);
+            (cfg.head_timeout, cfg.idle_timeout) = (Timeout::Off, Timeout::Off);
         });
-        let mut call = queued(first, Deadline::NEVER, Body::empty());
+        let mut call = queued(first, Deadline::Never, Body::empty());
         let mut p = pump_of(w);
         broken(&mut p);
         for part in parts {
@@ -128,7 +129,7 @@ fn the_wait_for_an_answer_after_a_failed_write_has_an_end() {
 /// A limit that is nearer still holds, but the failure is that of the write.
 #[test]
 fn a_failed_write_gives_a_request_no_more_time() {
-    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
     p.script.0.lock().unwrap().flushes = false;
     p.run();
     let half = LAST_ANSWER_TIME / 2;
@@ -144,12 +145,12 @@ fn a_failed_write_gives_a_request_no_more_time() {
 /// The frames of the connection, and those for others, give a stream no more time.
 #[test]
 fn each_stream_waits_for_its_own_answer_after_a_failed_write() {
-    let (mut p, mut first) = pumped_with(h2, Duration::MAX, Body::empty(), |cfg| {
+    let (mut p, mut first) = pumped_with(h2, Timeout::Off, Body::empty(), |cfg| {
         cfg.limits.h2_streams(crate::StreamCount(2)).unwrap();
     });
     p.push(&SETTINGS);
     p.run();
-    let mut second = queued(p.entry.reserve().unwrap(), Deadline::NEVER, Body::empty());
+    let mut second = queued(p.entry.reserve().unwrap(), Deadline::Never, Body::empty());
     broken(&mut p);
     p.push(&H2_HEAD);
     p.run();
@@ -175,7 +176,7 @@ fn the_wait_after_a_failed_write_stands_still_for_a_slow_caller() {
     let n = crate::limits::H1_READ_AHEAD * 2;
     let mut answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", n + 1).into_bytes();
     answer.resize(answer.len() + n, b'a');
-    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
     p.script.0.lock().unwrap().breaks = Some(vec![answer]);
     p.run();
     let (_, mut reader) = call.answer().unwrap();
@@ -202,7 +203,7 @@ fn the_wait_after_a_failed_write_stands_still_for_a_slow_caller() {
 #[test]
 fn small_http1_body_reads_refill_in_blocks() {
     for limit in [2000, READ_BLOCK * 3] {
-        let (mut p, mut call) = pumped_with(h1, Duration::MAX, Body::empty(), |cfg| {
+        let (mut p, mut call) = pumped_with(h1, Timeout::Off, Body::empty(), |cfg| {
             cfg.limits.h1_read_ahead = crate::ReadAheadBytes::new(limit).unwrap();
         });
         p.run();
@@ -231,7 +232,7 @@ fn http1_read_ahead_never_exceeds_the_room_in_the_pipe() {
         "Content-Length: 6\r\n\r\nabcdef",
         "Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n4\r\ncdef\r\n0\r\n\r\n",
     ] {
-        let (mut p, mut call) = pumped_with(h1, Duration::MAX, Body::empty(), |cfg| {
+        let (mut p, mut call) = pumped_with(h1, Timeout::Off, Body::empty(), |cfg| {
             cfg.limits.h1_read_ahead = crate::ReadAheadBytes::new(3).unwrap();
         });
         p.run();
@@ -261,12 +262,12 @@ fn what_lies_behind_an_answer_is_never_that_to_the_next_request() {
         fn wake(self: Arc<Self>) {
             let mut next = self.0.lock().unwrap();
             if let Some(place) = next.0.take() {
-                next.1 = Some(queued(place, Deadline::NEVER, Body::empty()));
+                next.1 = Some(queued(place, Deadline::Never, Body::empty()));
             }
         }
     }
     for excess in [false, true] {
-        let (mut p, mut call) = pumped_with(h1, Duration::MAX, Body::empty(), |cfg| {
+        let (mut p, mut call) = pumped_with(h1, Timeout::Off, Body::empty(), |cfg| {
             cfg.limits.h1_read_ahead = crate::ReadAheadBytes::new(ANSWER.len()).unwrap();
         });
         p.run();
@@ -299,7 +300,7 @@ fn an_answer_on_a_broken_connection_waits_for_its_reader() {
     let n = crate::limits::H1_READ_AHEAD * 2;
     let mut answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\n").into_bytes();
     answer.resize(answer.len() + n, b'a');
-    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
     {
         let mut script = p.script.0.lock().unwrap();
         // The request is out, and only the flush fails.
@@ -327,13 +328,13 @@ fn an_answer_on_a_broken_connection_waits_for_its_reader() {
 /// Every stream gets what arrived for it.
 #[test]
 fn each_stream_of_a_broken_connection_ends_for_itself() {
-    let (mut p, mut first) = pumped_with(h2, Duration::MAX, Body::bytes("abcdefg"), |cfg| {
+    let (mut p, mut first) = pumped_with(h2, Timeout::Off, Body::bytes("abcdefg"), |cfg| {
         cfg.limits.h2_streams(crate::StreamCount(3)).unwrap();
     });
     p.push(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3]);
     p.run();
     let others = [(); 2].map(|()| p.entry.reserve().unwrap());
-    let [mut second, mut late] = others.map(|place| queued(place, Deadline::NEVER, Body::empty()));
+    let [mut second, mut late] = others.map(|place| queued(place, Deadline::Never, Body::empty()));
     // `:status: 200` for the first and no more, `:status: 204` for the
     // second, whose own HEADERS were in the write that failed.
     p.script.0.lock().unwrap().breaks = Some(vec![

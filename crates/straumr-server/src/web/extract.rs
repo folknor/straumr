@@ -120,7 +120,7 @@
 //! use straumr_server::web::extract::{Json, typed_blocking};
 //!
 //! let sum = typed_blocking(&(), |Json(numbers): Json<Vec<u32>>| Json(numbers.iter().sum::<u32>()));
-//! let few = Concurrency::new(4).queue(64, Duration::from_secs(10));
+//! let few = Concurrency::new(4).queue(64, straumr_server::Timeout::After(Duration::from_secs(10)));
 //! let mut app = App::default();
 //! app.collected_route(Method::POST, "/sum", BodyLimit(1 << 20), &few, move |mut req, body| {
 //!     req.replace_content(body,None).unwrap();

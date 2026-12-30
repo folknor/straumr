@@ -9,8 +9,9 @@ use std::{
     net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     time::{Duration, Instant},
 };
-use straumr_test_wait::{patience, until};
-use straumr_time::{TimedSocket, sockets};
+use straumr_test_wait::patience;
+use straumr_time::Timeout;
+use straumr_time::{Deadline, Reading, Remaining, TimedSocket, sockets};
 
 /// A connected socket for tests, whose timeouts can be set at any time.
 ///
@@ -55,7 +56,7 @@ impl<S: Family> Peer<S> {
     /// Takes over a connected socket. `limit` is for one read and for one write, and
     /// `None` is none.
     #[track_caller]
-    pub fn new(socket: S, limit: impl Into<Option<Duration>>) -> Self {
+    pub fn new(socket: S, limit: impl Into<Timeout>) -> Self {
         let limit = limit.into();
         let mut socket = TimedSocket::new(socket).unwrap();
         socket.set_read_timeout(limit);
@@ -68,11 +69,11 @@ impl<S: Family> Peer<S> {
         self.0
     }
 
-    pub fn set_read_timeout(&mut self, limit: Option<Duration>) {
+    pub fn set_read_timeout(&mut self, limit: Timeout) {
         self.0.set_read_timeout(limit);
     }
 
-    pub fn set_write_timeout(&mut self, limit: Option<Duration>) {
+    pub fn set_write_timeout(&mut self, limit: Timeout) {
         self.0.set_write_timeout(limit);
     }
 
@@ -95,14 +96,14 @@ const LAST_LOOKS: usize = 64;
 
 /// The loop behind [`next_client`]. `wait` returns when there may be somebody or the time is up.
 fn take<T>(
-    end: Option<Instant>,
-    mut wait: impl FnMut(Option<Duration>) -> io::Result<()>,
+    end: Deadline,
+    mut wait: impl FnMut(Remaining) -> io::Result<()>,
     mut accept: impl FnMut() -> io::Result<T>,
 ) -> io::Result<Option<T>> {
     let mut late = 0;
     loop {
-        let left = end.map(|end| end.saturating_duration_since(Instant::now()));
-        if left.is_some_and(|left| left.is_zero()) {
+        let left = end.step(Reading::system());
+        if left.is_zero() {
             late += 1;
         }
         match wait(left) {
@@ -136,14 +137,14 @@ fn take<T>(
 
 /// The next connection of a non-blocking listener, as a blocking socket. None if nobody has come
 /// by the `end`, after a last look then. Without one it waits for ever.
-pub(crate) fn next_client(
-    listener: &TcpListener,
-    end: Option<Instant>,
-) -> io::Result<Option<TcpStream>> {
+pub(crate) fn next_client(listener: &TcpListener, end: Deadline) -> io::Result<Option<TcpStream>> {
     let client = take(
         end,
         |left| {
-            let limit = left.map(sockets::timespec);
+            let limit = match left {
+                Remaining::For(span) => Some(sockets::timespec(span)),
+                Remaining::Unlimited => None,
+            };
             let mut queue = [PollFd::new(listener, sockets::READABLE)];
             // real-time: the system does the waiting.
             poll(&mut queue, limit.as_ref())?;
@@ -163,8 +164,11 @@ pub(crate) fn next_client(
 /// connection is taken even at an expired deadline.
 pub fn accept_until(listener: &TcpListener, deadline: Instant) -> io::Result<TcpStream> {
     listener.set_nonblocking(true)?;
-    next_client(listener, Some(deadline))?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "test peer did not connect"))
+    next_client(
+        listener,
+        Deadline::At(straumr_time::TimeBase::System.reading(deadline)),
+    )?
+    .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "test peer did not connect"))
 }
 
 impl Peer {
@@ -186,7 +190,7 @@ impl Peer {
     /// Tries every address, all of them within one [`patience`]. How long it takes to look up a
     /// name is up to the system.
     #[track_caller]
-    pub fn connect(address: impl ToSocketAddrs, limit: impl Into<Option<Duration>>) -> Self {
+    pub fn connect(address: impl ToSocketAddrs, limit: impl Into<Timeout>) -> Self {
         let addresses = address.to_socket_addrs().unwrap();
         let start = Instant::now();
         let mut failure = None;
@@ -206,10 +210,10 @@ impl Peer {
     /// Waits for the next connection for as long as [`patience`], and leaves the listener
     /// blocking. Nobody else may accept from it meanwhile.
     #[track_caller]
-    pub fn accept(listener: &TcpListener, limit: impl Into<Option<Duration>>) -> Self {
+    pub fn accept(listener: &TcpListener, limit: impl Into<Timeout>) -> Self {
         // Not a blocking accept once somebody is there: he can have left by then.
         listener.set_nonblocking(true).unwrap();
-        let client = next_client(listener, until(patience()));
+        let client = next_client(listener, Deadline::after(Reading::system(), patience()));
         listener.set_nonblocking(false).unwrap();
         let client = client.unwrap();
         Self::new(client.expect("test peer did not connect"), limit)
@@ -221,7 +225,7 @@ impl Peer {
     pub fn connect_with_buffer(
         address: SocketAddr,
         size: usize,
-        limit: impl Into<Option<Duration>>,
+        limit: impl Into<Timeout>,
     ) -> Self {
         Self::connect_as(address, limit, |socket| {
             #[expect(clippy::disallowed_methods, reason = "there is no peer yet")]
@@ -232,7 +236,7 @@ impl Peer {
     /// Connects a client that ends with a reset when it is dropped, in place of a FIN. It
     /// must not be shut down before, and the last clone of it counts.
     #[track_caller]
-    pub fn connect_to_reset(address: SocketAddr, limit: impl Into<Option<Duration>>) -> Self {
+    pub fn connect_to_reset(address: SocketAddr, limit: impl Into<Timeout>) -> Self {
         Self::connect_as(address, limit, |socket| {
             #[expect(clippy::disallowed_methods, reason = "there is no peer yet")]
             socket.set_linger(Some(Duration::ZERO))
@@ -242,7 +246,7 @@ impl Peer {
     #[track_caller]
     fn connect_as(
         address: SocketAddr,
-        limit: impl Into<Option<Duration>>,
+        limit: impl Into<Timeout>,
         set: impl FnOnce(&socket2::Socket) -> io::Result<()>,
     ) -> Self {
         let socket =
@@ -255,13 +259,15 @@ impl Peer {
     /// Waits as long as a read does, and leaves there what it finds.
     pub fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
         let socket = self.0.get_ref();
-        let end = self.0.read_timeout().and_then(until);
+        let end = self
+            .0
+            .read_timeout()
+            .starting(straumr_time::Reading::system());
         loop {
             // Before the look, so that there is one after the end.
-            let left = match end {
-                Some(end) => end.saturating_duration_since(Instant::now()),
-                None => straumr_time::MAX_WAIT,
-            };
+            let left = end
+                .left(straumr_time::Reading::system())
+                .capped(straumr_time::MAX_WAIT);
             match sockets::at_once(|| socket.peek(buf)) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock && !left.is_zero() => {}
                 result => return result,
@@ -329,7 +335,7 @@ mod tests {
     #[test]
     fn whoever_leaves_the_queue_and_every_signal_is_passed_over() {
         use ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted, OutOfMemory, WouldBlock};
-        let run = |end: Option<Instant>, answers: &[Option<ErrorKind>]| {
+        let run = |end: Deadline, answers: &[Option<ErrorKind>]| {
             let mut answers = answers.iter();
             // Each wait is cut short too.
             let taken = take(
@@ -342,15 +348,22 @@ mod tests {
             );
             (taken.map_err(|error| error.kind()), answers.len())
         };
-        let late = Some(Instant::now());
+        let late = Deadline::At(Reading::system());
         let gone = [Interrupted, ConnectionAborted, ConnectionReset].map(Some);
-        for end in [None, until(patience()), late] {
+        for end in [
+            Deadline::Never,
+            Deadline::after(Reading::system(), patience()),
+            late,
+        ] {
             let [one, two, three] = gone;
             assert_eq!(run(end, &[one, two, three, None]), (Ok(Some(7)), 0));
             assert_eq!(run(end, &[one, Some(OutOfMemory)]), (Err(OutOfMemory), 0));
         }
         // An empty queue is asked again until the end, and once behind it.
-        assert_eq!(run(None, &[Some(WouldBlock), None]), (Ok(Some(7)), 0));
+        assert_eq!(
+            run(Deadline::Never, &[Some(WouldBlock), None]),
+            (Ok(Some(7)), 0)
+        );
         assert_eq!(run(late, &[Some(WouldBlock), None]), (Ok(None), 1));
         // They cannot go on for ever.
         for kind in gone {
@@ -374,7 +387,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut late = Peer::connect(listener.local_addr().unwrap(), patience());
-        let deadline = until(patience()).unwrap();
+        let deadline = Instant::now() + patience();
         let mut blocking = accept_until(&listener, deadline).unwrap();
         let reads = std::thread::spawn(move || blocking.read(&mut [0]).unwrap());
         // real-time: as above.
@@ -406,9 +419,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut near = Peer::connect(listener.local_addr().unwrap(), crate::patience());
         let mut far = Peer::accept(&listener, crate::patience());
-        near.set_read_timeout(Some(SHORT));
+        near.set_read_timeout(Timeout::After(SHORT));
         let mut clone = near.try_clone().unwrap();
-        near.set_read_timeout(None);
+        near.set_read_timeout(Timeout::Off);
         silent(&mut clone);
         assert_eq!(
             clone.peek(&mut [0]).unwrap_err().kind(),
@@ -431,15 +444,15 @@ mod tests {
         drop(far);
         let error = near.read(&mut [0]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ConnectionReset);
-        near.set_read_timeout(Some(SHORT));
-        near.set_write_timeout(Some(SHORT));
+        near.set_read_timeout(Timeout::After(SHORT));
+        near.set_write_timeout(Timeout::After(SHORT));
 
         #[cfg(unix)]
         {
             let (near, far) = UnixStream::pair().unwrap();
             drop(far);
             let mut near = Peer::new(near, crate::patience());
-            near.set_read_timeout(Some(SHORT));
+            near.set_read_timeout(Timeout::After(SHORT));
             assert_eq!(near.read(&mut [0]).unwrap(), 0);
         }
     }

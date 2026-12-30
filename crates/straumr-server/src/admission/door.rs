@@ -10,13 +10,10 @@ use crate::{
     events::{Failing, next_connection_id},
     time::Deadline,
 };
-use std::{
-    io,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{io, sync::Arc, time::Instant};
 use straumr_base::panics::contain;
 use straumr_diagnostics::AdmissionRejection as Reason;
+use straumr_time::Reading;
 
 /// Even a socket that never gets a place must be safe to close. A connection
 /// may already have inherited linger before the server got the listener.
@@ -29,7 +26,7 @@ pub(crate) struct Origin {
     /// Its number, which need not be its place among those of the server.
     pub listener: usize,
     pub peer: Peer,
-    pub start: Instant,
+    pub start: Reading,
 }
 
 /// A peer that has connected.
@@ -137,7 +134,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
     pub fn new(
         (hall, sink): (Arc<Hall<D>>, EventSink),
         admission: Admission,
-        connection_timeout: Duration,
+        connection_timeout: straumr_time::Timeout,
         (numbers, listeners): (ListenerNumbers, Vec<L>),
         holder: fn(&S, crate::events::Whose) -> D::Holder,
     ) -> Self {
@@ -153,11 +150,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
             hall,
             sink,
             limit: admission.max_connections,
-            #[expect(
-                clippy::expect_used,
-                reason = "the listener validates admission before opening the door"
-            )]
-            accept_retry: admission.accept_pause().expect("validated admission"),
+            accept_retry: admission.accept_retry,
             numbers,
             listeners: listeners.collect(),
             cursor: 0,
@@ -317,7 +310,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
     /// The one decision on who gets a place: whoever has waited longest, and only if nobody waits
     /// a fresh one, if there is one that came at `start`. Otherwise that one waits, or is rejected. With it the
     /// time that nobody who still waits has run out of.
-    fn settle(&mut self, start: Option<Instant>) -> (Option<Admitted<S, D>>, Instant) {
+    fn settle(&mut self, start: Option<Reading>) -> (Option<Admitted<S, D>>, Reading) {
         // Counted first: that may wait for a lock, and nobody whose time is up meanwhile may be
         // let in. Only this gives places away. Others only make room.
         let mut free = self.hall.free(self.limit);
@@ -354,7 +347,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
         (admitted, now)
     }
 
-    fn take_fresh(&mut self, start: Option<Instant>) -> Option<Arrival<S>> {
+    fn take_fresh(&mut self, start: Option<Reading>) -> Option<Arrival<S>> {
         let start = start?;
         self.fresh.take().map(|fresh| Arrival {
             id: fresh.id,
@@ -368,7 +361,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
     }
 
     /// None if the server has been stopped meanwhile.
-    fn enter(&self, arrival: Arrival<S>, now: Instant) -> Option<Admitted<S, D>> {
+    fn enter(&self, arrival: Arrival<S>, now: Reading) -> Option<Admitted<S, D>> {
         let (id, listener) = (arrival.id, arrival.origin.listener);
         let holder = (self.holder)(&arrival.socket, arrival.whose(&self.sink));
         let Some(seat) = self.hall.enter((id, listener), now, holder) else {

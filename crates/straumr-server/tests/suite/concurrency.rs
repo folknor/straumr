@@ -79,7 +79,7 @@ fn routes_share_a_limit_and_wait_without_a_thread() {
 
 fn shared_limit() {
     const WAITING: usize = 24;
-    let limit = Concurrency::new(1).queue(WAITING, Duration::MAX);
+    let limit = Concurrency::new(1).queue(WAITING, straumr_time::Timeout::Off);
     let (hold, seen, release) = held();
     let mut app = App::default();
     app.max_workers(0);
@@ -102,7 +102,7 @@ fn shared_limit() {
         },
     );
     let mut server = Server::new(app);
-    server.worker_idle_timeout = Duration::from_millis(20);
+    server.worker_idle_timeout = straumr_time::Timeout::After(Duration::from_millis(20));
     let server = Running::start(server);
     let mut running = server.send(get("/one"));
     seen.recv_timeout(patience()).unwrap();
@@ -158,7 +158,8 @@ impl Over for Request {
 fn a_wait_that_takes_too_long_is_a_503() {
     let start = Instant::now();
     let clock = straumr_server::web::ManualQueueClock::new(start);
-    let limit = Concurrency::new(1).queue_clock(clock.clone(), 9, SHORT);
+    let limit =
+        Concurrency::new(1).queue_clock(clock.clone(), 9, straumr_time::Timeout::After(SHORT));
     let place = limit.acquire_blocking().unwrap();
     let mut app = App::default();
     app.sync_route(Method::GET, "/", BodyLimit(0), &limit, |_| {
@@ -182,7 +183,7 @@ fn a_wait_that_takes_too_long_is_a_503() {
 #[test]
 fn an_upload_is_received_before_the_wait() {
     // The slow one takes up room to wait.
-    let limit = Concurrency::new(1).queue(1, BEYOND);
+    let limit = Concurrency::new(1).queue(1, straumr_time::Timeout::After(BEYOND));
     let (ran, seen) = mpsc::channel();
     let mut app = App::default();
     app.collected_route(Method::POST, "/", BodyLimit(5), &limit, move |_, body| {
@@ -219,7 +220,7 @@ fn an_upload_is_received_before_the_wait() {
 #[cfg(feature = "tokio")]
 #[test]
 fn whoever_waits_on_tokio_takes_no_worker_and_may_leave() {
-    let limit = Concurrency::new(1).queue(2, BEYOND);
+    let limit = Concurrency::new(1).queue(2, straumr_time::Timeout::After(BEYOND));
     let mut app = App::default();
     app.max_workers(1);
     app.collected_route(Method::POST, "/", BodyLimit(9), &limit, |_, body| {
@@ -260,7 +261,7 @@ fn whoever_waits_on_tokio_takes_no_worker_and_may_leave() {
 #[test]
 fn a_client_that_leaves_gives_up_its_place_in_the_queue() {
     use straumr_server::web::OnDisconnect;
-    let limit = Concurrency::new(1).queue(1, Duration::MAX);
+    let limit = Concurrency::new(1).queue(1, straumr_time::Timeout::Off);
     let place = limit.acquire_blocking().unwrap();
     let (ran, seen) = mpsc::channel();
     let mut app = App::default();
@@ -336,11 +337,11 @@ fn an_async_handler_that_never_ends_goes_with_its_connection() {
         }
         let (tx, events) = mpsc::sync_channel(8);
         let mut server = Server::new(app).with_events(tx);
-        server.admission.drain_timeout = SHORT;
-        server.worker_idle_timeout = Duration::from_millis(20);
+        server.admission.drain_timeout = straumr_time::Timeout::After(SHORT);
+        server.worker_idle_timeout = straumr_time::Timeout::After(Duration::from_millis(20));
         let clock = HandClock::new();
         if end == End::Time {
-            server.config.transport.connection_timeout = SHORT;
+            server.config.transport.connection_timeout = straumr_time::Timeout::After(SHORT);
             server.config.transport.clocks.monotonic = Some(clock.handle());
         }
         let server = Running::start(server);

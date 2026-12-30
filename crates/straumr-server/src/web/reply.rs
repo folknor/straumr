@@ -283,6 +283,7 @@ pub(super) struct Trouble {
 /// What few replies have.
 #[derive(Default)]
 struct Beside {
+    write_timeout: Option<straumr_time::Timeout>,
     /// The default is none.
     trouble: Trouble,
     trailers: Option<Pending>,
@@ -473,6 +474,23 @@ impl Reply {
             beside: None,
         }
     }
+    /// Override the transport write timeout for this reply alone.
+    /// Each successful write starts a new allowance. On HTTP/2 this
+    /// governs the stream window. The shared socket and connection window
+    /// retain their own limits. Connection lifetime and shutdown still apply.
+    #[must_use]
+    pub fn write_timeout(mut self, timeout: impl Into<straumr_time::Timeout>) -> Self {
+        self.beside().write_timeout = Some(timeout.into());
+        self
+    }
+
+    pub(super) fn write_limit(&self, cfg: &super::Config) -> straumr_time::Timeout {
+        self.beside
+            .as_ref()
+            .and_then(|b| b.write_timeout)
+            .unwrap_or(cfg.transport.write_timeout)
+    }
+
     fn beside(&mut self) -> &mut Beside {
         self.beside.get_or_insert_default()
     }
@@ -611,7 +629,7 @@ impl Reply {
     /// use straumr_server::{FinalStatus, Response, web::{Reply, Threads, Workers}};
     ///
     /// // Two at once, whatever else goes on in the process.
-    /// let exports = Workers::new(2, Threads::new(Duration::from_secs(60)));
+    /// let exports = Workers::new(2, Threads::new(straumr_server::Timeout::After(Duration::from_secs(60))));
     /// let export = || {
     ///     let ok = FinalStatus::OK;
     ///     Reply::writer(ok, None, |out| out.write_all(b"a,b\n")).with_workers(&exports)

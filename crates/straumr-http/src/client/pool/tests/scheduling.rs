@@ -317,7 +317,7 @@ async fn callers_that_come_back_take_turns_with_those_that_wait() {
         let pool = Pool::new(&cfg, ClientPurpose::Application);
         let a = key("a.test");
         let home = home();
-        let end = Cutoff::after(Driver::Tokio.clock(), Duration::MAX);
+        let end = Cutoff::after(Driver::Tokio.clock(), straumr_time::Timeout::Off);
         let Checkout::Dial(first) = pool
             .test_checkout(&a, Protocol::Http2, Shared, &home, None, &end)
             .await
@@ -640,7 +640,7 @@ async fn parked_turns(turn: Duration) {
     const PARKED: u32 = 25;
     let mut cfg = Config {
         idle_pool: Some(IdlePool {
-            timeout: NonZeroDuration::new(Duration::MAX).unwrap(),
+            timeout: straumr_time::Timeout::Off,
             max_per_host: NonZeroUsize::new(1).unwrap(),
         }),
         ..Config::default()

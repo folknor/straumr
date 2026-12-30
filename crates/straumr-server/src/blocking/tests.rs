@@ -1,6 +1,7 @@
 use super::*;
 use crate::HeadErrors;
 use std::io::Read;
+use straumr_time::Remaining;
 
 #[cfg(feature = "web")]
 mod caller_stop;
@@ -53,22 +54,27 @@ impl<'a> Script<'a> {
 }
 
 impl Stream for Script<'_> {
-    fn read_within(&mut self, buf: &mut [u8], wait: Duration, left: Duration) -> io::Result<usize> {
-        assert!(!buf.is_empty() && wait <= left);
+    fn read_within(
+        &mut self,
+        buf: &mut [u8],
+        wait: Duration,
+        left: Remaining,
+    ) -> io::Result<usize> {
+        assert!(!buf.is_empty() && Remaining::For(wait) <= left);
         self.tick(0, wait)?;
         let cap = buf.len().min(self.read_size);
         self.input.read(&mut buf[..cap])
     }
-    fn write_within(&mut self, data: &[u8], left: Duration) -> io::Result<usize> {
-        self.tick(1, left)?;
+    fn write_within(&mut self, data: &[u8], left: Remaining) -> io::Result<usize> {
+        self.tick(1, left.capped(straumr_time::MAX_WAIT))?;
         let n = data.len().min(self.write_size);
         self.output.extend_from_slice(&data[..n]);
         Ok(n)
     }
-    fn flush_within(&mut self, left: Duration) -> io::Result<()> {
-        self.tick(2, left)
+    fn flush_within(&mut self, left: Remaining) -> io::Result<()> {
+        self.tick(2, left.capped(straumr_time::MAX_WAIT))
     }
-    fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+    fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
         hand::pass(self.finish_delay);
         self.finished = true;
         Ok(())
@@ -76,7 +82,7 @@ impl Stream for Script<'_> {
 }
 
 type Answer = Decision<fn(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>>;
-fn driver(config: Config, start: Instant) -> Driver {
+fn driver(config: Config, start: straumr_time::Reading) -> Driver {
     Driver::standalone(config, start, Whose::default())
 }
 fn reject(_: &RequestHead<'_>, _: &Context<'_>) -> Answer {
@@ -84,28 +90,25 @@ fn reject(_: &RequestHead<'_>, _: &Context<'_>) -> Answer {
 }
 
 #[test]
-fn partial_output_and_flush_share_one_deadline() {
+fn each_partial_write_renews_the_stall_budget() {
     for (size, delay) in [(1, [ms(0), ms(3), ms(0)]), (999, [ms(0), ms(6), ms(5)])] {
-        hand::set(Instant::now());
+        hand::reset();
         let mut stream = Script::new(GET);
         stream.write_size = size;
         stream.delay = delay;
         let config = Config {
             transport: crate::TransportConfig {
-                write_timeout: ms(10),
+                write_timeout: straumr_time::Timeout::After(ms(10)),
                 clocks: clocks(),
                 ..Default::default()
             },
             ..Config::default()
         };
         let result = driver(config, clock()).drive(&mut stream, &reject);
-        assert_eq!(result.unwrap_err().error.kind(), io::ErrorKind::TimedOut);
-        assert!(!stream.output.is_empty());
-        if size == 1 {
-            assert_eq!(stream.attempts[1..], [ms(10), ms(7), ms(4), ms(1)]);
-        } else {
-            assert_eq!(stream.attempts[1..], [ms(10), ms(4)]);
-        }
+        result.unwrap();
+        assert!(stream.output.starts_with(b"HTTP/1.1 403 "));
+        let writes = stream.output.len().div_ceil(size);
+        assert_eq!(stream.attempts[1..=writes + 1], vec![ms(10); writes + 1]);
     }
 }
 
@@ -113,8 +116,12 @@ fn partial_output_and_flush_share_one_deadline() {
 /// does not touch. That time counts against the connection's own.
 #[test]
 fn absolute_head_budget_includes_drips_and_starts_at_dispatch() {
-    for (elapsed, total) in [(0, Duration::MAX), (10, Duration::MAX), (10, ms(10))] {
-        let start = Instant::now();
+    for (elapsed, total) in [
+        (0, straumr_time::Timeout::Off),
+        (10, straumr_time::Timeout::Off),
+        (10, straumr_time::Timeout::After(ms(10))),
+    ] {
+        let start = clock();
         hand::set(start + ms(elapsed));
         let mut stream = Script::new(GET);
         stream.delay[0] = ms(3);
@@ -122,13 +129,13 @@ fn absolute_head_budget_includes_drips_and_starts_at_dispatch() {
         let config = Config {
             exchange: crate::ExchangeConfig {
                 head_timeouts: crate::HeadTimeouts {
-                    head: ms(10),
+                    head: straumr_time::Timeout::After(ms(10)),
                     idle: None,
                 },
                 ..Default::default()
             },
             transport: crate::TransportConfig {
-                linger_timeout: ms(0),
+                linger_timeout: straumr_time::Timeout::After(ms(0)),
                 connection_timeout: total,
                 clocks: clocks(),
                 ..Default::default()
@@ -136,7 +143,7 @@ fn absolute_head_budget_includes_drips_and_starts_at_dispatch() {
             ..Config::default()
         };
         let result = driver(config, start).drive(&mut stream, &|_, _| -> Answer { panic!() });
-        if total == Duration::MAX {
+        if total == straumr_time::Timeout::Off {
             result.unwrap();
             assert_eq!(stream.attempts[..4], [ms(10), ms(7), ms(4), ms(1)]);
             assert!(stream.output.starts_with(b"HTTP/1.1 408 "));
@@ -154,31 +161,31 @@ fn absolute_head_budget_includes_drips_and_starts_at_dispatch() {
 fn a_transport_timeout_is_not_the_drivers() {
     struct Dead<'a>(&'a [u8], Duration);
     impl Stream for Dead<'_> {
-        fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Duration) -> io::Result<usize> {
+        fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Remaining) -> io::Result<usize> {
             if self.0.is_empty() {
                 hand::pass(self.1);
                 return Err(io::ErrorKind::TimedOut.into());
             }
             self.0.read(buf)
         }
-        fn write_within(&mut self, _: &[u8], _: Duration) -> io::Result<usize> {
+        fn write_within(&mut self, _: &[u8], _: Remaining) -> io::Result<usize> {
             panic!("an answer on a dead connection")
         }
-        fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+        fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
             panic!("an answer on a dead connection")
         }
-        fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+        fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
             panic!("a goodbye on a dead connection")
         }
     }
     let upload = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\na";
     for input in [&b"GET /"[..], upload] {
         for late in [ms(0), ms(10)] {
-            hand::set(Instant::now());
+            hand::reset();
             let config = Config {
                 exchange: crate::ExchangeConfig {
                     head_timeouts: crate::HeadTimeouts {
-                        head: ms(10),
+                        head: straumr_time::Timeout::After(ms(10)),
                         idle: None,
                     },
                     ..Default::default()
@@ -187,7 +194,7 @@ fn a_transport_timeout_is_not_the_drivers() {
                     clocks: clocks(),
                     ..Default::default()
                 },
-                body_timeout: ms(10),
+                body_timeout: straumr_time::Timeout::After(ms(10)),
                 ..Config::default()
             };
             let error = driver(config, clock())
@@ -207,7 +214,7 @@ fn a_transport_timeout_is_not_the_drivers() {
 fn a_stream_that_failed_a_read_is_not_read_again() {
     struct Half<'a>(&'a [u8], bool, Vec<u8>);
     impl Stream for Half<'_> {
-        fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Duration) -> io::Result<usize> {
+        fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Remaining) -> io::Result<usize> {
             assert!(!self.1, "read again");
             if self.0.is_empty() {
                 self.1 = true;
@@ -215,20 +222,20 @@ fn a_stream_that_failed_a_read_is_not_read_again() {
             }
             self.0.read(buf)
         }
-        fn write_within(&mut self, data: &[u8], _: Duration) -> io::Result<usize> {
+        fn write_within(&mut self, data: &[u8], _: Remaining) -> io::Result<usize> {
             self.2.extend_from_slice(data);
             Ok(data.len())
         }
-        fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+        fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
             Ok(())
         }
-        fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+        fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
             Ok(())
         }
     }
     let input = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\na";
     let mut stream = Half(input, false, Vec::new());
-    driver(Config::default(), Instant::now())
+    driver(Config::default(), straumr_time::Reading::system())
         .drive(&mut stream, &|_, _| -> Answer {
             Decision::ReadBody(|body, _| {
                 assert!(matches!(body, Err(BodyError::Io(_))));
@@ -244,28 +251,35 @@ fn a_stream_that_failed_a_read_is_not_read_again() {
 #[test]
 fn a_budget_that_is_off_stays_off() {
     use crate::exchange::{Exchange, Head, UploadNeed, UploadPump, UploadStep};
-    hand::set(Instant::now());
+    hand::reset();
     let mut conn = ServerConn::new();
     let head = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n";
     assert_eq!(conn.feed(head), head.len());
     assert!(matches!(conn.poll(), Ok(crate::ServerEvent::Request(_))));
-    let mut pump = UploadPump::new(Deadline::NEVER, Duration::MAX, ms(10));
+    let mut pump = UploadPump::new(
+        Deadline::Never,
+        straumr_time::Timeout::Off,
+        straumr_time::Timeout::After(ms(10)),
+    );
     #[cfg(feature = "web")]
     pump.waited(clock(), clock() + ms(5));
     assert!(matches!(
         pump.poll(&mut conn, clock()),
         Ok(UploadStep::Need(UploadNeed::Read(
-            Deadline::NEVER,
+            Deadline::Never,
             UploadLimit::Total
         )))
     ));
 
     for (idle, first) in [
         (None, Deadline::after(clock(), ms(10))),
-        (Some(Duration::MAX), Deadline::NEVER),
+        (Some(straumr_time::Timeout::Off), Deadline::Never),
     ] {
         let config = crate::ExchangeConfig {
-            head_timeouts: crate::HeadTimeouts { head: ms(10), idle },
+            head_timeouts: crate::HeadTimeouts {
+                head: straumr_time::Timeout::After(ms(10)),
+                idle,
+            },
             keep_alive: true,
             ..Default::default()
         };
@@ -307,11 +321,11 @@ fn a_budget_that_is_off_stays_off() {
 #[test]
 fn a_request_that_a_driver_still_holds_has_the_time_of_a_head() {
     use crate::exchange::{Exchange, Head};
-    hand::set(Instant::now());
+    hand::reset();
     let config = crate::ExchangeConfig {
         head_timeouts: crate::HeadTimeouts {
-            head: ms(10),
-            idle: Some(Duration::ZERO),
+            head: straumr_time::Timeout::After(ms(10)),
+            idle: Some(straumr_time::Timeout::After(Duration::ZERO)),
         },
         keep_alive: true,
         ..Default::default()
@@ -342,9 +356,12 @@ fn empty_lines_do_not_extend_the_time_between_requests() {
         (None, "\r\n"),
         (None, "G"),
     ] {
-        hand::set(Instant::now());
+        hand::reset();
         let config = crate::ExchangeConfig {
-            head_timeouts: crate::HeadTimeouts { head: ms(10), idle },
+            head_timeouts: crate::HeadTimeouts {
+                head: straumr_time::Timeout::After(ms(10)),
+                idle: idle.map(Into::into),
+            },
             keep_alive: true,
             ..Default::default()
         };
@@ -396,7 +413,7 @@ fn empty_lines_do_not_extend_the_time_between_requests() {
 #[test]
 fn interim_uses_body_budget_and_failed_interim_never_starts_final() {
     for slow in [false, true] {
-        hand::set(Instant::now());
+        hand::reset();
         let mut stream = Script::new(EXPECT);
         stream.delay = [ms(5), ms(4), ms(3)];
         if slow {
@@ -404,11 +421,11 @@ fn interim_uses_body_budget_and_failed_interim_never_starts_final() {
         }
         let config = Config {
             transport: crate::TransportConfig {
-                linger_timeout: ms(0),
+                linger_timeout: straumr_time::Timeout::After(ms(0)),
                 clocks: clocks(),
                 ..Default::default()
             },
-            body_timeout: ms(10),
+            body_timeout: straumr_time::Timeout::After(ms(10)),
             ..Config::default()
         };
         let result = driver(config, clock()).drive(&mut stream, &|_, _| -> Answer {
@@ -435,12 +452,12 @@ fn interim_uses_body_budget_and_failed_interim_never_starts_final() {
 #[test]
 fn outer_expiry_suppresses_completion_or_output() {
     for during_body in [false, true] {
-        hand::set(Instant::now());
+        hand::reset();
         let mut stream = Script::new(EXPECT);
         stream.delay[0] = ms(6);
         let config = Config {
             transport: crate::TransportConfig {
-                connection_timeout: ms(10),
+                connection_timeout: straumr_time::Timeout::After(ms(10)),
                 clocks: clocks(),
                 ..Default::default()
             },
@@ -467,13 +484,13 @@ fn only_unread_input_lingers_within_both_caps_even_at_zero() {
         (EXPECT, 10, 3, 3),
     ] {
         let input = [head, b"abcdefghijkl"].concat();
-        hand::set(Instant::now());
+        hand::reset();
         let mut stream = Script::new(&input);
         stream.read_size = head.len();
         stream.delay[0] = ms(1);
         let config = Config {
             transport: crate::TransportConfig {
-                linger_timeout: ms(time),
+                linger_timeout: straumr_time::Timeout::After(ms(time)),
                 linger_bytes: bytes,
                 clocks: clocks(),
                 ..Default::default()
@@ -484,7 +501,8 @@ fn only_unread_input_lingers_within_both_caps_even_at_zero() {
         let mut config = config;
         if time == 3 {
             stream.read_size = 1;
-            config.exchange.head_timeouts.head = Duration::from_secs(1);
+            config.exchange.head_timeouts.head =
+                straumr_time::Timeout::After(Duration::from_secs(1));
         }
         driver(config, clock()).drive(&mut stream, &reject).unwrap();
         assert!(stream.finished);
@@ -498,7 +516,7 @@ fn independent_collection_cap_and_bare_errors() {
         EXPECT,
         b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\n",
     ] {
-        hand::set(Instant::now());
+        hand::reset();
         let mut stream = Script::new(input);
         let config = Config {
             transport: crate::TransportConfig {
@@ -519,7 +537,7 @@ fn independent_collection_cap_and_bare_errors() {
         assert!(stream.output.starts_with(b"HTTP/1.1 413 "));
     }
     for input in [&b"GET / HTTP/1.1\r\n\r\n"[..], b"GET /"] {
-        hand::set(Instant::now());
+        hand::reset();
         let mut stream = Script::new(input);
         let config = Config {
             exchange: crate::ExchangeConfig {
@@ -548,14 +566,18 @@ fn empty_policy_closes_on_partial_timeout_and_tiny_heads_still_detect_h2() {
         b"GET /".as_slice(),
         straumr_http_core::H2_PREFACE.as_slice(),
     ] {
-        hand::set(Instant::now());
+        hand::reset();
         let mut stream = Script::new(input);
         stream.read_size = 1;
         stream.delay[0] = ms(1);
         let config = Config {
             exchange: crate::ExchangeConfig {
                 head_timeouts: crate::HeadTimeouts {
-                    head: if input.len() == 5 { ms(3) } else { ms(100) },
+                    head: if input.len() == 5 {
+                        straumr_time::Timeout::After(ms(3))
+                    } else {
+                        straumr_time::Timeout::After(ms(100))
+                    },
                     idle: None,
                 },
                 limits: crate::Limits::new()
@@ -586,7 +608,7 @@ fn standalone_web_socket_uses_one_connection_deadline() {
 
     let cfg = Config {
         transport: crate::TransportConfig {
-            connection_timeout: ms(10),
+            connection_timeout: straumr_time::Timeout::After(ms(10)),
             clocks: clocks(),
             ..Default::default()
         },
@@ -608,7 +630,7 @@ fn an_incomplete_request_never_reads_past_eof() {
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\na",
     ] {
         let mut stream = Script::new(input);
-        driver(Config::default(), Instant::now())
+        driver(Config::default(), straumr_time::Reading::system())
             .drive(&mut stream, &|_, _| -> Answer {
                 Decision::ReadBody(|body, _| {
                     assert!(matches!(
@@ -628,15 +650,18 @@ fn an_incomplete_request_never_reads_past_eof() {
 
 #[test]
 fn half_close_never_outlives_the_write_or_connection_budget_unnoticed() {
-    for total in [Duration::MAX, ms(5)] {
+    for total in [
+        straumr_time::Timeout::Off,
+        straumr_time::Timeout::After(ms(5)),
+    ] {
         let mut stream = Script::new(GET);
         stream.finish_delay = ms(5);
         let config = Config {
             transport: crate::TransportConfig {
                 clocks: clocks(),
                 connection_timeout: total,
-                write_timeout: ms(5),
-                linger_timeout: Duration::ZERO,
+                write_timeout: straumr_time::Timeout::After(ms(5)),
+                linger_timeout: straumr_time::Timeout::After(Duration::ZERO),
                 ..Default::default()
             },
             ..Config::default()
@@ -644,7 +669,7 @@ fn half_close_never_outlives_the_write_or_connection_budget_unnoticed() {
         let driver = driver(config, clock());
         let failed = driver.drive(&mut stream, &reject).unwrap_err();
         assert!(stream.finished);
-        if total != Duration::MAX {
+        if total != straumr_time::Timeout::Off {
             // The operation is the half-close. The failure pins the overriding deadline.
             assert_eq!(driver.io.current(), Phase::Linger);
             assert_eq!(failed.phase, Some(Phase::Connection));
@@ -668,12 +693,12 @@ fn a_zero_write_budget_never_counts_as_a_disconnect() {
     let config = Config {
         cancel_on_disconnect: true,
         transport: crate::TransportConfig {
-            write_timeout: Duration::ZERO,
+            write_timeout: straumr_time::Timeout::After(Duration::ZERO),
             ..Default::default()
         },
         ..Config::default()
     };
-    let driver = driver(config, Instant::now());
+    let driver = driver(config, straumr_time::Reading::system());
     let transport = Some(Transport::Plain(endpoint::Endpoint::Tcp(
         std::sync::Arc::new(socket),
         endpoint::Security::Plain,
@@ -693,20 +718,20 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
     type Read = fn(&mut [u8]) -> io::Result<usize>;
     struct Called(Arc<Slot>, Option<Fate>, Read);
     impl Stream for Called {
-        fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Duration) -> io::Result<usize> {
+        fn read_within(&mut self, buf: &mut [u8], _: Duration, _: Remaining) -> io::Result<usize> {
             if let Some(fate) = self.1.take() {
                 self.0.meet(fate);
             }
             hand::pass(Duration::from_secs(3600));
             (self.2)(buf)
         }
-        fn write_within(&mut self, _: &[u8], _: Duration) -> io::Result<usize> {
+        fn write_within(&mut self, _: &[u8], _: Remaining) -> io::Result<usize> {
             panic!("nobody is to be answered");
         }
-        fn flush_within(&mut self, _: Duration) -> io::Result<()> {
+        fn flush_within(&mut self, _: Remaining) -> io::Result<()> {
             Ok(())
         }
-        fn finish_writing(&mut self, _: Duration) -> io::Result<()> {
+        fn finish_writing(&mut self, _: Remaining) -> io::Result<()> {
             Ok(())
         }
     }
@@ -726,7 +751,7 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
     ];
     let config = Config {
         transport: crate::TransportConfig {
-            connection_timeout: Duration::from_secs(60),
+            connection_timeout: straumr_time::Timeout::After(Duration::from_secs(60)),
             clocks: clocks(),
             ..Default::default()
         },
@@ -737,7 +762,7 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
         let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let socket = Arc::new(listener.accept().unwrap().0);
         let endpoint = endpoint::Endpoint::Tcp(socket, endpoint::Security::Plain);
-        let mut slot = Slot::register(endpoint, true);
+        let mut slot = Slot::register(endpoint, true, hand::clock());
         slot.whose.events = events.weak();
         Arc::new(slot)
     };
@@ -749,7 +774,7 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
             |_| Err(io::ErrorKind::WouldBlock.into()),
         ];
         for (at, read) in own.into_iter().enumerate() {
-            hand::set(Instant::now());
+            hand::reset();
             let (tx, failures) = sync_channel(4);
             let events = EventSink::new(tx);
             let slot = register(&events);
@@ -759,7 +784,7 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
             assert!(failures.try_recv().is_err(), "{fate:?} {at}");
         }
         // The system says this of a peer that is gone, and of nothing else.
-        hand::set(Instant::now());
+        hand::reset();
         let slot = register(&EventSink::default());
         let driver = Driver::attached(config.clone(), clock(), &slot);
         let ended = driver.drive(&mut Called(slot, Some(fate), dead), &reject);
@@ -770,7 +795,7 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
             (HeadFailure::Parse(crate::PeerError::ObsFold), true),
             (HeadFailure::Timeout, false),
         ] {
-            hand::set(Instant::now());
+            hand::reset();
             let (tx, failures) = sync_channel(4);
             let events = EventSink::new(tx);
             let slot = register(&events);
@@ -783,7 +808,7 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
         }
     }
     // Without a call it is late, and that is told of the connection.
-    hand::set(Instant::now());
+    hand::reset();
     let slot = register(&EventSink::default());
     let driver = Driver::attached(config.clone(), clock(), &slot);
     let ended = driver.drive(&mut Called(slot, None, |_| Ok(0)), &reject);
@@ -794,7 +819,7 @@ fn a_head_that_the_server_gave_up_has_not_failed() {
 #[test]
 fn a_malformed_head_is_malformed_however_late_it_is_found() {
     use crate::exchange::{Exchange, Head};
-    hand::set(Instant::now());
+    hand::reset();
     let (mut exchange, mut conn) = Exchange::new(crate::ExchangeConfig::default(), &hand::clock());
     let _fed = conn.feed(b"GET / HTTP/1.1\r\n\r\n");
     hand::pass(Duration::from_secs(3600));
@@ -813,19 +838,7 @@ fn listener_configuration_precedes_address_resolution() {
     }
     for (monitor, persistent, retry, fault) in [
         (false, true, Duration::MAX, None),
-        (
-            true,
-            true,
-            Duration::ZERO,
-            Some(InvalidSetting::NoAcceptRetry),
-        ),
         (true, false, Duration::from_nanos(1), None),
-        (
-            false,
-            false,
-            Duration::ZERO,
-            Some(InvalidSetting::NoAcceptRetry),
-        ),
         (
             true,
             true,
@@ -835,15 +848,15 @@ fn listener_configuration_precedes_address_resolution() {
     ] {
         let mut config = Config {
             cancel_on_disconnect: monitor,
-            body_timeout: Duration::ZERO,
+            body_timeout: straumr_time::Timeout::After(Duration::ZERO),
             ..Config::default()
         };
         config.exchange.keep_alive = persistent;
-        config.admission.accept_retry = retry;
-        config.transport.write_timeout = Duration::ZERO;
-        config.transport.connection_timeout = Duration::ZERO;
-        config.exchange.head_timeouts.head = Duration::ZERO;
-        config.admission.handshake_timeout = Duration::ZERO;
+        config.admission.accept_retry = crate::NonZeroDuration::new(retry).unwrap();
+        config.transport.write_timeout = straumr_time::Timeout::After(Duration::ZERO);
+        config.transport.connection_timeout = straumr_time::Timeout::After(Duration::ZERO);
+        config.exchange.head_timeouts.head = straumr_time::Timeout::After(Duration::ZERO);
+        config.admission.handshake_timeout = straumr_time::Timeout::After(Duration::ZERO);
         let simple = config.validate_for(Mode::Standalone).err();
         assert_eq!(
             config.validate_for(Mode::SimpleListener).err(),
@@ -894,9 +907,9 @@ fn expiry_during_decoding_only_overrides_success() {
             }
         });
         let mut config = Config::default();
-        config.transport.clocks.monotonic = Some(clock);
-        config.transport.connection_timeout = Duration::MAX;
-        let start = Instant::now();
+        config.transport.clocks.monotonic = Some(clock.handle());
+        config.transport.connection_timeout = straumr_time::Timeout::Off;
+        let start = straumr_time::Clock::base(&*clock).reading(std::time::Instant::now());
         let body = driver(config, start)
             .collect(
                 &mut Script::new(&[]),
@@ -909,6 +922,40 @@ fn expiry_during_decoding_only_overrides_success() {
             assert!(matches!(body, Err(BodyError::Peer(_))));
         } else {
             assert!(matches!(body, Err(BodyError::Timeout(UploadLimit::Total))));
+        }
+    }
+}
+
+#[cfg(feature = "web")]
+#[test]
+fn one_reply_can_pause_without_changing_the_next_reply() {
+    use crate::web::{App, Reply, serve_connection};
+    use crate::{BodyLimit, FinalStatus, Method};
+    use straumr_time::Timeout;
+    let mut app = App::default();
+    app.route(Method::GET, "/pause", BodyLimit(0), |_| async {
+        Reply::from(Response::new(FinalStatus::OK).body(b"media".to_vec()))
+            .write_timeout(Timeout::Off)
+    });
+    app.route(Method::GET, "/", BodyLimit(0), |_| async {
+        Response::new(FinalStatus::OK)
+    });
+    let first = b"GET /pause HTTP/1.1\r\nHost: a\r\n\r\n";
+    for next in [false, true] {
+        hand::reset();
+        let mut config = crate::web::Config::default();
+        config.transport.clocks = clocks();
+        config.transport.write_timeout = Timeout::After(ms(5));
+        let input = [first.as_slice(), if next { GET } else { &[] }].concat();
+        let mut stream = Script::new(&input);
+        stream.delay[1] = ms(9);
+        let start = clock();
+        let served = serve_connection(stream, &app, config, Default::default(), Default::default());
+        assert!(clock() - start >= ms(9));
+        if next {
+            assert_eq!(served.err().unwrap().error.kind(), io::ErrorKind::TimedOut);
+        } else {
+            assert!(served.unwrap().is_none());
         }
     }
 }

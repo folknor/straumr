@@ -25,8 +25,8 @@ impl Idle {
 
 impl Keepalive {
     #[must_use]
-    pub fn new(idle: Duration) -> Self {
-        let Some(time) = crate::limit(idle) else {
+    pub fn new(idle: impl Into<crate::Timeout>) -> Self {
+        let crate::Timeout::After(time) = idle.into() else {
             return Self::Inherit;
         };
         Self::Set(Idle({
@@ -172,12 +172,15 @@ mod tests {
             Keepalive::Inherit => None,
             Keepalive::Set(Idle(time)) => Some(time),
         };
-        assert_eq!(idle(Duration::MAX), None);
-        assert_eq!(idle(Duration::ZERO), Some(tick));
-        assert_eq!(idle(tick), Some(tick));
-        assert_eq!(idle(tick + Duration::from_nanos(1)), Some(tick * 2));
+        assert_eq!(idle(crate::Timeout::Off), None);
+        assert_eq!(idle(crate::Timeout::After(Duration::ZERO)), Some(tick));
+        assert_eq!(idle(crate::Timeout::After(tick)), Some(tick));
         assert_eq!(
-            idle(Duration::from_secs(40_000)),
+            idle(crate::Timeout::After(tick + Duration::from_nanos(1))),
+            Some(tick * 2)
+        );
+        assert_eq!(
+            idle(crate::Timeout::After(Duration::from_secs(40_000))),
             Some(Duration::from_secs(32_767))
         );
     }

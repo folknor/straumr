@@ -7,10 +7,7 @@ use crate::{
     Admission, Cancelled, EventSink, ListenerEvent, ListensOn, StopSource, events::Counts,
     locks::RegistryLock, time::Deadline,
 };
-use std::{
-    sync::{Arc, OnceLock},
-    time::{Duration, Instant},
-};
+use std::sync::{Arc, OnceLock};
 use straumr_base::{RankedGuard, panics::contain};
 use straumr_time::Clock;
 
@@ -63,7 +60,7 @@ pub(crate) trait Driver {
 pub(crate) struct Registry<W> {
     pub(super) places: Places<W>,
     /// What a stop leaves the connections, once the server serves.
-    pub drain: Duration,
+    pub drain: straumr_time::Timeout,
     pub stop: Stop,
     news: News,
 }
@@ -84,7 +81,7 @@ pub(crate) enum Stop {
     /// could have registered, and none can register now, so there is no drain deadline.
     BeforeStart,
     /// Since then.
-    Draining(Instant),
+    Draining(straumr_time::Reading),
     /// A worker noticed the deadline under another lock. The listener
     /// still owes everyone the interruption.
     ExpiryPending,
@@ -123,7 +120,7 @@ impl<W> Registry<W> {
         self.stopped() || self.places.evicted(id)
     }
     #[cfg(test)]
-    pub fn grace(&self) -> Duration {
+    pub fn grace(&self) -> straumr_time::Timeout {
         self.places.grace
     }
     pub fn stopped(&self) -> bool {
@@ -134,7 +131,7 @@ impl<W> Registry<W> {
     /// Never while there is no stop. This looks at no clock.
     pub fn deadline(&self) -> Result<Deadline, Cancelled> {
         match self.stop {
-            Stop::No | Stop::BeforeStart | Stop::Clean => Ok(Deadline::NEVER),
+            Stop::No | Stop::BeforeStart | Stop::Clean => Ok(Deadline::Never),
             Stop::Draining(start) => Ok(Deadline::after(start, self.drain)),
             Stop::ExpiryPending => Err(Cancelled::DrainExpired),
             Stop::Cut(reason) => Err(reason.into()),
@@ -143,7 +140,7 @@ impl<W> Registry<W> {
 
     /// The same at `now`. An abort that has come since the clock was asked
     /// counts, and not a time that ended after it.
-    fn check(&mut self, now: Instant) -> Result<Deadline, Cancelled> {
+    fn check(&mut self, now: straumr_time::Reading) -> Result<Deadline, Cancelled> {
         let end = self.deadline()?;
         if end.passed(now) {
             let reason = Reason::Expired;
@@ -195,7 +192,7 @@ impl<D: Driver> Hall<D> {
     pub fn clock(&self) -> &Arc<dyn Clock> {
         self.configured().expect("configured before admission")
     }
-    pub fn now(&self) -> Instant {
+    pub fn now(&self) -> straumr_time::Reading {
         straumr_time::now(self.clock().as_ref())
     }
     pub fn lock(&self) -> RankedGuard<'_, Registry<D::Holder>> {
@@ -212,7 +209,12 @@ impl<D: Driver> Hall<D> {
     /// An untimed stop holds the lock continuously from the clock lookup
     /// through the stop, so configuration and admission cannot pass it.
     /// A configured clock can itself call back into the registry.
-    fn stopping_at(&self) -> (RankedGuard<'_, Registry<D::Holder>>, Option<Instant>) {
+    fn stopping_at(
+        &self,
+    ) -> (
+        RankedGuard<'_, Registry<D::Holder>>,
+        Option<straumr_time::Reading>,
+    ) {
         let state = self.lock();
         let Some(clock) = self.configured() else {
             return (state, None);
@@ -234,7 +236,11 @@ impl<D: Driver> Hall<D> {
         self.stop_at(self.lock(), None);
     }
 
-    fn stop_at(&self, mut state: RankedGuard<'_, Registry<D::Holder>>, now: Option<Instant>) {
+    fn stop_at(
+        &self,
+        mut state: RankedGuard<'_, Registry<D::Holder>>,
+        now: Option<straumr_time::Reading>,
+    ) {
         if state.stopped() {
             return;
         }
@@ -309,7 +315,7 @@ impl<D: Driver> Hall<D> {
     pub fn enter(
         self: &Arc<Self>,
         (id, listener): (u64, usize),
-        now: Instant,
+        now: straumr_time::Reading,
         holder: D::Holder,
     ) -> Option<Seat<D>> {
         #[cfg(all(feature = "web", feature = "tokio"))]
@@ -333,11 +339,11 @@ impl<D: Driver> Hall<D> {
         &self,
         demand: Option<Demand>,
         limit: usize,
-        now: Instant,
+        now: straumr_time::Reading,
     ) -> (Vec<Victim>, Deadline) {
         let mut state = self.lock();
         if state.stopped() {
-            return (Vec::new(), Deadline::NEVER);
+            return (Vec::new(), Deadline::Never);
         }
         let (victims, next) = state.places.evict(demand, limit, now);
         let calls = victims.iter().filter_map(|victim| {
@@ -367,7 +373,7 @@ impl<D: Driver> Hall<D> {
     /// before and after everything that it does, and all of them have the one registry.
     pub fn deadline(&self) -> Result<Deadline, Cancelled> {
         if !self.stopped() {
-            return Ok(Deadline::NEVER);
+            return Ok(Deadline::Never);
         }
         self.lock().deadline()
     }
@@ -376,11 +382,14 @@ impl<D: Driver> Hall<D> {
     /// `clock`. Do not ask the clock once the connection is known to be over.
     /// The clock itself can stop the server or abort a drain, so check the
     /// registry after the sample whenever there is a stop.
-    pub fn check(&self, clock: impl FnOnce() -> Instant) -> Result<(Instant, Deadline), Cancelled> {
+    pub fn check(
+        &self,
+        clock: impl FnOnce() -> straumr_time::Reading,
+    ) -> Result<(straumr_time::Reading, Deadline), Cancelled> {
         self.deadline()?;
         let now = clock();
         if !self.stopped() {
-            return Ok((now, Deadline::NEVER));
+            return Ok((now, Deadline::Never));
         }
         // An abort may have come meanwhile. Nobody is told of the end before
         // it is the reason for everybody.
@@ -402,7 +411,7 @@ impl<D: Driver> Hall<D> {
     }
 
     /// Whoever is left once the drain is over is counted and cut off in one step.
-    fn drain(&self, now: Instant) -> Drain {
+    fn drain(&self, now: straumr_time::Reading) -> Drain {
         let mut state = self.lock();
         let count = state.places.len();
         if count > 0
@@ -491,10 +500,10 @@ impl<D: Driver> Seat<D> {
         assert!(self.hall.lock().places.evict_now(self.id));
     }
     #[cfg(all(test, feature = "web", feature = "tokio"))]
-    pub fn mark_evicted(&self, demand: Option<Demand>, now: Instant) -> usize {
+    pub fn mark_evicted(&self, demand: Option<Demand>, now: straumr_time::Reading) -> usize {
         self.hall.lock().places.evict(demand, 1, now).0.len()
     }
-    pub fn idle(&self, since: Instant) -> bool {
+    pub fn idle(&self, since: straumr_time::Reading) -> bool {
         self.enter(|_| Some(Stage::Idle(since)))
     }
     pub fn resume(&self) {
@@ -557,7 +566,7 @@ impl<D: Driver> Term<D> {
         result
     }
     /// How it goes with the connections that are left after that, at `now`.
-    pub fn drain(&self, now: Instant) -> Drain {
+    pub fn drain(&self, now: straumr_time::Reading) -> Drain {
         let drain = self.hall.drain(now);
         self.tell();
         drain

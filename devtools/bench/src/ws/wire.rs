@@ -132,7 +132,11 @@ pub trait Impatient {
 
 impl Impatient for TimedSocket {
     fn wait(&mut self, wait: bool) {
-        self.set_read_timeout(Some(if wait { wire_limit() } else { Duration::ZERO }));
+        self.set_read_timeout(straumr_time::Timeout::After(if wait {
+            wire_limit()
+        } else {
+            Duration::ZERO
+        }));
     }
 }
 

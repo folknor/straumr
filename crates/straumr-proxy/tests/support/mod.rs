@@ -68,7 +68,7 @@ pub fn until_gone(
     let (gone, heads) = mpsc::channel();
     let addr = serve(move |mut s| {
         // Only the client ends it, not the time.
-        s.set_read_timeout(None);
+        s.set_read_timeout(straumr_time::Timeout::Off);
         let mut seen = Vec::new();
         loop {
             let mut head = Vec::new();
@@ -172,14 +172,7 @@ struct Peers {
 
 impl Peers {
     fn record(&self, operation: &'static str, error: &io::Error) {
-        use io::ErrorKind::{
-            BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected, UnexpectedEof,
-        };
-        // Clients drop tunnels without a TLS goodbye and abandon attempts on a deadline.
-        if matches!(
-            error.kind(),
-            BrokenPipe | ConnectionAborted | ConnectionReset | NotConnected | UnexpectedEof
-        ) {
+        if straumr_time::departed(error) || error.kind() == io::ErrorKind::UnexpectedEof {
             return;
         }
         // Never include the handshake bytes or credentials in a failure.
@@ -429,7 +422,7 @@ trait RelayEnd: Read + Write {
 
 impl RelayEnd for Peer {
     fn poll_reads(&mut self, tick: Duration) {
-        self.set_read_timeout(Some(tick));
+        self.set_read_timeout(straumr_time::Timeout::After(tick));
     }
     fn finish(&mut self) -> io::Result<()> {
         self.shutdown(Shutdown::Write)
@@ -438,7 +431,8 @@ impl RelayEnd for Peer {
 
 impl RelayEnd for TlsStream<Peer> {
     fn poll_reads(&mut self, tick: Duration) {
-        self.get_mut().set_read_timeout(Some(tick));
+        self.get_mut()
+            .set_read_timeout(straumr_time::Timeout::After(tick));
     }
     fn finish(&mut self) -> io::Result<()> {
         self.close()
@@ -454,7 +448,7 @@ fn relay(mut client: impl RelayEnd, rules: &Rules, log: &Log, peers: &Peers) {
     };
     let tick = Duration::from_millis(5);
     client.poll_reads(tick);
-    up.set_read_timeout(Some(tick));
+    up.set_read_timeout(straumr_time::Timeout::After(tick));
     pump(&mut client, &mut up, peers);
 }
 

@@ -1282,41 +1282,6 @@ There is also `tick` returning `None`, where `dead` is taken as the result. Only
 
 As an enum, "write after `dead`", "farewell on a broken transport" and "search end without a dead writer" could not be expressed. It also gives finding this entry its owner.
 
-## CON-110 - Does this I/O error say that the peer has gone?
-
-*Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
-
-| Site | Kinds |
-|---|---|
-| `session.rs::is_reset` | `ConnectionReset`, `BrokenPipe`, only without a payload |
-| `straumr-server/src/failure.rs::is_gone` | those, `ConnectionAborted`, `NotConnected` |
-| `straumr-ws/src/driver/mod.rs::departed` | those, `NotConnected`, and `ConnectionAborted` only with a system code |
-
-The WebSocket comment gives the reason for its last rule: Windows can report a reset as an abort, while an abort without a code is one of our own timeouts. The HTTP client lacks that rule, so there `connection_ended_without_input` would stay false on Windows in that case (inferred). Each site asks a slightly different follow-up question, but the base fact is one. Owner: `straumr_time::sockets`, next to `write_failed`, which already normalises a related Winsock quirk.
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-`Driver::departed` accepts `BrokenPipe`, `ConnectionReset`, `NotConnected`, and `ConnectionAborted` only with an OS code. It is careful because `over()` produces `ConnectionAborted` for our own timeouts. `is_gone` in `straumr-server/src/failure.rs` accepts every `ConnectionAborted` and relies on a separate `CutShort` test. The fuzzer's `losses.rs` has a third list without `ConnectionAborted`. An upgraded connection crosses from one rule to the other.
-
-Owner: a `Departure` classifier in `straumr-time`, next to `over` and `ended_by`, since only that crate knows which `ConnectionAborted` it made itself.
-
-*Hunter `test-kit`; paths relative to `crates/`.*
-
-| Site | Kinds |
-|---|---|
-| `family-tests/tests/common/mod.rs`, `allow_disconnect` | broken pipe, aborted, reset, not connected |
-| `straumr-ws/tests/dial.rs`, `disconnected` | the same four |
-| `straumr-proxy/tests/support/mod.rs`, `Peers::record` | those and `UnexpectedEof` |
-| `devtools/bench/src/http/peer.rs`, `disconnected` | without `NotConnected` |
-| `straumr-server/src/failure.rs`, `is_gone` | the four |
-| `straumr-ws/src/driver/mod.rs` | end of file too, and aborted only with a code of the system |
-
-They disagree. The production answers belong to other scopes, but they show what is missing: inside
-this family a `ConnectionAborted` without a system code is a *timeout* in disguise
-(`straumr_time::over`). Every test list accepts it as "the client left", so a server-side timeout in
-a peer is excused as a disconnect. The question should have one function in `straumr-time`, beside
-`over`, that knows this distinction. The kit's peers should use it.
-
 ## CON-112 - How much of the request has the transport taken, and has any of the password left?
 
 *Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
@@ -1516,30 +1481,6 @@ that has to match `Quiet::in_time`.
 
 **Owner:** `Quiet::poll`, taking `alive` as `Joining::poll` does already. What is left in the
 drivers is how to wait.
-
-## CON-125 - What `write_timeout` allows
-
-*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-One setting, four rules inside the web layer:
-
-| Where | Rule |
-|---|---|
-| HTTP/1.1 (`drive::send`, `Sink::send`) | a whole budget for each piece of up to a block; progress inside of it does not count |
-| HTTP/2 (`Conn::stall`, `Stream::stall`) | `Pace`: time spent waiting for each `BLOCK` bytes |
-| a parked session (`Outbox`: `moved`, `date`, `Stall`) | begins anew with *any* byte that the peer takes |
-| a session that took over (`Taken::write`) | a budget for each call |
-
-`TransportConfig::write_timeout` documents the first two (and the callback server, which has a
-fifth: one budget for the whole response). The session rules are described at `blocking::Stream`,
-and the one of a parked session is on purpose.
-
-They differ in what a slow peer can hold. A peer of a parked session that takes one byte just
-before each timeout keeps the queue, up to `session_output` (32 MiB by default), for as long as
-`connection_timeout` lets it. On HTTP/2 the same peer is cut off after one budget for each 16 KiB.
-
-**Owner:** `Pace`, which has the right model. Use it in `Outbox` for the queue, and for HTTP/1.1.
-If a session is to be more generous, say so in the setting and not in the mechanism.
 
 ## CON-126 - When a connection is over
 

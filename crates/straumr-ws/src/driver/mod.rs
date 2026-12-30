@@ -335,20 +335,8 @@ impl Pump {
     /// Without a code of the system a `ConnectionAborted` is not taken for that: a timeout that has
     /// ended a stream is one, and so is a server's own end of a connection.
     fn departed(&self, error: &io::Error) -> bool {
-        use io::ErrorKind::{
-            BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected, UnexpectedEof,
-        };
-        match error.kind() {
-            BrokenPipe | ConnectionReset | NotConnected => {
-                self.conn.gone() || self.conn.handshake_done()
-            }
-            ConnectionAborted if error.raw_os_error().is_some() => {
-                self.conn.gone() || self.conn.handshake_done()
-            }
-            // A TLS stream repeats the end it found to whoever closes it.
-            UnexpectedEof => self.conn.gone(),
-            _ => false,
-        }
+        (straumr_time::departed(error) && (self.conn.gone() || self.conn.handshake_done()))
+            || (error.kind() == io::ErrorKind::UnexpectedEof && self.conn.gone())
     }
 
     /// The stream has found in a read that it can send nothing any more. That is a failed write.

@@ -66,8 +66,11 @@ fn the_defaults_are_those_of_the_configuration() {
         blocking::Server::new(App::default()).config,
     ] {
         let tcp = config.transport.tcp;
-        assert_eq!(tcp.keepalive, Duration::from_secs(60));
-        assert_eq!(tcp.user_timeout_floor, Duration::from_secs(90));
+        assert_eq!(
+            tcp.keepalive,
+            straumr_time::Timeout::After(Duration::from_secs(60))
+        );
+        assert_eq!(tcp.user_timeout_floor, straumr_time::Timeout::Off);
     }
 }
 
@@ -77,8 +80,8 @@ async fn an_accepted_socket_has_the_keepalive_asked_for() {
     for (asked, expected) in [
         // As it comes.
         (None, Some(Duration::from_secs(60))),
-        (Some(unusual), Some(unusual)),
-        (Some(Duration::MAX), None),
+        (Some(unusual.into()), Some(unusual)),
+        (Some(straumr_time::Timeout::Off), None),
     ] {
         let listener = TcpListener::loopback();
         let _peer = TcpStream::dial(listener.local_addr().unwrap())

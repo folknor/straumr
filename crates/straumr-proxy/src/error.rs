@@ -461,6 +461,8 @@ reasons! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum UnsupportedFeature {
+    /// A blocking operation needs an independent clock.
+    BlockingClock,
     Socks4Password,
     SocksPath,
     SocksHeaders,
@@ -481,6 +483,7 @@ impl fmt::Display for UnsupportedFeature {
             Self::Ipv6ThroughSocks4 => "an IPv6 target through SOCKS 4",
             Self::ProviderScheme => "a login scheme the provider does not offer",
             Self::NtlmWithoutUnicode => "an NTLM proxy without Unicode",
+            Self::BlockingClock => "a runtime-dependent clock for blocking code",
             Self::BlockingStream => "a stream without a socket for blocking code",
         })
     }

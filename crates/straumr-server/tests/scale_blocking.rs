@@ -43,7 +43,8 @@ fn scale_idle_blocking() {
     });
     let mut server = Server::new(app).tcp(listener);
     server.admission.max_connections = N + 1;
-    server.config.exchange.head_timeouts.idle = Some(Duration::from_secs(180));
+    server.config.exchange.head_timeouts.idle =
+        Some(straumr_time::Timeout::After(Duration::from_secs(180)));
     let stop = server.shutdown_handle();
     let running = std::thread::spawn(move || server.serve());
     let (rss, threads) = (status("VmRSS:"), status("Threads:"));

@@ -55,7 +55,7 @@ fn two_requests(policy: ServerPolicy, trusted: bool) {
         connector: Arc::new(Direct(tls)),
         protocol: ProtocolPolicy::NegotiateHttp2OverTls,
         addresses: [("localhost", address)].try_into().unwrap(),
-        total_timeout: patience(),
+        total_timeout: straumr_time::Timeout::After(patience()),
         ..Config::default()
     })
     .unwrap();

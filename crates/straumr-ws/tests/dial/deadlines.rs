@@ -6,6 +6,7 @@ use std::{
 };
 use straumr_http::{Clock, Sleep};
 use straumr_test_support::{HandClock, watched, when_woken, woken_within};
+use straumr_time::Timeout;
 use straumr_ws::Keepalive;
 
 /// The time there is to dial, on a clock that is moved once the dial waits.
@@ -29,7 +30,7 @@ fn silent_while(clock: &Arc<HandClock>) -> Server {
     let clock = Arc::clone(clock);
     serve(move |mut s| {
         // However long either takes: only the clock counts.
-        s.set_read_timeout(None);
+        s.set_read_timeout(Timeout::Off);
         let mut start = [0; 5];
         s.read_exact(&mut start).unwrap();
         if start[0] == 22 {
@@ -50,7 +51,10 @@ fn test_deadline_at_each_stage() {
     let silent = silent_while(&clock);
     let (proxy, _) = proxy();
     let (_, policy) = identity(&[]);
-    let short = |d: Dialer| d.with_timeout(DIAL_TIME).with_clock(clock.handle());
+    let short = |d: Dialer| {
+        d.with_timeout(Timeout::After(DIAL_TIME))
+            .with_clock(clock.handle())
+    };
     let local = format!("ws://{silent}/");
     let secure = format!("wss://{silent}/");
     for (url, dialer, stage) in [
@@ -90,7 +94,7 @@ fn test_deadline_at_each_stage() {
         });
     }
     // No time at all: the first thing that has to wait is what ran out.
-    let none = Dialer::new().with_timeout(Duration::ZERO);
+    let none = Dialer::new().with_timeout(Timeout::After(Duration::ZERO));
     fails("ws://localhost:9/", &request(), &none, |e| {
         assert!(
             e.timeout_stage() == Some(Stage::Transport(straumr_http::ConnectorStage::Resolve)),
@@ -101,7 +105,10 @@ fn test_deadline_at_each_stage() {
 
 #[test]
 fn test_timeouts_can_be_off_or_huge() {
-    for timeout in [Duration::MAX, Duration::MAX - Duration::from_nanos(1)] {
+    for timeout in [
+        Timeout::Off,
+        Timeout::After(Duration::MAX - Duration::from_nanos(1)),
+    ] {
         // Exercise the drivers' own timers too, including their handling of overflow.
         for clock in [Some(HandClock::new()), None] {
             watched(patience(), move || echo_with_timeout(timeout, clock));
@@ -109,7 +116,7 @@ fn test_timeouts_can_be_off_or_huge() {
     }
 }
 
-fn echo_with_timeout(timeout: Duration, clock: Option<Arc<HandClock>>) {
+fn echo_with_timeout(timeout: Timeout, clock: Option<Arc<HandClock>>) {
     let mut dialer = Dialer::new().with_timeout(timeout);
     if let Some(clock) = &clock {
         dialer = dialer.with_clock(clock.handle());
@@ -119,7 +126,7 @@ fn echo_with_timeout(timeout: Duration, clock: Option<Arc<HandClock>>) {
         // request for echo and look while the upgrade still needs our reply.
         assert_eq!(s.peek(&mut [0]).unwrap(), 1);
         if let Some(clock) = &clock {
-            if timeout == Duration::MAX {
+            if timeout == Timeout::Off {
                 assert!(clock.pending().is_empty());
             } else {
                 assert!(clock.waits(straumr_time::MAX_WAIT), "{:?}", clock.pending());
@@ -130,8 +137,8 @@ fn echo_with_timeout(timeout: Duration, clock: Option<Arc<HandClock>>) {
     let url = format!("ws://{server}/ws?v=1");
     works_tokio(&url, &dialer);
     let (mut ws, _) = blocking::dial(&url, &request(), &dialer).unwrap();
-    ws.get_mut().set_read_timeout(Some(timeout));
-    ws.get_mut().set_write_timeout(Some(timeout));
+    ws.get_mut().set_read_timeout(timeout);
+    ws.get_mut().set_write_timeout(timeout);
     assert_eq!(ws.read().unwrap(), Message::text("/ws?v=1"));
     ws.send_text("hi").unwrap();
     assert_eq!(ws.read().unwrap(), Message::text("hi"));
@@ -147,6 +154,11 @@ struct Leap {
 
 // own clock: it stands still for the dial and leaps after it.
 impl Clock for Leap {
+    fn base(&self) -> straumr_time::TimeBase {
+        static ID: std::sync::LazyLock<straumr_time::Timeline> =
+            std::sync::LazyLock::new(straumr_time::Timeline::unique);
+        straumr_time::TimeBase::Independent(*ID)
+    }
     fn now(&self) -> Instant {
         *self.now.lock().unwrap()
     }
@@ -185,7 +197,7 @@ fn test_the_clock_of_the_dialer_runs_the_open_connection() {
     assert_eq!(ws.read().unwrap(), Message::text("/ws?v=1"));
     clock.leaping.store(true, Ordering::SeqCst);
     // The stream's timeouts and the keepalive are on the same clock.
-    ws.get_mut().set_read_timeout(Some(HOUR / 3));
+    ws.get_mut().set_read_timeout(Timeout::After(HOUR / 3));
     let received = clock.now();
     for _ in 0..2 {
         assert!(ws.read().unwrap_err().is_timeout());
@@ -280,7 +292,7 @@ fn test_an_upgrade_that_ends_too_late_is_a_timeout() {
     });
     let dialer = Dialer::new()
         .with_connector(Arc::new(Jump(Arc::clone(&clock))))
-        .with_timeout(DIAL_TIME)
+        .with_timeout(Timeout::After(DIAL_TIME))
         .with_clock(clock);
     // The client abandons the connection as soon as it reads the upgrade.
     let server = serve(|s| {
@@ -332,7 +344,7 @@ fn test_deadline_while_connecting() {
     let clock = HandClock::new();
     let dialer = Dialer::new()
         .with_connector(Arc::new(Unanswered(Arc::clone(&clock))))
-        .with_timeout(DIAL_TIME)
+        .with_timeout(Timeout::After(DIAL_TIME))
         .with_clock(clock.handle());
     fails(&format!("ws://{addr}/"), &request(), &dialer, |e| {
         assert!(

@@ -74,7 +74,10 @@ mod tests {
         assert_eq!(answer(&none, &rx), Ok(7));
         drop(tx);
         assert_eq!(answer(&none, &rx), Err(NoAnswer::Gone));
-        for long in [Duration::MAX, Duration::MAX - Duration::from_nanos(1)] {
+        for long in [
+            straumr_time::Timeout::Off,
+            straumr_time::Timeout::After(Duration::MAX - Duration::from_nanos(1)),
+        ] {
             let (tx, rx) = async_channel::bounded(1);
             let end = Cutoff::after(Arc::new(SystemClock), long);
             std::thread::scope(|scope| {

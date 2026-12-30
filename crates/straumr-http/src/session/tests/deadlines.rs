@@ -1,11 +1,12 @@
 use super::*;
+use straumr_time::Timeout;
 
 /// The pump was held up for as long as the peer may take, by a blocked
 /// runtime for example. What the peer did in time counts.
 #[test]
 fn what_lies_ready_comes_before_the_verdict_on_the_peer() {
     for ready in [true, false] {
-        let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
         p.run();
         p.pass(HEAD);
         if ready {
@@ -82,7 +83,7 @@ fn a_total_that_has_passed_is_the_reason_whatever_lies_ready() {
 /// The largest DATA frame every peer may send does not fit in one read.
 #[test]
 fn a_frame_that_takes_two_reads_is_ready_too() {
-    let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
     p.push(&SETTINGS);
     p.run();
     p.push(&H2_HEAD);
@@ -107,7 +108,7 @@ fn a_frame_that_takes_two_reads_is_ready_too() {
 fn a_window_that_lies_ready_lets_the_upload_go_on() {
     for ready in [true, false] {
         let body = Body::bytes("abcdefg");
-        let (mut p, mut call) = pumped(h2, Duration::MAX, body);
+        let (mut p, mut call) = pumped(h2, Timeout::Off, body);
         // SETTINGS_INITIAL_WINDOW_SIZE = 3.
         p.push(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3]);
         p.run();
@@ -131,7 +132,7 @@ fn a_window_that_lies_ready_lets_the_upload_go_on() {
 #[test]
 fn a_request_without_an_answer_in_time_sends_no_more_of_its_body() {
     let body = Body::bytes("abcdefg");
-    let (mut p, mut call) = pumped(h2, Duration::MAX, body);
+    let (mut p, mut call) = pumped(h2, Timeout::Off, body);
     p.push(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3]);
     p.run();
     p.pass(HEAD);
@@ -145,7 +146,7 @@ fn a_request_without_an_answer_in_time_sends_no_more_of_its_body() {
 #[test]
 fn an_answer_to_a_ping_that_lies_ready_counts() {
     for ready in [true, false] {
-        let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+        let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
         p.push(&SETTINGS);
         p.run();
         let before = p.output();
@@ -226,7 +227,7 @@ fn what_a_reader_gives_after_the_total_is_not_sent() {
 fn a_new_ping_has_all_of_its_time() {
     let tick = Duration::from_millis(1);
     for written in [false, true] {
-        let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+        let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
         p.push(&SETTINGS);
         p.run();
         p.pass(PING_INTERVAL);
@@ -260,7 +261,7 @@ fn no_request_goes_out_behind_an_overdue_ping() {
         (true, PING_TIMEOUT),
         (false, PING_TIMEOUT),
     ] {
-        let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+        let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
         p.push(&SETTINGS);
         p.run();
         // `:status: 204`, and the end of the stream.
@@ -276,7 +277,7 @@ fn no_request_goes_out_behind_an_overdue_ping() {
         p.pass(PING_TIMEOUT - stall / 2);
         p.script.0.lock().unwrap().stall = stall;
         let second = p.entry.reserve().unwrap();
-        let mut call = queued(second, Deadline::NEVER, Body::empty());
+        let mut call = queued(second, Deadline::Never, Body::empty());
         if ready {
             p.push(&ping);
         }
@@ -295,7 +296,7 @@ fn no_request_goes_out_behind_an_overdue_ping() {
 /// The flush was still owed when the pump was held up.
 #[test]
 fn what_a_flush_makes_ready_comes_before_the_verdict() {
-    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
     p.script.0.lock().unwrap().flushes = false;
     p.run();
     p.pass(HEAD);
@@ -311,7 +312,7 @@ fn what_a_flush_makes_ready_comes_before_the_verdict() {
 /// Others on the connection cannot keep a stream that stands still.
 #[test]
 fn the_verdict_comes_even_if_there_is_always_more_to_read() {
-    let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
     p.push(&SETTINGS);
     p.run();
     p.push(&H2_HEAD);
@@ -330,7 +331,7 @@ fn the_verdict_comes_even_if_there_is_always_more_to_read() {
 /// The last read was ready, so the socket will not wake the pump.
 #[test]
 fn a_pump_that_stops_with_work_left_comes_back_by_itself() {
-    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
     p.run();
     let n = PUMP_STEPS_PER_POLL + 1;
     p.push(format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\n").as_bytes());
@@ -348,14 +349,14 @@ fn a_pump_that_stops_with_work_left_comes_back_by_itself() {
 /// for the answer to a request that goes out now.
 #[test]
 fn no_request_goes_out_on_the_word_of_an_interrupted_read() {
-    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
     p.run();
     p.push(b"HTTP/1.1 204 No Content\r\n\r\n");
     p.run();
     drop(call.answer().unwrap());
     let sent = p.output();
     let second = p.entry.reserve().unwrap();
-    let mut call = queued(second, Deadline::NEVER, Body::empty());
+    let mut call = queued(second, Deadline::Never, Body::empty());
     p.interrupt(Interruptions {
         read: usize::MAX,
         ..Default::default()
@@ -380,14 +381,14 @@ fn no_request_goes_out_on_the_word_of_an_interrupted_read() {
 #[test]
 fn no_request_goes_out_on_the_word_of_a_read_that_was_put_off() {
     for surplus in [true, false] {
-        let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
         p.run();
         p.push(b"HTTP/1.1 204 No Content\r\n\r\n");
         p.run();
         drop(call.answer().unwrap());
         let sent = p.output();
         let second = p.entry.reserve().unwrap();
-        let mut call = queued(second, Deadline::NEVER, Body::empty());
+        let mut call = queued(second, Deadline::Never, Body::empty());
         p.put_off(usize::MAX);
         for _ in 0..PUMP_STEPS_PER_POLL * 3 {
             assert!(p.turn());
@@ -413,7 +414,7 @@ fn no_request_goes_out_on_the_word_of_a_read_that_was_put_off() {
 #[test]
 fn reads_that_are_put_off_come_before_the_verdict_and_do_not_put_it_off() {
     let overdue = || {
-        let (mut p, call) = pumped(h1, Duration::MAX, Body::empty());
+        let (mut p, call) = pumped(h1, Timeout::Off, Body::empty());
         p.run();
         p.pass(HEAD);
         (p, call)
@@ -435,7 +436,7 @@ fn reads_that_are_put_off_come_before_the_verdict_and_do_not_put_it_off() {
 
     // Each time one read finds nothing while the flush is interrupted, and the next is
     // put off while the flush waits.
-    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
     p.interrupt(Interruptions {
         flush: usize::MAX,
         ..Default::default()
@@ -463,7 +464,7 @@ fn reads_that_are_put_off_come_before_the_verdict_and_do_not_put_it_off() {
 #[test]
 fn reads_that_are_put_off_after_a_failed_write_have_an_end() {
     for found in [true, false] {
-        let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
         p.script.0.lock().unwrap().breaks = Some(Vec::new());
         assert!(!p.turn() && !p.done);
         p.put_off(if found { 5 } else { usize::MAX });
@@ -489,7 +490,7 @@ fn reads_that_are_put_off_after_a_failed_write_have_an_end() {
 #[test]
 fn interrupted_reads_come_before_the_verdict_and_do_not_put_it_off() {
     for endless in [false, true] {
-        let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
         p.run();
         p.pass(HEAD);
         p.push(b"HTTP/1.1 204 No Content\r\n\r\n");
@@ -510,7 +511,7 @@ fn interrupted_reads_come_before_the_verdict_and_do_not_put_it_off() {
 #[test]
 fn interrupted_writes_and_flushes_are_made_again() {
     for given_up in [true, false] {
-        let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+        let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
         p.interrupt(Interruptions {
             write: usize::MAX,
             ..Default::default()
@@ -545,7 +546,7 @@ fn interrupted_writes_and_flushes_are_made_again() {
 /// What a connector says of an interruption is its own type, and goes unread.
 #[test]
 fn the_error_of_an_interruption_can_panic_as_it_is_dropped() {
-    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
     p.script.0.lock().unwrap().bombs = true;
     p.interrupt(Interruptions {
         read: 1,
@@ -571,7 +572,7 @@ fn the_error_of_an_interruption_can_panic_as_it_is_dropped() {
 
 #[test]
 fn a_ping_that_is_interrupted_does_not_put_off_its_limit() {
-    let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
     p.push(&SETTINGS);
     p.run();
     p.interrupt(Interruptions {
@@ -590,7 +591,7 @@ fn a_ping_that_is_interrupted_does_not_put_off_its_limit() {
 /// for it ends all the same, whatever limits there are.
 #[test]
 fn interrupted_reads_after_a_failed_write_are_no_silence_and_have_an_end() {
-    let (mut p, mut call) = pumped(h1, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h1, Timeout::Off, Body::empty());
     p.script.0.lock().unwrap().breaks = Some(Vec::new());
     assert!(!p.turn() && !p.done);
     p.interrupt(Interruptions {
@@ -601,7 +602,7 @@ fn interrupted_reads_after_a_failed_write_are_no_silence_and_have_an_end() {
     p.run();
     assert_eq!(call.answer().unwrap().0.status.as_u16(), 413);
 
-    let (mut p, mut call) = pumped(h2, Duration::MAX, Body::empty());
+    let (mut p, mut call) = pumped(h2, Timeout::Off, Body::empty());
     p.script.0.lock().unwrap().breaks = Some(Vec::new());
     p.interrupt(Interruptions {
         read: usize::MAX,

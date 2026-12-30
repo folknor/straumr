@@ -27,10 +27,10 @@ pub struct Clocks {
     /// own: that of the Tokio runtime a `web::runtime` driver is started in, and the system's
     /// everywhere else.
     ///
-    /// The blocking servers need a clock whose sleeps end while their threads wait, which that
-    /// of a Tokio runtime does only if another thread runs the runtime. No clock can wake a
+    /// The blocking servers require clocks that advance independently. A current-thread
+    /// Tokio clock is rejected by blocking waits. No clock can wake a
     /// thread that waits for a socket. On one that does not
-    /// [keep the system's time](Clock::keeps_system_time) such a thread looks up now and then:
+    /// [keep the system's time](straumr_time::keeps_system_time) such a thread looks up now and then:
     /// one that reads every [`read_slice`](crate::TransportConfig::read_slice), and one that
     /// writes at least every tenth of a second. A [`Stream`](crate::blocking::Stream) of your
     /// own is given all the time that is left for a write.
@@ -63,6 +63,14 @@ thread_local! {
 }
 
 impl Clocks {
+    pub(crate) fn check_blocking(&self) -> Result<(), crate::InvalidSetting> {
+        if straumr_time::BlockingClock::supports(self.clock().as_ref()) {
+            Ok(())
+        } else {
+            Err(crate::InvalidSetting::BlockingClock)
+        }
+    }
+
     /// The monotonic clock, or the system's if there is none.
     #[must_use]
     pub fn clock(&self) -> &Arc<dyn Clock> {
@@ -73,7 +81,7 @@ impl Clocks {
 
     /// The monotonic time.
     #[must_use]
-    pub fn now(&self) -> Instant {
+    pub fn now(&self) -> straumr_time::Reading {
         straumr_time::now(self.clock().as_ref())
     }
 
@@ -90,17 +98,17 @@ impl Clocks {
 
     /// How long a wait for a socket may take before the clock is asked again, for one that
     /// does not end such a wait by itself.
-    pub(crate) fn look(&self) -> std::time::Duration {
+    pub(crate) fn look(&self) -> straumr_time::Remaining {
         look(&**self.clock())
     }
 }
 
 /// See [`Clocks::look`].
-pub(crate) fn look(clock: &dyn Clock) -> std::time::Duration {
+pub(crate) fn look(clock: &dyn Clock) -> straumr_time::Remaining {
     if straumr_time::keeps_system_time(clock) {
-        straumr_time::MAX_WAIT
+        straumr_time::Remaining::Unlimited
     } else {
-        straumr_time::sockets::SAMPLE
+        straumr_time::Remaining::For(straumr_time::sockets::SAMPLE)
     }
 }
 
@@ -137,11 +145,14 @@ pub(crate) mod hand {
     thread_local! {
         static HAND: Arc<HandClock> = HandClock::new();
     }
-    pub fn now() -> Instant {
+    pub fn now() -> straumr_time::Reading {
         HAND.with(|hand| hand.time())
     }
-    pub fn set(now: Instant) {
-        HAND.with(|hand| hand.set(now));
+    pub fn reset() {
+        HAND.with(|hand| hand.set(Instant::now()));
+    }
+    pub fn set(now: straumr_time::Reading) {
+        HAND.with(|hand| hand.set(now.on(hand.base())));
     }
     pub fn pass(by: Duration) {
         HAND.with(|hand| hand.advance(by));

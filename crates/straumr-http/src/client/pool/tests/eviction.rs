@@ -1,4 +1,5 @@
 use super::*;
+use straumr_time::Timeout;
 
 #[tokio::test]
 async fn checkout_observes_idle_expiry_before_the_pump_runs() {
@@ -8,12 +9,17 @@ async fn checkout_observes_idle_expiry_before_the_pump_runs() {
         max_connections_per_host: crate::ConnectionsPerHost::new(1).unwrap(),
         ..Config::default()
     };
-    let timeout = cfg.idle_pool.unwrap().timeout.get();
+    let timeout = cfg
+        .idle_pool
+        .unwrap()
+        .timeout
+        .get()
+        .expect("finite test budget");
     let pool = Pool::new(&cfg, ClientPurpose::Application);
     let a = key("a.test");
     let home = home();
     let clock = straumr_test_support::HandClock::new();
-    let end = Cutoff::after(clock.handle(), Duration::MAX);
+    let end = Cutoff::after(clock.handle(), Timeout::Off);
     let checkout = || pool.test_checkout(&a, Protocol::Http1, Shared, &home, None, &end);
     let Checkout::Dial(ticket) = checkout().await.unwrap() else {
         panic!()
@@ -38,12 +44,17 @@ async fn an_idle_connection_arms_no_new_timer() {
     use tokio_util::compat::TokioAsyncReadCompatExt;
 
     let cfg = Config::default();
-    let timeout = cfg.idle_pool.unwrap().timeout.get();
+    let timeout = cfg
+        .idle_pool
+        .unwrap()
+        .timeout
+        .get()
+        .expect("finite test budget");
     let pool = Pool::new(&cfg, ClientPurpose::Application);
     let a = key("a.test");
     let home = home();
     let clock = straumr_test_support::HandClock::new();
-    let end = Cutoff::after(clock.handle(), Duration::MAX);
+    let end = Cutoff::after(clock.handle(), Timeout::Off);
     let checkout = || pool.test_checkout(&a, Protocol::Http1, Shared, &home, None, &end);
     let Checkout::Dial(ticket) = checkout().await.unwrap() else {
         panic!()
@@ -76,7 +87,7 @@ async fn idle_limit_retires_excess_without_another_checkout() {
 
     let cfg = Config {
         idle_pool: Some(IdlePool {
-            timeout: NonZeroDuration::new(Duration::MAX).unwrap(),
+            timeout: Timeout::Off,
             max_per_host: NonZeroUsize::new(1).unwrap(),
         }),
         ..Config::default()
@@ -175,7 +186,7 @@ async fn a_connection_over_the_idle_limit_is_there_for_callers_that_wait() {
     for then in [Takes, GateOpens, DialFails, GivesUp] {
         let mut cfg = Config {
             idle_pool: Some(IdlePool {
-                timeout: NonZeroDuration::new(Duration::MAX).unwrap(),
+                timeout: Timeout::Off,
                 max_per_host: NonZeroUsize::new(1).unwrap(),
             }),
             ..Config::default()
@@ -271,7 +282,7 @@ async fn an_excess_connection_is_the_first_to_give_way() {
             max_connections_per_host: crate::ConnectionsPerHost::new(if same_host { 2 } else { 9 })
                 .unwrap(),
             idle_pool: Some(IdlePool {
-                timeout: NonZeroDuration::new(Duration::MAX).unwrap(),
+                timeout: Timeout::Off,
                 max_per_host: NonZeroUsize::new(1).unwrap(),
             }),
             ..Config::default()
@@ -330,7 +341,7 @@ async fn an_excess_connection_is_the_first_to_give_way() {
 async fn a_new_connection_over_the_idle_limit_is_there_for_who_waits() {
     let cfg = Config {
         idle_pool: Some(IdlePool {
-            timeout: NonZeroDuration::new(Duration::MAX).unwrap(),
+            timeout: Timeout::Off,
             max_per_host: NonZeroUsize::new(1).unwrap(),
         }),
         ..Config::default()

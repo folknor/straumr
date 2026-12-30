@@ -428,7 +428,7 @@ mod tests {
         };
         use straumr_test_support::{HandClock, patience, watched};
 
-        const LIMIT: Duration = Duration::from_millis(100);
+        const LIMIT: std::time::Duration = std::time::Duration::from_millis(100);
         struct Queued(Arc<HandClock>);
         impl Connector for Queued {
             fn connect(&self, target: Target) -> Connect<'_> {
@@ -450,7 +450,8 @@ mod tests {
         config.dial.dns = pool;
         config.clock = Some(clock.handle());
         config.connector = Arc::new(Queued(clock));
-        config.connect_timeout = crate::NonZeroDuration::new(LIMIT).unwrap();
+        config.connect_timeout =
+            straumr_time::Timeout::After(crate::NonZeroDuration::new(LIMIT).unwrap());
         let client = BlockingClient::try_new(config).unwrap();
         let request = Request::get("http://example.invalid/").unwrap();
         let error = watched(patience(), move || client.send(request).err().unwrap());

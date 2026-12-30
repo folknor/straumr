@@ -1,4 +1,5 @@
 use super::*;
+use straumr_time::Timeout;
 
 #[test]
 fn driver_pool_expiry_and_unread_drop() {
@@ -20,7 +21,7 @@ fn driver_pool_expiry_and_unread_drop() {
         let c = BlockingClient::try_new(Config {
             clock: Some(clock.handle()),
             idle_pool: Some(straumr_http::IdlePool {
-                timeout: straumr_http::NonZeroDuration::new(T).unwrap(),
+                timeout: Timeout::After(straumr_http::NonZeroDuration::new(T).unwrap()),
                 ..Config::default().idle_pool.unwrap()
             }),
             ..setup()
@@ -31,7 +32,7 @@ fn driver_pool_expiry_and_unread_drop() {
             drop(r);
         } else {
             assert_eq!(r.text().unwrap(), "a");
-            let expiry = clock.now() + T;
+            let expiry = clock.time() + T;
             until(
                 "the pool idle timer",
                 || waiting_for(&clock, expiry) > 0,
@@ -66,7 +67,7 @@ fn driver_reuses_the_only_connection_as_soon_as_a_response_ends() {
     let c = BlockingClient::try_new(Config {
         max_connections_per_host: straumr_http::ConnectionsPerHost::new(1).unwrap(),
         redirects: Redirect::SameOrigin(std::num::NonZeroUsize::MIN),
-        total_timeout: Duration::from_secs(60),
+        total_timeout: Timeout::After(Duration::from_secs(60)),
         ..setup()
     })
     .unwrap();
@@ -101,7 +102,7 @@ fn driver_an_abandoned_response_makes_room_for_the_next_request() {
         let mut cfg = Config {
             max_connections_per_host: straumr_http::ConnectionsPerHost::new(per_host).unwrap(),
             redirects: Redirect::SameOrigin(std::num::NonZeroUsize::MIN),
-            total_timeout: Duration::from_secs(60),
+            total_timeout: Timeout::After(Duration::from_secs(60)),
             ..setup()
         };
         cfg.limits.connections = straumr_http::ConnectionCount::new(total).unwrap();
@@ -131,7 +132,7 @@ fn driver_an_abandoned_response_makes_room_for_the_next_request() {
         protocol: ProtocolPolicy::Http2PriorKnowledgeOnHttp,
         max_connections_per_host: straumr_http::ConnectionsPerHost::new(1).unwrap(),
         redirects: Redirect::SameOrigin(std::num::NonZeroUsize::MIN),
-        total_timeout: Duration::from_secs(60),
+        total_timeout: Timeout::After(Duration::from_secs(60)),
         ..setup()
     };
     cfg.limits.h2_streams(straumr_http::StreamCount(1)).unwrap();
@@ -232,10 +233,10 @@ fn driver_waits_for_the_slot_of_a_connection_that_is_closing() {
     thread::scope(|scope| {
         // Only the second checkout has this deadline. It must have
         // reached the gate before the first socket is allowed to close.
-        let expiry = clock.now() + T;
+        let expiry = clock.time() + T;
         let next = scope.spawn(|| {
             let mut request = get();
-            request.timeout = Some(T);
+            request.timeout = Some(Timeout::After(T));
             c.send(request).unwrap().status
         });
         until(
@@ -338,7 +339,7 @@ fn driver_shares_connections_between_paths_that_go_the_same_way() {
     assert_eq!(lost.kind(), ErrorKind::Proxy);
     assert!(lost.unprocessed());
     let hurried = BlockingClient::try_new(Config {
-        connect_timeout: NonZeroDuration::new(T).unwrap(),
+        connect_timeout: Timeout::After(NonZeroDuration::new(T).unwrap()),
         ..config
     })
     .unwrap();

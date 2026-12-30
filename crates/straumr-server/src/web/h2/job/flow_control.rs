@@ -5,6 +5,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
     task::Waker,
 };
+use straumr_time::Timeout;
 
 fn get() -> straumr_http_core::h2::conn::ReplyTo {
     use straumr_http_core::h2::conn::{AfterHeaders, ClientConn, ServerConn};
@@ -26,7 +27,7 @@ fn a_reset_only_accounts_for_its_own_upload_error() {
     for failed_first in [false, true] {
         let state = UploadState::duplex(
             BodyFraming::Chunked,
-            Deadline::NEVER,
+            Deadline::Never,
             &crate::clock::system(),
         );
         if failed_first {
@@ -46,8 +47,8 @@ fn a_reset_only_accounts_for_its_own_upload_error() {
 /// What the connection gets of a reply that never has to wait for anything else.
 fn sent(mut reply: Reply) -> (Result<(), Failed>, Vec<Part>) {
     let clock = crate::clock::system();
-    let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, &clock);
-    let pace = std::time::Duration::MAX;
+    let state = UploadState::duplex(BodyFraming::None, Deadline::Never, &clock);
+    let pace = Timeout::Off;
     let mail = Mail::new(
         straumr_http_core::h2::frame::StreamId::new(1).unwrap(),
         Arc::default(),
@@ -84,8 +85,8 @@ fn a_source_in_the_middle_of_an_event_is_polled_again_and_keeps_nobody() {
     let waker = Waker::from(Arc::clone(&calls));
     let mut cx = Context::from_waker(&waker);
     let clock = hand::clock();
-    let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, &clock);
-    let pace = std::time::Duration::MAX;
+    let state = UploadState::duplex(BodyFraming::None, Deadline::Never, &clock);
+    let pace = Timeout::Off;
     let mail = Mail::new(
         straumr_http_core::h2::frame::StreamId::new(1).unwrap(),
         Arc::default(),
@@ -94,7 +95,7 @@ fn a_source_in_the_middle_of_an_event_is_polled_again_and_keeps_nobody() {
         pace,
     );
     let mut cfg = Config {
-        silence: std::time::Duration::from_nanos(1),
+        silence: Timeout::After(std::time::Duration::from_nanos(1)),
         ..Config::default()
     };
     cfg.transport.clocks = hand::clocks();
@@ -170,13 +171,13 @@ fn blocked_producer(disconnect: bool) {
     let mut reply = Reply::chunks(FinalStatus::OK, None, pieces)
         .trailers(async { Ok(Trailers::new().field("grpc-status", "0")) });
     let clock = crate::clock::system();
-    let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, &clock);
+    let state = UploadState::duplex(BodyFraming::None, Deadline::Never, &clock);
     let mail = Mail::new(
         straumr_http_core::h2::frame::StreamId::new(1).unwrap(),
         Arc::default(),
         Arc::new(state),
         clock,
-        std::time::Duration::MAX,
+        Timeout::Off,
     );
     let mut page = Page {
         timed_sources: true,
@@ -227,8 +228,8 @@ fn what_ends_a_joined_block_waits_for_flow_control() {
             Ok(Trailers::new().field("grpc-status", "0"))
         });
         let clock = crate::clock::system();
-        let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, &clock);
-        let pace = std::time::Duration::MAX;
+        let state = UploadState::duplex(BodyFraming::None, Deadline::Never, &clock);
+        let pace = Timeout::Off;
         let mail = Mail::new(
             straumr_http_core::h2::frame::StreamId::new(1).unwrap(),
             Arc::default(),
@@ -272,13 +273,13 @@ fn trailers_of_a_buffered_reply_wait_for_flow_control() {
         Ok(Trailers::new().field("grpc-status", "0"))
     });
     let clock = crate::clock::system();
-    let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, &clock);
+    let state = UploadState::duplex(BodyFraming::None, Deadline::Never, &clock);
     let mail = Mail::new(
         straumr_http_core::h2::frame::StreamId::new(1).unwrap(),
         Arc::default(),
         Arc::new(state),
         clock,
-        std::time::Duration::MAX,
+        Timeout::Off,
     );
     let mut page = Page {
         timed_sources: true,

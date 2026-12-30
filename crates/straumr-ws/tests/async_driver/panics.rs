@@ -26,6 +26,11 @@ impl Brittle {
 
 // own clock: a sleep of it can panic when it is dropped.
 impl Clock for Brittle {
+    fn base(&self) -> straumr_time::TimeBase {
+        static ID: std::sync::LazyLock<straumr_time::Timeline> =
+            std::sync::LazyLock::new(straumr_time::Timeline::unique);
+        straumr_time::TimeBase::Independent(*ID)
+    }
     fn now(&self) -> std::time::Instant {
         if self.broken.load(Ordering::SeqCst) {
             panic_any("the clock");
