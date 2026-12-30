@@ -390,9 +390,9 @@ fn the_total_timeout_keeps_what_it_replaces() {
     let total = Error::from_tls(TlsPeer::Origin, certificate).behind_total(Deadline::NEVER);
     assert_eq!(total.tls().unwrap().0, TlsPeer::Origin);
 
-    let timeout = |limit| {
-        let slow = io::Error::from(io::ErrorKind::TimedOut);
-        Error::from(ConnectError::timeout(ConnectorStage::Tls, limit).with_source(slow))
+    let slow = |limit| {
+        let cause = io::Error::from(io::ErrorKind::TimedOut);
+        Error::from(ConnectError::timeout(ConnectorStage::Tls, limit).with_source(cause))
     };
     let start = std::time::Instant::now();
     let [end, earlier] = [2, 1].map(|s| Deadline::at(start + std::time::Duration::from_secs(s)));
@@ -404,11 +404,11 @@ fn the_total_timeout_keeps_what_it_replaces() {
     );
     // Whether others are told, and whether it was the same end.
     for (error, shared, same) in [
-        (timeout(ConnectLimit::Deadline(end)), false, true),
+        (slow(ConnectLimit::Deadline(end)), false, true),
         // A connector gave another one a part of the time.
-        (timeout(ConnectLimit::Deadline(earlier)), false, false),
-        (timeout(ConnectLimit::Connector), true, false),
-        (timeout(ConnectLimit::Share), false, false),
+        (slow(ConnectLimit::Deadline(earlier)), false, false),
+        (slow(ConnectLimit::Connector), true, false),
+        (slow(ConnectLimit::Share), false, false),
     ] {
         assert_eq!(error.is_shared(), shared);
         let total = error.behind_total(end);
