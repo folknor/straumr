@@ -2,32 +2,54 @@ use crate::{Level, TlsCause};
 
 /// The content coding that a client was undoing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum HttpCoding {
     Gzip,
     Brotli,
     Zstd,
 }
 
-/// Why content could not be decoded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum HttpDecodeRejection {
-    /// It breaks the rules of its coding.
-    Corrupt,
-    /// The message is complete and its content is not.
-    EndsEarly,
-    /// Something follows the end of the content.
-    TrailingData,
-    /// It needs a dictionary, which the client does not have.
-    DictionaryRequired,
-    /// It needs a larger window than the client allows.
-    Window,
+/// Decoding errors with their coding, then zstd-specific errors. Only
+/// the client needs the window sizes.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! http_decode_errors {
+    ($emit:ident) => {
+        $emit! {
+            /// It breaks the rules of its coding.
+            Corrupt,
+            /// The message is complete and its content is not.
+            EndsEarly,
+            /// Something follows the end of the content.
+            TrailingData,
+            ;
+            /// It needs a dictionary, which the client does not have.
+            DictionaryRequired,
+            /// It needs a larger window than the client allows.
+            Window {
+                /// Required bytes.
+                window_size: u64,
+                /// Allowed bytes.
+                limit: u64,
+            },
+        }
+    };
 }
+
+macro_rules! rejection {
+    ($( $(#[$doc:meta])* $kind:ident, )+ ; $( $(#[$why:meta])* $zstd:ident $({$($field:tt)*})?, )+) => {
+        /// Why content could not be decoded.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[non_exhaustive]
+        pub enum HttpDecodeRejection {
+            $($(#[$doc])* $kind,)+
+            $($(#[$why])* $zstd,)+
+        }
+    };
+}
+http_decode_errors!(rejection);
 
 /// A version of HTTP that a client speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub enum HttpProtocol {
     Http1,
     Http2,
@@ -78,49 +100,121 @@ pub enum HttpRetirement {
     PeerClosed,
 }
 
-/// How far a dial had got.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The phase in which a connection attempt failed.
 #[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HttpDialStage {
-    /// Waiting for its place in the pool.
+    /// Waiting for a place in the pool or for the dial of another request, or
+    /// handing a new connection to the pool.
     Pool,
-    /// Looking up the host that is dialled.
+    /// Looking up the host that is dialled: the origin, or a proxy on the way to
+    /// it.
     Resolve,
-    /// Opening a connection to one of its addresses.
+    /// Opening a connection to an address of that host or to a Unix socket.
     Dial,
-    /// TLS with the origin.
+    /// Building the TLS session, negotiating TLS and authenticating the origin.
     Tls,
-    /// In what a connector does besides, such as speaking to a proxy.
+    /// In what a connector does besides, such as choosing a proxy, TLS with that
+    /// and the way through it. Also in one that did not say closer where, or was
+    /// cut short before it could. The built-in ones are cut short by the total
+    /// timeout.
     Connector,
 }
 
-/// The limit of an HTTP client that something was over. The names are those of `LimitKind` in
-/// straumr-http, which says what sets each.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The limit of this client that something was over, named after its setting in
+/// `Config` where it has one.
 #[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HttpLimit {
+    /// `ClientLimits::url_bytes`.
     UrlBytes,
+    /// `ClientLimits::request_fields`.
     RequestFields,
+    /// `ClientLimits::request_field_bytes`, or over HTTP/2 the limit on what a whole field
+    /// section may take, decoded and with the pseudo-fields and the overhead of each field.
     RequestFieldBytes,
+    /// More fields than a `HeaderMap` holds, or a longer
+    /// name, in a request or a response. Not a setting.
     HeaderMap,
+    /// `ClientLimits::interim`.
     InterimResponses,
+    /// `ClientLimits::response_head_bytes`.
+    /// It bounds as well the trailer section, all interim heads together and the
+    /// chunk extensions of an HTTP/1.1 response.
     ResponseHeadBytes,
+    /// `ClientLimits::response_fields`,
+    /// in a head or in trailers.
     ResponseFields,
+    /// The status line, one field line or one chunk-size line of an HTTP/1.1
+    /// response exceeded the HTTP/1.1 line limit. Not a setting.
     ResponseLine,
-    /// The decoded HTTP/2 field list.
+    /// `ClientLimits::h2_response_header_list_size`.
+    /// It is for each list of fields in a response, and for those of its interim heads
+    /// together.
     ResponseHeaderList,
-    /// The encoded HTTP/2 field block. This ends the connection.
+    /// The encoded HTTP/2 field block was too large. This ends the connection.
     ResponseHeaderBlock,
-    /// `CONTINUATION` frames in one HTTP/2 field block.
+    /// More `CONTINUATION` frames in one HTTP/2 field block than any response needs. Not a
+    /// setting. This and the next two end the connection.
     H2Continuations,
-    /// HTTP/2 frames that carry no message, for the work done.
+    /// Too many HTTP/2 frames that carry no message, such as `PING`, for the requests
+    /// and the content that went over the connection. Not a setting, but it is higher with
+    /// more than 100 `ClientLimits::h2_streams`.
     H2ControlFrames,
-    /// Answers to HTTP/2 frames of the server that it does not take from the output.
+    /// The server sent HTTP/2 frames that need an answer, and too many of those wait in the
+    /// output for it to take them. Not a setting, as [`Self::H2ControlFrames`].
     H2UnreadAnswers,
+    /// `Config::wire_limit`.
     WireBody,
+    /// The zstd window exceeds the decoder limit.
     DecoderWindow,
+    /// `Config::decoded_limit` or
+    /// `Request::decoded_limit`.
     DecodedBody,
+    /// `ClientLimits::buffered_body`.
     BufferedBody,
+}
+
+impl std::fmt::Display for HttpDialStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Pool => "in the pool",
+            Self::Resolve => "looking up the host",
+            Self::Dial => "connecting",
+            Self::Tls => "setting up TLS",
+            Self::Connector => "in the connector",
+        })
+    }
+}
+
+impl std::fmt::Display for HttpLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::UrlBytes => "the URL is longer than the client allows",
+            Self::RequestFields => "the request has more header fields than the client allows",
+            Self::RequestFieldBytes => "the header fields of the request are over the byte limit",
+            Self::HeaderMap => "a header map cannot hold the fields",
+            Self::InterimResponses => "too many interim responses came before the final one",
+            Self::ResponseHeadBytes => "the head of the response is over the byte limit",
+            Self::ResponseFields => "the response has more header fields than the client allows",
+            Self::ResponseLine => "a line in the head of the response is too long",
+            Self::ResponseHeaderBlock => {
+                "the encoded HTTP/2 response field block is over the limit"
+            }
+            Self::ResponseHeaderList => {
+                "the header fields of an HTTP/2 response are over the limit"
+            }
+            Self::H2Continuations => "the server cut an HTTP/2 field block into too many frames",
+            Self::H2ControlFrames => "the server sent too many HTTP/2 frames that carry no message",
+            Self::H2UnreadAnswers => {
+                "too many answers to HTTP/2 frames of the server wait for it to take them"
+            }
+            Self::DecoderWindow => "the decoder window is over the limit",
+            Self::WireBody => "the encoded body of the response is over the limit",
+            Self::DecodedBody => "the body of the response is over the limit",
+            Self::BufferedBody => "the body of the response is over the limit for collecting it",
+        })
+    }
 }
 
 /// Which operation on this host failed while dialing.

@@ -1163,7 +1163,7 @@ fn a_hook_that_shakes_hands_itself_speaks_http1() {
 /// A client that shares no code with this server.
 #[test]
 fn node_speaks_with_both_servers() {
-    let Some(node) = straumr_test_support::test_peer("node") else {
+    let Some(node) = straumr_test_support::test_peer(straumr_test_support::HostTool::Node) else {
         return;
     };
     const SCRIPT: &str = r#"

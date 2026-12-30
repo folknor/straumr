@@ -1,12 +1,12 @@
 //! One source of randomness of the application's own, handed to every crate that takes one.
-//! The observer is one for the whole process, so this has a test binary of its own, with
+//! The process observer runs in a child test. with
 //! one test.
 
 use std::{
     error::Error as StdError,
     io::{self, Cursor, Read, Write},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
@@ -15,10 +15,9 @@ use straumr_crypto::rng::{EntropySource, RngError, entropy_source};
 use straumr_diagnostics::Event;
 use straumr_http::{Body, Dispatch, Multipart, Request};
 use straumr_sftp::{RemotePath, SessionOptions, Sftp, UploadOptions};
+use straumr_test_support::process_events;
 use straumr_tls::tls::{ClientConfig, ClientPolicy, Connection, RootCertStore, Trust};
 use straumr_ws::{ClientHandshake, ClientOpening};
-
-static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 
 /// The version of an SFTP server once it is asked, and nothing more until the session is
 /// over.
@@ -90,7 +89,7 @@ fn hello(source: &Arc<dyn EntropySource>) -> Result<Connection, straumr_tls::tls
 
 fn config(source: &Arc<dyn EntropySource>) -> straumr_tls::tls::ClientTarget {
     let mut roots = RootCertStore::new();
-    let identity = straumr_server::tls::Identity::self_signed(&["a.test"]).unwrap();
+    let identity = straumr_test_tls::server_identity!(&["a.test"]);
     roots.add_pem(&identity.certificate_pem()).unwrap();
     ClientConfig::builder(ClientPolicy::public(), Trust::roots(roots).unwrap())
         .server_name("a.test")
@@ -99,32 +98,16 @@ fn config(source: &Arc<dyn EntropySource>) -> straumr_tls::tls::ClientTarget {
         .unwrap()
 }
 
-#[test]
-fn one_source_serves_every_crate_and_each_failed_draw_is_told_once() {
-    straumr_test_support::child::isolated(
-        "one_source_serves_every_crate_and_each_failed_draw_is_told_once",
-        exercise,
-    );
-}
+straumr_test_support::isolated_test!(
+    one_source_serves_every_crate_and_each_failed_draw_is_told_once,
+    exercise
+);
 
 fn exercise() {
-    const CAP: usize = 32;
-    straumr_diagnostics::set_observer(|event| {
-        let mut events = EVENTS.lock().unwrap();
-        if events.len() < CAP {
-            events.push(event);
-        }
-    })
-    .unwrap();
-    // That the SFTP session began and ended is no news of a draw, and its end can be told
-    // from another thread.
-    let told = || {
-        let mut events = std::mem::take(&mut *EVENTS.lock().unwrap());
-        assert!(events.len() < CAP, "event capture filled");
-        events
-            .retain(|event| !matches!(event, Event::SftpStarted { .. } | Event::SftpEnded { .. }));
-        events
-    };
+    let _capture = process_events::filtered(|event| {
+        !matches!(event, Event::SftpStarted { .. } | Event::SftpEnded { .. })
+    });
+    let told = process_events::drain;
 
     let dry = Arc::new(AtomicBool::new(false));
     let is_dry = Arc::clone(&dry);

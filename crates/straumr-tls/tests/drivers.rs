@@ -1,4 +1,3 @@
-mod support;
 use std::{
     io::{self, Read, Write},
     net::TcpListener,
@@ -22,7 +21,7 @@ fn local() -> (ServerConfig, RootCertStore) {
 }
 
 fn serving(policy: ServerPolicy) -> (ServerConfig, RootCertStore) {
-    let (key, cert, _, roots) = support::identity("p256");
+    let (key, cert, _, roots) = straumr_test_tls::identity("p256");
     let identity = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
     (
         ServerConfig::builder(policy, identity).build().unwrap(),
@@ -82,7 +81,7 @@ fn drivers_close_and_truncation() {
 /// connection open, so the failure cannot be an ordinary transport EOF.
 #[test]
 fn drivers_close_notify_mid_handshake_fails_the_constructor() {
-    let (_, _, _, roots) = support::identity("p256");
+    let (_, _, _, roots) = straumr_test_tls::identity("p256");
     let listener = listen();
     let addr = listener.local_addr().unwrap();
     let (done, finished) = std::sync::mpsc::channel::<()>();
@@ -160,7 +159,7 @@ fn drivers_untrusted_peer_gets_fatal_alert() {
                 "{err:?}"
             );
         });
-        let (_, _, _, others) = support::identity("p256");
+        let (_, _, _, others) = straumr_test_tls::identity("p256");
         let policy = ClientPolicy::public().versions(&[version]);
         let client = ClientConfig::builder(policy, Trust::roots(others).unwrap())
             .server_name("localhost")
@@ -194,7 +193,7 @@ fn drivers_tell_certificate_failures_apart() {
         },
         x509::{CertSigner, Certificate, DistinguishedName, Time},
     };
-    let validity = crate::support::dates::validity();
+    let validity = straumr_test_tls::validity();
     let ca_key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let ca_name = DistinguishedName::common_name("test CA");
     let ca_signer = CertSigner::Ecdsa(&ca_key);
@@ -235,7 +234,7 @@ fn drivers_tell_certificate_failures_apart() {
     )
     .unwrap();
     // Trusts another certificate of the same name.
-    let (_, _, _, namesake) = support::identity("p256");
+    let (_, _, _, namesake) = straumr_test_tls::identity("p256");
     let stranger = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let stranger = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&stranger),
@@ -535,7 +534,7 @@ fn tokio_starttls_and_truncation() {
         straumr_test_support::woken_within(patience(), async {
             for version in [TLSv1_2, TLSv1_3] {
                 for clean in [false, true] {
-                    let (key, cert, _, roots) = support::identity("p384");
+                    let (key, cert, _, roots) = straumr_test_tls::identity("p384");
                     let server = ServerConfig::builder(
                         ServerPolicy::public(),
                         Identity::new(vec![cert.to_der().to_vec()], key).unwrap(),
@@ -634,7 +633,7 @@ fn tokio_blocking_verifiers_on_both_ends_do_not_wait_for_each_other() {
         .build()
         .unwrap();
     for version in [TLSv1_2, TLSv1_3] {
-        let (key, cert, _, roots) = support::identity("p384");
+        let (key, cert, _, roots) = straumr_test_tls::identity("p384");
         let own = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
         let server = ServerConfig::builder(ServerPolicy::public(), own.clone())
             .client_auth(
@@ -694,7 +693,7 @@ fn tokio_a_verifiers_panic_ends_the_handshake_that_asked_it() {
         .enable_time()
         .build()
         .unwrap();
-    let (key, cert, _, roots) = support::identity("p384");
+    let (key, cert, _, roots) = straumr_test_tls::identity("p384");
     let own = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
     for (version, blocks, at_client) in [
         (TLSv1_2, true, true),
@@ -777,7 +776,7 @@ fn tokio_blocking_verifier_leaves_the_executor_alone() {
         for version in [TLSv1_2, TLSv1_3] {
             let (tx, rx) = mpsc::channel();
             let (asked, waits) = oneshot::channel();
-            let (key, cert, _, roots) = support::identity("p384");
+            let (key, cert, _, roots) = straumr_test_tls::identity("p384");
             let server = ServerConfig::builder(
                 ServerPolicy::public(),
                 Identity::new(vec![cert.to_der().to_vec()], key).unwrap(),
@@ -828,7 +827,7 @@ fn tokio_protocol_error_sends_the_alert() {
     runtime.block_on(async {
         straumr_test_support::woken_within(patience(), async {
             for version in [TLSv1_2, TLSv1_3] {
-                let (key, cert, _, roots) = support::identity("p384");
+                let (key, cert, _, roots) = straumr_test_tls::identity("p384");
                 let server = ServerConfig::builder(
                     ServerPolicy::public(),
                     Identity::new(vec![cert.to_der().to_vec()], key).unwrap(),
@@ -954,7 +953,7 @@ fn drivers_end_at_close_notify_when_the_peer_is_gone() {
         runtime.block_on(async {
             straumr_test_support::woken_within(patience(), async {
                 for version in [TLSv1_2, TLSv1_3] {
-                    let (key, cert, _, roots) = support::identity("p384");
+                    let (key, cert, _, roots) = straumr_test_tls::identity("p384");
                     let server = ServerConfig::builder(
                         ServerPolicy::public(),
                         Identity::new(vec![cert.to_der().to_vec()], key).unwrap(),
@@ -1129,7 +1128,7 @@ fn tokio_counts_accepted_bytes_when_the_flush_fails() {
         .unwrap();
     runtime.block_on(async {
         straumr_test_support::woken_within(patience(), async {
-            let (key, cert, _, roots) = support::identity("p384");
+            let (key, cert, _, roots) = straumr_test_tls::identity("p384");
             let server = ServerConfig::builder(
                 ServerPolicy::public(),
                 Identity::new(vec![cert.to_der().to_vec()], key).unwrap(),

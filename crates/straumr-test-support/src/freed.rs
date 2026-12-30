@@ -48,7 +48,7 @@ impl Drop for Registration {
 /// runs, and never hands one out with old bytes in it. It leaves `realloc` as it is by default:
 /// an allocation, a copy, and a free of the old block, which is looked at like any other.
 ///
-/// It is for a test binary with one test, since it sees the blocks of every thread.
+/// Use this in an isolated test, since it sees the blocks of every thread.
 pub struct Freed;
 
 // SAFETY: every call goes to `System` with the same arguments, and the look at a block
@@ -85,6 +85,11 @@ unsafe impl GlobalAlloc for Freed {
 ///
 /// What `work` borrows can have the markers in it, as it is freed only later.
 pub fn search(markers: Vec<Vec<u8>>, work: impl FnOnce()) -> Option<usize> {
+    assert!(
+        crate::child::entered(),
+        "a freed-memory search needs an isolated child"
+    );
+    assert!(!markers.is_empty(), "no markers to search for");
     assert!(
         markers.iter().all(|m| (8..=LONGEST).contains(&m.len())),
         "a marker is too short to be one, or too long to be found"

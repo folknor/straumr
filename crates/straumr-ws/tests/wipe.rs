@@ -5,8 +5,7 @@
 //! a reassembly buffer doubling, `release_memory`), so [`wipe`] could not
 //! reach those copies. Now every such buffer is zeroed first.
 //!
-//! `freed::search` looks at every block that is freed while the test runs. One test
-//! only: it sees the whole binary.
+//! `freed::search` looks at every block that is freed in the child process.
 //!
 //! [`wipe`]: straumr_ws::Connection::wipe
 
@@ -61,8 +60,9 @@ fn receive(conn: &mut Connection, wire: &[u8]) -> usize {
     got
 }
 
-#[test]
-fn test_freed_buffers_hold_no_message_bytes() {
+straumr_test_support::isolated_test!(test_freed_buffers_hold_no_message_bytes, exercise);
+
+fn exercise() {
     // Everything the test itself holds is built before the scan starts and
     // freed after it ends.
     let big = secret(100 * 1024);

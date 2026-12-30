@@ -16,9 +16,7 @@ use straumr_http::{
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver, Route};
 use straumr_ws as ws;
 
-#[expect(dead_code, reason = "the tunnel is for the other tests")]
-mod common;
-use common::{Served, serve};
+use super::routes::{Served, Way, serve, socks};
 use straumr_test_support::patience;
 
 /// Longer than any other time there is here.
@@ -60,8 +58,8 @@ impl Clock for Timers {
 
 /// A connector, whose names it looks up, and what the peer at the first of them hears
 /// first, from a request and from a WebSocket, which is always tunnelled.
-struct Way {
-    name: &'static str,
+struct Attempt {
+    name: Way,
     connector: Arc<dyn Connector>,
     looked_up: &'static [&'static str],
     request: String,
@@ -69,72 +67,39 @@ struct Way {
 }
 
 /// The peer is the origin, or the proxy in front of it.
-fn ways(peer: SocketAddr) -> Vec<Way> {
+fn ways(peer: SocketAddr) -> impl Iterator<Item = Attempt> {
     let port = peer.port();
-    let through = |route| HttpConnector::new(ProxyConnector::new(Resolver::routes(vec![route])));
-    let proxy = |scheme| {
-        let url = format!("{scheme}://proxy.test:{port}");
-        through(Route::Proxy(Proxy::parse(&url).unwrap()))
-    };
-    let get = || "GET / HTTP/1.1".to_owned();
-    // The proxy hears the name of the origin, which nobody has looked up here.
-    let tunnel = || format!("CONNECT origin.test:{port} HTTP/1.1");
-    vec![
-        Way {
-            name: "direct",
-            connector: Arc::new(Direct(TlsPolicy::default())),
-            looked_up: &["origin.test"],
-            request: get(),
-            websocket: get(),
-        },
-        Way {
-            name: "no proxy",
-            connector: Arc::new(through(Route::Direct)),
-            looked_up: &["origin.test"],
-            request: get(),
-            websocket: get(),
-        },
-        Way {
-            name: "tunnel",
-            connector: Arc::new(proxy("http")),
-            looked_up: &["proxy.test"],
-            request: tunnel(),
-            websocket: tunnel(),
-        },
-        Way {
-            name: "forwarded",
-            connector: Arc::new(proxy("http").forward_http()),
-            looked_up: &["proxy.test"],
-            request: format!("GET http://origin.test:{port}/ HTTP/1.1"),
-            websocket: tunnel(),
-        },
-        Way {
-            // This one takes addresses only, so the origin is looked up here too.
-            name: "socks5",
-            connector: Arc::new(proxy("socks5")),
-            looked_up: &["origin.test", "proxy.test"],
-            request: SOCKS.to_owned(),
-            websocket: SOCKS.to_owned(),
-        },
-    ]
+    Way::ALL.into_iter().map(move |name| {
+        let connector = name.connector(TlsPolicy::default(), format!("proxy.test:{port}"));
+        let get = "GET / HTTP/1.1".to_owned();
+        let tunnel = format!("CONNECT origin.test:{port} HTTP/1.1");
+        let (looked_up, request, websocket): (&'static [&'static str], _, _) = match name {
+            Way::Direct | Way::Unproxied => (&["origin.test"], get.clone(), get),
+            Way::Tunnel => (&["proxy.test"], tunnel.clone(), tunnel),
+            Way::Forward => (
+                &["proxy.test"],
+                format!("GET http://origin.test:{port}/ HTTP/1.1"),
+                tunnel,
+            ),
+            Way::Socks => (
+                &["origin.test", "proxy.test"],
+                SOCKS.to_owned(),
+                SOCKS.to_owned(),
+            ),
+        };
+        Attempt {
+            name,
+            connector,
+            looked_up,
+            request,
+            websocket,
+        }
+    })
 }
 
-/// To whom the SOCKS proxy is asked to connect.
 const SOCKS: &str = "127.0.0.1 by SOCKS";
-/// Greeting and request, and the answers to both.
-fn socks(stream: &mut (impl Read + Write)) -> std::io::Result<u16> {
-    let (mut greeting, mut request) = ([0; 2], [0; 10]);
-    stream.read_exact(&mut greeting)?;
-    stream.read_exact(&mut vec![0; greeting[1].into()])?;
-    stream.write_all(&[5, 0])?;
-    stream.read_exact(&mut request)?;
-    assert_eq!(request[..8], [5, 1, 0, 1, 127, 0, 0, 1]);
-    stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
-    Ok(u16::from_be_bytes([request[8], request[9]]))
-}
-
 fn head(stream: &mut impl Read) -> String {
-    String::from_utf8(straumr_test_support::head_so_far(stream)).unwrap()
+    straumr_test_support::read_head(stream)
 }
 
 /// An origin and a proxy in one, that keeps the first line of each connection.
@@ -143,13 +108,13 @@ fn peer(count: usize) -> (SocketAddr, Arc<Mutex<Vec<String>>>, Served) {
     let log = Arc::clone(&lines);
     let (address, task) = serve(count, move |mut socket| {
         let mut first = [0];
-        socket.peek(&mut first)?;
+        assert_eq!(socket.peek(&mut first)?, 1);
         let is_socks = first == [5];
         if is_socks {
             assert_eq!(socks(&mut socket)?, socket.local_addr()?.port());
         }
         let mut asked = head(&mut socket);
-        let line = asked.lines().next().unwrap_or_default();
+        let line = asked.lines().next().unwrap();
         let line = if is_socks { SOCKS } else { line };
         log.lock().unwrap().push(line.to_owned());
         if asked.starts_with("CONNECT ") {
@@ -174,7 +139,7 @@ fn resolver_endpoints_change_only_the_local_dial() {
     }
     let (address, task) = serve(3, |mut socket| {
         let mut first = [0];
-        socket.peek(&mut first)?;
+        assert_eq!(socket.peek(&mut first)?, 1);
         if first == [5] {
             assert_eq!(socks(&mut socket)?, 81);
         }
@@ -216,7 +181,7 @@ fn resolver_endpoints_change_only_the_local_dial() {
 
 #[test]
 fn every_connector_asks_the_clients_resolver_and_keeps_its_delay() {
-    let (address, lines, task) = peer(10);
+    let (address, lines, task) = peer(2 * Way::ALL.len());
     for way in ways(address) {
         for websocket in [false, true] {
             let (known, timers) = (Arc::<Known>::default(), Arc::<Timers>::default());

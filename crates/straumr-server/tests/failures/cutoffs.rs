@@ -569,7 +569,9 @@ fn a_blocking_server_says_why_it_has_cut_off_what_is_left() {
         PANIC.store(cut == Cut::Unwound, Ordering::SeqCst);
         stop.shutdown();
         if cut != Cut::Unwound {
-            eventually("the wait for what is left", || clock.waits(drain));
+            eventually("the wait for what is left", || {
+                clock.waiting(straumr_test_support::Wait::One(drain))
+            });
             assert!(!serving.is_finished(), "{at}");
             if cut == Cut::Aborted {
                 stop.abort();

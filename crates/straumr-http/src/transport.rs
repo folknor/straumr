@@ -457,6 +457,7 @@ mod policy_tests {
 
     #[test]
     fn alpn_selection_follows_the_protocol_offer() {
+        use super::negotiation::Alpn;
         for protocol in [Protocol::Http1, Protocol::Http2] {
             assert_eq!(protocol.negotiated(None).unwrap(), Protocol::Http1);
             for &offered in protocol.offers() {

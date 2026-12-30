@@ -75,13 +75,10 @@ fn recovers(
     assert!(more.is_err(), "{more:?}");
 }
 
-#[test]
-fn a_server_says_that_it_accepts_again_and_nothing_if_it_never_did() {
-    straumr_test_support::child::isolated(
-        "a_server_says_that_it_accepts_again_and_nothing_if_it_never_did",
-        exercise,
-    );
-}
+straumr_test_support::isolated_test!(
+    a_server_says_that_it_accepts_again_and_nothing_if_it_never_did,
+    exercise
+);
 
 fn exercise() {
     let bound = || {
@@ -182,7 +179,9 @@ fn a_handler_finds_that_its_client_has_left() {
         without_descriptors(|| {
             let reply = entered.recv_timeout(patience()).unwrap();
             // It has looked by then, and has no descriptor to wait with.
-            straumr_test_support::eventually("a wait", || clock.waits(support::BEYOND));
+            straumr_test_support::eventually("a wait", || {
+                clock.waiting(straumr_test_support::Wait::One(support::BEYOND))
+            });
             if leaves {
                 peer.shutdown(std::net::Shutdown::Write).unwrap();
             } else {

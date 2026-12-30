@@ -419,10 +419,14 @@ mod tests {
         });
     }
 
-    /// It has a client of its own with this policy, or with another one while no more loads than
-    /// this can run.
-    #[test]
-    fn a_logger_can_need_the_roots_that_it_hears_of() {
+    // It has a client of its own with this policy, or with another one while no more loads than
+    // this can run.
+    straumr_test_support::isolated_test!(
+        a_logger_can_need_the_roots_that_it_hears_of,
+        run_a_logger_can_need_the_roots_that_it_hears_of
+    );
+
+    fn run_a_logger_can_need_the_roots_that_it_hears_of() {
         use straumr_diagnostics::Event::TlsInstalledRootsSkipped;
         type Logger = Box<dyn FnOnce() + Send>;
         static LOGGER: Lock<Option<Logger>> = Lock::new(None);

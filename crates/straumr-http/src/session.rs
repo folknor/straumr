@@ -1473,8 +1473,8 @@ fn launch<E: Engine>(
     // before this thread goes on.
     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpConnectionOpened {
         connection: slot.connection(),
-        preferred: laid.preferred.diagnostic(),
-        protocol: E::PROTOCOL.diagnostic(),
+        preferred: laid.preferred,
+        protocol: E::PROTOCOL,
     });
     #[cfg(feature = "blocking")]
     let line = {

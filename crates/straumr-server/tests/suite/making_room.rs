@@ -305,7 +305,7 @@ fn a_peer_that_sends_no_request_makes_room() {
                     };
                     let new = server.tcp();
                     eventually(&format!("{at}: the rest of the grace"), || {
-                        clock.waits(left)
+                        clock.waiting(straumr_test_support::Wait::One(left))
                     });
                     clock.advance(left);
                     let mut new = server.client_on(new);
@@ -331,7 +331,9 @@ fn a_request_on_its_way_is_waited_for() {
         let (server, clock) = start(kind, tls, admission);
         let [a, b, c] = [(); 3].map(|()| server.tcp());
         // One has the place and somebody waits for it, and no request is there.
-        eventually("the grace", || clock.waits(GRACE));
+        eventually("the grace", || {
+            clock.waiting(straumr_test_support::Wait::One(GRACE))
+        });
         clock.advance(GRACE / 2);
         // Others come at a later moment, and nobody has to go for them either. With this one all
         // places to wait are taken, so the next is turned away once the server has seen to all.
@@ -400,7 +402,9 @@ fn a_request_in_progress_keeps_its_place() {
             }
             let new = server.tcp();
             // For as long as it may, and for the end of no grace.
-            eventually("the other to wait", || clock.waits(QUEUE));
+            eventually("the other to wait", || {
+                clock.waiting(straumr_test_support::Wait::One(QUEUE))
+            });
             server.release.send(()).unwrap();
             answered(&mut *busy);
             let mut new = server.client_on(new);
@@ -500,7 +504,9 @@ fn making_room_can_be_turned_off() {
             old.write_all(PART).unwrap();
             let mut new = server.tcp();
             if queue {
-                eventually("the other to wait", || clock.waits(GRACE));
+                eventually("the other to wait", || {
+                    clock.waiting(straumr_test_support::Wait::One(GRACE))
+                });
                 clock.advance(GRACE);
             }
             gone(&mut new);

@@ -321,8 +321,8 @@ fn a_read_on_a_clock_that_stands_still_comes_back() {
         let read = std::thread::scope(|scope| {
             let reading = scope.spawn(|| wire.read(&mut [0]).unwrap_err());
             // Asked before each wait, so it is not the first one that ends it.
-            let asked = clock.readings();
-            straumr_test_support::eventually("more waits", || clock.readings() > asked + 4);
+            let asked = clock.readings().count();
+            straumr_test_support::eventually("more waits", || clock.readings().count() > asked + 4);
             clock.slip(HOUR);
             reading.join().unwrap()
         });
@@ -507,8 +507,8 @@ fn a_stream_goes_by_the_clock_of_whoever_drives_it() {
                     )
                 });
                 if !straumr_time::keeps_system_time(&*drivers) {
-                    let asked = hand.readings();
-                    eventually("more waits", || hand.readings() > asked + 4);
+                    let asked = hand.readings().count();
+                    eventually("more waits", || hand.readings().count() > asked + 4);
                     assert!(!reading.is_finished(), "by the system's time");
                     hand.slip(HOUR);
                 }

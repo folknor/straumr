@@ -6,8 +6,7 @@ use std::{
     panic::{AssertUnwindSafe, Location, catch_unwind, resume_unwind},
     pin::Pin,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering::SeqCst},
+        Arc, Mutex, MutexGuard,
         mpsc::{self, RecvTimeoutError},
     },
     task::{Context, Poll, Waker},
@@ -100,12 +99,55 @@ pub struct SleepMark {
     number: usize,
 }
 
+/// One operation's sleeps on one time source. A group must be requested
+/// explicitly, even when its members happen to have the same deadline.
+#[derive(Clone, Copy, Debug)]
+pub enum Wait {
+    One(Duration),
+    Each(Duration),
+}
+
+impl Wait {
+    fn left(self) -> Duration {
+        match self {
+            Self::One(left) | Self::Each(left) => left,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Readings(usize);
+
+impl Readings {
+    pub fn count(self) -> usize {
+        self.0
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Failure {
+    Unserved(String),
+    Missing(Duration, String),
+    Condition(String),
+    Ambiguous(String),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unserved(what) => write!(f, "there never was {what}"),
+            Self::Missing(limit, what) => write!(f, "the clock waited {limit:?} for {what}"),
+            Self::Condition(what) => write!(f, "the condition panicked of {what}"),
+            Self::Ambiguous(what) => write!(f, "ambiguous wait: {what}"),
+        }
+    }
+}
+
 /// A clock that is moved by hand, and its calendar with it. Waker callbacks run outside
 /// the lock. One that nobody moves stands still.
 pub struct HandClock {
     hand: Arc<straumr_time::TimeSource<Mutex<Hand>>>,
     asked: Option<Asked>,
-    movers: Mutex<Vec<Mover>>,
 }
 
 type Asked = Box<dyn Fn(&HandClock) + Send + Sync>;
@@ -123,14 +165,11 @@ struct Hand {
     armed: Vec<Duration>,
     made: usize,
     /// Why nobody can go by it any more.
-    failed: Option<String>,
+    failed: Option<Failure>,
 }
 
 impl HandClock {
-    // Default to the middle of the test certificate validity period.
-    const DATE: Option<Duration> = Some(Duration::from_secs(
-        (crate::VALID_FROM + crate::VALID_UNTIL) / 2,
-    ));
+    const DATE: Option<Duration> = Some(Duration::from_secs(crate::UnixValidity::CHECK_AT));
 
     fn made_of(now: Instant, unix: Option<Duration>, asked: Option<Asked>) -> Self {
         Self {
@@ -146,7 +185,6 @@ impl HandClock {
                 failed: None,
             }))),
             asked,
-            movers: Mutex::default(),
         }
     }
 
@@ -231,14 +269,8 @@ impl HandClock {
     }
 
     /// How often it was asked for the time.
-    pub fn readings(&self) -> usize {
-        self.hand.lock().unwrap().readings
-    }
-
-    /// How many sleeps are waited for. One whose time has come is, until it has said so or is
-    /// dropped.
-    pub fn sleeps(&self) -> usize {
-        self.hand.lock().unwrap().sleeps.len()
+    pub fn readings(&self) -> Readings {
+        Readings(self.hand.lock().unwrap().readings)
     }
 
     /// The ends of the sleeps that are waited for, in their order.
@@ -251,32 +283,43 @@ impl HandClock {
             .collect()
     }
 
-    /// How far ahead the first 4096 sleeps were armed, waited for or not.
+    /// The complete history. Long-running tests may use marks instead.
     pub fn armed(&self) -> Vec<Duration> {
-        self.hand.lock().unwrap().armed.clone()
+        let hand = self.hand.lock().unwrap();
+        let history = hand.armed.clone();
+        let total = hand.made;
+        drop(hand);
+        assert_eq!(history.len(), total, "sleep history truncated");
+        history
     }
 
-    /// How many sleeps were ever made, waited for or not.
-    pub fn made(&self) -> usize {
-        self.hand.lock().unwrap().made
-    }
-
-    /// Whether somebody waits for a time that is `left` away. That tells which
-    /// wait it is, if every limit has another length.
-    pub fn waits(&self, left: Duration) -> bool {
-        self.hand.lock().unwrap().waits(left)
+    /// A single wait must be unambiguous in this snapshot.
+    #[track_caller]
+    pub fn waiting(&self, wait: Wait) -> bool {
+        let state = self.hand.lock().unwrap();
+        let count = state
+            .now
+            .checked_add(wait.left())
+            .map(|at| state.matching(at).count());
+        drop(state);
+        let count = count.expect("wait exceeds clock range");
+        assert!(
+            count <= 1 || matches!(wait, Wait::Each(_)),
+            "ambiguous wait: {wait:?}"
+        );
+        count != 0
     }
 
     /// Only sleeps made after this call follow the mark.
     pub fn mark(&self) -> SleepMark {
         SleepMark {
             base: self.base(),
-            number: self.made(),
+            number: self.hand.lock().unwrap().made,
         }
     }
 
-    /// Wait for the newest pending sleep after the mark, or any pending
-    /// sleep with None. A mark on a different hand cannot be followed.
+    /// Wait for one pending sleep after the mark. A mark on a different
+    /// hand cannot be followed. With no mark the whole hand must be unambiguous.
     #[track_caller]
     pub fn sleep_after(&self, mark: Option<SleepMark>) -> Option<SleepMark> {
         let base = self.base();
@@ -285,99 +328,132 @@ impl HandClock {
             Some(mark) => mark.number,
             None => 0,
         };
-        let mut newest = None;
+        let mut found = None;
         crate::eventually(&format!("a pending sleep after #{than}"), || {
-            newest = self.hand.lock().unwrap().sleeps.keys().copied().max();
-            newest.is_some_and(|id| id > than)
+            let hand = self.hand.lock().unwrap();
+            let mut pending = hand.sleeps.keys().copied().filter(|id| *id > than);
+            found = pending.next();
+            let ambiguous = pending.next().is_some();
+            drop(hand);
+            assert!(!ambiguous, "multiple pending sleeps after #{than}");
+            found.is_some()
         });
         Some(SleepMark {
             base,
-            number: newest?,
+            number: found?,
         })
     }
 
-    /// From another thread, let the time run out for every wait that has just
-    /// `left` to go, once `ready` says so. One whose wake is lost is not waited
-    /// for with that much left any more, so nothing wakes it a second time.
+    /// Advance for the next matching sleep made after registration once
+    /// `ready` holds. For `Each`, keep serving subsequent matches too.
     ///
     /// There has to be one such wait at least. If none has come within [`patience`](crate::patience),
     /// the clock fails: it wakes everybody who sleeps by it, and whoever asks it then for the time or
-    /// polls a sleep panics. If the clock is dropped before there was one, that panics. Later waits
-    /// have the life of the clock.
+    /// polls a sleep panics. The caller owns the mover and verifies its
+    /// result at the end of the operation, even if a driver retains the clock.
     ///
     /// Nobody can interrupt an operation that waits for something else than this clock, so bound it
     /// with [`crate::watched`] or a timeout on its task. That also speaks up for a second wait that
-    /// is missing. `ready` must return, and must not own the clock, which would never be dropped.
+    /// is missing. `ready` must return.
     #[track_caller]
-    pub fn run_out(self: &Arc<Self>, left: Duration, ready: impl Fn() -> bool + Send + 'static) {
-        self.run_out_within(crate::patience(), left, ready);
+    pub fn run_out(&self, wait: Wait, ready: impl Fn() -> bool + Send + 'static) -> Mover {
+        self.run_out_within(crate::patience(), wait, ready)
     }
 
     #[track_caller]
     fn run_out_within(
         &self,
         limit: Duration,
-        left: Duration,
+        wait: Wait,
         ready: impl Fn() -> bool + Send + 'static,
-    ) {
+    ) -> Mover {
+        let base = self.base();
+        let state = self.hand.lock().unwrap();
+        let after = state.made;
+        let target = state.now.checked_add(wait.left());
+        drop(state);
+        let target = target.expect("wait exceeds clock range");
+        let left = wait.left();
+        assert!(!left.is_zero(), "a pending sleep must be in the future");
         let what = format!(
             "a wait with {left:?} left, for run_out at {}",
             Location::caller()
         );
         let (stop, stopped) = mpsc::channel::<()>();
-        let served = Arc::new(AtomicBool::new(false));
-        let done = Arc::clone(&served);
-        // Not the clock itself: its last owner joins this thread.
         let hand = Arc::clone(&self.hand);
-        let missing = what.clone();
         let thread = thread::spawn(move || {
+            let mut served = None;
             let end = until(limit);
             // real-time: the pause between two looks, which the drop of the clock ends.
             while stopped.recv_timeout(PAUSE) == Err(RecvTimeoutError::Timeout) {
                 let late = end.expired();
                 match catch_unwind(AssertUnwindSafe(&ready)) {
                     Ok(true) => {
-                        let hand = hand.lock().unwrap();
-                        if hand.waits(left) {
-                            done.store(true, SeqCst);
-                            Hand::advance(hand, left);
+                        let state = hand.lock().unwrap();
+                        let target = match wait {
+                            Wait::One(_) => target,
+                            Wait::Each(_) => state.now + left,
+                        };
+                        let id = state.matching(target).find(|id| *id > after);
+                        if let Some(number) = id {
+                            if matches!(wait, Wait::One(_)) && state.matching(target).count() != 1 {
+                                drop(state);
+                                return Err(fail(&hand, Failure::Ambiguous(what)));
+                            }
+                            let by = target.saturating_duration_since(state.now);
+                            if !by.is_zero() {
+                                Hand::advance(state, by);
+                                served = Some(SleepMark { base, number });
+                                if matches!(wait, Wait::One(_)) {
+                                    break;
+                                }
+                            }
                         }
                     }
                     Ok(false) => {}
                     Err(payload) => {
-                        fail(&hand, format!("the condition panicked of {missing}"));
+                        fail(&hand, Failure::Condition(what));
                         resume_unwind(payload);
                     }
                 }
-                if late && !done.load(SeqCst) {
-                    fail(&hand, format!("the clock waited {limit:?} for {missing}"));
-                    return;
+                if late && served.is_none() {
+                    return Err(fail(&hand, Failure::Missing(limit, what)));
                 }
             }
+            served.ok_or(Failure::Unserved(what))
         });
-        self.movers.lock().unwrap().push(Mover {
-            what,
-            served,
-            stop,
-            thread,
-        });
+        Mover(Some((stop, thread)))
     }
 }
 
-/// A thread of [`HandClock::run_out`].
-struct Mover {
-    what: String,
-    served: Arc<AtomicBool>,
-    stop: mpsc::Sender<()>,
-    thread: thread::JoinHandle<()>,
+type Service = thread::JoinHandle<Result<SleepMark, Failure>>;
+
+/// Dropping this guard joins the mover and requires an actual sleep.
+#[must_use = "keep the mover until the operation has ended"]
+pub struct Mover(Option<(mpsc::Sender<()>, Service)>);
+
+impl Drop for Mover {
+    fn drop(&mut self) {
+        let (stop, thread) = self.0.take().unwrap();
+        drop(stop);
+        let outcome = crate::end_of(thread, crate::patience());
+        if !thread::panicking() {
+            match outcome {
+                Ok(Ok(Ok(_))) => (),
+                Ok(Ok(Err(reason))) => panic!("{reason}"),
+                Ok(Err(payload)) => resume_unwind(payload),
+                Err(_) => panic!("clock mover did not finish"),
+            }
+        }
+    }
 }
 
 /// From here on the clock is of no use, and everybody who waits by it hears why.
-fn fail(hand: &Mutex<Hand>, why: String) {
+fn fail(hand: &Mutex<Hand>, why: Failure) -> Failure {
     // Directly, since whoever is guarded from outside may never hear of it.
     let _written = writeln!(std::io::stderr(), "{why}");
     let mut hand = hand.lock().unwrap();
-    hand.failed = Some(why);
+    hand.failed = Some(why.clone());
     let wakers: Vec<_> = hand
         .sleeps
         .values()
@@ -387,6 +463,7 @@ fn fail(hand: &Mutex<Hand>, why: String) {
     for waker in wakers {
         waker.wake_by_ref();
     }
+    why
 }
 
 /// The lock is free again before the panic, since the sleeps that unwind take it.
@@ -401,36 +478,11 @@ fn working(hand: MutexGuard<'_, Hand>) -> MutexGuard<'_, Hand> {
     }
 }
 
-impl Drop for HandClock {
-    fn drop(&mut self) {
-        let movers = self
-            .movers
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut why = None;
-        for mover in movers.drain(..) {
-            drop(mover.stop);
-            let what = mover.what;
-            why = why.or(match crate::end_of(mover.thread, crate::patience()) {
-                Ok(Ok(())) if mover.served.load(SeqCst) => None,
-                Ok(Ok(())) => Some(format!("the clock is gone, and there never was {what}")),
-                Ok(Err(_)) => Some(format!("the condition panicked of {what}")),
-                Err(_) => Some(format!("the condition hangs of {what}")),
-            });
-        }
-        if let Some(why) = why
-            && !thread::panicking()
-        {
-            panic!("{why}");
-        }
-    }
-}
-
 impl Hand {
-    fn waits(&self, left: Duration) -> bool {
+    fn matching(&self, target: Instant) -> impl Iterator<Item = usize> {
         self.sleeps
-            .values()
-            .any(|(end, _)| end.checked_duration_since(self.now) == Some(left))
+            .iter()
+            .filter_map(move |(&id, (end, _))| (*end == target).then_some(id))
     }
 
     fn pass(&mut self, by: Duration) {
@@ -483,12 +535,13 @@ impl Clock for HandClock {
         if hand.armed.len() < 4096 {
             hand.armed.push(ahead);
         }
+        let id = hand.made;
         if hand.leaps {
-            hand.pass(ahead);
+            Hand::advance(hand, ahead);
         }
         Box::pin(HandSleep {
             clock: Arc::clone(&self.hand),
-            id: hand.made,
+            id,
             at,
         })
     }
@@ -565,8 +618,8 @@ mod tests {
         for _ in 0..5000 {
             drop(clock.sleep_until((clock.time()).on(clock.base()).unwrap()));
         }
-        assert_eq!(clock.made(), 5001);
-        assert_eq!(clock.armed().len(), 4096);
+        assert_eq!(clock.mark().number, 5001);
+        assert!(panic_text(|| drop(clock.armed())).contains("truncated"));
     }
 
     use straumr_test_wait::panic_text;
@@ -590,11 +643,55 @@ mod tests {
     }
 
     #[test]
+    fn equal_deadlines_require_a_group() {
+        let clock = HandClock::new();
+        let at = clock.now() + SECOND;
+        let mut first = clock.sleep_until(at);
+        let mut second = clock.sleep_until(at);
+        assert!(poll(&mut first).is_pending());
+        assert!(poll(&mut second).is_pending());
+        assert!(
+            panic_text(|| {
+                clock.waiting(Wait::One(SECOND));
+            })
+            .contains("ambiguous")
+        );
+        assert!(clock.waiting(Wait::Each(SECOND)));
+    }
+
+    #[test]
+    fn a_mover_rejects_two_new_waits_with_the_same_deadline() {
+        crate::watched(crate::patience(), || {
+            let clock = HandClock::new();
+            let (send, ready) = mpsc::channel();
+            let mover = clock.run_out(Wait::One(SECOND), move || ready.try_recv().is_ok());
+            let at = clock.now() + SECOND;
+            let mut first = clock.sleep_until(at);
+            let mut second = clock.sleep_until(at);
+            assert!(poll(&mut first).is_pending());
+            assert!(poll(&mut second).is_pending());
+            send.send(()).unwrap();
+            assert!(panic_text(|| wait(&mut first)).contains("ambiguous"));
+            assert!(panic_text(|| drop(mover)).contains("ambiguous"));
+        });
+    }
+
+    #[test]
+    fn a_preexisting_wait_cannot_serve_a_new_operation() {
+        let clock = HandClock::new();
+        let mut old = clock.sleep_until(clock.now() + SECOND);
+        assert!(poll(&mut old).is_pending());
+        let mover = clock.run_out_within(SHORT, Wait::One(SECOND), || true);
+        assert!(panic_text(|| wait(&mut old)).contains("the clock waited"));
+        assert!(panic_text(|| drop(mover)).contains("clock waited"));
+    }
+
+    #[test]
     fn the_time_runs_out_for_every_wait_of_that_length() {
         crate::watched(crate::patience(), || {
             let clock = HandClock::new();
             let start = clock.time();
-            clock.run_out(SECOND, || true);
+            let _mover = clock.run_out(Wait::Each(SECOND), || true);
             for n in 1..=3 {
                 wait(&mut clock.sleep_until((start + SECOND * n).on(clock.base()).unwrap()));
             }
@@ -608,33 +705,30 @@ mod tests {
     fn a_wait_that_never_comes_fails_whoever_goes_by_the_clock() {
         let said = crate::watched(crate::patience(), || {
             let clock = HandClock::new();
-            clock.run_out_within(SHORT, SECOND, || true);
+            let mover = clock.run_out_within(SHORT, Wait::One(SECOND), || true);
             let mut other =
                 clock.sleep_until((clock.time() + SECOND * 2).on(clock.base()).unwrap());
             let said = panic_text(|| wait(&mut other));
             assert_eq!(panic_text(|| _ = clock.now()), said);
             drop(other);
-            assert_eq!(clock.sleeps(), 0);
-            let gone = panic_text(|| drop(clock));
-            assert!(
-                gone.contains("there never was a wait with 1s left"),
-                "{gone}"
-            );
+            assert_eq!(clock.pending().len(), 0);
+            let gone = panic_text(|| drop(mover));
+            assert!(gone == said, "{gone}");
             said
         });
         assert!(said.contains("for a wait with 1s left"), "{said}");
     }
 
     #[test]
-    fn a_clock_that_is_dropped_without_the_wait_fails_the_test() {
+    fn an_unserved_mover_fails_while_the_clock_is_still_alive() {
         let clock = HandClock::new();
-        clock.run_out(SECOND, || true);
-        let said = panic_text(|| drop(clock));
+        let mover = clock.run_out(Wait::One(SECOND), || true);
+        let said = panic_text(|| drop(mover));
         assert!(said.contains("there never was a wait"), "{said}");
         // Not over what a test fails with already.
         let said = panic_text(|| {
             let clock = HandClock::new();
-            clock.run_out(SECOND, || true);
+            let _mover = clock.run_out(Wait::One(SECOND), || true);
             let what = "itself";
             panic!("the test {what}");
         });
@@ -645,11 +739,11 @@ mod tests {
     fn a_condition_that_panics_fails_the_clock() {
         crate::watched(crate::patience(), || {
             let clock = HandClock::new();
-            clock.run_out(SECOND, || panic!("the condition"));
+            let mover = clock.run_out(Wait::One(SECOND), || panic!("the condition"));
             let mut sleep = clock.sleep_until((clock.time() + SECOND).on(clock.base()).unwrap());
             let said = panic_text(|| wait(&mut sleep));
             assert!(said.contains("the condition panicked"), "{said}");
-            assert!(panic_text(|| drop(clock)).contains("the condition panicked"));
+            assert!(panic_text(|| drop(mover)).contains("the condition"));
         });
     }
 
@@ -678,7 +772,7 @@ mod tests {
         let start = clock.time();
         let mut sleeps =
             [2, 1, 1].map(|n| clock.sleep_until((start + SECOND * n).on(clock.base()).unwrap()));
-        assert_eq!((clock.made(), clock.sleeps()), (3, 0));
+        assert_eq!((clock.mark().number, clock.pending().len()), (3, 0));
         for sleep in &mut sleeps {
             assert!(poll(sleep).is_pending());
         }
@@ -689,11 +783,11 @@ mod tests {
         );
         assert_eq!(clock.armed(), [2, 1, 1].map(|n| SECOND * n));
         clock.advance(SECOND);
-        assert_eq!(clock.sleeps(), 3);
+        assert_eq!(clock.pending().len(), 3);
         assert!(poll(&mut sleeps[1]).is_ready());
-        assert_eq!(clock.sleeps(), 2);
+        assert_eq!(clock.pending().len(), 2);
         drop(sleeps);
-        assert_eq!(clock.sleeps(), 0);
+        assert_eq!(clock.pending().len(), 0);
     }
 
     #[test]
@@ -720,7 +814,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tick_wakes_a_due_sleep() {
+    fn ticks_and_leaps_wake_other_due_sleeps() {
         use std::task::Wake;
 
         struct Bell(std::sync::atomic::AtomicBool);
@@ -730,15 +824,29 @@ mod tests {
             }
         }
 
-        let clock = HandClock::ticking(SECOND);
-        let mut sleep = clock.sleep_until((clock.time() + SECOND).on(clock.base()).unwrap());
-        let bell = Arc::new(Bell(false.into()));
-        let waker = Waker::from(Arc::clone(&bell));
-        let mut cx = Context::from_waker(&waker);
-        assert!(sleep.as_mut().poll(&mut cx).is_pending());
-        let _now = clock.now();
-        assert!(bell.0.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(sleep.as_mut().poll(&mut cx).is_ready());
+        for (clock, leaps) in [
+            (HandClock::ticking(SECOND), false),
+            (HandClock::leaping(), true),
+        ] {
+            let start = clock.time().on(clock.base()).unwrap();
+            let at = start + SECOND;
+            let mut sleep = clock.sleep_until(at);
+            if leaps {
+                // The first arm jumped to its deadline. Put it back into the future.
+                clock.set(start);
+            }
+            let bell = Arc::new(Bell(false.into()));
+            let waker = Waker::from(Arc::clone(&bell));
+            let mut cx = Context::from_waker(&waker);
+            assert!(sleep.as_mut().poll(&mut cx).is_pending());
+            if leaps {
+                drop(clock.sleep_until(at));
+            } else {
+                let _now = clock.now();
+            }
+            assert!(bell.0.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(sleep.as_mut().poll(&mut cx).is_ready());
+        }
     }
 
     #[test]
@@ -749,7 +857,10 @@ mod tests {
             [straumr_time::now(&*clock), straumr_time::now(&*clock)],
             [1, 2].map(|n| start + SECOND * n)
         );
-        assert_eq!((clock.time(), clock.readings()), (start + SECOND * 2, 2));
+        assert_eq!(
+            (clock.time(), clock.readings().count()),
+            (start + SECOND * 2, 2)
+        );
 
         let clock = HandClock::leaping();
         let end = clock.time() + SECOND;

@@ -487,15 +487,6 @@ const _: () = {
 fn published_limits_match_the_engines() {
     use alloc::format;
 
-    for (rule, size) in [
-        (super::RecordRule::PlaintextLength, MAX_PLAINTEXT_FRAGMENT),
-        (
-            super::RecordRule::InnerPlaintextLength,
-            MAX_PLAINTEXT_FRAGMENT + 1,
-        ),
-    ] {
-        assert!(format!("{rule}").contains(&format!("{size} bytes")));
-    }
     let readme = include_str!("../../README.md");
     assert_eq!(MAX_QUIET_BYTES.max() % (1024 * 1024), 0);
     let quiet = MAX_QUIET_BYTES.max() / (1024 * 1024);
@@ -531,7 +522,10 @@ fn published_limits_match_the_engines() {
     assert_eq!(MAX_PENDING_PLAINTEXT.max() % (1024 * 1024), 0);
     assert!(handbook.contains(&format!("queue past {output}")));
     assert!(handbook.contains(&format!("{plaintext} of plaintext")));
-    assert!(errors.contains(&format!("plaintext past {plaintext}")));
+    assert!(
+        format!("{}", TlsLimit::UnreadPlaintext)
+            .contains(&format!("{} bytes", MAX_PENDING_PLAINTEXT.max()))
+    );
     assert!(errors.contains(&format!("queue past {output}")));
     assert!(connection.contains(&format!("queue past {output}")));
     assert!(connection.contains(&format!(
@@ -590,4 +584,33 @@ fn a_bound_takes_its_maximum_and_no_more() {
             }
         }
     }
+}
+
+#[test]
+fn guide_signer() {
+    use std::time::Duration;
+    use straumr_test_support::guide::{GUIDE, contains_once};
+    let mut signer = crate::SignerPause::default();
+    let longest = SIGNER_LONGEST_PAUSE;
+    let mut expected = SIGNER_FIRST_PAUSE;
+    while expected < longest {
+        assert_eq!(signer.pause(), expected);
+        expected += expected / SIGNER_PAUSE_PART.get();
+    }
+    assert_eq!(signer.pause(), longest);
+    assert_eq!(signer.pause(), longest);
+    let first = SIGNER_FIRST_PAUSE.as_micros();
+    let last = longest.as_millis();
+    let part = SIGNER_PAUSE_PART.get();
+    contains_once(
+        GUIDE,
+        &format!(
+            "| Signer polling | {first} µs to {last} ms | Without a descriptor the driver waits {first} µs before asking again. Each pause grows by 1/{part} up to {last} ms. |"
+        ),
+    );
+    let _ = crate::tls::Readiness::wait_timeout as fn(&crate::tls::Readiness, Duration) -> _;
+    contains_once(
+        GUIDE,
+        "`Readiness::wait_timeout(straumr_time::Timeout::Off)` waits indefinitely for the signer.",
+    );
 }

@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_diagnostics::{CertificateRejection, Event, TlsRole, TlsVerifierLimit};
+use straumr_test_support::process_events;
 use straumr_test_support::{eventually_async, patience, watched};
 use straumr_tls::{
     TlsStream, VerifierLimit,
@@ -18,7 +19,6 @@ use straumr_tls::{
     },
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
-mod support;
 
 const LIMIT: usize = 64;
 
@@ -208,7 +208,7 @@ fn told(result: &io::Result<()>) -> Option<AlertDescription> {
 }
 
 /// Threads of ours, on the one system where that can be read.
-fn threads() -> Option<usize> {
+fn threads() -> Option<straumr_test_support::LiveThreads> {
     straumr_test_support::live_threads(straumr_test_support::ThreadRole::TlsJob)
 }
 
@@ -222,9 +222,6 @@ async fn room(ends: &Ends) {
     eventually_async("room for a check", async || !refusing(ends).await).await;
 }
 
-/// What the process says of its limits and of peers, on whichever thread.
-static WARNINGS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
-
 async fn both_limits_hold(versions: [Ends; 2]) {
     let gate = Arc::new(Gate::default());
     let hanging = || Arc::<Gate>::clone(&gate) as Arc<dyn CertificateVerifier>;
@@ -234,10 +231,14 @@ async fn both_limits_hold(versions: [Ends; 2]) {
     for i in 0..LIMIT {
         versions[i % 2].abandon(&gate, i % 4 < 2, 1).await;
     }
-    assert_eq!(*WARNINGS.lock().unwrap(), [], "nobody was refused");
+    assert_eq!(process_events::snapshot(), [], "nobody was refused");
     let first_refusal = Instant::now();
     let threads_at_limit = threads();
-    assert!(threads_at_limit.is_none_or(|n| n >= LIMIT));
+    assert!(
+        threads_at_limit
+            .as_ref()
+            .is_none_or(|n| n.initial().get() >= LIMIT)
+    );
     let verifiers: [&dyn Fn() -> Arc<dyn CertificateVerifier>; 2] = [&hanging, &blocking];
     for verifier in verifiers.repeat(5) {
         for ends in &versions {
@@ -251,8 +252,8 @@ async fn both_limits_hold(versions: [Ends; 2]) {
     }
     assert_eq!(gate.entered(), LIMIT);
     // Fewer if some that were idle have ended.
-    if let (Some(before), Some(after)) = (threads_at_limit, threads()) {
-        assert!((LIMIT..=before).contains(&after));
+    if let Some(before) = threads_at_limit {
+        assert!((LIMIT..=before.initial().get()).contains(&before.current()));
     }
     // Whoever needs no thread is not concerned.
     for ends in &versions {
@@ -283,7 +284,7 @@ async fn both_limits_hold(versions: [Ends; 2]) {
     room(ends).await;
 
     // An operator hears of it, and not each time.
-    let warnings = std::mem::take(&mut *WARNINGS.lock().unwrap());
+    let warnings = process_events::take();
     let first = Event::TlsVerifierLimitReached {
         limit: TlsVerifierLimit::Abandoned,
         refused: 1,
@@ -304,13 +305,13 @@ async fn both_limits_hold(versions: [Ends; 2]) {
         ..Gate::default()
     });
     ends.abandon(&gate, true, 1).await;
-    assert_eq!(*WARNINGS.lock().unwrap(), []);
+    assert_eq!(process_events::snapshot(), []);
     gate.release(1);
     // Its session has the last one, and is gone once there is no more to tell.
     while Arc::strong_count(&gate) > 1 {
         tokio::task::yield_now().await;
     }
-    let told = std::mem::take(&mut *WARNINGS.lock().unwrap());
+    let told = process_events::take();
     let refused = matches!(
         told[..],
         [Event::TlsPeerRefused {
@@ -323,23 +324,24 @@ async fn both_limits_hold(versions: [Ends; 2]) {
     assert!(refused, "{told:?}");
 }
 
-#[test]
-fn abandoned_checks_have_a_limit() {
-    straumr_diagnostics::set_observer(|event| {
-        if matches!(
+straumr_test_support::isolated_test!(
+    abandoned_checks_have_a_limit,
+    run_abandoned_checks_have_a_limit
+);
+
+fn run_abandoned_checks_have_a_limit() {
+    let _capture = process_events::filtered(|event| {
+        matches!(
             event,
             Event::TlsVerifierLimitReached { .. } | Event::TlsPeerRefused { .. }
-        ) {
-            WARNINGS.lock().unwrap().push(event);
-        }
-    })
-    .unwrap();
+        )
+    });
     watched(3 * patience(), || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap();
-        let (key, cert, _, roots) = support::identity("p384");
+        let (key, cert, _, roots) = straumr_test_tls::identity("p384");
         let own = Identity::new(vec![cert.to_der().to_vec()], key).unwrap();
         let versions = [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3];
         runtime.block_on(both_limits_hold(versions.map(|version| Ends {

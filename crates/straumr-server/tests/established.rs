@@ -5,7 +5,7 @@ use std::{
     io::{self, Read, Write},
     net::SocketAddr,
     sync::{
-        Arc, Mutex, Once,
+        Arc,
         atomic::{AtomicU64, Ordering::SeqCst},
     },
 };
@@ -18,6 +18,7 @@ use straumr_server::{
     tls::{Acceptor, Identity},
     web::{self, App, runtime},
 };
+use straumr_test_support::process_events;
 use straumr_test_support::{Peer, SkewedClock};
 use straumr_time::Clock;
 use straumr_tls::{
@@ -32,18 +33,11 @@ use straumr_tls::{
 mod support;
 use support::{AnyStop, BEYOND, Running};
 
-static SEEN: Mutex<Vec<Event>> = Mutex::new(Vec::new());
-
-fn listen() {
-    static INSTALLED: Once = Once::new();
-    INSTALLED.call_once(|| {
-        straumr_diagnostics::set_observer(|event| SEEN.lock().unwrap().push(event))
-            .expect("the only observer of this binary");
-    });
-}
-/// What `of` makes of all events so far.
 fn seen<T>(of: impl Fn(Event) -> Option<T>) -> Vec<T> {
-    SEEN.lock().unwrap().iter().filter_map(|&e| of(e)).collect()
+    process_events::snapshot()
+        .into_iter()
+        .filter_map(of)
+        .collect()
 }
 fn accepted(server: Option<straumr_diagnostics::ServerId>) -> Vec<ServerConnection> {
     seen(|event| match event {
@@ -193,10 +187,14 @@ fn exchange(stream: &mut (impl Read + Write)) -> io::Result<()> {
     Ok(())
 }
 
-/// So whoever wants to know which clients still agree on TLS 1.2 counts these.
-#[test]
-fn a_server_tells_once_what_the_tls_of_a_connection_has_settled() {
-    listen();
+// So whoever wants to know which clients still agree on TLS 1.2 counts these.
+straumr_test_support::isolated_test!(
+    a_server_tells_once_what_the_tls_of_a_connection_has_settled,
+    run_a_server_tells_once_what_the_tls_of_a_connection_has_settled
+);
+
+fn run_a_server_tells_once_what_the_tls_of_a_connection_has_settled() {
+    let _capture = process_events::listen();
     let identity = Identity::self_signed(&["localhost"]).unwrap();
     let stranger = Identity::self_signed(&["localhost"]).unwrap();
     for kind in [
@@ -251,12 +249,18 @@ fn a_server_tells_once_what_the_tls_of_a_connection_has_settled() {
     }
 }
 
-/// The time for the handshake runs out behind each look at the clock in turn, the last one
-/// included, which comes after TLS has done its part. One that is turned down for that is a failure
-/// and nothing else.
-#[test]
-fn a_handshake_that_is_done_too_late_is_not_told() {
-    listen();
+// The time for the handshake runs out behind each look at the clock in turn, the last one
+// included, which comes after TLS has done its part. One that is turned down for that is a failure
+// and nothing else.
+straumr_test_support::isolated_test!(
+    a_handshake_that_is_done_too_late_is_not_told,
+    run_a_handshake_that_is_done_too_late_is_not_told,
+    // Repeat a full handshake for every clock reading on both drivers.
+    5 * straumr_test_support::patience()
+);
+
+fn run_a_handshake_that_is_done_too_late_is_not_told() {
+    let _capture = process_events::listen();
     let identity = Identity::self_signed(&["localhost"]).unwrap();
     let client = trusting(ClientPolicy::public().tls13_only(), &identity);
     for kind in [Kind::Threads, Kind::Tokio] {

@@ -129,7 +129,11 @@ fn echo_with_timeout(timeout: Timeout, clock: Option<Arc<HandClock>>) {
             if timeout == Timeout::Off {
                 assert!(clock.pending().is_empty());
             } else {
-                assert!(clock.waits(straumr_time::MAX_WAIT), "{:?}", clock.pending());
+                assert!(
+                    clock.waiting(straumr_test_support::Wait::One(straumr_time::MAX_WAIT)),
+                    "{:?}",
+                    clock.pending()
+                );
             }
         }
         echo(s);

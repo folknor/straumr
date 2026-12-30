@@ -1,7 +1,8 @@
 use super::*;
 #[test]
 fn openssl() {
-    let Some(openssl) = straumr_test_support::test_peer("openssl") else {
+    let Some(openssl) = straumr_test_support::test_peer(straumr_test_support::HostTool::OpenSsl)
+    else {
         return;
     };
     let dir = Scratch::new("mldsa");

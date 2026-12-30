@@ -10,35 +10,8 @@ use std::{io, thread};
 
 use straumr_family_tests::sftp_contract::*;
 
-#[derive(Clone, Copy)]
-struct Callback {
-    addr: std::net::SocketAddr,
-    pause: Duration,
-}
-
-fn arguments() -> Option<(Role, Duration, Option<Callback>)> {
-    let mut args = std::env::args_os().skip(1);
-    let role = Role::parse(args.next()?.to_str()?)?;
-    let mut duration = || {
-        let ms = args.next()?.to_str()?.parse::<u64>().ok()?;
-        (ms > 0).then(|| Duration::from_millis(ms))
-    };
-    let life = duration()?;
-    let callback = if matches!(
-        role,
-        Role::Bequeath | Role::Late | Role::Parent | Role::Heir
-    ) {
-        let addr = args.next()?.to_str()?.parse().ok()?;
-        let pause = Duration::from_millis(args.next()?.to_str()?.parse().ok()?);
-        Some(Callback { addr, pause })
-    } else {
-        None
-    };
-    args.next().is_none().then_some((role, life, callback))
-}
-
 fn main() -> ExitCode {
-    let Some((role, life, callback)) = arguments() else {
+    let Some(Invocation { role, life }) = Invocation::parse(std::env::args_os().skip(1)) else {
         eprintln!("usage: sftp_peer ROLE LIFE_MS [ADDRESS PAUSE_MS]");
         return ExitCode::from(2);
     };
@@ -68,13 +41,13 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         // Fails, and leaves only its stderr to a descendant.
-        Role::Bequeath => {
-            bequeath();
+        Role::Bequeath(callback) => {
+            bequeath(callback, life);
             eprintln!("{FAILURE}");
             ExitCode::from(EXIT)
         }
-        Role::Late => {
-            let mut test = Line::connect(callback.unwrap().addr);
+        Role::Late(callback) => {
+            let mut test = Line::connect(callback.addr);
             test.wait();
             eprintln!("{LATE}");
             test.say(LATE);
@@ -90,8 +63,8 @@ fn main() -> ExitCode {
             thread::park();
         },
         // Leaves its pipes to a descendant that nobody kills.
-        Role::Parent => {
-            let mut heir = descendant(Role::Heir)
+        Role::Parent(callback) => {
+            let mut heir = descendant(Role::Heir(callback), life)
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
@@ -100,8 +73,8 @@ fn main() -> ExitCode {
             heir.wait().unwrap();
             ExitCode::SUCCESS
         }
-        Role::Heir => {
-            heir(callback.unwrap());
+        Role::Heir(callback) => {
+            heir(callback);
             ExitCode::SUCCESS
         }
     }
@@ -111,8 +84,8 @@ fn main() -> ExitCode {
     clippy::zombie_processes,
     reason = "it has to outlive this process, which ends at once"
 )]
-fn bequeath() {
-    descendant(Role::Late)
+fn bequeath(callback: Callback, life: Duration) {
+    descendant(Role::Late(callback), life)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn()
@@ -120,12 +93,8 @@ fn bequeath() {
 }
 
 /// It gets as long to live, from its own start, and the address of the test.
-fn descendant(role: Role) -> Command {
-    let mut command = Command::new(std::env::current_exe().unwrap());
-    command
-        .arg(role.argument())
-        .args(std::env::args_os().skip(2));
-    command
+fn descendant(role: Role, life: Duration) -> Command {
+    Invocation { role, life }.command(std::env::current_exe().unwrap())
 }
 
 fn flood() {

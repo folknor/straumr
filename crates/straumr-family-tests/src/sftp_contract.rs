@@ -1,33 +1,79 @@
 //! Shared by the SFTP process tests and their peer.
-macro_rules! roles {
-    ($($role:ident),+ $(,)?) => {
-        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        pub enum Role { $($role),+ }
+use std::{ffi::OsString, net::SocketAddr, process::Command, time::Duration};
 
-        impl Role {
-            pub fn argument(self) -> &'static str {
-                match self { $(Self::$role => stringify!($role)),+ }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Callback {
+    pub addr: SocketAddr,
+    pub pause: Duration,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Invocation {
+    pub role: Role,
+    pub life: Duration,
+}
+
+fn millis(d: Duration) -> String {
+    let n = u64::try_from(d.as_millis()).unwrap();
+    assert_eq!(d, Duration::from_millis(n));
+    n.to_string()
+}
+
+macro_rules! roles {
+    ($($plain:ident),+ ; $($with:ident),+) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum Role { $($plain,)+ $($with(Callback),)+ }
+
+        impl Invocation {
+            fn arguments(self) -> Vec<OsString> {
+                let (name, callback) = match self.role {
+                    $(Role::$plain => (stringify!($plain), None),)+
+                    $(Role::$with(line) => (stringify!($with), Some(line)),)+
+                };
+                assert!(!self.life.is_zero());
+                let mut args = vec![name.into(), millis(self.life).into()];
+                if let Some(line) = callback {
+                    args.extend([OsString::from(line.addr.to_string()), millis(line.pause).into()]);
+                }
+                args
             }
 
-            pub fn parse(name: &str) -> Option<Self> {
-                match name {
-                    $(stringify!($role) => Some(Self::$role),)+
-                    _ => None,
-                }
+            pub fn parse(mut args: impl Iterator<Item = OsString>) -> Option<Self> {
+                let name = args.next()?;
+                let life = Duration::from_millis(args.next()?.to_str()?.parse().ok()?);
+                let role = match name.to_str()? {
+                    $(stringify!($plain) => Role::$plain,)+
+                    $(stringify!($with) => Role::$with(Callback {
+                        addr: args.next()?.to_str()?.parse().ok()?,
+                        pause: Duration::from_millis(args.next()?.to_str()?.parse().ok()?),
+                    }),)+
+                    _ => return None,
+                };
+                (!life.is_zero() && args.next().is_none()).then_some(Self {role, life})
+            }
+
+            pub fn command(self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+                let mut command = Command::new(program);
+                command.args(self.arguments());
+                command
             }
         }
 
         #[test]
         fn sftp_peer_roles_round_trip() {
-            $(assert_eq!(Role::parse(Role::$role.argument()), Some(Role::$role));)+
-            assert_eq!(Role::parse("unknown"), None);
+            let line = Callback { addr: "[::1]:2345".parse().unwrap(), pause: Duration::from_millis(17) };
+            for role in [$(Role::$plain,)+ $(Role::$with(line),)+] {
+                let call = Invocation { role, life: Duration::from_millis(123) };
+                let mut args = call.arguments();
+                assert_eq!(Invocation::parse(args.clone().into_iter()), Some(call));
+                args.push("extra".into());
+                assert_eq!(Invocation::parse(args.into_iter()), None);
+            }
         }
     };
 }
 
-roles!(
-    Fail, Flood, Chatty, Bequeath, Late, Babble, Silent, Parent, Heir
-);
+roles!(Fail, Flood, Chatty, Babble, Silent; Bequeath, Late, Parent, Heir);
 
 /// What the heir says if nobody has the other end of its stderr any more.
 pub const CLOSED: &str = "closed";

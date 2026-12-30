@@ -75,7 +75,7 @@ fn echo_once() -> (thread::JoinHandle<()>, String) {
 }
 #[test]
 fn curl_posts() {
-    let Some(curl) = straumr_test_support::test_peer("curl") else {
+    let Some(curl) = straumr_test_support::test_peer(straumr_test_support::HostTool::Curl) else {
         return;
     };
     let (server, url) = echo_once();
@@ -103,7 +103,7 @@ fn curl_posts() {
 }
 #[test]
 fn node_posts() {
-    let Some(node) = straumr_test_support::test_peer("node") else {
+    let Some(node) = straumr_test_support::test_peer(straumr_test_support::HostTool::Node) else {
         return;
     };
     let (server, url) = echo_once();

@@ -256,9 +256,12 @@ described! {
     /// A rule for records.
     RecordRule {
         FragmentLength = "a record says that it is longer than any record may be",
-        PlaintextLength = "a record is longer than the 16384 bytes that plaintext may have",
-        InnerPlaintextLength =
-            "what a protected record holds is longer than 16385 bytes",
+        PlaintextLength = "The record exceeds the plaintext limit."
+            => "a record is longer than the {} bytes that plaintext may have"
+                [super::limits::MAX_PLAINTEXT_FRAGMENT],
+        InnerPlaintextLength = "The protected record exceeds the inner plaintext limit."
+            => "what a protected record holds is longer than {} bytes"
+                [super::limits::MAX_PLAINTEXT_FRAGMENT + 1],
         NegotiatedLength = "a record is longer than the record_size_limit of this side",
         Version = "a record has another version than the one that was negotiated",
         ShortProtected = "a protected record is too short for what its cipher adds",

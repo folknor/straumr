@@ -3,8 +3,6 @@
 //! itself, with cases made up for them, and need no corpus.
 #[path = "limbo/corpus.rs"]
 mod corpus;
-#[path = "support/dates.rs"]
-mod dates;
 #[path = "limbo/judge.rs"]
 mod judge;
 #[path = "limbo/ledger.rs"]
@@ -179,7 +177,7 @@ impl Fixture {
         let root = Certificate::self_signed_with_extensions(
             &ca,
             &name("Root"),
-            &dates::validity(),
+            &straumr_test_tls::validity(),
             1,
             &[
                 extension::basic_constraints(straumr_tls::x509::DeclaredRole::Ca {
@@ -194,7 +192,7 @@ impl Fixture {
                 &name("Root"),
                 &name("Leaf"),
                 &CertSigner::Ecdsa(&key()).public_key(),
-                &dates::validity(),
+                &straumr_test_tls::validity(),
                 serial,
                 &[
                     extension::key_usage(KeyUsageBits::DIGITAL_SIGNATURE).unwrap(),

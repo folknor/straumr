@@ -172,14 +172,11 @@ pub fn accept_until(listener: &TcpListener, deadline: Instant) -> io::Result<Tcp
 }
 
 impl Peer {
-    /// Bounds both acceptance and subsequent socket operations. Leaves the
-    /// listener nonblocking.
+    /// Bounds both acceptance and subsequent socket operations. Leaves the listener
+    /// blocking. Nobody else may accept from it meanwhile.
     #[track_caller]
     pub fn accept_within(listener: &TcpListener, limit: Duration) -> Self {
-        let deadline = Instant::now()
-            .checked_add(limit)
-            .expect("finite test deadline");
-        Self::new(accept_until(listener, deadline).unwrap(), limit)
+        Self::accept_for(listener, limit, limit)
     }
 
     /// Connect to a test server with the usual patience for each operation.
@@ -211,9 +208,14 @@ impl Peer {
     /// blocking. Nobody else may accept from it meanwhile.
     #[track_caller]
     pub fn accept(listener: &TcpListener, limit: impl Into<Timeout>) -> Self {
+        Self::accept_for(listener, patience(), limit)
+    }
+
+    #[track_caller]
+    fn accept_for(listener: &TcpListener, wait: Duration, limit: impl Into<Timeout>) -> Self {
         // Not a blocking accept once somebody is there: he can have left by then.
         listener.set_nonblocking(true).unwrap();
-        let client = next_client(listener, Deadline::after(Reading::system(), patience()));
+        let client = next_client(listener, Deadline::after(Reading::system(), wait));
         listener.set_nonblocking(false).unwrap();
         let client = client.unwrap();
         Self::new(client.expect("test peer did not connect"), limit)

@@ -2,7 +2,7 @@
 //! What `basic` and `bearer` of a request allocate for a login is never freed with it in
 //! there, as long as nobody has begun to write the request out for a connection.
 //!
-//! One test only: it sees every block that the whole binary frees.
+//! The child sees every block freed in its process.
 use straumr_http::{BlockingClient, Config, ConnectStage, Request, http::HeaderValue};
 use straumr_test_support::{
     ClosedPort,
@@ -25,24 +25,32 @@ fn value(request: &Request) -> &HeaderValue {
     value
 }
 
-#[test]
-fn a_login_that_was_not_sent_is_never_freed_unwiped() {
-    assert!(
-        std::panic::catch_unwind(|| search(vec![], || {
-            search(vec![], || ());
-        }))
-        .is_err()
-    );
-    assert!(std::panic::catch_unwind(|| search(vec![], || panic!("worker"))).is_err());
-    assert_eq!(search(vec![], || ()), None);
-
-    straumr_test_support::child::isolated(
-        "a_login_that_was_not_sent_is_never_freed_unwiped",
-        exercise,
-    );
-}
+straumr_test_support::isolated_test!(a_login_that_was_not_sent_is_never_freed_unwiped, exercise);
 
 fn exercise() {
+    let marker = || vec![TOKEN.as_bytes().to_vec()];
+    assert!(
+        straumr_test_support::panic_text(|| {
+            let _ = search(vec![], || ());
+        })
+        .contains("no markers")
+    );
+    assert!(
+        straumr_test_support::panic_text(|| {
+            let _ = search(marker(), || {
+                let _ = search(marker(), || ());
+            });
+        })
+        .contains("overlapping")
+    );
+    assert_eq!(
+        straumr_test_support::panic_text(|| {
+            let _ = search(marker(), || panic!("worker"));
+        }),
+        "worker"
+    );
+    assert_eq!(search(marker(), || ()), None);
+
     let closed = ClosedPort::new();
     let url = format!("http://{}/", closed.address());
     let get = || Request::get(&url).unwrap();

@@ -613,7 +613,7 @@ fn fixed_diagnostics_win_over_a_nested_dial() {
         ),
         (
             crate::Reason::Limit(LimitKind::HeaderMap),
-            HttpFailure::Limit(LimitKind::HeaderMap.diagnostic()),
+            HttpFailure::Limit(LimitKind::HeaderMap),
         ),
     ] {
         let error = {

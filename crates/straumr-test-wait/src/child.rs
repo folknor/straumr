@@ -20,10 +20,20 @@ pub fn case(test: &str) -> Option<String> {
     std::env::args_os().find_map(|arg| Some(arg.to_str()?.strip_prefix(&prefix)?.to_owned()))
 }
 
+static ENTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn entered() -> bool {
+    ENTERED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub fn enter(test: &str, case_id: &str) -> bool {
     if case(test).as_deref() != Some(case_id) {
         return false;
     }
+    assert!(
+        !ENTERED.swap(true, std::sync::atomic::Ordering::AcqRel),
+        "child already entered"
+    );
     record("start", test, case_id);
     true
 }
@@ -35,6 +45,11 @@ fn record(phase: &str, test: &str, case: &str) {
 }
 
 pub fn complete(test: &str, case: &str) {
+    assert_eq!(self::case(test).as_deref(), Some(case));
+    assert!(
+        ENTERED.swap(false, std::sync::atomic::Ordering::AcqRel),
+        "child never entered"
+    );
     record("done", test, case);
 }
 
@@ -95,28 +110,35 @@ fn drain(
 }
 
 /// Keep process-wide state separate even when a harness gains other tests.
-pub fn isolated(test: &str, work: impl FnOnce()) {
+pub fn isolated(test: &str, limit: Duration, work: impl FnOnce()) {
     if enter(test, "isolated") {
         work();
         complete(test, "isolated");
     } else {
-        run(&mut command(test, "isolated"), test, "isolated");
+        let result = observe(
+            &mut command(test, "isolated"),
+            test,
+            "isolated",
+            limit,
+            Ends::Completes,
+        );
+        assert!(result.status.success(), "{test}: {result:?}");
     }
 }
 
 pub fn run(cmd: &mut Command, test: &str, case: &str) {
-    let result = observe(cmd, test, case, patience(), true);
+    let result = observe(cmd, test, case, patience(), Ends::Completes);
     assert!(result.status.success(), "{test}: {result:?}");
 }
 
-pub fn observe(
-    cmd: &mut Command,
-    test: &str,
-    case: &str,
-    limit: Duration,
-    completes: bool,
-) -> Output {
-    supervise(cmd, test, case, limit, Some(completes), &[]).into_test_output()
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ends {
+    Completes,
+    Dies,
+}
+
+pub fn observe(cmd: &mut Command, test: &str, case: &str, limit: Duration, ends: Ends) -> Output {
+    supervise(cmd, test, case, limit, Some(ends), &[]).into_test_output()
 }
 
 /// Synchronize one change of a fixture with a child blocked on stdin.
@@ -131,7 +153,8 @@ pub fn step() {
 }
 
 pub fn run_steps(cmd: &mut Command, test: &str, case: &str, steps: &[&dyn Fn()]) {
-    let result = supervise(cmd, test, case, patience(), Some(true), steps).into_test_output();
+    let result =
+        supervise(cmd, test, case, patience(), Some(Ends::Completes), steps).into_test_output();
     assert!(result.status.success(), "{test}: {result:?}");
 }
 
@@ -218,7 +241,7 @@ fn supervise(
     test: &str,
     case: &str,
     limit: Duration,
-    completes: Option<bool>,
+    protocol: Option<Ends>,
     steps: &[&dyn Fn()],
 ) -> PeerOutput {
     let mut child = cmd
@@ -233,7 +256,7 @@ fn supervise(
         .unwrap_or_else(|error| panic!("launch {test}: {error}"));
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
-    let token = completes.map_or_else(String::new, |_| marker(test, case));
+    let token = protocol.map_or_else(String::new, |_| marker(test, case));
     let (ready, requests) = std::sync::mpsc::sync_channel(1);
     let stdout = thread::spawn(move || drain(out, &token, Some(&ready)));
     let stderr = thread::spawn(move || drain(err, "", None).0);
@@ -269,11 +292,11 @@ fn supervise(
         changes.as_slice().is_empty(),
         "{test}: missed fixture change"
     );
-    if let Some(completes) = completes
-        && seen != [true, completes]
+    if let Some(ends) = protocol
+        && seen != [true, ends == Ends::Completes]
     {
         let output = result.into_test_output();
-        panic!("{test}: expected start and completion={completes}, saw {seen:?}: {output:?}");
+        panic!("{test}: expected start and end={ends:?}, saw {seen:?}: {output:?}");
     }
     result
 }
@@ -342,7 +365,7 @@ mod tests {
                 NAME,
                 "stall",
                 Duration::from_millis(50),
-                true,
+                Ends::Completes,
             );
         })
         .unwrap_err();
@@ -352,7 +375,13 @@ mod tests {
                 .unwrap()
                 .contains("timed out")
         );
-        let result = observe(&mut command(NAME, "loud"), NAME, "loud", patience(), true);
+        let result = observe(
+            &mut command(NAME, "loud"),
+            NAME,
+            "loud",
+            patience(),
+            Ends::Completes,
+        );
         assert!(result.status.success());
         assert_eq!(result.stdout.len(), CAP);
         assert_eq!(result.stderr.len(), CAP);

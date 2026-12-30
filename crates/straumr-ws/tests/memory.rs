@@ -49,8 +49,12 @@ fn drive(conn: &mut Connection, mut rest: &[u8], expected: usize, phase: &str) {
     assert_eq!(events, expected, "{phase}");
 }
 
-#[test]
-fn test_memory_per_connection_matches_formula() {
+straumr_test_support::isolated_test!(
+    test_memory_per_connection_matches_formula,
+    run_test_memory_per_connection_matches_formula
+);
+
+fn run_test_memory_per_connection_matches_formula() {
     // 1. Reassembly: a 4 MiB message in 64 KiB frames. Peak is the input
     //    buffer plus at most the message budget, and half of it more while
     //    the buffer regrows: the old one is held until copied and zeroed.

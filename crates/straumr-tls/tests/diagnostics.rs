@@ -4,8 +4,6 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-#[path = "support/dates.rs"]
-mod dates;
 use straumr_crypto::{
     rng::{EntropySource, OsRng, RngError},
     rsa::RsaPrivateKey,
@@ -79,7 +77,7 @@ fn key() -> RsaPrivateKey {
 
 /// A certificate of [`key`] for localhost.
 fn chain() -> Vec<Vec<u8>> {
-    let valid = dates::validity();
+    let valid = straumr_test_tls::validity();
     let name = DistinguishedName::common_name("localhost");
     let key = key();
     let signer = CertSigner::Rsa(&key);
@@ -236,7 +234,7 @@ fn installed_roots_that_cannot_be_read_are_told_with_their_number() {
 fn installed_roots_report_duplicates_and_rollback() {
     let scratch = straumr_test_support::Scratch::new("installed-roots");
     let bundle = scratch.path().join("bundle.pem");
-    let pem = Certificate::loopback_server(&dates::validity(), &[])
+    let pem = Certificate::loopback_server(&straumr_test_tls::validity(), &[])
         .unwrap()
         .0
         .to_pem();

@@ -157,7 +157,7 @@ fn only_the_connectors_own_limit_ends_the_wait_of_others() {
             clock.advance(second / 2);
             let other = s.spawn(send);
             // It has joined the dial before it waits.
-            until(&|| clock.waits(client));
+            until(&|| clock.waiting(straumr_test_support::Wait::One(client)));
             clock.advance(second / 2);
             accepted(dials);
             if dials == 2 {

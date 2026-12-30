@@ -10,6 +10,7 @@ mod hash;
 pub(crate) mod kex;
 pub(crate) mod prf;
 mod schedule;
+pub(super) use schedule::{EXPORTER_BLOCKS, EXPORTER_LABEL_BYTES};
 pub(crate) mod sign;
 mod suite;
 

@@ -1,5 +1,5 @@
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-//! One test because the allocator sees every thread in this binary.
+//! Run in a child because the allocator sees every thread.
 
 #[expect(dead_code, reason = "tests/probe.rs uses all of it, and this a part")]
 #[path = "support/party.rs"]
@@ -67,8 +67,9 @@ impl KeyLog for Log {
     }
 }
 
-#[test]
-fn handshake_secrets_are_wiped_before_free() {
+straumr_test_support::isolated_test!(handshake_secrets_are_wiped_before_free, exercise);
+
+fn exercise() {
     use ProtocolVersion::{TLSv1_2, TLSv1_3};
 
     let ca = Party::p256("authority");

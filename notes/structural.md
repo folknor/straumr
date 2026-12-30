@@ -3127,82 +3127,17 @@ escaped and vouched for, needs a `Recogniser` that is `#[doc(hidden)]`, so an ap
 build one. I found no use of it outside the base crate. After BUG-141 it needs no recogniser and
 should be the type that the docs recommend for logs.
 
-## STR-328 - `HandClock` identifies a wait by how long it has left
+## STR-331 - Host program names in benchmarks and explicit child protocols
 
-*Hunter `test-kit`; paths relative to `crates/`.*
+Crate tests use HostTool and isolated_test! derives the exact harness filter.
+Benchmarks in devtools/bench/src/{network,process,proxy/isolate,sftp/open,sftp/idle}.rs
+still select programs by name. Convert the calls to HostTool and retire
+require_path and require_peer from straumr-test-support.
 
-`HandClock::waits(left: Duration)` and `run_out(left, ready)` identify waits by
-remaining time. Two drivers waiting for 5 s can satisfy each other's condition.
-The mover can advance the wrong wait and count itself served. Several tests
-deliberately serve all waits of one length. Distinguish those from tests
-expecting exactly one match, and fail those tests on ambiguity.
-
-`sleep_after` now follows a source-specific `SleepMark`. The remaining counters
-`readings()`, `sleeps()` and `made()` are still interchangeable as numbers.
-`armed()` keeps the first 4096 entries without indicating truncation.
-
-## STR-329 - `Server`: the counted and the draining server are two types in one
-
-*Hunter `test-kit`; paths relative to `crates/`.*
-
-`server.rs` holds `counted: bool` beside an `Option<usize>` in the thread, and the contracts differ:
-
-- An uncounted server drains and may simply be dropped.
-- A counted one must be `finish`ed, or its drop panics ("counted server dropped without finish").
-- `serial` and `concurrent` give the handler a `Peer`, whose reads and writes are bounded.
-  `counted` gives a raw `TcpStream` without any timeout.
-
-So the family tests, the main user of `counted` through `tests/common::serve`, run handlers with
-unbounded `peek`, `read_exact` and `head_so_far` (`dialling.rs`, `errors.rs`). A client that stalls
-there is reported as "test server did not finish" and leaves the thread behind. The precise bound
-that `Peer` gives is lost.
-
-**Shape.** `Draining` and `Expecting` as two `#[must_use]` types, with only `Expecting::finish`
-returning a result. All handlers take `Peer`. The one handler that needs a socket can call
-`into_timed`.
-
-A small related smell: the inner "test listener did not drain" and the outer "test server did not
-finish" both run for one `patience()` from about the same moment, so which message appears is a race.
-
-## STR-330 - Preconditions on test sockets that are only in prose
-
-*Hunter `test-kit`; paths relative to `crates/`.*
-
-- `full::fill` and `full::arrived` take `&TcpStream` and need it to be **non-blocking**. On a
-  blocking one, `peek` or `write` never returns. The time guard inside is asked only between calls,
-  so the guard against hanging hangs. A `NonBlocking<'_>` borrow, made by one constructor that sets
-  the mode, removes that.
-- `Connection { held: bool }` with public fields says whether a refused write proves anything.
-  Make it an enum (`Room::UntilRead`, `Room::MayReturn`), or let `held()` return a
-  `HeldConnection`, so that only it offers "is still full".
-- `Peer`'s doc says two times are kept apart, one for connecting and one for each read or write.
-  `accept_within(listener, limit)` uses one `Duration` for both. `Peer::accept` leaves the listener
-  blocking, while `accept_within` and `accept_until` leave it non-blocking. The accepting mode
-  belongs in a `Listening` type that owns the `TcpListener`. That would also absorb the
-  `bind("127.0.0.1:0")` plus `local_addr()` that nearly every socket test spells out, for which the
-  server crate already has two helpers (`tests/support/bind.rs::Loopback` and `support::loopback`).
-
-## STR-331 - Names of host programs, tests and cases are strings
-
-*Hunter `test-kit`; paths relative to `crates/`.*
-
-- `Tool` is looked up by `&str`, and an unknown name panics at run time ("undeclared host program").
-  The list is closed, so an enum `HostTool` makes that impossible. `HostTool::ALL` with a
-  "needed by the gate" property would also replace the second literal list in
-  `host_peers_are_installed`.
-- `child::enter`, `complete`, `command`, `run` and `observe` each take `(test, case)` as two
-  `&str` of the same type. Every test repeats its own path as a literal, and four sites use
-  `case = ""`. The protocol does catch a wrong name, since no start record comes, so this is noise
-  and not a hole. A `child::Rerun` made by a macro from `module_path!()` and the function name would
-  hold test and case and offer `isolated`, `with_env` and `steps`. Forgetting `complete` would then
-  be impossible, because the type writes it when the work returns.
-- `supervise` has `completes: Option<bool>`, which means three things: no protocol, must complete,
-  must not complete. `observe(.., true)` at the call sites says nothing. Use
-  `enum Ends { Completes, Dies, NoProtocol }`.
-- In `sftp_contract`, `Role` is typed but the rest of the command line is not. `sftp_process.rs`
-  pushes life, address and pause in an order that `src/bin/sftp_peer.rs::arguments` parses
-  separately, and which roles need a callback is a `matches!` in the peer alone. Put the data into
-  the roles (`Heir(Callback)`) and give one `Invocation` type both `to_args` and `parse`.
+Multi-case reruns, changed environments and death tests still pass a harness
+path and a case to child::command, enter and complete. The parent verifies both
+records for a successful child. A single typed case could carry that pair
+through all three calls.
 
 ## STR-332 - Dates of test certificates
 
@@ -3215,21 +3150,11 @@ they belong to `FIXTURE` and `recent_validity()` respectively. Methods on a valu
 (`FIXTURE.ordinary_instant()`, `recent.just_issued()`) returning a `UnixSeconds` would tie each
 instant to its interval.
 
-## STR-333 - Outcomes of the test kit that exist only as prose
-
-The test kit now shares panic_text. Guard, Progress, watched, joined, eventually
-and Server still communicate failures through panic messages, and the manual
-clock stores a failure as Option<String>. Decide which failures need typed
-outcomes for composition and where to render them for the test.
-
 ## STR-334 - Give the test kit a directory
 
-*Hunter `test-kit`; paths relative to `crates/`.*
-
-Move the test crates out of `crates/*` to `testing/*`, or `crates/testing/*`. The seam between
-published code and test code is the most used distinction in the repository's rules, and it has no
-expression in the tree. Path globs would then replace the lists of CON-184, and the package lists in the
-sweeps can be derived.
+The test kit has a path glob in the lint rules now. Consider a single
+testing directory for the family suite and test crates if that would also
+let brokkr derive the package lists in the sweeps.
 
 ## STR-335 - Split the test kit by subject instead of by what Cargo allows
 
@@ -3280,44 +3205,6 @@ which the kit itself then reaches around the facade.
 `limbo_json`, `survey_hosts` and `survey_groups` serve `straumr-tls` alone. The WebSocket suite
 keeps its variables in its own `test_env.rs`, with a better `Setting` type. Take that type into the
 kit and leave each variable with its suite.
-
-## STR-337 - `HandClock` should be a product
-
-*Hunter `test-kit`; paths relative to `crates/`.*
-
-The tests and devtools now share `straumr_time::TimeSource` for independent
-clock state. Applications still have to build their own manual clocks, and
-the tests of `straumr-time` cannot use `straumr-test-support::HandClock`.
-
-Consider moving the hand and sleep policies into `straumr-time` under a
-`test-clock` feature. Leave certificate dates and mover threads with test
-support. Reuse the hand for tests that advance at arm, poll or a particular
-reading, keeping specialized clocks for tests of other behavior.
-
-`leaping()` passes time without waking other sleeps that have become due.
-
-## STR-338 - `straumr-family-tests` is four things
-
-*Hunter `test-kit`; paths relative to `crates/`.*
-
-1. Contracts between crates, its real purpose: `dialling`, `errors`, `entropy`, `interrupted`,
-   `websocket_handoff`, `late_answers`, `stuck*`, `family`.
-2. Tests of one crate that sit here for a technical reason: `sftp_process` ("a published crate could
-   not carry" the peer binary), `close_timeout` (only `straumr-ws`), `wiped_credentials` (only
-   `straumr-http`).
-3. Documentation checks: `settings`, `proxy_variables`.
-4. Source-text checks: `diagnostic_names`.
-
-Group 2 goes to its crate, whose `tests` need not be published. Group 3 goes to the owners of the
-constants (CON-183). Group 4 should cease to exist (CON-190). What remains can be one binary with modules and
-`isolated` where needed. `tests/common/mod.rs` can then go: `dialling.rs` already has to excuse its
-unused half, and its contents belong to `test-peers`.
-
-In group 1 the matrix "every connector" is written three times: `ways` in `dialling.rs`,
-`direct`/`unproxied`/`through` in `errors.rs`, `client_config` in `family.rs`. That is a domain
-list. A new kind of connector or proxy scheme would be added to one and missed in the others. SOCKS
-is in the first and absent from `errors.rs`, so "one event has one name whichever connector it comes
-through" is not shown for SOCKS. Define `Route::ALL` once.
 
 ## STR-339 - Four guards with overlapping duty
 

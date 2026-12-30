@@ -1587,8 +1587,12 @@ fn blamed((phase, kind): Failure, cause: FailureCause, row: &Row) -> bool {
     }
 }
 
-#[test]
-fn every_driver_serves_the_same_exchange() {
+straumr_test_support::isolated_test!(
+    every_driver_serves_the_same_exchange,
+    run_every_driver_serves_the_same_exchange
+);
+
+fn run_every_driver_serves_the_same_exchange() {
     straumr_diagnostics::set_observer(|event| {
         let failure = match event {
             Event::ServerFailed { phase, kind, .. } => (phase, kind),

@@ -8,36 +8,10 @@ type Row = (String, String);
 
 const DOCUMENT: &str = include_str!("../../../../docs/timeouts-and-errors.md");
 
-fn time(time: straumr_time::Timeout) -> String {
-    let straumr_time::Timeout::After(time) = time else {
-        return "off".to_owned();
-    };
-    if time.subsec_nanos() == 0 {
-        format!("{} s", time.as_secs())
-    } else {
-        format!("{} ms", time.as_millis())
-    }
-}
-
-fn count(n: u64) -> String {
-    let digits = n.to_string();
-    let mut grouped = String::new();
-    for (i, digit) in digits.char_indices() {
-        if i != 0 && (digits.len() - i).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    grouped
-}
+use straumr_test_support::guide::{count, render_bytes, time};
 
 fn bytes(n: u64) -> String {
-    for (bits, unit) in [(30, "GiB"), (20, "MiB"), (10, "KiB")] {
-        if n >= 1 << bits && n.trailing_zeros() >= bits {
-            return format!("{} {unit}", n >> bits);
-        }
-    }
-    format!("{} bytes", count(n))
+    render_bytes(n, |n| format!("{} bytes", count(n)))
 }
 
 mod inventory;
@@ -62,10 +36,23 @@ fn actual() -> Vec<Row> {
 /// The table under its heading.
 fn table() -> Vec<Row> {
     let mut lines = DOCUMENT.lines();
-    assert!(lines.any(|line| line == "### HTTP client defaults"));
+    let heading = "### HTTP client defaults";
+    assert_eq!(lines.clone().filter(|line| *line == heading).count(), 1);
+    assert!(lines.any(|line| line == heading));
+    assert_eq!(
+        lines.find(|line| !line.is_empty()),
+        Some("| Setting | Default |")
+    );
+    assert_eq!(lines.next(), Some("| --- | --- |"));
     lines
         .take_while(|line| !line.starts_with('#'))
-        .filter_map(|line| line.strip_prefix("| `")?.strip_suffix(" |"))
+        .filter(|line| line.starts_with('|'))
+        .map(|line| {
+            line.strip_prefix("| `")
+                .unwrap()
+                .strip_suffix(" |")
+                .unwrap()
+        })
         .map(|row| {
             let (name, default) = row.split_once("` | ").unwrap();
             (name.to_owned(), default.to_owned())
@@ -102,12 +89,14 @@ fn rustdoc(source: &str, item: &str, prefix: &str) -> Vec<Row> {
             rows.push((format!("{prefix}{name}"), default));
         }
     }
+    assert!(!rows.is_empty(), "no documented fields in {item}");
     rows
 }
 
 #[test]
 fn documented_defaults_are_those_of_the_code() {
     let actual = actual();
+    assert!(!actual.is_empty(), "no client settings");
     assert_eq!(table(), actual);
     let mut fields = rustdoc(include_str!("config.rs"), "Config", "");
     let limits = include_str!("../limits.rs");
@@ -151,32 +140,12 @@ fn settings_tables() {
         .split_once("While the body")
         .unwrap()
         .0;
-    for (key, value) in actual() {
-        if matches!(
-            key.as_str(),
-            "head_timeout"
-                | "idle_timeout"
-                | "connect_timeout"
-                | "total_timeout"
-                | "continue_timeout"
-                | "dial.keepalive"
-                | "dial.attempt_delay"
-        ) {
-            assert!(table.contains(&format!("| `{key}` | {value} |")));
-        }
-    }
-    assert!(table.contains(&format!(
-        "| `ping_interval` / `ping_timeout` | {} / {} |",
-        time(cfg.ping_interval.get()),
-        time(cfg.ping_timeout.get())
-    )));
-    assert!(table.contains(&format!(
-        "(`IdlePool::timeout`) | {} |",
-        time(cfg.idle_pool.unwrap().timeout.get())
-    )));
-    assert_eq!(EXCESS_TIME, Duration::from_secs(1));
-    assert!(table.contains("at most one second"));
-    assert!(include_str!("config.rs").contains("stays for a second"));
+    let excess = straumr_test_support::guide::time(EXCESS_TIME);
+    straumr_test_support::guide::contains_once(table, &format!("at most {excess} to find room"));
+    straumr_test_support::guide::contains_once(
+        include_str!("config.rs"),
+        &format!("stays for {excess}, for the next"),
+    );
     let guide = include_str!("../../../../docs/proxy-discovery.md");
     assert!(guide.contains(&format!("{KNOWN_PATHS} paths of an origin")));
     assert!(guide.contains(&format!("than {} bytes", count(KNOWN_PATH_BYTES as u64))));
@@ -184,4 +153,78 @@ fn settings_tables() {
     assert!(readme.contains(&format!("default {} lookups", dial.dns.capacity())));
     assert!(readme.contains(&format!("and {} loads", crate::socket::tuning::LOADS)));
     assert!(readme.contains(&format!("all {} loads hang", crate::socket::tuning::LOADS)));
+}
+
+#[test]
+fn guide_http() {
+    use straumr_test_support::guide::{SECURITY, TIMEOUTS, bytes, contains_once, tables};
+    let c = Config::default();
+    macro_rules! field {
+        ($field:ident) => {
+            (concat!("`", stringify!($field), "`"), time(c.$field))
+        };
+    }
+    tables(
+        "http",
+        &[(
+            TIMEOUTS,
+            &[
+                ("`connect_timeout`", time(c.connect_timeout.get())),
+                field!(head_timeout),
+                field!(idle_timeout),
+                field!(total_timeout),
+                field!(continue_timeout),
+                (
+                    "`ping_interval` / `ping_timeout`",
+                    format!(
+                        "{} / {}",
+                        time(c.ping_interval.get()),
+                        time(c.ping_timeout.get())
+                    ),
+                ),
+                (
+                    "`idle_pool` (`IdlePool::timeout`)",
+                    time(c.idle_pool.unwrap().timeout.get()),
+                ),
+                ("`dial.keepalive`", time(c.dial.keepalive)),
+                ("`dial.attempt_delay`", time(c.dial.attempt_delay)),
+            ],
+        )],
+    );
+    let limits = c.limits;
+    let buffered = bytes(limits.buffered_body.0);
+    contains_once(
+        include_str!("../../README.md"),
+        &format!("`ClientLimits::buffered_body` (default {buffered})"),
+    );
+    for claim in [
+        format!("`ClientLimits::buffered_body` ({buffered} default)"),
+        format!(
+            "may take {} on the client (`ClientLimits::h2_response_header_list_size`)",
+            bytes(limits.get_h2_response_header_list_size().0)
+        ),
+        format!(
+            "`ClientLimits::h2_streams` ({} by default)",
+            limits.get_h2_streams().0
+        ),
+        // The security overview rounds to KiB. The client table gives exact bytes.
+        format!(
+            "The client starts with {} KiB and {} (`ClientLimits::h2_stream_window` and `h2_connection_window`)",
+            (u64::from(limits.get_h2_stream_window().0) + 512) / 1024,
+            bytes(limits.get_h2_connection_window().0)
+        ),
+        format!(
+            "Across {} live HTTP/2 connections (the default client limit)",
+            limits.connections.get()
+        ),
+    ] {
+        contains_once(SECURITY, &claim);
+    }
+    let lines = straumr_http_core::Limits::default();
+    assert_eq!(lines.max_start_line(), lines.max_field_line());
+    let permits = crate::socket::DnsPool::default().capacity();
+    contains_once(
+        include_str!("../socket/dns.rs"),
+        &format!("standalone socket lookups share {permits} permits."),
+    );
 }

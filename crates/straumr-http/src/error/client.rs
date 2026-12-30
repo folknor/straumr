@@ -1,17 +1,5 @@
 //! Request evidence and errors that only the pooled client can produce.
 use super::*;
-impl ConnectStage {
-    fn diagnostic(self) -> HttpDialStage {
-        match self {
-            Self::Pool => HttpDialStage::Pool,
-            Self::Resolve => HttpDialStage::Resolve,
-            Self::Dial => HttpDialStage::Dial,
-            Self::Tls => HttpDialStage::Tls,
-            Self::Connector => HttpDialStage::Connector,
-        }
-    }
-}
-
 impl Dispatch {
     pub(crate) fn join(self, other: Self) -> Self {
         self.max(other)
@@ -326,7 +314,7 @@ impl Error {
     pub(crate) fn dial_failed(&self, connection: ClientConnection) -> straumr_diagnostics::Event {
         straumr_diagnostics::Event::HttpDialFailed {
             connection,
-            stage: self.connect_stage.map(ConnectStage::diagnostic),
+            stage: self.connect_stage,
             cause: self.diagnostic(),
         }
     }

@@ -265,7 +265,7 @@ mod tests {
             NAME,
             "stall",
             patience(),
-            false,
+            child::Ends::Dies,
         );
         assert!(!result.status.success());
         assert!(String::from_utf8_lossy(&result.stderr).contains("round 7 stalled in read"));

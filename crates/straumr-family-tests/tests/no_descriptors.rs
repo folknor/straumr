@@ -56,10 +56,7 @@ fn is_local(error: &Error) -> bool {
     )
 }
 
-#[test]
-fn a_host_without_descriptors_blames_itself() {
-    straumr_test_support::child::isolated("a_host_without_descriptors_blames_itself", exercise);
-}
+straumr_test_support::isolated_test!(a_host_without_descriptors_blames_itself, exercise);
 
 fn exercise() {
     use rustix::process::{Resource, getrlimit};

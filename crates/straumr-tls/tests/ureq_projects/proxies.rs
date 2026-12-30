@@ -112,7 +112,7 @@ fn serve_tunnel(mut tls: TlsStream<impl Read + Write>) {
 #[test]
 fn ureq_goes_through_a_proxy_over_tls() {
     use straumr_tls::{tls::SigningKey, x509::Certificate};
-    let validity = crate::support::dates::validity();
+    let validity = straumr_test_tls::validity();
     // The proxy is 127.0.0.1, which every loopback certificate names.
     let (cert, key) = Certificate::loopback_server(&validity, &[]).unwrap();
     let der = cert.to_der().to_vec();

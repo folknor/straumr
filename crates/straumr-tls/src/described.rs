@@ -5,7 +5,7 @@
 /// them in its text. Another attribute of a variant can only be more documentation.
 macro_rules! described {
     ($(#[$attr:meta])* $name:ident {
-        $($(#[$note:meta])* $variant:ident = $text:literal,)*
+        $($(#[$note:meta])* $variant:ident = $text:literal $(=> $message:literal [$($arg:expr),+])?,)*
         $(;$($(#[$doc:meta])* $with:ident($($field:ident: $type:ty),+) = $format:literal,)+)?
     }) => {
         $(#[$attr])*
@@ -19,11 +19,15 @@ macro_rules! described {
         impl core::fmt::Display for $name {
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 match self {
-                    $(Self::$variant => f.write_str($text),)*
+                    $(Self::$variant => described!(@display f, $text $(=> $message [$($arg),+])?),)*
                     $($(Self::$with($($field),+) => write!(f, $format),)+)?
                 }
             }
         }
+    };
+    (@display $f:ident, $text:literal) => { $f.write_str($text) };
+    (@display $f:ident, $text:literal => $message:literal [$($arg:expr),+]) => {
+        write!($f, $message, $($arg),+)
     };
 }
 

@@ -674,7 +674,7 @@ impl ResolverBuilder {
         self
     }
 
-    /// How long successful settings reads are kept, one minute by default.
+    /// How long successful settings reads are kept, 60 s by default.
     /// [`straumr_time::Timeout::Off`] keeps the first successful reading. Failed reads are
     /// retried after at most 30 seconds by default.
     pub fn refresh(mut self, refresh: straumr_time::Timeout) -> Self {

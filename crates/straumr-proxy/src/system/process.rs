@@ -279,7 +279,9 @@ mod tests {
             let (child, _streams) = straumr_diagnostics::process::reaper()
                 .unwrap()
                 .spawn(
-                    straumr_test_support::require_peer("cat").stdin(Stdio::piped()),
+                    straumr_test_support::HostTool::Cat
+                        .command()
+                        .stdin(Stdio::piped()),
                     ProcessOwner::ProxyHelper(helper),
                     None,
                 )
@@ -305,7 +307,7 @@ mod tests {
         assert_eq!(output.as_str(), "done");
         // Include startup and both callers of the clock. The former fixed
         // one-millisecond loop alone would usually read it a thousand times.
-        let reads = clock.readings();
+        let reads = clock.readings().count();
         assert!(reads < 200, "{reads} clock reads");
     }
 

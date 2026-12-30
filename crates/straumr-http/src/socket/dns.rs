@@ -388,7 +388,7 @@ mod tests {
                     let mut dial = Tcp.connect(target);
                     // With the only permit held, plain TCP first yields in the DNS queue.
                     assert!(futures_lite::future::poll_once(&mut dial).await.is_none());
-                    assert!(self.0.waits(LIMIT));
+                    assert!(self.0.waiting(straumr_test_support::Wait::One(LIMIT)));
                     self.0.advance(LIMIT);
                     dial.await
                 })

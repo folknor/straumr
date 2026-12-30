@@ -403,7 +403,7 @@ fn silence_until_the_clients_deadline_counts() {
         // Ends with the network, which has the sender.
         let ticker = std::thread::spawn(move || {
             while waits.recv().is_ok() {
-                while !hand.waits(share) {
+                while !hand.waiting(straumr_test_support::Wait::One(share)) {
                     std::thread::yield_now();
                 }
                 hand.advance(share);

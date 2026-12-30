@@ -204,16 +204,22 @@ schedule_labels! {
     FINISHED = b"finished",
 }
 
+// HKDF limits the number of blocks independently of the negotiated digest.
+pub(in crate::tls) const EXPORTER_BLOCKS: usize = {
+    use straumr_crypto::hash::Sha256;
+    Prk::<Sha256>::MAX_OUTPUT_LEN / Sha256::OUTPUT_LEN
+};
+pub(in crate::tls) const EXPORTER_LABEL_BYTES: usize = u8::MAX as usize - Label::PREFIX.len();
+
 impl<'a> Label<'a> {
     const PREFIX: &'static [u8] = b"tls13 ";
 
     /// RFC 8446 §7.1 counts the prefix in `opaque label<7..255>`.
     const fn checked(text: &'a [u8]) -> Option<Self> {
-        let whole = Self::PREFIX.len() + text.len();
-        if text.is_empty() || whole > 255 {
+        if text.is_empty() || text.len() > EXPORTER_LABEL_BYTES {
             return None;
         }
-        let [.., len] = whole.to_be_bytes();
+        let [.., len] = (Self::PREFIX.len() + text.len()).to_be_bytes();
         Some(Self { text, len })
     }
 

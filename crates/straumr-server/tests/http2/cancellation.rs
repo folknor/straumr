@@ -722,7 +722,7 @@ fn a_producer_that_was_silent_for_too_long_hears_that() {
                 let mut error = None;
                 eventually("the end of a silent reply", || {
                     // The wait for the first byte may still be there, so once is not always enough.
-                    if clock.waits(MOMENT) {
+                    if clock.waiting(straumr_test_support::Wait::One(MOMENT)) {
                         clock.advance(MOMENT);
                     }
                     error = told.try_recv().ok();

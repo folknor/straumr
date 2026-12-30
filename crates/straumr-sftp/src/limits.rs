@@ -107,16 +107,6 @@ pub(crate) fn ramp(current: usize, maximum: usize) -> usize {
 
 #[test]
 fn settings_session() {
-    let opts = crate::SessionOptions::default();
-    let guide = include_str!("../../../docs/timeouts-and-errors.md");
-    for (field, time) in [
-        ("connect_timeout", opts.connect_timeout),
-        ("idle_timeout", opts.idle_timeout),
-        ("shutdown_timeout", opts.shutdown_timeout),
-        ("last_words_timeout", opts.last_words_timeout),
-    ] {
-        assert!(guide.contains(&format!("| `{field}` | {} s |", time.get().as_secs())));
-    }
     let mut n = FIRST_READS;
     for expected in [1, 2, 4, 7, 7] {
         assert_eq!(n, expected);
@@ -137,3 +127,29 @@ fn settings_session() {
 /// Bound the number and combined path length of missing directories in create_dir_all.
 pub(crate) const MISSING_DIRS: usize = 1024;
 pub(crate) const MISSING_DIR_BYTES: usize = 8 * 1024 * 1024;
+
+#[test]
+fn guide_sftp() {
+    use straumr_test_support::guide::{TIMEOUTS, tables, time};
+    let options = crate::SessionOptions::default();
+    macro_rules! field {
+        ($field:ident) => {
+            (
+                concat!("`", stringify!($field), "`"),
+                time(options.$field.get()),
+            )
+        };
+    }
+    tables(
+        "sftp",
+        &[(
+            TIMEOUTS,
+            &[
+                field!(connect_timeout),
+                field!(idle_timeout),
+                field!(shutdown_timeout),
+                field!(last_words_timeout),
+            ],
+        )],
+    );
+}

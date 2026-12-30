@@ -96,7 +96,7 @@ fn test_expect_keep_alive_and_curl() {
     assert!(read_head(&mut stream).starts_with("HTTP/1.1 200 "));
     stream.shutdown(Shutdown::Both).unwrap();
 
-    if let Some(curl) = straumr_test_support::test_peer("curl") {
+    if let Some(curl) = straumr_test_support::test_peer(straumr_test_support::HostTool::Curl) {
         let output = curl
             .command()
             .args([

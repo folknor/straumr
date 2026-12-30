@@ -261,28 +261,78 @@ pub enum TlsMismatch {
     ExtendedMasterSecret,
 }
 
-/// Which bound was reached, in [`TlsFailure::Limit`]. `TlsLimit` of the TLS crate says of each what
-/// it is and how large.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum TlsFailureLimit {
-    ClientHello,
-    VersionSelection,
-    Extensions,
-    CertificateMessage,
-    HandshakeMessage,
-    RetryCookie,
-    EarlyDataSkip,
-    EarlyDataSkipAfterRetry,
-    QuietMessages,
-    EmptyApplicationRecords,
-    ConsecutiveKeyUpdates,
-    QuietBytes,
-    UnreadPlaintext,
-    WriteKeyRecords,
-    ReadKeyRecords,
-    SentKeyUpdates,
+/// Shared declaration of TLS bounds. The driver retains the value and chooses
+/// the alert. Only the discriminant crosses the diagnostic boundary.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! tls_limits {
+    ($emit:ident) => {
+        $emit! {
+            /// The ClientHello exceeds its limit, including its handshake header. Maps to
+            /// `decode_error`.
+            ClientHello => DecodeError,
+            /// A client offering TLS 1.2 and 1.3 reached its input limit, record headers
+            /// included, before it could determine the version. Maps to
+            /// `decode_error`.
+            VersionSelection => DecodeError,
+            /// The list has too many extensions. Maps to `decode_error`.
+            Extensions => DecodeError,
+            /// The Certificate message of the peer says that it is longer than
+            /// [`ClientConfigBuilder::max_certificate_message`](super::ClientConfigBuilder::max_certificate_message)
+            /// or, at a server,
+            /// [`ClientAuth::max_certificate_message`](super::ClientAuth::max_certificate_message)
+            /// permits. A long chain with much stapled to it can be. Maps to `certificate_unknown`.
+            CertificateMessage(usize) => CertificateUnknown,
+            /// Another handshake message exceeds its limit, including its header. Maps
+            /// to `decode_error`.
+            HandshakeMessage => DecodeError,
+            /// The cookie extension of a HelloRetryRequest exceeds its size limit. Maps to
+            /// `illegal_parameter`.
+            RetryCookie => IllegalParameter,
+            /// A client offered early data, which is always declined, and more bytes followed in records
+            /// that do not open than are skipped for it. Maps to `bad_record_mac`.
+            EarlyDataSkip => BadRecordMac,
+            /// The same between a HelloRetryRequest and the second ClientHello, where nothing can be
+            /// opened yet. Maps to `unexpected_message`.
+            EarlyDataSkipAfterRetry => UnexpectedMessage,
+            /// Too many handshake messages, alerts, empty records and the like without
+            /// application data. Maps to `illegal_parameter`.
+            QuietMessages => IllegalParameter,
+            /// Too many empty application records with neither data nor a part of a handshake message
+            /// among them. An alert that ends nothing does not start the count again.
+            /// Maps to `illegal_parameter`.
+            EmptyApplicationRecords => IllegalParameter,
+            /// Too many `KeyUpdate`s in a run. One that comes behind another record under its key
+            /// starts a new run, and an answer to a request of ours does not count. Maps to
+            /// `illegal_parameter`.
+            ConsecutiveKeyUpdates => IllegalParameter,
+            /// A [`TlsStream`](crate::TlsStream) reached its read limit without receiving application data. The last record can be incomplete. No alert is sent.
+            QuietBytes => InternalError,
+            /// The next record would exceed the limit on uncollected plaintext. Maps to
+            /// `internal_error`.
+            UnreadPlaintext => InternalError,
+            /// The write key may not protect as many records as the call needs, and no `KeyUpdate` can
+            /// help. A refusal before sealing is reported as [`Error::WriteRefused`].
+            WriteKeyRecords(u64) => InternalError,
+            /// The sequence number for the records of the peer cannot go on without wrapping. Maps to
+            /// `internal_error`.
+            ReadKeyRecords => InternalError,
+            /// This side has sent every `KeyUpdate` that a connection may have (RFC 9846 §4.7.3).
+            SentKeyUpdates => InternalError,
+        }
+    };
 }
+
+macro_rules! failure_limits {
+    ($( $(#[$doc:meta])* $name:ident $(($value:ty))? => $alert:ident, )+) => {
+        /// Which bound was reached, in [`TlsFailure::Limit`]. `TlsLimit` of the TLS crate says of each what
+        /// it is and how large.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[non_exhaustive]
+        pub enum TlsFailureLimit { $($name,)+ }
+    };
+}
+tls_limits!(failure_limits);
 
 impl TlsFailureLimit {
     /// The bound is one of this side in any case. This goes by what reached it.

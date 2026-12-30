@@ -3,15 +3,12 @@
 use std::time::Duration;
 use straumr_proxy::{PacScript, Target};
 
-/// glibc says then that there is no such name. The script would take that for an answer, and it
-/// would be kept.
-#[test]
-fn a_host_without_descriptors_tells_no_script_that_a_name_is_missing() {
-    straumr_test_support::child::isolated(
-        "a_host_without_descriptors_tells_no_script_that_a_name_is_missing",
-        exercise,
-    );
-}
+// glibc says then that there is no such name. The script would take that for an answer, and it
+// would be kept.
+straumr_test_support::isolated_test!(
+    a_host_without_descriptors_tells_no_script_that_a_name_is_missing,
+    exercise
+);
 
 fn exercise() {
     // Localhost and its subdomains are answered without consulting the system.

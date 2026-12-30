@@ -1,6 +1,6 @@
 //! The system gives the process no thread, so a connection cannot begin.
 //!
-//! The limit holds for the whole process, so this file has only the one test.
+//! The limit applies to the child process.
 #![cfg(all(target_os = "linux", feature = "web"))]
 use std::{
     net::SocketAddr,
@@ -81,9 +81,13 @@ fn refuses(events: &Receiver<ListenerEvent>, stats: &ServerStats, addr: SocketAd
     assert!(read_head(&mut next).starts_with("HTTP/1.1 "));
 }
 
-/// Whoever sees the place come free finds the failure told by then.
-#[test]
-fn a_connection_without_a_thread_is_told_of_while_it_has_its_place() {
+// Whoever sees the place come free finds the failure told by then.
+straumr_test_support::isolated_test!(
+    a_connection_without_a_thread_is_told_of_while_it_has_its_place,
+    run_a_connection_without_a_thread_is_told_of_while_it_has_its_place
+);
+
+fn run_a_connection_without_a_thread_is_told_of_while_it_has_its_place() {
     type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
     set_observer(observe).unwrap();
 

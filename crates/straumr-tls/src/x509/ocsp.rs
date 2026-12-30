@@ -482,9 +482,9 @@ fn read_nonce(value: &[u8]) -> Result<&[u8], Error> {
     Ok(ResponseNonce::new(nonce)?.0)
 }
 
-const MIN_RESPONSE_NONCE: usize = 1;
-const MIN_REQUEST_NONCE: usize = 32;
-const MAX_NONCE: usize = 128;
+pub(super) const MIN_RESPONSE_NONCE: usize = 1;
+pub(super) const MIN_REQUEST_NONCE: usize = 32;
+pub(super) const MAX_NONCE: usize = 128;
 // Only the requester minimum lies in the mandatory responder acceptance band.
 const RANDOM_NONCE_LEN: usize = MIN_REQUEST_NONCE;
 

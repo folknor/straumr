@@ -12,36 +12,31 @@ use straumr_http_core::ContentCoding;
 
 mod gzip;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DecoderKind {
-    Gzip,
-    Br,
-    Zstd,
-}
-impl DecoderKind {
-    const fn for_coding(c: ContentCoding) -> Option<Self> {
-        match c {
-            ContentCoding::Gzip => Some(Self::Gzip),
-            ContentCoding::Br => Some(Self::Br),
-            ContentCoding::Zstd => Some(Self::Zstd),
-            ContentCoding::Identity => None,
-        }
+use straumr_diagnostics::HttpCoding as DecoderKind;
+
+const fn decoder_for(c: ContentCoding) -> Option<DecoderKind> {
+    match c {
+        ContentCoding::Gzip => Some(DecoderKind::Gzip),
+        ContentCoding::Br => Some(DecoderKind::Brotli),
+        ContentCoding::Zstd => Some(DecoderKind::Zstd),
+        ContentCoding::Identity => None,
     }
-    const fn coding(self) -> ContentCoding {
-        match self {
-            Self::Gzip => ContentCoding::Gzip,
-            Self::Br => ContentCoding::Br,
-            Self::Zstd => ContentCoding::Zstd,
-        }
+}
+
+const fn content(kind: DecoderKind) -> ContentCoding {
+    match kind {
+        DecoderKind::Gzip => ContentCoding::Gzip,
+        DecoderKind::Brotli => ContentCoding::Br,
+        DecoderKind::Zstd => ContentCoding::Zstd,
     }
 }
 const OFFER: [DecoderKind; ContentCoding::ALL.len() - 1] =
-    [DecoderKind::Gzip, DecoderKind::Br, DecoderKind::Zstd];
+    [DecoderKind::Gzip, DecoderKind::Brotli, DecoderKind::Zstd];
 const _: () = {
     let mut order = [ContentCoding::Identity; ContentCoding::ALL.len()];
     let mut i = 0;
     while i < OFFER.len() {
-        order[i] = OFFER[i].coding();
+        order[i] = content(OFFER[i]);
         i += 1;
     }
     assert!(ContentCoding::permutation(order));
@@ -49,7 +44,7 @@ const _: () = {
 pub(crate) static ACCEPTED_CODINGS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     OFFER
         .into_iter()
-        .map(DecoderKind::coding)
+        .map(content)
         .map(ContentCoding::token)
         .collect::<Vec<_>>()
         .join(", ")
@@ -78,7 +73,7 @@ fn coding(headers: &HeaderMap) -> std::result::Result<Option<DecoderKind>, Undec
         for token in straumr_http_core::grammar::list_elements(value.as_bytes()) {
             let token = std::str::from_utf8(token).map_err(|_| Undecoded::Unreadable)?;
             let known = ContentCoding::parse(token).ok_or(Undecoded::Unknown)?;
-            let Some(codec) = DecoderKind::for_coding(known) else {
+            let Some(codec) = decoder_for(known) else {
                 continue;
             };
             if found.replace(codec).is_some() {
@@ -147,7 +142,7 @@ impl ResponsePlan {
         let (reader, coding) = match self.0 {
             Representation::Decode(codec) => (
                 decode(&mut head.headers, source, exchange, codec),
-                BodyCoding::Decoded(codec.coding()),
+                BodyCoding::Decoded(content(codec)),
             ),
             Representation::Pass(coding) => (source, coding),
             Representation::Exact(_) => (source, BodyCoding::Identity),
@@ -194,7 +189,7 @@ const ZSTD_LIMITS: DecodeLimits =
 fn decoder(coding: DecoderKind, input: BufReader<Reader>) -> Reader {
     let decoded: Reader = match coding {
         DecoderKind::Gzip => Box::new(gzip::Gzip::new(input)),
-        DecoderKind::Br => Box::new(Brotli(BrotliDecoder::new(input))),
+        DecoderKind::Brotli => Box::new(Brotli(BrotliDecoder::new(input))),
         DecoderKind::Zstd => Box::new(Zstd {
             input,
             session: Decompressor::new(DecoderConfig::default().with_limits(ZSTD_LIMITS))
@@ -258,19 +253,10 @@ fn classify(
     Error::new(crate::Reason::Decode(reason)).into()
 }
 fn report(exchange: straumr_diagnostics::HttpExchange, reason: DecodeError) {
-    use straumr_diagnostics::{Event, HttpCoding, HttpDecodeRejection as Cause};
-    let (coding, cause) = match reason {
-        DecodeError::Corrupt(coding) => (coding, Cause::Corrupt),
-        DecodeError::EndsEarly(coding) => (coding, Cause::EndsEarly),
-        DecodeError::TrailingData(coding) => (coding, Cause::TrailingData),
-        DecodeError::DictionaryRequired => (ContentCoding::Zstd, Cause::DictionaryRequired),
-        DecodeError::Window { .. } => (ContentCoding::Zstd, Cause::Window),
-    };
-    let coding = match DecoderKind::for_coding(coding) {
-        Some(DecoderKind::Gzip) => HttpCoding::Gzip,
-        Some(DecoderKind::Br) => HttpCoding::Brotli,
-        Some(DecoderKind::Zstd) => HttpCoding::Zstd,
-        None => return,
+    use straumr_diagnostics::Event;
+    let (coding, cause) = reason.diagnostic();
+    let Some(coding) = decoder_for(coding) else {
+        return;
     };
     straumr_diagnostics::report!(Event::HttpDecodeRejected {
         exchange,
@@ -303,7 +289,7 @@ impl AsyncRead for Decoded {
             match &mut self.state {
                 State::Initial(input) => {
                     let empty = ready!(Pin::new(input).poll_fill_buf(cx))
-                        .map_err(|e| classify(e, coding.coding(), exchange))?
+                        .map_err(|e| classify(e, content(coding), exchange))?
                         .is_empty();
                     let State::Initial(input) = std::mem::replace(&mut self.state, State::Empty)
                     else {
@@ -319,7 +305,7 @@ impl AsyncRead for Decoded {
         };
         Pin::new(decoded)
             .poll_read(cx, out)
-            .map_err(|e| classify(e, coding.coding(), exchange))
+            .map_err(|e| classify(e, content(coding), exchange))
     }
 }
 struct Brotli(BrotliDecoder<BufReader<Reader>>);
@@ -588,7 +574,7 @@ mod tests {
             (&["gzip;q=1"], None),
         ] {
             assert_eq!(
-                coding(&map(fields)).ok().flatten().map(DecoderKind::coding),
+                coding(&map(fields)).ok().flatten().map(content),
                 expected,
                 "{fields:?}"
             );

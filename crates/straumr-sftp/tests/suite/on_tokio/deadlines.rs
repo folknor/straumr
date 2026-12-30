@@ -8,7 +8,7 @@ fn time_limits_hold() {
             ..quick()
         };
         let started = Instant::now();
-        let mut command = straumr_test_support::require_peer("sleep");
+        let mut command = straumr_test_support::HostTool::Sleep.command();
         command.arg("30");
         let error = Sftp::from_command(command, options).await.unwrap_err();
         assert!(matches!(error, Error::TimedOut { .. }), "{error}");
@@ -178,7 +178,7 @@ fn a_moved_clock_wakes_an_upload_that_waits_for_its_source() {
         sftp.set_deadline(hour);
         let (source, _writer) = tokio::io::duplex(10);
         // Everything before the source waits no longer than the idle timeout.
-        clock.run_out(hour, || true);
+        let _mover = clock.run_out(straumr_test_support::Wait::One(hour), || true);
         let error = is_woken(async move { sftp.upload(common::remote("/a"), source).await })
             .await
             .unwrap_err();
@@ -192,16 +192,18 @@ fn a_moved_clock_wakes_an_upload_that_waits_for_its_source() {
             ),
             "{error}"
         );
-        assert_eq!(clock.sleeps(), 0);
+        assert_eq!(clock.pending().len(), 0);
     });
 }
 
 #[test]
 fn a_moved_clock_wakes_every_wait_for_the_server() {
-    let second = Duration::from_secs(1);
     with_peers(async |peers| {
         let clock = HandClock::new();
-        clock.run_out(5 * second, || true);
+        let _mover = clock.run_out(
+            straumr_test_support::Wait::One(quick().connect_timeout.get()),
+            || true,
+        );
         let (client, _server) = tokio::io::duplex(100);
         let (read, write) = tokio::io::split(client);
         let options = on(&clock);
@@ -221,7 +223,10 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
 
         let clock = HandClock::new();
         let mut sftp = mute(peers, on(&clock)).await;
-        clock.run_out(5 * second, || true);
+        let _mover = clock.run_out(
+            straumr_test_support::Wait::One(quick().idle_timeout.get()),
+            || true,
+        );
         let error = is_woken(async move { sftp.stat(common::remote("/a")).await })
             .await
             .unwrap_err();
@@ -243,27 +248,42 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
         let sftp = Sftp::from_command(command, on(&clock)).await.unwrap();
         let begun = clock.time();
         let input_ended = marker.clone();
-        clock.run_out(5 * second, move || input_ended.exists());
+        let _mover = clock.run_out(
+            straumr_test_support::Wait::One(quick().shutdown_timeout.get()),
+            move || input_ended.exists(),
+        );
         is_woken(sftp.close()).await.unwrap();
         assert!(marker.exists());
-        assert_eq!((clock.time() - begun).unwrap(), 5 * second);
+        assert_eq!(
+            (clock.time() - begun).unwrap(),
+            quick().shutdown_timeout.get()
+        );
 
         let clock = HandClock::new();
         let command = common::process(common::HANGS_UP, &marker);
         let mut sftp = Sftp::from_command(command, on(&clock)).await.unwrap();
         let begun = clock.time();
-        clock.run_out(2 * second, || true);
+        let _mover = clock.run_out(
+            straumr_test_support::Wait::One(quick().last_words_timeout.get()),
+            || true,
+        );
         let error = is_woken(async move { sftp.stat(common::remote("/a")).await })
             .await
             .unwrap_err();
         assert!(matches!(error, Error::Closed(_)), "{error}");
-        assert_eq!((clock.time() - begun).unwrap(), 2 * second);
-        assert_eq!(clock.sleeps(), 0);
+        assert_eq!(
+            (clock.time() - begun).unwrap(),
+            quick().last_words_timeout.get()
+        );
+        assert_eq!(clock.pending().len(), 0);
 
         // The same while connecting.
         let clock = HandClock::new();
         let begun = clock.time();
-        clock.run_out(2 * second, || true);
+        let _mover = clock.run_out(
+            straumr_test_support::Wait::One(quick().last_words_timeout.get()),
+            || true,
+        );
         let command = common::shell(common::NEVER_SPEAKS, &marker);
         let options = on(&clock);
         let error = is_woken(async move { Sftp::from_command(command, options).await })
@@ -273,8 +293,11 @@ fn a_moved_clock_wakes_every_wait_for_the_server() {
             matches!(&error, Error::Connect(failure) if failure.exit_code().is_none()),
             "{error}"
         );
-        assert_eq!((clock.time() - begun).unwrap(), 2 * second);
-        assert_eq!(clock.sleeps(), 0);
+        assert_eq!(
+            (clock.time() - begun).unwrap(),
+            quick().last_words_timeout.get()
+        );
+        assert_eq!(clock.pending().len(), 0);
     });
 }
 
@@ -446,19 +469,19 @@ fn a_dropped_operation_leaves_no_sleep_and_its_time_is_spent() {
     with_peers(async |peers| {
         let clock = HandClock::new();
         let mut sftp = mute(peers, on(&clock)).await;
-        assert_eq!(clock.sleeps(), 0, "the connection is made");
+        assert_eq!(clock.pending().len(), 0, "the connection is made");
         let stat = straumr_test_support::when_woken(sftp.stat(common::remote("/a")));
         let mut stat = Box::pin(stat);
         eventually_async("a sleep", async || {
             assert!(once(stat.as_mut()).await.is_pending());
-            clock.sleeps() != 0
+            !clock.pending().is_empty()
         })
         .await;
         // Dropped before it sees that its time is up.
         clock.advance(quick().idle_timeout.get());
-        assert_eq!(clock.sleeps(), 1, "it is there until it is dropped");
+        assert_eq!(clock.pending().len(), 1, "it is there until it is dropped");
         drop(stat);
-        assert_eq!(clock.sleeps(), 0);
+        assert_eq!(clock.pending().len(), 0);
         let mut next = std::pin::pin!(sftp.stat(common::remote("/a")));
         let polled = once(next.as_mut()).await;
         assert!(matches!(

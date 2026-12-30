@@ -147,7 +147,7 @@ fn a_wait_for_the_stop_ends_by_the_clock_of_the_request() {
             ..ContextInfo::default()
         };
         info.clocks.monotonic = Some(clock.handle());
-        clock.run_out(HOUR, || true);
+        let _mover = clock.run_out(straumr_test_support::Wait::One(HOUR), || true);
         assert!(!info.wait_stop(HOUR));
         source.stop();
         assert!(info.wait_stop(HOUR));

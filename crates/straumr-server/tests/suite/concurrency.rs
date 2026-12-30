@@ -67,15 +67,9 @@ fn is_full(limit: &Concurrency) -> bool {
     matches!(turn, Some(Err(NoPlace::Full)))
 }
 
-/// They share the places of one limit, and have no thread while they wait. No
-/// worker is there for them either: they go on where the connection is.
-#[test]
-fn routes_share_a_limit_and_wait_without_a_thread() {
-    straumr_test_support::child::isolated(
-        "concurrency::routes_share_a_limit_and_wait_without_a_thread",
-        shared_limit,
-    );
-}
+// They share the places of one limit, and have no thread while they wait. No
+// worker is there for them either: they go on where the connection is.
+straumr_test_support::isolated_test!(routes_share_a_limit_and_wait_without_a_thread, shared_limit);
 
 fn shared_limit() {
     const WAITING: usize = 24;
@@ -119,12 +113,8 @@ fn shared_limit() {
     eventually("all of them to wait", || is_full(&limit));
     // This process has only this pool, with one handler still running.
     eventually("the threads to go", || {
-        straumr_test_support::live_threads(straumr_test_support::ThreadRole::Worker).is_none_or(
-            |workers| {
-                assert!(workers > 0, "the held worker must be visible");
-                workers <= WAITING / 2
-            },
-        )
+        straumr_test_support::live_threads(straumr_test_support::ThreadRole::Worker)
+            .is_none_or(|workers| workers.initial().get() <= WAITING / 2)
     });
     status(&mut server.send(get("/one")), 503);
     // And does not ask for an upload that it has no room for.

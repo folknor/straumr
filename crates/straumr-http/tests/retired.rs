@@ -1,5 +1,5 @@
 #![cfg(all(feature = "high-level-client", feature = "blocking"))]
-//! The observer is one for the whole process, so this has a test binary of its own.
+//! The process observer runs in a child test.
 
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{
@@ -40,10 +40,14 @@ fn failed(failure: HttpFailure) -> End {
     }
 }
 
-/// A request is answered, and then the peer says this to a connection that nobody
-/// uses. No error of any request has it.
-#[test]
-fn a_connection_that_fails_while_idle_tells_why() {
+// A request is answered, and then the peer says this to a connection that nobody
+// uses. No error of any request has it.
+straumr_test_support::isolated_test!(
+    a_connection_that_fails_while_idle_tells_why,
+    run_a_connection_that_fails_while_idle_tells_why
+);
+
+fn run_a_connection_that_fails_while_idle_tells_why() {
     straumr_diagnostics::set_observer(|event| {
         if matches!(event, Event::HttpConnectionRetired { .. })
             && let Some(events) = &*EVENTS.lock().unwrap()

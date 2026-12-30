@@ -490,11 +490,13 @@ fn idle_peers_make_room_and_busy_ones_do_not() {
     // The busy one may have waited for the end of its time as well. That was another moment.
     clock.advance(SHORT / 2);
     let mut waiting = server.connect();
-    eventually("the second to wait", || clock.waits(SHORT));
+    eventually("the second to wait", || {
+        clock.waiting(straumr_test_support::Wait::One(SHORT))
+    });
     let mut refused = server.connect();
     assert_eq!(refused.read(&mut [0; 8]).unwrap_or(0), 0);
     // The other one goes with its time and not before, as it has the place to wait until then.
-    assert!(clock.waits(SHORT));
+    assert!(clock.waiting(straumr_test_support::Wait::One(SHORT)));
     clock.advance(SHORT);
     assert_eq!(waiting.read(&mut [0; 8]).unwrap_or(0), 0);
     // The one with nothing to do has gone for the second.
@@ -829,7 +831,7 @@ fn compressed_writer_runs_on_the_thread_of_its_connection() {
         member.extend_from_slice(&rest[line + 2..][..size]);
         rest = &rest[line + 2 + size + 2..];
     }
-    if let Some(decoder) = straumr_test_support::test_peer("gzip") {
+    if let Some(decoder) = straumr_test_support::test_peer(straumr_test_support::HostTool::Gzip) {
         let mut gzip = decoder
             .command()
             .arg("-dc")
@@ -978,7 +980,9 @@ fn connection_timeout_ends_the_wait_for_a_slot() {
     // The end of the busy one is that of another moment.
     clock.advance(SHORT / 2);
     let mut waiting = server.connect();
-    eventually("the second to wait", || clock.waits(SHORT));
+    eventually("the second to wait", || {
+        clock.waiting(straumr_test_support::Wait::One(SHORT))
+    });
     clock.advance(SHORT);
     assert_eq!(waiting.read(&mut [0; 8]).unwrap(), 0);
     assert!(matches!(

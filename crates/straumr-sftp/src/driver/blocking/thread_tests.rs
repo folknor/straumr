@@ -215,7 +215,10 @@ fn nobody_waits_for_the_interrupt() {
             clock: Some(clock.handle()),
             ..SessionOptions::default()
         };
-        clock.run_out(options.connect_timeout.get(), || true);
+        let _mover = clock.run_out(
+            straumr_test_support::Wait::One(options.connect_timeout.get()),
+            || true,
+        );
         let result = Sftp::from_io(read, io::sink(), Some(interrupt), options);
         assert!(matches!(result, Err(Error::TimedOut { .. })), "{result:?}");
         called.recv().unwrap();

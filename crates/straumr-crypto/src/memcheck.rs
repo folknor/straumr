@@ -165,7 +165,7 @@ fn launch<F: Fn()>(test: &str, suite: F, expected: Option<&str>) {
         beyond.is_empty(),
         "compiled with {beyond:?}: use --sweep crypto-baseline-cpu"
     );
-    let mut valgrind = straumr_test_support::require_peer("valgrind");
+    let mut valgrind = straumr_test_support::HostTool::Valgrind.command();
     // Valgrind 3.27 reports SHA and VAES as the CPU has them, and stops at the first
     // such instruction. Up to this level it has all of them.
     crate::cpu::process::hold_child(&mut valgrind, crate::cpu::levels::Level::HASWELL);
@@ -178,7 +178,13 @@ fn launch<F: Fn()>(test: &str, suite: F, expected: Option<&str>) {
     child::select(&mut valgrind, test, "memcheck");
     // Software instrumentation can take many times a normal test's patience.
     let limit = straumr_test_support::patience() * 12;
-    let output = child::observe(&mut valgrind, test, "memcheck", limit, true);
+    let output = child::observe(
+        &mut valgrind,
+        test,
+        "memcheck",
+        limit,
+        child::Ends::Completes,
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     // The levels that ran, and what Memcheck reported.
     std::eprintln!("{test}:\n{stderr}");

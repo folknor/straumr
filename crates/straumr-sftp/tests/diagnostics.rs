@@ -6,10 +6,10 @@ mod shell;
 
 use std::io::{self, ErrorKind};
 use std::pin::Pin;
-use std::sync::Mutex;
 use std::task::{Context, Poll};
 use straumr_diagnostics::{Event, SftpEnd};
 use straumr_sftp::{Error, PipeOp, RemotePath, SessionOptions, Sftp, Timeout};
+use straumr_test_support::process_events;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 struct Broken(bool);
@@ -39,10 +39,8 @@ impl AsyncRead for Broken {
     }
 }
 
-static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
-
 fn events() -> Vec<Event> {
-    std::mem::take(&mut *EVENTS.lock().unwrap())
+    process_events::take()
 }
 
 struct FailedInput(PipeOp);
@@ -205,9 +203,13 @@ fn check_dead(error: Error) {
     assert!(events().contains(&told));
 }
 
-#[test]
-fn both_drivers_report_session_and_pipe_events() {
-    straumr_diagnostics::set_observer(|event| EVENTS.lock().unwrap().push(event)).unwrap();
+straumr_test_support::isolated_test!(
+    both_drivers_report_session_and_pipe_events,
+    run_both_drivers_report_session_and_pipe_events
+);
+
+fn run_both_drivers_report_session_and_pipe_events() {
+    let _capture = process_events::listen();
     let check = |error: straumr_sftp::Error| {
         assert_eq!(
             std::error::Error::source(&error).unwrap().to_string(),
@@ -248,7 +250,7 @@ fn both_drivers_report_session_and_pipe_events() {
         assert!(matches!(error, Error::InvalidConfig(_)));
         assert_eq!(error.session(), None);
     }
-    assert!(events().is_empty());
+    assert!(process_events::drain().is_empty());
 
     // A resolved command whose spawn fails is already a transport attempt.
     let scratch = straumr_test_support::Scratch::new("sftp-missing");
@@ -333,7 +335,7 @@ fn both_drivers_report_session_and_pipe_events() {
             let sftp = straumr_sftp::tokio::Sftp::from_command(stays(), options).await.unwrap();
             tokio::select! {
                 result = straumr_test_support::when_woken(sftp.close()) => panic!("{result:?}"),
-                () = straumr_test_support::eventually_async("shutdown wait", async || clock.waits(limit)) => {}
+                () = straumr_test_support::eventually_async("shutdown wait", async || clock.waiting(straumr_test_support::Wait::One(limit))) => {}
             }
         });
         let mut ends = events();

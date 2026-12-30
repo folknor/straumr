@@ -57,7 +57,7 @@ fn the_process_is_killed_even_if_its_last_words_are_not_awaited() {
         assert!(alive());
         tokio::select! {
             result = straumr_test_support::when_woken(sftp.stat(common::remote("/"))) => panic!("{result:?}"),
-            () = eventually_async("the last words wait", async || clock.waits(last)) => {}
+            () = eventually_async("the last words wait", async || clock.waiting(straumr_test_support::Wait::One(last))) => {}
         }
         eventually_async("the process to be killed and reaped", async || !alive()).await;
         // Nobody has been told yet that the session has ended.
@@ -131,7 +131,9 @@ async fn last_words_inline() {
     });
     Waker::from(task).wake();
     eventually_async("the wait for the last words", async || {
-        clock.waits(Duration::from_secs(2))
+        clock.waiting(straumr_test_support::Wait::One(
+            quick().last_words_timeout.get(),
+        ))
     })
     .await;
     fs::write(&marker, "").unwrap();

@@ -4,7 +4,6 @@
 mod loopback;
 #[path = "ureq_projects/proxies.rs"]
 mod proxies;
-mod support;
 
 use std::{
     io::{self, Cursor, Read, Write},
@@ -102,7 +101,7 @@ fn peer(
         "https://localhost:{}",
         listener.local_addr().unwrap().port()
     );
-    let (key, cert, _, roots) = support::identity("p384");
+    let (key, cert, _, roots) = straumr_test_tls::identity("p384");
     let der = cert.to_der().to_vec();
     let config = ServerConfig::builder(
         ServerPolicy::public(),
@@ -156,7 +155,7 @@ fn ureq_bracketed_ipv6_verifies_ip_without_sni() {
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let local = Local(listener.local_addr().unwrap());
-    let validity = crate::support::dates::validity();
+    let validity = straumr_test_tls::validity();
     let (cert, key) = Certificate::loopback_server(&validity, &["::1"]).unwrap();
     let mut roots = RootCertStore::new();
     roots.add_der(cert.to_der()).unwrap();
@@ -912,7 +911,7 @@ fn ureq_reports_a_retry_on_another_port() {
 
 /// For a client that is to meet no server, or none that it trusts.
 fn trusting_a_stranger() -> TlsConnector {
-    let validity = crate::support::dates::validity();
+    let validity = straumr_test_tls::validity();
     let (root, _) = straumr_tls::x509::Certificate::loopback_server(&validity, &[]).unwrap();
     let mut roots = RootCertStore::new();
     roots.add_der(root.to_der()).unwrap();

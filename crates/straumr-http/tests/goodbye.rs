@@ -89,7 +89,9 @@ fn an_expired_connection_says_goodbye_over_tls() {
         .unwrap();
         let request = Request::get("https://localhost/").unwrap();
         drop(client.send(request).unwrap());
-        eventually("the wait for the idle time", || clock.waits(IDLE));
+        eventually("the wait for the idle time", || {
+            clock.waiting(straumr_test_support::Wait::One(IDLE))
+        });
         clock.advance(IDLE);
         let rest = straumr_test_support::joined("the peer", patience(), peer);
         // Over HTTP/2 the acknowledgement of the SETTINGS and no GOAWAY.

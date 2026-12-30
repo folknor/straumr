@@ -17,9 +17,13 @@ described! {
     /// more.
     Fault {
         CertificateVersion = "the certificate spells out a version other than v2 and v3",
-        SerialTooLong = "the magnitude of the serial number of the certificate has more than 20 octets",
+        SerialTooLong = "The serial number magnitude exceeds its octet limit."
+            => "the magnitude of the serial number of the certificate has more than {} octets"
+                [super::limits::MAGNITUDE_OCTETS],
         SerialZero = "a certificate serial number is zero",
-        SerialTooWide = "a serial number that is issued has more than 159 bits",
+        SerialTooWide = "The issued serial number exceeds its bit limit."
+            => "a serial number that is issued has more than {} bits"
+                [super::limits::INTEGER_OCTETS * 8 - 1],
         IssuerUniqueIdVersion = "a certificate of version 1 has an issuerUniqueID",
         SubjectUniqueIdVersion = "a certificate of version 1 has a subjectUniqueID",
         IssuerUniqueIdBits = "the issuerUniqueID is not a canonical BIT STRING",
@@ -37,7 +41,9 @@ described! {
         CaFalse = "the basicConstraints spell out that cA is FALSE",
         PathLengthWithoutCa = "the basicConstraints have a pathLenConstraint and no cA",
         KeyUsageBits = "the keyUsage is not a canonical BIT STRING",
-        KeyUsageLength = "the keyUsage has more than two octets",
+        KeyUsageLength = "The keyUsage encoding is too long."
+            => "the keyUsage has more than {} octets"
+                [super::KeyUsageBits::width()],
         KeyUsageEmpty = "the keyUsage has no usage",
         KeyUsagePadding = "the keyUsage has zero bits at its end",
         KeyUsageUndefined = "the keyUsage has a bit that is not defined",
@@ -70,7 +76,9 @@ described! {
         CrlExtensionsVersion = "a CRL without a version has extensions, or one of its entries has",
         CrlWindow = "nextUpdate of the CRL is before its thisUpdate",
         CrlDuplicateSerial = "the CRL lists a serial number twice",
-        CrlNumberTooWide = "a cRLNumber that is issued has more than 159 bits",
+        CrlNumberTooWide = "The issued CRL number exceeds its bit limit."
+            => "a cRLNumber that is issued has more than {} bits"
+                [super::limits::INTEGER_OCTETS * 8 - 1],
         CriticalCrlNumber = "the cRLNumber is critical",
         CriticalAuthorityKeyIdentifier = "the authorityKeyIdentifier of the CRL is critical",
         CriticalReason = "the cRLReason of an entry is critical",
@@ -90,8 +98,12 @@ described! {
         OcspGoodContents = "the certStatus good has contents",
         OcspUnknownContents = "the certStatus unknown has contents",
         OcspWindow = "nextUpdate of the OCSP response is not after its thisUpdate",
-        RequestNonceLength = "the nonce of an OCSP request does not have 32 to 128 octets",
-        ResponseNonceLength = "the nonce of an OCSP response does not have 1 to 128 octets",
+        RequestNonceLength = "The OCSP request nonce length is out of range."
+            => "the nonce of an OCSP request does not have {} to {} octets"
+                [super::ocsp::MIN_REQUEST_NONCE, super::ocsp::MAX_NONCE],
+        ResponseNonceLength = "The OCSP response nonce length is out of range."
+            => "the nonce of an OCSP response does not have {} to {} octets"
+                [super::ocsp::MIN_RESPONSE_NONCE, super::ocsp::MAX_NONCE],
 
         EmptySctList = "the list of SCTs is empty",
         SctListTrailing = "something follows the list of SCTs",

@@ -250,93 +250,28 @@ pub enum InternalFault {
     RecordSeal(straumr_crypto::cipher::AeadLengthError),
 }
 
-/// A bound that ended the connection, in [`Error::Limit`]. Most are this
-/// implementation's own, and what a peer did to reach one need not be forbidden by TLS. A few are
-/// what TLS lets a key or a connection have. A certificate list that was read and has too many or
-/// too large certificates is an [`Error::Certificate`]. A message that is too long to be read at all
-/// is [`CertificateMessage`](Self::CertificateMessage), the one bound that can be set.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum TlsLimit {
-    /// A ClientHello says that it is longer than 64 KiB, its handshake header included. Maps to
-    /// `decode_error`.
-    ClientHello,
-    /// A client that offers TLS 1.2 and 1.3 has received more than 64 KiB of what the
-    /// server sent, record headers included, before it can tell which of them is spoken. Maps to
-    /// `decode_error`.
-    VersionSelection,
-    /// A list of more than 64 extensions. Maps to `decode_error`.
-    Extensions,
-    /// The Certificate message of the peer says that it is longer than
-    /// [`ClientConfigBuilder::max_certificate_message`](super::ClientConfigBuilder::max_certificate_message)
-    /// or, at a server,
-    /// [`ClientAuth::max_certificate_message`](super::ClientAuth::max_certificate_message)
-    /// permits. A long chain with much stapled to it can be. Maps to `certificate_unknown`.
-    CertificateMessage(usize),
-    /// Any other handshake message says that it is longer than 128 KiB, its header included. Maps
-    /// to `decode_error`.
-    HandshakeMessage,
-    /// The body of the cookie extension of a HelloRetryRequest is longer than 8 KiB. Maps to
-    /// `illegal_parameter`.
-    RetryCookie,
-    /// A client offered early data, which is always declined, and more bytes followed in records
-    /// that do not open than are skipped for it. Maps to `bad_record_mac`.
-    EarlyDataSkip,
-    /// The same between a HelloRetryRequest and the second ClientHello, where nothing can be
-    /// opened yet. Maps to `unexpected_message`.
-    EarlyDataSkipAfterRetry,
-    /// More than 1024 handshake messages, alerts, empty records and the like without
-    /// application data. Maps to `illegal_parameter`.
-    QuietMessages,
-    /// More than 32 empty application records with neither data nor a part of a handshake message
-    /// among them. An alert that ends nothing does not start the count again.
-    /// Maps to `illegal_parameter`.
-    EmptyApplicationRecords,
-    /// More than 64 `KeyUpdate`s in a run. One that comes behind another record under its key
-    /// starts a new run, and an answer to a request of ours does not count. Maps to
-    /// `illegal_parameter`.
-    ConsecutiveKeyUpdates,
-    /// A [`TlsStream`](crate::TlsStream) read more than 1 MiB without getting application data
-    /// out of it. The last record can be incomplete. No alert is sent.
-    QuietBytes,
-    /// The next record would take plaintext past 4 MiB that nobody has collected. Maps to
-    /// `internal_error`.
-    UnreadPlaintext,
-    /// The write key may not protect as many records as the call needs, and no `KeyUpdate` can
-    /// help. A refusal before sealing is reported as [`Error::WriteRefused`].
-    WriteKeyRecords(u64),
-    /// The sequence number for the records of the peer cannot go on without wrapping. Maps to
-    /// `internal_error`.
-    ReadKeyRecords,
-    /// This side has sent every `KeyUpdate` that a connection may have (RFC 9846 §4.7.3).
-    SentKeyUpdates,
-}
+macro_rules! driver_limits {
+    ($( $(#[$doc:meta])* $name:ident $(($value:ty))? => $alert:ident, )+) => {
+        /// A bound that ended the connection, in [`Error::Limit`]. Most are this
+        /// implementation's own, and what a peer did to reach one need not be forbidden by TLS. A few are
+        /// what TLS lets a key or a connection have. A certificate list that was read and has too many or
+        /// too large certificates is an [`Error::Certificate`]. A message that is too long to be read at all
+        /// is [`CertificateMessage`](Self::CertificateMessage), the one bound that can be set.
+        /// Display the error to see the applicable limit.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[non_exhaustive]
+        pub enum TlsLimit { $($(#[$doc])* $name $(($value))?,)+ }
 
-impl TlsLimit {
-    fn failure(self) -> (TlsFailure, AlertDescription) {
-        use AlertDescription as A;
-        use TlsFailureLimit as L;
-        let (limit, alert) = match self {
-            Self::ClientHello => (L::ClientHello, A::DecodeError),
-            Self::VersionSelection => (L::VersionSelection, A::DecodeError),
-            Self::Extensions => (L::Extensions, A::DecodeError),
-            Self::CertificateMessage(_) => (L::CertificateMessage, A::CertificateUnknown),
-            Self::HandshakeMessage => (L::HandshakeMessage, A::DecodeError),
-            Self::RetryCookie => (L::RetryCookie, A::IllegalParameter),
-            Self::EarlyDataSkip => (L::EarlyDataSkip, A::BadRecordMac),
-            Self::EarlyDataSkipAfterRetry => (L::EarlyDataSkipAfterRetry, A::UnexpectedMessage),
-            Self::QuietMessages => (L::QuietMessages, A::IllegalParameter),
-            Self::EmptyApplicationRecords => (L::EmptyApplicationRecords, A::IllegalParameter),
-            Self::ConsecutiveKeyUpdates => (L::ConsecutiveKeyUpdates, A::IllegalParameter),
-            Self::QuietBytes => (L::QuietBytes, A::InternalError),
-            Self::UnreadPlaintext => (L::UnreadPlaintext, A::InternalError),
-            Self::WriteKeyRecords(_) => (L::WriteKeyRecords, A::InternalError),
-            Self::ReadKeyRecords => (L::ReadKeyRecords, A::InternalError),
-            Self::SentKeyUpdates => (L::SentKeyUpdates, A::InternalError),
-        };
-        (TlsFailure::Limit(limit), alert)
-    }
+        impl TlsLimit {
+            fn failure(self) -> (TlsFailure, AlertDescription) {
+                match self {
+                    $(Self::$name { .. } => (TlsFailure::Limit(TlsFailureLimit::$name), AlertDescription::$alert),)+
+                }
+            }
+        }
+    };
 }
+straumr_diagnostics::tls_limits!(driver_limits);
 
 impl core::fmt::Display for TlsLimit {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -438,11 +373,11 @@ pub enum ExporterFault {
     NoExtendedMasterSecret,
     /// TLS 1.2 reserves this exporter label for the handshake.
     ReservedLabel,
-    /// The TLS 1.2 exporter context exceeds 65535 bytes.
+    /// The TLS 1.2 exporter context length does not fit its two octets.
     ContextLength,
-    /// The TLS 1.3 exporter output exceeds 255 hash outputs.
+    /// The TLS 1.3 exporter output exceeds the HKDF output limit.
     OutputLength,
-    /// The TLS 1.3 exporter label is outside 1 to 249 bytes.
+    /// The TLS 1.3 exporter label is empty or too long with its prefix.
     LabelLength,
 }
 
@@ -486,9 +421,23 @@ impl core::fmt::Display for ExporterFault {
             Self::Ended => "the TLS session ended before export",
             Self::NoExtendedMasterSecret => "TLS 1.2 did not negotiate extended master secret",
             Self::ReservedLabel => "TLS 1.2 reserves this exporter label for the handshake",
-            Self::ContextLength => "the TLS 1.2 exporter context exceeds 65535 bytes",
-            Self::OutputLength => "the TLS 1.3 exporter output exceeds 255 hash outputs",
-            Self::LabelLength => "the TLS 1.3 exporter label is outside 1 to 249 bytes",
+            Self::ContextLength => {
+                return write!(f, "the TLS 1.2 exporter context exceeds {} bytes", u16::MAX);
+            }
+            Self::OutputLength => {
+                return write!(
+                    f,
+                    "the TLS 1.3 exporter output exceeds {} hash outputs",
+                    super::crypto::EXPORTER_BLOCKS
+                );
+            }
+            Self::LabelLength => {
+                return write!(
+                    f,
+                    "the TLS 1.3 exporter label is outside 1 to {} bytes",
+                    super::crypto::EXPORTER_LABEL_BYTES
+                );
+            }
         })
     }
 }

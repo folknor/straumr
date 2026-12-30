@@ -125,7 +125,7 @@ impl ProtocolPolicy {
 pub struct IdlePool {
     pub timeout: Timeout<NonZeroDuration>,
     /// How many idle connections one origin keeps, whatever route or runtime they
-    /// are for. One that becomes idle beyond that stays for a second, for the next
+    /// are for. One that becomes idle beyond that stays for 1 s, for the next
     /// of several requests at once, and is closed then if the limit still leaves no
     /// room for it. So bursts that come closer than that can find their
     /// connections again. This is what is kept in the long run, and no bound on the

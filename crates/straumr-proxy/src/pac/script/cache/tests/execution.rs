@@ -161,7 +161,9 @@ fn a_call_waits_for_its_turn_no_longer_than_its_time() {
         let mut held = block_on(script.shared.worker.enter());
         thread::scope(|scope| {
             let call = scope.spawn(|| script.find_proxy(&target));
-            eventually("queued turn deadline", || clock.waits(SCRIPT_TIME));
+            eventually("queued turn deadline", || {
+                clock.waiting(straumr_test_support::Wait::One(SCRIPT_TIME))
+            });
             clock.advance(SCRIPT_TIME);
             assert!(matches!(
                 call.join().unwrap(),

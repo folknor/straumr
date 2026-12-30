@@ -21,7 +21,13 @@ pub struct Connection {
     pub far: TcpStream,
     /// Whether an end that has refused a byte takes none before the other end reads. If not, room
     /// can turn up at any time, and a test has to accept that.
-    pub held: bool,
+    pub room: Room,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Room {
+    MayReturn,
+    UntilRead,
 }
 
 impl Connection {
@@ -32,7 +38,7 @@ impl Connection {
         Self {
             near,
             far: listener.accept().unwrap().0,
-            held: false,
+            room: Room::MayReturn,
         }
     }
 
@@ -51,7 +57,7 @@ impl Connection {
         Self {
             near,
             far,
-            held: true,
+            room: Room::UntilRead,
         }
     }
 
@@ -66,12 +72,13 @@ impl Connection {
     }
 }
 
-/// Fill a non-blocking socket whose peer reads nothing, until its system refuses even one byte: macOS
+/// Set non-blocking mode and fill a socket whose peer reads nothing, until its system refuses even one byte: macOS
 /// refuses a large write while there is still room for a small one.
 ///
 /// Only on a [held](Connection::held) connection does that say anything about the next write.
 #[track_caller]
 pub fn fill(mut socket: &TcpStream) {
+    socket.set_nonblocking(true).unwrap();
     let start = Instant::now();
     loop {
         assert!(start.elapsed() < patience(), "it never fills");
@@ -86,12 +93,13 @@ pub fn fill(mut socket: &TcpStream) {
     }
 }
 
-/// Wait until what a non-blocking socket has to read is `all` that is meant to come, and leave it there.
+/// Set non-blocking mode and wait until what a socket has to read is `all` that is meant to come, and leave it there.
 ///
 /// However much that is, as long as the socket holds it: what does not fit into its receive buffer
 /// waits at the sender for somebody to read.
 #[track_caller]
 pub fn arrived(what: &str, socket: &TcpStream, all: impl Fn(&[u8]) -> bool) {
+    socket.set_nonblocking(true).unwrap();
     let mut data = vec![0; 1 << 10];
     let mut most = 0;
     let found = look_until(until(patience()), || {
@@ -121,7 +129,6 @@ pub fn arrived(what: &str, socket: &TcpStream, all: impl Fn(&[u8]) -> bool) {
 #[test]
 fn whatever_has_come_is_seen_whole() {
     for Connection { near, mut far, .. } in Connection::each() {
-        near.set_nonblocking(true).unwrap();
         for size in [1 << 10, (1 << 12) + 1] {
             let sent = vec![7; size];
             far.write_all(&sent).unwrap();
@@ -136,14 +143,13 @@ fn a_full_socket_keeps_its_input() {
     for Connection {
         near,
         mut far,
-        held,
+        room,
     } in Connection::each()
     {
-        near.set_nonblocking(true).unwrap();
         far.write_all(b"input").unwrap();
         arrived("the input", &near, |data| data == b"input");
         fill(&near);
-        arrived(&format!("the same again, held={held}"), &near, |data| {
+        arrived(&format!("the same again, {room:?}"), &near, |data| {
             data == b"input"
         });
     }
@@ -155,7 +161,6 @@ fn a_full_socket_keeps_its_input() {
 fn a_held_connection_stays_full_until_the_other_end_reads() {
     use std::{io::Read, net::Shutdown};
     let Connection { near, mut far, .. } = Connection::held();
-    near.set_nonblocking(true).unwrap();
     fill(&near);
     let full = |size| {
         let refused = (&near).write(&vec![0; size]).unwrap_err();

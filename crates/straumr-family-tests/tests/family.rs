@@ -1,15 +1,13 @@
 use std::{
     io::{self, Write},
     net::{SocketAddr, TcpListener},
-    sync::Arc,
     thread,
     time::Instant,
 };
 use straumr_http::{self as http, Body, Method, Protocol, Request, TlsPolicy};
-use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
 use straumr_server::{
     BodyLimit, Response,
-    tls::{Acceptor, Identity},
+    tls::Acceptor,
     web::{self, App, Reply},
 };
 use straumr_test_support::{Peer, patience, woken_within};
@@ -19,8 +17,13 @@ use straumr_tls::{
 };
 use straumr_ws as ws;
 
-mod common;
-use common::tunnel;
+#[path = "family/dialling.rs"]
+mod dialling;
+#[path = "family/errors.rs"]
+mod errors;
+#[path = "family/routes.rs"]
+mod routes;
+use routes::Way;
 use straumr_test_support::accept_until;
 static PAYLOAD: &[u8] = &[b'x'; 96 * 1024];
 
@@ -94,7 +97,7 @@ struct OriginTls {
 }
 
 fn identities() -> OriginTls {
-    let identity = Identity::self_signed(&["localhost"]).unwrap();
+    let identity = straumr_test_tls::server_identity!(&["localhost"]);
     let mut roots = RootCertStore::new();
     roots.add_pem(&identity.certificate_pem()).unwrap();
     let http1 = tls::ServerConfig::builder(tls::ServerPolicy::public(), identity.clone())
@@ -164,19 +167,11 @@ fn blocking_origin() -> (SocketAddr, RootCertStore, thread::JoinHandle<()>) {
     (address, roots, task)
 }
 
-fn client_config(roots: RootCertStore, proxy: Option<SocketAddr>) -> http::Config {
+fn client_config(roots: RootCertStore, route: Option<(Way, SocketAddr)>) -> http::Config {
     let policy = TlsPolicy::with_trust(tls::Trust::roots(roots).unwrap());
-    let connector: Arc<dyn http::Connector> = if let Some(address) = proxy {
-        let resolver = Resolver::explicit(&ProxyConfig {
-            all: format!("http://{address}").into(),
-            ..ProxyConfig::default()
-        })
-        .unwrap();
-        Arc::new(HttpConnector::new(
-            ProxyConnector::new(resolver).with_origin_tls(policy),
-        ))
-    } else {
-        Arc::new(http::Direct(policy))
+    let connector = match route {
+        Some((way, address)) => way.connector(policy, address),
+        None => Way::Direct.connector(policy, ""),
     };
     http::Config {
         connector,
@@ -199,12 +194,14 @@ fn url(address: SocketAddr) -> String {
 
 #[test]
 fn family_blocking_http1_and_connect() {
-    for through_proxy in [false, true] {
+    for way in Way::ALL {
         let (address, roots, server) = blocking_origin();
-        let proxy = through_proxy.then(|| tunnel(address, 1));
-        let client =
-            http::BlockingClient::try_new(client_config(roots, proxy.as_ref().map(|p| p.0)))
-                .unwrap();
+        let proxy = way.tunnel(address, 1);
+        let client = http::BlockingClient::try_new(client_config(
+            roots,
+            Some((way, proxy.as_ref().map_or(address, |p| p.0))),
+        ))
+        .unwrap();
         let response = client.send(Request::get(&url(address)).unwrap()).unwrap();
         assert_eq!(response.protocol, Protocol::Http1);
         assert_eq!(response.status, 200);
@@ -309,17 +306,17 @@ mod asynchronous {
 
     #[tokio::test]
     async fn family_versions_and_connect() {
-        for (through_proxy, protocol) in [
-            (false, Protocol::Http1),
-            (true, Protocol::Http1),
-            (false, Protocol::Http2),
-            (true, Protocol::Http2),
-        ] {
+        for (way, protocol) in Way::ALL
+            .into_iter()
+            .flat_map(|way| [Protocol::Http1, Protocol::Http2].map(|protocol| (way, protocol)))
+        {
             let (address, roots, server) = origin(protocol).await;
-            let proxy = through_proxy.then(|| tunnel(address, 1));
-            let client =
-                http::Client::try_tokio(newer(client_config(roots, proxy.as_ref().map(|p| p.0))))
-                    .unwrap();
+            let proxy = way.tunnel(address, 1);
+            let client = http::Client::try_tokio(newer(client_config(
+                roots,
+                Some((way, proxy.as_ref().map_or(address, |p| p.0))),
+            )))
+            .unwrap();
             let response = client
                 .send(Request::get(&url(address)).unwrap())
                 .await

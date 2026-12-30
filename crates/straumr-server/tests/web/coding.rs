@@ -68,7 +68,10 @@ fn compression_preserves_policy_and_existing_vary() {
 #[test]
 fn independent_codecs() {
     use std::{io::Write, process::Stdio};
-    for (coding, tool) in [("gzip", "gzip"), ("zstd", "zstd")] {
+    for (coding, tool) in [
+        ("gzip", straumr_test_support::HostTool::Gzip),
+        ("zstd", straumr_test_support::HostTool::Zstd),
+    ] {
         let h = head(&format!("Accept-Encoding: {coding}\r\n"));
         let data = b"abcdefghijk".repeat(100000);
         let mut out = vec![];
@@ -476,7 +479,7 @@ fn decodes(coding: &str, packed: &[u8], whole: &[u8]) -> bool {
     if coding == "gzip" {
         return gunzip(packed, whole.len() + 1) == whole;
     }
-    let Some(peer) = straumr_test_support::test_peer("zstd") else {
+    let Some(peer) = straumr_test_support::test_peer(straumr_test_support::HostTool::Zstd) else {
         return true;
     };
     let mut child = peer

@@ -364,7 +364,7 @@ mod tests {
     use crate::tls::{KeyLog, file_keylog};
     use alloc::{format, string::String};
     use std::fs;
-    use straumr_test_support::{Scratch, require_peer, skipped};
+    use straumr_test_support::{Scratch, skipped};
 
     #[test]
     fn effective_token_matches_windows_sdk() {
@@ -442,7 +442,8 @@ mod tests {
     /// A directory whose new files anybody may read and change.
     fn open_directory() -> Scratch {
         let scratch = Scratch::new("keylog");
-        let given = require_peer("icacls")
+        let given = straumr_test_support::HostTool::Icacls
+            .command()
             .arg(scratch.path())
             // Everybody, for files and directories below it too.
             .args(["/grant", "*S-1-1-0:(OI)(CI)F"])
@@ -535,7 +536,8 @@ mod tests {
         // Our own, until somebody else is let in.
         let path = dir.join("keys.log");
         log(&path);
-        let given = require_peer("icacls")
+        let given = straumr_test_support::HostTool::Icacls
+            .command()
             .arg(&path)
             .args(["/grant", "*S-1-1-0:R"])
             .output()

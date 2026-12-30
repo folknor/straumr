@@ -1,4 +1,4 @@
-//! The allocator observes every thread, so this test has its own binary.
+//! The allocator observes every thread, so run the check in a child process.
 #![cfg(all(feature = "web", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 use straumr_server::{
@@ -10,8 +10,9 @@ use straumr_test_support::freed::{Freed, search};
 #[global_allocator]
 static ALLOCATOR: Freed = Freed;
 
-#[test]
-fn decoded_logins_are_wiped_on_success_and_failure() {
+straumr_test_support::isolated_test!(decoded_logins_are_wiped_on_success_and_failure, exercise);
+
+fn exercise() {
     let user = b"account-781923";
     let password = b"password-493812";
     let login = [user.as_slice(), b":", password].concat();

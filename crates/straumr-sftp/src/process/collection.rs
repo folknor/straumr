@@ -39,10 +39,11 @@ fn a_timeout_has_what_was_said_by_then() {
             clock: Some(clock.handle()),
             ..SessionOptions::default()
         };
-        clock.run_out(options.connect_timeout.get(), move || {
-            collected.load(Acquire)
-        });
-        let mut command = straumr_test_support::require_peer("sh");
+        let _mover = clock.run_out(
+            straumr_test_support::Wait::One(options.connect_timeout.get()),
+            move || collected.load(Acquire),
+        );
+        let mut command = straumr_test_support::HostTool::Sh.command();
         command.args(["-c", "echo waiting for the token >&2; exec sleep 30 2>&-"]);
         let error = if blocking {
             crate::Sftp::from_command(command, options).unwrap_err()
@@ -72,7 +73,7 @@ fn last_words_that_nobody_waits_for_are_kept() {
             ..SessionOptions::default()
         };
         let limit = options.last_words_timeout.get();
-        let mut command = straumr_test_support::require_peer("sh");
+        let mut command = straumr_test_support::HostTool::Sh.command();
         command.args(["-c", "dd bs=1 count=9 >/dev/null 2>&1; cat \"$1\"; echo no more space >&2; exec sleep 30 >&- 2>&-", "sh"]);
         let dir = straumr_test_support::Scratch::new("sftp-collection");
         let opening = dir.path().join("version");
@@ -81,7 +82,7 @@ fn last_words_that_nobody_waits_for_are_kept() {
         let mut sftp = Sftp::from_command(command, options).await.unwrap();
         let path = crate::RemotePath::new("/s").unwrap();
         let waited_for = eventually_async("stderr collected and process wait armed", async || {
-            clock.waits(limit) && collected.load(Acquire)
+            clock.waiting(straumr_test_support::Wait::One(limit)) && collected.load(Acquire)
         });
         tokio::select! {
             // By its own wakes, and not whenever the other one looks.

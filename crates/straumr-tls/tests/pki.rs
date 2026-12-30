@@ -1,5 +1,3 @@
-#[path = "support/dates.rs"]
-mod dates;
 #[path = "pki/openssl_verify.rs"]
 mod openssl_verify;
 #[cfg(feature = "webpki-roots")]
@@ -31,7 +29,7 @@ use straumr_tls::{
     },
 };
 
-use dates::validity;
+use straumr_test_tls::validity;
 
 fn now() -> Time {
     Time::from_unix(straumr_test_support::UnixValidity::CHECK_AT)
@@ -196,7 +194,7 @@ fn pki_ps256_and_thumbprints() {
 /// values included, which our own reader computes anew.
 #[test]
 fn pki_openssl_accepts_generated_rsa_keys() {
-    let openssl = straumr_test_support::test_peer("openssl");
+    let openssl = straumr_test_support::test_peer(straumr_test_support::HostTool::OpenSsl);
     use straumr_crypto::rsa::RsaPrivateKey;
     let scratch = straumr_test_support::Scratch::new("rsa-keygen");
     for bits in [2048, 2049, 3072] {
@@ -436,7 +434,7 @@ fn differential_rows(g: &Graph) -> Vec<Row> {
 fn pki_openssl_differential() {
     const ISSUER: &str = "issuer.pem";
     const LEAF: &str = "leaf.pem";
-    let openssl = straumr_test_support::test_peer("openssl");
+    let openssl = straumr_test_support::test_peer(straumr_test_support::HostTool::OpenSsl);
     let g = Graph::new();
     let scratch = straumr_test_support::Scratch::new("verify");
     let dir = scratch.path();

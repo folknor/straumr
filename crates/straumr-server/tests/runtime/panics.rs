@@ -1,36 +1,33 @@
 use super::*;
 use straumr_server::{ConnectionId, ListenerId};
 
-/// The tasks of connections that ended with a panic themselves. One test here has any.
-static TASKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+use straumr_test_support::process_events;
 
-/// The connections that panicked, by the listener number of each test. Call it
-/// before the panic as well, so that somebody listens.
-fn panics(listener: usize) -> Vec<(Option<ConnectionId>, straumr_diagnostics::ServerPhase)> {
-    use std::sync::{Mutex, Once};
-    use straumr_diagnostics::{Event, ServerPhase};
-    static SEEN: Mutex<Vec<(usize, Option<ConnectionId>, ServerPhase)>> = Mutex::new(Vec::new());
-    static INSTALLED: Once = Once::new();
-    INSTALLED.call_once(|| {
-        straumr_diagnostics::set_observer(|event| {
-            if let Event::ServerPanicked {
-                connection, phase, ..
-            } = event
-            {
-                let seen = (connection.listener.0, connection.id, phase);
-                SEEN.lock().unwrap().push(seen);
-            }
-            if let Event::ServerTaskPanicked { connection } = event {
+fn task_panics() -> usize {
+    process_events::snapshot()
+        .into_iter()
+        .filter(|event| {
+            if let straumr_diagnostics::Event::ServerTaskPanicked { connection } = event {
                 assert!(connection.server.is_some() && connection.id.is_some());
                 assert_eq!(connection.listener.0, 0);
-                TASKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                true
+            } else {
+                false
             }
         })
-        .expect("test observer is the only observer in this binary");
-    });
-    let seen = SEEN.lock().unwrap();
-    let ours = seen.iter().filter(|(at, ..)| *at == listener);
-    ours.map(|&(_, id, phase)| (id, phase)).collect()
+        .count()
+}
+
+fn panics(listener: usize) -> Vec<(Option<ConnectionId>, straumr_diagnostics::ServerPhase)> {
+    process_events::snapshot()
+        .into_iter()
+        .filter_map(|event| match event {
+            straumr_diagnostics::Event::ServerPanicked {
+                connection, phase, ..
+            } if connection.listener.0 == listener => Some((connection.id, phase)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A call of its own, not a server's, whose waker says when it was woken.
@@ -77,8 +74,13 @@ fn request(id: Option<ConnectionId>, listener: usize) -> Request {
     .unwrap()
 }
 
-#[test]
-fn a_panic_is_reported_once_whenever_its_waiter_leaves() {
+straumr_test_support::isolated_test!(
+    a_panic_is_reported_once_whenever_its_waiter_leaves,
+    run_a_panic_is_reported_once_whenever_its_waiter_leaves
+);
+
+fn run_a_panic_is_reported_once_whenever_its_waiter_leaves() {
+    let _capture = process_events::listen();
     use std::sync::{Mutex, mpsc};
     use straumr_diagnostics::ServerPhase;
     const LISTENER: usize = 454;
@@ -140,12 +142,17 @@ fn a_panic_is_reported_once_whenever_its_waiter_leaves() {
     }
 }
 
-/// What something panicked with panics as well when it is dropped, and is not heard of outside
-/// of the connection: a handler, and an error that a session returned and that nobody listens
-/// for, which goes in the connection's task when all else is done.
-#[tokio::test(flavor = "current_thread")]
-async fn a_panic_whose_payload_panics_ends_only_its_connection() {
-    use std::sync::atomic::Ordering::SeqCst;
+// What something panicked with panics as well when it is dropped, and is not heard of outside
+// of the connection: a handler, and an error that a session returned and that nobody listens
+// for, which goes in the connection's task when all else is done.
+straumr_test_support::isolated_test!(
+    a_panic_whose_payload_panics_ends_only_its_connection,
+    run_a_panic_whose_payload_panics_ends_only_its_connection
+);
+
+#[tokio::main(flavor = "current_thread")]
+async fn run_a_panic_whose_payload_panics_ends_only_its_connection() {
+    let _capture = process_events::listen();
     const LISTENER: usize = 0;
     const SWITCH: &[u8] =
         b"GET /up HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: demo\r\n\r\n";
@@ -197,13 +204,13 @@ async fn a_panic_whose_payload_panics_ends_only_its_connection() {
             .unwrap();
         assert!(read.is_err() || out.is_empty() || request == SWITCH);
         woken_within(patience(), async {
-            while TASKS.load(SeqCst) < tasks {
+            while task_panics() < tasks {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .expect("the task of the connection is told of");
-        assert_eq!(TASKS.load(SeqCst), tasks);
+        assert_eq!(task_panics(), tasks);
     }
     assert!(panics(LISTENER).len() >= before + 2);
     stop.send(()).unwrap();
@@ -214,11 +221,17 @@ async fn a_panic_whose_payload_panics_ends_only_its_connection() {
         .unwrap();
 }
 
-/// The connection ends while a worker runs a body, one that should be empty or
-/// one that has begun. The report names it, whatever request the reply was made
-/// for.
-#[tokio::test(flavor = "current_thread")]
-async fn a_late_panic_of_a_body_is_reported_for_its_connection() {
+// The connection ends while a worker runs a body, one that should be empty or
+// one that has begun. The report names it, whatever request the reply was made
+// for.
+straumr_test_support::isolated_test!(
+    a_late_panic_of_a_body_is_reported_for_its_connection,
+    run_a_late_panic_of_a_body_is_reported_for_its_connection
+);
+
+#[tokio::main(flavor = "current_thread")]
+async fn run_a_late_panic_of_a_body_is_reported_for_its_connection() {
+    let _capture = process_events::listen();
     for (listener, len) in [(455, Some(0)), (456, None)] {
         late_panic(listener, len).await;
     }
@@ -271,8 +284,14 @@ async fn late_panic(listener: usize, len: Option<u64>) {
     assert_eq!(panics(listener), [(id, response)]);
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn handler_panic_reports_connection_identity() {
+straumr_test_support::isolated_test!(
+    handler_panic_reports_connection_identity,
+    run_handler_panic_reports_connection_identity
+);
+
+#[tokio::main(flavor = "current_thread")]
+async fn run_handler_panic_reports_connection_identity() {
+    let _capture = process_events::listen();
     const LISTENER: usize = 453;
     assert_eq!(panics(LISTENER), []);
     let listener = TcpListener::loopback();

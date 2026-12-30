@@ -292,3 +292,14 @@ fn settings_callback_docs() {
 
 #[cfg(feature = "compression")]
 pub(crate) const ZSTD_OUTPUT: usize = 16 * 1024;
+
+#[cfg(all(
+    test,
+    feature = "web",
+    feature = "tls",
+    feature = "tokio",
+    feature = "stub",
+    feature = "multipart",
+    feature = "compression"
+))]
+mod guide;

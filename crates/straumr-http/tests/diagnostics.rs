@@ -1,16 +1,16 @@
 #![cfg(all(feature = "high-level-client", feature = "blocking"))]
-//! The observer is one for the whole process, so this has a test binary of its own.
+//! The process observer runs in a child test.
 
 use std::{
     io::{self, Write},
     net::{Shutdown, TcpListener},
-    sync::Mutex,
     thread,
 };
 use straumr_diagnostics::{
     ClientConnection, Event, HttpCoding as Coding, HttpDecodeRejection as Cause,
 };
 use straumr_http::{BlockingClient, BlockingResponse, Config, ErrorKind, LimitKind, Request};
+use straumr_test_support::process_events;
 use straumr_test_support::{Peer, patience, read_head};
 
 /// Serve one response with this content, and read it.
@@ -44,19 +44,19 @@ fn fetch(coding: &str, content: &[u8]) -> Option<(ErrorKind, ClientConnection)> 
         .map(|error| (error.kind(), error.connection().unwrap()))
 }
 
-/// Each refused body is told once, with its coding and the reason that the error has.
-#[test]
-fn a_refused_coding_is_reported_once_with_its_reason() {
-    static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
-    straumr_diagnostics::set_observer(|event| {
-        if matches!(
+// Each refused body is told once, with its coding and the reason that the error has.
+straumr_test_support::isolated_test!(
+    a_refused_coding_is_reported_once_with_its_reason,
+    run_a_refused_coding_is_reported_once_with_its_reason
+);
+
+fn run_a_refused_coding_is_reported_once_with_its_reason() {
+    let _capture = process_events::filtered(|event| {
+        matches!(
             event,
             Event::HttpDecodeRejected { .. } | Event::HttpInvariant { .. }
-        ) {
-            EVENTS.lock().unwrap().push(event);
-        }
-    })
-    .unwrap();
+        )
+    });
 
     let window = ErrorKind::Limit(LimitKind::DecoderWindow);
     for (name, content, coding, cause, kind) in [
@@ -108,7 +108,7 @@ fn a_refused_coding_is_reported_once_with_its_reason() {
     ] {
         let (refused, connection) = fetch(name, content).unwrap();
         assert_eq!(refused, kind, "{coding:?} {cause:?}");
-        let events = std::mem::take(&mut *EVENTS.lock().unwrap());
+        let events = process_events::drain();
         let expected = [Event::HttpDecodeRejected {
             exchange: straumr_diagnostics::HttpExchange {
                 connection,
@@ -125,5 +125,5 @@ fn a_refused_coding_is_reported_once_with_its_reason() {
     assert_eq!(fetch("zstd", &frame.repeat(2)), None);
     assert_eq!(fetch("br", b"\x06"), None);
     assert_eq!(fetch("deflate", b"whatever"), None);
-    assert!(EVENTS.lock().unwrap().is_empty());
+    assert!(process_events::snapshot().is_empty());
 }

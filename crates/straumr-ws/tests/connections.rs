@@ -3,7 +3,7 @@
 //! that reaches all of them. `brokkr bench ws-idle` measures the same over
 //! TCP, with a client process, where the system's share shows too.
 //!
-//! The allocator counts the whole process, so this is one test function.
+//! The allocator counts the whole process, so measure in a child.
 
 #![cfg(feature = "tokio")]
 
@@ -80,8 +80,14 @@ async fn open_and_serve(
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn test_ten_thousand_idle_connections() {
+straumr_test_support::isolated_test!(
+    test_ten_thousand_idle_connections,
+    measure,
+    3 * straumr_test_support::patience()
+);
+
+#[tokio::main(flavor = "current_thread", start_paused = true)]
+async fn measure() {
     let (send, _) = broadcast::channel::<PreparedMessage>(4);
     let done = Arc::new(AtomicUsize::new(0));
     let mut peers = Vec::with_capacity(CONNECTIONS);

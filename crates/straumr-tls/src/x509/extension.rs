@@ -125,7 +125,7 @@ macro_rules! key_usage_bits {
 
         impl KeyUsageBits {
             const DEFINED: u16 = 0 $(| Self::from_bit(KeyUsageBit::$name).0)+;
-            const fn width() -> usize { (u16::BITS - Self::DEFINED.leading_zeros()).div_ceil(8) as usize }
+            pub(super) const fn width() -> usize { (u16::BITS - Self::DEFINED.leading_zeros()).div_ceil(8) as usize }
         }
     };
 }

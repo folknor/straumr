@@ -3,7 +3,7 @@
 use crate::{Peer, patience, peer::next_client};
 use std::{
     fmt, io,
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::SeqCst},
@@ -17,11 +17,11 @@ use straumr_test_wait::{PAUSE, end_of};
 /// drop. A counted one instead requires an explicit successful finish.
 /// Each stop is bounded by the shared patience. As with end_of, a handler
 /// that cannot be interrupted may outlive the failed test.
+#[must_use]
 pub struct Server {
     address: SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<io::Result<()>>>,
-    counted: bool,
 }
 
 const MAX_HANDLERS: usize = 64;
@@ -30,7 +30,7 @@ impl Server {
     /// One connection after another, in the order in which they came.
     pub fn serial(listener: TcpListener, mut serve: impl FnMut(Peer) + Send + 'static) -> Self {
         Self::start(listener, None, move |socket| {
-            serve(Peer::new(socket, patience()));
+            serve(socket);
             Ok(())
         })
     }
@@ -53,26 +53,15 @@ impl Server {
                     .unwrap_or_else(|e| std::panic::resume_unwind(e));
             }
             let serve = Arc::clone(&serve);
-            running
-                .0
-                .push(thread::spawn(move || serve(Peer::new(socket, patience()))));
+            running.0.push(thread::spawn(move || serve(socket)));
             Ok(())
         })
-    }
-
-    /// Accept exactly count clients in order and propagate handler errors.
-    pub fn counted(
-        listener: TcpListener,
-        count: usize,
-        serve: impl FnMut(TcpStream) -> io::Result<()> + Send + 'static,
-    ) -> Self {
-        Self::start(listener, Some(count), serve)
     }
 
     fn start(
         listener: TcpListener,
         count: Option<usize>,
-        mut serve: impl FnMut(TcpStream) -> io::Result<()> + Send + 'static,
+        mut serve: impl FnMut(Peer) -> io::Result<()> + Send + 'static,
     ) -> Self {
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -100,7 +89,7 @@ impl Server {
                     straumr_time::Deadline::after(straumr_time::Reading::system(), PAUSE),
                 )? {
                     Some(socket) => {
-                        serve(socket)?;
+                        serve(Peer::new(socket, patience()))?;
                         left = left.map(|n| n - 1);
                         waiting = Instant::now();
                     }
@@ -120,19 +109,11 @@ impl Server {
             address,
             stop,
             thread: Some(thread),
-            counted: count.is_some(),
         }
     }
 
     pub fn address(&self) -> SocketAddr {
         self.address
-    }
-
-    pub fn finish(mut self) -> io::Result<()> {
-        if !self.counted {
-            self.stop.store(true, SeqCst);
-        }
-        self.wait(patience())
     }
 
     fn wait(&mut self, limit: Duration) -> io::Result<()> {
@@ -147,6 +128,36 @@ impl Server {
                     "test server did not finish",
                 ))
             }
+        }
+    }
+}
+
+/// A script must have at least one client and the test must see its result.
+#[must_use]
+pub struct Expecting(Server);
+
+impl Expecting {
+    pub fn new(
+        listener: TcpListener,
+        count: std::num::NonZeroUsize,
+        serve: impl FnMut(Peer) -> io::Result<()> + Send + 'static,
+    ) -> Self {
+        Self(Server::start(listener, Some(count.get()), serve))
+    }
+
+    pub fn address(&self) -> SocketAddr {
+        self.0.address()
+    }
+
+    pub fn finish(mut self) -> io::Result<()> {
+        self.0.wait(patience() * 2)
+    }
+}
+
+impl Drop for Expecting {
+    fn drop(&mut self) {
+        if self.0.thread.is_some() && !thread::panicking() {
+            panic!("expected clients were never verified");
         }
     }
 }
@@ -178,10 +189,9 @@ impl Drop for Server {
     fn drop(&mut self) {
         if self.thread.is_some() {
             self.stop.store(true, SeqCst);
-            let result = self.wait(patience());
+            let result = self.wait(patience() * 2);
             if !thread::panicking() {
                 result.expect("test server failed");
-                assert!(!self.counted, "counted server dropped without finish");
             }
         }
     }
@@ -197,6 +207,25 @@ mod tests {
 
     fn listener() -> TcpListener {
         TcpListener::bind("127.0.0.1:0").unwrap()
+    }
+
+    #[test]
+    #[should_panic(expected = "expected clients were never verified")]
+    fn dropping_a_script_cannot_pass() {
+        drop(Expecting::new(
+            listener(),
+            1.try_into().unwrap(),
+            |_| Ok(()),
+        ));
+    }
+
+    #[test]
+    fn the_last_handler_must_succeed() {
+        let server = Expecting::new(listener(), 1.try_into().unwrap(), |_| {
+            Err(io::Error::other("missing request"))
+        });
+        drop(Peer::loopback(server.address()));
+        assert_eq!(server.finish().unwrap_err().to_string(), "missing request");
     }
 
     /// Those that are in the queue when the test ends too.
@@ -252,7 +281,7 @@ mod tests {
     fn a_concurrent_handler_fails_the_test() {
         let server = Server::concurrent(listener(), |_| panic!("a concurrent handler"));
         drop(Peer::connect(server.address(), patience()));
-        server.finish().unwrap();
+        drop(server);
     }
 
     #[test]

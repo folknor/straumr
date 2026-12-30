@@ -138,7 +138,9 @@ fn reset_instead_of_a_fin() {
 /// Observe the actual sleep before checking the wire. A worker that has yet
 /// to run would also leave the socket empty.
 fn advance_delay(clock: &HandClock, client: &mut Peer, delay: std::time::Duration) {
-    eventually("the scripted wait", || clock.waits(delay));
+    eventually("the scripted wait", || {
+        clock.waiting(straumr_test_support::Wait::One(delay))
+    });
     client.set_read_timeout(straumr_time::Timeout::After(std::time::Duration::ZERO));
     let error = client.peek(&mut [0]).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
@@ -451,7 +453,8 @@ fn a_stub_is_dropped_during_a_scripted_delay() {
                 .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
                 .unwrap();
             eventually("the delay", || {
-                stub.verified() && (!stands_still || clock.waits(HOUR))
+                stub.verified()
+                    && (!stands_still || clock.waiting(straumr_test_support::Wait::One(HOUR)))
             });
             drop(stub);
             let mut wire = String::new();

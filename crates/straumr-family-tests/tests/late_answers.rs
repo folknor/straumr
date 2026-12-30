@@ -138,7 +138,8 @@ impl Server {
             ask(&mut io);
         }
         eventually("a client that waits after a failed write", || {
-            self.output.empty.load(SeqCst) >= LOOKS && self.clock.waits(WAIT)
+            self.output.empty.load(SeqCst) >= LOOKS
+                && self.clock.waiting(straumr_test_support::Wait::One(WAIT))
         });
         if self.refuses {
             let answer = b"HTTP/1.1 413 No\r\nContent-Length: 2\r\n\r\nno";

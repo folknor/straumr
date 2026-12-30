@@ -638,7 +638,10 @@ async fn admission_waiters_expire_together_and_idle_slots_are_reused() {
         let mut next = TcpStream::dial(addr).await.unwrap();
         next.write_all(GET).await.unwrap();
         // The first has the place still, and is idle once its reply has ended.
-        eventually_async("the next to wait", async || clock.waits(QUEUE)).await;
+        eventually_async("the next to wait", async || {
+            clock.waiting(straumr_test_support::Wait::One(QUEUE))
+        })
+        .await;
         release.notify_one();
         woken_within(patience(), next.read_exact(&mut prefix))
             .await

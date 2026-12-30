@@ -6,7 +6,7 @@ macro_rules! backend {
         #[test]
         fn $name() {
             for connection in Connection::each() {
-                let held = connection.held;
+                let held = connection.room == straumr_test_support::Room::UntilRead;
                 let sys = <$sys>::new().unwrap();
                 let (mut client, socket) = ends(connection);
                 let (_quiet, other) = pair();

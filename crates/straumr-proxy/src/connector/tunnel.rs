@@ -345,7 +345,8 @@ fn a_blocking_close_without_room_goes_on_later() {
     };
     let versions = [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3];
     let cases = versions.map(|version| Connection::each().map(move |ends| (version, ends)));
-    for (version, Connection { near, far, held }) in cases.into_iter().flatten() {
+    for (version, Connection { near, far, room }) in cases.into_iter().flatten() {
+        let held = room == straumr_test_support::Room::UntilRead;
         let trust = Trust::dangerously_accept_invalid_certificates();
         let client = ClientConfig::builder(ClientPolicy::public(), trust);
         let client = client.server_name("localhost").build().unwrap();

@@ -11,7 +11,7 @@ use straumr_test_support::woken_within;
 use straumr_test_support::{Peer, accept_until, patience, test_peer};
 
 fn client() -> Option<(Child, TcpStream)> {
-    let node = test_peer("node")?;
+    let node = test_peer(straumr_test_support::HostTool::Node)?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let mut child = node
         .command()

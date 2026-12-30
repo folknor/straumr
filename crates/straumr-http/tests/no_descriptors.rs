@@ -6,14 +6,11 @@ use futures_lite::future::block_on;
 use straumr_http::socket::{DialContext, DialError, DialOptions, DialWaitObserver};
 use straumr_test_support::limits::without_descriptors;
 
-/// glibc says that there is no such name, which would mark a proxy as down.
-#[test]
-fn a_host_without_descriptors_does_not_say_that_a_name_is_missing() {
-    straumr_test_support::child::isolated(
-        "a_host_without_descriptors_does_not_say_that_a_name_is_missing",
-        exercise,
-    );
-}
+// glibc says that there is no such name, which would mark a proxy as down.
+straumr_test_support::isolated_test!(
+    a_host_without_descriptors_does_not_say_that_a_name_is_missing,
+    exercise
+);
 
 fn exercise() {
     let context = DialContext::new(DialOptions::default());

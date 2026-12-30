@@ -105,27 +105,30 @@ reasons! {
     }
 }
 
-/// Why decoding failed. A window limit accompanies
-/// [`crate::LimitKind::DecoderWindow`]. Other reasons accompany [`crate::ErrorKind::Decode`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DecodeError {
-    /// The frame needs an external dictionary.
-    DictionaryRequired,
-    /// Required and permitted zstd window sizes in bytes.
-    Window {
-        /// Required bytes.
-        window_size: u64,
-        /// Allowed bytes.
-        limit: u64,
-    },
-    /// It breaks the rules of its content coding.
-    Corrupt(ContentCoding),
-    /// The HTTP message is complete and its content is not.
-    EndsEarly(ContentCoding),
-    /// Something follows the end of the content.
-    TrailingData(ContentCoding),
+macro_rules! decoding {
+    ($( $(#[$doc:meta])* $kind:ident, )+ ; $( $(#[$why:meta])* $zstd:ident $({$($field:tt)*})?, )+) => {
+        /// Why decoding failed. A window limit accompanies
+        /// [`crate::LimitKind::DecoderWindow`]. Other reasons accompany [`crate::ErrorKind::Decode`].
+        #[non_exhaustive]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum DecodeError {
+            $($(#[$doc])* $kind(ContentCoding),)+
+            $($(#[$why])* $zstd $({$($field)*})?,)+
+        }
+
+        impl DecodeError {
+            pub(crate) fn diagnostic(self) -> (ContentCoding, straumr_diagnostics::HttpDecodeRejection) {
+                use straumr_diagnostics::HttpDecodeRejection as Cause;
+                match self {
+                    $(Self::$kind(coding) => (coding, Cause::$kind),)+
+                    $(Self::$zstd { .. } => (ContentCoding::Zstd, Cause::$zstd),)+
+                }
+            }
+        }
+    };
 }
+straumr_diagnostics::http_decode_errors!(decoding);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextError {
     pub valid_up_to: usize,

@@ -11,7 +11,7 @@ use std::{
     net::{SocketAddr, TcpListener},
     process::Stdio,
     sync::{
-        Arc, Mutex, Once,
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -270,25 +270,6 @@ fn timed(
         }
     };
     (running, events, stats)
-}
-
-/// The servers of this process that have run a handshake to its end, which their clients can
-/// think a little earlier. Told from the first call on.
-fn secured() -> std::sync::MutexGuard<'static, Vec<straumr_diagnostics::ServerId>> {
-    use straumr_diagnostics::{Event, set_observer};
-    static SECURED: Mutex<Vec<straumr_diagnostics::ServerId>> = Mutex::new(Vec::new());
-    static OBSERVED: Once = Once::new();
-    OBSERVED.call_once(|| {
-        let observer = |event| {
-            if let Event::ServerTlsEstablished { connection, .. } = event
-                && let Some(server) = connection.server
-            {
-                SECURED.lock().unwrap().push(server);
-            }
-        };
-        set_observer(observer).unwrap();
-    });
-    SECURED.lock().unwrap()
 }
 
 /// Returns once somebody waits for a place. Only one may, so another one is turned away then.
@@ -704,7 +685,9 @@ fn handshakes_hold_an_admission_slot() {
         // For the end of the grace that the first has, which has the place.
         let grace = straumr_server::Admission::default().head_grace;
         eventually("the grace of the first", || {
-            clock.waits(grace.expect("finite test budget"))
+            clock.waiting(straumr_test_support::Wait::One(
+                grace.expect("finite test budget"),
+            ))
         });
         gone.store(true, Ordering::SeqCst);
         drop(stalled);
@@ -764,20 +747,27 @@ fn handshakes_hold_an_admission_slot() {
     );
 }
 
-/// The first peer has shaken hands and holds the only slot. The next one waits
-/// for longer than its own handshake may take.
-#[test]
-fn waiting_for_a_slot_costs_nothing_of_the_handshake() {
+// The first peer has shaken hands and holds the only slot. The next one waits
+// for longer than its own handshake may take.
+straumr_test_support::isolated_test!(
+    waiting_for_a_slot_costs_nothing_of_the_handshake,
+    waiting_for_a_slot
+);
+
+fn waiting_for_a_slot() {
+    let _capture = straumr_test_support::process_events::listen();
     let budget = Duration::from_millis(700);
     for kind in ALL {
         let id = identity();
         let clock = HandClock::new();
         let acceptor = Acceptor::new(id.clone()).unwrap();
-        drop(secured());
         let (server, events, stats) = timed(Some(&clock), kind, acceptor, budget, 1);
         let holder = connect(server.addr, trust(&id)).unwrap();
         eventually("the server's end of the handshake", || {
-            secured().contains(&stats.server().expect("a running server has an identity"))
+            let id = stats.server().expect("a running server has an identity");
+            straumr_test_support::process_events::snapshot().iter().any(|event| matches!(event,
+                straumr_diagnostics::Event::ServerTlsEstablished {connection, ..} if connection.server == Some(id)
+            ))
         });
         let waiting = tcp(server.addr);
         until_one_waits(server.addr, &events);

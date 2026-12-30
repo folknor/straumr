@@ -1,6 +1,5 @@
 #![cfg(all(feature = "high-level-client", feature = "tokio"))]
-//! What is told of the dials of a pool, and by which number the caller finds it. The observer is
-//! one for the whole process, so this has a test binary of its own.
+//! What is told of the dials of a pool, and by which number the caller finds it.
 
 use std::{
     net::SocketAddr,
@@ -15,6 +14,7 @@ use straumr_http::{
     Client, Config, Connect, ConnectStage, Connector, ErrorKind, ProtocolPolicy, Request, Resolve,
     Resolver, Target, socket::DialError,
 };
+use straumr_test_support::process_events;
 use straumr_test_support::{ClosedPort, HandClock, join_woken, patience, woken_within};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -22,10 +22,8 @@ use tokio::{
     sync::Semaphore,
 };
 
-static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
-
 fn told() -> Vec<Event> {
-    std::mem::take(&mut *EVENTS.lock().unwrap())
+    process_events::drain()
 }
 
 fn client(change: impl FnOnce(&mut Config)) -> Client {
@@ -41,9 +39,11 @@ fn get(url: &str) -> Request {
     Request::get(url).unwrap()
 }
 
-#[tokio::test]
-async fn a_dial_is_told_by_the_number_that_its_callers_get() {
-    straumr_diagnostics::set_observer(|event| EVENTS.lock().unwrap().push(event)).unwrap();
+straumr_test_support::isolated_test!(a_dial_is_told_by_the_number_that_its_callers_get, exercise);
+
+#[tokio::main(flavor = "current_thread")]
+async fn exercise() {
+    let _capture = process_events::listen();
     every_address_refuses().await;
     a_failure_that_two_share().await;
     a_dial_that_is_given_up().await;

@@ -6,7 +6,7 @@ use crate::bind::Loopback as _;
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener},
-    sync::{Arc, Mutex, Once, mpsc},
+    sync::{Arc, mpsc},
     thread,
     time::Duration,
 };
@@ -18,24 +18,18 @@ use straumr_server::{
     tls::{Acceptor, Identity, straumr_tls::tls::ServerConfig},
     web::{self, App, runtime},
 };
+use straumr_test_support::process_events;
 use straumr_test_support::{HandClock, Peer, patience};
 use straumr_tls::{
     tls::ServerPolicy,
     x509::{Certificate, Time, Validity},
 };
 
-static SEEN: Mutex<Vec<Event>> = Mutex::new(Vec::new());
-
-fn listen() {
-    static INSTALLED: Once = Once::new();
-    INSTALLED.call_once(|| {
-        straumr_diagnostics::set_observer(|event| SEEN.lock().unwrap().push(event))
-            .expect("the only observer of this binary");
-    });
-}
-/// What `of` makes of all events so far.
 fn seen<T>(of: impl Fn(Event) -> Option<T>) -> Vec<T> {
-    SEEN.lock().unwrap().iter().filter_map(|&e| of(e)).collect()
+    process_events::snapshot()
+        .into_iter()
+        .filter_map(of)
+        .collect()
 }
 
 /// Says which connection and which listener it was.
@@ -149,10 +143,14 @@ fn on_tokio(
     (stats.server(), answers, addrs)
 }
 
-/// They have one application, and listeners of the same number unless somebody sees to that.
-#[test]
-fn servers_that_share_an_app_can_be_told_apart() {
-    listen();
+// They have one application, and listeners of the same number unless somebody sees to that.
+straumr_test_support::isolated_test!(
+    servers_that_share_an_app_can_be_told_apart,
+    run_servers_that_share_an_app_can_be_told_apart
+);
+
+fn run_servers_that_share_an_app_can_be_told_apart() {
+    let _capture = process_events::listen();
     let shared = Arc::new(app());
     let own = ConnectionId::next().get();
     let servers = [
@@ -215,11 +213,15 @@ fn servers_that_share_an_app_can_be_told_apart() {
     }
 }
 
-/// Its reader is told nothing it can miss, so somebody else has to say that there are gaps.
-#[test]
-fn a_channel_that_is_full_is_told_to_the_diagnostics() {
+// Its reader is told nothing it can miss, so somebody else has to say that there are gaps.
+straumr_test_support::isolated_test!(
+    a_channel_that_is_full_is_told_to_the_diagnostics,
+    run_a_channel_that_is_full_is_told_to_the_diagnostics
+);
+
+fn run_a_channel_that_is_full_is_told_to_the_diagnostics() {
     type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
-    listen();
+    let _capture = process_events::listen();
     let config = blocking::Config::default();
     let server = blocking::Server::bind("127.0.0.1:0", config).unwrap();
     let addr = server.local_addr().unwrap();
@@ -269,9 +271,13 @@ fn told(not_after: u64) -> Vec<Stage> {
     })
 }
 
-#[test]
-fn an_acceptor_says_that_its_certificate_ages() {
-    listen();
+straumr_test_support::isolated_test!(
+    an_acceptor_says_that_its_certificate_ages,
+    run_an_acceptor_says_that_its_certificate_ages
+);
+
+fn run_an_acceptor_says_that_its_certificate_ages() {
+    let _capture = process_events::listen();
     // For a hundred days.
     let identity = |from: u64| {
         let end = from + 100 * DAY;
@@ -328,14 +334,18 @@ fn an_acceptor_says_that_its_certificate_ages() {
     assert_eq!(told(end), [Stage::Ending, Stage::Expired, Stage::Expired]);
 }
 
-/// Of all that an acceptor is given and does, only a new identity makes it build one.
-#[test]
-fn an_acceptor_that_logs_keys_says_so_once_for_each_identity() {
+// Of all that an acceptor is given and does, only a new identity makes it build one.
+straumr_test_support::isolated_test!(
+    an_acceptor_that_logs_keys_says_so_once_for_each_identity,
+    run_an_acceptor_that_logs_keys_says_so_once_for_each_identity
+);
+
+fn run_an_acceptor_that_logs_keys_says_so_once_for_each_identity() {
     struct Sink;
     impl straumr_tls::tls::KeyLog for Sink {
         fn log(&self, _: straumr_tls::tls::KeyLogRecord<'_>) {}
     }
-    listen();
+    let _capture = process_events::listen();
     // Nothing else in this binary logs keys.
     let told = || {
         let logged = |event| matches!(event, Event::TlsKeyLogEnabled { .. });
@@ -357,19 +367,36 @@ fn an_acceptor_that_logs_keys_says_so_once_for_each_identity() {
     }
 }
 
-#[test]
-fn a_clock_that_fails_is_no_failure_of_the_acceptor() {
-    struct Broken;
+straumr_test_support::isolated_test!(
+    a_clock_that_fails_is_no_failure_of_the_acceptor,
+    run_a_clock_that_fails_is_no_failure_of_the_acceptor
+);
+
+fn run_a_clock_that_fails_is_no_failure_of_the_acceptor() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    struct Broken(AtomicBool);
     // own clock: its calendar panics.
     impl straumr_server::WallClock for Broken {
         fn unix(&self) -> Option<Duration> {
+            self.0.store(true, SeqCst);
             panic!("test panic of a clock")
         }
     }
-    listen();
+    let _capture = process_events::listen();
     let identity = Identity::self_signed(&[]).unwrap();
     let config = ServerConfig::builder(ServerPolicy::public(), identity.clone());
-    let config = config.clock(Arc::new(Broken)).build().unwrap();
+    let clock = Arc::new(Broken(AtomicBool::new(false)));
+    let config = config
+        .clock(Arc::clone(&clock) as Arc<dyn straumr_server::WallClock>)
+        .build()
+        .unwrap();
     let acceptor = Acceptor::with_config(&config).unwrap();
     acceptor.set_identity(identity).unwrap();
+    assert!(
+        clock.0.load(SeqCst),
+        "the acceptor never consulted the clock"
+    );
+    // A known event proves the listener is live even when no age can be reported.
+    straumr_diagnostics::emit(Event::TimerFallback);
+    assert_eq!(process_events::take(), [Event::TimerFallback]);
 }

@@ -8,7 +8,7 @@ use super::Scratch;
 
 /// The installed OpenSSH server side. These tests need it.
 pub fn sftp_server() -> Command {
-    straumr_test_support::require_peer("sftp-server")
+    straumr_test_support::HostTool::SftpServer.command()
 }
 
 use super::shell::VERSION;
@@ -27,7 +27,7 @@ pub fn closes_stderr() -> (Scratch, io::PipeReader, Command, std::fs::File) {
     let (reader, writer) = io::pipe().unwrap();
     // Keep the shell holding stdout while cat drains stdin. The explicit exit
     // prevents a shell from replacing itself with cat as its last command.
-    let mut command = straumr_test_support::require_peer("sh");
+    let mut command = straumr_test_support::HostTool::Sh.command();
     command
         .args([
             "-c",
@@ -100,7 +100,7 @@ pub fn inherited_stderr(
 /// The probe is a shell of its own: where `sh` is bash 3.2, as on macOS, what a
 /// failed `printf` could not write came out with the next one.
 pub fn inherited_pipe_command(marker: &Path, fd: u8) -> Command {
-    let mut command = straumr_test_support::require_peer("sh");
+    let mut command = straumr_test_support::HostTool::Sh.command();
     command
         .args([
             "-c",
@@ -130,7 +130,8 @@ pub fn inherited_pipe_command(marker: &Path, fd: u8) -> Command {
 /// writing: whatever another test starts just then would hold that for a moment as well, and the
 /// system runs no file that somebody can write to. Give each its own name.
 pub fn script(path: &Path, text: &str) {
-    let mut writer = straumr_test_support::require_peer("sh")
+    let mut writer = straumr_test_support::HostTool::Sh
+        .command()
         .args(["-c", "umask 077; cat >\"$1\" && chmod 700 \"$1\"", "sh"])
         .arg(path)
         .stdin(Stdio::piped())

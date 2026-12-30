@@ -165,7 +165,7 @@ mod tests {
         let _entered = handle.enter();
 
         let (reader, writer) = io::pipe().unwrap();
-        let mut command = straumr_test_support::require_peer("sh");
+        let mut command = straumr_test_support::HostTool::Sh.command();
         // The end of its input means nothing to it.
         command.args(["-c", "echo $$ >&2; exec sleep 30"]);
         let pid = Rc::new(Cell::new(None));
@@ -209,7 +209,7 @@ mod tests {
         let pids: Vec<_> = runtime.block_on(async {
             (0..20)
                 .map(|_| {
-                    let mut command = straumr_test_support::require_peer("sleep");
+                    let mut command = straumr_test_support::HostTool::Sleep.command();
                     command.arg("30");
                     let reaper = crate::process::reaper().unwrap();
                     let (_child, stdio) =
@@ -234,7 +234,7 @@ mod tests {
         let steal = || {
             let (child, stdio) = Child::spawn(
                 crate::process::reaper().unwrap(),
-                straumr_test_support::require_peer("true"),
+                straumr_test_support::HostTool::True.command(),
                 crate::session::next_id(),
             )
             .unwrap();
@@ -271,7 +271,9 @@ mod tests {
         let (process, streams) = crate::process::reaper()
             .unwrap()
             .spawn(
-                straumr_test_support::require_peer("cat").stdin(std::process::Stdio::piped()),
+                straumr_test_support::HostTool::Cat
+                    .command()
+                    .stdin(std::process::Stdio::piped()),
                 straumr_diagnostics::ProcessOwner::SftpSession(crate::session::next_id()),
                 None,
             )

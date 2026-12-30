@@ -1,6 +1,6 @@
 //! Host dependencies, filesystem isolation, connected peers and servers of them, heads of HTTP,
 //! closed ports, a clock moved by hand, Tokio time that stands still, the dates of certificates, hang
-//! guards, allocation counts, a look at what is freed, the diagnostics that one thread hears, hex
+//! guards, allocation counts, a look at what is freed, the diagnostics of a thread or child process, hex
 //! and streams of numbers for workspace tests. The HTTP references here are shared
 //! by conformance tests and drivers without depending on any HTTP implementation.
 #![deny(unsafe_code)]
@@ -23,10 +23,11 @@ pub mod codings;
 pub mod compiler;
 pub use straumr_test_wait::panic_text;
 mod roles;
-pub use roles::{count_threads, current_thread_is, live_threads};
+pub use roles::{LiveThreads, count_threads, current_thread_is, live_threads};
 pub use straumr_diagnostics::ThreadRole;
 mod dates;
 mod full;
+pub mod guide;
 mod head;
 mod hex;
 pub mod hpack;
@@ -40,15 +41,32 @@ pub mod multipart;
 mod net;
 #[cfg(feature = "observer")]
 mod observed;
+#[cfg(feature = "observer")]
+pub mod process_events;
+
+/// Generate the harness name and its exact child filter together.
+#[macro_export]
+macro_rules! isolated_test {
+    ($name:ident, $work:path) => {
+        $crate::isolated_test!($name, $work, $crate::patience());
+    };
+    ($name:ident, $work:path, $limit:expr) => {
+        #[test]
+        fn $name() {
+            let full = concat!(module_path!(), "::", stringify!($name));
+            $crate::child::isolated(full.split_once("::").unwrap().1, $limit, $work);
+        }
+    };
+}
 mod peer;
 pub mod pem;
 pub mod random;
 mod server;
-pub use clock::{AskedClock, HandClock, SkewedClock, SleepMark};
+pub use clock::{AskedClock, HandClock, Mover, Readings, SkewedClock, SleepMark, Wait};
 pub use dates::{
     EXPIRED, FIXTURE, UnixValidity, VALID_FROM, VALID_UNTIL, recent_at, recent_validity,
 };
-pub use full::{Connection, arrived, fill};
+pub use full::{Connection, Room, arrived, fill};
 pub use head::{Head, head_so_far, next_head, read_head, read_head_async, receive_head};
 pub use hex::{from_hex, from_hex_vec};
 pub use machine::{TEST_ROOT, bundle, is_test_machine, on_test_machine, with_bundle};
@@ -56,7 +74,7 @@ pub use net::ClosedPort;
 #[cfg(feature = "observer")]
 pub use observed::{observe, observed};
 pub use peer::{Peer, accept_until};
-pub use server::Server;
+pub use server::{Expecting, Server};
 // How a test waits, for every crate that can use this one.
 pub use straumr_test_wait::{
     Guard, Progress, Unfinished, WhenWoken, child, end_of, eventually, guarded, hostile, joined,
@@ -154,21 +172,43 @@ pub fn executable(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-static TOOLS: std::sync::LazyLock<Vec<Tool>> = std::sync::LazyLock::new(|| {
-    vec![
-        Tool {
+macro_rules! host_tools {
+    ($( $(#[$attr:meta])* $id:ident => ($required:literal, $tool:expr), )+) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum HostTool { $($(#[$attr])* $id,)+ }
+
+        impl HostTool {
+            const ALL: &'static [(Self, bool)] = &[
+                $($(#[$attr])* (Self::$id, $required),)+
+            ];
+
+            fn tool(self) -> &'static Tool {
+                match self {
+                    $($(#[$attr])* Self::$id => {
+                        static ENTRY: Tool = $tool;
+                        &ENTRY
+                    },)+
+                }
+            }
+        }
+    };
+}
+
+// Whether the Unix gate requires the program, and where to find it.
+host_tools! {
+    OpenSsl => (true, Tool {
             check: check_openssl,
             name: "openssl",
             hints: &[],
             selected: OnceLock::new(),
-        },
-        Tool {
+        }),
+    Sshd => (true, Tool {
             hints: &["/usr/sbin"],
             name: "sshd",
             check: |_| {},
             selected: OnceLock::new(),
-        },
-        Tool {
+        }),
+    SftpServer => (true, Tool {
             hints: &[
                 "/usr/lib/openssh",
                 "/usr/lib/ssh",
@@ -178,47 +218,61 @@ static TOOLS: std::sync::LazyLock<Vec<Tool>> = std::sync::LazyLock::new(|| {
             name: "sftp-server",
             check: |_| {},
             selected: OnceLock::new(),
-        },
-        Tool::new("cat"),
-        Tool::new("cp"),
-        Tool::new("curl"),
-        Tool::new("gzip"),
-        Tool::new("icacls"),
-        Tool::new("id"),
-        Tool::new("ip"),
-        Tool::new("kill"),
-        Tool::new("mkdir"),
-        Tool::new("mkfifo"),
-        Tool::new("mount"),
-        Tool::new("nc"),
-        Tool::new("node"),
-        Tool::new("sh"),
-        Tool::new("sleep"),
-        Tool::new("ssh"),
-        Tool::new("ssh-keygen"),
-        Tool::new("true"),
-        Tool::new("unshare"),
-        Tool::new("valgrind"),
-        Tool::new("xcrun"),
-        Tool::new("zstd"),
-        #[cfg(test)]
-        Tool::new("straumr-absent-peer"),
-    ]
-});
-
-fn find(tool: &str) -> Option<PathBuf> {
-    static PATH: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
-    let path = PATH.get_or_init(|| std::env::var_os("PATH"));
-    TOOLS
-        .iter()
-        .find(|t| t.name == tool)
-        .unwrap_or_else(|| panic!("undeclared host program {tool}"))
-        .resolve(path.as_deref())
+        }),
+    Cat => (false, Tool::new("cat")),
+    Cp => (false, Tool::new("cp")),
+    Curl => (true, Tool::new("curl")),
+    Gzip => (true, Tool::new("gzip")),
+    Icacls => (false, Tool::new("icacls")),
+    Id => (false, Tool::new("id")),
+    Ip => (false, Tool::new("ip")),
+    Kill => (false, Tool::new("kill")),
+    Mkdir => (false, Tool::new("mkdir")),
+    Mkfifo => (false, Tool::new("mkfifo")),
+    Mount => (false, Tool::new("mount")),
+    Nc => (false, Tool::new("nc")),
+    Node => (true, Tool::new("node")),
+    Sh => (false, Tool::new("sh")),
+    Sleep => (false, Tool::new("sleep")),
+    Ssh => (true, Tool::new("ssh")),
+    SshKeygen => (true, Tool::new("ssh-keygen")),
+    True => (false, Tool::new("true")),
+    Unshare => (false, Tool::new("unshare")),
+    Valgrind => (false, Tool::new("valgrind")),
+    Xcrun => (false, Tool::new("xcrun")),
+    Zstd => (true, Tool::new("zstd")),
+    #[cfg(test)]
+    StraumrAbsentPeer => (false, Tool::new("straumr-absent-peer")),
 }
 
+impl HostTool {
+    fn find(self) -> Option<PathBuf> {
+        static PATH: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
+        let path = PATH.get_or_init(|| std::env::var_os("PATH"));
+        self.tool().resolve(path.as_deref())
+    }
+
+    #[track_caller]
+    pub fn path(self) -> PathBuf {
+        self.find()
+            .unwrap_or_else(|| panic!("{}", missing(self.tool().name)))
+    }
+
+    #[track_caller]
+    pub fn command(self) -> Command {
+        Command::new(self.path())
+    }
+}
+
+/// Names supplied by the benchmark drivers.
 #[track_caller]
-pub fn require_path(tool: &str) -> PathBuf {
-    find(tool).unwrap_or_else(|| panic!("{}", missing(tool)))
+pub fn require_path(name: &str) -> PathBuf {
+    HostTool::ALL
+        .iter()
+        .find(|(id, _)| id.tool().name == name)
+        .unwrap_or_else(|| panic!("undeclared benchmark program {name}"))
+        .0
+        .path()
 }
 
 /// The oldest OpenSSL that every test can use: docs/test-environment.md says why.
@@ -226,7 +280,7 @@ const OPENSSL: (u32, u32) = (3, 6);
 
 /// The SFTP benchmarks can also take an explicit path instead of the installed server.
 pub fn sftp_server_path() -> Option<PathBuf> {
-    find("sftp-server")
+    HostTool::SftpServer.find()
 }
 
 /// An executable resolved once, even when a test starts several processes.
@@ -245,9 +299,9 @@ impl HostProgram {
 /// Cross-platform tests skip a missing program on Windows alone, see [`lacking`]. A
 /// program that is there and does not work fails the test on every platform.
 #[track_caller]
-pub fn test_peer(tool: &str) -> Option<HostProgram> {
-    let Some(path) = find(tool) else {
-        lacking(missing(tool));
+pub fn test_peer(tool: HostTool) -> Option<HostProgram> {
+    let Some(path) = tool.find() else {
+        lacking(missing(tool.tool().name));
         return None;
     };
     Some(HostProgram(path))
@@ -270,7 +324,7 @@ fn missing(tool: &str) -> String {
     format!("required host program {tool} is missing")
 }
 
-/// For platform-specific tests and benchmarks that require the program.
+/// For benchmarks that require the program.
 #[track_caller]
 pub fn require_peer(tool: &str) -> Command {
     HostProgram(require_path(tool)).command()
@@ -372,7 +426,7 @@ fn what_the_host_lacks_is_optional_only_on_windows() {
     should_panic(expected = "required host program straumr-absent-peer is missing")
 )]
 fn a_missing_test_peer_is_optional_only_on_windows() {
-    assert!(test_peer("straumr-absent-peer").is_none());
+    assert!(test_peer(HostTool::StraumrAbsentPeer).is_none());
 }
 
 const SKIP_PREFIX: &str = "SKIPPED:";
@@ -588,18 +642,10 @@ fn host_peers_are_installed() {
             .expect("test scratch must allow executable scripts")
             .success()
     );
-    for tool in [
-        "openssl",
-        "curl",
-        "node",
-        "gzip",
-        "zstd",
-        "ssh",
-        "sshd",
-        "ssh-keygen",
-        "sftp-server",
-    ] {
-        drop(require_path(tool));
+    for &(tool, required) in HostTool::ALL {
+        if required {
+            drop(tool.path());
+        }
     }
 }
 

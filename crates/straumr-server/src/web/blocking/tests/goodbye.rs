@@ -148,7 +148,8 @@ fn without_room<S: straumr_time::BoundedIo>(
         .build()
         .unwrap();
     let acceptor = Acceptor::new(identity).unwrap();
-    for Ends { near, far, held } in Ends::each() {
+    for Ends { near, far, room } in Ends::each() {
+        let held = room == straumr_test_support::Room::UntilRead;
         let client = Tls::client(&client).unwrap();
         let connecting = thread::spawn(move || TlsStream::new(far, client).unwrap());
         let clock = HandClock::new();

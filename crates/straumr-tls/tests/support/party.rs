@@ -1,8 +1,6 @@
 //! Somebody with a name and a key that are the same in every run, the
 //! certificates they give each other, and an in-memory handshake.
-#[path = "dates.rs"]
-mod dates;
-pub use dates::validity;
+pub use straumr_test_tls::validity;
 
 #[path = "../../../straumr-crypto/src/fixture_drbg.rs"]
 mod fixture_drbg;

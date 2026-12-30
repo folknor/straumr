@@ -52,7 +52,9 @@ mod tests {
                 let real = Duration::from_millis(50);
                 std::thread::scope(|scope| {
                     scope.spawn(|| {
-                        eventually("the wait", || clock.waits(budget));
+                        eventually("the wait", || {
+                            clock.waiting(straumr_test_support::Wait::One(budget))
+                        });
                         // real-time: this is what ends nothing.
                         std::thread::sleep(real);
                         clock.advance(budget);

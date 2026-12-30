@@ -113,7 +113,10 @@ fn a_server_that_says_nothing_hits_the_connect_timeout() {
         // By hand here and below: a bound on real time would fail on a busy machine.
         let clock = HandClock::new();
         let options = on(&clock);
-        clock.run_out(options.connect_timeout.get(), || true);
+        let _mover = clock.run_out(
+            straumr_test_support::Wait::One(options.connect_timeout.get()),
+            || true,
+        );
         let error = silent(options).unwrap_err();
         assert!(
             matches!(
@@ -201,6 +204,12 @@ fn the_deadline_holds_against_a_busy_server() {
 fn a_server_that_stops_reading_cannot_hold_an_upload() {
     straumr_test_support::watched(straumr_test_support::patience(), || {
         let clock = HandClock::new();
+        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release_wait = std::sync::Arc::clone(&ready);
+        let _mover = clock.run_out(
+            straumr_test_support::Wait::One(quick().idle_timeout.get()),
+            move || ready.load(std::sync::atomic::Ordering::Acquire),
+        );
         let (release, stopped) = mpsc::channel::<()>();
         let mut sftp = scripted(on(&clock), move |read, write| {
             write.write_all(&version(&[]))?;
@@ -208,7 +217,7 @@ fn a_server_that_stops_reading_cannot_hold_an_upload() {
             write.write_all(&handle(open.id, b"h"))?;
             // Leave the upload in the pipe until the client has timed out.
             expect_request(read)?;
-            clock.run_out(quick().idle_timeout.get(), || true);
+            release_wait.store(true, std::sync::atomic::Ordering::Release);
             let _released = stopped.recv();
             Ok(())
         })
@@ -394,7 +403,10 @@ fn the_interrupt_is_called_when_the_session_ends() {
         let (sender, called) = mpsc::channel();
         let clock = HandClock::new();
         let options = on(&clock);
-        clock.run_out(options.connect_timeout.get(), || true);
+        let _mover = clock.run_out(
+            straumr_test_support::Wait::One(options.connect_timeout.get()),
+            || true,
+        );
         let interrupt = Box::new(move || sender.send(()).unwrap());
         let result =
             straumr_sftp::Sftp::from_io(client_read, client_write, Some(interrupt), options);

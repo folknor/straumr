@@ -37,7 +37,7 @@ fn reaped_without_another_thread() {
         let mut pipes = Pipes::new(Arc::new(SystemClock), next_id());
         let collector = piped.then(|| pipes.start_collector(&tail).unwrap());
         let file = (!piped).then(|| File::create(scratch.path().join("log")).unwrap());
-        let mut command = straumr_test_support::require_peer("sleep");
+        let mut command = straumr_test_support::HostTool::Sleep.command();
         command.arg("30");
         crate::process::prepare_process(&mut command, file);
         let (child, _streams) = crate::process::reaper()
@@ -118,7 +118,7 @@ fn pipes_of(
         let stderr = ChildPipe::new(stderr.into(), &Arc::new(wake.try_clone().unwrap())).unwrap();
         give(&pipes.start_collector(&tail).unwrap(), stderr).unwrap();
     }
-    let mut command = straumr_test_support::require_peer("cat");
+    let mut command = straumr_test_support::HostTool::Cat.command();
     command.stdin(std::process::Stdio::piped());
     let (child, streams) = crate::process::reaper()
         .unwrap()
@@ -212,7 +212,7 @@ fn a_stop_ends_the_wait_for_a_process() {
 fn the_writer_of_a_session_goes_on_to_wait_for_the_process() {
     straumr_test_support::require_process_descriptors();
     watched(|| {
-        let mut command = straumr_test_support::require_peer("sh");
+        let mut command = straumr_test_support::HostTool::Sh.command();
         // The version packet, and nothing else for as long as it takes.
         let version = r"printf '\000\000\000\005\002\000\000\000\003'; exec sleep 30";
         command.args(["-c", version]);

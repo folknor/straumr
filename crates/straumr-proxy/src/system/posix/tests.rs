@@ -357,7 +357,8 @@ fn a_kioslaverc_that_cannot_be_read_in_time_is_left_behind() {
     let scratch = straumr_test_support::Scratch::new("kde-pipe");
     let file = scratch.path().join("kioslaverc");
     assert!(
-        straumr_test_support::require_peer("mkfifo")
+        straumr_test_support::HostTool::Mkfifo
+            .command()
             .arg(&file)
             .status()
             .unwrap()

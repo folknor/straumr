@@ -312,7 +312,8 @@ fn a_file_that_cannot_be_read_in_time_is_left_behind() {
     let scratch = straumr_test_support::Scratch::new("pac-pipe");
     let path = scratch.path().join("proxy.pac");
     assert!(
-        straumr_test_support::require_peer("mkfifo")
+        straumr_test_support::HostTool::Mkfifo
+            .command()
             .arg(&path)
             .status()
             .unwrap()

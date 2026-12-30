@@ -20,7 +20,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use straumr_server::tls::{Acceptor, Identity};
+use straumr_server::tls::Acceptor;
 use straumr_test_support::{Peer, eventually, patience};
 use straumr_time::{Deadline, TimedSocket};
 use straumr_tls::{
@@ -164,7 +164,7 @@ fn every_blocking_handshake_gets_its_timeout() {
 /// reach the socket all the same.
 #[test]
 fn the_keepalive_of_a_websocket_ticks_over_tls() {
-    let identity = Identity::self_signed(&["localhost"]).unwrap();
+    let identity = straumr_test_tls::server_identity!(&["localhost"]);
     let mut roots = RootCertStore::new();
     roots.add_pem(&identity.certificate_pem()).unwrap();
     let acceptor = Acceptor::new(identity).unwrap();
@@ -221,7 +221,7 @@ fn the_keepalive_of_a_websocket_ticks_over_tls() {
 /// through TLS, which keeps the rest of a record.
 #[test]
 fn a_write_goes_on_after_its_timeout_without_loss_or_repetition() {
-    let identity = Identity::self_signed(&["localhost"]).unwrap();
+    let identity = straumr_test_tls::server_identity!(&["localhost"]);
     let mut roots = RootCertStore::new();
     roots.add_pem(&identity.certificate_pem()).unwrap();
     let acceptor = Acceptor::new(identity).unwrap();
@@ -456,7 +456,7 @@ fn what_came_while_the_process_was_stopped_is_read() {
 #[test]
 fn an_opening_over_tls_gets_its_deadline() {
     for own in [None, Some(Duration::ZERO)] {
-        let identity = Identity::self_signed(&["localhost"]).unwrap();
+        let identity = straumr_test_tls::server_identity!(&["localhost"]);
         let mut roots = RootCertStore::new();
         roots.add_pem(&identity.certificate_pem()).unwrap();
         let acceptor = Acceptor::new(identity).unwrap();

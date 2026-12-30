@@ -1053,121 +1053,16 @@ queue is of `Event`, where a private two-variant enum would make that true.
 - **How a poll cadence grows.** `Backoff` in `straumr-time` has three users. The process reaper has
   its own `Policy { first, growth, ceiling }` and doubling, since it cannot depend on that crate.
 
-## CON-183 - Numbers in the documentation are copies, held in step by tests that read text
+## CON-183 - Remaining settings inventories and guide generation
 
-*Hunter `test-kit`; paths relative to `crates/`.*
+The HTTP client inventory and the rustdoc reader in client/defaults.rs still
+list fields beside the implementation. Consider generating field documentation
+and guide tables from the settings declarations. WebSocket and proxy settings
+still have cross-crate checks in family-tests/tests/settings.rs.
 
-`family-tests/tests/settings.rs` (over a thousand lines) holds prose to code. So do tests inside the
-crates, partly over the same lines of the same file:
-
-| Table or claim | In the family test | In the crate |
-|---|---|---|
-| HTTP/2 settings table | second table of `guide_http_core` | `published_http2_settings_follow_the_effective_configuration` in `straumr-http-core/src/h2/conn/mod.rs`, **the same table row by row**, with its own `bytes` |
-| `straumr-http` timeouts | `guide_http` | `settings_tables` in `straumr-http/src/client/defaults.rs` |
-| `straumr-sftp` timeouts | `guide_sftp` | `settings_session` in `straumr-sftp/src/limits.rs` |
-| proxy limits | `guide_proxy_limits` | `guide_proxy_resource_limits` in `straumr-proxy/src/tuning.rs` |
-
-There are three renderers of byte counts, and they disagree: the client's writes "bytes" with
-grouped digits and knows GiB, the other two write "B" and stop at MiB.
-
-**The last row is a real gap.** `tuning.rs` compares constants with literals
-(`assert_eq!(pac::SCRIPT_WORKERS, 64)`), and the family test looks for literals in prose ("64 script
-workers with 16 MiB of stack each"). Neither ties one to the other. Change the constant and its own
-test fails. Correct the literal there and everything is green, while the documents still say 64. The
-neighbouring `settings_discovery_budgets` does it properly, by formatting the constant into the
-phrase.
-
-`guide_server` has the same hole on a smaller scale. `let workers = 256` stands for
-`DEFAULT_MAX_WORKERS` and `SHARED_WORKERS`, which are private, so the test compares the guide with
-its own number. The "1 day" rows are typed too, though next to an assertion on `MAX_WAIT`.
-
-**Owner.** Each crate declares its settings once as data: name, value with unit, what it means.
-`straumr-http/src/client/defaults/inventory` is already such a list. One renderer writes the tables
-into marked regions of the guide, and one check compares. Private limits belong in the same
-inventory. The copies then disappear, which is better than a test between them. As a first step,
-move every "guide" test into the crate that owns the constants and share one `docs` module (table
-reader, renderers, `contains_once`) from the kit.
-
-*Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-The code, the rustdoc of each field and a table in the documentation state each default.
-`client/defaults.rs` and `client/defaults/inventory.rs` parse the Rust source and the document and
-compare them. The inventory is a fourth list, and it names every field again. Constants outside
-the inventory have no such check: `LimitKind::DecoderWindow` says "exceeds 16 MiB" where the owner
-is `ZSTD_WINDOW_LOG`, and the existing test for that constant compares it with the readme only.
-`LimitKind::ResponseLine` says "8 KiB each", which is a constant of the core. The defaults of
-`ReaderService` (64 and 1,024) are literals in `body.rs` and documented nowhere.
-
-The `limits!` macro already has the field, the unit, the identifier and the default in one place.
-Let it emit `#[doc = ...]` for the default as well, and put the rest of `Config` through the same
-table. Then the rustdoc cannot drift and the inventory is generated. The one test that is left
-renders the document's table.
-
-*Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`tuning.rs::guide_proxy_resource_limits` repeats constants as literals, and `settings_discovery_budgets` greps the guide for them. `crates/straumr-family-tests/tests/settings.rs` has its own copy of `CONNECT_MARGIN`. The rustdoc in `connector.rs` writes out "9 seconds", "4 by default", "1.5 seconds" and "60 seconds" with no check at all. Link to public constants, or to `ConnectorSettings::default()`, instead of writing the numbers down.
-
-*Hunter `tls-surface`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`published_limits_match_the_engines` (`limits.rs`) includes source files and Markdown as strings and
-looks for phrases such as "queue past 4 MiB". It pins only some. Of the numbers in the documentation of
-`TlsLimit`, it checks 4 MiB of plaintext but not 64 KiB for the ClientHello, 64 KiB for version
-selection, 64 extensions, 128 KiB, 8 KiB, 1024 messages, 32 empty records, 64 updates or 1 MiB. The
-messages of `RecordRule::PlaintextLength` and `InnerPlaintextLength` have their numbers typed in, which
-the test does check, and so have those of `ExporterFault`, which it does not. Generate the text from the constants (CON-062).
-
-*Hunter `tls-x509`; paths relative to `crates/straumr-tls/src/`.*
-
-- `Fault::SerialTooLong`, `SerialTooWide` and `CrlNumberTooWide` spell out 20 octets and 159 bits. The test
-  `serial_diagnostics_match_the_wire_limits` compares them with the constants.
-- `RequestNonceLength` and `ResponseNonceLength` spell out 32, 1 and 128, which are constants in `ocsp.rs`.
-  `KeyUsageLength` spells out two octets, which `KeyUsageBits::width` computes. I saw no test for these.
-
-`described!` supports variants with fields, so the number can be one.
-
-## CON-184 - "Which crates are the test kit?"
-
-*Hunter `test-kit`; paths relative to `crates/`.*
-
-About a dozen lint rules in `brokkr.toml` exclude test crates by listing `straumr-family-tests`,
-`straumr-test-support`, `straumr-test-tls` and `straumr-test-wait` (`wipe-owner`,
-`thread-start-owner`, `process-kill-owner`, `panic-stop-owner`, `waker-owner`, `lock-owner`,
-`lock-rank`, `checked-clock`, `real-clock-read`, `one-way-off`, `clock-owner`,
-`unit-tests-no-sleep`). `tests-no-sleep` lists the same four as included.
-
-They already disagree with the tree: **`straumr-test-http1` and `straumr-test-ws` are in none of
-them**, so they are held to production rules and not to the rule for tests. It shows no error only
-because those crates have no threads, clocks or locks yet. `test-clock-owner` and `real-clock-wait`
-draw yet other lines.
-
-**Owner:** the directory. See STR-334.
-
-## CON-185 - "What gives a test a process of its own?"
-
-*Hunter `test-kit`; paths relative to `crates/`.*
-
-Three answers are in use, for the same reason (observer, rlimit, allocator, environment):
-
-1. A test binary with one test, by comment: `close_timeout.rs`, `straumr-http/tests/dials.rs`,
-   `established.rs`, `retired.rs`, `straumr-proxy/tests/purpose.rs`,
-   `straumr-server/tests/no_threads.rs`, and others.
-2. `child::isolated` within a binary.
-3. Both at once: `entropy.rs`, `no_descriptors.rs`, `wiped_credentials.rs`.
-
-In the first form a second test in the file breaks the first at random, and only a comment warns.
-In the third, the separate binary buys nothing for the test that is isolated. The CI runs nextest,
-which gives a process per test, so what breaks under one runner can pass under the other.
-
-**Owner:** `child::isolated`, always. The binaries can then be merged, which removes link time and
-the `#[expect(dead_code)]` that each partial use of a shared module needs. Only `#[global_allocator]`
-truly needs its own binary, so `freed` and `counting` tests stay apart.
-
-## CON-186 - "Which threads are ours, and what are they called?"
-
-ThreadRole now supplies names to the builder, tests and benchmarks, and they
-share one task scan. The remaining question is how to require a positive
-observation before accepting zero. The worker and TLS tests check this today,
-but live_threads does not enforce that sequence for new callers.
+The two HTTP core tables now have a single check in straumr-http-core/tests.
+Server, HTTP, proxy, SFTP and signer checks use their owners' values and
+share the test kit's table and unit rendering.
 
 ## CON-187 - "How is a child process bounded, reaped and heard?"
 
@@ -1189,26 +1084,6 @@ peers and the bench, with one policy for caps and kills. If a descendant keeps a
 `supervise` currently fails with "waited for the end of child stdout". It should name the descendant
 as the likely cause.
 
-## CON-188 - "When are test certificates valid, and what time is it?"
-
-*Hunter `test-kit`; paths relative to `crates/`.*
-
-- `validity()` over the fixture dates exists three times: `straumr-test-tls`,
-  `straumr-tls/src/test_dates.rs`, `straumr-tls/tests/support/dates.rs`. The unit-test copy is
-  forced, since it needs the types of the crate under test. The integration-test copy is not:
-  `straumr-http-core` and `straumr-ws` use `test-http1` and `test-ws` from their integration tests in
-  just this way. `straumr-tls/tests` can use `straumr-test-tls`, and its `support::identity` belongs
-  there too.
-- "An ordinary moment within the fixture dates" has two answers: `CHECK_AT`, early 2026, and
-  `HandClock::DATE`, the middle of the interval, about 2036.
-- Family and server tests take certificates from `straumr_server::tls::Identity::self_signed`, which
-  goes by the real clock (backdated a day, valid for 365 days). `ServerCertificate` uses the fixture
-  dates. A default `HandClock` calendar is ten years past the first kind. That works only as long as
-  no test combines them.
-
-One `TestTime` should give the certificate dates and the clock that goes with them. The family tests
-should use `ServerCertificate` unless `Identity::self_signed` itself is the subject.
-
 ## CON-189 - "What does an SFTP server say?"
 
 *Hunter `test-kit`; paths relative to `crates/`.*
@@ -1222,31 +1097,6 @@ the kinds. A client that sends more than the protocol limit fails one suite and 
 The cause is a dependency edge. `sftp_peer` is a `[[bin]]`, and `straumr-family-tests` has only
 `[dev-dependencies]`, which a binary cannot use. The crate is unpublished, so they can be normal
 dependencies, and the peer can use `straumr_sftp::proto`.
-
-## CON-190 - Enums that are mirrored into the diagnostics and compared by a parser of source text
-
-*Hunter `test-kit`; paths relative to `crates/`.*
-
-**Two enums held in step by reading their source.** `diagnostic_names.rs` parses Rust text to show
-that `ConnectStage` and `HttpDialStage`, `LimitKind` and `HttpLimit`, `TlsLimit` and
-`TlsFailureLimit` have the same names. That is the test-between-copies case. Generate both from
-one macro table in `straumr-diagnostics`, or re-export one enum. Then delete the test, which also
-breaks on formatting.
-
-*Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-`LimitKind` and `HttpLimit`, `ConnectStage` and `HttpDialStage` are pairs with identical variants
-and hand-written maps between them. `straumr-family-tests/tests/diagnostic_names.rs` reads both
-source files as text, splits at `pub enum`, and compares. That is two copies held in step by a test.
-
-The test does not cover the other mirrors: `DecodeError` and `HttpDecodeRejection`,
-`ContentCoding`, `DecoderKind` and `HttpCoding`, `Protocol`, `HttpProtocol` and
-`HttpRetiredProtocol`.
-
-`straumr-http` already depends on `straumr-diagnostics`. Define `ConnectStage` and `LimitKind`
-once, there, and re-export them from the client. The rustdoc naming each setting moves along. The
-coding wants one enum that `straumr-diagnostics` can take without depending on the grammar crate.
-If that edge is unwanted, generate both from one macro.
 
 ## CON-191 - Which variables of the environment name a proxy?
 
@@ -1272,15 +1122,6 @@ crate edge forces a copy, but the proxy crate could export the list for tests.
   on the system's clock and server tests have `PROMPT = 5 s`. `PROMPT` is documented and
   deliberate. A real-time connect limit equal to the default patience is not adjustable on a slow
   machine, where only the patience is raised.
-
-## CON-193 - How does a test hear the events of the whole process?
-
-*Hunter `test-kit`; paths relative to `crates/`.*
-
-**Process-wide event capture.** Some fifteen test files write
-`static EVENTS: Mutex<Vec<Event>>` with `set_observer`, and each decides anew about a cap, about
-filters and about how the list is taken. `entropy.rs` caps at 32, most have none. The kit has only
-the per-thread `observed`. Add `observe_process()`, used within `isolated`.
 
 ## CON-194 - Is a reallocation an allocation?
 

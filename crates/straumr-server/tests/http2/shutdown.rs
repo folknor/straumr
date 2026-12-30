@@ -164,7 +164,9 @@ fn an_idle_connection_makes_room_and_says_so() {
         clock.advance(MOMENT);
         let next = Peer::loopback(server.addr);
         // For its own time alone, and not until the other one could go.
-        eventually("the next one to wait", || clock.waits(BEYOND));
+        eventually("the next one to wait", || {
+            clock.waiting(straumr_test_support::Wait::One(BEYOND))
+        });
         new.send(call, b"b", true);
         assert_eq!(new.wait(call).body, b"ab");
         new.dismissed();
@@ -206,7 +208,9 @@ fn a_quiet_client_is_dismissed_in_time() {
                 client.wait(first);
                 support::until_open(&server.stats, 1, 1);
             }
-            eventually("the wait for a request", || clock.waits(MOMENT));
+            eventually("the wait for a request", || {
+                clock.waiting(straumr_test_support::Wait::One(MOMENT))
+            });
             clock.advance(MOMENT);
             client.dismissed();
             let told = failures(&server.finish());
@@ -584,7 +588,9 @@ fn a_stop_waits_only_so_long_for_a_client_that_does_not_answer() {
             clock.advance(MOMENT * stops);
             server.stop();
             client.probed();
-            eventually("the wait for the answer", || clock.waits(MOMENT * left));
+            eventually("the wait for the answer", || {
+                clock.waiting(straumr_test_support::Wait::One(MOMENT * left))
+            });
             clock.advance(MOMENT * left);
             let _rest = until_over(&mut *client.io);
             let events = server.finish();

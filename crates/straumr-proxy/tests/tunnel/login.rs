@@ -114,7 +114,10 @@ fn half_a_reply_to_a_password_slows_the_next_attempt() {
     ));
     let mut attempt = Attempt::new(c.connect(&target));
     // For its turn with the password, and for the end of its own time.
-    attempt.waits_after(|| clock.waits(Duration::from_secs(2)) && clock.waits(half));
+    attempt.waits_after(|| {
+        clock.waiting(straumr_test_support::Wait::One(Duration::from_secs(2)))
+            && clock.waiting(straumr_test_support::Wait::One(half))
+    });
     clock.advance(half);
     let e = why(attempt.end());
     let login = RouteStep::Login;

@@ -365,7 +365,9 @@ fn a_lookup_that_hangs_leaves_places_for_other_connectors() {
     let target = Target::new("smtp", "origin.example", 25).unwrap();
     for _ in 0..40 {
         let mut attempt = Attempt::new(hung.connect(&target));
-        attempt.waits_after(|| entered.load(SeqCst) > 0 && clock.waits(CONNECT_TIME));
+        attempt.waits_after(|| {
+            entered.load(SeqCst) > 0 && clock.waiting(straumr_test_support::Wait::One(CONNECT_TIME))
+        });
         clock.advance(CONNECT_TIME);
         let e = attempt.end().unwrap_err();
         assert!(

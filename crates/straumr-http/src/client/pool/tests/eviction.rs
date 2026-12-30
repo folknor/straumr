@@ -32,7 +32,7 @@ async fn checkout_observes_idle_expiry_before_the_pump_runs() {
             .unwrap(),
     );
     tokio::task::yield_now().await;
-    assert!(clock.waits(timeout));
+    assert!(clock.waiting(straumr_test_support::Wait::One(timeout)));
     clock.slip(timeout);
     assert!(matches!(checkout().await, Ok(Checkout::Dial(_))));
 }
@@ -69,13 +69,13 @@ async fn an_idle_connection_arms_no_new_timer() {
         }
     };
     settle().await;
-    assert!(clock.waits(timeout));
-    let (made, step) = (clock.made(), Duration::from_millis(1100));
+    assert!(clock.waiting(straumr_test_support::Wait::One(timeout)));
+    let (made, step) = (clock.mark(), Duration::from_millis(1100));
     for steps in 1..=3 {
         clock.advance(step);
         settle().await;
-        assert_eq!(clock.made(), made, "after {steps} steps");
-        assert!(clock.waits(timeout - step * steps));
+        assert_eq!(clock.mark(), made, "after {steps} steps");
+        assert!(clock.waiting(straumr_test_support::Wait::One(timeout - step * steps)));
     }
     assert!(matches!(checkout().await, Ok(Checkout::Reused(_))));
 }

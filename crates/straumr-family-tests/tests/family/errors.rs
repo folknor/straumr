@@ -3,7 +3,6 @@
 use std::{
     error::Error as StdError,
     io,
-    net::SocketAddr,
     sync::{Arc, Mutex},
 };
 use straumr_http::{
@@ -11,14 +10,12 @@ use straumr_http::{
     ErrorKind, Request, TlsPeer, TlsPolicy, socket::DialError,
 };
 use straumr_http_core::HttpRule;
-use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
 use straumr_server::tls::{Acceptor, Identity};
-use straumr_test_support::{ClosedPort, head_so_far, patience};
+use straumr_test_support::{ClosedPort, patience, read_head};
 use straumr_tls::tls::{CertificateReason, Error as TlsError, RootCertStore, Trust};
 use straumr_ws as ws;
 
-mod common;
-use common::{serve, tunnel};
+use super::routes::{Way, serve, tunnel};
 /// In the path of every URL, and so in no message and no `Debug`.
 const SECRET: &str = "hunter2";
 
@@ -26,39 +23,13 @@ const SECRET: &str = "hunter2";
 fn the_test_tunnel_checks_its_destination_and_returns_the_failure() {
     use std::io::Write;
     let closed = ClosedPort::new();
-    let (address, task) = tunnel(closed.address(), 1);
+    let (address, task) = tunnel(closed.address(), 1, Way::Tunnel);
     let mut client = straumr_test_support::Peer::connect(address, patience());
     client
         .write_all(b"CONNECT localhost:0 HTTP/1.1\r\n\r\n")
         .unwrap();
     let error = task.finish().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-}
-
-/// How the connections are made.
-fn direct(tls: TlsPolicy) -> (&'static str, Arc<dyn straumr_http::Connector>) {
-    ("direct", Arc::new(Direct(tls)))
-}
-fn unproxied(tls: TlsPolicy) -> (&'static str, Arc<dyn straumr_http::Connector>) {
-    let routes = ProxyConnector::new(Resolver::direct()).with_origin_tls(tls);
-    ("no proxy", Arc::new(HttpConnector::new(routes)))
-}
-fn through(
-    proxy: SocketAddr,
-    tls: TlsPolicy,
-    forward: bool,
-) -> (&'static str, Arc<dyn straumr_http::Connector>) {
-    let resolver = Resolver::explicit(&ProxyConfig {
-        all: format!("http://{proxy}").into(),
-        ..ProxyConfig::default()
-    })
-    .unwrap();
-    let connector = HttpConnector::new(ProxyConnector::new(resolver).with_origin_tls(tls));
-    if forward {
-        ("forwarded", Arc::new(connector.forward_http()))
-    } else {
-        ("tunnel", Arc::new(connector))
-    }
 }
 
 /// The failure of a request, and that of a WebSocket to the same place.
@@ -438,17 +409,13 @@ fn a_refused_connection() {
     let closed = ClosedPort::new();
     let trust = TlsPolicy::default;
     let origin = format!("http://{}", closed.address());
-    let dead = (
-        "http://origin.test".to_owned(),
-        through(closed.address(), trust(), false),
-    );
-    for (url, (way, connector)) in [
-        (origin.clone(), direct(trust())),
-        (origin, unproxied(trust())),
-        // The proxy refuses here, and so it is one of the same kind.
-        dead,
-    ] {
-        let (failure, dialled) = failures(&connector, &url);
+    for way in Way::ALL {
+        let connector = way.connector(trust(), closed.address());
+        let url = match way {
+            Way::Direct | Way::Unproxied | Way::Socks => origin.as_str(),
+            Way::Tunnel | Way::Forward => "http://origin.test",
+        };
+        let (failure, dialled) = failures(&connector, url);
         assert_eq!(failure.kind(), ErrorKind::Connect, "{way}");
         assert_eq!(failure.connect_stage(), Some(ConnectStage::Dial), "{way}");
         assert_eq!(failure.dispatch(), Some(Dispatch::NotSent), "{way}");
@@ -471,22 +438,19 @@ fn a_refused_connection() {
 
 #[test]
 fn a_certificate_that_is_not_trusted() {
-    let acceptor = Acceptor::new(Identity::self_signed(&["localhost"]).unwrap()).unwrap();
-    let (origin, server) = serve(6, move |socket| {
-        drop(acceptor.accept(socket, patience()));
+    let acceptor = Acceptor::new(straumr_test_tls::server_identity!(&["localhost"])).unwrap();
+    let (origin, server) = serve(2 * Way::ALL.len(), move |socket| {
+        drop(acceptor.accept(socket.into_timed().into_inner().unwrap(), patience()));
         Ok(())
     });
     let mut roots = RootCertStore::new();
-    let other = Identity::self_signed(&["localhost"]).unwrap();
+    let other = straumr_test_tls::server_identity!(&["localhost"]);
     roots.add_pem(&other.certificate_pem()).unwrap();
     let policy = || TlsPolicy::with_trust(Trust::roots(roots.clone()).unwrap());
     let url = format!("https://localhost:{}", origin.port());
-    let (proxy, tunnels) = tunnel(origin, 2);
-    for (way, connector) in [
-        direct(policy()),
-        unproxied(policy()),
-        through(proxy, policy(), false),
-    ] {
+    for way in Way::ALL {
+        let tunnels = way.tunnel(origin, 2);
+        let connector = way.connector(policy(), tunnels.as_ref().map_or(origin, |pair| pair.0));
         let (failure, dialled) = failures(&connector, &url);
         assert_eq!(failure.kind(), ErrorKind::OriginCertificate, "{way}");
         assert_eq!(failure.connect_stage(), Some(ConnectStage::Tls), "{way}");
@@ -515,8 +479,10 @@ fn a_certificate_that_is_not_trusted() {
         }
         assert_eq!(dialled.tls(), failure.tls(), "{way}");
         is_final(failure);
+        if let Some((_, task)) = tunnels {
+            task.finish().unwrap();
+        }
     }
-    tunnels.finish().unwrap();
     server.finish().unwrap();
 }
 
@@ -524,22 +490,23 @@ fn a_certificate_that_is_not_trusted() {
 fn an_answer_that_does_not_come() {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&lines);
-    let (origin, server) = serve(8, move |mut socket| {
-        let head = String::from_utf8(head_so_far(&mut socket)).unwrap();
-        let line = head.lines().next().unwrap_or_default().to_owned();
+    let (origin, server) = serve(2 * Way::ALL.len(), move |mut socket| {
+        let head = read_head(&mut socket);
+        let line = head.lines().next().unwrap().to_owned();
         log.lock().unwrap().push(line);
         Ok(())
     });
     let url = format!("http://localhost:{}", origin.port());
-    let (proxy, tunnels) = tunnel(origin, 2);
-    let trust = TlsPolicy::default;
-    for (way, connector) in [
-        direct(trust()),
-        unproxied(trust()),
-        through(proxy, trust(), false),
-        // The WebSocket gets a tunnel here too, which this one does not make.
-        through(origin, trust(), true),
-    ] {
+    for way in Way::ALL {
+        let tunnels = if way == Way::Forward {
+            None
+        } else {
+            way.tunnel(origin, 2)
+        };
+        let connector = way.connector(
+            TlsPolicy::default(),
+            tunnels.as_ref().map_or(origin, |pair| pair.0),
+        );
         let (failure, dialled) = failures(&connector, &url);
         assert_eq!(failure.kind(), ErrorKind::Truncated, "{way}");
         assert_eq!(failure.connect_stage(), None, "{way}");
@@ -550,13 +517,13 @@ fn an_answer_that_does_not_come() {
         assert_eq!(failure.tls(), None, "{way}");
         let eof = cause::<HttpRule>(&failure);
         assert_eq!(eof, Some(&HttpRule::UnexpectedEof), "{way} {failure:?}");
-        if way == "forwarded" {
-            let lines = lines.lock().unwrap();
+        let observed = std::mem::take(&mut *lines.lock().unwrap());
+        if way == Way::Forward {
             let asked = [
                 format!("GET {url}/{SECRET} HTTP/1.1"),
                 format!("CONNECT {} HTTP/1.1", &url["http://".len()..]),
             ];
-            assert_eq!(lines[lines.len() - 2..], asked);
+            assert_eq!(observed, asked);
             let closed = cause::<straumr_proxy::HandshakeError>(&dialled);
             assert!(
                 matches!(&dialled, ws::DialError::Connector(_))
@@ -564,6 +531,11 @@ fn an_answer_that_does_not_come() {
                 "{dialled:?}"
             );
         } else {
+            assert_eq!(
+                observed,
+                vec![format!("GET /{SECRET} HTTP/1.1"); 2],
+                "{way}"
+            );
             assert!(
                 matches!(&dialled, ws::DialError::Io(_,e)
                     if e.kind() == ErrorKind::Truncated && e.connect_stage().is_none()),
@@ -571,8 +543,10 @@ fn an_answer_that_does_not_come() {
             );
         }
         is_final(failure);
+        if let Some((_, task)) = tunnels {
+            task.finish().unwrap();
+        }
     }
-    tunnels.finish().unwrap();
     server.finish().unwrap();
 }
 
@@ -592,7 +566,7 @@ fn connect_refusals_reach_the_client_with_the_proxy_cause() {
             assert!(request.starts_with("CONNECT example.invalid:443 HTTP/1.1\r\n"));
             socket.write_all(format!("HTTP/1.1 {status} Refused\r\nProxy-Authenticate: Basic realm=test\r\nContent-Length: 0\r\n\r\n").as_bytes())
         });
-        let (_, connector) = through(addr, TlsPolicy::default(), false);
+        let connector = Way::Tunnel.connector(TlsPolicy::default(), addr);
         let client = BlockingClient::try_new(Config {
             connector,
             total_timeout: straumr_time::Timeout::After(patience()),
@@ -627,13 +601,14 @@ fn a_proxy_that_wants_a_login() {
     use std::io::Write;
     for forward in [false, true] {
         let (proxy, peer) = serve(1, |mut socket| {
-            head_so_far(&mut socket);
+            read_head(&mut socket);
             socket.write_all(
                 b"HTTP/1.1 407 Login\r\nProxy-Authenticate: Basic realm=\"r\"\r\n\
                   Content-Length: 0\r\nConnection: close\r\n\r\n",
             )
         });
-        let (way, connector) = through(proxy, TlsPolicy::default(), forward);
+        let way = if forward { Way::Forward } else { Way::Tunnel };
+        let connector = way.connector(TlsPolicy::default(), proxy);
         let client = BlockingClient::try_new(Config {
             connector,
             total_timeout: straumr_time::Timeout::After(patience()),
@@ -676,11 +651,8 @@ fn a_proxy_that_wants_a_login() {
 fn a_tls_policy_that_cannot_be_used() {
     let policy = || TlsPolicy::custom(|_, _| Err(io::Error::other(SECRET)));
     let closed = ClosedPort::new();
-    for (way, connector) in [
-        direct(policy()),
-        unproxied(policy()),
-        through(closed.address(), policy(), false),
-    ] {
+    for way in Way::ALL {
+        let connector = way.connector(policy(), closed.address());
         let client = BlockingClient::try_new(Config {
             connector: Arc::clone(&connector),
             ..Config::default()

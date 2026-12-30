@@ -151,7 +151,7 @@ pub(crate) mod files {
 /// Evaluations of a script by CFNetwork, one for each lookup under way. Each holds
 /// a thread, also when it was given up. Well above `LOOKUP_CAPACITY`, since every
 /// thread that calls the synchronous interface can have one too.
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) const CF_EVALUATIONS: usize = 256;
 #[cfg(target_os = "macos")]
 const _: () = assert!(CF_EVALUATIONS > LOOKUP_CAPACITY);
@@ -255,36 +255,89 @@ impl Default for PacTuning {
 
 #[test]
 fn guide_proxy_resource_limits() {
-    assert_eq!(CONNECT_MARGIN, Duration::from_secs(1));
-    assert_eq!(health::DOWN_CAPACITY, 1024);
-    assert_eq!(health::FAIR_WAIT, Duration::from_millis(1500));
-    assert_eq!(SOCKS_ADDRESSES, 4);
-    assert_eq!(LOOKUP_CAPACITY, 16);
-    assert_eq!(LOOKUP_PLACES, 4);
-    assert_eq!(BLOCKING_READERS, 64);
-    assert_eq!(login::LOGIN_CAPACITY, 1024);
-    assert_eq!(login::LOGIN_SWEEP, 64);
-    #[cfg(target_os = "macos")]
-    assert_eq!(CF_EVALUATIONS, 256);
+    use straumr_test_support::guide::{contains_once, count, time};
+    use straumr_time::Timeout;
+    let guide = include_str!("../../../docs/proxy-discovery.md");
+    let connector = include_str!("connector.rs");
+    let fair = health::FAIR_WAIT.as_secs_f64();
+    let slots = count(login::LOGIN_CAPACITY);
+    let [first, second, third] =
+        [1, 2, 3].map(|n| time(login::login_delay(n, Timeout::After(login::LOGIN_BACKOFF))));
+    let connect = straumr_http::socket::DEFAULT_CONNECT_TIMEOUT;
+    let settings = crate::ProxyConnector::new(crate::Resolver::builder().build()).settings();
+    assert_eq!(
+        settings.timeout,
+        Timeout::After(connect.checked_sub(CONNECT_MARGIN).unwrap())
+    );
+    assert_eq!(settings.socks_addresses, SOCKS_ADDRESSES);
+    contains_once(
+        connector,
+        &format!("silent counts as that after {fair} seconds, whoever's limit"),
+    );
+    contains_once(
+        connector,
+        &format!("proxy is asked for, {SOCKS_ADDRESSES} by default."),
+    );
+    for claim in [
+        format!("{LOOKUP_CAPACITY} places per process and {LOOKUP_PLACES} per resolver"),
+        format!("separate pools of {BLOCKING_READERS} readers each"),
+        format!("{CF_EVALUATIONS} concurrent CFNetwork evaluations"),
+        format!(
+            "memory of down proxies (up to {} entries)",
+            count(health::DOWN_CAPACITY)
+        ),
+        format!("after {fair} seconds of silence, whoever's limit ended the wait"),
+        format!("Shorter waits add up to {fair} seconds"),
+        format!("up to `with_socks_addresses` (default {SOCKS_ADDRESSES}) origin addresses"),
+        format!(
+            "Up to {slots} logins are tracked (swept starting at {} entries)",
+            login::LOGIN_SWEEP
+        ),
+        format!("If all {slots} slots are pinned"),
+        format!("the next attempt waits longer: {first}, {second}, {third}, ... up to"),
+    ] {
+        contains_once(guide, &claim);
+    }
     #[cfg(any(feature = "pac", all(unix, not(target_os = "macos"))))]
-    assert_eq!(files::BYTES, 1 << 20);
-    #[cfg(feature = "pac")]
     {
-        assert_eq!(pac::SCRIPT_BYTES, 1 << 20);
-        assert_eq!(pac::LOOP_ITERATIONS, 20_000_000);
-        assert_eq!(pac::RECURSION, 400);
-        assert_eq!(pac::LOOKUPS_PER_CALL, 32);
-        assert_eq!(pac::SCRIPT_WORKERS, 64);
-        assert_eq!(pac::DNS_WORKERS, 16);
-        assert_eq!(pac::SCRIPT_STACK, 16 << 20);
+        let size = straumr_test_support::guide::bytes(files::BYTES);
+        contains_once(
+            include_str!("error/worker.rs"),
+            &format!("It has more than {size}, or the settings files have together."),
+        );
+        contains_once(
+            guide,
+            &format!("All `kioslaverc` files combined are capped at {size}"),
+        );
+        contains_once(guide, &format!("Each file is capped at {size}"));
     }
 }
 
 #[cfg(all(test, feature = "pac"))]
 #[test]
 fn settings_discovery_budgets() {
+    use straumr_test_support::guide::{bytes, contains_once, count};
     let guide = include_str!("../../../docs/proxy-discovery.md");
+    let script = bytes(pac::SCRIPT_BYTES);
+    contains_once(
+        include_str!("error/script.rs"),
+        &format!("The server has more than {script}."),
+    );
     for phrase in [
+        format!(
+            "{} script workers with {} of stack each",
+            pac::SCRIPT_WORKERS,
+            bytes(pac::SCRIPT_STACK)
+        ),
+        format!("{} DNS workers", pac::DNS_WORKERS),
+        format!("scripts directly (up to {script}, without proxy credentials)"),
+        format!(
+            "loop iterations ({}), recursion depth ({})",
+            count(pac::LOOP_ITERATIONS),
+            pac::RECURSION
+        ),
+        format!("DNS lookups per call ({})", pac::LOOKUPS_PER_CALL),
+        format!("{} steps per call", count(pac::GLOB_STEPS)),
         format!("up to {} scripts", pac::CACHED_SCRIPTS),
         format!("up to {} DNS names", pac::CACHED_NAMES),
         format!(
@@ -293,14 +346,12 @@ fn settings_discovery_budgets() {
         ),
         format!("Each DNS input is limited to {} bytes", pac::DNS_NAME_BYTES),
         format!("to {} addresses.", pac::DNS_ADDRESSES),
-        format!("expand to {} MiB", pac::DECODED_SCRIPT_BYTES >> 20),
+        format!("expand to {}", bytes(pac::DECODED_SCRIPT_BYTES)),
         format!("At most {PAC_ROUTES} routes"),
         format!("up to {PAC_PLACE_BYTES} bytes. Helper"),
-        format!("own {} MiB limit", helper::OUTPUT >> 20),
+        format!("own {} limit", bytes(helper::OUTPUT)),
         format!("up to {} redirects", pac::fetch::REDIRECTS),
     ] {
-        assert!(guide.contains(&phrase), "{phrase}");
+        contains_once(guide, &phrase);
     }
-    assert_eq!(pac::GLOB_STEPS, 50_000_000);
-    assert!(guide.contains("50,000,000 steps per call"));
 }

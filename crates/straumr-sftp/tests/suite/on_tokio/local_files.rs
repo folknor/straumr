@@ -161,7 +161,7 @@ async fn stuck<F: Future>(
     eventually_async("the local wait", async || {
         let ready = ready();
         assert!(once(future.as_mut()).await.is_pending(), "not stuck");
-        ready && clock.waits(HOUR)
+        ready && clock.waiting(straumr_test_support::Wait::One(HOUR))
     })
     .await;
     future
@@ -262,7 +262,8 @@ fn named_transfers_refuse_a_fifo_without_a_peer() {
     let dir = Scratch::new();
     let path = dir.path("fifo");
     fs::write(dir.path("remote"), "content").unwrap();
-    let made = straumr_test_support::require_peer("mkfifo")
+    let made = straumr_test_support::HostTool::Mkfifo
+        .command()
         .arg(&path)
         .status()
         .unwrap();

@@ -1,25 +1,18 @@
 #![cfg(all(feature = "high-level-client", feature = "blocking"))]
-//! What is told of TLS that is set up. The observer is one for the whole process, so this has a
-//! test binary of its own.
+//! What is told of TLS that is set up.
 
-use std::{
-    io::Write,
-    net::TcpListener,
-    sync::{Arc, Mutex},
-    thread,
-};
+use std::{io::Write, net::TcpListener, sync::Arc, thread};
 use straumr_diagnostics::{Event, EventSubject, HttpProtocol, Level};
 use straumr_http::{BlockingClient, Config, Direct, ProtocolPolicy, Request, TlsPolicy, TlsStream};
+use straumr_test_support::process_events;
 use straumr_test_support::{Peer, patience, read_head};
 use straumr_test_tls::ServerCertificate;
 use straumr_tls::tls::{
     Connection, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, ServerPolicy, Trust,
 };
 
-static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
-
 fn told() -> Vec<Event> {
-    std::mem::take(&mut *EVENTS.lock().unwrap())
+    process_events::drain()
 }
 
 fn secure(policy: ServerPolicy) -> (ServerConfig, RootCertStore) {
@@ -70,10 +63,14 @@ fn two_requests(policy: ServerPolicy, trusted: bool) {
     straumr_test_support::joined("the peer", patience(), peer);
 }
 
-/// So whoever wants to know which servers still have TLS 1.2 only counts these.
-#[test]
-fn a_connection_tells_once_what_its_tls_has_settled() {
-    straumr_diagnostics::set_observer(|event| EVENTS.lock().unwrap().push(event)).unwrap();
+// So whoever wants to know which servers still have TLS 1.2 only counts these.
+straumr_test_support::isolated_test!(
+    a_connection_tells_once_what_its_tls_has_settled,
+    run_a_connection_tells_once_what_its_tls_has_settled
+);
+
+fn run_a_connection_tells_once_what_its_tls_has_settled() {
+    let _capture = process_events::listen();
     let retry = || ServerPolicy::public().key_exchange_groups(&[NamedGroup::X25519]);
     let mut numbers = Vec::new();
     for (policy, version, retried) in [

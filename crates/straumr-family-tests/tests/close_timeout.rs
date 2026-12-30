@@ -1,14 +1,13 @@
-//! What is reported when the time for a closing handshake runs out. The observer is
-//! one for the whole process, so this has a test binary of its own, with one test.
+//! What is reported when the time for a closing handshake runs out.
 
 use std::{
     io::{self, Read, Write},
     pin::{Pin, pin},
-    sync::atomic::{AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
 };
 use straumr_diagnostics::Event;
 use straumr_test_support::HandClock;
+use straumr_test_support::process_events;
 use straumr_ws::{Connection, Keepalive, Millis, Role, State, blocking, tokio as asynchronous};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -74,11 +73,9 @@ impl AsyncWrite for Silent {
     }
 }
 
-static REPORTED: AtomicUsize = AtomicUsize::new(0);
-
 /// How often a timeout was reported since the last call.
 fn reported() -> usize {
-    REPORTED.swap(0, Ordering::Relaxed)
+    process_events::drain().len()
 }
 
 /// One end of a connection, and the Close of its peer.
@@ -154,16 +151,15 @@ fn tokio_driver(role: Role, room: Room) {
     );
 }
 
-/// Output that nobody took, or of which nobody said that it is out, is given up with
-/// one report. A peer that has everything and only leaves its end open is none.
-#[test]
-fn a_close_timeout_is_reported_once_and_only_for_abandoned_output() {
-    straumr_diagnostics::set_observer(|event| {
-        if matches!(event, Event::WsCloseTimeout { .. }) {
-            REPORTED.fetch_add(1, Ordering::Relaxed);
-        }
-    })
-    .unwrap();
+// Output that nobody took, or of which nobody said that it is out, is given up with
+// one report. A peer that has everything and only leaves its end open is none.
+straumr_test_support::isolated_test!(
+    a_close_timeout_is_reported_once_and_only_for_abandoned_output,
+    run_a_close_timeout_is_reported_once_and_only_for_abandoned_output
+);
+
+fn run_a_close_timeout_is_reported_once_and_only_for_abandoned_output() {
+    let _capture = process_events::filtered(|event| matches!(event, Event::WsCloseTimeout { .. }));
     for role in [Role::Server, Role::Client] {
         for room in [Room::Nothing, Room::UpToTheFlush, Room::Everything] {
             let expected = usize::from(room != Room::Everything);

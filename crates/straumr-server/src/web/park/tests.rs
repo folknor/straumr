@@ -965,15 +965,21 @@ fn a_poller_on_a_clock_that_stands_still_looks_and_expires() {
         );
     }
     assert_eq!(rx.recv_timeout(patience()).unwrap(), (1, Reason::Looked));
-    eventually("a sleep of the watcher", || clock.waits(HOUR));
+    eventually("a sleep of the watcher", || {
+        clock.waiting(straumr_test_support::Wait::One(HOUR))
+    });
     assert_eq!(poller.parked(), 1);
     clock.advance(HOUR);
     assert_eq!(rx.recv_timeout(patience()).unwrap(), (2, Reason::Expired));
     drop(watcher);
 }
 
-#[test]
-fn web_diagnostics_reach_the_observer() {
+straumr_test_support::isolated_test!(
+    web_diagnostics_reach_the_observer,
+    run_web_diagnostics_reach_the_observer
+);
+
+fn run_web_diagnostics_reach_the_observer() {
     use straumr_diagnostics::{Event, set_observer};
     thread_local! {
         static EVENTS: std::cell::RefCell<Vec<Event>> =

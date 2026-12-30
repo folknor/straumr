@@ -432,11 +432,15 @@ fn a_wait_ends_by_the_clock_of_the_server() {
             let waits = Waits::start(config, deadline);
             let (_peer, _reply) = waits.enter();
             if drain == SOON {
-                eventually("a wait", || clock.waits(far));
+                eventually("a wait", || {
+                    clock.waiting(straumr_test_support::Wait::One(far))
+                });
                 waits.server.stop();
                 until_both_wait(&clock, SOON);
             } else {
-                eventually("a wait", || clock.waits(SOON));
+                eventually("a wait", || {
+                    clock.waiting(straumr_test_support::Wait::One(SOON))
+                });
             }
             clock.advance(SOON);
             waits.ends_with(expected);
@@ -454,7 +458,9 @@ fn an_abort_ends_a_wait_that_a_stop_has_left_its_time() {
         config.admission.drain_timeout = Timeout::After(support::BEYOND);
         let waits = Waits::start(config, support::BEYOND * 2);
         let (_peer, _reply) = waits.enter();
-        eventually("a wait", || clock.waits(support::BEYOND * 2));
+        eventually("a wait", || {
+            clock.waiting(straumr_test_support::Wait::One(support::BEYOND * 2))
+        });
         waits.server.stop();
         until_both_wait(&clock, support::BEYOND);
         assert!(waits.waited.try_recv().is_err());
@@ -474,7 +480,9 @@ fn an_answer_or_the_end_of_the_job_wakes_the_handler() {
             let waits = Waits::start(config, support::BEYOND);
             let (_peer, reply) = waits.enter();
             // It has looked, and nothing else will wake it.
-            eventually("a wait", || clock.waits(support::BEYOND));
+            eventually("a wait", || {
+                clock.waiting(straumr_test_support::Wait::One(support::BEYOND))
+            });
             if answers {
                 reply.send(()).unwrap();
                 waits.ends_with(Ok(Wait::Ready(())));

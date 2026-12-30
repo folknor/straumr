@@ -1815,6 +1815,7 @@ dependencies = [
  "straumr-crypto",
  "straumr-diagnostics",
  "straumr-test-support",
+ "straumr-test-tls",
  "straumr-time",
  "tokio",
  "ureq",

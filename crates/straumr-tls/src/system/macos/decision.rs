@@ -118,7 +118,8 @@ const HOST_NAME_MISMATCH: EvaluationCode = EvaluationCode(-67602);
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn status_codes_match_security_headers() {
-    let sdk = straumr_test_support::require_peer("xcrun")
+    let sdk = straumr_test_support::HostTool::Xcrun
+        .command()
         .args(["--sdk", "macosx", "--show-sdk-path"])
         .output()
         .unwrap();

@@ -484,11 +484,11 @@ fn node_forward_and_curl_through_local_routes() {
         io::{BufRead, BufReader},
         process::Stdio,
     };
-    let Some(node) = straumr_test_support::test_peer("node") else {
+    let Some(node) = straumr_test_support::test_peer(straumr_test_support::HostTool::Node) else {
         return;
     };
     // Our client goes the same ways without it.
-    let curl = straumr_test_support::test_peer("curl");
+    let curl = straumr_test_support::test_peer(straumr_test_support::HostTool::Curl);
     let mut node = node
         .command()
         .args([

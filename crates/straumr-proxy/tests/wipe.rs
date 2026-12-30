@@ -4,7 +4,7 @@
 //!
 //! Every path runs twice. The first time what is sent is written down, which gives the
 //! values to look for besides those computed here. The second time `freed::search` looks
-//! at every block that is freed. One test only: it sees the whole binary.
+//! at every block freed in the child process.
 use std::sync::{Arc, LazyLock};
 use straumr_proxy::{
     Credentials, Handshake, Limits, LoginPolicy, LoginProvider, Ntlm, Origin, Proxy, ProxyConfig,
@@ -392,8 +392,9 @@ fn discoveries() -> Vec<Discovery> {
     ]
 }
 
-#[test]
-fn a_login_is_never_freed_unwiped() {
+straumr_test_support::isolated_test!(a_login_is_never_freed_unwiped, exercise);
+
+fn exercise() {
     let check = |name: &str, markers: &[(String, Vec<u8>)], work: &dyn Fn()| {
         let bytes = markers.iter().map(|(_, bytes)| bytes.clone()).collect();
         if let Some(found) = search(bytes, work) {

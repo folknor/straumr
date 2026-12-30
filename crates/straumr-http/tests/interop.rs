@@ -61,7 +61,7 @@ impl Peer {
     }
 }
 fn both(f: impl Fn(&Peer)) {
-    let Some(node) = straumr_test_support::test_peer("node") else {
+    let Some(node) = straumr_test_support::test_peer(straumr_test_support::HostTool::Node) else {
         return;
     };
     for p in [Protocol::Http1, Protocol::Http2] {
@@ -185,7 +185,7 @@ fn interop_compression() {
 }
 #[test]
 fn interop_pool_race_keepalive() {
-    let Some(node) = straumr_test_support::test_peer("node") else {
+    let Some(node) = straumr_test_support::test_peer(straumr_test_support::HostTool::Node) else {
         return;
     };
     let p = Peer::new(&node, Protocol::Http2);
@@ -327,10 +327,10 @@ fn interop_public_https() {
 
 #[test]
 fn interop_curl_and_node() {
-    let Some(node) = straumr_test_support::test_peer("node") else {
+    let Some(node) = straumr_test_support::test_peer(straumr_test_support::HostTool::Node) else {
         return;
     };
-    let Some(curl) = straumr_test_support::test_peer("curl") else {
+    let Some(curl) = straumr_test_support::test_peer(straumr_test_support::HostTool::Curl) else {
         return;
     };
     // A curl without nghttp2 (the one Windows ships, for one) refuses
@@ -379,7 +379,7 @@ fn interop_curl_and_node() {
 fn interop_node_https() {
     use std::{io::Write, sync::Arc};
     use straumr_tls::tls::{AlertDescription, RootCertStore};
-    let Some(node) = straumr_test_support::test_peer("node") else {
+    let Some(node) = straumr_test_support::test_peer(straumr_test_support::HostTool::Node) else {
         return;
     };
     let own = straumr_test_tls::ServerCertificate::localhost();

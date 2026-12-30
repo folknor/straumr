@@ -261,18 +261,3 @@ fn random_nonce_reports_a_partial_draw() {
         Error::Entropy(RngError::Unavailable)
     );
 }
-
-#[test]
-fn nonce_diagnostics_match_the_wire_limits() {
-    use alloc::string::ToString;
-    for (fault, min) in [
-        (Fault::RequestNonceLength, MIN_REQUEST_NONCE),
-        (Fault::ResponseNonceLength, MIN_RESPONSE_NONCE),
-    ] {
-        assert!(
-            fault
-                .to_string()
-                .ends_with(&format!("{min} to {MAX_NONCE} octets"))
-        );
-    }
-}

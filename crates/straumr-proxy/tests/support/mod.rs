@@ -41,7 +41,6 @@ pub type Log = Arc<Mutex<Vec<Vec<u8>>>>;
 
 /// Keep the handle until the clients are gone. Its drop drains the
 /// listener and joins every handler, including those that panicked.
-#[must_use]
 pub fn serve(f: impl Fn(Peer) + Send + Sync + 'static) -> Server {
     Server::concurrent(TcpListener::bind("127.0.0.1:0").unwrap(), f)
 }

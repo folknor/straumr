@@ -36,10 +36,11 @@ fn sftp_peer_reports_usage_errors() {
 }
 
 fn peer(role: Role) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_sftp_peer"));
-    let life = u64::try_from(whole_test().as_millis()).unwrap();
-    command.arg(role.argument()).arg(life.to_string());
-    command
+    Invocation {
+        role,
+        life: whole_test(),
+    }
+    .command(env!("CARGO_BIN_EXE_sftp_peer"))
 }
 
 /// The longest that one session of these tests takes with all that belongs to it: it may use up
@@ -63,12 +64,11 @@ impl Line {
         Self(Arc::new(TcpListener::bind("127.0.0.1:0").unwrap()))
     }
     /// A peer whose descendant calls here.
-    fn peer(&self, role: Role) -> Command {
-        let mut command = peer(role);
-        command
-            .arg(self.0.local_addr().unwrap().to_string())
-            .arg(HEIR_PAUSE.as_millis().to_string());
-        command
+    fn peer(&self, role: fn(Callback) -> Role) -> Command {
+        peer(role(Callback {
+            addr: self.0.local_addr().unwrap(),
+            pause: HEIR_PAUSE,
+        }))
     }
     /// Lets the descendant that has called go on, and waits for all that it has to say.
     fn release(&self) -> String {

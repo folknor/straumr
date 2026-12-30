@@ -137,13 +137,13 @@ fn test_async_dropped_half_or_call_takes_its_timer_along() {
         let mut cx = Context::from_waker(&wake);
         // One poll takes only so many steps on such a clock, and asks for more.
         assert!(pin!(recv.recv()).poll(&mut cx).is_pending());
-        let steps = clock.made();
+        let steps = clock.armed().len();
         assert!((2..1000).contains(&steps), "{steps}");
         assert_eq!(count.0.load(Ordering::SeqCst), 1);
         let kept = keep_half.then_some(recv);
         let mut flush = pin!(send.send("held"));
         assert!(flush.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(clock.made(), steps);
+        assert_eq!(clock.armed().len(), steps);
         assert_eq!(count.0.load(Ordering::SeqCst), 1);
         drop(kept);
     }

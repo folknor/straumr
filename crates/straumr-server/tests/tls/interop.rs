@@ -115,7 +115,8 @@ fn check_console(out: &PeerOutput, required: &str, clean_close: bool) {
 
 #[test]
 fn openssl_s_client() {
-    let Some(openssl) = straumr_test_support::test_peer("openssl") else {
+    let Some(openssl) = straumr_test_support::test_peer(straumr_test_support::HostTool::OpenSsl)
+    else {
         return;
     };
     for kind in ALL {
@@ -170,7 +171,7 @@ fn openssl_s_client() {
 
 #[test]
 fn node_https() {
-    let Some(node) = straumr_test_support::test_peer("node") else {
+    let Some(node) = straumr_test_support::test_peer(straumr_test_support::HostTool::Node) else {
         return;
     };
     for kind in ALL {
@@ -216,7 +217,8 @@ const get = () => new Promise((ok, fail) => https.get(
 
 #[test]
 fn identities_from_openssl() {
-    let Some(openssl) = straumr_test_support::test_peer("openssl") else {
+    let Some(openssl) = straumr_test_support::test_peer(straumr_test_support::HostTool::OpenSsl)
+    else {
         return;
     };
     let scratch = straumr_test_support::Scratch::new("server-identity");
@@ -266,7 +268,7 @@ fn identities_from_openssl() {
 
 #[test]
 fn stalled_peer_is_stopped_and_reaped() {
-    let Some(node) = straumr_test_support::test_peer("node") else {
+    let Some(node) = straumr_test_support::test_peer(straumr_test_support::HostTool::Node) else {
         return;
     };
     // This peer never exits on its own. The deadline is under test here.
@@ -280,7 +282,7 @@ fn stalled_peer_is_stopped_and_reaped() {
 
 #[test]
 fn failed_pem_command_keeps_both_pipes_private() {
-    let Some(node) = straumr_test_support::test_peer("node") else {
+    let Some(node) = straumr_test_support::test_peer(straumr_test_support::HostTool::Node) else {
         return;
     };
     let script = r#"
@@ -299,7 +301,8 @@ process.exit(7);"#;
 fn openssl_reads_a_ca_under_a_non_utf8_directory() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
-    let Some(openssl) = straumr_test_support::test_peer("openssl") else {
+    let Some(openssl) = straumr_test_support::test_peer(straumr_test_support::HostTool::OpenSsl)
+    else {
         return;
     };
     let scratch = straumr_test_support::Scratch::new("server-ca");

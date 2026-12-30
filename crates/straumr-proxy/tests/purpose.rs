@@ -13,12 +13,10 @@ mod support;
 
 use std::{
     io::Write,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
-use straumr_diagnostics::{
-    ClientConnection, ClientPurpose, Event, EventSubject, HttpFailure, set_observer,
-};
+use straumr_diagnostics::{ClientConnection, ClientPurpose, Event, EventSubject, HttpFailure};
 use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::{
     HttpConnector, ProxyConnector, Resolver, Route, SettingsSource, Target, TlsPolicy,
@@ -28,10 +26,10 @@ use straumr_proxy::{
     },
 };
 use straumr_test_support::patience;
+use straumr_test_support::process_events;
 use support::*;
 
 const SCRIPT: &str = "function FindProxyForURL() { return 'DIRECT'; }";
-static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 
 fn is_end(event: &Event) -> bool {
     matches!(event, Event::HttpConnectionRetired { .. })
@@ -45,9 +43,9 @@ fn told(count: usize, last: fn(&Event) -> bool) -> Vec<Event> {
     let start = Instant::now();
     loop {
         {
-            let mut events = EVENTS.lock().unwrap();
+            let events = process_events::snapshot();
             if events.iter().filter(|event| last(event)).count() >= count {
-                return std::mem::take(&mut *events);
+                return process_events::take();
             }
             assert!(start.elapsed() < patience(), "{events:?}");
         }
@@ -91,9 +89,13 @@ fn is_about(event: &Event, connection: ClientConnection) {
     assert_eq!(event.subject(), Some(subject), "{event:?}");
 }
 
-#[test]
-fn the_server_of_a_script_is_told_from_the_origins_of_the_application() {
-    set_observer(|event| EVENTS.lock().unwrap().push(event)).unwrap();
+straumr_test_support::isolated_test!(
+    the_server_of_a_script_is_told_from_the_origins_of_the_application,
+    run_the_server_of_a_script_is_told_from_the_origins_of_the_application
+);
+
+fn run_the_server_of_a_script_is_told_from_the_origins_of_the_application() {
+    let _capture = process_events::listen();
     each_handshake_says_whose_it_is();
     a_refused_server_of_a_script();
     a_script_that_nobody_serves();

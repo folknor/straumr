@@ -186,23 +186,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn serial_diagnostics_match_the_wire_limits() {
-        use alloc::string::ToString;
-        assert!(
-            Fault::SerialTooLong
-                .to_string()
-                .ends_with(&format!("{MAGNITUDE_OCTETS} octets"))
-        );
-        for fault in [Fault::SerialTooWide, Fault::CrlNumberTooWide] {
-            assert!(
-                fault
-                    .to_string()
-                    .ends_with(&format!("{} bits", INTEGER_OCTETS * 8 - 1))
-            );
-        }
-    }
-
-    #[test]
     fn der_serials_use_unsigned_magnitude() {
         let padded = SerialNumber::read(&mut Reader::new(&[2, 2, 0, 0x80])).unwrap();
         assert_eq!(padded, SerialNumber::from_magnitude(&[0x80]));
