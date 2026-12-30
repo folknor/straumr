@@ -53,7 +53,11 @@ impl Drop for Running {
     }
 }
 
-pub(super) type Ended = (Zeroizing<Vec<u8>>, ExitStatus, u32);
+pub(super) type Ended = (
+    Zeroizing<Vec<u8>>,
+    ExitStatus,
+    straumr_diagnostics::ProcessId,
+);
 pub(super) type Output = Result<Option<Ended>, Failure>;
 
 #[cfg(any(feature = "pac", not(target_os = "macos")))]
@@ -174,7 +178,7 @@ fn supervise(helper: HelperInvocation, mut command: Command, slot: Lease, end: &
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(Failure::Spawn(error)),
     };
-    let pid = child.id();
+    let pid = straumr_diagnostics::ProcessId(child.id());
     let mut running = Running {
         helper,
         child: Some(child),

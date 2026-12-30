@@ -378,7 +378,7 @@ pub struct Snapshot(Arc<Offers>);
 
 impl Snapshot {
     /// Correlates `ServerIdentityAges` with this acceptor until its leaf changes.
-    pub fn identity_generation(&self) -> std::num::NonZeroU64 {
+    pub fn identity_generation(&self) -> straumr_diagnostics::IdentityGeneration {
         self.0.aging.generation
     }
 

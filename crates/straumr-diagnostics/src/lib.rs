@@ -40,10 +40,10 @@
 pub mod certificate;
 mod client;
 mod ids;
-pub use ids::{
-    ChainIndex, ConnectionId, CrlIndex, ExtraRootIndex, IssuerOrdinal, JudgementId, KeyLogId,
-    OcspIndex, SearchId, ServerId, SessionId,
-};
+pub use ids::*;
+mod socks;
+pub use socks::{Socks4Reply, Socks5Reply, SocksReply};
+pub use straumr_base::StreamId;
 mod gather;
 mod http;
 #[cfg(any(feature = "observer", feature = "process", test))]
@@ -62,15 +62,14 @@ pub use certificate::CertificateFault;
 mod tls;
 mod tls_events;
 mod ws;
-#[doc(hidden)]
-pub use client::allocate;
+use client::allocate;
 pub use client::{ClientConnection, ClientPurpose};
 #[doc(hidden)]
 pub use gather::{PendingEvents, carry, gather};
 pub use http::{
-    H2ErrorCode, HttpCoding, HttpConnectionEnd, HttpDecodeRejection, HttpDialStage, HttpExchange,
-    HttpFailure, HttpLimit, HttpProtocol, HttpRetiredProtocol, HttpRetirement, SocketFailure,
-    SocketOperation,
+    AddressAttempt, H2ErrorCode, HttpCoding, HttpConnectionEnd, HttpDecodeRejection, HttpDialStage,
+    HttpExchange, HttpFailure, HttpLimit, HttpProtocol, HttpRetiredProtocol, HttpRetirement,
+    SocketFailure, SocketOperation,
 };
 pub use model::{HelperInvocation, Level, ProcessOwner, ProcessStopOp, ThreadRole};
 pub use proxy::{
@@ -85,6 +84,7 @@ pub use server::{
     ServerConnection, ServerIdentityStage, ServerPhase, ServerRefusal, ServerSecurity,
     ServerStreak, ServerTransport, ServerWaitsFor, StubPhase,
 };
+pub use sftp::StatusCode as SftpStatusCode;
 pub use sftp::{SftpEnd, SftpPipeOp, SftpTimeout};
 #[doc(hidden)]
 pub use straumr_base::nothing_locked;

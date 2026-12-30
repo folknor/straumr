@@ -174,7 +174,7 @@ impl<S: Side<Records = ConnectionCore>> Engine<S> {
     }
 
     pub(crate) fn write_seq_for_test(&self) -> Option<u64> {
-        self.records.write_seq()
+        self.records.write_seq().map(|n| n.0)
     }
 }
 

@@ -62,3 +62,6 @@ pub use peer::SaidByPeer;
 pub use shown::OperatorError;
 #[doc(hidden)]
 pub use shown::{Known, Recogniser, Shown, known};
+
+mod stream;
+pub use stream::StreamId;

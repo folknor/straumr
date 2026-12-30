@@ -6,7 +6,7 @@ use crate::{
     secret::SecretBuf,
 };
 use std::net::IpAddr;
-use straumr_time::SocksReply;
+use straumr_diagnostics::SocksReply;
 use url::Host;
 
 pub(super) struct Socks4 {

@@ -617,8 +617,8 @@ mod tests {
             assert_eq!(Some(error.stage()), Some(stage), "{step:?}");
         }
         for reply in [
-            SocksReply::V4(straumr_time::Socks4Reply::decode(91).unwrap_err()),
-            SocksReply::V5(straumr_time::Socks5Reply::decode(5).unwrap_err()),
+            SocksReply::V4(straumr_diagnostics::Socks4Reply::decode(91).unwrap_err()),
+            SocksReply::V5(straumr_diagnostics::Socks5Reply::decode(5).unwrap_err()),
         ] {
             let error = ConnectError::without_route(Error::Socks(reply));
             let error = connector_error(error, Deadline::Never);

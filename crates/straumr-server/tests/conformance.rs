@@ -1369,7 +1369,7 @@ fn run(row: &Row, driver: Driver, delivery: Delivery, calls: &Calls) -> Outcome 
             let result = blocking::serve_connection(
                 script(),
                 row.callback(),
-                blocking::ConnectionInfo::default(),
+                straumr_server::ConnectionInfo::default(),
                 sink(),
                 handler,
             );

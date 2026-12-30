@@ -1,7 +1,7 @@
 //! Synthetic requests and the context shared by both connection drivers.
 #[cfg(any(feature = "json", feature = "form"))]
 use super::decode::{self, Declaration, Decoder};
-use super::{Body, Config, NoValue, Params, Peer, RawPath, Threads, Values, Whose};
+use super::{Body, Config, NoValue, Params, RawPath, Threads, Values, Whose};
 use crate::{BodyFraming, OwnedRequestHead, exchange::UploadState};
 use std::sync::{Arc, atomic::AtomicUsize};
 
@@ -95,17 +95,9 @@ pub struct ContextInfo {
     // `ContextInfo { tls, ..ContextInfo::default() }`, which a driver of a stream of
     // one's own begins with.
     pub clocks: crate::Clocks,
-    pub peer: Peer,
-    /// The servers of this crate give each connection a number that no other has in this
-    /// process, so it is clear also in the log of an [`App`](super::App) that several of them serve. For a
-    /// stream of your own take one from [`next_connection_id`](crate::next_connection_id).
-    /// Zero is none.
-    pub id: u64,
-    /// Which listener the connection came in on, so that each can have its
-    /// own trust, such as which forwarding header to believe. Both servers count
-    /// theirs from their field `listener`, which is zero unless you set it. Do so
-    /// where servers share an [`App`](super::App) that has to tell their listeners apart.
-    pub listener: usize,
+    /// Use the listener to select a proxy trust policy. If servers sharing an
+    /// application have different policies, give them disjoint listener ranges.
+    pub connection: crate::ConnectionInfo,
     /// The stop of the server. Every one of them sets it, and async code awaits
     /// [`stopped`](crate::StopToken::stopped) on each. For a connection that you drive yourself
     /// give it the token of a [`StopSource`](crate::StopSource) of yours, which then ends the
@@ -118,17 +110,9 @@ pub struct ContextInfo {
     pub tls: Option<Arc<crate::tls::Info>>,
 }
 impl ContextInfo {
-    /// The [`id`](Self::id) as the other crates of the family take it, such as
-    /// `AcceptPolicy::upgrade` of straumr-ws, whose events then name the same connection.
-    /// `None` if there is none, as in a request made in the process.
-    pub fn connection_id(&self) -> Option<crate::ConnectionId> {
-        crate::ConnectionId::inherited(self.id)
-    }
     pub(super) fn whose(&self) -> Whose {
         Whose {
-            id: self.id,
-            peer: self.peer,
-            listener: self.listener,
+            info: self.connection,
             ..Whose::default()
         }
     }
@@ -161,7 +145,7 @@ pub struct Request {
 struct Driver {
     scheme: Option<straumr_http_core::Scheme>,
     blocking: bool,
-    stream: Option<u32>,
+    stream: Option<crate::StreamId>,
     events: crate::events::WeakSink,
     busy: Option<Arc<std::sync::atomic::AtomicUsize>>,
     exchange: Option<Arc<crate::exchange::UploadState>>,
@@ -174,8 +158,8 @@ impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Request")
             .field("head", &self.head)
-            .field("connection_id", &self.info.id)
-            .field("listener", &self.info.listener)
+            .field("connection_id", &self.info.connection.id)
+            .field("listener", &self.info.connection.listener)
             .finish_non_exhaustive()
     }
 }
@@ -278,7 +262,7 @@ impl Request {
     }
 
     /// HTTP/2 stream number for this request, absent for HTTP/1 and synthetic requests.
-    pub fn stream_id(&self) -> Option<u32> {
+    pub fn stream_id(&self) -> Option<crate::StreamId> {
         self.driver.stream
     }
 
@@ -504,8 +488,7 @@ mod tests {
     #[test]
     fn both_drivers_attach_the_exchange_even_without_content() {
         let info = ContextInfo {
-            id: 19,
-            listener: 3,
+            connection: crate::test_key(19, 3).info(crate::Peer::InProcess),
             ..Default::default()
         };
         let connection = Connection {
@@ -513,7 +496,7 @@ mod tests {
             threads: &Threads::shared(),
             cfg: &Config::default(),
         };
-        for stream in [None, Some(1), Some(3)] {
+        for stream in [None, crate::StreamId::new(1), crate::StreamId::new(3)] {
             let mode = stream.map_or(Mode::Sequential, |_| Mode::Duplex(Arc::default()));
             let (state, mut whose) = connection.start(BodyFraming::None, mode, &Whose::default());
             whose.stream = stream;
@@ -525,7 +508,10 @@ mod tests {
             let req = connection
                 .prepare(head, &whose, None, false)
                 .attach(Body::empty(Arc::clone(&state)));
-            assert_eq!((req.info().id, req.info().listener), (19, 3));
+            assert_eq!(
+                (req.info().connection.id, req.info().connection.listener),
+                (Some(crate::test_id(19)), crate::ListenerId(3))
+            );
             assert_eq!(req.stream_id(), stream);
             assert_eq!(req.whose().stream, stream);
             assert!(Arc::ptr_eq(&req.body.state, &state));

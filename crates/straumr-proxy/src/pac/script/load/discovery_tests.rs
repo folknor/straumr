@@ -11,10 +11,20 @@ fn search(
 }
 
 fn lease(url: String) -> Candidate {
-    Candidate::fixture(WpadCandidate::Lease { index: 0 }, url)
+    Candidate::fixture(
+        WpadCandidate::Lease {
+            index: straumr_diagnostics::CandidateIndex::new(0),
+        },
+        url,
+    )
 }
 fn guess(url: String) -> Candidate {
-    Candidate::fixture(WpadCandidate::Guess { index: 0 }, url)
+    Candidate::fixture(
+        WpadCandidate::Guess {
+            index: straumr_diagnostics::CandidateIndex::new(0),
+        },
+        url,
+    )
 }
 
 /// What a server says is judged by who named the address. A guess may meet
@@ -209,7 +219,9 @@ fn a_failed_answer_names_the_candidate_that_gave_the_script() {
     let clock: Arc<dyn straumr_time::Clock> = Arc::new(straumr_time::SystemClock);
     let cache = cache(Arc::clone(&clock));
     let target = Target::parse("https://example.test/").unwrap();
-    let at = WpadCandidate::Guess { index: 2 };
+    let at = WpadCandidate::Guess {
+        index: straumr_diagnostics::CandidateIndex::new(2),
+    };
     let runtime = cache.runtime.clone();
     let load = move |budget: &Cutoff| search([Ok(Candidate::fixture(at, url))], budget, &runtime);
     let mut time = Allowance::new(Arc::clone(&clock), SCRIPT_TIME);

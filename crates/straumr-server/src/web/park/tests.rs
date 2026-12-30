@@ -40,7 +40,8 @@ fn a_change_takes_no_event_along() {
     let sys = sys::Sys::new().unwrap();
     let (mut client, ready) = pair();
     let (_quiet, other) = pair();
-    sys.add(&ready, 7, Interest::Input).unwrap();
+    sys.add(&ready, WatchToken::new(7).unwrap(), Interest::Input)
+        .unwrap();
     client.write_all(b"x").unwrap();
     // Peeking leaves it there.
     let socket = tcp(&ready);
@@ -50,14 +51,16 @@ fn a_change_takes_no_event_along() {
         thread::yield_now();
     }
     for _ in 0..3 {
-        sys.add(&other, 8, Interest::Input).unwrap();
-        sys.delete(&other, 8, Interest::Input).unwrap();
+        sys.add(&other, WatchToken::new(8).unwrap(), Interest::Input)
+            .unwrap();
+        sys.delete(&other, WatchToken::new(8).unwrap(), Interest::Input)
+            .unwrap();
     }
     let mut keys = Vec::new();
     while keys.is_empty() && Instant::now() < end {
         sys.wait(&mut keys, Duration::from_secs(1)).unwrap();
     }
-    assert_eq!(keys, [7]);
+    assert_eq!(keys, [WatchToken::new(7).unwrap()]);
 }
 
 /// Also one whose own time has long passed, and one nobody watches.
@@ -81,13 +84,13 @@ fn whoever_is_hurried_runs_on_a_thread_of_the_server() {
         let task = Box::new(move |_| tx.send(thread::current().id()).unwrap());
         let end =
             until(straumr_time::TimeBase::System.reading(Instant::now()) + Duration::from_secs(60));
-        poller.park(1, socket, interest, end, task);
-        poller.hurry(1);
+        poller.park(crate::test_key(1, 0), socket, interest, end, task);
+        poller.hurry(crate::test_id(1));
         let ran = rx.recv_timeout(patience()).unwrap();
         assert_ne!(ran, thread::current().id());
         assert!(poller.table().timers.is_empty());
     }
-    poller.hurry(1);
+    poller.hurry(crate::test_id(1));
     assert!(poller.table().roused.is_empty());
     drop(watcher);
 
@@ -96,15 +99,15 @@ fn whoever_is_hurried_runs_on_a_thread_of_the_server() {
     let (_peer, socket) = pair();
     let past = Instant::now();
     poller.park(
-        1,
+        crate::test_key(1, 0),
         socket,
         Interest::Later,
         until(straumr_time::TimeBase::System.reading(past)),
         Box::new(drop),
     );
-    poller.hurry(1);
-    assert_eq!(poller.table().roused, [1]);
-    poller.forget(1);
+    poller.hurry(crate::test_id(1));
+    assert_eq!(poller.table().roused, [crate::test_id(1)]);
+    poller.forget(crate::test_id(1));
     assert!(poller.table().timers.is_empty());
     poller.finish();
 }
@@ -142,8 +145,14 @@ fn a_wait_for_room_in_a_unix_socket_is_looked_at_again() {
             let look = None;
             let times = Times { wake, end, look };
             let before = Instant::now();
-            poller.park(1, socket.clone(), interest, times, Box::new(drop));
-            let parked = poller.take_if(1, |_| true).unwrap();
+            poller.park(
+                crate::test_key(1, 0),
+                socket.clone(),
+                interest,
+                times,
+                Box::new(drop),
+            );
+            let parked = poller.take_if(crate::test_id(1), |_| true).unwrap();
             assert_eq!((parked.times.wake, parked.times.end), (wake, end));
             let sample = |at: SystemWake| at.instant() - before < later;
             assert_eq!(parked.times.look.is_some_and(sample), steps, "{interest:?}");
@@ -168,7 +177,7 @@ fn stale_readiness_cannot_end_a_retry_pause_or_an_application_wait() {
         },
     ] {
         poller.park(
-            1,
+            crate::test_key(1, 0),
             socket.clone(),
             Interest::Input,
             Times::default(),
@@ -182,9 +191,9 @@ fn stale_readiness_cannot_end_a_retry_pause_or_an_application_wait() {
         }
         // Another thread claims the task and parks again before the
         // watcher gets to this entry in its batch.
-        assert!(poller.notify(1));
+        assert!(poller.notify(crate::test_id(1)));
         let serial = poller.park(
-            1,
+            crate::test_key(1, 0),
             socket.clone(),
             interest,
             Times::default(),
@@ -208,7 +217,7 @@ fn readiness_and_notification_claim_a_parked_task_once() {
     let (mut client, socket) = pair();
     let (sent, received) = mpsc::channel();
     poller.park(
-        1,
+        crate::test_key(1, 0),
         socket.clone(),
         Interest::Input,
         Times::default(),
@@ -218,17 +227,17 @@ fn readiness_and_notification_claim_a_parked_task_once() {
     thread::scope(|scope| {
         scope.spawn(|| {
             ready.wait();
-            poller.notify(1);
+            poller.notify(crate::test_id(1));
         });
         ready.wait();
         client.write_all(b"x").unwrap();
     });
     let reason = received.recv_timeout(patience()).unwrap();
     assert!(matches!(reason, Reason::Ready | Reason::Notified));
-    assert!(!poller.notify(1));
+    assert!(!poller.notify(crate::test_id(1)));
     let (sent, received) = mpsc::channel();
     poller.park(
-        2,
+        crate::test_key(2, 0),
         socket,
         Interest::Input,
         Times::default(),
@@ -255,21 +264,21 @@ fn parks_expires_notifies_and_stops() {
     let (_c3, late) = pair();
     let soon = Instant::now() + Duration::from_millis(30);
     poller.park(
-        1,
+        crate::test_key(1, 0),
         socket,
         Interest::Input,
         Times::default(),
         task(tx.clone(), 1),
     );
     poller.park(
-        2,
+        crate::test_key(2, 0),
         quiet.clone(),
         Interest::Input,
         until(straumr_time::TimeBase::System.reading(soon)),
         task(tx.clone(), 2),
     );
     poller.park(
-        3,
+        crate::test_key(3, 0),
         late,
         Interest::Input,
         Times::default(),
@@ -283,11 +292,11 @@ fn parks_expires_notifies_and_stops() {
     got.sort_by_key(|g| g.0);
     assert_eq!(got, [(1, Reason::Ready), (2, Reason::Expired)]);
     assert!(Instant::now() >= soon);
-    assert!(poller.notify(3));
+    assert!(poller.notify(crate::test_id(3)));
     assert_eq!(rx.recv_timeout(patience()).unwrap(), (3, Reason::Notified));
-    assert!(!poller.notify(3));
+    assert!(!poller.notify(crate::test_id(3)));
     poller.park(
-        4,
+        crate::test_key(4, 0),
         quiet,
         Interest::Input,
         Times::default(),
@@ -298,7 +307,7 @@ fn parks_expires_notifies_and_stops() {
     // The end is the last anybody hears, whoever comes after it at once.
     let (_c5, left) = pair();
     poller.park(
-        5,
+        crate::test_key(5, 0),
         left,
         Interest::Input,
         Times::default(),
@@ -307,7 +316,13 @@ fn parks_expires_notifies_and_stops() {
     drop(watcher);
     assert_eq!(rx.recv_timeout(patience()).unwrap(), (5, Reason::Finished));
     let (_c6, late) = pair();
-    poller.park(6, late, Interest::Input, Times::default(), task(tx, 6));
+    poller.park(
+        crate::test_key(6, 0),
+        late,
+        Interest::Input,
+        Times::default(),
+        task(tx, 6),
+    );
     assert_eq!(rx.try_recv(), Ok((6, Reason::Finished)));
 }
 
@@ -315,7 +330,7 @@ fn parks_expires_notifies_and_stops() {
 /// that means it settles that before it returns.
 fn is_left_alone(poller: &Poller, key: u64) -> bool {
     let table = poller.table();
-    let parked = table.parked.get(&key);
+    let parked = table.parked.get(&crate::test_id(key));
     parked.is_some_and(|parked| !parked.roused)
 }
 
@@ -331,15 +346,21 @@ fn whoever_is_roused_runs_on_a_thread_of_the_server() {
     let park = |interest| {
         let tx = tx.clone();
         let task = Box::new(move |why| tx.send((why, thread::current().id())).unwrap());
-        poller.park(1, socket.clone(), interest, Times::default(), task);
+        poller.park(
+            crate::test_key(1, 0),
+            socket.clone(),
+            interest,
+            Times::default(),
+            task,
+        );
     };
-    poller.rouse(1);
+    poller.rouse(crate::test_id(1));
     for _ in 0..3 {
         park(Interest::Called);
-        assert!(!poller.notify(1));
-        poller.forget(1);
+        assert!(!poller.notify(crate::test_id(1)));
+        poller.forget(crate::test_id(1));
         for _ in 0..100 {
-            poller.rouse(1);
+            poller.rouse(crate::test_id(1));
         }
         let (why, ran) = rx.recv_timeout(patience()).unwrap();
         assert_eq!(why, Reason::Notified);
@@ -350,15 +371,15 @@ fn whoever_is_roused_runs_on_a_thread_of_the_server() {
         for ring in [true, false] {
             park(Interest::Duplex { input, room });
             if ring {
-                assert!(poller.notify(1));
+                assert!(poller.notify(crate::test_id(1)));
             } else {
-                poller.rouse(1);
+                poller.rouse(crate::test_id(1));
             }
             assert!(rx.recv_timeout(patience()).is_ok());
         }
     }
     park(Interest::Later);
-    poller.rouse(1);
+    poller.rouse(crate::test_id(1));
     assert!(is_left_alone(&poller, 1));
     assert!(rx.try_recv().is_err());
     drop(watcher);
@@ -367,7 +388,7 @@ fn whoever_is_roused_runs_on_a_thread_of_the_server() {
     let poller = Poller::idle(Threads::default(), Duration::from_secs(60)).unwrap();
     let (_peer, socket) = pair();
     poller.park(
-        1,
+        crate::test_key(1, 0),
         socket,
         Interest::Called,
         Times::default(),
@@ -375,9 +396,9 @@ fn whoever_is_roused_runs_on_a_thread_of_the_server() {
     );
     assert!(poller.table().timers.is_empty());
     for _ in 0..100 {
-        poller.rouse(1);
+        poller.rouse(crate::test_id(1));
     }
-    assert_eq!(poller.table().roused, [1]);
+    assert_eq!(poller.table().roused, [crate::test_id(1)]);
     let now = Instant::now();
     assert_eq!(
         poller.table().due(SystemWake::at(now), None).system,
@@ -397,7 +418,13 @@ fn a_waker_gives_a_connection_an_idle_thread() {
     let park = |interest| {
         let tx = tx.clone();
         let task = Box::new(move |why| tx.send((why, thread::current().id())).unwrap());
-        poller.park(1, socket.clone(), interest, Times::default(), task);
+        poller.park(
+            crate::test_key(1, 0),
+            socket.clone(),
+            interest,
+            Times::default(),
+            task,
+        );
     };
     let neither = Interest::Duplex {
         input: false,
@@ -405,10 +432,10 @@ fn a_waker_gives_a_connection_an_idle_thread() {
     };
     // Nobody is idle, and that is no reason to start one here.
     park(Interest::Called);
-    poller.rouse(1);
+    poller.rouse(crate::test_id(1));
     assert_eq!((threads.started(), poller.table().roused.len()), (0, 1));
     drop(threads.reserve().unwrap());
-    poller.rouse(1);
+    poller.rouse(crate::test_id(1));
     assert_eq!((poller.parked(), threads.idle()), (1, 1));
     poller.run_due(Now::by(&*system()));
     assert!(rx.recv_timeout(patience()).is_ok());
@@ -416,7 +443,7 @@ fn a_waker_gives_a_connection_an_idle_thread() {
     for interest in [Interest::Called, neither] {
         eventually("an idle thread", || threads.idle() == 1);
         park(interest);
-        poller.rouse(1);
+        poller.rouse(crate::test_id(1));
         let (why, ran) = rx.recv_timeout(patience()).unwrap();
         assert_eq!(why, Reason::Notified);
         assert_ne!(ran, thread::current().id());
@@ -428,10 +455,10 @@ fn a_waker_gives_a_connection_an_idle_thread() {
         if ends {
             poller.finish();
         }
-        poller.rouse(1);
+        poller.rouse(crate::test_id(1));
         assert_eq!((poller.parked(), threads.idle()), (1, 1));
         if !ends {
-            poller.forget(1);
+            poller.forget(crate::test_id(1));
         }
     }
     let (closed, _closing) = mpsc::channel();
@@ -472,7 +499,7 @@ fn the_clock_does_not_go_with_a_waker() {
     drop(watcher);
     let ran = rx.recv_timeout(patience()).unwrap();
     assert_ne!(ran, thread::current().id());
-    poller.rouse(1);
+    poller.rouse(crate::test_id(1));
     eventually("the end of the watcher", || Arc::strong_count(&poller) == 1);
 }
 
@@ -488,28 +515,40 @@ fn a_registration_is_claimed_only_by_whoever_means_it() {
         let (_peer, socket) = pair();
         let tx = tx.clone();
         let task = Box::new(move |why| tx.send(why).unwrap());
-        poller.park(1, socket, interest, Times::default(), task)
+        poller.park(
+            crate::test_key(1, 0),
+            socket,
+            interest,
+            Times::default(),
+            task,
+        )
     };
     let old = park(Interest::Later).unwrap();
     let duplicate =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| park(Interest::Later)));
     assert!(duplicate.is_err());
-    assert!(!poller.notify(1));
+    assert!(!poller.notify(crate::test_id(1)));
     poller.recall(old.stale());
     assert!(is_left_alone(&poller, 1));
-    assert_eq!(poller.table().parked[&1].serial, old.serial);
+    assert_eq!(poller.table().parked[&crate::test_id(1)].serial, old.serial);
     assert!(rx.try_recv().is_err());
     poller.recall(Registration { ..old });
     assert_eq!(rx.recv_timeout(patience()).unwrap(), Reason::Notified);
     let new = park(Interest::Later);
     poller.recall(old);
-    assert!(poller.table().parked[&1].serial == new.unwrap().serial);
-    poller.forget(1);
+    assert!(poller.table().parked[&crate::test_id(1)].serial == new.unwrap().serial);
+    poller.forget(crate::test_id(1));
     assert!(poller.table().parked.is_empty());
     let (_peer, socket) = pair();
-    poller.park(1, socket, Interest::Input, Times::default(), Box::new(drop));
-    poller.forget(1);
-    assert!(poller.notify(1));
+    poller.park(
+        crate::test_key(1, 0),
+        socket,
+        Interest::Input,
+        Times::default(),
+        Box::new(drop),
+    );
+    poller.forget(crate::test_id(1));
+    assert!(poller.notify(crate::test_id(1)));
     drop(watcher);
     assert!(rx.try_recv().is_err());
 }
@@ -551,13 +590,13 @@ fn the_poller_never_calls_the_clock_under_its_table_lock() {
             let tx = tx.clone();
             let task = Box::new(move |_| tx.send(()).unwrap());
             poller.park(
-                1,
+                crate::test_key(1, 0),
                 socket,
                 interest,
                 until(straumr_time::TimeBase::System.reading(Instant::now())),
                 task,
             );
-            poller.hurry(1);
+            poller.hurry(crate::test_id(1));
             rx.recv_timeout(patience()).unwrap();
         }
         // Whether or not the watcher has come to any of it.
@@ -581,14 +620,20 @@ fn a_repeated_clock_panic_does_not_grow_the_saved_batch() {
     let poller = Poller::idle(Threads::default(), Duration::from_millis(1)).unwrap();
     let clock = AskedClock::new(|| panic!("test clock panic")).handle();
     let (_peer, socket) = pair();
-    poller.park(7, socket, Interest::Room, Times::default(), Box::new(drop));
-    let mut keys = vec![7];
+    poller.park(
+        crate::test_key(7, 0),
+        socket,
+        Interest::Room,
+        Times::default(),
+        Box::new(drop),
+    );
+    let mut keys = vec![WatchToken::new(7).unwrap()];
     let mut waits = Failing::default();
     for _ in 0..3 {
         contain(|| poller.watch(&clock, &mut keys, &mut waits, &mut Failing::default()));
-        assert_eq!(keys, [7]);
+        assert_eq!(keys, [WatchToken::new(7).unwrap()]);
     }
-    poller.forget(7);
+    poller.forget(crate::test_id(7));
 }
 
 /// The system names a socket once, and that is not lost with the panic.
@@ -612,7 +657,13 @@ fn a_clock_that_panics_costs_a_pause_and_nobody_the_poller() {
     for panics in 1..=3 {
         let sent = tx.clone();
         let task = Box::new(move |why| sent.send(why).unwrap());
-        poller.park(1, socket.clone(), Interest::Input, Times::default(), task);
+        poller.park(
+            crate::test_key(1, 0),
+            socket.clone(),
+            Interest::Input,
+            Times::default(),
+            task,
+        );
         PANICS.store(panics, SeqCst);
         client.write_all(b"x").unwrap();
         assert_eq!(rx.recv_timeout(patience()), Ok(Reason::Ready));
@@ -651,14 +702,26 @@ fn the_end_leaves_nobody_behind_and_waits_for_nobody() {
             sent.send(why).unwrap();
             panic!("test panic of a connection");
         });
-        poller.park(1, socket, Interest::Input, Times::default(), task);
-        assert!(poller.notify(1));
+        poller.park(
+            crate::test_key(1, 0),
+            socket,
+            Interest::Input,
+            Times::default(),
+            task,
+        );
+        assert!(poller.notify(crate::test_id(1)));
         let (_other, socket) = pair();
         let task = Box::new(move |why| {
             assert!(!thread::panicking());
             tx.send(why).unwrap();
         });
-        poller.park(2, socket, Interest::Input, Times::default(), task);
+        poller.park(
+            crate::test_key(2, 0),
+            socket,
+            Interest::Input,
+            Times::default(),
+            task,
+        );
         let left = Arc::downgrade(&poller);
         let ends = move || {
             let _watcher = watcher;
@@ -722,7 +785,10 @@ fn a_socket_nobody_watches_is_looked_at_in_turn() {
     // Epoll takes the same descriptor only once.
     let refused = |poller: &Poller| {
         let (peer, socket) = pair();
-        poller.sys.add(&socket, 99, Interest::Input).unwrap();
+        poller
+            .sys
+            .add(&socket, WatchToken::new(99).unwrap(), Interest::Input)
+            .unwrap();
         (peer, socket)
     };
     let (poller, watcher) = Poller::start(system(), Threads::default(), RETRY).unwrap();
@@ -732,7 +798,7 @@ fn a_socket_nobody_watches_is_looked_at_in_turn() {
     let start = Instant::now();
     let task = Box::new(move |why| sent.send((why, start.elapsed())).unwrap());
     poller.park(
-        1,
+        crate::test_key(1, 0),
         socket,
         Interest::Input,
         until(straumr_time::TimeBase::System.reading(start) + Duration::from_secs(60)),
@@ -754,14 +820,14 @@ fn a_socket_nobody_watches_is_looked_at_in_turn() {
         let end = Instant::now() + Duration::from_millis(if key == 3 { 20 } else { 30_000 });
         let task = Box::new(move |why| tx.send((why, Duration::ZERO)).unwrap());
         poller.park(
-            key,
+            crate::test_key(key, 0),
             socket,
             Interest::Input,
             until(straumr_time::TimeBase::System.reading(end)),
             task,
         );
         match key {
-            1 => assert!(poller.notify(1)),
+            1 => assert!(poller.notify(crate::test_id(1))),
             2 => poller.stopping(),
             _ => {}
         }
@@ -784,13 +850,16 @@ fn refused_sockets_are_told_once_per_streak() {
     drop(sink);
     // Epoll takes the same descriptor only once.
     let (_peer, refused) = pair();
-    poller.sys.add(&refused, 99, Interest::Input).unwrap();
+    poller
+        .sys
+        .add(&refused, WatchToken::new(99).unwrap(), Interest::Input)
+        .unwrap();
     let (_other, taken) = pair();
     let park = |key, socket: &Endpoint, interest| {
         let task = Box::new(drop);
-        let key = Key {
-            id: key,
-            listener: if key == 7 { 10 } else { 9 },
+        let key = ConnectionKey {
+            id: crate::test_id(key),
+            listener: crate::ListenerId(if key == 7 { 10 } else { 9 }),
         };
         poller.park(key, socket.clone(), interest, Times::default(), task);
     };
@@ -807,7 +876,7 @@ fn refused_sockets_are_told_once_per_streak() {
                 events.try_recv().unwrap(),
                 ListenerEvent::Recovered {
                     from: Streak::Registration {
-                        listener: 9,
+                        listener: crate::ListenerId(9),
                         kind: io::ErrorKind::AlreadyExists,
                         failures: 2
                     },
@@ -817,13 +886,15 @@ fn refused_sockets_are_told_once_per_streak() {
         }
         match events.try_recv().unwrap() {
             ListenerEvent::PollRegistrationFailed {
-                id,
-                listener,
+                key: ConnectionKey { id, listener },
                 error,
             } => {
                 assert_eq!(
                     (id, listener),
-                    (expected, if expected == 7 { 10 } else { 9 })
+                    (
+                        crate::test_id(expected),
+                        crate::ListenerId(if expected == 7 { 10 } else { 9 })
+                    )
                 );
                 assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
             }
@@ -842,7 +913,8 @@ fn refused_sockets_are_told_once_per_streak() {
 fn a_connection_taken_from_the_fallback_can_be_closed() {
     let sys = fallback::Sys::new().unwrap();
     let (mut peer, socket) = pair();
-    sys.add(&socket, 7, Interest::Input).unwrap();
+    sys.add(&socket, WatchToken::new(7).unwrap(), Interest::Input)
+        .unwrap();
     // The bell has rung for that, so this wait does not last.
     sys.wait(&mut Vec::new(), patience()).unwrap();
     thread::scope(|scope| {
@@ -851,7 +923,8 @@ fn a_connection_taken_from_the_fallback_can_be_closed() {
             assert!(!waiting.is_finished(), "nothing ended it");
             thread::yield_now();
         }
-        sys.delete(&socket, 7, Interest::Input).unwrap();
+        sys.delete(&socket, WatchToken::new(7).unwrap(), Interest::Input)
+            .unwrap();
         drop(socket);
         assert_eq!(std::io::Read::read(&mut peer, &mut [0]).unwrap(), 0);
         waiting.join().unwrap().unwrap();
@@ -885,7 +958,13 @@ fn a_poller_on_a_clock_that_stands_still_looks_and_expires() {
             drop(peer);
             tx.send((key, why)).unwrap();
         };
-        poller.park(key, socket, Interest::Input, times, Box::new(task));
+        poller.park(
+            crate::test_key(key, 0),
+            socket,
+            Interest::Input,
+            times,
+            Box::new(task),
+        );
     }
     assert_eq!(rx.recv_timeout(patience()).unwrap(), (1, Reason::Looked));
     eventually("a sleep of the watcher", || clock.waits(HOUR));
@@ -930,8 +1009,7 @@ fn web_diagnostics_reach_the_observer() {
     let poller = Poller::idle(Threads::default(), Duration::ZERO).unwrap();
     let events = poller.events();
     events.emit(ListenerEvent::PollRegistrationFailed {
-        id: 42,
-        listener: 5,
+        key: crate::test_key(42, 5),
         error: kind.into(),
     });
     let mut waits = Failing::default();
@@ -941,12 +1019,12 @@ fn web_diagnostics_reach_the_observer() {
     let server = None;
     let connection = |id, listener| straumr_diagnostics::ServerConnection {
         server,
-        id: straumr_diagnostics::ConnectionId::inherited(id),
-        listener,
+        id,
+        listener: crate::ListenerId(listener),
     };
     let expected = vec![
         Event::ServerPollRegistrationFailed {
-            connection: connection(42, 5),
+            connection: connection(Some(crate::test_id(42)), 5),
             kind,
         },
         Event::ServerPollWaitFailed {
@@ -999,8 +1077,7 @@ fn web_diagnostics_reach_the_observer() {
         let request = crate::web::Request::build(crate::Method::GET, "/")
             .header("host", "a")
             .info(crate::web::ContextInfo {
-                id: 7,
-                listener: 2,
+                connection: crate::test_key(7, 2).info(crate::Peer::InProcess),
                 ..Default::default()
             })
             .body("")
@@ -1014,7 +1091,7 @@ fn web_diagnostics_reach_the_observer() {
         assert_eq!(reply.response().status(), 503);
         let mut events = expected;
         events.push(Event::ServerRequestTimeout {
-            connection: connection(7, 2),
+            connection: connection(Some(crate::test_id(7)), 2),
             stream: None,
         });
         // Even with the same listener number and no connection id, the
@@ -1028,7 +1105,10 @@ fn web_diagnostics_reach_the_observer() {
                 ..Default::default()
             };
             let info = crate::web::ContextInfo {
-                listener: 2,
+                connection: crate::ConnectionInfo {
+                    listener: crate::ListenerId(2),
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             let driver = crate::web::request::Connection {
@@ -1047,7 +1127,7 @@ fn web_diagnostics_reach_the_observer() {
                 crate::web::request::Mode::Duplex(Arc::default()),
                 &owner,
             );
-            whose.stream = Some(3);
+            whose.stream = crate::StreamId::new(3);
             let request = driver
                 .prepare(head, &whose, Some(straumr_http_core::Scheme::Http), false)
                 .attach(crate::web::Body::empty(state));
@@ -1055,14 +1135,14 @@ fn web_diagnostics_reach_the_observer() {
             events.push(Event::ServerRequestTimeout {
                 connection: straumr_diagnostics::ServerConnection {
                     server,
-                    ..connection(0, 2)
+                    ..connection(None, 2)
                 },
-                stream: Some(3),
+                stream: crate::StreamId::new(3),
             });
         }
         crate::web::runtime::evict_idle_connection();
         events.push(Event::ServerEvicted {
-            connection: connection(1, 3),
+            connection: connection(Some(crate::test_id(1)), 3),
         });
         events
     };
@@ -1092,14 +1172,23 @@ fn web_diagnostics_reach_the_observer() {
         let threads = Threads::of_server(Timeout::After(Duration::ZERO), sink.weak());
         let poller = Poller::idle(threads, Duration::ZERO).unwrap();
         let (_peer, refused) = pair();
-        poller.sys.add(&refused, 99, Interest::Input).unwrap();
+        poller
+            .sys
+            .add(&refused, WatchToken::new(99).unwrap(), Interest::Input)
+            .unwrap();
         let (_other, good) = pair();
         let next = Arc::clone(&poller);
         RECOVER.set(Some(Box::new(move || {
-            next.park(2, good, Interest::Input, Times::default(), Box::new(drop));
+            next.park(
+                crate::test_key(2, 0),
+                good,
+                Interest::Input,
+                Times::default(),
+                Box::new(drop),
+            );
         })));
         poller.park(
-            1,
+            crate::test_key(1, 0),
             refused,
             Interest::Input,
             Times::default(),
@@ -1107,7 +1196,7 @@ fn web_diagnostics_reach_the_observer() {
         );
         assert!(matches!(
             rx.try_recv(),
-            Ok(ListenerEvent::PollRegistrationFailed { id: 1, .. })
+            Ok(ListenerEvent::PollRegistrationFailed { key, .. }) if key.id==crate::test_id(1)
         ));
         assert!(matches!(
             rx.try_recv(),

@@ -19,8 +19,8 @@ fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
     packet
 }
 
-fn reply(tag: u8, id: u32, body: &[u8]) -> Vec<u8> {
-    frame(tag, &[id.to_be_bytes().as_slice(), body].concat())
+fn reply(tag: u8, id: straumr_sftp::RequestId, body: &[u8]) -> Vec<u8> {
+    frame(tag, &[id.get().to_be_bytes().as_slice(), body].concat())
 }
 
 fn version() -> Vec<u8> {
@@ -96,7 +96,13 @@ fn receive<'a>(opening: bool, mut pieces: impl Iterator<Item = &'a [u8]>) -> Rec
         let dir = session.request(calls::open_dir(&path)).unwrap();
         session.take_output();
         for id in [0, 1] {
-            session.receive(&reply(102, id, b"\0\0\0\x01h")).unwrap();
+            session
+                .receive(&reply(
+                    102,
+                    straumr_sftp::RequestId::new(id),
+                    b"\0\0\0\x01h",
+                ))
+                .unwrap();
         }
         let file = session.take_reply(file).unwrap().unwrap().unwrap();
         let dir = session.take_reply(dir).unwrap().unwrap().unwrap();
@@ -234,9 +240,15 @@ fn sftp(input: &[u8], marks: &mut Marks) {
     // disconnect alone cannot establish the two-line authentication verdict.
     let marked = data.split_inclusive(|&byte| byte == b'\n').any(carries_pid);
     for policy in [HostKeyPolicy::Strict, HostKeyPolicy::AcceptNew] {
-        let result = straumr_sftp::read_login(73, policy, whole.clone());
-        assert_eq!(result, straumr_sftp::read_login(73, policy, split.clone()));
-        assert_eq!(result, straumr_sftp::read_login(73, policy, small.clone()));
+        let result = straumr_sftp::read_login(straumr_sftp::ProcessId(73), policy, whole.clone());
+        assert_eq!(
+            result,
+            straumr_sftp::read_login(straumr_sftp::ProcessId(73), policy, split.clone())
+        );
+        assert_eq!(
+            result,
+            straumr_sftp::read_login(straumr_sftp::ProcessId(73), policy, small.clone())
+        );
         let (seen, verdict) = result;
         if !marked {
             assert_ne!(seen, LoginMarks::Seen);
@@ -261,12 +273,16 @@ fn seeds() -> Vec<Seed> {
     let seed =
         |name: &str, body: &[u8], reaches| Seed::new(name, [&[0, 7], body].concat(), reaches);
     let replies = [
-        reply(103, 2, b"\0\0\0\x01x"),
-        reply(105, 4, &[0; 4]),
-        reply(104, 3, b"\0\0\0\x01\0\0\0\x01x\0\0\0\0\0\0\0\0"),
-        reply(201, 7, &[0; 32]),
-        reply(201, 8, &[0; 88]),
-        reply(101, 5, &4_u32.to_be_bytes()),
+        reply(103, straumr_sftp::RequestId::new(2), b"\0\0\0\x01x"),
+        reply(105, straumr_sftp::RequestId::new(4), &[0; 4]),
+        reply(
+            104,
+            straumr_sftp::RequestId::new(3),
+            b"\0\0\0\x01\0\0\0\x01x\0\0\0\0\0\0\0\0",
+        ),
+        reply(201, straumr_sftp::RequestId::new(7), &[0; 32]),
+        reply(201, straumr_sftp::RequestId::new(8), &[0; 88]),
+        reply(101, straumr_sftp::RequestId::new(5), &4_u32.to_be_bytes()),
     ]
     .concat();
     let host =

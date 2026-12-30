@@ -40,7 +40,7 @@ fn every_setting_of_the_server_is_known() {
             files: _,
         events: _,
     } = Server::new(App::default());
-    assert_eq!(listener, 0);
+    assert_eq!(listener, crate::ListenerId(0));
     assert_eq!(
         worker_idle_timeout,
         straumr_time::Timeout::After(Duration::from_secs(10))
@@ -452,7 +452,7 @@ fn a_connection_that_waits_too_late_tells_what_it_knows() {
             Some(&slot),
         );
         let outbox = Outbox::new(
-            (slot.socket().clone(), 1.into()),
+            (slot.socket().clone(), crate::test_key(1, 0)),
             &poller,
             slot.handle(),
             Deadline::Never,
@@ -488,7 +488,7 @@ fn a_connection_that_waits_too_late_tells_what_it_knows() {
             future,
             cell,
             call: Arc::new(Call {
-                key: 1,
+                key: crate::test_id(1),
                 made: AtomicBool::new(false),
                 poller: Arc::downgrade(&poller),
             }),
@@ -522,7 +522,7 @@ fn a_session_that_has_failed_says_so_whatever_ends_its_output() {
         )
         .unwrap();
         let outbox = Outbox::new(
-            (slot.socket().clone(), 1.into()),
+            (slot.socket().clone(), crate::test_key(1, 0)),
             &poller,
             slot.handle(),
             Deadline::Never,

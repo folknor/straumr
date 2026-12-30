@@ -60,7 +60,7 @@ struct Unknown {
 }
 #[derive(Clone)]
 struct Holder {
-    turn: u64,
+    turn: TurnId,
     /// Not for a forwarded request, which the task of its connection sees to.
     attempt: Option<Weak<dyn Helped>>,
 }
@@ -79,7 +79,7 @@ impl Acquisition<'_> {
         };
         login.turns += 1;
         let holder = Holder {
-            turn: login.turns,
+            turn: TurnId(login.turns),
             attempt: match self {
                 Self::Forward => None,
                 Self::Helpable(attempt) => Some(Weak::clone(attempt)),
@@ -90,7 +90,7 @@ impl Acquisition<'_> {
     }
 }
 
-use crate::work::grant::{Helped, Notify, Turn};
+use crate::work::grant::{Helped, Notify, Turn, TurnId};
 impl Notify for Entry {
     fn call(&self) {
         self.login.call();
@@ -289,7 +289,7 @@ impl Logins {
         ready: impl Fn(Option<&mut Unknown>) -> T,
     ) -> Result<T> {
         enum Waits {
-            For(u64, Option<Arc<dyn Helped>>),
+            For(TurnId, Option<Arc<dyn Helped>>),
             Until(Deadline),
         }
         let mut watch = entry.login.watch();
@@ -401,7 +401,7 @@ impl Permit {
     }
     /// The first half of that. From here on nobody polls the attempt for the turn, which
     /// ends with a change of the login.
-    fn leave(&mut self) -> Option<u64> {
+    fn leave(&mut self) -> Option<TurnId> {
         let Holder { turn, attempt } = self.holder.take()?;
         if let Some(attempt) = attempt.and_then(|attempt| attempt.upgrade()) {
             attempt.serve(None);
@@ -469,7 +469,7 @@ impl Permit {
     }
 }
 impl Login {
-    fn release(&mut self, turn: u64) -> Option<&mut Unknown> {
+    fn release(&mut self, turn: TurnId) -> Option<&mut Unknown> {
         let Self::Unknown(state) = self else {
             return None;
         };

@@ -1,4 +1,7 @@
 //! Helping a suspended job while a caller waits for its current grant.
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub(crate) struct TurnId(pub(crate) u64);
+
 pub(crate) trait Notify: Send + Sync {
     fn call(&self);
 }
@@ -6,7 +9,7 @@ pub(crate) trait Notify: Send + Sync {
 #[derive(Clone)]
 pub(crate) struct Turn {
     pub board: std::sync::Arc<dyn Notify>,
-    pub number: u64,
+    pub number: TurnId,
 }
 impl Turn {
     /// The attempt can go on, and any of those who wait for the turn may see to that.

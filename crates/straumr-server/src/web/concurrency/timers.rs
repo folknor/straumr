@@ -1,5 +1,8 @@
 //! Timer callbacks run without a scheduler lock. A queue may sample its clock
 //! under its own lock since both clock implementations are internal.
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
+struct TimerId(u64);
+
 use super::*;
 use crate::locks::QueueTimeLock;
 use std::task::{Wake, Waker};
@@ -14,7 +17,7 @@ pub struct ManualQueueClock(Arc<QueueTimeLock<Manual>>);
 struct Manual {
     base: straumr_time::TimeBase,
     now: Reading,
-    due: BTreeMap<(Reading, u64), Waker>,
+    due: BTreeMap<(Reading, TimerId), Waker>,
     next: u64,
     #[cfg(test)]
     refuse: bool,
@@ -66,7 +69,7 @@ impl ManualQueueClock {
         self.0.lock().due.len()
     }
 }
-struct Cancel(ManualQueueClock, (Reading, u64));
+struct Cancel(ManualQueueClock, (Reading, TimerId));
 impl Drop for Cancel {
     fn drop(&mut self) {
         let old = self.0.0.lock().due.remove(&self.1);
@@ -74,7 +77,7 @@ impl Drop for Cancel {
     }
 }
 
-struct Due(std::sync::Weak<Shared>, u64);
+struct Due(std::sync::Weak<Shared>, WaiterId);
 impl Wake for Due {
     fn wake(self: Arc<Self>) {
         let Some(shared) = self.0.upgrade() else {
@@ -101,7 +104,11 @@ impl Shared {
             None => Reading::system(),
         }
     }
-    pub(super) fn register(self: &Arc<Self>, id: u64, at: Reading) -> io::Result<Registration> {
+    pub(super) fn register(
+        self: &Arc<Self>,
+        id: WaiterId,
+        at: Reading,
+    ) -> io::Result<Registration> {
         let wake = Waker::from(Arc::new(Due(Arc::downgrade(self), id)));
         let Some(clock) = &self.clock else {
             return straumr_time::SystemClock::register(
@@ -120,7 +127,7 @@ impl Shared {
             return Ok(Box::new(()));
         }
         state.next += 1;
-        let key = (at, state.next);
+        let key = (at, TimerId(state.next));
         state.due.insert(key, wake);
         Ok(Box::new(Cancel(clock.clone(), key)))
     }

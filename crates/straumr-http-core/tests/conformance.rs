@@ -809,7 +809,7 @@ const ROWS: &[Row] = &[
                 .header("x", "a\r\nInjected: 1");
             ensure(
                 conn.send_request(&r, &mut Vec::new())
-                    == Err(UsageError::BareCr.at(straumr_http_core::FieldSection::Request, 1)),
+                    == Err(UsageError::BareCr.at(straumr_http_core::FieldSection::Request.field(1))),
                 "CR LF accepted in an outgoing value",
             )
         },
@@ -824,7 +824,8 @@ const ROWS: &[Row] = &[
                 .header("transfer-encoding", "chunked")
                 .body(&b"x"[..]);
             let refused = conn.send_request(&r, &mut Vec::new())
-                == Err(UsageError::ReservedHeader.at(straumr_http_core::FieldSection::Request, 1));
+                == Err(UsageError::ReservedHeader
+                    .at(straumr_http_core::FieldSection::Request.field(1)));
             let idle = matches!(conn.poll(), Ok(ClientEvent::Idle));
             ensure(refused && idle, "caller-set framing field accepted")
         },
@@ -962,7 +963,7 @@ const ROWS: &[Row] = &[
             .all(|n| {
                 conn.end_body_with_trailers(token, &[(n, b"v")], &mut out)
                     == Err(UsageError::ForbiddenTrailer
-                        .at(straumr_http_core::FieldSection::Trailers, 0))
+                        .at(straumr_http_core::FieldSection::Trailers.field(0)))
             });
             ensure(refused, "a forbidden trailer field was sent")
         },

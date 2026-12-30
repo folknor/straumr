@@ -22,9 +22,11 @@ pub(crate) const WORKER: &str = "STRAUMR_FUZZ_CHECKPOINT";
 pub(crate) const REPORTED_ERROR: i32 = 74;
 
 #[derive(Clone, Copy, PartialEq)]
+struct InputId(u64);
+#[derive(Clone, Copy, PartialEq)]
 enum Checkpoint {
     Idle,
-    Running(u64),
+    Running(InputId),
     Finished,
 }
 
@@ -32,7 +34,7 @@ impl Checkpoint {
     fn write(self, file: &mut File) -> io::Result<()> {
         let word = match self {
             Self::Idle => 0,
-            Self::Running(sequence) => sequence,
+            Self::Running(sequence) => sequence.0,
             Self::Finished => u64::MAX,
         };
         file.rewind()?;
@@ -47,7 +49,7 @@ impl Checkpoint {
         Ok(match u64::from_le_bytes(word) {
             0 => Self::Idle,
             u64::MAX => Self::Finished,
-            sequence => Self::Running(sequence),
+            sequence => Self::Running(InputId(sequence)),
         })
     }
 }
@@ -57,7 +59,7 @@ const TICK: Duration = Duration::from_millis(50);
 pub(crate) struct Watch {
     pub(crate) now: fn() -> Instant,
     file: Option<File>,
-    sequence: u64,
+    sequence: InputId,
     buffer: Vec<u8>,
 }
 
@@ -66,7 +68,7 @@ impl Default for Watch {
         Self {
             now: Instant::now,
             file: None,
-            sequence: 0,
+            sequence: InputId(0),
             buffer: Vec::new(),
         }
     }
@@ -85,7 +87,7 @@ impl Watch {
         let Some(file) = &mut self.file else {
             return Ok(run());
         };
-        self.sequence += 1;
+        self.sequence.0 += 1;
         let frame = &mut self.buffer;
         frame.clear();
         frame.push(u8::from(seed));

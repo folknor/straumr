@@ -196,7 +196,7 @@ fn test_slow_head_and_body_use_total_deadlines() {
             drips: &mut drips,
             out: &mut out,
         };
-        let info = straumr_server::blocking::ConnectionInfo::default();
+        let info = straumr_server::ConnectionInfo::default();
         let events = straumr_server::EventSink::default();
         // What it makes of the connection after its answer is not asked here.
         let _ended = serve_connection(stream, config, info, events, echo);
@@ -291,11 +291,11 @@ fn test_connection_cap_and_shutdown_drain_deadline_under_load() {
         .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n")
         .unwrap();
     waiting.recv_timeout(patience()).unwrap();
-    let mut last = 0;
+    let mut last = None;
     for total in 1..=8 {
         let mut excess = connect(addr);
         assert!(
-            matches!(support::next(&rejection), ListenerEvent::Rejected { id, total:n, .. } if total==n && id>std::mem::replace(&mut last, id))
+            matches!(support::next(&rejection), ListenerEvent::Rejected { info:straumr_server::ConnectionInfo{id:Some(id),..}, total:n, .. } if total==n && last.replace(id).is_none_or(|old|id>old))
         );
         assert_eq!(excess.read(&mut [0]).unwrap(), 0);
     }
@@ -352,7 +352,7 @@ fn test_slow_response_progress_renews_only_the_write_deadline() {
         let result = serve_connection(
             stream,
             config,
-            straumr_server::blocking::ConnectionInfo::default(),
+            straumr_server::ConnectionInfo::default(),
             straumr_server::EventSink::default(),
             |_| -> Answer {
                 Decision::Respond(Response::text(
@@ -453,7 +453,7 @@ fn a_setting_that_cannot_be_used_is_found_in_the_error() {
             clock: HandClock::new(),
         },
         standalone,
-        straumr_server::blocking::ConnectionInfo::default(),
+        straumr_server::ConnectionInfo::default(),
         straumr_server::EventSink::default(),
         handler,
     )
@@ -787,7 +787,7 @@ fn panic_and_invalid_output_are_observable_and_release_capacity() {
     let (tx, rx) = mpsc::sync_channel(1);
     let join = thread::spawn(move || {
         server
-            .with_listener(5)
+            .with_listener(straumr_server::ListenerId(5))
             .with_events(tx)
             .serve(|req| -> Answer {
                 if req.path() == "/" {
@@ -804,8 +804,11 @@ fn panic_and_invalid_output_are_observable_and_release_capacity() {
     assert!(matches!(
         support::next(&rx),
         ListenerEvent::Panicked {
-            id: 1..,
-            listener: 5,
+            info: straumr_server::ConnectionInfo {
+                id: Some(_),
+                listener: straumr_server::ListenerId(5),
+                ..
+            },
             phase: Phase::Handler,
             ..
         }
@@ -823,7 +826,7 @@ fn panic_and_invalid_output_are_observable_and_release_capacity() {
     // Two failures, and that the server stops and has drained.
     assert_eq!(stop.stats().dropped_events(), 4);
     assert!(
-        matches!(rx.recv().unwrap(),ListenerEvent::Failure{phase:Phase::Response,error,..} if error.get_ref().and_then(|e| e.downcast_ref::<straumr_server::UsageError>())==Some(&straumr_server::UsageError::InvalidHeaderName.at(straumr_http_core::FieldSection::Response,0)))
+        matches!(rx.recv().unwrap(),ListenerEvent::Failure{phase:Phase::Response,error,..} if error.get_ref().and_then(|e| e.downcast_ref::<straumr_server::UsageError>())==Some(&straumr_server::UsageError::InvalidHeaderName.at(straumr_http_core::FieldSection::Response.field(0))))
     );
 }
 
@@ -863,9 +866,11 @@ fn early_close_signals_cap_after_half_close_and_bounds_slow_uploads() {
     assert!(matches!(
         support::next(&rx),
         ListenerEvent::LingerLimit {
-            id: 1..,
-            peer: straumr_server::Peer::Tcp(_),
-            listener: 0,
+            info: straumr_server::ConnectionInfo {
+                id: Some(_),
+                peer: straumr_server::Peer::Tcp(_),
+                listener: straumr_server::ListenerId(0),
+            },
         }
     ));
     assert_eq!(stop.wait(straumr_time::Timeout::After(patience())), 0);
@@ -959,9 +964,11 @@ fn late_reader_after_upload_over_discard_limit() {
     assert!(matches!(
         support::next(&rx),
         ListenerEvent::LingerLimit {
-            id: 1..,
-            peer: straumr_server::Peer::Tcp(_),
-            listener: 0,
+            info: straumr_server::ConnectionInfo {
+                id: Some(_),
+                peer: straumr_server::Peer::Tcp(_),
+                listener: straumr_server::ListenerId(0),
+            },
         }
     ));
     assert_eq!(stop.wait(straumr_time::Timeout::After(patience())), 0);
@@ -1023,7 +1030,7 @@ fn listener_classifies_head_failures_even_with_empty_responses() {
 /// The system waits for the peer, and no clock can end that. So the driver looks at it.
 #[test]
 fn a_write_ends_by_a_clock_that_is_moved_by_hand() {
-    use straumr_server::blocking::{ConnectionInfo, Socket};
+    use straumr_server::{ConnectionInfo, blocking::Socket};
     use straumr_test_support::watched;
     const HOUR: Duration = Duration::from_secs(3600);
     watched(patience(), || {

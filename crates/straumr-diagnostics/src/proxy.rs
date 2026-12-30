@@ -307,8 +307,8 @@ pub enum ProxyRouteFailure {
     Authentication,
     HttpRefusal(HttpStatusCode),
     /// The reply code of a SOCKS proxy, whose meaning depends on the version.
-    Socks4Refusal(u8),
-    Socks5Refusal(u8),
+    Socks4Refusal(crate::Socks4Reply),
+    Socks5Refusal(crate::Socks5Reply),
     Closed,
     Protocol,
     /// A target, a setting or a credential that cannot be used.
@@ -355,7 +355,7 @@ pub enum DiscoveryCause {
     Location,
     Deadline,
     File,
-    Status(u16),
+    Status(crate::HttpStatusCode),
     Redirect,
     Content,
     Http,

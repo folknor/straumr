@@ -137,7 +137,7 @@ fn debugs(make: &dyn Fn() -> io::Error) -> Vec<(&'static str, String)> {
             Box::new(RootsError::Stopped {
                 reason: straumr_tls::LoadStop::Unreadable {
                     setting: RootSetting::File,
-                    ordinal: 0,
+                    ordinal: straumr_tls::RootSourceIndex(0),
                     source: shared(),
                 },
                 report: Default::default(),

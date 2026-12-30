@@ -11,6 +11,11 @@
 //! A waker is the executor's code. It can poll the task at once, or panic. So one is
 //! called with no lock held and only after everything is up to date that a task could look
 //! at: the result, and the place, which is free or already the next caller's.
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
+struct WaiterId(u64);
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
+struct RegistrationId(u64);
+
 use crate::locks::{LaterLock, PlacesLock};
 use crate::socket::tuning::WAITERS;
 use std::{
@@ -138,7 +143,7 @@ struct Held<T> {
     complete: bool,
     value: Option<T>,
     /// One for each wait that was polled and is not over, with that of its last poll.
-    waiting: BTreeMap<u64, CallerWaker>,
+    waiting: BTreeMap<WaiterId, CallerWaker>,
     next: u64,
 }
 
@@ -174,7 +179,7 @@ impl<T> Later<T> {
 
 struct Waiting<'a, T> {
     later: &'a Later<T>,
-    id: Option<u64>,
+    id: Option<WaiterId>,
 }
 
 impl<T> Waiting<'_, T> {
@@ -188,7 +193,7 @@ impl<T> Waiting<'_, T> {
         } else {
             let id = *self.id.get_or_insert_with(|| {
                 held.next += 1;
-                held.next
+                WaiterId(held.next)
             });
             waker = held.waiting.insert(id, waker.take().unwrap());
             Poll::Pending
@@ -218,7 +223,7 @@ struct Queue {
     free: usize,
     limit: usize,
     next: u64,
-    waiting: BTreeMap<u64, Sender<Place>>,
+    waiting: BTreeMap<RegistrationId, Sender<Place>>,
 }
 
 /// The right to run. Dropped, it is the next one's.
@@ -258,7 +263,7 @@ impl Places {
         self: &Arc<Self>,
         queued: impl FnOnce(),
     ) -> io::Result<Place> {
-        struct Registration<'a>(&'a Places, u64);
+        struct Registration<'a>(&'a Places, RegistrationId);
         impl Drop for Registration<'_> {
             fn drop(&mut self) {
                 let sender = self.0.0.lock().waiting.remove(&self.1);
@@ -276,7 +281,7 @@ impl Places {
             }
             let (send, mine) = channel();
             queue.next += 1;
-            let id = queue.next;
+            let id = RegistrationId(queue.next);
             queue.waiting.insert(id, send);
             (mine, Registration(self, id))
         };

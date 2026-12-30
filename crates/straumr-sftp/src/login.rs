@@ -238,11 +238,11 @@ impl Plan {
 /// Used by the workspace conformance tests.
 #[doc(hidden)]
 pub fn read_login<'a>(
-    pid: u32,
+    pid: straumr_diagnostics::ProcessId,
     keys: HostKeyPolicy,
     parts: impl IntoIterator<Item = &'a [u8]>,
 ) -> (LoginMarks, Option<crate::ErrorKind>) {
-    let mut login = Plan::marked(keys).bind(crate::process::ProcessId(pid));
+    let mut login = Plan::marked(keys).bind(pid);
     for part in parts {
         drop(login.read(part));
     }

@@ -1397,7 +1397,7 @@ impl ServerConn {
     /// conn.send_body(token, b"rows", &mut out)?;
     /// assert_eq!(
     ///     conn.end_body_with_trailers(token, &[("content-type", b"text/csv")], &mut out),
-    ///     Err(UsageError::ForbiddenTrailer.at(straumr_http_core::FieldSection::Trailers,0))
+    ///     Err(UsageError::ForbiddenTrailer.at(straumr_http_core::FieldSection::Trailers.field(0)))
     /// );
     /// conn.end_body_with_trailers(token, &[("server-timing", b"db;dur=53")], &mut out)?;
     /// assert!(out.ends_with(b"4\r\nrows\r\n0\r\nserver-timing: db;dur=53\r\n\r\n"));

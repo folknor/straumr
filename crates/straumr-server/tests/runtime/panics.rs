@@ -1,14 +1,15 @@
 use super::*;
+use straumr_server::{ConnectionId, ListenerId};
 
 /// The tasks of connections that ended with a panic themselves. One test here has any.
 static TASKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The connections that panicked, by the listener number of each test. Call it
 /// before the panic as well, so that somebody listens.
-fn panics(listener: usize) -> Vec<(u64, straumr_diagnostics::ServerPhase)> {
+fn panics(listener: usize) -> Vec<(Option<ConnectionId>, straumr_diagnostics::ServerPhase)> {
     use std::sync::{Mutex, Once};
     use straumr_diagnostics::{Event, ServerPhase};
-    static SEEN: Mutex<Vec<(usize, u64, ServerPhase)>> = Mutex::new(Vec::new());
+    static SEEN: Mutex<Vec<(usize, Option<ConnectionId>, ServerPhase)>> = Mutex::new(Vec::new());
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
         straumr_diagnostics::set_observer(|event| {
@@ -16,18 +17,12 @@ fn panics(listener: usize) -> Vec<(u64, straumr_diagnostics::ServerPhase)> {
                 connection, phase, ..
             } = event
             {
-                let seen = (
-                    connection.listener,
-                    connection
-                        .id
-                        .map_or(0, straumr_diagnostics::ConnectionId::get),
-                    phase,
-                );
+                let seen = (connection.listener.0, connection.id, phase);
                 SEEN.lock().unwrap().push(seen);
             }
             if let Event::ServerTaskPanicked { connection } = event {
                 assert!(connection.server.is_some() && connection.id.is_some());
-                assert_eq!(connection.listener, 0);
+                assert_eq!(connection.listener.0, 0);
                 TASKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         })
@@ -61,7 +56,7 @@ fn polled(
     assert!(first.is_pending());
     (call, rung)
 }
-fn request(id: u64, listener: usize) -> Request {
+fn request(id: Option<ConnectionId>, listener: usize) -> Request {
     let mut conn = straumr_http_core::ServerConn::new();
     assert_eq!(conn.feed(GET), GET.len());
     let straumr_http_core::ServerEvent::Request(head) = conn.poll().unwrap() else {
@@ -71,8 +66,11 @@ fn request(id: u64, listener: usize) -> Request {
         head.to_owned(),
         Vec::new(),
         straumr_server::web::ContextInfo {
-            id,
-            listener,
+            connection: straumr_server::ConnectionInfo {
+                id,
+                listener: ListenerId(listener),
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -114,17 +112,18 @@ fn a_panic_is_reported_once_whenever_its_waiter_leaves() {
         },
     );
     // A layer that makes a request of its own does not hide the connection.
-    app.layer(|req, next| {
-        let id = req.info().id;
-        BOMB.store(id == 2, std::sync::atomic::Ordering::SeqCst);
-        next.run(request(0, 0))
+    let bomb_id = ConnectionId::next();
+    app.layer(move |req, next| {
+        let id = req.info().connection.id;
+        BOMB.store(id == Some(bomb_id), std::sync::atomic::Ordering::SeqCst);
+        next.run(request(None, 0))
     });
     let mut expected = Vec::new();
-    for id in 0..3 {
+    for id in [None, Some(ConnectionId::next()), Some(bomb_id)] {
         let (call, rung) = polled(app.call(request(id, LISTENER)));
         // Before that, nobody would run it for a waiter that has left.
         running.recv_timeout(patience()).unwrap();
-        if id == 0 {
+        if id.is_none() {
             // It is told of the panic, and leaves before it looks.
             release.send(()).unwrap();
             rung.recv_timeout(patience()).unwrap();
@@ -134,7 +133,7 @@ fn a_panic_is_reported_once_whenever_its_waiter_leaves() {
             release.send(()).unwrap();
         }
         expected.push((id, ServerPhase::Handler));
-        straumr_test_support::eventually(&format!("the report of {id}"), || {
+        straumr_test_support::eventually(&format!("the report of {id:?}"), || {
             panics(LISTENER).len() >= expected.len()
         });
         assert_eq!(panics(LISTENER), expected);
@@ -245,12 +244,14 @@ async fn late_panic(listener: usize, len: Option<u64>) {
     let mut app = App::default();
     app.route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
         let inner = std::sync::Arc::clone(&inner);
-        async move { inner.call(request(0, 0)).await }
+        async move { inner.call(request(None, 0)).await }
     });
     let (stream, mut peer) = tokio::io::duplex(1024);
     peer.write_all(GET).await.unwrap();
     let mut info = ContextInfo::default();
-    (info.id, info.listener) = (7, listener);
+    let id = Some(ConnectionId::next());
+    info.connection.id = id;
+    info.connection.listener = ListenerId(listener);
     let serving = tokio::spawn(async move {
         let done =
             runtime::serve_connection(stream, &app, Config::default(), info, Default::default())
@@ -267,7 +268,7 @@ async fn late_panic(listener: usize, len: Option<u64>) {
     release.send(()).unwrap();
     eventually_async("the report", async || !panics(listener).is_empty()).await;
     let response = straumr_diagnostics::ServerPhase::Response;
-    assert_eq!(panics(listener), [(7, response)]);
+    assert_eq!(panics(listener), [(id, response)]);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -281,7 +282,7 @@ async fn handler_panic_reports_connection_identity() {
         fails()
     });
     let mut server = Server::new(app);
-    server.listener = LISTENER;
+    server.listener = straumr_server::ListenerId(LISTENER);
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(server.tcp(listener, async { drop(stopped.await) }));
     let mut conn = TcpStream::dial(addr).await.unwrap();
@@ -296,7 +297,7 @@ async fn handler_panic_reports_connection_identity() {
     let handler = straumr_diagnostics::ServerPhase::Handler;
     let told = panics(LISTENER);
     assert!(
-        matches!(told[..], [(1.., phase)] if phase == handler),
+        matches!(told[..], [(Some(_), phase)] if phase == handler),
         "{told:?}"
     );
 }

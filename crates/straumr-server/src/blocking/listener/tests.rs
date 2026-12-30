@@ -21,12 +21,16 @@ fn wait_resource_pressure_and_listener_context() {
     assert!(retryable_wait(&io::ErrorKind::WouldBlock.into()));
     assert!(!retryable_wait(&io::ErrorKind::InvalidInput.into()));
     let system = || io::Error::from_raw_os_error(13);
-    let error = ListenerError::wrap(3, crate::ListenerOperation::Accept, system().into());
+    let error = ListenerError::wrap(
+        crate::ListenerId(3),
+        crate::ListenerOperation::Accept,
+        system().into(),
+    );
     assert_eq!(error.kind(), system().kind());
     assert_eq!(error.to_string(), "listener 3 could not accept");
     let payload = error.get_ref().unwrap();
     let payload = payload.downcast_ref::<ListenerError>().unwrap();
-    assert_eq!(payload.listener(), 3);
+    assert_eq!(payload.listener(), crate::ListenerId(3));
     assert_eq!(payload.error().raw_os_error(), Some(13));
     assert!(std::error::Error::source(payload).is_some());
 }
@@ -50,7 +54,7 @@ fn the_listener_never_calls_the_clock_under_the_registry_lock() {
     let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let seat = stop
         .0
-        .enter((1, 0), Reading::system(), busy(socket))
+        .enter(crate::test_key(1, 0), Reading::system(), busy(socket))
         .unwrap();
     assert!(seat.claim());
     stop.shutdown();
@@ -79,7 +83,7 @@ fn draining() -> (ShutdownHandle, straumr_test_support::Peer, Seat<Blocking>) {
     let stop = ShutdownHandle::detached();
     let seat = stop
         .0
-        .enter((1, 0), Reading::system(), busy(socket))
+        .enter(crate::test_key(1, 0), Reading::system(), busy(socket))
         .unwrap();
     assert!(seat.claim());
     stop.shutdown();
@@ -245,7 +249,7 @@ fn graceful_wake_follows_head_idle_resume_and_claim() {
         let seat = stop
             .0
             .enter(
-                (1, 0),
+                crate::test_key(1, 0),
                 Reading::system(),
                 busy(listener.accept().unwrap().0),
             )

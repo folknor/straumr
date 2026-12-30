@@ -128,7 +128,7 @@ impl ReadEpoch {
     fn takes_plain_alert(&self, role: Role) -> bool {
         match (self, role) {
             (ReadEpoch::Plaintext { .. }, _) => true,
-            (ReadEpoch::Handshake { crypter, .. }, Role::Server) => crypter.seq() == 0,
+            (ReadEpoch::Handshake { crypter, .. }, Role::Server) => crypter.seq().0 == 0,
             (ReadEpoch::Handshake { .. }, Role::Client) | (ReadEpoch::Application { .. }, _) => {
                 false
             }
@@ -186,7 +186,7 @@ impl WriteEpoch {
             _ => Err(Error::Internal(InternalFault::RecordEpoch)),
         }
     }
-    fn seq(&self) -> Option<u64> {
+    fn seq(&self) -> Option<crate::tls::crypto::RecordNumber> {
         match self {
             Self::Plaintext => None,
             Self::Handshake(c) | Self::Application { crypter: c, .. } => Some(c.seq()),
@@ -244,7 +244,7 @@ impl UpdateState {
     fn updates_for_write(
         &mut self,
         epoch: &WriteEpoch,
-        seq: u64,
+        seq: crate::tls::crypto::RecordNumber,
         records: usize,
     ) -> Result<impl ExactSizeIterator<Item = usize> + use<>, Error> {
         // The same for every key: an update keeps the AEAD.
@@ -252,7 +252,7 @@ impl UpdateState {
         let first = if self.reply_pending {
             0
         } else {
-            KEY_UPDATE_SOFT_LIMIT.saturating_sub(seq)
+            KEY_UPDATE_SOFT_LIMIT.saturating_sub(seq.0)
         };
         let available = MAX_SENT_KEY_UPDATES.max() - self.sent;
         // Anything beyond usize::MAX lies outside this write.
@@ -269,10 +269,10 @@ impl UpdateState {
         // what the write lacks is room under a key.
         match updates.clone().next_back() {
             Some(last) => {
-                cap.check_next(seq)?;
+                cap.check_next(seq.0)?;
                 cap.check((records - last) as u64)?;
             }
-            None => cap.check_add(seq, records as u64)?,
+            None => cap.check_add(seq.0, records as u64)?,
         }
         Ok(updates)
     }
@@ -321,7 +321,7 @@ impl ConnectionCore {
     /// The number of records already emitted under the current write key, or
     /// `None` while the record layer is still in the clear. Drives the
     /// automatic `KeyUpdate` before the per-key cap (RFC 8446 §5.5).
-    pub(crate) fn write_seq(&self) -> Option<u64> {
+    pub(crate) fn write_seq(&self) -> Option<crate::tls::crypto::RecordNumber> {
         self.write.seq()
     }
 
@@ -688,7 +688,7 @@ impl ConnectionCore {
             self.io.budget.control()?;
         }
         let ku = decoded?;
-        let under_retired_key = self.read.crypter().map_or(0, RecordCrypter::seq);
+        let under_retired_key = self.read.crypter().map_or(0, |crypter| crypter.seq().0);
         let traffic = UpdateState::required(&mut self.traffic)?;
         if under_retired_key > 1 {
             traffic.consecutive = 0;

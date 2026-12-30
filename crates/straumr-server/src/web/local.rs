@@ -37,7 +37,7 @@ struct PathLock {
 impl PathLock {
     fn take_or_report(
         socket: &Path,
-        binding: std::num::NonZeroU64,
+        binding: straumr_diagnostics::BindingId,
         operation: straumr_diagnostics::PathOperation,
     ) -> Option<Self> {
         Self::take(socket, PATH_LOCK_PATIENCE)
@@ -124,13 +124,13 @@ impl FileId {
 }
 
 pub(super) struct SocketFile {
-    pub(super) binding: std::num::NonZeroU64,
+    pub(super) binding: straumr_diagnostics::BindingId,
     path: PathBuf,
     id: FileId,
 }
 impl SocketFile {
     /// `path` is absolute and just bound.
-    fn new(path: PathBuf, binding: std::num::NonZeroU64) -> io::Result<Self> {
+    fn new(path: PathBuf, binding: straumr_diagnostics::BindingId) -> io::Result<Self> {
         // If metadata lookup fails, ownership of the pathname cannot be
         // established. Unlinking here could remove a replacement.
         let id = identity(&path)?;
@@ -159,8 +159,7 @@ fn check_parent(path: &Path) -> io::Result<()> {
 pub(super) fn bind(path: PathBuf) -> io::Result<(std::os::unix::net::UnixListener, SocketFile)> {
     let path = std::path::absolute(path)?;
     check_parent(&path)?;
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let binding = straumr_diagnostics::allocate(&LAST);
+    let binding = straumr_diagnostics::BindingId::next();
     let lock = PathLock::take_or_report(&path, binding, straumr_diagnostics::PathOperation::Bind);
     if let Some(guard) = &lock {
         prepare(&path, guard)?;
@@ -215,7 +214,7 @@ impl Drop for SocketFile {
     }
 }
 
-pub(super) fn cleanup_failed(binding: std::num::NonZeroU64, error: &io::Error) {
+pub(super) fn cleanup_failed(binding: straumr_diagnostics::BindingId, error: &io::Error) {
     // diagnostics only: this is for a path, whether or not a server has served it.
     straumr_diagnostics::report!(straumr_diagnostics::Event::ServerSocketCleanupFailed {
         binding,

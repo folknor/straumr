@@ -21,7 +21,7 @@ impl ServerConn {
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     /// while !matches!(conn.poll()?, ServerEvent::RequestEnd) {}
     /// let bad = straumr_http_core::Head::new(FinalStatus::OK).header("a b", "x").chunked();
-    /// assert_eq!(conn.prepare_response(&bad).err(), Some(UsageError::InvalidHeaderName.at(straumr_http_core::FieldSection::Response,0)));
+    /// assert_eq!(conn.prepare_response(&bad).err(), Some(UsageError::InvalidHeaderName.at(straumr_http_core::FieldSection::Response.field(0))));
     ///
     /// let stream = straumr_http_core::Head::new(FinalStatus::OK).chunked();
     /// assert!(conn.prepare_response(&stream)?.streams());
@@ -368,7 +368,7 @@ impl ResponseSource<'_> {
         let mut has_date = false;
         for (index, &(name, value)) in fields.iter().enumerate() {
             has_date |= check_response_field(name, value)
-                .map_err(|e| e.at(crate::FieldSection::Response, index))?;
+                .map_err(|e| e.at(crate::FieldSection::Response.field(index)))?;
         }
         Ok(has_date)
     }

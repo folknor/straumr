@@ -604,7 +604,9 @@ fn a_standalone_driver_says_what_it_answered_and_returns_what_it_could_not() {
     let mut stream = Memory::new(wire);
     stream.breaks_after = 1;
     let mut info = ContextInfo::default();
-    (info.id, info.listener) = (7, 3);
+    let id = straumr_server::ConnectionId::next();
+    info.connection.id = Some(id);
+    info.connection.listener = straumr_server::ListenerId(3);
     let ended = web::serve_connection(stream, &app, Config::default(), info, sink.clone().into());
     let ended: ConnectionError = ended.err().unwrap();
     assert_eq!(ended.phase, Phase::Response);
@@ -615,12 +617,11 @@ fn a_standalone_driver_says_what_it_answered_and_returns_what_it_could_not() {
         assert!(matches!(
             events.try_recv().unwrap(),
             ListenerEvent::Failure {
-                id: 7,
-                listener: 3,
+                info:straumr_server::ConnectionInfo{id:Some(got),listener:straumr_server::ListenerId(3),..},
                 phase: Phase::Handler,
                 cause: FailureCause::Application,
                 ..
-            }
+            } if got==id
         ));
     }
     assert!(events.try_recv().is_err());
@@ -629,9 +630,9 @@ fn a_standalone_driver_says_what_it_answered_and_returns_what_it_could_not() {
     stream.breaks_after = 0;
     let config = blocking::Config::default();
     let handler = |_: &straumr_server::RequestHead<'_>| -> Decision { panic!("no request") };
-    let info = blocking::ConnectionInfo {
-        id: 19,
-        listener: 4,
+    let info = straumr_server::ConnectionInfo {
+        id: Some(straumr_server::ConnectionId::next()),
+        listener: straumr_server::ListenerId(4),
         peer: straumr_server::Peer::Unix,
     };
     let ended = blocking::serve_connection(stream, config, info, sink, handler).unwrap_err();
@@ -641,13 +642,11 @@ fn a_standalone_driver_says_what_it_answered_and_returns_what_it_could_not() {
         matches!(
             event,
             ListenerEvent::Failure {
-                id: 19,
-                listener: 4,
-                peer: straumr_server::Peer::Unix,
+                info:straumr_server::ConnectionInfo{id:got,listener:straumr_server::ListenerId(4),peer:straumr_server::Peer::Unix},
                 phase: Phase::Head,
                 cause: FailureCause::Peer(peer),
                 ..
-            } if !matches!(peer, straumr_server::PeerError::OverLimit(_))
+            } if got==info.id && !matches!(peer, straumr_server::PeerError::OverLimit(_))
         ),
         "{event:?}"
     );
@@ -759,7 +758,7 @@ fn a_panic_of_an_upgrade_is_reported_wherever_its_stream_is() {
         assert!(matches!(
             support::next(&events),
             ListenerEvent::Panicked {
-                id: 1..,
+                info: straumr_server::ConnectionInfo { id: Some(_), .. },
                 phase: Phase::Upgrade,
                 ..
             }
@@ -827,7 +826,7 @@ fn a_fatal_accept_error_is_told_before_the_drain_ends() {
             matches!(
                 event,
                 ListenerEvent::AcceptFailed {
-                    listener: 0,
+                    listener: straumr_server::ListenerId(0),
                     ref error,
                 } if error.kind() == ErrorKind::InvalidInput
             ),
@@ -891,7 +890,7 @@ fn a_broken_listener_leaves_the_others_serving() {
                 .unwrap();
             let event = support::next(&events);
             assert!(
-                matches!(event, ListenerEvent::AcceptFailed { listener, .. } if listener == index),
+                matches!(event, ListenerEvent::AcceptFailed { listener, .. } if listener.0 == index),
                 "{event:?}"
             );
         }
@@ -905,7 +904,7 @@ fn a_broken_listener_leaves_the_others_serving() {
             .get_ref()
             .unwrap()
             .downcast_ref::<straumr_server::ListenerError>();
-        assert_eq!(ended.unwrap().listener(), 1);
+        assert_eq!(ended.unwrap().listener().0, 1);
         assert!(without_the_end(events).is_empty(), "reported twice");
     }
 }
@@ -1017,8 +1016,12 @@ fn a_body_of_an_inner_app_is_reported_for_the_connection() {
         }
     });
     let (events, reports) = mpsc::sync_channel(8);
+    let id = straumr_server::ConnectionId::next();
     let info = ContextInfo {
-        id: 7,
+        connection: straumr_server::ConnectionInfo {
+            id: Some(id),
+            ..Default::default()
+        },
         ..ContextInfo::default()
     };
     let wire = Memory::new(GET.as_bytes());
@@ -1036,7 +1039,7 @@ fn a_body_of_an_inner_app_is_reported_for_the_connection() {
     drop(kept.recv().unwrap());
     let event = reports.recv_timeout(patience()).unwrap();
     assert!(
-        matches!(event, ListenerEvent::Panicked { id: 7, .. }),
+        matches!(event, ListenerEvent::Panicked { info, .. } if info.id==Some(id)),
         "{event:?}"
     );
     let end = reports.recv_timeout(patience());
@@ -1071,7 +1074,7 @@ fn writes(length: usize) -> [Vec<usize>; 2] {
     blocking::serve_connection(
         wire,
         config,
-        blocking::ConnectionInfo::default(),
+        straumr_server::ConnectionInfo::default(),
         EventSink::default(),
         |_| -> Decision { Decision::Respond(ok().body(body.clone())) },
     )
@@ -1210,7 +1213,7 @@ fn a_listener_that_panics_takes_no_parked_session_along() {
     let mut told: Vec<_> = told
         .into_iter()
         .map(|event| match event {
-            ListenerEvent::Failure { id, cause, .. } => (id, cause),
+            ListenerEvent::Failure { info, cause, .. } => (info.id, cause),
             other => panic!("{other:?}"),
         })
         .collect();

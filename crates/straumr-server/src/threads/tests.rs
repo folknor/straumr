@@ -172,7 +172,7 @@ fn waiting_workers_keep_one_notice_and_room_for_work() {
     let threads = Threads::new(Timeout::Off);
     let (tx, rx) = mpsc::sync_channel(2);
     let worker = Worker {
-        id: 1,
+        id: WorkerId(1),
         tx,
         notified: Arc::default(),
     };

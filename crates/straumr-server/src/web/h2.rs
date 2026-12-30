@@ -1050,7 +1050,7 @@ impl<'a> Conn<'a> {
                     Event::Rejected { stream, reason, .. } => {
                         let refused = Http2Error::Request(reason);
                         self.whose
-                            .on_stream(stream.value())
+                            .on_stream(stream)
                             .failure(Phase::Head, refused.into());
                     }
                     Event::Priority { stream, priority } => {
@@ -1103,9 +1103,7 @@ impl<'a> Conn<'a> {
         let room = if self.draining {
             Room::Gone
         } else if self.places() >= self.max_streams {
-            self.whose
-                .on_stream(stream.value())
-                .turned_away(Refusal::Streams);
+            self.whose.on_stream(stream).turned_away(Refusal::Streams);
             Room::Full
         } else if self.busy(link, phase) {
             self.farewell = None;
@@ -1166,9 +1164,7 @@ impl<'a> Conn<'a> {
         let known = match (room, decision) {
             (Room::Full, _) | (Room::Gone, Ok(_)) => return,
             (room, Err((error, reason))) => {
-                self.whose
-                    .on_stream(stream.value())
-                    .failure(Phase::Head, reason);
+                self.whose.on_stream(stream).failure(Phase::Head, reason);
                 let Room::Yes = room else { return };
                 let framing = if complete {
                     BodyFraming::None
@@ -1231,7 +1227,7 @@ impl<'a> Conn<'a> {
             super::request::Mode::Duplex(Arc::clone(&busy)),
             &self.whose,
         );
-        whose.stream = Some(stream.value());
+        whose.stream = Some(stream);
         let mail = Mail::new(
             stream,
             Arc::clone(&self.bell),
@@ -1359,7 +1355,7 @@ impl<'a> Conn<'a> {
         if stream.work.is_none() {
             self.remove(number);
         }
-        self.whose.on_stream(number.value()).failure(phase, failed);
+        self.whose.on_stream(number).failure(phase, failed);
     }
 
     fn end_of_input(&mut self) {
@@ -1510,7 +1506,7 @@ impl<'a> Conn<'a> {
                     let failed = stream.whose.break_off(failed);
                     stream.whose.upload_over();
                     self.whose
-                        .on_stream(number.value())
+                        .on_stream(number)
                         .failure(Phase::Response, failed);
                     stream.halt();
                 }
@@ -1816,7 +1812,7 @@ impl<'a> Conn<'a> {
             }
         });
         self.whose
-            .on_stream(number.value())
+            .on_stream(number)
             .failure(Phase::Response, failed);
         if let Some(stream) = self.streams.get(&number) {
             self.engine

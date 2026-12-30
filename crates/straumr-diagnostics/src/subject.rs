@@ -18,11 +18,11 @@ pub enum EventSubject {
     Judgement(crate::JudgementId),
     /// A server as a whole, or one of its listeners.
     Server(crate::ServerId),
-    Identity(std::num::NonZeroU64),
-    SocketBinding(std::num::NonZeroU64),
+    Identity(crate::IdentityGeneration),
+    SocketBinding(crate::BindingId),
     KeyLog(crate::KeyLogId),
     /// A single invocation, also on late process reports after PID reuse.
-    ProxyHelper(std::num::NonZeroU64),
+    ProxyHelper(crate::HelperId),
 }
 
 /// As the events have it. The connection of a client is there once, so what is said of it is said
@@ -257,8 +257,14 @@ impl Event {
                 let level = if op.is_transport() { Debug } else { Warn };
                 parts(Some(Other(SftpSession(session))), (level, None))
             }
-            Self::HttpPortRejected { connection, .. }
-            | Self::HttpAlternateAddress { connection, .. }
+            Self::HttpPortRejected {
+                attempt: crate::AddressAttempt { connection, .. },
+                ..
+            }
+            | Self::HttpAlternateAddress {
+                attempt: crate::AddressAttempt { connection, .. },
+                ..
+            }
             | Self::HttpTransportClosed { connection, .. }
             | Self::HttpConnectionOpened { connection, .. }
             | Self::HttpConnectionRetired {
@@ -452,13 +458,15 @@ mod tests {
         TlsCause, TlsFailure, TlsRole,
     };
 
-    fn client(id: u64) -> ClientConnection {
+    fn client(id: usize) -> ClientConnection {
+        static IDS: std::sync::LazyLock<[crate::ConnectionId; 8]> =
+            std::sync::LazyLock::new(|| std::array::from_fn(|_| crate::ConnectionId::next()));
         ClientConnection {
-            id: crate::ConnectionId::inherited(id).unwrap(),
+            id: IDS[id],
             purpose: ClientPurpose::PacScript,
         }
     }
-    fn route(id: u64) -> ProxyRoute {
+    fn route(id: usize) -> ProxyRoute {
         ProxyRoute {
             connection: client(id),
             position: crate::RoutePosition::new(1, 2).unwrap(),
@@ -486,14 +494,12 @@ mod tests {
         // What came before it hides nothing of a failure.
         for earlier in [None, Some(HttpRetirement::GoAway)] {
             let failed = |failure| retired(HttpConnectionEnd::Failed { earlier, failure });
-            let client = failed(HttpFailure::OriginTls(TlsCause::Tls(failure)));
+            let event = failed(HttpFailure::OriginTls(TlsCause::Tls(failure)));
             assert_eq!(
-                client.subject(),
-                Some(EventSubject::Connection(
-                    crate::ConnectionId::inherited(3).unwrap()
-                ))
+                event.subject(),
+                Some(EventSubject::Connection(client(3).id))
             );
-            assert_eq!(client.judgement(), judgement);
+            assert_eq!(event.judgement(), judgement);
             let ours = failed(HttpFailure::OriginTls(TlsCause::Tls(TlsFailure::Signer)));
             assert_eq!(ours.level(), Level::Warn);
             assert_eq!(failed(HttpFailure::Protocol).judgement(), None);
@@ -519,8 +525,8 @@ mod tests {
             stream: None,
             connection: ServerConnection {
                 server: Some(crate::ServerId::next()),
-                id: crate::ConnectionId::inherited(2),
-                listener: 0,
+                id: Some(client(2).id),
+                listener: crate::ListenerId(0),
             },
             cause,
             phase: crate::ServerPhase::Handshake,
@@ -634,31 +640,31 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_is_no_subject() {
+    fn an_anonymous_request_can_still_name_its_server() {
         let request = |server, id| Event::ServerRequestTimeout {
             connection: ServerConnection {
                 server,
-                id: crate::ConnectionId::inherited(id),
-                listener: 0,
+                id,
+                listener: crate::ListenerId(0),
             },
             stream: None,
         };
         let server = crate::ServerId::next();
-        assert_eq!(request(None, 0).subject(), None);
+        assert_eq!(request(None, None).subject(), None);
         assert_eq!(
-            request(Some(server), 0).subject(),
+            request(Some(server), None).subject(),
             Some(EventSubject::Server(server))
         );
         for server in [None, Some(server)] {
             assert_eq!(
-                request(server, 2).subject(),
+                request(server, Some(client(2).id)).subject(),
                 Some(EventSubject::Connection(client(2).id))
             );
         }
         let late = |owner| Event::ProcessOutlivesKill {
             refused: None,
             owner,
-            pid: 1,
+            pid: crate::ProcessId(1),
             count: 1,
         };
         let session = late(ProcessOwner::SftpSession(crate::SessionId::TEST));
@@ -670,7 +676,7 @@ mod tests {
         let second = crate::HelperInvocation::new(crate::ProxyHelperQuery::NetworkManagerLease);
         let exit = |helper| Event::ProxyHelperFailed {
             helper,
-            pid: 1,
+            pid: crate::ProcessId(1),
             code: 8,
         };
         let delayed = late(ProcessOwner::ProxyHelper(first));
@@ -695,8 +701,8 @@ mod tests {
         let server = |id| Event::ServerTlsEstablished {
             connection: ServerConnection {
                 server: Some(crate::ServerId::next()),
-                id: crate::ConnectionId::inherited(id),
-                listener: 4,
+                id,
+                listener: crate::ListenerId(4),
             },
             handshake,
         };
@@ -709,18 +715,13 @@ mod tests {
             handshake,
         };
         for (event, number, of) in [
-            (http, Some(5), Some(client(5))),
-            (proxy, Some(5), Some(client(5))),
-            (server(5), Some(5), None),
-            (server(0), None, None),
+            (http, Some(client(5).id), Some(client(5))),
+            (proxy, Some(client(5).id), Some(client(5))),
+            (server(Some(client(5).id)), Some(client(5).id), None),
+            (server(None), None, None),
         ] {
             assert_eq!(event.handshake(), Some(handshake));
-            assert_eq!(
-                event.subject(),
-                number
-                    .and_then(crate::ConnectionId::inherited)
-                    .map(EventSubject::Connection)
-            );
+            assert_eq!(event.subject(), number.map(EventSubject::Connection));
             assert_eq!(event.client_connection(), of);
             assert_eq!(event.level(), Level::Debug);
         }
@@ -733,17 +734,19 @@ mod tests {
         let connection = client(6);
         for event in [
             Event::HttpAlternateAddress {
-                connection,
-                race: std::num::NonZeroU64::MIN,
-                attempt: 2,
+                attempt: crate::AddressAttempt {
+                    connection,
+                    race: crate::RaceId::next(),
+                    ordinal: crate::AddressOrdinal::new(2.try_into().unwrap()),
+                },
                 ipv6: false,
                 staggered: false,
             },
             Event::HttpDecodeRejected {
                 exchange: crate::HttpExchange {
                     connection,
-                    ordinal: 1,
-                    stream: Some(1),
+                    ordinal: crate::RequestOrdinal::new(std::num::NonZeroU64::MIN),
+                    stream: crate::StreamId::new(1),
                 },
                 coding: HttpCoding::Gzip,
                 cause: HttpDecodeRejection::Corrupt,
@@ -756,7 +759,7 @@ mod tests {
             Event::HttpDialFailureReused { connection },
             Event::HttpGoAway {
                 connection,
-                code: 0,
+                code: crate::H2ErrorCode(0),
             },
             Event::HttpLookupQueued { connection },
             Event::HttpRedirect {

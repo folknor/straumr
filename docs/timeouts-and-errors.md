@@ -1125,8 +1125,8 @@ events during a poll and delivers them after the outermost poll returns the conn
 
 Every event of a WebSocket has the number of its connection, which `straumr_ws::Connection::id()` gives
 as well. For one that `straumr-ws` dialled it is that of the dial. Pass the `id` of the HTTP server's
-connection (`req.info().id` in `straumr-server`) to `AcceptPolicy::upgrade`, and the events of the
-WebSocket go on under the number that the server's have. Zero there, and every opening on a stream of your own,
+connection (`req.info().connection.id` in `straumr-server`) to `AcceptPolicy::upgrade`, and the events of the
+WebSocket go on under the number that the server's have. `None` there, and every opening on a stream of your own,
 gives a new number. The Tokio driver keeps the first 64 reports in a turn in order, including those of nested
 connections, and sends one `WsReportsOmitted` with debug and warning counts for the rest.
 `WsEntropyUnavailable` identifies a failed mask refill on a live connection.
@@ -1273,8 +1273,8 @@ let server = Server::new(App::default())
     .with_events(tx);
 std::thread::spawn(move || {
     for event in events {
-        if let ListenerEvent::Failure { id, phase, cause: FailureCause::Application, error, .. } = event {
-            eprintln!("connection {id}, {phase:?}: {}", WithCauses(&error));
+        if let ListenerEvent::Failure { info, phase, cause: FailureCause::Application, error, .. } = event {
+            eprintln!("connection {:?}, {phase:?}: {}", info.id, WithCauses(&error));
         }
     }
 });
@@ -1321,17 +1321,17 @@ server.
 
 A process can have several servers, also with one `App`. These numbers tell them apart:
 
-- The `id` of a connection is unique in the process, in the events as in `ContextInfo::id`. So the log
+- The `ConnectionId` in `req.info().connection.id` is unique in the process. The same value appears in events. So the log
   of an application and the diagnostics can be joined by it alone.
 - `server`, in the diagnostics, is the number of a server in the process. `ServerStats::server()` has it, and `ServerListening` says which ports it has. It is `None` for a
   `serve_connection`, which has no server.
-- `listener` counts the listeners of one server, from the field `listener` of either web server, or is what
-  `blocking::Server::with_listener` was given. It is zero otherwise, so set it if the listeners of
+- `ListenerId` numbers the listeners of one server. The first is the `listener` field of either web server or what
+  `blocking::Server::with_listener` was given. It defaults to `ListenerId(0)`. Set it if the listeners of
   several servers have to be told apart by it.
 
-For a connection of your own pass its ID, listener number and peer in `blocking::ConnectionInfo`
-or `web::ContextInfo`. `next_connection_id()` gives an ID that no server has given or will give. The
-default identifies an in-process connection with both numbers zero.
+For a connection of your own pass its ID, listener number and peer in `ConnectionInfo`
+or `web::ContextInfo::connection`. `ConnectionId::next()` gives an ID that no server has given or will give. The
+default has an in-process peer, no connection ID and listener number zero.
 
 `Listening` says that a server is ready to accept, and on what. It is one event with all listeners,
 in which `Security::Hook` is a listener of `tcp_with`, whose hook may or may not do TLS. A stop can follow at once.

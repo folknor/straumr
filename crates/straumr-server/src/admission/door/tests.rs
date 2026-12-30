@@ -36,7 +36,7 @@ impl Driver for Nobody {
     #[cfg(all(feature = "web", feature = "tokio"))]
     fn handle(_: &()) {}
     type Call = ();
-    fn wake((): &mut (), _: u64, why: Why, _: bool) -> Option<()> {
+    fn wake((): &mut (), _: crate::ConnectionId, why: Why, _: bool) -> Option<()> {
         WOKEN.with_borrow_mut(|woken| woken.push(why));
         None
     }
@@ -78,7 +78,11 @@ fn linger_failure_precedes_queueing_and_does_not_retire_the_listener() {
         assert!(door.accepted(Position(0), Ok((operation, PEER))).is_none());
         let ListenerEvent::Failure {
             phase: crate::Phase::Setup,
-            listener: 7,
+            info:
+                crate::ConnectionInfo {
+                    listener: crate::ListenerId(7),
+                    ..
+                },
             error: seen,
             ..
         } = server.events.try_recv().unwrap()
@@ -122,7 +126,7 @@ fn server(
         admission,
         straumr_time::Timeout::Off,
         (
-            ListenerNumbers::new(7, sockets.len()).unwrap(),
+            ListenerNumbers::new(crate::ListenerId(7), sockets.len()).unwrap(),
             sockets.collect(),
         ),
         |_, _| (),
@@ -188,7 +192,7 @@ fn who_comes_is_let_in_waits_or_is_turned_away() {
     let clock = HandClock::new();
     let (server, mut door) = server(clock.handle(), 1, (1, 1));
     let first = door.accepted(Position(0), Ok(("first", PEER))).unwrap();
-    assert_eq!(first.arrival.origin.listener, 7);
+    assert_eq!(first.arrival.origin.key.listener, crate::ListenerId(7));
     assert!(door.accepted(Position(0), Ok(("second", PEER))).is_none());
     assert_eq!(server.rejected(), 0);
     assert!(door.accepted(Position(0), Ok(("third", PEER))).is_none());
@@ -219,7 +223,7 @@ fn nobody_gets_a_place_whose_time_is_up() {
                 .hall
                 .lock()
                 .places
-                .enter(first.arrival.id, Stage::Busy)
+                .enter(first.arrival.origin.key.id, Stage::Busy)
                 .kept()
         );
         assert!(door.accepted(Position(0), Ok(("second", PEER))).is_none());
@@ -320,7 +324,10 @@ fn the_listeners_take_turns_and_one_that_has_failed_has_none() {
     let told: Vec<_> = server.events.try_iter().collect();
     assert!(matches!(
         told[..],
-        [ListenerEvent::AcceptRetry { listener: 9, .. }]
+        [ListenerEvent::AcceptRetry {
+            listener: crate::ListenerId(9),
+            ..
+        }]
     ));
     // Even within the same streak a shortage must pause this listener.
     let shortage = io::ErrorKind::OutOfMemory.into();
@@ -330,7 +337,9 @@ fn the_listeners_take_turns_and_one_that_has_failed_has_none() {
     assert_eq!(open(&door, &now), [0, 1]);
     seats.push(door.accepted(Position(2), Ok(("b", PEER))));
     let told: Vec<_> = server.events.try_iter().collect();
-    let from = Streak::Accept { listener: 9 };
+    let from = Streak::Accept {
+        listener: crate::ListenerId(9),
+    };
     assert!(matches!(told[..], [ListenerEvent::Recovered { from: f, .. }] if f == from));
 
     // This one is gone, and the others keep their numbers.
@@ -339,7 +348,7 @@ fn the_listeners_take_turns_and_one_that_has_failed_has_none() {
     let told: Vec<_> = server.events.try_iter().collect();
     assert!(matches!(
         told[..],
-        [ListenerEvent::AcceptFailed { listener: 7, ref error }] if error.raw_os_error() == broken().raw_os_error()
+        [ListenerEvent::AcceptFailed { listener: crate::ListenerId(7), ref error }] if error.raw_os_error() == broken().raw_os_error()
     ));
     let now = wait(&mut door);
     assert_eq!(open(&door, &now), [1, 2]);
@@ -371,7 +380,7 @@ fn the_drain_survives_a_listener_failure_and_a_closed_channel() {
         .unwrap()
         .downcast_ref::<ListenerError>()
         .unwrap();
-    assert_eq!(listener.listener(), 7);
+    assert_eq!(listener.listener(), crate::ListenerId(7));
     assert_eq!(listener.error().raw_os_error(), broken().raw_os_error());
 }
 
@@ -409,7 +418,10 @@ fn the_error_of_the_last_listener_is_that_of_the_server() {
         assert!(matches!(
             told[..],
             [
-                ListenerEvent::AcceptFailed { listener: 7, .. },
+                ListenerEvent::AcceptFailed {
+                    listener: crate::ListenerId(7),
+                    ..
+                },
                 ListenerEvent::Rejected { .. }
             ]
         ));

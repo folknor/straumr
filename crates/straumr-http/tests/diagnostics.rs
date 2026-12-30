@@ -112,7 +112,7 @@ fn a_refused_coding_is_reported_once_with_its_reason() {
         let expected = [Event::HttpDecodeRejected {
             exchange: straumr_diagnostics::HttpExchange {
                 connection,
-                ordinal: 1,
+                ordinal: straumr_diagnostics::RequestOrdinal::new(std::num::NonZeroU64::MIN),
                 stream: None,
             },
             coding,

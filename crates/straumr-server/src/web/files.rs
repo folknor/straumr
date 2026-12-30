@@ -248,4 +248,4 @@ impl<'a> Embedded<'a> {
 }
 
 mod disk;
-pub use disk::{Directory, FileError, FileOperation};
+pub use disk::{Directory, FileError, FileOperation, Revision};

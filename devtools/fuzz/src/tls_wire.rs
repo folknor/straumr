@@ -196,12 +196,14 @@ impl Suite {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RecordNumber(u64);
 /// The key of one direction, with the number of the next record.
 pub struct RecordKey {
     aead: Aead,
     iv: Vec<u8>,
     tls13: bool,
-    number: u64,
+    number: RecordNumber,
 }
 
 impl RecordKey {
@@ -211,7 +213,7 @@ impl RecordKey {
             aead: Aead::new(&expanded),
             iv: iv.to_vec(),
             tls13: suite.tls13,
-            number: 0,
+            number: RecordNumber(0),
         }
     }
 
@@ -247,7 +249,7 @@ impl RecordKey {
     }
 
     fn nonce(&self) -> Nonce96 {
-        let number = self.number.to_be_bytes();
+        let number = self.number.0.to_be_bytes();
         let mut nonce = [0; 12];
         nonce[..self.iv.len()].copy_from_slice(&self.iv);
         if self.has_explicit_nonce() {
@@ -262,7 +264,7 @@ impl RecordKey {
 
     fn data12(&self, content: u8, version: [u8; 2], len: usize) -> Vec<u8> {
         let len = u16::try_from(len).unwrap().to_be_bytes();
-        [&self.number.to_be_bytes()[..], &[content], &version, &len].concat()
+        [&self.number.0.to_be_bytes()[..], &[content], &version, &len].concat()
     }
 
     /// The next record, with `padding` zeros if the version has room for them.
@@ -276,7 +278,7 @@ impl RecordKey {
             (header.clone(), Vec::new())
         } else {
             let explicit = if self.has_explicit_nonce() {
-                self.number.to_be_bytes().to_vec()
+                self.number.0.to_be_bytes().to_vec()
             } else {
                 Vec::new()
             };
@@ -289,7 +291,7 @@ impl RecordKey {
             self.data12(content, version, body.len())
         };
         let tag = self.aead.seal(nonce, &associated, &mut text).unwrap();
-        self.number += 1;
+        self.number.0 += 1;
         [&header[..], &explicit, &text, &tag.0].concat()
     }
 
@@ -312,7 +314,7 @@ impl RecordKey {
         self.aead
             .open(nonce, &associated, &mut text, &AeadTag(*tag))
             .ok()?;
-        self.number += 1;
+        self.number.0 += 1;
         if !self.tls13 {
             return Some((record.content, text));
         }

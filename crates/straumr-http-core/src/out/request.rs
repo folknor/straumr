@@ -420,7 +420,7 @@ impl Request {
                 } else {
                     self.fields.count() - self.generated
                 };
-                self.error = Some(error.at(section, index as usize));
+                self.error = Some(error.at(section.field(index as usize)));
             } else if generated {
                 self.generated += 1;
             }
@@ -681,7 +681,7 @@ mod tests {
             let mut out = Vec::new();
             assert_eq!(
                 ClientConn::new().send_request(&request, &mut out),
-                Err(UsageError::TraceCredential.at(section, index))
+                Err(UsageError::TraceCredential.at(section.field(index)))
             );
             assert!(out.is_empty());
         }
@@ -768,8 +768,10 @@ mod tests {
         assert!(matches!(
             error,
             UsageError::Field(crate::FieldFailure {
-                section: crate::FieldSection::Request,
-                index: 1,
+                position: crate::FieldPosition {
+                    section: crate::FieldSection::Request,
+                    index: 1
+                },
                 ..
             })
         ));
@@ -794,11 +796,11 @@ mod tests {
                 .header("host", "a")
                 .header("Host", "b")
                 .error(),
-            Some(UsageError::DuplicateHost.at(crate::FieldSection::Request, 1))
+            Some(UsageError::DuplicateHost.at(crate::FieldSection::Request.field(1)))
         );
         assert_eq!(
             Request::get("/").header("host", "a b").error(),
-            Some(UsageError::InvalidHost.at(crate::FieldSection::Request, 0))
+            Some(UsageError::InvalidHost.at(crate::FieldSection::Request.field(0)))
         );
         assert!(Request::get("/").header("host", "a").facts.has_host);
         assert_eq!(

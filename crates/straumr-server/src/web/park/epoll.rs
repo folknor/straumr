@@ -7,7 +7,7 @@ use rustix::{
 };
 
 /// The key of the bell, which wakes the poller's thread.
-const BELL: u64 = u64::MAX;
+const BELL: u64 = 0;
 
 pub(super) const NAME: &str = "epoll";
 pub(super) struct Sys {
@@ -25,7 +25,12 @@ impl Sys {
     }
     /// Watch until the next event, which removes the watch but for
     /// [`delete`](Self::delete).
-    pub fn add(&self, socket: &Endpoint, key: u64, interest: Interest) -> io::Result<()> {
+    pub fn add(
+        &self,
+        socket: &Endpoint,
+        key: super::WatchToken,
+        interest: Interest,
+    ) -> io::Result<()> {
         let mut flags = EventFlags::ONESHOT;
         if interest.input() {
             flags |= EventFlags::IN | EventFlags::RDHUP;
@@ -36,18 +41,23 @@ impl Sys {
         Ok(epoll::add(
             &self.epoll,
             socket.fd(),
-            EventData::new_u64(key),
+            EventData::new_u64(key.0.get() as u64),
             flags,
         )?)
     }
-    pub fn delete(&self, socket: &Endpoint, _key: u64, _: Interest) -> io::Result<()> {
+    pub fn delete(
+        &self,
+        socket: &Endpoint,
+        _key: super::WatchToken,
+        _: Interest,
+    ) -> io::Result<()> {
         super::removed(epoll::delete(&self.epoll, socket.fd()).map_err(Into::into))
     }
     pub fn ring(&self) {
         self.bell.ring();
     }
     /// An interruption is an error as well, of that kind.
-    pub fn wait(&self, keys: &mut Vec<u64>, timeout: Duration) -> io::Result<()> {
+    pub fn wait(&self, keys: &mut Vec<super::WatchToken>, timeout: Duration) -> io::Result<()> {
         let mut events = Vec::with_capacity(crate::tuning::web::READY_EVENTS);
         let timeout = timespec(timeout);
         // real-time: on a clock of another time, the timer rings the bell.
@@ -60,7 +70,12 @@ impl Sys {
             let data = event.data;
             match data.u64() {
                 BELL => sound &= self.bell.drain(),
-                key => keys.push(key),
+                key => keys.push(
+                    usize::try_from(key)
+                        .ok()
+                        .and_then(super::WatchToken::new)
+                        .ok_or(io::ErrorKind::InvalidData)?,
+                ),
             }
         }
         super::sound(sound)

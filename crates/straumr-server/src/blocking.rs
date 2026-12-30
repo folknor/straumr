@@ -284,13 +284,7 @@ where
     }
 }
 
-/// Identity assigned by the caller's accept loop for connection reports.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ConnectionInfo {
-    pub id: u64,
-    pub listener: usize,
-    pub peer: crate::Peer,
-}
+use crate::ConnectionInfo;
 
 /// Drive a blocking stream. A head read can include body bytes. No further
 /// reads are made before the handler decides whether to collect the body.
@@ -316,9 +310,7 @@ where
 {
     let whose = Whose {
         stream: None,
-        id: info.id,
-        listener: info.listener,
-        peer: info.peer,
+        info,
         events: events.weak(),
         #[cfg(feature = "web")]
         busy: None,

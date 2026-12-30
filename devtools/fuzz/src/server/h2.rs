@@ -449,7 +449,7 @@ pub fn check(run: &Outcome) -> BTreeMap<u32, Got> {
             continue;
         };
         assert!(answered.insert(mark), "one answer on two streams");
-        let entry = &run.log[mark];
+        let entry = &run.log[mark.0];
         let asked = client.streams.get(stream).expect("a stream of the client");
         assert!(asked.is(entry), "{stream} has the answer to {entry:?}");
         got.check(entry, &asked.body);

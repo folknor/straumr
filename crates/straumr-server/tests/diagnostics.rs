@@ -10,14 +10,11 @@ use std::{
     thread,
     time::Duration,
 };
-use straumr_diagnostics::{
-    Event, ServerConnection, ServerIdentityStage as Stage, ServerSecurity, ServerTransport,
-};
+use straumr_diagnostics::{Event, ServerIdentityStage as Stage, ServerSecurity, ServerTransport};
 use straumr_server::{
-    BodyError, BodyLimit, FinalStatus, ListenerEvent, ListenerTransport, Method, Response,
-    Security,
+    BodyError, BodyLimit, ConnectionId, FinalStatus, ListenerEvent, ListenerId, ListenerTransport,
+    Method, Response, Security,
     blocking::{self, Decision},
-    next_connection_id,
     tls::{Acceptor, Identity, straumr_tls::tls::ServerConfig},
     web::{self, App, runtime},
 };
@@ -45,7 +42,11 @@ fn seen<T>(of: impl Fn(Event) -> Option<T>) -> Vec<T> {
 fn app() -> App {
     let mut app = App::default();
     app.route(Method::GET, "/", BodyLimit(0), |req| async move {
-        let body = format!("{} {}", req.info().id, req.info().listener);
+        let body = format!(
+            "{} {}",
+            req.info().connection.id.unwrap(),
+            req.info().connection.listener
+        );
         Response::text(FinalStatus::OK, &body)
     });
     let inner = Arc::new(app);
@@ -87,7 +88,7 @@ fn on_threads(
         .tls(secure, acceptor)
         .with_events(tx);
     server.app = Arc::clone(shared);
-    server.listener = first;
+    server.listener = ListenerId(first);
     let stop = server.shutdown_handle();
     let serving = thread::spawn(move || server.serve().unwrap());
     let ListenerEvent::Listening { listeners } = events.recv_timeout(patience()).unwrap() else {
@@ -95,7 +96,7 @@ fn on_threads(
     };
     let told: Vec<_> = listeners
         .iter()
-        .map(|on| (on.listener, on.transport, on.security))
+        .map(|on| (on.listener.0, on.transport, on.security))
         .collect();
     let tcp = |at: usize| ListenerTransport::Tcp {
         address: Ok(addrs[at]),
@@ -124,7 +125,7 @@ fn on_tokio(
 ) {
     let mut server = runtime::Server::new(App::default());
     server.app = Arc::clone(shared);
-    server.listener = first;
+    server.listener = ListenerId(first);
     let stats = server.stats();
     let mut found = None;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -153,7 +154,7 @@ fn on_tokio(
 fn servers_that_share_an_app_can_be_told_apart() {
     listen();
     let shared = Arc::new(app());
-    let own = next_connection_id();
+    let own = ConnectionId::next().get();
     let servers = [
         (0, on_threads(&shared, 0)),
         (0, on_tokio(&shared, 0)),
@@ -172,12 +173,16 @@ fn servers_that_share_an_app_can_be_told_apart() {
             Event::ServerAccepted { connection } if connection.server == server => Some(connection),
             _ => None,
         });
-        let expected = answers.iter().map(|&(id, listener)| ServerConnection {
-            server,
-            id: straumr_diagnostics::ConnectionId::inherited(id),
-            listener,
-        });
-        assert_eq!(accepted, expected.collect::<Vec<_>>());
+        let expected = answers
+            .iter()
+            .map(|&(id, listener)| (server, Some(id), ListenerId(listener)));
+        assert_eq!(
+            accepted
+                .iter()
+                .map(|c| (c.server, c.id.map(ConnectionId::get), c.listener))
+                .collect::<Vec<_>>(),
+            expected.collect::<Vec<_>>()
+        );
 
         let listening = seen(|event| match event {
             Event::ServerListening {
@@ -185,7 +190,7 @@ fn servers_that_share_an_app_can_be_told_apart() {
                 listener,
                 transport,
                 security,
-            } if of == server => Some((listener, transport, security)),
+            } if of == server => Some((listener.0, transport, security)),
             _ => None,
         });
         let tcp = |at: usize| ServerTransport::Tcp {
@@ -222,7 +227,7 @@ fn a_channel_that_is_full_is_told_to_the_diagnostics() {
     // That it listens takes the one place.
     let (tx, events) = mpsc::sync_channel(1);
     let serving = thread::spawn(move || {
-        let server = server.with_events(tx).with_listener(3);
+        let server = server.with_events(tx).with_listener(ListenerId(3));
         server.serve(|_| -> Answer { panic!("test panic of a handler") })
     });
     for _ in 0..5 {
@@ -241,7 +246,7 @@ fn a_channel_that_is_full_is_told_to_the_diagnostics() {
     assert_eq!(told, [1, 2, 4]);
     let panicked = seen(|event| match event {
         Event::ServerPanicked { connection, .. } if connection.server == server => {
-            Some(connection.listener)
+            Some(connection.listener.0)
         }
         _ => None,
     });

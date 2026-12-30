@@ -444,7 +444,11 @@ fn parts_and_whole_requests_are_arguments() {
         let Peer::Tcp(peer) = peer else {
             return Err(FinalStatus::FORBIDDEN);
         };
-        Ok(Json((peer.port(), info.id, head.view().path().to_owned())))
+        Ok(Json((
+            peer.port(),
+            info.connection.id.map(straumr_server::ConnectionId::get),
+            head.view().path().to_owned(),
+        )))
     };
     app.route(Method::GET, "/info", LIMIT, typed(&(), info));
     app.route(
@@ -525,12 +529,15 @@ fn parts_and_whole_requests_are_arguments() {
     let from_tcp = Request::build(Method::GET, "/info")
         .header("host", "a")
         .info(straumr_server::web::ContextInfo {
-            peer: Peer::Tcp(SocketAddr::from(([127, 0, 0, 1], 9))),
+            connection: straumr_server::ConnectionInfo {
+                peer: Peer::Tcp(SocketAddr::from(([127, 0, 0, 1], 9))),
+                ..Default::default()
+            },
             ..Default::default()
         })
         .body("")
         .unwrap();
-    assert_eq!(text(&app.call_blocking(from_tcp)), r#"[9,0,"/info"]"#);
+    assert_eq!(text(&app.call_blocking(from_tcp)), r#"[9,null,"/info"]"#);
     let form = "application/x-www-form-urlencoded";
     let multipart = "--b\r\nContent-Disposition: form-data; name=a\r\n\r\nhi\r\n--b--";
     for (request, status, body) in [

@@ -652,7 +652,7 @@ impl ConnectionError {
 /// The kind is the same in both.
 /// The original, with the code of the operating system, is its source.
 pub struct ListenerError {
-    listener: usize,
+    listener: crate::ListenerId,
     operation: ListenerOperation,
     error: Arc<io::Error>,
 }
@@ -679,7 +679,7 @@ impl ListenerError {
 
     /// `operation` completes "could not".
     pub(crate) fn wrap(
-        listener: usize,
+        listener: crate::ListenerId,
         operation: ListenerOperation,
         error: Arc<io::Error>,
     ) -> io::Error {
@@ -693,7 +693,7 @@ impl ListenerError {
         )
     }
     /// Which listener it was, counted as in the [`ListenerEvent`](crate::ListenerEvent)s.
-    pub fn listener(&self) -> usize {
+    pub fn listener(&self) -> crate::ListenerId {
         self.listener
     }
     /// What the listener said, with its `raw_os_error()`.

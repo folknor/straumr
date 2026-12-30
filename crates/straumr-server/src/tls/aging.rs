@@ -28,7 +28,7 @@ impl Warning {
 /// Only the leaf counts. A certificate above it that is over can be one that clients do
 /// without, sent for the sake of old ones.
 pub(super) struct Aging {
-    pub(super) generation: std::num::NonZeroU64,
+    pub(super) generation: straumr_diagnostics::IdentityGeneration,
     validity: Validity,
     /// A bit for each [`Warning`]. The clock can be set, and go back.
     told: AtomicU8,
@@ -36,9 +36,8 @@ pub(super) struct Aging {
 
 impl Aging {
     pub fn of(validity: Validity) -> Self {
-        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self {
-            generation: straumr_diagnostics::allocate(&LAST),
+            generation: straumr_diagnostics::IdentityGeneration::next(),
             validity,
             told: AtomicU8::new(0),
         }

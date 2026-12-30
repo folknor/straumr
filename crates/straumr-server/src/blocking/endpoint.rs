@@ -382,7 +382,7 @@ impl Source {
         }
     }
     /// What there is to tell of it, as this listener.
-    pub(super) fn listens_on(&self, listener: usize) -> ListensOn {
+    pub(super) fn listens_on(&self, listener: crate::ListenerId) -> ListensOn {
         let (transport, security) = match self {
             Self::Tcp(socket, security) => {
                 (ListenerTransport::tcp(socket.local_addr()), security.told())

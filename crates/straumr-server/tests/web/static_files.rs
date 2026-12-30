@@ -259,7 +259,7 @@ fn disk_variants_and_traversal() {
             404
         );
     }
-    let release = Directory::open_release(&root, 42).unwrap();
+    let release = Directory::open_release(&root, straumr_server::web::files::Revision(42)).unwrap();
     let published = release.serve(
         &head("Accept-Encoding: br\r\n").view(),
         RawPath::new("a"),
@@ -322,7 +322,8 @@ fn disk_ranges_resume_only_the_selected_representation() {
         std::str::from_utf8(value).unwrap().to_owned()
     };
     let local = Directory::open(root.path()).unwrap();
-    let release = Directory::open_release(root.path(), 42).unwrap();
+    let release =
+        Directory::open_release(root.path(), straumr_server::web::files::Revision(42)).unwrap();
     for dir in [&local, &release] {
         let full = serve(dir, "Accept-Encoding: identity\r\n");
         assert_eq!(

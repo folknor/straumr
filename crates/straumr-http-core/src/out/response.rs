@@ -378,7 +378,7 @@ impl<S: Copy> Head<S> {
     /// let mut conn = ServerConn::new();
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     /// let _ = conn.poll();
-    /// assert_eq!(conn.respond(&bad, &mut Vec::new()), Err(UsageError::ReservedHeader.at(straumr_http_core::FieldSection::Response,0)));
+    /// assert_eq!(conn.respond(&bad, &mut Vec::new()), Err(UsageError::ReservedHeader.at(straumr_http_core::FieldSection::Response.field(0))));
     /// ```
     #[must_use]
     pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
@@ -387,8 +387,9 @@ impl<S: Copy> Head<S> {
             let added =
                 check_response_field(name, value).and_then(|_| self.fields.push(name, value));
             if let Err(error) = added {
-                self.extra.get_or_insert_default().error =
-                    Some(error.at(crate::FieldSection::Response, self.fields.count() as usize));
+                self.extra.get_or_insert_default().error = Some(
+                    error.at(crate::FieldSection::Response.field(self.fields.count() as usize)),
+                );
             }
         }
         self
@@ -792,25 +793,25 @@ mod tests {
             Response::new(crate::FinalStatus::OK)
                 .header("Transfer-Encoding", "chunked")
                 .error(),
-            Some(UsageError::ReservedHeader.at(crate::FieldSection::Response, 0))
+            Some(UsageError::ReservedHeader.at(crate::FieldSection::Response.field(0)))
         );
         assert_eq!(
             Response::new(crate::FinalStatus::OK)
                 .header("bad name", "x")
                 .error(),
-            Some(UsageError::InvalidHeaderName.at(crate::FieldSection::Response, 0))
+            Some(UsageError::InvalidHeaderName.at(crate::FieldSection::Response.field(0)))
         );
         assert_eq!(
             Response::new(crate::FinalStatus::OK)
                 .header("x", "a\r\nInjected: 1")
                 .error(),
-            Some(UsageError::BareCr.at(crate::FieldSection::Response, 0))
+            Some(UsageError::BareCr.at(crate::FieldSection::Response.field(0)))
         );
         assert_eq!(
             Response::new(crate::FinalStatus::OK)
                 .header("x", " padded")
                 .error(),
-            Some(UsageError::InvalidHeaderValue.at(crate::FieldSection::Response, 0))
+            Some(UsageError::InvalidHeaderValue.at(crate::FieldSection::Response.field(0)))
         );
         // The first error sticks.
         let r = Response::new(crate::FinalStatus::OK)
@@ -818,7 +819,7 @@ mod tests {
             .header("connection", "close");
         assert_eq!(
             r.error(),
-            Some(UsageError::InvalidHeaderName.at(crate::FieldSection::Response, 0))
+            Some(UsageError::InvalidHeaderName.at(crate::FieldSection::Response.field(0)))
         );
         let bad = Response::new(crate::FinalStatus::OK)
             .header("x", "ok")
@@ -826,7 +827,7 @@ mod tests {
             .header("z", " padded");
         assert_eq!(
             bad.validate(),
-            Err(UsageError::InvalidHeaderValue.at(crate::FieldSection::Response, 1))
+            Err(UsageError::InvalidHeaderValue.at(crate::FieldSection::Response.field(1)))
         );
     }
 
@@ -918,7 +919,7 @@ mod tests {
             .without_header("upgrade");
         assert_eq!(
             r.validate(),
-            Err(UsageError::ReservedHeader.at(crate::FieldSection::Response, 1))
+            Err(UsageError::ReservedHeader.at(crate::FieldSection::Response.field(1)))
         );
         assert_eq!(r.fields(), b"x: 1\r\n");
     }

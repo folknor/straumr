@@ -1,4 +1,7 @@
 //! Whose turn it is to dial, among the callers that can share a connection.
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
+struct CallerId(u64);
+
 use super::{dial::Driven, pool::DialLease, *};
 use crate::locks::GateLock;
 use std::{collections::BTreeMap, sync::Weak, task::Waker};
@@ -31,12 +34,12 @@ struct State {
     last: u64,
     /// A negotiated fallback releases the callers already waiting for that
     /// dial, even if its connection closes before they are polled.
-    fallback: Option<(u64, Stamp)>,
+    fallback: Option<(CallerId, Stamp)>,
     /// How many callers have a [`Spot`], also those that are in no queue.
     spots: usize,
     /// Those that wait and were polled since they last had the turn, in the order in which
     /// they came. Without a waker if they were woken to look around.
-    queue: BTreeMap<u64, Option<CallerWaker>>,
+    queue: BTreeMap<CallerId, Option<CallerWaker>>,
     /// If there is none, nobody is in the queue.
     turn: Option<Turn>,
     /// The answer to all that have a spot. A gate with one is of no use to others.
@@ -57,7 +60,7 @@ struct Turn {
 #[derive(PartialEq, Eq)]
 enum Owner {
     Clearing,
-    Caller(u64),
+    Caller(CallerId),
 }
 
 enum Hold {
@@ -91,7 +94,7 @@ impl State {
         next.and_then(|(_, waker)| waker)
     }
 
-    fn holds(&self, id: u64) -> bool {
+    fn holds(&self, id: CallerId) -> bool {
         self.turn
             .as_ref()
             .is_some_and(|turn| turn.id == Owner::Caller(id))
@@ -116,7 +119,7 @@ pub(super) enum Look<'a> {
 /// The place of one caller, until it goes. It can lose its turn, but not its order.
 pub(super) struct Spot {
     gate: Arc<Gate>,
-    id: u64,
+    id: CallerId,
 }
 
 impl Gate {
@@ -124,7 +127,7 @@ impl Gate {
         let mut state = self.0.lock();
         state.last += 1;
         state.spots += 1;
-        let id = state.last;
+        let id = CallerId(state.last);
         drop(state);
         Spot { gate: self, id }
     }
@@ -377,7 +380,7 @@ impl Spot {
 
     pub fn fallback(&self, opened: Stamp) -> Vec<CallerWaker> {
         let mut state = self.gate.0.lock();
-        state.fallback = Some((state.last, opened));
+        state.fallback = Some((CallerId(state.last), opened));
         state.queue.values_mut().filter_map(Option::take).collect()
     }
 

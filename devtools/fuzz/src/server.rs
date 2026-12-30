@@ -322,7 +322,7 @@ impl Entry {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Got {
     status: u16,
-    mark: Option<usize>,
+    mark: Option<RequestNumber>,
     body: Vec<u8>,
     /// There is room for trailers behind such a body.
     chunked: bool,
@@ -339,7 +339,11 @@ impl Got {
     fn field(&mut self, name: &str, value: &[u8]) {
         if name.eq_ignore_ascii_case("x-n") {
             let text = std::str::from_utf8(value).expect("a mark");
-            assert_eq!(self.mark.replace(text.parse().expect("a number")), None);
+            assert_eq!(
+                self.mark
+                    .replace(RequestNumber(text.parse().expect("a number"))),
+                None
+            );
         }
     }
 
@@ -370,8 +374,10 @@ impl Got {
     }
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+struct RequestNumber(usize);
 /// The number of the request that a connection was handed over with, and the bytes behind it.
-type Handoff = (usize, Vec<u8>);
+type Handoff = (RequestNumber, Vec<u8>);
 
 /// What one run came to.
 struct Outcome {
@@ -446,7 +452,7 @@ async fn take(body: &mut Body, most: usize, own: &Own) -> io::Result<()> {
         let read = body.read(&mut buf[..size]).await;
         let at = own.delivered.load(Ordering::Relaxed);
         let mut log = locked(&own.log);
-        let entry = &mut log[own.number];
+        let entry = &mut log[own.number.0];
         entry.read_at = at;
         match read {
             Ok(0) => {
@@ -470,12 +476,12 @@ async fn take(body: &mut Body, most: usize, own: &Own) -> io::Result<()> {
 struct Own {
     log: Log,
     delivered: Arc<AtomicUsize>,
-    number: usize,
+    number: RequestNumber,
     ready: u8,
 }
 impl Own {
     fn intend(&self, change: impl FnOnce(&mut Entry)) {
-        change(&mut locked(&self.log)[self.number]);
+        change(&mut locked(&self.log)[self.number.0]);
     }
 }
 
@@ -490,7 +496,7 @@ const UPGRADE: u8 = b'h';
 /// What the handler does with a request is in the first letter of its path.
 async fn handle(req: Request, own: Own) -> io::Result<Reply> {
     let ok = || Response::new(FinalStatus::OK);
-    let letter = locked(&own.log)[own.number].letter;
+    let letter = locked(&own.log)[own.number.0].letter;
     let clock = Arc::clone(req.info().clocks.clock());
     let protocol = upgrade(&req);
     let mut body = req.body();
@@ -499,14 +505,14 @@ async fn handle(req: Request, own: Own) -> io::Result<Reply> {
     }
     Ok(match letter {
         b'a' => {
-            let read = locked(&own.log)[own.number].read.clone();
+            let read = locked(&own.log)[own.number.0].read.clone();
             ok().body(read).into()
         }
         b'b' => ok().body("early").into(),
         b'c' => {
             take(&mut body, 5, &own).await?;
             drop(body);
-            let read = locked(&own.log)[own.number].read.clone();
+            let read = locked(&own.log)[own.number.0].read.clone();
             ok().body(read).into()
         }
         b'd' => {
@@ -596,7 +602,7 @@ fn app(log: &Log, delivered: &Arc<AtomicUsize>, stop: &StopSource, ready: u8) ->
         let number = {
             let mut log = locked(&log);
             log.push(entry);
-            log.len() - 1
+            RequestNumber(log.len() - 1)
         };
         let _none = req.values.insert(number);
         async move {
@@ -607,14 +613,14 @@ fn app(log: &Log, delivered: &Arc<AtomicUsize>, stop: &StopSource, ready: u8) ->
                 next.run(req).await
             };
             let mut log = locked(&log);
-            let entry = &mut log[number];
+            let entry = &mut log[number.0];
             entry.status = reply.response().status().as_u16();
             if let Some(body) = reply.body_bytes() {
                 // Of the handler, or in the place of what it has made.
                 entry.body = body.to_vec();
                 (entry.trailers, entry.fails, entry.echo) = (false, false, false);
             }
-            reply.header("x-n", number.to_string())
+            reply.header("x-n", number.0.to_string())
         }
     });
     for method in [Method::GET, Method::POST] {

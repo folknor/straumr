@@ -593,7 +593,8 @@ fn test_reserved_names_0_4_are_refused_in_any_case() {
                     &Response::new(straumr_http_core::FinalStatus::OK).header(&spelled, "x"),
                     &mut out
                 ),
-                Err(UsageError::ReservedHeader.at(straumr_http_core::FieldSection::Response, 0)),
+                Err(UsageError::ReservedHeader
+                    .at(straumr_http_core::FieldSection::Response.field(0))),
                 "response {spelled}"
             );
             let fields = [(spelled.as_str(), &b"x"[..])];
@@ -605,7 +606,8 @@ fn test_reserved_names_0_4_are_refused_in_any_case() {
             assert_eq!(
                 conn.prepare_response(&head)
                     .map(|prepared| prepared.commit(None, &mut out)),
-                Err(UsageError::ReservedHeader.at(straumr_http_core::FieldSection::Response, 0)),
+                Err(UsageError::ReservedHeader
+                    .at(straumr_http_core::FieldSection::Response.field(0))),
                 "borrowed {spelled}"
             );
             assert!(out.is_empty(), "{spelled}");
@@ -622,7 +624,8 @@ fn test_reserved_names_0_4_are_refused_in_any_case() {
             let sent = ClientConn::new().send_request(&request, &mut Vec::new());
             assert_eq!(
                 sent,
-                Err(UsageError::ReservedHeader.at(straumr_http_core::FieldSection::Request, 1)),
+                Err(UsageError::ReservedHeader
+                    .at(straumr_http_core::FieldSection::Request.field(1))),
                 "request {spelled}"
             );
         }
@@ -854,7 +857,7 @@ fn trace_never_sends_content_or_credentials() {
     ] {
         assert_eq!(
             client.send_request(&trace().header(name, "value"), &mut out),
-            Err(UsageError::TraceCredential.at(straumr_http_core::FieldSection::Request, 1))
+            Err(UsageError::TraceCredential.at(straumr_http_core::FieldSection::Request.field(1)))
         );
     }
     assert!(out.is_empty());

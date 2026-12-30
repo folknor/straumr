@@ -50,7 +50,7 @@ fn each_wait_accepts_only_its_signals() {
         let (_peer, socket) = pair();
         for signal in 0..4 {
             let serial = poller.park(
-                1,
+                crate::test_key(1, 0),
                 socket.clone(),
                 interest,
                 Times::default(),
@@ -58,36 +58,41 @@ fn each_wait_accepts_only_its_signals() {
             );
             poller.recall(serial.unwrap().stale());
             assert_eq!(poller.parked(), 1);
-            let token = poller.table().parked[&1].token.unwrap_or(u64::MAX);
+            let token = poller.table().parked[&crate::test_id(1)]
+                .token
+                .unwrap_or(WatchToken::new(usize::MAX).unwrap());
             match signal {
                 0 => {
                     poller.ready(token, Now::by(&*system()));
                     assert_eq!(poller.parked() == 0, ready, "{interest:?}");
                 }
-                1 => assert_eq!(poller.notify(1), notify, "{interest:?}"),
+                1 => assert_eq!(poller.notify(crate::test_id(1)), notify, "{interest:?}"),
                 2 if ready => {
                     // No registration survived the backend watch attempt.
                     let mut table = poller.table();
-                    let parked = table.parked.get_mut(&1).unwrap();
-                    poller.unwatch(1, parked);
+                    let parked = table.parked.get_mut(&crate::test_id(1)).unwrap();
+                    poller.unwatch(crate::test_id(1), parked);
                     parked.unwatched = true;
                     drop(table);
                     poller.ready(token, Now::by(&*system()));
                     assert_eq!(poller.parked(), 1);
                 }
                 _ => {
-                    poller.rouse(1);
+                    poller.rouse(crate::test_id(1));
                     let table = poller.table();
                     assert_eq!(
-                        table.parked.get(&1).is_none_or(|p| p.roused),
+                        table
+                            .parked
+                            .get(&crate::test_id(1))
+                            .is_none_or(|p| p.roused),
                         called,
                         "{interest:?}"
                     );
                 }
             }
-            poller.forget(1);
+            poller.forget(crate::test_id(1));
             if !interest.signals().pump {
-                drop(poller.take_if(1, |_| true));
+                drop(poller.take_if(crate::test_id(1), |_| true));
             }
             assert_eq!(poller.parked(), 0);
         }

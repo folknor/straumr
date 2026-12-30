@@ -19,11 +19,22 @@ use straumr_diagnostics::{DiscoveryAction, DiscoveryCause, DiscoveryStage, Proxy
 
 /// Clones of the same cache result share one notice. Never hold a lock
 /// across delivery, since a listener may repeat this lookup.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct Generation {
+    id: straumr_diagnostics::DiscoveryGeneration,
     told: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
-    pub(crate) missed: Option<(DiscoveryStage, usize)>,
+    pub(crate) missed: Option<(DiscoveryStage, straumr_diagnostics::CandidateIndex)>,
+}
+impl Default for Generation {
+    fn default() -> Self {
+        Self {
+            id: straumr_diagnostics::DiscoveryGeneration::next(),
+            told: Arc::default(),
+            #[cfg(all(feature = "pac", any(test, not(any(windows, target_os = "macos")))))]
+            missed: None,
+        }
+    }
 }
 impl Generation {
     /// Native engines evaluate per target and supply no shared cache entry.
@@ -48,15 +59,14 @@ impl Generation {
         &self,
         origin: Option<ProxySettingsOrigin>,
         stage: DiscoveryStage,
-        candidate: Option<usize>,
+        candidate: Option<straumr_diagnostics::CandidateIndex>,
         cause: DiscoveryCause,
         action: DiscoveryAction,
     ) {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static LAST: AtomicU64 = AtomicU64::new(0);
+        use std::sync::atomic::Ordering;
         if !self.told.swap(true, Ordering::Relaxed) {
             straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyDiscovery {
-                generation: straumr_diagnostics::allocate(&LAST),
+                generation: self.id,
                 origin,
                 stage,
                 candidate,
@@ -175,14 +185,14 @@ pub enum PacRejection {
 pub struct PacAnswer {
     routes: Vec<Route>,
     skipped: usize,
-    first_rejected: Option<(usize, PacRejection)>,
+    first_rejected: Option<(straumr_diagnostics::PacEntryIndex, PacRejection)>,
     pub truncated: bool,
 }
 impl PacAnswer {
     pub fn skipped(&self) -> usize {
         self.skipped
     }
-    pub fn first_rejected(&self) -> Option<(usize, PacRejection)> {
+    pub fn first_rejected(&self) -> Option<(straumr_diagnostics::PacEntryIndex, PacRejection)> {
         self.first_rejected
     }
 
@@ -220,7 +230,9 @@ pub(crate) fn collect(entries: impl IntoIterator<Item = Entry>) -> Result<PacAns
         match entry {
             Err(why) => {
                 answer.skipped += 1;
-                answer.first_rejected.get_or_insert((index, why));
+                answer
+                    .first_rejected
+                    .get_or_insert((straumr_diagnostics::PacEntryIndex::new(index), why));
             }
             Ok(Route::Direct) if answer.skipped != 0 && answer.routes.is_empty() => {
                 return Err(UNUSABLE);
@@ -272,7 +284,13 @@ fn skipped_answers_preserve_order_and_stop_at_capacity() {
     ))
     .unwrap();
     assert_eq!(answer.skipped, 2);
-    assert_eq!(answer.first_rejected, Some((1, PacRejection::Port)));
+    assert_eq!(
+        answer.first_rejected,
+        Some((
+            straumr_diagnostics::PacEntryIndex::new(1),
+            PacRejection::Port
+        ))
+    );
     assert!(answer.truncated);
     assert_eq!(
         answer.routes()[0],

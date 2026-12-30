@@ -935,8 +935,8 @@ impl<M> Engine<M> {
             && let Err(status) = &completion.outcome
         {
             straumr_diagnostics::report!(straumr_diagnostics::Event::SftpCloseRefused {
-                request: id.get(),
-                status: status.code.as_raw(),
+                request: id,
+                status: status.code,
                 abandoned,
                 session: self.id()
             });

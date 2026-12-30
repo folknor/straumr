@@ -1,4 +1,7 @@
 //! The threads that a server runs its work on, kept for the next when they are done.
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
+struct WorkerId(u64);
+
 use crate::{
     events::WeakSink,
     locks::{RefusingLock, SpareLock},
@@ -82,7 +85,7 @@ impl Idle {
 /// in the list, in a [`Reserved`] or with the job the thread has. An idle
 /// thread has neither this nor the pool, so it ends when nobody else has.
 struct Worker {
-    id: u64,
+    id: WorkerId,
     tx: mpsc::SyncSender<Message>,
     notified: Arc<AtomicBool>,
 }
@@ -252,7 +255,7 @@ impl Threads {
         if self.0.barren.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::OutOfMemory.into());
         }
-        let id = self.0.ids.fetch_add(1, Ordering::Relaxed);
+        let id = WorkerId(self.0.ids.fetch_add(1, Ordering::Relaxed));
         // One idle notice and one guaranteed slot for the unique reservation.
         let (tx, rx) = mpsc::sync_channel(2);
         let pool = Arc::downgrade(&self.0);
@@ -284,7 +287,7 @@ impl Threads {
     /// panicking job ends its thread, which was in no idle list at the time.
     fn work(
         pool: &Weak<Pool>,
-        id: u64,
+        id: WorkerId,
         jobs: &mpsc::Receiver<Message>,
         host: crate::clock::HostTime,
     ) {

@@ -378,7 +378,7 @@ fn settings_that_change(target: &Target, events: impl Fn() -> Vec<Event>) {
     let skipped = |index| Event::ProxyBypassEntrySkipped {
         list: ProxyBypassList::System(ProxySettingsOrigin::Gnome),
         reversed: false,
-        index,
+        index: straumr_diagnostics::BypassIndex::new(index),
     };
     let kde = |kind: std::io::ErrorKind| {
         Err(Error::KdeSettings {
@@ -426,7 +426,7 @@ fn entries_that_cannot_be_read(events: impl Fn() -> Vec<Event>) {
     let skipped = |list, reversed| Event::ProxyBypassEntrySkipped {
         list,
         reversed,
-        index: 1,
+        index: straumr_diagnostics::BypassIndex::new(1),
     };
     let mut settings = straumr_proxy::SystemRules::new(Origin::Kde);
     settings.bypass = Bypass::parse("a.x,[bad", Dialect::KdeReversed);
@@ -458,10 +458,10 @@ fn entries_that_cannot_be_read(events: impl Fn() -> Vec<Event>) {
 }
 
 /// In place of any other, for a comparison.
-const ONE: ClientConnection = ClientConnection {
-    id: straumr_diagnostics::ConnectionId::inherited(1).unwrap(),
+static ONE: std::sync::LazyLock<ClientConnection> = std::sync::LazyLock::new(|| ClientConnection {
+    id: straumr_diagnostics::ConnectionId::next(),
     purpose: ClientPurpose::Application,
-};
+});
 
 /// All are about the same connection, for which [`ONE`] stands afterwards.
 fn of_one_connection(mut events: Vec<Event>) -> Vec<Event> {
@@ -478,10 +478,10 @@ fn of_one_connection(mut events: Vec<Event>) -> Vec<Event> {
         else {
             panic!("{event:?}");
         };
-        let connection = std::mem::replace(&mut route.connection, ONE);
+        let connection = std::mem::replace(&mut route.connection, *ONE);
         if let Event::ProxySilentForTarget { opened_by, .. } = event {
             assert_eq!(
-                std::mem::replace(&mut opened_by.connection, ONE),
+                std::mem::replace(&mut opened_by.connection, *ONE),
                 connection
             );
         }
@@ -597,7 +597,7 @@ fn proxies_that_come_and_go(events: impl Fn() -> Vec<Event>) {
         of_one_connection(events())
     };
     let route = |index| ProxyRoute {
-        connection: ONE,
+        connection: *ONE,
         position: straumr_diagnostics::RoutePosition::new(index, 2).unwrap(),
         proxy: Some(ProxyScheme::Http),
     };
@@ -733,14 +733,14 @@ fn normalize_helpers(mut events: Vec<Event>) -> Vec<Event> {
     let mut seen = std::collections::HashSet::new();
     for event in &mut events {
         if let Event::ProxyHelperFailed { pid, .. } = event {
-            assert_ne!(*pid, 0);
-            *pid = 1;
+            assert_ne!(pid.0, 0);
+            *pid = straumr_diagnostics::ProcessId(1);
         }
         if let Event::ProxyHelperMissing { helper } | Event::ProxyHelperFailed { helper, .. } =
             event
         {
             assert!(seen.insert(helper.number));
-            helper.number = std::num::NonZeroU64::MIN;
+            helper.number = *HELPER_NUMBER;
         }
     }
     events
@@ -779,15 +779,15 @@ fn helpers_without_an_answer(target: &Target, events: impl Fn() -> Vec<Event>) {
     let failed = |query, code| Event::ProxyHelperFailed {
         helper: straumr_diagnostics::HelperInvocation {
             query,
-            number: std::num::NonZeroU64::MIN,
+            number: *HELPER_NUMBER,
         },
-        pid: 1,
+        pid: straumr_diagnostics::ProcessId(1),
         code,
     };
     let missing = |query| Event::ProxyHelperMissing {
         helper: straumr_diagnostics::HelperInvocation {
             query,
-            number: std::num::NonZeroU64::MIN,
+            number: *HELPER_NUMBER,
         },
     };
     assert_eq!(
@@ -923,7 +923,7 @@ fn a_reader_of_the_application_can_read_the_system() {
     let missing = |query| Event::ProxyHelperMissing {
         helper: straumr_diagnostics::HelperInvocation {
             query,
-            number: std::num::NonZeroU64::MIN,
+            number: *HELPER_NUMBER,
         },
     };
     let read = Event::ProxySettingsRead {
@@ -961,7 +961,7 @@ fn a_logger_can_use_the_shared_connector_that_it_hears_of() {
     let skipped = Event::ProxyBypassEntrySkipped {
         list: ProxyBypassList::Environment,
         reversed: false,
-        index: 1,
+        index: straumr_diagnostics::BypassIndex::new(1),
     };
     assert_eq!(told.try_iter().collect::<Vec<_>>(), [(skipped, routes)]);
     straumr_test_support::child::complete(TEST, "alone");
@@ -1053,3 +1053,7 @@ fn the_scripts_of_a_process_share_their_places() {
     drop(scripts);
     straumr_test_support::child::complete(TEST, "alone");
 }
+
+#[cfg(all(unix, not(target_os = "macos")))]
+static HELPER_NUMBER: std::sync::LazyLock<straumr_diagnostics::HelperId> =
+    std::sync::LazyLock::new(straumr_diagnostics::HelperId::next);

@@ -78,7 +78,7 @@ impl<'a> Context<'a> {
     }
 
     /// Accepted connection number, shared by all its exchanges.
-    pub fn id(&self) -> u64 {
+    pub fn id(&self) -> Option<crate::ConnectionId> {
         self.driver.io.id()
     }
 

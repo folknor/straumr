@@ -1446,7 +1446,7 @@ fn probe_payloads_stay_clear_of_the_reserved_ones() {
         assert_ne!(reserved[0], 0);
     }
     let (mut c, _) = pair(Config::new());
-    c.probes.sequence = u64::MAX >> 8;
+    c.probes.sequence.0 = u64::MAX >> 8;
     assert_eq!(c.ping(), Probe::Queued);
     assert_eq!(c.probes.normal.map(|(payload, _)| payload), Some([0; 8]));
 }

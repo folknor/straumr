@@ -489,10 +489,10 @@ impl Capacity {
         self.last_word.upgrade().unwrap_or_default()
     }
     /// A request has begun. Returns its one-based ordinal.
-    pub(super) fn begun(&self) -> u64 {
+    pub(super) fn begun(&self) -> straumr_diagnostics::RequestOrdinal {
         let mut shared = self.lock();
         shared.requests += 1;
-        shared.requests
+        straumr_diagnostics::RequestOrdinal::new(shared.requests.try_into().unwrap())
     }
     /// Whether a request has begun.
     pub(super) fn served(&self) -> bool {

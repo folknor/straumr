@@ -71,7 +71,7 @@ use super::{
     drive::{Cut, Found, Runs, Wire, drive},
     h2,
     outbox::{Outbox, Owner, Rest},
-    park::{Interest, Key, Poller, Reason, Times},
+    park::{Interest, Poller, Reason, Times},
     reply::{Opening, Takeover},
 };
 pub use crate::events::ServeFailure;
@@ -123,9 +123,9 @@ pub struct Server {
     pub app: Arc<App>,
     pub config: Config,
     pub admission: crate::Admission,
-    /// First [`ContextInfo::listener`] number. Listeners are numbered in the order they were
+    /// First [`ContextInfo::connection`] number. Listeners are numbered in the order they were
     /// added.
-    pub listener: usize,
+    pub listener: crate::ListenerId,
     /// How long an idle thread of this server remains available for reuse.
     /// One setting for every thread the server runs work on: connections the
     /// poller hands over and offloaded synchronous work alike.
@@ -156,7 +156,7 @@ impl Server {
             app: Arc::new(app),
             config: Config::default(),
             admission: crate::Admission::default(),
-            listener: 0,
+            listener: crate::ListenerId::default(),
             worker_idle_timeout: straumr_time::Timeout::After(
                 crate::tuning::web::DEFAULT_WORKER_IDLE_TIMEOUT,
             ),
@@ -200,7 +200,7 @@ impl Server {
 
     /// Diagnostic numbers in the order of successful calls to `bind_unix`.
     #[cfg(unix)]
-    pub fn unix_bindings(&self) -> impl Iterator<Item = std::num::NonZeroU64> + '_ {
+    pub fn unix_bindings(&self) -> impl Iterator<Item = straumr_diagnostics::BindingId> + '_ {
         self.files.iter().map(|file| file.binding)
     }
 
@@ -364,7 +364,7 @@ impl Worker {
             cell,
             poller: Arc::clone(&self.poller),
             call: Arc::new(Call {
-                key: slot.whose.id,
+                key: slot.seat.key.id,
                 made: AtomicBool::new(false),
                 poller: Arc::downgrade(&self.poller),
             }),
@@ -379,9 +379,7 @@ impl Worker {
         let link = Socket::open(slot, self.admission, origin.start, &self.config)?;
         let (total, read_slice) = (link.total(), link.io.read_slice());
         let mut info = ContextInfo {
-            peer: origin.peer,
-            id: slot.whose.id,
-            listener: origin.listener,
+            connection: slot.whose.info,
             stop: self.stop.clone(),
             #[cfg(feature = "tls")]
             tls: link.stream.info().cloned(),
@@ -434,7 +432,7 @@ impl Worker {
             Handoff::Session(open) => {
                 let clock = self.config.transport.clocks.clock();
                 let outbox = Outbox::new(
-                    (slot.socket().clone(), park_key(slot)),
+                    (slot.socket().clone(), slot.seat.key),
                     &self.poller,
                     slot.handle(),
                     total,
@@ -445,7 +443,7 @@ impl Worker {
                 stream.outbox = Some(Arc::clone(&outbox));
                 let rung = Arc::new(AtomicBool::new(false));
                 let notify = Notify {
-                    key: slot.whose.id,
+                    key: slot.seat.key.id,
                     rung: std::sync::Arc::<_>::clone(&rung),
                     poller: Arc::downgrade(&self.poller),
                 };
@@ -455,14 +453,6 @@ impl Worker {
                 ended.map_err(upgraded)
             }
         }
-    }
-}
-
-/// As the poller knows the connection.
-fn park_key(slot: &Slot) -> Key {
-    Key {
-        id: slot.whose.id,
-        listener: slot.whose.listener,
     }
 }
 
@@ -665,7 +655,7 @@ impl<F: FnMut(Event) -> io::Result<Next> + Send + 'static> Session for F {
 /// to push it a message, say.
 #[derive(Clone)]
 pub struct Notify {
-    key: u64,
+    key: crate::ConnectionId,
     rung: Arc<AtomicBool>,
     poller: Weak<Poller>,
 }
@@ -737,7 +727,7 @@ struct Exec {
 /// The waker of a connection. It is the same one all along, and an old one
 /// costs a poll at most. It holds nothing of the connection.
 struct Call {
-    key: u64,
+    key: crate::ConnectionId,
     /// Since the last poll began. Whoever makes it rouses the connection. If
     /// that is not parked yet, it sees this once it is.
     made: AtomicBool,
@@ -837,9 +827,9 @@ impl Exec {
                     };
                     let interest = self.pace(interest, &mut times, reason);
                     let poller = std::sync::Arc::<_>::clone(&self.poller);
-                    let (id, handle) = (self.slot.whose.id, self.slot.handle());
+                    let (id, handle) = (self.slot.seat.key.id, self.slot.handle());
                     poller.park(
-                        park_key(&self.slot),
+                        self.slot.seat.key,
                         self.slot.socket().clone(),
                         interest,
                         times,
@@ -877,7 +867,7 @@ impl Exec {
             let (poller, call) = (Arc::clone(&self.poller), Arc::clone(&self.call));
             let handle = self.slot.handle();
             poller.park(
-                park_key(&self.slot),
+                self.slot.seat.key,
                 self.slot.socket().clone(),
                 interest,
                 times,

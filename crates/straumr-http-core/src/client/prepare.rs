@@ -82,7 +82,7 @@ impl crate::Submission<'_> {
             ),
         ] {
             for (i, f) in group.iter().enumerate() {
-                let locate = |e: UsageError| e.at(section, offset + i);
+                let locate = |e: UsageError| e.at(section.field(offset + i));
                 let name = std::str::from_utf8(f.name)
                     .map_err(|_| locate(UsageError::InvalidHeaderName))?;
                 facts

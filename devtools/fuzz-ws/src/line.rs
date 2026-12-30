@@ -2,6 +2,9 @@
 //! every call. The oracles of the targets go by that record: what the code under test has seen, in
 //! which order and when.
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SleepId(u64);
+
 use std::{
     collections::BTreeMap,
     io,
@@ -55,7 +58,7 @@ struct State {
     calls: u64,
     /// The number of the last call, if it was put off or interrupted.
     off: Option<u64>,
-    sleeps: BTreeMap<u64, (Instant, Option<Waker>)>,
+    sleeps: BTreeMap<SleepId, (Instant, Option<Waker>)>,
     made: u64,
 }
 
@@ -104,7 +107,7 @@ impl Virtual {
     fn sleep(&self, at: Instant, alarm: bool) -> Sleep {
         let mut state = self.state();
         state.made += 1;
-        let id = state.made;
+        let id = SleepId(state.made);
         state.sleeps.insert(id, (at, None));
         drop(state);
         Box::pin(Nap {
@@ -154,7 +157,7 @@ impl Time for Virtual {
 
 struct Nap {
     clock: Virtual,
-    id: u64,
+    id: SleepId,
     at: Instant,
     alarm: bool,
     /// The moves and the calls there were by the last poll.

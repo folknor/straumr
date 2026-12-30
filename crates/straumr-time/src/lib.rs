@@ -38,10 +38,7 @@ mod loss;
 #[cfg(feature = "stream")]
 mod over;
 mod sleeper;
-#[cfg(feature = "stream")]
-mod socks;
-#[cfg(feature = "stream")]
-pub use socks::{Socks4Reply, Socks5Reply, SocksReply};
+
 #[cfg(feature = "socket")]
 mod socket;
 #[cfg(feature = "socket")]

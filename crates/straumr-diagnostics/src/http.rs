@@ -253,9 +253,9 @@ pub enum HttpRetiredProtocol {
 pub struct HttpExchange {
     pub connection: crate::ClientConnection,
     /// One-based, including replays and redirects.
-    pub ordinal: u64,
+    pub ordinal: crate::RequestOrdinal,
     /// The peer-visible HTTP/2 stream number.
-    pub stream: Option<u32>,
+    pub stream: Option<crate::StreamId>,
 }
 
 #[test]
@@ -263,4 +263,12 @@ fn task_termination_has_three_distinct_levels() {
     assert_eq!(HttpFailure::TaskCancelled.level(), Level::Debug);
     assert_eq!(HttpFailure::WorkerRefused(None).level(), Level::Warn);
     assert_eq!(HttpFailure::TaskPanicked.level(), Level::Error);
+}
+
+/// One address in one race. A rejected port and a later retry belong to the same attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AddressAttempt {
+    pub connection: crate::ClientConnection,
+    pub race: crate::RaceId,
+    pub ordinal: crate::AddressOrdinal,
 }

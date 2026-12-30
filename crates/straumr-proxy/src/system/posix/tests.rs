@@ -36,7 +36,7 @@ fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
         Some((
             Zeroizing::new(bytes.to_vec()),
             ExitStatus::from_raw(code << 8),
-            1,
+            straumr_diagnostics::ProcessId(1),
         ))
     };
     type Call<'a> = (
@@ -99,7 +99,11 @@ fn desktop_helpers_share_one_cutoff_and_classify_exits_before_decoding() {
             })
         ));
     }
-    let signal = Some((Zeroizing::new(Vec::new()), ExitStatus::from_raw(9), 1));
+    let signal = Some((
+        Zeroizing::new(Vec::new()),
+        ExitStatus::from_raw(9),
+        straumr_diagnostics::ProcessId(1),
+    ));
     assert!(matches!(
         query(vec![(Gsettings, &gnome, signal)]),
         Err(crate::Error::SettingsProgram {
@@ -1242,7 +1246,7 @@ fn bypass_damage_stays_with_the_entry_when_framing_survives() {
             );
         }
         assert_eq!(list.skipped().len(), 1);
-        assert_eq!(list.skipped()[0].index, 1);
+        assert_eq!(list.skipped()[0].index.get(), 1);
         assert_eq!(list.skipped()[0].reason, crate::BypassProblem::Unreadable);
     }
 }

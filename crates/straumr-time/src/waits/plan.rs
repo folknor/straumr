@@ -1,10 +1,9 @@
 //! Reduce already translated bounds, from the outermost in. No clocks or scopes.
 use super::*;
-use std::num::NonZeroU64;
 
 pub(super) struct Plan {
     until: Until,
-    first: Option<(Deadline, NonZeroU64)>,
+    first: Option<(Deadline, straumr_diagnostics::WaitId)>,
 }
 impl Plan {
     pub(super) fn new(mut until: Until) -> Self {
@@ -16,7 +15,7 @@ impl Plan {
     pub(super) fn add(
         &mut self,
         end: Deadline,
-        mark: NonZeroU64,
+        mark: straumr_diagnostics::WaitId,
         transport: TransportTimeout,
         write: WritePolicy,
     ) {
@@ -53,8 +52,8 @@ impl Plan {
 #[test]
 fn an_outer_bound_wins_only_after_configured_and_given_ties() {
     let end = Deadline::At(crate::Reading::system());
-    let outer = NonZeroU64::MIN;
-    let inner = NonZeroU64::new(2).unwrap();
+    let outer = straumr_diagnostics::WaitId::next();
+    let inner = straumr_diagnostics::WaitId::next();
     for (given, transport, owner) in [
         (Deadline::Never, TransportTimeout::Keep, None),
         (Deadline::Never, TransportTimeout::Ignore, Some(outer)),

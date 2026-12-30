@@ -184,7 +184,7 @@ pub fn check(run: &Outcome) -> Vec<Got> {
     for (i, got) in answers.iter().enumerate() {
         match (log.get(i), got.mark) {
             (Some(entry), Some(mark)) => {
-                assert_eq!(mark, i, "the answer to another request");
+                assert_eq!(mark.0, i, "the answer to another request");
                 got.check(entry, &asked[i].body);
             }
             // The server cannot hand over what it was asked to.
@@ -199,10 +199,10 @@ pub fn check(run: &Outcome) -> Vec<Got> {
         }
     }
     if let Ok(Some((number, leftover))) = &run.result {
-        assert_eq!(number + 1, log.len());
-        let end = asked[*number].end.expect("all of it was read");
+        assert_eq!(number.0 + 1, log.len());
+        let end = asked[number.0].end.expect("all of it was read");
         assert_eq!(leftover, &run.input[end..], "the bytes behind the request");
-        assert!(answers[*number].complete);
+        assert!(answers[number.0].complete);
     }
     answers
 }

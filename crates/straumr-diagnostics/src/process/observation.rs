@@ -1,8 +1,8 @@
 //! Child observations and disposition before and after transfer.
 use super::*;
 impl Process for Child {
-    fn id(&self) -> u32 {
-        self.id()
+    fn id(&self) -> crate::ProcessId {
+        crate::ProcessId(self.id())
     }
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         self.try_wait()

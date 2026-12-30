@@ -721,7 +721,7 @@ impl<E: Engine> Session<E> {
             }
         };
         let ordinal = self.cap.begun();
-        self.wire.committed(ordinal > 1);
+        self.wire.committed(ordinal.get() > 1);
         job.pipe().progress.begun(E::stream(key), ordinal);
         let head = ahead..self.wire.output().len();
         self.active

@@ -2401,123 +2401,6 @@ Better: a session that takes `Read(result)`, `Wrote(result)`, `Flushed(result)`,
 - **`TransportFailure::UnexpectedAlpn` looks unreachable** through `TlsPolicy`, which already refuses a factory that offers more than was asked. It is a sound last check, but a caller will not see it.
 - **`TlsPeer::PacServer`** is a value that no transport may declare, says its own comment. The `Security` type of BUG-064 removes the need for the warning there.
 
-## STR-185 - Numbers of connections, listeners, streams and their like are bare integers
-
-*Hunter `server-web`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-`ContextInfo` (`request.rs`) has `id: u64` and `listener: usize`. `Request::stream_id` gives `Option<u32>`.
-The same three, with `peer`, are repeated field by field in:
-
-- `Whose` in `src/events.rs`
-- most `ListenerEvent` variants (`Rejected`, `Failure`, `Panicked`, `LingerLimit`, `Refused`,
-  `PollRegistrationFailed`, `TaskPanicked` and others)
-- `Door`, the admission `Places`, `park.rs`, and the public field `listener` of both servers
-
-`straumr_diagnostics::ConnectionId` already exists: opaque, non-zero, with `next()`.
-`next_connection_id()` in `src/events.rs` takes one, flattens it with `.get()`, and every reporter rebuilds
-it with `ConnectionId::inherited(id)`. **Zero means "no connection"**, which only a comment says. The cost
-reaches applications: every WebSocket example writes `core::num::NonZeroU64::new(req.info().id)`. That is
-in three examples in `reply.rs`, in `examples/async_server.rs`, and throughout the tests.
-
-Proposal:
-
-- `ContextInfo::id: Option<ConnectionId>`, with the type re-exported. `straumr-ws` takes the same type, and
-  the conversion disappears from every handler.
-- `ListenerId(usize)`, minted by the servers. Per-listener trust hangs on this number (the documentation
-  of `ContextInfo::listener` says so), so mixing it up with another `usize` is a security mistake.
-- `StreamId` from http-core instead of `u32`.
-- One struct `Coordinates { connection, listener, peer, stream }` inside `ContextInfo`, `Whose` and each
-  event variant. `ContextInfo::whose`, `Request::whose` and the long struct literals in `Whose::*` then
-  mostly vanish.
-
-*Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
-
-`straumr_diagnostics::ConnectionId` is a non-zero newtype with the right semantics: "Zero means the
-caller has none". The server unwraps it in `events::next_connection_id() -> u64` and wraps it again
-with `ConnectionId::inherited(id)` in `ListenerEvent::diagnostic`, `EventSink::accepted`,
-`EventSink::evicted`, `Whose::connection` and `App::request_timeout`. `straumr-ws` wants a
-`NonZeroU64`, so `examples/async_server.rs` writes `NonZeroU64::new(req.info().id)`. That makes three
-spellings of one number, with zero as an undocumented hazard in the first.
-
-The listener number is a bare `usize` beside it, and the pair is passed as a tuple:
-`Hall::enter((id, listener): (u64, usize), ..)`, `Seat::alone(whose: (u64, usize), ..)`,
-`Held::alone((u64, usize), ..)`. On a 64-bit target only the order keeps them apart. `admission/door.rs`
-already has a newtype, `Position`, for the index of a listener, because index and number were easy to
-confuse. The number needs one for the same reason.
-
-The same coordinates are restated in `Victim`, `Origin` plus `Arrival::id`, `Fresh`, `Whose`,
-`ConnectionInfo`, `web::ContextInfo`, `web::park::Key`, `ServerConnection`, and field by field in eight
-variants of `ListenerEvent`. `id` in the poller is a third integer next to the `token` of a watch.
-
-Introduce `ListenerNumber(usize)`, use `ConnectionId` throughout, and one
-`ConnectionRef { id: Option<ConnectionId>, listener: ListenerNumber, peer: Peer }`. The events carry a
-`ConnectionRef` and, where it applies, a stream id. `stream: Option<u32>` should be the engine's
-stream id type.
-
-*Hunter `server-runtime`; paths relative to `crates/straumr-server/src/web/`, and `src/` and `tests/` are those of the crate.*
-
-- **Connection id.** `straumr_diagnostics::ConnectionId` exists, and `straumr-http` and `straumr-ws`
-  use it. This crate mints one in `events::next_connection_id` and at once turns it into `u64`.
-  From there it is `Whose::id`, `ContextInfo::id`, `ListenerEvent`'s `id`, `Seat::id`, `Victim::id`,
-  `park::Key::id`, `Notify::key`, `Call::key` and `Due::Parked(u64)`. It becomes a `ConnectionId`
-  again through `ConnectionId::inherited(id)` in at least six places. Zero means "none", which no
-  signature says. Carry `ConnectionId`, and `Option<ConnectionId>` where a caller's own connection
-  may have none.
-- **Watch tokens.** `park::Watches` maps a token (`u64`) to a key (`u64`). `Sys::add` and `delete`
-  call the token `key`, `Sys::wait` fills `keys: &mut Vec<u64>` with tokens, and `Poller::ready`
-  takes `token: u64`. Swapping the two compiles and would run the wrong connection. Add
-  `WatchToken(u64)`, with the value reserved for the bell unrepresentable. `kqueue::narrow` and the
-  `usize::MAX as u64` in `Poller::park` then become one constructor.
-- **`(u64, usize)`** for "connection and listener" is a bare tuple in `Held::alone`, `Hall::enter`
-  and `Seat::alone`, although `park::Key` is exactly that type. Listener numbers are `usize`
-  everywhere, beside `Position`, which was made a type to keep it from being confused with them.
-- **HTTP/2 streams.** `StreamId` comes from the engine and is turned into `u32` for
-  `Conn::streams`, `Bell`, `Mail::stream`, `turns`, `Queue` and `Stream::next`. `Queue` uses zero as
-  "none". `Option<StreamId>` costs little, and the linked list inside a map would be clearer as a
-  small type of its own (STR-206).
-
-*Hunter `ws-protocol`; paths relative to `crates/straumr-ws/src/`.*
-
-`straumr_diagnostics::ConnectionId` is non-zero and opaque. In this scope it is erased and re-minted:
-
-- `Connection::id() -> u64`, `ServerHandshake::connection() -> u64`, `Writer::connection() -> u64`
-- `Report::send(u64)`, where `0` means "none", then `ConnectionId::inherited` to get it back
-- `AcceptPolicy::upgrade(head, Option<NonZeroU64>)`, called with `NonZeroU64::new(req.info().id)`
-
-`Report::event` contains a release-mode `assert!` that only `EntropyUnavailable` may be sent with `0`. A diagnostic can
-thus panic a connection if a site ever gets it wrong. Make `send` take `ConnectionId`, and give the entropy report without
-a connection its own function. Carry `ConnectionId` through the public API and straumr-server's `RequestInfo` too.
-
-*Hunter `foundation`; paths relative to `crates/`.*
-
-In `straumr-diagnostics/src/event.rs` and its neighbours:
-
-| Place | Now | Exists or needed |
-|---|---|---|
-| `HttpGoAway::code` | `u32` | `H2ErrorCode`, used by `HttpRetiredProtocol::Http2` for the same number |
-| `TlsCertificateRejected::index`, `TlsPathRejected::child_index`, `TlsCrlSkipped::child_index`, `TlsStapleSkipped::child_index`, `TlsSystemDetail::*::index` | `usize` | `ChainIndex`, used by `TlsPeerRefused` |
-| `TlsStapleSkipped::index` | `usize` beside `child_index: usize` and `issuer: Option<usize>` | `OcspIndex`. These three swap silently |
-| `issuer` in three TLS events | `usize` | an `IssuerIndex` of the search |
-| `DiscoveryCause::Status` | `u16` | `HttpStatusCode`, used by `ProxyRouteFailure::HttpRefusal` |
-| `ProxyRouteFailure::Socks4Refusal(u8)`, `Socks5Refusal(u8)` | bare codes | `Socks4Reply`, `Socks5Reply`, unreachable because they live in `straumr-time` (STR-321) |
-| `listener: usize` in all server events | `usize` beside other counts | `ListenerId` |
-| `stream: Option<u32>` | `u32` | an HTTP/2 stream id |
-| `generation` in `ProxyDiscovery` and in `ServerIdentityAges`, `binding`, `race`, `HelperInvocation::number` | `NonZeroU64` for five separate namespaces | `ids.rs` has the `numbers!` macro for exactly this. Four of these are minted by calling `allocate` on a private static in another crate (`straumr-http/src/socket/race.rs`, `straumr-proxy/src/pac/mod.rs`, `straumr-server/src/tls/aging.rs`, `web/local.rs`) |
-| `ServerIdentityAges::{not_before, not_after}` | two `i128` seconds | a point in Unix time (STR-316) |
-| `KeyLog(usize)`, `TlsKeyLogFailed::sink` | `usize` | a `KeyLogId` |
-| `HttpPortRejected::{attempt, port_attempt}`, `HttpAlternateAddress::attempt` | `usize`, one-based | a one-based `Attempt(NonZeroUsize)`. Other positions here are zero-based |
-
-`ConnectionId` stops at the edge of the event crate. `straumr-ws/src/reports.rs` passes a
-`connection: u64` in which zero means none, converts it back in `Report::event`, and holds the
-one legal zero case with an `assert!` that can panic inside error reporting. The server's
-`next_connection_id() -> u64` and the `id: u64` of every `ListenerEvent` do the same. Carry
-`Option<ConnectionId>` from the accept on.
-
-`ConnectionId::inherited(u64)` is also open to any caller, while `ClientConnection::id` promises
-"No other connection of the process has it". An application that numbers its own connections from
-one breaks that. The provenance is known at the constructor and then lost. Either take the id only
-from `ConnectionId::next`, or keep "assigned here" and "given by the application" apart.
-
 ## STR-186 - Two durations and hidden methods in `blocking::Stream`
 
 *Hunter `server-core`; paths relative to `crates/straumr-server/src/`.*
@@ -2699,7 +2582,7 @@ connection a hall of its own. Either is better than both. `ConnectionInfo` gets 
 `lib.rs` holds `TransportConfig`, `ExchangeConfig`, `Admission`, `HeadTimeouts`, `TcpOptions`,
 `UserTimeout`, `Peer`, `DrainReport`, the application of socket options, the arithmetic of the TCP user
 timeout, four unit tests and `invalid_response`. Move the settings to `config.rs` beside
-`setting.rs`, `Peer` to the identity of STR-185, `DrainReport` to `admission/hall.rs`, which makes it,
+`setting.rs`, `Peer` to the module with `ConnectionInfo`, `DrainReport` to `admission/hall.rs`, which makes it,
 and `invalid_response` to `exchange.rs`.
 
 ## STR-193 - Settings of the server that do not apply
@@ -2759,8 +2642,8 @@ used by the accept loop, the handler wait and the web poller. It belongs in a mo
 Each `ListenerEvent` variant exists as the variant, as an arm of a hand-written `Debug` of about 150
 lines, and as an arm of `diagnostic()` into `straumr_diagnostics::Event`. `Debug` is by hand only
 because an `io::Error` must not be shown as it is. A field type `Quiet(io::Error)`, whose `Debug` is
-`shown`, makes it a derive, and makes it impossible to add a variant that leaks. With `ConnectionRef`
-from STR-185 the mapping to diagnostics is mostly field moves. The structured facts could then be one
+`shown`, makes it a derive, and makes it impossible to add a variant that leaks. With `ConnectionInfo` and
+`ConnectionKey` the mapping to diagnostics is mostly field moves. The structured facts could then be one
 type: a `ListenerEvent` that *contains* a diagnostics event and adds what only the local channel may
 have, the peer's address and the error.
 
@@ -3125,8 +3008,7 @@ and the like.
 `Policy::resolve(&head, peer: IpAddr)` needs an IP address. `ContextInfo::peer` is a `Peer`, which can be
 `Unix`. A reverse proxy on a Unix socket is the most natural trusted proxy there is, and for it the
 application must invent an address, presumably loopback, and then trust that address in its predicate. Take
-`Peer`, and let the trust decision be made on it. `Policy::new` could then also be tied to a `ListenerId`
-(STR-185), since the documentation demands one policy per listener.
+`Peer`, and let the trust decision be made on it. `Policy::new` could then also be tied to a `ListenerId`, since the documentation demands one policy per listener.
 
 ## STR-221 - The folder does not show the layers, and the dependencies run upwards
 
@@ -3953,16 +3835,6 @@ Suggested: `LoginStep` and `RouteAttempt`, `Answer` and `Budget`, `PasswordTurn`
 - `drive.rs::advance` zeroes a 4 KiB buffer on each poll, also when it only writes. SOCKS and CONNECT replies are small.
 - `Search::begin` clones the whole `ProxyConnector` for each attempt: 16 fields, two TLS policies among them. One `Arc<Config>` would do.
 
-## STR-300 - Carry the SFTP change ID across the diagnostics boundary
-
-Within straumr-sftp, receipts, settlement and atomic uploads now use
-`ChangeId`. At the boundary with straumr-diagnostics,
-`Event::SftpUploadTemporaryRetained` still expects `upload: u64`, so
-`Client::conclude_upload` extracts the number there. To keep the type in
-the event as well, define the shared ID in straumr-diagnostics alongside
-`SessionId` and use it from both crates. The diagnostics crate is outside
-the SFTP change's scope.
-
 ## STR-309 - Process supervision belongs below this crate
 
 *Hunter `sftp`; paths relative to `crates/straumr-sftp/src/`.*
@@ -4249,11 +4121,6 @@ then derives its level from what it was told.
 `#[cfg]` with a flat list of some sixty exports in which `Step`, `Way`, `Until`, `Watch`, `Cut`,
 `Bound`, `Operation`, `Asked` and `Opportunity` stand beside `Clock` and `Deadline`. Particular misplacements:
 
-- **`socks.rs`.** The reply codes of a SOCKS proxy, in the crate for time, behind the feature
-  `stream`. Its users are `straumr-proxy` (which decodes them) and `straumr-http` (which holds one in an
-  error). It is here because this is the lowest crate both have. So the diagnostics crate, being
-  lower still, has to use `u8` (STR-185). With STR-320 done they live in `straumr-proxy`, and `straumr-http`
-  takes the typed cause through its own connector error.
 - **`tcp.rs` `exhausted` and `no_family`** classify errors of any system call. The proxy asks
   them about `open` and process spawning. They belong beside the error helpers in `straumr-base` or
   `host`.

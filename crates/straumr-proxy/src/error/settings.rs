@@ -204,7 +204,7 @@ impl fmt::Display for crate::SystemProblem {
             SettingField::Slot(slot) => write!(f, ", {} proxy", slot.field())?,
         }
         if let Some(index) = self.index {
-            write!(f, " at index {index}")?;
+            write!(f, " at index {}", index.0)?;
         }
         match self.cause {
             SettingCause::Encoding => f.write_str(", invalid text encoding"),

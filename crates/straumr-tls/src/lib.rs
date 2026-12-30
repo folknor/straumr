@@ -94,7 +94,8 @@ pub use roots::{
 };
 #[cfg(any(feature = "native-roots", feature = "system-trust"))]
 pub use roots::{
-    LoadStop, NativeRoots, RootLimit, RootPlan, RootRequirement, RootSetting, SkipReason, Skipped,
+    LoadStop, NativeRoots, RootLimit, RootPlan, RootRequirement, RootSetting, RootSourceIndex,
+    SkipReason, Skipped,
 };
 #[cfg(feature = "webpki-roots")]
 pub use roots::{SkippedRoot, WebpkiRoots};

@@ -9,6 +9,7 @@ mod windows;
 use component::{Component, segment};
 mod publication;
 use publication::Publication;
+pub use publication::Revision;
 #[derive(Clone, Copy)]
 enum Role {
     Directory,
@@ -257,9 +258,9 @@ impl Directory {
     /// A strong tag stands for these very bytes, so
     /// [`App::compress`](crate::web::App::compress) leaves these replies alone, as it does
     /// those of [`open`](Self::open) for their date. Deploy the siblings that clients should get.
-    pub fn open_release(root: impl AsRef<Path>, revision: u64) -> io::Result<Self> {
+    pub fn open_release(root: impl AsRef<Path>, revision: Revision) -> io::Result<Self> {
         let mut directory = Self::open(root)?;
-        directory.publication = Publication::release(revision);
+        directory.publication = Publication::Release(revision);
         Ok(directory)
     }
 

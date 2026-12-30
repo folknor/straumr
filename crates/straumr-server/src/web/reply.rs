@@ -1108,7 +1108,7 @@ impl Reply {
     /// let mut app = App::default();
     /// app.blocking_route(straumr_server::Method::GET, "/ws", BodyLimit(0), |req| {
     ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    ///     let (head, connection) = match policy.upgrade(&req.head(), req.info().connection_id()) {
+    ///     let (head, connection) = match policy.upgrade(&req.head(), req.info().connection.id) {
     ///         Ok(upgrade) => upgrade.into_parts(),
     ///         Err(refused) => return refused.response().into(),
     ///     };
@@ -1148,7 +1148,7 @@ impl Reply {
     /// let mut app = App::default();
     /// app.route(Method::GET, "/ws", BodyLimit(0), |req| async move {
     ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    ///     let (head, connection) = match policy.upgrade(&req.head(), req.info().connection_id()) {
+    ///     let (head, connection) = match policy.upgrade(&req.head(), req.info().connection.id) {
     ///         Ok(upgrade) => upgrade.into_parts(),
     ///         Err(refused) => return refused.response().into(),
     ///     };
@@ -1200,7 +1200,7 @@ impl Reply {
     /// app.blocking_route(straumr_server::Method::GET, "/ws", BodyLimit(0), move |req| {
     ///     let subscribers = subscribers.clone();
     ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    ///     let (head, connection) = match policy.upgrade(&req.head(), req.info().connection_id()) {
+    ///     let (head, connection) = match policy.upgrade(&req.head(), req.info().connection.id) {
     ///         Ok(upgrade) => upgrade.into_parts(),
     ///         Err(refused) => return refused.response().into(),
     ///     };

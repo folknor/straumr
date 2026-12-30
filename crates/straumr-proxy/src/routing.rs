@@ -29,7 +29,7 @@ pub enum SlotFailure {
     Malformed,
     Endpoint {
         cause: SettingCause,
-        index: Option<usize>,
+        index: Option<EndpointIndex>,
     },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +46,7 @@ pub struct SystemProblem {
     /// Where in the list of the slot the proxy is that cannot be used, counted from zero. If a
     /// setting assigns to a slot more than once, as `http=a;http=b` does, the assignments
     /// make one list and are counted through.
-    pub index: Option<usize>,
+    pub index: Option<EndpointIndex>,
 }
 impl SystemProblem {
     pub(crate) fn new(origin: Origin, field: SettingField) -> Self {
@@ -228,6 +228,10 @@ impl<F: Copy> ManualProxies<F> {
         }
     }
 }
+
+/// Zero-based position within a proxy settings slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EndpointIndex(pub usize);
 
 #[cfg(test)]
 mod tests {

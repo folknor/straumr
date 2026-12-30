@@ -5,6 +5,9 @@
 //! Replies come in any order. A request therefore keeps what was known when it was
 //! made, and its reply can neither use up nor undo what a later success or another
 //! challenge has changed.
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
+struct Generation(u64);
+
 use super::digest::Session;
 use crate::{Credentials, Result, locks::NoncesLock};
 use std::sync::Arc;
@@ -19,7 +22,7 @@ struct Known {
     current: Option<Arc<Session>>,
     renewal: Renewal,
     /// The number of successes.
-    generation: u64,
+    generation: Generation,
 }
 #[derive(Default, PartialEq, Eq)]
 enum Renewal {
@@ -52,13 +55,13 @@ impl Known {
 #[derive(Clone)]
 pub(crate) struct Seen {
     current: Option<Arc<Session>>,
-    generation: u64,
+    generation: Generation,
 }
 
 /// The nonce that one request is answered with, and what was known then.
 pub(crate) struct Answer {
     session: Arc<Session>,
-    generation: u64,
+    generation: Generation,
     /// It is the one renewal.
     renewed: bool,
 }
@@ -174,7 +177,7 @@ impl Nonces {
     pub fn succeeded(&self, answer: &Answer) {
         let mut known = self.lock();
         answer.session.prove();
-        known.generation += 1;
+        known.generation.0 += 1;
         known.renewal = Renewal::Available;
     }
 }

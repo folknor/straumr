@@ -120,7 +120,7 @@ pub(crate) struct RecordCrypter12 {
     /// 1.2 the seq_num is implicit (not on the wire) but appears in the AAD
     /// and - as the explicit nonce for GCM, XORed into the write IV for
     /// ChaCha20 - in the nonce.
-    seq: u64,
+    seq: super::RecordNumber,
     #[cfg(test)]
     fail_seals: bool,
 }
@@ -154,7 +154,7 @@ impl RecordCrypter12 {
             aead,
             max_records: crate::tls::limits::write_records_per_key(alg).max(),
             nonce,
-            seq: 0,
+            seq: super::RecordNumber(0),
             #[cfg(test)]
             fail_seals: false,
         }
@@ -204,7 +204,7 @@ impl RecordCrypter12 {
 
     /// The current sequence counter (next record's `seq_num`).
     #[cfg(test)]
-    pub(crate) fn seq(&self) -> u64 {
+    pub(crate) fn seq(&self) -> super::RecordNumber {
         self.seq
     }
 
@@ -213,7 +213,7 @@ impl RecordCrypter12 {
     /// repeat a nonce.
     #[cfg(test)]
     pub(crate) fn set_seq_for_test(&mut self, seq: u64) {
-        self.seq = seq;
+        self.seq = super::RecordNumber(seq);
     }
 
     /// Test hook: from now on every seal is taken for a failed one, which no length that TLS
@@ -244,7 +244,7 @@ impl RecordCrypter12 {
     /// the read side, `seq` on the write side - and the nonce is `salt ||
     /// explicit`. For ChaCha20-Poly1305 `explicit` is ignored and the nonce
     /// is `write_iv XOR (0^4 || seq)` (RFC 7905 §2).
-    fn aead_nonce(&self, seq: u64, explicit: &[u8]) -> Nonce96 {
+    fn aead_nonce(&self, seq: super::RecordNumber, explicit: &[u8]) -> Nonce96 {
         let mut nonce = [0u8; Nonce96::LEN];
         match &self.nonce {
             NonceScheme::Explicit { salt } => {
@@ -253,7 +253,7 @@ impl RecordCrypter12 {
             }
             NonceScheme::Xor { iv } => {
                 nonce.copy_from_slice(iv);
-                for (n, s) in nonce[4..].iter_mut().zip(seq.to_be_bytes()) {
+                for (n, s) in nonce[4..].iter_mut().zip(seq.0.to_be_bytes()) {
                     *n ^= s;
                 }
             }
@@ -264,7 +264,7 @@ impl RecordCrypter12 {
     /// Reserve space for an entire application write before the first
     /// fragment is emitted. A failed write cannot queue a partial prefix.
     pub(crate) fn check_application_capacity(&self, count: usize) -> Result<(), Error> {
-        write_key_records(self.ordinary_limit()).check_add(self.seq, count as u64)
+        write_key_records(self.ordinary_limit()).check_add(self.seq.0, count as u64)
     }
 
     /// The sequence numbers ordinary records may use: everything below the
@@ -284,7 +284,7 @@ impl RecordCrypter12 {
     fn check_write(&self, slot: Slot) -> Result<(), Error> {
         // The reserved last slot below the GCM cap takes a terminal alert
         // (close_notify or a fatal alert) and nothing else.
-        if self.seq < self.max_records && slot == Slot::Closing {
+        if self.seq.0 < self.max_records && slot == Slot::Closing {
             return Ok(());
         }
         self.check_application_capacity(1)
@@ -292,7 +292,7 @@ impl RecordCrypter12 {
 
     fn check_read(&self, header: &RecordHeader) -> Result<(), Error> {
         // The local write policy does not specify the peer's send limit.
-        MAX_READ_KEY_RECORDS.check_next(self.seq)?;
+        MAX_READ_KEY_RECORDS.check_next(self.seq.0)?;
         if header[1..3] != ProtocolVersion::TLSv1_2.as_u16().to_be_bytes() {
             return Err(RecordRule::Version.into());
         }
@@ -301,9 +301,9 @@ impl RecordCrypter12 {
 
     /// Builds the 13-byte AAD: `seq_num(8) || content_type(1) || version(2)
     /// || plaintext_length(2)` per RFC 5246 §6.2.3.3.
-    fn aad(seq: u64, content_type: ContentType, plaintext_len: u16) -> [u8; 13] {
+    fn aad(seq: super::RecordNumber, content_type: ContentType, plaintext_len: u16) -> [u8; 13] {
         let mut aad = [0u8; 13];
-        aad[..8].copy_from_slice(&seq.to_be_bytes());
+        aad[..8].copy_from_slice(&seq.0.to_be_bytes());
         let header = encode_header(content_type, ProtocolVersion::TLSv1_2, plaintext_len);
         aad[8..].copy_from_slice(&header);
         aad
@@ -314,12 +314,12 @@ impl RecordCrypter12 {
     /// of the payload, into its final place.
     fn seal_into(
         &self,
-        seq: u64,
+        seq: super::RecordNumber,
         aad: &[u8],
         payload: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        let explicit = seq.to_be_bytes();
+        let explicit = seq.0.to_be_bytes();
         let explicit = &explicit[..self.explicit_len()];
         let nonce = self.aead_nonce(seq, explicit);
         out.reserve(explicit.len() + payload.len() + AeadTag::LEN);
@@ -344,7 +344,7 @@ impl RecordCrypter12 {
     /// rather than copied out first.
     fn open_in_place<A: AsRef<[u8]>>(
         &self,
-        seq: u64,
+        seq: super::RecordNumber,
         fragment: &mut [u8],
         aad_for: impl FnOnce(u16) -> A,
     ) -> Result<core::ops::Range<usize>, Error> {
@@ -435,7 +435,7 @@ impl RecordCrypter12 {
         // Never leave the plaintext in what goes to the peer.
         self.seal_into(self.seq, &aad, payload, out)
             .inspect_err(|_| out.truncate(start))?;
-        self.seq += 1;
+        self.seq.0 += 1;
         Ok(())
     }
 
@@ -470,7 +470,7 @@ impl RecordCrypter12 {
         self.check_read(record_header)?;
         let seq = self.seq;
         let r = self.open_in_place(seq, fragment, |len| Self::aad(seq, content_type, len))?;
-        self.seq += 1;
+        self.seq.0 += 1;
         Ok((content_type, r))
     }
 }
@@ -588,12 +588,12 @@ mod tests {
                     Err(Error::BadRecordMac)
                 );
                 assert!(fragment == sent, "{len}");
-                assert_eq!(reader.seq(), 0);
+                assert_eq!(reader.seq().0, 0);
 
                 *fragment.last_mut().unwrap() ^= 1;
                 let (_, range) = reader.decrypt_in_place(&header, &mut fragment).unwrap();
                 assert!(fragment[range] == payload, "{len}");
-                assert_eq!(reader.seq(), 1);
+                assert_eq!(reader.seq().0, 1);
             }
         }
     }
@@ -608,13 +608,13 @@ mod tests {
 
         // Emit a few records and check each explicit nonce.
         for expected_seq in 0u64..5 {
-            assert_eq!(enc.seq(), expected_seq);
+            assert_eq!(enc.seq().0, expected_seq);
             let wire = enc.encrypt(ContentType::ApplicationData, &payload).unwrap();
             let mut got = [0u8; 8];
             got.copy_from_slice(&wire[..8]);
             assert_eq!(got, expected_seq.to_be_bytes());
         }
-        assert_eq!(enc.seq(), 5);
+        assert_eq!(enc.seq().0, 5);
     }
 
     /// RFC 7905 §2: the ChaCha20-Poly1305 nonce is the 12-byte write IV
@@ -641,7 +641,7 @@ mod tests {
                 *n ^= s;
             }
             let aad = RecordCrypter12::aad(
-                seq,
+                crate::tls::crypto::RecordNumber(seq),
                 ContentType::ApplicationData,
                 u16::try_from(payload.len()).unwrap(),
             );
@@ -865,7 +865,7 @@ mod tests {
         // close_notify (level warning, description 0) still goes out.
         let alert = gcm.encrypt_closing(&[1u8, 0u8]).unwrap();
         assert_eq!(alert.len(), 8 + 2 + 16);
-        assert_eq!(gcm.seq(), MAX_RECORDS_GCM);
+        assert_eq!(gcm.seq().0, MAX_RECORDS_GCM);
         // ... and nothing at all goes out at the cap itself.
         assert!(matches!(gcm.encrypt_closing(&[1u8, 0u8]), Err(WRITE_FULL)));
         // The alert is read in its slot.
@@ -919,7 +919,12 @@ mod tests {
         let seq = MAX_RECORDS_GCM + 1;
         let mut data = Vec::new();
         writer
-            .seal_into(seq, &RecordCrypter12::aad(seq, ct, 1), b"x", &mut data)
+            .seal_into(
+                crate::tls::crypto::RecordNumber(seq),
+                &RecordCrypter12::aad(crate::tls::crypto::RecordNumber(seq), ct, 1),
+                b"x",
+                &mut data,
+            )
             .unwrap();
         reader.set_seq_for_test(seq);
         let mut wrong = header(ct, &data);
@@ -971,7 +976,7 @@ mod tests {
             reader.decrypt(&header(ct, &bytes), &bytes),
             Err(RecordRule::PlaintextLength.into())
         );
-        assert_eq!((writer.seq(), reader.seq()), (0, 0));
+        assert_eq!((writer.seq().0, reader.seq().0), (0, 0));
 
         // A record that is also too short to hold a tag: the number comes first.
         reader.set_seq_for_test(u64::MAX);
@@ -1002,7 +1007,7 @@ mod tests {
                     AeadLengthError::Payload(0)
                 )))
             );
-            assert_eq!((writer.seq(), &out[..]), (7, &[1, 2, 3][..]));
+            assert_eq!((writer.seq().0, &out[..]), (7, &[1, 2, 3][..]));
         }
     }
 

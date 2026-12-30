@@ -105,15 +105,10 @@ mod tests {
     #[test]
     fn a_refused_pump_keeps_its_full_identity() {
         let error = io::ErrorKind::PermissionDenied.into();
-        let event = NamedThread::new(ThreadRole::Http(
-            crate::ConnectionId::inherited(u64::MAX).unwrap(),
-        ))
-        .refusal(&error);
+        let event = NamedThread::new(ThreadRole::Http(crate::ConnectionId::MAX)).refusal(&error);
         assert_eq!(
             event.subject(),
-            Some(crate::EventSubject::Connection(
-                crate::ConnectionId::inherited(u64::MAX).unwrap()
-            ))
+            Some(crate::EventSubject::Connection(crate::ConnectionId::MAX))
         );
         assert_eq!(
             NamedThread::new(ThreadRole::Timer)
@@ -130,14 +125,13 @@ mod tests {
             .spawn(name)
             .unwrap();
         assert_eq!(plain.join().unwrap().as_deref(), Some("straumr-read"));
-        let numbered = NamedThread::new(crate::ThreadRole::Http(
-            crate::ConnectionId::inherited(1234).unwrap(),
-        ))
-        .spawn(name)
-        .unwrap();
+        let id = crate::ConnectionId::next();
+        let numbered = NamedThread::new(crate::ThreadRole::Http(id))
+            .spawn(name)
+            .unwrap();
         assert_eq!(
             numbered.join().unwrap().as_deref(),
-            Some("straumr-http-1234")
+            Some(format!("straumr-http-{id}").as_str())
         );
     }
 

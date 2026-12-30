@@ -207,9 +207,7 @@ fn blocking_web_handler_panic_reports_connection_identity() {
     assert!(matches!(
         result,
         ListenerEvent::Panicked {
-            id: 1..,
-            peer: Peer::Tcp(peer),
-            phase: Phase::Handler,
+            info:straumr_server::ConnectionInfo{id:Some(_),peer: Peer::Tcp(peer),..},phase: Phase::Handler,
             ..
         } if peer == peer_addr
     ));
@@ -247,7 +245,9 @@ fn blocking_shutdown_counts_the_accepted_peer_waiting_for_admission() {
     release.send(()).unwrap();
     assert_eq!(running.ended(), 0);
     let ListenerEvent::Rejected {
-        id: extra,
+        info: straumr_server::ConnectionInfo {
+            id: Some(extra), ..
+        },
         total: 1,
         ..
     } = rejected
@@ -257,7 +257,7 @@ fn blocking_shutdown_counts_the_accepted_peer_waiting_for_admission() {
     assert_eq!(stats.rejected(), 2);
     assert!(matches!(
         received.try_recv().unwrap(),
-        ListenerEvent::Rejected { id: queued, total: 2, .. } if queued < extra
+        ListenerEvent::Rejected { info:straumr_server::ConnectionInfo{id:Some(queued),..}, total: 2, .. } if queued < extra
     ));
 }
 

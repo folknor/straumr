@@ -38,9 +38,7 @@ mod types;
 #[cfg(windows)]
 mod windows_pipe;
 
-pub use change::{
-    ChangeId, DroppedChange, DroppedChanges, Mutation, Outcome, Placement, WriteProgress,
-};
+pub use change::{DroppedChange, DroppedChanges, Mutation, Outcome, Placement, WriteProgress};
 pub use client::transfer::{
     ChangePolicy, DownloadCheckpoint, DownloadOptions, Durability, InterruptedUpload, Leftover,
     Length, Overwrite, Provenance, Publication, UploadCheckpoint, UploadMode, UploadOptions,
@@ -58,8 +56,8 @@ pub use login::read_login;
 pub use login::{LoginEvidence, LoginGap, LoginMarks};
 pub use model::{
     AttrPatch, Attrs, ByteCount, Confirmed, EntryLimit, FileType, Forgotten, Limits, ListingBytes,
-    Mode, Offset, OpenOptions, Owner, Port, ReadLength, ReplyCount, RequestId, StatVfs, Submitted,
-    Times, UnixSeconds, WriteLength,
+    Mode, Offset, OpenOptions, Owner, Port, ReadLength, ReplyCount, StatVfs, Submitted, Times,
+    UnixSeconds, WriteLength,
 };
 pub use model::{PathPair, RemoteName, RemotePath, SymlinkTarget};
 pub use proto::{Extension, ExtensionRecord, Extensions};
@@ -70,6 +68,7 @@ pub use ssh::{
 pub use straumr_base::WithCauses;
 /// For `rng::EntropySource`, which [`SessionOptions::entropy`] takes.
 pub use straumr_crypto;
+pub use straumr_diagnostics::{ChangeId, ProcessId, RequestId};
 pub use straumr_time::{Clock, Sleep};
 pub use text::ForeignText;
 pub use types::{

@@ -232,7 +232,7 @@ pub(super) mod tests {
                 .bypass
                 .skipped()
                 .iter()
-                .map(|e| e.index)
+                .map(|e| e.index.get())
                 .collect::<Vec<_>>(),
             [0, 1]
         );

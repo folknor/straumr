@@ -575,7 +575,7 @@ fn a_record_not_sent_in_time_fails_the_outbox() {
     let outbox = Outbox::new(
         (
             Endpoint::Tcp(Arc::clone(&wire.socket), Security::Plain),
-            1.into(),
+            crate::test_key(1, 0),
         ),
         &poller,
         blocking::ShutdownHandle::detached(),
@@ -612,7 +612,10 @@ fn a_failed_queue_is_not_taken_for_the_end_of_the_peer() {
     .unwrap();
     let security = Security::Plain;
     let outbox = Outbox::new(
-        (Endpoint::Tcp(Arc::clone(&wire.socket), security), 1.into()),
+        (
+            Endpoint::Tcp(Arc::clone(&wire.socket), security),
+            crate::test_key(1, 0),
+        ),
         &poller,
         blocking::ShutdownHandle::detached(),
         Deadline::Never,

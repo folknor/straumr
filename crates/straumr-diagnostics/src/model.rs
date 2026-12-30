@@ -1,5 +1,5 @@
 //! Vocabulary shared by event components. No dispatch or runtime dependencies.
-use crate::{ProxyHelperQuery, SessionId, allocate};
+use crate::{ProxyHelperQuery, SessionId};
 
 /// Severity of a diagnostic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,14 +16,13 @@ impl Level {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HelperInvocation {
     pub query: ProxyHelperQuery,
-    pub number: std::num::NonZeroU64,
+    pub number: crate::HelperId,
 }
 impl HelperInvocation {
     pub fn new(query: ProxyHelperQuery) -> Self {
-        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self {
             query,
-            number: allocate(&LAST),
+            number: crate::HelperId::next(),
         }
     }
 }

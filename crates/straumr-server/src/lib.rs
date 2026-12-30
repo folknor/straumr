@@ -68,7 +68,7 @@ mod failure;
 mod goodbye;
 mod locks;
 mod pace;
-pub use straumr_diagnostics::{ConnectionId, DrainReason};
+pub use straumr_diagnostics::{ConnectionId, DrainReason, ListenerId, StreamId};
 /// How a server finished. The count is taken when the drain ends, before
 /// lingering work can leave or be cancelled by the runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,8 +77,8 @@ pub struct DrainReport {
     pub survivors: usize,
 }
 pub use events::{
-    Connections, EventSink, ListenerEvent, ListenerTransport, ListensOn, Security, ServerStats,
-    Streak, WaitsFor, next_connection_id,
+    ConnectionInfo, ConnectionKey, Connections, EventSink, ListenerEvent, ListenerTransport,
+    ListensOn, Security, ServerStats, Streak, WaitsFor,
 };
 pub use exchange::{BLOCK, HandoffRefused, HeadErrors};
 pub use failure::{
@@ -586,5 +586,21 @@ fn peer_debug_omits_addresses() {
         let peer = Peer::Tcp(socket);
         assert_eq!(format!("{peer:?} {peer:#?}"), "Tcp(..) Tcp(..)");
         assert!(matches!(peer,Peer::Tcp(actual) if actual==socket));
+    }
+}
+
+/// Stable, ordered names for the connections in a test scenario, including
+/// scenarios where another thread looks up the same connection.
+#[cfg(test)]
+fn test_id(n: u64) -> ConnectionId {
+    static IDS: std::sync::LazyLock<[ConnectionId; 100]> =
+        std::sync::LazyLock::new(|| std::array::from_fn(|_| ConnectionId::next()));
+    IDS[usize::try_from(n).unwrap()]
+}
+#[cfg(test)]
+fn test_key(id: u64, listener: usize) -> ConnectionKey {
+    ConnectionKey {
+        id: test_id(id),
+        listener: ListenerId(listener),
     }
 }

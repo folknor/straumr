@@ -31,7 +31,7 @@ pub(crate) const AEAD_TAG_LEN: usize = AeadTag::LEN;
 pub(crate) struct RecordCrypter {
     aead: Aead,
     iv: [u8; Nonce96::LEN],
-    seq: u64,
+    seq: super::RecordNumber,
     /// The write-side per-key ceiling for this AEAD
     /// ([`crate::tls::limits::write_records_per_key`]).
     max_write: Bound<u64>,
@@ -49,7 +49,7 @@ impl RecordCrypter {
         RecordCrypter {
             aead,
             iv: *iv,
-            seq: 0,
+            seq: super::RecordNumber(0),
             max_write: crate::tls::limits::write_records_per_key(secret.aead()),
             #[cfg(test)]
             fail_seals: false,
@@ -68,9 +68,9 @@ impl RecordCrypter {
     /// "skip rejected early data" path must be able to discard it and try the
     /// *same* sequence number against the next record.
     fn peek_nonce(&self, cap: Bound<u64>) -> Result<Nonce96, Error> {
-        cap.check_next(self.seq)?;
+        cap.check_next(self.seq.0)?;
         let mut nonce = self.iv;
-        let seq = self.seq.to_be_bytes();
+        let seq = self.seq.0.to_be_bytes();
         for i in 0..8 {
             nonce[4 + i] ^= seq[i];
         }
@@ -81,7 +81,7 @@ impl RecordCrypter {
     /// behaviour: a record we emit always consumes its sequence number).
     fn next_nonce(&mut self) -> Result<Nonce96, Error> {
         let nonce = self.peek_nonce(self.max_write)?;
-        self.seq += 1;
+        self.seq.0 += 1;
         Ok(nonce)
     }
 
@@ -90,7 +90,7 @@ impl RecordCrypter {
     /// ([`KEY_UPDATE_SOFT_LIMIT`](crate::tls::limits::KEY_UPDATE_SOFT_LIMIT)) is reached, well before the suite's hard
     /// per-key ceiling refuses every further
     /// `encrypt`.
-    pub(crate) fn seq(&self) -> u64 {
+    pub(crate) fn seq(&self) -> super::RecordNumber {
         self.seq
     }
 
@@ -99,7 +99,7 @@ impl RecordCrypter {
     /// protecting millions of records.
     #[cfg(test)]
     pub(crate) fn set_seq_for_test(&mut self, seq: u64) {
-        self.seq = seq;
+        self.seq = super::RecordNumber(seq);
     }
 
     /// Test hook: from now on every seal is taken for a failed one, which no length that TLS
@@ -205,7 +205,7 @@ impl RecordCrypter {
         if self.aead.open(nonce, header, buf, &tag).is_err() {
             return Err(Error::BadRecordMac);
         }
-        self.seq += 1;
+        self.seq.0 += 1;
 
         // RFC 8446 §5.4 counts the type and all padding in the bound.
         if buf.len() > usize::from(crate::tls::limits::MAX_RECORD_SIZE_LIMIT) {
@@ -268,7 +268,7 @@ mod tests {
             writer.encrypt_into(ct, &long, &mut out),
             Err(Error::Internal(InternalFault::RecordLength))
         );
-        assert_eq!((writer.seq(), &out[..]), (7, &[1, 2, 3][..]));
+        assert_eq!((writer.seq().0, &out[..]), (7, &[1, 2, 3][..]));
         writer.fail_seals_for_test();
         assert_eq!(
             writer.encrypt_into(ct, b"secret", &mut out),
@@ -276,7 +276,7 @@ mod tests {
                 AeadLengthError::Payload(0)
             )))
         );
-        assert_eq!((writer.seq(), &out[..]), (8, &[1, 2, 3][..]));
+        assert_eq!((writer.seq().0, &out[..]), (8, &[1, 2, 3][..]));
     }
 
     // RFC 8448 §3: the server's first encrypted handshake record (the flight
@@ -355,7 +355,7 @@ mod tests {
             } else {
                 assert_eq!(result, Err(RecordRule::InnerPlaintextLength.into()));
             }
-            assert_eq!(reader.seq(), 1, "both are authentic and use their number");
+            assert_eq!(reader.seq().0, 1, "both are authentic and use their number");
         }
     }
 
@@ -384,7 +384,7 @@ mod tests {
                     Err(Error::BadRecordMac)
                 );
                 assert!(fragment == sent, "{len}");
-                assert_eq!(reader.seq(), 0);
+                assert_eq!(reader.seq().0, 0);
 
                 *fragment.last_mut().unwrap() ^= 1;
                 assert_eq!(
@@ -392,7 +392,7 @@ mod tests {
                     Ok((ContentType::ApplicationData, len))
                 );
                 assert!(fragment[..len] == content, "{len}");
-                assert_eq!(reader.seq(), 1);
+                assert_eq!(reader.seq().0, 1);
             }
         }
     }
@@ -418,7 +418,7 @@ mod tests {
             reader.decrypt_in_place(&header, &mut long),
             Err(Error::BadRecordMac)
         );
-        assert_eq!(reader.seq(), 7);
+        assert_eq!(reader.seq().0, 7);
     }
 
     /// RFC 8446 §5.5 caps what a *sender* protects under one key; a receiver
@@ -453,7 +453,7 @@ mod tests {
             .expect("past the write cap");
         assert_eq!(ct, ContentType::ApplicationData);
         assert_eq!(content, b"still readable");
-        assert_eq!(reader.seq(), seq + 1);
+        assert_eq!(reader.seq().0, seq + 1);
 
         // The write side still stops at the per-key cap.
         let mut writer = secret.crypter();
@@ -523,7 +523,7 @@ mod tests {
                 refused.alert(),
                 crate::tls::AlertDescription::UnexpectedMessage
             );
-            assert_eq!(reader.seq(), 1, "it is authentic and uses its number");
+            assert_eq!(reader.seq().0, 1, "it is authentic and uses its number");
         }
     }
 }

@@ -9,7 +9,7 @@ pub struct ServerConnection {
     /// the number that it was given there.
     pub id: Option<crate::ConnectionId>,
     /// The number of its listener, which the application can choose for each server.
-    pub listener: usize,
+    pub listener: crate::ListenerId,
 }
 
 /// What a server listens on.
@@ -49,14 +49,14 @@ pub enum ServerWaitsFor {
 pub enum ServerStreak {
     /// Accepting on this listener.
     Accept {
-        listener: usize,
+        listener: crate::ListenerId,
     },
     /// Waiting for these.
     Wait(ServerWaitsFor),
     Poller,
     Worker,
     Registration {
-        listener: usize,
+        listener: crate::ListenerId,
         kind: std::io::ErrorKind,
         failures: u64,
     },

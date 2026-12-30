@@ -1,7 +1,7 @@
 use std::{fmt, io, sync::Arc};
+use straumr_diagnostics::SocksReply;
 use straumr_http::{SafeDebug, TlsPeer, socket::DialError};
 use straumr_http_core::{InvalidLimit, PeerError, UsageError};
-use straumr_time::SocksReply;
 use straumr_time::tcp::exhausted;
 
 /// Why a lookup or a connection failed. A message never quotes a URL, a

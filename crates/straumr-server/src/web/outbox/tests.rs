@@ -10,7 +10,7 @@ use straumr_test_support::{AskedClock, Connection, HandClock, Peer, eventually, 
 use straumr_time::Timeout;
 
 const SHORT: Duration = Duration::from_millis(100);
-const KEY: u64 = 7;
+
 /// Leave a queue even after both socket buffers have filled.
 const LOTS: usize = 16 << 20;
 
@@ -65,7 +65,7 @@ impl Rig {
         let threads = Threads::default();
         let (poller, watcher) = Poller::start(Arc::clone(&clock), threads.clone(), retry).unwrap();
         let outbox = Outbox::new(
-            (socket.clone(), KEY.into()),
+            (socket.clone(), crate::test_key(7, 0)),
             &poller,
             ShutdownHandle::detached(),
             Deadline::Never,
@@ -188,7 +188,7 @@ fn a_unix_peer_that_reads_no_more_is_found_without_any_timeout() {
         let socket = Endpoint::Unix(Arc::new(near));
         let mut rig = Rig::new(usize::MAX, Timeout::Off);
         rig.outbox = Outbox::new(
-            (socket.clone(), KEY.into()),
+            (socket.clone(), crate::test_key(7, 0)),
             &rig.poller,
             ShutdownHandle::detached(),
             Deadline::Never,
@@ -528,7 +528,7 @@ fn a_failure_is_named_once_and_for_what_ended_the_connection() {
         (Cancelled::Forced.into(), Cancelled::Forced),
     ] {
         let outbox = Outbox::new(
-            (rig.socket.clone(), KEY.into()),
+            (rig.socket.clone(), crate::test_key(7, 0)),
             &rig.poller,
             ShutdownHandle::detached(),
             Deadline::At(straumr_time::Reading::system()),
@@ -569,7 +569,7 @@ fn a_failure_that_does_not_count_is_dropped_without_the_lock() {
     }
     let rig = Rig::new(usize::MAX, patience());
     let over = Outbox::new(
-        (rig.socket.clone(), KEY.into()),
+        (rig.socket.clone(), crate::test_key(7, 0)),
         &rig.poller,
         ShutdownHandle::detached(),
         Deadline::At(straumr_time::Reading::system()),
@@ -654,7 +654,7 @@ fn a_stop_shortens_the_wait_and_an_abort_ends_it() {
         let rig = Rig::new(usize::MAX, Timeout::Off);
         rig.outbox.stop.set_drain(Timeout::After(SHORT));
         let outbox = Outbox::new(
-            (rig.socket.clone(), KEY.into()),
+            (rig.socket.clone(), crate::test_key(7, 0)),
             &rig.poller,
             rig.outbox.stop.clone(),
             Deadline::Never,
@@ -693,7 +693,7 @@ fn an_abandoned_queue_leaves_nothing_behind() {
     let rig = Rig::new(usize::MAX, Timeout::Off);
     for registered in [true, false] {
         let outbox = Outbox::new(
-            (rig.socket.clone(), KEY.into()),
+            (rig.socket.clone(), crate::test_key(7, 0)),
             &rig.poller,
             ShutdownHandle::detached(),
             Deadline::Never,
@@ -796,7 +796,7 @@ fn the_outbox_never_calls_the_clock_under_its_lock() {
     thread::spawn(move || {
         let rig = Rig::new(BLOCK, patience());
         let outbox = Outbox::new(
-            (rig.socket.clone(), KEY.into()),
+            (rig.socket.clone(), crate::test_key(7, 0)),
             &rig.poller,
             ShutdownHandle::detached(),
             Deadline::Never,

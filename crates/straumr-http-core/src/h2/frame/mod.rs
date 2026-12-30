@@ -203,29 +203,7 @@ impl fmt::Display for FrameType {
 ///     padding: None,
 /// };
 /// ```
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct StreamId(std::num::NonZeroU32);
-impl StreamId {
-    pub const MAX: Self = Self::new(MAX_WINDOW).unwrap();
-    #[must_use]
-    pub const fn new(value: u32) -> Option<Self> {
-        match std::num::NonZeroU32::new(value) {
-            Some(n) if value <= MAX_WINDOW => Some(Self(n)),
-            _ => None,
-        }
-    }
-    const fn masked(value: u32) -> Option<Self> {
-        Self::new(value & MAX_WINDOW)
-    }
-    #[must_use]
-    pub const fn value(self) -> u32 {
-        self.0.get()
-    }
-    #[must_use]
-    pub const fn is_client_initiated(self) -> bool {
-        self.value() % 2 == 1
-    }
-}
+pub use straumr_base::StreamId;
 
 /// The destination in a frame header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,12 +227,6 @@ impl FlowTarget {
 impl From<Option<StreamId>> for FlowTarget {
     fn from(id: Option<StreamId>) -> Self {
         id.map_or(Self::Connection, Self::Stream)
-    }
-}
-
-impl fmt::Debug for StreamId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "StreamId({})", self.0)
     }
 }
 

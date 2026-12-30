@@ -474,7 +474,7 @@ mod tests {
     fn connection() -> straumr_diagnostics::HttpExchange {
         straumr_diagnostics::HttpExchange {
             connection: ClientConnection::next(ClientPurpose::Application),
-            ordinal: 1,
+            ordinal: straumr_diagnostics::RequestOrdinal::new(std::num::NonZeroU64::MIN),
             stream: None,
         }
     }

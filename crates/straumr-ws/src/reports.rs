@@ -276,17 +276,21 @@ mod deferred {
     #[cfg(test)]
     #[test]
     fn a_turn_bounds_callbacks_and_counts_excess_reports() {
+        let ids: [_; KEPT] = std::array::from_fn(|_| ConnectionId::next());
         let (_, events) = straumr_diagnostics::gather(|| {
             let outer = Reports::begin();
-            for n in 1..=KEPT + 1000 {
-                Report::PongSuppressed.send(ConnectionId::inherited(n as u64).unwrap());
+            for id in ids
+                .into_iter()
+                .chain((0..1000).map(|_| ConnectionId::next()))
+            {
+                Report::PongSuppressed.send(id);
             }
             Report::EntropyUnavailable.send(ConnectionId::next());
             outer.finish();
         });
         assert_eq!(events.len(), KEPT + 1);
         for (index, event) in events[..KEPT].iter().enumerate() {
-            let id = ConnectionId::inherited(index as u64 + 1).unwrap();
+            let id = ids[index];
             assert_eq!(*event, Report::PongSuppressed.event(id));
         }
         assert_eq!(

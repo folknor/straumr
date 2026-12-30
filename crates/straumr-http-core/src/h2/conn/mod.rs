@@ -1398,6 +1398,9 @@ const _: () = assert!(tuning::MAX_DEBUG + 8 <= frame::DEFAULT_MAX_FRAME_SIZE as 
 /// The adaptive window's round-trip sample.
 const BDP_PING: [u8; 8] = *b"straum\x00\x02";
 
+#[derive(Debug, Default)]
+struct ProbeSequence(u64);
+
 /// Positions include queued bytes. Only a probe entirely handed to the
 /// transport can be answered. An early ACK spends ordinary control credit.
 #[derive(Default, Debug)]
@@ -1406,7 +1409,7 @@ struct Probes {
     shutdown: Option<OutputEnd>,
     adaptive: Option<OutputEnd>,
     acknowledged: OutputEnd,
-    sequence: u64,
+    sequence: ProbeSequence,
 }
 
 #[derive(PartialEq, Eq)]
@@ -2003,8 +2006,8 @@ impl<R: Role> Connection<R> {
         }
         // The top byte stays zero, which none of this connection's other
         // pings has: an ACK always finds the ping it answers.
-        self.probes.sequence = (self.probes.sequence + 1) & (u64::MAX >> 8);
-        let payload = self.probes.sequence.to_be_bytes();
+        self.probes.sequence.0 = (self.probes.sequence.0 + 1) & (u64::MAX >> 8);
+        let payload = self.probes.sequence.0.to_be_bytes();
         self.write_frame(&Frame::Ping {
             ack: false,
             payload,

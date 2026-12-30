@@ -6,8 +6,7 @@ use super::{
     hall::{Driver, Hall, Seat},
 };
 use crate::{
-    Admission, EventSink, ListenerError, ListenerEvent, Peer, Streak,
-    events::{Failing, next_connection_id},
+    Admission, EventSink, ListenerError, ListenerEvent, Peer, Streak, events::Failing,
     time::Deadline,
 };
 use std::{io, sync::Arc, time::Instant};
@@ -24,14 +23,13 @@ pub(crate) trait AcceptedSocket {
 /// Where a connection came from.
 pub(crate) struct Origin {
     /// Its number, which need not be its place among those of the server.
-    pub listener: usize,
+    pub key: crate::ConnectionKey,
     pub peer: Peer,
     pub start: Reading,
 }
 
 /// A peer that has connected.
 pub(crate) struct Arrival<S> {
-    pub id: u64,
     pub socket: S,
     pub origin: Origin,
 }
@@ -39,9 +37,7 @@ pub(crate) struct Arrival<S> {
 impl<S> Arrival<S> {
     pub fn whose(&self, sink: &EventSink) -> crate::events::Whose {
         crate::events::Whose {
-            id: self.id,
-            listener: self.origin.listener,
-            peer: self.origin.peer,
+            info: self.origin.key.info(self.origin.peer),
             events: sink.weak(),
             ..Default::default()
         }
@@ -82,30 +78,35 @@ struct Listener<L> {
 
 /// A peer that nothing is decided of yet.
 struct Fresh<S> {
-    id: u64,
+    key: crate::ConnectionKey,
     socket: S,
-    listener: usize,
     peer: Peer,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Position(usize);
-pub(crate) struct ListenerNumbers(Box<[usize]>);
+pub(crate) struct ListenerNumbers(Box<[crate::ListenerId]>);
 impl ListenerNumbers {
-    pub(super) fn check(first: usize, count: usize) -> Result<(), crate::InvalidSetting> {
+    pub(super) fn check(
+        first: crate::ListenerId,
+        count: usize,
+    ) -> Result<(), crate::InvalidSetting> {
         let last = count
             .checked_sub(1)
             .ok_or(crate::InvalidSetting::NoListener)?;
         first
+            .0
             .checked_add(last)
             .ok_or(crate::InvalidSetting::ListenerNumbers)?;
         Ok(())
     }
-    pub fn new(first: usize, count: usize) -> Result<Self, crate::InvalidSetting> {
+    pub fn new(first: crate::ListenerId, count: usize) -> Result<Self, crate::InvalidSetting> {
         Self::check(first, count)?;
-        Ok(Self((0..count).map(|i| first + i).collect()))
+        Ok(Self(
+            (0..count).map(|i| crate::ListenerId(first.0 + i)).collect(),
+        ))
     }
-    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+    pub fn iter(&self) -> impl Iterator<Item = crate::ListenerId> + '_ {
         self.0.iter().copied()
     }
 }
@@ -223,7 +224,10 @@ impl<L, S, D: Driver> Door<L, S, D> {
         let recovered = listener
             .accepts
             .succeeded_at(Streak::Accept { listener: number }, self.host.host_time());
-        let id = next_connection_id();
+        let key = crate::ConnectionKey {
+            id: crate::ConnectionId::next(),
+            listener: number,
+        };
         if let Err(error) = socket.no_linger() {
             // The accept succeeded. No listener backoff, even for a persistent option error.
             drop(socket);
@@ -231,9 +235,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
                 self.sink.emit(event);
             }
             self.sink.emit(ListenerEvent::Failure {
-                id,
-                listener: number,
-                peer,
+                info: key.info(peer),
                 stream: None,
                 phase: crate::Phase::Setup,
                 cause: crate::FailureCause::wire(&error),
@@ -241,12 +243,7 @@ impl<L, S, D: Driver> Door<L, S, D> {
             });
             return None;
         }
-        self.fresh = Some(Fresh {
-            id,
-            socket,
-            listener: number,
-            peer,
-        });
+        self.fresh = Some(Fresh { key, socket, peer });
         // The peer has been here since before the report, however long that takes.
         let start = self.hall.now();
         if let Some(event) = recovered {
@@ -350,10 +347,9 @@ impl<L, S, D: Driver> Door<L, S, D> {
     fn take_fresh(&mut self, start: Option<Reading>) -> Option<Arrival<S>> {
         let start = start?;
         self.fresh.take().map(|fresh| Arrival {
-            id: fresh.id,
             socket: fresh.socket,
             origin: Origin {
-                listener: fresh.listener,
+                key: fresh.key,
                 peer: fresh.peer,
                 start,
             },
@@ -362,13 +358,13 @@ impl<L, S, D: Driver> Door<L, S, D> {
 
     /// None if the server has been stopped meanwhile.
     fn enter(&self, arrival: Arrival<S>, now: Reading) -> Option<Admitted<S, D>> {
-        let (id, listener) = (arrival.id, arrival.origin.listener);
+        let key = arrival.origin.key;
         let holder = (self.holder)(&arrival.socket, arrival.whose(&self.sink));
-        let Some(seat) = self.hall.enter((id, listener), now, holder) else {
+        let Some(seat) = self.hall.enter(key, now, holder) else {
             reject(&self.sink, &arrival, Reason::StoppedBeforeEntry);
             return None;
         };
-        self.sink.accepted(id, listener);
+        self.sink.accepted(key);
         Some(Admitted { arrival, seat })
     }
 
@@ -407,14 +403,14 @@ impl<L, S, D: Driver> Drop for Door<L, S, D> {
         if let Some(fresh) = self.fresh.take() {
             contain(|| {
                 self.sink
-                    .reject(fresh.id, fresh.peer, fresh.listener, Reason::DriverDropped);
+                    .reject(fresh.key.info(fresh.peer), Reason::DriverDropped);
             });
         }
     }
 }
 
 fn reject<S>(sink: &EventSink, peer: &Arrival<S>, reason: Reason) {
-    sink.reject(peer.id, peer.origin.peer, peer.origin.listener, reason);
+    sink.reject(peer.origin.key.info(peer.origin.peer), reason);
 }
 
 #[derive(Debug, PartialEq, Eq)]

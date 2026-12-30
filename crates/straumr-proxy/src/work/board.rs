@@ -5,6 +5,9 @@
 //! be parked for as long as its owner likes, and holds up nobody. A semaphore or an
 //! asynchronous mutex wakes one waiter, and as long as that one does not come, all others sleep
 //! beside what is free.
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
+struct WatchId(u64);
+
 use std::collections::BTreeMap;
 use std::{ops::ControlFlow, task::Context, task::Waker};
 use straumr_base::{
@@ -19,7 +22,7 @@ pub(crate) struct Board<T, R: Rank>(Ranked<Posted<T>, R>);
 struct Posted<T> {
     state: T,
     /// Each with the number of its [`Watch`], as two can have the same waker.
-    watchers: BTreeMap<u64, Option<Waker>>,
+    watchers: BTreeMap<WatchId, Option<Waker>>,
     /// The last number given out.
     last: u64,
 }
@@ -64,7 +67,7 @@ impl<T, R: Rank> Board<T, R> {
 /// The place of one caller among those who wait.
 pub(crate) struct Watch<'a, T, R: Rank> {
     board: &'a Board<T, R>,
-    number: Option<u64>,
+    number: Option<WatchId>,
 }
 
 impl<T, R: Rank> Watch<'_, T, R> {
@@ -89,7 +92,7 @@ impl<T, R: Rank> Watch<'_, T, R> {
             return found;
         }
         posted.last += 1;
-        let number = posted.last;
+        let number = WatchId(posted.last);
         self.number = Some(number);
         // Reserve a slot across the foreign clone. If a change drains it
         // meanwhile we owe ourselves a wake.

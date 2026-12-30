@@ -38,9 +38,9 @@ fn each_event_level_can_enable_diagnostics() {
     let failed = |query, code| Event::ProxyHelperFailed {
         helper: straumr_diagnostics::HelperInvocation {
             query,
-            number: std::num::NonZeroU64::MIN,
+            number: straumr_diagnostics::HelperId::next(),
         },
-        pid: 1,
+        pid: straumr_diagnostics::ProcessId(1),
         code,
     };
     let short = |cause| Event::ProxyPacShortage {
@@ -56,8 +56,8 @@ fn each_event_level_can_enable_diagnostics() {
     let server = Some(straumr_diagnostics::ServerId::next());
     let connection = ServerConnection {
         server,
-        id: straumr_diagnostics::ConnectionId::inherited(2),
-        listener: 0,
+        id: Some(straumr_diagnostics::ConnectionId::next()),
+        listener: straumr_diagnostics::ListenerId::default(),
     };
     let handshake = |failure| Event::ServerFailed {
         stream: None,
@@ -76,7 +76,7 @@ fn each_event_level_can_enable_diagnostics() {
         },
     };
     let accepting = |fails| {
-        let listener = 0;
+        let listener = connection.listener;
         if fails {
             let kind = std::io::ErrorKind::Other;
             return Event::ServerAcceptRetry {
@@ -103,9 +103,9 @@ fn each_event_level_can_enable_diagnostics() {
                 refused: None,
                 owner: ProcessOwner::ProxyHelper(straumr_diagnostics::HelperInvocation {
                     query: straumr_diagnostics::ProxyHelperQuery::GnomeSettings,
-                    number: std::num::NonZeroU64::MIN,
+                    number: straumr_diagnostics::HelperId::next(),
                 }),
-                pid: 7,
+                pid: straumr_diagnostics::ProcessId(7),
                 count: 1,
             },
         ),
@@ -113,7 +113,7 @@ fn each_event_level_can_enable_diagnostics() {
             log::Level::Warn,
             Event::ProcessStopFailed {
                 owner: ProcessOwner::SftpSession(session),
-                pid: 7,
+                pid: straumr_diagnostics::ProcessId(7),
                 op: ProcessStopOp::Kill,
                 kind: std::io::ErrorKind::PermissionDenied,
             },
@@ -170,7 +170,7 @@ fn each_event_level_can_enable_diagnostics() {
             log::Level::Debug,
             Event::HttpGoAway {
                 connection: ClientConnection::next(ClientPurpose::Application),
-                code: 0,
+                code: straumr_diagnostics::H2ErrorCode(0),
             },
         ),
         (log::Level::Debug, drained(0)),
@@ -201,12 +201,10 @@ fn each_event_level_can_enable_diagnostics() {
     }
     log::set_max_level(log::LevelFilter::Error);
     emit(handshake(TlsFailure::Internal));
-    assert!(
-        MESSAGE
-            .lock()
-            .unwrap()
-            .starts_with("Connection(2) ServerFailed")
-    );
+    assert!(MESSAGE.lock().unwrap().starts_with(&format!(
+        "Connection({}) ServerFailed",
+        connection.id.unwrap()
+    )));
     emit(Event::HttpInvariant {
         file: concat!("x\n", include_str!("log.rs")),
         line: 7,

@@ -384,7 +384,7 @@ fn a_body_runs_on_the_workers_it_is_given() {
         };
         let request = request
             .info(crate::web::ContextInfo {
-                id: 7,
+                connection: crate::test_key(7, 0).info(crate::Peer::InProcess),
                 ..Default::default()
             })
             .body("")
@@ -395,7 +395,7 @@ fn a_body_runs_on_the_workers_it_is_given() {
     assert_eq!(ran.recv().unwrap(), Some(runtime.handle().id()));
     // What has come out of an app stays as it is, and whose it is as well.
     let reply = ask(false).with_workers(&one);
-    assert_eq!(claimed(&reply).whose.id, 7);
+    assert_eq!(claimed(&reply).whose.info.id, Some(crate::test_id(7)));
     assert!(full(read(reply).unwrap_err()));
     assert!(ran.try_recv().is_err());
 }

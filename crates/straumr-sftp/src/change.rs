@@ -561,20 +561,7 @@ impl Entry {
     }
 }
 
-/// A change number within a session. An atomic upload uses its opening change.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ChangeId(u64);
-impl ChangeId {
-    /// Number used by diagnostics for this session.
-    pub fn get(self) -> u64 {
-        self.0
-    }
-}
-impl std::fmt::Display for ChangeId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
+use crate::ChangeId;
 
 /// What the caller can learn from the ledger. Only a listed, fully sent
 /// change adds context to a terminal error.
@@ -811,7 +798,7 @@ impl Changes {
 
     fn number(&mut self) -> ChangeId {
         let id = self.next;
-        self.next.0 += 1;
+        self.next = ChangeId::new(id.get().checked_add(1).expect("change numbers exhausted"));
         id
     }
 
@@ -1194,7 +1181,7 @@ mod tests {
             ("/retained", AtomicResult::Owned),
         ] {
             dropped.uploads.push(InterruptedUpload {
-                id: ChangeId(dropped.uploads.len() as u64),
+                id: ChangeId::new(dropped.uploads.len() as u64),
                 path: path(target),
                 temporary: path("/part"),
                 result,
@@ -1288,7 +1275,7 @@ mod tests {
     #[test]
     fn a_close_requires_a_receipt() {
         assert!(matches!(
-            Changes::default().send_one(ChangeId(0), &mut Session::new()),
+            Changes::default().send_one(ChangeId::new(0), &mut Session::new()),
             Err(crate::Error::Internal(crate::InternalFault::MissingEntry))
         ));
     }
@@ -1340,7 +1327,7 @@ mod tests {
                 },
             };
             let mut entry = Entry {
-                id: ChangeId(0),
+                id: ChangeId::new(0),
                 change,
                 purpose: Purpose::Report,
                 state: State::Final(Fate::Unknown),

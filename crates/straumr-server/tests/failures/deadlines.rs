@@ -190,7 +190,7 @@ fn the_expired_budget_of_another_connection_is_a_failure_of_the_stream() {
                         blocking::serve_connection(
                             relay,
                             config,
-                            blocking::ConnectionInfo::default(),
+                            straumr_server::ConnectionInfo::default(),
                             events,
                             |_| {
                                 Decision::ReadBody(|body: Result<Vec<u8>, BodyError>| {

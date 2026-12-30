@@ -313,14 +313,14 @@ async fn unix_listener() {
         "/",
         BodyLimit(0),
         |r| async move {
-            assert!(matches!(r.info().peer, Peer::Unix));
-            assert_eq!(r.info().listener, 7);
+            assert!(matches!(r.info().connection.peer, Peer::Unix));
+            assert_eq!(r.info().connection.listener.0, 7);
             Response::new(straumr_server::FinalStatus::NO_CONTENT).close()
         },
     );
     let (tx, rx) = oneshot::channel();
     let mut server = Server::new(app);
-    server.listener = 7;
+    server.listener = straumr_server::ListenerId(7);
     let task = tokio::spawn(local.serve(server, async { rx.await.unwrap() }));
     let mut s = tokio::net::UnixStream::connect(&path).await.unwrap();
     s.write_all(GET).await.unwrap();
@@ -804,12 +804,16 @@ async fn listeners_share_admission_ids_and_idle_eviction() {
         |r| async move {
             Response::text(
                 straumr_server::FinalStatus::OK,
-                &format!("{}-{};", r.info().listener, r.info().id),
+                &format!(
+                    "{}-{};",
+                    r.info().connection.listener.0,
+                    r.info().connection.id.unwrap()
+                ),
             )
         },
     );
     let mut server = Server::new(app);
-    server.listener = 8;
+    server.listener = straumr_server::ListenerId(8);
     server.admission.max_connections = 1;
     server.admission.max_pending = 1;
     let (stop, rx) = oneshot::channel();
@@ -934,8 +938,8 @@ async fn mixed_listeners_share_slots_and_shutdown() {
         "/",
         BodyLimit(0),
         |r| async move {
-            assert!(matches!(r.info().peer, Peer::Unix));
-            assert_eq!(r.info().listener, 1);
+            assert!(matches!(r.info().connection.peer, Peer::Unix));
+            assert_eq!(r.info().connection.listener.0, 1);
             Response::new(straumr_server::FinalStatus::NO_CONTENT)
         },
     );
@@ -975,7 +979,7 @@ async fn invalid_listener_ranges_fail_before_serving() {
     let refused = InvalidSetting::of(&error);
     assert_eq!(refused, Some(InvalidSetting::NoListener));
     let mut server = Server::new(App::default());
-    server.listener = usize::MAX;
+    server.listener = straumr_server::ListenerId(usize::MAX);
     let a = TcpListener::loopback();
     let b = TcpListener::loopback();
     let error = server
@@ -1162,17 +1166,19 @@ async fn cancelling_the_listener_reports_queued_rejections() {
     assert!(serving.await.unwrap_err().is_cancelled());
     assert_eq!(stats.rejected(), 2);
     // Whoever found no room, and then whoever had waited.
-    let mut before = u64::MAX;
+    let mut before = None;
     for total in [1, 2] {
         let event = support::next(&events);
         let ListenerEvent::Rejected {
-            id, total: count, ..
+            info: straumr_server::ConnectionInfo { id: Some(id), .. },
+            total: count,
+            ..
         } = event
         else {
             panic!("{event:?}")
         };
-        assert!(count == total && id < before);
-        before = id;
+        assert!(count == total && before.is_none_or(|old| id < old));
+        before = Some(id);
     }
 }
 

@@ -22,8 +22,8 @@ mod pac;
 mod proxy;
 mod routing;
 pub use routing::{
-    ConfigField, ManualProxies, ProxyList, ProxySlot, RouteSlot, SettingCause, SettingField,
-    SlotFailure, SystemProblem, VariableProblem,
+    ConfigField, EndpointIndex, ManualProxies, ProxyList, ProxySlot, RouteSlot, SettingCause,
+    SettingField, SlotFailure, SystemProblem, VariableProblem,
 };
 mod resolver;
 mod route;
@@ -83,6 +83,8 @@ pub use crate::target::{OtherScheme, Target, TargetScheme};
 pub use crate::tls::{TlsPeer, TlsPolicy, TlsStream};
 pub use straumr_base::WithCauses;
 pub use straumr_crypto;
+/// What an [`Error::Socks`] says, by the version of the protocol.
+pub use straumr_diagnostics::{Socks4Reply, Socks5Reply, SocksReply};
 /// Which sockets a [`Dial`] is for.
 pub use straumr_http::Driver;
 /// Whose failure an [`Error::Dial`] is.
@@ -91,8 +93,6 @@ pub use straumr_http::socket::DialError;
 pub use straumr_time::{
     Clock, Cutoff, Reading, Remaining, Sleep, SystemClock, TimeBase, Timeline, Timeout,
 };
-/// What an [`Error::Socks`] says, by the version of the protocol.
-pub use straumr_time::{Socks4Reply, Socks5Reply, SocksReply};
 /// What a [`BlockingTunnel`] is made of, and for a socket of your own under [`drive`].
 pub use straumr_time::{TimedSocket, WallClock};
 pub use straumr_tls;

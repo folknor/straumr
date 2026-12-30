@@ -2,7 +2,7 @@
 //! a cut, an eviction and the end of the drain are decided here, under one lock, and told to the
 //! others in one order. A driver has only the means to reach a connection and to wake whoever
 //! waits, see [`Driver`].
-use super::{Demand, Places, Stage, Victim};
+use super::{ConnectionKey, Demand, Places, Stage};
 use crate::{
     Admission, Cancelled, EventSink, ListenerEvent, ListensOn, StopSource, events::Counts,
     locks::RegistryLock, time::Deadline,
@@ -46,7 +46,12 @@ pub(crate) trait Driver {
     type Call;
     /// Under the lock of the registry, so that the connection and whoever wakes it agree on what
     /// has been done to its socket. It runs no code of others.
-    fn wake(holder: &mut Self::Holder, id: u64, why: Why, reading: bool) -> Option<Self::Call>;
+    fn wake(
+        holder: &mut Self::Holder,
+        id: crate::ConnectionId,
+        why: Why,
+        reading: bool,
+    ) -> Option<Self::Call>;
     /// The calls that came of that, with nothing locked.
     fn call(&self, calls: Vec<Self::Call>);
     /// With nothing locked. If nobody waits right now, whoever does so next has to find it.
@@ -116,7 +121,7 @@ impl<W> Registry<W> {
     pub fn count(&self) -> usize {
         self.places.len()
     }
-    pub fn woken(&self, id: u64) -> bool {
+    pub fn woken(&self, id: crate::ConnectionId) -> bool {
         self.stopped() || self.places.evicted(id)
     }
     #[cfg(test)]
@@ -314,7 +319,7 @@ impl<D: Driver> Hall<D> {
     /// Take a place. None after a stop: that and the place are settled together.
     pub fn enter(
         self: &Arc<Self>,
-        (id, listener): (u64, usize),
+        key: ConnectionKey,
         now: straumr_time::Reading,
         holder: D::Holder,
     ) -> Option<Seat<D>> {
@@ -324,12 +329,12 @@ impl<D: Driver> Hall<D> {
         if state.stopped() {
             return None;
         }
-        state.places.admit(id, listener, now, holder);
+        state.places.admit(key, now, holder);
         Some(Seat {
             #[cfg(all(feature = "web", feature = "tokio"))]
             handle,
             hall: Arc::clone(self),
-            id,
+            key,
         })
     }
 
@@ -340,7 +345,7 @@ impl<D: Driver> Hall<D> {
         demand: Option<Demand>,
         limit: usize,
         now: straumr_time::Reading,
-    ) -> (Vec<Victim>, Deadline) {
+    ) -> (Vec<ConnectionKey>, Deadline) {
         let mut state = self.lock();
         if state.stopped() {
             return (Vec::new(), Deadline::Never);
@@ -443,12 +448,17 @@ pub(crate) struct Seat<D: Driver> {
     #[cfg(all(feature = "web", feature = "tokio"))]
     pub handle: D::Handle,
     pub hall: Arc<Hall<D>>,
-    pub id: u64,
+    pub key: ConnectionKey,
 }
 #[cfg(all(feature = "web", feature = "tokio"))]
 impl<D: Driver> Seat<D> {
     /// That of a connection without a server. Nobody waits for it, and nobody stops it here.
-    pub fn alone(driver: D, whose: (u64, usize), clock: Arc<dyn Clock>, holder: D::Holder) -> Self {
+    pub fn alone(
+        driver: D,
+        whose: ConnectionKey,
+        clock: Arc<dyn Clock>,
+        holder: D::Holder,
+    ) -> Self {
         let hall = Arc::new(Hall::new(driver, Arc::default()));
         hall.configure(clock, Admission::default());
         let seat = hall.enter(whose, hall.now(), holder);
@@ -459,7 +469,7 @@ impl<D: Driver> Seat<D> {
 impl<D: Driver> Seat<D> {
     /// A stop or an eviction, including one whose notification is still on its way.
     pub fn woken(&self) -> bool {
-        self.hall.lock().woken(self.id)
+        self.hall.lock().woken(self.key.id)
     }
     pub fn begin_head(&self) -> bool {
         let now = self.hall.now();
@@ -470,34 +480,39 @@ impl<D: Driver> Seat<D> {
     }
     pub fn close<T>(&self, read: impl FnOnce(&D::Holder) -> T) -> (bool, T) {
         let mut state = self.hall.lock();
-        let evicted = state.places.close(self.id);
+        let evicted = state.places.close(self.key.id);
         (
             evicted,
-            read(state.places.holder(self.id).expect("seat owns its place")),
+            read(
+                state
+                    .places
+                    .holder(self.key.id)
+                    .expect("seat owns its place"),
+            ),
         )
     }
     pub fn reading(&self, interruptible: impl FnOnce(&D::Holder) -> bool) -> (bool, bool) {
         let state = self.hall.lock();
-        let reads = state.places.reading(self.id)
-            && state.places.holder(self.id).is_some_and(interruptible);
-        (reads, reads && state.woken(self.id))
+        let reads = state.places.reading(self.key.id)
+            && state.places.holder(self.key.id).is_some_and(interruptible);
+        (reads, reads && state.woken(self.key.id))
     }
     #[cfg(any(feature = "web", feature = "tls"))]
     pub fn evicted(&self) -> bool {
-        self.hall.lock().places.evicted(self.id)
+        self.hall.lock().places.evicted(self.key.id)
     }
     pub fn update<T>(&self, change: impl FnOnce(&mut D::Holder) -> T) -> T {
         let mut state = self.hall.lock();
         change(
             state
                 .places
-                .holder_mut(self.id)
+                .holder_mut(self.key.id)
                 .expect("seat owns its place"),
         )
     }
     #[cfg(all(test, feature = "tls"))]
     pub fn force_eviction(&self) {
-        assert!(self.hall.lock().places.evict_now(self.id));
+        assert!(self.hall.lock().places.evict_now(self.key.id));
     }
     #[cfg(all(test, feature = "web", feature = "tokio"))]
     pub fn mark_evicted(&self, demand: Option<Demand>, now: straumr_time::Reading) -> usize {
@@ -515,7 +530,7 @@ impl<D: Driver> Seat<D> {
         let Some(stage) = stage(&state) else {
             return false;
         };
-        let super::Entered::Kept { wake } = state.places.enter(self.id, stage) else {
+        let super::Entered::Kept { wake } = state.places.enter(self.key.id, stage) else {
             return false;
         };
         drop(state);
@@ -527,7 +542,7 @@ impl<D: Driver> Seat<D> {
 }
 impl<D: Driver> Drop for Seat<D> {
     fn drop(&mut self) {
-        let holder = self.hall.lock().places.remove(self.id);
+        let holder = self.hall.lock().places.remove(self.key.id);
         // Closing a socket is none of the registry's business.
         drop(holder);
         self.hall.driver.ring(Change::Left);

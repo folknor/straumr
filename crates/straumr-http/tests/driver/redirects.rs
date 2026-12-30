@@ -517,8 +517,8 @@ fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
         ConnectReason::Proxy,
         ConnectReason::Tls(TlsFailure::new(TlsPeer::Proxy, &io::Error::other("setup"))),
         ConnectReason::Refused(StatusCode::BAD_GATEWAY),
-        ConnectReason::Socks(straumr_time::SocksReply::V5(
-            straumr_time::Socks5Reply::decode(1).unwrap_err(),
+        ConnectReason::Socks(straumr_diagnostics::SocksReply::V5(
+            straumr_diagnostics::Socks5Reply::decode(1).unwrap_err(),
         )),
         ConnectReason::AuthenticationRequired,
         ConnectReason::AuthenticationRejected,

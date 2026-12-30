@@ -91,7 +91,7 @@ pub(crate) struct Blocking {
 }
 
 #[cfg(feature = "web")]
-type EvictHook = Arc<dyn Fn(u64) + Send + Sync>;
+type EvictHook = Arc<dyn Fn(crate::ConnectionId) + Send + Sync>;
 
 impl Blocking {
     fn wake_accept(&self) {
@@ -103,7 +103,7 @@ impl Blocking {
 }
 /// What is left to do for a connection once the registry is free.
 pub(crate) struct Call {
-    evicted: Option<u64>,
+    evicted: Option<crate::ConnectionId>,
     waiting: Option<Waker>,
     failure: Option<(Whose, io::Error)>,
 }
@@ -115,7 +115,7 @@ impl Reaches for Blocking {
     #[cfg(all(feature = "web", feature = "tokio"))]
     fn handle(_: &Entry) {}
     type Call = Call;
-    fn wake(entry: &mut Entry, id: u64, why: Why, reading: bool) -> Option<Call> {
+    fn wake(entry: &mut Entry, id: crate::ConnectionId, why: Why, reading: bool) -> Option<Call> {
         let wake = match why {
             Why::Stop if !reading => Ok(()),
             Why::Stop | Why::Evict => entry.wake(false),
@@ -230,7 +230,7 @@ impl ShutdownHandle {
     /// Run `hook` with the id of every evicted connection, after its socket
     /// has been woken.
     #[cfg(feature = "web")]
-    pub(crate) fn on_evict(&self, hook: impl Fn(u64) + Send + Sync + 'static) {
+    pub(crate) fn on_evict(&self, hook: impl Fn(crate::ConnectionId) + Send + Sync + 'static) {
         *self.0.driver.on_evict.lock() = Some(Arc::new(hook));
     }
 
@@ -258,7 +258,7 @@ impl ShutdownHandle {
     /// Whether the server stops or wants this connection's place for another.
     /// A connection that reads a head has been woken for that.
     #[cfg(feature = "web")]
-    pub(crate) fn woken(&self, id: u64) -> bool {
+    pub(crate) fn woken(&self, id: crate::ConnectionId) -> bool {
         let state = self.lock();
         state.woken(id)
     }
@@ -433,7 +433,7 @@ pub(crate) struct Slot {
     socket: Endpoint,
     // Fields drop in declaration order. Release admission after dropping the
     // worker's socket reference.
-    seat: Seat<Blocking>,
+    pub(crate) seat: Seat<Blocking>,
     phase: PhaseLock<Phase>,
     /// A panic of this connection has been reported, or none can come.
     panicked: AtomicBool,
@@ -600,14 +600,18 @@ impl Slot {
         let seat = events
             .stop
             .0
-            .enter((1, 0), now, Entry::new(&socket, Whose::default()))
+            .enter(
+                crate::test_key(1, 0),
+                now,
+                Entry::new(&socket, Whose::default()),
+            )
             .expect("nobody has stopped it");
         if !reading_head {
             assert!(seat.claim());
         }
         Self {
             whose: Whose {
-                id: 1,
+                info: crate::test_key(1, 0).info(crate::Peer::InProcess),
                 ..Whose::default()
             },
             panicked: AtomicBool::new(false),
@@ -652,7 +656,7 @@ pub struct Server {
     config: Config,
     events: Events,
     security: Security,
-    number: usize,
+    number: crate::ListenerId,
 }
 
 impl Server {
@@ -680,14 +684,14 @@ impl Server {
             config,
             events,
             security: Security::Plain,
-            number: 0,
+            number: crate::ListenerId::default(),
         }
     }
 
     /// The number of the listener in events and errors, which is zero otherwise. It tells
     /// this server from others whose events go to the same place.
     #[must_use]
-    pub fn with_listener(mut self, number: usize) -> Self {
+    pub fn with_listener(mut self, number: crate::ListenerId) -> Self {
         self.number = number;
         self
     }
@@ -790,7 +794,7 @@ pub(crate) struct Listen {
     pub startup: Startup,
     pub sources: Vec<Source>,
     /// The number of the first of them.
-    pub first: usize,
+    pub first: crate::ListenerId,
     pub events: Events,
     pub transport: crate::TransportConfig,
     pub admission: crate::Admission,

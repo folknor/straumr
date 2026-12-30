@@ -122,7 +122,7 @@ struct Generation(u64);
 struct Debt(u64);
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Registration {
-    key: u64,
+    key: crate::ConnectionId,
     serial: Generation,
 }
 #[cfg(test)]
@@ -135,20 +135,7 @@ impl Registration {
     }
 }
 
-/// Whom a registration is for.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Key {
-    /// The number of the connection, by which it is found again.
-    pub id: u64,
-    /// That of its listener.
-    pub listener: usize,
-}
-#[cfg(test)]
-impl From<u64> for Key {
-    fn from(id: u64) -> Self {
-        Self { id, listener: 0 }
-    }
-}
+use crate::ConnectionKey;
 
 pub(crate) type Task = Box<dyn FnOnce(Reason) + Send>;
 
@@ -219,23 +206,31 @@ struct Until {
 /// Whose time it is. Simultaneous retries keep their order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Due {
-    Parked(u64),
+    Parked(crate::ConnectionId),
     /// The serial number of a job that found no thread.
     Deferred(Debt),
 }
 
+/// Zero is the bell on both kernels.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct WatchToken(std::num::NonZeroUsize);
+impl WatchToken {
+    fn new(value: usize) -> Option<Self> {
+        std::num::NonZeroUsize::new(value).map(Self)
+    }
+}
 /// Local watch generations fit both pointer-sized kqueue data and epoll.
-/// The largest value is reserved for the bell. Only live watches need space.
+/// Only live watches need space.
 #[derive(Default)]
 struct Watches {
-    next: u64,
-    live: HashMap<u64, u64>,
+    last: usize,
+    live: HashMap<WatchToken, crate::ConnectionId>,
 }
 impl Watches {
-    fn reserve(&mut self, key: u64, bell: u64) -> io::Result<u64> {
+    fn reserve(&mut self, key: crate::ConnectionId, limit: usize) -> io::Result<WatchToken> {
         for _ in 0..=self.live.len() {
-            let token = self.next;
-            self.next = if token + 1 == bell { 0 } else { token + 1 };
+            self.last = if self.last == limit { 1 } else { self.last + 1 };
+            let token = WatchToken::new(self.last).ok_or(io::ErrorKind::ResourceBusy)?;
             if let std::collections::hash_map::Entry::Vacant(slot) = self.live.entry(token) {
                 slot.insert(key);
                 return Ok(token);
@@ -245,8 +240,8 @@ impl Watches {
     }
 }
 struct Parked {
-    token: Option<u64>,
-    listener: usize,
+    token: Option<WatchToken>,
+    listener: crate::ListenerId,
     socket: Endpoint,
     interest: Interest,
     serial: Generation,
@@ -277,7 +272,7 @@ struct Deferred {
 #[derive(Default)]
 struct Table {
     watches: Watches,
-    parked: HashMap<u64, Parked>,
+    parked: HashMap<crate::ConnectionId, Parked>,
     /// The next time of each of the parked and the deferred by the server's clock, and no
     /// others: a session parks again for every message, always with the same one.
     timers: BTreeSet<(straumr_time::Reading, Due)>,
@@ -286,7 +281,7 @@ struct Table {
     /// Those the watcher is to run, on somebody's word. Each is there once for
     /// a registration, which may be gone by now. All words are the same, so
     /// whoever has the mark under that key is meant.
-    roused: Vec<u64>,
+    roused: Vec<crate::ConnectionId>,
     /// The watcher is to run everybody, since the server stops.
     stopping: bool,
     /// Counts registrations and deferred jobs, to tell one from the next with the same key.
@@ -302,10 +297,10 @@ struct Table {
     /// It has taken along whoever was there, and sees to nobody else.
     closed: bool,
     /// One entry per affected listener and OS error kind, independent of connection count.
-    refusing: HashMap<usize, HashMap<io::ErrorKind, (Failing, u64)>>,
+    refusing: HashMap<crate::ListenerId, HashMap<io::ErrorKind, (Failing, u64)>>,
 }
 impl Table {
-    fn claim(&mut self, key: u64) -> Option<Parked> {
+    fn claim(&mut self, key: crate::ConnectionId) -> Option<Parked> {
         let parked = self.parked.remove(&key)?;
         if let Some(token) = parked.token {
             self.watches.live.remove(&token);
@@ -469,13 +464,13 @@ impl Poller {
     /// instead. So only a thread of the server's may call this.
     pub fn park(
         &self,
-        key: impl Into<Key>,
+        connection: ConnectionKey,
         socket: Endpoint,
         interest: Interest,
         mut times: Times,
         task: Task,
     ) -> Option<Registration> {
-        let Key { id: key, listener } = key.into();
+        let ConnectionKey { id: key, listener } = connection;
         let mut table = self.table();
         let closed = table.closed;
         if closed || table.parked.contains_key(&key) {
@@ -491,7 +486,7 @@ impl Poller {
         let refused = if watching {
             table
                 .watches
-                .reserve(key, usize::MAX as u64)
+                .reserve(key, usize::MAX)
                 .and_then(|id| {
                     if let Err(error) = self.sys.add(&socket, id, interest) {
                         table.watches.live.remove(&id);
@@ -558,8 +553,7 @@ impl Poller {
                 .or_default();
             *total = total.saturating_add(1);
             let event = ListenerEvent::PollRegistrationFailed {
-                id: key,
-                listener,
+                key: connection,
                 error,
             };
             reports.extend(streak.defer(self.events(), Err(event)));
@@ -582,14 +576,16 @@ impl Poller {
     }
 
     /// Before the task runs, which can park the socket again.
-    fn unwatch(&self, key: u64, parked: &Parked) {
+    fn unwatch(&self, key: crate::ConnectionId, parked: &Parked) {
         if parked.watched()
             && let Some(token) = parked.token
             && let Err(error) = self.sys.delete(&parked.socket, token, parked.interest)
         {
             self.events().emit(ListenerEvent::PollRemovalFailed {
-                id: key,
-                listener: parked.listener,
+                key: ConnectionKey {
+                    id: key,
+                    listener: parked.listener,
+                },
                 error: watch_error("remove watch", error),
             });
         }
@@ -600,7 +596,11 @@ impl Poller {
     /// Delete after unlocking, before returning it. Only that task can
     /// park the socket again, and it cannot run until the old registration is
     /// deleted. A concurrent notification cannot claim the removed entry.
-    fn take_if(&self, key: u64, meant: impl FnOnce(&Parked) -> bool) -> Option<Parked> {
+    fn take_if(
+        &self,
+        key: crate::ConnectionId,
+        meant: impl FnOnce(&Parked) -> bool,
+    ) -> Option<Parked> {
         let parked = {
             let mut table = self.table();
             if !table.parked.get(&key).is_some_and(meant) {
@@ -614,7 +614,7 @@ impl Poller {
 
     /// Run a connection now that waits for input. False if there is none: one
     /// whose peer has output to take first is not to be bothered.
-    pub fn notify(&self, key: u64) -> bool {
+    pub fn notify(&self, key: crate::ConnectionId) -> bool {
         self.call(key, |parked| parked.interest.signals().notification)
     }
 
@@ -626,7 +626,7 @@ impl Poller {
     /// The caller may be a thread of the application's, which is to be left with
     /// no connection that it can neither run nor drop. So the thread for it comes
     /// first, and without one the watcher sees to it. This reads no clock.
-    fn call(&self, key: u64, meant: impl FnOnce(&Parked) -> bool) -> bool {
+    fn call(&self, key: crate::ConnectionId, meant: impl FnOnce(&Parked) -> bool) -> bool {
         let serial = match self.table().parked.get(&key) {
             Some(parked) if meant(parked) => parked.serial,
             _ => return false,
@@ -646,10 +646,15 @@ impl Poller {
     }
 
     /// Have the watcher run a connection, soon. False if it is not there.
-    fn mark(&self, key: u64, meant: impl FnOnce(&Parked) -> bool) -> bool {
+    fn mark(&self, key: crate::ConnectionId, meant: impl FnOnce(&Parked) -> bool) -> bool {
         self.mark_in(&mut self.table(), key, meant)
     }
-    fn mark_in(&self, table: &mut Table, key: u64, meant: impl FnOnce(&Parked) -> bool) -> bool {
+    fn mark_in(
+        &self,
+        table: &mut Table,
+        key: crate::ConnectionId,
+        meant: impl FnOnce(&Parked) -> bool,
+    ) -> bool {
         let Some(parked) = table.parked.get_mut(&key) else {
             return false;
         };
@@ -667,7 +672,7 @@ impl Poller {
     /// watcher sees to it, soon. This is what a waker does, so it may be anywhere, under anybody's
     /// lock: it starts no thread, reads no clock of the application's, and neither runs nor drops
     /// anything of the application's.
-    pub fn rouse(&self, key: u64) {
+    pub fn rouse(&self, key: crate::ConnectionId) {
         let waits = |parked: &Parked| parked.interest.hears_calls() && !parked.roused;
         let mut table = self.table();
         if !table.parked.get(&key).is_some_and(waits) {
@@ -698,7 +703,7 @@ impl Poller {
     /// Have the watcher run whatever is registered under this key, soon. The
     /// caller never holds the task: dropping one can run the application's
     /// code, which may wait for the very thread that asks.
-    pub fn hurry(&self, key: u64) {
+    pub fn hurry(&self, key: crate::ConnectionId) {
         self.mark(key, |_| true);
     }
 
@@ -715,7 +720,7 @@ impl Poller {
     }
 
     /// Drop what waits for room under this key.
-    pub fn forget(&self, key: u64) {
+    pub fn forget(&self, key: crate::ConnectionId) {
         let room = |parked: &Parked| parked.interest.signals().pump;
         drop(self.take_if(key, room));
     }
@@ -878,7 +883,7 @@ impl Poller {
     fn watch(
         self: &Arc<Self>,
         clock: &Arc<dyn Clock>,
-        keys: &mut Vec<u64>,
+        keys: &mut Vec<WatchToken>,
         waits: &mut Failing,
         panics: &mut Failing,
     ) {
@@ -936,7 +941,7 @@ impl Poller {
     }
 
     /// Run these, and what is due.
-    fn run_ready(&self, clock: &dyn Clock, keys: &mut Vec<u64>) {
+    fn run_ready(&self, clock: &dyn Clock, keys: &mut Vec<WatchToken>) {
         // Asked before anybody is claimed. What falls due from here on is
         // found in the next round.
         let now = Now::by(clock);
@@ -957,7 +962,7 @@ impl Poller {
     /// A notification may have claimed the registration since the system
     /// returned this key. A new socket watch tolerates spurious readiness,
     /// but an old event must never bypass a retry delay or an application wait.
-    fn ready(&self, token: u64, now: Now) {
+    fn ready(&self, token: WatchToken, now: Now) {
         let (key, parked) = {
             let mut table = self.table();
             let Some(&key) = table.watches.live.get(&token) else {
@@ -984,7 +989,7 @@ impl Poller {
             // Forgotten here, and not once they have run: another stop may come
             // meanwhile, and whoever parks again has heard of this one.
             if std::mem::take(&mut table.stopping) {
-                let everybody: Vec<u64> = table.parked.keys().copied().collect();
+                let everybody: Vec<crate::ConnectionId> = table.parked.keys().copied().collect();
                 for key in everybody {
                     if let Some(parked) = table.claim(key) {
                         expired.push(((key, parked), Reason::Stopping));

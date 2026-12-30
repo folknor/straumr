@@ -178,7 +178,7 @@ impl Changes {
         record: InterruptedUpload,
     ) {
         let leftover = record.leftover();
-        let upload = record.id.get();
+        let upload = record.id;
         self.upload_ended(record);
         if leftover != Leftover::None {
             straumr_diagnostics::report!(straumr_diagnostics::Event::SftpUploadTemporaryRetained {
@@ -293,8 +293,17 @@ fn interrupted_rename_depends_on_the_last_possible_byte() {
         let count = wire.output().len() - usize::from(!sent);
         wire.consume_output(crate::model::OutputBytes::new(count))
             .unwrap();
-        ledger.end(&wire);
+        let (_, events) = straumr_diagnostics::gather(|| ledger.end(&wire));
         let record = ledger.interrupted().unwrap();
+        assert_eq!(record.id, ChangeId::default());
+        assert_eq!(
+            &*events,
+            &[straumr_diagnostics::Event::SftpUploadTemporaryRetained {
+                session: wire.id(),
+                upload: record.id,
+                confirmed: !sent
+            }]
+        );
         let expected = if sent {
             (crate::Publication::Unknown, Leftover::Unknown)
         } else {

@@ -6,15 +6,7 @@ use rustix::{
 };
 
 /// The bell's key as the queue has it: as wide as a pointer.
-const RUNG: usize = usize::MAX;
-
-/// The key of a connection, if it fits and is not the bell's.
-fn narrow(key: u64) -> io::Result<usize> {
-    usize::try_from(key)
-        .ok()
-        .filter(|key| *key != RUNG)
-        .ok_or_else(|| io::ErrorKind::InvalidInput.into())
-}
+const RUNG: usize = 0;
 
 pub(super) const NAME: &str = "kqueue";
 pub(super) struct Sys {
@@ -59,9 +51,14 @@ impl Sys {
         let room = interest.room().then_some(EventFilter::Write(fd));
         input.into_iter().chain(room)
     }
-    pub fn add(&self, socket: &Endpoint, key: u64, interest: Interest) -> io::Result<()> {
+    pub fn add(
+        &self,
+        socket: &Endpoint,
+        key: super::WatchToken,
+        interest: Interest,
+    ) -> io::Result<()> {
         let flags = EventFlags::ADD | EventFlags::ONESHOT;
-        let narrowed = narrow(key)?;
+        let narrowed = key.0.get();
         for filter in Self::filters(socket, interest) {
             if let Err(error) = self.change(filter, flags, narrowed) {
                 // Nothing is watched then, and nobody deletes it.
@@ -72,7 +69,12 @@ impl Sys {
         }
         Ok(())
     }
-    pub fn delete(&self, socket: &Endpoint, _key: u64, interest: Interest) -> io::Result<()> {
+    pub fn delete(
+        &self,
+        socket: &Endpoint,
+        _key: super::WatchToken,
+        interest: Interest,
+    ) -> io::Result<()> {
         let mut result = Ok(());
         // Found by its descriptor and filter, and gone already if it fired.
         for filter in Self::filters(socket, interest) {
@@ -84,7 +86,7 @@ impl Sys {
         self.bell.ring();
     }
     /// An interruption is an error as well, of that kind.
-    pub fn wait(&self, keys: &mut Vec<u64>, timeout: Duration) -> io::Result<()> {
+    pub fn wait(&self, keys: &mut Vec<super::WatchToken>, timeout: Duration) -> io::Result<()> {
         let mut events = Vec::with_capacity(crate::tuning::web::READY_EVENTS);
         // SAFETY: as in `change`.
         #[allow(unsafe_code)]
@@ -105,7 +107,7 @@ impl Sys {
         for event in &events {
             match event.udata().addr() {
                 RUNG => sound &= self.bell.drain(),
-                key => keys.push(key as u64),
+                key => keys.push(super::WatchToken::new(key).ok_or(io::ErrorKind::InvalidData)?),
             }
         }
         super::sound(sound)

@@ -702,7 +702,7 @@ mod tests {
                 let source = source.downcast_ref::<h1::UsageError>();
                 assert_eq!(
                     source,
-                    Some(&h1::UsageError::TraceCredential.at(h1::FieldSection::Generated, 1))
+                    Some(&h1::UsageError::TraceCredential.at(h1::FieldSection::Generated.field(1)))
                 );
             }
             assert_eq!(wire.output().is_empty(), failure.is_some(), "{end:?}");

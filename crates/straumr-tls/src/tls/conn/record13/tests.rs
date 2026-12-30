@@ -61,11 +61,11 @@ fn a_failed_fragment_stops_the_flight() {
         .unwrap_err();
     let first = core.check_write_error().unwrap_err();
     // Only the first fragment attempted a seal.
-    assert_eq!(core.write_seq(), Some(1));
+    assert_eq!(core.write_seq().map(|n| n.0), Some(1));
     core.set_write(crypter(&TrafficSecret::aes128([2; 32])));
     core.emit_ccs().unwrap_err();
     core.emit_handshake(b"later").unwrap_err();
-    assert_eq!(core.write_seq(), Some(0));
+    assert_eq!(core.write_seq().map(|n| n.0), Some(0));
     assert_eq!(core.write_tls(), prefix);
     assert_eq!(core.check_write_error(), Err(first));
 }
@@ -129,7 +129,7 @@ fn our_application_key_is_installed_once() {
     assert_eq!(core.open_application_write(secret.clone()), Ok(()));
     core.send_application_data(b"x").unwrap();
     assert_eq!(core.open_application_write(secret.clone()), state);
-    assert_eq!(core.write_seq(), Some(1));
+    assert_eq!(core.write_seq().map(|n| n.0), Some(1));
     // Nor is there another epoch behind this one.
     let again = core.install_application(&PeerFinished::for_test(()), secret);
     assert_eq!(again, state);
@@ -714,20 +714,30 @@ fn sealed_output_plans_multiple_updates_and_the_final_key() {
     let seq = KEY_UPDATE_SOFT_LIMIT - 1;
     traffic.sent = MAX_SENT_KEY_UPDATES.max() - 2;
     let count = 1 + interval + hard;
-    let updates = traffic.updates_for_write(&core.write, seq, count).unwrap();
+    let updates = traffic
+        .updates_for_write(&core.write, crate::tls::crypto::RecordNumber(seq), count)
+        .unwrap();
     assert_eq!(updates.len(), 2);
     assert!(updates.eq([1, 1 + interval]));
     assert!(matches!(
-        traffic.updates_for_write(&core.write, seq, count + 1),
+        traffic.updates_for_write(
+            &core.write,
+            crate::tls::crypto::RecordNumber(seq),
+            count + 1
+        ),
         Err(FULL)
     ));
     traffic.reply_pending = true;
     let updates = traffic
-        .updates_for_write(&core.write, seq, count - 1)
+        .updates_for_write(
+            &core.write,
+            crate::tls::crypto::RecordNumber(seq),
+            count - 1,
+        )
         .unwrap();
     assert!(updates.eq([0, interval]));
     assert!(matches!(
-        traffic.updates_for_write(&core.write, seq, count),
+        traffic.updates_for_write(&core.write, crate::tls::crypto::RecordNumber(seq), count),
         Err(FULL)
     ));
 }
@@ -750,12 +760,15 @@ fn sealed_output_includes_a_key_update_even_between_fragments() {
             Err(Error::OutputBufferFull)
         );
         assert_eq!(core.pending_output(), pending);
-        assert_eq!(core.write_seq(), Some(seq));
+        assert_eq!(core.write_seq().map(|n| n.0), Some(seq));
         assert_eq!(core.traffic().unwrap().sent, 0);
         core.send_application_data(&[0; 64]).unwrap();
         assert_eq!(core.pending_output(), MAX_PENDING_OUTPUT);
         assert_eq!(core.traffic().unwrap().sent, 1);
-        assert_eq!(core.write_seq(), Some(if reply { 2 } else { 1 }));
+        assert_eq!(
+            core.write_seq().map(|n| n.0),
+            Some(if reply { 2 } else { 1 })
+        );
     }
 }
 
@@ -768,7 +781,7 @@ fn sealed_output_at_the_last_key_refuses_a_whole_write() {
     let data = alloc::vec![0; MAX_PLAINTEXT_FRAGMENT + 1];
     assert_eq!(core.send_application_data(&data), Err(FULL));
     assert_eq!(core.pending_output(), 0);
-    assert_eq!(core.write_seq(), Some(seq));
+    assert_eq!(core.write_seq().map(|n| n.0), Some(seq));
     core.send_close_notify().unwrap();
     core.check_write_error().unwrap();
     assert!(!core.write_tls().is_empty());
@@ -802,7 +815,10 @@ fn there_is_a_last_key_update() {
     core.set_write_seq_for_test(KEY_UPDATE_SOFT_LIMIT);
     let data = alloc::vec![7; 3 * MAX_PLAINTEXT_FRAGMENT];
     core.send_application_data(&data).unwrap();
-    assert_eq!(core.write_seq(), Some(KEY_UPDATE_SOFT_LIMIT + 3));
+    assert_eq!(
+        core.write_seq().map(|n| n.0),
+        Some(KEY_UPDATE_SOFT_LIMIT + 3)
+    );
 }
 
 /// An update split over two records is not the only one under the key it

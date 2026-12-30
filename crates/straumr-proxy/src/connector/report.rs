@@ -114,8 +114,8 @@ fn route_failure_cause(fault: RouteFault<'_>) -> ProxyRouteFailure {
             Cause::HttpRefusal(straumr_diagnostics::HttpStatusCode(status.as_u16()))
         }
         R::Socks(reply) => match reply {
-            crate::SocksReply::V4(_) => Cause::Socks4Refusal(reply.code()),
-            crate::SocksReply::V5(_) => Cause::Socks5Refusal(reply.code()),
+            crate::SocksReply::V4(code) => Cause::Socks4Refusal(code),
+            crate::SocksReply::V5(code) => Cause::Socks5Refusal(code),
         },
         R::Closed => Cause::Closed,
         R::Protocol => Cause::Protocol,

@@ -28,12 +28,11 @@ use std::{
     cell::Cell,
     io::{self, Write},
     marker::PhantomData,
-    num::NonZeroU64,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll, ready},
 };
@@ -112,7 +111,7 @@ impl Workers {
 
 thread_local! {
     /// The innermost [`scoped`] call of this thread that is still running.
-    static SCOPE: Cell<Option<NonZeroU64>> = const { Cell::new(None) };
+    static SCOPE: Cell<Option<straumr_diagnostics::ScopeId>> = const { Cell::new(None) };
 }
 /// Leave for a chain of layers to block: it holds on the thread of the
 /// [`scoped`] or [`lend`] call that gave it, until that call returns. Moved to
@@ -123,14 +122,13 @@ thread_local! {
 /// drives a runtime of its own right there, and has the rest of the chain
 /// spawned on that, holds up this runtime as any blocking call would.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Leave(Option<NonZeroU64>);
+pub(crate) struct Leave(Option<straumr_diagnostics::ScopeId>);
 /// Only the executor owns the authority to enter this scope. It lends
 /// the proof to one poll, ending before a continuation can be scheduled.
 pub(crate) struct Scope(Leave);
 impl Scope {
     pub fn new() -> Self {
-        static IDS: AtomicU64 = AtomicU64::new(0);
-        Self(Leave(Some(straumr_diagnostics::allocate(&IDS))))
+        Self(Leave(Some(straumr_diagnostics::ScopeId::next())))
     }
     pub fn enter<T>(&mut self, call: impl FnOnce() -> T) -> T {
         lend(self.0, call)
@@ -154,7 +152,7 @@ pub(crate) fn scoped<T>(call: impl FnOnce(Leave) -> T) -> T {
 /// Let this thread block for whoever has this leave. No other may have it at
 /// the same time.
 fn lend<T>(leave: Leave, call: impl FnOnce() -> T) -> T {
-    struct Restore(Option<NonZeroU64>, PhantomData<*const ()>);
+    struct Restore(Option<straumr_diagnostics::ScopeId>, PhantomData<*const ()>);
     impl Drop for Restore {
         fn drop(&mut self) {
             SCOPE.set(self.0);

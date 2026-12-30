@@ -19,7 +19,7 @@ fn every_setting_of_the_server_is_known() {
         counts: _,
         events: _,
     } = Server::new(App::default());
-    assert_eq!(listener, 0);
+    assert_eq!(listener, crate::ListenerId(0));
     assert_eq!(
         worker_idle_timeout,
         straumr_time::Timeout::After(Duration::from_secs(10))
@@ -241,7 +241,7 @@ async fn a_reply_that_waits_for_its_end_is_not_over() {
     let (app, old) = unmeasured();
     let measured = b"GET /none HTTP/1.0\r\n\r\n";
     for (input, expected) in [(old, Phase::Response), (measured, Phase::Linger)] {
-        let place = Held::alone((1, 0), system());
+        let place = Held::alone(crate::test_key(1, 0), system());
         let (mut phase, mut ended) = (Phase::Setup, Ending::Active);
         let host = Host {
             total: Deadline::Never,
@@ -772,7 +772,7 @@ async fn an_interruption_is_no_error_to_http2() {
         }
     }
     let info = ContextInfo::default();
-    let place = Held::alone((info.id, info.listener), system());
+    let place = Held::alone(info.connection.seat_key(), system());
     let socket = Socket {
         stream: Fickle(false),
         cfg: &Config::default(),
@@ -811,7 +811,7 @@ async fn an_interruption_is_no_error_to_http2() {
 async fn h2_eviction_is_visible_before_notification() {
     use h2::Link as _;
     let info = ContextInfo::default();
-    let place = Held::alone((info.id, info.listener), hand::clock());
+    let place = Held::alone(info.connection.seat_key(), hand::clock());
     let mut cfg = Config::default();
     cfg.transport.clocks = hand::clocks();
     let socket = Socket {
@@ -852,7 +852,7 @@ async fn h2_eviction_is_visible_before_notification() {
 async fn idle_buffers_go_once_a_read_has_to_wait() {
     use tokio::io::AsyncWriteExt as _;
     let info = ContextInfo::default();
-    let place = Held::alone((info.id, info.listener), system());
+    let place = Held::alone(info.connection.seat_key(), system());
     let (mut peer, stream) = tokio::io::duplex(16);
     let mut socket = Socket {
         stream,
@@ -920,7 +920,7 @@ async fn a_stream_sees_nothing_of_the_buffer_that_it_is_lent() {
 #[test]
 fn listener_settings_use_the_last_number() {
     let mut server = Server::new(App::default());
-    server.listener = usize::MAX;
+    server.listener = crate::ListenerId(usize::MAX);
     assert_eq!(server.validate(0), Err(InvalidSetting::NoListener));
     assert_eq!(server.validate(2), Err(InvalidSetting::ListenerNumbers));
     server.validate(1).unwrap();
@@ -1112,8 +1112,7 @@ async fn cancellation_before_first_poll_retains_teardown_identity() {
     let marker = Panics;
     tasks.spawn(
         Whose {
-            id: 73,
-            listener: 4,
+            info: crate::test_key(73, 4).info(crate::Peer::InProcess),
             ..Whose::default()
         },
         EventSink::new(tx),
@@ -1128,10 +1127,8 @@ async fn cancellation_before_first_poll_retains_teardown_identity() {
     assert!(matches!(
         rx.try_recv(),
         Ok(ListenerEvent::TaskPanicked {
-            id: 73,
-            listener: 4,
-            ..
-        })
+            info
+        }) if info.id==Some(crate::test_id(73)) && info.listener==crate::ListenerId(4)
     ));
 }
 

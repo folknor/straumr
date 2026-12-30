@@ -250,10 +250,10 @@ fn a_pinned_environment_reaches_the_lease() {
         error,
         Error::PacLookup {
             discovery: straumr_proxy::PacDiscovery::Wpad(Some(
-                straumr_proxy::WpadCandidate::Lease { index: 0 }
+                straumr_proxy::WpadCandidate::Lease { index }
             )),
             ..
-        }
+        } if index.get()==0
     ));
 }
 /// What the fetch of a script came to.

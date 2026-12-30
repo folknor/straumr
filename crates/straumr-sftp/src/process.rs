@@ -17,8 +17,7 @@ use crate::login::Login;
 #[cfg(test)]
 use crate::login::Verdict;
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ProcessId(pub(crate) u32);
+pub(crate) use straumr_diagnostics::ProcessId;
 
 /// Both drivers freeze process evidence and the first I/O error before
 /// shutdown. Waking or killing a worker can itself produce a pipe failure.
@@ -702,7 +701,7 @@ pub(crate) fn stop(
     child: Child,
     session: straumr_diagnostics::SessionId,
 ) -> Option<StopFailure> {
-    let pid = child.id();
+    let pid = ProcessId(child.id());
     let stopped = reaper.stop(child, None, ProcessOwner::SftpSession(session));
     if stopped.attempted() {
         straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopRequested {

@@ -184,7 +184,7 @@ fn pattern(at: usize) -> u8 {
 #[derive(Default)]
 struct Shared {
     /// Every connection that has made a request.
-    ids: Mutex<BTreeSet<u64>>,
+    ids: Mutex<BTreeSet<straumr_server::ConnectionId>>,
     requests: AtomicUsize,
     /// Handlers, sessions and sources that have begun to wait, those that are over,
     /// and those of them that ended as they should.
@@ -201,7 +201,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 impl Shared {
-    fn request(&self, id: u64) {
+    fn request(&self, id: Option<straumr_server::ConnectionId>) {
+        let id = id.expect("accepted by the server");
         let _new = lock(&self.ids).insert(id);
         let _before = self.requests.fetch_add(1, SeqCst);
     }
@@ -307,14 +308,14 @@ fn app(plan: Plan, shared: &Arc<Shared>) -> App {
     app.max_workers(plan.places());
     let all = Arc::clone(shared);
     app.route(Method::GET, "/", BodyLimit(0), move |req| {
-        all.request(req.info().id);
+        all.request(req.info().connection.id);
         async { Source::ordinary().reply() }
     });
     let all = Arc::clone(shared);
     match plan.state {
         State::Async => {
             app.route(Method::GET, "/wait", BodyLimit(0), move |req| {
-                all.request(req.info().id);
+                all.request(req.info().connection.id);
                 let all = Arc::clone(&all);
                 async move {
                     // Before it counts as waiting, so that no release is missed.
@@ -327,7 +328,7 @@ fn app(plan: Plan, shared: &Arc<Shared>) -> App {
         }
         State::Sync => {
             app.blocking_route(Method::GET, "/wait", BodyLimit(0), move |req| {
-                all.request(req.info().id);
+                all.request(req.info().connection.id);
                 let mut inside = Inside::enter(&all);
                 inside.good = req.info().wait_stop(DAY);
                 done()
@@ -335,14 +336,14 @@ fn app(plan: Plan, shared: &Arc<Shared>) -> App {
         }
         State::Stalled => {
             app.route(Method::GET, "/wait", BodyLimit(0), move |req| {
-                all.request(req.info().id);
+                all.request(req.info().connection.id);
                 let reply = Source::counted(&all).reply();
                 async { reply }
             });
         }
         State::Session => {
             app.blocking_route(Method::GET, "/session", BodyLimit(0), move |req| {
-                all.request(req.info().id);
+                all.request(req.info().connection.id);
                 session(&all)
             });
         }

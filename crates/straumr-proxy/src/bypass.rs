@@ -50,7 +50,7 @@ pub enum BypassProblem {
 #[derive(Clone, PartialEq, Eq)]
 pub struct SkippedBypass {
     /// Zero-based among nonblank entries, including unreadable ones and directives.
-    pub index: usize,
+    pub index: straumr_diagnostics::BypassIndex,
     pub reason: BypassProblem,
     text: String,
 }
@@ -170,7 +170,7 @@ impl Bypass {
         {
             let Some(entry) = entry.map(str::trim) else {
                 list.skipped.push(SkippedBypass {
-                    index,
+                    index: straumr_diagnostics::BypassIndex::new(index),
                     reason: BypassProblem::Unreadable,
                     text: String::new(),
                 });
@@ -182,7 +182,7 @@ impl Bypass {
                 match parse(entry, dialect) {
                     Ok(rule) => list.rules.push(rule),
                     Err(reason) => list.skipped.push(SkippedBypass {
-                        index,
+                        index: straumr_diagnostics::BypassIndex::new(index),
                         text: entry.into(),
                         reason,
                     }),
@@ -601,12 +601,18 @@ mod tests {
         // Empty entries do not count, and those that are no rule do.
         let list = Bypass::parse(",ok.x, <-loopback> ,, [bad;h:port", Dialect::NoProxy);
         assert_eq!(
-            list.skipped().iter().map(|e| e.index).collect::<Vec<_>>(),
+            list.skipped()
+                .iter()
+                .map(|e| e.index.get())
+                .collect::<Vec<_>>(),
             [2]
         );
         let list = Bypass::parse(";a.x;;[bad; b.x;h:port", Dialect::WinInet);
         assert_eq!(
-            list.skipped().iter().map(|e| e.index).collect::<Vec<_>>(),
+            list.skipped()
+                .iter()
+                .map(|e| e.index.get())
+                .collect::<Vec<_>>(),
             [1, 3]
         );
     }

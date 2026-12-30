@@ -57,7 +57,7 @@ pub(super) fn run(
 fn failed(
     out: &mut NativeRoots,
     setting: RootSetting,
-    ordinal: usize,
+    ordinal: crate::RootSourceIndex,
     path: &Path,
     reason: SkipReason,
 ) -> LoadStop {
@@ -94,7 +94,7 @@ fn load_sources(
                 {
                     return Err(LoadStop::Required {
                         setting,
-                        ordinal: 0,
+                        ordinal: crate::RootSourceIndex(0),
                     });
                 }
                 break;
@@ -102,7 +102,13 @@ fn load_sources(
             Err(file::ReadFailure::Limit(limit)) => return Err(LoadStop::Limit(limit)),
             Err(file::ReadFailure::Entry(reason)) => {
                 if let Some(setting) = sources.file_setting() {
-                    return Err(failed(out, setting, 0, path, reason));
+                    return Err(failed(
+                        out,
+                        setting,
+                        crate::RootSourceIndex(0),
+                        path,
+                        reason,
+                    ));
                 }
                 if !matches!(&reason,SkipReason::Io(e) if e.kind()==ErrorKind::NotFound) {
                     out.skip(path, None, reason);
@@ -111,6 +117,7 @@ fn load_sources(
         }
     }
     for (ordinal, dir) in sources.directories().iter().enumerate() {
+        let ordinal = crate::RootSourceIndex(ordinal);
         let before = out.accepted;
         let mut names = Vec::new();
         let listed = std::fs::read_dir(dir).and_then(|entries| {

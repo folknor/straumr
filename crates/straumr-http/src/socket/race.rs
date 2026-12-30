@@ -44,12 +44,7 @@ impl Failures {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct AddressAttempt {
-    pub(super) connection: ClientConnection,
-    pub(super) race: std::num::NonZeroU64,
-    pub(super) attempt: usize,
-}
+pub(super) use straumr_diagnostics::AddressAttempt;
 
 pub(super) async fn race<T>(
     connection: ClientConnection,
@@ -59,8 +54,7 @@ pub(super) async fn race<T>(
     observer: &DialWaitObserver,
     connect: impl Fn(SocketAddr, AddressAttempt) -> Attempt<T>,
 ) -> Result<T, DialError> {
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let race = straumr_diagnostics::allocate(&LAST);
+    let race = straumr_diagnostics::RaceId::next();
     let mut waiting = interleave(list.into_vec()).into_iter();
     let mut running: Vec<Attempt<T>> = Vec::new();
     let mut stagger: Option<Alarm> = None;
@@ -118,23 +112,21 @@ pub(super) async fn race<T>(
                 }
                 // The first poll is what dials, so nothing comes in between,
                 // the caller's own code least of all.
-                let mut attempt = connect(
-                    addr,
-                    AddressAttempt {
-                        connection,
-                        race,
-                        attempt: started + 1,
-                    },
-                );
+                let at = AddressAttempt {
+                    connection,
+                    race,
+                    ordinal: straumr_diagnostics::AddressOrdinal::new(
+                        std::num::NonZeroUsize::new(started + 1).unwrap(),
+                    ),
+                };
+                let mut attempt = connect(addr, at);
                 let dialled = attempt.poll(cx);
                 started += 1;
                 let first = started == 1;
                 if !first {
                     straumr_diagnostics::report!(
                         straumr_diagnostics::Event::HttpAlternateAddress {
-                            connection,
-                            race,
-                            attempt: started,
+                            attempt: at,
                             ipv6: addr.is_ipv6(),
                             staggered
                         }

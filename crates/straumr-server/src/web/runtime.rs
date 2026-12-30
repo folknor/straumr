@@ -91,7 +91,12 @@ impl Driver for Tokio {
         Arc::clone(holder)
     }
     type Call = Arc<Notify>;
-    fn wake(holder: &mut Arc<Notify>, _: u64, why: Why, _: bool) -> Option<Arc<Notify>> {
+    fn wake(
+        holder: &mut Arc<Notify>,
+        _: crate::ConnectionId,
+        why: Why,
+        _: bool,
+    ) -> Option<Arc<Notify>> {
         match why {
             // The stop has a token for that, and the server drops the tasks that are left.
             Why::Stop | Why::Cut => None,
@@ -113,7 +118,7 @@ impl Driver for Tokio {
 
 #[cfg(test)]
 pub(super) fn evict_idle_connection() {
-    let held = Held::alone((1, 3), crate::clock::system());
+    let held = Held::alone(crate::test_key(1, 3), crate::clock::system());
     let now = straumr_time::Reading::system();
     assert!(held.seat.idle(now));
     let mut pending =
@@ -133,6 +138,16 @@ struct Held {
     wake: Arc<Notify>,
 }
 
+impl crate::ConnectionInfo {
+    // A standalone driver needs a private seat even when the caller has
+    // chosen to leave its reports anonymous.
+    fn seat_key(self) -> crate::ConnectionKey {
+        crate::ConnectionKey {
+            id: self.id.unwrap_or_else(crate::ConnectionId::next),
+            listener: self.listener,
+        }
+    }
+}
 impl Held {
     fn new(seat: Seat<Tokio>) -> Self {
         Self {
@@ -142,7 +157,7 @@ impl Held {
     }
 
     /// Nobody waits for the place of a connection without a listener.
-    fn alone(whose: (u64, usize), clock: Arc<dyn Clock>) -> Self {
+    fn alone(whose: crate::ConnectionKey, clock: Arc<dyn Clock>) -> Self {
         Self::new(Seat::alone(Tokio::default(), whose, clock, Arc::default()))
     }
 
@@ -984,7 +999,7 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<Option<Handoff<S>>, ConnectionError> {
     let Resources { threads, events } = resources;
     let clock = own_clock(&mut cfg);
-    let place = Held::alone((info.id, info.listener), Arc::clone(&clock));
+    let place = Held::alone(info.connection.seat_key(), Arc::clone(&clock));
     let whose = Whose {
         events: events.weak(),
         ..info.whose()
@@ -1098,8 +1113,8 @@ pub struct Server {
     pub app: Arc<App>,
     pub config: Config,
     pub admission: crate::Admission,
-    /// First [`ContextInfo::listener`] number. Listeners are numbered in order.
-    pub listener: usize,
+    /// First [`ContextInfo::connection`] number. Listeners are numbered in order.
+    pub listener: crate::ListenerId,
     /// How long an idle thread of this server remains available for reuse.
     /// It runs offloaded synchronous handlers, layers and body sources; how
     /// many may run at once is the [`App`]'s
@@ -1115,7 +1130,7 @@ impl Server {
             app: Arc::new(app),
             config: Config::default(),
             admission: crate::Admission::default(),
-            listener: 0,
+            listener: crate::ListenerId::default(),
             worker_idle_timeout: straumr_time::Timeout::After(
                 crate::tuning::web::DEFAULT_WORKER_IDLE_TIMEOUT,
             ),
@@ -1322,22 +1337,16 @@ impl Server {
             };
             let Admitted { arrival, seat } = admitted;
             let Arrival {
-                id,
                 socket: stream,
                 origin,
+                ..
             } = arrival;
-            let Origin {
-                listener,
-                peer,
-                start,
-            } = origin;
+            let Origin { key, peer, start } = origin;
             // Before the task, which may be dropped without ever running.
             let place = Held::new(seat);
             let stop = hall.token();
             let info = ContextInfo {
-                peer,
-                id,
-                listener,
+                connection: key.info(peer),
                 stop: stop.clone(),
                 ..ContextInfo::default()
             };
@@ -1525,11 +1534,8 @@ impl<F> Drop for ConnectionTask<F> {
             dropped = true;
         });
         if self.polling || !dropped {
-            let Whose {
-                id, peer, listener, ..
-            } = self.whose;
-            self.events
-                .emit(ListenerEvent::TaskPanicked { id, peer, listener });
+            let Whose { info, .. } = self.whose;
+            self.events.emit(ListenerEvent::TaskPanicked { info });
         }
     }
 }
@@ -1608,12 +1614,12 @@ pub struct Local {
     // Drop the socket before releasing the path owner, including on cancellation.
     _release: std::sync::mpsc::Sender<()>,
     retired: async_channel::Receiver<()>,
-    binding: std::num::NonZeroU64,
+    binding: straumr_diagnostics::BindingId,
 }
 #[cfg(unix)]
 impl Local {
     /// Diagnostic number for path locking and cleanup.
-    pub fn binding(&self) -> std::num::NonZeroU64 {
+    pub fn binding(&self) -> straumr_diagnostics::BindingId {
         self.binding
     }
 

@@ -85,7 +85,7 @@ fn reachability_for_route_selection_and_pac_fetches() {
         ),
         (
             Error::Socks(SocksReply::V5(
-                straumr_time::Socks5Reply::decode(3).unwrap_err(),
+                straumr_diagnostics::Socks5Reply::decode(3).unwrap_err(),
             )),
             false,
         ),
@@ -321,7 +321,7 @@ fn settings_messages_name_the_source_field_and_reason() {
         origin: Origin::Windows,
         field: SettingField::Slot(RouteSlot::Https),
         cause: SettingCause::Invalid(InvalidInput::ProxyLogin),
-        index: Some(0),
+        index: Some(crate::EndpointIndex(0)),
     };
     assert_eq!(
         Error::InvalidSystemSettings(problem).to_string(),

@@ -209,7 +209,7 @@ pub fn is_gone(error: &io::Error) -> bool {
 }
 
 trait Process {
-    fn id(&self) -> u32;
+    fn id(&self) -> crate::ProcessId;
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>>;
     fn kill(&mut self) -> io::Result<()>;
 }
@@ -379,10 +379,10 @@ mod tests {
 
     const HELPER: ProcessOwner = ProcessOwner::ProxyHelper(crate::HelperInvocation {
         query: crate::ProxyHelperQuery::GnomeSettings,
-        number: std::num::NonZeroU64::MIN,
+        number: crate::HelperId::TEST,
     });
     const SESSION: ProcessOwner = ProcessOwner::SftpSession(crate::SessionId::TEST);
-    const PID: u32 = 7;
+    const PID: crate::ProcessId = crate::ProcessId(7);
 
     fn refused() -> io::Error {
         io::ErrorKind::PermissionDenied.into()
@@ -412,7 +412,7 @@ mod tests {
     }
 
     impl Process for Script {
-        fn id(&self) -> u32 {
+        fn id(&self) -> crate::ProcessId {
             PID
         }
         fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -463,7 +463,7 @@ mod tests {
     struct Stuck(Arc<AtomicBool>);
     #[cfg(feature = "observer")]
     impl Process for Stuck {
-        fn id(&self) -> u32 {
+        fn id(&self) -> crate::ProcessId {
             PID
         }
         fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {

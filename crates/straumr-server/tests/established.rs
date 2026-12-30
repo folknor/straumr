@@ -114,7 +114,9 @@ fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Serve
             config.transport.clocks.monotonic = clock;
             config.admission.handshake_timeout = straumr_time::Timeout::After(BEYOND);
             let server = blocking::Server::from_listener(secure, config).unwrap();
-            let server = server.with_tls(acceptor).with_listener(FIRST);
+            let server = server
+                .with_tls(acceptor)
+                .with_listener(straumr_server::ListenerId(FIRST));
             let stop = server.shutdown_handle();
             let number = stop.stats().server();
             let serve = move || {
@@ -130,7 +132,7 @@ fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Serve
             let mut server = web::blocking::Server::new(app)
                 .tcp(plain)
                 .tls(secure, acceptor);
-            server.listener = FIRST;
+            server.listener = straumr_server::ListenerId(FIRST);
             server.config.transport.clocks.monotonic = clock;
             server.admission.handshake_timeout = straumr_time::Timeout::After(BEYOND);
             let running = Running::serving(on_secure, server);
@@ -139,7 +141,7 @@ fn start(kind: Kind, acceptor: Acceptor, clock: Option<Arc<dyn Clock>>) -> Serve
         }
         Kind::Tokio | Kind::Mixed | Kind::Hook => {
             let mut server = runtime::Server::new(app);
-            server.listener = FIRST;
+            server.listener = straumr_server::ListenerId(FIRST);
             server.config.transport.clocks.monotonic = clock;
             server.admission.handshake_timeout = straumr_time::Timeout::After(BEYOND);
             let number = server.stats().server();
@@ -236,11 +238,11 @@ fn a_server_tells_once_what_the_tls_of_a_connection_has_settled() {
 
         let mut connections = accepted(server);
         if has_plain {
-            assert_eq!(connections.remove(0).listener, FIRST);
+            assert_eq!(connections.remove(0).listener.0, FIRST);
         }
         assert_eq!(connections.len(), 4, "{kind:?}");
         let listener = FIRST + usize::from(has_plain);
-        assert!(connections.iter().all(|c| c.listener == listener));
+        assert!(connections.iter().all(|c| c.listener.0 == listener));
         let expected: Vec<_> = match kind {
             Kind::Hook => Vec::new(),
             _ => connections.into_iter().zip(expected).collect(),

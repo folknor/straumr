@@ -37,7 +37,8 @@
 //! A pump that waits does not hold the outbox. The connection does, and once
 //! that is gone neither the socket nor the bytes stay behind for a thread to
 //! come by.
-use super::park::{Interest, Key, Poller, Reason, Times};
+use super::park::{Interest, Poller, Reason, Times};
+use crate::ConnectionKey;
 use crate::tuning::web::DEEPEST_CAUSE;
 use crate::{
     Cancelled,
@@ -69,7 +70,7 @@ use straumr_time::{Clock, Sleeper, Watched, sockets::Vain};
 pub(crate) struct Outbox {
     socket: Endpoint,
     /// The connection's in the poller, too.
-    key: Key,
+    key: ConnectionKey,
     poller: Weak<Poller>,
     /// Not the slot: a pump that is late to look must not keep it taken.
     stop: ShutdownHandle,
@@ -145,7 +146,7 @@ impl Outbox {
     }
 
     pub fn new(
-        (socket, key): (Endpoint, Key),
+        (socket, key): (Endpoint, ConnectionKey),
         poller: &Arc<Poller>,
         stop: ShutdownHandle,
         total: Deadline,

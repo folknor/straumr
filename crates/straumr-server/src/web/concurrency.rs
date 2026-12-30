@@ -1,6 +1,9 @@
 //! A limit on how much of an application runs at once, whose callers can wait
 //! their turn.
 mod timers;
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
+struct WaiterId(u64);
+
 use super::Reply;
 use crate::{failure::shown, locks::TurnsLock, time::Deadline};
 use futures_lite::future::block_on;
@@ -69,7 +72,7 @@ struct Line {
     joined: u64,
     /// In the order they came. All have the same time, so the first is also
     /// the next to run out of it.
-    waiting: BTreeMap<u64, Waiter>,
+    waiting: BTreeMap<WaiterId, Waiter>,
     // Timer cancellation takes other locks. Drain after unlocking.
     retired: Vec<timers::Registration>,
 }
@@ -300,7 +303,7 @@ pub(super) struct Held {
 /// The FIFO index owns a waiter until it settles this ticket under the
 /// line lock. Only the caller retains a settled grant or expiration.
 struct Ticket {
-    id: u64,
+    id: WaiterId,
     outcome: Arc<OnceLock<Outcome>>,
 }
 
@@ -373,7 +376,7 @@ impl Future for Turn<'_> {
         } else if self.is_refused(&line) {
             Poll::Ready(Err(NoPlace::Full))
         } else {
-            let id = line.joined;
+            let id = WaiterId(line.joined);
             line.joined += 1;
             // real-time: as in `expire`. Read here, whoever comes later also ends later.
             let end = Deadline::after(now, shared.timeout);

@@ -83,7 +83,9 @@ pub(in crate::pac::script) fn search(
                                 PacFetchFailure::Location => Why::Location,
                                 PacFetchFailure::Deadline => Why::Deadline,
                                 PacFetchFailure::File(_) => Why::File,
-                                PacFetchFailure::Status(code) => Why::Status(code.as_u16()),
+                                PacFetchFailure::Status(code) => {
+                                    Why::Status(straumr_diagnostics::HttpStatusCode(code.as_u16()))
+                                }
                                 PacFetchFailure::Redirect { .. } => Why::Redirect,
                                 PacFetchFailure::ContentCoding | PacFetchFailure::TooLong => {
                                     Why::Content

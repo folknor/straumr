@@ -1,6 +1,9 @@
 //! WinHTTP reads the Internet Options of the user, finds and fetches PAC
 //! scripts and runs them, so no engine is needed here.
 #![allow(unsafe_code)]
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
+struct CallbackId(usize);
+
 use super::{
     SystemSettings, wide,
     wininet::{self, InternetOptions},
@@ -112,16 +115,18 @@ impl Drop for Handle {
 struct Waiting {
     last: usize,
     // A delivered callback leaves its number reserved until the wait ends.
-    senders: Option<HashMap<usize, Option<async_channel::Sender<u32>>>>,
+    senders: Option<HashMap<CallbackId, Option<async_channel::Sender<u32>>>>,
 }
 impl Waiting {
-    fn insert(&mut self, sender: async_channel::Sender<u32>) -> usize {
+    fn insert(&mut self, sender: async_channel::Sender<u32>) -> CallbackId {
         let senders = self.senders.get_or_insert_default();
         loop {
             self.last = self.last.wrapping_add(1).max(1);
-            if let std::collections::hash_map::Entry::Vacant(entry) = senders.entry(self.last) {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                senders.entry(CallbackId(self.last))
+            {
                 entry.insert(Some(sender));
-                return self.last;
+                return CallbackId(self.last);
             }
         }
     }
@@ -135,7 +140,7 @@ fn waiting() -> RankedGuard<'static, Waiting> {
 }
 /// A wait can also end by a panic in the caller's clock. Closing the
 /// resolver does not guarantee a callback to remove the sender.
-struct Registration(usize);
+struct Registration(CallbackId);
 impl Drop for Registration {
     fn drop(&mut self) {
         // Dropping a sender can wake, so release the lock first.
@@ -166,7 +171,7 @@ unsafe extern "system" fn completed(
     let sender = waiting()
         .senders
         .as_mut()
-        .and_then(|s| s.get_mut(&id))
+        .and_then(|s| s.get_mut(&CallbackId(id)))
         .and_then(Option::take);
     if let Some(sender) = sender {
         let _delivered = sender.try_send(code);
@@ -280,7 +285,7 @@ impl Session {
 
         let (tx, rx) = async_channel::bounded(1);
         let registration = Registration(waiting().insert(tx));
-        let id = registration.0;
+        let id = registration.0.0;
         let asked = wide(&target.native_pac_url());
         // SAFETY: the resolver is open. WinHTTP copies the URL and options,
         // and both outlive this function's wait in any case.
@@ -361,7 +366,7 @@ mod tests {
         pending.last = usize::MAX;
         let (next, _rx) = async_channel::bounded(1);
         let other = pending.insert(next);
-        assert_ne!(other, 0);
+        assert_ne!(other.0, 0);
         assert_ne!(other, id);
         assert!(!rx.is_closed());
     }

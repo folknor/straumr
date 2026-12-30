@@ -299,7 +299,7 @@ mod tests {
             assert_eq!(
                 conn.prepare_response(&head)
                     .map(|prepared| prepared.commit(None, &mut out)),
-                Err(err.at(crate::FieldSection::Response, 0)),
+                Err(err.at(crate::FieldSection::Response.field(0))),
                 "{fields:?}"
             );
             assert!(out.is_empty());

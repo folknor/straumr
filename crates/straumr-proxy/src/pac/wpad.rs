@@ -357,7 +357,7 @@ fn in_order(
 ) -> impl Iterator<Item = Found> {
     fn each(
         read: impl FnOnce() -> Result<Vec<crate::SecretText>, WpadFailure>,
-        make: fn(usize) -> WpadCandidate,
+        make: fn(straumr_diagnostics::CandidateIndex) -> WpadCandidate,
     ) -> impl Iterator<Item = Found> {
         std::iter::once_with(read).flat_map(move |list| {
             let (list, failure) = match list {
@@ -366,7 +366,12 @@ fn in_order(
             };
             list.into_iter()
                 .enumerate()
-                .map(move |(index, url)| Ok(Candidate::new(make(index), &url)))
+                .map(move |(index, url)| {
+                    Ok(Candidate::new(
+                        make(straumr_diagnostics::CandidateIndex::new(index)),
+                        &url,
+                    ))
+                })
                 .chain(failure)
         })
     }
@@ -394,7 +399,9 @@ mod tests {
             let at = candidate.at();
             (at, candidate.url().map(|s| s.to_string()))
         };
-        let leased = |index| WpadCandidate::Lease { index };
+        let leased = |index| WpadCandidate::Lease {
+            index: straumr_diagnostics::CandidateIndex::new(index),
+        };
         assert_eq!(next(), (leased(0), Some(lease.into())));
         // One that cannot be used has its place all the same.
         assert_eq!(next(), (leased(1), None));
@@ -404,7 +411,15 @@ mod tests {
             .enumerate()
         {
             let url = format!("http://wpad.{domain}/wpad.dat");
-            assert_eq!(next(), (WpadCandidate::Guess { index }, Some(url)));
+            assert_eq!(
+                next(),
+                (
+                    WpadCandidate::Guess {
+                        index: straumr_diagnostics::CandidateIndex::new(index)
+                    },
+                    Some(url)
+                )
+            );
         }
         let failing: Vec<_> = in_order(
             || Err(WpadFailure::Lease(SettingsProgramFailure::Deadline)),

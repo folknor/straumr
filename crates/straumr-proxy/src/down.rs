@@ -13,6 +13,11 @@
 //!
 //! What is kept here can be wrong. It decides who is asked first and nothing else: see
 //! `ProxyConnector::open` for why a route that fails rules out none that it was put before.
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
+struct ChainId(u64);
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
+struct Answers(u64);
+
 use crate::{
     Proxy, Route, Target,
     host::HostName,
@@ -57,7 +62,7 @@ struct Known {
 #[derive(Default)]
 struct Asked {
     waits: usize,
-    answers: u64,
+    answers: Answers,
 }
 
 /// What is held against a proxy. The two are never merged: a reader for whom one has
@@ -78,7 +83,7 @@ struct Record {
 /// Short waits that came one after the other.
 #[derive(Clone, Copy)]
 struct Chain {
-    id: u64,
+    id: ChainId,
     silent: Duration,
     last: Reading,
 }
@@ -98,9 +103,9 @@ pub(crate) struct Wait {
     /// Of the share that the request had.
     class: usize,
     /// Of the proxy, to whomever.
-    answers: u64,
+    answers: Answers,
     /// What this goes on from, and how long it was.
-    chain: Option<(u64, Duration)>,
+    chain: Option<(ChainId, Duration)>,
 }
 
 /// The origin that a proxy is asked for.
@@ -304,7 +309,7 @@ impl DownList {
         let proxy = proxy.address().clone();
         let mut known = self.known.lock();
         if let Some(asked) = known.asked.get_mut(&proxy) {
-            asked.answers += 1;
+            asked.answers.0 += 1;
         }
         let record = known.proxies.remove(&proxy);
         record.is_some_and(|record| record.marked)
@@ -478,7 +483,7 @@ impl Wait {
         } else {
             known.chains += 1;
             Chain {
-                id: known.chains,
+                id: ChainId(known.chains),
                 silent,
                 last: now,
             }

@@ -300,7 +300,7 @@ impl Engine for H2Engine {
             Event::GoAway { code } => {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::HttpGoAway {
                     connection: self.connection,
-                    code: code.value(),
+                    code: straumr_diagnostics::H2ErrorCode(code.value()),
                 });
                 Step::Retire(Retirement::GoAway)
             }

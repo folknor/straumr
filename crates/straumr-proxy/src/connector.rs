@@ -19,8 +19,9 @@ use std::{
     net::SocketAddr,
     sync::{Arc, OnceLock, Weak, atomic::Ordering::Relaxed},
 };
+use straumr_diagnostics::{Socks5Reply, SocksReply};
 use straumr_http::{DialContext, DialOptions};
-use straumr_time::{Clock, Cutoff, Socks5Reply, SocksReply};
+use straumr_time::{Clock, Cutoff};
 
 pub(crate) mod network;
 use network::Means;

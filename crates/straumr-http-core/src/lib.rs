@@ -92,7 +92,7 @@ pub use date::{DateCache, HttpDate, RetryAfter};
 #[doc(hidden)]
 pub use error::known;
 pub use error::{
-    FieldFailure, FieldSection, InterimRefusal, InvalidState, ParseError, PeerError,
+    FieldFailure, FieldPosition, FieldSection, InterimRefusal, InvalidState, ParseError, PeerError,
     UpgradeRefusal, UsageError,
 };
 pub use grammar::{Authority, OriginForm};

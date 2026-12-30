@@ -304,16 +304,34 @@ pub enum FieldSection {
     Generated,
 }
 
+/// A field in one section of a message. The first field has index zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FieldPosition {
+    pub section: FieldSection,
+    pub index: usize,
+}
+impl FieldSection {
+    pub const fn field(self, index: usize) -> FieldPosition {
+        FieldPosition {
+            section: self,
+            index,
+        }
+    }
+}
+
 /// A zero-based position and a value-free refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FieldFailure {
-    pub section: FieldSection,
-    pub index: usize,
+    pub position: FieldPosition,
     pub cause: &'static UsageError,
 }
 impl fmt::Display for FieldFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?} field {} was refused", self.section, self.index)
+        write!(
+            f,
+            "{:?} field {} was refused",
+            self.position.section, self.position.index
+        )
     }
 }
 impl Error for FieldFailure
@@ -329,7 +347,7 @@ impl UsageError {
     /// Attach the position of a checked field. Errors unrelated to a field
     /// keep their original meaning.
     #[must_use]
-    pub const fn at(self, section: FieldSection, index: usize) -> Self {
+    pub const fn at(self, position: FieldPosition) -> Self {
         let cause = match self {
             Self::BareCr => &Self::BareCr,
             Self::InvalidHeaderName => &Self::InvalidHeaderName,
@@ -343,11 +361,7 @@ impl UsageError {
 
             _ => return self,
         };
-        Self::Field(FieldFailure {
-            section,
-            index,
-            cause,
-        })
+        Self::Field(FieldFailure { position, cause })
     }
 }
 /// A rejected local operation or invalid outgoing message.

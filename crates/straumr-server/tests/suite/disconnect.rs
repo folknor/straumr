@@ -182,13 +182,11 @@ impl Served {
             // Whoever connects next is to be refused, not left waiting.
             drop(listener);
             let (info, sink) = (ContextInfo::default(), EventSink::default());
-            let (peer, id, listener) = (info.peer, info.id, info.listener);
+            let connection = info.connection;
             if let Err(ended) = web::serve_connection(stream, &app, config, info, sink.into()) {
                 let _told = tx.send(ListenerEvent::Failure {
                     stream: None,
-                    id,
-                    peer,
-                    listener,
+                    info: connection,
                     phase: ended.phase,
                     cause: ended.cause,
                     error: ended.error,

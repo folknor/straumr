@@ -107,7 +107,7 @@ pub(crate) fn settings(options: &InternetOptions) -> SystemSettings {
                 Err(e) => {
                     *slot = ProxySlot::Invalid(crate::SlotFailure::Endpoint {
                         cause: e.into(),
-                        index: Some(index),
+                        index: Some(crate::EndpointIndex(index)),
                     });
                 }
             }
@@ -148,7 +148,7 @@ mod tests {
                     Err(crate::Error::InvalidSystemSettings(crate::SystemProblem {
                         index: Some(actual),
                         ..
-                    })) if actual == index
+                    })) if actual.0 == index
                 ),
                 "{list}"
             );

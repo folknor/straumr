@@ -457,7 +457,10 @@ fn named_directory_missing_rolls_back_bundle() {
     assert!(matches!(
         failure,
         RootsError::Stopped {
-            reason: LoadStop::Unreadable { ordinal: 1, .. },
+            reason: LoadStop::Unreadable {
+                ordinal: crate::RootSourceIndex(1),
+                ..
+            },
             ..
         }
     ));

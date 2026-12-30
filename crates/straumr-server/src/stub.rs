@@ -45,14 +45,14 @@ pub struct Call {
     pub head: OwnedRequestHead,
     pub body: Vec<u8>,
     /// One-based capture order, before matching.
-    pub sequence: u64,
+    pub sequence: CallId,
     selection: Arc<std::sync::OnceLock<Selection>>,
 }
 /// Result of matching a captured call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection {
     /// One-based rule number, reserved before running its reply.
-    Rule(usize),
+    Rule(RuleId),
     Unmatched,
 }
 impl Call {
@@ -495,7 +495,7 @@ struct Counts {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Unmatched {
-    pub sequence: u64,
+    pub sequence: CallId,
     pub retained: bool,
     /// Standard method name or "extension". Never contains arbitrary request bytes.
     pub method: &'static str,
@@ -529,7 +529,7 @@ pub struct Verification {
     pub first_unmatched: Option<Unmatched>,
     pub outstanding_rules: usize,
     /// The first eight outstanding rules as (one-based index, count).
-    pub sample: Vec<(usize, usize)>,
+    pub sample: Vec<(RuleId, usize)>,
 }
 
 impl Verification {
@@ -555,7 +555,10 @@ impl Counts {
             unmatched: self.unmatched,
             first_unmatched: self.first_unmatched,
             outstanding_rules: pending.clone().count(),
-            sample: pending.take(8).map(|(i, left)| (i + 1, left)).collect(),
+            sample: pending
+                .take(8)
+                .map(|(i, left)| (RuleId(i + 1), left))
+                .collect(),
         }
     }
 }
@@ -1014,7 +1017,7 @@ impl<'a> Incomplete<'a> {
             let call = Arc::new(Call {
                 head,
                 body,
-                sequence: calls.total,
+                sequence: CallId(calls.total),
                 selection: Arc::default(),
             });
             let retained = calls.retained.len() < log.limit;
@@ -1035,8 +1038,11 @@ impl<'a> Incomplete<'a> {
             *left -= 1;
             true
         });
-        call.selection
-            .get_or_init(|| chosen.map_or(Selection::Unmatched, |(i, _)| Selection::Rule(i + 1)));
+        call.selection.get_or_init(|| {
+            chosen.map_or(Selection::Unmatched, |(i, _)| {
+                Selection::Rule(RuleId(i + 1))
+            })
+        });
         let script = chosen.map_or_else(
             || Script::Send(Reply::new(Response::new(crate::FinalStatus::NOT_FOUND))),
             |(_, rule)| (rule.reply)(&call),
@@ -1068,5 +1074,23 @@ impl<'a> Incomplete<'a> {
                 settled: false,
             }),
         }
+    }
+}
+
+/// One-based rule number within a stub.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct RuleId(usize);
+impl RuleId {
+    pub fn get(self) -> usize {
+        self.0
+    }
+}
+
+/// One-based call number within a stub.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct CallId(u64);
+impl CallId {
+    pub fn get(self) -> u64 {
+        self.0
     }
 }

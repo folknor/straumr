@@ -141,7 +141,7 @@ fn main() -> io::Result<()> {
   route with `.any_content_coding()`. `Request::json` and its kin refuse them there too.
 - **Listeners:** Add as many listeners as needed with `tcp`, `tls`, `unix`, and
   `bind_unix`. They share admission and shutdown (`shutdown()` drains within
-  `drain_timeout`; `abort()` stops immediately). `request.info().listener`
+  `drain_timeout`; `abort()` stops immediately). `request.info().connection.listener`
   identifies which listener accepted the connection.
 - **Reply bodies:** Return `Response::text(FinalStatus::OK, "hello")` for text or
   `Reply::reader(FinalStatus::OK, Some(size), file)` for a file. A stream with
@@ -491,7 +491,7 @@ use straumr_ws::{AcceptPolicy, Endpoint, Transport, tokio::WebSocket};
 let mut app = App::default();
 app.route(straumr_server::Method::GET, "/ws", BodyLimit(0), |req| async move {
     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
-    let (head, connection) = match policy.upgrade(&req.head(), req.info().connection_id()) {
+    let (head, connection) = match policy.upgrade(&req.head(), req.info().connection.id) {
         Ok(upgrade) => upgrade.into_parts(),
         Err(refused) => return refused.response().into(),
     };
@@ -540,8 +540,8 @@ std::thread::spawn(move || {
     // Ends with the server. Printing such an error is up to you: its text is
     // whatever the application or a library of its put there, line breaks included.
     for event in events {
-        if let ListenerEvent::Failure { id, phase, cause: FailureCause::Application, error, .. } = event {
-            eprintln!("connection {id}, {phase:?}: {}", WithCauses(&error));
+        if let ListenerEvent::Failure { info, phase, cause: FailureCause::Application, error, .. } = event {
+            eprintln!("connection {:?}, {phase:?}: {}", info.id, WithCauses(&error));
         }
     }
 });

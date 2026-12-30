@@ -122,14 +122,18 @@ fn plain_handlers_layers_and_errors() {
 fn several_listeners_share_one_server() {
     let mut app = App::default();
     app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), |req| {
-        let peer = match req.info().peer {
+        let peer = match req.info().connection.peer {
             Peer::Tcp(addr) => addr.ip().to_string(),
             Peer::Unix => "unix".into(),
             Peer::InProcess => unreachable!(),
         };
         Response::text(
             straumr_server::FinalStatus::OK,
-            &format!("{peer} {} {}", req.info().id, req.info().listener),
+            &format!(
+                "{peer} {} {}",
+                req.info().connection.id.unwrap(),
+                req.info().connection.listener.0
+            ),
         )
     });
     let second = TcpListener::loopback();
@@ -145,7 +149,7 @@ fn several_listeners_share_one_server() {
     // `Running::start` adds the last one.
     let last = if cfg!(unix) { 12 } else { 11 };
     let mut server = server;
-    server.listener = 10;
+    server.listener = straumr_server::ListenerId(10);
     let mut server = Running::start(server);
     let mut ids = Vec::new();
     // The number of the connection is between the two others.
@@ -500,13 +504,17 @@ fn idle_peers_make_room_and_busy_ones_do_not() {
     };
     let [first] = ids[..] else { panic!("{ids:?}") };
     // The last that came is the first to be turned away.
-    let mut before = u64::MAX;
+    let mut before = None;
     for expected in [1, 2] {
         match support::next(&events) {
-            ListenerEvent::Rejected { id, total, .. } => {
+            ListenerEvent::Rejected {
+                info: straumr_server::ConnectionInfo { id: Some(id), .. },
+                total,
+                ..
+            } => {
                 assert_eq!(total, expected);
-                assert!(first < id && id < before);
-                before = id;
+                assert!(first < id && before.is_none_or(|old| id < old));
+                before = Some(id);
             }
             other => panic!("{other:?}"),
         }

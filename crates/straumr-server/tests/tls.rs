@@ -1112,7 +1112,7 @@ async fn mixed_tokio_listener_preserves_tls_identity() {
         "/",
         BodyLimit(0),
         |req| async move {
-            let body = match (req.info().listener, req.info().tls.clone()) {
+            let body = match (req.info().connection.listener.0, req.info().tls.clone()) {
                 (0, None) => "plain".to_owned(),
                 (1, Some(info)) => describe(Some(&info)),
                 _ => panic!("wrong listener security"),

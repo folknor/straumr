@@ -19,12 +19,12 @@ pub enum WpadCandidate {
     /// The network named it in a DHCP lease.
     Lease {
         /// Among all that were leased, from zero, as NetworkManager lists them.
-        index: usize,
+        index: straumr_diagnostics::CandidateIndex,
     },
     /// The host `wpad` in a domain of this machine.
     Guess {
         /// Zero for the nearest domain, and one more for each parent.
-        index: usize,
+        index: straumr_diagnostics::CandidateIndex,
     },
 }
 

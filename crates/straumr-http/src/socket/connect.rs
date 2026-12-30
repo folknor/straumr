@@ -120,10 +120,11 @@ async fn with_a_port<S, F: Future<Output = Result<S, Fault>>>(
                         cleanup: None,
                     });
                     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpPortRejected {
-                        connection: at.connection,
-                        race: at.race,
-                        attempt: at.attempt,
-                        port_attempt: super::tuning::PORT_TRIES.get() - left,
+                        attempt: at,
+                        port_attempt: straumr_diagnostics::PortAttempt::new(
+                            std::num::NonZeroUsize::new(super::tuning::PORT_TRIES.get() - left)
+                                .unwrap()
+                        ),
                         failure,
                         retry
                     });
@@ -455,8 +456,10 @@ mod tests {
                 connection: straumr_diagnostics::ClientConnection::next(
                     crate::ClientPurpose::Application,
                 ),
-                race: std::num::NonZeroU64::MIN,
-                attempt: 2,
+                race: straumr_diagnostics::RaceId::next(),
+                ordinal: straumr_diagnostics::AddressOrdinal::new(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                ),
             };
             let (result, events) = straumr_diagnostics::gather(|| {
                 futures_lite::future::block_on(with_a_port(cutoff, at, || {
@@ -471,10 +474,10 @@ mod tests {
                 assert_eq!(
                     *event,
                     straumr_diagnostics::Event::HttpPortRejected {
-                        connection: at.connection,
-                        race: at.race,
-                        attempt: 2,
-                        port_attempt: index + 1,
+                        attempt: at,
+                        port_attempt: straumr_diagnostics::PortAttempt::new(
+                            std::num::NonZeroUsize::new(index + 1).unwrap()
+                        ),
                         failure: SocketFailure {
                             operation: Op::Connect,
                             kind: AddrInUse,

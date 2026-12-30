@@ -164,7 +164,7 @@ unit!(MessageLength, u32, "Encoded SFTP body length.");
 unit!(MessageType, u8, "SFTP message tag.");
 unit!(AttributeFlags, u32, "SFTP metadata flags.");
 unit!(NameCount, usize, "Number of names in one reply.");
-unit!(RequestId, u32, "SFTP request number on the wire.", Default);
+
 unit!(
     ReplyCount,
     u64,

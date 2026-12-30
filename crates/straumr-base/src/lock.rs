@@ -222,6 +222,9 @@ pub fn nothing_locked() {
     order::nothing();
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct LockId(u64);
+
 /// Which lock it is, wherever it is moved to. Another one in its place has another number. Zero
 /// until somebody asks.
 #[derive(Debug, Default)]
@@ -234,23 +237,23 @@ impl Identity {
 
     /// What it is, and `number` from now on if it was nothing. Only the one value counts, and
     /// nothing is told with it.
-    fn settle(&self, number: u64) -> u64 {
+    fn settle(&self, number: LockId) -> LockId {
         let settled = self
             .0
-            .compare_exchange(0, number, Ordering::Relaxed, Ordering::Relaxed);
-        settled.map_or_else(|other| other, |_| number)
+            .compare_exchange(0, number.0, Ordering::Relaxed, Ordering::Relaxed);
+        settled.map_or_else(LockId, |_| number)
     }
 
-    fn number(&self) -> u64 {
+    fn number(&self) -> LockId {
         static LAST: AtomicU64 = AtomicU64::new(0);
         match self.0.load(Ordering::Relaxed) {
             0 => {
                 let before = LAST
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                     .unwrap_or_else(|_| std::process::abort());
-                self.settle(before + 1)
+                self.settle(LockId(before + 1))
             }
-            number => number,
+            number => LockId(number),
         }
     }
 }

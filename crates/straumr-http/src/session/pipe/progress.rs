@@ -43,7 +43,7 @@ struct Record {
 #[derive(Clone, Copy)]
 struct Begun {
     stream: Option<StreamId>,
-    ordinal: u64,
+    ordinal: straumr_diagnostics::RequestOrdinal,
 }
 impl Record {
     /// Without a certain answer some of it may have been sent.
@@ -115,7 +115,11 @@ impl Progress {
     }
     /// Whoever waits for the head can give up before it comes, and still
     /// learns the stream.
-    pub(in crate::session) fn begun(&self, stream: Option<StreamId>, ordinal: u64) {
+    pub(in crate::session) fn begun(
+        &self,
+        stream: Option<StreamId>,
+        ordinal: straumr_diagnostics::RequestOrdinal,
+    ) {
         self.lock().begun = Some(Begun { stream, ordinal });
     }
     /// Only called after the response head, which requires a committed request.
@@ -124,7 +128,7 @@ impl Progress {
         straumr_diagnostics::HttpExchange {
             connection: self.connection,
             ordinal: begun.ordinal,
-            stream: begun.stream.map(StreamId::value),
+            stream: begun.stream,
         }
     }
     pub(in crate::session) fn observed_head(&self) {
@@ -174,7 +178,7 @@ impl Progress {
                 None => Phase::Reserved(connection),
                 Some(begun) => Phase::Begun {
                     connection,
-                    reused: begun.ordinal > 1,
+                    reused: begun.ordinal.get() > 1,
                     stream: begun.stream,
                 },
             },

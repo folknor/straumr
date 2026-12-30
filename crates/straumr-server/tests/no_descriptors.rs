@@ -44,7 +44,7 @@ fn recovers(
             peer.connect(&addr.into()).unwrap();
             let failed = next();
             assert!(
-                matches!(failed, ListenerEvent::AcceptRetry { listener, .. } if listener == number),
+                matches!(failed, ListenerEvent::AcceptRetry { listener, .. } if listener.0 == number),
                 "{failed:?}"
             );
             // It tries again and says no more of it.
@@ -57,7 +57,7 @@ fn recovers(
                 from: Streak::Accept { listener },
                 since_first_failure,
             } => {
-                assert_eq!(listener, number);
+                assert_eq!(listener.0, number);
                 assert!(since_first_failure >= Duration::from_millis(100));
             }
             other => panic!("{other:?}"),
@@ -95,7 +95,7 @@ fn exercise() {
     let mut server = web::blocking::Server::new(App::default())
         .tcp(listener)
         .with_events(tx);
-    server.listener = 4;
+    server.listener = straumr_server::ListenerId(4);
     let stop = server.shutdown_handle();
     let serving = thread::spawn(move || server.serve().unwrap());
     recovers(&events, &stop.stats(), addr, 4);
@@ -111,7 +111,7 @@ fn exercise() {
         .unwrap();
     runtime.block_on(async {
         let mut server = runtime::Server::new(App::default()).with_events(tx);
-        server.listener = 5;
+        server.listener = straumr_server::ListenerId(5);
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
         let stats = server.stats();
         let done = tokio::task::spawn_blocking(move || recovers(&events, &stats, addr, 5));

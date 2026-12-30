@@ -1,16 +1,13 @@
 use super::{Attempt, FileOperation, Read, SystemTime, io};
 
 #[derive(Clone, Copy)]
-pub(super) struct Revision(u64);
+pub struct Revision(pub u64);
 #[derive(Clone, Copy)]
 pub(super) enum Publication {
     Local,
     Release(Revision),
 }
 impl Publication {
-    pub(super) fn release(id: u64) -> Self {
-        Self::Release(Revision(id))
-    }
     pub(super) fn modified(
         self,
         read: impl FnOnce() -> io::Result<SystemTime>,
@@ -66,8 +63,8 @@ fn equal_timestamps_and_sizes_do_not_identify_a_publication() {
     assert_ne!(tag(local, b"app-1.js"), tag(local, b"app-2.js"));
     assert_eq!(tag(local, b"page"), tag(local, b"page"));
     assert_ne!(
-        tag(Publication::release(1), b"page"),
-        tag(Publication::release(2), b"page")
+        tag(Publication::Release(Revision(1)), b"page"),
+        tag(Publication::Release(Revision(2)), b"page")
     );
 }
 #[test]
@@ -84,7 +81,7 @@ fn only_local_publication_requires_modification_time() {
         assert_eq!(e.kind(), kind);
     }
     assert_eq!(
-        Publication::release(1)
+        Publication::Release(Revision(1))
             .modified(|| panic!(), attempt)
             .unwrap(),
         None

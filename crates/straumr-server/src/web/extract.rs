@@ -448,7 +448,7 @@ impl<S: Sync> FromRequestParts<S> for ContextInfo {
 impl<S: Sync> FromRequestParts<S> for Peer {
     type Rejection = Infallible;
     async fn from_request_parts(parts: &mut Parts<'_>, _: &S) -> Result<Self, Infallible> {
-        Ok(parts.info.peer)
+        Ok(parts.info.connection.peer)
     }
 }
 

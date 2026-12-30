@@ -80,7 +80,14 @@ fn stub_verification_bounds_the_report_and_omits_extension_tokens() {
     drop(support::until_over(&mut client));
     let report = stub.verification();
     assert_eq!(report.outstanding_rules, 1024);
-    assert_eq!(report.sample, (1..=8).map(|i| (i, 1)).collect::<Vec<_>>());
+    assert_eq!(
+        report
+            .sample
+            .iter()
+            .map(|(rule, count)| (rule.get(), *count))
+            .collect::<Vec<_>>(),
+        (1..=8).map(|i| (i, 1)).collect::<Vec<_>>()
+    );
     let first = report.first_unmatched.unwrap();
     assert_eq!(first.method, "extension");
     assert!(!first.retained);
@@ -102,7 +109,7 @@ fn stub_captures_before_matching_and_reserves_afterwards() {
         Rule::new(
             1,
             move |call| {
-                if call.sequence == 1 {
+                if call.sequence.get() == 1 {
                     entered.send(()).unwrap();
                     gate.lock().unwrap().recv_timeout(patience()).unwrap();
                 }
@@ -132,8 +139,8 @@ fn stub_captures_before_matching_and_reserves_afterwards() {
     drop(support::until_over(&mut request()));
     release.send(()).unwrap();
     drop(support::until_over(&mut earlier));
-    assert_eq!(snapshot[0].selection(), Some(Selection::Rule(2)));
-    assert_eq!(stub.calls()[1].selection(), Some(Selection::Rule(1)));
+    assert!(matches!(snapshot[0].selection(), Some(Selection::Rule(rule)) if rule.get()==2));
+    assert!(matches!(stub.calls()[1].selection(), Some(Selection::Rule(rule)) if rule.get()==1));
 }
 
 #[test]

@@ -72,19 +72,14 @@ events! {
     EntropyUnavailable,
     /// One rejected port, including the last if this address was given up.
     HttpPortRejected {
-        connection: ClientConnection,
-        race: std::num::NonZeroU64,
-        attempt: usize,
-        port_attempt: usize,
+        attempt: crate::AddressAttempt,
+        port_attempt: crate::PortAttempt,
         failure: SocketFailure,
         retry: bool,
     },
     /// A dial has begun to try another address of its host, beside the first or after it.
     HttpAlternateAddress {
-        connection: ClientConnection,
-        race: std::num::NonZeroU64,
-        /// One-based position within this address race.
-        attempt: usize,
+        attempt: crate::AddressAttempt,
         ipv6: bool,
         /// The delay expired while an earlier attempt was still pending.
         staggered: bool,
@@ -140,7 +135,7 @@ events! {
     HttpGoAway {
         connection: ClientConnection,
         /// The HTTP/2 error code that the peer gave.
-        code: u32,
+        code: crate::H2ErrorCode,
     },
     /// The HTTP client broke an invariant of its own, at this place in its source.
     /// Only the source file name is retained, without any build directories.
@@ -206,7 +201,7 @@ events! {
         refused: Option<std::io::ErrorKind>,
         owner: ProcessOwner,
         /// The number that the system gave the process.
-        pid: u32,
+        pid: crate::ProcessId,
         /// So many are waited for that were seen to outlive their kill, of every owner and this one
         /// included. No event says that one of them has ended after all.
         count: usize,
@@ -226,7 +221,7 @@ events! {
     ProcessStopFailed {
         owner: ProcessOwner,
         /// The number that the system gave the process. Another one can have it by now.
-        pid: u32,
+        pid: crate::ProcessId,
         op: ProcessStopOp,
         kind: std::io::ErrorKind,
     },
@@ -247,23 +242,23 @@ events! {
         /// does.
         reversed: bool,
         /// Among the entries that are not empty, from 0.
-        index: usize,
+        index: crate::BypassIndex,
     },
     /// Once per cached outcome, or per settings snapshot and stage for native engines.
     /// An independent WPAD load knows its search stage but may serve several settings sources.
     ProxyDiscovery {
-        generation: std::num::NonZeroU64,
+        generation: crate::DiscoveryGeneration,
         origin: Option<ProxySettingsOrigin>,
         stage: DiscoveryStage,
         /// Zero-based within the source, absent before a candidate exists.
-        candidate: Option<usize>,
+        candidate: Option<crate::CandidateIndex>,
         cause: DiscoveryCause,
         action: DiscoveryAction,
     },
     /// A program that knows proxy settings said that it failed, and that was taken for
     /// having nothing to say. What comes after it decides, which can be to go direct.
     ProxyHelperFailed {
-        pid: u32,
+        pid: crate::ProcessId,
         helper: HelperInvocation,
         /// The exit code. `nmcli` ends with 8 if NetworkManager does not run.
         code: i32,
@@ -399,14 +394,14 @@ events! {
     /// server of straumr's, as for a stream that the application has accepted itself.
     ServerAcceptFailed {
         server: Option<ServerId>,
-        listener: usize,
+        listener: crate::ListenerId,
         kind: std::io::ErrorKind,
     },
     /// This listener could not accept, and tries again. Once per streak, whose end is
     /// [`ServerRecovered`](Self::ServerRecovered).
     ServerAcceptRetry {
         server: Option<ServerId>,
-        listener: usize,
+        listener: crate::ListenerId,
         kind: std::io::ErrorKind,
     },
     ServerAccepted {
@@ -426,7 +421,7 @@ events! {
         total: u64,
     },
     ServerFailed {
-        stream: Option<u32>,
+        stream: Option<crate::StreamId>,
         connection: ServerConnection,
         cause: ServerCause,
         phase: ServerPhase,
@@ -441,7 +436,7 @@ events! {
     /// The clock of this host can be what is wrong. Told when the acceptor gets it or when a
     /// handshake begins, once for each `stage` for as long as the acceptor keeps it.
     ServerIdentityAges {
-        generation: std::num::NonZeroU64,
+        generation: crate::IdentityGeneration,
         stage: ServerIdentityStage,
         /// Both endpoints are signed seconds from 1970-01-01 UTC.
         not_before: i128,
@@ -450,7 +445,7 @@ events! {
     /// A server is ready to accept on this listener. There is one for each that it has.
     ServerListening {
         server: Option<ServerId>,
-        listener: usize,
+        listener: crate::ListenerId,
         transport: ServerTransport,
         security: ServerSecurity,
     },
@@ -474,7 +469,7 @@ events! {
     /// has held it for too long, anything else that it cannot be had in this
     /// directory.
     ServerPathLockUnavailable {
-        binding: std::num::NonZeroU64,
+        binding: crate::BindingId,
         operation: PathOperation,
         kind: std::io::ErrorKind,
     },
@@ -494,7 +489,7 @@ events! {
         connection: ServerConnection,
     },
     ServerPanicked {
-        stream: Option<u32>,
+        stream: Option<crate::StreamId>,
         connection: ServerConnection,
         phase: ServerPhase,
     },
@@ -509,7 +504,7 @@ events! {
     /// There was no room for a request, or a stream of HTTP/2, which was turned away for it.
     /// Told once for each. What the client got can be another answer.
     ServerRefused {
-        stream: Option<u32>,
+        stream: Option<crate::StreamId>,
         connection: ServerConnection,
         cause: ServerRefusal,
     },
@@ -524,12 +519,12 @@ events! {
     /// which the server got the request, also if a layer has put another request in its place.
     /// One that was made in the process has neither a server nor, mostly, a connection number.
     ServerRequestTimeout {
-        stream: Option<u32>,
+        stream: Option<crate::StreamId>,
         connection: ServerConnection,
     },
     /// The file of a Unix socket is still there although its server has ended.
     ServerSocketCleanupFailed {
-        binding: std::num::NonZeroU64,
+        binding: crate::BindingId,
         kind: std::io::ErrorKind,
     },
     ServerStopping {
@@ -582,8 +577,8 @@ events! {
     /// one. The session says it too, and so does an error that ended one.
     SftpCloseRefused {
         session: SessionId,
-        request: u32,
-        status: u32,
+        request: crate::RequestId,
+        status: crate::SftpStatusCode,
         abandoned: bool,
     },
     /// Temporary upload name generation failed before any remote change.
@@ -619,7 +614,7 @@ events! {
     SftpProcessStopRequested {
         session: SessionId,
         /// The number that the system gave the process.
-        pid: u32,
+        pid: crate::ProcessId,
     },
     /// A child exited unsuccessfully after the server answered all requests.
     SftpUnsuccessfulExit {
@@ -647,7 +642,7 @@ events! {
     /// An interrupted upload may have left its temporary file on the server.
     SftpUploadTemporaryRetained {
         session: SessionId,
-        upload: u64,
+        upload: crate::ChangeId,
         /// The client knows the temporary file remains.
         confirmed: bool,
     },

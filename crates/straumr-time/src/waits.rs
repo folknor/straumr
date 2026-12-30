@@ -170,7 +170,7 @@ impl Silence {
 /// inherits the write's continuation, even when returned through another layer.
 #[derive(Clone, Debug)]
 pub(crate) struct Mark {
-    call: std::num::NonZeroU64,
+    call: straumr_diagnostics::WaitId,
     saved: Option<(Arc<()>, Way, Own)>,
 }
 
@@ -237,7 +237,7 @@ impl Own {
 struct Active {
     /// None if the call only goes on with what is kept.
     bound: Option<Bound>,
-    call: std::num::NonZeroU64,
+    call: straumr_diagnostics::WaitId,
     saved: Option<(Arc<()>, Way, Own)>,
 }
 
@@ -280,7 +280,7 @@ struct Active {
 #[derive(Default)]
 pub struct Operation {
     cutoff: Option<Cutoff>,
-    call: Option<std::num::NonZeroU64>,
+    call: Option<straumr_diagnostics::WaitId>,
     saved: Option<(Arc<()>, Way, Own)>,
 }
 
@@ -318,8 +318,7 @@ impl Operation {
         self.cutoff = bound.as_ref().map(|b| b.cutoff.clone());
         // Distinguish calls even across nested scopes and threads without
         // allocating a fresh reference count for every successful read.
-        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let call = straumr_diagnostics::allocate(&CALLS);
+        let call = straumr_diagnostics::WaitId::next();
         let active = Active {
             bound,
             call,
@@ -427,7 +426,7 @@ pub struct Until {
 }
 
 impl Until {
-    fn marked(&self, call: std::num::NonZeroU64) -> Mark {
+    fn marked(&self, call: straumr_diagnostics::WaitId) -> Mark {
         Mark {
             call,
             saved: Some((std::sync::Arc::clone(&self.transport), self.way, self.own)),

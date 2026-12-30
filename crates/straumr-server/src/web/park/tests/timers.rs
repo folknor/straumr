@@ -92,9 +92,15 @@ fn parking_again_and_again_leaves_one_timer() {
     let (_client, socket) = pair();
     let late = until(straumr_time::Reading::system() + Duration::from_secs(3600));
     for _ in 0..100 {
-        poller.park(1, socket.clone(), Interest::Input, late, Box::new(drop));
+        poller.park(
+            crate::test_key(1, 0),
+            socket.clone(),
+            Interest::Input,
+            late,
+            Box::new(drop),
+        );
         assert_eq!(poller.table().timers.len(), 1);
-        assert!(poller.notify(1));
+        assert!(poller.notify(crate::test_id(1)));
         assert!(poller.table().timers.is_empty());
     }
     drop(watcher);

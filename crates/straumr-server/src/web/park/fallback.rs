@@ -28,7 +28,7 @@ fn told(interest: Interest, events: PollFlags) -> Told {
 
 #[derive(Default)]
 struct Set {
-    sockets: HashMap<u64, Watched>,
+    sockets: HashMap<super::WatchToken, Watched>,
     /// A wait has the sockets as they were when it began, and keeps them
     /// open.
     waiting: bool,
@@ -52,13 +52,23 @@ impl Sys {
     pub fn is_waiting(&self) -> bool {
         self.set().waiting
     }
-    pub fn add(&self, socket: &Endpoint, key: u64, interest: Interest) -> io::Result<()> {
+    pub fn add(
+        &self,
+        socket: &Endpoint,
+        key: super::WatchToken,
+        interest: Interest,
+    ) -> io::Result<()> {
         self.set().sockets.insert(key, (socket.clone(), interest));
         // The wait in progress does not watch it yet.
         self.bell.ring();
         Ok(())
     }
-    pub fn delete(&self, _socket: &Endpoint, key: u64, _: Interest) -> io::Result<()> {
+    pub fn delete(
+        &self,
+        _socket: &Endpoint,
+        key: super::WatchToken,
+        _: Interest,
+    ) -> io::Result<()> {
         let mut set = self.set();
         let removed = set.sockets.remove(&key).is_some();
         // Whoever takes the connection may close it, and the peer is to
@@ -72,8 +82,8 @@ impl Sys {
         self.bell.ring();
     }
     /// An interruption is an error as well, of that kind.
-    pub fn wait(&self, keys: &mut Vec<u64>, timeout: Duration) -> io::Result<()> {
-        let set: Vec<(u64, Watched)> = {
+    pub fn wait(&self, keys: &mut Vec<super::WatchToken>, timeout: Duration) -> io::Result<()> {
+        let set: Vec<(super::WatchToken, Watched)> = {
             let mut set = self.set();
             set.waiting = true;
             set.sockets.iter().map(|(k, s)| (*k, s.clone())).collect()
@@ -85,8 +95,8 @@ impl Sys {
     }
     fn wait_for(
         &self,
-        set: &[(u64, Watched)],
-        keys: &mut Vec<u64>,
+        set: &[(super::WatchToken, Watched)],
+        keys: &mut Vec<super::WatchToken>,
         timeout: Duration,
     ) -> io::Result<()> {
         // Those that cannot be waited for. They are left out of one more

@@ -76,7 +76,7 @@ async fn every_address_refuses() {
     );
     let events = told();
     assert!(
-        matches!(events.as_slice(),[Event::HttpAlternateAddress {connection:id,attempt:2,ipv6,..},last] if *id==connection && *ipv6==two.address().is_ipv6() && *last==failed)
+        matches!(events.as_slice(),[Event::HttpAlternateAddress {attempt,ipv6,..},last] if attempt.ordinal.get()==2 && attempt.connection==connection && *ipv6==two.address().is_ipv6() && *last==failed)
     );
 }
 

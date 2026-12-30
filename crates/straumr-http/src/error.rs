@@ -1,6 +1,7 @@
 use crate::{StatusCode, socket::DialError, tls::TlsPeer};
 use std::{error::Error as StdError, fmt, io, sync::Arc};
 use straumr_base::{Shown, panics::Contained};
+use straumr_diagnostics::SocksReply;
 #[cfg(feature = "high-level-client")]
 use straumr_diagnostics::{ClientConnection, HttpDialStage};
 use straumr_diagnostics::{HttpFailure, HttpLimit, TlsCause};
@@ -8,7 +9,6 @@ use straumr_http_core::h2;
 #[cfg(feature = "high-level-client")]
 use straumr_http_core::h2::{conn::PeerGoAway, frame::StreamId};
 use straumr_time::Deadline;
-use straumr_time::SocksReply;
 use straumr_tls::tls;
 
 #[cfg(feature = "high-level-client")]

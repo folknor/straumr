@@ -553,12 +553,12 @@ pub enum LoadStop {
     Limit(RootLimit),
     Required {
         setting: RootSetting,
-        ordinal: usize,
+        ordinal: RootSourceIndex,
     },
     Resolve(alloc::sync::Arc<std::io::Error>),
     Unreadable {
         setting: RootSetting,
-        ordinal: usize,
+        ordinal: RootSourceIndex,
         source: alloc::sync::Arc<std::io::Error>,
     },
 }
@@ -840,7 +840,7 @@ impl core::fmt::Display for RootsError {
                     return write!(
                         f,
                         "directory #{} in {} cannot be read",
-                        ordinal.saturating_add(1),
+                        ordinal.0.saturating_add(1),
                         native::ENV_DIR
                     );
                 }
@@ -849,7 +849,7 @@ impl core::fmt::Display for RootsError {
                     return write!(
                         f,
                         "a given directory of root certificates cannot be read (#{})",
-                        ordinal.saturating_add(1)
+                        ordinal.0.saturating_add(1)
                     );
                 }
             },
@@ -865,7 +865,8 @@ impl core::fmt::Display for RootsError {
             } => {
                 return write!(
                     f,
-                    "required root source {setting:?} at index {ordinal} had no usable roots"
+                    "required root source {setting:?} at index {} had no usable roots",
+                    ordinal.0
                 );
             }
             #[cfg(any(feature = "native-roots", feature = "system-trust"))]
@@ -1035,3 +1036,8 @@ pub use native::{RootLimit, RootPlan, RootRequirement};
 
 #[cfg(test)]
 mod tests;
+
+/// Zero-based source number within a root setting.
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootSourceIndex(pub usize);

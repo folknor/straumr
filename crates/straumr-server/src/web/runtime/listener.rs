@@ -36,11 +36,11 @@ pub(super) trait Listen {
     fn poll(&self, cx: &mut Context<'_>) -> Poll<io::Result<(Self::Stream, Peer)>>;
     /// What there is to tell of it, as this listener. It is opened with `security`, unless it
     /// knows better.
-    fn listens_on(&self, listener: usize, security: Security) -> ListensOn;
+    fn listens_on(&self, listener: crate::ListenerId, security: Security) -> ListensOn;
 }
 impl Listen for TcpListener {
     type Stream = TcpStream;
-    fn listens_on(&self, listener: usize, security: Security) -> ListensOn {
+    fn listens_on(&self, listener: crate::ListenerId, security: Security) -> ListensOn {
         ListensOn {
             listener,
             transport: ListenerTransport::tcp(self.local_addr()),
@@ -55,7 +55,7 @@ impl Listen for TcpListener {
 impl Listen for tokio::net::UnixListener {
     /// So that no way from here serves the bare socket.
     type Stream = UnixStream;
-    fn listens_on(&self, listener: usize, security: Security) -> ListensOn {
+    fn listens_on(&self, listener: crate::ListenerId, security: Security) -> ListensOn {
         ListensOn {
             listener,
             transport: ListenerTransport::Unix,
@@ -97,7 +97,7 @@ impl Listen for Listener {
     }
 
     type Stream = Accepted;
-    fn listens_on(&self, listener: usize, security: Security) -> ListensOn {
+    fn listens_on(&self, listener: crate::ListenerId, security: Security) -> ListensOn {
         match self {
             Self::Tcp(l) => l.listens_on(listener, security),
             #[cfg(feature = "tls")]

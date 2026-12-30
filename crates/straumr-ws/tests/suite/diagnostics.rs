@@ -71,7 +71,7 @@ fn each_refusal_of_a_policy_is_told_once() {
         panic!("missing head")
     };
     // The HTTP server's own.
-    let connection = straumr_diagnostics::ConnectionId::inherited(77).unwrap();
+    let connection = straumr_diagnostics::ConnectionId::next();
     let refused = tells(
         || strict.upgrade(&head, Some(connection)).unwrap_err(),
         |_| vec![Event::WsRefused { connection, cause }],

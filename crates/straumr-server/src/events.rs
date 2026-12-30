@@ -11,7 +11,6 @@
 use crate::exchange::UploadState;
 use crate::{
     BodyError, Peer, Phase,
-    admission::Victim,
     failure::{Failed, FailureCause, shown},
 };
 #[cfg(feature = "web")]
@@ -75,68 +74,100 @@ where
     }
 }
 
-/// The number for one more connection. The servers of this crate number theirs in this way, a
-/// peer that is rejected as well, and so do the clients of the family, so no two connections of a
-/// process have the same one. Take
-/// one for the `id` of a connection that you have accepted yourself, and it is told from
-/// theirs in the diagnostics and in the log of an application that several of them share.
-///
-/// The first is one. Zero is for what has no connection.
-pub fn next_connection_id() -> u64 {
-    straumr_diagnostics::ConnectionId::next().get()
+/// Identity assigned by an accept loop. A caller driving its own stream can
+/// supply a fresh [`crate::ConnectionId::next`] or leave the identity absent.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConnectionInfo {
+    pub id: Option<crate::ConnectionId>,
+    pub listener: crate::ListenerId,
+    pub peer: Peer,
 }
 
-/// Best-effort reports. The `id` of a connection is from [`next_connection_id`], or
-/// whatever the caller of a `serve_connection` gave it.
-///
+/// An admitted connection and the listener it belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionKey {
+    pub id: crate::ConnectionId,
+    pub listener: crate::ListenerId,
+}
+
+impl ConnectionInfo {
+    fn diagnostic(
+        self,
+        server: Option<straumr_diagnostics::ServerId>,
+    ) -> straumr_diagnostics::ServerConnection {
+        straumr_diagnostics::ServerConnection {
+            server,
+            id: self.id,
+            listener: self.listener,
+        }
+    }
+}
+impl ConnectionKey {
+    fn diagnostic(
+        self,
+        server: Option<straumr_diagnostics::ServerId>,
+    ) -> straumr_diagnostics::ServerConnection {
+        straumr_diagnostics::ServerConnection {
+            server,
+            id: Some(self.id),
+            listener: self.listener,
+        }
+    }
+
+    pub(crate) fn info(self, peer: Peer) -> ConnectionInfo {
+        ConnectionInfo {
+            id: Some(self.id),
+            listener: self.listener,
+            peer,
+        }
+    }
+}
+/// Best-effort reports.
 /// Only the structured local channel includes peer addresses. Debug and the
 /// process-wide diagnostics omit them.
 #[non_exhaustive]
 pub enum ListenerEvent {
     Rejected {
         reason: straumr_diagnostics::AdmissionRejection,
-        id: u64,
-        peer: Peer,
-        listener: usize,
+        info: ConnectionInfo,
         total: u64,
     },
     /// This listener accepts nobody any more. The others go on, and the server
     /// ends with the last one.
     AcceptFailed {
-        listener: usize,
+        listener: crate::ListenerId,
         error: Arc<io::Error>,
     },
     /// The listener tries again immediately for a failed peer, after a pause
     /// for host or unknown errors. Once per streak until a successful accept,
     /// which is told as [`Recovered`](Self::Recovered).
-    AcceptRetry { listener: usize, error: io::Error },
+    AcceptRetry {
+        listener: crate::ListenerId,
+        error: io::Error,
+    },
     /// Something failed that the server has answered, or that ended the
     /// connection.
     Failure {
-        stream: Option<u32>,
-        id: u64,
-        peer: Peer,
-        listener: usize,
+        stream: Option<crate::StreamId>,
+        info: ConnectionInfo,
         phase: Phase,
         cause: FailureCause,
         error: io::Error,
     },
     Panicked {
-        stream: Option<u32>,
-        id: u64,
-        peer: Peer,
-        listener: usize,
+        stream: Option<crate::StreamId>,
+        info: ConnectionInfo,
         phase: Phase,
     },
     LingerLimit {
-        id: u64,
-        peer: Peer,
-        listener: usize,
+        info: ConnectionInfo,
     },
     /// The server is ready to accept on all of its listeners, which are these. A stop can
     /// follow at once. Do not wait for this without a limit: it gets lost if the channel has no
     /// room, as any event does, and there is none if the server cannot start.
-    Listening { listeners: Vec<ListensOn> },
+    Listening {
+        listeners: Vec<ListensOn>,
+    },
     /// The first success after a streak of failures. For [`HandlerSampling`](Self::HandlerSampling)
     /// this means a handler wait successfully used its wake descriptor.
     Recovered {
@@ -160,17 +191,17 @@ pub enum ListenerEvent {
     /// for one that got nowhere since whoever waited had given up.
     #[cfg(feature = "web")]
     Refused {
-        stream: Option<u32>,
-        id: u64,
-        peer: Peer,
-        listener: usize,
+        stream: Option<crate::StreamId>,
+        info: ConnectionInfo,
         refusal: crate::web::Refusal,
         total: u64,
     },
     /// The system gives this server no thread for its connections and its synchronous
     /// work. Whoever needed it is refused, or waits and tries again. Once per streak,
     /// until a thread has started again, reported as Recovered.
-    NoThread { kind: io::ErrorKind },
+    NoThread {
+        kind: io::ErrorKind,
+    },
     /// The first fallback to periodic disconnect checks in a streak.
     HandlerSampling {
         reason: straumr_diagnostics::HandlerWaitFailure,
@@ -187,32 +218,36 @@ pub enum ListenerEvent {
     PollPanicked,
     /// The system cannot wait for the listeners, and never will. The server ends with
     /// this error.
-    PollWaitFatal { kind: io::ErrorKind },
+    PollWaitFatal {
+        kind: io::ErrorKind,
+    },
     /// The system does not watch the sockets of parked connections. Such a connection is
     /// looked at now and then instead. Once per listener and error kind until
     /// the same listener succeeds. Recovery gives the number of failures.
     #[cfg(feature = "web")]
     PollRegistrationFailed {
-        id: u64,
-        listener: usize,
+        key: ConnectionKey,
         error: io::Error,
     },
     /// A socket watch could not be removed.
     #[cfg(feature = "web")]
     PollRemovalFailed {
-        id: u64,
-        listener: usize,
+        key: ConnectionKey,
         error: io::Error,
     },
     /// These connections, which had nothing to do or were slow with a request, have to
     /// close, since other peers wait for a place. That is no failure of theirs.
-    Evicted { ids: Vec<u64> },
+    Evicted {
+        ids: Vec<crate::ConnectionId>,
+    },
     /// The server takes nobody any more. With `forced` it cuts off whoever is left as
     /// well: it was aborted, the time for the drain is over, or whatever ran it was dropped
     /// or has panicked. A stop that is forced later is told twice, in this order.
     ///
     /// A server that was stopped before it began to listen says so once it does.
-    Stopping { forced: bool },
+    Stopping {
+        forced: bool,
+    },
     /// The server has ended its drain, with this many connections left, which it has cut off. That
     /// is how it was at that moment: some may have been about to end. The tasks of a Tokio
     /// server are over by the time this is told, while the threads of a blocking one can still run
@@ -225,17 +260,15 @@ pub enum ListenerEvent {
     /// [`Panicked`](Self::Panicked), such as in the `Drop` of what it held.
     #[cfg(feature = "tokio")]
     TaskPanicked {
-        id: u64,
-        peer: Peer,
-        listener: usize,
+        info: ConnectionInfo,
     },
 }
 /// One listener, in [`ListenerEvent::Listening`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ListensOn {
-    /// Its number, as in the other events and in `web::ContextInfo::listener`.
-    pub listener: usize,
+    /// Its number, as in the other events and in `web::ContextInfo::connection`.
+    pub listener: crate::ListenerId,
     pub transport: ListenerTransport,
     pub security: Security,
 }
@@ -279,16 +312,12 @@ impl fmt::Debug for ListenerEvent {
         match self {
             Self::Rejected {
                 reason,
-                id,
-                peer,
-                listener,
+                info,
                 total,
             } => f
                 .debug_struct("Rejected")
                 .field("reason", reason)
-                .field("id", id)
-                .field("peer", peer)
-                .field("listener", listener)
+                .field("info", info)
                 .field("total", total)
                 .finish(),
             Self::AcceptFailed { listener, error } => f
@@ -303,42 +332,31 @@ impl fmt::Debug for ListenerEvent {
                 .finish(),
             Self::Failure {
                 stream,
-                id,
-                peer,
-                listener,
+                info,
                 phase,
                 cause,
                 error,
             } => f
                 .debug_struct("Failure")
                 .field("stream", stream)
-                .field("id", id)
-                .field("peer", peer)
-                .field("listener", listener)
+                .field("info", info)
                 .field("phase", phase)
                 .field("cause", cause)
                 .field("error", &shown(error))
                 .finish(),
             Self::Panicked {
                 stream,
-                id,
-                peer,
-                listener,
+                info,
                 phase,
             } => f
                 .debug_struct("Panicked")
                 .field("stream", stream)
-                .field("id", id)
-                .field("peer", peer)
-                .field("listener", listener)
+                .field("info", info)
                 .field("phase", phase)
                 .finish(),
-            Self::LingerLimit { id, peer, listener } => f
-                .debug_struct("LingerLimit")
-                .field("id", id)
-                .field("peer", peer)
-                .field("listener", listener)
-                .finish(),
+            Self::LingerLimit { info } => {
+                f.debug_struct("LingerLimit").field("info", info).finish()
+            }
             Self::Listening { listeners } => f
                 .debug_struct("Listening")
                 .field("listeners", listeners)
@@ -354,17 +372,13 @@ impl fmt::Debug for ListenerEvent {
             #[cfg(feature = "web")]
             Self::Refused {
                 stream,
-                id,
-                peer,
-                listener,
+                info,
                 refusal,
                 total,
             } => f
                 .debug_struct("Refused")
                 .field("stream", stream)
-                .field("id", id)
-                .field("peer", peer)
-                .field("listener", listener)
+                .field("info", info)
                 .field("refusal", refusal)
                 .field("total", total)
                 .finish(),
@@ -384,25 +398,15 @@ impl fmt::Debug for ListenerEvent {
                 f.debug_struct("PollWaitFatal").field("kind", kind).finish()
             }
             #[cfg(feature = "web")]
-            Self::PollRegistrationFailed {
-                id,
-                listener,
-                error,
-            } => f
+            Self::PollRegistrationFailed { key, error } => f
                 .debug_struct("PollRegistrationFailed")
-                .field("id", id)
-                .field("listener", listener)
+                .field("key", key)
                 .field("error", &shown(error))
                 .finish(),
             #[cfg(feature = "web")]
-            Self::PollRemovalFailed {
-                id,
-                listener,
-                error,
-            } => f
+            Self::PollRemovalFailed { key, error } => f
                 .debug_struct("PollRemovalFailed")
-                .field("id", id)
-                .field("listener", listener)
+                .field("key", key)
                 .field("error", &shown(error))
                 .finish(),
             Self::Evicted { ids } => f.debug_struct("Evicted").field("ids", ids).finish(),
@@ -415,12 +419,9 @@ impl fmt::Debug for ListenerEvent {
                 .field("survivors", survivors)
                 .finish(),
             #[cfg(feature = "tokio")]
-            Self::TaskPanicked { id, peer, listener } => f
-                .debug_struct("TaskPanicked")
-                .field("id", id)
-                .field("peer", peer)
-                .field("listener", listener)
-                .finish(),
+            Self::TaskPanicked { info } => {
+                f.debug_struct("TaskPanicked").field("info", info).finish()
+            }
         }
     }
 }
@@ -442,12 +443,7 @@ impl ListenerEvent {
         &self,
         server: Option<straumr_diagnostics::ServerId>,
     ) -> Option<straumr_diagnostics::Event> {
-        use straumr_diagnostics::{Event, ServerConnection};
-        let connection = |id: &u64, listener: &usize| ServerConnection {
-            server,
-            id: straumr_diagnostics::ConnectionId::inherited(*id),
-            listener: *listener,
-        };
+        use straumr_diagnostics::Event;
         Some(match self {
             // One for each listener, see `report`.
             Self::Listening { .. } => return None,
@@ -465,13 +461,12 @@ impl ListenerEvent {
             },
             Self::Rejected {
                 reason,
-                id,
-                listener,
+                info,
                 total,
                 ..
             } => Event::ServerRejected {
                 reason: *reason,
-                connection: connection(id, listener),
+                connection: info.diagnostic(server),
                 total: *total,
             },
             Self::AcceptFailed { listener, error } => Event::ServerAcceptFailed {
@@ -486,32 +481,30 @@ impl ListenerEvent {
             },
             Self::Failure {
                 stream,
-                id,
-                listener,
+                info,
                 phase,
                 cause,
                 error,
                 ..
             } => Event::ServerFailed {
                 stream: *stream,
-                connection: connection(id, listener),
+                connection: info.diagnostic(server),
                 cause: cause.diagnostic(),
                 phase: *phase,
                 kind: error.kind(),
             },
             Self::Panicked {
                 stream,
-                id,
-                listener,
+                info,
                 phase,
                 ..
             } => Event::ServerPanicked {
                 stream: *stream,
-                connection: connection(id, listener),
+                connection: info.diagnostic(server),
                 phase: *phase,
             },
-            Self::LingerLimit { id, listener, .. } => Event::ServerLingerLimit {
-                connection: connection(id, listener),
+            Self::LingerLimit { info, .. } => Event::ServerLingerLimit {
+                connection: info.diagnostic(server),
             },
             Self::Recovered {
                 from,
@@ -524,13 +517,12 @@ impl ListenerEvent {
             #[cfg(feature = "web")]
             Self::Refused {
                 stream,
-                id,
-                listener,
+                info,
                 refusal,
                 ..
             } => Event::ServerRefused {
                 stream: *stream,
-                connection: connection(id, listener),
+                connection: info.diagnostic(server),
                 cause: refusal.diagnostic(),
             },
             Self::PollWaitFailed { waits_for, error } => Event::ServerPollWaitFailed {
@@ -543,21 +535,13 @@ impl ListenerEvent {
                 kind: *kind,
             },
             #[cfg(feature = "web")]
-            Self::PollRegistrationFailed {
-                id,
-                listener,
-                error,
-            } => Event::ServerPollRegistrationFailed {
-                connection: connection(id, listener),
+            Self::PollRegistrationFailed { key, error } => Event::ServerPollRegistrationFailed {
+                connection: key.diagnostic(server),
                 kind: error.kind(),
             },
             #[cfg(feature = "web")]
-            Self::PollRemovalFailed {
-                id,
-                listener,
-                error,
-            } => Event::ServerPollRemovalFailed {
-                connection: connection(id, listener),
+            Self::PollRemovalFailed { key, error } => Event::ServerPollRemovalFailed {
+                connection: key.diagnostic(server),
                 kind: error.kind(),
             },
             Self::Stopping { forced } => Event::ServerStopping {
@@ -570,8 +554,8 @@ impl ListenerEvent {
                 reason: *reason,
             },
             #[cfg(feature = "tokio")]
-            Self::TaskPanicked { id, listener, .. } => Event::ServerTaskPanicked {
-                connection: connection(id, listener),
+            Self::TaskPanicked { info, .. } => Event::ServerTaskPanicked {
+                connection: info.diagnostic(server),
             },
         })
     }
@@ -844,45 +828,33 @@ impl EventSink {
     /// A peer that got no place on the server.
     pub(crate) fn reject(
         &self,
-        id: u64,
-        peer: Peer,
-        listener: usize,
+        info: ConnectionInfo,
         reason: straumr_diagnostics::AdmissionRejection,
     ) {
         let total = count(&self.counts.rejected);
         self.emit(ListenerEvent::Rejected {
             reason,
-            id,
-            peer,
-            listener,
+            info,
             total,
         });
     }
     /// A peer that got a place. This is for the diagnostics alone: there is one for each
     /// connection that nothing is wrong with, and in a channel with little room they would
     /// take that of the failures.
-    pub(crate) fn accepted(&self, id: u64, listener: usize) {
+    pub(crate) fn accepted(&self, key: ConnectionKey) {
         straumr_diagnostics::report!(straumr_diagnostics::Event::ServerAccepted {
-            connection: straumr_diagnostics::ServerConnection {
-                server: self.counts.server,
-                id: straumr_diagnostics::ConnectionId::inherited(id),
-                listener,
-            },
+            connection: key.diagnostic(self.counts.server),
         });
     }
     /// Connections that have to make room, if there are any. The channel has them in one
     /// event, and the diagnostics one for each.
-    pub(crate) fn evicted(&self, victims: &[Victim]) {
+    pub(crate) fn evicted(&self, victims: &[ConnectionKey]) {
         if victims.is_empty() {
             return;
         }
-        for &Victim { id, listener } in victims {
+        for key in victims {
             straumr_diagnostics::report!(straumr_diagnostics::Event::ServerEvicted {
-                connection: straumr_diagnostics::ServerConnection {
-                    server: self.counts.server,
-                    id: straumr_diagnostics::ConnectionId::inherited(id),
-                    listener,
-                },
+                connection: key.diagnostic(self.counts.server),
             });
         }
         self.emit(ListenerEvent::Evicted {
@@ -954,10 +926,8 @@ pub(crate) struct Hold(#[expect(dead_code, reason = "held for its drop")] Option
 /// The connection that something is reported for, and where to.
 #[derive(Clone, Default)]
 pub(crate) struct Whose {
-    pub stream: Option<u32>,
-    pub id: u64,
-    pub peer: Peer,
-    pub listener: usize,
+    pub stream: Option<crate::StreamId>,
+    pub info: ConnectionInfo,
     pub events: WeakSink,
     /// How many [`Owing`]s there are, if this is for one request alone and its
     /// connection wants to know what goes on for it.
@@ -969,7 +939,7 @@ pub(crate) struct Whose {
 }
 impl Whose {
     #[cfg(feature = "web")]
-    pub(crate) fn on_stream(&self, number: u32) -> Self {
+    pub(crate) fn on_stream(&self, number: crate::StreamId) -> Self {
         Self {
             stream: Some(number),
             ..self.clone()
@@ -984,11 +954,8 @@ impl Whose {
     ))]
     pub fn connection(&self) -> straumr_diagnostics::ServerConnection {
         let counts = self.events.counts.as_ref();
-        straumr_diagnostics::ServerConnection {
-            server: counts.and_then(|counts| counts.server),
-            id: straumr_diagnostics::ConnectionId::inherited(self.id),
-            listener: self.listener,
-        }
+        self.info
+            .diagnostic(counts.and_then(|counts| counts.server))
     }
     /// The server has run a TLS handshake for this connection and found it to be in time. For the
     /// diagnostics alone, as [`EventSink::accepted`] is and for the same reason. The application
@@ -1003,9 +970,7 @@ impl Whose {
     pub fn failure(&self, phase: Phase, failed: Failed) {
         self.events.emit(ListenerEvent::Failure {
             stream: self.stream,
-            id: self.id,
-            peer: self.peer,
-            listener: self.listener,
+            info: self.info,
             phase: failed.phase.unwrap_or(phase),
             cause: failed.cause,
             error: failed.into_error(),
@@ -1038,9 +1003,7 @@ impl Whose {
         let counts = self.events.counts.as_ref();
         self.events.emit(ListenerEvent::Refused {
             stream: self.stream,
-            id: self.id,
-            peer: self.peer,
-            listener: self.listener,
+            info: self.info,
             refusal,
             total: counts.map_or(1, |counts| count(&counts.refused)),
         });
@@ -1056,18 +1019,13 @@ impl Whose {
     pub fn panicked(&self, phase: Phase) {
         self.events.emit(ListenerEvent::Panicked {
             stream: self.stream,
-            id: self.id,
-            peer: self.peer,
-            listener: self.listener,
+            info: self.info,
             phase,
         });
     }
     pub fn linger_limit(&self) {
-        self.events.emit(ListenerEvent::LingerLimit {
-            id: self.id,
-            peer: self.peer,
-            listener: self.listener,
-        });
+        self.events
+            .emit(ListenerEvent::LingerLimit { info: self.info });
     }
     /// For work that may outlast the connection. Ask while that is there: a
     /// worker could find the channel closed.
@@ -1111,7 +1069,7 @@ fn dropped_events_counts_each_send_after_receiver_drop() {
     assert_eq!(sink.dropped_events(), 0);
     for id in 1..=2 {
         sink.emit(ListenerEvent::AcceptFailed {
-            listener: 0,
+            listener: crate::ListenerId::default(),
             error: Arc::new(io::ErrorKind::Other.into()),
         });
         assert_eq!(sink.dropped_events(), id);
@@ -1122,7 +1080,7 @@ fn dropped_events_counts_each_send_after_receiver_drop() {
 fn fatal_accept_keeps_listener_and_kind() {
     use straumr_diagnostics::{Event, Level};
     let event = ListenerEvent::AcceptFailed {
-        listener: 3,
+        listener: crate::ListenerId(3),
         error: Arc::new(io::ErrorKind::InvalidInput.into()),
     };
     let server = straumr_diagnostics::ServerId::next();
@@ -1131,7 +1089,7 @@ fn fatal_accept_keeps_listener_and_kind() {
         told,
         Event::ServerAcceptFailed {
             server: Some(id),
-            listener: 3,
+            listener: crate::ListenerId(3),
             kind: io::ErrorKind::InvalidInput,
         } if id==server
     ));
@@ -1197,7 +1155,7 @@ fn listener_address_failure_survives_projection() {
     let transport = ListenerTransport::tcp(Err(kind.into()));
     assert_eq!(transport, ListenerTransport::Tcp { address: Err(kind) });
     let local = ListensOn {
-        listener: 1,
+        listener: crate::ListenerId(1),
         transport,
         security: Security::Plain,
     };

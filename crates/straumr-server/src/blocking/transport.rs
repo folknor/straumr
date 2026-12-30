@@ -126,8 +126,8 @@ impl Conn {
     pub(crate) fn connection(&self) -> straumr_diagnostics::ServerConnection {
         self.whose.connection()
     }
-    pub(super) fn id(&self) -> u64 {
-        self.whose.id
+    pub(super) fn id(&self) -> Option<crate::ConnectionId> {
+        self.whose.info.id
     }
     pub(crate) fn phase(&self, phase: Phase) {
         self.phase.set(phase);
