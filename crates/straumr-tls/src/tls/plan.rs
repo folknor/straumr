@@ -6,7 +6,7 @@
 //! suites beside it. RSA sizes cannot be said in any version, nor the curve of a
 //! client's key in TLS 1.2. Those are checked on the real key and nowhere else.
 
-use super::codec::{CipherSuite, SignatureScheme};
+use super::codec::SignatureScheme;
 use super::config::{ConfigError, Versions};
 use super::crypto::{SigKind, SuiteParams, default_suites};
 use super::groups::{self, NamedGroup};
@@ -47,7 +47,7 @@ impl Wanted<'_> {
         };
         let mut suites: Vec<SuiteParams> = Vec::with_capacity(all.len());
         for suite in all {
-            if self.wants(suite.version()) && !suites.iter().any(|s| s.suite == suite.suite) {
+            if self.wants(suite.version()) && !suites.iter().any(|s| s.id == suite.id) {
                 suites.push(suite);
             }
         }
@@ -65,7 +65,7 @@ impl Wanted<'_> {
         if !new && !old {
             return Err(ConfigError::NoUsableCipherSuites);
         }
-        let old = old && self.groups.iter().any(|g| g.in_tls12());
+        let old = old && self.groups.iter().any(|g| g.tls12().is_some());
         Versions::from_flags(old, new).ok_or(ConfigError::NoUsableGroups)
     }
 
@@ -139,13 +139,6 @@ impl Signatures<'_> {
 
 use super::policy::Offer;
 impl Offer {
-    pub(crate) fn wire_suites(&self) -> Vec<CipherSuite> {
-        self.cipher_suites
-            .iter()
-            .map(|s| s.params().suite)
-            .collect()
-    }
-
     /// The requested groups stay as they are, then TLS 1.3 has precedence, and then
     /// as much as possible is offered.
     ///
@@ -314,7 +307,7 @@ impl ServerPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Request12 {
     pub schemes: Vec<SignatureScheme>,
-    pub certificate_types: Vec<u8>,
+    pub certificate_types: Vec<SigKind>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -346,11 +339,10 @@ impl Request12 {
     }
 
     /// `ClientCertificateType` of TLS 1.2 for the kinds of keys in `schemes`.
-    fn types(schemes: &[SignatureScheme]) -> Vec<u8> {
+    fn types(schemes: &[SignatureScheme]) -> Vec<SigKind> {
         [SigKind::Rsa, SigKind::Ecdsa]
             .into_iter()
             .filter(|kind| schemes.iter().any(|&scheme| kind.accepts(scheme)))
-            .map(SigKind::certificate_type)
             .collect()
     }
 }
@@ -419,12 +411,12 @@ mod tests {
                 signatures: &SignaturePolicy::modern(),
                 issuers: &IssuerPolicy::accept_p256(),
             };
-            let actual: Vec<_> = wanted.suites().iter().map(|p| p.suite).collect();
+            let actual: Vec<_> = wanted.suites().iter().map(|p| p.id.wire()).collect();
             let expected: Vec<_> = order
                 .iter()
                 .copied()
                 .flat_map(default_suites)
-                .map(|p| p.suite)
+                .map(|p| p.id.wire())
                 .collect();
             assert_eq!(actual, expected);
         }
@@ -773,9 +765,12 @@ mod tests {
     #[test]
     fn a_request_names_the_kinds_of_keys_that_can_answer() {
         let types = |policy: &SignaturePolicy| Request12::new(policy).certificate_types;
-        assert_eq!(types(&SignaturePolicy::modern()), [1, 64]);
+        assert_eq!(
+            types(&SignaturePolicy::modern()),
+            [SigKind::Rsa, SigKind::Ecdsa]
+        );
         let one = |id| types(&SignaturePolicy::empty().permit(id));
-        assert_eq!(one(Id::PssRsaeSha256), [1]);
-        assert_eq!(one(Id::EcdsaP384Sha256), [64]);
+        assert_eq!(one(Id::PssRsaeSha256), [SigKind::Rsa]);
+        assert_eq!(one(Id::EcdsaP384Sha256), [SigKind::Ecdsa]);
     }
 }

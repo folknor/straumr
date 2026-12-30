@@ -17,7 +17,7 @@
 //!
 //! [`replace_with_message_hash`]: Transcript::replace_with_message_hash
 
-use super::schedule::{HashAlg, Secret};
+use super::schedule::{HashAlg, TranscriptHash};
 use alloc::vec::Vec;
 
 /// Accumulates handshake-message bytes and yields `Transcript-Hash` on demand.
@@ -57,13 +57,13 @@ impl<A> Transcript<A> {
 
 impl Transcript {
     /// `Transcript-Hash` of everything accumulated so far.
-    pub(crate) fn current_hash(&self) -> Secret {
+    pub(crate) fn current_hash(&self) -> TranscriptHash {
         self.hash_with(&[])
     }
 
     /// What [`current_hash`](Self::current_hash) would be if `message` came next, for one
     /// that may never be sent.
-    pub(crate) fn hash_with(&self, message: &[u8]) -> Secret {
+    pub(crate) fn hash_with(&self, message: &[u8]) -> TranscriptHash {
         self.alg.hash_two(&self.buf, message)
     }
 

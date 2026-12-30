@@ -813,11 +813,7 @@ impl Connection {
     /// ServerHello `key_share` on TLS 1.3, the `ServerKeyExchange` curve
     /// on TLS 1.2. `None` until the handshake has fixed it.
     pub fn negotiated_group(&self) -> Option<NamedGroup> {
-        self.session
-            .seen()
-            .negotiated()
-            .group
-            .and_then(NamedGroup::from_wire)
+        self.session.seen().negotiated().group
     }
 
     /// What the handshake settled, once it has

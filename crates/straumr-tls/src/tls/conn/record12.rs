@@ -14,41 +14,30 @@ use crate::tls::AlertOutcome;
 use crate::tls::InternalFault;
 use crate::tls::codec::{
     AlertAction, Framing, InboundAlertPolicy, MAX_PLAINTEXT_FRAGMENT, ParsedRecord,
-    RECORD_HEADER_LEN, RecordHeader, fragments, is_legal_record_version, read_record_with,
-    write_record,
+    RECORD_HEADER_LEN, RecordHeader, RecordVersion, fragments, read_record_with, write_record,
 };
 use crate::tls::crypto::aead12::RecordCrypter12;
+use crate::tls::crypto::aead12::Slot;
 use crate::tls::{
     Alert, AlertDescription, AlertLevel, ContentType, Error, ProtocolFault, ProtocolVersion,
-    RecordRule, RecordSizeLimit, VersionFault,
+    RecordRule, VersionFault,
 };
 use alloc::boxed::Box;
 use core::ops::Range;
 
-/// Which `legacy_record_version` the records of the peer's first flight may carry. Every record
-/// after its hello has TLS 1.2 exactly.
-#[derive(Clone, Copy)]
-enum FirstFlight {
-    /// Any `{03,XX}` (RFC 5246 Appendix E.1).
-    Client,
-    /// A legal record version, or any `{03,XX}` on an alert, which a peer may send before it
-    /// picks a version.
-    Server,
-}
+use crate::tls::Role;
 
-impl FirstFlight {
-    fn takes(self, content_type: ContentType, version: u16) -> bool {
-        match self {
-            Self::Server if content_type != ContentType::Alert => is_legal_record_version(version),
-            Self::Client | Self::Server => super::records::opening_version(version),
-        }
+fn takes(role: Role, content_type: ContentType, version: RecordVersion) -> bool {
+    match role {
+        Role::Server if content_type != ContentType::Alert => version.before_server_hello(),
+        Role::Client | Role::Server => version.opening(),
     }
 }
 
 /// What opens the peer's records, and so what those records may be.
 enum ReadEpoch12 {
     /// Before its hello was taken.
-    FirstFlight(FirstFlight),
+    FirstFlight(Role),
     Plaintext,
     /// Its `ChangeCipherSpec` is due, which puts this key in use.
     ChangeDue(Box<RecordCrypter12>),
@@ -70,11 +59,15 @@ impl ReadEpoch12 {
         matches!(self, Self::Finishing(_) | Self::Application(_))
     }
 
-    fn check_version(&self, content_type: ContentType, version: u16) -> Result<(), Error> {
+    fn check_version(
+        &self,
+        content_type: ContentType,
+        version: RecordVersion,
+    ) -> Result<(), Error> {
         match self {
-            Self::FirstFlight(rule) if rule.takes(content_type, version) => Ok(()),
+            Self::FirstFlight(rule) if takes(*rule, content_type, version) => Ok(()),
             Self::FirstFlight(_) => Err(VersionFault::OpeningRecord.into()),
-            _ if version == ProtocolVersion::TLSv1_2.as_u16() => Ok(()),
+            _ if version.tls12() => Ok(()),
             _ => Err(RecordRule::Version.into()),
         }
     }
@@ -94,28 +87,30 @@ pub(crate) struct Records12 {
     /// We have answered a request to renegotiate. There is one answer in the life of a
     /// connection, so that a peer that goes on asking cannot make us queue without bound.
     declined_renegotiation: bool,
-    /// The peer's `record_size_limit` (RFC 8449), bounding the plaintext of
-    /// every protected record we send.
-    pub(super) peer_record_size_limit: Option<RecordSizeLimit>,
-    /// Our own `record_size_limit`, once the peer acknowledged it: a larger
-    /// protected record from the peer is a fatal `record_overflow` (RFC 8449
-    /// §4).
-    pub(super) inbound_record_size_limit: Option<RecordSizeLimit>,
+    limits: crate::tls::limits::RecordLimits,
 }
 
 impl Records12 {
+    pub(super) fn install_limits(&mut self, limits: crate::tls::limits::RecordLimits) {
+        self.limits = limits;
+    }
+    #[cfg(test)]
+    pub(super) fn limits(&self) -> crate::tls::limits::RecordLimits {
+        self.limits
+    }
+
     pub(super) fn of_client() -> Self {
-        Self::new(FirstFlight::Server)
+        Self::new(Role::Server)
     }
 
     pub(super) fn of_server(io: RecordBuffers) -> Self {
         Self {
             io,
-            ..Self::new(FirstFlight::Client)
+            ..Self::new(Role::Client)
         }
     }
 
-    fn new(peer: FirstFlight) -> Self {
+    fn new(peer: Role) -> Self {
         Records12 {
             io: RecordBuffers::default(),
             write: None,
@@ -124,8 +119,7 @@ impl Records12 {
             sent_close_notify: false,
             received_close_notify: false,
             declined_renegotiation: false,
-            peer_record_size_limit: None,
-            inbound_record_size_limit: None,
+            limits: Default::default(),
         }
     }
 
@@ -207,11 +201,14 @@ impl Records12 {
     /// Protects `payload` (one fragment) under the write key and frames it.
     /// The engine must have sent our `ChangeCipherSpec` first.
     pub(super) fn emit_encrypted(&mut self, ct: ContentType, payload: &[u8]) -> Result<(), Error> {
+        self.protect(ct, payload, Slot::Ordinary)
+    }
+    fn protect(&mut self, ct: ContentType, payload: &[u8], slot: Slot) -> Result<(), Error> {
         self.check_write_error()?;
         let crypter = self.write.as_mut().ok_or(InternalFault::RecordEpoch)?;
         self.io
             .output
-            .append(|out| crypter.encrypt_into(ct, payload, out))
+            .append(|out| crypter.encrypt_into(ct, payload, slot, out))
     }
 
     /// Queues an alert, protected once our write key is in.
@@ -221,7 +218,14 @@ impl Records12 {
             return Ok(());
         }
         if self.write.is_some() {
-            self.emit_encrypted(ContentType::Alert, &alert.encode())
+            let slot = if alert.level == AlertLevel::Fatal
+                || alert.description == AlertDescription::CloseNotify
+            {
+                Slot::Closing
+            } else {
+                Slot::Ordinary
+            };
+            self.protect(ContentType::Alert, &alert.encode(), slot)
         } else {
             self.emit_plain(ContentType::Alert, &alert.encode());
             self.check_write_error()
@@ -231,10 +235,8 @@ impl Records12 {
     /// RFC 8449 §4: a protected record whose plaintext exceeds the
     /// `record_size_limit` we advertised is a fatal `record_overflow`.
     fn check_inbound_record_size_limit(&self, plaintext_len: usize) -> Result<(), Error> {
-        match self.inbound_record_size_limit {
-            Some(limit)
-                if !limit.accepts_inbound(crate::tls::version::Version::Tls12, plaintext_len) =>
-            {
+        match self.limits.receive {
+            Some(limit) if !limit.accepts_inbound(ProtocolVersion::TLSv1_2, plaintext_len) => {
                 Err(RecordRule::NegotiatedLength.into())
             }
             _ => Ok(()),
@@ -285,7 +287,11 @@ impl Records12 {
     /// RFC 5246 sections 6.2.1 and 7.2. An alert record can hold several
     /// messages or part of one. Charge each complete alert once and stop
     /// at the first one that ends the connection.
-    fn alerts(&mut self, plain: Range<usize>, complete: bool) -> Result<AlertAction, Error> {
+    fn alerts(
+        &mut self,
+        plain: Range<usize>,
+        phase: crate::tls::codec::ReceivePhase,
+    ) -> Result<AlertAction, Error> {
         if plain.is_empty() {
             return Err(RecordRule::EmptyAlert.into());
         }
@@ -301,7 +307,7 @@ impl Records12 {
             match self
                 .io
                 .budget
-                .alert(InboundAlertPolicy::Tls12, alert, complete)?
+                .alert(InboundAlertPolicy::Tls12, alert, phase)?
             {
                 AlertAction::Continue => {}
                 action => {
@@ -351,11 +357,9 @@ impl RecordLayer for Records12 {
         if self.sent_close_notify || self.reply_required() {
             return Err(Error::InappropriateState);
         }
-        let cap = self
-            .peer_record_size_limit
-            .map_or(MAX_PLAINTEXT_FRAGMENT, |l| {
-                l.send_cap(crate::tls::version::Version::Tls12)
-            });
+        let cap = self.limits.send.map_or(MAX_PLAINTEXT_FRAGMENT, |l| {
+            l.send_cap(ProtocolVersion::TLSv1_2)
+        });
         let chunks = fragments(data, cap);
         let write = self.write.as_ref().ok_or(InternalFault::RecordEpoch)?;
         // Draining the queue cannot recover a spent key. Report that first.
@@ -415,7 +419,7 @@ impl RecordLayer for Records12 {
     }
 
     fn record_size_limit_negotiated(&self) -> bool {
-        self.inbound_record_size_limit.is_some()
+        self.limits.receive.is_some()
     }
 
     /// The read cursor moves past each record before it is looked at, so an error leaves
@@ -483,7 +487,7 @@ impl RecordLayer for Records12 {
                 }
                 ContentType::Alert => {
                     let plain = self.open(&header, frag)?;
-                    return Ok(Some(Incoming::Alerts(self.alerts(plain, at.complete)?)));
+                    return Ok(Some(Incoming::Alerts(self.alerts(plain, at.phase)?)));
                 }
                 ContentType::Unknown(_) => return Err(RecordRule::UnknownType.into()),
             }
@@ -554,6 +558,31 @@ mod tests {
     }
 
     #[test]
+    fn only_closing_alerts_may_take_the_last_slot() {
+        let cap = crate::tls::limits::write_records_per_key(AeadAlgorithm::Aes128Gcm).max();
+        for (alert, closing) in [
+            (Alert::warning(AlertDescription::NoRenegotiation), false),
+            (Alert::warning(AlertDescription::CloseNotify), true),
+            (Alert::fatal(AlertDescription::InternalError), true),
+        ] {
+            let mut write = key();
+            write.set_seq_for_test(cap - 1);
+            let mut records = Records12::of_client();
+            records.write = Some(write);
+            let result = records.emit_alert(alert);
+            if closing {
+                result.unwrap();
+            } else {
+                assert_eq!(
+                    result,
+                    Err(Error::Limit(crate::tls::TlsLimit::WriteKeyRecords(cap - 1)))
+                );
+            }
+            assert_eq!(records.io.write_tls().is_empty(), !closing);
+        }
+    }
+
+    #[test]
     fn close_notify_at_write_cap_latches_error() {
         let mut write = key();
         write.set_seq_for_test(
@@ -582,8 +611,7 @@ mod tests {
         };
         let at = Inbound {
             certificate: None,
-            handshake: true,
-            complete: false,
+            phase: crate::tls::codec::ReceivePhase::Handshaking,
         };
         let outcome = |read, before: &[u8], body: u8| {
             let mut records = Records12::of_client();
@@ -596,7 +624,7 @@ mod tests {
             (done, records.check_changed().is_ok())
         };
         let refused = |rule: RecordRule| Err(rule.into());
-        let first = || ReadEpoch12::FirstFlight(FirstFlight::Server);
+        let first = || ReadEpoch12::FirstFlight(Role::Server);
         for (read, wrong, right) in [
             (first(), Content, Turn),
             (ReadEpoch12::Plaintext, Content, Turn),
@@ -630,8 +658,7 @@ mod tests {
         records.io.feed(&[21, 3, 3, 0, 1, 1, 20, 3, 3, 0, 1, 1]);
         let at = Inbound {
             certificate: None,
-            handshake: true,
-            complete: false,
+            phase: crate::tls::codec::ReceivePhase::Handshaking,
         };
         let half = records.next_message(at);
         assert!(matches!(

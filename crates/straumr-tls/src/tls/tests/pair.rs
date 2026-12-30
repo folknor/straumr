@@ -296,7 +296,7 @@ pub(crate) fn synthetic_cookie_only_hrr_record(cookie: &[u8]) -> Vec<u8> {
     let mut cookie_body = Vec::new();
     crate::tls::codec::with_len_u16(&mut cookie_body, |b| b.extend_from_slice(cookie));
     let sh = ServerHello {
-        random: hrr_random,
+        random: crate::tls::codec::ServerRandom(hrr_random),
         session_id: Default::default(),
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![

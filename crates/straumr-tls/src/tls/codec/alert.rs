@@ -59,12 +59,20 @@ impl Alert {
     }
 }
 
+/// Whether a handshake message may begin and whether closing ends authenticated data.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReceivePhase {
+    Handshaking,
+    /// A message begun before the server signs its flight must be refused
+    /// even when it would have been legal by the time it was complete.
+    SigningServer,
+    Established,
+}
+
 impl InboundAlertPolicy {
-    pub(crate) fn classify(self, alert: Alert, handshake_completed: bool) -> AlertAction {
+    pub(crate) fn classify(self, alert: Alert, phase: ReceivePhase) -> AlertAction {
         if self == Self::Unversioned {
-            let goes_on = |version: Self| {
-                version.classify(alert, handshake_completed) == AlertAction::Continue
-            };
+            let goes_on = |version: Self| version.classify(alert, phase) == AlertAction::Continue;
             return if goes_on(Self::Tls12) && goes_on(Self::Tls13) {
                 AlertAction::Continue
             } else {
@@ -81,7 +89,9 @@ impl InboundAlertPolicy {
             AlertDescription::NoRenegotiation if self == Self::Tls12 => AlertAction::Continue,
             // A peer that closed before authentication never completed
             // the handshake. Never present that as a clean end of data.
-            AlertDescription::CloseNotify if handshake_completed => AlertAction::Close,
+            AlertDescription::CloseNotify if phase == ReceivePhase::Established => {
+                AlertAction::Close
+            }
             other => AlertAction::Fatal(other),
         }
     }
@@ -89,6 +99,7 @@ impl InboundAlertPolicy {
 
 #[cfg(test)]
 mod tests {
+    use super::ReceivePhase::{Established, Handshaking};
     use super::{Alert, AlertAction::*, AlertDescription::*, InboundAlertPolicy::*, RecordRule};
 
     #[test]
@@ -122,7 +133,11 @@ mod tests {
                 } else {
                     Fatal(desc)
                 };
-                assert_eq!(Unversioned.classify(alert, false), expected, "{alert:?}");
+                assert_eq!(
+                    Unversioned.classify(alert, Handshaking),
+                    expected,
+                    "{alert:?}"
+                );
             }
         }
     }
@@ -130,29 +145,32 @@ mod tests {
     #[test]
     fn severity_and_closure_depend_on_version_and_authentication() {
         for desc in [UserCanceled, NoRenegotiation] {
-            assert_eq!(Tls12.classify(Alert::warning(desc), false), Continue);
-            assert_eq!(Tls12.classify(Alert::fatal(desc), true), Fatal(desc));
+            assert_eq!(Tls12.classify(Alert::warning(desc), Handshaking), Continue);
+            assert_eq!(Tls12.classify(Alert::fatal(desc), Established), Fatal(desc));
         }
         for alert in [Alert::warning, Alert::fatal] {
-            assert_eq!(Tls13.classify(alert(UserCanceled), false), Continue);
+            assert_eq!(Tls13.classify(alert(UserCanceled), Handshaking), Continue);
             assert_eq!(
-                Tls13.classify(alert(NoRenegotiation), true),
+                Tls13.classify(alert(NoRenegotiation), Established),
                 Fatal(NoRenegotiation)
             );
-            assert_eq!(Tls13.classify(alert(CloseNotify), true), Close);
+            assert_eq!(Tls13.classify(alert(CloseNotify), Established), Close);
             for policy in [Tls12, Tls13] {
                 assert_eq!(
-                    policy.classify(alert(CloseNotify), false),
+                    policy.classify(alert(CloseNotify), Handshaking),
                     Fatal(CloseNotify)
                 );
                 for desc in [BadRecordMac, crate::tls::AlertDescription::from_u8(255)] {
-                    assert_eq!(policy.classify(alert(desc), true), Fatal(desc));
+                    assert_eq!(policy.classify(alert(desc), Established), Fatal(desc));
                 }
             }
         }
-        assert_eq!(Tls12.classify(Alert::warning(CloseNotify), true), Close);
         assert_eq!(
-            Tls12.classify(Alert::fatal(CloseNotify), true),
+            Tls12.classify(Alert::warning(CloseNotify), Established),
+            Close
+        );
+        assert_eq!(
+            Tls12.classify(Alert::fatal(CloseNotify), Established),
             Fatal(CloseNotify)
         );
     }

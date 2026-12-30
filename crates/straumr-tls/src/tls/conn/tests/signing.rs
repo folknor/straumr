@@ -15,7 +15,7 @@ fn ecdsa_server_certificates_of_both_curves() {
         run_with(
             ecdsa_server(curve),
             &[CipherSuite::AES_128_GCM_SHA256],
-            &[NamedGroup::X25519],
+            &[GroupCode::X25519],
         );
     }
 }

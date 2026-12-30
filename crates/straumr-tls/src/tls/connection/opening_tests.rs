@@ -301,8 +301,8 @@ fn first_hello(client: &mut Connection) -> Vec<u8> {
 fn repetitive_hello() -> Vec<u8> {
     use crate::tls::codec::{CipherSuite, ClientHello};
     let hello = ClientHello {
-        legacy_version: 0x0303,
-        random: [7; 32],
+        legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
+        random: crate::tls::codec::ClientRandom([7; 32]),
         session_id: Default::default(),
         cipher_suites: vec![CipherSuite::numbered(0x1301)],
         extensions: vec![(Ty::PADDING, Vec::new()); 2],

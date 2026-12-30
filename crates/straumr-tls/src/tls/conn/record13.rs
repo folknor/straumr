@@ -25,12 +25,7 @@ use alloc::boxed::Box;
 #[cfg(test)]
 use alloc::vec::Vec;
 
-/// Which end of the connection this is.
-#[derive(Clone, Copy)]
-enum Role {
-    Client,
-    Server,
-}
+use crate::tls::Role;
 
 /// Which key opens the peer's records, and so what those records may carry.
 ///
@@ -91,9 +86,7 @@ impl ReadEpoch {
                 return Err(Error::Internal(InternalFault::RecordEpoch));
             }
         };
-        if limit
-            .is_some_and(|limit| !limit.accepts_inbound(crate::tls::version::Version::Tls13, len))
-        {
+        if limit.is_some_and(|limit| !limit.accepts_inbound(ProtocolVersion::TLSv1_3, len)) {
             return Err(RecordRule::NegotiatedLength.into());
         }
         Ok(())
@@ -313,7 +306,7 @@ pub(crate) struct ConnectionCore {
     /// Peer-advertised `record_size_limit` (RFC 8449), bounding the
     /// plaintext fragment we may send them. `None` means "unbounded" (default
     /// TLS 1.3 cap of 2¹⁴).
-    peer_record_size_limit: Option<RecordSizeLimit>,
+    peer_record_size_limit: Option<crate::tls::limits::PeerLimit>,
     /// By which rule an alert is judged. Each one is, since a hello before it in the same read
     /// can have settled the version.
     alerts: InboundAlertPolicy,
@@ -374,13 +367,16 @@ impl ConnectionCore {
     }
 
     /// The current handshake's RFC 8449 limits (peer, local).
-    pub(crate) fn record_size_limits(&self) -> (Option<RecordSizeLimit>, Option<RecordSizeLimit>) {
+    pub(crate) fn record_size_limits(&self) -> crate::tls::limits::RecordLimits {
         let inbound = match &self.read {
             ReadEpoch::Handshake { inbound_limit, .. }
             | ReadEpoch::Application { inbound_limit, .. } => *inbound_limit,
             _ => None,
         };
-        (self.peer_record_size_limit, inbound)
+        crate::tls::limits::RecordLimits {
+            send: self.peer_record_size_limit,
+            receive: inbound,
+        }
     }
 
     /// The update counters, once installed.
@@ -452,7 +448,7 @@ impl ConnectionCore {
         else {
             return Err(Error::Internal(InternalFault::RecordEpoch));
         };
-        if !limit.accepts_inbound(crate::tls::version::Version::Tls13, *largest) {
+        if !limit.accepts_inbound(ProtocolVersion::TLSv1_3, *largest) {
             return Err(RecordRule::NegotiatedLength.into());
         }
         *inbound_limit = Some(limit);
@@ -547,7 +543,7 @@ impl ConnectionCore {
     /// protected records - application data and handshake messages alike -
     /// carry at most `limit - 1` plaintext bytes (the extra byte is the
     /// inner content type); see [`Self::outbound_fragment_cap`].
-    pub(crate) fn set_peer_record_size_limit(&mut self, limit: RecordSizeLimit) {
+    pub(crate) fn set_peer_record_size_limit(&mut self, limit: crate::tls::limits::PeerLimit) {
         self.peer_record_size_limit = Some(limit);
     }
 
@@ -648,40 +644,38 @@ impl ConnectionCore {
             traffic.reply_pending = false;
             return Ok(());
         }
-        self.emit_key_update(false)
+        self.emit_key_update(KeyUpdate::NotRequested)
     }
 
     /// Test hook: a `KeyUpdate(update_requested)` with none of the sender-side
     /// checks, for a peer that asks again and again, or after its goodbye.
     #[cfg(test)]
     pub(crate) fn emit_key_update_for_test(&mut self) -> Result<(), Error> {
-        self.emit_key_update(true)
+        self.emit_key_update(KeyUpdate::Requested)
     }
 
     #[cfg(test)]
     pub(crate) fn emit_eager_key_update_for_test(&mut self) {
-        self.emit_key_update(false).unwrap();
+        self.emit_key_update(KeyUpdate::NotRequested).unwrap();
     }
 
     /// Emits a `KeyUpdate` under the *current* write key, then steps the
     /// write side (RFC 8446 §4.6.3: "after sending a KeyUpdate, the sender
     /// SHALL send all its traffic using the next generation of keys"). The
     /// new key is installed only once the message is queued.
-    fn emit_key_update(&mut self, request_peer_update: bool) -> Result<(), Error> {
+    fn emit_key_update(&mut self, ku: KeyUpdate) -> Result<(), Error> {
         let traffic = UpdateState::required(&mut self.traffic)?;
         self.write.installed()?;
         MAX_SENT_KEY_UPDATES.check_next(traffic.sent)?;
         self.check_write_error()?;
-        let ku = KeyUpdate {
-            request_update: request_peer_update,
-        };
+
         self.emit_record(ContentType::Handshake, &ku.encode());
         self.check_write_error()?;
         let traffic = UpdateState::required(&mut self.traffic)?;
         let next = Box::new(self.write.installed()?.next());
         self.write = WriteEpoch::application(next);
         traffic.sent += 1;
-        if request_peer_update {
+        if ku == KeyUpdate::Requested {
             traffic.asked = true;
         } else {
             // Whatever it was sent for, it answers.
@@ -718,7 +712,9 @@ impl ConnectionCore {
         let decoded = KeyUpdate::decode(body);
         // Charge malformed messages and simultaneous requests before any
         // state transition. A refund at the limit would come too late.
-        let reply = decoded.as_ref().is_ok_and(|ku| !ku.request_update)
+        let reply = decoded
+            .as_ref()
+            .is_ok_and(|ku| *ku == KeyUpdate::NotRequested)
             && self.traffic.as_ref().is_some_and(|traffic| traffic.asked);
         if !reply {
             self.io.budget.control()?;
@@ -753,7 +749,7 @@ impl ConnectionCore {
         // permits only one round of request). A half-closed sender has no
         // next application record: accept the peer's new read epoch
         // without reopening the write side.
-        if ku.request_update && !self.sent_close_notify {
+        if ku == KeyUpdate::Requested && !self.sent_close_notify {
             traffic.reply_pending = true;
         }
         Ok(())
@@ -772,7 +768,7 @@ impl ConnectionCore {
     fn outbound_fragment_cap(&self) -> usize {
         match self.peer_record_size_limit {
             Some(limit) if !matches!(self.write, WriteEpoch::Plaintext) => {
-                limit.send_cap(crate::tls::version::Version::Tls13)
+                limit.send_cap(ProtocolVersion::TLSv1_3)
             }
             _ => MAX_PLAINTEXT_FRAGMENT,
         }
@@ -780,11 +776,15 @@ impl ConnectionCore {
 
     /// What an alert of the peer means. One that changes nothing is charged. After a
     /// `close_notify` our own write side stays open, unlike in TLS 1.2.
-    fn receive_alert(&mut self, body: &[u8], complete: bool) -> Result<Incoming, Error> {
+    fn receive_alert(
+        &mut self,
+        body: &[u8],
+        phase: crate::tls::codec::ReceivePhase,
+    ) -> Result<Incoming, Error> {
         let action = self
             .io
             .budget
-            .alert(self.alerts, Alert::decode(body)?, complete)?;
+            .alert(self.alerts, Alert::decode(body)?, phase)?;
         match action {
             AlertAction::Continue => {}
             AlertAction::Close => self.received_close_notify = true,
@@ -861,7 +861,7 @@ impl ConnectionCore {
         content_type: ContentType,
         header: &RecordHeader,
         fragment: &mut [u8],
-        complete: bool,
+        phase: crate::tls::codec::ReceivePhase,
     ) -> Result<Option<Incoming>, Error> {
         let keyed = self.read.crypter().is_some();
         match content_type {
@@ -906,9 +906,7 @@ impl ConnectionCore {
                         // `record_overflow`.
                         self.read
                             .check_record_size(fragment.len().saturating_sub(AEAD_TAG_LEN))?;
-                        if let Some(msg) =
-                            self.dispatch_inner(inner_ct, &fragment[..end], complete)?
-                        {
+                        if let Some(msg) = self.dispatch_inner(inner_ct, &fragment[..end], phase)? {
                             return Ok(Some(msg));
                         }
                     }
@@ -969,7 +967,7 @@ impl ConnectionCore {
                 if !self.read.takes_plain_alert(self.role) {
                     return Err(RecordRule::PlaintextAlert.into());
                 }
-                return self.receive_alert(fragment, complete).map(Some);
+                return self.receive_alert(fragment, phase).map(Some);
             }
             ContentType::Unknown(_) => return Err(RecordRule::UnknownType.into()),
         }
@@ -983,7 +981,7 @@ impl ConnectionCore {
         &mut self,
         inner_ct: ContentType,
         content: &[u8],
-        complete: bool,
+        phase: crate::tls::codec::ReceivePhase,
     ) -> Result<Option<Incoming>, Error> {
         // RFC 8446 §5.1 interleaving rule, for protected records (see the
         // plaintext check in `next_message`): while a handshake message is
@@ -1028,7 +1026,7 @@ impl ConnectionCore {
                 if content.is_empty() {
                     return Err(RecordRule::EmptyProtectedAlert.into());
                 }
-                self.receive_alert(content, complete).map(Some)
+                self.receive_alert(content, phase).map(Some)
             }
             ContentType::ChangeCipherSpec => Err(RecordRule::ProtectedChangeCipherSpec.into()),
             ContentType::Unknown(_) => Err(RecordRule::UnknownType.into()),
@@ -1081,7 +1079,7 @@ impl RecordLayer for ConnectionCore {
     }
 
     fn record_size_limit_negotiated(&self) -> bool {
-        self.record_size_limits().1.is_some()
+        self.record_size_limits().receive.is_some()
     }
 
     fn key_updates(&self) -> KeyUpdates {
@@ -1119,7 +1117,7 @@ impl RecordLayer for ConnectionCore {
         self.io.check_output(wire_bytes)?;
         for (index, fragment) in chunks.enumerate() {
             if updates.next_if_eq(&index).is_some() {
-                self.emit_key_update(false)?;
+                self.emit_key_update(KeyUpdate::NotRequested)?;
             }
             self.emit_one_record(ContentType::ApplicationData, fragment);
             self.check_write_error()?;
@@ -1138,7 +1136,11 @@ impl RecordLayer for ConnectionCore {
             return Err(Error::InappropriateState);
         }
         let asked = UpdateState::required(&mut self.traffic)?.asked;
-        self.emit_key_update(!asked)
+        self.emit_key_update(if asked {
+            KeyUpdate::NotRequested
+        } else {
+            KeyUpdate::Requested
+        })
     }
 
     #[cfg(test)]
@@ -1201,7 +1203,8 @@ impl RecordLayer for ConnectionCore {
             // A complete buffered handshake message takes priority.
             if let Some(msg) = self.io.hs_pending.pop(at.certificate)? {
                 if self.reads_application()
-                    && msg.first() == Some(&crate::tls::codec::hs_type::KEY_UPDATE)
+                    && msg.first().copied().map(HandshakeMessage::of)
+                        == Some(HandshakeMessage::KeyUpdate)
                 {
                     self.receive_key_update(super::engine::Received::read(&msg)?.body())?;
                     return Ok(Some(Incoming::KeyUpdated));
@@ -1209,7 +1212,7 @@ impl RecordLayer for ConnectionCore {
                 self.io.budget.control()?;
                 return Ok(Some(Incoming::Handshake(msg)));
             }
-            if !at.handshake {
+            if at.phase == crate::tls::codec::ReceivePhase::SigningServer {
                 refuse_begun(&self.io.hs_pending)?;
             }
 
@@ -1261,7 +1264,7 @@ impl RecordLayer for ConnectionCore {
             // borrowed mutably alongside `self`; nothing below reads it.
             let mut inbuf = core::mem::take(&mut self.io.inbuf);
             let fragment = &mut inbuf[frag_start..frag_end];
-            let r = self.process_record(content_type, &header, fragment, at.complete);
+            let r = self.process_record(content_type, &header, fragment, at.phase);
             self.io.inbuf = inbuf;
             if let Some(msg) = r? {
                 return Ok(Some(msg));

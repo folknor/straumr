@@ -12,7 +12,7 @@ use super::records::{HandshakeReassembly, RecordBuffers};
 use crate::signature_registry::SignatureScheme;
 use crate::tls::AlertOutcome;
 use crate::tls::InternalFault;
-use crate::tls::codec::{AlertAction, NamedGroup, read_handshake};
+use crate::tls::codec::{AlertAction, ReceivePhase, read_handshake};
 use crate::tls::crypto::Transcript;
 use crate::tls::{
     AlertDescription, CertificateMessageLimit, Due, Error, HandshakeMessage, ProtocolFault,
@@ -39,11 +39,7 @@ pub(crate) enum Incoming {
 pub(crate) struct Inbound {
     /// How long the peer's Certificate message may be, where one is due.
     pub(super) certificate: Option<CertificateMessageLimit>,
-    /// A handshake message can be right now. If not, one that has begun is refused at once and
-    /// not when it is complete, which can be after it would have been right.
-    pub(super) handshake: bool,
-    /// The handshake is over, so a peer that closes ends its data and not the handshake.
-    pub(super) complete: bool,
+    pub(super) phase: ReceivePhase,
 }
 
 /// What an [`Engine`] needs of the record layer of its version.
@@ -115,22 +111,19 @@ fn received_covers_exactly_one_frame() {
 #[derive(Clone, Copy)]
 pub(crate) struct Received<'a> {
     /// Exactly one framed message, including the bytes hashed by the transcript.
+    name: HandshakeMessage,
     raw: &'a [u8],
 }
 
 impl<'a> Received<'a> {
     pub(super) fn read(raw: &'a [u8]) -> Result<Self, Error> {
-        let (kind, body) = read_handshake(raw)?;
+        let (name, body) = read_handshake(raw)?;
         if body.len() + crate::tls::codec::HANDSHAKE_HEADER_LEN != raw.len() {
-            return Err(HandshakeMessage::of(kind)
+            return Err(name
                 .field(crate::tls::HandshakeField::Body)
                 .breaks(crate::tls::FormRule::Trailing));
         }
-        Ok(Self { raw })
-    }
-
-    pub(super) fn kind(self) -> u8 {
-        self.raw[0]
+        Ok(Self { name, raw })
     }
 
     pub(super) fn body(self) -> &'a [u8] {
@@ -142,7 +135,7 @@ impl<'a> Received<'a> {
     }
 
     pub(super) fn name(&self) -> HandshakeMessage {
-        HandshakeMessage::of(self.kind())
+        self.name
     }
 
     pub(super) fn out_of_turn(&self, due: Due) -> Error {
@@ -243,8 +236,8 @@ pub(super) fn send(
 #[derive(Default)]
 pub(crate) struct Observations {
     pub(crate) suite: Option<SupportedCipherSuite>,
-    pub(crate) group: Option<NamedGroup>,
-    pub(crate) alpn: Option<Vec<u8>>,
+    pub(crate) group: Option<crate::tls::NamedGroup>,
+    pub(crate) alpn: Option<crate::tls::config::AlpnName>,
     /// The host name in the hello of a client.
     pub(crate) server_name: Option<String>,
     pub(crate) retry: Option<Retry>,
@@ -291,7 +284,7 @@ pub(crate) trait Side: Sized {
     type Handoff;
     /// A client's connection can go back into a pool.
     #[cfg(feature = "ureq")]
-    const IS_CLIENT: bool;
+    const ROLE: crate::tls::Role;
 
     fn input<'a>(&self, state: &'a Self::State) -> Input<'a>;
     fn on_message(cx: &mut Cx<'_, Self>, state: Self::State, message: Received<'_>) -> Step<Self>;
@@ -540,9 +533,14 @@ impl<S: Side> Engine<S> {
                 Phase::Cancelled(due) => *due,
                 _ => state.and_then(|state| self.side.input(state).limit()),
             },
-            handshake: state
-                .is_none_or(|s| !matches!(self.side.input(s), Input::ServerSignature(_))),
-            complete: self.is_handshake_complete(),
+            phase: if self.is_handshake_complete() {
+                ReceivePhase::Established
+            } else if state.is_some_and(|s| matches!(self.side.input(s), Input::ServerSignature(_)))
+            {
+                ReceivePhase::SigningServer
+            } else {
+                ReceivePhase::Handshaking
+            },
         }
     }
 
@@ -591,8 +589,7 @@ impl<S: Side> Engine<S> {
                 let seen = &self.observed;
                 let group = seen
                     .group
-                    .and_then(crate::tls::NamedGroup::from_wire)
-                    .ok_or(Error::Internal(InternalFault::UnsupportedGroup))?;
+                    .ok_or(Error::Internal(InternalFault::MissingGroup))?;
                 let suite = seen.suite.ok_or(InternalFault::MissingSuite)?;
                 let info = crate::tls::HandshakeInfo::settled(
                     suite,
@@ -643,10 +640,7 @@ impl<S: Side> Engine<S> {
 /// Refuses a message that has begun where none can be, by its first byte.
 pub(super) fn refuse_begun(waiting: &HandshakeReassembly) -> Result<(), Error> {
     match waiting.first_kind() {
-        Some(kind) => {
-            let begun = HandshakeMessage::of(kind);
-            Err(ProtocolFault::BeforeServerFinished(begun).into())
-        }
+        Some(begun) => Err(ProtocolFault::BeforeServerFinished(begun).into()),
         None => Ok(()),
     }
 }

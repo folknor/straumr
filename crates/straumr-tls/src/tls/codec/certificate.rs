@@ -2,6 +2,7 @@
 
 use super::handshake::{encode_extensions, encode_handshake, hs_type};
 use super::{Cursor, Error, RawExtension, parse_extensions, with_len_u24};
+use crate::tls::Role;
 use crate::tls::pki::Collection;
 use crate::tls::{FormRule, HandshakeField, HandshakeMessage, ProtocolFault};
 use alloc::vec::Vec;
@@ -10,11 +11,18 @@ use alloc::vec::Vec;
 /// chains have no such field.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CertificateFormat {
-    Tls12,
-    Tls13Server,
-    Tls13Client,
+    Tls12(Role),
+    Tls13(Role),
 }
 
+impl CertificateFormat {
+    pub(crate) fn receiver(self) -> Role {
+        match self {
+            Self::Tls12(Role::Client) | Self::Tls13(Role::Client) => Role::Server,
+            Self::Tls12(Role::Server) | Self::Tls13(Role::Server) => Role::Client,
+        }
+    }
+}
 struct CertificateEntry<'a> {
     der: &'a [u8],
     extensions: Vec<RawExtension>,
@@ -26,28 +34,31 @@ impl<'a> CertificateList<'a> {
     /// Send DER directly from the configured chain. Only a TLS 1.3
     /// server has per-entry extensions to supply.
     pub(crate) fn encode(
-        chain: &[Vec<u8>],
+        chain: Option<&crate::tls::CertChain>,
         format: CertificateFormat,
         extensions: impl Fn(usize) -> Vec<RawExtension>,
     ) -> Vec<u8> {
+        let chain = chain.map_or(&[][..], crate::tls::CertChain::as_slice);
         // Reserve the list and its length prefixes. Staple sizes are
         // known only when the server supplies the entry extensions.
-        let tls13 = usize::from(format != CertificateFormat::Tls12);
+        let tls13 = usize::from(!matches!(format, CertificateFormat::Tls12(_)));
         let entries = chain
             .iter()
             .map(|der| 3 + der.len() + 2 * tls13)
             .sum::<usize>();
         encode_handshake(hs_type::CERTIFICATE, tls13 + 3 + entries, |body| {
-            if format != CertificateFormat::Tls12 {
+            if !matches!(format, CertificateFormat::Tls12(_)) {
                 body.push(0); // empty certificate_request_context
             }
             with_len_u24(body, |list| {
                 for (i, cert) in chain.iter().enumerate() {
                     with_len_u24(list, |entry| entry.extend_from_slice(cert));
                     match format {
-                        CertificateFormat::Tls12 => {}
-                        CertificateFormat::Tls13Client => encode_extensions(list, &[]),
-                        CertificateFormat::Tls13Server => encode_extensions(list, &extensions(i)),
+                        CertificateFormat::Tls12(_) => {}
+                        CertificateFormat::Tls13(Role::Client) => encode_extensions(list, &[]),
+                        CertificateFormat::Tls13(Role::Server) => {
+                            encode_extensions(list, &extensions(i));
+                        }
                     }
                 }
             });
@@ -60,7 +71,7 @@ impl<'a> CertificateList<'a> {
         let mut message = Cursor::new(body);
         // The server uses an empty context and our in-handshake request
         // asks the client to echo an empty context too.
-        if format != CertificateFormat::Tls12
+        if !matches!(format, CertificateFormat::Tls12(_))
             && !message
                 .vec_u8(THIS.field(HandshakeField::RequestContext))?
                 .is_empty()
@@ -84,11 +95,11 @@ impl<'a> CertificateList<'a> {
             // Not every kind of trust comes to the limits of a path, and all read the leaf.
             meter.charge(der.len(), || Some(entries.len()))?;
             let extensions = match format {
-                CertificateFormat::Tls12 => Vec::new(),
-                CertificateFormat::Tls13Server => {
+                CertificateFormat::Tls12(_) => Vec::new(),
+                CertificateFormat::Tls13(Role::Server) => {
                     parse_extensions(list.vec_u16(certificates)?, THIS)?
                 }
-                CertificateFormat::Tls13Client => {
+                CertificateFormat::Tls13(Role::Client) => {
                     let extensions = parse_extensions(list.vec_u16(certificates)?, THIS)?;
                     if let Some((ty, _)) = extensions.first() {
                         return Err(ProtocolFault::ClientCertificateExtension(*ty).into());
@@ -117,7 +128,7 @@ impl<'a> CertificateList<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CertificateFormat::*, CertificateList};
+    use super::{CertificateFormat::*, CertificateList, Role};
     use crate::tls::codec::ExtensionType;
     use crate::tls::{
         FormRule as R, HandshakeField as F, HandshakeMessage as M, ProtocolFault as P,
@@ -126,16 +137,17 @@ mod tests {
 
     #[test]
     fn only_tls13_frames_context_and_entry_extensions() {
-        let chain = [alloc::vec![1], alloc::vec![2]];
+        let chain =
+            crate::tls::CertChain::new(alloc::vec![alloc::vec![1], alloc::vec![2]]).unwrap();
         assert_eq!(
-            CertificateList::encode(&chain, Tls12, |_| unreachable!()),
+            CertificateList::encode(Some(&chain), Tls12(Role::Server), |_| unreachable!()),
             [11, 0, 0, 11, 0, 0, 8, 0, 0, 1, 1, 0, 0, 1, 2]
         );
         assert_eq!(
-            CertificateList::encode(&[], Tls13Client, |_| unreachable!()),
+            CertificateList::encode(None, Tls13(Role::Client), |_| unreachable!()),
             [11, 0, 0, 4, 0, 0, 0, 0]
         );
-        let encoded = CertificateList::encode(&chain, Tls13Server, |i| {
+        let encoded = CertificateList::encode(Some(&chain), Tls13(Role::Server), |i| {
             if i == 0 {
                 alloc::vec![(ExtensionType::STATUS_REQUEST, alloc::vec![7])]
             } else {
@@ -152,10 +164,14 @@ mod tests {
 
     #[test]
     fn empty_list_and_malformed_entry_are_distinct() {
-        for format in [Tls12, Tls13Server, Tls13Client] {
+        for format in [
+            Tls12(Role::Server),
+            Tls13(Role::Server),
+            Tls13(Role::Client),
+        ] {
             let decode = |body| CertificateList::decode(body, format).map(|list| list.len());
             let form = |field, rule| Err(M::Certificate.field(field).breaks(rule));
-            if format == Tls12 {
+            if matches!(format, Tls12(_)) {
                 assert_eq!(decode(&[0, 0, 0]), Ok(0));
                 assert_eq!(decode(&[0, 0]), form(F::Certificates, R::Short));
                 assert_eq!(
@@ -189,10 +205,19 @@ mod tests {
         use crate::tls::Error;
         use crate::tls::pki::{CertificateReason, Fault, PathLimit};
         let most = crate::tls::pki::limits::VERIFY_LIMITS.certificate_bytes;
-        for format in [Tls12, Tls13Server, Tls13Client] {
+        for format in [
+            Tls12(Role::Server),
+            Tls13(Role::Server),
+            Tls13(Role::Client),
+        ] {
             for (len, fits) in [(most, true), (most + 1, false)] {
-                let chain = [alloc::vec![1], alloc::vec![2; len], alloc::vec![3]];
-                let message = CertificateList::encode(&chain, format, |_| Vec::new());
+                let chain = crate::tls::CertChain::new(alloc::vec![
+                    alloc::vec![1],
+                    alloc::vec![2; len],
+                    alloc::vec![3]
+                ])
+                .unwrap();
+                let message = CertificateList::encode(Some(&chain), format, |_| Vec::new());
                 let list = CertificateList::decode(&message[4..], format).map(|list| list.len());
                 let reason = CertificateReason::Limit(PathLimit::CertificateBytes);
                 let over = Error::from(Fault::at(reason, 1));
@@ -206,11 +231,11 @@ mod tests {
         let body = [
             0, 0, 0, 16, 0, 0, 1, 42, 0, 0, 0, 0, 1, 43, 0, 4, 0, 5, 0, 0,
         ];
-        let list = CertificateList::decode(&body, Tls13Server).unwrap();
+        let list = CertificateList::decode(&body, Tls13(Role::Server)).unwrap();
         assert!(list.extensions().map(<[_]>::len).eq([0, 1]));
         assert_eq!(list.into_chain(), [[42], [43]]);
         assert_eq!(
-            CertificateList::decode(&body, Tls13Client).err(),
+            CertificateList::decode(&body, Tls13(Role::Client)).err(),
             Some(P::ClientCertificateExtension(ExtensionType::STATUS_REQUEST).into())
         );
     }

@@ -13,16 +13,42 @@ impl<I, T: core::fmt::Debug> core::fmt::Debug for UnknownCode<I, T> {
 
 /// A version for which a connection can actually install keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Version {
-    Tls12,
-    Tls13,
+#[non_exhaustive]
+pub enum ProtocolVersion {
+    /// TLS 1.2, RFC 5246.
+    TLSv1_2,
+    /// TLS 1.3, RFC 8446.
+    TLSv1_3,
 }
 
-impl Version {
+impl ProtocolVersion {
+    /// Recognize only versions the engines can negotiate.
+    pub const fn from_codepoint(code: u16) -> Option<Self> {
+        match code {
+            0x0303 => Some(Self::TLSv1_2),
+            0x0304 => Some(Self::TLSv1_3),
+            _ => None,
+        }
+    }
+    /// The wire code of this version.
+    pub const fn as_u16(self) -> u16 {
+        match self {
+            Self::TLSv1_2 => 0x0303,
+            Self::TLSv1_3 => 0x0304,
+        }
+    }
+    /// Protocol spelling.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::TLSv1_2 => "TLS 1.2",
+            Self::TLSv1_3 => "TLS 1.3",
+        }
+    }
+
     pub(crate) const fn inner_type(self) -> u16 {
         match self {
-            Self::Tls12 => 0,
-            Self::Tls13 => 1,
+            Self::TLSv1_2 => 0,
+            Self::TLSv1_3 => 1,
         }
     }
 }
@@ -70,21 +96,6 @@ macro_rules! wire_ids {
             }
         }
     };
-}
-
-wire_ids! {
-    /// A TLS protocol version, as carried on the wire (a `u16`).
-    /// Peer extensions can name legacy and unknown versions. Policies reject
-    /// those values explicitly so a mixed list cannot silently lose entries.
-    #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-    #[non_exhaustive]
-    pub enum ProtocolVersion(u16, as_u16, from_u16) {
-        SSLv3 = 0x0300 => "SSL 3.0",
-        TLSv1_0 = 0x0301 => "TLS 1.0",
-        TLSv1_1 = 0x0302 => "TLS 1.1",
-        TLSv1_2 = 0x0303 => "TLS 1.2",
-        TLSv1_3 = 0x0304 => "TLS 1.3",
-    }
 }
 
 impl core::fmt::Display for ProtocolVersion {
@@ -164,7 +175,10 @@ fn wire_decoding_is_canonical() {
         assert_eq!(AlertDescription::from_u8(code).as_u8(), code);
         assert_eq!(ContentType::from_u8(code).as_u8(), code);
     }
-    assert_eq!(ProtocolVersion::from_u16(0x0304), ProtocolVersion::TLSv1_3);
+    assert_eq!(
+        ProtocolVersion::from_codepoint(0x0304),
+        Some(ProtocolVersion::TLSv1_3)
+    );
     assert_eq!(AlertDescription::from_u8(48), AlertDescription::UnknownCa);
 }
 

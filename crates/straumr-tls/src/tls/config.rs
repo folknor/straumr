@@ -96,8 +96,20 @@ impl AlpnList {
 
 /// The selected member of a checked preference list. Each name fits
 /// one u8 prefix even if the whole list would not fit in a ClientHello.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AlpnName(Vec<u8>);
+impl core::ops::Deref for AlpnName {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.bytes()
+    }
+}
 impl AlpnName {
+    pub(crate) fn checked(name: &[u8]) -> Option<Self> {
+        (1..=usize::from(u8::MAX))
+            .contains(&name.len())
+            .then(|| Self(name.to_vec()))
+    }
     /// RFC 9113 §9.2.2 requires support for the baseline, even when
     /// another suite or group wins. Server configurations do not guarantee
     /// that support, so selection skips names that require it.
@@ -107,11 +119,11 @@ impl AlpnName {
 
     /// Check either the compiled offer or the actual ClientHello after a version handoff.
     pub(crate) fn check_http2_baseline(
-        mut groups: impl Iterator<Item = super::codec::NamedGroup>,
-        mut suites: impl Iterator<Item = super::codec::CipherSuite>,
+        mut groups: impl Iterator<Item = NamedGroup>,
+        mut suites: impl Iterator<Item = SupportedCipherSuite>,
     ) -> Result<(), ConfigError> {
-        let missing_p256 = !groups.any(|g| g == NamedGroup::Secp256r1.to_wire());
-        let baseline = SupportedCipherSuite::EcdheRsaAes128GcmSha256.params().suite;
+        let missing_p256 = !groups.any(|g| g == NamedGroup::Secp256r1);
+        let baseline = SupportedCipherSuite::EcdheRsaAes128GcmSha256;
         let missing_suite = !suites.any(|s| s == baseline);
         if missing_p256 || missing_suite {
             return Err(ConfigError::Http2Baseline {
@@ -148,6 +160,9 @@ impl AlpnOffer {
     fn new(names: Arc<[Vec<u8>]>) -> Result<Self, ConfigError> {
         let encoded = super::codec::extension::alpn_offer(&names)?.map(Arc::new);
         Ok(Self { names, encoded })
+    }
+    pub(crate) fn contains(&self, name: &AlpnName) -> bool {
+        self.names.contains(&name.0)
     }
     pub(crate) fn names(&self) -> &[Vec<u8>] {
         &self.names
@@ -196,8 +211,8 @@ impl ClientSettings {
                 .any(|name| AlpnName::requires_http2_baseline(name, ProtocolVersion::TLSv1_2))
         {
             AlpnName::check_http2_baseline(
-                plan.groups.iter().map(|g| g.to_wire()),
-                plan.cipher_suites.iter().map(|s| s.params().suite),
+                plan.groups.iter().copied(),
+                plan.cipher_suites.iter().copied(),
             )?;
         }
         Ok(())

@@ -135,7 +135,7 @@ fn a_hello_has_room_for_every_accepted_alpn_list() {
                 wire = &wire[record.len..];
             }
             let (kind, body) = codec::read_handshake(&handshake).unwrap();
-            assert_eq!(kind, codec::hs_type::CLIENT_HELLO);
+            assert_eq!(kind, crate::tls::HandshakeMessage::ClientHello);
             assert!(body.len() <= MAX_CLIENT_HELLO.max());
             let hello = ClientHello::decode(body).unwrap();
             let get = |ty| extension::find(&hello.extensions, ty).unwrap();

@@ -1,6 +1,6 @@
 //! ClientHello grammar and the first fault reported on each server path.
 use crate::tls::codec::{
-    CipherSuite as Suite, ClientHello, ExtensionType as Ty, NamedGroup as Group, RawExtension,
+    CipherSuite as Suite, ClientHello, ExtensionType as Ty, GroupCode as Group, RawExtension,
     extension as ext, hs_type, with_len_u24,
 };
 use crate::tls::connection::opening_tests::{BOTH, answers, record, server};
@@ -62,8 +62,8 @@ fn hello(version: ProtocolVersion) -> ClientHello {
     let mut extensions = vec![ext::signature_algorithms()];
     extensions.extend(fields);
     ClientHello {
-        legacy_version: 0x0303,
-        random: [7; 32],
+        legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
+        random: crate::tls::codec::ClientRandom([7; 32]),
         session_id: Default::default(),
         cipher_suites: vec![suite],
         extensions,
@@ -448,12 +448,12 @@ fn legacy_fields() {
             refusal(server(&[v]), &input, without_null.clone());
         }
         let mixed = compression(&ch, &[1, 0]);
-        ch.legacy_version = 0x0302;
+        ch.legacy_version = crate::tls::codec::VersionCode::from_u16(0x0302);
         let both = compression(&ch, &[1]);
         if v == TLSv1_2 {
             rejects(v, &ch, version(VersionFault::ClientHello));
             accepts(v, &mixed);
-            ch.legacy_version = 0x0304;
+            ch.legacy_version = crate::tls::ProtocolVersion::TLSv1_3.into();
             accepts(v, &wire(&ch));
         } else {
             rejects(v, &ch, illegal(Fault::LegacyVersion));
@@ -471,7 +471,7 @@ fn fallback() {
     let mut ch = hello(TLSv1_2);
     ch.cipher_suites.push(Suite::TLS_FALLBACK_SCSV);
     for version in [0x0303, 0x0302] {
-        ch.legacy_version = version;
+        ch.legacy_version = crate::tls::codec::VersionCode::from_u16(version);
         refusal(server(BOTH), &wire(&ch), (Error::InappropriateFallback, 86));
     }
 }
@@ -684,12 +684,12 @@ fn version_precedence() {
 // the first flight so that every other edit is explicit in the test.
 fn retry(answer: &ClientHello) -> Connection {
     let mut first = answer.clone();
-    set(&mut first, ext::client_key_shares(&[]));
+    set(&mut first, ext::client_key_shares::<Group>(&[]));
     let mut conn = server(&[TLSv1_3]);
     conn.feed(&wire(&first)).unwrap();
     let reply = conn.pop();
     // Record header, handshake header, legacy version, then HRR random.
-    assert_eq!(&reply[11..43], &crate::tls::codec::HRR_RANDOM);
+    assert_eq!(&reply[11..43], &crate::tls::codec::HRR_RANDOM.0);
     conn
 }
 
@@ -701,8 +701,11 @@ fn retry_prefix() {
     answer.cipher_suites.push(Suite::AES_256_GCM_SHA384);
     type Change = fn(&mut ClientHello);
     let changes: [(Change, Field); 4] = [
-        (|ch| ch.legacy_version -= 1, Field::LegacyVersion),
-        (|ch| ch.random[0] ^= 1, Field::Random),
+        (
+            |ch| ch.legacy_version = crate::tls::codec::VersionCode::from_u16(0x0302),
+            Field::LegacyVersion,
+        ),
+        (|ch| ch.random.0[0] ^= 1, Field::Random),
         (|ch| ch.session_id = alloc::vec![1].into(), Field::SessionId),
         (|ch| ch.cipher_suites.reverse(), Field::CipherSuites),
     ];
@@ -734,7 +737,7 @@ fn retry_cookie_and_early_data() {
     refusal(retry(&early), &wire(&early), illegal(Fault::RetryEarlyData));
     // What the first hello fixed is compared before that.
     let conn = retry(&early);
-    early.random[0] ^= 1;
+    early.random.0[0] ^= 1;
     let changed = Fault::RetryChanged(Field::Random);
     refusal(conn, &wire(&early), illegal(changed));
 }

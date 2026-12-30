@@ -242,7 +242,7 @@ impl EngineIdentity {
     /// nothing in common a client sends no certificate, and a server refuses.
     pub(crate) fn negotiate(
         &self,
-        version: super::version::Version,
+        version: ProtocolVersion,
         offered: &[SignatureScheme],
     ) -> Option<SignatureScheme> {
         let accepted = |scheme: &SignatureScheme| {
@@ -253,8 +253,8 @@ impl EngineIdentity {
             offered.contains(scheme)
         };
         match version {
-            super::version::Version::Tls12 => self.signing.tls12.as_ref()?.schemes().find(accepted),
-            super::version::Version::Tls13 => self.signing.tls13.as_ref()?.schemes().find(accepted),
+            ProtocolVersion::TLSv1_2 => self.signing.tls12.as_ref()?.schemes().find(accepted),
+            ProtocolVersion::TLSv1_3 => self.signing.tls13.as_ref()?.schemes().find(accepted),
         }
     }
 
@@ -298,12 +298,22 @@ impl EngineIdentity {
     }
 
     /// The certificates to send, leaf first.
-    pub(crate) fn chain(&self) -> &[Vec<u8>] {
-        self.chain.as_slice()
+    pub(crate) fn chain(&self) -> &crate::tls::CertChain {
+        &self.chain
     }
 
     /// Access for the TLS 1.2 client.
     pub(crate) fn key(&self) -> &SigningKey {
         &self.key
+    }
+}
+
+impl ServerCommon {
+    pub(crate) fn suite_order(&self) -> crate::tls::Role {
+        if self.prefer_client_order {
+            crate::tls::Role::Client
+        } else {
+            crate::tls::Role::Server
+        }
     }
 }

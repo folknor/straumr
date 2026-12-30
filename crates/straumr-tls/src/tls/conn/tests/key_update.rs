@@ -110,8 +110,7 @@ fn deferred_key_update_reply_precedes_next_application_record() {
     // Stop after each encrypted update, before the drain flushes the reply.
     let at = Inbound {
         certificate: None,
-        handshake: true,
-        complete: true,
+        phase: crate::tls::codec::ReceivePhase::Established,
     };
     for _ in 0..2 {
         server.emit_key_update_for_test().unwrap();

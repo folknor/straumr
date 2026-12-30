@@ -8,6 +8,7 @@ use crate::tls::{
     ContentType, FormRule, HandshakeField as Field, ProtocolFault, RecordRule,
     SupportedCipherSuite, VersionFault,
 };
+use crate::tls::{ProtocolVersion, codec::GroupCode};
 use straumr_crypto::rng::RngCore;
 
 fn test_rsa_server_config() -> ServerConfig12 {
@@ -84,7 +85,7 @@ fn server12_reads_a_finished_before_it_asks_for_the_keys() {
     ] {
         let rng = crate::test_util::drbg(b"s12-finished", b"nonce");
         let mut server = ServerConnection12::new(test_rsa_server_config(), rng);
-        let groups = ext::supported_groups_list(&[NamedGroup::X25519]);
+        let groups = ext::supported_groups_list(&[GroupCode::X25519]);
         let hello = rsa_hello(Some(groups));
         server.handle_handshake_for_test(&hello).unwrap();
         let mut exchange = alloc::vec![hs_type::CLIENT_KEY_EXCHANGE, 0, 0, 33, 32];
@@ -129,13 +130,13 @@ fn server12_rejects_no_overlap_suite() {
     let mut random = [0u8; 32];
     crng.try_fill_bytes(&mut random).unwrap();
     let ch = ClientHello {
-        legacy_version: 0x0303,
-        random,
+        legacy_version: ProtocolVersion::TLSv1_2.into(),
+        random: crate::tls::codec::ClientRandom(random),
         session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::numbered(0x0000)],
         extensions: alloc::vec![
             ext::signature_algorithms(),
-            ext::supported_groups_list(&[NamedGroup::X25519]),
+            ext::supported_groups_list(&[GroupCode::X25519]),
             ext::ec_point_formats(),
             ext::extended_master_secret_empty(),
         ],
@@ -163,8 +164,8 @@ fn rsa_hello(extra: Option<crate::tls::codec::RawExtension>) -> Vec<u8> {
     ];
     extensions.extend(extra);
     ClientHello {
-        legacy_version: 0x0303,
-        random: [42; 32],
+        legacy_version: ProtocolVersion::TLSv1_2.into(),
+        random: crate::tls::codec::ClientRandom([42; 32]),
         session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         extensions,
@@ -250,12 +251,12 @@ fn server12_requires_signature_algorithms() {
     let mut random = [0u8; 32];
     crng.try_fill_bytes(&mut random).unwrap();
     let ch = ClientHello {
-        legacy_version: 0x0303,
-        random,
+        legacy_version: ProtocolVersion::TLSv1_2.into(),
+        random: crate::tls::codec::ClientRandom(random),
         session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         extensions: alloc::vec![
-            ext::supported_groups_list(&[NamedGroup::X25519]),
+            ext::supported_groups_list(&[GroupCode::X25519]),
             ext::ec_point_formats(),
             ext::extended_master_secret_empty(),
         ],
@@ -293,13 +294,13 @@ fn server12_rejects_client_without_extended_master_secret_by_default() {
     let mut random = [0u8; 32];
     crng.try_fill_bytes(&mut random).unwrap();
     let ch = ClientHello {
-        legacy_version: 0x0303,
-        random,
+        legacy_version: ProtocolVersion::TLSv1_2.into(),
+        random: crate::tls::codec::ClientRandom(random),
         session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         extensions: alloc::vec![
             ext::signature_algorithms(),
-            ext::supported_groups_list(&[NamedGroup::X25519]),
+            ext::supported_groups_list(&[GroupCode::X25519]),
             ext::ec_point_formats(),
             // (no extended_master_secret)
         ],
@@ -334,13 +335,13 @@ fn server12_accepts_no_ems_when_requirement_disabled() {
     let mut random = [0u8; 32];
     crng.try_fill_bytes(&mut random).unwrap();
     let ch = ClientHello {
-        legacy_version: 0x0303,
-        random,
+        legacy_version: ProtocolVersion::TLSv1_2.into(),
+        random: crate::tls::codec::ClientRandom(random),
         session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         extensions: alloc::vec![
             ext::signature_algorithms(),
-            ext::supported_groups_list(&[NamedGroup::X25519]),
+            ext::supported_groups_list(&[GroupCode::X25519]),
             ext::ec_point_formats(),
         ],
     }
@@ -374,13 +375,13 @@ fn server12_downgrade_sentinel_gated_on_tls13_support() {
         let mut random = [0u8; 32];
         crng.try_fill_bytes(&mut random).unwrap();
         let ch = ClientHello {
-            legacy_version: 0x0303,
-            random,
+            legacy_version: ProtocolVersion::TLSv1_2.into(),
+            random: crate::tls::codec::ClientRandom(random),
             session_id: Default::default(),
             cipher_suites: alloc::vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
             extensions: alloc::vec![
                 ext::signature_algorithms(),
-                ext::supported_groups_list(&[NamedGroup::X25519]),
+                ext::supported_groups_list(&[GroupCode::X25519]),
                 ext::ec_point_formats(),
                 ext::extended_master_secret_empty(),
                 ext::renegotiation_info_empty(),
@@ -407,7 +408,7 @@ fn server12_downgrade_sentinel_gated_on_tls13_support() {
         let out = s.write_tls();
         let parsed = read_record(&out).unwrap().unwrap();
         assert_eq!(parsed.fragment[0], hs_type::SERVER_HELLO);
-        ServerHello::decode(&parsed.fragment[4..]).unwrap().random
+        ServerHello::decode(&parsed.fragment[4..]).unwrap().random.0
     };
 
     // 1.3-capable deployment (version-spanning server downgraded to 1.2):
@@ -429,13 +430,13 @@ fn server12_emits_full_server_flight() {
     let mut random = [0u8; 32];
     crng.try_fill_bytes(&mut random).unwrap();
     let ch = ClientHello {
-        legacy_version: 0x0303,
-        random,
+        legacy_version: ProtocolVersion::TLSv1_2.into(),
+        random: crate::tls::codec::ClientRandom(random),
         session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         extensions: alloc::vec![
             ext::signature_algorithms(),
-            ext::supported_groups_list(&[NamedGroup::X25519]),
+            ext::supported_groups_list(&[GroupCode::X25519]),
             ext::ec_point_formats(),
             ext::extended_master_secret_empty(),
             ext::renegotiation_info_empty(),
@@ -643,13 +644,13 @@ fn server12_rejects_oversized_session_id() {
     let mut random = [0u8; 32];
     crng.try_fill_bytes(&mut random).unwrap();
     let ch = ClientHello {
-        legacy_version: 0x0303,
-        random,
+        legacy_version: ProtocolVersion::TLSv1_2.into(),
+        random: crate::tls::codec::ClientRandom(random),
         session_id: alloc::vec![0x5a; 33].into(),
         cipher_suites: alloc::vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         extensions: alloc::vec![
             ext::signature_algorithms(),
-            ext::supported_groups_list(&[NamedGroup::X25519]),
+            ext::supported_groups_list(&[GroupCode::X25519]),
             ext::ec_point_formats(),
             ext::extended_master_secret_empty(),
         ],
@@ -675,7 +676,7 @@ fn server12_does_not_report_a_limit_without_a_server_hello() {
     });
     config
         .cipher_suites
-        .retain(|p| p.suite != CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
+        .retain(|p| p.id.wire() != CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
     let rng = crate::test_util::drbg(b"s12-no-suite", b"nonce");
     let mut server = ServerConnection12::new(config, rng);
     let hello = rsa_hello(Some(ext::test_record_limit(512)));
@@ -696,13 +697,13 @@ fn server12_clamps_record_size_limit_above_protocol_max() {
         let mut random = [0u8; 32];
         crng.try_fill_bytes(&mut random).unwrap();
         let ch = ClientHello {
-            legacy_version: 0x0303,
-            random,
+            legacy_version: ProtocolVersion::TLSv1_2.into(),
+            random: crate::tls::codec::ClientRandom(random),
             session_id: Default::default(),
             cipher_suites: alloc::vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
             extensions: alloc::vec![
                 ext::signature_algorithms(),
-                ext::supported_groups_list(&[NamedGroup::X25519]),
+                ext::supported_groups_list(&[GroupCode::X25519]),
                 ext::ec_point_formats(),
                 ext::extended_master_secret_empty(),
                 ext::test_record_limit(limit),
@@ -725,7 +726,7 @@ fn server12_clamps_record_size_limit_above_protocol_max() {
     let mut s = ServerConnection12::new(cfg, rng);
     s.read_tls(&hello_with_limit(65535));
     assert!(s.process_new_packets().is_ok());
-    assert!(s.records.peer_record_size_limit.is_some());
+    assert!(s.records.limits().send.is_some());
 
     let cfg = test_rsa_server_config();
     let rng = crate::test_util::drbg(b"s12-rsl", b"nonce");

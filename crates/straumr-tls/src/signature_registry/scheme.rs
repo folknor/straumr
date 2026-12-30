@@ -92,12 +92,14 @@ enum Defined {
 }
 
 impl Defined {
-    const fn holds(self, tls12: bool, usage: Use) -> bool {
+    const fn holds(self, version: ProtocolVersion, usage: Use) -> bool {
         match self {
             Self::Everywhere => true,
-            Self::NotInTls13Handshakes => tls12 || matches!(usage, Use::Chain),
-            Self::Tls12 => tls12,
-            Self::Tls13 => !tls12,
+            Self::NotInTls13Handshakes => {
+                matches!(version, ProtocolVersion::TLSv1_2) || matches!(usage, Use::Chain)
+            }
+            Self::Tls12 => matches!(version, ProtocolVersion::TLSv1_2),
+            Self::Tls13 => matches!(version, ProtocolVersion::TLSv1_3),
         }
     }
 
@@ -105,8 +107,10 @@ impl Defined {
         let uses = [Use::Handshake, Use::Chain];
         let mut at = 0;
         while at < uses.len() {
-            if self.holds(true, uses[at]) && other.holds(true, uses[at])
-                || self.holds(false, uses[at]) && other.holds(false, uses[at])
+            if self.holds(ProtocolVersion::TLSv1_2, uses[at])
+                && other.holds(ProtocolVersion::TLSv1_2, uses[at])
+                || self.holds(ProtocolVersion::TLSv1_3, uses[at])
+                    && other.holds(ProtocolVersion::TLSv1_3, uses[at])
             {
                 return true;
             }
@@ -226,15 +230,7 @@ impl AlgorithmId {
         version: ProtocolVersion,
         usage: Use,
     ) -> Option<SignatureScheme> {
-        let tls12 = match version {
-            ProtocolVersion::TLSv1_2 => true,
-            ProtocolVersion::TLSv1_3 => false,
-            ProtocolVersion::SSLv3
-            | ProtocolVersion::TLSv1_0
-            | ProtocolVersion::TLSv1_1
-            | ProtocolVersion::Unknown(_) => return None,
-        };
-        let scheme = scheme(self).filter(|scheme| scheme.defined.holds(tls12, usage))?;
+        let scheme = scheme(self).filter(|scheme| scheme.defined.holds(version, usage))?;
         Some(scheme.code)
     }
 }

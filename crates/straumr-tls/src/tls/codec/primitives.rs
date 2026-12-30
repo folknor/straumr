@@ -1,8 +1,5 @@
 //! TLS wire primitives: identifiers carried as fixed-width integers.
 
-/// The 32-byte ClientHello/ServerHello `Random`.
-pub(crate) type Random = [u8; 32];
-
 // The number in an identifier is private to this file, so outside the codec an identifier was
 // read from the wire or has a name in one of the tables here.
 
@@ -10,11 +7,6 @@ pub(crate) type Random = [u8; 32];
 macro_rules! wire_id {
     ($vis:vis $name:ident) => {
         impl $name {
-            /// What a peer sent, whether there is a name for it or not.
-            pub(in crate::tls::codec) const fn from_wire(number: u16) -> Self {
-                Self(number)
-            }
-
             /// The number that it has on the wire.
             $vis const fn codepoint(self) -> u16 {
                 self.0
@@ -29,6 +21,18 @@ macro_rules! wire_id {
     };
 }
 
+macro_rules! open_wire_id {
+    ($vis:vis $name:ident) => {
+        wire_id!($vis $name);
+        impl $name {
+            /// What a peer sent, including values we do not implement.
+            pub(in crate::tls::codec) const fn from_wire(number: u16) -> Self {
+                Self(number)
+            }
+        }
+    };
+}
+
 /// Defines a `u16` newtype identifier with named constants that still
 /// round-trips unknown values.
 macro_rules! u16_id {
@@ -36,7 +40,7 @@ macro_rules! u16_id {
         $(#[$m])*
         #[derive(Copy, Clone, PartialEq, Eq, Debug)]
         pub(crate) struct $name(u16);
-        wire_id!(pub(crate) $name);
+        open_wire_id!(pub(crate) $name);
         impl $name {
             $($(#[$cm])* pub(crate) const $variant: $name = $name($value);)+
         }
@@ -93,10 +97,16 @@ pub(crate) fn legacy_suite_name(codepoint: u16) -> &'static str {
 macro_rules! wire_groups {
     ($($id:ident $wire:ident $code:literal $name:literal $exchange:tt $sign:tt),+;
         $peer:ident $number:literal $curve:ident) => {
-        u16_id!(NamedGroup { $($wire = $code,)+ $peer = $number });
+        u16_id!(GroupCode { $($wire = $code,)+ $peer = $number });
     };
 }
 crate::tls::groups::group_rows!(wire_groups);
+
+impl From<crate::tls::NamedGroup> for GroupCode {
+    fn from(group: crate::tls::NamedGroup) -> Self {
+        group.to_wire()
+    }
+}
 
 /// A TLS signature scheme code point (RFC 8446 §4.2.3).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -113,7 +123,7 @@ macro_rules! signature_schemes {
             )*
 
             /// The scheme with this number, if it has a name here. That says nothing of
-            /// whether anything here supports it. One without a name can only come from a peer.
+            /// whether anything here supports it. The codec skips unknown offers and rejects unknown selections.
             pub const fn from_codepoint(codepoint: u16) -> Option<Self> {
                 match codepoint {
                     $($code => Some(Self::$name),)*
@@ -193,7 +203,7 @@ signature_schemes! {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct ExtensionType(u16);
 
-wire_id!(pub ExtensionType);
+open_wire_id!(pub ExtensionType);
 
 macro_rules! extension_types {
     ($( $(#[$doc:meta])* $name:ident = $code:literal => $text:literal [$($place:ident),*], )*) => {

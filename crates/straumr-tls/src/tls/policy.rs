@@ -91,7 +91,7 @@ impl Profile {
 
     /// Every suite of its versions.
     fn has_suite(self, suite: SupportedCipherSuite) -> bool {
-        self.versions().each().contains(&suite.version())
+        self.versions().each().contains(&suite.params().version())
     }
 
     fn signatures(self) -> SignaturePolicy {

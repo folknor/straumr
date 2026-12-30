@@ -1,7 +1,6 @@
 //! ECDHE over one curve, for both versions and both roles. Nobody else reads the share of
 //! a peer, so the same bad one is refused in the same way everywhere.
 
-use crate::tls::codec::NamedGroup;
 use crate::tls::{Error, HandshakeMessage, InternalFault, KeyShareRule, ProtocolFault};
 use alloc::vec::Vec;
 use straumr_crypto::Zeroizing;
@@ -14,17 +13,6 @@ use straumr_crypto::rng::CryptoRng;
 pub(crate) enum Curve {
     X25519,
     Nist(CurveId),
-}
-
-impl Curve {
-    /// `None` for a hybrid and for a group that is not implemented.
-    pub(crate) fn of(group: NamedGroup) -> Option<Self> {
-        use crate::tls::groups::Exchange;
-        match crate::tls::NamedGroup::from_wire(group)?.exchange() {
-            Exchange::Classical(curve) => Some(curve),
-            Exchange::Kem768ThenX | Exchange::P384ThenKem1024 => None,
-        }
-    }
 }
 
 /// Our ephemeral key. This is a handle, so moving it leaves no scalar behind: the
@@ -41,7 +29,24 @@ impl P384Secret {
     }
 }
 
+pub(crate) struct Premaster(Zeroizing<Vec<u8>>);
+impl Premaster {
+    pub(in crate::tls::crypto) fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture(bytes: &[u8]) -> Self {
+        Self(bytes.to_vec().into())
+    }
+}
 impl EcdheKey {
+    pub(crate) fn premaster(
+        &self,
+        peer: &[u8],
+        message: HandshakeMessage,
+    ) -> Result<Premaster, Error> {
+        self.agree(peer, message).map(Premaster)
+    }
     pub(super) fn agree_p384(
         &self,
         peer: &[u8],
@@ -90,7 +95,7 @@ impl EcdheKey {
     /// Whatever is wrong with `peer` is `illegal_parameter`. Its length too: the message was
     /// in order, and the length does not go with the group that it names. RFC 10024 section
     /// 4.2 has the same for the hybrids.
-    pub(crate) fn agree(
+    pub(super) fn agree(
         &self,
         peer: &[u8],
         message: HandshakeMessage,

@@ -51,6 +51,7 @@ use super::{Error, TlsLimit};
 use crate::tls::pki::limits::VERIFY_LIMITS;
 mod sizes;
 pub use sizes::{CertificateMessageLimit, RecordSizeLimit};
+pub(crate) use sizes::{PeerLimit, RecordLimits};
 pub(crate) mod scheduling {
     //! Driver budgets, polling and worker lifetimes.
     use super::{MAX_FRAGMENT, MAX_PLAINTEXT_FRAGMENT, RECORD_HEADER_LEN};

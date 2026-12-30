@@ -9,8 +9,7 @@ const HELLO: HandshakeMessage = HandshakeMessage::ServerHello;
 /// Within a handshake, with no Certificate due.
 const AT: Inbound = Inbound {
     certificate: None,
-    handshake: true,
-    complete: false,
+    phase: crate::tls::codec::ReceivePhase::Handshaking,
 };
 
 #[track_caller]
@@ -215,7 +214,7 @@ fn emit_paths_fragment_at_the_record_cap() {
     // Plaintext: a 40 000-byte handshake message spans three records of
     // at most 2^14 bytes, and the peer's limit does not apply.
     let mut core = ConnectionCore::new_client(false);
-    core.set_peer_record_size_limit(crate::tls::RecordSizeLimit::new(64).unwrap());
+    core.set_peer_record_size_limit(crate::tls::limits::PeerLimit::decode(64).unwrap());
     core.emit_handshake(&alloc::vec![0u8; 40_000]).unwrap();
     assert!(core.check_write_error().is_ok());
     let recs = records(&core.write_tls());
@@ -232,7 +231,7 @@ fn emit_paths_fragment_at_the_record_cap() {
     // records whose content is at most 99 bytes (+ type byte + tag).
     let secret = TrafficSecret::aes128([0x77u8; 32]);
     core.set_write(crypter(&secret));
-    core.set_peer_record_size_limit(crate::tls::RecordSizeLimit::new(100).unwrap());
+    core.set_peer_record_size_limit(crate::tls::limits::PeerLimit::decode(100).unwrap());
     core.emit_handshake(&alloc::vec![0u8; 1000]).unwrap();
     assert!(core.check_write_error().is_ok());
     let recs = records(&core.write_tls());
@@ -738,7 +737,7 @@ fn sealed_output_includes_a_key_update_even_between_fragments() {
     use crate::tls::limits::MAX_PENDING_OUTPUT;
     for reply in [false, true] {
         let mut core = application_core(&TrafficSecret::aes128([17; 32]));
-        core.set_peer_record_size_limit(crate::tls::RecordSizeLimit::new(64).unwrap());
+        core.set_peer_record_size_limit(crate::tls::limits::PeerLimit::decode(64).unwrap());
         core.traffic.as_mut().unwrap().reply_pending = reply;
         let seq = if reply { 0 } else { KEY_UPDATE_SOFT_LIMIT - 1 };
         core.set_write_seq_for_test(seq);
@@ -820,7 +819,12 @@ fn split_key_updates_end_at_the_quiet_budget() {
     }
     impl Peer {
         fn update(&mut self, request_update: bool) -> Vec<u8> {
-            let message = KeyUpdate { request_update }.encode();
+            let message = (if request_update {
+                KeyUpdate::Requested
+            } else {
+                KeyUpdate::NotRequested
+            })
+            .encode();
             let (first, rest) = message.split_at(2);
             let mut wire = self.write.encrypt(ContentType::Handshake, first).unwrap();
             wire.extend(self.write.encrypt(ContentType::Handshake, rest).unwrap());

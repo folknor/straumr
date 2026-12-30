@@ -12,25 +12,46 @@ pub(crate) mod offer;
 mod primitives;
 mod record;
 
-pub(crate) use alert::{AlertAction, InboundAlertPolicy};
+/// An untrusted version in a hello. Preserve even unknown numbers for retry checks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct VersionCode(u16);
+impl VersionCode {
+    pub(crate) const fn from_u16(code: u16) -> Self {
+        Self(code)
+    }
+    pub(crate) const fn as_u16(self) -> u16 {
+        self.0
+    }
+    pub(crate) const fn supported(self) -> Option<crate::tls::ProtocolVersion> {
+        crate::tls::ProtocolVersion::from_codepoint(self.0)
+    }
+}
+impl From<crate::tls::ProtocolVersion> for VersionCode {
+    fn from(version: crate::tls::ProtocolVersion) -> Self {
+        Self(version.as_u16())
+    }
+}
+
+pub(crate) use alert::{AlertAction, InboundAlertPolicy, ReceivePhase};
 pub(crate) use certificate::{CertificateFormat, CertificateList};
 
 pub(crate) use crate::tls::limits::{MAX_PLAINTEXT_FRAGMENT, RECORD_HEADER_LEN};
-#[cfg(test)]
-pub(crate) use handshake::NewSessionTicket;
 pub(crate) use handshake::{
-    CertificateVerify, ClientHello, DOWNGRADE_SENTINEL_TLS11_OR_BELOW, DOWNGRADE_SENTINEL_TLS12,
-    EncryptedExtensions, Finished, HANDSHAKE_HEADER_LEN, HRR_RANDOM, KeyUpdate, RawExtension,
-    ServerHello, encode_certificate_request, handshake_header, hs_type, message_hash,
-    parse_certificate_request_13, parse_extensions, read_handshake, validate_new_session_ticket,
+    CertificateVerify, ClientHello, ClientRandom, DOWNGRADE_SENTINEL_TLS11_OR_BELOW,
+    DOWNGRADE_SENTINEL_TLS12, EncryptedExtensions, Finished, HANDSHAKE_HEADER_LEN, HRR_RANDOM,
+    KeyUpdate, RawExtension, ServerHello, ServerRandom, encode_certificate_request,
+    handshake_header, message_hash, parse_certificate_request_13, parse_extensions, read_handshake,
+    validate_new_session_ticket,
 };
 #[cfg(test)]
+pub(crate) use handshake::{NewSessionTicket, hs_type};
+#[cfg(test)]
 pub(crate) use handshake12::{CertificateRequest12, ServerKeyExchange, signed_message};
-pub(crate) use primitives::{CipherSuite, NamedGroup, Random, legacy_suite_name};
+pub(crate) use primitives::{CipherSuite, GroupCode, legacy_suite_name};
 pub use primitives::{ExtensionType, SignatureScheme};
 pub(crate) use record::{
-    Framing, ParsedRecord, RecordHeader, encode_header, fragments, is_legal_record_version,
-    read_record, read_record_with, write_record,
+    Framing, ParsedRecord, RecordHeader, RecordVersion, encode_header, fragments, read_record,
+    read_record_with, write_record,
 };
 
 use super::{ContentType, Error, FormRule, Place};

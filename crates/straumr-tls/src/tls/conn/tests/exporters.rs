@@ -104,7 +104,7 @@ fn tls12_exporter_agrees_both_sides() {
         loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let mut server = ServerConnection12::new(server_config, srng);
 

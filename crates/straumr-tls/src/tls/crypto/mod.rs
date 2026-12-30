@@ -16,20 +16,12 @@ mod suite;
 pub(crate) use aead::{AEAD_TAG_LEN, RecordCrypter};
 pub(crate) use hash::Transcript;
 pub(crate) use schedule::{
-    ApplicationSecrets, HandshakeSecrets, KeySchedule, Secret, TrafficSecret, tls_exporter,
+    ApplicationSecrets, ExporterSecret, HandshakeSecrets, KeySchedule, TrafficSecret,
+    TranscriptHash, tls_exporter,
 };
 pub(crate) use sign::{certificate_verify_content, verify_signature};
 pub use suite::SupportedCipherSuite;
-pub(crate) use suite::{
-    SigKind, Suite12, Suite13, SuiteParams, default_suites, lookup as lookup_suite, lookup_tls12,
-};
+pub(crate) use suite::{SigKind, Suite12, Suite13, SuiteParams, default_suites};
 
 #[cfg(test)]
-pub(crate) use suite::lookup_any as lookup_any_suite;
-
-/// The party producing a handshake proof.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Sender {
-    Client,
-    Server,
-}
+pub(crate) use suite::{lookup as lookup_suite, lookup_any as lookup_any_suite, lookup_tls12};

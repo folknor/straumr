@@ -61,7 +61,7 @@ fn auto_server_p384_serves_tls13_and_tls12() {
         );
         assert_eq!(
             suite,
-            crate::tls::crypto::default_suites(ProtocolVersion::TLSv1_2)[0].id
+            crate::tls::crypto::default_suites(crate::tls::ProtocolVersion::TLSv1_2)[0].id
         );
         assert_eq!(c12.peer_signature_scheme(), Some(*scheme));
     }

@@ -470,13 +470,23 @@ fn drivers_excluded_configuration() {
     for code in [0x002f, 0x009c] {
         assert!(straumr_tls::tls::SupportedCipherSuite::from_codepoint(code).is_none());
     }
-    let policy = ClientPolicy::public().versions(&[TLSv1_1, TLSv1_3]);
+    use straumr_tls::tls::ProtocolVersion;
+    for bad in [0x0300, 0x0301, 0x0302, 0xaaaa] {
+        for codes in [[bad, 0x0304], [0x0304, bad]] {
+            let mixed: Option<Vec<_>> = codes
+                .into_iter()
+                .map(ProtocolVersion::from_codepoint)
+                .collect();
+            assert_eq!(mixed, None);
+        }
+    }
+    let policy = ClientPolicy::private().versions(&[TLSv1_2, TLSv1_3]);
     let trust = Trust::dangerously_accept_invalid_certificates();
     let config = ClientConfig::builder(policy, trust).server_name("localhost");
     assert_eq!(
         config.build().err(),
         Some(straumr_tls::tls::ConfigError::NotInProfile(
-            straumr_tls::tls::PolicySetting::Versions(TLSv1_1)
+            straumr_tls::tls::PolicySetting::Versions(TLSv1_2)
         ))
     );
 }

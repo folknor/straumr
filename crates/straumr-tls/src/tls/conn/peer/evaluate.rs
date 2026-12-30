@@ -18,7 +18,7 @@ pub(in crate::tls::conn) fn judge_server(
 ) -> Result<AnyPublicKey, Error> {
     let (judgement, finish) = Judgement::handshake();
     let verdict = server_verdict(common, name, evidence, admit, judgement);
-    finish.settle(TlsRole::Client, verdict)
+    finish.settle(Role::Client, verdict)
 }
 
 fn server_verdict(
@@ -88,7 +88,7 @@ pub(in crate::tls::conn) fn judge_client(
 ) -> Result<AnyPublicKey, Error> {
     let (judgement, finish) = Judgement::handshake();
     let verdict = client_verdict(common, roots, chain, judgement);
-    finish.settle(TlsRole::Server, verdict)
+    finish.settle(Role::Server, verdict)
 }
 
 fn client_verdict(

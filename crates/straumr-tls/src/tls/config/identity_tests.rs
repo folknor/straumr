@@ -15,8 +15,14 @@ fn asks_for_what_it_has(server: &ServerConfig) {
         assert!(!old.request.certificate_types.is_empty());
     }
     for (version, request) in [
-        (TLSv1_3, new.map(|config| &config.request.schemes)),
-        (TLSv1_2, old.map(|config| &config.request.schemes)),
+        (
+            ProtocolVersion::TLSv1_3,
+            new.map(|config| &config.request.schemes),
+        ),
+        (
+            ProtocolVersion::TLSv1_2,
+            old.map(|config| &config.request.schemes),
+        ),
     ] {
         let Some(request) = request else { continue };
         let own = server.identity().identity().schemes(version, policy);

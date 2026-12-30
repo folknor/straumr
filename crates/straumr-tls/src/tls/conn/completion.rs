@@ -10,10 +10,10 @@ use super::keys12::Keys12;
 use super::peer::{ClientIdentity, VerifiedServer};
 use super::record12::Records12;
 use super::record13::ConnectionCore;
+use crate::tls::Role;
 use crate::tls::codec::Finished;
-use crate::tls::crypto::Sender;
 use crate::tls::crypto::aead12::RecordCrypter12;
-use crate::tls::crypto::{Secret, TrafficSecret, Transcript, tls_exporter};
+use crate::tls::crypto::{ExporterSecret, TrafficSecret, Transcript, tls_exporter};
 use crate::tls::{CertChain, Error};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -28,7 +28,7 @@ pub(super) enum Shown {
 /// The evidence of who a peer is.
 pub(super) trait PeerEvidence {
     /// What the peer's Finished says in TLS 1.2.
-    const FINISHED12: Sender;
+    const ROLE: Role;
     fn into_shown(self) -> Shown;
 }
 
@@ -60,7 +60,7 @@ impl<P: PeerEvidence> PeerFinished<P> {
     ) -> Result<Self, Error> {
         let body = Finished::decode_tls12(message.body())?;
         records.check_changed()?;
-        keys.verify(P::FINISHED12, transcript, body)?;
+        keys.verify(P::ROLE, transcript, body)?;
         transcript.update(message.raw());
         Ok(Self(peer))
     }
@@ -82,7 +82,7 @@ pub(crate) struct Established {
 
 /// What an application exports from.
 enum Exporter {
-    Tls13(Box<Secret>),
+    Tls13(Box<ExporterSecret>),
     Tls12(Box<Keys12>),
     /// A TLS 1.2 handshake without `extended_master_secret`. Its master secret is not bound to
     /// it, so nothing is exported, and nothing else needs the secret.
@@ -114,7 +114,7 @@ impl Established {
         transcript: &Transcript,
         handshake: &TrafficSecret,
         application: Box<TrafficSecret>,
-        exporter: Box<Secret>,
+        exporter: Box<ExporterSecret>,
         server: PeerFinished<VerifiedServer>,
     ) -> Result<Self, Error> {
         let verify = handshake.finished_verify_data(&transcript.current_hash());
@@ -128,7 +128,7 @@ impl Established {
     pub(super) fn server13(
         records: &mut ConnectionCore,
         read: Box<TrafficSecret>,
-        exporter: Box<Secret>,
+        exporter: Box<ExporterSecret>,
         client: PeerFinished<ClientIdentity>,
     ) -> Result<Self, Error> {
         records.install_application(&client, read)?;
@@ -155,7 +155,7 @@ impl Established {
         client: PeerFinished<ClientIdentity>,
     ) -> Result<Self, Error> {
         records.change_write_key(write)?;
-        let finished = keys.finished(Sender::Server, &transcript);
+        let finished = keys.finished(Role::Server, &transcript);
         send(records, &mut transcript, &finished)?;
         records.open_application()?;
         Ok(Self::new(client, Exporter::of(keys)))

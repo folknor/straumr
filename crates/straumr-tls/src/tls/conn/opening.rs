@@ -64,10 +64,11 @@ impl Opening {
             match record.content_type {
                 ContentType::Alert => {
                     let alert = Alert::decode(record.fragment)?;
-                    if self
-                        .budget
-                        .alert(InboundAlertPolicy::Unversioned, alert, false)?
-                        != AlertAction::Continue
+                    if self.budget.alert(
+                        InboundAlertPolicy::Unversioned,
+                        alert,
+                        crate::tls::codec::ReceivePhase::Handshaking,
+                    )? != AlertAction::Continue
                     {
                         return Err(Error::AlertReceived(alert.description));
                     }
@@ -142,18 +143,18 @@ impl ServerOpening {
     pub(crate) fn feed(
         &mut self,
         chunk: &[u8],
-    ) -> Result<Option<(crate::tls::version::Version, Opened)>, Error> {
-        use crate::tls::version::Version;
+    ) -> Result<Option<(crate::tls::version::ProtocolVersion, Opened)>, Error> {
+        use crate::tls::version::ProtocolVersion;
         self.wire.extend_from_slice(chunk);
         let Some(hello) = self.reader.read(&self.wire)? else {
             self.reader.compact(&mut self.wire);
             return Ok(None);
         };
         let version = if hello.offers_tls13()? {
-            Version::Tls13
+            ProtocolVersion::TLSv1_3
         } else {
             self.reader.check_tls12_records()?;
-            Version::Tls12
+            ProtocolVersion::TLSv1_2
         };
         let Self { reader, wire } = core::mem::take(self);
         Ok(Some((version, reader.into_buffers(wire, hello))))

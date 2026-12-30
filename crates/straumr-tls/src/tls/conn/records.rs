@@ -1,7 +1,7 @@
 //! Shared record buffers, receive budgets and handshake framing.
 use crate::tls::{
     Alert, CertificateMessageLimit, Due, Error, HandshakeMessage, ProtocolFault,
-    codec::{AlertAction, HANDSHAKE_HEADER_LEN, InboundAlertPolicy, handshake_header, hs_type},
+    codec::{AlertAction, HANDSHAKE_HEADER_LEN, InboundAlertPolicy, handshake_header},
     limits::{
         MAX_CLIENT_HELLO, MAX_EMPTY_RECORDS, MAX_HANDSHAKE_MESSAGE, MAX_PENDING_OUTPUT,
         MAX_PENDING_PLAINTEXT, MAX_QUIET_MESSAGES,
@@ -19,8 +19,8 @@ pub(crate) struct ReceiveBudget {
     quiet: u16,
 }
 
-pub(super) fn opening_version(version: u16) -> bool {
-    version >> 8 == 3
+pub(super) fn opening_version(version: crate::tls::codec::RecordVersion) -> bool {
+    version.opening()
 }
 
 #[test]
@@ -38,9 +38,9 @@ impl ReceiveBudget {
         &mut self,
         policy: InboundAlertPolicy,
         alert: Alert,
-        complete: bool,
+        phase: crate::tls::codec::ReceivePhase,
     ) -> Result<AlertAction, Error> {
-        let action = policy.classify(alert, complete);
+        let action = policy.classify(alert, phase);
         if policy == InboundAlertPolicy::Tls12 || action == AlertAction::Continue {
             self.control()?;
         }
@@ -262,12 +262,11 @@ impl HandshakeReassembly {
         loop {
             let end = match handshake_header(&self.bytes) {
                 None => HANDSHAKE_HEADER_LEN,
-                Some((hs_type::CLIENT_HELLO, total)) => {
+                Some((HandshakeMessage::ClientHello, total)) => {
                     MAX_CLIENT_HELLO.check(total)?;
                     total
                 }
-                Some((kind, _)) => {
-                    let got = HandshakeMessage::of(kind);
+                Some((got, _)) => {
                     return Err(ProtocolFault::OutOfTurn(got, Due::ClientHello).into());
                 }
             };
@@ -304,8 +303,8 @@ impl HandshakeReassembly {
             return Ok(None);
         };
         let bound = match (kind, certificate) {
-            (hs_type::CLIENT_HELLO, _) => MAX_CLIENT_HELLO,
-            (hs_type::CERTIFICATE, Some(limit)) => limit.bound(),
+            (HandshakeMessage::ClientHello, _) => MAX_CLIENT_HELLO,
+            (HandshakeMessage::Certificate, Some(limit)) => limit.bound(),
             _ => MAX_HANDSHAKE_MESSAGE,
         };
         bound.check(len)?;
@@ -334,8 +333,8 @@ impl HandshakeReassembly {
     }
 
     /// The type of the message that waits, complete or not.
-    pub(super) fn first_kind(&self) -> Option<u8> {
-        self.waiting().first().copied()
+    pub(super) fn first_kind(&self) -> Option<HandshakeMessage> {
+        self.waiting().first().copied().map(HandshakeMessage::of)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -347,6 +346,7 @@ impl HandshakeReassembly {
 mod tests {
     use super::*;
     use crate::tls::TlsLimit;
+    use crate::tls::codec::hs_type;
 
     #[test]
     fn compaction_and_collection_keep_only_the_unread_bytes() {

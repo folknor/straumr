@@ -149,7 +149,7 @@ fn server_clamps_record_size_limit_above_protocol_max() {
         loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let mut server = ServerConnection::new(server_config, srng);
     drive_pair(&mut client, &mut server);
@@ -257,6 +257,43 @@ fn client_enforces_own_record_size_limit_on_receive() {
     assert!(!client.write_tls().is_empty());
 }
 
+/// The client's configuration would allow 16 KiB. Its actual advertisement
+/// binds it to 63 content bytes, independently of the server's 255.
+#[test]
+fn limits_follow_the_hellos_in_each_direction() {
+    use crate::tls::RecordSizeLimit;
+    let (config, cert) = rsa_server();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert).unwrap();
+    let mut cfg = client_config(roots).configure(|opts| {
+        opts.record_size_limit = Some(RecordSizeLimit::new(16385).unwrap());
+    });
+    cfg.test_wire_record_limit = Some(64);
+    let mut client = ClientConnection::new(
+        cfg,
+        loopback(),
+        &mut crate::test_util::drbg(b"limits", b"client"),
+    )
+    .unwrap();
+    let mut server = ServerConnection::new(
+        config.configure(|opts| {
+            opts.record_size_limit = Some(RecordSizeLimit::new(256).unwrap());
+        }),
+        crate::test_util::drbg(b"limits", b"server"),
+    );
+    drive_pair(&mut client, &mut server);
+    client.emit_unfragmented_application_data_for_test(&[1; 255]);
+    server.read_tls(&client.write_tls());
+    server.process_new_packets().unwrap();
+    assert_eq!(server.take_received_plaintext(), [1; 255]);
+    server.emit_unfragmented_application_data_for_test(&[2; 64]);
+    client.read_tls(&server.write_tls());
+    assert_eq!(
+        client.process_new_packets(),
+        Err(RecordRule::NegotiatedLength.into())
+    );
+}
+
 /// The mirror image: the server echoed `record_size_limit = 256`, so an
 /// over-limit client record is a `record_overflow` at the server.
 #[test]
@@ -310,7 +347,7 @@ fn rejects_ccs_after_handshake() {
     crate::tls::codec::write_record(
         &mut bad,
         crate::tls::ContentType::ChangeCipherSpec,
-        crate::tls::ProtocolVersion::TLSv1_2,
+        ProtocolVersion::TLSv1_2,
         &[0x01],
     )
     .unwrap();
@@ -335,7 +372,7 @@ fn rejects_ccs_with_bad_body() {
     crate::tls::codec::write_record(
         &mut bad,
         crate::tls::ContentType::ChangeCipherSpec,
-        crate::tls::ProtocolVersion::TLSv1_2,
+        ProtocolVersion::TLSv1_2,
         &[0x01, 0x02],
     )
     .unwrap();
@@ -354,7 +391,7 @@ fn certificate_past_one_record_spans_records_12() {
     run_with12(
         oversized_rsa_server12(),
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
 }
 
@@ -376,7 +413,7 @@ fn tls12_aead_records_keep_the_tight_bound() {
             loopback(),
             &mut crng,
             &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-            &[NamedGroup::X25519],
+            &[GroupCode::X25519],
         );
         let mut server = ServerConnection12::new(server_config, srng);
         drive_pair(&mut client, &mut server);
@@ -452,7 +489,7 @@ fn tls12_rejects_duplicate_ccs() {
         loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let mut server = ServerConnection12::new(server_config, srng);
     drive_pair(&mut client, &mut server);
@@ -495,7 +532,7 @@ fn tls12_rejects_ccs_before_cke() {
         loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let c = client.write_tls();
     server.read_tls(&c);
@@ -667,7 +704,7 @@ fn client_rejects_handshake_bytes_trailing_finished_across_key_change() {
             loopback(),
             &mut crng,
             &[CipherSuite::AES_128_GCM_SHA256],
-            &[NamedGroup::X25519],
+            &[GroupCode::X25519],
         );
         let mut server = ServerConnection::new(server_config, srng);
         server.read_tls(&client.write_tls());
@@ -841,10 +878,10 @@ fn tls12_client_drops_application_data_received_before_finished() {
     let mut server_writer = RecordCrypter12::derive_pair(
         suite.hash,
         suite.aead,
-        &master,
+        &crate::tls::secret::MasterSecret::from(master),
         crate::tls::crypto::prf::Randoms {
-            server: &sr,
-            client: &cr,
+            server: &crate::tls::codec::ServerRandom(sr),
+            client: &crate::tls::codec::ClientRandom(cr),
         },
     )
     .server;
@@ -996,12 +1033,12 @@ fn synthetic_sh_record_with_trailing(trailing: &[u8]) -> Vec<u8> {
     // key_share: group x25519 ‖ vec_u16(32-byte u-coordinate). The
     // curve base point is a perfectly good peer share.
     let mut ks = Vec::new();
-    ks.extend_from_slice(&NamedGroup::X25519.codepoint().to_be_bytes());
+    ks.extend_from_slice(&GroupCode::X25519.codepoint().to_be_bytes());
     ks.extend_from_slice(&32u16.to_be_bytes());
     ks.push(9);
     ks.extend_from_slice(&[0u8; 31]);
     let sh = ServerHello {
-        random: [0xAB; 32],
+        random: crate::tls::codec::ServerRandom([0xAB; 32]),
         session_id: Default::default(),
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![

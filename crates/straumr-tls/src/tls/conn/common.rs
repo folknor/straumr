@@ -3,7 +3,7 @@ use crate::tls::InternalFault;
 use crate::tls::codec::extension as ext;
 use crate::tls::config::AlpnName;
 use crate::tls::{Error, HandshakeMessage, ProtocolFault, ProtocolVersion};
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 
 /// The `server_name` extension's host name for a connection to
 /// `server_name`, or `None` when the ClientHello must omit the extension.
@@ -21,7 +21,7 @@ pub(crate) fn sni_host_name(server_name: Option<&crate::tls::ReferenceName>) -> 
 /// Choose the server's preferred common protocol. The choice stays local
 /// until the server can send its answer, including across a TLS 1.3 retry.
 pub(super) fn select_alpn(
-    offered: Option<&[Vec<u8>]>,
+    offered: Option<&[AlpnName]>,
     protocols: &crate::tls::config::AlpnList,
     version: ProtocolVersion,
 ) -> Result<Option<AlpnName>, Error> {
@@ -32,7 +32,9 @@ pub(super) fn select_alpn(
         return Ok(None);
     }
     protocols
-        .select(|p| !AlpnName::requires_http2_baseline(p, version) && offered.contains(p))
+        .select(|p| {
+            !AlpnName::requires_http2_baseline(p, version) && offered.iter().any(|n| n.bytes() == p)
+        })
         .map(Some)
         .ok_or(Error::NoApplicationProtocol)
 }
@@ -41,12 +43,12 @@ pub(super) fn select_alpn(
 /// protocol from our offer. The answer is in `message`.
 pub(super) fn check_alpn(
     body: &[u8],
-    offered: &[Vec<u8>],
+    offered: &crate::tls::config::AlpnOffer,
     message: HandshakeMessage,
-) -> Result<Vec<u8>, Error> {
+) -> Result<AlpnName, Error> {
     let names = ext::parse_alpn(body, message)?;
     let [name] =
-        <[Vec<u8>; 1]>::try_from(names).map_err(|_| ProtocolFault::ProtocolCount(message))?;
+        <[AlpnName; 1]>::try_from(names).map_err(|_| ProtocolFault::ProtocolCount(message))?;
     if !offered.contains(&name) {
         return Err(ProtocolFault::UnofferedProtocol(message).into());
     }

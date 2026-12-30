@@ -37,7 +37,7 @@ impl core::ops::Deref for EngineReport<'_> {
 pub(super) struct Snapshot {
     pub(super) handshake: Option<super::HandshakeInfo>,
     pub(super) cipher_suite: Option<SupportedCipherSuite>,
-    pub(super) group: Option<super::super::codec::NamedGroup>,
+    pub(super) group: Option<crate::tls::NamedGroup>,
     pub(super) peer_signature_scheme: Option<SignatureScheme>,
     pub(super) retry: Option<Retry>,
     pub(super) peer_key_updates: u64,
@@ -207,7 +207,7 @@ where
     }
     #[cfg(feature = "ureq")]
     fn client_input_drained(&self) -> bool {
-        S::IS_CLIENT && self.records().io().input_drained()
+        S::ROLE == crate::tls::Role::Client && self.records().io().input_drained()
     }
     fn close_notify(&mut self) -> Result<(), Error> {
         self.send_close_notify()

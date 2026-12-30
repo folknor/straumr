@@ -17,14 +17,14 @@ fn tls12_server_writes_downgrade_sentinel() {
     let mut random = [0u8; 32];
     crng.try_fill_bytes(&mut random).unwrap();
     let ch = ClientHello {
-        legacy_version: 0x0303,
-        random,
+        legacy_version: ProtocolVersion::TLSv1_2.into(),
+        random: crate::tls::codec::ClientRandom(random),
         session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         extensions: alloc::vec![
             ext::server_name(LOOPBACK),
             ext::signature_algorithms(),
-            ext::supported_groups_list(&[NamedGroup::X25519]),
+            ext::supported_groups_list(&[GroupCode::X25519]),
             ext::ec_point_formats(),
             ext::extended_master_secret_empty(),
             ext::renegotiation_info_empty(),
@@ -48,10 +48,10 @@ fn tls12_server_writes_downgrade_sentinel() {
     let out = server.write_tls();
     let parsed = read_record(&out).unwrap().unwrap();
     let (ty, body) = read_handshake(parsed.fragment).unwrap();
-    assert_eq!(ty, hs_type::SERVER_HELLO);
+    assert_eq!(ty, Message::ServerHello);
     let sh = ServerHello::decode(body).unwrap();
     assert_eq!(
-        &sh.random[24..],
+        &sh.random.0[24..],
         &[0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x01],
         "server must embed the RFC 8446 §4.1.3 downgrade sentinel",
     );
@@ -83,8 +83,8 @@ fn check_scsv(fallback: bool) {
     let mut random = [0u8; 32];
     crng.try_fill_bytes(&mut random).unwrap();
     let mut ch = ClientHello {
-        legacy_version: 0x0303,
-        random,
+        legacy_version: ProtocolVersion::TLSv1_2.into(),
+        random: crate::tls::codec::ClientRandom(random),
         session_id: Default::default(),
         cipher_suites: alloc::vec![
             CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
@@ -93,7 +93,7 @@ fn check_scsv(fallback: bool) {
         extensions: alloc::vec![
             ext::server_name(LOOPBACK),
             ext::signature_algorithms(),
-            ext::supported_groups_list(&[NamedGroup::X25519]),
+            ext::supported_groups_list(&[GroupCode::X25519]),
             ext::ec_point_formats(),
             ext::extended_master_secret_empty(),
         ],
@@ -116,7 +116,7 @@ fn check_scsv(fallback: bool) {
     let out = server.write_tls();
     let parsed = read_record(&out).unwrap().unwrap();
     let (ty, body) = read_handshake(parsed.fragment).unwrap();
-    assert_eq!(ty, hs_type::SERVER_HELLO);
+    assert_eq!(ty, Message::ServerHello);
     let sh = ServerHello::decode(body).unwrap();
     let reneg = ext::find(
         &sh.extensions,
@@ -143,7 +143,7 @@ fn tls12_client_rejects_hello_request_post_handshake() {
         loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let mut server1 = ServerConnection12::new(
         server_config1,
@@ -173,7 +173,7 @@ fn tls12_client_rejects_hello_request_post_handshake() {
         loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let mut server2 = ServerConnection12::new(server_config2, srng);
     drive_pair(&mut client2, &mut server2);
@@ -266,7 +266,7 @@ fn tls13_passes_over_the_fallback_scsv() {
             CipherSuite::TLS_FALLBACK_SCSV,
             CipherSuite::AES_128_GCM_SHA256,
         ],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
 }
 
@@ -323,7 +323,7 @@ fn tls12_legacy_fallback_when_server_omits_ems() {
         loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let server_config = server_config.configure(|opts| opts.require_extended_master_secret = false);
     let mut server = ServerConnection12::new(server_config, srng);
@@ -356,7 +356,7 @@ fn tls12_no_ems_carries_data_and_exports_nothing() {
         loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let mut server = ServerConnection12::new(server_config, srng);
     server.force_no_ems_for_test();

@@ -18,7 +18,7 @@ fn extension(message: Message, ty: ExtensionType, rule: ExtensionRule) -> Error 
 impl ClientConnection {
     fn receive_hello(&mut self, raw: &[u8]) -> Result<(), Error> {
         let (kind, body) = read_handshake(raw)?;
-        assert_eq!((kind, raw.len()), (hs_type::SERVER_HELLO, 4 + body.len()));
+        assert_eq!((kind, raw.len()), (Message::ServerHello, 4 + body.len()));
         self.handle_handshake_for_test(raw)
     }
 
@@ -54,17 +54,16 @@ impl ClientConnection {
             panic!("there was a retry");
         };
         let suite = lookup_suite(CipherSuite::AES_128_GCM_SHA256).unwrap();
-        self.assume_hello(suite.id, NamedGroup::X25519);
+        self.assume_hello(suite.id, crate::tls::NamedGroup::X25519);
         let keyed = Keyed {
             transcript: transcript.with_alg(suite.hash),
             prepared_signer: offered.prepared_signer,
-            random: offered.offer.random(),
-            extensions: offered.offer.extensions(),
+            offer: offered.offer,
             server: Box::new(ServerKeys {
                 schedule: KeySchedule::handshake(
                     suite,
                     crate::tls::crypto::kex::tls13::Shared::fixture(&[0; 32]),
-                    &Secret::from([0; 32]),
+                    &crate::tls::crypto::TranscriptHash::from([0; 32]),
                 )
                 .0,
                 secret: TrafficSecret::aes128([0x55; 32]),
@@ -117,12 +116,12 @@ fn downgrade_moves_the_original_transcript_and_wire_offer_once() {
     let out = client.write_tls();
     let wire = read_record(&out).unwrap().unwrap().fragment;
     let (kind, body) = read_handshake(wire).unwrap();
-    assert_eq!(kind, hs_type::CLIENT_HELLO);
+    assert_eq!(kind, Message::ClientHello);
     assert_eq!(wire.len(), 4 + body.len());
     let ch = ClientHello::decode(body).unwrap();
 
     let raw = ServerHello {
-        random: [0x11; 32],
+        random: crate::tls::codec::ServerRandom([0x11; 32]),
         session_id: Default::default(),
         cipher_suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
         extensions: Vec::new(),
@@ -137,7 +136,12 @@ fn downgrade_moves_the_original_transcript_and_wire_offer_once() {
     assert_eq!(hello.offer.suites(), ch.cipher_suites);
     let find = |ty| ext::find(&ch.extensions, ty).unwrap();
     assert_eq!(
-        hello.offer.groups,
+        hello
+            .offer
+            .groups
+            .iter()
+            .map(|g| g.to_wire())
+            .collect::<Vec<_>>(),
         ext::parse_supported_groups(find(ExtensionType::SUPPORTED_GROUPS), Message::ClientHello)
             .unwrap()
     );
@@ -147,19 +151,12 @@ fn downgrade_moves_the_original_transcript_and_wire_offer_once() {
         ext::parse_signature_algorithms(find(schemes), Message::ClientHello.extension(schemes))
             .unwrap()
     );
-    assert!(
-        hello
-            .offer
-            .extensions()
-            .iter()
-            .copied()
-            .eq(ch.extensions.iter().map(|(ty, _)| *ty))
-    );
+    assert_eq!(hello.offer.extensions(), ch.extensions);
 
     use crate::tls::conn::{ClientConfig12, ClientConnection12};
     assert!(hello.offer.offered(ExtensionType::EXTENDED_MASTER_SECRET));
     let result = ClientConnection12::adopt_sent_client_hello(
-        ClientConfig12::trusting(RootCertStore::new()),
+        ClientConfig12::trusting(RootCertStore::new()).common,
         host("example.com"),
         hello,
         &mut rng,
@@ -171,7 +168,7 @@ fn downgrade_moves_the_original_transcript_and_wire_offer_once() {
 fn tls12_suite_in_a_tls13_answer_is_the_peers_choice() {
     for (random, message) in [
         ([0x11; 32], Message::ServerHello),
-        (crate::tls::codec::HRR_RANDOM, Message::HelloRetryRequest),
+        (crate::tls::codec::HRR_RANDOM.0, Message::HelloRetryRequest),
     ] {
         let mut rng = crate::test_util::drbg(b"mixed", b"nonce");
         let config = ClientConfig::trusting(RootCertStore::new()).spanning();
@@ -179,7 +176,7 @@ fn tls12_suite_in_a_tls13_answer_is_the_peers_choice() {
         let cipher_suite = CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256;
         assert!(client.offered().offer.suites().contains(&cipher_suite));
         let raw = ServerHello {
-            random,
+            random: crate::tls::codec::ServerRandom(random),
             session_id: Default::default(),
             cipher_suite,
             extensions: alloc::vec![(ExtensionType::SUPPORTED_VERSIONS, alloc::vec![3, 4])],
@@ -202,7 +199,7 @@ fn tls13_suite_in_a_tls12_answer_is_an_illegal_parameter() {
     let cipher_suite = CipherSuite::AES_128_GCM_SHA256;
     assert!(client.offered().offer.suites().contains(&cipher_suite));
     let raw = ServerHello {
-        random: [0x11; 32],
+        random: crate::tls::codec::ServerRandom([0x11; 32]),
         session_id: Default::default(),
         cipher_suite,
         extensions: alloc::vec![
@@ -213,7 +210,7 @@ fn tls13_suite_in_a_tls12_answer_is_an_illegal_parameter() {
     .encode();
     client.receive_hello(&raw).unwrap();
     let mut adopted = ClientConnection12::adopt_sent_client_hello(
-        ClientConfig12::trusting(RootCertStore::new()),
+        ClientConfig12::trusting(RootCertStore::new()).common,
         host("example.com"),
         client.take_handoff().unwrap(),
         &mut rng,
@@ -247,21 +244,21 @@ fn the_first_fault_of_a_server_hello_is_told() {
         (marked, new, alloc::vec![cut()], downgrade(), 47),
         (plain, old, alloc::vec![cut()], short(SH, VERSIONS), 50),
         (
-            HRR_RANDOM,
+            HRR_RANDOM.0,
             old,
             alloc::vec![cut()],
             Fault::SuiteOfTls12(HRR).into(),
             47,
         ),
         (
-            HRR_RANDOM,
+            HRR_RANDOM.0,
             old,
             Vec::new(),
             Fault::SuiteOfTls12(HRR).into(),
             47,
         ),
         (
-            HRR_RANDOM,
+            HRR_RANDOM.0,
             new,
             alloc::vec![
                 right(),
@@ -276,7 +273,7 @@ fn the_first_fault_of_a_server_hello_is_told() {
         let config = ClientConfig::trusting(RootCertStore::new()).spanning();
         let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
         let raw = ServerHello {
-            random,
+            random: crate::tls::codec::ServerRandom(random),
             session_id: Default::default(),
             cipher_suite: suite,
             extensions,
@@ -301,12 +298,12 @@ fn client_hello_is_well_formed() {
     assert_eq!(rec.len, out.len());
 
     let (kind, body) = read_handshake(rec.fragment).unwrap();
-    assert_eq!(kind, hs_type::CLIENT_HELLO);
+    assert_eq!(kind, Message::ClientHello);
     let ch = ClientHello::decode(body).unwrap();
 
     let defaults: Vec<_> = default_suites(ProtocolVersion::TLSv1_3)
         .iter()
-        .map(|p| p.suite)
+        .map(|p| p.id.wire())
         .collect();
     assert_eq!(ch.cipher_suites.len(), 3);
     assert_eq!(ch.cipher_suites, defaults);
@@ -325,10 +322,10 @@ fn client_hello_is_well_formed() {
     assert_eq!(
         ext::parse_supported_groups(sg, Message::ClientHello).unwrap(),
         [
-            NamedGroup::X25519MLKEM768,
-            NamedGroup::SECP384R1,
-            NamedGroup::X25519,
-            NamedGroup::SECP256R1
+            GroupCode::X25519MLKEM768,
+            GroupCode::SECP384R1,
+            GroupCode::X25519,
+            GroupCode::SECP256R1
         ]
     );
     let ks = ext::find(&ch.extensions, ExtensionType::KEY_SHARE).unwrap();
@@ -336,7 +333,7 @@ fn client_hello_is_well_formed() {
     let share_groups: Vec<_> = shares.iter().map(|(g, _)| *g).collect();
     assert_eq!(
         share_groups,
-        [NamedGroup::X25519MLKEM768, NamedGroup::SECP384R1]
+        [GroupCode::X25519MLKEM768, GroupCode::SECP384R1]
     );
 }
 
@@ -406,7 +403,7 @@ fn rejects_server_hello_with_nonempty_session_id_echo() {
     // otherwise plausible suite. The session_id echo check fires before any
     // suite/version/key_share processing, so this minimal SH reaches it.
     let sh = ServerHello {
-        random: [0x11; 32],
+        random: crate::tls::codec::ServerRandom([0x11; 32]),
         session_id: alloc::vec![0xab; 4].into(), // non-empty: we offered empty
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![(ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04],)],
@@ -1032,7 +1029,7 @@ fn client_rejects_unsolicited_extensions() {
 
     // ServerHello carrying ALPN (only legal in EncryptedExtensions).
     let sh = ServerHello {
-        random: [0x11; 32],
+        random: crate::tls::codec::ServerRandom([0x11; 32]),
         session_id: Default::default(),
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![
@@ -1054,7 +1051,7 @@ fn client_rejects_unsolicited_extensions() {
 
     // A server that selects a PSK nobody offered.
     let sh = ServerHello {
-        random: [0x11; 32],
+        random: crate::tls::codec::ServerRandom([0x11; 32]),
         session_id: Default::default(),
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![
@@ -1081,7 +1078,7 @@ fn client_rejects_unsolicited_extensions() {
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![
             (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
-            ext::hrr_key_share(NamedGroup::X25519),
+            ext::hrr_key_share(crate::tls::NamedGroup::X25519),
             (ExtensionType::PRE_SHARED_KEY, alloc::vec![0, 0]),
         ],
     };
@@ -1122,12 +1119,12 @@ fn client_rejects_unsolicited_extensions() {
     }
     // Offered, but without a place in the message, or malformed there.
     let sh = ServerHello {
-        random: [0x11; 32],
+        random: crate::tls::codec::ServerRandom([0x11; 32]),
         session_id: Default::default(),
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![
             (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
-            ext::supported_groups_list(&[NamedGroup::X25519]),
+            ext::supported_groups_list(&[GroupCode::X25519]),
         ],
     };
     let raw = sh.encode();
@@ -1183,7 +1180,7 @@ fn client_rejects_unsolicited_extensions() {
     client
         .receive_ee(&ee(&[(
             ExtensionType::SUPPORTED_GROUPS.codepoint(),
-            ext::supported_groups_list(&[NamedGroup::X25519]).1,
+            ext::supported_groups_list(&[GroupCode::X25519]).1,
         )]))
         .unwrap();
 }
@@ -1318,20 +1315,20 @@ fn awaiting_signature(seed: &[u8]) -> (ClientConnection, Direction) {
     let server = PeerFinished::for_test(VerifiedServer::for_test());
     let read = Box::new(TrafficSecret::aes128(SERVER_APPLICATION));
     records.install_application(&server, read).unwrap();
-    let identity = client.side.config.common.identity.clone().unwrap();
+    let identity = client.side.common.identity.clone().unwrap();
     client.pass_hello(|keyed| {
         ClientState::Signature(Box::new(UnsignedFlight {
             unsigned: Unsigned {
                 scheme,
                 content: alloc::vec![0x20; 64],
             },
-            certificate: certificate_message(&[]),
+            certificate: certificate_message(None),
             identity,
             tail: Tail {
                 transcript: keyed.transcript,
                 handshake: keyed.client,
                 application: Box::new(TrafficSecret::aes128(CLIENT_APPLICATION)),
-                exporter: Box::new(Secret::from([0x66; 32])),
+                exporter: Box::new(ExporterSecret::fixture([0x66; 32])),
                 server,
             },
         }))
@@ -1573,7 +1570,7 @@ fn client_rejects_oversized_hrr_cookie() {
     let record = read_record(&reply).unwrap().unwrap();
     assert_eq!(record.content_type, ContentType::Handshake);
     let (kind, body) = read_handshake(record.fragment).unwrap();
-    assert_eq!(kind, hs_type::CLIENT_HELLO);
+    assert_eq!(kind, Message::ClientHello);
     let second = ClientHello::decode(body).unwrap();
     assert_eq!(
         ext::find(&second.extensions, ExtensionType::COOKIE).unwrap(),

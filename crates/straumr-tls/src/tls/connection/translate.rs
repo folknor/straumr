@@ -12,21 +12,17 @@ impl ClientEngines {
         conn::ClientConnection::new(config, server_name, &mut ConfigRng::new(&self.rng))
     }
 
-    fn tls12_config(&self) -> conn::ClientConfig12 {
-        conn::ClientConfig12::new(Arc::clone(&self.common), Arc::clone(&self.plan))
-    }
-
     pub(super) fn tls12(
         &self,
         server_name: Option<ReferenceName>,
     ) -> Result<conn::ClientConnection12, Error> {
-        let config = self.tls12_config();
+        let config = conn::ClientConfig12::new(Arc::clone(&self.common), Arc::clone(&self.plan));
         conn::ClientConnection12::new(config, server_name, &mut ConfigRng::new(&self.rng))
     }
 
     pub(super) fn downgrade(&self, server_name: Option<ReferenceName>) -> Downgrade {
         Downgrade {
-            config: self.tls12_config(),
+            common: Arc::clone(&self.common),
             server_name,
             rng: ConfigRng::new(&self.rng),
         }
@@ -37,7 +33,7 @@ impl ClientEngines {
 /// the server pick 1.2: built when the connection is, so the downgrade needs
 /// no configuration.
 pub(super) struct Downgrade {
-    config: conn::ClientConfig12,
+    common: Arc<crate::tls::opts::ClientCommon>,
     server_name: Option<ReferenceName>,
     rng: ConfigRng,
 }
@@ -48,10 +44,10 @@ impl Downgrade {
     /// with the original transcript.
     pub(super) fn adopt(self, hello: conn::SentHello) -> Result<conn::ClientConnection12, Error> {
         let Downgrade {
-            config,
+            common,
             server_name,
             mut rng,
         } = self;
-        conn::ClientConnection12::adopt_sent_client_hello(config, server_name, hello, &mut rng)
+        conn::ClientConnection12::adopt_sent_client_hello(common, server_name, hello, &mut rng)
     }
 }

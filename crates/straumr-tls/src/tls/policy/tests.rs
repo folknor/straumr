@@ -144,7 +144,7 @@ fn sent(plan: Offer) -> Numbers {
     (
         // One byte for the length. TLS 1.2 alone has no such extension.
         find(Ext::SUPPORTED_VERSIONS).map_or_else(
-            || vec![hello.legacy_version],
+            || vec![hello.legacy_version.as_u16()],
             |body| {
                 let pairs = body[1..].chunks(2);
                 pairs.map(|v| u16::from_be_bytes([v[0], v[1]])).collect()
@@ -152,7 +152,7 @@ fn sent(plan: Offer) -> Numbers {
         ),
         numbers(
             &ext::parse_supported_groups(groups, HandshakeMessage::ClientHello).unwrap(),
-            crate::tls::codec::NamedGroup::codepoint,
+            crate::tls::codec::GroupCode::codepoint,
         ),
         find(Ext::KEY_SHARE).map_or_else(Vec::new, |body| {
             let shares = ext::parse_client_key_shares(body).unwrap();
@@ -513,15 +513,6 @@ fn the_first_fault_is_told() {
         (
             public().versions(&[TLSv1_2]).tls13_only(),
             ConfigError::NoUsableVersions,
-        ),
-        // A genuinely unknown code cannot silently vanish from a mixed list.
-        (
-            public().versions(&[TLSv1_3, ProtocolVersion::from_u16(0xaaaa)]),
-            beyond(Versions(ProtocolVersion::from_u16(0xaaaa))),
-        ),
-        (
-            public().versions(&[ProtocolVersion::TLSv1_1]),
-            beyond(Versions(ProtocolVersion::TLSv1_1)),
         ),
         (
             private().versions(&[TLSv1_3, TLSv1_2]),

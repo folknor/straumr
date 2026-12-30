@@ -54,7 +54,7 @@ fn rsa_client_certificates_under_mtls() {
             loopback(),
             &mut crng,
             &[CipherSuite::AES_128_GCM_SHA256],
-            &[NamedGroup::X25519],
+            &[GroupCode::X25519],
         );
         let mut server = ServerConnection::new(server_config, srng);
         drive_pair(&mut client, &mut server);
@@ -114,7 +114,7 @@ fn mtls_required_round_trip() {
         loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let mut server = ServerConnection::new(server_config, srng);
 
@@ -191,7 +191,7 @@ fn mtls_rejects_untrusted_client() {
         loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let mut server = ServerConnection::new(server_config, srng);
 
@@ -224,7 +224,7 @@ fn mtls_optional_no_cert() {
         loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let mut server = ServerConnection::new(server_config, srng);
 
@@ -280,7 +280,7 @@ fn tls12_mtls_required_roundtrip() {
         loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let mut server = ServerConnection12::new(server_config, srng);
 
@@ -397,7 +397,7 @@ fn tls12_mtls_optional_with_cert() {
         loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let mut server = ServerConnection12::new(server_config, srng);
 
@@ -426,7 +426,7 @@ fn tls12_mtls_optional_without_cert() {
         loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let mut server = ServerConnection12::new(server_config, srng);
 
@@ -454,7 +454,7 @@ fn tls12_mtls_required_no_cert_rejected() {
         loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let mut server = ServerConnection12::new(server_config, srng);
 
@@ -505,7 +505,7 @@ fn server_rejects_client_cert_verify_scheme_it_did_not_offer() {
         loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let mut server = ServerConnection::new(server_config, srng);
     let ch = client.write_tls();
@@ -608,7 +608,7 @@ fn server_rejects_client_cert_verify_under_the_wrong_rsa_pss_family() {
             loopback(),
             &mut crng,
             &[CipherSuite::AES_128_GCM_SHA256],
-            &[NamedGroup::X25519],
+            &[GroupCode::X25519],
         );
         let mut server = ServerConnection::new(server_config, srng);
         let ch = client.write_tls();

@@ -1,5 +1,6 @@
 use super::*;
 use crate::test_dates::validity;
+use crate::tls::ProtocolVersion;
 use crate::tls::conn::engine::Phase;
 use crate::tls::conn::{host, loopback};
 use crate::tls::refusal::expect::*;
@@ -12,11 +13,12 @@ fn extension(ty: ExtensionType, rule: ExtensionRule) -> Error {
 #[test]
 fn generates_only_offered_ephemerals() {
     let mut rng = crate::test_util::drbg(b"groups", b"nonce");
-    let keys = Ephemerals::try_generate(&mut rng, &[NamedGroup::SECP384R1]).unwrap();
+    let keys = Ephemerals::try_generate(&mut rng, &[crate::tls::NamedGroup::Secp384r1]).unwrap();
     let groups: Vec<_> = keys.0.iter().map(|(group, _)| *group).collect();
-    assert_eq!(groups, [NamedGroup::SECP384R1]);
+    assert_eq!(groups, [crate::tls::NamedGroup::Secp384r1.tls12().unwrap()]);
     assert_eq!(
-        keys.choose(NamedGroup::X25519).err(),
+        keys.choose(crate::tls::NamedGroup::X25519.tls12().unwrap())
+            .err(),
         Some(Error::Internal(InternalFault::MissingEphemeral))
     );
 }
@@ -41,13 +43,16 @@ impl ClientConnection12 {
         let suite = lookup_tls12(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256).unwrap();
         let hello = Hello12 {
             suite,
-            client_random: offered.random,
-            server_random: [0; 32],
+            client_random: offered.offer.random(),
+            server_random: crate::tls::codec::ServerRandom([0; 32]),
             extended: true,
         };
         let transcript = offered.transcript.with_alg(suite.hash);
-        let own = offered.ephemerals.choose(NamedGroup::X25519).unwrap();
-        let premaster = own.agree(&[9; 32], Message::ServerKeyExchange).unwrap();
+        let own = offered
+            .ephemerals
+            .choose(crate::tls::NamedGroup::X25519.tls12().unwrap())
+            .unwrap();
+        let premaster = own.premaster(&[9; 32], Message::ServerKeyExchange).unwrap();
         let (keys, _) = Keys12::derive(hello, premaster, &transcript, None);
         self.records.hello_received();
         let flown = Box::new(Flown12 {
@@ -63,7 +68,7 @@ impl ClientConnection12 {
         let ClientState12::Certificate(_, status) = self.state_now() else {
             panic!("no Certificate is due");
         };
-        *status = true;
+        *status = Staple::Promised;
     }
 }
 
@@ -73,14 +78,23 @@ use crate::tls::codec::{ClientHello, ExtensionType, hs_type, read_handshake, rea
 fn suite_filter_keeps_order_and_repetitions() {
     let a = CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
     let b = CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256;
-    let suites = suites_for_tls12([
-        a,
-        CipherSuite::numbered(0xffff),
-        b,
-        CipherSuite::AES_128_GCM_SHA256,
-        a,
-    ]);
-    assert!(suites.iter().map(|id| id.params().suite).eq([a, b, a]));
+    let mut client = ClientConnection12::new_with_offer(
+        ClientConfig12::trusting(RootCertStore::new()),
+        host("example.com"),
+        &mut crate::test_util::drbg(b"filter", b"nonce"),
+        &[
+            a,
+            CipherSuite::numbered(0xffff),
+            b,
+            CipherSuite::AES_128_GCM_SHA256,
+            a,
+        ],
+        &[GroupCode::X25519],
+    );
+    let wire = client.write_tls();
+    let record = read_record(&wire).unwrap().unwrap();
+    let (_, body) = read_handshake(record.fragment).unwrap();
+    assert_eq!(ClientHello::decode(body).unwrap().cipher_suites, [a, b, a]);
 }
 
 /// The first emitted bytes are a TLS 1.2 ClientHello carrying our six
@@ -98,13 +112,13 @@ fn client12_build_client_hello() {
     assert_eq!(rec.len, out.len());
 
     let (kind, body) = read_handshake(rec.fragment).unwrap();
-    assert_eq!(kind, hs_type::CLIENT_HELLO);
+    assert_eq!(kind, Message::ClientHello);
     let ch = ClientHello::decode(body).unwrap();
 
     // Six AEAD-ECDHE suites, in this CPU's default order.
     let defaults: Vec<_> = default_suites(crate::tls::ProtocolVersion::TLSv1_2)
         .iter()
-        .map(|p| p.suite)
+        .map(|p| p.id.wire())
         .collect();
     assert_eq!(ch.cipher_suites.len(), 6);
     assert_eq!(ch.cipher_suites, defaults);
@@ -174,7 +188,7 @@ fn client12_omits_sni_for_ip_literals() {
 fn synth_sh_record(suite: CipherSuite, exts: Vec<(ExtensionType, Vec<u8>)>) -> Vec<u8> {
     use crate::tls::codec::write_record;
     let sh = crate::tls::codec::ServerHello {
-        random: [0x11u8; 32],
+        random: crate::tls::codec::ServerRandom([0x11u8; 32]),
         session_id: Default::default(),
         cipher_suite: suite,
         extensions: exts,
@@ -317,9 +331,9 @@ fn client12_refuses_a_giant_message_at_its_header() {
 fn client12_checks_but_does_not_adopt_a_groups_echo() {
     let ty = ExtensionType::SUPPORTED_GROUPS;
     let place = Message::ServerHello.extension(ty);
-    let original = [NamedGroup::X25519];
+    let original = [GroupCode::X25519];
     let groups = ext::supported_groups_list(&original);
-    let different = ext::supported_groups_list(&[NamedGroup::SECP384R1]);
+    let different = ext::supported_groups_list(&[GroupCode::SECP384R1]);
     let suite = CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
     for (extra, expected) in [
         (alloc::vec![groups.clone()], Ok(())),
@@ -353,7 +367,7 @@ fn client12_checks_but_does_not_adopt_a_groups_echo() {
             let ClientState12::Certificate(running, _) = client.state_now() else {
                 panic!("no Certificate is due");
             };
-            assert_eq!(running.offer.groups, original);
+            assert_eq!(running.offer.groups, [crate::tls::NamedGroup::X25519]);
         }
     }
 }
@@ -864,8 +878,8 @@ fn unchecked_client(
 fn tls12_h2_requires_the_baseline_in_the_offer() {
     let baseline = CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
     let chosen = CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384;
-    let p256 = NamedGroup::SECP256R1;
-    let x = NamedGroup::X25519;
+    let p256 = GroupCode::SECP256R1;
+    let x = GroupCode::X25519;
     for (suites, groups, accepted) in [
         (&[chosen, baseline][..], &[x, p256][..], true),
         (&[chosen, baseline], &[x], false),

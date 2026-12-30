@@ -84,7 +84,7 @@ fn every_server_key_type_round_trips_certificate_verify() {
     use straumr_crypto::keys::AnyPublicKey;
 
     let mut rng = crate::test_util::drbg(b"cv-all-keys", b"nonce");
-    let content = certificate_verify_content(Sender::Server, &Secret::from([0x5a; 32]));
+    let content = certificate_verify_content(Role::Server, &TranscriptHash::from([0x5a; 32]));
 
     let rsa = crate::test_util::rsa_test_key_a();
     let p256 = EcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
@@ -211,7 +211,7 @@ fn every_server_key_type_round_trips_certificate_verify() {
         verify_signature(TLS13, SIGNED, scheme, pk, &content, &sig, &policy)
             .unwrap_or_else(|e| panic!("{algo}: {e:?}"));
         // Wrong content: a bad signature, never a decode/misbehaviour error.
-        let other = certificate_verify_content(Sender::Client, &Secret::from([0x5a; 32]));
+        let other = certificate_verify_content(Role::Client, &TranscriptHash::from([0x5a; 32]));
         assert!(matches!(
             verify_signature(TLS13, SIGNED, scheme, pk, &other, &sig, &policy),
             Err(Error::PeerSignatureInvalid(_))
@@ -252,7 +252,7 @@ fn rsa_pss_scheme_families_are_tied_to_the_spki_form() {
     use straumr_crypto::keys::PssRestriction;
 
     let mut rng = crate::test_util::drbg(b"cv-pss-forms", b"nonce");
-    let content = certificate_verify_content(Sender::Server, &Secret::from([0x5a; 32]));
+    let content = certificate_verify_content(Role::Server, &TranscriptHash::from([0x5a; 32]));
     let rsa = crate::test_util::rsa_test_key_a();
     let policy = SignaturePolicy::modern();
     let rsae_key = AnyPublicKey::Rsa(rsa.public_key().clone());
@@ -600,7 +600,7 @@ fn rfc8448_certificate_verify() {
     transcript.extend_from_slice(&flight[0..485]);
     let th = Sha256::digest(&transcript);
 
-    let content = certificate_verify_content(Sender::Server, &Secret::from(th));
+    let content = certificate_verify_content(Role::Server, &TranscriptHash::from(th));
 
     // CertificateVerify message at flight[485..621]: 0f 00 00 84 | 08 04 |
     // 00 80 | sig(128).

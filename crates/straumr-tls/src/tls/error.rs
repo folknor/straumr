@@ -197,8 +197,8 @@ pub enum InternalFault {
     ExtensionsLength,
     /// Our server name exceeds the SNI extension length.
     ServerNameLength,
-    /// The engine selected a key exchange group it cannot use.
-    UnsupportedGroup,
+    /// The handshake completed without a key exchange group.
+    MissingGroup,
     /// The engine has no traffic secrets for KeyUpdate.
     MissingTrafficSecrets,
     /// The engine has no application read key for KeyUpdate.
@@ -207,8 +207,6 @@ pub enum InternalFault {
     KeyExchangeCurve,
     /// The verifier of a signature scheme does not take the key that the scheme was found to fit.
     SchemeWithoutVerifier,
-    /// The server answered our record_size_limit, and none is configured.
-    MissingRecordSizeLimit,
     /// A record we built is longer than TLS allows.
     RecordLength,
     /// The cipher did not seal a record we built. The cause is the `source()`.
@@ -436,15 +434,12 @@ impl core::fmt::Display for InternalFault {
             Self::ExtensionLength => "a ClientHello extension we built exceeds its wire length",
             Self::ExtensionsLength => "our ClientHello extension list exceeds its wire length",
             Self::ServerNameLength => "our server name exceeds the SNI extension length",
-            Self::UnsupportedGroup => "the engine selected a key exchange group it cannot use",
+            Self::MissingGroup => "the handshake completed without a key exchange group",
             Self::MissingTrafficSecrets => "the engine has no traffic secrets for KeyUpdate",
             Self::MissingApplicationEpoch => "the engine has no application read key for KeyUpdate",
             Self::KeyExchangeCurve => "our key and the peer's point were read for two curves",
             Self::SchemeWithoutVerifier => {
                 "the verifier of a signature scheme does not take a key that fits the scheme"
-            }
-            Self::MissingRecordSizeLimit => {
-                "the server answered a record_size_limit that is not configured"
             }
             Self::RecordLength => "a TLS record we built is longer than TLS allows",
             Self::RecordSeal(_) => "could not seal an outgoing TLS record",

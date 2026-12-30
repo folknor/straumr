@@ -4,7 +4,7 @@ use crate::test_dates::validity;
 use crate::test_util::FixtureDrbg;
 use crate::test_util::rsa_test_key_a;
 use crate::tls::codec::{
-    CipherSuite, ClientHello, NamedGroup, ServerHello, extension as ext, handshake12::HelloRequest,
+    CipherSuite, ClientHello, GroupCode, ServerHello, extension as ext, handshake12::HelloRequest,
     hs_type, read_handshake, read_record,
 };
 use crate::tls::pair::{self, End, drive_pair};
@@ -69,19 +69,19 @@ fn p384_cert(seed: &[u8], name: &str) -> (Vec<u8>, EcdsaPrivateKey) {
 }
 
 /// Every group there is, for servers of tests that pick one through the client.
-fn all_groups() -> Vec<NamedGroup> {
-    crate::tls::groups::wire(&crate::tls::NamedGroup::ALL)
+fn all_groups() -> Vec<crate::tls::NamedGroup> {
+    crate::tls::NamedGroup::ALL.to_vec()
 }
 
 /// Runs a full in-process handshake with an RSA server, then exchanges
 /// application data in both directions.
-fn run(suites: &[CipherSuite], groups: &[NamedGroup]) {
+fn run(suites: &[CipherSuite], groups: &[GroupCode]) {
     run_with(rsa_server(), suites, groups);
 }
 
 /// Runs a full in-process handshake against `(server_config, cert_der)`,
 /// then exchanges application data in both directions.
-fn run_with(server: (ServerConfig, Vec<u8>), suites: &[CipherSuite], groups: &[NamedGroup]) {
+fn run_with(server: (ServerConfig, Vec<u8>), suites: &[CipherSuite], groups: &[GroupCode]) {
     let (server_config, cert_der) = server;
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
@@ -150,9 +150,12 @@ fn ecdsa_server12() -> (ServerConfig12, Vec<u8>) {
 /// Runs a full in-process TLS 1.2 handshake against `(server_config, cert)`
 /// using the given offered suites/groups, then exchanges application data
 /// in both directions.
-fn run_with12(server: (ServerConfig12, Vec<u8>), suites: &[CipherSuite], groups: &[NamedGroup]) {
+fn run_with12(server: (ServerConfig12, Vec<u8>), suites: &[CipherSuite], groups: &[GroupCode]) {
     let (mut server_config, cert_der) = server;
-    server_config.groups = crate::tls::groups::wire12(&crate::tls::NamedGroup::ALL);
+    server_config.groups = crate::tls::NamedGroup::ALL
+        .into_iter()
+        .filter_map(crate::tls::NamedGroup::tls12)
+        .collect();
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
 
@@ -259,7 +262,7 @@ fn drive_ems_handshake() -> (ClientConnection12, ServerConnection12<FixtureDrbg<
         loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let mut server = ServerConnection12::new(server_config, srng);
 
@@ -281,7 +284,7 @@ fn connected_pair_with_identity(
         loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let mut server = ServerConnection::new(server_config, srng);
     drive_pair(&mut client, &mut server);
@@ -298,7 +301,7 @@ fn x25519_client(tag: &[u8]) -> ClientConnection {
         loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     )
 }
 
@@ -307,7 +310,7 @@ fn decode_ch_record(rec: &[u8]) -> crate::tls::codec::ClientHello {
     use crate::tls::codec::{ClientHello, read_handshake};
     assert_eq!(rec[0], 0x16, "CH2 must be a plaintext handshake record");
     let (ty, body) = read_handshake(&rec[5..]).unwrap();
-    assert_eq!(ty, crate::tls::codec::hs_type::CLIENT_HELLO);
+    assert_eq!(ty, Message::ClientHello);
     ClientHello::decode(body).unwrap()
 }
 

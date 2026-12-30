@@ -149,7 +149,11 @@ fn a_server_cannot_choose_another_group() {
                 codec::with_len_u16(&mut share, |key| key.extend_from_slice(&[4; 32]));
                 for (random, body, fault) in [
                     (HRR_RANDOM, ask, ProtocolFault::RetryUnoffered),
-                    ([7; 32], share, ProtocolFault::UnsharedGroup),
+                    (
+                        crate::tls::codec::ServerRandom([7; 32]),
+                        share,
+                        ProtocolFault::UnsharedGroup,
+                    ),
                 ] {
                     let hello = ServerHello {
                         random,

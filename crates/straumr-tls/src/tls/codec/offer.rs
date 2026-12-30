@@ -2,10 +2,9 @@
 //! judges it. Keep the version result until the point where each path needs
 //! it. Peeking only needs the routing fields. In particular a TLS 1.2 server
 //! must never enforce TLS 1.3 extension dependencies.
-use super::{ClientHello, ExtensionType as Ty, NamedGroup, SignatureScheme, extension as ext};
+use super::{ClientHello, ExtensionType as Ty, GroupCode, SignatureScheme, extension as ext};
 use crate::tls::{
-    Error, ExtensionRule, HandshakeMessage, ProtocolFault, ProtocolVersion, RecordSizeLimit,
-    VersionFault,
+    Error, ExtensionRule, HandshakeMessage, ProtocolFault, ProtocolVersion, VersionFault,
 };
 use alloc::{string::String, vec::Vec};
 
@@ -20,8 +19,52 @@ enum Compression {
 
 pub(crate) struct DecodedHello {
     pub(crate) hello: ClientHello,
-    versions: Result<Option<Vec<ProtocolVersion>>, Error>,
+    versions: Result<Option<Vec<super::VersionCode>>, Error>,
     compression: Compression,
+}
+
+/// TLS 1.2 also uses the list for certificate curves. An absent extension
+/// imposes no restriction, whereas an all-unknown list allows no exchange.
+pub(crate) struct Groups12(Option<Vec<GroupCode>>);
+impl Groups12 {
+    pub(crate) fn accepts(&self, g: crate::tls::groups::Group12) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|list| list.contains(&g.name().to_wire()))
+    }
+    pub(crate) fn admits_signing_curve(&self, curve: straumr_crypto::ec::CurveId) -> bool {
+        self.0.as_ref().is_none_or(|list| {
+            list.iter()
+                .any(|&g| crate::tls::groups::signing_curve(g) == Some(curve))
+        })
+    }
+}
+impl ClientHello {
+    pub(crate) fn signals_fallback(&self) -> bool {
+        self.cipher_suites
+            .contains(&super::CipherSuite::TLS_FALLBACK_SCSV)
+    }
+    pub(crate) fn signals_renegotiation(&self) -> bool {
+        self.cipher_suites
+            .contains(&super::CipherSuite::EMPTY_RENEGOTIATION_INFO_SCSV)
+    }
+    /// Keep the local parameters and use peer code points only for matching.
+    pub(crate) fn choose_suite<V: Copy>(
+        &self,
+        candidates: &[crate::tls::crypto::SuiteParams<V>],
+        order: crate::tls::Role,
+    ) -> Option<crate::tls::crypto::SuiteParams<V>> {
+        match order {
+            crate::tls::Role::Client => self
+                .cipher_suites
+                .iter()
+                .find_map(|s| candidates.iter().copied().find(|c| c.id.wire() == *s)),
+            crate::tls::Role::Server => candidates
+                .iter()
+                .copied()
+                .find(|c| self.cipher_suites.contains(&c.id.wire())),
+        }
+    }
 }
 
 impl DecodedHello {
@@ -43,7 +86,7 @@ impl DecodedHello {
         })
     }
 
-    fn versions(&self) -> Result<Option<&[ProtocolVersion]>, Error> {
+    fn versions(&self) -> Result<Option<&[super::VersionCode]>, Error> {
         self.versions
             .as_ref()
             .map(|v| v.as_deref())
@@ -51,14 +94,15 @@ impl DecodedHello {
     }
 
     pub(crate) fn offers_tls13(&self) -> Result<bool, Error> {
-        Ok(self
-            .versions()?
-            .is_some_and(|v| v.contains(&ProtocolVersion::TLSv1_3)))
+        Ok(self.versions()?.is_some_and(|v| {
+            v.iter()
+                .any(|code| code.supported() == Some(ProtocolVersion::TLSv1_3))
+        }))
     }
 
     /// Check only after choosing TLS 1.3. TLS 1.2 permits other methods alongside null.
     pub(crate) fn check_legacy13(&self) -> Result<(), Error> {
-        if self.hello.legacy_version != ProtocolVersion::TLSv1_2.as_u16() {
+        if self.hello.legacy_version.supported() != Some(ProtocolVersion::TLSv1_2) {
             return Err(ProtocolFault::LegacyVersion.into());
         }
         if self.compression != Compression::NullOnly {
@@ -68,16 +112,16 @@ impl DecodedHello {
     }
 
     pub(crate) fn check_version12(&self) -> Result<(), Error> {
-        if self.hello.legacy_version < ProtocolVersion::TLSv1_2.as_u16() {
+        if self.hello.legacy_version.as_u16() < ProtocolVersion::TLSv1_2.as_u16() {
             return Err(VersionFault::ClientHello.into());
         }
         if self.compression == Compression::MissingNull {
             return Err(ProtocolFault::NoNullCompression.into());
         }
-        if self
-            .versions()?
-            .is_some_and(|v| !v.contains(&ProtocolVersion::TLSv1_2))
-        {
+        if self.versions()?.is_some_and(|v| {
+            !v.iter()
+                .any(|code| code.supported() == Some(ProtocolVersion::TLSv1_2))
+        }) {
             return Err(VersionFault::NoTls12Offered.into());
         }
         Ok(())
@@ -110,8 +154,8 @@ pub(crate) struct OfferedHello<'a> {
 }
 
 pub(crate) struct KeyExchange {
-    groups: Vec<NamedGroup>,
-    shares: Vec<(NamedGroup, Vec<u8>)>,
+    groups: Vec<GroupCode>,
+    shares: Vec<(GroupCode, Vec<u8>)>,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct ClientShare<'a> {
@@ -123,29 +167,33 @@ pub(crate) enum Choice<'a> {
     Retry(crate::tls::NamedGroup),
 }
 impl KeyExchange {
-    pub(crate) fn select(&self, ours: &[NamedGroup]) -> Result<Choice<'_>, Error> {
+    pub(crate) fn select(&self, ours: &[crate::tls::NamedGroup]) -> Result<Choice<'_>, Error> {
         let group = ours
             .iter()
             .copied()
-            .find(|g| self.groups.contains(g))
+            .find(|g| self.groups.contains(&g.to_wire()))
             .ok_or(Error::NothingInCommon(crate::tls::Negotiated::Group))?;
-        let group = crate::tls::NamedGroup::from_wire(group)
-            .ok_or(Error::Internal(crate::tls::InternalFault::UnsupportedGroup))?;
+
         Ok(match self.shares.iter().find(|s| s.0 == group.to_wire()) {
             Some((_, bytes)) => Choice::Share(ClientShare { group, bytes }),
             None => Choice::Retry(group),
         })
     }
-    pub(crate) fn after_retry(&self, expected: NamedGroup) -> Result<ClientShare<'_>, Error> {
+    pub(crate) fn after_retry(
+        &self,
+        expected: crate::tls::NamedGroup,
+    ) -> Result<ClientShare<'_>, Error> {
         let [(wire, bytes)] = self.shares.as_slice() else {
             return Err(ProtocolFault::RetryShareCount.into());
         };
-        if *wire != expected {
+        if *wire != expected.to_wire() {
             return Err(ProtocolFault::RetryShareGroup.into());
         }
-        let group = crate::tls::NamedGroup::from_wire(expected)
-            .ok_or(Error::Internal(crate::tls::InternalFault::UnsupportedGroup))?;
-        Ok(ClientShare { group, bytes })
+
+        Ok(ClientShare {
+            group: expected,
+            bytes,
+        })
     }
 }
 impl<'a> OfferedHello<'a> {
@@ -188,7 +236,7 @@ impl<'a> OfferedHello<'a> {
             .map(Option::flatten)
     }
 
-    pub(crate) fn alpn(&self) -> Result<Option<Vec<Vec<u8>>>, Error> {
+    pub(crate) fn alpn(&self) -> Result<Option<Vec<crate::tls::config::AlpnName>>, Error> {
         self.alpn
             .map(|body| ext::parse_alpn(body, THIS))
             .transpose()
@@ -202,13 +250,16 @@ impl<'a> OfferedHello<'a> {
             .transpose()
     }
 
-    pub(crate) fn groups(&self) -> Result<Option<Vec<NamedGroup>>, Error> {
+    pub(crate) fn groups12(&self) -> Result<Groups12, Error> {
+        self.groups().map(Groups12)
+    }
+    fn groups(&self) -> Result<Option<Vec<GroupCode>>, Error> {
         self.groups
             .map(|body| ext::parse_supported_groups(body, THIS))
             .transpose()
     }
 
-    pub(crate) fn record_limit(&self) -> Result<Option<RecordSizeLimit>, Error> {
+    pub(crate) fn record_limit(&self) -> Result<Option<crate::tls::limits::PeerLimit>, Error> {
         self.limit
             .map(ext::parse_record_size_limit_server)
             .transpose()

@@ -69,6 +69,7 @@ pub use policy::{ClientPolicy, Offer, PolicySetting, PrivateAuthentication, Serv
 pub use refusal::{CertificateError, VerifierError, VerifierUnavailable};
 pub use signer::LocalSigner;
 pub use signer::{HandshakeSigner, Readiness, SignOp, SignProgress, SignerFailure};
+pub(crate) use straumr_diagnostics::TlsRole as Role;
 pub use straumr_diagnostics::{ChainIndex, OcspIndex};
 pub use straumr_time::{SystemClock, WallClock};
 pub use trust::{ClientAuth, Trust};

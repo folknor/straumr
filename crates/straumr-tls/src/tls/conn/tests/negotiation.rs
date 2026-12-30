@@ -8,7 +8,7 @@ fn both_offered_negotiates() {
             CipherSuite::AES_128_GCM_SHA256,
             CipherSuite::AES_256_GCM_SHA384,
         ],
-        &[NamedGroup::X25519, NamedGroup::SECP256R1],
+        &[GroupCode::X25519, GroupCode::SECP256R1],
     );
 }
 
@@ -80,18 +80,18 @@ fn rejects_duplicate_extensions_in_server_hello() {
         loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let _ch1 = client.write_tls();
 
     // Build a ServerHello with two supported_versions extensions.
     let sv_body = alloc::vec![0x03, 0x04];
     let mut ks_body = Vec::new();
-    put_u16(&mut ks_body, NamedGroup::X25519.codepoint());
+    put_u16(&mut ks_body, GroupCode::X25519.codepoint());
     let key_body: Vec<u8> = alloc::vec![0u8; 32];
     crate::tls::codec::with_len_u16(&mut ks_body, |b| b.extend_from_slice(&key_body));
     let sh = ServerHello {
-        random: [0x77; 32],
+        random: crate::tls::codec::ServerRandom([0x77; 32]),
         session_id: Default::default(),
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![
@@ -104,7 +104,7 @@ fn rejects_duplicate_extensions_in_server_hello() {
     write_record(
         &mut out,
         crate::tls::ContentType::Handshake,
-        crate::tls::ProtocolVersion::TLSv1_2,
+        ProtocolVersion::TLSv1_2,
         &sh.encode(),
     )
     .unwrap();
@@ -137,17 +137,17 @@ fn rejects_unoffered_cipher_suite_in_server_hello() {
         loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let _ch1 = client.write_tls();
 
     let sv_body = alloc::vec![0x03, 0x04];
     let mut ks_body = Vec::new();
-    put_u16(&mut ks_body, NamedGroup::X25519.codepoint());
+    put_u16(&mut ks_body, GroupCode::X25519.codepoint());
     let key_body: Vec<u8> = alloc::vec![0u8; 32];
     crate::tls::codec::with_len_u16(&mut ks_body, |b| b.extend_from_slice(&key_body));
     let sh = ServerHello {
-        random: [0x22; 32],
+        random: crate::tls::codec::ServerRandom([0x22; 32]),
         session_id: Default::default(),
         // AES_256_GCM_SHA384 is supported by the library but was NOT offered.
         cipher_suite: CipherSuite::AES_256_GCM_SHA384,
@@ -160,7 +160,7 @@ fn rejects_unoffered_cipher_suite_in_server_hello() {
     write_record(
         &mut out,
         crate::tls::ContentType::Handshake,
-        crate::tls::ProtocolVersion::TLSv1_2,
+        ProtocolVersion::TLSv1_2,
         &sh.encode(),
     )
     .unwrap();
@@ -190,7 +190,7 @@ fn rejects_unoffered_key_share_group_in_server_hello() {
         loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let _ch1 = client.write_tls();
 
@@ -198,11 +198,11 @@ fn rejects_unoffered_key_share_group_in_server_hello() {
     // key_share for SECP256R1 (un-offered). The group is rejected before
     // the public key is ever used, so a placeholder body suffices.
     let mut ks_body = Vec::new();
-    put_u16(&mut ks_body, NamedGroup::SECP256R1.codepoint());
+    put_u16(&mut ks_body, GroupCode::SECP256R1.codepoint());
     let key_body: Vec<u8> = alloc::vec![0u8; 65];
     crate::tls::codec::with_len_u16(&mut ks_body, |b| b.extend_from_slice(&key_body));
     let sh = ServerHello {
-        random: [0x33; 32],
+        random: crate::tls::codec::ServerRandom([0x33; 32]),
         session_id: Default::default(),
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![
@@ -214,7 +214,7 @@ fn rejects_unoffered_key_share_group_in_server_hello() {
     write_record(
         &mut out,
         crate::tls::ContentType::Handshake,
-        crate::tls::ProtocolVersion::TLSv1_2,
+        ProtocolVersion::TLSv1_2,
         &sh.encode(),
     )
     .unwrap();
@@ -237,8 +237,8 @@ fn rejects_server_hello_key_share_for_a_group_without_a_client_share() {
     let p256 = EcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
     let x25519 = X25519PrivateKey::try_generate(&mut rng).unwrap();
     for (group, key) in [
-        (NamedGroup::SECP256R1, p256.public_key().to_sec1()),
-        (NamedGroup::X25519, x25519.public_key().as_bytes().to_vec()),
+        (GroupCode::SECP256R1, p256.public_key().to_sec1()),
+        (GroupCode::X25519, x25519.public_key().as_bytes().to_vec()),
     ] {
         let config = client_config(RootCertStore::new());
         let mut client = ClientConnection::new(config, loopback(), &mut rng).unwrap();
@@ -258,8 +258,8 @@ fn rejects_server_hello_key_share_for_a_group_without_a_client_share() {
 fn the_server_hello_after_a_retry_keeps_to_the_shares() {
     use super::retry::{synthetic_cookie_only_hrr_record, synthetic_hrr_record};
     use straumr_crypto::ec::{EcdhPrivateKey, X25519PrivateKey};
-    const P: NamedGroup = NamedGroup::SECP384R1;
-    const X: NamedGroup = NamedGroup::X25519;
+    const P: GroupCode = GroupCode::SECP384R1;
+    const X: GroupCode = GroupCode::X25519;
     let mut rng = crate::test_util::drbg(b"after-retry", b"nonce");
     let p384 = EcdhPrivateKey::try_generate(CurveId::P384, &mut rng).unwrap();
     let p384 = p384.public_key().to_sec1();
@@ -284,7 +284,10 @@ fn the_server_hello_after_a_retry_keeps_to_the_shares() {
         let result = client.process_new_packets();
         if accepted {
             assert_eq!(result, Ok(()));
-            assert_eq!(client.negotiated_group(), Some(group));
+            assert_eq!(
+                client.negotiated_group(),
+                Some(crate::tls::NamedGroup::from_wire(group).unwrap())
+            );
         } else {
             assert_eq!(result, Err(ProtocolFault::UnsharedGroup.into()));
             assert_eq!(client.negotiated_group(), None);
@@ -298,8 +301,8 @@ fn the_server_hello_after_a_retry_keeps_to_the_shares() {
 fn hybrid_share_lengths_are_illegal_parameters() {
     let length = |message| Err(ProtocolFault::KeyShare(message, KeyShareRule::Length).into());
     for (group, client_len, server_len) in [
-        (NamedGroup::X25519MLKEM768, 1216usize, 1120),
-        (NamedGroup::SECP384R1MLKEM1024, 1665, 1665),
+        (GroupCode::X25519MLKEM768, 1216usize, 1120),
+        (GroupCode::SECP384R1MLKEM1024, 1665, 1665),
     ] {
         for delta in [-1, 1] {
             let mut rng = crate::test_util::drbg(b"hybrid-length", b"nonce");
@@ -374,7 +377,7 @@ fn hostile_shares_for_the_nist_groups_are_illegal_parameters() {
             KeyShareRule::Length,
         ),
     ];
-    for group in [NamedGroup::SECP256R1, NamedGroup::SECP384R1] {
+    for group in [GroupCode::SECP256R1, GroupCode::SECP384R1] {
         for (tamper, rule) in tamperings {
             let (server_config, cert_der) = rsa_server();
             let mut roots = RootCertStore::new();
@@ -426,7 +429,7 @@ fn hostile_shares_for_the_nist_groups_are_illegal_parameters() {
             put_u16(&mut ks_body, group.codepoint());
             crate::tls::codec::with_len_u16(&mut ks_body, |b| b.extend_from_slice(&share));
             let sh = ServerHello {
-                random: [0x33; 32],
+                random: crate::tls::codec::ServerRandom([0x33; 32]),
                 session_id: Default::default(),
                 cipher_suite: CipherSuite::AES_128_GCM_SHA256,
                 extensions: alloc::vec![
@@ -494,7 +497,7 @@ fn tls12_rejects_client_with_no_overlap_suite() {
             CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
             CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
         ],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let mut server = ServerConnection12::new(server_config, srng);
 
@@ -546,7 +549,7 @@ fn tls13_server_rejects_non_null_compression_methods() {
 
 /// A plaintext ServerHello record selecting TLS 1.3 with a `key_share`
 /// for `group`.
-fn synthetic_tls13_server_hello(group: NamedGroup, key: &[u8]) -> Vec<u8> {
+fn synthetic_tls13_server_hello(group: GroupCode, key: &[u8]) -> Vec<u8> {
     use crate::tls::codec::{ExtensionType, ServerHello, put_u16, write_record};
     let mut ks_body = Vec::new();
     put_u16(&mut ks_body, group.codepoint());
@@ -554,7 +557,7 @@ fn synthetic_tls13_server_hello(group: NamedGroup, key: &[u8]) -> Vec<u8> {
         b.extend_from_slice(key);
     });
     let sh = ServerHello {
-        random: [0x44; 32],
+        random: crate::tls::codec::ServerRandom([0x44; 32]),
         session_id: Default::default(),
         cipher_suite: CipherSuite::AES_128_GCM_SHA256,
         extensions: alloc::vec![
@@ -566,7 +569,7 @@ fn synthetic_tls13_server_hello(group: NamedGroup, key: &[u8]) -> Vec<u8> {
     write_record(
         &mut out,
         crate::tls::ContentType::Handshake,
-        crate::tls::ProtocolVersion::TLSv1_2,
+        ProtocolVersion::TLSv1_2,
         &sh.encode(),
     )
     .unwrap();

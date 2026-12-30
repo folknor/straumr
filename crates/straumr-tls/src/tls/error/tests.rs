@@ -202,7 +202,7 @@ fn the_diagnostics_tell_whose_failure_it_was() {
         (Error::NoVerificationTime, F::NoTime, Level::Warn),
         (Error::OwnSignatureInvalid, F::OwnSignature, Level::Error),
         (
-            Error::Internal(InternalFault::UnsupportedGroup),
+            Error::Internal(InternalFault::MissingGroup),
             F::Internal,
             Level::Error,
         ),
@@ -284,12 +284,11 @@ fn local_failures_keep_their_alerts() {
         (Error::Internal(I::ExtensionLength), 80),
         (Error::Internal(I::ExtensionsLength), 80),
         (Error::Internal(I::ServerNameLength), 80),
-        (Error::Internal(I::UnsupportedGroup), 80),
+        (Error::Internal(I::MissingGroup), 80),
         (Error::Internal(I::MissingTrafficSecrets), 80),
         (Error::Internal(I::MissingApplicationEpoch), 80),
         (Error::Internal(I::KeyExchangeCurve), 80),
         (Error::Internal(I::SchemeWithoutVerifier), 80),
-        (Error::Internal(I::MissingRecordSizeLimit), 80),
         (Error::Internal(I::RecordLength), 80),
         (
             Error::Internal(I::RecordSeal(
@@ -506,7 +505,12 @@ fn descriptions_preserve_wire_codes() {
     assert!(format!("{}", Error::AlertReceived(A::UnknownCa)).ends_with("unknown_ca (48)"));
     assert_eq!(format!("{}", A::from_u8(115)), "unknown (115)");
     for code in 0..=u16::MAX {
-        assert_eq!(ProtocolVersion::from_u16(code).as_u16(), code);
+        let wire = crate::tls::codec::VersionCode::from_u16(code);
+        assert_eq!(wire.as_u16(), code);
+        assert_eq!(
+            wire.supported().map(ProtocolVersion::as_u16),
+            matches!(code, 0x0303 | 0x0304).then_some(code)
+        );
     }
     assert_eq!(format!("{}", ProtocolVersion::TLSv1_3), "TLS 1.3 (0x0304)");
 }

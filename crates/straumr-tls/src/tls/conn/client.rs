@@ -16,17 +16,16 @@ use super::hello::{Advertisement, Mode, Proposal};
 use super::peer::{ServerCertificates, VerifiedServer};
 use super::record13::ConnectionCore;
 use crate::tls::Offer;
+use crate::tls::Role;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::{
-    CertificateFormat, CertificateList, CertificateVerify, CipherSuite, EncryptedExtensions,
-    ExtensionType, NamedGroup, Random, RawExtension, ServerHello, SignatureScheme, hs_type,
-    validate_new_session_ticket,
+    CertificateFormat, CertificateList, CertificateVerify, ClientRandom, EncryptedExtensions,
+    ExtensionType, RawExtension, ServerHello, SignatureScheme, validate_new_session_ticket,
 };
 use crate::tls::crypto::kex::tls13::{ClientExchange, Shares};
 use crate::tls::crypto::sign::PreparedSigner;
 use crate::tls::crypto::{
-    KeySchedule, Secret, Suite13, TrafficSecret, Transcript, certificate_verify_content,
-    lookup_suite,
+    ExporterSecret, KeySchedule, Suite13, TrafficSecret, Transcript, certificate_verify_content,
 };
 use crate::tls::opts::{ClientCommon, EngineIdentity};
 #[cfg(test)]
@@ -98,7 +97,7 @@ pub(crate) type ClientConnection = Engine<Client13>;
 
 /// What a TLS 1.3 client keeps.
 pub(crate) struct Client13 {
-    pub(super) config: ClientConfig,
+    pub(super) common: Arc<ClientCommon>,
     pub(super) server_name: Option<ReferenceName>,
     /// The body of the `CertificateRequest`, of which only one list is of use here.
     #[cfg(test)]
@@ -166,8 +165,7 @@ pub(super) enum Round {
 pub(crate) struct Keyed {
     pub(super) transcript: Transcript,
     prepared_signer: Option<PreparedSigner>,
-    random: Random,
-    pub(super) extensions: Vec<ExtensionType>,
+    pub(super) offer: Advertisement,
     pub(super) server: Box<ServerKeys>,
     /// `client_handshake_traffic_secret`, for our Finished.
     pub(super) client: Box<TrafficSecret>,
@@ -202,7 +200,7 @@ struct Tail {
     transcript: Transcript,
     handshake: Box<TrafficSecret>,
     application: Box<TrafficSecret>,
-    exporter: Box<Secret>,
+    exporter: Box<ExporterSecret>,
     server: PeerFinished<VerifiedServer>,
 }
 
@@ -218,6 +216,10 @@ pub(crate) struct UnsignedFlight {
     tail: Tail,
 }
 
+#[cfg(test)]
+use crate::tls::codec::{CipherSuite, GroupCode, hs_type};
+#[cfg(test)]
+use crate::tls::crypto::lookup_suite;
 impl ClientConnection {
     /// Starts a client handshake to `server_name`, emitting the `ClientHello`.
     /// Reserve entropy for every group in the offer, including possible retries.
@@ -226,10 +228,13 @@ impl ClientConnection {
         server_name: Option<ReferenceName>,
         rng: &mut R,
     ) -> Result<Self, Error> {
-        let suites = config.plan.wire_suites();
-        let groups = crate::tls::groups::wire(&config.plan.groups);
-        let shares = crate::tls::groups::wire(&config.plan.first_shares);
-        Self::new_with_offer_inner(config, server_name, rng, &suites, &groups, &shares)
+        Self::new_with_offer_inner(
+            config,
+            server_name,
+            rng,
+            #[cfg(test)]
+            None,
+        )
     }
 
     /// Offers `groups` and shares a key for each.
@@ -239,10 +244,9 @@ impl ClientConnection {
         server_name: Option<ReferenceName>,
         rng: &mut R,
         suites: &[CipherSuite],
-        groups: &[NamedGroup],
+        groups: &[GroupCode],
     ) -> Self {
-        Self::new_with_offer_inner(config, server_name, rng, suites, groups, groups)
-            .expect("ClientConnection::new_with_offer: could not build ClientHello")
+        Self::new_with_offer_partial_shares(config, server_name, rng, suites, groups, groups)
     }
 
     /// Like [`new_with_offer`](Self::new_with_offer) but only includes `key_share` entries for
@@ -256,47 +260,57 @@ impl ClientConnection {
         server_name: Option<ReferenceName>,
         rng: &mut R,
         suites: &[CipherSuite],
-        groups: &[NamedGroup],
-        share_groups: &[NamedGroup],
+        groups: &[GroupCode],
+        share_groups: &[GroupCode],
     ) -> Self {
-        Self::new_with_offer_inner(config, server_name, rng, suites, groups, share_groups)
-            .expect("ClientConnection::new_with_offer_partial_shares: could not build ClientHello")
+        let mut config = config;
+        let plan = Arc::make_mut(&mut config.plan);
+        plan.groups = super::fixture_groups(groups);
+        plan.first_shares = super::fixture_groups(share_groups);
+        plan.cipher_suites = suites
+            .iter()
+            .filter_map(|s| crate::tls::SupportedCipherSuite::from_codepoint(s.codepoint()))
+            .collect();
+        // Test peers can include signalling values such as TLS_FALLBACK_SCSV.
+        Self::new_with_offer_inner(config, server_name, rng, Some(suites.to_vec()))
+            .expect("could not build ClientHello")
     }
 
     fn new_with_offer_inner<R: CryptoRng>(
         config: ClientConfig,
         server_name: Option<ReferenceName>,
         rng: &mut R,
-        suites: &[CipherSuite],
-        groups: &[NamedGroup],
-        share_groups: &[NamedGroup],
+        #[cfg(test)] wire_suites: Option<Vec<CipherSuite>>,
     ) -> Result<Self, Error> {
-        let exchange = ClientExchange::new(groups, share_groups, rng)?;
-        let mut random: Random = [0u8; 32];
-        rng.try_fill_bytes(&mut random).map_err(Error::Entropy)?;
+        let exchange = ClientExchange::new(&config.plan.groups, &config.plan.first_shares, rng)?;
+        let mut random = ClientRandom([0; 32]);
+        rng.try_fill_bytes(&mut random.0).map_err(Error::Entropy)?;
         let prepared_signer = PreparedSigner::reserve(config.common.identity.as_ref(), rng)?;
         let mut records = ConnectionCore::new_client(config.offers_tls12());
+
+        let (hello, offer) = Proposal {
+            suites: config.plan.cipher_suites.clone(),
+            #[cfg(test)]
+            wire_suites,
+            groups: config.plan.groups.clone(),
+            schemes: config.plan.signature_schemes.clone(),
+            advice: &config.plan.advice,
+            common: &config.common,
+            name: server_name.as_ref(),
+            mode: Mode::Modern {
+                spanning: config.offers_tls12(),
+                shares: exchange.extension(),
+                #[cfg(test)]
+                limit: config.test_wire_record_limit,
+            },
+        }
+        .encode(random)?;
         let side = Client13 {
-            config,
+            common: config.common,
             server_name,
             #[cfg(test)]
             certificate_request: Vec::new(),
         };
-        let (hello, offer) = Proposal {
-            suites: suites.to_vec(),
-            groups: groups.to_vec(),
-            schemes: side.config.plan.signature_schemes.clone(),
-            advice: &side.config.plan.advice,
-            common: &side.config.common,
-            name: side.server_name.as_ref(),
-            mode: Mode::Modern {
-                spanning: side.config.offers_tls12(),
-                shares: exchange.extension(),
-                #[cfg(test)]
-                limit: side.config.test_wire_record_limit,
-            },
-        }
-        .encode(random)?;
         let mut transcript = Transcript::new();
         transcript.update(&hello);
         records.emit_handshake(&hello)?;
@@ -318,7 +332,7 @@ impl Side for Client13 {
     /// re-feeds it to a TLS 1.2 engine that goes on from our hello.
     type Handoff = SentHello;
     #[cfg(feature = "ureq")]
-    const IS_CLIENT: bool = true;
+    const ROLE: Role = Role::Client;
 
     fn input<'a>(&self, state: &'a ClientState) -> Input<'a> {
         use ClientState::*;
@@ -326,11 +340,9 @@ impl Side for Client13 {
             ServerHello(..) => Input::ServerHello,
             EncryptedExtensions(..) => Input::EncryptedExtensions,
             Certificate(_, CertificateAnswer::NotAsked) => {
-                Input::CertificateOrRequest(self.config.common.certificate_message)
+                Input::CertificateOrRequest(self.common.certificate_message)
             }
-            Certificate(..) => {
-                Input::CertificateAfterRequest(self.config.common.certificate_message)
-            }
+            Certificate(..) => Input::CertificateAfterRequest(self.common.certificate_message),
             CertificateVerify(..) => Input::CertificateVerify,
             Finished(..) => Input::Finished,
             Signature(f) => Input::ClientSignature(&f.unsigned),
@@ -344,9 +356,9 @@ impl Side for Client13 {
             ClientState::Certificate(keyed, answer) => on_certificate(cx, keyed, answer, message),
             ClientState::CertificateVerify(mut keyed, answer, certificates) => {
                 let server = certificates.prove13(
-                    &cx.side.config.common,
+                    &cx.side.common,
                     cx.side.server_name.as_ref(),
-                    &cx.side.config.plan.signature_schemes,
+                    &keyed.offer.schemes,
                     &mut keyed.transcript,
                     message,
                 )?;
@@ -375,8 +387,8 @@ impl Side for Client13 {
         _records: &mut ConnectionCore,
         message: Received<'_>,
     ) -> Result<(), Error> {
-        match message.kind() {
-            hs_type::NEW_SESSION_TICKET => validate_new_session_ticket(message.body()),
+        match message.name() {
+            Message::NewSessionTicket => validate_new_session_ticket(message.body()),
             _ => Err(Fault::AfterFinished(message.name()).into()),
         }
     }
@@ -404,7 +416,7 @@ impl Side for Client13 {
 /// Whether every one of `extensions` answers our last hello, which had those `offered`, and has
 /// a place in `message`.
 fn check_responses(
-    offered: &[ExtensionType],
+    offered: &[RawExtension],
     extensions: &[RawExtension],
     message: Message,
 ) -> Result<(), Error> {
@@ -419,7 +431,7 @@ fn on_server_hello(
     message: Received<'_>,
 ) -> Step<Client13> {
     let sh = ServerHello::decode(message.body())?;
-    if is_hello_retry_request(&sh.random) {
+    if sh.random == crate::tls::codec::HRR_RANDOM {
         cx.records
             .require_handshake_boundary(Message::HelloRetryRequest)?;
         return on_hello_retry_request(cx, offered, &sh, message);
@@ -434,7 +446,7 @@ fn on_server_hello(
     // 1.3 offer was stripped on the wire - a downgrade attack. Abort with
     // `illegal_parameter`. (This precedes the version branch below so the
     // attack is caught whether or not we were willing to speak 1.2.)
-    let tail: &[u8] = &sh.random[24..];
+    let tail: &[u8] = &sh.random.0[24..];
     if tail == crate::tls::codec::DOWNGRADE_SENTINEL_TLS12
         || tail == crate::tls::codec::DOWNGRADE_SENTINEL_TLS11_OR_BELOW
     {
@@ -468,7 +480,7 @@ fn on_server_hello(
     }
 
     check_responses(
-        &offered.offer.extensions(),
+        offered.offer.extensions(),
         &sh.extensions,
         Message::ServerHello,
     )?;
@@ -484,21 +496,22 @@ fn on_server_hello(
     // RFC 8446 §4.1.3: the server MUST select a cipher_suite the client
     // offered in this ClientHello. Reject any other suite with
     // illegal_parameter (mirrors the HRR path's offered-suite check).
-    if !offered.offer.suites().contains(&sh.cipher_suite) {
-        return Err(Fault::UnofferedSuite(Message::ServerHello).into());
-    }
+    let selected = sh
+        .selected(&offered.offer.suites)
+        .ok_or(Fault::UnofferedSuite(Message::ServerHello))?;
     // RFC 8446 §4.1.4: a ServerHello following a HelloRetryRequest MUST
     // carry the same cipher_suite the HRR selected - the HRR pinned the
     // transcript hash to that suite, so a switch here is a protocol
     // violation even if the new suite was offered.
     let (suite, mut transcript, shares) = match offered.round {
-        Round::Retried(_, pinned, _) if pinned.suite != sh.cipher_suite => {
+        Round::Retried(_, pinned, _) if pinned.id != selected.id => {
             return Err(Fault::SuiteAfterRetry.into());
         }
         Round::Retried(transcript, pinned, shares) => (pinned, transcript, shares),
         Round::First(transcript, exchange) => {
-            let suite =
-                lookup_suite(sh.cipher_suite).ok_or(Fault::SuiteOfTls12(Message::ServerHello))?;
+            let suite = selected
+                .tls13()
+                .ok_or(Fault::SuiteOfTls12(Message::ServerHello))?;
             (suite, transcript.with_alg(suite.hash), exchange.sent())
         }
     };
@@ -519,7 +532,7 @@ fn on_server_hello(
     transcript.update(message.raw());
     let th = transcript.current_hash();
     let (schedule, secrets) = KeySchedule::handshake(suite, shared, &th);
-    if let Some(log) = cx.side.config.common.key_log.as_ref() {
+    if let Some(log) = cx.side.common.key_log.as_ref() {
         log.log_handshake_secrets(&offered.offer.random(), &secrets);
     }
     let client = Box::new(secrets.client);
@@ -538,8 +551,7 @@ fn on_server_hello(
     let keyed = Keyed {
         transcript,
         prepared_signer: offered.prepared_signer,
-        random: offered.offer.random(),
-        extensions: offered.offer.extensions(),
+        offer: offered.offer,
         server,
         client,
     };
@@ -564,7 +576,7 @@ fn on_hello_retry_request(
         return Err(Fault::Repeated(THIS).into());
     };
 
-    check_responses(&offered.offer.extensions(), &hrr.extensions, THIS)?;
+    check_responses(offered.offer.extensions(), &hrr.extensions, THIS)?;
 
     // RFC 8446 §4.1.4: like the real ServerHello, the HRR MUST echo
     // `legacy_session_id` from the ClientHello verbatim; anything else
@@ -576,10 +588,10 @@ fn on_hello_retry_request(
     }
 
     // The HRR's cipher_suite must be one we offered.
-    if !offered.offer.suites().contains(&hrr.cipher_suite) {
-        return Err(Fault::UnofferedSuite(THIS).into());
-    }
-    let suite = lookup_suite(hrr.cipher_suite).ok_or(Fault::SuiteOfTls12(THIS))?;
+    let selected = hrr
+        .selected(&offered.offer.suites)
+        .ok_or(Fault::UnofferedSuite(THIS))?;
+    let suite = selected.tls13().ok_or(Fault::SuiteOfTls12(THIS))?;
 
     if !selects_tls13(hrr, THIS)? {
         return Err(VersionFault::RetryWithoutVersion.into());
@@ -598,10 +610,7 @@ fn on_hello_retry_request(
     let request = match (selected_group, cookie.is_some()) {
         (None, false) => return Err(Fault::EmptyRetry.into()),
         (None, true) => RetryRequest::Cookie,
-        (Some(wire), cookie) => {
-            let group = crate::tls::NamedGroup::from_wire(wire).ok_or(Fault::RetryUnoffered)?;
-            RetryRequest::Group { group, cookie }
-        }
+        (Some(group), cookie) => RetryRequest::Group { group, cookie },
     };
 
     // RFC 8446 §4.4.1: replace ClientHello1 with its synthetic message_hash.
@@ -629,9 +638,8 @@ fn on_encrypted_extensions(
     message: Received<'_>,
 ) -> Step<Client13> {
     const THIS: Message = Message::EncryptedExtensions;
-    let common = &cx.side.config.common;
     let EncryptedExtensions(extensions) = EncryptedExtensions::decode(message.body())?;
-    check_responses(&keyed.extensions, &extensions, THIS)?;
+    check_responses(keyed.offer.extensions(), &extensions, THIS)?;
     let mut alpn = None;
     for (ty, body) in &extensions {
         match ext::Encrypted::of(*ty)? {
@@ -645,14 +653,17 @@ fn on_encrypted_extensions(
                 ext::parse_supported_groups(body, THIS)?;
             }
             ext::Encrypted::Alpn => {
-                let chosen = super::common::check_alpn(body, common.alpn_protocols.names(), THIS)?;
+                let chosen = super::common::check_alpn(body, &keyed.offer.alpn, THIS)?;
                 alpn = Some(chosen);
             }
             ext::Encrypted::RecordLimit => {
                 let limit = ext::parse_record_size_limit(body, THIS)?;
                 cx.records.set_peer_record_size_limit(limit);
-                let ours = common.record_size_limit;
-                let ours = ours.ok_or(Error::Internal(InternalFault::MissingRecordSizeLimit))?;
+                let ours =
+                    keyed
+                        .offer
+                        .limit
+                        .ok_or(Fault::Extension(THIS, *ty, ExtensionRule::Unasked))?;
                 cx.records.confirm_record_limit(ours)?;
             }
         }
@@ -671,13 +682,10 @@ fn on_certificate(
     message: Received<'_>,
 ) -> Step<Client13> {
     // mTLS: the server's `CertificateRequest` may precede `Certificate`.
-    if message.kind() == hs_type::CERTIFICATE_REQUEST {
+    if message.name() == Message::CertificateRequest {
         let request = crate::tls::codec::parse_certificate_request_13(message.body())?;
-        let answer = cx.side.config.common.identity.as_ref().and_then(|own| {
-            let scheme = own.negotiate(
-                crate::tls::version::Version::Tls13,
-                &request.signature_algorithms,
-            )?;
+        let answer = cx.side.common.identity.as_ref().and_then(|own| {
+            let scheme = own.negotiate(ProtocolVersion::TLSv1_3, &request.signature_algorithms)?;
             Some(CertificateAnswer::Under(scheme))
         });
         #[cfg(test)]
@@ -691,7 +699,7 @@ fn on_certificate(
     // Nor a `CompressedCertificate` (RFC 8879): we never offer it.
     let certificates = Box::new(ServerCertificates::tls13(
         message.body(),
-        &keyed.extensions,
+        keyed.offer.extensions(),
     )?);
     keyed.transcript.update(message.raw());
     let next = ClientState::CertificateVerify(keyed, answer, certificates);
@@ -708,8 +716,7 @@ fn on_finished(
     let Keyed {
         mut transcript,
         prepared_signer,
-        random,
-        extensions: _,
+        offer,
         server: keys,
         client: handshake,
     } = keyed;
@@ -721,8 +728,8 @@ fn on_finished(
     // Derive the application traffic secrets over Hash(CH..server
     // Finished).
     let secrets = keys.schedule.application(&transcript.current_hash());
-    if let Some(log) = cx.side.config.common.key_log.as_ref() {
-        log.log_application_secrets(&random, &secrets);
+    if let Some(log) = cx.side.common.key_log.as_ref() {
+        log.log_application_secrets(&offer.random(), &secrets);
     }
     let exporter = Box::new(secrets.exporter);
     let application = Box::new(secrets.client);
@@ -743,7 +750,7 @@ fn on_finished(
         // The empty one goes out without a CertificateVerify, and the
         // server's policy decides (RFC 8446 §4.4.2).
         CertificateAnswer::Without => {
-            send(cx.records, &mut tail.transcript, &certificate_message(&[]))?;
+            send(cx.records, &mut tail.transcript, &certificate_message(None))?;
             return tail.finish(cx);
         }
         CertificateAnswer::Under(scheme) => scheme,
@@ -751,9 +758,9 @@ fn on_finished(
     // Built and hashed, but not sent before there is a signature.
     let signer = prepared_signer.ok_or(InternalFault::MissingSigner)?;
     let identity = Arc::clone(&signer.identity);
-    let certificate = certificate_message(identity.chain());
+    let certificate = certificate_message(Some(identity.chain()));
     let th = tail.transcript.hash_with(&certificate);
-    let content = certificate_verify_content(crate::tls::crypto::Sender::Client, &th);
+    let content = certificate_verify_content(Role::Client, &th);
     let flight = Box::new(UnsignedFlight {
         unsigned: Unsigned { scheme, content },
         certificate,
@@ -796,26 +803,21 @@ impl Tail {
     }
 }
 
-fn is_hello_retry_request(random: &Random) -> bool {
-    random == &crate::tls::codec::HRR_RANDOM
-}
-
 /// Whether a ServerHello or HelloRetryRequest selects TLS 1.3. It does so in
 /// `supported_versions`, where any other version is `illegal_parameter` (RFC
 /// 8446 §4.2.1): a hello that selects TLS 1.2 has no such extension.
 fn selects_tls13(hello: &ServerHello, message: Message) -> Result<bool, Error> {
     match ext::find(&hello.extensions, ExtensionType::SUPPORTED_VERSIONS) {
         None => Ok(false),
-        Some(body) => match ext::parse_selected_version(body, message)? {
-            ProtocolVersion::TLSv1_3 => Ok(true),
-            _ => Err(Fault::SelectedVersion(message).into()),
-        },
+        Some(body) => ext::parse_selected_version(body, message).map(|()| true),
     }
 }
 
 /// Our `Certificate`: `chain`, or the empty one that says there is none.
-fn certificate_message(chain: &[Vec<u8>]) -> Vec<u8> {
-    CertificateList::encode(chain, CertificateFormat::Tls13Client, |_| Vec::new())
+fn certificate_message(chain: Option<&crate::tls::CertChain>) -> Vec<u8> {
+    CertificateList::encode(chain, CertificateFormat::Tls13(Role::Client), |_| {
+        Vec::new()
+    })
 }
 
 #[cfg(test)]

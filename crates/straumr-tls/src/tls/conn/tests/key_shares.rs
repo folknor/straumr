@@ -5,13 +5,13 @@ use crate::tls::pair::Endpoint;
 use alloc::{boxed::Box, rc::Rc};
 
 /// The part of a share that is a point or an X25519 key. The rest is of ML-KEM.
-fn classical(group: NamedGroup, share: &mut [u8]) -> &mut [u8] {
+fn classical(group: GroupCode, share: &mut [u8]) -> &mut [u8] {
     match group {
-        NamedGroup::X25519MLKEM768 => {
+        GroupCode::X25519MLKEM768 => {
             let start = share.len() - 32;
             &mut share[start..]
         }
-        NamedGroup::SECP384R1MLKEM1024 => &mut share[..97],
+        GroupCode::SECP384R1MLKEM1024 => &mut share[..97],
         _ => share,
     }
 }
@@ -19,9 +19,9 @@ fn classical(group: NamedGroup, share: &mut [u8]) -> &mut [u8] {
 type Forge = Box<dyn Fn(&mut Vec<u8>)>;
 
 /// Every share here is framed as it should be. Each comes with the rule that it breaks.
-fn forgeries(group: NamedGroup, from_client: bool) -> Vec<(&'static str, KeyShareRule, Forge)> {
+fn forgeries(group: GroupCode, from_client: bool) -> Vec<(&'static str, KeyShareRule, Forge)> {
     use KeyShareRule as R;
-    let weierstrass = ![NamedGroup::X25519, NamedGroup::X25519MLKEM768].contains(&group);
+    let weierstrass = ![GroupCode::X25519, GroupCode::X25519MLKEM768].contains(&group);
     let mut all: Vec<(&str, R, Forge)> = alloc::vec![
         (
             "a byte short",
@@ -36,7 +36,7 @@ fn forgeries(group: NamedGroup, from_client: bool) -> Vec<(&'static str, KeyShar
             Box::new(move |share| classical(group, share).fill(0))
         ),
     ];
-    let hybrid = [NamedGroup::X25519MLKEM768, NamedGroup::SECP384R1MLKEM1024].contains(&group);
+    let hybrid = [GroupCode::X25519MLKEM768, GroupCode::SECP384R1MLKEM1024].contains(&group);
     if weierstrass {
         all.push((
             "off the curve",
@@ -64,7 +64,7 @@ fn forgeries(group: NamedGroup, from_client: bool) -> Vec<(&'static str, KeyShar
             "a coefficient out of range",
             R::EncapsulationKey,
             Box::new(move |share| {
-                let start = if group == NamedGroup::X25519MLKEM768 {
+                let start = if group == GroupCode::X25519MLKEM768 {
                     0
                 } else {
                     97
@@ -165,13 +165,16 @@ fn a_bad_share_is_an_illegal_parameter_for_every_group_version_and_role() {
         let wire = group.to_wire();
         for from_client in [true, false] {
             for old in [false, true] {
-                if old && !group.in_tls12() {
+                if old && group.tls12().is_none() {
                     continue;
                 }
                 for (what, rule, forge) in forgeries(wire, from_client) {
                     let (error, alert) = if old {
                         let (mut config, der) = rsa_server12();
-                        config.groups = crate::tls::groups::wire12(&crate::tls::NamedGroup::ALL);
+                        config.groups = crate::tls::NamedGroup::ALL
+                            .into_iter()
+                            .filter_map(crate::tls::NamedGroup::tls12)
+                            .collect();
                         let mut roots = RootCertStore::new();
                         roots.add_der(der).unwrap();
                         let client = || {

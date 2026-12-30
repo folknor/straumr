@@ -542,7 +542,6 @@ mod tests {
             (tls12, Use::Chain, [&both[..], &pkcs1, &any].concat()),
             (tls13, Use::Handshake, [&both[..], &pairs, &pq].concat()),
             (tls13, Use::Chain, [&both[..], &pkcs1, &pairs, &pq].concat()),
-            (ProtocolVersion::TLSv1_1, Use::Handshake, Vec::new()),
         ] {
             for code in 0..=u16::MAX {
                 let scheme = SignatureScheme::numbered(code);

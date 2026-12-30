@@ -15,7 +15,7 @@ use super::super::config::AlpnList;
 use super::super::conn::{ClientConnection, ServerConnection, ServerConnection12, ServerOpening};
 use super::super::error::{AlertDescription, Error, InternalFault};
 use super::super::limits::MAX_HS_PEEK;
-use super::super::version::{ProtocolVersion, Version};
+use super::super::version::ProtocolVersion;
 use super::ConfigRng;
 use super::engine::{EngineReport, Observed, SessionEngine};
 use super::translate::Downgrade;
@@ -135,10 +135,10 @@ impl SessionEngine for ServerSelector {
                     return (self, Err(InternalFault::HandshakeState.into()));
                 };
                 match version {
-                    Version::Tls13 => {
+                    ProtocolVersion::TLSv1_3 => {
                         Box::new(ServerConnection::opened(tls13, alpn, rng, io)).feed(&[])
                     }
-                    Version::Tls12 => {
+                    ProtocolVersion::TLSv1_2 => {
                         Box::new(ServerConnection12::opened(tls12, alpn, rng, io)).feed(&[])
                     }
                 }

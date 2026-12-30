@@ -115,7 +115,7 @@ fn pair13(
         loopback(),
         &mut rng,
         &[CipherSuite::AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let server = ServerConnection::new(config, crate::test_util::drbg(seed, b"s"));
     (client, server)
@@ -182,7 +182,7 @@ fn a_goodbye_keeps_the_limit_of_the_certificate_that_was_due() {
         (1020, None),
     ] {
         let (mut client, mut server) = mutual12(b"goodbye-limit");
-        client.side.config.options().certificate_message =
+        alloc::sync::Arc::make_mut(&mut client.side.common).certificate_message =
             CertificateMessageLimit::new(1024).unwrap();
         server.read_tls(&client.write_tls());
         server.process_new_packets().unwrap();

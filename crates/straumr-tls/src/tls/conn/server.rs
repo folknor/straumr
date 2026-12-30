@@ -14,24 +14,26 @@ use super::peer::{CertificateRequested, ClientAnswer, ClientIdentity, Demand, Ju
 use super::record13::ConnectionCore;
 use super::records::RecordBuffers;
 use crate::tls::InternalFault;
-#[cfg(test)]
-use crate::tls::codec::CipherSuite;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::offer::{Choice, ClientShare, DecodedHello, OfferedHello};
 use crate::tls::codec::{
     CertificateFormat, CertificateList, CertificateVerify, ClientHello, EncryptedExtensions,
-    ExtensionType, Finished, HRR_RANDOM, NamedGroup, Random, ServerHello, SignatureScheme,
+    ExtensionType, Finished, HRR_RANDOM, ServerHello, ServerRandom, SignatureScheme,
 };
+#[cfg(test)]
+use crate::tls::codec::{CipherSuite, GroupCode};
 use crate::tls::config::AlpnList;
 use crate::tls::crypto::{
-    KeySchedule, Secret, Suite13, TrafficSecret, Transcript, certificate_verify_content, kex,
+    ExporterSecret, KeySchedule, Suite13, TrafficSecret, Transcript, certificate_verify_content,
+    kex,
 };
 use crate::tls::limits::REJECTED_EARLY_DATA_BUDGET;
 use crate::tls::plan::{Request13, ServerPlan};
 use crate::tls::{
     Error, ExtensionRule, HandshakeField as Field, HandshakeMessage as Message, Negotiated,
-    ProtocolFault as Fault, ProtocolVersion, SigningKey, VersionFault,
+    ProtocolFault as Fault, SigningKey, VersionFault,
 };
+use crate::tls::{ProtocolVersion, Role};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -65,7 +67,7 @@ pub(crate) struct ServerConfig {
     /// is used. If the client sent no share for it, the server asks for one
     /// with a HelloRetryRequest (RFC 8446 §4.1.4) rather than take a worse
     /// group. With none in common the handshake fails.
-    pub(crate) groups: Vec<NamedGroup>,
+    pub(crate) groups: Vec<crate::tls::NamedGroup>,
     /// Supported suites in server preference order, resolved once at configuration.
     pub(crate) cipher_suites: Vec<Suite13>,
     /// What is asked of a client that has to authenticate.
@@ -74,7 +76,7 @@ pub(crate) struct ServerConfig {
 
 impl ServerConfig {
     #[cfg(test)]
-    pub(crate) fn with_groups(mut self, groups: Vec<NamedGroup>) -> Self {
+    pub(crate) fn with_groups(mut self, groups: Vec<crate::tls::NamedGroup>) -> Self {
         self.groups = groups;
         self
     }
@@ -106,7 +108,7 @@ impl ServerConfig {
             #[cfg(test)]
             chain_ocsp_responses,
 
-            groups: crate::tls::groups::wire(&plan.groups),
+            groups: plan.groups.clone(),
             cipher_suites: plan.suites13(),
         }
     }
@@ -145,8 +147,7 @@ impl ServerConfig {
 
     /// No overlap with the client offer aborts the certificate handshake.
     fn negotiate_sig_scheme(&self, offered: &[SignatureScheme]) -> Option<SignatureScheme> {
-        self.identity
-            .negotiate(crate::tls::version::Version::Tls13, offered)
+        self.identity.negotiate(ProtocolVersion::TLSv1_3, offered)
     }
 }
 
@@ -187,7 +188,7 @@ pub(crate) struct Asked {
     /// `message_hash(Hash(CH1)) || HRR` (RFC 8446 §4.4.1).
     transcript: Transcript,
     suite: Suite13,
-    pub(super) group: NamedGroup,
+    pub(super) group: crate::tls::NamedGroup,
     first: Ch1Immutable,
     /// The second hello is answered from the same protocols.
     alpn: AlpnList,
@@ -197,7 +198,7 @@ pub(crate) struct Asked {
 struct Signing {
     transcript: Transcript,
     /// ClientHello random, for key-log labelling.
-    random: Random,
+    random: crate::tls::codec::ClientRandom,
     keys: Box<FlightKeys>,
     /// Client handshake-traffic secret, for the client's Finished.
     client: Box<TrafficSecret>,
@@ -224,7 +225,7 @@ pub(crate) struct Flown {
     transcript: Transcript,
     handshake: Box<TrafficSecret>,
     read: Box<TrafficSecret>,
-    exporter: Box<Secret>,
+    exporter: Box<ExporterSecret>,
 }
 
 /// RFC 8446 §4.1.4. Keep every invariant extension, including unknown
@@ -374,7 +375,7 @@ impl<R: CryptoRng> Side for Server13<R> {
     type State = ServerState;
     type Handoff = core::convert::Infallible;
     #[cfg(feature = "ureq")]
-    const IS_CLIENT: bool = false;
+    const ROLE: Role = Role::Server;
 
     fn input<'a>(&self, state: &'a ServerState) -> Input<'a> {
         use ServerState::*;
@@ -396,7 +397,7 @@ impl<R: CryptoRng> Side for Server13<R> {
             }
             ServerState::Signature(_) => Err(Fault::BeforeServerFinished(message.name()).into()),
             ServerState::ClientCertificate(mut flown, requested) => {
-                let format = CertificateFormat::Tls13Client;
+                let format = ProtocolVersion::TLSv1_3;
                 let answer = requested.receive(format, &mut flown.transcript, message)?;
                 Ok(Progress::Continue(match answer {
                     ClientAnswer::Nothing(client) => ServerState::ClientFinished(flown, client),
@@ -506,13 +507,9 @@ fn on_client_hello<R: CryptoRng>(
     // The second hello has the same suites, so the choice stands.
     let suite = match &asked {
         Some(asked) => asked.suite,
-        None => super::choose_suite(
-            &config.cipher_suites,
-            |sp| sp.suite,
-            &ch.cipher_suites,
-            config.common.prefer_client_order,
-        )
-        .ok_or(Error::NothingInCommon(Negotiated::CipherSuite))?,
+        None => ch
+            .choose_suite(&config.cipher_suites, config.common.suite_order())
+            .ok_or(Error::NothingInCommon(Negotiated::CipherSuite))?,
     };
 
     offer.check_legacy13()?;
@@ -585,7 +582,7 @@ fn on_client_hello<R: CryptoRng>(
         Choice::Share(share) => share,
         Choice::Retry(group) => {
             let first = Ch1Immutable::from_ch(offer.hello, identities);
-            return ask_again(cx, transcript, first, suite, group.to_wire(), protocols);
+            return ask_again(cx, transcript, first, suite, group, protocols);
         }
     };
     let signing = start_flight(cx, ch, transcript, suite, share, &wants)?;
@@ -593,7 +590,7 @@ fn on_client_hello<R: CryptoRng>(
     // The signature input is the transcript hash
     // through Certificate.
     let th = signing.transcript.current_hash();
-    let content = certificate_verify_content(crate::tls::crypto::Sender::Server, &th);
+    let content = certificate_verify_content(Role::Server, &th);
     #[cfg(test)]
     {
         cx.side.signed_under = Some(scheme);
@@ -620,7 +617,7 @@ fn ask_again<R: CryptoRng>(
     mut transcript: Transcript,
     first: Ch1Immutable,
     suite: Suite13,
-    group: NamedGroup,
+    group: crate::tls::NamedGroup,
     alpn: AlpnList,
 ) -> Step<Server13<R>> {
     // RFC 8446 §4.4.1: rewrite the transcript so that subsequent hashes
@@ -630,7 +627,7 @@ fn ask_again<R: CryptoRng>(
     let hrr = ServerHello {
         random: HRR_RANDOM,
         session_id: session_id.clone(),
-        cipher_suite: suite.suite,
+        cipher_suite: suite.id.wire(),
         extensions: alloc::vec![ext::hrr_key_share(group), ext::server_supported_versions()],
     }
     .encode();
@@ -671,19 +668,19 @@ fn start_flight<R: CryptoRng>(
     wants: &Wanted,
 ) -> Result<Signing, Error> {
     // Server random and ephemeral key share.
-    let mut random: Random = [0u8; 32];
+    let mut random = ServerRandom([0; 32]);
     cx.side
         .rng
-        .try_fill_bytes(&mut random)
+        .try_fill_bytes(&mut random.0)
         .map_err(Error::Entropy)?;
-    let group = share.group.to_wire();
+    let group = share.group;
     let answer = kex::tls13::server(share, &mut cx.side.rng)?;
 
     // ServerHello with the selected suite and key share.
     let server_hello = ServerHello {
         random,
         session_id: ch.session_id.clone(),
-        cipher_suite: suite.suite,
+        cipher_suite: suite.id.wire(),
         extensions: alloc::vec![answer.share, ext::server_supported_versions(),],
     }
     .encode();
@@ -708,7 +705,7 @@ fn start_flight<R: CryptoRng>(
     let config = cx.side.config.active()?;
     cx.records.set_write(keys.server.crypter());
     let inbound_limit = config.common.record_size_limit;
-    let inbound_limit = inbound_limit.filter(|_| cx.records.record_size_limits().0.is_some());
+    let inbound_limit = inbound_limit.filter(|_| cx.records.record_size_limits().send.is_some());
     cx.records
         .install_handshake_read(Message::ClientHello, client.crypter(), inbound_limit)?;
     // Send one dummy CCS after ServerHello unless we already sent it
@@ -717,16 +714,13 @@ fn start_flight<R: CryptoRng>(
 
     // Encrypted server flight. With mTLS we also emit CertificateRequest
     // after EE (RFC 8446 §4.3.2).
-    cx.observed.alpn = wants.alpn.as_ref().map(|n| n.bytes().to_vec());
+    cx.observed.alpn = wants.alpn.clone();
     let mut extensions = Vec::new();
     if let Some(p) = &wants.alpn {
         extensions.push(ext::alpn_answer(p));
     }
     if let Some(limit) = inbound_limit {
-        extensions.push(ext::record_size_limit(
-            limit,
-            crate::tls::version::Version::Tls13,
-        ));
+        extensions.push(ext::record_size_limit(limit, ProtocolVersion::TLSv1_3));
     }
     let extensions = EncryptedExtensions(extensions).encode();
     send(cx.records, &mut transcript, &extensions)?;
@@ -748,7 +742,7 @@ fn start_flight<R: CryptoRng>(
 impl ServerConfig {
     fn certificate(&self, wants: &Wanted) -> Vec<u8> {
         let chain = self.identity.chain();
-        CertificateList::encode(chain, CertificateFormat::Tls13Server, |i| {
+        CertificateList::encode(Some(chain), CertificateFormat::Tls13(Role::Server), |i| {
             let mut extensions = Vec::new();
             // Only the leaf carries staples and only when requested.
             if i == 0

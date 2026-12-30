@@ -11,12 +11,10 @@
 use super::completion::{PeerEvidence, Shown};
 use super::engine::Received;
 use super::keys12::Hello12;
+use crate::tls::Role;
 use crate::tls::codec::handshake12::{ServerKeyExchange, signed_message};
-use crate::tls::codec::{
-    CertificateFormat, CertificateList, CertificateVerify, NamedGroup, SignatureScheme,
-};
+use crate::tls::codec::{CertificateFormat, CertificateList, CertificateVerify, SignatureScheme};
 use crate::tls::config::PeerRole;
-use crate::tls::crypto::Sender;
 use crate::tls::crypto::{SigKind, Transcript, certificate_verify_content, verify_signature};
 use crate::tls::opts::{ClientCommon, ServerCommon};
 use crate::tls::pki::{CertificateReason, Fault, Judgement, RootCertStore, decode_peer};
@@ -29,7 +27,6 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use straumr_crypto::keys::AnyPublicKey;
-use straumr_diagnostics::TlsRole;
 
 mod evaluate;
 mod presented;
@@ -64,7 +61,7 @@ impl VerifiedServer {
 }
 
 impl PeerEvidence for VerifiedServer {
-    const FINISHED12: Sender = Sender::Server;
+    const ROLE: Role = Role::Server;
 
     fn into_shown(self) -> Shown {
         Shown::Server(self.certificates.for_reporting())
@@ -91,7 +88,7 @@ impl ServerCertificates {
             HandshakeMessage::CertificateVerify,
             scheme,
             &key,
-            &certificate_verify_content(Sender::Server, &transcript.current_hash()),
+            &certificate_verify_content(Role::Server, &transcript.current_hash()),
             signature,
             common.rules.signatures(),
         )?;
@@ -108,7 +105,7 @@ impl ServerCertificates {
         self,
         common: &ClientCommon,
         name: Option<&crate::tls::ReferenceName>,
-        (groups, schemes): (&[NamedGroup], &[SignatureScheme]),
+        (groups, schemes): (&[crate::tls::NamedGroup], &[SignatureScheme]),
         hello: &Hello12,
         transcript: &mut Transcript,
         message: Received<'_>,
@@ -116,10 +113,7 @@ impl ServerCertificates {
         const THIS: HandshakeMessage = HandshakeMessage::ServerKeyExchange;
         let exchange = ServerKeyExchange::decode(message.body())?;
         // A spanning advertisement also names TLS 1.3-only exchanges.
-        if !groups.contains(&exchange.group)
-            || !crate::tls::NamedGroup::from_wire(exchange.group)
-                .is_some_and(crate::tls::NamedGroup::in_tls12)
-        {
+        if !groups.contains(&exchange.group.name()) {
             return Err(ProtocolFault::UnofferedGroup12.into());
         }
         // RFC 5246 §7.4.3: the signature's (hash, signature) pair "MUST be
@@ -138,7 +132,11 @@ impl ServerCertificates {
             }
             match key {
                 // Not a lack of common ground: the server saw our groups.
-                AnyPublicKey::Ecdsa(key) if !admits_signing_curve(groups, key.curve()) => {
+                AnyPublicKey::Ecdsa(key)
+                    if !groups
+                        .iter()
+                        .any(|g| g.signing_curve() == Some(key.curve())) =>
+                {
                     Err(ProtocolFault::CertificateCurve.into())
                 }
                 // The groups limit no other kind.
@@ -184,17 +182,6 @@ fn verify_message13<'a>(
     Ok(verify)
 }
 
-/// Whether a client with these groups can be shown a certificate on `curve`. RFC 8422
-/// §5.3 has them limit it, whatever the key exchange uses.
-pub(super) fn admits_signing_curve(
-    groups: &[NamedGroup],
-    curve: straumr_crypto::ec::CurveId,
-) -> bool {
-    groups
-        .iter()
-        .any(|&group| crate::tls::groups::signing_curve(group) == Some(curve))
-}
-
 /// Who a client is, as far as the policy of the server wants to know. An anonymous one is only
 /// had from a policy that takes it.
 pub(crate) struct ClientIdentity(Option<ProvenClient>);
@@ -212,7 +199,7 @@ impl ClientIdentity {
 }
 
 impl PeerEvidence for ClientIdentity {
-    const FINISHED12: Sender = Sender::Client;
+    const ROLE: Role = Role::Client;
 
     fn into_shown(self) -> Shown {
         self.0
@@ -261,12 +248,16 @@ impl CertificateRequested {
     /// has to be one.
     pub(super) fn receive(
         self,
-        format: CertificateFormat,
+        version: ProtocolVersion,
         transcript: &mut Transcript,
         message: Received<'_>,
     ) -> Result<ClientAnswer, Error> {
         // Nor a `CompressedCertificate` (RFC 8879): we never ask for one.
-        let list = certificate_list(message.body(), format, TlsRole::Server)?;
+        let format = match version {
+            ProtocolVersion::TLSv1_2 => CertificateFormat::Tls12(Role::Client),
+            ProtocolVersion::TLSv1_3 => CertificateFormat::Tls13(Role::Client),
+        };
+        let list = certificate_list(message.body(), format)?;
         let answer = match CertChain::new(list.into_chain()) {
             None if self.auth.required => return Err(Error::CertificateRequired),
             None => ClientAnswer::Nothing(ClientIdentity(None)),
@@ -307,7 +298,7 @@ impl JudgedClient {
         message: Received<'_>,
     ) -> Result<ClientIdentity, Error> {
         let CertificateVerify { scheme, signature } = verify_message13(message, offered)?;
-        let content = certificate_verify_content(Sender::Client, &transcript.current_hash());
+        let content = certificate_verify_content(Role::Client, &transcript.current_hash());
         self.verify(ProtocolVersion::TLSv1_3, scheme, &content, signature)?;
         transcript.update(message.raw());
         Ok(self.proven(scheme))

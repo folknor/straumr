@@ -3,9 +3,9 @@
 //! order applies to both shares and the input to HKDF-Extract.
 
 use super::ecdhe::{Curve, EcdheKey};
-use crate::tls::codec::{NamedGroup as Group, RawExtension, extension};
-use crate::tls::groups::Exchange;
+use crate::tls::codec::{RawExtension, extension};
 use crate::tls::{Error, HandshakeMessage, InternalFault, KeyShareRule, ProtocolFault};
+use crate::tls::{NamedGroup as Group, groups::Exchange};
 use alloc::vec::Vec;
 use straumr_crypto::ec::CurveId;
 use straumr_crypto::mlkem::{
@@ -26,19 +26,9 @@ enum Material<X, P> {
 }
 type Reserved = Material<KeySeeds, KeySeeds>;
 type Sent = Material<MlKem768DecapsKey, MlKem1024DecapsKey>;
-impl<X, P> Material<X, P> {
-    fn group(&self) -> Option<Group> {
-        let kind = match self {
-            Self::Ecdhe(EcdheKey::X25519(_)) => Exchange::Classical(Curve::X25519),
-            Self::Ecdhe(EcdheKey::Nist(k)) => Exchange::Classical(Curve::Nist(k.curve())),
-            Self::X25519MlKem768(..) => Exchange::Kem768ThenX,
-            Self::P384MlKem1024(..) => Exchange::P384ThenKem1024,
-        };
-        crate::tls::NamedGroup::ALL
-            .into_iter()
-            .find(|g| g.exchange() == kind)
-            .map(crate::tls::NamedGroup::to_wire)
-    }
+struct Entry<K> {
+    group: Group,
+    key: K,
 }
 
 pub(crate) struct Shared(EcdheSecret);
@@ -56,12 +46,6 @@ impl Shared {
 type EcdheSecret = Zeroizing<Vec<u8>>;
 
 const P384: Curve = Curve::Nist(CurveId::P384);
-
-fn exchange(group: Group) -> Result<Exchange, Error> {
-    crate::tls::NamedGroup::from_wire(group)
-        .map(crate::tls::NamedGroup::exchange)
-        .ok_or(InternalFault::UnsupportedGroup.into())
-}
 
 /// Both shares and the input to HKDF use the same component order.
 #[derive(Clone, Copy)]
@@ -94,7 +78,7 @@ impl Layout {
 
 impl Reserved {
     fn new(group: Group, rng: &mut impl CryptoRng) -> Result<Self, Error> {
-        Ok(match exchange(group)? {
+        Ok(match group.exchange() {
             Exchange::Classical(curve) => Self::Ecdhe(EcdheKey::generate(curve, rng)?),
             Exchange::Kem768ThenX => Self::X25519MlKem768(
                 EcdheKey::generate(Curve::X25519, rng)?,
@@ -127,29 +111,32 @@ impl Reserved {
 /// Only these keys can answer a ServerHello. The encoded extension
 /// travels with them to replay the identical bytes on a cookie-only HRR.
 pub(crate) struct Shares {
-    keys: Vec<Sent>,
+    keys: Vec<Entry<Sent>>,
     extension: RawExtension,
 }
 
 impl Shares {
-    fn new(entries: impl ExactSizeIterator<Item = Reserved>) -> Result<Self, Error> {
+    fn new(entries: impl ExactSizeIterator<Item = Entry<Reserved>>) -> Self {
         let mut shares = Vec::with_capacity(entries.len());
         let mut keys = Vec::with_capacity(entries.len());
-        for reservation in entries {
-            let group = reservation.group().ok_or(InternalFault::UnsupportedGroup)?;
+        for Entry {
+            group,
+            key: reservation,
+        } in entries
+        {
             let (share, key) = reservation.share();
             shares.push((group, super::outgoing(share)));
-            keys.push(key);
+            keys.push(Entry { group, key });
         }
-        Ok(Self {
+        Self {
             keys,
             extension: extension::client_key_shares(&shares),
-        })
+        }
     }
 }
 
 pub(crate) struct ClientExchange {
-    reserved: Vec<Reserved>,
+    reserved: Vec<Entry<Reserved>>,
     sent: Shares,
 }
 
@@ -162,23 +149,22 @@ impl ClientExchange {
         let mut reserved = Vec::with_capacity(groups.len().saturating_sub(first.len()));
         let mut send = Vec::with_capacity(first.len());
         for &group in groups {
-            let entry = Reserved::new(group, rng)?;
+            let entry = Entry {
+                group,
+                key: Reserved::new(group, rng)?,
+            };
             if first.contains(&group) {
                 send.push(entry);
             } else {
                 reserved.push(entry);
             }
         }
-        if !send
-            .iter()
-            .map(Material::group)
-            .eq(first.iter().copied().map(Some))
-        {
+        if !send.iter().map(|e| e.group).eq(first.iter().copied()) {
             return Err(InternalFault::FirstShares.into());
         }
         Ok(Self {
             reserved,
-            sent: Shares::new(send.into_iter())?,
+            sent: Shares::new(send.into_iter()),
         })
     }
 
@@ -193,15 +179,15 @@ impl ClientExchange {
         if let Some(group) = group {
             let selected = unused
                 .into_iter()
-                .find(|key| key.group() == Some(group))
+                .find(|key| key.group == group)
                 .ok_or_else(|| {
-                    if self.sent.keys.iter().any(|key| key.group() == Some(group)) {
+                    if self.sent.keys.iter().any(|key| key.group == group) {
                         ProtocolFault::RetryShared
                     } else {
                         ProtocolFault::RetryUnoffered
                     }
                 })?;
-            self.sent = Shares::new(core::iter::once(selected))?;
+            self.sent = Shares::new(core::iter::once(selected));
         }
         Ok(self.sent)
     }
@@ -221,9 +207,9 @@ impl Shares {
         let key = self
             .keys
             .iter()
-            .find(|key| key.group() == Some(group))
+            .find(|key| key.group == group)
             .ok_or(ProtocolFault::UnsharedGroup)?;
-        match key {
+        match &key.key {
             Sent::Ecdhe(key) => key.agree(peer, FROM),
             Sent::X25519MlKem768(key, dk) => {
                 let (x, ct) =
@@ -253,7 +239,7 @@ pub(crate) fn server(
     share: crate::tls::codec::offer::ClientShare<'_>,
     rng: &mut impl CryptoRng,
 ) -> Result<Answer, Error> {
-    let group = share.group.to_wire();
+    let group = share.group;
     let (bytes, secret) = answer(group, share.bytes, rng)?;
     Ok(Answer {
         share: extension::server_key_share(group, &super::outgoing(bytes)),
@@ -268,7 +254,7 @@ fn answer(
 ) -> Result<(Vec<u8>, EcdheSecret), Error> {
     const FROM: HandshakeMessage = HandshakeMessage::ClientHello;
     let bad_key = || ProtocolFault::KeyShare(FROM, KeyShareRule::EncapsulationKey);
-    match exchange(group)? {
+    match group.exchange() {
         Exchange::Classical(curve) => {
             let key = EcdheKey::generate(curve, rng)?;
             let dh = key.agree(peer, FROM)?;
@@ -337,21 +323,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_engine_must_choose_a_supported_group() {
-        let mut rng = crate::test_util::drbg(b"unsupported", b"nonce");
-        let group = Group::numbered(0x0a0a);
-        let expected = Some(InternalFault::UnsupportedGroup.into());
-        assert_eq!(Reserved::new(group, &mut rng).err(), expected);
-        assert_eq!(answer(group, &[], &mut rng).err(), expected);
+    fn unknown_groups_cannot_enter_the_exchange() {
+        assert_eq!(Group::from_codepoint(0x0a0a), None);
     }
 
     #[test]
     fn first_shares_follow_the_order_of_the_offer() {
-        let (x, p) = (Group::X25519, Group::SECP256R1);
+        let (x, p) = (Group::X25519, Group::Secp256r1);
         let mut rng = crate::test_util::drbg(b"first shares", b"nonce");
         let mut first = |shares: &[Group]| ClientExchange::new(&[x, p], shares, &mut rng).err();
         assert_eq!(first(&[x, p]), None);
-        for shares in [&[p, x][..], &[Group::SECP384R1]] {
+        for shares in [&[p, x][..], &[Group::Secp384r1]] {
             assert_eq!(first(shares), Some(InternalFault::FirstShares.into()));
         }
     }

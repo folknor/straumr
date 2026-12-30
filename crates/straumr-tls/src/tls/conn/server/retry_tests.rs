@@ -7,8 +7,8 @@ fn retry_keeps_unknown_extensions_and_psk_order() {
     };
     let psk = |id: u8| ext::client_pre_shared_key(&[(&[id], 32)]);
     let mut hello = ClientHello {
-        legacy_version: 0x0303,
-        random: [1; 32],
+        legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
+        random: crate::tls::codec::ClientRandom([1; 32]),
         session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::numbered(0x1301)],
         extensions: alloc::vec![(ExtensionType::numbered(0xff11), alloc::vec![7]), psk(3)],
@@ -17,7 +17,7 @@ fn retry_keeps_unknown_extensions_and_psk_order() {
     // RFC 8446 §4.1.4. Check the snapshot itself as well, since
     // the later legacy_version check gives the same alert on the wire.
     let mut changed = hello.clone();
-    changed.legacy_version -= 1;
+    changed.legacy_version = crate::tls::codec::VersionCode::from_u16(0x0302);
     assert_eq!(
         first.verify_ch2_matches(&snapshot(&changed), false, 32),
         Err(Fault::RetryChanged(Field::LegacyVersion).into())
@@ -81,8 +81,8 @@ fn the_first_change_is_named() {
     const A: ExtensionType = ExtensionType::numbered(1);
     const B: ExtensionType = ExtensionType::numbered(2);
     let first = ClientHello {
-        legacy_version: 0x0303,
-        random: [1; 32],
+        legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
+        random: crate::tls::codec::ClientRandom([1; 32]),
         session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::numbered(1), CipherSuite::numbered(2)],
         extensions: alloc::vec![(A, Vec::new()), (B, Vec::new())],
@@ -106,8 +106,11 @@ fn the_first_change_is_named() {
         ),
         (|ch| ch.cipher_suites.reverse(), Field::CipherSuites),
         (|ch| ch.session_id = alloc::vec![1].into(), Field::SessionId),
-        (|ch| ch.random[0] ^= 1, Field::Random),
-        (|ch| ch.legacy_version -= 1, Field::LegacyVersion),
+        (|ch| ch.random.0[0] ^= 1, Field::Random),
+        (
+            |ch| ch.legacy_version = crate::tls::codec::VersionCode::from_u16(0x0302),
+            Field::LegacyVersion,
+        ),
     ];
     let mut second = first.clone();
     for (change, field) in changes {

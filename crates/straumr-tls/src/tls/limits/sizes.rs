@@ -1,4 +1,5 @@
-use crate::tls::ConfigError;
+use crate::tls::{ConfigError, ProtocolVersion};
+
 /// RFC 8449 protected plaintext limit from 64 through 16,385 bytes.
 /// TLS 1.3 includes the inner content type. A connection that is for TLS 1.2 alone
 /// announces 16,384 at most.
@@ -6,11 +7,12 @@ use crate::tls::ConfigError;
 pub struct RecordSizeLimit(u16);
 impl RecordSizeLimit {
     pub fn new(bytes: u16) -> Result<Self, ConfigError> {
-        if (super::MIN_RECORD_SIZE_LIMIT..=super::MAX_RECORD_SIZE_LIMIT).contains(&bytes) {
-            Ok(Self(bytes))
-        } else {
-            Err(ConfigError::RecordSizeLimit)
-        }
+        Self::checked(bytes).ok_or(ConfigError::RecordSizeLimit)
+    }
+    pub(crate) fn checked(bytes: u16) -> Option<Self> {
+        (super::MIN_RECORD_SIZE_LIMIT..=super::MAX_RECORD_SIZE_LIMIT)
+            .contains(&bytes)
+            .then_some(Self(bytes))
     }
     pub fn bytes(self) -> u16 {
         self.0
@@ -19,19 +21,37 @@ impl RecordSizeLimit {
     /// What to tell the peer in a message of `version` alone. TLS 1.2 has no inner
     /// content type to count, and more than its records hold may not be named
     /// (RFC 8449 §4). A hello for both versions names what TLS 1.3 allows.
-    pub(crate) fn announced(self, version: crate::tls::version::Version) -> u16 {
+    pub(crate) fn announced(self, version: ProtocolVersion) -> u16 {
         self.0
             .min(super::MAX_RECORD_SIZE_LIMIT - 1 + version.inner_type())
     }
 
-    pub(crate) fn send_cap(self, version: crate::tls::version::Version) -> usize {
-        usize::from(self.announced(version) - version.inner_type())
-    }
-
     /// TLS 1.3 counts the entire inner plaintext, including any padding.
-    pub(crate) fn accepts_inbound(self, version: crate::tls::version::Version, len: usize) -> bool {
+    pub(crate) fn accepts_inbound(self, version: ProtocolVersion, len: usize) -> bool {
         len <= usize::from(self.announced(version))
     }
+}
+
+/// The peer's advertisement bounds our writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PeerLimit(RecordSizeLimit);
+impl PeerLimit {
+    pub(crate) fn decode(bytes: u16) -> Option<Self> {
+        RecordSizeLimit::checked(bytes).map(Self)
+    }
+    pub(crate) fn send_cap(self, version: ProtocolVersion) -> usize {
+        usize::from(self.0.announced(version) - version.inner_type())
+    }
+    #[cfg(test)]
+    pub(crate) fn bytes(self) -> u16 {
+        self.0.bytes()
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct RecordLimits {
+    pub(crate) send: Option<PeerLimit>,
+    pub(crate) receive: Option<RecordSizeLimit>,
 }
 
 /// How many bytes the Certificate message of a peer may have, its header of four included: from 1 KiB to 512 KiB.
@@ -72,17 +92,17 @@ fn configured_limits() {
         assert_eq!(RecordSizeLimit::new(n), Err(ConfigError::RecordSizeLimit));
     }
     for (version, min_cap, max_len) in [
-        (crate::tls::version::Version::Tls12, 64, 16384),
-        (crate::tls::version::Version::Tls13, 63, 16385),
+        (ProtocolVersion::TLSv1_2, 64, 16384),
+        (ProtocolVersion::TLSv1_3, 63, 16385),
     ] {
         let min = RecordSizeLimit::new(64).unwrap();
-        assert_eq!(min.send_cap(version), min_cap);
+        assert_eq!(PeerLimit::decode(64).unwrap().send_cap(version), min_cap);
         assert!(min.accepts_inbound(version, 64));
         assert!(!min.accepts_inbound(version, 65));
         let max = RecordSizeLimit::new(16385).unwrap();
         assert_eq!(usize::from(max.announced(version)), max_len);
         assert_eq!(min.announced(version), 64);
-        assert_eq!(max.send_cap(version), 16384);
+        assert_eq!(PeerLimit::decode(16385).unwrap().send_cap(version), 16384);
         assert!(max.accepts_inbound(version, max_len));
         assert!(!max.accepts_inbound(version, max_len + 1));
     }

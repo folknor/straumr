@@ -5,7 +5,7 @@
 //! the bodies of the specific extensions a TLS 1.3 handshake needs.
 
 use super::{
-    Cursor, ExtensionType, NamedGroup, RawExtension, SignatureScheme, put_u8, put_u16, with_len_u8,
+    Cursor, ExtensionType, GroupCode, RawExtension, SignatureScheme, put_u8, put_u16, with_len_u8,
     with_len_u16, with_len_u24,
 };
 use crate::tls::limits::{MAX_RECORD_SIZE_LIMIT, MIN_PSK_BINDER};
@@ -70,11 +70,11 @@ readers!(Staple, Certificate, STATUS_REQUEST => Ocsp, STAPLED_CRL => Crl);
 /// Where both hold, the first is reported.
 pub(crate) fn check_response(
     ty: ExtensionType,
-    offered: &[ExtensionType],
+    offered: &[RawExtension],
     message: Message,
 ) -> Result<(), Error> {
     let unasked = ty == ExtensionType::COOKIE && message == Message::HelloRetryRequest;
-    if !unasked && !offered.contains(&ty) {
+    if !unasked && find(offered, ty).is_none() {
         return Err(ProtocolFault::Extension(message, ty, ExtensionRule::Unasked).into());
     }
     if ty.places().is_some_and(|places| places.contains(&message)) {
@@ -155,20 +155,28 @@ fn parse_u16_list(body: &[u8], place: Place) -> Result<Vec<u16>, Error> {
 
 /// Parses the server's selected version from the `supported_versions` of a ServerHello or a
 /// HelloRetryRequest (a bare `u16`).
-pub(crate) fn parse_selected_version(
-    body: &[u8],
-    message: Message,
-) -> Result<ProtocolVersion, Error> {
+pub(crate) fn parse_selected_version(body: &[u8], message: Message) -> Result<(), Error> {
     let place = message.extension(ExtensionType::SUPPORTED_VERSIONS);
-    parse_u16(body, place).map(ProtocolVersion::from_u16)
+    if ProtocolVersion::from_codepoint(parse_u16(body, place)?) == Some(ProtocolVersion::TLSv1_3) {
+        Ok(())
+    } else {
+        Err(ProtocolFault::SelectedVersion(message).into())
+    }
 }
 
 /// `supported_groups` listing the given groups.
-pub(crate) fn supported_groups_list(groups: &[NamedGroup]) -> RawExtension {
+pub(crate) fn local_groups(groups: &[crate::tls::NamedGroup]) -> RawExtension {
+    encode_groups(groups.iter().map(|g| g.codepoint()))
+}
+#[cfg(test)]
+pub(crate) fn supported_groups_list(groups: &[GroupCode]) -> RawExtension {
+    encode_groups(groups.iter().map(|g| g.codepoint()))
+}
+fn encode_groups(groups: impl Iterator<Item = u16>) -> RawExtension {
     let mut body = Vec::new();
     with_len_u16(&mut body, |b| {
         for g in groups {
-            put_u16(b, g.codepoint());
+            put_u16(b, g);
         }
     });
     (ExtensionType::SUPPORTED_GROUPS, body)
@@ -179,9 +187,9 @@ pub(crate) fn supported_groups_list(groups: &[NamedGroup]) -> RawExtension {
 pub(crate) fn parse_supported_groups(
     body: &[u8],
     message: Message,
-) -> Result<Vec<NamedGroup>, Error> {
+) -> Result<Vec<GroupCode>, Error> {
     let groups = parse_u16_list(body, message.extension(ExtensionType::SUPPORTED_GROUPS))?;
-    Ok(groups.into_iter().map(NamedGroup::from_wire).collect())
+    Ok(groups.into_iter().map(GroupCode::from_wire).collect())
 }
 
 /// `signature_algorithms_cert` listing `schemes`, in order. The list may not be empty
@@ -274,7 +282,10 @@ fn alpn_with_budget(
 }
 
 /// Parses an ALPN extension body. Returns the list of protocol names.
-pub(crate) fn parse_alpn(body: &[u8], message: Message) -> Result<Vec<Vec<u8>>, Error> {
+pub(crate) fn parse_alpn(
+    body: &[u8],
+    message: Message,
+) -> Result<Vec<crate::tls::config::AlpnName>, Error> {
     let place = message.extension(ExtensionType::ALPN);
     let mut outer = Cursor::new(body);
     let list = outer.vec_u16(place)?;
@@ -286,10 +297,10 @@ pub(crate) fn parse_alpn(body: &[u8], message: Message) -> Result<Vec<Vec<u8>>, 
     let mut out = Vec::new();
     while !c.is_empty() {
         let p = c.vec_u8(place)?;
-        if p.is_empty() {
-            return Err(place.breaks(FormRule::EmptyEntry));
-        }
-        out.push(p.to_vec());
+        out.push(
+            crate::tls::config::AlpnName::checked(p)
+                .ok_or_else(|| place.breaks(FormRule::EmptyEntry))?,
+        );
     }
     Ok(out)
 }
@@ -363,7 +374,7 @@ pub(crate) fn check_empty(
 /// the maximum plaintext fragment the peer may send us.
 pub(crate) fn record_size_limit(
     limit: crate::tls::RecordSizeLimit,
-    version: crate::tls::version::Version,
+    version: ProtocolVersion,
 ) -> RawExtension {
     encode_record_limit(limit.announced(version))
 }
@@ -387,10 +398,10 @@ fn encode_record_limit(limit: u16) -> RawExtension {
 pub(crate) fn parse_record_size_limit(
     body: &[u8],
     message: Message,
-) -> Result<crate::tls::RecordSizeLimit, Error> {
+) -> Result<crate::tls::limits::PeerLimit, Error> {
     let limit = parse_u16(body, message.extension(ExtensionType::RECORD_SIZE_LIMIT))?;
-    crate::tls::RecordSizeLimit::new(limit)
-        .map_err(|_| ProtocolFault::RecordSizeLimit(message).into())
+    crate::tls::limits::PeerLimit::decode(limit)
+        .ok_or(ProtocolFault::RecordSizeLimit(message).into())
 }
 
 /// Parses a `record_size_limit` extension body as received by a **server**.
@@ -402,11 +413,11 @@ pub(crate) fn parse_record_size_limit(
 /// `illegal_parameter`.
 pub(crate) fn parse_record_size_limit_server(
     body: &[u8],
-) -> Result<crate::tls::RecordSizeLimit, Error> {
+) -> Result<crate::tls::limits::PeerLimit, Error> {
     const THIS: Message = Message::ClientHello;
     let limit = parse_u16(body, THIS.extension(ExtensionType::RECORD_SIZE_LIMIT))?;
-    crate::tls::RecordSizeLimit::new(limit.min(MAX_RECORD_SIZE_LIMIT))
-        .map_err(|_| ProtocolFault::RecordSizeLimit(THIS).into())
+    crate::tls::limits::PeerLimit::decode(limit.min(MAX_RECORD_SIZE_LIMIT))
+        .ok_or(ProtocolFault::RecordSizeLimit(THIS).into())
 }
 
 /// `status_request` for a ClientHello opting into OCSP stapling
@@ -592,33 +603,35 @@ pub(crate) fn parse_server_name(body: &[u8]) -> Result<Option<alloc::string::Str
 }
 
 /// `key_share` for a ClientHello: a list of offered group/public-key entries.
-pub(crate) fn client_key_shares(shares: &[(NamedGroup, Vec<u8>)]) -> RawExtension {
+pub(crate) fn client_key_shares<G: Copy + Into<GroupCode>>(
+    shares: &[(G, Vec<u8>)],
+) -> RawExtension {
     let mut body = Vec::new();
     with_len_u16(&mut body, |list| {
         for (group, key) in shares {
-            encode_key_share_entry(list, *group, key);
+            encode_key_share_entry(list, (*group).into(), key);
         }
     });
     (ExtensionType::KEY_SHARE, body)
 }
 
 /// `key_share` for a ServerHello: a single selected group/public-key entry.
-pub(crate) fn server_key_share(group: NamedGroup, public_key: &[u8]) -> RawExtension {
+pub(crate) fn server_key_share(group: crate::tls::NamedGroup, public_key: &[u8]) -> RawExtension {
     let mut body = Vec::new();
-    encode_key_share_entry(&mut body, group, public_key);
+    encode_key_share_entry(&mut body, group.to_wire(), public_key);
     (ExtensionType::KEY_SHARE, body)
 }
 
 /// `key_share` for a HelloRetryRequest: just the `selected_group` u16
 /// (RFC 8446 §4.2.8), no public key. The client is being asked to redo
 /// CH with a share for this group.
-pub(crate) fn hrr_key_share(group: NamedGroup) -> RawExtension {
+pub(crate) fn hrr_key_share(group: crate::tls::NamedGroup) -> RawExtension {
     let mut body = Vec::new();
     put_u16(&mut body, group.codepoint());
     (ExtensionType::KEY_SHARE, body)
 }
 
-fn encode_key_share_entry(out: &mut Vec<u8>, group: NamedGroup, public_key: &[u8]) {
+fn encode_key_share_entry(out: &mut Vec<u8>, group: GroupCode, public_key: &[u8]) {
     put_u16(out, group.codepoint());
     with_len_u16(out, |b| b.extend_from_slice(public_key));
 }
@@ -626,30 +639,33 @@ fn encode_key_share_entry(out: &mut Vec<u8>, group: NamedGroup, public_key: &[u8
 /// Parses a ServerHello `key_share` (a single `KeyShareEntry`).
 #[derive(Clone, Copy)]
 pub(crate) struct ServerShare<'a> {
-    pub(crate) group: NamedGroup,
+    pub(crate) group: crate::tls::NamedGroup,
     pub(crate) bytes: &'a [u8],
 }
 pub(crate) fn parse_server_key_share(body: &[u8]) -> Result<ServerShare<'_>, Error> {
     let place = Message::ServerHello.extension(ExtensionType::KEY_SHARE);
     let mut c = Cursor::new(body);
-    let group = NamedGroup::from_wire(c.u16(place)?);
+    let group = GroupCode::from_wire(c.u16(place)?);
     let key = c.vec_u16(place)?;
     if key.is_empty() {
         let share = Message::ServerHello.field(Field::KeyShare);
         return Err(share.breaks(FormRule::Empty));
     }
     c.end(place)?;
+    let group =
+        crate::tls::NamedGroup::from_wire(group).ok_or(crate::tls::ProtocolFault::UnsharedGroup)?;
     Ok(ServerShare { group, bytes: key })
 }
 
 /// Parses a HelloRetryRequest `key_share` (just a `selected_group` u16).
-pub(crate) fn parse_hrr_key_share(body: &[u8]) -> Result<NamedGroup, Error> {
+pub(crate) fn parse_hrr_key_share(body: &[u8]) -> Result<crate::tls::NamedGroup, Error> {
     let place = Message::HelloRetryRequest.extension(ExtensionType::KEY_SHARE);
-    parse_u16(body, place).map(NamedGroup::from_wire)
+    crate::tls::NamedGroup::from_codepoint(parse_u16(body, place)?)
+        .ok_or(crate::tls::ProtocolFault::RetryUnoffered.into())
 }
 
 /// Parses a ClientHello `key_share` (a list of `KeyShareEntry`).
-pub(crate) fn parse_client_key_shares(body: &[u8]) -> Result<Vec<(NamedGroup, Vec<u8>)>, Error> {
+pub(crate) fn parse_client_key_shares(body: &[u8]) -> Result<Vec<(GroupCode, Vec<u8>)>, Error> {
     let place = Message::ClientHello.extension(ExtensionType::KEY_SHARE);
     let mut outer = Cursor::new(body);
     let list = outer.vec_u16(place)?;
@@ -657,7 +673,7 @@ pub(crate) fn parse_client_key_shares(body: &[u8]) -> Result<Vec<(NamedGroup, Ve
     let mut c = Cursor::entries(list);
     let mut shares = Vec::new();
     while !c.is_empty() {
-        let group = NamedGroup::from_wire(c.u16(place)?);
+        let group = GroupCode::from_wire(c.u16(place)?);
         let key = c.vec_u16(place)?.to_vec();
         if key.is_empty() {
             return Err(place.breaks(FormRule::EmptyEntry));
@@ -690,12 +706,12 @@ pub(crate) fn parse_signature_algorithms(
     let schemes = parse_u16_list(body, list)?;
     Ok(schemes
         .into_iter()
-        .map(SignatureScheme::from_wire)
+        .filter_map(SignatureScheme::from_codepoint)
         .collect())
 }
 
 /// Keep unknown versions and check the entire list even after a match.
-pub(super) fn parse_client_versions(body: &[u8]) -> Result<Vec<ProtocolVersion>, Error> {
+pub(super) fn parse_client_versions(body: &[u8]) -> Result<Vec<super::VersionCode>, Error> {
     let place = Message::ClientHello.extension(ExtensionType::SUPPORTED_VERSIONS);
     let mut outer = Cursor::new(body);
     let list = outer.vec_u8(place)?;
@@ -706,7 +722,7 @@ pub(super) fn parse_client_versions(body: &[u8]) -> Result<Vec<ProtocolVersion>,
     let mut c = Cursor::entries(list);
     let mut out = Vec::with_capacity(list.len() / 2);
     while !c.is_empty() {
-        out.push(ProtocolVersion::from_u16(c.u16(place)?));
+        out.push(super::VersionCode::from_u16(c.u16(place)?));
     }
     Ok(out)
 }
@@ -1038,16 +1054,45 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_group_cannot_be_selected_or_retried() {
+        for group in [0x0019_u16, 0xaaaa, 0xffff] {
+            let bytes = group.to_be_bytes();
+            assert_eq!(
+                parse_hrr_key_share(&bytes),
+                Err(ProtocolFault::RetryUnoffered.into())
+            );
+            let share = [bytes[0], bytes[1], 0, 1, 42];
+            assert_eq!(
+                parse_server_key_share(&share).err(),
+                Some(ProtocolFault::UnsharedGroup.into())
+            );
+            // The complete structure is checked before judging the group.
+            assert_eq!(
+                parse_server_key_share(&share[..4]).err(),
+                Some(
+                    Message::ServerHello
+                        .extension(ExtensionType::KEY_SHARE)
+                        .breaks(FormRule::Short)
+                )
+            );
+        }
+    }
+
+    #[test]
     fn client_versions_preserve_unknowns_and_check_the_entire_vector() {
         use ProtocolVersion::{TLSv1_2, TLSv1_3};
         assert_eq!(
             parse_client_versions(&[6, 3, 4, 0xaa, 0xaa, 3, 3]).unwrap(),
-            [TLSv1_3, ProtocolVersion::from_u16(0xaaaa), TLSv1_2]
+            [
+                TLSv1_3.into(),
+                crate::tls::codec::VersionCode::from_u16(0xaaaa),
+                TLSv1_2.into()
+            ]
         );
         // RFC 8446 §4.2.1. Repeats survive decoding in wire order.
         assert_eq!(
             parse_client_versions(&[4, 3, 4, 3, 4]).unwrap(),
-            [TLSv1_3, TLSv1_3]
+            [crate::tls::codec::VersionCode::from(TLSv1_3); 2]
         );
         for (body, rule) in [
             (&[0][..], R::Empty),

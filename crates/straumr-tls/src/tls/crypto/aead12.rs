@@ -44,10 +44,7 @@ use super::prf;
 use super::schedule::HashAlg;
 use crate::tls::codec::{RECORD_HEADER_LEN, RecordHeader, encode_header};
 use crate::tls::limits::{MAX_READ_KEY_RECORDS, write_key_records};
-use crate::tls::{
-    Alert, AlertDescription, AlertLevel, ContentType, Error, InternalFault, ProtocolVersion,
-    RecordRule,
-};
+use crate::tls::{ContentType, Error, InternalFault, ProtocolVersion, RecordRule};
 use alloc::vec::Vec;
 use straumr_crypto::cipher::AeadAlgorithm;
 use straumr_crypto::cipher::{Aead, AeadKey, AeadTag, Nonce96};
@@ -133,6 +130,12 @@ pub(crate) struct Pair12 {
     pub(crate) server: alloc::boxed::Box<RecordCrypter12>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Slot {
+    Ordinary,
+    Closing,
+}
+
 impl RecordCrypter12 {
     /// Builds one direction's crypter. The write IV must match the key's
     /// algorithm (4 bytes for GCM or 12 for ChaCha20-Poly1305).
@@ -170,7 +173,7 @@ impl RecordCrypter12 {
     pub(crate) fn derive_pair(
         hash: HashAlg,
         alg: AeadAlgorithm,
-        master: &[u8; 48],
+        master: &crate::tls::secret::MasterSecret,
         randoms: prf::Randoms<'_>,
     ) -> Pair12 {
         let key_len = alg.key_len();
@@ -278,16 +281,10 @@ impl RecordCrypter12 {
         }
     }
 
-    fn check_write(&self, ct: ContentType, payload: &[u8]) -> Result<(), Error> {
+    fn check_write(&self, slot: Slot) -> Result<(), Error> {
         // The reserved last slot below the GCM cap takes a terminal alert
         // (close_notify or a fatal alert) and nothing else.
-        if self.seq < self.max_records
-            && ct == ContentType::Alert
-            && Alert::decode(payload).is_ok_and(|alert| {
-                alert.level == AlertLevel::Fatal
-                    || alert.description == AlertDescription::CloseNotify
-            })
-        {
+        if self.seq < self.max_records && slot == Slot::Closing {
             return Ok(());
         }
         self.check_application_capacity(1)
@@ -396,7 +393,14 @@ impl RecordCrypter12 {
         payload: &[u8],
     ) -> Result<Vec<u8>, Error> {
         let mut record = Vec::new();
-        self.encrypt_into(content_type, payload, &mut record)?;
+        self.encrypt_into(content_type, payload, Slot::Ordinary, &mut record)?;
+        Ok(record.split_off(RECORD_HEADER_LEN))
+    }
+
+    #[cfg(test)]
+    fn encrypt_closing(&mut self, payload: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut record = Vec::new();
+        self.encrypt_into(ContentType::Alert, payload, Slot::Closing, &mut record)?;
         Ok(record.split_off(RECORD_HEADER_LEN))
     }
 
@@ -409,13 +413,14 @@ impl RecordCrypter12 {
         &mut self,
         content_type: ContentType,
         payload: &[u8],
+        slot: Slot,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
         const TOO_LONG: Error = Error::Internal(InternalFault::RecordLength);
         if payload.len() > crate::tls::codec::MAX_PLAINTEXT_FRAGMENT {
             return Err(TOO_LONG);
         }
-        self.check_write(content_type, payload)?;
+        self.check_write(slot)?;
         let aad = Self::aad(
             self.seq,
             content_type,
@@ -671,10 +676,10 @@ mod tests {
         } = RecordCrypter12::derive_pair(
             HashAlg::Sha256,
             AeadAlgorithm::ChaCha20Poly1305,
-            &master,
+            &crate::tls::secret::MasterSecret::from(master),
             prf::Randoms {
-                server: &server_random,
-                client: &client_random,
+                server: &crate::tls::codec::ServerRandom(server_random),
+                client: &crate::tls::codec::ClientRandom(client_random),
             },
         );
         // Client → server: Finished, then close_notify - under the client
@@ -721,10 +726,10 @@ mod tests {
         } = RecordCrypter12::derive_pair(
             HashAlg::Sha256,
             AeadAlgorithm::ChaCha20Poly1305,
-            &master,
+            &crate::tls::secret::MasterSecret::from(master),
             prf::Randoms {
-                server: &server_random,
-                client: &client_random,
+                server: &crate::tls::codec::ServerRandom(server_random),
+                client: &crate::tls::codec::ClientRandom(client_random),
             },
         );
         assert_eq!(
@@ -776,10 +781,10 @@ mod tests {
             let mut kb = straumr_crypto::Zeroizing::new(alloc::vec![0u8; 2 * key_len + 2 * iv_len]);
             prf::key_block(
                 hash,
-                &master,
+                &crate::tls::secret::MasterSecret::from(master),
                 prf::Randoms {
-                    server: &sr,
-                    client: &cr,
+                    server: &crate::tls::codec::ServerRandom(sr),
+                    client: &crate::tls::codec::ClientRandom(cr),
                 },
                 &mut kb,
             );
@@ -797,10 +802,10 @@ mod tests {
             } = RecordCrypter12::derive_pair(
                 hash,
                 alg,
-                &master,
+                &crate::tls::secret::MasterSecret::from(master),
                 prf::Randoms {
-                    server: &sr,
-                    client: &cr,
+                    server: &crate::tls::codec::ServerRandom(sr),
+                    client: &crate::tls::codec::ClientRandom(cr),
                 },
             );
             let payload = b"layout";
@@ -858,14 +863,11 @@ mod tests {
             Err(WRITE_FULL)
         ));
         // close_notify (level warning, description 0) still goes out.
-        let alert = gcm.encrypt(ContentType::Alert, &[1u8, 0u8]).unwrap();
+        let alert = gcm.encrypt_closing(&[1u8, 0u8]).unwrap();
         assert_eq!(alert.len(), 8 + 2 + 16);
         assert_eq!(gcm.seq(), MAX_RECORDS_GCM);
         // ... and nothing at all goes out at the cap itself.
-        assert!(matches!(
-            gcm.encrypt(ContentType::Alert, &[1u8, 0u8]),
-            Err(WRITE_FULL)
-        ));
+        assert!(matches!(gcm.encrypt_closing(&[1u8, 0u8]), Err(WRITE_FULL)));
         // The alert is read in its slot.
         let mut gcm_reader =
             RecordCrypter12::new(test_key(AeadAlgorithm::Aes256Gcm, &key), &[0; 4]);
@@ -904,8 +906,13 @@ mod tests {
         writer.check_application_capacity(1).unwrap();
         writer.encrypt(ct, b"last").unwrap();
         assert_eq!(writer.encrypt(alert, &[1, 100]), Err(WRITE_FULL));
-        writer.encrypt(alert, &[2, 40]).unwrap();
-        assert_eq!(writer.encrypt(alert, &[1, 0]), Err(WRITE_FULL));
+        writer
+            .encrypt_into(alert, &[2, 40], Slot::Closing, &mut Vec::new())
+            .unwrap();
+        assert_eq!(
+            writer.encrypt_into(alert, &[1, 0], Slot::Closing, &mut Vec::new()),
+            Err(WRITE_FULL)
+        );
 
         // A peer can use a different send policy. Its record still has to
         // authenticate at exactly the expected sequence and record version.
@@ -931,14 +938,15 @@ mod tests {
             w.set_seq_for_test(u64::MAX - 1);
             r.set_seq_for_test(u64::MAX - 1);
             let mut wire = Vec::new();
-            w.encrypt_into(ty, &[1, 0], &mut wire).unwrap();
+            w.encrypt_into(ty, &[1, 0], Slot::Ordinary, &mut wire)
+                .unwrap();
             let h = header(ty, &wire[RECORD_HEADER_LEN..]);
             assert_eq!(&wire[..RECORD_HEADER_LEN], &h);
             r.decrypt_in_place(&h, &mut wire[RECORD_HEADER_LEN..])
                 .unwrap();
             let n = wire.len();
             assert_eq!(
-                w.encrypt_into(ty, &[1, 0], &mut wire),
+                w.encrypt_into(ty, &[1, 0], Slot::Ordinary, &mut wire),
                 Err(Error::Limit(crate::tls::TlsLimit::WriteKeyRecords(
                     u64::MAX
                 )))
@@ -984,7 +992,12 @@ mod tests {
             writer.fail_seals_for_test();
             let mut out = alloc::vec![1, 2, 3];
             assert_eq!(
-                writer.encrypt_into(ContentType::ApplicationData, b"secret", &mut out),
+                writer.encrypt_into(
+                    ContentType::ApplicationData,
+                    b"secret",
+                    Slot::Ordinary,
+                    &mut out
+                ),
                 Err(Error::Internal(InternalFault::RecordSeal(
                     AeadLengthError::Payload(0)
                 )))

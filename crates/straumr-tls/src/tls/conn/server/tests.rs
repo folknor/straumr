@@ -43,7 +43,7 @@ impl<R: CryptoRng> ServerConnection<R> {
     }
 
     /// The group that it asked for with a HelloRetryRequest, if a second hello is due.
-    fn asked(&self) -> Option<NamedGroup> {
+    fn asked(&self) -> Option<crate::tls::NamedGroup> {
         match self.state_now() {
             Some(ServerState::SecondHello(asked)) => Some(asked.group),
             _ => None,
@@ -94,7 +94,7 @@ fn rfc8448_server_hello_byte_exact() {
 
     // The trace negotiates AES-128-GCM, whatever this CPU would prefer, and
     // X25519, though its client supports P-384 as well.
-    let mut config = test_server_config().with_groups(alloc::vec![NamedGroup::X25519]);
+    let mut config = test_server_config().with_groups(alloc::vec![crate::tls::NamedGroup::X25519]);
     config.cipher_suites = alloc::vec![
         crate::tls::SupportedCipherSuite::Aes128GcmSha256
             .params()
@@ -132,10 +132,10 @@ fn provide_signature_cannot_revive_a_closed_connection() {
     let client_hello = from_hex_vec(include_str!(
         "../../../../testdata/rfc8448_client_hello.hex"
     ));
-    let chain = test_server_config().identity.chain().to_vec();
+    let chain = test_server_config().identity.chain().as_slice().to_vec();
     // rsa_pss_rsae_sha256, which the RFC 8448 ClientHello offers.
     let cfg = ServerConfig::with_external(chain, alloc::vec![SignatureScheme::RSA_PSS_RSAE_SHA256])
-        .with_groups(alloc::vec![NamedGroup::X25519]);
+        .with_groups(alloc::vec![crate::tls::NamedGroup::X25519]);
     let cfg = Arc::new(cfg);
     let rng = || ScriptedRng {
         data: alloc::vec![0u8; 64],
@@ -215,8 +215,8 @@ fn server_rejects_psk_not_last_in_clienthello() {
     let psk_body: alloc::vec::Vec<u8> = alloc::vec![0u8; 4];
     let ks_body: alloc::vec::Vec<u8> = alloc::vec![0u8; 2];
     let ch = ClientHello {
-        legacy_version: 0x0303,
-        random: [0x11; 32],
+        legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
+        random: crate::tls::codec::ClientRandom([0x11; 32]),
         session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256],
         extensions: alloc::vec![
@@ -241,8 +241,8 @@ fn forged_ch_result(
     };
     let mut server = ServerConnection::new(test_server_config(), rng);
     let ch = ClientHello {
-        legacy_version: 0x0303,
-        random: [0x22; 32],
+        legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
+        random: crate::tls::codec::ClientRandom([0x22; 32]),
         session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256],
         extensions,
@@ -260,7 +260,7 @@ fn hello_form_checks_keep_their_alert_precedence() {
         forged_ch_result(alloc::vec![bad_psk, malformed_versions.clone()]),
         Err(ProtocolFault::PskOrder.into())
     );
-    // Version decoding comes before checking for a missing key share.
+    // ProtocolVersion decoding comes before checking for a missing key share.
     assert_eq!(
         forged_ch_result(alloc::vec![malformed_versions]),
         Err(Message::ClientHello
@@ -284,10 +284,10 @@ fn well_formed_ch_extensions()
 -> alloc::vec::Vec<(crate::tls::codec::ExtensionType, alloc::vec::Vec<u8>)> {
     alloc::vec![
         ext::client_supported_versions(),
-        ext::supported_groups_list(&[NamedGroup::X25519]),
+        ext::supported_groups_list(&[GroupCode::X25519]),
         ext::signature_algorithms(),
         ext::psk_key_exchange_modes(&[1]),
-        ext::client_key_shares(&[(NamedGroup::X25519, alloc::vec![0x42u8; 32])]),
+        ext::client_key_shares(&[(GroupCode::X25519, alloc::vec![0x42u8; 32])]),
     ]
 }
 
@@ -341,8 +341,8 @@ fn server_missing_extension_when_supported_groups_absent() {
 /// `shares` to a default-config server and returns the server with the
 /// handshake result.
 fn default_server_after_ch(
-    groups: &[NamedGroup],
-    shares: &[(NamedGroup, Vec<u8>)],
+    groups: &[GroupCode],
+    shares: &[(GroupCode, Vec<u8>)],
 ) -> (
     ServerConnection<crate::test_util::FixtureDrbg<Sha256>>,
     Result<(), Error>,
@@ -354,10 +354,10 @@ fn default_server_after_ch(
     (server, res)
 }
 
-fn forged_hello(groups: &[NamedGroup], shares: &[(NamedGroup, Vec<u8>)]) -> ClientHello {
+fn forged_hello(groups: &[GroupCode], shares: &[(GroupCode, Vec<u8>)]) -> ClientHello {
     ClientHello {
-        legacy_version: 0x0303,
-        random: [0x22; 32],
+        legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
+        random: crate::tls::codec::ClientRandom([0x22; 32]),
         session_id: Default::default(),
         cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256],
         extensions: alloc::vec![
@@ -375,14 +375,14 @@ fn forged_hello(groups: &[NamedGroup], shares: &[(NamedGroup, Vec<u8>)]) -> Clie
 /// `handshake_failure`.
 #[test]
 fn default_server_retries_on_empty_key_share() {
-    let (server, res) = default_server_after_ch(&[NamedGroup::SECP384R1], &[]);
+    let (server, res) = default_server_after_ch(&[GroupCode::SECP384R1], &[]);
     res.expect("an empty key_share must trigger a HelloRetryRequest");
-    assert_eq!(server.asked(), Some(NamedGroup::SECP384R1));
+    assert_eq!(server.asked(), Some(crate::tls::NamedGroup::Secp384r1));
 }
 
 #[test]
 fn shares_are_an_ordered_subset_of_supported_groups() {
-    let groups = [NamedGroup::X25519, NamedGroup::SECP256R1];
+    let groups = [GroupCode::X25519, GroupCode::SECP256R1];
     let share = (groups[0], alloc::vec![42;32]);
     let p256 = (groups[1], alloc::vec![4;65]);
     for (list, fault) in [
@@ -402,7 +402,7 @@ fn shares_are_an_ordered_subset_of_supported_groups() {
 
 /// A share for `group` that is a valid public key. The hybrid's ML-KEM half is
 /// one of a client's own.
-fn valid_share(group: NamedGroup) -> (NamedGroup, Vec<u8>) {
+fn valid_share(group: GroupCode) -> (GroupCode, Vec<u8>) {
     let mut rng = crate::test_util::drbg(b"valid-share", b"nonce");
     let mut point = |curve| {
         EcdhPrivateKey::try_generate(curve, &mut rng)
@@ -411,9 +411,9 @@ fn valid_share(group: NamedGroup) -> (NamedGroup, Vec<u8>) {
             .to_sec1()
     };
     let share = match group {
-        NamedGroup::SECP256R1 => point(CurveId::P256),
-        NamedGroup::SECP384R1 => point(CurveId::P384),
-        NamedGroup::X25519 => X25519PrivateKey::try_generate(&mut rng)
+        GroupCode::SECP256R1 => point(CurveId::P256),
+        GroupCode::SECP384R1 => point(CurveId::P384),
+        GroupCode::X25519 => X25519PrivateKey::try_generate(&mut rng)
             .unwrap()
             .public_key()
             .as_bytes()
@@ -426,7 +426,7 @@ fn valid_share(group: NamedGroup) -> (NamedGroup, Vec<u8>) {
                 }),
             );
             let mut share = key.to_bytes().to_vec();
-            share.extend_from_slice(&valid_share(NamedGroup::X25519).1);
+            share.extend_from_slice(&valid_share(GroupCode::X25519).1);
             share
         }
     };
@@ -437,9 +437,9 @@ fn valid_share(group: NamedGroup) -> (NamedGroup, Vec<u8>) {
 /// client prefers, and asks for a share rather than take a worse one it has.
 #[test]
 fn the_best_common_group_wins_shared_or_not() {
-    use NamedGroup as G;
+    use GroupCode as G;
     const HYBRID: G = G::X25519MLKEM768;
-    const GREASE: G = NamedGroup::numbered(0x0a0a);
+    const GREASE: G = GroupCode::numbered(0x0a0a);
     for (supported, shared, expected, retry) in [
         // The best one is shared, and last on the client's list.
         (
@@ -476,6 +476,7 @@ fn the_best_common_group_wins_shared_or_not() {
         let shares: Vec<_> = shared.iter().map(|&g| valid_share(g)).collect();
         let (server, result) = default_server_after_ch(supported, &shares);
         let context = alloc::format!("{supported:?} {shared:?}");
+        let expected = crate::tls::NamedGroup::from_wire(expected).unwrap();
         assert_eq!(result, Ok(()), "{context}");
         if retry {
             assert_eq!(server.asked(), Some(expected), "{context}");
@@ -491,12 +492,12 @@ fn the_best_common_group_wins_shared_or_not() {
 /// and is otherwise the first one, with every extension in its place.
 #[test]
 fn the_second_hello_answers_what_was_asked() {
-    const X: NamedGroup = NamedGroup::X25519;
-    const P: NamedGroup = NamedGroup::SECP384R1;
-    let answer = |change: &dyn Fn(&mut ClientHello), shares: &[NamedGroup]| {
+    const X: GroupCode = GroupCode::X25519;
+    const P: GroupCode = GroupCode::SECP384R1;
+    let answer = |change: &dyn Fn(&mut ClientHello), shares: &[GroupCode]| {
         let (mut server, first) = default_server_after_ch(&[X, P], &[valid_share(X)]);
         assert_eq!(first, Ok(()));
-        assert_eq!(server.asked(), Some(P));
+        assert_eq!(server.asked(), Some(crate::tls::NamedGroup::Secp384r1));
         let shares: Vec<_> = shares.iter().map(|&g| valid_share(g)).collect();
         let mut hello = forged_hello(&[X, P], &shares);
         change(&mut hello);
@@ -505,7 +506,10 @@ fn the_second_hello_answers_what_was_asked() {
         result.map(|()| server.negotiated_group())
     };
     let same = |_: &mut ClientHello| ();
-    assert_eq!(answer(&same, &[P]), Ok(Some(P)));
+    assert_eq!(
+        answer(&same, &[P]),
+        Ok(Some(crate::tls::NamedGroup::Secp384r1))
+    );
     for (shares, fault) in [
         (&[X][..], ProtocolFault::RetryShareGroup),
         // Neither has a share for another group alone, so it is the number that is told.
@@ -532,11 +536,11 @@ fn the_second_hello_answers_what_was_asked() {
 /// again, and no other group takes its place.
 #[test]
 fn a_bad_share_for_the_best_group_ends_the_handshake() {
-    let mut bad = valid_share(NamedGroup::SECP384R1);
+    let mut bad = valid_share(GroupCode::SECP384R1);
     bad.1[40] ^= 1;
     let (server, result) = default_server_after_ch(
-        &[NamedGroup::SECP384R1, NamedGroup::X25519],
-        &[bad, valid_share(NamedGroup::X25519)],
+        &[GroupCode::SECP384R1, GroupCode::X25519],
+        &[bad, valid_share(GroupCode::X25519)],
     );
     let point = ProtocolFault::KeyShare(Message::ClientHello, KeyShareRule::Point);
     assert_eq!(result, Err(point.into()));
@@ -549,11 +553,11 @@ fn a_bad_share_for_the_best_group_ends_the_handshake() {
 /// that has only P-256.
 #[test]
 fn default_server_refuses_clients_without_a_common_group() {
-    let p256 = [valid_share(NamedGroup::SECP256R1)];
+    let p256 = [valid_share(GroupCode::SECP256R1)];
     for (group, shares) in [
-        (NamedGroup::numbered(0x0a0a), &[][..]),
-        (NamedGroup::SECP256R1, &[]),
-        (NamedGroup::SECP256R1, &p256),
+        (GroupCode::numbered(0x0a0a), &[][..]),
+        (GroupCode::SECP256R1, &[]),
+        (GroupCode::SECP256R1, &p256),
     ] {
         let (server, res) = default_server_after_ch(&[group], shares);
         assert_eq!(res, Err(Error::NothingInCommon(Negotiated::Group)));
@@ -627,11 +631,11 @@ fn an_offered_psk_is_checked_and_passed_over() {
         let shares = if retry {
             Vec::new()
         } else {
-            alloc::vec![(NamedGroup::X25519, share.as_bytes().to_vec())]
+            alloc::vec![(GroupCode::X25519, share.as_bytes().to_vec())]
         };
         let mut extensions = alloc::vec![
             ext::client_supported_versions(),
-            ext::supported_groups_list(&[NamedGroup::X25519]),
+            ext::supported_groups_list(&[GroupCode::X25519]),
             ext::signature_algorithms(),
             ext::psk_key_exchange_modes(&[99, 1]),
             ext::client_key_shares(&shares),
@@ -639,8 +643,8 @@ fn an_offered_psk_is_checked_and_passed_over() {
         ];
         extensions.retain(|(ty, _)| Some(*ty) != drop);
         let raw = ClientHello {
-            legacy_version: 0x0303,
-            random: [0x22; 32],
+            legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
+            random: crate::tls::codec::ClientRandom([0x22; 32]),
             session_id: Default::default(),
             cipher_suites: alloc::vec![crate::tls::codec::CipherSuite::AES_128_GCM_SHA256],
             extensions,
@@ -727,7 +731,7 @@ fn awaiting_certificate(
     seed: &[u8],
 ) -> ServerConnection<crate::test_util::FixtureDrbg<Sha256>> {
     let mut server = ServerConnection::new(config, crate::test_util::drbg(seed, b"nonce"));
-    let x = NamedGroup::X25519;
+    let x = GroupCode::X25519;
     let hello = forged_hello(&[x], &[valid_share(x)]).encode();
     server.handle_handshake_for_test(&hello).unwrap();
     let due = matches!(server.state_now(), Some(ServerState::ClientCertificate(..)));
@@ -822,10 +826,10 @@ fn tls13_mtls_accepts_valid_client_cert() {
 #[test]
 fn compressed_ec_key_share_is_rejected() {
     for (curve, group) in [
-        (CurveId::P256, NamedGroup::SECP256R1),
-        (CurveId::P384, NamedGroup::SECP384R1),
+        (CurveId::P256, GroupCode::SECP256R1),
+        (CurveId::P384, GroupCode::SECP384R1),
     ] {
-        let cfg = test_server_config().with_groups(alloc::vec![group]);
+        let cfg = test_server_config().with_groups(crate::tls::conn::fixture_groups(&[group]));
         let mut server = ServerConnection::new(cfg, crate::test_util::drbg(b"cmp-s", b"nonce"));
         let mut crng = crate::test_util::drbg(b"cmp-c", b"nonce");
         let full = EcdhPrivateKey::try_generate(curve, &mut crng)
@@ -836,8 +840,8 @@ fn compressed_ec_key_share_is_rejected() {
         let mut compressed = alloc::vec![0x02 | (full[full.len() - 1] & 1)];
         compressed.extend_from_slice(&full[1..1 + flen]);
         let ch1 = ClientHello {
-            legacy_version: 0x0303,
-            random: [0x55; 32],
+            legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
+            random: crate::tls::codec::ClientRandom([0x55; 32]),
             session_id: Default::default(),
             cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256],
             extensions: alloc::vec![

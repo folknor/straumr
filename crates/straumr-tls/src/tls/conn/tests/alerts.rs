@@ -15,7 +15,7 @@ fn close_notify_sets_received_flag() {
         loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let mut server = ServerConnection::new(server_config, srng);
     drive_pair(&mut client, &mut server);
@@ -63,7 +63,7 @@ fn close_notify_sets_received_flag_12() {
         loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256],
-        &[NamedGroup::X25519, NamedGroup::SECP256R1],
+        &[GroupCode::X25519, GroupCode::SECP256R1],
     );
     let mut server = ServerConnection12::new(server_config, srng);
     drive_pair(&mut client, &mut server);
@@ -108,7 +108,7 @@ fn tls12_send_after_own_close_notify_is_refused() {
         loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let mut server = ServerConnection12::new(server_config, srng);
     drive_pair(&mut client, &mut server);

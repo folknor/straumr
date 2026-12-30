@@ -3,7 +3,7 @@
 //!
 //! The engines get lists for their role and version. An empty list means nothing special to them.
 
-use super::codec::NamedGroup as Wire;
+use super::codec::GroupCode as Wire;
 use alloc::vec::Vec;
 
 use crate::tls::crypto::kex::ecdhe::Curve;
@@ -162,8 +162,11 @@ impl NamedGroup {
     }
 
     /// Whether TLS 1.2 has the group.
-    pub(crate) const fn in_tls12(self) -> bool {
-        matches!(self.exchange(), Exchange::Classical(_))
+    pub(crate) const fn tls12(self) -> Option<Group12> {
+        match self.exchange() {
+            Exchange::Classical(curve) => Some(Group12(self, curve)),
+            Exchange::Kem768ThenX | Exchange::P384ThenKem1024 => None,
+        }
     }
 
     /// The group with the given IANA registry name, compared without
@@ -202,19 +205,25 @@ fn filtered(groups: &[NamedGroup], keep: impl Fn(NamedGroup) -> bool) -> Vec<Nam
     groups.iter().copied().filter(|&g| keep(g)).collect()
 }
 
-/// As the TLS 1.3 engines take them.
-pub(crate) fn wire(groups: &[NamedGroup]) -> Vec<Wire> {
-    groups.iter().map(|g| g.to_wire()).collect()
+/// Only classical groups have a TLS 1.2 key exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Group12(NamedGroup, Curve);
+
+impl Group12 {
+    pub(crate) fn name(self) -> NamedGroup {
+        self.0
+    }
+    pub(crate) fn curve(self) -> Curve {
+        self.1
+    }
 }
 
-/// Those of `groups` that TLS 1.2 has.
 pub(crate) fn in_tls12(groups: &[NamedGroup]) -> Vec<NamedGroup> {
-    filtered(groups, NamedGroup::in_tls12)
-}
-
-/// As the TLS 1.2 engines take them.
-pub(crate) fn wire12(groups: &[NamedGroup]) -> Vec<Wire> {
-    wire(&in_tls12(groups))
+    groups
+        .iter()
+        .filter_map(|g| g.tls12())
+        .map(Group12::name)
+        .collect()
 }
 
 #[cfg(test)]
@@ -249,13 +258,10 @@ mod tests {
         let client = NamedGroup::CLIENT;
         assert_eq!(client, [X25519MlKem768, Secp384r1, X25519, Secp256r1]);
         assert_eq!(first_shares(&client), client[..2]);
-        assert_eq!(
-            wire12(&client),
-            [Wire::SECP384R1, Wire::X25519, Wire::SECP256R1]
-        );
+        assert_eq!(in_tls12(&client), [Secp384r1, X25519, Secp256r1]);
         let server = NamedGroup::SERVER;
         assert_eq!(server, [X25519MlKem768, Secp384r1, X25519]);
-        assert_eq!(wire12(&server), [Wire::SECP384R1, Wire::X25519]);
+        assert_eq!(in_tls12(&server), [Secp384r1, X25519]);
     }
 
     /// Every way to order any of the groups.

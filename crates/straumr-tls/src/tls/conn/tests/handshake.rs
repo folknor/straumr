@@ -3,26 +3,26 @@ use crate::test_dates::validity;
 
 #[test]
 fn x25519_aes128_sha256() {
-    run(&[CipherSuite::AES_128_GCM_SHA256], &[NamedGroup::X25519]);
+    run(&[CipherSuite::AES_128_GCM_SHA256], &[GroupCode::X25519]);
 }
 
 #[test]
 fn secp256r1_aes256_sha384() {
-    run(&[CipherSuite::AES_256_GCM_SHA384], &[NamedGroup::SECP256R1]);
+    run(&[CipherSuite::AES_256_GCM_SHA384], &[GroupCode::SECP256R1]);
 }
 
 #[test]
 fn secp384r1_aes128_sha256() {
     // Pin SECP384R1 so the server is forced down the P-384 ECDHE arm
     // and the client's `key_agreement` resolves the P-384 share.
-    run(&[CipherSuite::AES_128_GCM_SHA256], &[NamedGroup::SECP384R1]);
+    run(&[CipherSuite::AES_128_GCM_SHA256], &[GroupCode::SECP384R1]);
 }
 
 #[test]
 fn x25519_chacha20poly1305_sha256() {
     run(
         &[CipherSuite::CHACHA20_POLY1305_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
 }
 
@@ -32,7 +32,7 @@ fn x25519mlkem768_hybrid_kex() {
     // application data both ways.
     run(
         &[CipherSuite::AES_128_GCM_SHA256],
-        &[NamedGroup::X25519MLKEM768],
+        &[GroupCode::X25519MLKEM768],
     );
 }
 
@@ -76,7 +76,7 @@ fn tls12_ecdhe_rsa_aes128gcm_x25519() {
     run_with12(
         rsa_server12(),
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
 }
 
@@ -85,7 +85,7 @@ fn tls12_ecdhe_rsa_aes256gcm_x25519() {
     run_with12(
         rsa_server12(),
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
 }
 
@@ -94,7 +94,7 @@ fn tls12_ecdhe_rsa_chacha20_x25519() {
     run_with12(
         rsa_server12(),
         &[CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
 }
 
@@ -103,7 +103,7 @@ fn tls12_ecdhe_ecdsa_aes128gcm_secp256r1() {
     run_with12(
         ecdsa_server12(),
         &[CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256],
-        &[NamedGroup::SECP256R1],
+        &[GroupCode::SECP256R1],
     );
 }
 
@@ -112,7 +112,7 @@ fn tls12_ecdhe_ecdsa_chacha20_x25519() {
     run_with12(
         ecdsa_server12(),
         &[CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256],
-        &[NamedGroup::X25519, NamedGroup::SECP256R1],
+        &[GroupCode::X25519, GroupCode::SECP256R1],
     );
 }
 
@@ -121,7 +121,7 @@ fn tls12_secp256r1_with_rsa_cert() {
     run_with12(
         rsa_server12(),
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-        &[NamedGroup::SECP256R1],
+        &[GroupCode::SECP256R1],
     );
 }
 
@@ -132,7 +132,7 @@ fn tls12_secp384r1_with_rsa_cert() {
     run_with12(
         rsa_server12(),
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-        &[NamedGroup::SECP384R1],
+        &[GroupCode::SECP384R1],
     );
 }
 
@@ -151,7 +151,7 @@ fn tls12_application_data_both_directions() {
         loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let mut server = ServerConnection12::new(server_config, srng);
 
@@ -305,7 +305,7 @@ fn finished_mismatch_is_decrypt_error() {
         loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
     let mut server = ServerConnection::new(server_config, srng);
     let ch = client.write_tls();
@@ -404,7 +404,7 @@ fn tls12_client_refuses_a_second_certificate_request() {
 
     // One CertificateRequest is legal.
     let cr = CertificateRequest12 {
-        cert_types: alloc::vec![1u8], // rsa_sign
+        cert_types: alloc::vec![crate::tls::crypto::SigKind::Rsa], // rsa_sign
         sig_schemes: alloc::vec![SignatureScheme::RSA_PSS_RSAE_SHA256],
         cas: Vec::new(),
     }

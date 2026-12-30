@@ -27,20 +27,21 @@ use crate::tls::codec::handshake12::{
 };
 use crate::tls::codec::offer::{DecodedHello, OfferedHello};
 use crate::tls::codec::{
-    CertificateFormat, CertificateList, CipherSuite, ExtensionType, NamedGroup, Random,
-    ServerHello, SignatureScheme, hs_type,
+    CertificateFormat, CertificateList, ExtensionType, ServerHello, ServerRandom, SignatureScheme,
 };
 use crate::tls::config::AlpnList;
 use crate::tls::crypto::aead12::RecordCrypter12;
-use crate::tls::crypto::kex::ecdhe::{Curve, EcdheKey};
+use crate::tls::crypto::kex::ecdhe::EcdheKey;
 #[cfg(test)]
 use crate::tls::crypto::sign::LeafRsaForm;
 use crate::tls::crypto::{Suite12, Transcript};
+use crate::tls::groups::Group12;
+use crate::tls::limits::RecordLimits;
 use crate::tls::plan::{Request12, ServerPlan};
 use crate::tls::{
-    Error, HandshakeMessage as Message, Negotiated, ProtocolFault as Fault, ProtocolVersion,
-    SigningKey,
+    Error, HandshakeMessage as Message, Negotiated, ProtocolFault as Fault, SigningKey,
 };
+use crate::tls::{ProtocolVersion, Role};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -67,7 +68,7 @@ pub(crate) struct ServerConfig12 {
     /// Supported suites in server preference order, resolved once at configuration.
     pub(crate) cipher_suites: Vec<Suite12>,
     /// The groups accepted, best first, as its plan has them.
-    pub(crate) groups: Vec<NamedGroup>,
+    pub(crate) groups: Vec<Group12>,
     /// What is asked of a client that has to authenticate.
     pub(crate) request: Request12,
 }
@@ -100,7 +101,7 @@ impl ServerConfig12 {
             supports_tls13: plan.versions != crate::tls::Versions::Tls12,
 
             cipher_suites: plan.suites12(),
-            groups: crate::tls::groups::wire12(&plan.groups),
+            groups: plan.groups.iter().filter_map(|g| g.tls12()).collect(),
         }
     }
 
@@ -132,7 +133,7 @@ impl ServerConfig12 {
             return Err(Error::UnsupportedKeyType);
         }
         self.identity
-            .negotiate(crate::tls::version::Version::Tls12, offered)
+            .negotiate(ProtocolVersion::TLSv1_2, offered)
             .ok_or(Error::NothingInCommon(Negotiated::SignatureScheme))
     }
 }
@@ -238,7 +239,7 @@ impl<R: CryptoRng> Side for Server12<R> {
     type State = ServerState12;
     type Handoff = core::convert::Infallible;
     #[cfg(feature = "ureq")]
-    const IS_CLIENT: bool = false;
+    const ROLE: Role = Role::Server;
 
     fn input<'a>(&self, state: &'a ServerState12) -> Input<'a> {
         use ServerState12::*;
@@ -260,7 +261,7 @@ impl<R: CryptoRng> Side for Server12<R> {
         match state {
             ServerState12::ClientHello(alpn, read) => on_client_hello(cx, &alpn, read, message),
             ServerState12::ClientCertificate(mut exchanging, requested) => {
-                let format = CertificateFormat::Tls12;
+                let format = ProtocolVersion::TLSv1_2;
                 let answer = requested.receive(format, &mut exchanging.transcript, message)?;
                 let next = ServerState12::ClientKeyExchange(exchanging, answer);
                 Ok(Progress::Continue(next))
@@ -294,8 +295,8 @@ impl<R: CryptoRng> Side for Server12<R> {
     /// This server never renegotiates.
     fn on_post_handshake(records: &mut Records12, message: Received<'_>) -> Result<(), Error> {
         refuse_hello_request(message)?;
-        match message.kind() {
-            hs_type::CLIENT_HELLO => records.decline_renegotiation(),
+        match message.name() {
+            Message::ClientHello => records.decline_renegotiation(),
             _ => Err(Fault::AfterFinished(message.name()).into()),
         }
     }
@@ -304,7 +305,7 @@ impl<R: CryptoRng> Side for Server12<R> {
 /// RFC 5246 §7.4.1.1: `HelloRequest` is server-emitted only. A client
 /// that sends one to us is misbehaving - reject in every state.
 fn refuse_hello_request(message: Received<'_>) -> Result<(), Error> {
-    if message.kind() == hs_type::HELLO_REQUEST {
+    if message.name() == Message::HelloRequest {
         return Err(Fault::HelloRequestFromClient.into());
     }
     Ok(())
@@ -343,13 +344,13 @@ fn on_client_hello<R: CryptoRng>(
 
     // A version-spanning server can also negotiate TLS 1.3. Its
     // dispatcher chose this engine because the client did not offer it.
-    if ch.cipher_suites.contains(&CipherSuite::TLS_FALLBACK_SCSV) && config.supports_tls13 {
+    if ch.signals_fallback() && config.supports_tls13 {
         return Err(Error::InappropriateFallback);
     }
     offer.check_version12()?;
     let offered = fields.signatures()?;
     // RFC 8422 §§5.1, 5.3. Both extensions are optional.
-    let groups = fields.groups()?;
+    let groups = fields.groups12()?;
     let formats = fields.point_formats()?;
 
     cx.observed.server_name = fields.server_name()?;
@@ -379,10 +380,7 @@ fn on_client_hello<R: CryptoRng>(
         // instead of the extension. A strict client that signalled either
         // way and gets no echo aborts with "unsafe legacy renegotiation
         // disabled".
-        renegotiation: fields.renegotiation()?
-            || ch
-                .cipher_suites
-                .contains(&CipherSuite::EMPTY_RENEGOTIATION_INFO_SCSV),
+        renegotiation: fields.renegotiation()? || ch.signals_renegotiation(),
     };
 
     // RFC 7627 §5.1: client may offer `extended_master_secret`
@@ -398,8 +396,8 @@ fn on_client_hello<R: CryptoRng>(
 
     // First, or a client that has no curve for our certificate and so offers no scheme
     // for it either would be told of the schemes.
-    if let (Some(gs), SigningKey::Ecdsa(key)) = (&groups, config.identity.key())
-        && !super::peer::admits_signing_curve(gs, key.curve())
+    if let SigningKey::Ecdsa(key) = config.identity.key()
+        && !groups.admits_signing_curve(key.curve())
     {
         return Err(Error::NothingInCommon(Negotiated::Group));
     }
@@ -415,15 +413,11 @@ fn on_client_hello<R: CryptoRng>(
     let scheme = config.signature_scheme(&offered)?;
     let mut ours = config.groups.iter().copied();
     let group = ours
-        .find(|g| groups.as_ref().is_none_or(|gs| gs.contains(g)))
+        .find(|g| groups.accepts(*g))
         .ok_or(Error::NothingInCommon(Negotiated::Group))?;
-    let suite = super::choose_suite(
-        &config.cipher_suites,
-        |p| p.suite,
-        &ch.cipher_suites,
-        common.prefer_client_order,
-    )
-    .ok_or(Error::NothingInCommon(Negotiated::CipherSuite))?;
+    let suite = ch
+        .choose_suite(&config.cipher_suites, common.suite_order())
+        .ok_or(Error::NothingInCommon(Negotiated::CipherSuite))?;
 
     // Pin the transcript hash now that we know the suite.
     let mut transcript = Transcript::new().with_alg(suite.hash);
@@ -434,10 +428,10 @@ fn on_client_hello<R: CryptoRng>(
     // sentinel ONLY when this deployment is TLS-1.3-capable (a
     // version-spanning server that negotiated down to 1.2). A pinned 1.2
     // server must NOT set it, or 1.3-capable clients abort the handshake.
-    let mut server_random: Random = [0u8; 32];
+    let mut server_random = ServerRandom([0; 32]);
     cx.side
         .rng
-        .try_fill_bytes(&mut server_random)
+        .try_fill_bytes(&mut server_random.0)
         .map_err(Error::Entropy)?;
     if config.supports_tls13 {
         apply_downgrade_sentinel(&mut server_random);
@@ -450,21 +444,26 @@ fn on_client_hello<R: CryptoRng>(
         extended,
     };
     cx.observed.suite = Some(suite.id);
-    cx.observed.group = Some(group);
+    cx.observed.group = Some(group.name());
 
     // Emit the server flight: SH, Certificate, SKE, [CertificateRequest],
     // ServerHelloDone. Per RFC 5246 §7.3, CertificateRequest comes
     // AFTER ServerKeyExchange and BEFORE ServerHelloDone.
     let server_hello = config.server_hello(&hello, &wants, alpn.as_ref());
     send(cx.records, &mut transcript, &server_hello)?;
-    cx.observed.alpn = alpn.map(super::super::config::AlpnName::into_bytes);
+    cx.observed.alpn = alpn;
     // Only the queued ServerHello can acknowledge the client's offer.
     if limit.is_some() {
-        cx.records.peer_record_size_limit = limit;
-        cx.records.inbound_record_size_limit = common.record_size_limit;
+        cx.records.install_limits(RecordLimits {
+            send: limit,
+            receive: common.record_size_limit,
+        });
     }
     let chain = config.identity.chain();
-    let certificate = CertificateList::encode(chain, CertificateFormat::Tls12, |_| Vec::new());
+    let certificate =
+        CertificateList::encode(Some(chain), CertificateFormat::Tls12(Role::Server), |_| {
+            Vec::new()
+        });
     send(cx.records, &mut transcript, &certificate)?;
     if let Some(ocsp) = &common.stapled_ocsp_response
         && wants.ocsp
@@ -517,10 +516,7 @@ impl ServerConfig12 {
             extensions.push(ext::ec_point_formats());
         }
         if let (Some(limit), true) = (self.common.record_size_limit, wants.limit) {
-            extensions.push(ext::record_size_limit(
-                limit,
-                crate::tls::version::Version::Tls12,
-            ));
+            extensions.push(ext::record_size_limit(limit, ProtocolVersion::TLSv1_2));
         }
         if wants.ocsp {
             extensions.push(ext::status_request_sh_ack());
@@ -531,7 +527,7 @@ impl ServerConfig12 {
         ServerHello {
             random: hello.server_random,
             session_id: Default::default(),
-            cipher_suite: hello.suite.suite,
+            cipher_suite: hello.suite.id.wire(),
             extensions,
         }
         .encode()
@@ -542,12 +538,11 @@ impl ServerConfig12 {
     fn key_exchange(
         &self,
         hello: &Hello12,
-        group: NamedGroup,
+        group: Group12,
         scheme: SignatureScheme,
         rng: &mut impl CryptoRng,
     ) -> Result<(EcdheKey, Vec<u8>), Error> {
-        let curve =
-            Curve::of(group).ok_or(Error::Internal(crate::tls::InternalFault::UnsupportedGroup))?;
+        let curve = group.curve();
         let own = EcdheKey::generate(curve, rng)?;
         let point = crate::tls::crypto::kex::outgoing(own.share());
         let to_sign = signed_message(hello.randoms(), group, &point);
@@ -596,7 +591,7 @@ fn on_client_key_exchange<R: CryptoRng>(
     // Complete ECDHE and derive the premaster. Our key is of no use after that.
     let premaster = exchanging
         .own
-        .agree(&cke.point, Message::ClientKeyExchange)?;
+        .premaster(&cke.point, Message::ClientKeyExchange)?;
     let Exchanging12 {
         hello,
         mut transcript,
@@ -626,8 +621,8 @@ fn on_client_key_exchange<R: CryptoRng>(
 }
 
 /// RFC 8446 §4.1.3 marks a TLS 1.3 server negotiating TLS 1.2.
-fn apply_downgrade_sentinel(sr: &mut [u8; 32]) {
-    sr[24..].copy_from_slice(&crate::tls::codec::DOWNGRADE_SENTINEL_TLS12);
+fn apply_downgrade_sentinel(sr: &mut ServerRandom) {
+    sr.0[24..].copy_from_slice(&crate::tls::codec::DOWNGRADE_SENTINEL_TLS12);
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@
 //! cannot accidentally cross-pollinate.
 
 use super::{
-    Cursor, NamedGroup, SignatureScheme,
+    Cursor, SignatureScheme,
     handshake::{encode_handshake, hs_type},
     put_u8, put_u16, with_len_u8, with_len_u16,
 };
@@ -18,10 +18,23 @@ use alloc::vec::Vec;
 
 /// `ECCurveType` for a curve given by its name (RFC 8422 §5.4).
 const NAMED_CURVE: u8 = 3;
-/// `ClientCertificateType` for a certified RSA key (RFC 5246 §7.4.4).
-pub(crate) const RSA_SIGN: u8 = 1;
-/// `ClientCertificateType` for a certified ECDSA key (RFC 8422 §5.5).
-pub(crate) const ECDSA_SIGN: u8 = 64;
+use crate::tls::crypto::SigKind;
+
+impl SigKind {
+    fn certificate_type(self) -> u8 {
+        match self {
+            Self::Rsa => 1,
+            Self::Ecdsa => 64,
+        }
+    }
+    fn from_certificate_type(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Rsa),
+            64 => Some(Self::Ecdsa),
+            _ => None,
+        }
+    }
+}
 
 pub(crate) fn encode_certificate_status(ocsp: &[u8]) -> Vec<u8> {
     let body = super::extension::certificate_status_ocsp(ocsp);
@@ -50,7 +63,7 @@ pub(crate) fn encode_certificate_status(ocsp: &[u8]) -> Vec<u8> {
 /// the value as a [`SignatureScheme`] u16 round-trips losslessly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ServerKeyExchange {
-    pub(crate) group: NamedGroup,
+    pub(crate) group: crate::tls::groups::Group12,
     pub(crate) point: Vec<u8>,
     pub(crate) scheme: SignatureScheme,
     pub(crate) signature: Vec<u8>,
@@ -77,15 +90,18 @@ impl ServerKeyExchange {
             // were deprecated and have no modern use.
             return Err(ProtocolFault::CurveType.into());
         }
-        let group = NamedGroup::from_wire(c.u16(THIS.field(Field::Group))?);
+        let code = c.u16(THIS.field(Field::Group))?;
         let point = read_point(&mut c, THIS)?;
-        let scheme = SignatureScheme::from_wire(c.u16(THIS.field(Field::SignatureScheme))?);
+        let signature_code = c.u16(THIS.field(Field::SignatureScheme))?;
         let signature = c.vec_u16(THIS.field(Field::Signature))?.to_vec();
         c.end(THIS.field(Field::Body))?;
         Ok(ServerKeyExchange {
-            group,
+            group: crate::tls::NamedGroup::from_codepoint(code)
+                .and_then(crate::tls::NamedGroup::tls12)
+                .ok_or(ProtocolFault::UnofferedGroup12)?,
             point,
-            scheme,
+            scheme: SignatureScheme::from_codepoint(signature_code)
+                .ok_or(ProtocolFault::UnofferedScheme(THIS))?,
             signature,
         })
     }
@@ -104,7 +120,7 @@ impl ServerKeyExchange {
 /// `client_random` / `server_random` come from the connection state.
 pub(crate) fn signed_message(
     randoms: crate::tls::crypto::prf::Randoms<'_>,
-    group: NamedGroup,
+    group: crate::tls::groups::Group12,
     point: &[u8],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(32 + 32 + 1 + 2 + 1 + point.len());
@@ -113,9 +129,9 @@ pub(crate) fn signed_message(
     out
 }
 
-fn write_parameters(out: &mut Vec<u8>, group: NamedGroup, point: &[u8]) {
+fn write_parameters(out: &mut Vec<u8>, group: crate::tls::groups::Group12, point: &[u8]) {
     put_u8(out, NAMED_CURVE);
-    put_u16(out, group.codepoint());
+    put_u16(out, group.name().codepoint());
     with_len_u8(out, |p| p.extend_from_slice(point));
 }
 
@@ -177,7 +193,7 @@ impl ClientKeyExchange {
 /// - 64 = ecdsa_sign
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CertificateRequest12 {
-    pub(crate) cert_types: Vec<u8>,
+    pub(crate) cert_types: Vec<SigKind>,
     pub(crate) sig_schemes: Vec<SignatureScheme>,
     pub(crate) cas: Vec<Vec<u8>>,
 }
@@ -186,7 +202,9 @@ impl CertificateRequest12 {
     /// Encodes the full handshake message (type + u24 length + body).
     pub(crate) fn encode(&self) -> Vec<u8> {
         encode_handshake(hs_type::CERTIFICATE_REQUEST, 0, |b| {
-            with_len_u8(b, |t| t.extend_from_slice(&self.cert_types));
+            with_len_u8(b, |t| {
+                t.extend(self.cert_types.iter().map(|k| k.certificate_type()));
+            });
             with_len_u16(b, |s| {
                 for sch in &self.sig_schemes {
                     put_u16(s, sch.codepoint());
@@ -207,7 +225,7 @@ impl CertificateRequest12 {
         let schemes = THIS.field(Field::SignatureSchemes);
         let authorities = THIS.field(Field::Authorities);
         let mut c = Cursor::new(body);
-        let cert_types = c.vec_u8(types)?.to_vec();
+        let cert_types = c.vec_u8(types)?;
         let sig_bytes = c.vec_u16(schemes)?;
         // RFC 5246 §7.4.4, with erratum 2865: at least one of each, and two bytes
         // for every SignatureAndHashAlgorithm.
@@ -220,7 +238,9 @@ impl CertificateRequest12 {
         let mut sig_cur = Cursor::entries(sig_bytes);
         let mut sig_schemes = Vec::with_capacity(sig_bytes.len() / 2);
         while !sig_cur.is_empty() {
-            sig_schemes.push(SignatureScheme::from_wire(sig_cur.u16(schemes)?));
+            if let Some(scheme) = SignatureScheme::from_codepoint(sig_cur.u16(schemes)?) {
+                sig_schemes.push(scheme);
+            }
         }
 
         let mut ca_cur = Cursor::entries(c.vec_u16(authorities)?);
@@ -235,7 +255,11 @@ impl CertificateRequest12 {
 
         c.end(THIS.field(Field::Body))?;
         Ok(CertificateRequest12 {
-            cert_types,
+            cert_types: cert_types
+                .iter()
+                .copied()
+                .filter_map(SigKind::from_certificate_type)
+                .collect(),
             sig_schemes,
             cas,
         })
@@ -290,7 +314,8 @@ mod tests {
     /// and return the body bytes (so each test can re-decode them).
     fn parse_one(bytes: &[u8], expected_ty: u8) -> Vec<u8> {
         let (ty, body) = read_handshake(bytes).unwrap();
-        assert_eq!(ty, expected_ty);
+        assert_eq!(bytes[0], expected_ty);
+        assert_eq!(ty, Message::of(expected_ty));
         body.to_vec()
     }
 
@@ -304,7 +329,7 @@ mod tests {
     #[test]
     fn server_key_exchange_roundtrip() {
         let ske = ServerKeyExchange {
-            group: NamedGroup::SECP256R1,
+            group: crate::tls::NamedGroup::Secp256r1.tls12().unwrap(),
             point: alloc::vec![0x04; 65], // uncompressed P-256 point shape
             scheme: SignatureScheme::ECDSA_SECP256R1_SHA256,
             signature: alloc::vec![0xab; 72],
@@ -360,9 +385,20 @@ mod tests {
     }
 
     #[test]
+    fn unknown_certificate_types_and_schemes_do_not_authorize_a_signature() {
+        let request = CertificateRequest12::decode(&[1, 255, 0, 2, 255, 255, 0, 0]).unwrap();
+        assert!(request.cert_types.is_empty());
+        assert!(request.sig_schemes.is_empty());
+        let request =
+            CertificateRequest12::decode(&[2, 255, 1, 0, 4, 255, 255, 8, 4, 0, 0]).unwrap();
+        assert_eq!(request.cert_types, [SigKind::Rsa]);
+        assert_eq!(request.sig_schemes, [SignatureScheme::RSA_PSS_RSAE_SHA256]);
+    }
+
+    #[test]
     fn certificate_request_12_roundtrip() {
         let cr = CertificateRequest12 {
-            cert_types: alloc::vec![1u8, 64u8], // rsa_sign, ecdsa_sign
+            cert_types: alloc::vec![SigKind::Rsa, SigKind::Ecdsa], // rsa_sign, ecdsa_sign
             sig_schemes: alloc::vec![
                 SignatureScheme::ECDSA_SECP384R1_SHA384,
                 SignatureScheme::ECDSA_SECP256R1_SHA256,
@@ -379,7 +415,7 @@ mod tests {
     fn certificate_request_12_empty_cas() {
         // Real-world servers often send an empty CA list.
         let cr = CertificateRequest12 {
-            cert_types: alloc::vec![1u8, 64u8],
+            cert_types: alloc::vec![SigKind::Rsa, SigKind::Ecdsa],
             sig_schemes: alloc::vec![SignatureScheme::ECDSA_SECP256R1_SHA256],
             cas: Vec::new(),
         };
@@ -411,7 +447,7 @@ mod tests {
     #[test]
     fn certificate_request_12_has_no_empty_vectors() {
         let whole = CertificateRequest12 {
-            cert_types: alloc::vec![1],
+            cert_types: alloc::vec![SigKind::Rsa],
             sig_schemes: alloc::vec![SignatureScheme::ECDSA_SECP256R1_SHA256],
             cas: alloc::vec![alloc::vec![0x30, 0]],
         };
@@ -486,9 +522,9 @@ mod tests {
     #[test]
     fn signed_message_layout() {
         for (group, length) in [
-            (NamedGroup::SECP256R1, 65),
-            (NamedGroup::SECP384R1, 97),
-            (NamedGroup::X25519, 32),
+            (crate::tls::NamedGroup::Secp256r1.tls12().unwrap(), 65),
+            (crate::tls::NamedGroup::Secp384r1.tls12().unwrap(), 97),
+            (crate::tls::NamedGroup::X25519.tls12().unwrap(), 32),
         ] {
             let exchange = ServerKeyExchange {
                 group,
@@ -498,8 +534,8 @@ mod tests {
             };
             let signed = signed_message(
                 crate::tls::crypto::prf::Randoms {
-                    client: &[11; 32],
-                    server: &[22; 32],
+                    client: &crate::tls::codec::ClientRandom([11; 32]),
+                    server: &crate::tls::codec::ServerRandom([22; 32]),
                 },
                 group,
                 &exchange.point,
@@ -512,10 +548,10 @@ mod tests {
         let point = [0x04u8, 0xaa, 0xbb, 0xcc];
         let m = signed_message(
             crate::tls::crypto::prf::Randoms {
-                client: &cr,
-                server: &sr,
+                client: &crate::tls::codec::ClientRandom(cr),
+                server: &crate::tls::codec::ServerRandom(sr),
             },
-            NamedGroup::SECP256R1,
+            crate::tls::NamedGroup::Secp256r1.tls12().unwrap(),
             &point,
         );
 
@@ -523,7 +559,7 @@ mod tests {
         expected.extend_from_slice(&cr);
         expected.extend_from_slice(&sr);
         expected.push(0x03); // curve_type
-        expected.extend_from_slice(&NamedGroup::SECP256R1.codepoint().to_be_bytes());
+        expected.extend_from_slice(&crate::tls::NamedGroup::Secp256r1.codepoint().to_be_bytes());
         expected.push(u8::try_from(point.len()).unwrap());
         expected.extend_from_slice(&point);
 

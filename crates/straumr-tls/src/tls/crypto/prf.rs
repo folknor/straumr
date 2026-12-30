@@ -20,6 +20,7 @@
 //! salts for `RecordCrypter12`), and Finished `verify_data`.
 
 use super::schedule::{HashAlg, with_suite_hash};
+use super::{TranscriptHash, kex::ecdhe::Premaster};
 use crate::tls::Error;
 use crate::tls::secret::MasterSecret;
 use straumr_crypto::hash::{Digest, PreparedHmac};
@@ -97,9 +98,13 @@ fn prf_bytes(hash: HashAlg, secret: &[u8], label: &[u8], seed: &[u8], out: &mut 
 ///
 /// This is the classic derivation; extended master secret (RFC 7627) is a
 /// separate computation in [`extended_master_secret`].
-pub(crate) fn master_secret(hash: HashAlg, premaster: &[u8], randoms: Randoms<'_>) -> MasterSecret {
+pub(crate) fn master_secret(
+    hash: HashAlg,
+    premaster: &Premaster,
+    randoms: Randoms<'_>,
+) -> MasterSecret {
     let seed = randoms.hello_order();
-    MasterSecret::derive(|out| prf(hash, premaster, Label::MASTER_SECRET, &seed, out))
+    MasterSecret::derive(|out| prf(hash, premaster.bytes(), Label::MASTER_SECRET, &seed, out))
 }
 
 /// RFC 7627 §4 - Extended Master Secret derivation.
@@ -115,15 +120,15 @@ pub(crate) fn master_secret(hash: HashAlg, premaster: &[u8], randoms: Randoms<'_
 /// Handshake attack class.
 pub(crate) fn extended_master_secret(
     hash: HashAlg,
-    premaster: &[u8],
-    session_hash: &[u8],
+    premaster: &Premaster,
+    session_hash: &TranscriptHash,
 ) -> MasterSecret {
     MasterSecret::derive(|out| {
         prf(
             hash,
-            premaster,
+            premaster.bytes(),
             Label::EXTENDED_MASTER_SECRET,
-            session_hash,
+            session_hash.as_slice(),
             out,
         );
     })
@@ -132,21 +137,21 @@ pub(crate) fn extended_master_secret(
 /// The PRF owns serialization order for this pair.
 #[derive(Clone, Copy)]
 pub(crate) struct Randoms<'a> {
-    pub(crate) client: &'a [u8; 32],
-    pub(crate) server: &'a [u8; 32],
+    pub(crate) client: &'a crate::tls::codec::ClientRandom,
+    pub(crate) server: &'a crate::tls::codec::ServerRandom,
 }
 
 impl Randoms<'_> {
     pub(crate) fn hello_order(self) -> [u8; 64] {
         let mut seed = [0; 64];
-        seed[..32].copy_from_slice(self.client);
-        seed[32..].copy_from_slice(self.server);
+        seed[..32].copy_from_slice(&self.client.0);
+        seed[32..].copy_from_slice(&self.server.0);
         seed
     }
     fn expansion_order(self) -> [u8; 64] {
         let mut seed = [0; 64];
-        seed[..32].copy_from_slice(self.server);
-        seed[32..].copy_from_slice(self.client);
+        seed[..32].copy_from_slice(&self.server.0);
+        seed[32..].copy_from_slice(&self.client.0);
         seed
     }
 }
@@ -162,9 +167,14 @@ impl Randoms<'_> {
 /// `master_secret`. `out.len()` is the total number of key-block bytes the
 /// caller wants. Each direction takes a key and a fixed IV. The IV is
 /// four bytes for AES-GCM and twelve for ChaCha20-Poly1305.
-pub(crate) fn key_block(hash: HashAlg, master: &[u8; 48], randoms: Randoms<'_>, out: &mut [u8]) {
+pub(crate) fn key_block(
+    hash: HashAlg,
+    master: &MasterSecret,
+    randoms: Randoms<'_>,
+    out: &mut [u8],
+) {
     let seed = randoms.expansion_order();
-    prf(hash, master, Label::KEY_EXPANSION, &seed, out);
+    prf(hash, master.bytes(), Label::KEY_EXPANSION, &seed, out);
 }
 
 /// What an application exports under, which [`tls12_exporter`] can encode.
@@ -208,7 +218,7 @@ impl<'a> ExporterInput<'a> {
 ///   with-context form.
 pub(crate) fn tls12_exporter(
     hash: HashAlg,
-    master: &[u8; 48],
+    master: &MasterSecret,
     input: ExporterInput<'_>,
     randoms: Randoms<'_>,
     out: &mut [u8],
@@ -221,10 +231,10 @@ pub(crate) fn tls12_exporter(
         seed.extend_from_slice(&len.to_be_bytes());
         seed.extend_from_slice(context);
     }
-    prf_bytes(hash, master, input.label, &seed, out);
+    prf_bytes(hash, master.bytes(), input.label, &seed, out);
 }
 
-use super::Sender;
+use crate::tls::Role;
 
 /// Computes a TLS 1.2 Finished `verify_data` (RFC 5246 §7.4.9):
 ///
@@ -239,19 +249,19 @@ use super::Sender;
 /// including) the Finished being produced.
 pub(crate) fn finished_verify_data(
     hash: HashAlg,
-    master: &[u8; 48],
-    label: Sender,
-    transcript_hash: &[u8],
+    master: &MasterSecret,
+    label: Role,
+    transcript_hash: &TranscriptHash,
 ) -> VerifyData {
     let mut out = VerifyData::default();
     prf(
         hash,
-        master,
+        master.bytes(),
         match label {
-            Sender::Client => Label::CLIENT_FINISHED,
-            Sender::Server => Label::SERVER_FINISHED,
+            Role::Client => Label::CLIENT_FINISHED,
+            Role::Server => Label::SERVER_FINISHED,
         },
-        transcript_hash,
+        transcript_hash.as_slice(),
         &mut out,
     );
     out
@@ -260,9 +270,9 @@ pub(crate) fn finished_verify_data(
 /// Compare the PRF output after the record engine checks framing and CCS.
 pub(crate) fn verify_finished(
     hash: HashAlg,
-    master: &[u8; 48],
-    label: Sender,
-    transcript_hash: &[u8],
+    master: &MasterSecret,
+    label: Role,
+    transcript_hash: &TranscriptHash,
     body: &VerifyData,
 ) -> Result<(), Error> {
     use straumr_crypto::ct::ConstantTimeEq;
@@ -283,7 +293,7 @@ mod tests {
     /// changed premaster shifts the output.
     #[test]
     fn master_secret_deterministic_and_48_bytes() {
-        let premaster = [0x42u8; 48];
+        let premaster = Premaster::fixture(&[0x42u8; 48]);
         let cr = [0x11u8; 32];
         let sr = [0x22u8; 32];
 
@@ -291,29 +301,29 @@ mod tests {
             HashAlg::Sha256,
             &premaster,
             Randoms {
-                client: &cr,
-                server: &sr,
+                client: &crate::tls::codec::ClientRandom(cr),
+                server: &crate::tls::codec::ServerRandom(sr),
             },
         );
         let ms2 = master_secret(
             HashAlg::Sha256,
             &premaster,
             Randoms {
-                client: &cr,
-                server: &sr,
+                client: &crate::tls::codec::ClientRandom(cr),
+                server: &crate::tls::codec::ServerRandom(sr),
             },
         );
         assert_eq!(ms1, ms2, "master_secret must be deterministic");
         assert_eq!(ms1.bytes().len(), 48);
 
         // Different premaster -> different secret.
-        let other_pm = [0x43u8; 48];
+        let other_pm = Premaster::fixture(&[0x43u8; 48]);
         let ms3 = master_secret(
             HashAlg::Sha256,
             &other_pm,
             Randoms {
-                client: &cr,
-                server: &sr,
+                client: &crate::tls::codec::ClientRandom(cr),
+                server: &crate::tls::codec::ServerRandom(sr),
             },
         );
         assert_ne!(ms1, ms3);
@@ -324,8 +334,8 @@ mod tests {
             HashAlg::Sha256,
             &premaster,
             Randoms {
-                client: &sr,
-                server: &cr,
+                client: &crate::tls::codec::ClientRandom(sr),
+                server: &crate::tls::codec::ServerRandom(cr),
             },
         );
         assert_ne!(ms1, ms4);
@@ -335,8 +345,8 @@ mod tests {
             HashAlg::Sha384,
             &premaster,
             Randoms {
-                client: &cr,
-                server: &sr,
+                client: &crate::tls::codec::ClientRandom(cr),
+                server: &crate::tls::codec::ServerRandom(sr),
             },
         );
         assert_ne!(ms1, ms_sha384);
@@ -346,19 +356,19 @@ mod tests {
     /// the legacy `master_secret` for the same premaster (RFC 7627 §4).
     #[test]
     fn extended_master_secret_differs_from_legacy() {
-        let premaster = [0x42u8; 48];
+        let premaster = Premaster::fixture(&[0x42u8; 48]);
         // 32-byte SHA-256 session hash.
         let session_hash = [0xa5u8; 32];
 
-        let ems1 = extended_master_secret(HashAlg::Sha256, &premaster, &session_hash);
-        let ems2 = extended_master_secret(HashAlg::Sha256, &premaster, &session_hash);
+        let ems1 = extended_master_secret(HashAlg::Sha256, &premaster, &session_hash.into());
+        let ems2 = extended_master_secret(HashAlg::Sha256, &premaster, &session_hash.into());
         assert_eq!(ems1, ems2, "EMS must be deterministic");
         assert_eq!(ems1.bytes().len(), 48);
 
         // A different session_hash flips the output.
         let mut other = session_hash;
         other[0] ^= 1;
-        let ems3 = extended_master_secret(HashAlg::Sha256, &premaster, &other);
+        let ems3 = extended_master_secret(HashAlg::Sha256, &premaster, &other.into());
         assert_ne!(ems1, ems3);
 
         // Legacy and EMS derivations must differ for the same inputs that
@@ -370,12 +380,12 @@ mod tests {
             HashAlg::Sha256,
             &premaster,
             Randoms {
-                client: &cr,
-                server: &sr,
+                client: &crate::tls::codec::ClientRandom(cr),
+                server: &crate::tls::codec::ServerRandom(sr),
             },
         );
         // Use a 48-byte SHA-384 session hash for a sanity check across hashes.
-        let ems_sha384 = extended_master_secret(HashAlg::Sha384, &premaster, &[0xa5u8; 48]);
+        let ems_sha384 = extended_master_secret(HashAlg::Sha384, &premaster, &[0xa5u8; 48].into());
         assert_ne!(ems1, legacy);
         assert_ne!(ems1, ems_sha384);
     }
@@ -383,19 +393,16 @@ mod tests {
     /// `finished_verify_data` is exactly 12 bytes and depends on its inputs.
     #[test]
     fn finished_verification_binds_role_and_transcript() {
-        let master = [0x55; 48];
+        let master = MasterSecret::from([0x55; 48]);
         for hash in [HashAlg::Sha256, HashAlg::Sha384] {
             let transcript = hash.hash(b"handshake");
-            let th = transcript.as_slice();
-            let body = finished_verify_data(hash, &master, Sender::Client, th);
+            let th = &transcript;
+            let body = finished_verify_data(hash, &master, Role::Client, th);
             assert_eq!(
-                verify_finished(hash, &master, Sender::Client, th, &body),
+                verify_finished(hash, &master, Role::Client, th, &body),
                 Ok(())
             );
-            for (label, transcript) in [
-                (Sender::Server, th),
-                (Sender::Client, hash.hash(b"other").as_slice()),
-            ] {
+            for (label, transcript) in [(Role::Server, th), (Role::Client, &hash.hash(b"other"))] {
                 assert_eq!(
                     verify_finished(hash, &master, label, transcript, &body),
                     Err(Error::FinishedInvalid)
@@ -406,11 +413,13 @@ mod tests {
 
     #[test]
     fn finished_verify_data_is_12_bytes() {
-        let master = [0x55u8; 48];
+        let master = MasterSecret::from([0x55u8; 48]);
         let transcript = [0xaau8; 32];
 
-        let vd_client = finished_verify_data(HashAlg::Sha256, &master, Sender::Client, &transcript);
-        let vd_server = finished_verify_data(HashAlg::Sha256, &master, Sender::Server, &transcript);
+        let vd_client =
+            finished_verify_data(HashAlg::Sha256, &master, Role::Client, &transcript.into());
+        let vd_server =
+            finished_verify_data(HashAlg::Sha256, &master, Role::Server, &transcript.into());
         assert_eq!(vd_client.len(), 12);
         assert_eq!(vd_server.len(), 12);
         // Different labels must produce different verify_data.
@@ -418,13 +427,14 @@ mod tests {
 
         // Deterministic.
         let vd_client_again =
-            finished_verify_data(HashAlg::Sha256, &master, Sender::Client, &transcript);
+            finished_verify_data(HashAlg::Sha256, &master, Role::Client, &transcript.into());
         assert_eq!(vd_client, vd_client_again);
 
         // A changed transcript flips the output.
         let mut transcript2 = transcript;
         transcript2[0] ^= 1;
-        let vd_other = finished_verify_data(HashAlg::Sha256, &master, Sender::Client, &transcript2);
+        let vd_other =
+            finished_verify_data(HashAlg::Sha256, &master, Role::Client, &transcript2.into());
         assert_ne!(vd_client, vd_other);
     }
 
@@ -433,7 +443,7 @@ mod tests {
     /// `master_secret`).
     #[test]
     fn key_block_expansion() {
-        let master = [0x33u8; 48];
+        let master = MasterSecret::from([0x33u8; 48]);
         let cr = [0x77u8; 32];
         let sr = [0x88u8; 32];
 
@@ -442,8 +452,8 @@ mod tests {
             HashAlg::Sha256,
             &master,
             Randoms {
-                server: &sr,
-                client: &cr,
+                server: &crate::tls::codec::ServerRandom(sr),
+                client: &crate::tls::codec::ClientRandom(cr),
             },
             &mut kb1,
         );
@@ -452,8 +462,8 @@ mod tests {
             HashAlg::Sha256,
             &master,
             Randoms {
-                server: &sr,
-                client: &cr,
+                server: &crate::tls::codec::ServerRandom(sr),
+                client: &crate::tls::codec::ClientRandom(cr),
             },
             &mut kb2,
         );
@@ -465,8 +475,8 @@ mod tests {
             HashAlg::Sha256,
             &master,
             Randoms {
-                server: &cr,
-                client: &sr,
+                server: &crate::tls::codec::ServerRandom(cr),
+                client: &crate::tls::codec::ClientRandom(sr),
             },
             &mut kb3,
         );
@@ -479,8 +489,8 @@ mod tests {
             HashAlg::Sha256,
             &master,
             Randoms {
-                server: &sr,
-                client: &cr,
+                server: &crate::tls::codec::ServerRandom(sr),
+                client: &crate::tls::codec::ClientRandom(cr),
             },
             &mut kb_long,
         );
@@ -492,8 +502,8 @@ mod tests {
             HashAlg::Sha384,
             &master,
             Randoms {
-                server: &sr,
-                client: &cr,
+                server: &crate::tls::codec::ServerRandom(sr),
+                client: &crate::tls::codec::ClientRandom(cr),
             },
             &mut kb_sha384,
         );
@@ -505,7 +515,7 @@ mod tests {
     /// even for an empty context.
     #[test]
     fn tls12_exporter_branches_and_determinism() {
-        let master = [0x42u8; 48];
+        let master = MasterSecret::from([0x42u8; 48]);
         let cr = [0x11u8; 32];
         let sr = [0x22u8; 32];
 
@@ -518,8 +528,8 @@ mod tests {
             &master,
             input(b"EXPERIMENTAL-test", None),
             Randoms {
-                client: &cr,
-                server: &sr,
+                client: &crate::tls::codec::ClientRandom(cr),
+                server: &crate::tls::codec::ServerRandom(sr),
             },
             &mut a,
         );
@@ -529,8 +539,8 @@ mod tests {
             &master,
             input(b"EXPERIMENTAL-test", None),
             Randoms {
-                client: &cr,
-                server: &sr,
+                client: &crate::tls::codec::ClientRandom(cr),
+                server: &crate::tls::codec::ServerRandom(sr),
             },
             &mut b,
         );
@@ -541,8 +551,8 @@ mod tests {
             &master,
             input(b"EXPERIMENTAL-test", None),
             Randoms {
-                client: &cr,
-                server: &sr,
+                client: &crate::tls::codec::ClientRandom(cr),
+                server: &crate::tls::codec::ServerRandom(sr),
             },
             &mut long,
         );
@@ -556,8 +566,8 @@ mod tests {
             &master,
             input(b"EXPERIMENTAL-other", None),
             Randoms {
-                client: &cr,
-                server: &sr,
+                client: &crate::tls::codec::ClientRandom(cr),
+                server: &crate::tls::codec::ServerRandom(sr),
             },
             &mut other_label,
         );
@@ -572,8 +582,8 @@ mod tests {
             &master,
             input(b"EXPERIMENTAL-test", None),
             Randoms {
-                client: &cr,
-                server: &sr,
+                client: &crate::tls::codec::ClientRandom(cr),
+                server: &crate::tls::codec::ServerRandom(sr),
             },
             &mut no_ctx,
         );
@@ -582,8 +592,8 @@ mod tests {
             &master,
             input(b"EXPERIMENTAL-test", Some(&[])),
             Randoms {
-                client: &cr,
-                server: &sr,
+                client: &crate::tls::codec::ClientRandom(cr),
+                server: &crate::tls::codec::ServerRandom(sr),
             },
             &mut empty_ctx,
         );
@@ -600,8 +610,8 @@ mod tests {
             &master,
             input(b"EXPERIMENTAL-test", Some(b"alpha")),
             Randoms {
-                client: &cr,
-                server: &sr,
+                client: &crate::tls::codec::ClientRandom(cr),
+                server: &crate::tls::codec::ServerRandom(sr),
             },
             &mut ctx1,
         );
@@ -610,8 +620,8 @@ mod tests {
             &master,
             input(b"EXPERIMENTAL-test", Some(b"beta")),
             Randoms {
-                client: &cr,
-                server: &sr,
+                client: &crate::tls::codec::ClientRandom(cr),
+                server: &crate::tls::codec::ServerRandom(sr),
             },
             &mut ctx2,
         );
@@ -624,8 +634,8 @@ mod tests {
             &master,
             input(b"EXPERIMENTAL-test", None),
             Randoms {
-                client: &cr,
-                server: &sr,
+                client: &crate::tls::codec::ClientRandom(cr),
+                server: &crate::tls::codec::ServerRandom(sr),
             },
             &mut sha384,
         );

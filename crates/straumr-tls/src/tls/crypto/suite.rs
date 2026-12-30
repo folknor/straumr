@@ -25,13 +25,7 @@ impl SigKind {
             MlDsa(_) | X25519(_) => None,
         }
     }
-    pub(crate) fn certificate_type(self) -> u8 {
-        use crate::tls::codec::handshake12::{ECDSA_SIGN, RSA_SIGN};
-        match self {
-            Self::Rsa => RSA_SIGN,
-            Self::Ecdsa => ECDSA_SIGN,
-        }
-    }
+
     pub(crate) fn accepts(self, scheme: crate::tls::codec::SignatureScheme) -> bool {
         match self {
             Self::Rsa => scheme.is_rsa(),
@@ -63,8 +57,7 @@ impl<V> core::ops::Deref for SuiteParams<V> {
 #[derive(Clone, Copy)]
 pub(crate) struct Parameters {
     pub(crate) id: SupportedCipherSuite,
-    /// The wire identifier.
-    pub(crate) suite: CipherSuite,
+
     /// The handshake/HKDF hash.
     pub(crate) hash: HashAlg,
     /// The record-protection AEAD.
@@ -96,7 +89,11 @@ macro_rules! implemented_suites {
 
             /// The TLS cipher suite code point.
             pub fn codepoint(self) -> u16 {
-                self.params().suite.codepoint()
+                self.wire().codepoint()
+            }
+
+            pub(crate) const fn wire(self) -> CipherSuite {
+                match self { $(Self::$variant => CipherSuite::$wire,)+ }
             }
 
             /// The IANA registry name.
@@ -105,7 +102,7 @@ macro_rules! implemented_suites {
             }
 
             /// The TLS version that negotiates this suite.
-            pub fn version(self) -> ProtocolVersion {
+            pub fn version(self) -> crate::tls::ProtocolVersion {
                 self.params().version()
             }
 
@@ -117,7 +114,7 @@ macro_rules! implemented_suites {
         const SUITES: [SuiteParams; SupportedCipherSuite::ALL.len()] = [
             $(SuiteParams {family:$sig,fields:Parameters{
                 id: SupportedCipherSuite::$variant,
-                suite: CipherSuite::$wire,
+
                 hash: HashAlg::$hash,
                 aead: AeadAlgorithm::$aead,
                 name: $name,
@@ -143,7 +140,9 @@ const _: () = {
     while i < SUITES.len() {
         let mut j = 0;
         while j < i {
-            assert!(SUITES[i].fields.suite.codepoint() != SUITES[j].fields.suite.codepoint());
+            assert!(
+                SUITES[i].fields.id.wire().codepoint() != SUITES[j].fields.id.wire().codepoint()
+            );
             j += 1;
         }
         i += 1;
@@ -198,16 +197,19 @@ impl SupportedCipherSuite {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn lookup_tls12(suite: CipherSuite) -> Option<Suite12> {
     lookup_any(suite).and_then(SuiteParams::tls12)
 }
 
 /// Registry lookup for any implemented suite.
+#[cfg(test)]
 pub(crate) fn lookup_any(suite: CipherSuite) -> Option<SuiteParams> {
     SupportedCipherSuite::from_codepoint(suite.codepoint()).map(SupportedCipherSuite::params)
 }
 
 /// Looks up the parameters for a TLS 1.3 wire suite.
+#[cfg(test)]
 pub(crate) fn lookup(suite: CipherSuite) -> Option<Suite13> {
     lookup_any(suite).and_then(SuiteParams::tls13)
 }
@@ -268,21 +270,21 @@ mod tests {
                 Some(suite)
             );
             let params = suite.params();
-            assert_eq!(lookup_any(params.suite).unwrap().id, suite);
+            assert_eq!(lookup_any(params.id.wire()).unwrap().id, suite);
             assert_eq!(
-                lookup_tls12(params.suite).is_some(),
-                suite.version() == ProtocolVersion::TLSv1_2
+                lookup_tls12(params.id.wire()).is_some(),
+                suite.params().version() == ProtocolVersion::TLSv1_2
             );
             assert_ne!(params.tls12().is_some(), params.tls13().is_some());
             assert_eq!(params.name, suite.name());
             assert!(
                 default_suites(suite.version())
                     .iter()
-                    .any(|row| row.suite == params.suite)
+                    .any(|row| row.id == params.id)
             );
             assert_eq!(
-                lookup(params.suite).is_some(),
-                suite.version() == ProtocolVersion::TLSv1_3
+                lookup(params.id.wire()).is_some(),
+                suite.params().version() == ProtocolVersion::TLSv1_3
             );
         }
         assert_eq!(default_suites(ProtocolVersion::TLSv1_2).len(), 6);

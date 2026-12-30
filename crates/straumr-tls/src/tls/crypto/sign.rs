@@ -7,11 +7,12 @@
 //! what is signed and how, and whose `verify(key, message, signature)` uses the parsed key and
 //! delegates to the underlying primitive.
 
-use super::{Secret, Sender};
+use super::TranscriptHash;
 use crate::signature_registry::{
     Kind, Operation, RsaForm, SCHEMES, SignaturePolicy, Use, ecdsa_scheme, find_by_tls_scheme,
     mldsa_scheme, operation, rsa_fits,
 };
+use crate::tls::Role;
 use crate::tls::codec::SignatureScheme;
 use crate::tls::opts::EngineIdentity;
 use crate::tls::{
@@ -39,11 +40,11 @@ const SIG_PREFIX: [u8; 64] = [0x20; 64];
 ///
 /// The sender selects the server context string (the peer that signs during a
 /// normal 1-RTT handshake) versus the client one (client authentication).
-pub(crate) fn certificate_verify_content(sender: Sender, digest: &Secret) -> Vec<u8> {
+pub(crate) fn certificate_verify_content(sender: Role, digest: &TranscriptHash) -> Vec<u8> {
     let transcript_hash = digest.as_slice();
     let context: &[u8] = match sender {
-        Sender::Server => b"TLS 1.3, server CertificateVerify",
-        Sender::Client => b"TLS 1.3, client CertificateVerify",
+        Role::Server => b"TLS 1.3, server CertificateVerify",
+        Role::Client => b"TLS 1.3, client CertificateVerify",
     };
     let mut out = Vec::with_capacity(SIG_PREFIX.len() + context.len() + 1 + transcript_hash.len());
     out.extend_from_slice(&SIG_PREFIX);
@@ -244,7 +245,6 @@ impl SigningKey {
         match version {
             ProtocolVersion::TLSv1_2 => matches!(self, Self::Rsa(_) | Self::Ecdsa(_)),
             ProtocolVersion::TLSv1_3 => true,
-            _ => false,
         }
     }
 

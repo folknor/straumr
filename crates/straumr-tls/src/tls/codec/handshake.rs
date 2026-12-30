@@ -4,7 +4,7 @@
 //! construction/parsing of individual extensions lives in the handshake logic.
 
 use super::{
-    CipherSuite, Cursor, ExtensionType, Random, SignatureScheme, extension as ext, put_u8, put_u16,
+    CipherSuite, Cursor, ExtensionType, SignatureScheme, extension as ext, put_u8, put_u16,
     with_len_u8, with_len_u16, with_len_u24,
 };
 use crate::tls::limits::MAX_EXTENSIONS;
@@ -77,10 +77,10 @@ pub(crate) const DOWNGRADE_SENTINEL_TLS11_OR_BELOW: [u8; 8] = *b"DOWNGRD\x00";
 /// The HelloRetryRequest sentinel `ServerHello.random` (RFC 8446 §4.1.3):
 /// `SHA-256("HelloRetryRequest")`. Both the client (detection) and the
 /// server (emission) compare/build against this exact constant.
-pub(crate) const HRR_RANDOM: Random = [
+pub(crate) const HRR_RANDOM: ServerRandom = ServerRandom([
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
     0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
-];
+]);
 
 /// A raw extension: its type and opaque body.
 pub(crate) type RawExtension = (ExtensionType, Vec<u8>);
@@ -88,20 +88,20 @@ pub(crate) type RawExtension = (ExtensionType, Vec<u8>);
 pub(crate) const HANDSHAKE_HEADER_LEN: usize = 4;
 
 /// The type of a message, the length of its body, and what follows the header.
-fn read_header(bytes: &[u8]) -> Option<(u8, usize, &[u8])> {
+fn read_header(bytes: &[u8]) -> Option<(Message, usize, &[u8])> {
     let ([kind, length @ ..], rest) = bytes.split_first_chunk::<HANDSHAKE_HEADER_LEN>()?;
-    Some((*kind, super::u24(*length), rest))
+    Some((Message::of(*kind), super::u24(*length), rest))
 }
 
 /// The type of the message at the front of `bytes` and its length with the header, as soon as
 /// that is there. Whether so much is accepted is for the reassembly to say.
-pub(crate) fn handshake_header(bytes: &[u8]) -> Option<(u8, usize)> {
+pub(crate) fn handshake_header(bytes: &[u8]) -> Option<(Message, usize)> {
     read_header(bytes).map(|(kind, body_len, _)| (kind, HANDSHAKE_HEADER_LEN + body_len))
 }
 
 /// The type and the body of the message at the front of `bytes`. The engines have it whole from
 /// the reassembly.
-pub(crate) fn read_handshake(bytes: &[u8]) -> Result<(u8, &[u8]), Error> {
+pub(crate) fn read_handshake(bytes: &[u8]) -> Result<(Message, &[u8]), Error> {
     read_header(bytes)
         .and_then(|(kind, len, rest)| Some((kind, rest.get(..len)?)))
         .ok_or(ProtocolFault::CutMessage.into())
@@ -159,9 +159,11 @@ impl<'a> CertificateVerify<'a> {
     pub(crate) fn decode(body: &'a [u8]) -> Result<Self, Error> {
         const THIS: Message = Message::CertificateVerify;
         let mut c = Cursor::new(body);
-        let scheme = SignatureScheme::from_wire(c.u16(THIS.field(Field::SignatureScheme))?);
+        let code = c.u16(THIS.field(Field::SignatureScheme))?;
         let signature = c.vec_u16(THIS.field(Field::Signature))?;
         c.end(THIS.field(Field::Body))?;
+        let scheme =
+            SignatureScheme::from_codepoint(code).ok_or(ProtocolFault::UnofferedScheme(THIS))?;
         Ok(Self { scheme, signature })
     }
 }
@@ -333,7 +335,12 @@ fn read_session_id(c: &mut Cursor<'_>, message: Message) -> Result<SessionId, Er
     Ok(SessionId(sid.to_vec()))
 }
 
-fn read_random(c: &mut Cursor<'_>, message: Message) -> Result<Random, Error> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClientRandom(pub(crate) [u8; 32]);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ServerRandom(pub(crate) [u8; 32]);
+
+fn read_random(c: &mut Cursor<'_>, message: Message) -> Result<[u8; 32], Error> {
     c.array(message.field(Field::Random))
 }
 
@@ -357,8 +364,8 @@ pub(crate) struct ClientHello {
     /// CH still carries `0x0303` here, with the *real* offered versions in
     /// `supported_versions`. We expose it so the TLS 1.2 server can reject any
     /// codepoint below 0x0303 outright (RFC 5246 §E.1: downgrade probes).
-    pub(crate) legacy_version: u16,
-    pub(crate) random: Random,
+    pub(crate) legacy_version: super::VersionCode,
+    pub(crate) random: ClientRandom,
     pub(crate) session_id: SessionId,
     pub(crate) cipher_suites: Vec<CipherSuite>,
     pub(crate) extensions: Vec<RawExtension>,
@@ -386,8 +393,8 @@ impl ClientHello {
         // Two u16 vectors and fixed fields together always fit u24.
         let mut result = Ok(());
         let bytes = encode_handshake(hs_type::CLIENT_HELLO, 0, |b| {
-            put_u16(b, self.legacy_version);
-            b.extend_from_slice(&self.random);
+            put_u16(b, self.legacy_version.as_u16());
+            b.extend_from_slice(&self.random.0);
             with_len_u8(b, |b| b.extend_from_slice(&self.session_id));
             result = super::framed::<2, _>(
                 b,
@@ -440,8 +447,8 @@ impl ClientHello {
         const THIS: Message = Message::ClientHello;
         let suites = THIS.field(Field::CipherSuites);
         let mut c = Cursor::new(body);
-        let legacy_version = c.u16(THIS.field(Field::LegacyVersion))?;
-        let random = read_random(&mut c, THIS)?;
+        let legacy_version = super::VersionCode::from_u16(c.u16(THIS.field(Field::LegacyVersion))?);
+        let random = ClientRandom(read_random(&mut c, THIS)?);
         let session_id = read_session_id(&mut c, THIS)?;
         let cs_bytes = c.vec_u16(suites)?;
         if cs_bytes.is_empty() {
@@ -470,7 +477,7 @@ impl ClientHello {
 /// A `ServerHello` handshake message.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ServerHello {
-    pub(crate) random: Random,
+    pub(crate) random: ServerRandom,
     pub(crate) session_id: SessionId,
     pub(crate) cipher_suite: CipherSuite,
     pub(crate) extensions: Vec<RawExtension>,
@@ -487,12 +494,23 @@ impl core::fmt::Debug for ServerHello {
 }
 
 impl ServerHello {
+    /// Signalling values and unknown suites never select parameters.
+    pub(crate) fn selected(
+        &self,
+        offered: &[crate::tls::SupportedCipherSuite],
+    ) -> Option<crate::tls::crypto::SuiteParams> {
+        offered
+            .iter()
+            .find(|s| s.wire() == self.cipher_suite)
+            .map(|s| s.params())
+    }
+
     /// Encodes the full handshake message (type + length + body) with the TLS
     /// `legacy_version` `0x0303`.
     pub(crate) fn encode(&self) -> Vec<u8> {
         encode_handshake(hs_type::SERVER_HELLO, 0, |b| {
             put_u16(b, crate::tls::ProtocolVersion::TLSv1_2.as_u16());
-            b.extend_from_slice(&self.random);
+            b.extend_from_slice(&self.random.0);
             with_len_u8(b, |b| b.extend_from_slice(&self.session_id));
             put_u16(b, self.cipher_suite.codepoint());
             put_u8(b, 0); // legacy_compression_method
@@ -514,7 +532,7 @@ impl ServerHello {
         if version != crate::tls::ProtocolVersion::TLSv1_2.as_u16() {
             return Err(VersionFault::ServerHello.into());
         }
-        let random = read_random(&mut c, THIS)?;
+        let random = ServerRandom(read_random(&mut c, THIS)?);
         let session_id = read_session_id(&mut c, THIS)?;
         let cipher_suite = CipherSuite::from_wire(c.u16(THIS.field(Field::CipherSuite))?);
         let compression = c.u8(THIS.field(Field::CompressionMethod))?;
@@ -535,28 +553,37 @@ impl ServerHello {
 /// `0` (update_not_requested) or `1` (update_requested); any other value MUST
 /// be rejected with `illegal_parameter`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct KeyUpdate {
-    /// If `true`, the peer wants us to send our own `KeyUpdate` in reply.
-    pub(crate) request_update: bool,
+pub(crate) enum KeyUpdate {
+    NotRequested,
+    Requested,
 }
 
 impl KeyUpdate {
     pub(crate) const ENCODED_LEN: usize = HANDSHAKE_HEADER_LEN + 1;
 
     pub(crate) fn encode(&self) -> [u8; Self::ENCODED_LEN] {
-        [hs_type::KEY_UPDATE, 0, 0, 1, u8::from(self.request_update)]
+        [
+            hs_type::KEY_UPDATE,
+            0,
+            0,
+            1,
+            match self {
+                Self::NotRequested => 0,
+                Self::Requested => 1,
+            },
+        ]
     }
 
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
         let place = Message::KeyUpdate.field(Field::Body);
         let mut c = Cursor::new(body);
         let request_update = match c.u8(place)? {
-            0 => false,
-            1 => true,
+            0 => Self::NotRequested,
+            1 => Self::Requested,
             _ => return Err(ProtocolFault::UpdateRequest.into()),
         };
         c.end(place)?;
-        Ok(KeyUpdate { request_update })
+        Ok(request_update)
     }
 }
 
@@ -621,11 +648,22 @@ mod tests {
         for n in 0..header.len() {
             assert_eq!(handshake_header(&header[..n]), None);
         }
-        let whole = (hs_type::CERTIFICATE, 4 + 0x010203);
+        let whole = (Message::Certificate, 4 + 0x010203);
         assert_eq!(handshake_header(&header), Some(whole));
         assert_eq!(
             read_handshake(&header),
             Err(ProtocolFault::CutMessage.into())
+        );
+    }
+
+    #[test]
+    fn unknown_signature_schemes_are_neither_offers_nor_selections() {
+        let place = Message::ClientHello.extension(ExtensionType::SIGNATURE_ALGORITHMS);
+        let offers = ext::parse_signature_algorithms(&[0, 4, 255, 255, 8, 4], place).unwrap();
+        assert_eq!(offers, [SignatureScheme::RSA_PSS_RSAE_SHA256]);
+        assert_eq!(
+            CertificateVerify::decode(&[255, 255, 0, 1, 42]).err(),
+            Some(ProtocolFault::UnofferedScheme(Message::CertificateVerify).into())
         );
     }
 
@@ -675,8 +713,8 @@ mod tests {
     fn encoding_checks_individual_extensions_before_the_list() {
         use crate::tls::InternalFault as I;
         let mut ch = ClientHello {
-            legacy_version: 0x0303,
-            random: [0; 32],
+            legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
+            random: crate::tls::codec::ClientRandom([0; 32]),
             session_id: alloc::vec![0;33].into(),
             cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256;32768],
             extensions: alloc::vec![
@@ -698,8 +736,8 @@ mod tests {
     #[test]
     fn client_hello_roundtrip() {
         let ch = ClientHello {
-            legacy_version: 0x0303,
-            random: [0x11; 32],
+            legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
+            random: crate::tls::codec::ClientRandom([0x11; 32]),
             session_id: alloc::vec![0xab; 32].into(),
             cipher_suites: alloc::vec![
                 CipherSuite::AES_128_GCM_SHA256,
@@ -717,21 +755,23 @@ mod tests {
         assert_eq!(bytes[0], hs_type::CLIENT_HELLO);
 
         let (ty, body) = read_handshake(&bytes).unwrap();
-        assert_eq!(ty, hs_type::CLIENT_HELLO);
+        assert_eq!(ty, Message::ClientHello);
+        assert_eq!(bytes[0], hs_type::CLIENT_HELLO);
         assert_eq!(ClientHello::decode(body).unwrap(), ch);
     }
 
     #[test]
     fn server_hello_roundtrip() {
         let sh = ServerHello {
-            random: [0x22; 32],
+            random: crate::tls::codec::ServerRandom([0x22; 32]),
             session_id: alloc::vec![0xcd; 32].into(),
             cipher_suite: CipherSuite::AES_256_GCM_SHA384,
             extensions: alloc::vec![(ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04])],
         };
         let bytes = sh.encode();
         let (ty, body) = read_handshake(&bytes).unwrap();
-        assert_eq!(ty, hs_type::SERVER_HELLO);
+        assert_eq!(ty, Message::ServerHello);
+        assert_eq!(bytes[0], hs_type::SERVER_HELLO);
         assert_eq!(ServerHello::decode(body).unwrap(), sh);
     }
 
@@ -743,8 +783,8 @@ mod tests {
     fn rejects_session_id_longer_than_32_bytes() {
         let ch = |n: usize| {
             ClientHello {
-                legacy_version: 0x0303,
-                random: [0x11; 32],
+                legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
+                random: crate::tls::codec::ClientRandom([0x11; 32]),
                 session_id: alloc::vec![0xab; n].into(),
                 cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256],
                 extensions: alloc::vec![(
@@ -763,7 +803,7 @@ mod tests {
 
         let sh = |n: usize| {
             ServerHello {
-                random: [0x22; 32],
+                random: crate::tls::codec::ServerRandom([0x22; 32]),
                 session_id: alloc::vec![0xcd; n].into(),
                 cipher_suite: CipherSuite::AES_128_GCM_SHA256,
                 extensions: alloc::vec![(
@@ -792,19 +832,13 @@ mod tests {
     /// The byte of a `KeyUpdate` is judged before what is behind it.
     #[test]
     fn a_key_update_is_one_byte_with_a_known_request() {
-        for request_update in [true, false] {
-            let expected =
-                encode_handshake(hs_type::KEY_UPDATE, 1, |b| b.push(u8::from(request_update)));
-            assert_eq!(KeyUpdate { request_update }.encode().as_slice(), expected);
+        for (request_update, code) in [(KeyUpdate::Requested, 1), (KeyUpdate::NotRequested, 0)] {
+            let expected = encode_handshake(hs_type::KEY_UPDATE, 1, |b| b.push(code));
+            assert_eq!(request_update.encode().as_slice(), expected);
         }
         let form = |rule| Err(Message::KeyUpdate.field(Field::Body).breaks(rule));
         for (body, expected) in [
-            (
-                &[1][..],
-                Ok(KeyUpdate {
-                    request_update: true,
-                }),
-            ),
+            (&[1][..], Ok(KeyUpdate::Requested)),
             (&[], form(FormRule::Short)),
             (&[0, 0], form(FormRule::Trailing)),
             (&[2], Err(ProtocolFault::UpdateRequest.into())),
@@ -908,8 +942,8 @@ mod tests {
 #[test]
 fn debug_omits_payloads() {
     let hello = ClientHello {
-        legacy_version: 0x0303,
-        random: [219; 32],
+        legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
+        random: crate::tls::codec::ClientRandom([219; 32]),
         session_id: alloc::vec![219;32].into(),
         cipher_suites: Vec::new(),
         extensions: Vec::new(),

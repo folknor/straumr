@@ -66,7 +66,7 @@ pub struct KeyLogRecord<'a> {
     value: Logged<'a>,
 }
 
-use super::crypto::{ApplicationSecrets, HandshakeSecrets, Secret, TrafficSecret};
+use super::crypto::{ApplicationSecrets, ExporterSecret, HandshakeSecrets, TrafficSecret};
 
 enum Logged<'a> {
     Master(&'a [u8; 48]),
@@ -74,7 +74,7 @@ enum Logged<'a> {
     ServerHandshake(&'a TrafficSecret),
     ClientApplication(&'a TrafficSecret),
     ServerApplication(&'a TrafficSecret),
-    Exporter(&'a Secret),
+    Exporter(&'a ExporterSecret),
 }
 
 impl<'a> KeyLogRecord<'a> {
@@ -107,29 +107,47 @@ impl<'a> KeyLogRecord<'a> {
 }
 
 impl dyn KeyLog {
-    pub(crate) fn log_master_secret(&self, random: &[u8; 32], master: &[u8; 48]) {
+    pub(crate) fn log_master_secret(
+        &self,
+        random: &crate::tls::codec::ClientRandom,
+        master: &crate::tls::secret::MasterSecret,
+    ) {
         self.log(KeyLogRecord {
-            random,
-            value: Logged::Master(master),
+            random: &random.0,
+            value: Logged::Master(master.bytes()),
         });
     }
 
-    pub(crate) fn log_handshake_secrets(&self, random: &[u8; 32], secrets: &HandshakeSecrets) {
+    pub(crate) fn log_handshake_secrets(
+        &self,
+        random: &crate::tls::codec::ClientRandom,
+        secrets: &HandshakeSecrets,
+    ) {
         for value in [
             Logged::ClientHandshake(&secrets.client),
             Logged::ServerHandshake(&secrets.server),
         ] {
-            self.log(KeyLogRecord { random, value });
+            self.log(KeyLogRecord {
+                random: &random.0,
+                value,
+            });
         }
     }
 
-    pub(crate) fn log_application_secrets(&self, random: &[u8; 32], secrets: &ApplicationSecrets) {
+    pub(crate) fn log_application_secrets(
+        &self,
+        random: &crate::tls::codec::ClientRandom,
+        secrets: &ApplicationSecrets,
+    ) {
         for value in [
             Logged::ClientApplication(&secrets.client),
             Logged::ServerApplication(&secrets.server),
             Logged::Exporter(&secrets.exporter),
         ] {
-            self.log(KeyLogRecord { random, value });
+            self.log(KeyLogRecord {
+                random: &random.0,
+                value,
+            });
         }
     }
 }
@@ -529,7 +547,7 @@ mod tests {
     fn named_secrets_keep_their_direction_and_client_random() {
         let sink = WriterKeyLog::new(Vec::<u8>::new());
         let log = &sink as &dyn KeyLog;
-        let random = [0x11; 32];
+        let random = crate::tls::codec::ClientRandom([0x11; 32]);
         log.log_handshake_secrets(
             &random,
             &HandshakeSecrets {
@@ -542,7 +560,7 @@ mod tests {
             &ApplicationSecrets {
                 client: TrafficSecret::aes128([3; 32]),
                 server: TrafficSecret::aes128([4; 32]),
-                exporter: Secret::from([5; 32]),
+                exporter: ExporterSecret::fixture([5; 32]),
             },
         );
         let out = sink.writer_lock_for_test();

@@ -31,14 +31,27 @@ fn chain_limit_matches_path_builder() {
             msg.extend(bytes);
             if tls13 {
                 results.push(
-                    CertificateList::decode(&msg, CertificateFormat::Tls13Server).map(|c| c.len()),
+                    CertificateList::decode(
+                        &msg,
+                        CertificateFormat::Tls13(crate::tls::Role::Server),
+                    )
+                    .map(|c| c.len()),
                 );
                 results.push(
-                    CertificateList::decode(&msg, CertificateFormat::Tls13Client).map(|c| c.len()),
+                    CertificateList::decode(
+                        &msg,
+                        CertificateFormat::Tls13(crate::tls::Role::Client),
+                    )
+                    .map(|c| c.len()),
                 );
             } else {
-                results
-                    .push(CertificateList::decode(&msg, CertificateFormat::Tls12).map(|c| c.len()));
+                results.push(
+                    CertificateList::decode(
+                        &msg,
+                        CertificateFormat::Tls12(crate::tls::Role::Server),
+                    )
+                    .map(|c| c.len()),
+                );
             }
         }
         for actual in results {

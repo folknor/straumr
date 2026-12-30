@@ -1,6 +1,7 @@
 //! What tests ask of an engine, and do to one, that nothing else does.
 
 use super::*;
+use crate::tls::NamedGroup;
 use crate::tls::conn::client::{Client13, ClientState};
 use crate::tls::conn::record12::Records12;
 use crate::tls::conn::record13::ConnectionCore;

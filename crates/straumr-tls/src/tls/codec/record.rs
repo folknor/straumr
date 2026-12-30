@@ -23,7 +23,7 @@ pub(crate) struct ParsedRecord<'a> {
     pub(crate) header: RecordHeader,
     pub(crate) content_type: ContentType,
     /// Received record version. Only TLS 1.2 uses it for version checks.
-    pub(crate) version: u16,
+    pub(crate) version: RecordVersion,
     pub(crate) fragment: &'a [u8],
     /// Total bytes consumed (header + fragment).
     pub(crate) len: usize,
@@ -63,7 +63,7 @@ pub(crate) fn read_record_with(
     };
     let [kind, major, minor, high, low] = *header;
     let content_type = ContentType::from_u8(kind);
-    let version = u16::from_be_bytes([major, minor]);
+    let version = RecordVersion(u16::from_be_bytes([major, minor]));
     let len = usize::from(u16::from_be_bytes([high, low]));
     if len > max_fragment {
         return Err(rule.into());
@@ -81,10 +81,19 @@ pub(crate) fn read_record_with(
     }))
 }
 
-/// Compatibility range before receiving a TLS 1.2 ServerHello.
-/// ClientHello records have a separate rule in RFC 5246 Appendix E.1.
-pub(crate) fn is_legal_record_version(version: u16) -> bool {
-    (0x0301..=ProtocolVersion::TLSv1_2.as_u16()).contains(&version)
+/// The legacy version in a record header, independent of the negotiated version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecordVersion(u16);
+impl RecordVersion {
+    pub(crate) fn opening(self) -> bool {
+        self.0 >> 8 == 3
+    }
+    pub(crate) fn before_server_hello(self) -> bool {
+        (0x0301..=0x0303).contains(&self.0)
+    }
+    pub(crate) fn tls12(self) -> bool {
+        self.0 == ProtocolVersion::TLSv1_2.as_u16()
+    }
 }
 
 /// Writes a record (header + `fragment`) to `out`.
@@ -145,7 +154,7 @@ mod tests {
         let rec = read_record(&out).unwrap().unwrap();
         assert_eq!(rec.header, [22, 3, 3, 0, 5]);
         assert_eq!(rec.content_type, ContentType::Handshake);
-        assert_eq!(rec.version, 0x0303);
+        assert_eq!(rec.version, RecordVersion(0x0303));
         assert_eq!(rec.fragment, b"hello");
         assert_eq!(rec.len, out.len());
 
@@ -236,17 +245,17 @@ mod tests {
     #[test]
     fn record_version_filter() {
         // TLS 1.0 / 1.1 / 1.2 record versions: accept.
-        assert!(is_legal_record_version(0x0301));
-        assert!(is_legal_record_version(0x0302));
-        assert!(is_legal_record_version(0x0303));
+        assert!(RecordVersion(0x0301).before_server_hello());
+        assert!(RecordVersion(0x0302).before_server_hello());
+        assert!(RecordVersion(0x0303).before_server_hello());
         // SSL 3.0 is always rejected.
-        assert!(!is_legal_record_version(0x0300));
+        assert!(!RecordVersion(0x0300).before_server_hello());
         // SSL 2.0 and earlier: always rejected.
-        assert!(!is_legal_record_version(0x0200));
+        assert!(!RecordVersion(0x0200).before_server_hello());
         // TLS 1.3 wire version is 0x0303 in the record header (the real version
         // lives in `supported_versions`), so 0x0304 should never appear here.
-        assert!(!is_legal_record_version(0x0304));
+        assert!(!RecordVersion(0x0304).before_server_hello());
         // Garbage.
-        assert!(!is_legal_record_version(0xFFFF));
+        assert!(!RecordVersion(0xFFFF).before_server_hello());
     }
 }

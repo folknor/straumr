@@ -92,7 +92,12 @@ fn extract_client_hello_info(offer: &DecodedHello) -> Result<ClientHelloInfo, Er
     let fields = OfferedHello::parse(&offer.hello);
     Ok(ClientHelloInfo {
         server_name: fields.server_name()?,
-        alpn_protocols: fields.alpn()?.unwrap_or_default(),
+        alpn_protocols: fields
+            .alpn()?
+            .unwrap_or_default()
+            .into_iter()
+            .map(super::config::AlpnName::into_bytes)
+            .collect(),
     })
 }
 
@@ -163,8 +168,8 @@ mod tests {
 
     fn sample_client_hello() -> Vec<u8> {
         ClientHello {
-            legacy_version: 0x0303,
-            random: [0x42u8; 32],
+            legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
+            random: crate::tls::codec::ClientRandom([0x42u8; 32]),
             session_id: Default::default(),
             cipher_suites: alloc::vec![CipherSuite::numbered(0x1301)],
             extensions: alloc::vec![
@@ -309,8 +314,8 @@ mod tests {
     #[test]
     fn client_hello_without_sni_or_alpn() {
         let msg = ClientHello {
-            legacy_version: 0x0303,
-            random: [0u8; 32],
+            legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
+            random: crate::tls::codec::ClientRandom([0u8; 32]),
             session_id: Default::default(),
             cipher_suites: alloc::vec![CipherSuite::numbered(0x1301)],
             extensions: Vec::new(),
@@ -377,8 +382,8 @@ mod tests {
     fn incremental_peeker_parses_each_record_once() {
         // Pad with an unknown-type extension so the message stays decodable.
         let msg = ClientHello {
-            legacy_version: 0x0303,
-            random: [0x42u8; 32],
+            legacy_version: crate::tls::ProtocolVersion::TLSv1_2.into(),
+            random: crate::tls::codec::ClientRandom([0x42u8; 32]),
             session_id: Default::default(),
             cipher_suites: alloc::vec![CipherSuite::numbered(0x1301)],
             extensions: alloc::vec![

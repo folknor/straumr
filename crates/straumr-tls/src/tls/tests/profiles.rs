@@ -11,7 +11,7 @@ use crate::signature_registry::{AlgorithmId, SignaturePolicy, SignatureScheme};
 use crate::tls::NamedGroup::{Secp256r1, Secp384r1, Secp384r1MlKem1024, X25519, X25519MlKem768};
 use crate::tls::ProtocolVersion::{TLSv1_2, TLSv1_3};
 use crate::tls::SupportedCipherSuite as Suite;
-use crate::tls::codec::{self, NamedGroup as Wire, hs_type};
+use crate::tls::codec::{self, GroupCode as Wire, hs_type};
 use crate::tls::config::compile::{ClientEngines, ServerEngine, ServerEngines};
 use crate::tls::pair::run;
 use crate::tls::plan::{Request12, Request13};
@@ -412,12 +412,11 @@ fn lying_server(client: &ClientConfig, server: &ServerConfig, lie: &Lie<'_>) -> 
             (hs_type::CERTIFICATE, Some(chain)) => certificate_message(chain),
             (hs_type::SERVER_KEY_EXCHANGE, _) => {
                 let mut said = codec::ServerKeyExchange::decode(&message[4..]).unwrap();
-                if let Some((group, share)) = &lie.group {
-                    said.group = Wire::numbered(*group);
+                if let Some((_, share)) = &lie.group {
                     said.point.clone_from(share);
                 }
                 if let Some((scheme, key)) = lie.signs {
-                    let over = codec::signed_message(
+                    let mut over = codec::signed_message(
                         crate::tls::crypto::prf::Randoms {
                             client: &ours,
                             server: &theirs,
@@ -425,10 +424,17 @@ fn lying_server(client: &ClientConfig, server: &ServerConfig, lie: &Lie<'_>) -> 
                         said.group,
                         &said.point,
                     );
+                    if let Some((group, _)) = &lie.group {
+                        over[65..67].copy_from_slice(&group.to_be_bytes());
+                    }
                     said.scheme = SignatureScheme::numbered(scheme);
                     said.signature = signature(key, scheme, &over);
                 }
-                said.encode()
+                let mut encoded = said.encode();
+                if let Some((group, _)) = &lie.group {
+                    encoded[5..7].copy_from_slice(&group.to_be_bytes());
+                }
+                encoded
             }
             _ => message,
         };
@@ -973,7 +979,7 @@ fn an_ocsp_responder_has_a_key_of_the_profile() {
 fn the_exact_terms_of_each_server_profile() {
     type Terms = (Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>);
     const PSS: [u16; 6] = [0x0804, 0x0805, 0x0806, 0x0809, 0x080a, 0x080b];
-    let terms = |groups: &[Wire],
+    let terms = |groups: &[crate::tls::NamedGroup],
                  suites: Vec<Suite>,
                  handshake: &[SignatureScheme],
                  advice: &[SignatureScheme]|
@@ -1014,17 +1020,26 @@ fn the_exact_terms_of_each_server_profile() {
             let request = flight.iter().find(|m| m[0] == hs_type::CERTIFICATE_REQUEST);
             let request = codec::CertificateRequest12::decode(&request.unwrap()[4..]).unwrap();
             assert_eq!(request.sig_schemes, old.request.schemes);
-            assert_eq!((request.cert_types, request.cas), (vec![1, 64], vec![]));
+            assert_eq!(
+                (request.cert_types, request.cas),
+                (
+                    vec![
+                        crate::tls::crypto::SigKind::Rsa,
+                        crate::tls::crypto::SigKind::Ecdsa
+                    ],
+                    vec![]
+                )
+            );
             terms(
-                &old.groups,
+                &old.groups.iter().map(|g| g.name()).collect::<Vec<_>>(),
                 ids(&old.cipher_suites),
                 &old.request.schemes,
                 &[],
             )
         });
         // The same for TLS 1.3, where the client has to open it first.
-        let peer = if matches!(kind, MlDsa(_)) || new.groups == [Wire::numbered(0x11ed)] {
-            let exchange = if new.groups == [Wire::numbered(0x11ed)] {
+        let peer = if matches!(kind, MlDsa(_)) || new.groups == [Secp384r1MlKem1024] {
+            let exchange = if new.groups == [Secp384r1MlKem1024] {
                 Exchange::Secp384r1MlKem1024
             } else {
                 Exchange::X25519MlKem768

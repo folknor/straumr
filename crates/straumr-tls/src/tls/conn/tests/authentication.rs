@@ -39,7 +39,7 @@ fn rsa_pss_spki_server_negotiates_rsa_pss_pss_schemes() {
             loopback(),
             &mut crng,
             &[CipherSuite::AES_128_GCM_SHA256],
-            &[NamedGroup::X25519],
+            &[GroupCode::X25519],
         );
         let mut server = ServerConnection::new(server_config, srng);
         drive_pair(&mut client, &mut server);
@@ -268,7 +268,7 @@ fn a_crl_request_with_a_body_is_refused_only_by_a_stapling_server() {
         crate::tls::codec::write_record(
             &mut record,
             crate::tls::ContentType::Handshake,
-            crate::tls::ProtocolVersion::TLSv1_2,
+            ProtocolVersion::TLSv1_2,
             &hello.encode(),
         )
         .unwrap();
@@ -435,7 +435,7 @@ fn rsa_pss_spki_server12_signs_rsa_pss_pss() {
             der,
         ),
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-        &[NamedGroup::X25519],
+        &[GroupCode::X25519],
     );
 }
 

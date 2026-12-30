@@ -772,24 +772,6 @@ implicit answer is worth. See also this entry.
 `straumr-proxy` for WPAD. It takes a `DnsName` and knows nothing of TLS. It and `ident.rs` belong together, in a
 small crate or in the `names` module of STR-062. The MPL-licensed table would then also be isolated in one place.
 
-## CON-051 - What did our hello offer?
-
-*Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`Advertisement` (`conn/hello.rs`) holds exactly what was sent. TLS 1.2 asks it. TLS 1.3 drops it after the ServerHello, keeps only the list of extension types (`Keyed.extensions`), and asks the configuration for the rest:
-
-| Fact | TLS 1.2 client | TLS 1.3 client |
-|---|---|---|
-| signature schemes | `offer.schemes` | `config.plan.signature_schemes` |
-| application protocols | `offer.alpn` | `common.alpn_protocols` |
-| record size limit | `offer.limit` | `common.record_size_limit`, else `InternalFault::MissingRecordSizeLimit` |
-| suites | `offer.suites()` | `offer.suites()` |
-| groups | `offer.groups` | the keys in `Shares` |
-
-They agree today because both come from one configuration. They already differ under test: `test_wire_record_limit` and `new_with_offer` change what is sent and not what is checked.
-
-Owner: `Advertisement`, kept in `Keyed` until the handshake is over. `InternalFault::MissingRecordSizeLimit` then disappears. `ClientConfig12.plan` is also not needed by an engine that adopts a hello, which its comment admits.
-
 ## CON-052 - Did we offer TLS 1.2, and is that still open?
 
 *Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
@@ -876,12 +858,6 @@ Clients and servers also sign by different routes. A client reserves a seed and 
 Owner: `EngineIdentity`. One operation for both roles, `sign(..) -> Signed | Waiting(Unsigned)`. For TLS 1.2 a capability that has no waiting case, held by `ServerConfig12` as a value and not as an `Option` that `signature_scheme` has to test.
 
 The reserved seed is there so that a client needs no randomness after its first hello. That principle does not hold for a spanning client, as `Downgrade` keeps a `ConfigRng` and draws again when TLS 1.2 is chosen. Decide whether it is wanted. If not, client engines can own the RNG as servers do, and `PreparedSigner`, `SigningMode` and the DRBG go.
-
-## CON-058 - Does TLS 1.2 have this group?
-
-*Hunter `tls-protocol`; paths relative to `crates/straumr-tls/src/tls/`.*
-
-`NamedGroup::in_tls12` and `Curve::of(..).is_some()` are two matches on the same `Exchange`. `prove12` and `plan.rs` use the first. `Ephemerals::try_generate` and `ServerConfig12::key_exchange` use the second. If they drifted, `Ephemerals::choose` would fail with `InappropriateState`. `Group12` from STR-081 is the owner.
 
 ## CON-060 - May this side still send?
 

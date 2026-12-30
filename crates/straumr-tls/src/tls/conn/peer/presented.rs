@@ -1,11 +1,11 @@
 //! Wire certificates and their associated staples, before trust or proof.
 use super::*;
-use crate::tls::codec::{ExtensionType, extension as ext};
+use crate::tls::codec::{RawExtension, extension as ext};
 use crate::tls::{
     FormRule, HandshakeField as Field, HandshakeMessage as Message, ProtocolFault as Fault,
 };
 
-/// The certificates that the peer sent, at the side that is `role`. The list alone can be
+/// The certificates that the peer sent, at the receiving side. The list alone can be
 /// refused, for its length, and that is a judgement like any other. A list that breaks the
 /// rules of TLS is none.
 ///
@@ -13,23 +13,22 @@ use crate::tls::{
 pub(super) fn certificate_list(
     body: &[u8],
     format: CertificateFormat,
-    role: TlsRole,
 ) -> Result<CertificateList<'_>, Error> {
-    refused_unread(role, CertificateList::decode(body, format))
+    refused_unread(format.receiver(), CertificateList::decode(body, format))
 }
 
 /// The chain of a TLS 1.2 server, which has to have one. That version lets the list be empty,
 /// so to have sent none is a refusal of the certificate and no fault of the message.
 fn server_chain12(body: &[u8]) -> Result<crate::tls::CertChain, Error> {
-    let list = certificate_list(body, CertificateFormat::Tls12, TlsRole::Client)?;
+    let list = certificate_list(body, CertificateFormat::Tls12(Role::Server))?;
     let chain = crate::tls::CertChain::new(list.into_chain());
     let missing = || super::Fault::from(CertificateReason::Missing).into();
-    refused_unread(TlsRole::Client, chain.ok_or_else(missing))
+    refused_unread(Role::Client, chain.ok_or_else(missing))
 }
 
 /// A judgement that ends before anything is looked at. One that goes on is begun by
 /// [`judge_server`] or [`judge_client`], so nothing is numbered here if there is no refusal.
-fn refused_unread<T>(role: TlsRole, result: Result<T, Error>) -> Result<T, Error> {
+fn refused_unread<T>(role: Role, result: Result<T, Error>) -> Result<T, Error> {
     match result {
         Err(refused @ Error::Certificate(_)) => Judgement::handshake().1.settle(role, Err(refused)),
         other => other,
@@ -61,11 +60,10 @@ impl ServerCertificates {
     }
     pub(in crate::tls::conn) fn tls13(
         body: &[u8],
-        offered: &[ExtensionType],
+        offered: &[RawExtension],
     ) -> Result<Self, Error> {
-        let role = straumr_diagnostics::TlsRole::Client;
-        let format = CertificateFormat::Tls13Server;
-        let entries = certificate_list(body, format, role)?;
+        let format = CertificateFormat::Tls13(Role::Server);
+        let entries = certificate_list(body, format)?;
         // Staples are kept as they came, with the certificate they came with:
         // only the judgement knows whether and against what they are judged.
         let mut crl: Option<Vec<u8>> = None;

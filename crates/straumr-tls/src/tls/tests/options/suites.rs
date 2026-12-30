@@ -177,7 +177,12 @@ fn version_spanning_server_follows_its_suite_list() {
         .unwrap();
     assert_eq!(only12.versions(), &[lo]);
     assert_eq!(only12.cipher_suites().collect::<Vec<_>>(), [ECDSA_AES_256]);
-    assert!(only12.key_exchange_groups().iter().all(|g| g.in_tls12()));
+    assert!(
+        only12
+            .key_exchange_groups()
+            .iter()
+            .all(|g| g.tls12().is_some())
+    );
     assert!(only12.requires_extended_master_secret());
     let mut client = Connection::client(&default_client).unwrap();
     let mut server = Connection::server(&only12);
