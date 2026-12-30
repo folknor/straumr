@@ -46,13 +46,7 @@ mod polled {
     /// A buffered stream can repeat an earlier write error on flush after
     /// shutdown reports NotConnected. Never restart shutdown between attempts.
     #[derive(Clone, Copy, Default)]
-    pub(crate) enum OutputEnd {
-        #[default]
-        /// Attempt transport shutdown.
-        Shutdown,
-        /// Check for a buffered write error after a disconnected shutdown.
-        Flush,
-    }
+    pub(crate) struct OutputEnd(straumr_time::OutputEnd);
 
     impl OutputEnd {
         /// None requests the fallback flush immediately. Once both Closes
@@ -61,30 +55,34 @@ mod polled {
         pub(crate) fn poll(
             &mut self,
             cx: &mut std::task::Context<'_>,
-            goodbye: Goodbye,
+            confirmation: straumr_time::Confirmation,
             stream: &mut impl Stream,
         ) -> Option<Poll<io::Result<()>>> {
             // A dialled stream maps Interrupted to a yield. It has yet to
             // check for a stored error, even after both Closes.
-            let result = match ask(cx, |cx| match *self {
-                Self::Shutdown => stream.end(cx),
-                Self::Flush => stream.flush(cx),
-            }) {
-                Asked::Ready(result) => Poll::Ready(result),
-                Asked::Nothing => Poll::Pending,
-                Asked::PutOff => Poll::Ready(Err(io::ErrorKind::Interrupted.into())),
-            };
-            match (*self, result) {
-                (Self::Shutdown, Poll::Ready(Err(e)))
-                    if e.kind() == io::ErrorKind::NotConnected =>
-                {
-                    *self = Self::Flush;
-                    None
+            use straumr_time::{Confirmation, OutputEnd as End};
+            if let End::Complete(delivery) = self.0 {
+                return Some(Poll::Ready(delivery.reported()));
+            }
+            match ask(cx, |cx| {
+                if self.0 == End::Flush {
+                    stream.flush(cx)
+                } else {
+                    stream.end(cx)
                 }
-                (Self::Flush, Poll::Pending) if goodbye == Goodbye::Exchanged => {
+            }) {
+                Asked::Ready(result) => match self.0.advance(result) {
+                    Ok(()) => match self.0 {
+                        End::Complete(delivery) => Some(Poll::Ready(delivery.reported())),
+                        End::Flush | End::Shutdown => None,
+                    },
+                    Err(error) => Some(Poll::Ready(Err(error))),
+                },
+                Asked::Nothing if self.0 == End::Flush && confirmation == Confirmation::Probe => {
                     Some(Poll::Ready(Err(io::ErrorKind::NotConnected.into())))
                 }
-                (_, result) => Some(result),
+                Asked::Nothing => Some(Poll::Pending),
+                Asked::PutOff => Some(Poll::Ready(Err(io::ErrorKind::Interrupted.into()))),
             }
         }
     }

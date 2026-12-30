@@ -44,8 +44,14 @@ impl SignerInput<'_> {
     /// Store a single read, including EOF. Leaving the slot unused records no input.
     pub fn read_with(self, read: impl FnOnce(&mut [u8]) -> io::Result<usize>) -> io::Result<()> {
         let offered = self.buf.len();
-        let reported = read(self.buf)?;
-        *self.filled = Some(straumr_base::Transfer::SignerInput.check(offered, reported)?);
+        let count = read(self.buf)
+            .and_then(|reported| {
+                straumr_base::Transfer::SignerInput
+                    .check(offered, reported)
+                    .map_err(io::Error::from)
+            })
+            .map_err(super::failure::opening)?;
+        *self.filled = Some(count);
         Ok(())
     }
 }
@@ -121,7 +127,8 @@ mod tests {
         }
         .read_with(|_| Ok(4))
         .unwrap_err();
-        let count = error
+        let count = crate::transport_error(&error)
+            .unwrap()
             .get_ref()
             .unwrap()
             .downcast_ref::<straumr_base::BadCount>()

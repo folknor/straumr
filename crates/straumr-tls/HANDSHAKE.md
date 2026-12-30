@@ -28,11 +28,10 @@ Use `AsyncWriteExt::flush` before waiting for a response and
 are `Write::flush` and `TlsStream::close`. The drivers treat transport EOF
 without close_notify as truncation. TLS 1.3 allows the two write sides to
 close independently. Before that a reader that reaches the end owes the peer a
-close_notify: the asynchronous one returns the end once it is out, the blocking
-one tries once and leaves the rest to the next call. A peer that takes nothing any more
-so keeps an asynchronous reader waiting for as long as its connection lasts. After
-`TlsStream::end_before_answer` that reader tries once too, and the caller has to shut the
-stream down if the peer is to have the answer.
+close_notify. Both readers offer it once. Shut down the stream to finish
+the reply if the transport could not take it. With `wait_for_answer()` an
+asynchronous reader waits for that reply before reporting the end. A peer
+that stops reading can keep such a reader waiting indefinitely.
 
 A write that returns a count has handed that many bytes to the session,
 even when pushing their records to the transport then failed: the peer may

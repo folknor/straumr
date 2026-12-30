@@ -11,7 +11,7 @@ impl<S> TlsStream<S> {
             return Err(Error::OutputQueued.into_io());
         }
         #[cfg(any(feature = "tokio", feature = "futures-io"))]
-        if self.ending != asynchronous::Ending::Open {
+        if matches!(self.output, Output::Transport(_)) {
             return Err(failure::closed());
         }
         Ok(())
@@ -40,18 +40,13 @@ impl<S> TlsStream<S> {
             conn: self.conn,
             plain: self.plain,
             offset: self.offset,
-            goodbye: self.goodbye,
-            read_phase: self.read_phase,
             input: self.input,
             output: self.output,
             quiet: self.quiet,
             wire: self.wire,
-            flush_owed: self.flush_owed,
             search: self.search,
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
             answer: self.answer,
-            #[cfg(any(feature = "tokio", feature = "futures-io"))]
-            ending: self.ending,
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
             waiters: asynchronous::Waiters::default(),
         })

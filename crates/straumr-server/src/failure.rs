@@ -567,17 +567,15 @@ impl FailureCause {
         }
         #[cfg(feature = "tls")]
         {
-            use straumr_tls::tls;
-            match tls::Error::of(error) {
-                Some(tls::Error::Truncated) | None => {}
-                Some(error) => return Self::Tls(error.diagnostic()),
+            if let straumr_tls::StreamFailure::Tls(error) = straumr_tls::StreamFailure::of(error) {
+                return Self::Tls(error.diagnostic());
             }
         }
         // The system's own timeouts as well, and those that have ended a stream,
         // which go by another kind. Whether a read permits a 408 is
         // decided by the typed budget, since the socket may be dead.
         let said = crate::time::said(error);
-        if said.kind() == io::ErrorKind::TimedOut || straumr_time::ended_by(said).is_some() {
+        if straumr_time::timed_out(said) {
             Self::Timeout
         } else {
             Self::Transport
@@ -955,7 +953,7 @@ pub(crate) fn stands(error: &Halt) -> bool {
         return false;
     };
     #[cfg(feature = "tls")]
-    if straumr_tls::tls::Error::of(error).is_some() {
+    if straumr_tls::StreamFailure::of(error).tls().is_some() {
         return true;
     }
     let error = crate::time::said(error);

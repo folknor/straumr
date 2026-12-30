@@ -1090,8 +1090,7 @@ async fn leaves_tls_and_reads_no_answer() {
     let (near, far) = tokio::io::duplex(1 << 16);
     let near = Gate(near, Arc::clone(&full));
     let serving = async {
-        let (mut stream, _) = acceptor.accept_async(near).await.unwrap();
-        stream.end_before_answer();
+        let (stream, _) = acceptor.accept_async(near).await.unwrap();
         let (info, events) = (ContextInfo::default(), EventSink::default());
         runtime::serve_connection(stream, &app, config, info, events.into()).await
     };

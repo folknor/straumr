@@ -57,7 +57,7 @@ fn accepted_over(
 fn a_goodbye_without_room_is_said_once_behind_all_that_was_taken() {
     use straumr_test_support::{patience, watched};
     let said_once = |ends: Ends| {
-        let held = ends.held;
+        let held = ends.room == straumr_test_support::Room::UntilRead;
         let version = straumr_tls::tls::ProtocolVersion::TLSv1_3;
         let (mut stream, mut client) = accepted_over(ends, version);
         stream.set_write_timeout(Timeout::After(Duration::ZERO));
@@ -114,8 +114,10 @@ fn no_socket() -> Arc<TcpStream> {
 #[test]
 fn a_socket_that_cannot_be_shut_is_told_again() {
     let (mut stream, mut client) = accepted(straumr_tls::tls::ProtocolVersion::TLSv1_3);
-    let (said, _) = stream.channel.at_once(TlsStream::close).unwrap();
-    said.expect("there is room");
+    assert!(matches!(
+        stream.channel.at_once(TlsStream::try_close),
+        Call::Done(())
+    ));
     let wire = stream.channel.tls.get_mut();
     let socket = std::mem::replace(&mut wire.socket, no_socket());
     let failed = stream.close().unwrap_err().raw_os_error();
@@ -139,7 +141,8 @@ fn a_goodbye_that_fails_for_good_still_ends_the_socket() {
     assert_eq!(stream.write(b"lost").unwrap(), 4);
     stream.channel.tls.get_mut().socket = socket;
     for _ in 0..2 {
-        let failed = stream.close().unwrap_err().raw_os_error();
+        let error = stream.close().unwrap_err();
+        let failed = straumr_tls::transport_error(&error).unwrap().raw_os_error();
         assert_eq!(failed, Some(rustix::io::Errno::NOTSOCK.raw_os_error()));
     }
     let cut = client.read(&mut [0]).unwrap_err();
@@ -375,7 +378,8 @@ fn a_look_does_not_wait_for_a_client_that_takes_nothing() {
     const LOOK_TIME: Duration = Duration::from_secs(10);
     let versions = [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3];
     let cases = versions.map(|version| Ends::each().map(move |ends| (version, ends)));
-    for (version, Ends { near, far, held }) in cases.into_iter().flatten() {
+    for (version, Ends { near, far, room }) in cases.into_iter().flatten() {
+        let held = room == straumr_test_support::Room::UntilRead;
         let at = format!("{version:?} held={held}");
         let identity = crate::tls::Identity::self_signed(&["localhost"]).unwrap();
         let mut roots = RootCertStore::new();

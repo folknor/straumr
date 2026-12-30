@@ -206,7 +206,7 @@ fn a_blocking_opening_hears_a_queued_refusal_or_waits_out_silence() {
     }
 }
 
-/// `Punctual` is sealed. A dialled stream lets us see the read alarm inside `connect_until`.
+/// A dialled stream lets us see the read alarm inside `connect_until`.
 /// With no overall deadline, only a failed write can arm it.
 #[cfg(feature = "dial")]
 #[test]
@@ -228,7 +228,7 @@ fn a_blocking_opening_hears_a_late_refusal() {
         let (ws, _) = blocking::dial(&url, &handshake, &dialer).unwrap();
         let mut near = ws.into_inner();
         let mut far = straumr_test_support::joined("the peer", patience(), peer);
-        near.shutdown().unwrap();
+        near.shutdown(straumr_time::Confirmation::Wait).unwrap();
         let before = clock.mark();
         let peer = thread::spawn(move || {
             clock.sleep_after(Some(before)).unwrap();

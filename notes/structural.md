@@ -1023,89 +1023,6 @@ The trait and record views, the writer that batches and bounds, and the opening 
 Unix and Windows. The last has nothing to do with TLS and is most of the code. Use `keylog/{mod, writer,
 file, file_unix, file_windows}`.
 
-## STR-103 - "May go on" and "what for" are read from error kinds
-
-*Hunter `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-Inside, `Stop::Later(halt)` and `Stop::Failed(error)` say exactly whether a call can be made again.
-`settle` in `stream/blocking.rs` erases that. Outside, it is rebuilt from `WouldBlock`, `TimedOut`,
-`is_deferred` and `output_owed()`, whose own documentation says it can mislead over nested TLS.
-
-- `Channel::at_once` in `straumr-server/src/tls/stream.rs` turns `WouldBlock` back into
-  `(Option<T>, bool)`, where the bool means "for want of room". The bool then becomes poll flags.
-- `Channel::read_at_once` calls `read_past_output`, flushes, and reads again, and matches kinds three
-  times to work out which of two facts to report.
-- `Channel::finish`, `finish_at_once` and `try_read` each decide again that `WouldBlock` means later.
-  `finish` knows only `WouldBlock`; `finish_at_once` also knows `is_deferred`. A deferred close
-  through `finish` goes to `end_socket`, which shuts the socket. I could not show that a deferral can
-  reach that `Wire`, which does its own waiting, but the two answers differ and nothing keeps them safe.
-- `connector/bridge.rs`: `Wire::read` re-encodes a ureq timeout as kind `TimedOut` so that TLS takes it for
-  resumable, `Wire::write` applies `lasting` so that it does not, and `reported` decodes both.
-
-**Move.** Expose the typed outcome next to the `Read`/`Write` impls:
-
-```rust
-enum Attempt<T> { Done(T), Later { needs: Needs, said: io::Error } }  // Needs::{Input, Room, Both, Retry}
-fn try_read(&mut self, buf) -> Result<Attempt<Read>, StreamError>;     // Read::{Data(NonZeroUsize), End}
-```
-
-`Read` and `Write` become the lossy projections. The server's bool and `probe`/`restless` flags shrink,
-since "nothing may wait" becomes a parameter of the call. This also removes in-band meaning in
-`read_plain`, which today says "0 without a call of `put` is the end".
-
-If the driver core is rewritten anyway, go one step further. `Port` has twelve items, and several are
-no-ops in one of its two implementations (`no_room`, `may_wait`, `turn`, `news_of_loss`, `last_words`), with
-`P::BLOCKS` tested in `read_plain` and `exchange`. This is a sans-IO core written inside out. A pump that
-emits operations (`Write(&[u8])`, `Flush`, `Read(max)`, `CloseTransport`, `Deliver`, `End`, `Fail`) and takes
-typed results would make the rules a testable state machine, leave the drivers thin, and let the ureq
-bridge and the server's channel drive it directly. The payoff is real, but the ordering subtleties in
-`read_plain` are well tested today and must be carried over one by one. Do CON-068, this entry (the types) and STR-105 first.
-
-## STR-104 - No key update on asynchronous streams
-
-*Hunter `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-`request_key_update` is in `impl<S: Read + Write> TlsStream<S>` (`stream/blocking.rs`). There is no tokio or
-futures-io form, and `connection()` gives only `&Connection`. An application with a long-lived async
-stream cannot rekey on its own policy without taking the stream apart. `submit` is already generic
-over `Port`, so a `poll_request_key_update` on the writer's side needs only `attend`.
-
-Similarly blocking-only: a caller-supplied wait for the signer (see 12).
-
-## STR-105 - State of the directions of a TLS stream
-
-*Hunter `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-`TlsStream` holds `input: Latch`, `output: Latch`, `goodbye`, `read_phase`, `ending` and `flush_owed`.
-The product allows states that cannot occur, such as `ReadPhase::Answering` with `Goodbye::Unsaid`, or
-`Ending::Closed` with an unsaid goodbye. `state.rs` derives `read_status`, `write_status`, `Status` (with
-bools `received` and `sent`), `writes_open`, `lost_output` and `output_owed` from subsets of them, and
-`Status::forget` decides from those when secrets go. That last one is a security decision and rests on
-five fields being in step.
-
-`Goodbye::Said` also mirrors `Connection::said_goodbye()`. `say_goodbye` sets it after
-`conn.close()` returns `Ok`, and `close` returns `Ok` without queueing anything on a dead session. I found
-no reachable case, because a TLS failure latches the output first. The copy is still unnecessary.
-
-**Move.** One type for each direction:
-
-```rust
-enum Input  { Open, Ended { answer: Answer }, Failed(Failure) }
-enum Output { Open, Finishing, Said, TransportClosing, TransportUnsure, Closed, Failed { why: Failure, after_goodbye: bool } }
-```
-
-Then `forget` is a match over the pair, "a goodbye that was not delivered is no loss" is a variant, and the
-`Ending` state is no longer kept in `asynchronous/wake.rs`, a file about wakers.
-
-State and behaviour are also separated by file: the struct with fourteen or so fields is in `stream.rs`,
-and `drive.rs`, `state.rs`, `blocking.rs`, `asynchronous.rs`, `handshake.rs` and `wake.rs` all reach into
-them through `use super::*`. There is no boundary to violate. Group the transport-independent part
-(session, plaintext, wire queue, directions, quiet budget, search) into one private-field struct, with
-`TlsStream<S> { io, core, waiters }`.
-
-**`QuietBudget::room`** is at least 1 at the limit, to tell excess from the end. That is subtle, commented and
-tested. I note it only because a rewrite would lose it easily.
-
 ## STR-106 - Each read of a TLS stream zeroes a whole buffer
 
 *Hunter `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
@@ -1182,7 +1099,7 @@ a custom transport below, as the documentation of `agent` says. A typed failure 
   needs neither crate, apart from the yield in `look_again`. Compile it always, or gate it by one internal
   `async` feature that both enable.
 - **`stream.rs`** begins with over a hundred lines of rules about errors, retries and splitters. Much of that
-  explains what the types do not say. CON-068, STR-103 and CON-070 should make a good part of it unnecessary.
+  explains what the types do not say. Review which details are now covered by Attempt, StreamFailure and the prompt end default.
 
 ## STR-109 - Tests and examples of the TLS streams
 
@@ -2691,19 +2608,13 @@ only through one method, private constructors, and `clippy.toml` `disallowed-met
 
 `Stream` turns an async `Duplex` into a `BoundedIo` that blocks. Apart from `OutputEnd` and `Connected`, nothing in `Wakes`, `Woken`, `wait`, `attempt`, `until`, `output`, `Read` or `Write` knows about WebSockets. Any blocking protocol over a connector would need it. Move it to `straumr-time` as `Blocking<D>`, built on the shared loop from CON-143. `Relay` in `dial/tokio.rs` is generic too and belongs beside `CallerWaker`.
 
-## STR-252 - Move layered output shutdown to the transport crates
-
-Blocking WebSockets already require BoundedIo and consult the stream before waiting for a last answer. A takeover still has to use shutdown_with(Stream::close). The sealed Punctual trait in straumr-ws covers the TLS layers, socket shutdown and discard below TLS. The server stream cannot implement it.
-
-Move the shutdown capability to straumr-time alongside BoundedIo. Implement it on TimedSocket, TlsStream, the blocking dialled stream and the server stream. Keep the distinction between a flushed close and a disconnected transport with a buffered error (CON-071). This requires coordinated changes in those crates.
-
 ## STR-254 - Files of the WebSocket drivers that do several jobs
 
 *Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
 
 | File | Holds | Suggested split |
 |---|---|---|
-| `blocking.rs` | 150 lines of guide, sealed trait, public type, tests | `blocking/socket.rs`; trait and pacing leave (STR-252, BUG-102) |
+| `blocking.rs` | guide, public type, tests | `blocking/socket.rs`; pacing leaves (BUG-102) |
 | `tokio.rs` | guide, `Side`, `Turn`, `Timer`, `Core`, pump, public types, two macros, a long test | `tokio/{core, turn, timer, handles}.rs` |
 | `tokio/split.rs` | the split, but also `Access::poll`, the execution loop of the *unsplit* socket | `tokio/checkout.rs` for the loop, `split.rs` for halves and `Admission` |
 | `dial.rs` | configuration, preparation, attempt, two error types, a shared test stream in the middle | `dial/{config, attempt, error}.rs` |

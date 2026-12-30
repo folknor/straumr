@@ -24,13 +24,29 @@ pub(crate) enum Attempt<T> {
     Later(PollFlags),
 }
 
-/// What to wait for besides input, if TLS `owes` the peer something. The peer may say nothing
-/// before it has that.
-pub(crate) fn input(owes: bool) -> PollFlags {
-    if owes {
-        READABLE | PollFlags::OUT
-    } else {
-        READABLE
+/// Input readiness is independent of a reply still owed after a successful read.
+pub(crate) enum ReadNow {
+    Done {
+        count: usize,
+        #[cfg(feature = "web")]
+        owes: bool,
+    },
+    Later(PollFlags),
+}
+impl ReadNow {
+    #[cfg(feature = "tls")]
+    pub(crate) fn attempt(self) -> Attempt<usize> {
+        match self {
+            Self::Done { count, .. } => Attempt::Done(count),
+            Self::Later(flags) => Attempt::Later(flags),
+        }
+    }
+    #[cfg(feature = "web")]
+    pub(crate) fn plain(n: Option<usize>) -> Self {
+        match n {
+            Some(count) => Self::Done { count, owes: false },
+            None => Self::Later(READABLE),
+        }
     }
 }
 
@@ -43,6 +59,21 @@ pub(crate) struct Taken<'a> {
 }
 
 impl Taken<'_> {
+    /// The layers have ended. Drain only the socket under the same deadlines.
+    pub(crate) fn discard(
+        &self,
+        timeout: Timeout,
+        look: impl FnMut() -> Transfer<Deadline>,
+        buf: &mut [u8],
+    ) -> io::Result<usize> {
+        self.read(timeout, look, || {
+            Ok(self
+                .socket
+                .try_read(buf)?
+                .map_or(Attempt::Later(READABLE), Attempt::Done))
+        })
+    }
+
     /// A read that has `timeout`. Before each attempt `look` says when the connection ends, or
     /// why it has, or that the read is to end for another reason.
     pub fn read<T>(
@@ -232,7 +263,7 @@ impl Watch for BothWays {
         thread::sleep(length.min(most));
     }
     fn wait(&self, end: Deadline) -> io::Result<bool> {
-        self.socket.wait(input(true), self.step(end))
+        self.socket.wait(READABLE | PollFlags::OUT, self.step(end))
     }
 }
 
@@ -356,7 +387,7 @@ mod tests {
                     if tries.get() == 3 {
                         clock.advance(HOUR);
                     }
-                    Ok(Attempt::<()>::Later(input(false)))
+                    Ok(Attempt::<()>::Later(READABLE))
                 },
             )
             .unwrap_err()
@@ -524,7 +555,7 @@ mod tests {
                     let read = || {
                         let nothing = || {
                             tried.fetch_add(1, Ordering::SeqCst);
-                            Ok(Attempt::<()>::Later(input(false)))
+                            Ok(Attempt::<()>::Later(READABLE))
                         };
                         call.read(Timeout::After(HOUR), || Ok(Deadline::Never), nothing)
                             .unwrap_err()

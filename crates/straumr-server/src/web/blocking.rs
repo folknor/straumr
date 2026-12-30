@@ -84,7 +84,7 @@ use crate::{
         ShutdownHandle, Stream as _,
         endpoint::{self, Security},
         listener::{Events, Listen, Origin, Slot, Startup},
-        taken::{Attempt, Taken, input},
+        taken::{Attempt, ReadNow, Taken},
         transport::{Conn, Life, Socket, Transport},
     },
     exchange::{UploadNeed, UploadPump, UploadState, UploadStep, Waiting},
@@ -1222,17 +1222,22 @@ impl<'d> h2::Link for Line<'d> {
         (self.input, self.room) = (false, false);
     }
     fn poll_read(&mut self, _: &mut Context<'_>, buf: &mut [u8]) -> h2::Operation<usize> {
-        let Step::Done((read, owes)) = self.wire.link.read_at_once(buf)? else {
-            return Poll::Ready(Ok(Step::Interrupted));
-        };
-        if read == Some(0) {
-            // The server may have cut it off itself, since this turn began.
-            self.wire.link.remaining()?;
+        match self.wire.link.read_at_once(buf)? {
+            Step::Interrupted => Poll::Ready(Ok(Step::Interrupted)),
+            Step::Done(ReadNow::Done { count, owes }) => {
+                if count == 0 {
+                    self.wire.link.remaining()?;
+                }
+                self.room |= owes;
+                self.moved = true;
+                Poll::Ready(Ok(Step::Done(count)))
+            }
+            Step::Done(ReadNow::Later(flags)) => {
+                self.room |= flags.contains(PollFlags::OUT);
+                self.input |= flags.intersects(crate::blocking::endpoint::READABLE);
+                Poll::Pending
+            }
         }
-        self.room |= owes;
-        self.input |= read.is_none();
-        self.moved |= read.is_some();
-        read.map_or(Poll::Pending, |n| Poll::Ready(Ok(Step::Done(n))))
     }
     fn poll_write(&mut self, _: &mut Context<'_>, data: &[u8]) -> h2::Operation<usize> {
         self.output(self.wire.link.write_at_once(data))
@@ -1723,7 +1728,7 @@ impl Feed for Borrowed {
 /// admission slot until it is dropped, also on another thread.
 ///
 /// A blocking WebSocket over it keeps to its timers without any timeout of the stream, as long
-/// as the session is not parked. Its `shutdown_with(Stream::close)` ends both. It automatically
+/// as the session is not parked. Its `shutdown()` ends both. It automatically
 /// hears why the peer has left although a write has failed.
 ///
 /// When the server stops, one read of a session that took over returns
@@ -1937,13 +1942,13 @@ impl Read for Stream {
                 Ok(outer)
             },
             || match link.arrived_at_once(buf)? {
-                (None, owes) => Ok(Attempt::Later(input(owes))),
-                (Some(0), _) => {
+                ReadNow::Later(flags) => Ok(Attempt::Later(flags)),
+                ReadNow::Done { count: 0, .. } => {
                     // The server may have cut it off itself.
                     link.remaining()?;
                     Ok(Attempt::Done(0))
                 }
-                (Some(n), _) => Ok(Attempt::Done(n)),
+                ReadNow::Done { count, .. } => Ok(Attempt::Done(count)),
             },
         );
         self.told = told;
@@ -1993,3 +1998,19 @@ impl Write for Stream {
 
 #[cfg(test)]
 mod tests;
+
+impl straumr_time::Punctual for Stream {
+    fn say_goodbye(&mut self, _: straumr_time::Confirmation) -> io::Result<()> {
+        self.close()
+    }
+    fn shut_output(&self) -> io::Result<straumr_time::WriteEnd> {
+        Ok(straumr_time::WriteEnd::Sent)
+    }
+    fn discard(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
+        if self.outbox.is_some() {
+            return self.read(chunk);
+        }
+        self.call()
+            .discard(self.read_timeout, || Ok(self.link.io.end()?), chunk)
+    }
+}

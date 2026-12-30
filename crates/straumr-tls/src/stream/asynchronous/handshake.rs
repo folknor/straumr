@@ -8,8 +8,8 @@ use straumr_diagnostics::TlsWorkerFailure;
 /// It is atomic only for the future to be [`Send`], which has it and a reference to it.
 #[derive(Default)]
 pub(in crate::stream) struct Turn {
-    steps: AtomicUsize,
-    writes: AtomicUsize,
+    steps: Shared<Steps>,
+    writes: Shared<Writes>,
 }
 
 impl Turn {
@@ -17,8 +17,8 @@ impl Turn {
     async fn poll_by_poll<T>(&self, handshake: impl Future<Output = T>) -> T {
         let mut handshake = core::pin::pin!(handshake);
         poll_fn(|cx| {
-            self.steps.store(0, Ordering::Relaxed);
-            self.writes.store(0, Ordering::Relaxed);
+            self.steps.save(&Budget::default());
+            self.writes.save(&Budget::default());
             handshake.as_mut().poll(cx)
         })
         .await
@@ -27,19 +27,22 @@ impl Turn {
     /// Asked in the poll that does the step, also if an earlier one had begun it. A peer or a
     /// signer that is always ready must not keep timers from running.
     fn step(&self, cx: &Context<'_>) -> Poll<()> {
-        let taken = self.steps.load(Ordering::Relaxed);
-        if taken == crate::tls::limits::scheduling::STEPS {
+        let mut steps = self.steps.load();
+        if !steps.take() {
             straumr_time::repoll(cx.waker());
             return Poll::Pending;
         }
-        self.steps.store(taken + 1, Ordering::Relaxed);
+        self.steps.save(&steps);
         Poll::Ready(())
     }
 }
 
 /// Waits as a signer has it: a pause if it gives nothing to wait on, or for its
-/// descriptor, which takes a thread for as long.
-async fn wait_for_signer(schedule: Schedule<'_>) -> Result<(), Error> {
+/// descriptor through the supplied wait. The default wait uses a worker.
+async fn wait_for_signer<F: Future<Output = Result<(), Error>>>(
+    schedule: Schedule<'_>,
+    wait: impl FnOnce(Readiness) -> F,
+) -> Result<(), Error> {
     match schedule {
         Schedule::RetryAt(next, clock) => {
             let now = straumr_time::now(clock);
@@ -50,7 +53,7 @@ async fn wait_for_signer(schedule: Schedule<'_>) -> Result<(), Error> {
             arm.retire();
             Ok(())
         }
-        Schedule::Descriptor(readiness) => wait_ready(readiness, straumr_time::SAMPLE).await,
+        Schedule::Descriptor(readiness) => wait(readiness).await,
     }
 }
 
@@ -83,15 +86,24 @@ impl<S> TlsStream<S> {
         conn: Connection,
         clock: &dyn Clock,
     ) -> io::Result<Self> {
+        Self::handshake_with::<W, _>(io, conn, clock, |r| wait_ready(r, straumr_time::SAMPLE)).await
+    }
+    pub(super) async fn handshake_with<W: Wire<S>, F: Future<Output = Result<(), Error>>>(
+        io: S,
+        conn: Connection,
+        clock: &dyn Clock,
+        wait: impl FnMut(Readiness) -> F,
+    ) -> io::Result<Self> {
         let turn = Turn::default();
-        let handshake = Self::start(io, conn).shake_hands_async::<W>(&turn, clock);
+        let handshake = Self::start(io, conn).shake_hands_async::<W, F>(&turn, clock, wait);
         turn.poll_by_poll(handshake).await
     }
 
-    async fn shake_hands_async<W: Wire<S>>(
+    async fn shake_hands_async<W: Wire<S>, F: Future<Output = Result<(), Error>>>(
         self,
         turn: &Turn,
         clock: &dyn Clock,
+        mut descriptor: impl FnMut(Readiness) -> F,
     ) -> io::Result<Self> {
         let mut stream = self;
 
@@ -100,9 +112,9 @@ impl<S> TlsStream<S> {
             let next = poll_fn(|cx| {
                 ready!(turn.step(cx));
                 let mut port = Polled::<W>::new(cx);
-                port.writes = turn.writes.load(Ordering::Relaxed);
+                port.writes = turn.writes.load();
                 let result = stream.shake(&mut port, &mut shaking);
-                turn.writes.store(port.writes, Ordering::Relaxed);
+                turn.writes.save(&port.writes);
                 settle(result)
             });
             match next.await {
@@ -114,8 +126,10 @@ impl<S> TlsStream<S> {
                         .await?;
                 }
                 Ok(Next::Signer(readiness)) => {
-                    let wait =
-                        wait_for_signer(Schedule::new(readiness, &mut shaking.backoff, clock));
+                    let wait = wait_for_signer(
+                        Schedule::new(readiness, &mut shaking.backoff, clock),
+                        &mut descriptor,
+                    );
                     let signed;
                     (stream, signed) = stream
                         .await_signer_async::<W>(wait, turn, &mut shaking.storage)

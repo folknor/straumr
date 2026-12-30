@@ -198,8 +198,14 @@ fn open(driver: Driver, link: &Shares, config: &Config) -> io::Result<Tls> {
         parked: false,
     });
     match driver {
-        Driver::Blocking => TlsStream::new(io, config.session()?),
-        Driver::Tokio => super::data::drive(TlsStream::new_async(io, config.session()?)),
+        Driver::Blocking => {
+            TlsStream::new(io, config.session()?).map_err(straumr_tls::StreamError::into_io)
+        }
+        Driver::Tokio => super::data::drive(async {
+            TlsStream::new_async(io, config.session()?)
+                .await
+                .map_err(straumr_tls::StreamError::into_io)
+        }),
     }
 }
 

@@ -5,7 +5,7 @@ use crate::{
         self,
         endpoint::{self, Endpoint, Security},
         listener::Slot,
-        taken::{Attempt, Taken, input},
+        taken::{Attempt, ReadNow, Taken},
     },
     time::{Budget, Deadline, Halt, Transfer, attempt, left, retry_in_steps},
 };
@@ -20,7 +20,9 @@ use straumr_time::{
     BoundedIo, Clock, TransportWaits,
     sockets::{at_once, write_failed},
 };
-use straumr_tls::{Awaited, SignerInput, SignerWait, TlsStream, tls::Connection};
+use straumr_tls::{
+    Attempt as Call, Awaited, Needs, SignerInput, SignerWait, TlsStream, tls::Connection,
+};
 
 /// One TLS operation can take many socket operations, and a read can write.
 /// They share two deadlines, so a trickling peer gains nothing. A read that
@@ -463,8 +465,8 @@ impl Channel {
                 wire.await_signer(signer, buf)
             });
         let mut tls = tls.map_err(|e| match opening.get() {
-            Some(halt) => halt.clone().map(|()| e),
-            None => Halt::Lost(e),
+            Some(halt) => halt.clone().map(|()| e.into_io()),
+            None => Halt::Lost(e.into_io()),
         })?;
         tls.get_mut().opening = None;
         // The last flight can be done just too late.
@@ -493,24 +495,22 @@ impl Channel {
         }
         self.start(straumr_time::Remaining::For(Duration::ZERO), left);
         self.tls.get_mut().closing = true;
-        match self.tls.close() {
-            Err(error) if error.kind() == ErrorKind::WouldBlock => Err(error),
-            said => self.end_socket(said),
+        match self.tls.try_close() {
+            Call::Later { reason, .. } => Err(reason),
+            said => self.end_socket(said.into_io()),
         }
     }
-
-    /// End the output as far as there is room. `None` if that takes more, and then another call
-    /// goes on where this one was.
     pub(crate) fn finish_at_once(&mut self) -> io::Result<Option<()>> {
         if let Some(ended) = self.outcome() {
             return ended.map(Some);
         }
-        let said = match self.at_once(TlsStream::close) {
-            Ok((None, _)) => return Ok(None),
-            Err(e) if straumr_time::is_deferred(&e) => return Err(e),
-            said => said.map(drop),
-        };
-        self.end_socket(said).map(Some)
+        match self.at_once(TlsStream::try_close) {
+            Call::Later {
+                needs: Needs::Room, ..
+            } => Ok(None),
+            Call::Later { reason, .. } => Err(reason),
+            said => self.end_socket(said.into_io()).map(Some),
+        }
     }
 
     fn outcome(&self) -> Option<io::Result<()>> {
@@ -536,47 +536,45 @@ impl Channel {
         self.tls.get_mut().outbox = Some(outbox);
     }
 
-    /// Do `op` without a wait for anything. `None` if it cannot go on now, and
-    /// whether that is for want of room, whatever else it needs.
-    fn at_once<T>(
-        &mut self,
-        op: impl FnOnce(&mut TlsStream<Wire>) -> io::Result<T>,
-    ) -> io::Result<(Option<T>, bool)> {
+    /// Every transport operation in this call returns immediately.
+    fn at_once<T>(&mut self, op: impl FnOnce(&mut TlsStream<Wire>) -> Call<T>) -> Call<T> {
         self.tls.get_mut().restless = true;
-        let done = op(&mut self.tls);
+        let result = op(&mut self.tls);
         self.tls.get_mut().restless = false;
-        match done {
-            Ok(done) => Ok((Some(done), self.tls.output_owed())),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok((None, self.tls.output_owed())),
-            Err(e) => Err(e),
+        result
+    }
+    fn ready<T>(call: Call<T>) -> io::Result<Option<T>> {
+        match call {
+            Call::Later {
+                needs: Needs::Room | Needs::Input | Needs::Either,
+                ..
+            } => Ok(None),
+            other => other.into_io().map(Some),
         }
     }
-    /// Read what has arrived, also while there is no room for output.
-    pub(crate) fn read_at_once(&mut self, buf: &mut [u8]) -> io::Result<(Option<usize>, bool)> {
-        self.at_once(|tls| {
-            let read = tls.read_past_output(buf);
-            // An answer to the peer goes out with whatever there is room for.
-            // If it never can, TLS tells whoever listens, also beside data. And
-            // it says what that means for a read that has found nothing: the
-            // end, or a wait that its caller ends.
-            if tls.output_owed()
-                && let Err(lost) = tls.flush()
-                && lost.kind() != ErrorKind::WouldBlock
-                && matches!(&read, Err(e) if e.kind() == ErrorKind::WouldBlock)
-            {
-                return tls.read_past_output(buf);
-            }
-            read
-        })
+    pub(crate) fn read_at_once(&mut self, buf: &mut [u8]) -> io::Result<ReadNow> {
+        match self.at_once(|tls| tls.read_immediate(buf)) {
+            Call::Done(read) => Ok(ReadNow::Done {
+                count: read.count(),
+                #[cfg(feature = "web")]
+                owes: self.tls.output_owed(),
+            }),
+            Call::Later { needs, reason } => Ok(ReadNow::Later(match needs {
+                Needs::Room => PollFlags::OUT,
+                // Taken attaches its own wait token to the loss before polling.
+                Needs::Input | Needs::Loss => endpoint::READABLE,
+                Needs::Either => endpoint::READABLE | PollFlags::OUT,
+                Needs::Retry => return Err(reason),
+            })),
+            Call::Failed(e) => Err(e.into_io()),
+        }
     }
     pub(crate) fn write_at_once(&mut self, data: &[u8]) -> io::Result<Option<usize>> {
-        Ok(self.at_once(|tls| tls.write(data))?.0)
+        Self::ready(self.at_once(|tls| tls.try_write(data)))
     }
     pub(crate) fn flush_at_once(&mut self) -> io::Result<Option<()>> {
-        Ok(self.at_once(Write::flush)?.0)
+        Self::ready(self.at_once(TlsStream::try_flush))
     }
-    /// Send what the peer is owed, as far as there is room. Whether there is
-    /// more of it, which takes room.
     pub(crate) fn offer(&mut self) -> io::Result<bool> {
         Ok(self.tls.output_owed() && self.flush_at_once()?.is_none())
     }
@@ -612,12 +610,12 @@ impl Channel {
         #[cfg(not(feature = "web"))]
         let parked = false;
         let result = if parked {
-            match self.tls.read(buf) {
-                Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
-                read => read.map(Some),
-            }
+            Self::ready(self.tls.try_read(buf)).map(|read| read.map(straumr_tls::Received::count))
         } else {
-            self.read_at_once(buf).map(|(read, _)| read)
+            self.read_at_once(buf).map(|read| match read {
+                ReadNow::Done { count, .. } => Some(count),
+                ReadNow::Later(_) => None,
+            })
         };
         *reads = self
             .tls
@@ -636,10 +634,7 @@ impl Read for Stream {
         }
         let timeout = self.timeouts.read;
         let (call, channel) = self.call();
-        call.read(timeout, no_end, || {
-            let (read, owes) = channel.read_at_once(buf)?;
-            Ok(read.map_or(Attempt::Later(input(owes)), Attempt::Done))
-        })
+        call.read(timeout, no_end, || Ok(channel.read_at_once(buf)?.attempt()))
     }
 }
 
@@ -727,3 +722,16 @@ impl blocking::Stream for Channel {
 
 #[cfg(test)]
 mod tests;
+
+impl straumr_time::Punctual for Stream {
+    fn say_goodbye(&mut self, _: straumr_time::Confirmation) -> io::Result<()> {
+        self.close()
+    }
+    fn shut_output(&self) -> io::Result<straumr_time::WriteEnd> {
+        Ok(straumr_time::WriteEnd::Sent)
+    }
+    fn discard(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
+        let timeout = self.timeouts.read;
+        self.call().0.discard(timeout, no_end, chunk)
+    }
+}

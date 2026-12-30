@@ -326,9 +326,8 @@ impl Session {
     /// Without a code of the system a `ConnectionAborted` is not taken for that: a timeout that has
     /// ended a stream is one, and so is a server's own end of a connection.
     fn departed(&self, error: &io::Error) -> bool {
-        (straumr_time::departed(error)
-            && (self.phase.conn.gone() || self.phase.conn.handshake_done()))
-            || (error.kind() == io::ErrorKind::UnexpectedEof && self.phase.conn.gone())
+        straumr_time::departed(error)
+            && (self.phase.conn.gone() || self.phase.conn.handshake_done())
     }
 
     /// The stream has found in a read that it can send nothing any more. That is a failed write.

@@ -8,12 +8,14 @@ use std::io::{self, ErrorKind};
 use straumr_base::wipe;
 
 mod failure;
+mod outcome;
 use drive::WireQueue;
+use failure::Failure;
 pub(crate) use failure::known;
-use failure::{Failure, unmistaken};
+pub use outcome::{Attempt, Needs, Received, StreamError};
 mod state;
 pub use failure::{StreamDirection, StreamFailure, failure_cause, transport_error};
-use state::Latch;
+use state::{Input, Output};
 mod signing;
 pub use signing::{Awaited, SignerInput, SignerPause, SignerWait};
 
@@ -28,6 +30,12 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// to tokio code. Use `close` on blocking streams, or `shutdown` (tokio) or
 /// `close` (futures-io) on async ones, to deliver close_notify before
 /// dropping the transport.
+///
+/// The blocking `try_*` and asynchronous `poll_tokio_*` and `poll_futures_*`
+/// calls return [`Attempt`]. A read distinguishes [`Received::End`] from an
+/// empty buffer. A polled shutdown reports [`straumr_time::Delivery`].
+/// The asynchronous I/O traits report a disconnected shutdown as `NotConnected`
+/// after checking for a buffered failure.
 ///
 /// # Errors, and going on after one
 ///
@@ -94,8 +102,9 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 /// `straumr_time::TimedSocket`, as the README does: its timeouts hold, and it is still good
 /// after one, on Windows too.
 ///
-/// A constructor that fails leaves no stream to go on with. It gives the
-/// transport's own error as it was, a timeout included. If a signer fails, cannot
+/// Constructors return [`StreamError`] on failure. Its origin preserves
+/// the transport's error, including a timeout, and distinguishes failures
+/// of the wait callback. If a signer fails, cannot
 /// be waited for, or signs wrongly, that is an error of TLS, and the driver tries to send
 /// `internal_error` before returning the original error. A server has not seen the certificate of its client then. With a
 /// [`SigningKey::External`](crate::tls::SigningKey::External) nobody has failed, and
@@ -111,10 +120,9 @@ use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 ///
 /// A read gives the end once the peer's close_notify has come and its data is read.
 /// Before TLS 1.3 the peer is owed one of ours then. A blocking read tries to send it, for
-/// as long as the transport's write takes, and gives the end even if that fails. An asynchronous read gives the end only once the answer
-/// is out, since many callers drop the stream there: if the peer goes on with its
-/// connection and takes nothing any more, that is not before its connection ends.
-/// `end_before_answer` is for those who have to know at once.
+/// as long as the transport's write takes, and gives the end even if that fails.
+/// An asynchronous read tries once and reports the end immediately. Shut down
+/// the stream to finish the reply. Use `wait_for_answer` to wait during the read.
 ///
 /// # Two tasks
 ///
@@ -136,48 +144,18 @@ pub struct TlsStream<S> {
     /// abandoned with the stream as well.
     plain: wipe::Bytes,
     offset: usize,
-    goodbye: Goodbye,
-    read_phase: ReadPhase,
-    /// Why nothing more can be read. It cannot be read off the connection's
-    /// lifecycle instead: transport I/O errors, an EOF without close_notify
-    /// and the quiet-traffic limit all fail the stream before, or without,
-    /// the `Connection` seeing any error.
-    input: Latch,
-    /// Why nothing more can be sent. A failure of TLS sets both.
-    output: Latch,
+    input: Input,
+    output: Output,
     /// Bytes taken in since the last application data came out.
     quiet: QuietBudget,
     /// Ciphertext on its way to the transport.
     wire: WireQueue,
-    /// The transport took ciphertext and has not flushed it.
-    flush_owed: bool,
     search: drive::Search,
     /// The end does not wait for the answer to it.
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
-    answer: drive::AsyncReadMode,
-    #[cfg(any(feature = "tokio", feature = "futures-io"))]
-    ending: asynchronous::Ending,
+    answer: drive::ReadMode,
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     waiters: asynchronous::Waiters,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ReadPhase {
-    Delivering,
-    Answering,
-    Ended,
-}
-
-/// How far our side's close_notify has come.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Goodbye {
-    Unsaid,
-    /// Asked for. Nothing else is taken any more, and what was taken before
-    /// goes out first.
-    Asked,
-    /// The engine has queued it, behind nothing unless another driver had it do so. Output
-    /// that fails from here on is the goodbye and costs an open stream no application data.
-    Said,
 }
 
 impl<S> fmt::Debug for TlsStream<S> {
@@ -193,23 +171,14 @@ impl<S> TlsStream<S> {
             plain: wipe::Bytes::default(),
             offset: 0,
             // The session may come from another driver.
-            goodbye: if conn.said_goodbye() {
-                Goodbye::Said
-            } else {
-                Goodbye::Unsaid
-            },
+            input: Input::start(&conn),
+            output: Output::start(&conn),
             conn,
-            read_phase: ReadPhase::Delivering,
-            input: Latch::default(),
-            output: Latch::default(),
             quiet: QuietBudget::default(),
             wire: WireQueue::default(),
-            flush_owed: false,
             search: drive::Search::default(),
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
-            answer: drive::AsyncReadMode::Awaited,
-            #[cfg(any(feature = "tokio", feature = "futures-io"))]
-            ending: asynchronous::Ending::Open,
+            answer: drive::ReadMode::Normal,
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
             waiters: asynchronous::Waiters::default(),
         }
@@ -286,6 +255,7 @@ impl<S> TlsStream<S> {
     fn fed(&mut self, result: FeedResult) -> io::Result<()> {
         match result {
             Ok(_) => {
+                self.input.received(&self.conn);
                 self.forget_if_over();
                 Ok(())
             }
@@ -366,7 +336,9 @@ impl<S> TlsStream<S> {
     /// since nothing is sent then.
     pub fn output_owed(&self) -> bool {
         !self.output.is_set()
-            && (self.flush_owed || self.goodbye == Goodbye::Asked || self.backlog() > 0)
+            && (self.wire.flush_owed
+                || matches!(self.output, Output::Finishing)
+                || self.backlog() > 0)
     }
     /// Take the next ciphertext from the engine, but not behind an unsent
     /// suffix: what is sent already would never be let go of then.

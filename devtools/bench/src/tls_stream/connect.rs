@@ -565,7 +565,7 @@ impl Slot {
         let mut started = released;
         for _ in 0..self.count {
             let (own, io) = self.ends.sessions(&self.last_read).map_err(failed)?;
-            let stream = TlsStream::new(io, own);
+            let stream = TlsStream::new(io, own).map_err(straumr_tls::StreamError::into_io);
             tally.completed(stream.map_err(failed)?, started)?;
             started = Instant::now();
         }
@@ -630,9 +630,13 @@ async fn open(
     polls: &mut u64,
 ) -> io::Result<TlsStream<Io>> {
     if driver == Driver::Futures {
-        counted(TlsStream::new_futures(io, own), polls).await
+        counted(TlsStream::new_futures(io, own), polls)
+            .await
+            .map_err(straumr_tls::StreamError::into_io)
     } else {
-        counted(TlsStream::new_async(io, own), polls).await
+        counted(TlsStream::new_async(io, own), polls)
+            .await
+            .map_err(straumr_tls::StreamError::into_io)
     }
 }
 

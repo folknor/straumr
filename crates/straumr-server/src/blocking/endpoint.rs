@@ -153,24 +153,23 @@ fn interrupt(
     how: Option<Shutdown>,
     mut shutdown: impl FnMut(Shutdown) -> io::Result<()>,
 ) -> io::Result<bool> {
-    let expected = |error: io::Error| {
-        if error.kind() == io::ErrorKind::NotConnected {
-            Ok(())
-        } else {
-            Err(error)
-        }
-    };
+    let mut finish = |side| straumr_time::WriteEnd::finish(|| shutdown(side));
     match how {
         None => Ok(false),
         Some(Shutdown::Both) => {
-            if let Err(first) = shutdown(Shutdown::Both) {
-                let write = shutdown(Shutdown::Write).or_else(expected);
-                expected(first)?;
-                write?;
+            match finish(Shutdown::Both) {
+                Ok(straumr_time::WriteEnd::Sent) => {}
+                Ok(straumr_time::WriteEnd::Disconnected(_)) => {
+                    finish(Shutdown::Write)?;
+                }
+                Err(first) => {
+                    drop(finish(Shutdown::Write));
+                    return Err(first);
+                }
             }
             Ok(true)
         }
-        Some(side) => shutdown(side).or_else(expected).map(|()| false),
+        Some(side) => finish(side).map(|_| false),
     }
 }
 #[test]

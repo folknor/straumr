@@ -183,68 +183,7 @@ pub use port::Untimed;
 mod handshake;
 pub use handshake::{accept, accept_until, accept_with, connect, connect_until, connect_with};
 
-/// The streams that can be held to a deadline: a [`TimedSocket`], a blocking `TlsStream`
-/// over one, and the stream that `dial` returns. A server needs one to [`accept`], and to end
-/// a connection that it has refused. Both roles use it for
-/// [`WebSocket::shutdown`]. Nobody else can implement this, since a stream
-/// that waits on in spite of the deadline would go unnoticed.
-///
-/// A `TlsStream` is one with the feature `tls` or `dial`. For any other stream there are [`Untimed`],
-/// [`Acceptor`](crate::Acceptor), [`WebSocket::from_upgraded`] and [`WebSocket::shutdown_with`].
-#[diagnostic::on_unimplemented(
-    message = "nothing holds `{Self}` to a deadline",
-    note = "put the socket into a `TimedSocket`, and any TLS over that",
-    note = "for a `straumr_tls::TlsStream` turn on the feature `tls` of straumr-ws",
-    note = "a client can open a WebSocket over any other stream with `Untimed`"
-)]
-pub trait Punctual: BoundedIo + Sealed {}
-pub(crate) use sealed::Sealed;
-mod sealed {
-    use super::{Goodbye, Read, Socket, TimedSocket, io};
-
-    pub trait Sealed {
-        /// Ends the output of each TLS layer. After a `WouldBlock` it can be called again.
-        fn say_goodbye(&mut self, handshake_done: Goodbye) -> io::Result<()>;
-        /// Ends that of the socket.
-        fn shut_output(&self) -> io::Result<()>;
-        /// Reads from the socket itself, past any TLS, which is of no use after that.
-        fn discard(&mut self, chunk: &mut [u8]) -> io::Result<usize>;
-    }
-
-    impl<S: Socket> Sealed for TimedSocket<S> {
-        fn say_goodbye(&mut self, _: Goodbye) -> io::Result<()> {
-            Ok(())
-        }
-        fn shut_output(&self) -> io::Result<()> {
-            match self.shutdown(std::net::Shutdown::Write) {
-                // A raw socket has no buffered layer left to flush.
-                Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
-                shut => shut,
-            }
-        }
-        fn discard(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
-            self.read(chunk)
-        }
-    }
-
-    #[cfg(feature = "tls")]
-    impl<S: super::Punctual> Sealed for straumr_tls::TlsStream<S> {
-        fn say_goodbye(&mut self, handshake_done: Goodbye) -> io::Result<()> {
-            self.close()?;
-            self.get_mut().say_goodbye(handshake_done)
-        }
-        fn shut_output(&self) -> io::Result<()> {
-            self.get_ref().shut_output()
-        }
-        fn discard(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
-            self.get_mut().discard(chunk)
-        }
-    }
-}
-impl<S: Socket> Punctual for TimedSocket<S> {}
-
-#[cfg(feature = "tls")]
-impl<S: Punctual> Punctual for straumr_tls::TlsStream<S> {}
+pub use straumr_time::Punctual;
 
 /// A WebSocket over a blocking stream.
 ///
@@ -622,8 +561,8 @@ impl<S: BoundedIo> WebSocket<S> {
     }
 
     /// As [`shutdown`](Self::shutdown) for a stream that is not [`Punctual`]. `end_output` ends
-    /// its output, of every layer: over TLS with a `close_notify`, and then that of the socket. For
-    /// an upgraded stream of `straumr-server` that is its `close`.
+    /// its output, of every layer: over TLS with a `close_notify`, and then that of the socket. The
+    /// second argument specifies how to check a disconnected buffered transport.
     ///
     /// Even after a failed write, the driver can call `end_output` if there are
     /// no unflushed bytes. The earlier failure takes precedence.
@@ -655,17 +594,17 @@ impl<S: BoundedIo> WebSocket<S> {
     /// # peer.shutdown(Shutdown::Write)?;
     /// let (stream, _) = listener.accept()?;
     /// let mut ws = WebSocket::from_upgraded(straumr_ws::blocking::Untimed(stream), &[], Connection::server());
-    /// ws.shutdown_with(|stream| stream.shutdown(Shutdown::Write))?;
+    /// ws.shutdown_with(|stream, _| stream.shutdown(Shutdown::Write))?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn shutdown_with(
         &mut self,
-        mut end_output: impl FnMut(&mut S) -> io::Result<()>,
+        mut end_output: impl FnMut(&mut S, straumr_time::Confirmation) -> io::Result<()>,
     ) -> Result<(), Error> {
         self.pump_to_the_end(
             &mut Attempts::blocking(self.stream.bounded()),
             Session::finish,
-            |stream, _| end_output(stream),
+            |stream, goodbye| end_output(stream, goodbye.confirmation()),
         )
     }
 
@@ -700,8 +639,8 @@ impl<S: Punctual> WebSocket<S> {
     /// All of it has the close timeout
     /// ([`Keepalive::DEFAULT_CLOSE_TIMEOUT`] by default).
     /// A peer that has answered the Close and then does not end the stream takes that long, and is
-    /// no error. Neither is one that ends it without a `close_notify` behind its Close, nor, once
-    /// both Closes are through, one that has left and whose system answers with a reset. That says
+    /// no error. A reported TLS truncation remains an error. Once
+    /// both Closes are through a reset is accepted. That says
     /// nothing about whether it had read all: an application that has to know needs an answer in
     /// its own protocol. If the stream has a
     /// timeout of its own, call this again after each [`Error::is_timeout`] or deferral. Any other error is
@@ -740,17 +679,19 @@ impl<S: Punctual> WebSocket<S> {
             &mut Attempts::blocking(self.stream.bounded()),
             Session::finish,
             |stream, handshake_done| {
-                let said = stream.say_goodbye(handshake_done);
+                let said = stream.say_goodbye(handshake_done.confirmation());
                 // It is said again, which the socket has to be open for.
-                if matches!(&said, Err(e) if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) || straumr_time::is_deferred(e))
+                if matches!(&said, Err(e) if e.kind() == io::ErrorKind::Interrupted ||
+                    straumr_time::blocking_retry(e, straumr_time::Way::Write) != straumr_time::Retry::Final)
                 {
                     return said;
                 }
                 // Also behind a goodbye that failed: the peer is to hear of the end at least.
-                said.and(stream.shut_output())
+                said.and(
+                    stream
+                        .shut_output()
+                        .and_then(straumr_time::WriteEnd::reported),
+                )
             },
         )
     }
@@ -925,7 +866,7 @@ fn interrupted_end_of_output_can_be_resumed() {
     let mut ws = WebSocket::from_upgraded(Untimed(stream), &close, Connection::server());
     let mut calls = 0;
     let error = ws
-        .shutdown_with(|_| {
+        .shutdown_with(|_, _| {
             calls += 1;
             assert!(calls <= straumr_time::Budget::LIMIT);
             Err(io::ErrorKind::Interrupted.into())
@@ -939,5 +880,5 @@ fn interrupted_end_of_output_can_be_resumed() {
             cause: crate::InterruptionCause::Deferred
         })
     );
-    ws.shutdown_with(|_| Ok(())).unwrap();
+    ws.shutdown_with(|_, _| Ok(())).unwrap();
 }

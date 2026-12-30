@@ -1,6 +1,6 @@
 //! The driver over `Read` and `Write`. What stops a call goes to the caller, who can make it
 //! again.
-use super::drive::{BlockingReadMode, Next, Port, Search, Shaking, Stop};
+use super::drive::{Next, Port, ReadMode, Search, Shaking, Stop};
 use super::*;
 use std::io::{Read, Write};
 use straumr_time::{BoundedIo, news_of_loss, without_waiting};
@@ -11,7 +11,7 @@ use straumr_time::{Clock, SystemClock};
 pub(super) struct Blocking {
     /// Why there was no room, while no call may wait. It is the first such error, which a
     /// driver above may know by its mark.
-    stuck: Option<io::Error>,
+    stuck: Option<Pause>,
 }
 
 /// The transport keeps the time across interruptions: see [`TlsStream`].
@@ -24,35 +24,54 @@ fn uninterrupted<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     }
 }
 
+pub(super) struct Pause {
+    needs: Needs,
+    reason: io::Error,
+}
+
+fn stopped(error: io::Error, way: straumr_time::Way) -> Stop<Pause> {
+    use straumr_time::Retry;
+    let needs = match straumr_time::blocking_retry(&error, way) {
+        Retry::Input => Needs::Input,
+        Retry::Room => Needs::Room,
+        Retry::Deferred => Needs::Retry,
+        Retry::Final => return Stop::Failed(error),
+    };
+    Stop::Later(Pause {
+        needs,
+        reason: error,
+    })
+}
+
 impl Blocking {
     /// A deferred call can resume just like a write that found no room.
-    fn output<T>(&self, call: impl FnMut() -> io::Result<T>) -> Result<T, Stop<io::Error>> {
+    fn output<T>(&self, call: impl FnMut() -> io::Result<T>) -> Result<T, Stop<Pause>> {
         let result = match &self.stuck {
             None => uninterrupted(call),
-            Some(no_room) => match without_waiting(no_room, || uninterrupted(call)) {
+            Some(no_room) => match without_waiting(&no_room.reason, || uninterrupted(call)) {
                 Some(result) => result,
                 // It would wait once more, and there was no room just now.
-                None => return Err(Stop::Later(ErrorKind::WouldBlock.into())),
+                None => {
+                    return Err(Stop::Later(Pause {
+                        needs: Needs::Room,
+                        reason: ErrorKind::WouldBlock.into(),
+                    }));
+                }
             },
         };
-        result.map_err(|error| match error.kind() {
-            ErrorKind::WouldBlock => Stop::Later(unmistaken(error)),
-            _ if straumr_time::is_deferred(&error) => Stop::Later(error),
-            _ => Stop::Failed(error),
-        })
+        result.map_err(|e| stopped(e, straumr_time::Way::Write))
     }
 }
 
 impl<S: Read + Write> Port<S> for Blocking {
-    type Halt = io::Error;
+    type Halt = Pause;
     const BLOCKS: bool = true;
-    type ReadMode = BlockingReadMode;
 
-    fn read(&mut self, io: &mut S, buf: &mut [u8]) -> Result<usize, Stop<io::Error>> {
+    fn read(&mut self, io: &mut S, buf: &mut [u8]) -> Result<usize, Stop<Pause>> {
         let mut read = || uninterrupted(|| io.read(buf));
         let result = match self.stuck.take() {
             None => read(),
-            Some(no_room) => match without_waiting(&no_room, &mut read) {
+            Some(no_room) => match without_waiting(&no_room.reason, &mut read) {
                 Some(result) => {
                     self.stuck = Some(no_room);
                     result
@@ -61,42 +80,54 @@ impl<S: Read + Write> Port<S> for Blocking {
                 None => return Err(Stop::Later(no_room)),
             },
         };
-        result.map_err(|error| match error.kind() {
-            kind if straumr_time::terminal_timeout(kind).is_some() => {
-                Stop::Later(unmistaken(error))
-            }
-            _ if straumr_time::is_deferred(&error) => Stop::Later(error),
-            _ => Stop::Failed(error),
+        result.map_err(|e| match stopped(e, straumr_time::Way::Read) {
+            Stop::Later(Pause {
+                needs: Needs::Input,
+                reason,
+            }) if self.stuck.is_some() => Stop::Later(Pause {
+                needs: Needs::Either,
+                reason,
+            }),
+            other => other,
         })
     }
-    fn write(&mut self, io: &mut S, buf: &[u8]) -> Result<usize, Stop<io::Error>> {
+    fn write(&mut self, io: &mut S, buf: &[u8]) -> Result<usize, Stop<Pause>> {
         self.output(|| io.write(buf))
     }
-    fn flush(&mut self, io: &mut S) -> Result<(), Stop<io::Error>> {
+    fn flush(&mut self, io: &mut S) -> Result<(), Stop<Pause>> {
         self.output(|| io.flush())
     }
 
-    fn no_room(&mut self, error: io::Error) {
+    fn no_room(&mut self, error: Pause) {
         self.stuck.get_or_insert(error);
     }
     fn may_wait(&mut self) {
         self.stuck = None;
     }
-    fn turn(&mut self) -> Result<(), io::Error> {
+    fn turn(&mut self) -> Result<(), Pause> {
         Ok(())
     }
-    fn news_of_loss(&self) -> Option<io::Error> {
-        news_of_loss()
+    fn news_of_loss(&self) -> Option<Pause> {
+        news_of_loss().map(|reason| Pause {
+            needs: Needs::Loss,
+            reason,
+        })
     }
     // A deferred look gives no reason to end input after output was lost.
-    fn look_again(&mut self, halt: &io::Error, _: &mut Search) -> Option<io::Error> {
-        straumr_time::is_deferred(halt).then(straumr_time::deferred)
+    fn look_again(&mut self, halt: &Pause, _: &mut Search) -> Option<Pause> {
+        (halt.needs == Needs::Retry).then(|| Pause {
+            needs: Needs::Retry,
+            reason: straumr_time::deferred(),
+        })
     }
     fn last_words(&mut self) {}
 }
 
-fn settle<T>(result: Result<T, Stop<io::Error>>) -> io::Result<T> {
-    result.map_err(|(Stop::Later(error) | Stop::Failed(error))| error)
+fn settle<T>(result: Result<T, Stop<Pause>>) -> io::Result<T> {
+    result.map_err(|stop| match stop {
+        Stop::Later(p) => failure::opening(p.reason),
+        Stop::Failed(error) => error,
+    })
 }
 
 /// Waits for a signer and for input: see [`TlsStream::new_awaiting`].
@@ -122,7 +153,7 @@ impl<S: Read + Write> TlsStream<S> {
     /// A single read may also contain application data and a fatal error after
     /// the last handshake message. In that case construction fails and drops
     /// the data. Only a successfully constructed stream can deliver buffered data.
-    pub fn new(io: S, conn: Connection) -> io::Result<Self> {
+    pub fn new(io: S, conn: Connection) -> Result<Self, StreamError> {
         Self::new_awaiting(io, conn, |_, signer, _| {
             let signer = match signer {
                 SignerWait::Descriptor(readiness) => readiness.wait(),
@@ -148,7 +179,8 @@ impl<S: Read + Write> TlsStream<S> {
     ///
     /// `wait` alone knows what else ends the handshake, such as a deadline or a stop, and
     /// has to look for that in every call. No timeout of the transport applies here. An
-    /// error of it ends the handshake as one of a read does. It may return early, with
+    /// error from `read_with` retains transport provenance. An error of the
+    /// wait itself is [`StreamFailure::Wait`]. The callback may return early, with
     /// nothing found.
     ///
     /// If both are there it can report both. A `wait` that reports one of them should not
@@ -161,7 +193,7 @@ impl<S: Read + Write> TlsStream<S> {
         io: S,
         conn: Connection,
         wait: impl FnMut(&mut S, &SignerWait<'_>, Option<SignerInput<'_>>) -> io::Result<Awaited>,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, StreamError> {
         Self::new_awaiting_on(io, conn, &SystemClock, wait)
     }
     /// [`Self::new_awaiting`] with the clock for the signer's retry schedule.
@@ -170,11 +202,11 @@ impl<S: Read + Write> TlsStream<S> {
         conn: Connection,
         clock: &dyn Clock,
         mut wait: impl FnMut(&mut S, &SignerWait<'_>, Option<SignerInput<'_>>) -> io::Result<Awaited>,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, StreamError> {
         let mut stream = Self::start(io, conn);
         match stream.shake_hands(clock, &mut wait) {
             Ok(()) => Ok(stream),
-            Err(error) => Err(stream.never_opened(error)),
+            Err(error) => Err(StreamError(stream.never_opened(error))),
         }
     }
     fn shake_hands(&mut self, clock: &dyn Clock, wait: &mut Wait<'_, S>) -> io::Result<()> {
@@ -230,7 +262,8 @@ impl<S: Read + Write> TlsStream<S> {
                 Ok(awaited) => awaited,
                 // It has not looked yet whether the handshake may go on.
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => return Err(self.not_heard(error)),
+                Err(error) if transport_error(&error).is_some() => return Err(error),
+                Err(error) => return Err(failure::wait(error)),
             };
             let signed = match awaited {
                 Awaited::Failed(e) => Some(Err(e)),
@@ -254,13 +287,17 @@ impl<S: Read + Write> TlsStream<S> {
     /// One call of an open stream.
     fn call<T>(
         &mut self,
-        call: impl FnOnce(&mut Self, &mut Blocking) -> Result<T, Stop<io::Error>>,
-    ) -> io::Result<T> {
-        self.unless_it_panics(|s| settle(call(s, &mut Blocking::default())))
+        call: impl FnOnce(&mut Self, &mut Blocking) -> Result<T, Stop<Pause>>,
+    ) -> Attempt<T> {
+        self.unless_it_panics(|s| match call(s, &mut Blocking::default()) {
+            Ok(t) => Attempt::Done(t),
+            Err(Stop::Later(Pause { needs, reason })) => Attempt::Later { needs, reason },
+            Err(Stop::Failed(e)) => Attempt::Failed(StreamError(e)),
+        })
     }
-    fn read_into(&mut self, out: &mut [u8], mode: BlockingReadMode) -> io::Result<usize> {
+    fn read_into(&mut self, out: &mut [u8], mode: ReadMode) -> Attempt<Received> {
         if out.is_empty() {
-            return Ok(0);
+            return Attempt::Done(Received::EmptyBuffer);
         }
         self.call(|s, port| {
             s.read_plain(port, mode, |plain| {
@@ -270,13 +307,73 @@ impl<S: Read + Write> TlsStream<S> {
             })
         })
     }
+    pub fn try_read(&mut self, out: &mut [u8]) -> Attempt<Received> {
+        self.read_into(out, ReadMode::Normal)
+    }
+    /// Read without sending outstanding records. Requires a nonwaiting
+    /// transport, as described by [`Self::read_past_output`].
+    pub fn try_read_past_output(&mut self, out: &mut [u8]) -> Attempt<Received> {
+        self.read_into(out, ReadMode::PastOutput)
+    }
+    pub fn try_write(&mut self, buf: &[u8]) -> Attempt<usize> {
+        self.call(|s, port| s.send(port, buf))
+    }
+    pub fn try_flush(&mut self) -> Attempt<()> {
+        self.call(|s, port| {
+            s.wire.flush_owed = true;
+            s.drain(port)
+        })
+    }
+    pub fn try_close(&mut self) -> Attempt<()> {
+        self.call(Self::finish)
+    }
+    pub fn try_request_key_update(&mut self) -> Attempt<()> {
+        self.call(|s, port| s.submit(port, Connection::request_key_update))
+    }
+    /// Read and offer outstanding output on a transport configured never to wait.
+    pub fn read_immediate(&mut self, out: &mut [u8]) -> Attempt<Received> {
+        let read = self.try_read_past_output(out);
+        if out.is_empty() || !self.output_owed() {
+            return read;
+        }
+        let flush = self.try_flush();
+        match (read, flush) {
+            (
+                Attempt::Later {
+                    needs: Needs::Input,
+                    ..
+                },
+                Attempt::Failed(_),
+            ) => self.try_read_past_output(out),
+            (
+                Attempt::Later {
+                    needs: Needs::Input,
+                    reason,
+                },
+                Attempt::Later {
+                    needs: Needs::Room, ..
+                },
+            ) => Attempt::Later {
+                needs: Needs::Either,
+                reason,
+            },
+            (
+                Attempt::Later {
+                    needs: Needs::Input,
+                    ..
+                },
+                Attempt::Later { needs, reason },
+            ) => Attempt::Later { needs, reason },
+            (read, _) => read,
+        }
+    }
     /// Ask the peer for new keys and change our own. Taken like a write: a
     /// [`WouldBlock`](ErrorKind::WouldBlock) means that earlier output is in
     /// the way and nothing was asked. Once this succeeds, one update is on its
     /// way, and a failure to send it is reported by the next write or flush. In TLS 1.2 there
     /// is none, and it fails with [`InappropriateState`](Error::InappropriateState).
     pub fn request_key_update(&mut self) -> io::Result<()> {
-        self.call(|s, port| s.submit(port, Connection::request_key_update))
+        self.try_request_key_update().into_io()
     }
     /// Shut down the write side. Reading remaining peer records is still
     /// possible, also if the transport cannot deliver the goodbye. If TLS itself
@@ -284,7 +381,7 @@ impl<S: Read + Write> TlsStream<S> {
     /// can still be read. After a [`WouldBlock`](ErrorKind::WouldBlock)
     /// nothing more can be written, and another call goes on.
     pub fn close(&mut self) -> io::Result<()> {
-        self.call(Self::finish)
+        self.try_close().into_io()
     }
 
     /// As [`read`](Read::read), over a transport that never waits, although
@@ -302,17 +399,14 @@ impl<S: Read + Write> TlsStream<S> {
     /// It also gets what the peer sent before it closed, once the output has
     /// [failed](TlsStream#errors-and-going-on-after-one).
     pub fn read_past_output(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        self.read_into(out, BlockingReadMode::PastOutput)
+        self.try_read_past_output(out)
+            .into_io()
+            .map(Received::count)
     }
 }
 impl<S: Read + Write> Write for TlsStream<S> {
     fn flush(&mut self) -> io::Result<()> {
-        self.call(|s, port| {
-            // With this a flush that finds no room is owed until it is done, by whichever call
-            // sends next.
-            s.flush_owed = true;
-            s.drain(port)
-        })
+        self.try_flush().into_io()
     }
     /// Once the engine has accepted the bytes they are written: the count
     /// is returned even when pushing their records to the transport then
@@ -320,17 +414,30 @@ impl<S: Read + Write> Write for TlsStream<S> {
     /// latched and reported by the next write, flush or close, and by a read
     /// unless the peer had closed its side.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.call(|s, port| s.send(port, buf))
+        self.try_write(buf).into_io()
     }
 }
 impl<S: Read + Write> Read for TlsStream<S> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        self.read_into(out, BlockingReadMode::Normal)
+        self.try_read(out).into_io().map(Received::count)
     }
 }
 /// It waits nowhere but in its transport.
 impl<S: BoundedIo> BoundedIo for TlsStream<S> {
     fn bounded(&self) -> bool {
         self.io.bounded()
+    }
+}
+
+impl<S: straumr_time::Punctual> straumr_time::Punctual for TlsStream<S> {
+    fn say_goodbye(&mut self, confirmation: straumr_time::Confirmation) -> io::Result<()> {
+        self.close()?;
+        self.io.say_goodbye(confirmation)
+    }
+    fn shut_output(&self) -> io::Result<straumr_time::WriteEnd> {
+        self.io.shut_output()
+    }
+    fn discard(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
+        self.io.discard(chunk)
     }
 }

@@ -36,7 +36,7 @@ impl Goodbye {
         );
         ws.set_keepalive(Keepalive::new().with_close_timeout(CLOSE_TIME));
         let mut closed = None;
-        let told = ws.shutdown_with(|stream| {
+        let told = ws.shutdown_with(|stream, _| {
             assert!(closed.is_none(), "it was tried again");
             let result = close(stream);
             closed = Some(result.as_ref().map_err(io::Error::kind).copied());

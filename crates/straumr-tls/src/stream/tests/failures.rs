@@ -12,9 +12,9 @@ fn local_closure_and_transport_broken_pipe_are_distinct() {
     assert_eq!(stream.read_status(), StreamDirection::Open);
     assert!(matches!(
         StreamFailure::of(&io::Error::from(ErrorKind::BrokenPipe)),
-        StreamFailure::Transport(_)
+        StreamFailure::Unmarked
     ));
-    let nested = failure::unmistaken(error);
+    let nested = failure::opening(error);
     assert!(matches!(
         StreamFailure::of(&nested),
         StreamFailure::Transport(_)

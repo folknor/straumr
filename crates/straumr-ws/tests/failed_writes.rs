@@ -298,7 +298,7 @@ fn alert_below() -> io::Error {
         }
     }
     let session = Connection::client(&tls::configs().1).unwrap();
-    TlsStream::new(Below, session).unwrap_err()
+    TlsStream::new(Below, session).unwrap_err().into_io()
 }
 
 #[test]

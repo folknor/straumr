@@ -518,8 +518,10 @@ fn upgrade_error(peer: Option<TlsPeer>, error: crate::client::AnswerError) -> Di
         AnswerError::Io(operation, e)
         | AnswerError::Stopped(operation, crate::driver::HandBack(e, _)) => {
             if let Some(owner) = peer
-                && e.kind() != io::ErrorKind::UnexpectedEof
-                && TlsError::of(&e).is_some()
+                && matches!(
+                    straumr_http::straumr_tls::StreamFailure::of(&e),
+                    straumr_http::straumr_tls::StreamFailure::Tls(_)
+                )
             {
                 return ConnectError::from_tls(owner, e).into();
             }

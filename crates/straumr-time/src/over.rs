@@ -19,11 +19,69 @@ pub fn lasting(kind: ErrorKind) -> ErrorKind {
 }
 
 /// What is said of a stream that a timeout has ended, in place of the timeout.
-struct Over(io::Error);
+struct Over(std::sync::Arc<io::Error>, Option<std::any::TypeId>);
+
+/// An error retained by a failed direction. Only final timeouts change kind.
+/// Repeated reports share the original, including any operating system code.
+#[derive(Clone)]
+pub struct Terminal(std::sync::Arc<io::Error>);
+impl Terminal {
+    pub fn new(error: io::Error) -> Self {
+        Self(std::sync::Arc::new(error))
+    }
+    pub fn into_original(self) -> std::sync::Arc<io::Error> {
+        self.0
+    }
+    pub fn original(&self) -> &io::Error {
+        &self.0
+    }
+    pub fn reported_by<T: 'static>(error: &io::Error) -> Option<&io::Error> {
+        let Over(error, tag) = error.get_ref()?.downcast_ref()?;
+        (*tag == Some(std::any::TypeId::of::<T>())).then_some(error)
+    }
+    pub fn report<T: 'static>(
+        &self,
+        wrap: impl FnOnce(std::sync::Arc<io::Error>) -> io::Error,
+    ) -> io::Error {
+        match terminal_timeout(self.0.kind()) {
+            Some(kind) => io::Error::new(
+                kind,
+                Over(
+                    std::sync::Arc::clone(&self.0),
+                    Some(std::any::TypeId::of::<T>()),
+                ),
+            ),
+            None => wrap(std::sync::Arc::clone(&self.0)),
+        }
+    }
+}
+
+/// Whether a timeout ended this call or the stream beneath it.
+pub fn timed_out(error: &io::Error) -> bool {
+    terminal_timeout(error.kind()).is_some() || ended_by(error).is_some()
+}
+
+/// Blocking reads can resume after a timeout. A timed out write can have
+/// lost an unknown suffix. A polled transport signals waiting with Pending.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Retry {
+    Input,
+    Room,
+    Deferred,
+    Final,
+}
+pub fn blocking_retry(error: &io::Error, way: crate::Way) -> Retry {
+    match (error.kind(), way) {
+        (ErrorKind::WouldBlock | ErrorKind::TimedOut, crate::Way::Read) => Retry::Input,
+        (ErrorKind::WouldBlock, crate::Way::Write) => Retry::Room,
+        _ if crate::is_deferred(error) => Retry::Deferred,
+        _ => Retry::Final,
+    }
+}
 
 impl fmt::Display for Over {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the stream is over after a timeout")
+        f.write_str("the stream timed out and is over")
     }
 }
 
@@ -38,14 +96,14 @@ where
     Self: Send + Sync + 'static,
 {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.0)
+        Some(&*self.0)
     }
 }
 
 /// The errors of this crate, for the [`Shown`] of those above it.
 #[doc(hidden)]
 pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
-    if let Some(Over(source)) = error.downcast_ref() {
+    if let Some(Over(source, _)) = error.downcast_ref() {
         return Some(Known::Around("Over", source));
     }
     #[cfg(feature = "socket")]
@@ -85,7 +143,7 @@ pub fn terminal_timeout(kind: ErrorKind) -> Option<ErrorKind> {
 #[must_use]
 pub fn over(error: io::Error) -> io::Error {
     match terminal_timeout(error.kind()) {
-        Some(kind) => io::Error::new(kind, Over(error)),
+        Some(kind) => io::Error::new(kind, Over(std::sync::Arc::new(error), None)),
         None => error,
     }
 }

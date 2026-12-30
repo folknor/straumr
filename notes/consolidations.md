@@ -444,183 +444,25 @@ found the sums right today. Either have the encoder give its length and compare 
 server's certificate entry when the configuration is built, as `AlpnOffer` already does for the ALPN
 extension. The second also saves encoding the chain for each connection.
 
-## CON-068 - Whose failure is it: one question, many decoders
+## CON-070 - Automatic signing before stream construction
 
-*Hunter `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
+HTTP and server configurations check automatic signing up front.
+A direct TlsStream caller can still discover SigningKey::External during
+the handshake as ManualSignatureRequired. Consider a configuration or
+connection type that guarantees automatic signing before any I/O.
 
-Constructors return the transport's own error unwrapped (`never_opened`, `into_original`). Open streams
-return it wrapped in `TransportError`, except for errors with an OS code (`Failure::System`), which come
-bare. `unmistaken` wraps only when the error could be mistaken. So evidence of origin is sometimes there
-and sometimes absent, and a reader has to know which call an error came from.
+## CON-072 - Default signer waits and peer readiness
 
-Sites that answer "TLS, transport, truncated or local":
+The asynchronous TLS constructors new_async_awaiting and new_futures_awaiting
+let the caller supply a descriptor wait alongside peer input. The default
+descriptor wait still uses a worker. Investigate selecting a reactor when
+it is available, including runtimes built without I/O support.
 
-- `StreamFailure::of`, `failure_cause`, `transport_error` (`stream/failure.rs`)
-- `UreqReport::walk` (`connector/failure.rs`): `Truncated` is a connection failure, the rest by class
-- `FailureCause::wire`, `stands` (`straumr-server/src/failure.rs`), `said` (`straumr-server/src/time.rs`),
-  `hooked` (`straumr-server/src/web/runtime.rs`)
-- `TlsFailure::new`, `Error::broken` (`straumr-http/src/error.rs`)
-- `fault` (`straumr-proxy/src/connector/proxy_tls.rs`), `broken` (`connector/leg.rs`), `connector/report.rs`
-
-`Truncated` shows the drift risk best. It is a TLS error by type, class `Truncated` in diagnostics,
-`Connection` for ureq, `Transport` for the server and for both proxy sites, `TlsCause::Tls(Truncated)` for
-`failure_cause`, and `ErrorKind::Truncated` for HTTP by `io::ErrorKind`. Each choice is defensible. That
-`== Error::Truncated` is spelled out separately at each site is the problem.
-
-**Move.**
-
-- Constructors are not bound by `Read`/`Write` and can return a typed error:
-
-  ```rust
-  enum HandshakeFailure<W = Infallible> {
-      Tls(tls::Error),            // includes alerts and refusals
-      Ended,                      // EOF without close_notify
-      Transport(io::Error),       // exactly as the transport said it
-      Local(WorkerFailure),
-      Wait(W),                    // the caller's own reason, from new_awaiting
-  }
-  ```
-
-  `W` matters. Today an error from the `wait` callback of `new_awaiting` goes through `not_heard` and is
-  latched as if the transport had said it. The server puts a `WireTimeout` payload in and takes it out
-  again (`handshake_error`). It could return its own type.
-- For the `Read`/`Write` surface keep `io::Error`, but give it one private payload that always records the
-  origin, OS codes included, and one public decoder: `StreamFailure { Closed, EarlierPanic, Ended,
-  Tls, Transport, Local }` with "unmarked, not from a stream" as its own answer. `raw_os_error` would then
-  be reached through the decoder. That is a visible change and worth it.
-- `straumr-proxy`'s `Wire` marker can then go, and so can its copy of the text "the connection under TLS
-  failed", of which there are three.
-
-## CON-069 - What a timeout means for a stream that is over
-
-*Hunter `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-`straumr_time::terminal_timeout` is the shared rule: `TimedOut` and `WouldBlock` become `ConnectionAborted`.
-Two wrappers record it. `straumr_time::over` uses `Over`, found by `ended_by`. The TLS stream uses
-`TransportError`, found by `transport_error`. The unit test `terminal_timeouts_keep_the_transport_cause`
-compares the two, which holds two copies in step for the cases it tries.
-
-Readers have to ask both, and one does not get it right for all inputs. `FailureCause::wire` looks at
-`said.kind() == TimedOut || ended_by(said).is_some()`. For a TLS stream `said` is the original error under
-`TransportError`. If the transport said `WouldBlock`, that is neither, and the cause is `Transport`. The
-same `WouldBlock` through `over` is `Timeout`. It takes a transport that reports a final timeout as
-`WouldBlock`, so it is an edge case, but it is the drift that two representations invite.
-
-**Move.** `terminal_timeout` and the wrapper have one owner in `straumr-time`. `Failure::Below` stores the
-result of `over`, or a typed `Ended::TimedOut(io::Error)`, and there is one question, `timed_out(&io::Error)`.
-
-Next to it are other small policies on the same kinds: `lasting` (keeps `TimedOut`), `over` (does not),
-`Blocking::output` (`TimedOut` is final), `Blocking::read` (`TimedOut` can be repeated). The difference
-between the read and the write is deliberate and right. It deserves a named table in one place, since it is now
-expressed as two `match error.kind()` arms that look like an accident.
-
-## CON-070 - The end before the answer
-
-*Hunter `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-`TlsStream` waits by default until our answer to a TLS 1.2 close_notify is out before it gives the end.
-`end_before_answer()` turns that off. In production code `TlsSession::open` (`straumr-http`) and the TLS
-opening in `straumr-server/src/web/runtime.rs` both call it. `Acceptor::accept_async`, `accept_http2`,
-`TlsSession::into_connection`, `web/drive.rs` and `transport/stream.rs` tell the reader in documentation
-to do so. A forgotten call shows only with a TLS 1.2 peer that says goodbye and takes nothing more,
-where a pooled or parked connection then looks alive.
-
-The public `accept_async` returns a stream without it, and its own documentation says who needs it.
-
-**Move.** Make the choice part of construction and impossible to forget, or reverse the default and
-let whoever wants the wait ask for it. An `EndPolicy` argument also replaces the public setter plus the
-internal chain `AsyncReadMode` / `BlockingReadMode` / `ReadMode` with its two `From` impls and an associated
-type of `Port`.
-
-A related decision made by callers: a session whose key is `SigningKey::External` can never be run by a
-`TlsStream`. `straumr-http` and `straumr-server` each call `check_automatic_signing` beforehand, and any
-other user learns it as `ManualSignatureRequired` in mid-handshake. If `TlsStream` took a
-`DrivableConnection`, obtained from a configuration that passed the check, nobody could forget.
-
-## CON-071 - What does it mean if ending the output says `NotConnected`?
-
-*Hunter `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-The question is whether a shutdown that finds the peer already gone is a success.
-
-| Site | Answer |
-|---|---|
-| `poll_end`, `straumr-tls/src/stream/asynchronous.rs` | success, after one more flush (`Ending::Unsure`) |
-| `OutputEnd::poll`, `straumr-ws/src/driver/teardown.rs` | flush, then `NotConnected` if that does not finish |
-| `shut_output`, `straumr-ws/src/blocking.rs` | success, no flush |
-| `BlockingTunnel::close`, `straumr-proxy/src/connector/tunnel.rs` | success, also retries `Interrupted` |
-| `WriteEnd::finish`, `straumr-server/src/goodbye.rs` | a separate outcome, the caller decides |
-| `interrupt`, `straumr-server/src/blocking/endpoint.rs` | success |
-
-These already differ in substance. The server considers "sent" and "peer had gone" different, since the
-end of a reply without a length depends on it. Over async TLS that information does not reach it, because
-`poll_end` returns `Ok`.
-
-**Move.** The server's `WriteEnd { Sent, Disconnected }` is the right type. Put it into `straumr-time` beside
-`TimedSocket::shutdown`, with the retry of `Interrupted`, and let the TLS stream report it.
-
-*Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
-
-| Site | Answer |
-|---|---|
-| `Sealed for TimedSocket`, `shut_output` | success |
-| `OutputEnd::poll` in `driver/teardown.rs` | unsure, flush to find out |
-| `poll_end` in `straumr-tls/src/stream/asynchronous.rs` | `Ending::Unsure`, flush to find out |
-| `WriteEnd` in `straumr-server/src/goodbye.rs` | `Disconnected`, the caller judges |
-| `goodbye` in `straumr-http/src/session/shutdown.rs` | `Failed` |
-| Tokio refusal in `driver/opening.rs` | reported failure |
-
-`OutputEnd` and TLS's `Ending` are the same state machine written twice. `OutputEnd` also needs `handshake_done`, a WebSocket fact, so that fact is pushed down through `Sealed::say_goodbye`, TLS and the dialled stream. Two paths then lose it: `shutdown_with` drops the argument, and `Stream::shutdown` passes `false`. So the same dialled stream can end differently through `shutdown()` and through `shutdown_with(|s| s.shutdown())`.
-
-Owner: `straumr-time`, as `enum OutputEnded { Sent, AlreadyGone, Unconfirmed }`, plus the one state machine that produces it. The stream reports, and `Driver::departed` alone judges.
-
-After a refusal, `NotConnected` from ending the output is swallowed by the blocking adapter (`Sealed::shut_output`) and reported as `WsCleanup::Shutdown` by the Tokio adapter if the stream passes it on. See this entry.
-
-## CON-072 - Waiting for a signer beside the peer
-
-*Hunter `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-Four sites decide how to wait: the closure in `TlsStream::new` (descriptor or sleep, never hears the peer),
-`await_signer` in `stream/blocking.rs` (rules only), `Wire::await_signer` in `straumr-server/src/tls/stream.rs`
-(polls socket and descriptor), and `wait_for_signer` with `await_signer_async` (a timer, or a thread
-that polls in slices of `straumr_time::SAMPLE`).
-
-- Only the server's version listens on a socket. A blocking client over a `TimedSocket` with a slow token does
-  not notice that the peer left, though `new_awaiting` exists for that. `straumr-time` should offer a wait on
-  "this socket or this descriptor", and `TlsStream::new` should use it where the transport can.
-- The async driver spends a thread for each descriptor wait although the application has a reactor.
-  `Readiness` is documented for use with `AsyncFd`, but the async constructors have no hook to pass such a
-  wait in. `new_async_on` takes a clock and nothing else. Add the counterpart of `new_awaiting`. With tokio,
-  register the descriptor by default and use the thread only where there is no reactor.
-- `await_signer_async` reads without a `Port`, so it has its own handling of interruption, of the count and
-  of failure. The comment gives the reason. With "external work is outstanding" as a state of the core
-  (the check that the engine hands out, in `todo.md`, and STR-103) it would be the same path.
-
-Types: `SignerInput` fills a `&mut Option<usize>` behind the caller's back, and the result `Awaited` is
-returned separately. Returning one value, `Heard { peer: Option<Received>, signer: Option<..> }`, says it all
-at once. The error of a wait is untyped there as well (CON-068). `Awaited` is also the name of an internal
-type in `reactorless.rs` and of a variant of `AsyncReadMode`: three meanings in one module tree, one public.
-
-`SignerPause` belongs with `HandshakeSigner` in `tls/signer.rs`. The sans-IO documentation in `tls/` already
-points up to it in the crate root.
-
-## CON-073 - When is the budget of a poll used up, and what follows?
-
-*Hunter `tls-streams`; paths relative to `crates/straumr-tls/src/`.*
-
-`READS`, `STEPS`, `WRITES`, `RETRIES` and `LOSS_POLLS` are all `usize = 32`, so any one could be passed for
-another unnoticed. They are counted in five styles: `reads == READS`, `writes >= WRITES`, `taken == STEPS`
-on an atomic, a countdown in `Again`, and `unheard <= LOSS_POLLS`. The handshake keeps `writes` in an atomic
-of `Turn` and copies it into and out of `Polled` for each step.
-
-The answer to "the budget is used up: who is woken and what is returned" is written twice in
-`asynchronous.rs`, in `Polled::output` (too many interruptions) and in `Port::write` (too many writes): wake
-both unless `Final`, return `Nothing` to a `Reader` and `PutOff` to others. They agree now, and a change to
-one would not be noticed in the other.
-
-**Move.** `Budget<Reads>` with `take() -> Option<()>`, one `fn exhausted(&self) -> Stop<Halt>`, and a `Turn`
-that owns all budgets of a poll and is borrowed by `Polled`. The atomics are there only so that the future
-is `Send`. A `Turn` that is owned by the future and passed by `&mut` would not need them.
+The generic blocking constructor cannot poll an arbitrary Read + Write.
+The server uses new_awaiting to poll its socket alongside the signer.
+Consider a shared socket wait in straumr-time for the server and blocking
+clients with a TimedSocket. SignerInput still records the count in a slot
+beside Awaited. Consider returning both in one value.
 
 ## CON-082 - Is this an upgrade, and to what?
 
@@ -1193,12 +1035,6 @@ The result of the negotiation has six shapes: `Selection { span, token }`, `Nego
 
 `with_origin` and `with_header` in `client/request.rs` add `name.len() + 4 + value.len()` by hand. http-core owns that as `wire::field_line_len` (`pub(crate)`). `with_protocols` in the same file shows the better way: set the value, then call `minimum_size()`.
 
-## CON-142 - Compare the last-answer policies of HTTP and WebSocket sessions
-
-The WebSocket opening starts its last-answer deadline at the failed write and accepts a refusal within the smaller of that allowance and the opening cutoff. An open WebSocket starts at the first receive needing input, preserves already available messages and limits inconclusive attempts after expiry. Neither renews the deadline. Only a bounded stream can wait. Finish has nobody to deliver an answer to.
-
-Compare HTTP recovery.search_end and last_wait in straumr-http with those policies before moving any shared logic to straumr-time. An HTTP answer that has already started can renew the wait. Keep the protocol-specific start, restart and retry rules explicit.
-
 ## CON-143 - How long, and how often, is an unfinished blocking call attempted?
 
 *Hunter `ws-drivers`; paths relative to `crates/straumr-ws/src/`.*
@@ -1298,12 +1134,6 @@ watcher would call the same.
 - `PacScript::with_date_sources` and `PacInputs::dates` are two ways to give the same
   thing, and `Runtime` stores `dates` and `resolver` beside the `tuning.inputs` they
   came from. `probe` is read from the tuning instead.
-
-## CON-163 - Expose the source of TLS opening failures to transport adapters
-
-The proxy now classifies opening and established failures together in `connector/proxy_tls.rs`. It still needs the private `Wire` mark during opening. `straumr_tls::StreamFailure::of` classifies an unrecognised I/O error as transport, including a worker or engine failure during opening. Only a proved socket failure or a truncated handshake can justify trying another route.
-
-A typed failure returned by TLS opening could distinguish setup from transport before erasure to I/O. Let the HTTP TLS failure constructor consume that same evidence for the proxy, so its diagnostics can also distinguish an unknown setup failure from a transport error. Keep the proxy test for an unmarked connection reset.
 
 ## CON-175 - What does a local path mean?
 

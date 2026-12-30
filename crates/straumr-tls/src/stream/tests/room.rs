@@ -237,7 +237,7 @@ fn an_operation_knows_its_mark_through_two_streams() {
     pipe.waits = Some(TransportWaits::default());
     pipe.room = 0;
     assert_eq!(stream.write(b"x").unwrap(), 1);
-    assert!(stream.wire.drained() && stream.flush_owed);
+    assert!(stream.wire.drained() && stream.wire.flush_owed);
     let pipe = stream.get_mut().get_mut();
     let above = pipe.above.as_mut().unwrap();
     above.insist_on_key_update().unwrap();
@@ -349,5 +349,65 @@ fn want_of_room_is_told_in_the_words_of_a_transport_that_only_waits() {
         assert_eq!(stream.read(&mut out).unwrap(), 6);
         assert_eq!(&out[..6], b"theirs");
         assert_eq!(stream.get_mut().peer.recv(), b"x");
+    }
+}
+
+#[test]
+fn typed_reads_distinguish_room_input_retry_data_end_and_truncation() {
+    let mut s = open(TLS13);
+    let mut buf = [0; 1];
+    assert!(matches!(
+        s.try_read(&mut []),
+        Attempt::Done(Received::EmptyBuffer)
+    ));
+    assert!(matches!(
+        s.try_read(&mut buf),
+        Attempt::Later {
+            needs: Needs::Input,
+            ..
+        }
+    ));
+    s.get_mut().room = 0;
+    assert!(matches!(s.try_write(b"a"), Attempt::Done(1)));
+    assert!(matches!(
+        s.try_read(&mut buf),
+        Attempt::Later {
+            needs: Needs::Room,
+            ..
+        }
+    ));
+    s.get_mut().waits = Some(TransportWaits::default());
+    assert!(matches!(
+        s.try_read(&mut buf),
+        Attempt::Later {
+            needs: Needs::Either,
+            ..
+        }
+    ));
+    s.get_mut().room = usize::MAX;
+    s.get_mut().cues(WRITE, [(1, Cue::Deferred)]);
+    assert!(matches!(
+        s.read_immediate(&mut []),
+        Attempt::Done(Received::EmptyBuffer)
+    ));
+    assert!(matches!(
+        s.try_flush(),
+        Attempt::Later {
+            needs: Needs::Retry,
+            ..
+        }
+    ));
+    s.get_mut().say(b"b");
+    say_goodbye(&mut s);
+    assert!(matches!(s.try_read(&mut buf),Attempt::Done(Received::Data(n)) if n.get()==1));
+    assert_eq!(buf, *b"b");
+    assert!(matches!(s.try_read(&mut buf), Attempt::Done(Received::End)));
+    let mut s = open(TLS13);
+    s.get_mut().ended = true;
+    for _ in 0..2 {
+        let Attempt::Failed(error) = s.try_read(&mut buf) else {
+            panic!("missing close_notify")
+        };
+        assert!(matches!(error.origin(), StreamFailure::Truncated(_)));
     }
 }

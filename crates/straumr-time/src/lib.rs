@@ -35,11 +35,15 @@ fn local_aborts_are_not_departures() {
 
 mod context;
 pub use context::repoll;
+#[cfg(feature = "stream")]
+mod ending;
 mod locks;
 #[cfg(feature = "stream")]
 mod loss;
 #[cfg(feature = "stream")]
 mod over;
+#[cfg(feature = "stream")]
+pub use ending::{Confirmation, Delivery, OutputEnd, Punctual, WriteEnd};
 mod sleeper;
 
 #[cfg(feature = "socket")]
@@ -77,7 +81,10 @@ pub use loss::{
 #[cfg(feature = "stream")]
 pub use over::known;
 #[cfg(feature = "stream")]
-pub use over::{ended_by, lasting, over, poll_again, poll_stream, terminal_timeout};
+pub use over::{
+    Retry, Terminal, blocking_retry, ended_by, lasting, over, poll_again, poll_stream,
+    terminal_timeout, timed_out,
+};
 pub use sleeper::{Alone, SleepOutcome, Sleeper, Watched};
 #[cfg(feature = "socket")]
 pub use socket::{HandoffError, Prepared, Socket, TimedSocket};

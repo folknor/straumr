@@ -122,7 +122,9 @@ impl Session {
                 return Ok(self.told().and(Err(e)));
             }
             self.phase.conn.shutdown_failed();
-            if let Delivery::Ended(held) = &mut self.phase.delivery {
+            if self.phase.cut_short.is_none()
+                && let Delivery::Ended(held) = &mut self.phase.delivery
+            {
                 held.get_or_insert(e);
             }
         }

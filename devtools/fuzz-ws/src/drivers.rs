@@ -340,7 +340,7 @@ fn dialled(line: Line) {
             Err(_) => break,
         }
     }
-    let _outcome = ws.get_mut().shutdown();
+    let _outcome = ws.get_mut().shutdown(straumr_time::Confirmation::Wait);
 }
 
 pub const TARGETS: &[Target] = &[

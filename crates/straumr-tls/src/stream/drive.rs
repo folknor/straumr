@@ -30,7 +30,6 @@ pub(super) trait Port<S> {
     type Halt;
     /// Whether a call may keep the thread waiting.
     const BLOCKS: bool;
-    type ReadMode: Into<ReadMode>;
 
     fn read(&mut self, io: &mut S, buf: &mut [u8]) -> Result<usize, Stop<Self::Halt>>;
     fn write(&mut self, io: &mut S, buf: &[u8]) -> Result<usize, Stop<Self::Halt>>;
@@ -71,38 +70,15 @@ pub(super) struct Search {
     pub(super) retried: bool,
     /// How many looks were put off.
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
-    pub(super) unheard: usize,
+    pub(super) unheard: asynchronous::budget::Budget<asynchronous::budget::Loss>,
 }
 
-pub(super) enum BlockingReadMode {
+#[derive(Clone, Copy)]
+pub(super) enum ReadMode {
     Normal,
     PastOutput,
-}
-
-#[cfg(any(feature = "tokio", feature = "futures-io"))]
-#[derive(Clone, Copy)]
-pub(super) enum AsyncReadMode {
-    Awaited,
-    Once,
-}
-
-pub(super) enum ReadMode {
-    Blocking(BlockingReadMode),
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
-    Async(AsyncReadMode),
-}
-
-impl From<BlockingReadMode> for ReadMode {
-    fn from(mode: BlockingReadMode) -> Self {
-        Self::Blocking(mode)
-    }
-}
-
-#[cfg(any(feature = "tokio", feature = "futures-io"))]
-impl From<AsyncReadMode> for ReadMode {
-    fn from(mode: AsyncReadMode) -> Self {
-        Self::Async(mode)
-    }
+    WaitForAnswer,
 }
 
 /// A handshake between two calls of [`TlsStream::shake`].
@@ -174,9 +150,9 @@ impl<S> TlsStream<S> {
         loop {
             self.restock();
             if self.wire.drained() {
-                if self.flush_owed {
+                if self.wire.flush_owed {
                     port.flush(&mut self.io)?;
-                    self.flush_owed = false;
+                    self.wire.flush_owed = false;
                 }
                 return Ok(());
             }
@@ -188,7 +164,7 @@ impl<S> TlsStream<S> {
                 return Err(Stop::Failed(ErrorKind::WriteZero.into()));
             }
             self.wire.advance(n);
-            self.flush_owed = true;
+            self.wire.flush_owed = true;
         }
     }
 
@@ -281,8 +257,7 @@ impl<S> TlsStream<S> {
         Ok(())
     }
 
-    /// Hands decrypted bytes to `put`, which says how many it took. 0 without a call of `put`
-    /// is the end of the stream.
+    /// Hands decrypted bytes to `put`, which says how many it took. The destination has room.
     ///
     /// What is decrypted comes before any failure, and before the end. A read `sends` what is
     /// owed before it looks for input, and an answer that came of the input before it hands
@@ -291,19 +266,18 @@ impl<S> TlsStream<S> {
     pub(super) fn read_plain<P: Port<S>>(
         &mut self,
         port: &mut P,
-        mode: P::ReadMode,
+        mode: ReadMode,
         put: impl FnOnce(&[u8]) -> usize,
-    ) -> Result<usize, Stop<P::Halt>> {
+    ) -> Result<Received, Stop<P::Halt>> {
         // A thread does not wait for room while there is something to hand out.
-        let mode = mode.into();
-        let sends = !matches!(mode, ReadMode::Blocking(BlockingReadMode::PastOutput));
+        let sends = !matches!(mode, ReadMode::PastOutput);
         let mut offers = !P::BLOCKS;
         loop {
             // After the end only the answer to it is a reader's business.
-            let due = match self.read_phase {
-                ReadPhase::Delivering => offers,
-                ReadPhase::Answering => true,
-                ReadPhase::Ended => false,
+            let due = match self.input {
+                Input::Open | Input::Draining | Input::Failed(_) => offers,
+                Input::Answering => true,
+                Input::Ended => false,
             };
             let stuck = if sends && due && self.output_owed() {
                 self.drain(port).err()
@@ -312,26 +286,25 @@ impl<S> TlsStream<S> {
             };
             // Whatever the read comes to: data, an end or a wait are no word of the loss.
             self.say_loss();
-            if self.read_phase != ReadPhase::Delivering {
-                match mode {
-                    ReadMode::Blocking(_) => {}
-                    #[cfg(any(feature = "tokio", feature = "futures-io"))]
-                    ReadMode::Async(AsyncReadMode::Awaited)
-                        if matches!(stuck, Some(Stop::Later(_))) =>
-                    {
-                        return stuck.map_or(Ok(0), Err);
-                    }
-                    #[cfg(any(feature = "tokio", feature = "futures-io"))]
-                    ReadMode::Async(_) => self.read_phase = ReadPhase::Ended,
+            if matches!(self.input, Input::Ended | Input::Answering) {
+                #[cfg(any(feature = "tokio", feature = "futures-io"))]
+                if matches!(mode, ReadMode::WaitForAnswer)
+                    && let Some(Stop::Later(halt)) = stuck
+                {
+                    return Err(Stop::Later(halt));
                 }
-                return Ok(0);
+                if !P::BLOCKS {
+                    self.input = Input::Ended;
+                }
+                return Ok(Received::End);
             }
             // A failure is kept, and comes after what is already decrypted.
             if let Some(Stop::Later(halt)) = stuck {
                 port.no_room(halt);
             }
             if self.fill()? {
-                return Ok(self.hand_out(put));
+                return Ok(core::num::NonZeroUsize::new(self.hand_out(put))
+                    .map_or(Received::EmptyBuffer, Received::Data));
             }
             if self.reached_end() {
                 continue;
@@ -453,7 +426,7 @@ impl<S> TlsStream<S> {
             // If the peer has closed, reading cannot help, and only the output can still make
             // progress.
             Err(Stop::Later(_)) if !P::BLOCKS && !self.conn.received_close_notify() => {}
-            Err(Stop::Failed(error)) => return Err(unmistaken(error).into()),
+            Err(Stop::Failed(error)) => return Err(failure::opening(error).into()),
             Err(stop) => return Err(stop),
         }
         storage.resize(self.quiet.room(), 0);
@@ -478,6 +451,7 @@ impl<S> TlsStream<S> {
 /// blocking read cannot tell that it is going to wait.
 #[derive(Default)]
 pub(super) struct WireQueue {
+    pub(super) flush_owed: bool,
     buf: Vec<u8>,
     written: usize,
 }

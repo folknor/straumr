@@ -566,10 +566,10 @@ fn test_a_dialled_shutdown_ends_the_stream() {
     }
 }
 
-/// Many servers just close the socket. Once both Closes were exchanged, that cuts
-/// nothing off, though TLS cannot know it.
+/// Both WebSocket Closes arrived, but the transport end was unauthenticated.
 #[test]
-fn test_finish_accepts_an_end_without_close_notify() {
+fn test_finish_reports_an_end_without_close_notify() {
+    use straumr_tls::tls::Error as TlsError;
     let (config, policy) = identity(&[b"http/1.1"]);
     let server = serve(move |s| {
         let s = TlsStream::new(s.into_timed(), Connection::server(&config)).unwrap();
@@ -581,7 +581,10 @@ fn test_finish_accepts_an_end_without_close_notify() {
         let (mut ws, _) = ws::dial(&url, &request(), &dialer).await.unwrap();
         let first = ws.recv().await.transpose().unwrap();
         assert_eq!(first, Some(Message::text("/")));
-        ws.finish().await.unwrap();
+        assert_eq!(
+            ws.finish().await.unwrap_err().tls(),
+            Some(&TlsError::Truncated)
+        );
         ws.finish().await.unwrap();
     });
 }

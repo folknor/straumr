@@ -777,10 +777,9 @@ fn abort_fails_a_finish_only_while_it_has_work() {
     }
 }
 
-/// TLS calls it a truncation when the peer leaves without its goodbye. Behind
-/// the last delivery there is nothing left to cut off, in either role.
+/// An authenticated end is still required behind a WebSocket Close.
 #[test]
-fn finish_takes_an_end_without_a_goodbye_for_an_end() {
+fn finish_reports_truncation_after_a_close() {
     let cut = || io::Error::from(io::ErrorKind::UnexpectedEof);
     for client in [false, true] {
         let (conn, close): (_, &[u8]) = if client {
@@ -814,7 +813,9 @@ fn finish_takes_an_end_without_a_goodbye_for_an_end() {
             assert!(matches!(d.finish(NOW, t), Err(Request::Shutdown(..))));
             t.ended(Output::Failed(cut()));
         }
-        d.finish(NOW, t).unwrap().unwrap();
+        assert!(
+            matches!(d.finish(NOW,t),Ok(Err(Error::Io(e))) if e.kind()==io::ErrorKind::UnexpectedEof)
+        );
         d.finish(NOW, t).unwrap().unwrap();
     }
 
@@ -1095,7 +1096,7 @@ fn waiting_client() -> (Session, Attempts<true>) {
 #[test]
 fn a_client_says_goodbye_behind_the_server_and_not_into_a_reset() {
     use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, TimedOut, UnexpectedEof};
-    // With and without the goodbye of the server, whose lack excuses that ours fails.
+    // A reset during our goodbye cannot erase an earlier truncation.
     let (mut d, mut t) = waiting_client();
     d.read(NOW, &mut t, ReadPlan::Frame, ReadFeedback::Eof);
     assert!(matches!(d.finish(NOW, &mut t), Err(Request::Shutdown(..))));
@@ -1111,7 +1112,9 @@ fn a_client_says_goodbye_behind_the_server_and_not_into_a_reset() {
     );
     assert!(matches!(d.finish(NOW, &mut t), Err(Request::Shutdown(..))));
     t.ended(refused(BrokenPipe));
-    d.finish(NOW, &mut t).unwrap().unwrap();
+    assert!(
+        matches!(d.finish(NOW, &mut t), Ok(Err(Error::Io(e))) if e.kind() == io::ErrorKind::UnexpectedEof)
+    );
 
     let (mut d, mut t) = waiting_client();
     d.read(
@@ -1143,7 +1146,7 @@ fn a_client_says_goodbye_behind_the_server_and_not_into_a_reset() {
     d.read(NOW, &mut t, ReadPlan::Frame, cut);
     assert!(matches!(d.finish(NOW, &mut t), Err(Request::Shutdown(..))));
     t.ended(refused(ConnectionAborted));
-    assert!(matches!(d.finish(NOW, &mut t), Ok(Err(Error::Io(_)))));
+    assert!(matches!(d.finish(NOW, &mut t), Ok(Err(Error::Io(e))) if e.kind() == UnexpectedEof));
 }
 
 /// What the system says if it has aborted a connection. On Windows that can be a reset by the peer.
@@ -1177,7 +1180,9 @@ fn a_connection_that_the_system_has_aborted_is_a_peer_that_has_left() {
     d.read(NOW, &mut t, ReadPlan::Frame, cut);
     assert!(matches!(d.finish(NOW, &mut t), Err(Request::Shutdown(..))));
     t.ended(Output::Failed(aborted()));
-    d.finish(NOW, &mut t).unwrap().unwrap();
+    assert!(
+        matches!(d.finish(NOW, &mut t), Ok(Err(Error::Io(e))) if e.kind() == io::ErrorKind::UnexpectedEof)
+    );
 }
 
 /// The peer has broken the protocol, and the reset can have cost it the Close that says so.

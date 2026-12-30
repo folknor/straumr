@@ -212,7 +212,7 @@ fn an_asynchronous_handshake_ends_with_the_error_of_its_transport() {
         let failed = finish(TlsStream::handshake::<Lone>(pipe, conn), || ());
         let failed = failed.unwrap_err();
         assert_eq!(failed.kind(), ErrorKind::TimedOut);
-        assert!(transport_error(&failed).is_none(), "it is the error itself");
+        assert_eq!(transport_error(&failed).unwrap().kind(), failed.kind());
     }
 }
 

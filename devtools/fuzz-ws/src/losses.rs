@@ -925,7 +925,7 @@ impl Case {
             && through
             && !late
         {
-            let gone = kind != io::ErrorKind::ConnectionAborted;
+            let gone = leaves(kind);
             let shut = self
                 .calls
                 .iter()
@@ -970,22 +970,18 @@ impl Case {
         let lingers = told_as.is_some() || ended.is_some();
         let end = self.input_end(before);
         let end = end.filter(|&(at, ..)| at >= did.from);
-        // Then the peer has left without the goodbye of TLS.
-        let gone =
-            lingers && end.is_some() && self.last == Last::Fails(io::ErrorKind::UnexpectedEof);
         let fault = found.fault.filter(|_| ended.is_some() && told_as.is_none());
         let owed = match (fault, end) {
             (Some((_, fault)), _) => Some(Why::Protocol(fault)),
             (None, Some((_, why, _))) if !lingers => Some(why),
-            (None, Some((_, why, _))) if self.last != Last::Eof && !gone => Some(why),
+            (None, Some((_, why, _))) if self.last != Last::Eof => Some(why),
             // Only the time was over.
             (None, None) if !lingers => Some(Why::Protocol(WsError::CloseTimeout)),
             _ => None,
         };
-        let left = leaves(kind) || gone && kind == io::ErrorKind::UnexpectedEof;
         let expected = match owed {
             Some(why) => Err(why),
-            None if (through || gone) && left => Ok(()),
+            None if through && leaves(kind) => Ok(()),
             None => Err(Why::Io(told(kind))),
         };
         assert_eq!(result, expected, "a shutdown that failed with {kind:?}");

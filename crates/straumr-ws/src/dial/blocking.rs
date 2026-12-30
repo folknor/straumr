@@ -1,5 +1,5 @@
 use super::*;
-use crate::blocking::{Punctual, Sealed, WebSocket};
+use crate::blocking::{Punctual, WebSocket};
 use std::task::Wake;
 use straumr_base::wakers::{CallerWaker, wake_all};
 use straumr_time::Timeout;
@@ -238,19 +238,15 @@ impl Stream {
     /// # use straumr_ws::{ClientHandshake, Dialer, blocking};
     /// let (mut ws, _) = blocking::dial("ws://a.example/", &ClientHandshake::template(), &Dialer::new())?;
     /// ws.finish()?;
-    /// ws.into_inner().shutdown()?;
+    /// ws.into_inner().shutdown(straumr_time::Confirmation::Wait)?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn shutdown(&mut self) -> io::Result<()> {
-        self.end_output(crate::driver::Goodbye::Required)
-    }
-
-    fn end_output(&mut self, handshake_done: crate::driver::Goodbye) -> io::Result<()> {
+    pub fn shutdown(&mut self, confirmation: straumr_time::Confirmation) -> io::Result<()> {
         let mut end = self.output_end;
         let result = self.output(|io, cx| {
             let mut stream = io.get_mut();
             loop {
-                let done = end.poll(cx, handshake_done, &mut stream);
+                let done = end.poll(cx, confirmation, &mut stream);
                 if let Some(done) = done {
                     return done;
                 }
@@ -405,14 +401,13 @@ impl BoundedIo for Stream {
         true
     }
 }
-impl Punctual for Stream {}
-impl Sealed for Stream {
+impl Punctual for Stream {
     /// That of the socket too, which cannot be reached by itself.
-    fn say_goodbye(&mut self, handshake_done: crate::driver::Goodbye) -> io::Result<()> {
-        self.end_output(handshake_done)
+    fn say_goodbye(&mut self, confirmation: straumr_time::Confirmation) -> io::Result<()> {
+        self.shutdown(confirmation)
     }
-    fn shut_output(&self) -> io::Result<()> {
-        Ok(())
+    fn shut_output(&self) -> io::Result<straumr_time::WriteEnd> {
+        Ok(straumr_time::WriteEnd::Sent)
     }
     fn discard(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
         io::Read::read(self, chunk)
@@ -522,7 +517,10 @@ fn only_its_own_time_can_be_waited_out() {
         assert_eq!(kind(stream.read(&mut [0]).map(drop)), read);
         assert_eq!(kind(stream.write(b"x").map(drop)), write);
         assert_eq!(kind(stream.flush()), write);
-        assert_eq!(kind(stream.shutdown()), close);
+        assert_eq!(
+            kind(stream.shutdown(straumr_time::Confirmation::Wait)),
+            close
+        );
     }
 }
 
@@ -839,7 +837,7 @@ fn ready_io_wins_even_with_zero_time_left() {
     assert_eq!(byte, [42]);
     stream.write_all(&byte).unwrap();
     stream.flush().unwrap();
-    stream.shutdown().unwrap();
+    stream.shutdown(straumr_time::Confirmation::Wait).unwrap();
 }
 
 /// A record of TLS can come in any number of pieces, each of which wakes the reader for nothing.

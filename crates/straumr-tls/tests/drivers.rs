@@ -561,6 +561,10 @@ fn tokio_starttls_and_truncation() {
                         let mut data = [0; 9];
                         tls.read_exact(&mut data).await.unwrap();
                         assert_eq!(&data, b"plaintext");
+                        assert_eq!(
+                            tls.connection().peer_key_updates(),
+                            u64::from(version == TLSv1_3)
+                        );
                         tls.write_all(&[7; 16385]).await.unwrap();
                         tls.flush().await.unwrap();
                         if clean {
@@ -579,6 +583,13 @@ fn tokio_starttls_and_truncation() {
                     let mut tls = TlsStream::new_async(b, Connection::client(&client).unwrap())
                         .await
                         .unwrap();
+                    if version == TLSv1_3 {
+                        std::future::poll_fn(|cx| {
+                            tls.poll_tokio_request_key_update(cx).into_poll()
+                        })
+                        .await
+                        .unwrap();
+                    }
                     tls.write_all(b"plaintext").await.unwrap();
                     let mut data = Vec::new();
                     let read = tls.read_to_end(&mut data).await;
@@ -587,8 +598,9 @@ fn tokio_starttls_and_truncation() {
                         assert_eq!(read.unwrap(), 16385);
                         if version == TLSv1_3 {
                             tls.write_all(b"end").await.unwrap();
-                            tls.shutdown().await.unwrap();
                         }
+                        // At one byte of capacity the TLS 1.2 reply is still in flight.
+                        tls.shutdown().await.unwrap();
                     } else {
                         assert_eq!(read.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
                     }

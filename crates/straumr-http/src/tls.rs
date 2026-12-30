@@ -436,20 +436,19 @@ impl TlsSession {
     /// the executor. Apply the deadline to the whole future. A failure is about
     /// this stream and its peer.
     ///
-    /// The stream gives its end as soon as the peer has said goodbye, as after
-    /// [`TlsStream::end_before_answer`]. A connection that waits to be used again is so known to
+    /// The stream gives its end as soon as the peer has said goodbye. A connection that waits to be used again is so known to
     /// be over at once, also if the peer takes nothing any more. Before TLS 1.3 the peer is owed an
     /// answer, which can still be on its way then: close the stream and do not only drop it.
     pub async fn open<S: AsyncRead + AsyncWrite + Unpin + Send>(
         self,
         io: S,
     ) -> io::Result<TlsStream<S>> {
-        let mut stream = TlsStream::new_futures(io, self.0).await?;
-        stream.end_before_answer();
-        Ok(stream)
+        TlsStream::new_futures(io, self.0)
+            .await
+            .map_err(straumr_tls::StreamError::into_io)
     }
     /// The bare session, for another driver such as `TlsStream::new_async` over a
-    /// tokio stream. One that is to carry HTTP needs [`TlsStream::end_before_answer`].
+    /// tokio stream.
     pub fn into_connection(self) -> Connection {
         self.0
     }
@@ -618,7 +617,9 @@ mod tests {
         let peer = thread::spawn(move || {
             let socket =
                 straumr_test_support::Peer::accept(&listener, straumr_test_support::patience());
-            straumr_tls::TlsStream::new(socket, Connection::server(&server)).map(|_| ())
+            straumr_tls::TlsStream::new(socket, Connection::server(&server))
+                .map(|_| ())
+                .map_err(straumr_tls::StreamError::into_io)
         });
         let client = futures_lite::future::block_on(futures_lite::future::or(
             // By its own wakes, and not by those of the other one.

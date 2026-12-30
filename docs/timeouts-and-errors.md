@@ -336,11 +336,10 @@ are unavailable. This includes `WebSocket::from_upgraded`.
   it a read timeout and a write timeout, and loop on `read`. The stream of a parked session
   (`Reply::session`) has no call to interrupt: its reads do not wait, and the timers are looked at
   whenever the session is called.
-- `shutdown` ends a blocking WebSocket and its stream, and `shutdown_with` does so for a stream of
-  any other type that is told how to end, as with `ws.shutdown_with(Stream::close)` on
-  `straumr-server`. Once both Closes are through it is no error in either driver if the peer
-  has left without waiting for the end of the stream. That says nothing about whether it had read
-  all.
+- `shutdown` ends a blocking WebSocket and its stream, including a stream taken over
+  from `straumr-server`. For custom streams, `shutdown_with` passes the callback
+  the stream and the required shutdown confirmation. After both Close frames,
+  ordinary peer departure is allowed. TLS truncation remains an error.
 - When a blocking server stops, one read of a session that took over ends early.
   `Error::is_timeout` holds for that too, and `straumr_time::is_recalled` on the `io::Error`
   tells it from the silence of the peer.

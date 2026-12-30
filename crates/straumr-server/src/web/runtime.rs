@@ -427,9 +427,7 @@ impl Handshake {
             let opened = acceptor.accept_any(socket, protocols).await;
             opened.map_err(Failed::wire)
         };
-        let (mut stream, info) = self.within(opening).await?;
-        // A client that has left is to be heard of at once.
-        stream.end_before_answer();
+        let (stream, info) = self.within(opening).await?;
         Ok(Ready {
             stream,
             tls: Some(info),
@@ -1607,9 +1605,10 @@ impl Tasks {
 /// What an accept hook returned.
 fn hooked(error: io::Error) -> Failed {
     #[cfg(feature = "tls")]
-    if straumr_tls::tls::Error::of(&error).is_some()
-        || straumr_tls::transport_error(&error).is_some()
-    {
+    if !matches!(
+        straumr_tls::StreamFailure::of(&error),
+        straumr_tls::StreamFailure::Unmarked
+    ) {
         return Failed::wire(error);
     }
     Failed::application(error)

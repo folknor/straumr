@@ -3,7 +3,7 @@
 use super::{IoOperation, OutputOp, ReadFeedback};
 use crate::InterruptionCause;
 use std::io;
-use straumr_time::{Operation, over};
+use straumr_time::{Operation, Retry, Way, blocking_retry, over};
 
 /// Whether the closing handshake has already delivered both Closes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +58,7 @@ impl<T> Output<T> {
             Err(e) if blocking.is_some() && straumr_time::is_deferred(&e) => {
                 return Err(HandBack(e, InterruptionCause::Deferred));
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock && blocking.is_some() => {
+            Err(e) if blocking.is_some() && blocking_retry(&e, Way::Write) == Retry::Room => {
                 if blocking.is_some_and(|operation| operation.resume_paced(&e)) {
                     Self::Due(e)
                 } else {
@@ -115,7 +115,7 @@ impl ReadFeedback {
                 }
                 Self::News(e)
             }
-            Err(e) if blocking.is_some() && crate::error::is_timeout(&e) => {
+            Err(e) if blocking.is_some() && blocking_retry(&e, Way::Read) == Retry::Input => {
                 if blocking.is_some_and(|op| op.resume_paced(&e)) {
                     Self::Due(e)
                 } else {
@@ -124,5 +124,14 @@ impl ReadFeedback {
             }
             Err(e) => Self::Failed(over(e)),
         })
+    }
+}
+
+impl Goodbye {
+    pub(crate) fn confirmation(self) -> straumr_time::Confirmation {
+        match self {
+            Self::Exchanged => straumr_time::Confirmation::Probe,
+            Self::Required => straumr_time::Confirmation::Wait,
+        }
     }
 }

@@ -287,17 +287,11 @@ impl BlockingTunnel {
             // It keeps its failure by itself.
             stream.close()?;
         }
-        loop {
-            match self.socket().shutdown(std::net::Shutdown::Write) {
-                Ok(()) => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                // The other side was first, and nothing is left to shut down.
-                Err(e) if e.kind() == io::ErrorKind::NotConnected => break,
-                Err(e) => {
-                    self.end = End::Failed(e.kind());
-                    return Err(e);
-                }
-            }
+        if let Err(e) =
+            straumr_time::WriteEnd::finish(|| self.socket().shutdown(std::net::Shutdown::Write))
+        {
+            self.end = End::Failed(e.kind());
+            return Err(e);
         }
         self.end = End::Closed;
         Ok(())

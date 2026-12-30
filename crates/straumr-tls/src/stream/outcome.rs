@@ -1,0 +1,87 @@
+//! Call results before projection onto standard I/O traits.
+use super::*;
+use core::num::NonZeroUsize;
+
+/// What can make a suspended call progress.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Needs {
+    Input,
+    Room,
+    Either,
+    /// A turn was exhausted or the call was interrupted.
+    Retry,
+    /// The caller must observe a simultaneous output failure first.
+    Loss,
+}
+
+/// Only close_notify produces End. An empty buffer probes nothing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Received {
+    Data(NonZeroUsize),
+    EmptyBuffer,
+    End,
+}
+
+impl Received {
+    pub fn count(self) -> usize {
+        match self {
+            Self::Data(n) => n.get(),
+            Self::EmptyBuffer | Self::End => 0,
+        }
+    }
+}
+
+/// An owned failure with evidence of its immediate origin.
+#[derive(Debug)]
+pub struct StreamError(pub(super) io::Error);
+impl StreamError {
+    pub fn origin(&self) -> StreamFailure<'_> {
+        StreamFailure::of(&self.0)
+    }
+    pub fn into_io(self) -> io::Error {
+        self.0
+    }
+}
+impl core::ops::Deref for StreamError {
+    type Target = io::Error;
+    fn deref(&self) -> &io::Error {
+        &self.0
+    }
+}
+impl From<StreamError> for io::Error {
+    fn from(e: StreamError) -> Self {
+        e.0
+    }
+}
+impl fmt::Display for StreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl core::error::Error for StreamError
+where
+    Self: Send + Sync + 'static,
+{
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// A blocking suspension retains the transport's exact retry token.
+/// A polled suspension has already arranged a wake.
+#[must_use]
+#[derive(Debug)]
+pub enum Attempt<T, H = io::Error> {
+    Done(T),
+    Later { needs: Needs, reason: H },
+    Failed(StreamError),
+}
+impl<T> Attempt<T> {
+    pub fn into_io(self) -> io::Result<T> {
+        match self {
+            Self::Done(t) => Ok(t),
+            Self::Later { reason, .. } => Err(reason),
+            Self::Failed(e) => Err(e.into_io()),
+        }
+    }
+}

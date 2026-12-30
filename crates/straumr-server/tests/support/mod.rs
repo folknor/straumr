@@ -190,9 +190,9 @@ pub fn until_open(stats: &ServerStats, open: u32, idle: u32) {
 }
 
 /// A connection, with TLS or without.
-#[cfg(feature = "web")]
+#[cfg(all(feature = "web", feature = "tls", feature = "tokio"))]
 pub trait Stream: Read + Write + Send {}
-#[cfg(feature = "web")]
+#[cfg(all(feature = "web", feature = "tls", feature = "tokio"))]
 impl<S: Read + Write + Send> Stream for S {}
 
 /// What still comes until the connection is over, however that ends. A read that only takes too

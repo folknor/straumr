@@ -3,8 +3,9 @@ use std::{error::Error as StdError, fmt, io, sync::Arc};
 use straumr_base::{Shown, panics::Contained};
 use straumr_diagnostics::SocksReply;
 #[cfg(feature = "high-level-client")]
-use straumr_diagnostics::{ClientConnection, HttpDialStage};
-use straumr_diagnostics::{HttpFailure, HttpLimit, TlsCause};
+use straumr_diagnostics::ClientConnection;
+pub use straumr_diagnostics::{HttpDialStage as ConnectStage, HttpLimit as LimitKind};
+use straumr_diagnostics::{HttpFailure, TlsCause};
 use straumr_http_core::h2;
 #[cfg(feature = "high-level-client")]
 use straumr_http_core::h2::{conn::PeerGoAway, frame::StreamId};
@@ -24,27 +25,6 @@ pub(crate) use client::{Evidence, InvariantSite, Phase, Unbuilt};
 #[cfg(feature = "high-level-client")]
 pub use wire::WireFailure;
 
-/// The phase in which a connection attempt failed.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConnectStage {
-    /// Waiting for a place in the pool or for the dial of another request, or
-    /// handing a new connection to the pool.
-    Pool,
-    /// Looking up the host that is dialled: the origin, or a proxy on the way to
-    /// it.
-    Resolve,
-    /// Opening a connection to an address of that host or to a Unix socket.
-    Dial,
-    /// Building the TLS session, negotiating TLS and authenticating the origin.
-    Tls,
-    /// In what a connector does besides, such as choosing a proxy, TLS with that
-    /// and the way through it. Also in one that did not say closer where, or was
-    /// cut short before it could. The built-in ones are cut short by the total
-    /// timeout.
-    Connector,
-}
-
 /// Which places a request found none free of. Each is a setting, except that the
 /// server can lower the number of streams.
 #[non_exhaustive]
@@ -63,84 +43,6 @@ pub enum PoolLimit {
     /// The server lowered the number of streams it allows at once after this
     /// request had been given a place on the connection.
     Streams,
-}
-
-/// The limit of this client that something was over, named after its setting in
-/// `Config` where it has one.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LimitKind {
-    /// `ClientLimits::url_bytes`.
-    UrlBytes,
-    /// `ClientLimits::request_fields`.
-    RequestFields,
-    /// `ClientLimits::request_field_bytes`, or over HTTP/2 the 256 KiB that a whole field
-    /// section may take, decoded and with the pseudo-fields and the overhead of each field.
-    RequestFieldBytes,
-    /// More fields than a [`HeaderMap`](crate::HeaderMap) holds, or a longer
-    /// name, in a request or a response. Not a setting.
-    HeaderMap,
-    /// `ClientLimits::interim`.
-    InterimResponses,
-    /// `ClientLimits::response_head_bytes`.
-    /// It bounds as well the trailer section, all interim heads together and the
-    /// chunk extensions of an HTTP/1.1 response.
-    ResponseHeadBytes,
-    /// `ClientLimits::response_fields`,
-    /// in a head or in trailers.
-    ResponseFields,
-    /// The status line, one field line or one chunk-size line of an HTTP/1.1
-    /// response, 8 KiB each. Not a setting.
-    ResponseLine,
-    /// `ClientLimits::h2_response_header_list_size`.
-    /// It is for each list of fields in a response, and for those of its interim heads
-    /// together.
-    ResponseHeaderList,
-    /// The encoded HTTP/2 field block was too large. This ends the connection.
-    ResponseHeaderBlock,
-    /// More `CONTINUATION` frames in one HTTP/2 field block than any response needs. Not a
-    /// setting. This and the next two end the connection.
-    H2Continuations,
-    /// Too many HTTP/2 frames that carry no message, such as `PING`, for the requests
-    /// and the content that went over the connection. Not a setting, but it is higher with
-    /// more than 100 `ClientLimits::h2_streams`.
-    H2ControlFrames,
-    /// The server sent HTTP/2 frames that need an answer, and too many of those wait in the
-    /// output for it to take them. Not a setting, as [`Self::H2ControlFrames`].
-    H2UnreadAnswers,
-    /// `Config::wire_limit`.
-    WireBody,
-    /// The zstd window exceeds 16 MiB.
-    DecoderWindow,
-    /// `Config::decoded_limit` or
-    /// `Request::decoded_limit`.
-    DecodedBody,
-    /// `ClientLimits::buffered_body`.
-    BufferedBody,
-}
-
-impl LimitKind {
-    fn diagnostic(self) -> HttpLimit {
-        match self {
-            Self::UrlBytes => HttpLimit::UrlBytes,
-            Self::RequestFields => HttpLimit::RequestFields,
-            Self::RequestFieldBytes => HttpLimit::RequestFieldBytes,
-            Self::HeaderMap => HttpLimit::HeaderMap,
-            Self::InterimResponses => HttpLimit::InterimResponses,
-            Self::ResponseHeadBytes => HttpLimit::ResponseHeadBytes,
-            Self::ResponseFields => HttpLimit::ResponseFields,
-            Self::ResponseLine => HttpLimit::ResponseLine,
-            Self::ResponseHeaderList => HttpLimit::ResponseHeaderList,
-            Self::ResponseHeaderBlock => HttpLimit::ResponseHeaderBlock,
-            Self::H2Continuations => HttpLimit::H2Continuations,
-            Self::H2ControlFrames => HttpLimit::H2ControlFrames,
-            Self::H2UnreadAnswers => HttpLimit::H2UnreadAnswers,
-            Self::WireBody => HttpLimit::WireBody,
-            Self::DecoderWindow => HttpLimit::DecoderWindow,
-            Self::DecodedBody => HttpLimit::DecodedBody,
-            Self::BufferedBody => HttpLimit::BufferedBody,
-        }
-    }
 }
 
 /// What failed on this host, whatever the peer and the network did.
@@ -358,7 +260,7 @@ impl ErrorKind {
         use HttpFailure as F;
         use io::ErrorKind as Io;
         let (event, terminal) = match self {
-            Self::Limit(limit) => (Fixed(F::Limit(limit.diagnostic())), Some(Io::QuotaExceeded)),
+            Self::Limit(limit) => (Fixed(F::Limit(limit)), Some(Io::QuotaExceeded)),
             Self::Truncated => (Fixed(F::Truncated), Some(Io::UnexpectedEof)),
             Self::TlsSetup => (Fixed(F::TlsSetup), Some(Io::InvalidInput)),
             Self::TotalTimeout => (Fixed(F::Timeout), Some(Io::ConnectionAborted)),
@@ -411,7 +313,7 @@ pub struct TlsFailure {
 impl TlsFailure {
     /// Capture both classification and diagnostic before wrapping the stream error.
     pub fn new(peer: TlsPeer, error: &io::Error) -> Self {
-        let tls = tls::Error::of(error);
+        let tls = straumr_tls::StreamFailure::of(error).tls();
         let certificate = tls.is_some_and(|e| e.certificate().is_some());
         let kind = match (peer, certificate) {
             (TlsPeer::Origin, true) => ErrorKind::OriginCertificate,
@@ -677,9 +579,12 @@ impl Error {
         error: impl Into<Arc<io::Error>>,
     ) -> Self {
         let error: Arc<io::Error> = error.into();
-        let cut_off = reading && error.kind() == io::ErrorKind::UnexpectedEof;
+        let origin = straumr_tls::StreamFailure::of(&error);
+        let cut_off = reading
+            && (matches!(origin, straumr_tls::StreamFailure::Truncated(_))
+                || error.kind() == io::ErrorKind::UnexpectedEof);
         let mut broken = match peer {
-            Some(peer) if tls::Error::of(&error).is_some() => Self::from_tls(peer, error),
+            Some(peer) if origin.tls().is_some() => Self::from_tls(peer, error),
             _ => Self::caused(Reason::Transport, error, false),
         };
         if cut_off {
@@ -832,48 +737,6 @@ impl fmt::Debug for Error {
             }
         }
         out.finish_non_exhaustive()
-    }
-}
-
-impl fmt::Display for ConnectStage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Pool => "in the pool",
-            Self::Resolve => "looking up the host",
-            Self::Dial => "connecting",
-            Self::Tls => "setting up TLS",
-            Self::Connector => "in the connector",
-        })
-    }
-}
-
-impl fmt::Display for LimitKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::UrlBytes => "the URL is longer than the client allows",
-            Self::RequestFields => "the request has more header fields than the client allows",
-            Self::RequestFieldBytes => "the header fields of the request are over the byte limit",
-            Self::HeaderMap => "a header map cannot hold the fields",
-            Self::InterimResponses => "too many interim responses came before the final one",
-            Self::ResponseHeadBytes => "the head of the response is over the byte limit",
-            Self::ResponseFields => "the response has more header fields than the client allows",
-            Self::ResponseLine => "a line in the head of the response is too long",
-            Self::ResponseHeaderBlock => {
-                "the encoded HTTP/2 response field block is over the limit"
-            }
-            Self::ResponseHeaderList => {
-                "the header fields of an HTTP/2 response are over the limit"
-            }
-            Self::H2Continuations => "the server cut an HTTP/2 field block into too many frames",
-            Self::H2ControlFrames => "the server sent too many HTTP/2 frames that carry no message",
-            Self::H2UnreadAnswers => {
-                "too many answers to HTTP/2 frames of the server wait for it to take them"
-            }
-            Self::DecoderWindow => "the decoder window is over the limit",
-            Self::WireBody => "the encoded body of the response is over the limit",
-            Self::DecodedBody => "the body of the response is over the limit",
-            Self::BufferedBody => "the body of the response is over the limit for collecting it",
-        })
     }
 }
 

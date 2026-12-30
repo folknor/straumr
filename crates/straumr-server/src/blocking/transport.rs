@@ -806,21 +806,20 @@ impl Socket<Transport> {
         op(&self.stream).map_err(|error| self.io.resolve(Halt::Lost(error)))
     }
     /// Read without waiting, including any input held by the driver.
-    pub fn read_at_once(
-        &mut self,
-        buf: &mut [u8],
-    ) -> Transfer<crate::time::Step<(Option<usize>, bool)>> {
+    pub fn read_at_once(&mut self, buf: &mut [u8]) -> Transfer<crate::time::Step<taken::ReadNow>> {
         if !self.ahead.rest().is_empty() && !buf.is_empty() {
             self.remaining()?;
-            return Ok(crate::time::Step::Done((Some(self.ahead.take(buf)), false)));
+            return Ok(crate::time::Step::Done(taken::ReadNow::plain(Some(
+                self.ahead.take(buf),
+            ))));
         }
         crate::time::step(self.arrived_at_once(buf))
     }
     /// The same past what a look has found before.
-    pub fn arrived_at_once(&self, buf: &mut [u8]) -> Transfer<(Option<usize>, bool)> {
+    pub fn arrived_at_once(&self, buf: &mut [u8]) -> Transfer<taken::ReadNow> {
         self.at_once(|stream| match stream {
             Transport::Plain(socket) | Transport::Queued(socket, ..) => {
-                Ok((socket.try_read(buf)?, false))
+                Ok(taken::ReadNow::plain(socket.try_read(buf)?))
             }
             #[cfg(feature = "tls")]
             Transport::Tls(stream, _) => stream.borrow_mut().read_at_once(buf),

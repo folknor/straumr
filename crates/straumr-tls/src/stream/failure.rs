@@ -42,6 +42,29 @@ where
     }
 }
 
+struct Wait(io::Error);
+impl fmt::Debug for Wait {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SignerWait")
+    }
+}
+impl fmt::Display for Wait {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the wait for a TLS signature ended")
+    }
+}
+impl core::error::Error for Wait
+where
+    Self: Send + Sync + 'static,
+{
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+pub(super) fn wait(e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), Wait(e))
+}
+
 /// The payload of the error that a call which panicked leaves behind. Nobody knows here
 /// whose code it was, so it does not count as something the transport said.
 #[derive(Debug)]
@@ -75,16 +98,39 @@ pub(super) fn closed() -> io::Error {
 pub enum StreamFailure<'a> {
     Closed,
     EarlierPanic,
+    /// The transport ended before the authenticated end.
+    Truncated(&'a Error),
+    /// No evidence that a TLS driver produced this error.
+    Unmarked,
+    Wait(&'a io::Error),
     Tls(&'a Error),
     Transport(&'a io::Error),
 }
 
 impl<'a> StreamFailure<'a> {
+    /// The TLS diagnostic, including an unauthenticated transport end.
+    pub fn tls(&self) -> Option<&'a Error> {
+        match self {
+            Self::Tls(tls) | Self::Truncated(tls) => Some(tls),
+            _ => None,
+        }
+    }
+    /// Transport evidence for routing decisions. A bare I/O kind is insufficient.
+    pub fn transport_loss(&self) -> bool {
+        matches!(self, Self::Transport(_) | Self::Truncated(_))
+    }
     pub fn of(error: &'a io::Error) -> Self {
         if let Some(tls) = Error::of(error) {
-            return Self::Tls(tls);
+            return if matches!(tls, Error::Truncated) {
+                Self::Truncated(tls)
+            } else {
+                Self::Tls(tls)
+            };
         }
         if let Some(cause) = error.get_ref() {
+            if let Some(Wait(e)) = cause.downcast_ref() {
+                return Self::Wait(e);
+            }
             if cause.is::<Closed>() {
                 return Self::Closed;
             }
@@ -92,7 +138,7 @@ impl<'a> StreamFailure<'a> {
                 return Self::EarlierPanic;
             }
         }
-        Self::Transport(transport_error(error).unwrap_or(error))
+        transport_error(error).map_or(Self::Unmarked, Self::Transport)
     }
 }
 
@@ -113,13 +159,13 @@ pub(crate) fn known<'a>(error: &'a (dyn core::error::Error + 'static)) -> Option
     Known::plain::<Panicked>(error).or_else(|| Known::plain::<Closed>(error))
 }
 
-/// What the transport under a [`TlsStream`](crate::TlsStream) said, if the
-/// stream passed that on as its own error. `None` for an error that is the
-/// transport's own, as one with a code of the operating system is, and for an
-/// error of TLS, which [`tls::Error::of`](crate::tls::Error::of) finds.
-///
-/// It looks at this one error and never further down its chain.
+/// The immediate transport's original error, including its system code.
+/// Applies equally during opening and to a failed stream. A blocking
+/// suspension passes its retry token directly through the I/O traits.
 pub fn transport_error(error: &io::Error) -> Option<&io::Error> {
+    if let Some(timeout) = straumr_time::Terminal::reported_by::<TransportError>(error) {
+        return Some(timeout);
+    }
     let payload = error.get_ref()?.downcast_ref::<TransportError>()?;
     Some(&payload.0)
 }
@@ -129,9 +175,13 @@ pub fn transport_error(error: &io::Error) -> Option<&io::Error> {
 pub fn failure_cause(error: &io::Error) -> straumr_diagnostics::TlsCause {
     use straumr_diagnostics::TlsCause;
     match StreamFailure::of(error) {
-        StreamFailure::Tls(error) => TlsCause::Tls(error.diagnostic()),
+        StreamFailure::Tls(error) | StreamFailure::Truncated(error) => {
+            TlsCause::Tls(error.diagnostic())
+        }
         StreamFailure::Transport(error) => TlsCause::Transport(error.kind()),
-        StreamFailure::EarlierPanic => TlsCause::Unknown,
+        StreamFailure::Wait(_) | StreamFailure::Unmarked | StreamFailure::EarlierPanic => {
+            TlsCause::Unknown
+        }
         StreamFailure::Closed => TlsCause::Closed,
     }
 }
@@ -140,31 +190,15 @@ pub fn failure_cause(error: &io::Error) -> straumr_diagnostics::TlsCause {
 pub(super) enum Failure {
     /// Of TLS itself.
     Own(Error),
-    /// Of the operating system, which its code says in full.
-    System(i32),
-    /// Anything else the transport said, under the kind it is reported with.
-    Below(ErrorKind, Arc<io::Error>),
+    Below(straumr_time::Terminal),
     /// A call panicked, most likely in the transport.
     Panicked,
 }
 
 impl Failure {
     /// The transport has nothing more to read.
-    pub(super) fn input(error: io::Error) -> Self {
-        match error.raw_os_error() {
-            Some(code) => Self::System(code),
-            None => Self::Below(error.kind(), Arc::new(error)),
-        }
-    }
-
-    /// The transport takes nothing more, or an asynchronous one gives nothing
-    /// more. For whoever writes or reads a timeout is a call to go on, which this
-    /// is not.
     pub(super) fn terminal(error: io::Error) -> Self {
-        match straumr_time::terminal_timeout(error.kind()) {
-            Some(kind) => Self::Below(kind, Arc::new(error)),
-            None => Self::input(error),
-        }
+        Self::Below(straumr_time::Terminal::new(error))
     }
 
     /// Whether the transport said it. Only that is told beside a read, where nobody can see which
@@ -172,7 +206,7 @@ impl Failure {
     /// error of a call, which each stream above makes its own.
     pub(super) fn of_transport(&self) -> bool {
         match self {
-            Self::System(_) | Self::Below(..) => true,
+            Self::Below(..) => true,
             Self::Own(_) | Self::Panicked => false,
         }
     }
@@ -187,8 +221,9 @@ impl Failure {
     pub(super) fn error(&self) -> io::Error {
         match self {
             Self::Own(error) => error.clone().into_io(),
-            Self::System(code) => io::Error::from_raw_os_error(*code),
-            Self::Below(kind, error) => io::Error::new(*kind, TransportError(Arc::clone(error))),
+            Self::Below(error) => {
+                error.report::<TransportError>(|e| io::Error::new(e.kind(), TransportError(e)))
+            }
             Self::Panicked => io::Error::other(Panicked),
         }
     }
@@ -197,25 +232,18 @@ impl Failure {
     /// looks like an error of this TLS session stays wrapped.
     pub(super) fn into_original(self) -> io::Error {
         match self {
-            Self::Below(kind, error) => match Arc::try_unwrap(error) {
-                Ok(error) => unmistaken(error),
-                Err(error) => io::Error::new(kind, TransportError(error)),
-            },
+            Self::Below(error) => io::Error::new(
+                error.original().kind(),
+                TransportError(error.into_original()),
+            ),
             failure => failure.error(),
         }
     }
 }
 
-/// An error of the transport on its way out, wrapped if it would be taken for
-/// one of this TLS session: the transport may be a TLS stream too.
-pub(super) fn unmistaken(error: io::Error) -> io::Error {
-    if !matches!(StreamFailure::of(&error), StreamFailure::Transport(_))
-        || transport_error(&error).is_some()
-    {
-        io::Error::new(error.kind(), TransportError(Arc::new(error)))
-    } else {
-        error
-    }
+/// Mark a transport failure at the opening boundary, even over nested TLS.
+pub(super) fn opening(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), TransportError(Arc::new(error)))
 }
 
 #[cfg(test)]
@@ -228,9 +256,12 @@ mod tests {
             let failed = Failure::terminal(io::Error::new(kind, "cause")).error();
             assert_eq!(failed.kind(), ErrorKind::ConnectionAborted);
             assert_eq!(transport_error(&failed).unwrap().kind(), kind);
-            assert_eq!(Failure::input(kind.into()).error().kind(), kind);
+            assert_eq!(Failure::terminal(kind.into()).into_original().kind(), kind);
             let over = straumr_time::over(kind.into());
             assert_eq!(over.kind(), failed.kind());
+            assert!(transport_error(&over).is_none());
+            assert_eq!(straumr_time::ended_by(&failed).unwrap().kind(), kind);
+            assert!(straumr_time::timed_out(&failed));
             assert_eq!(straumr_time::ended_by(&over).unwrap().kind(), kind);
         }
     }
@@ -241,7 +272,7 @@ mod tests {
         let known = || io::Error::new(ErrorKind::TimedOut, Error::BadRecordMac);
         let secret = || io::Error::new(ErrorKind::TimedOut, "secret");
         for (below, ours) in [(known(), true), (secret(), false)] {
-            let error = Failure::input(straumr_time::over(below)).error();
+            let error = Failure::terminal(straumr_time::over(below)).error();
             let shown = std::format!("{error:?}");
             let (outer, inner) = shown.split_once("TransportError").unwrap();
             assert!(!outer.contains("Over") && inner.contains("Over"), "{shown}");
@@ -249,7 +280,7 @@ mod tests {
             assert!(shown.contains("TimedOut") && !shown.contains("secret"));
         }
         for (below, ours) in [(known(), true), (secret(), false)] {
-            let error = straumr_time::over(Failure::input(below).error());
+            let error = straumr_time::over(opening(below));
             // Its own `Debug` knows no error of TLS. That is for whoever asks from above.
             assert!(!std::format!("{error:?}").contains("secret"));
             let shown = std::format!("{:?}", Shown::new(&error, crate::known));
@@ -272,7 +303,7 @@ mod tests {
             io::Error::other("transport"),
         ] {
             let expected = TlsCause::Transport(error.kind());
-            assert_eq!(failure_cause(&Failure::input(error).error()), expected);
+            assert_eq!(failure_cause(&Failure::terminal(error).error()), expected);
         }
     }
 
@@ -282,7 +313,13 @@ mod tests {
         let original = io::Error::from_raw_os_error(104);
         let kind = original.kind();
         let error = Failure::terminal(original).error();
-        assert_eq!((error.kind(), error.raw_os_error()), (kind, Some(104)));
+        assert_eq!(
+            (
+                error.kind(),
+                transport_error(&error).unwrap().raw_os_error()
+            ),
+            (kind, Some(104))
+        );
         #[cfg(unix)]
         {
             let code = rustix::io::Errno::TIMEDOUT.raw_os_error();
@@ -301,9 +338,8 @@ mod tests {
         let below = || Error::BadRecordMac.into_io();
         assert_eq!(Error::of(&below()), Some(&Error::BadRecordMac));
         for error in [
-            Failure::input(below()).error(),
             Failure::terminal(below()).error(),
-            Failure::input(below()).into_original(),
+            Failure::terminal(below()).into_original(),
         ] {
             assert_eq!(error.kind(), ErrorKind::InvalidData);
             assert_eq!(Error::of(&error), None);

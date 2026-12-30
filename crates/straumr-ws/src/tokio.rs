@@ -443,9 +443,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                 }
                 Step::Need(Request::Shutdown(goodbye, _)) => loop {
                     ready!(turn.spend());
-                    let done =
-                        self.output_end
-                            .poll(turn.cx, goodbye, &mut TokioStream(&mut self.stream));
+                    let done = self.output_end.poll(
+                        turn.cx,
+                        goodbye.confirmation(),
+                        &mut TokioStream(&mut self.stream),
+                    );
                     if let Some(done) = done {
                         ready!(turn.active());
                         attempts.ended(match done {
@@ -950,11 +952,9 @@ macro_rules! receiving {
             /// close timeout of the [`Keepalive`] ends the wait, by default
             /// [`DEFAULT_CLOSE_TIMEOUT`](crate::Keepalive::DEFAULT_CLOSE_TIMEOUT). It waits for
             /// the peer as long as that and no longer: a stream the peer never
-            /// closes is no error, and neither is one that ends without the
-            /// close_notify of TLS (an `UnexpectedEof`), since nothing was to
-            /// follow. Nor is it one, once both Closes are through, that the peer has left
-            /// and its system answers with a reset. That says nothing about whether it had read
-            /// all: an application that has to know needs an answer in its own protocol. A read
+            /// closes is no error. A reported TLS truncation remains an error.
+            /// Once both Closes are through, a reset is accepted. That says
+            /// nothing about whether the peer read everything: an application that has to know needs an answer in its own protocol. A read
             /// that fails otherwise is reported as [`Error::Io`].
             ///
             /// A failure does not cut this short: a peer that broke the protocol

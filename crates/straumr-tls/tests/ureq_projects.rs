@@ -91,7 +91,7 @@ fn accept(listener: &TcpListener) -> Peer {
 }
 
 fn secure(socket: Peer, config: &ServerConfig) -> io::Result<TlsStream<Peer>> {
-    TlsStream::new(socket, Connection::server(config))
+    TlsStream::new(socket, Connection::server(config)).map_err(straumr_tls::StreamError::into_io)
 }
 
 fn peer(

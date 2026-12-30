@@ -883,10 +883,10 @@ fn test_blocking_shutdown_with_goes_on_where_the_stream_was() {
     for fails in [false, true] {
         let mut ws = server(Script::reads([client_frame(8, true, b"")]));
         assert!(matches!(ws.read(), Ok(Message::Close(None))));
-        let blocked = ws.shutdown_with(|_| Err(io::ErrorKind::WouldBlock.into()));
+        let blocked = ws.shutdown_with(|_, _| Err(io::ErrorKind::WouldBlock.into()));
         assert!(blocked.unwrap_err().is_timeout());
         let mut calls = 0;
-        let ended = ws.shutdown_with(|_| {
+        let ended = ws.shutdown_with(|_, _| {
             calls += 1;
             Err(match calls {
                 1 => io::ErrorKind::Interrupted.into(),
@@ -896,6 +896,6 @@ fn test_blocking_shutdown_with_goes_on_where_the_stream_was() {
         });
         assert_eq!(ended.is_err(), fails);
         assert_eq!(calls, 2);
-        ws.shutdown_with(|_| panic!("it is over")).unwrap();
+        ws.shutdown_with(|_, _| panic!("it is over")).unwrap();
     }
 }

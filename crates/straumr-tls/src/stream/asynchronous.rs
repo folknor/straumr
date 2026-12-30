@@ -3,7 +3,7 @@
 //! traits are thin shells over it, so a stream built over a tokio transport implements
 //! tokio's traits and one over a futures-io transport implements those.
 use super::crew::{Reserved, wait_ready};
-use super::drive::{AsyncReadMode, Next, Port, Search, Shaking, Stop};
+use super::drive::{Next, Port, ReadMode, Search, Shaking, Stop};
 use super::signing::Schedule;
 use super::*;
 use core::{
@@ -66,26 +66,8 @@ impl<S: futures_io::AsyncRead + futures_io::AsyncWrite + Unpin> Wire<S> for Futu
     }
 }
 
-/// How often calls of the transport in one direction are made again at once within a poll,
-/// because they were interrupted. That says nothing: neither that something moved nor that
-/// there is nothing to read or no room. So it is asked again, but a transport that is
-/// interrupted every time must not keep timers from running.
-struct Again(usize);
-
-impl Default for Again {
-    fn default() -> Self {
-        Self(crate::tls::limits::scheduling::RETRIES)
-    }
-}
-
-impl Again {
-    /// Whether to make the call again now.
-    fn now(&mut self) -> bool {
-        let left = self.0 > 0;
-        self.0 = self.0.saturating_sub(1);
-        left
-    }
-}
+pub(super) mod budget;
+use budget::{Budget, Reads, Retries, Shared, Steps, Writes};
 
 /// Why a poll ends without an answer.
 pub(super) enum Halt {
@@ -115,12 +97,12 @@ struct Polled<'a, 'cx, W> {
     /// is given one for both.
     other: Option<&'a Waker>,
     both: Option<Waker>,
-    writing: Again,
+    writing: Budget<Retries>,
     /// Apart from the one for output, so that a transport which is interrupted there all the
     /// time does not keep a read from looking for input.
-    reading: Again,
-    reads: usize,
-    writes: usize,
+    reading: Budget<Retries>,
+    reads: Budget<Reads>,
+    writes: Budget<Writes>,
     /// Something that the stream owed was sent or flushed.
     moved: bool,
 
@@ -134,10 +116,10 @@ impl<'a, 'cx, W> Polled<'a, 'cx, W> {
             output: OutputContext::Shared,
             other: None,
             both: None,
-            writing: Again::default(),
-            reading: Again::default(),
-            reads: 0,
-            writes: 0,
+            writing: Budget::default(),
+            reading: Budget::default(),
+            reads: Budget::default(),
+            writes: Budget::default(),
             moved: false,
 
             wire: PhantomData,
@@ -184,17 +166,10 @@ impl<'a, 'cx, W> Polled<'a, 'cx, W> {
                 Poll::Ready(Err(e)) if e.kind() == ErrorKind::Interrupted => {
                     straumr_base::panics::discard(e);
                     let again = &mut self.writing;
-                    if again.now() {
+                    if again.take() {
                         continue;
                     }
-                    if self.output != OutputContext::Final {
-                        straumr_time::repoll(both.unwrap_or(self.cx.waker()));
-                    }
-                    return Err(Stop::Later(if self.output == OutputContext::Reader {
-                        Halt::Nothing
-                    } else {
-                        Halt::PutOff
-                    }));
+                    return Err(self.exhausted());
                 }
                 Poll::Ready(Err(e)) => return Err(e.into()),
                 // Unless this is a reader, a mark of the transport's own passes on by itself.
@@ -203,6 +178,16 @@ impl<'a, 'cx, W> Polled<'a, 'cx, W> {
         }
     }
 
+    fn exhausted(&self) -> Stop<Halt> {
+        if self.output != OutputContext::Final {
+            straumr_time::repoll(self.both.as_ref().unwrap_or(self.cx.waker()));
+        }
+        Stop::Later(if self.output == OutputContext::Reader {
+            Halt::Nothing
+        } else {
+            Halt::PutOff
+        })
+    }
     fn come_again(&self) -> Halt {
         straumr_time::repoll(self.cx.waker());
         Halt::PutOff
@@ -212,7 +197,6 @@ impl<'a, 'cx, W> Polled<'a, 'cx, W> {
 impl<S, W: Wire<S>> Port<S> for Polled<'_, '_, W> {
     type Halt = Halt;
     const BLOCKS: bool = false;
-    type ReadMode = AsyncReadMode;
 
     fn read(&mut self, io: &mut S, buf: &mut [u8]) -> Result<usize, Stop<Halt>> {
         loop {
@@ -220,7 +204,7 @@ impl<S, W: Wire<S>> Port<S> for Polled<'_, '_, W> {
                 Asked::Ready(Err(e)) if e.kind() == ErrorKind::Interrupted => {
                     straumr_base::panics::discard(e);
                     let again = &mut self.reading;
-                    if !again.now() {
+                    if !again.take() {
                         return Err(Stop::Later(self.come_again()));
                     }
                 }
@@ -231,18 +215,11 @@ impl<S, W: Wire<S>> Port<S> for Polled<'_, '_, W> {
         }
     }
     fn write(&mut self, io: &mut S, buf: &[u8]) -> Result<usize, Stop<Halt>> {
-        if self.writes >= crate::tls::limits::scheduling::WRITES {
-            if self.output != OutputContext::Final {
-                straumr_time::repoll(self.both.as_ref().unwrap_or(self.cx.waker()));
-            }
-            return Err(Stop::Later(if self.output == OutputContext::Reader {
-                Halt::Nothing
-            } else {
-                Halt::PutOff
-            }));
+        if !self.writes.available() {
+            return Err(self.exhausted());
         }
         let n = self.output(|cx| W::write(io, cx, buf))?;
-        self.writes += 1;
+        self.writes.take();
         Ok(n)
     }
     fn flush(&mut self, io: &mut S) -> Result<(), Stop<Halt>> {
@@ -254,10 +231,9 @@ impl<S, W: Wire<S>> Port<S> for Polled<'_, '_, W> {
     fn may_wait(&mut self) {}
 
     fn turn(&mut self) -> Result<(), Halt> {
-        if self.reads == crate::tls::limits::scheduling::READS {
+        if !self.reads.take() {
             return Err(self.come_again());
         }
-        self.reads += 1;
         Ok(())
     }
 
@@ -269,11 +245,7 @@ impl<S, W: Wire<S>> Port<S> for Polled<'_, '_, W> {
         match halt {
             // There may be input, so this is no reason to report lost output. But the
             // search for the peer's last words has to end.
-            Halt::PutOff => {
-                search.unheard += 1;
-                (search.unheard <= crate::tls::limits::scheduling::LOSS_POLLS)
-                    .then_some(Halt::PutOff)
-            }
+            Halt::PutOff => search.unheard.take().then_some(Halt::PutOff),
             // A failed write can beat the reactor's notice of the peer's last input. Look
             // once more without waiting for a socket wake, once until input comes, so that
             // this ends. Even futures-io can have a Tokio socket underneath it.
@@ -295,7 +267,7 @@ impl<S, W: Wire<S>> Port<S> for Polled<'_, '_, W> {
     fn last_words(&mut self) {
         self.alone();
 
-        self.writing = Again::default();
+        self.writing = Budget::default();
         self.output = OutputContext::Final;
     }
 }
@@ -316,36 +288,29 @@ fn settle<T>(result: Result<T, Stop<Halt>>) -> Poll<io::Result<T>> {
 
 mod wake;
 use wake::Side;
-pub(super) use wake::{Both, Ending, Waiters};
+pub(super) use wake::{Both, Waiters};
 mod handshake;
 #[cfg(test)]
 pub(super) use handshake::Turn;
 
 impl<S> TlsStream<S> {
-    /// Has the asynchronous reads give the end as soon as the peer's close_notify has
-    /// come and its data is read. Before TLS 1.3 they give it only once our answer to
-    /// that is out, for which the peer has to go on reading.
-    ///
-    /// The answer is still offered to the transport once. What that does not take goes out
-    /// with the next flush or shutdown, so from here on the caller has to shut the stream
-    /// down if the peer is to have it. A peer that waits for it otherwise sees its
-    /// connection cut off, though all its data was taken.
-    ///
-    /// It makes no difference to the blocking reads, which try once in any case.
-    pub fn end_before_answer(&mut self) {
-        self.answer = AsyncReadMode::Once;
+    /// Wait for the TLS 1.2 reply before reporting the peer's end.
+    /// Only use this when the peer keeps reading. Pooled connections
+    /// need the default prompt end, followed by explicit shutdown.
+    pub fn wait_for_answer(&mut self) {
+        self.answer = ReadMode::WaitForAnswer;
     }
 
-    /// Hand decrypted bytes to `put`, which says how many it took. Ready
-    /// without calling `put` at the end of the stream.
     pub(super) fn poll_plain<W: Wire<S>>(
         &mut self,
         cx: &mut Context<'_>,
         put: impl FnOnce(&[u8]) -> usize,
     ) -> Poll<io::Result<()>> {
         self.attend::<W, _>(cx, Side::Reader, |s, port| {
-            s.read_plain(port, s.answer, put).map(drop)
+            s.read_plain(port, s.answer, put)
         })
+        .into_poll()
+        .map_ok(drop)
     }
 
     pub(super) fn poll_send<W: Wire<S>>(
@@ -354,6 +319,7 @@ impl<S> TlsStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         self.attend::<W, _>(cx, Side::Writer, |s, port| s.send(port, buf))
+            .into_poll()
     }
 
     /// What was written is sent and flushed by either side. The transport may
@@ -367,6 +333,9 @@ impl<S> TlsStream<S> {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
+        self.attempt_flush::<W>(cx).into_poll()
+    }
+    fn attempt_flush<W: Wire<S>>(&mut self, cx: &mut Context<'_>) -> Attempt<(), ()> {
         self.attend::<W, _>(cx, Side::Writer, |s, port| {
             s.drain(port)?;
             s.flush_transport(port)
@@ -381,31 +350,84 @@ impl<S> TlsStream<S> {
         port.flush(&mut self.io).map_err(|stop| self.not_sent(stop))
     }
 
-    pub(super) fn poll_end<W: Wire<S>>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    pub(super) fn attempt_end<W: Wire<S>>(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Attempt<straumr_time::Delivery, ()> {
         self.attend::<W, _>(cx, Side::Writer, |s, port| {
             // The transport is not closed after a failure: closing sends what
             // it still holds, such as the rest of a record that was given up.
             // Dropping it ends the connection.
             s.finish(port)?;
-            if matches!(s.ending, Ending::Open | Ending::Closing) {
-                s.ending = Ending::Closing;
-                port.alone();
-                s.ending = match port.output(|cx| W::close(&mut s.io, cx)) {
-                    Ok(()) => Ending::Closed,
-                    // The peer was first, and nothing is left to shut down.
-                    Err(Stop::Failed(e)) if e.kind() == ErrorKind::NotConnected => Ending::Unsure,
-                    Err(stop) => return Err(s.not_sent(stop)),
+            use straumr_time::OutputEnd;
+            port.alone();
+            loop {
+                let mut end = match s.output {
+                    Output::Transport(OutputEnd::Complete(done)) => return Ok(done),
+                    Output::Transport(end) => end,
+                    _ => OutputEnd::Shutdown,
                 };
+                s.output = Output::Transport(end);
+                let result = if end == OutputEnd::Flush {
+                    port.output(|cx| W::flush(&mut s.io, cx))
+                } else {
+                    port.output(|cx| W::close(&mut s.io, cx))
+                };
+                let result = match result {
+                    Ok(()) => Ok(()),
+                    Err(Stop::Later(h)) => return Err(Stop::Later(h)),
+                    Err(Stop::Failed(e)) => Err(e),
+                };
+                end.advance(result).map_err(|e| s.fail_output(e))?;
+                s.output = Output::Transport(end);
             }
-            if s.ending == Ending::Unsure {
-                s.flush_transport(port)?;
-                s.ending = Ending::Closed;
-            }
-            Ok(())
         })
     }
 }
 
+impl<T> Attempt<T, ()> {
+    pub fn into_poll(self) -> Poll<io::Result<T>> {
+        match self {
+            Self::Done(t) => Poll::Ready(Ok(t)),
+            Self::Later { .. } => Poll::Pending,
+            Self::Failed(e) => Poll::Ready(Err(e.into_io())),
+        }
+    }
+}
+
+macro_rules! calls {
+    ($wire:ty,$read:ident,$write:ident,$flush:ident,$end:ident,$update:ident) => {
+        /// Poll for authenticated input, distinguishing an empty buffer from an end.
+        pub fn $read(&mut self, cx: &mut Context<'_>, out: &mut [u8]) -> Attempt<Received, ()> {
+            if out.is_empty() {
+                return Attempt::Done(Received::EmptyBuffer);
+            }
+            self.attend::<$wire, _>(cx, Side::Reader, |s, port| {
+                s.read_plain(port, s.answer, |plain| {
+                    let n = out.len().min(plain.len());
+                    out[..n].copy_from_slice(&plain[..n]);
+                    n
+                })
+            })
+        }
+        pub fn $write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Attempt<usize, ()> {
+            self.attend::<$wire, _>(cx, Side::Writer, |s, port| s.send(port, buf))
+        }
+        pub fn $flush(&mut self, cx: &mut Context<'_>) -> Attempt<(), ()> {
+            self.attempt_flush::<$wire>(cx)
+        }
+        /// A disconnect is reported only after a successful fallback flush.
+        pub fn $end(&mut self, cx: &mut Context<'_>) -> Attempt<straumr_time::Delivery, ()> {
+            self.attempt_end::<$wire>(cx)
+        }
+        /// Once accepted the update is queued exactly once. Flush to ensure delivery.
+        pub fn $update(&mut self, cx: &mut Context<'_>) -> Attempt<(), ()> {
+            self.attend::<$wire, _>(cx, Side::Writer, |s, port| {
+                s.submit(port, Connection::request_key_update)
+            })
+        }
+    };
+}
 #[cfg(feature = "tokio")]
 mod tokio_io;
 

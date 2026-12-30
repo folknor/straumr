@@ -25,6 +25,22 @@ fn holding() -> (App, Arc<AtomicUsize>, mpsc::Receiver<BodyError>) {
     let (begun, told) = hold(&mut app);
     (app, begun, told)
 }
+fn socket_failure(error: &io::Error) -> bool {
+    #[cfg(feature = "tls")]
+    {
+        use std::error::Error as _;
+        // A reply writer may receive a shared copy of the TLS stream error.
+        let original = error
+            .source()
+            .and_then(|e| e.downcast_ref::<io::Error>())
+            .unwrap_or(error);
+        if let Some(socket) = straumr_tls::transport_error(original) {
+            return socket.raw_os_error().is_some();
+        }
+    }
+    error.raw_os_error().is_some()
+}
+
 fn payload<E: std::error::Error + Copy + 'static>(error: &io::Error) -> Option<E> {
     error.get_ref()?.downcast_ref().copied()
 }
@@ -621,7 +637,7 @@ fn whoever_writes_a_reply_hears_what_has_ended_it() {
                     matches!(
                         reason,
                         Some(Cancelled::InputEnded | Cancelled::PeerDisconnected(_))
-                    ) || error.raw_os_error().is_some()
+                    ) || socket_failure(&error)
                 }
             };
             assert!(same, "{at}: {error:?}");

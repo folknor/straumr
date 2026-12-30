@@ -16,7 +16,10 @@ use straumr_base::{
 /// said why, in a refusal or a goodbye that is still on its way. But the failure is known
 /// by then, and a caller that has turned all its times off is to hear of it too.
 ///
-/// Whoever waits decides what the time runs from and whether anything starts it over.
+/// HTTP can renew this allowance once the answer has started. WebSocket
+/// opening counts from the failed write, capped by its opening deadline.
+/// An open WebSocket starts on the first receive needing input. Neither
+/// WebSocket wait renews. The protocol decides when it can still use an answer.
 pub const LAST_ANSWER_TIME: Duration = crate::tuning::LAST_ANSWER_TIME;
 
 /// Makes a read for a caller that has a limit of its own for how long it waits, also after the

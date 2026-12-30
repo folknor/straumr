@@ -218,10 +218,9 @@ the last of it back. Nor does it know of a task dump, which Tokio has only with 
 there for the answer, over TLS above all, which accepts the request before it has been written. A stream of
 somebody else's that yields without a word, or is read in another task, is taken at its
 `Pending`, as `Duplex` says. A WebSocket also asks again if such a stream woke its task within the call, which costs it no more than
-another look. An end that waits for its own answer is no yield: before TLS 1.3 the `Pending` of an asynchronous
-`TlsStream` does not say that the peer has said goodbye, while the answer to that finds no room. Whoever has to know at once calls
-`end_before_answer`, as `TlsPolicy` of straumr-http does for the connections of the HTTP client, and closes the
-stream at the end. And `Nothing` is what the layers know at that moment. What
+another look. An asynchronous TLS stream reports close_notify after buffered
+plaintext by default. Shutdown finishes any outstanding TLS 1.2 reply.
+A pooled connection must keep this default. And `Nothing` is what the layers know at that moment. What
 arrives between that read and the next request cannot be told from an answer by anybody.
 
 Who ends the wait for input after output was lost is said in the same way. A peer can wait for what it will
@@ -284,11 +283,11 @@ in straumr-http never says `TimedOut`. The server's request body does, and its p
 
 ## TLS
 
-If what a `TlsStream` returns has a `tls::Error` as its direct payload, that very stream made
-it. `tls::Error::of` looks at that payload and never further. An error of the
-transport below that would look the same is wrapped first, and `transport_error` gives it
-back. So the TLS of a proxy under the TLS of an origin is never taken for the origin's. An
-`io::Error` from anywhere else can hold any TLS error and proves nothing. `tls::Error::into_io` makes these
+The TLS constructors return `StreamError`. Its `origin()` and the I/O projection's
+`StreamFailure::of` classify the immediate layer. Transport failures retain the
+original under `transport_error`, including errors with a system code.
+`StreamFailure::Truncated` means EOF without an authenticated end.
+An `io::Error` from anywhere else can hold any TLS error and proves nothing. `tls::Error::into_io` makes these
 errors, for a stream and for whoever drives a `Connection`. There is no `From` for it, since a `?` would make one
 unnoticed.
 

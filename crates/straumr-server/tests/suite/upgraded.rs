@@ -102,7 +102,7 @@ impl Sessions {
         }
     }
 
-    fn connect(&self) -> WebSocket<blocking::Untimed<Box<dyn support::Stream>>> {
+    fn connect(&self) -> WebSocket<blocking::Untimed<Box<dyn straumr_time::Punctual + Send>>> {
         let socket = self.running.connect().into_timed();
         let stream = secured(socket, self.tls.as_ref());
         let handshake = ClientHandshake::template();
@@ -150,7 +150,7 @@ fn with_security(server: Server, listener: TcpListener, _: bool) -> (Server, Opt
 }
 
 #[cfg(feature = "tls")]
-fn secured(socket: TimedSocket, tls: Option<&Client>) -> Box<dyn support::Stream> {
+fn secured(socket: TimedSocket, tls: Option<&Client>) -> Box<dyn straumr_time::Punctual + Send> {
     use straumr_tls::{TlsStream, tls::Connection};
     match tls {
         Some(config) => {
@@ -160,7 +160,7 @@ fn secured(socket: TimedSocket, tls: Option<&Client>) -> Box<dyn support::Stream
     }
 }
 #[cfg(not(feature = "tls"))]
-fn secured(socket: TimedSocket, _: Option<&Client>) -> Box<dyn support::Stream> {
+fn secured(socket: TimedSocket, _: Option<&Client>) -> Box<dyn straumr_time::Punctual + Send> {
     Box::new(socket)
 }
 
@@ -226,7 +226,7 @@ fn a_session_goes_on_with_output_that_was_cut() {
                 .try_set_write_timeout(straumr_time::Timeout::Off)
                 .unwrap();
             ws.send_text("so it is").unwrap();
-            ws.shutdown_with(Stream::close).unwrap();
+            ws.shutdown().unwrap();
         });
         let mut client = server.connect();
         for _ in 0..next(&was_cut) {
@@ -237,6 +237,11 @@ fn a_session_goes_on_with_output_that_was_cut() {
         assert!(client.read().unwrap().is_close());
         // A TLS stream says so only of a goodbye.
         assert_eq!(client.get_mut().read(&mut [0]).unwrap(), 0);
+        client
+            .get_mut()
+            .0
+            .say_goodbye(straumr_time::Confirmation::Wait)
+            .unwrap();
         drop(client);
         server.finish();
     }
@@ -291,7 +296,7 @@ fn a_stop_is_told_wherever_a_session_reads() {
                     .try_set_write_timeout(straumr_time::Timeout::Off)
                     .unwrap();
                 assert_eq!(ws.read().unwrap(), Message::text("one more"));
-                ws.shutdown_with(Stream::close).unwrap();
+                ws.shutdown().unwrap();
                 tell.send(true).unwrap();
             });
             let mut client = server.connect();
@@ -307,6 +312,11 @@ fn a_stop_is_told_wherever_a_session_reads() {
             assert!(client.read().unwrap().is_close());
             // The server ends first. A client that is gone by then answers that with a reset.
             assert_eq!(client.get_mut().read(&mut [0]).unwrap(), 0);
+            client
+                .get_mut()
+                .0
+                .say_goodbye(straumr_time::Confirmation::Wait)
+                .unwrap();
             drop(client);
             assert!(next(&told));
             server.finish();
@@ -358,7 +368,7 @@ fn the_time_of_the_connection_ends_a_read_whose_output_is_stuck() {
 /// It drops its socket as soon as it has the Close of the server, which may be before the server
 /// has ended the stream or after that, and its system answers what still comes with a reset.
 #[test]
-fn a_client_that_leaves_behind_the_close_is_no_failure() {
+fn a_departing_client_can_reset_the_socket_or_truncate_tls() {
     for tls in kinds() {
         for client_first in [false, true] {
             for _ in 0..8 {
@@ -367,7 +377,7 @@ fn a_client_that_leaves_behind_the_close_is_no_failure() {
                     if client_first {
                         assert!(ws.read().unwrap().is_close());
                     }
-                    ended.send(ws.shutdown_with(Stream::close)).unwrap();
+                    ended.send(ws.shutdown()).unwrap();
                 });
                 let mut client = server.connect();
                 if client_first {
@@ -375,7 +385,20 @@ fn a_client_that_leaves_behind_the_close_is_no_failure() {
                 }
                 assert!(client.read().unwrap().is_close());
                 drop(client);
-                next(&end).unwrap();
+                if let Err(error) = next(&end) {
+                    // A reset can race a TLS EOF. Only the latter is truncation.
+                    assert!(
+                        tls && matches!(error, Error::Io(ref e) if e.kind() == ErrorKind::UnexpectedEof),
+                        "{error:?}"
+                    );
+                    #[cfg(feature = "tls")]
+                    if let Error::Io(e) = error {
+                        assert_eq!(
+                            straumr_tls::tls::Error::of(&e),
+                            Some(&straumr_tls::tls::Error::Truncated)
+                        );
+                    }
+                }
                 server.finish();
             }
         }

@@ -8,22 +8,7 @@ pub(super) enum Side {
     Writer,
 }
 
-/// How far closing the transport has come.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::stream) enum Ending {
-    Open,
-    Closing,
-    /// It said that it was closed already. If it means lost output of its own
-    /// by that, as TLS does, its flush says so too, and is asked from now on.
-    Unsure,
-    Closed,
-}
-
-/// Whoever got `Pending` last on each side. A transport remembers one waker
-/// for its output, so the side that polled it before would sleep on.
-///
-/// The waker of a future that was dropped stays until the next poll of its
-/// side ends. It costs a wake for nothing and hides nobody else's.
+/// Registrations of the two halves.
 #[derive(Default)]
 pub(in crate::stream) struct Waiters {
     reader: Option<Waiter>,
@@ -84,7 +69,7 @@ impl<S> TlsStream<S> {
         cx: &mut Context<'_>,
         side: Side,
         poll: impl FnOnce(&mut Self, &mut Polled<'_, '_, W>) -> Result<T, Stop<Halt>>,
-    ) -> Poll<io::Result<T>> {
+    ) -> Attempt<T, ()> {
         let before = self.status();
         let mut waiters = core::mem::take(&mut self.waiters);
         // panic: goes on, once the stream has ended and both sides know.
@@ -115,7 +100,27 @@ impl<S> TlsStream<S> {
             }
         };
         self.waiters = waiters;
-        let result = settle(result);
+        let result = match result {
+            Ok(value) => Attempt::Done(value),
+            Err(Stop::Failed(error)) => Attempt::Failed(StreamError(error)),
+            Err(Stop::Later(halt)) => {
+                let needs = match halt {
+                    Halt::PutOff => {
+                        put_off();
+                        Needs::Retry
+                    }
+                    Halt::Nothing
+                        if matches!(side, Side::Writer)
+                            || matches!(self.input, Input::Answering) =>
+                    {
+                        Needs::Room
+                    }
+                    Halt::Nothing if self.output_owed() => Needs::Either,
+                    Halt::Nothing => Needs::Input,
+                };
+                Attempt::Later { needs, reason: () }
+            }
+        };
         let changed = before != self.status();
         // A writer never waits for anything else.
         let output = matches!(side, Side::Writer) || self.output_owed();
@@ -125,7 +130,7 @@ impl<S> TlsStream<S> {
             .take_if(|waiter| changed || moved && waiter.output);
         let own = self.waiters.slot(side);
         let register = || match own {
-            _ if result.is_ready() => *own = None,
+            _ if !matches!(result, Attempt::Later { .. }) => *own = None,
             Some(waiter) if waiter.task.will_wake(cx.waker()) => waiter.output = output,
             _ => {
                 *own = Some(Waiter {

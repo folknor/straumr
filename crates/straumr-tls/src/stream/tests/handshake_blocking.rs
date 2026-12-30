@@ -2,7 +2,10 @@ use super::*;
 
 #[test]
 fn a_blocking_handshake_that_is_not_signed_says_so() {
-    ends_unsigned(TlsStream::new, false);
+    ends_unsigned(
+        |io, c| TlsStream::new(io, c).map_err(StreamError::into_io),
+        false,
+    );
 }
 
 #[test]
@@ -36,7 +39,10 @@ fn a_blocking_wait_for_a_signer_can_be_given_up() {
     });
     let error = error.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::TimedOut);
-    assert_eq!(error.to_string(), "enough");
+    let StreamFailure::Wait(reason) = error.origin() else {
+        panic!("caller stopped the wait")
+    };
+    assert_eq!(reason.to_string(), "enough");
     assert_eq!(watch.dropped.load(Ordering::Relaxed), 1);
 
     let (conn, pipe) = unsigned(Fault::Waits, false, false);
@@ -100,14 +106,17 @@ fn a_blocking_handshake_ends_with_the_error_of_its_transport() {
             let pipe = Lent(Rc::new(RefCell::new(pipe)));
             let failed = TlsStream::new(pipe.clone(), conn).unwrap_err();
             assert_eq!(failed.kind(), error);
-            assert!(transport_error(&failed).is_none(), "it is the error itself");
+            assert_eq!(transport_error(&failed).unwrap().kind(), failed.kind());
             assert_eq!(pipe.0.borrow().reads, 0);
         }
         // The other end has said nothing yet.
         let (conn, mut pipe) = unsigned(Fault::Waits, true, false);
         pipe.inbox.clear();
         pipe.silence = error;
-        assert_eq!(kind(TlsStream::new(pipe, conn)), error);
+        assert_eq!(
+            kind(TlsStream::new(pipe, conn).map_err(StreamError::into_io)),
+            error
+        );
     }
 }
 
@@ -126,7 +135,7 @@ fn a_loss_listener_does_not_change_a_handshake_timeout() {
         let (result, lost) = straumr_time::read_until_loss(|| TlsStream::new(pipe, client));
         let error = result.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::TimedOut);
-        assert!(transport_error(&error).is_none());
+        assert_eq!(transport_error(&error).unwrap().kind(), error.kind());
         assert!(lost.is_none());
     }
 }
@@ -166,6 +175,20 @@ fn a_blocking_wait_hears_an_alert_beside_the_signer() {
     }
 }
 
+#[test]
+fn a_read_beside_the_signer_reports_the_transport() {
+    let (conn, pipe) = unsigned(Fault::Waits, true, false);
+    let error = TlsStream::new_awaiting(pipe, conn, |_, _, buf| {
+        buf.unwrap()
+            .read_with(|_| Err(ErrorKind::ConnectionReset.into()))?;
+        Ok(Awaited::Waiting)
+    })
+    .unwrap_err();
+    assert!(
+        matches!(error.origin(), StreamFailure::Transport(e) if e.kind() == ErrorKind::ConnectionReset)
+    );
+}
+
 /// Whoever waits for a signer is not shown what the peer sent before.
 #[test]
 fn a_wait_for_a_signer_begins_with_an_empty_buffer() {
@@ -177,7 +200,8 @@ fn a_wait_for_a_signer_begins_with_an_empty_buffer() {
         })?;
         Err(io::Error::new(ErrorKind::TimedOut, "seen"))
     });
-    assert_eq!(failed.unwrap_err().to_string(), "seen");
+    let failure = failed.unwrap_err();
+    assert!(matches!(failure.origin(),StreamFailure::Wait(e) if e.to_string()=="seen"));
 }
 
 /// The peer takes only a part, or is gone. That is not what went wrong.

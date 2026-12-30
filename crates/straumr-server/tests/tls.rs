@@ -338,6 +338,7 @@ fn connect(addr: SocketAddr, config: ClientTargetBuilder) -> io::Result<TlsStrea
         tcp(addr),
         Connection::client(&config.build().unwrap()).unwrap(),
     )
+    .map_err(straumr_tls::StreamError::into_io)
 }
 
 /// One keep-alive exchange whose body ends in the negotiated version.

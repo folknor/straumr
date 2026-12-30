@@ -309,7 +309,9 @@ async fn open_blocking<R: super::transport::Raw>(
     raw: R,
     session: Connection,
 ) -> io::Result<Blocking<Tls<R>>> {
-    TlsStream::new(Adapter(Counted::new(raw)), session).map(Blocking)
+    TlsStream::new(Adapter(Counted::new(raw)), session)
+        .map(Blocking)
+        .map_err(straumr_tls::StreamError::into_io)
 }
 async fn open_tokio<R: super::transport::Raw + Unpin>(
     raw: R,
@@ -318,6 +320,7 @@ async fn open_tokio<R: super::transport::Raw + Unpin>(
     TlsStream::new_async(Adapter(Counted::new(raw)), session)
         .await
         .map(Tokio)
+        .map_err(straumr_tls::StreamError::into_io)
 }
 async fn open_futures<R: super::transport::Raw + Unpin>(
     raw: R,
@@ -326,6 +329,7 @@ async fn open_futures<R: super::transport::Raw + Unpin>(
     TlsStream::new_futures(Adapter(Counted::new(raw)), session)
         .await
         .map(Futures)
+        .map_err(straumr_tls::StreamError::into_io)
 }
 
 /// Writes one buffer, however many calls that takes.

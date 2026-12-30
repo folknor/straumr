@@ -62,14 +62,7 @@ impl RouteError {
             Self::ProxyTlsSetup(_) => (Some(Step::ProxyTls), Cause::Invalid, Final),
             Self::ProxyTls { source, fault } => (
                 Some(Step::ProxyTls),
-                Cause::ProxyTls(match straumr_tls::failure_cause(source) {
-                    straumr_diagnostics::TlsCause::Transport(_)
-                        if *fault != ProxyTlsFault::Transport =>
-                    {
-                        straumr_diagnostics::TlsCause::Unknown
-                    }
-                    cause => cause,
-                }),
+                Cause::ProxyTls(straumr_tls::failure_cause(source)),
                 if *fault == ProxyTlsFault::Transport {
                     Unreachable
                 } else {

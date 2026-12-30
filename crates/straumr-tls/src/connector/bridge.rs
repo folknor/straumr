@@ -1,7 +1,7 @@
 //! Transport state for TLS over a ureq transport.
 use super::{Failure, Secured, TlsConnector, UreqRole, UreqStage, destination, failure};
 use crate::{
-    TlsStream,
+    Attempt, TlsStream,
     stream::transport_error,
     tls::{self, Connection},
 };
@@ -50,8 +50,8 @@ impl<T: Transport> Connector<T> for TlsConnector {
             write_failed: false,
         };
         wire.budget.remaining()?;
-        let mut stream =
-            TlsStream::new(wire, conn).map_err(|e| reported(e, role, UreqStage::Handshake))?;
+        let mut stream = TlsStream::new(wire, conn)
+            .map_err(|e| reported(e.into_io(), role, UreqStage::Handshake))?;
         if let Some(observer) = &self.observer
             && let Some(handshake) = stream.connection().handshake_info()
         {
@@ -180,13 +180,19 @@ impl Write for Wire {
     }
 }
 
-/// The error for ureq, which knows its own timeouts by their type and looks into nothing else
-/// that is here.
-fn reported(error: io::Error, role: UreqRole, stage: UreqStage) -> Error {
-    // Of a read, which can be made again.
-    if let Some(reason) = timeout(&error) {
-        return Error::Timeout(reason);
+/// Only a suspended read can give ureq permission to go on after Await100.
+fn project<T>(call: Attempt<T>, role: UreqRole, stage: UreqStage) -> Result<T, Error> {
+    match call {
+        Attempt::Done(value) => Ok(value),
+        Attempt::Later { reason, .. } => match timeout(&reason) {
+            Some(limit) => Err(Error::Timeout(limit)),
+            None => Err(Failure::Stream(reason).at(role, stage)),
+        },
+        Attempt::Failed(error) => Err(reported(error.into_io(), role, stage)),
     }
+}
+
+fn reported(error: io::Error, role: UreqRole, stage: UreqStage) -> Error {
     match transport_error(&error).and_then(timeout) {
         // An answer to the peer could not be sent in that time. For ureq this
         // limit would be the signal to send the body, on a stream that is over.
@@ -215,24 +221,28 @@ impl Transport for Secure {
     fn transmit_output(&mut self, n: usize, timeout: NextTimeout) -> Result<(), Error> {
         let s = self.stream.get_mut();
         s.get_mut().budget.begin_operation(timeout);
-        s.write_all(
-            self.buffers
-                .output()
-                .get(..n)
-                .ok_or(io::Error::from(io::ErrorKind::InvalidInput))?,
-        )
-        .map_err(|e| reported(e, self.role, UreqStage::Write))?;
+        let mut bytes = self
+            .buffers
+            .output()
+            .get(..n)
+            .ok_or(io::Error::from(io::ErrorKind::InvalidInput))?;
+        while !bytes.is_empty() {
+            let sent = project(s.try_write(bytes), self.role, UreqStage::Write)?;
+            bytes = &bytes[sent..];
+        }
         // The stream has taken the last record even if the transport has not.
         // ureq starts another clock after this.
-        s.flush()
-            .map_err(|e| reported(e, self.role, UreqStage::Flush))
+        project(s.try_flush(), self.role, UreqStage::Flush)
     }
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
         let s = self.stream.get_mut();
         s.get_mut().budget.begin_operation(timeout);
-        let n = s
-            .read(self.buffers.input_append_buf())
-            .map_err(|e| reported(e, self.role, UreqStage::Read))?;
+        let n = project(
+            s.try_read(self.buffers.input_append_buf()),
+            self.role,
+            UreqStage::Read,
+        )?
+        .count();
         self.buffers.input_appended(n);
         Ok(n > 0)
     }

@@ -63,9 +63,7 @@ use straumr_time::{Clock, Sleeper};
 /// Every server notices at once, also while a handler is at work, since it
 /// reads on in any case.
 ///
-/// An asynchronous `TlsStream` of your own, from the hook of `tcp_with` or for `serve_connection` on
-/// Tokio, needs its `end_before_answer`. Without it a TLS 1.2 client that has said goodbye, and takes no answer to
-/// that, may be seen leaving only when its connection ends. The server's own TLS listeners call it.
+/// Keep the default immediate end on asynchronous TLS streams.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OnDisconnect {
     /// Nothing. The server finds out when it next has something to send. On

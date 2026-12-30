@@ -3,61 +3,29 @@ use super::{attempt::Attempt, verdict::Reach};
 use crate::NetworkStream;
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{
-    fmt, io,
+    io,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
 };
 
-/// An error the proxy socket returned during the TLS handshake.
-struct Wire(io::Error);
-impl fmt::Debug for Wire {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        straumr_http::SafeDebug(&self.0).fmt(f)
-    }
-}
-impl fmt::Display for Wire {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the connection under TLS failed")
-    }
-}
-impl std::error::Error for Wire
-where
-    Self: Send + Sync + 'static,
-{
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
-    }
-}
-
-/// Where a failed proxy handshake failed. The transport is named only on
-/// evidence: an error `Heard` marked as the socket's, or the TLS driver's
-/// `Truncated`, which it makes from nothing but a socket read of zero bytes.
-/// A handshake that fails returns the socket's error as it was, mark and all.
 #[derive(Clone, Copy)]
 pub(super) enum Stage {
     Opening,
     Established,
 }
-fn fault(e: &io::Error, stage: Stage) -> crate::ProxyTlsFault {
+fn fault(e: &io::Error) -> crate::ProxyTlsFault {
     use crate::ProxyTlsFault::*;
-    use straumr_tls::{StreamFailure, tls::Error};
+    use straumr_tls::StreamFailure;
     match StreamFailure::of(e) {
-        StreamFailure::Tls(Error::Truncated) => Transport,
+        failure if failure.transport_loss() => Transport,
         StreamFailure::Tls(tls) if tls.certificate().is_some() => Certificate,
-        StreamFailure::Transport(_)
-            if matches!(stage, Stage::Established)
-                || e.get_ref()
-                    .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Wire>) =>
-        {
-            Transport
-        }
         _ => Handshake,
     }
 }
 
 pub(super) fn failure(source: io::Error, stage: Stage) -> crate::RouteError {
-    let fault = fault(&source, stage);
+    let fault = fault(&source);
     // After opening, an end of the transport interrupts the proxy protocol.
     if matches!(stage, Stage::Established) && fault == crate::ProxyTlsFault::Transport {
         crate::HandshakeError::Io(source).into()
@@ -71,11 +39,7 @@ pub(super) fn failure(source: io::Error, stage: Stage) -> crate::RouteError {
 /// the next route be tried.
 ///
 /// During the handshake it also tells the connector what the handshake is
-/// waiting on, and marks every failure the socket itself returns as
-/// [`Wire`], so that a TLS error can be traced to the transport rather than
-/// guessed from its kind. The driver does work of its own that can fail
-/// before any byte arrives (a worker thread, the engine), and only the
-/// transport's failures may fall through to the next route.
+/// waiting on. TLS marks the immediate transport errors.
 pub(crate) struct Heard {
     pub(super) socket: NetworkStream,
     /// Set until the handshake ends.
@@ -100,7 +64,7 @@ impl Heard {
             // Never `Interrupted`, which a `NetworkStream` keeps to itself.
             Poll::Ready(result) => {
                 attempt.local();
-                Poll::Ready(result.map_err(|e| io::Error::new(e.kind(), Wire(e))))
+                Poll::Ready(result)
             }
         }
     }
@@ -133,14 +97,7 @@ impl AsyncWrite for Heard {
         if this.is_late() {
             return Poll::Pending;
         }
-        let written = match Pin::new(&mut this.socket).poll_write(cx, buf) {
-            // A transport that takes nothing has failed. Said here, the
-            // error carries the mark the driver's own WriteZero would not.
-            Poll::Ready(Ok(0)) if !buf.is_empty() && this.handshake.is_some() => {
-                Poll::Ready(Err(io::ErrorKind::WriteZero.into()))
-            }
-            written => written,
-        };
+        let written = Pin::new(&mut this.socket).poll_write(cx, buf);
         this.observe(written)
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -171,35 +128,30 @@ mod tests {
     };
     use crate::{RouteError as Error, TlsPolicy};
 
-    /// The evidence `fault` reads: the socket's own errors under `Heard`'s
-    /// mark, and the driver's `Truncated`; a TLS error without either, even
-    /// of a transport kind, is the handshake's.
+    /// A bare connection reset is insufficient evidence.
     #[test]
     fn transport_faults_need_evidence() {
         use crate::ProxyTlsFault::*;
         use io::ErrorKind::*;
-        let wire = |kind: io::ErrorKind| io::Error::new(kind, Wire(kind.into()));
         let truncated = io::Error::new(UnexpectedEof, straumr_tls::tls::Error::Truncated);
         let bad = io::Error::new(
             InvalidData,
             straumr_tls::tls::Error::Limit(straumr_tls::tls::TlsLimit::QuietBytes),
         );
         for (error, expected) in [
-            (wire(ConnectionReset), Transport),
-            (wire(WriteZero), Transport),
+            (opening_error(ConnectionReset), Transport),
+            (opening_error(WriteZero), Transport),
             (truncated, Transport),
             (io::Error::from(ConnectionReset), Handshake),
             (io::Error::other("failed to spawn a thread"), Handshake),
             (bad, Handshake),
         ] {
-            assert_eq!(fault(&error, Stage::Opening), expected, "{error:?}");
+            assert_eq!(fault(&error), expected, "{error:?}");
         }
     }
 
-    /// A timeout of the socket ends TLS for good, and is still the socket's.
-    #[test]
-    fn a_write_that_times_out_in_the_handshake_is_the_transports() {
-        struct Late;
+    fn opening_error(kind: io::ErrorKind) -> io::Error {
+        struct Late(io::ErrorKind);
         impl AsyncRead for Late {
             fn poll_read(
                 self: Pin<&mut Self>,
@@ -215,8 +167,8 @@ mod tests {
                 _: &mut Context<'_>,
                 _: &[u8],
             ) -> Poll<io::Result<usize>> {
-                let error = io::Error::from(io::ErrorKind::TimedOut);
-                Poll::Ready(Err(io::Error::new(error.kind(), Wire(error))))
+                let error = io::Error::from(self.0);
+                Poll::Ready(Err(error))
             }
             fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
                 Poll::Ready(Ok(()))
@@ -225,16 +177,19 @@ mod tests {
                 Poll::Ready(Ok(()))
             }
         }
-        let error = futures_lite::future::block_on(async {
+        futures_lite::future::block_on(async {
             let policy = TlsPolicy::with_trust(
                 straumr_tls::tls::Trust::dangerously_accept_invalid_certificates(),
             );
             let session = policy.client("proxy.example", &[]).await.unwrap();
-            session.open(Late).await.unwrap_err()
-        });
-        let source = error;
+            session.open(Late(kind)).await.unwrap_err()
+        })
+    }
+    #[test]
+    fn a_write_that_times_out_in_the_handshake_is_the_transports() {
+        let source = opening_error(io::ErrorKind::TimedOut);
         let error = Error::ProxyTls {
-            fault: fault(&source, Stage::Opening),
+            fault: fault(&source),
             source,
         };
         let standing = at(Reach::Dialing, Phase::Network);

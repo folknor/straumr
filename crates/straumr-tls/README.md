@@ -172,6 +172,16 @@ application data. If a peer sends non-TLS bytes
 (such as plain HTTP), a session of either role fails at the first of them with
 `Error::NotTls`.
 
+Stream constructors return `StreamError`. Its `origin()` distinguishes TLS,
+truncation, a caller ending a signer wait, and the immediate transport.
+Use `try_read`, `try_write`, `try_flush`, `try_request_key_update` and
+`try_close` for `Attempt`. A suspension identifies what can make progress.
+`Received::End` requires close_notify even when the last data was already read.
+An empty destination gives `Received::EmptyBuffer`. The corresponding
+`poll_tokio_*` and `poll_futures_*` calls arrange a wake on suspension.
+Their shutdown result distinguishes a sent shutdown from a disconnect
+confirmed by a successful flush.
+
 Each error describes its own layer and puts the underlying cause in
 `std::error::Error::source()`. On `TlsStream`, `tls::Error::of(&e)` extracts a
 TLS error and `transport_error(&e)` extracts an underlying transport error.

@@ -655,9 +655,6 @@ impl Acceptor {
     /// `http/1.1` is offered, as with [`accept`](Self::accept), so this is also for the
     /// hook of `web::runtime::Server::tcp_with`, which passes on the stream alone.
     ///
-    /// If you serve the stream with `web::runtime::serve_connection` and an
-    /// `OnDisconnect` that looks for clients that leave, call
-    /// [`end_before_answer`](straumr_tls::TlsStream::end_before_answer) on it first.
     #[cfg(feature = "tokio")]
     pub async fn accept_async<S>(&self, io: S) -> io::Result<(straumr_tls::TlsStream<S>, Arc<Info>)>
     where

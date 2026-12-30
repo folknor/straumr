@@ -80,12 +80,9 @@ impl Session {
             }
             ReadFeedback::Failed(e) => {
                 if lingering && e.kind() == io::ErrorKind::UnexpectedEof {
-                    // TLS says so of a peer that closed without close_notify,
-                    // as many do. That guards against a truncation, and all
-                    // that this end reads has been delivered: with a Close
-                    // before it the connection ended cleanly (RFC 6455
-                    // section 7.1.4).
+                    // A WebSocket Close cannot authenticate the transport end.
                     self.phase.conn.departed();
+                    self.phase.cut_short = Some(IoFailure::new(IoOperation::Read, e));
                 } else if lingering && self.departed(&e) {
                     self.phase.conn.give_up(GiveUp::Transport);
                     self.phase.conn.shutdown_failed();

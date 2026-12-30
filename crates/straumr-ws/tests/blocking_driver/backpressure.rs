@@ -263,7 +263,8 @@ fn test_blocking_a_panic_of_the_stream_ends_the_connection() {
         assert!(matches!(ws.send_text("y"), Err(Error::Io(_))));
         assert!(matches!(ws.read(), Err(Error::Io(_))));
         assert!(matches!(ws.read(), Err(Error::Closed)));
-        ws.shutdown_with(|_| panic!("used after a panic")).unwrap();
+        ws.shutdown_with(|_, _| panic!("used after a panic"))
+            .unwrap();
         assert_eq!(ws.get_ref().0.len(), usize::from(!reading));
     }
 }
@@ -442,10 +443,10 @@ fn interrupted_read(deferred: bool) {
     assert!(matches!(ws.read(), Ok(Message::Close(None))));
     ws.get_mut().told = false;
     recalled(
-        ws.shutdown_with(|_| Ok(())).unwrap_err(),
+        ws.shutdown_with(|_, _| Ok(())).unwrap_err(),
         straumr_ws::Resume::Teardown,
     );
-    ws.shutdown_with(|_| panic!("it has ended")).unwrap();
+    ws.shutdown_with(|_, _| panic!("it has ended")).unwrap();
 }
 
 #[test]

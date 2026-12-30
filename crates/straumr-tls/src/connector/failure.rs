@@ -1,5 +1,5 @@
 //! What failed under ureq, said by whoever saw it and carried past ureq to the caller.
-use crate::{stream::transport_error, tls::Error};
+use crate::{StreamFailure, stream::transport_error, tls::Error};
 use alloc::boxed::Box;
 use core::fmt;
 use std::io;
@@ -131,7 +131,7 @@ impl Failure {
     /// The error of the TLS over this very connection.
     fn tls(&self) -> Option<&Error> {
         match self {
-            Self::Stream(error) => Error::of(error),
+            Self::Stream(error) => StreamFailure::of(error).tls(),
             _ => None,
         }
     }
@@ -182,15 +182,17 @@ impl<'a> UreqReport<'a> {
                         Failure::ServerName => break UreqFailure::ServerName,
                         Failure::Lookup(error) => break UreqFailure::Lookup(Some(error)),
                         Failure::Dial(error) => break UreqFailure::Connection(error),
-                        Failure::Stream(error) => match Error::of(error) {
-                            Some(tls) => {
-                                break match tls.diagnostic().class() {
-                                    TlsFailureClass::Truncated => UreqFailure::Connection(error),
-                                    TlsFailureClass::Peer => UreqFailure::Peer(tls),
-                                    TlsFailureClass::Local => UreqFailure::Local(tls),
+                        Failure::Stream(error) => match StreamFailure::of(error) {
+                            StreamFailure::Truncated(_) => break UreqFailure::Connection(error),
+                            StreamFailure::Tls(tls) => {
+                                break if tls.class() == TlsFailureClass::Peer {
+                                    UreqFailure::Peer(tls)
+                                } else {
+                                    UreqFailure::Local(tls)
                                 };
                             }
-                            None => Layer::Transport(transport_error(error).unwrap_or(error)),
+                            StreamFailure::Transport(e) => Layer::Transport(e),
+                            _ => Layer::Transport(error),
                         },
                     }
                 }

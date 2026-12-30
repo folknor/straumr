@@ -52,7 +52,7 @@ impl Half {
 const READER: usize = 0;
 const WRITER: usize = 1;
 
-type Opening = Pin<Box<dyn Future<Output = io::Result<Stream>>>>;
+type Opening = Pin<Box<dyn Future<Output = Result<Stream, straumr_tls::StreamError>>>>;
 
 pub fn run(mut run: Run<'_>, conn: Connection) {
     let Some(stream) = shake_hands(&mut run, conn) else {
@@ -64,8 +64,8 @@ pub fn run(mut run: Run<'_>, conn: Connection) {
         stream,
         run,
     };
-    if tasks.run.script.end_first {
-        tasks.stream.end_before_answer();
+    if !tasks.run.script.end_first {
+        tasks.stream.wait_for_answer();
     }
     for &(op, patience) in &tasks.run.script.ops {
         let half = usize::from(!matches!(op, Op::Read(..)));
@@ -368,11 +368,17 @@ impl Tasks<'_> {
                 run.leave(&before);
                 let tokio = run.script.driver == Driver::Tokio;
                 let closed = guarded(|| {
-                    if tokio {
-                        tokio::io::AsyncWrite::poll_shutdown(Pin::new(stream), cx)
+                    let end = if tokio {
+                        stream.poll_tokio_shutdown(cx)
                     } else {
-                        futures_io::AsyncWrite::poll_close(Pin::new(stream), cx)
-                    }
+                        stream.poll_futures_shutdown(cx)
+                    };
+                    end.into_poll().map_ok(|delivery| {
+                        assert_eq!(
+                            delivery == straumr_time::Delivery::Disconnected,
+                            run.world.borrow().gone,
+                        );
+                    })
                 });
                 // It asks for the goodbye only while there is somebody to tell.
                 let changed = run.settle();

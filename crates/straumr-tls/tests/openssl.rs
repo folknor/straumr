@@ -1056,7 +1056,7 @@ fn openssl_ed25519_identities_find_no_scheme() {
                 .args([flag, "-cert", "cert.pem", "-key", "key.pem"]);
             Peer(cmd.spawn().unwrap())
         };
-        let cause = |error: std::io::Error| {
+        let cause = |error: straumr_tls::StreamError| {
             let cause = error.get_ref().and_then(|e| e.downcast_ref::<Error>());
             cause.unwrap_or_else(|| panic!("{error:?}")).clone()
         };

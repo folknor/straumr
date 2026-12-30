@@ -3,29 +3,100 @@ mod handoff;
 use super::*;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use straumr_base::panics::contain;
-/// The first failure of one direction. Nothing replaces or clears it.
-#[derive(Default)]
-pub(super) struct Latch(Option<Failure>);
 
-impl Latch {
-    /// Gives the first one.
-    fn set(&mut self, failure: Failure) -> &Failure {
-        self.0.get_or_insert(failure)
-    }
-    pub(super) fn is_set(&self) -> bool {
-        self.0.is_some()
-    }
-    pub(super) fn check(&self) -> io::Result<()> {
-        match &self.0 {
-            Some(failure) => Err(failure.error()),
-            None => Ok(()),
+pub(super) enum Input {
+    Open,
+    /// Authenticated end behind any remaining plaintext.
+    Draining,
+    Answering,
+    Ended,
+    Failed(Failure),
+}
+
+impl Input {
+    pub(super) fn start(conn: &Connection) -> Self {
+        if conn.received_close_notify() {
+            Self::Draining
+        } else {
+            Self::Open
         }
     }
-    pub(super) fn failure(&self) -> Option<&Failure> {
-        self.0.as_ref()
+    pub(super) fn received(&mut self, conn: &Connection) {
+        if matches!(self, Self::Open) {
+            *self = Self::start(conn);
+        }
+    }
+    pub(super) fn is_set(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
+    pub(super) fn check(&self) -> io::Result<()> {
+        if let Self::Failed(e) = self {
+            Err(e.error())
+        } else {
+            Ok(())
+        }
+    }
+    fn set(&mut self, failure: Failure) -> io::Error {
+        if let Self::Failed(first) = self {
+            return first.error();
+        }
+        let error = failure.error();
+        *self = Self::Failed(failure);
+        error
     }
     pub(super) fn into_failure(self) -> Option<Failure> {
-        self.0
+        if let Self::Failed(e) = self {
+            Some(e)
+        } else {
+            None
+        }
+    }
+}
+
+pub(super) enum Output {
+    Open,
+    Finishing,
+    Said,
+    #[cfg(any(feature = "tokio", feature = "futures-io"))]
+    Transport(straumr_time::OutputEnd),
+    Lost(Failure),
+    GoodbyeLost(Failure),
+}
+
+impl Output {
+    pub(super) fn start(conn: &Connection) -> Self {
+        if conn.said_goodbye() {
+            Self::Said
+        } else {
+            Self::Open
+        }
+    }
+    pub(super) fn is_set(&self) -> bool {
+        matches!(self, Self::Lost(_) | Self::GoodbyeLost(_))
+    }
+    pub(super) fn check(&self) -> io::Result<()> {
+        match self {
+            Self::Lost(e) | Self::GoodbyeLost(e) => Err(e.error()),
+            _ => Ok(()),
+        }
+    }
+    fn set(&mut self, failure: Failure) -> io::Error {
+        if let Self::Lost(first) | Self::GoodbyeLost(first) = self {
+            return first.error();
+        }
+        let error = failure.error();
+        *self = if matches!(self, Self::Open | Self::Finishing) {
+            Self::Lost(failure)
+        } else {
+            Self::GoodbyeLost(failure)
+        };
+        error
+    }
+    pub(super) fn into_failure(self) -> Option<Failure> {
+        match self {
+            Self::Lost(e) | Self::GoodbyeLost(e) => Some(e),
+            _ => None,
+        }
     }
 }
 
@@ -34,7 +105,7 @@ impl<S> TlsStream<S> {
     pub fn read_status(&self) -> StreamDirection {
         if self.input.is_set() {
             StreamDirection::Failed
-        } else if self.read_phase != super::ReadPhase::Delivering {
+        } else if matches!(self.input, Input::Answering | Input::Ended) {
             StreamDirection::Closed
         } else {
             StreamDirection::Open
@@ -62,7 +133,7 @@ impl<S> TlsStream<S> {
     /// No more input is taken in. The first failure stays, and is what this gives and every
     /// later operation repeats.
     pub(super) fn end_input(&mut self, failure: Failure) -> io::Error {
-        let error = self.input.set(failure).error();
+        let error = self.input.set(failure);
         self.forget_if_over();
         error
     }
@@ -72,10 +143,10 @@ impl<S> TlsStream<S> {
         // Only a transport failure can leave the engine reading. In particular,
         // failing to seal a close_notify ends the session, even though failing
         // to deliver it leaves the read keys in place.
-        if !failure.of_transport() && !self.conn.received_close_notify() {
+        if !failure.of_transport() && matches!(self.input, Input::Open) {
             self.input.set(failure.clone());
         }
-        let error = self.output.set(failure).error();
+        let error = self.output.set(failure);
         self.forget_if_over();
         error
     }
@@ -117,21 +188,28 @@ impl<S> TlsStream<S> {
     /// sent, such as our goodbye. An engine drops things of the caller's, and if one panics that is no reason to
     /// take the transport for lost.
     pub(super) fn forget_if_over(&mut self) {
-        if self.status().forget() {
+        if match (&self.input, &self.output) {
+            (Input::Failed(_), Output::Open | Output::Finishing) => false,
+            (Input::Failed(_), _) => true,
+            (Input::Open, _) => false,
+            (_, Output::Lost(_) | Output::GoodbyeLost(_)) => true,
+            _ => false,
+        } {
             contain(|| self.conn.forget());
         }
     }
-    pub(super) fn status(&self) -> Status {
-        Status {
-            read: self.read_status(),
-            write: self.write_status(),
-            received: self.conn.received_close_notify(),
-            sent: self.goodbye == Goodbye::Said,
-        }
+    #[cfg(any(feature = "tokio", feature = "futures-io"))]
+    pub(super) fn status(&self) -> (StreamDirection, StreamDirection, bool, bool) {
+        (
+            self.read_status(),
+            self.write_status(),
+            matches!(self.input, Input::Open),
+            matches!(self.output, Output::Finishing),
+        )
     }
     /// Whether neither side's close_notify stands in the way of a write.
     pub(super) fn writes_open(&self) -> bool {
-        self.goodbye == Goodbye::Unsaid && !self.conn.reply_required()
+        matches!(self.output, Output::Open) && !self.conn.reply_required()
     }
     pub(super) fn writable(&self) -> io::Result<()> {
         self.output.check()?;
@@ -143,30 +221,30 @@ impl<S> TlsStream<S> {
     /// Why the peer may wait for what it will never get, so that nobody may wait
     /// for the peer. A goodbye that cannot be delivered takes nothing from it.
     pub(super) fn lost_output(&self) -> Option<&Failure> {
-        if self.goodbye == Goodbye::Said {
-            None
+        if let Output::Lost(e) = &self.output {
+            Some(e)
         } else {
-            self.output.failure()
+            None
         }
     }
     pub(super) fn ask_goodbye(&mut self) {
-        if self.goodbye == Goodbye::Unsaid {
-            self.goodbye = Goodbye::Asked;
+        if matches!(self.output, Output::Open) {
+            self.output = Output::Finishing;
         }
     }
     /// Called with all output sent and flushed. Queues the close_notify if one
     /// was asked for, which is then to be sent too.
     pub(super) fn say_goodbye(&mut self) -> io::Result<bool> {
-        if self.goodbye != Goodbye::Asked {
-            if self.goodbye == Goodbye::Said && self.read_phase == ReadPhase::Answering {
-                self.read_phase = ReadPhase::Ended;
+        if !matches!(self.output, Output::Finishing) {
+            if matches!(self.output, Output::Said) && matches!(self.input, Input::Answering) {
+                self.input = Input::Ended;
             }
             return Ok(false);
         }
         if let Err(error) = self.conn.close() {
             return Err(self.end_output(Failure::Own(error)));
         }
-        self.goodbye = Goodbye::Said;
+        self.output = Output::Said;
         self.forget_if_over();
         Ok(true)
     }
@@ -176,33 +254,16 @@ impl<S> TlsStream<S> {
     /// own close_notify is asked for here; the driver sends it, and a peer
     /// that already went away does not turn the end into a failure.
     pub(super) fn reached_end(&mut self) -> bool {
-        if self.read_phase == ReadPhase::Delivering && self.conn.received_close_notify() {
-            self.read_phase = ReadPhase::Ended;
+        if matches!(self.input, Input::Draining) {
+            self.input = Input::Ended;
             if self.conn.reply_required() {
                 self.ask_goodbye();
                 if self.output_owed() {
-                    self.read_phase = ReadPhase::Answering;
+                    self.input = Input::Answering;
                 }
             }
         }
-        self.read_phase != ReadPhase::Delivering
-    }
-}
-
-#[derive(PartialEq, Eq)]
-pub(super) struct Status {
-    read: StreamDirection,
-    write: StreamDirection,
-    received: bool,
-    sent: bool,
-}
-impl Status {
-    fn forget(&self) -> bool {
-        let read_failed = self.read == StreamDirection::Failed;
-        let write_failed = self.write == StreamDirection::Failed;
-        (read_failed || write_failed)
-            && (read_failed || self.received)
-            && (write_failed || self.sent)
+        matches!(self.input, Input::Ended | Input::Answering)
     }
 }
 
@@ -213,12 +274,12 @@ mod tests {
     use core::error::Error as _;
     #[test]
     fn a_failure_is_the_same_every_time_and_keeps_its_cause() {
-        let mut latch = Latch::default();
+        let mut latch = Input::Open;
         latch.set(Failure::terminal(io::Error::new(
             ErrorKind::TimedOut,
             "secret",
         )));
-        latch.set(Failure::System(1));
+        latch.set(Failure::terminal(io::Error::from_raw_os_error(1)));
         for _ in 0..2 {
             let error = latch.check().unwrap_err();
             assert_eq!(error.kind(), ErrorKind::ConnectionAborted);

@@ -247,7 +247,9 @@ impl Tasks {
     }
     fn close(&self, s: &mut TlsStream<Pipe>) -> Poll<io::Result<()>> {
         let waker = Waker::from(Arc::clone(&self.writer));
-        s.poll_end::<Lone>(&mut Context::from_waker(&waker))
+        s.attempt_end::<Lone>(&mut Context::from_waker(&waker))
+            .into_poll()
+            .map_ok(drop)
     }
 }
 fn room(s: &mut TlsStream<Pipe>, room: usize) {
@@ -520,6 +522,7 @@ fn an_asynchronous_stream_that_is_over_has_no_secrets_left() {
 #[test]
 fn a_goodbye_of_the_peer_wakes_a_writer() {
     let (tasks, mut s) = (Tasks::new(), open(TLS12));
+    s.wait_for_answer();
     room(&mut s, 0);
     assert!(tasks.write(&mut s, b"x").is_ready());
     assert!(tasks.write(&mut s, b"y").is_pending());
@@ -539,7 +542,7 @@ fn a_goodbye_of_the_peer_wakes_a_writer() {
 fn an_end_can_be_told_before_the_answer_to_it() {
     for written in [false, true] {
         let (tasks, mut s) = (Tasks::new(), open(TLS12));
-        s.end_before_answer();
+
         room(&mut s, 0);
         if written {
             assert!(tasks.write(&mut s, b"x").is_ready());
@@ -566,7 +569,7 @@ fn an_end_can_be_told_before_the_answer_to_it() {
     }
     // If there is room it is out with the end.
     let (tasks, mut s) = (Tasks::new(), open(TLS12));
-    s.end_before_answer();
+
     s.get_mut().peer.close().unwrap();
     s.get_mut().collect();
     assert!(tasks.read(&mut s).is_ready());
@@ -698,6 +701,7 @@ fn a_read_says_whether_it_found_nothing_or_was_put_off() {
 fn an_end_that_waits_for_its_answer_is_not_put_off() {
     use straumr_time::{Asked, ask};
     let (tasks, mut s) = (Tasks::new(), open(TLS12));
+    s.wait_for_answer();
     s.get_mut().peer.close().unwrap();
     s.get_mut().collect();
     room(&mut s, 0);
@@ -763,6 +767,7 @@ fn a_reader_hears_nothing_of_a_flush_that_owed_nothing() {
 #[test]
 fn an_end_waits_for_an_answer_that_is_interrupted() {
     let (tasks, mut s) = (Tasks::new(), open(TLS12));
+    s.wait_for_answer();
     s.get_mut().peer.close().unwrap();
     s.get_mut().collect();
     s.get_mut().cues(WRITE, [(ONCE * 2, Cue::Interrupted)]);
@@ -874,6 +879,7 @@ fn a_reader_that_tokio_holds_back_wakes_no_writer() {
         let (tasks, mut s) = (Tasks::new(), open(if ended { TLS12 } else { TLS13 }));
         room(&mut s, 0);
         if ended {
+            s.wait_for_answer();
             // The reader waits only for the answer to leave, and looks for no input any more.
             say_goodbye(&mut s);
             assert!(tasks.read(&mut s).is_pending());
@@ -1077,17 +1083,30 @@ fn handoff_refuses_pending_and_completed_transport_shutdown() {
 
 #[test]
 fn shutdown_prevents_detaching_parts_or_a_final_alert() {
-    use crate::stream::asynchronous::Ending as TransportEnd;
+    use straumr_time::OutputEnd as TransportEnd;
     for ending in [
-        TransportEnd::Closing,
-        TransportEnd::Unsure,
-        TransportEnd::Closed,
+        TransportEnd::Shutdown,
+        TransportEnd::Flush,
+        TransportEnd::Complete(straumr_time::Delivery::Sent),
     ] {
         let mut stream = open(TLS13);
-        stream.ending = ending;
+        stream.output = Output::Transport(ending);
         assert!(stream.into_goodbye().is_none());
         let mut stream = open(TLS13);
-        stream.ending = ending;
+        stream.output = Output::Transport(ending);
         assert!(stream.into_parts().is_err());
     }
+}
+
+#[test]
+fn a_disconnected_transport_is_distinct_even_after_a_successful_flush() {
+    let mut s = open(TLS13);
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..2 {
+        assert!(matches!(
+            s.attempt_end::<Lone>(&mut cx),
+            Attempt::Done(straumr_time::Delivery::Disconnected)
+        ));
+    }
+    assert_eq!(s.get_ref().closes, 1);
 }

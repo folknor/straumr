@@ -236,6 +236,7 @@ impl Target {
         let client = Connection::client(config).map_err(|e| format!("a TLS client: {e:?}"))?;
         let stream = TlsStream::new_async(stream, client)
             .await
+            .map_err(straumr_tls::StreamError::into_io)
             .map_err(failed("the TLS handshake"))?;
         let agreed = stream.connection().alpn_selected();
         if agreed != Some(alpn(self.h2)) {

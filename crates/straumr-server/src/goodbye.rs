@@ -2,39 +2,12 @@
 use crate::time::{Halt, Transfer};
 use crate::{Cancelled, Phase, TransportConfig, events::Whose, failure::Failed, time::Deadline};
 #[cfg(test)]
+use std::io;
+use std::time::Duration;
+#[cfg(test)]
 use std::time::Instant;
-use std::{io, time::Duration};
 
-/// Preserve the socket's own error through queued and immediate completion.
-/// Only the caller knows whether an already disconnected peer suffices.
-#[derive(Debug)]
-pub(crate) enum WriteEnd {
-    Sent,
-    Disconnected(io::Error),
-}
-impl WriteEnd {
-    pub fn finish(mut shutdown: impl FnMut() -> io::Result<()>) -> io::Result<Self> {
-        loop {
-            match shutdown() {
-                Ok(()) => return Ok(Self::Sent),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == io::ErrorKind::NotConnected => {
-                    return Ok(Self::Disconnected(e));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    /// Stream and queue boundaries carry the disposition as the original
-    /// io::Error so departure classification also works for supplied streams.
-    pub fn send(shutdown: impl FnMut() -> io::Result<()>) -> io::Result<()> {
-        match Self::finish(shutdown)? {
-            Self::Sent => Ok(()),
-            Self::Disconnected(error) => Err(error),
-        }
-    }
-}
+pub(crate) use straumr_time::WriteEnd;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Purpose {

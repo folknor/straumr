@@ -143,7 +143,9 @@ fn echo_with_timeout(timeout: Timeout, clock: Option<Arc<HandClock>>) {
     ws.send_text("hi").unwrap();
     assert_eq!(ws.read().unwrap(), Message::text("hi"));
     ws.finish().unwrap();
-    ws.into_inner().shutdown().unwrap();
+    ws.into_inner()
+        .shutdown(straumr_time::Confirmation::Wait)
+        .unwrap();
 }
 
 /// Stands still until told to leap, and then jumps to whatever is waited for.

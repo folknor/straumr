@@ -159,6 +159,7 @@ impl Target {
         let worker = std::thread::spawn(move || {
             let socket = self.connect(end)?;
             straumr_tls::TlsStream::new(socket, connection)
+                .map_err(straumr_tls::StreamError::into_io)
         });
         straumr_test_support::joined(
             "public handshake",

@@ -160,8 +160,8 @@ fn accept_by<S: Punctual>(
             stream: &mut stream,
             calls: &mut Operations::default(),
             discard: S::discard,
-            end: |stream: &mut S, goodbye| {
-                let result = stream.say_goodbye(goodbye);
+            end: |stream: &mut S, goodbye: Goodbye| {
+                let result = stream.say_goodbye(goodbye.confirmation());
                 if let Err(e) = result {
                     if e.kind() == io::ErrorKind::Interrupted {
                         return Err(e);
@@ -171,7 +171,9 @@ fn accept_by<S: Punctual>(
                     ))
                     .send(phase_id);
                 }
-                stream.shut_output()
+                stream
+                    .shut_output()
+                    .and_then(straumr_time::WriteEnd::reported)
             },
         },
     )?;

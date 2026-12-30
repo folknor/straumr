@@ -6,10 +6,8 @@ use super::*;
 /// it with `straumr_time::come_again`. The sockets and the TLS of this family do, and a
 /// stream that hands each call on to one of them has nothing to add.
 ///
-/// Nor may a `Pending` hide that the peer has ended the connection. An asynchronous
-/// [`TlsStream`] does that before TLS 1.3 while its answer finds no room, so each one that
-/// you open yourself, also below another, needs [`TlsStream::end_before_answer`]. Those of
-/// [`TlsPolicy`] have it. The answer is then on
+/// A parked connection must report the peer's end promptly. Leave every
+/// [`TlsStream`] at its default. The TLS 1.2 reply can still be on
 /// its way when the stream is closed, as the client does with every one that still works.
 ///
 /// For a declared plain stream, a read that fails with a bare `ConnectionReset` or

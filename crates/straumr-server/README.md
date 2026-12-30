@@ -479,7 +479,7 @@ TLS) and `with_hosts`.
 On `web::blocking::Server`, `Reply::takeover` runs the upgraded session on the
 connection's thread, while `Reply::session` parks idle sessions on the OS
 poller. The timers of a blocking WebSocket run in a session that took over, with no timeout set
-on its stream, and `ws.shutdown_with(Stream::close)` ends both. On Tokio, `Reply::takeover_tokio` awaits the session in the connection's task, on
+on its stream, and `ws.shutdown()` ends both. On Tokio, `Reply::takeover_tokio` awaits the session in the connection's task, on
 every listener (await `up.info.stop.stopped()` for a stop). So each route has a session of its
 own, and what it captures is dropped if the upgrade never comes about:
 
