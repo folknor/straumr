@@ -16,7 +16,7 @@ use straumr_tls::{
         ClientConfig, ClientPolicy, Connection, Error, HandshakeSigner, Identity, KeyLog,
         LocalSigner, ServerConfig, ServerPolicy, SignOp, SigningKey, Trust,
     },
-    x509::{CertSigner, Certificate, DistinguishedName},
+    x509::{CertSigner, DistinguishedName, Issuer, Profile},
 };
 
 /// Gives random bytes until it is dry.
@@ -238,7 +238,7 @@ fn installed_roots_that_cannot_be_read_are_told_with_their_number() {
 fn installed_roots_report_duplicates_and_rollback() {
     let scratch = straumr_test_support::Scratch::new("installed-roots");
     let bundle = scratch.path().join("bundle.pem");
-    let pem = Certificate::loopback_server(&straumr_test_tls::validity(), &[])
+    let pem = straumr_tls::x509::Certificate::loopback_server(&straumr_test_tls::validity(), &[])
         .unwrap()
         .0
         .to_pem();
@@ -276,5 +276,3 @@ fn installed_roots_report_duplicates_and_rollback() {
         (0, 0, 1)
     );
 }
-
-use straumr_tls::x509::{Issuer, Profile};

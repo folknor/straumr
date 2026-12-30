@@ -322,7 +322,7 @@ fn ip_in_subtree_cidr() {
 
 /// Builds a 2-CA chain (root → intermediate → leaf) with the intermediate
 /// carrying the supplied `nameConstraints` extension. The leaf is a
-/// server cert with `Certificate::issue_with_extensions` so SANs are
+/// server cert with `Certificate::fixture` so SANs are
 /// caller-controlled; `leaf_cn` is the leaf's subject commonName (the
 /// CN-fallback tests put constraint-relevant names there).
 fn build_chain_with_nc(

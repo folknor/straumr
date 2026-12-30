@@ -254,7 +254,9 @@ writes `SubjectPublicKeyInfo`, and `rng::EntropySource` is the trait for randomn
 own. The module `x509` has the certificates:
 
 - `x509::Certificate` supports DER/PEM parsing (`from_der`,
-  `from_pem`), CSR issuance (`issue_from_csr`), and loopback test pairs.
+  `from_pem`) and loopback test pairs.
+- `x509::Issuer` issues certificates, CRLs and OCSP responses, also for an approved
+  request (`Profile::from_request`).
 - `x509::CertSigner::try_from` takes an `AnyPrivateKey` to issue with.
 
 ## Further reading

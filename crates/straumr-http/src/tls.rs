@@ -468,7 +468,6 @@ mod tests {
         AlertDescription, CertificateVerifier, Error, PeerCertificates, ServerConfig, ServerPolicy,
         VerifierError,
     };
-    use straumr_tls::x509::{Issuer, Profile};
     use straumr_tls::{
         tls::{Identity, SigningKey},
         x509::{Certificate, Time, Validity},
@@ -886,7 +885,7 @@ mod tests {
         };
         use straumr_tls::{
             tls::{CertificateReason, IssuerPolicy},
-            x509::{CertSigner, DistinguishedName},
+            x509::{CertSigner, DistinguishedName, Issuer, Profile},
         };
         let key = |curve| EcdsaPrivateKey::try_generate(curve, &mut OsRng).unwrap();
         let valid = straumr_test_tls::recent_validity();

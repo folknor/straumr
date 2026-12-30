@@ -394,13 +394,13 @@ impl CertificateInspection {
         SpkiRef::from_der(self.tbs()?.spki_der()?)
     }
 
-    #[cfg(test)]
     /// The raw value of the `subjectPublicKey` BIT STRING (the key bits,
     /// with the leading unused-bits octet stripped, exactly as the wire
     /// carried them). Used to compute the `issuerKeyHash` field of an OCSP
     /// `CertID` (RFC 6960 §4.1.1): the hash MUST be over the SubjectPublicKey
     /// BIT STRING's value content excluding the tag, length, and number-of-
     /// unused-bits octets.
+    #[cfg(test)]
     pub(crate) fn subject_public_key_bits(&self) -> Result<&[u8], Error> {
         Ok(self.spki_der()?.key_bits())
     }

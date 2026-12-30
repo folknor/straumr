@@ -82,8 +82,12 @@ pub enum IssueError {
     NotCa,
     Usage,
     Identifier,
+    /// A date outside the validity of the issuer's certificate, or a revocation that is
+    /// later than the list or the response that tells of it.
     Validity,
     PathLength,
+    /// The names of the subject are outside the constraints of the issuer, or an extension
+    /// that constrains is not one that this subject may carry.
     Constraints,
     WrongIssuer,
 }
@@ -102,7 +106,7 @@ impl core::fmt::Display for IssueError {
             Self::NotCa => "certificate does not designate a CA",
             Self::Usage => "key usage does not permit this operation",
             Self::Identifier => "inconsistent key identifier",
-            Self::Validity => "time outside issuer validity",
+            Self::Validity => "time outside issuer validity or later than the document",
             Self::PathLength => "issuer path length exceeded",
             Self::Constraints => "issuer or subject constraints violated",
             Self::WrongIssuer => "certificate belongs to another issuer",

@@ -31,6 +31,8 @@ impl Issuer<'_> {
     }
 }
 impl Crl<'_> {
+    /// Lists an existing serial, even one too wide to issue here.
+    /// Pass `None` to omit the reason.
     pub fn revoke(
         &mut self,
         serial: SerialNumber,
@@ -218,7 +220,7 @@ pub(super) mod fixtures {
 
         pub fn sign(self, signer: &CertSigner<'_>) -> Result<CertificateRevocationList, CrlError> {
             // system source: `sign_with_rng` takes another
-            self.sign_with_rng(signer, &mut straumr_crypto::rng::OsRng) // system source: Prepared::sign_with_rng accepts another
+            self.sign_with_rng(signer, &mut straumr_crypto::rng::OsRng)
         }
 
         pub fn sign_with_rng(

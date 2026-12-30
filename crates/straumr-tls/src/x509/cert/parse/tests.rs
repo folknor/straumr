@@ -666,11 +666,10 @@ fn subject_alt_name_roundtrip() {
     );
 }
 
-/// `self_signed_with_sans` now accepts any signing [`AnyPrivateKey`], not
-/// just RSA: an ECDSA key issues a SAN certificate, while a key-agreement
+/// Any [`AnyPrivateKey`] that signs can issue, not just RSA: an ECDSA key issues a SAN certificate, while a key-agreement
 /// key (X25519) is rejected as it cannot sign.
 #[test]
-fn self_signed_with_sans_accepts_non_rsa_and_rejects_key_agreement() {
+fn self_signing_accepts_non_rsa_and_rejects_key_agreement() {
     use straumr_crypto::ec::X25519PrivateKey;
     let mut rng = crate::test_util::drbg(b"cert-sans-nonrsa", b"nonce");
 

@@ -47,15 +47,16 @@ impl<'a> Names<'a> {
     }
 }
 
-/// Apply the very same subtree comparisons to an unsigned grant.
+/// Apply the very same subtree comparisons to an unsigned grant. `server` is whether a path
+/// could end in it as a server, where a common name counts without a subjectAltName.
 pub(crate) fn permits_grant(
     subject: &crate::x509::Name,
     san: &crate::x509::cert::SubjectAltNames<'_>,
-    ca: bool,
+    server: bool,
     nc: &crate::x509::NameConstraints,
 ) -> bool {
     let (common, emails) = subject.identities();
-    let legacy_server = !ca && !san.present();
+    let legacy_server = server && !san.present();
     let names = Names {
         subject,
         san,

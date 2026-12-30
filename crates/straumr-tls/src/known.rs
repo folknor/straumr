@@ -31,6 +31,7 @@ pub fn known<'a>(error: &'a (dyn Error + 'static)) -> Option<Known<'a>> {
         tls::VerifierError,
         tls::VerifierUnavailable,
         x509::Error,
+        x509::IssueError,
         x509::Unverified,
         x509::CrlError,
         x509::CtLogError,
@@ -65,7 +66,7 @@ fn configuration_and_verification_errors_keep_their_reasons() {
     let line = OperatorError::new(&config, known).to_string();
     assert!(line.ends_with(": InvalidDns"), "{line}");
 
-    let errors: [&dyn Error; 6] = [
+    let errors: [&dyn Error; 7] = [
         &tls::NotSigningKey,
         &UnknownAlgorithm,
         &tls::KeyLogRefusal::Owner,
@@ -74,6 +75,7 @@ fn configuration_and_verification_errors_keep_their_reasons() {
             index: crate::tls::CrlInputIndex(3),
         },
         &x509::Unverified::Unchecked(x509::Error::UnsupportedAlgorithm),
+        &x509::IssueError::Invalid(x509::Error::KeyMismatch),
     ];
     for error in errors {
         assert_eq!(

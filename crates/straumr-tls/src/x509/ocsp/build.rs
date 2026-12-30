@@ -208,7 +208,7 @@ impl ResponseData {
     pub fn sign(self, signer: &CertSigner<'_>) -> Result<OcspResponse, Error> {
         let prepared = self.prepare(signer.algorithm())?;
         // system source: prepared responses accept another RNG
-        prepared.sign_with_rng(signer, &mut straumr_crypto::rng::OsRng) // system source: Prepared::sign_with_rng accepts another
+        prepared.sign_with_rng(signer, &mut straumr_crypto::rng::OsRng)
     }
 
     /// The signed response with these extensions beside its status and beside all of it,
@@ -616,6 +616,9 @@ pub struct Response<'a> {
     data: ResponseData,
 }
 impl Issuer<'_> {
+    /// The status of `leaf`, which this CA has to have signed. It is signed by the CA
+    /// itself unless [`Response::delegated`] says otherwise, names its signer by the key,
+    /// identifies the certificate by SHA-1 and is produced at `this`.
     pub fn ocsp(
         &self,
         leaf: &Certificate,
@@ -638,9 +641,10 @@ impl Issuer<'_> {
     }
 }
 impl<'a> Response<'a> {
+    /// Sign with a responder that the CA certified directly for OCSP. Its certificate goes
+    /// into the response.
     pub fn delegated(mut self, responder: &'a Issuer<'a>) -> Self {
         self.responder = Some(responder);
-
         self
     }
     pub fn produced_at(mut self, time: Time) -> Self {

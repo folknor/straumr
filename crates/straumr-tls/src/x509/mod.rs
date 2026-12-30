@@ -94,8 +94,10 @@ impl<'a> CertificateRef<'a> {
 
 pub use cert::{CaStatus, Certificate, CertificateInspection};
 pub use crl::{
-    CertificateRevocationList, CrlError, CrlInspection, RevocationReason, RevokedCertificate,
+    CertificateRevocationList, Crl, CrlError, CrlInspection, RevocationReason, RevokedCertificate,
 };
+#[cfg(test)]
+pub(crate) use crl::CrlFixture;
 pub use csr::{AuthorizedRequest, CertificationRequest, RequestReview, VerifiedRequest};
 pub use extension::{
     ConstraintSet, DeclaredRole, ExtendedKeyUsage, Extension, GeneralName, KeyIdentifier,
@@ -110,8 +112,10 @@ pub use name_constraints::{
 };
 pub use ocsp::{
     OcspCertId, OcspCertStatus, OcspError, OcspErrorStatus, OcspHash, OcspRequest,
-    OcspRequestBuilder, OcspResponse, OcspResponseType, OcspSingleResponse,
+    OcspRequestBuilder, OcspResponse, OcspResponseType, OcspSingleResponse, Response,
 };
+#[cfg(test)]
+pub(crate) use ocsp::ResponseData;
 pub use sct::{
     CheckedScts, CtLog, CtLogError, CtTimestamp, ListedSct, LogId, MAX_SCTS, Sct, SctList,
     SctVerification,
@@ -527,10 +531,3 @@ mod profile_tests {
         }
     }
 }
-
-pub use crl::Crl;
-#[cfg(test)]
-pub(crate) use crl::CrlFixture;
-pub use ocsp::Response;
-#[cfg(test)]
-pub(crate) use ocsp::ResponseData;

@@ -218,6 +218,7 @@ mod fixtures;
 #[cfg(test)]
 mod tests;
 
+use crate::tls::pki::profile::CaRole;
 use crate::x509::{
     CaStatus, ExtendedKeyUsage, IssueError, Issuer, KeyIdentifier, KeyPurpose, KeyUsageBit,
     KeyUsageBits, Prepared, Profile, oid as ids,
@@ -254,12 +255,19 @@ impl Profile<'_> {
                 if let ExtendedKeyUsage::Present(purposes) = eku
                     && !matches!(parent, ExtendedKeyUsage::Absent)
                     && !parent.contains(&KeyPurpose::ANY)
-                    && purposes.iter().any(|purpose| !parent.contains(purpose))
+                    && purposes.iter().any(|purpose| {
+                        // Delegating the CA's own statuses takes nothing from its purposes
+                        // (RFC 6960 §4.2.2.2), and a CA that had this one would be a
+                        // responder of the CA above it.
+                        let delegates = !ca && *purpose == KeyPurpose::OCSP_SIGNING;
+                        !delegates && !parent.contains(purpose)
+                    })
                 {
                     return Err(IssueError::Usage);
                 }
+                let server = !ca && CaRole::Leaf.permits_eku(eku, &KeyPurpose::SERVER_AUTH);
                 if let Some(nc) = a.certificate().name_constraints()
-                    && !crate::tls::pki::name_constraints::permits_grant(&subject, san, ca, &nc)
+                    && !crate::tls::pki::name_constraints::permits_grant(&subject, san, server, &nc)
                 {
                     return Err(IssueError::Constraints);
                 }

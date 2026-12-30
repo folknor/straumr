@@ -370,6 +370,7 @@ the same checks to `Profile::from_extensions`, including caller-encoded DER.
 
 `issuer.issue(profile)` requires a CA with explicit `keyCertSign`. It checks
 the immediate issuer's validity, name constraints, purposes and path length.
+A CA that is limited to other purposes can still certify an OCSP responder.
 A subordinate CA inherits the remaining path length if the profile omits
 it. A CA profile defaults to certificate signing, CRL signing and digital
 signatures. The authority key identifier follows the issuer's subject key

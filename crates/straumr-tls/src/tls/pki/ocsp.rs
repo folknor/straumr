@@ -327,7 +327,8 @@ impl OcspResponse {
     /// Policy gates both the response signature and any delegation.
     /// For ML-DSA an issuer's key usage must allow signing responses
     /// directly or signing the delegate's certificate, as applicable.
-    /// Issuer usage is taken from the certificate.
+    /// The usage is that of its certificate. For classical issuers the caller
+    /// establishes it.
     pub fn check_for_cert_with_options(
         &self,
         leaf: &Certificate,
@@ -351,7 +352,8 @@ impl OcspResponse {
     /// DER TLV) and `issuer_spki_der` its `SubjectPublicKeyInfo` (full DER
     /// TLV), both byte-exact as encoded in the issuing certificate.
     ///
-    /// The caller must establish the issuer's key usage independently.
+    /// The caller must establish the issuer's key `usage` independently. Here only that of
+    /// an ML-DSA issuer is held against what it signed.
     /// The `CertID` hashes are
     /// computed over the issuer Name TLV and the `subjectPublicKey` BIT STRING
     /// content (RFC 6960 §4.1.1), and the issuer key verifies the response
@@ -455,13 +457,8 @@ pub(crate) struct Authority<'a> {
     subject: NameRef<'a>,
     spki: SpkiRef<'a>,
     key: Cow<'a, AnyPublicKey>,
-    usage: Usage,
-}
-
-#[derive(Clone, Copy)]
-enum Usage {
-    Established,
-    Certificate(KeyUsage),
+    /// Only counts for a key with [usage rules](needs_usage).
+    usage: KeyUsage,
 }
 
 fn needs_usage(key: &AnyPublicKey) -> bool {
@@ -503,9 +500,9 @@ impl<'a> Pair<'a> {
     ) -> Option<Self> {
         let key = policy.key_from_spki(Use::Chain, spki.as_bytes()).ok()?;
         let usage = if needs_usage(&key) {
-            Usage::Certificate(usage()?)
+            usage()?
         } else {
-            Usage::Established
+            KeyUsage::Absent
         };
         Some(Self {
             target: StatusTarget {
@@ -542,11 +539,6 @@ impl<'a> Pair<'a> {
             issuer_name: cert.issuer_der(),
             serial: Cow::Owned(cert.serial_number()),
         };
-        let usage = if matches!(usage, KeyUsage::Absent) && !needs_usage(&key) {
-            Usage::Established
-        } else {
-            Usage::Certificate(usage)
-        };
         Ok(Self {
             target,
             authority: Authority {
@@ -574,7 +566,7 @@ impl<'a> Pair<'a> {
                 subject,
                 spki,
                 key: Cow::Borrowed(key),
-                usage: Usage::Certificate(usage),
+                usage,
             },
         }
     }
@@ -674,13 +666,9 @@ pub(crate) fn authenticate<'r, E: From<OcspCheckError>>(
 // A response signed by the issuer itself has the responder's usage instead.
 fn issuer_usage(
     key: &AnyPublicKey,
-    usage: Usage,
+    usage: KeyUsage,
     signer: CandidateSigner<'_>,
 ) -> Result<(), OcspCheckError> {
-    let usage = match usage {
-        Usage::Certificate(usage) => usage,
-        Usage::Established => return Ok(()),
-    };
     let role = match signer {
         CandidateSigner::Delegate(_) => CaRole::Intermediate,
         CandidateSigner::Issuer => CaRole::OcspResponder,

@@ -289,7 +289,7 @@ fn nc_invalid_constraint_excludes_all_names_of_its_form_and_permits_none() {
     for (base, name, other, form) in cases {
         let encoded = [base.to_der()];
         let one = encoded.as_slice();
-        // `from_names` would take the host out of a URL.
+        // `fixture_bases` would take the host out of a URL.
         let bases = match &base {
             Uri(text) => alloc::vec![crate::x509::Subtree::UriHost(text.as_str().into())],
             other => crate::x509::Subtree::fixture_bases(core::slice::from_ref(other)),

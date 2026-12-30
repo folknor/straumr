@@ -192,6 +192,82 @@ fn grants_check_authority_before_releasing_bytes() {
     }
 }
 
+/// A CA for servers of one domain needs no purpose of its own to delegate its OCSP
+/// responses, and the responder needs no host name.
+#[test]
+fn a_constrained_ca_can_delegate_its_status_responses() {
+    let (a, b) = (key(6), key(7));
+    let signer = CertSigner::Ecdsa(&a);
+    let dates = validity();
+    let root = Issuer::self_signed(
+        signer,
+        Profile::from_extensions(
+            &DistinguishedName::common_name("servers"),
+            &signer.public_key(),
+            &dates,
+            1,
+            &[
+                basic_constraints(CA),
+                extended_key_usage(&[oid::ID_KP_SERVER_AUTH]).unwrap(),
+                name_constraints(ConstraintSet {
+                    permitted: &[Subtree::Dns(DnsBase::parse("example.org").unwrap())],
+                    excluded: &[],
+                })
+                .unwrap(),
+            ],
+        ),
+    )
+    .unwrap();
+    let ca = Issuer::from_certificate(&root, signer).unwrap();
+    let other = CertSigner::Ecdsa(&b);
+    let public = other.public_key();
+    let subject = DistinguishedName::common_name("status service");
+    let grant = |role, purpose| {
+        ca.issue(Profile::from_extensions(
+            &subject,
+            &public,
+            &dates,
+            2,
+            &[
+                basic_constraints(role),
+                extended_key_usage(&[purpose]).unwrap(),
+            ],
+        ))
+    };
+    let responder = grant(DeclaredRole::EndEntity, oid::ID_KP_OCSP_SIGNING).unwrap();
+    for (role, purpose) in [
+        (CA, oid::ID_KP_OCSP_SIGNING),
+        (DeclaredRole::EndEntity, oid::ID_KP_CLIENT_AUTH),
+    ] {
+        assert!(matches!(grant(role, purpose), Err(IssueError::Usage)));
+    }
+    // A server without a host is refused as before.
+    assert!(matches!(
+        grant(DeclaredRole::EndEntity, oid::ID_KP_SERVER_AUTH),
+        Err(IssueError::Constraints)
+    ));
+    let leaf = ca
+        .issue(
+            Profile::new(&subject, &public, &dates, 3, DeclaredRole::EndEntity)
+                .with_names(&[GeneralName::dns("www.example.org").unwrap()])
+                .unwrap(),
+        )
+        .unwrap();
+    let from = dates.not_before();
+    let delegate = Issuer::from_certificate(&responder, other).unwrap();
+    let response = ca
+        .ocsp(&leaf, OcspCertStatus::Good, from, None)
+        .unwrap()
+        .delegated(&delegate)
+        .sign()
+        .unwrap();
+    let checked = response.check_for_cert(&leaf, &root, &from).unwrap();
+    assert_eq!(
+        checked.require_good().unwrap(),
+        OcspSigner::Delegated(responder)
+    );
+}
+
 #[test]
 fn encoded_names_cannot_bypass_the_issuance_profile() {
     use straumr_crypto::der::{encode_sequence, encode_tlv};
