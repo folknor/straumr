@@ -6,10 +6,7 @@ use crate::{
     locks::{BinLock, CapacityLock, LastWordLock, PipeLock, ProgressLock, StageLock},
 };
 use futures_util::task::AtomicWaker;
-use std::{
-    collections::VecDeque,
-    sync::{Weak, atomic::AtomicUsize},
-};
+use std::{collections::VecDeque, sync::Weak};
 use straumr_base::{RankedGuard, wakers::CallerWaker};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -81,10 +78,10 @@ struct Shared {
 /// connection without taking the pool lock or waiting for another checkout.
 struct Site {
     /// The idle permits, shared across all routes of the origin.
-    idle_room: Arc<AtomicUsize>,
+    idle_room: Permits,
     /// Held only while idle. An idle connection without one is there for a moment more: see
     /// [`Shared::excess_end`].
-    permit: bool,
+    permit: Option<waiting::Permit>,
     waiting: Arc<Waiting>,
     /// The connection itself, for the offers there.
     cap: Weak<dyn Room>,
@@ -96,17 +93,13 @@ struct Site {
 impl Site {
     /// Whether the connection, which is idle, has a permit to stay so, or gets one now.
     fn permitted(&mut self) -> bool {
-        self.permit = self.permit
-            || self
-                .idle_room
-                .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
-                .is_ok();
-        self.permit
+        if self.permit.is_none() {
+            self.permit = self.idle_room.try_take();
+        }
+        self.permit.is_some()
     }
     fn leave_idle(&mut self) {
-        if std::mem::take(&mut self.permit) {
-            self.idle_room.fetch_add(1, SeqCst);
-        }
+        self.permit = None;
     }
 }
 impl Shared {
@@ -802,18 +795,13 @@ impl Entry {
     }
     /// Installed at checkin while the initial reservation is held. Returns when
     /// that was, in the order of `count`.
-    pub fn join(
-        &self,
-        idle_room: Arc<AtomicUsize>,
-        waiting: Arc<Waiting>,
-        count: &Arc<Sequence>,
-    ) -> Stamp {
+    pub fn join(&self, idle_room: Permits, waiting: Arc<Waiting>, count: &Arc<Sequence>) -> Stamp {
         let mut shared = self.cap.lock();
         let opened = count.issue();
         let cap: Weak<Capacity> = Arc::downgrade(&self.cap);
         shared.site = Some(Site {
             idle_room,
-            permit: false,
+            permit: None,
             waiting,
             cap,
             opened,

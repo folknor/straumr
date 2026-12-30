@@ -61,7 +61,7 @@ async fn a_held_dial_has_bounded_waiters_and_cancellation_reclaims_admission() {
     assert!(poll_once(&mut next).await.is_none());
     ticket.failed(Error::new(ErrorKind::Connect));
     assert_eq!(next.await.err().unwrap().kind(), ErrorKind::Connect);
-    assert_eq!(pool.pending.load(SeqCst), 1);
+    assert_eq!(pool.pending.available(), 1);
 }
 
 /// The time stands still, so all of it happens at one instant.

@@ -149,7 +149,7 @@ fn observing_the_pending_count_does_not_occupy_a_dial() {
         session::Sequence::default().issue(),
         Some(NonZeroUsize::MIN),
     );
-    let observer = Arc::clone(&origin.pending);
+    let observer = Arc::clone(&origin.pending.0);
     let dial = origin.begin_dial();
     assert_eq!(origin.dialing(), 1);
     drop(dial);

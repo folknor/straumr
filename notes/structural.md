@@ -2775,18 +2775,6 @@ Consequences in this scope:
 
 `straumr_time::Timeout::{Off, After}` exists. `TimedSocket` and `dial::blocking::Stream` store `Option<Duration>`. The server's taken-over `Stream` takes a raw `Duration` with `MAX` as off. `Dialer::with_timeout`, `with_tcp_keepalive` and `with_attempt_delay` use the sentinel. `conn/timers.rs` defines its own `Timeout`. The three blocking streams are alternatives for the same `WebSocket<S>`, yet `set_read_timeout` has two signatures. Use `straumr_time::Timeout` throughout.
 
-## STR-156 - Two `pending` counters that count in opposite directions
-
-*Hunter `http-client`; paths relative to `crates/straumr-http/src/`.*
-
-In `client/pool.rs`, `Pool::pending` and `Origin::pending` are both `Arc<AtomicUsize>`.
-`Pool::pending` holds the *remaining* registrations for shared dials: it starts at the limit,
-`Waiting::admit` takes one away, `Permit` gives it back. `Origin::pending` holds the dials *under
-way*: it starts at zero, `begin_dial` adds one, `PendingDial` takes it away. `idle_room` is a
-third of the same type, counting down. Passing the wrong one compiles. A `Permits` type
-(`try_take() -> Option<Permit>`) for the two that count down and an `InFlight` type for the other
-settle it.
-
 ## STR-160 - Carry the checked request target into the HTTP/1 writer
 
 `straumr-http::OriginHost` retains the parsed authority and origin form for the

@@ -41,7 +41,7 @@ use pipe::{Bin, Capacity, Ending, Expiry, Job, JobId, Line, Next, Queued, Ready}
 pub(crate) use pipe::{Entry, Head, Loss, Progress, Reservation};
 pub(crate) use slots::{Slot, Slots};
 use waiting::Calls;
-pub(crate) use waiting::{Claim, Waiter, Waiting};
+pub(crate) use waiting::{Claim, Permits, Waiter, Waiting};
 
 mod pipe;
 mod submission;

@@ -25,7 +25,7 @@ pub(super) struct Pool {
     count: Arc<session::Sequence>,
     slots: Arc<Slots>,
     turn: Duration,
-    pending: Arc<AtomicUsize>,
+    pending: session::Permits,
     max_origins: OriginCount,
     max_connections_per_host: ConnectionsPerHost,
     max_idle: Option<NonZeroUsize>,
@@ -133,18 +133,21 @@ struct Schedule {
 
 struct Origin {
     last_checkout: Stamp,
-    idle_room: Arc<AtomicUsize>,
+    idle_room: session::Permits,
     connections: Vec<Connection>,
     /// The pool never owns the failure of a dial: its cause can itself own a client or a
     /// response. A gate that has one leaves this map first.
     routes: HashMap<RouteKey, Schedule>,
     paths: HashMap<PathKey, Known>,
-    pending: Arc<AtomicUsize>,
+    pending: InFlight,
 }
 
 /// Only admission mints a permit. Cancellation and successful publication
 /// both release exactly one, regardless of references to the counter.
 struct PendingDial(Arc<AtomicUsize>);
+
+#[derive(Default)]
+struct InFlight(Arc<AtomicUsize>);
 
 impl Drop for PendingDial {
     fn drop(&mut self) {
@@ -156,11 +159,11 @@ impl Origin {
     fn new(number: Stamp, max_idle: Option<NonZeroUsize>) -> Self {
         Self {
             last_checkout: number,
-            idle_room: Arc::new(AtomicUsize::new(max_idle.map_or(0, NonZeroUsize::get))),
+            idle_room: session::Permits::new(max_idle.map_or(0, NonZeroUsize::get)),
             connections: Vec::new(),
             routes: HashMap::new(),
             paths: HashMap::new(),
-            pending: Arc::default(),
+            pending: InFlight::default(),
         }
     }
 
@@ -223,11 +226,11 @@ impl Origin {
     }
 
     fn begin_dial(&mut self) -> PendingDial {
-        self.pending.fetch_add(1, SeqCst);
-        PendingDial(Arc::clone(&self.pending))
+        self.pending.0.fetch_add(1, SeqCst);
+        PendingDial(Arc::clone(&self.pending.0))
     }
     fn dialing(&self) -> usize {
-        self.pending.load(SeqCst)
+        self.pending.0.load(SeqCst)
     }
 
     fn evictable(&self) -> bool {
@@ -382,7 +385,7 @@ impl DialTicket {
             return Err(Error::invariant());
         };
         let waiting = origin.waiting(&route, pool.turn);
-        let opened = entry.join(Arc::clone(&origin.idle_room), waiting, &pool.count);
+        let opened = entry.join(origin.idle_room.clone(), waiting, &pool.count);
         origin.connections.push(Connection {
             route,
             protocol,
@@ -447,7 +450,7 @@ impl Pool {
             count: Arc::default(),
             slots: Slots::new(cfg.limits.connections, purpose),
             turn: OFFER_TIME,
-            pending: Arc::new(AtomicUsize::new(cfg.limits.pending_dials.0)),
+            pending: session::Permits::new(cfg.limits.pending_dials.0),
             max_origins: cfg.limits.origins,
             max_connections_per_host: cfg.max_connections_per_host,
             max_idle: cfg.idle_pool.map(|p| p.max_per_host),

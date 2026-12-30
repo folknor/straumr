@@ -14,12 +14,7 @@ impl ConnectStage {
 
 impl Dispatch {
     pub(crate) fn join(self, other: Self) -> Self {
-        use Dispatch::*;
-        match (self, other) {
-            (Sent, _) | (_, Sent) => Sent,
-            (MaybeSent, _) | (_, MaybeSent) => MaybeSent,
-            (NotSent, NotSent) => NotSent,
-        }
+        self.max(other)
     }
 }
 

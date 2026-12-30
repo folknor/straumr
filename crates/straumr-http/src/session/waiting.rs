@@ -133,10 +133,36 @@ pub(crate) struct Waiter {
     _permit: Permit,
 }
 
-struct Permit(Arc<AtomicUsize>);
+#[derive(Clone, Default)]
+pub(crate) struct Permits {
+    free: Arc<AtomicUsize>,
+}
+impl Permits {
+    pub(crate) fn new(count: usize) -> Self {
+        Self {
+            free: Arc::new(AtomicUsize::new(count)),
+        }
+    }
+    pub(super) fn try_take(&self) -> Option<Permit> {
+        self.free
+            .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+            .ok()?;
+        Some(Permit(self.clone()))
+    }
+    #[cfg(test)]
+    pub(crate) fn available(&self) -> usize {
+        self.free.load(SeqCst)
+    }
+    #[cfg(test)]
+    pub(super) fn set_available(&self, count: usize) {
+        self.free.store(count, SeqCst);
+    }
+}
+
+pub(super) struct Permit(Permits);
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.0.fetch_add(1, SeqCst);
+        self.0.free.fetch_add(1, SeqCst);
     }
 }
 
@@ -185,16 +211,11 @@ impl Waiting {
     /// The caller can use connections that came into the pool after `after`. None admits any age.
     #[cfg(test)]
     fn join(self: Arc<Self>, after: Option<Stamp>) -> Waiter {
-        self.admit(after, &Arc::new(AtomicUsize::new(1))).unwrap()
+        self.admit(after, &Permits::new(1)).unwrap()
     }
 
-    pub(crate) fn admit(
-        self: Arc<Self>,
-        after: Option<Stamp>,
-        free: &Arc<AtomicUsize>,
-    ) -> Option<Waiter> {
-        free.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).ok()?;
-        let permit = Permit(Arc::clone(free));
+    pub(crate) fn admit(self: Arc<Self>, after: Option<Stamp>, free: &Permits) -> Option<Waiter> {
+        let permit = free.try_take()?;
         let mut table = self.lock();
         table.last = table.last.checked_add(1)?;
         let id = WaiterId(table.last);
@@ -385,26 +406,25 @@ impl Drop for Waiter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn exhausted_identities_return_the_admission_permit() {
         let waiting = Arc::new(Waiting::default());
         waiting.lock().last = u64::MAX;
-        let free = Arc::new(AtomicUsize::new(1));
+        let free = Permits::new(1);
         assert!(waiting.admit(None, &free).is_none());
-        assert_eq!(free.load(SeqCst), 1);
+        assert_eq!(free.available(), 1);
     }
 
     struct Route {
-        room: Arc<AtomicUsize>,
+        room: Permits,
         waiting: Arc<Waiting>,
         count: Arc<Sequence>,
     }
     impl Route {
         fn new(permits: usize) -> Self {
             Self {
-                room: Arc::new(AtomicUsize::new(permits)),
+                room: Permits::new(permits),
                 waiting: Arc::default(),
                 count: Arc::default(),
             }
@@ -415,7 +435,7 @@ mod tests {
         fn open(&self) -> (Entry, Reservation, Line) {
             let opened = Entry::open(connection(), Protocol::Http1, 1, None, None);
             let waiting = Arc::clone(&self.waiting);
-            opened.0.join(Arc::clone(&self.room), waiting, &self.count);
+            opened.0.join(self.room.clone(), waiting, &self.count);
             opened
         }
     }

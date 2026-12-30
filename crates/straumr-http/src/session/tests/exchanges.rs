@@ -43,21 +43,18 @@ fn retirement_blocks_reservations_and_preserves_the_first_reason() {
 
 #[test]
 fn idle_room_follows_reuse_retirement_and_the_last_reader() {
-    use std::sync::atomic::AtomicUsize;
-
-    let room = Arc::new(AtomicUsize::new(1));
+    let room = Permits::new(1);
     let (mut w, first) = wired(h1);
-    w.entry
-        .join(Arc::clone(&room), Arc::default(), &Arc::default());
+    w.entry.join(room.clone(), Arc::default(), &Arc::default());
     drop(first);
-    assert_eq!(room.load(SeqCst), 0);
+    assert_eq!(room.available(), 0);
     let next = w.entry.reserve().unwrap();
-    assert_eq!(room.load(SeqCst), 1);
+    assert_eq!(room.available(), 1);
     let mut call = w.sent(next, Body::empty());
     w.received(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
     let (_, reader) = call.answer().unwrap();
     let (other, held, _line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
-    other.join(Arc::clone(&room), Arc::default(), &Arc::default());
+    other.join(room.clone(), Arc::default(), &Arc::default());
     drop(held);
     assert!(other.idle());
     let woken = Arc::new(Woken::default());
@@ -65,20 +62,20 @@ fn idle_room_follows_reuse_retirement_and_the_last_reader() {
     drop(reader);
     assert!(woken.0.load(SeqCst), "the pump counts the time from now on");
     assert!(w.entry.excess() && !w.entry.leaving());
-    assert_eq!(room.load(SeqCst), 0);
+    assert_eq!(room.available(), 0);
     drop(other);
-    assert_eq!(room.load(SeqCst), 1);
+    assert_eq!(room.available(), 1);
     assert!(!w.entry.excess() && w.entry.idle());
-    assert_eq!(room.load(SeqCst), 0);
+    assert_eq!(room.available(), 0);
     w.entry.capacity().drain(Retirement::PoolClosed);
-    assert_eq!(room.load(SeqCst), 1);
+    assert_eq!(room.available(), 1);
 }
 
 /// One that is idle beyond the limit of its origin.
-fn excess() -> (Entry, Line, Arc<std::sync::atomic::AtomicUsize>) {
-    let room = Arc::default();
+fn excess() -> (Entry, Line, Permits) {
+    let room = Permits::default();
     let (entry, held, line) = Entry::open(connection(), Protocol::Http1, 1, None, None);
-    entry.join(Arc::clone(&room), Arc::default(), &Arc::default());
+    entry.join(room.clone(), Arc::default(), &Arc::default());
     drop(held);
     assert!(entry.excess());
     (entry, line, room)
@@ -117,15 +114,15 @@ fn a_permit_that_came_back_keeps_an_excess_connection() {
         let (cap, idle) = (entry.capacity(), IDLE);
         let now = Instant::now();
         cap.expire(now, idle);
-        room.store(1, SeqCst);
+        room.set_available(1);
         let late = now + EXCESS_TIME;
         if asked {
             // Its place is free, whatever the pump has seen.
             assert!(entry.reserve_at(late, Claim::Any).is_some());
-            assert_eq!(room.load(SeqCst), 0, "it is idle again");
+            assert_eq!(room.available(), 0, "it is idle again");
         } else {
             assert_eq!(cap.expire(late, idle), Expiry::At((now + idle).into()));
-            assert_eq!(room.load(SeqCst), 0);
+            assert_eq!(room.available(), 0);
         }
         assert!(entry.idle());
     }
@@ -141,9 +138,8 @@ fn the_time_of_an_excess_connection_begins_with_the_last_reader_and_ends_with_it
         (idle - EXCESS_TIME / 2, idle),
     ] {
         let (mut w, first) = wired(h1);
-        let room = Arc::<std::sync::atomic::AtomicUsize>::default();
-        w.entry
-            .join(Arc::clone(&room), Arc::default(), &Arc::default());
+        let room = Permits::default();
+        w.entry.join(room.clone(), Arc::default(), &Arc::default());
         let mut call = w.sent(first, Body::empty());
         w.received(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
         let (_, reader) = call.answer().unwrap();
@@ -155,10 +151,10 @@ fn the_time_of_an_excess_connection_begins_with_the_last_reader_and_ends_with_it
         );
         drop(reader);
         assert_eq!(cap.expire(now + held, idle), Expiry::At((now + end).into()));
-        room.store(usize::from(end == idle), SeqCst);
+        room.set_available(usize::from(end == idle));
         assert_eq!(cap.expire(now + end, idle), Expiry::Expired);
         let end = cap.close(None).unwrap().end;
-        let reason = if room.load(SeqCst) == 0 {
+        let reason = if room.available() == 0 {
             Retirement::IdleLimit
         } else {
             Retirement::IdleTimeout
