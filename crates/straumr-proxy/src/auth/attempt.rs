@@ -1,17 +1,30 @@
 //! A CONNECT request can receive a challenge only after its entire head
 //! has gone out. Its selected scheme therefore also identifies what was sent.
 use super::{
-    Answer, Challenges, Exchange, LoginScheme, LoginVerdict, Next, Nonces, Proof, Seen, Selected,
-    Sent,
+    Answer, Challenges, Exchange, HttpLogin, Judgement, LoginScheme, LoginVerdict, Next, Nonces,
+    Proof, Refusal, Seen, Selected, Sent,
 };
 use crate::{Error, Proxy, Result};
+use std::sync::Arc;
 use straumr_crypto::rng::EntropySource;
+type Password = Arc<crate::Credentials>;
+
+/// What the next write would disclose. Only the last case spends
+/// a password turn, even when all fields must be kept private.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Disclosure {
+    Public,
+    Private,
+    Password,
+}
 
 pub(crate) enum Attempt {
-    Anonymous(Option<Selected>),
+    Anonymous,
+    Waiting(Password),
+    Provider(Selected),
     Custom,
-    Basic,
-    Digest(Answer),
+    Basic(Password),
+    Digest(Password, Answer),
     Exchange(Active),
 }
 pub(crate) struct Active {
@@ -25,18 +38,20 @@ impl Active {
         self.identity.is_configured()
     }
     pub fn disclosed(&self) -> bool {
-        self.configured() && self.proof != Proof::None
+        self.identity.disclosed(self.proof)
     }
-    pub fn finish(self, token: &[u8]) -> Result<()> {
-        Ok(self.exchange.finish(token)?)
+    pub fn finish(self, token: &[u8], news: &mut super::News) -> Result<()> {
+        self.exchange
+            .finish(token)
+            .map_err(|e| news.provider(self.identity, self.proof, e))
     }
 }
 pub(crate) enum Plan {
     Start(Selected, LoginScheme),
     Initial(Active),
     Continue(Active, Vec<u8>),
-    Digest(Next),
-    Basic,
+    Digest(Password, Next),
+    Basic(Password),
 }
 pub(crate) enum PreparedStep {
     Started(Active),
@@ -53,25 +68,27 @@ type FinalToken = (Active, Vec<u8>);
 
 impl Attempt {
     pub fn initial(
-        proxy: &Proxy,
-        provider: Option<Selected>,
+        route: HttpLogin<Selected>,
         nonces: &Nonces,
         method: &str,
         uri: &str,
         entropy: &dyn EntropySource,
     ) -> Result<Prepared> {
         let seen = nonces.look();
-        let (login, authorization) = if proxy.has_custom_authorization() {
-            (Self::Custom, proxy.authorization.clone())
-        } else if provider.is_some() {
-            (Self::Anonymous(provider), None)
-        } else if let Some((login, answer)) = proxy.credentials.as_ref().zip(nonces.unasked()) {
-            let value = answer.authorization(login, method, uri, entropy)?;
-            (Self::Digest(answer), Some(value))
-        } else if let Some(value) = proxy.preemptive_basic() {
-            (Self::Basic, Some(value))
-        } else {
-            (Self::Anonymous(None), None)
+        let (login, authorization) = match route {
+            HttpLogin::Anonymous => (Self::Anonymous, None),
+            HttpLogin::Header(header) => (Self::Custom, Some(header)),
+            HttpLogin::Provider(selected) => (Self::Provider(selected), None),
+            HttpLogin::Password(login) => {
+                if let Some(answer) = nonces.unasked() {
+                    let value = answer.authorization(&login, method, uri, entropy)?;
+                    (Self::Digest(login, answer), Some(value))
+                } else if let Ok(value) = login.basic() {
+                    (Self::Basic(login), Some(value))
+                } else {
+                    (Self::Waiting(login), None)
+                }
+            }
         };
         Ok(Prepared {
             login,
@@ -83,120 +100,105 @@ impl Attempt {
     /// A concurrent challenge can supersede a prepared Basic header. Only
     /// a writer that can still replace the entire head may switch schemes.
     pub fn recheck(&self, nonces: &Nonces, replaceable: bool) -> Result<Option<Plan>> {
-        if !matches!(self, Self::Basic) || !nonces.wants_digest() {
+        let Self::Basic(password) = self else {
+            return Ok(None);
+        };
+        if !nonces.wants_digest() {
             Ok(None)
         } else if replaceable {
-            Ok(Some(Plan::Digest(Next::Current)))
+            Ok(Some(Plan::Digest(Arc::clone(password), Next::Current)))
         } else {
             Err(Error::AuthenticationRequired)
         }
     }
 
-    /// Of the proxy's credentials.
-    pub(crate) fn sent(&self) -> Sent<'_> {
+    pub fn disclosure(&self) -> Disclosure {
         match self {
-            Self::Digest(answer) => Sent::Digest(answer),
-            Self::Basic => Sent::Credentials,
-            Self::Exchange(active) if active.disclosed() => Sent::Credentials,
-            Self::Anonymous(_) | Self::Custom | Self::Exchange(_) => Sent::Anonymous,
+            Self::Anonymous | Self::Waiting(_) | Self::Provider(_) => Disclosure::Public,
+            Self::Basic(_) | Self::Digest(..) => Disclosure::Password,
+            Self::Exchange(active) if active.disclosed() => Disclosure::Password,
+            Self::Exchange(_) | Self::Custom => Disclosure::Private,
         }
     }
-
-    pub fn carries_secret(&self) -> bool {
-        !matches!(self, Self::Anonymous(_))
-    }
-
-    /// Whether what goes out is made of the proxy's credentials.
-    pub fn sends_credentials(&self) -> bool {
-        !matches!(self.sent(), Sent::Anonymous)
+    pub fn response(&self, status: straumr_http_core::Status, nonces: &Nonces) -> LoginVerdict {
+        match self {
+            Self::Exchange(active)
+                if active.disclosed()
+                    && status.class() == straumr_http_core::StatusClass::Success =>
+            {
+                LoginVerdict::Accepted
+            }
+            Self::Basic(_) => Sent::Basic.response(status, nonces),
+            Self::Digest(_, answer) => Sent::Digest(answer).response(status, nonces),
+            _ => LoginVerdict::Unknown,
+        }
     }
 
     pub fn connection_bound(&self) -> bool {
         matches!(self, Self::Exchange(_))
     }
 
-    fn digest(
-        proxy: &Proxy,
-        answer: &Answer,
-        authority: &str,
-        entropy: &dyn EntropySource,
-    ) -> Result<http::HeaderValue> {
-        let login = proxy
-            .credentials
-            .as_ref()
-            .ok_or(Error::AuthenticationRequired)?;
-        answer.authorization(login, "CONNECT", authority, entropy)
+    /// Only a complete head gives evidence of disclosure. Keep the
+    /// password available for checking offers on an interrupted request.
+    #[cfg(feature = "http-connector")]
+    pub fn interrupted(self, seen: &mut Seen, nonces: &Nonces) -> Self {
+        match self {
+            Self::Digest(c, _) => {
+                *seen = nonces.look();
+                Self::Waiting(c)
+            }
+            Self::Basic(c) | Self::Waiting(c) => Self::Waiting(c),
+            _ => Self::Anonymous,
+        }
     }
 
     /// What a 407 says about the credentials that were sent, and how to answer it.
     /// `seen` is what was known when the request was made.
-    pub fn judge(
-        self,
-        proxy: &Proxy,
-        offers: &Challenges,
-        nonces: &Nonces,
-        seen: &Seen,
-    ) -> (LoginVerdict, Result<Plan>) {
-        let unknown = LoginVerdict::Unknown;
-        match self {
-            Self::Custom => return (unknown, Err(Error::REFUSED)),
+    pub fn judge(self, offers: &Challenges, nonces: &Nonces, seen: &Seen) -> Result<Judgement> {
+        use Judgement::{Continue, Refused, Required};
+        let (password, sent) = match self {
+            Self::Anonymous => return Ok(Required),
+            Self::Custom => return Ok(Refused(Refusal::Header)),
             Self::Exchange(active) => {
-                let token = if active.proof == Proof::Complete {
-                    None
-                } else {
-                    match offers.token(active.scheme) {
-                        Ok(token) => token,
-                        Err(e) => return (unknown, Err(e)),
-                    }
-                };
-                // Another bare challenge means the last token was refused.
-                return match token {
-                    Some(token) => (unknown, Ok(Plan::Continue(active, token))),
-                    None if active.disclosed() => (LoginVerdict::Refused, Err(Error::REFUSED)),
-                    None => (unknown, Err(Error::REFUSED)),
-                };
-            }
-            Self::Anonymous(Some(ref selected)) => {
-                let schemes = selected.provider.schemes().iter().copied();
-                if let Some(scheme) = schemes.into_iter().find(|&s| offers.offers(s)) {
-                    return (unknown, Ok(Plan::Start(selected.clone(), scheme)));
+                if active.proof != Proof::Complete
+                    && let Some(token) = offers.token(active.scheme)?
+                {
+                    return Ok(Continue(Plan::Continue(active, token)));
                 }
+                return Ok(Refused(Refusal::exchange(active.disclosed())));
             }
-            Self::Anonymous(None) | Self::Basic | Self::Digest(_) => {}
-        }
-        if !proxy.has_credentials() {
-            return (unknown, Err(Error::AuthenticationRequired));
-        }
-        let (verdict, next) = LoginVerdict::judge(
-            straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED,
-            self.sent(),
-            offers,
-            nonces,
-            seen,
-        );
-        let plan = match (verdict, next) {
-            (_, Some(next)) => Ok(Plan::Digest(next)),
-            (LoginVerdict::Exhausted, None) => {
-                Err(Error::DigestRenewalExhausted { remembered: false })
+            Self::Provider(selected) => {
+                let scheme = selected
+                    .provider
+                    .schemes()
+                    .iter()
+                    .copied()
+                    .find(|&s| offers.offers(s));
+                if let Some(scheme) = scheme {
+                    return Ok(Continue(Plan::Start(selected, scheme)));
+                }
+                let Some(c) = selected.fallback() else {
+                    return Ok(Required);
+                };
+                (c, Sent::Anonymous)
             }
-            (LoginVerdict::Refused, None) => Err(Error::REFUSED),
-            _ if matches!(self, Self::Anonymous(_)) && offers.basic() => Ok(Plan::Basic),
-            _ => Err(Error::AuthenticationRequired),
+            Self::Waiting(c) => (c, Sent::Anonymous),
+            Self::Basic(c) => (c, Sent::Basic),
+            Self::Digest(c, ref answer) => (c, Sent::Digest(answer)),
         };
-        (verdict, plan)
+        Ok(sent.challenge(password, offers, nonces, seen))
     }
 
     pub fn take(&mut self) -> Self {
-        std::mem::replace(self, Self::Anonymous(None))
+        std::mem::replace(self, Self::Anonymous)
     }
     pub fn success(
         self,
         status: straumr_http_core::Status,
         offers: &Challenges,
         nonces: &Nonces,
-        seen: &Seen,
     ) -> Result<(LoginVerdict, Option<FinalToken>)> {
-        let (verdict, _) = LoginVerdict::judge(status, self.sent(), offers, nonces, seen);
+        let verdict = self.response(status, nonces);
         let finish = match self {
             Self::Exchange(active) => offers.token(active.scheme)?.map(|token| (active, token)),
             _ => None,
@@ -208,14 +210,10 @@ impl Plan {
     /// Forwarding leaves replay to HTTP. Check what a new request would
     /// use, without publishing a late offer or spending a nonce count.
     #[cfg(feature = "http-connector")]
-    pub fn check_forward(&self, proxy: &Proxy, nonces: &Nonces) -> Result<()> {
+    pub fn check_forward(&self, nonces: &Nonces) -> Result<()> {
         match self {
-            Self::Basic => proxy.basic_authorization().map(drop),
-            Self::Digest(_) => {
-                let login = proxy
-                    .credentials
-                    .as_ref()
-                    .ok_or(Error::AuthenticationRequired)?;
+            Self::Basic(c) => c.basic().map(drop),
+            Self::Digest(login, _) => {
                 let answer = nonces
                     .unasked()
                     .ok_or(Error::Internal(crate::Invariant::LoginPlan))?;
@@ -227,15 +225,12 @@ impl Plan {
         }
     }
 
-    pub fn identity(&self) -> bool {
+    pub fn needs_credentials(&self) -> bool {
         match self {
-            Self::Start(selected, _) => selected.identity.is_configured(),
+            Self::Start(selected, _) => selected.identity().is_configured(),
             Self::Initial(active) | Self::Continue(active, _) => active.configured(),
-            Self::Digest(_) | Self::Basic => true,
+            Self::Digest(..) | Self::Basic(_) => true,
         }
-    }
-    pub fn disclosed(&self) -> bool {
-        matches!(self,Self::Continue(active,_) if active.disclosed())
     }
     pub fn carry_out(
         self,
@@ -243,6 +238,7 @@ impl Plan {
         authority: &str,
         nonces: &Nonces,
         entropy: &dyn EntropySource,
+        news: &mut super::News,
     ) -> Result<PreparedStep> {
         let send = |mut active: Active, out: super::LoginOutput| {
             active.proof = out.proof;
@@ -251,34 +247,41 @@ impl Plan {
         };
         Ok(match self {
             Self::Start(selected, scheme) => PreparedStep::Started(Active {
-                exchange: selected.provider.start(scheme, proxy)?,
+                exchange: selected
+                    .provider
+                    .start(scheme, proxy)
+                    .map_err(|e| news.provider(selected.identity(), Proof::None, e))?,
                 scheme,
-                identity: selected.identity,
+                identity: selected.identity(),
                 proof: Proof::None,
             }),
             Self::Initial(mut active) => {
-                let out = active.exchange.initial()?;
+                let out = active
+                    .exchange
+                    .initial()
+                    .map_err(|e| news.provider(active.identity, active.proof, e))?;
                 send(active, out)
             }
             Self::Continue(mut active, token) => {
-                let out = active.exchange.respond(&token)?;
+                let out = active
+                    .exchange
+                    .respond(&token)
+                    .map_err(|e| news.provider(active.identity, active.proof, e))?;
                 send(active, out)
             }
-            Self::Basic => {
+            Self::Basic(c) => {
                 // This is an answer to a Basic-only challenge. A cached
                 // Digest nonce cannot turn that into a Digest challenge.
-                Attempt::Basic.recheck(nonces, false).map(drop)?;
-                let value = proxy
-                    .basic_authorization()?
-                    .ok_or(Error::AuthenticationRequired)?;
-                PreparedStep::Send(Attempt::Basic, value)
+                let login = Attempt::Basic(Arc::clone(&c));
+                login.recheck(nonces, false).map(drop)?;
+                PreparedStep::Send(login, c.basic()?)
             }
-            Self::Digest(next) => {
+            Self::Digest(c, next) => {
                 let answer = nonces
                     .answer(next)
                     .ok_or(Error::Internal(crate::Invariant::LoginPlan))?;
-                let value = Attempt::digest(proxy, &answer, authority, entropy)?;
-                PreparedStep::Send(Attempt::Digest(answer), value)
+                let value = answer.authorization(&c, "CONNECT", authority, entropy)?;
+                PreparedStep::Send(Attempt::Digest(c, answer), value)
             }
         })
     }

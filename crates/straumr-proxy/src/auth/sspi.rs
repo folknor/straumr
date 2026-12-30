@@ -89,7 +89,7 @@ impl LoginProvider for Sspi {
         Ok(Box::new(Client::new(
             scheme,
             &proxy.host(),
-            proxy.credentials.as_ref(),
+            proxy.http_password(),
         )?))
     }
 }
@@ -334,9 +334,13 @@ mod tests {
                 (SEC_E_NO_CREDENTIALS, false),
             ] {
                 let failure = SspiFailure { operation, status };
-                let error = crate::Error::from(Error::from(failure));
+                let error = crate::auth::News::none().provider(
+                    crate::LoginIdentity::INDEPENDENT,
+                    crate::Proof::None,
+                    Error::from(failure),
+                );
                 let cause = match &error {
-                    crate::Error::LoginDenied(cause) if denied => cause,
+                    crate::Error::LoginDenied { cause, .. } if denied => cause,
                     crate::Error::LoginProvider(cause) if !denied => cause,
                     _ => panic!("{error:?}"),
                 };

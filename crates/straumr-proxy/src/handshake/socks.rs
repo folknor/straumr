@@ -1,6 +1,6 @@
 //! SOCKS 4/4a and SOCKS 5 handshakes.
 use crate::{
-    Credentials, Error, Proxy, Result, Target,
+    Error, Proxy, Result, Target,
     auth::{LoginVerdict, News},
     handshake::Phase,
     secret::SecretBuf,
@@ -14,7 +14,11 @@ pub(super) struct Socks4 {
     pub carries_user: bool,
 }
 impl Socks4 {
-    pub fn new(proxy: &Proxy, target: &Target) -> Result<(Self, Phase)> {
+    pub fn new(
+        proxy: &Proxy,
+        target: &Target,
+        user: Option<&crate::auth::SocksUser>,
+    ) -> Result<(Self, Phase)> {
         let mut out = SecretBuf::default();
         out.push(&[4, 1]);
         out.push(&target.port().to_be_bytes());
@@ -45,8 +49,8 @@ impl Socks4 {
             }
         };
         // Proxy::with_credentials refused a NUL in the user and a password.
-        if let Some(c) = &proxy.credentials {
-            out.push(&c.user);
+        if let Some(c) = user {
+            out.push(c.bytes());
         }
         out.push(&[0]);
         if let Some(name) = name {
@@ -54,10 +58,7 @@ impl Socks4 {
             out.push(&[0]);
         }
 
-        let carries_user = proxy
-            .credentials
-            .as_ref()
-            .is_some_and(|c| !c.user.is_empty());
+        let carries_user = user.is_some_and(|c| !c.bytes().is_empty());
         Ok((
             Self {
                 reply: Vec::with_capacity(8),
@@ -98,17 +99,21 @@ pub(super) struct Socks5 {
     pub news: News,
 }
 enum State {
-    Method(Option<Credentials>),
+    Method(Option<crate::auth::SocksPassword>),
     Login,
     Reply,
 }
 
 impl Socks5 {
-    pub fn new(proxy: &Proxy, target: &Target) -> Result<(Self, Phase)> {
+    pub fn new(
+        proxy: &Proxy,
+        target: &Target,
+        login: Option<crate::auth::SocksPassword>,
+    ) -> Result<(Self, Phase)> {
         if proxy.scheme().resolves_locally() && target.ip().is_none() {
             return Err(Error::Invalid(crate::InvalidInput::UnresolvedSocks5Target));
         }
-        let methods = if proxy.has_credentials() {
+        let methods = if login.is_some() {
             &[5, 2, 0, 2][..]
         } else {
             &[5, 1, 0]
@@ -116,7 +121,7 @@ impl Socks5 {
         let mut out = SecretBuf::default();
         out.push(methods);
         let this = Self {
-            state: State::Method(proxy.credentials.clone()),
+            state: State::Method(login),
             request: Self::request(target)?,
             buf: Vec::new(),
             news: News::none(),
@@ -195,13 +200,7 @@ impl Socks5 {
             State::Method(credentials) => match (code, credentials) {
                 (0, _) => self.connect(),
                 (2, Some(c)) => {
-                    let lengths = c.socks_lengths()?;
-                    let mut login = SecretBuf::with_capacity(3 + c.user.len() + c.password.len());
-                    login.push(&[1, lengths.user.get()]);
-                    login.push(&c.user);
-                    login.push(&[lengths.password]);
-                    login.push(&c.password);
-
+                    let login = c.encode();
                     self.state = State::Login;
                     Phase::send(login)
                 }
@@ -215,8 +214,9 @@ impl Socks5 {
 
             State::Login => {
                 if code != 0 {
-                    self.news.is(LoginVerdict::Refused);
-                    return Err(Error::REFUSED);
+                    let refusal = crate::auth::Refusal::Password;
+                    self.news.is(refusal.verdict());
+                    return Err(refusal.error());
                 }
                 self.news.is(LoginVerdict::Accepted);
                 self.connect()

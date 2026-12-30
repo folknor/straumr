@@ -4952,43 +4952,6 @@ pub enum ConnectFailure { Lookup(LookupError), OutOfTime, OriginTls(..), Route(.
 
 `FailedRoute.error` is then a `RouteError`. `ConnectError::route() == None` stops meaning three things at once (lookup failed, no time for the next route, origin TLS could not be set up before a route was chosen). Its `Display` says "no route to the target could be tried" for all three.
 
-## STR-276 - The login of a proxy is two independent options
-
-*Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`Proxy` holds `credentials: Option<Credentials>` and `authorization: Option<HeaderValue>` beside `connect_headers`. Both can be set. The header wins, by a rule repeated wherever it matters (CON-158). For SOCKS the header means nothing (BUG-124). `ConfiguredLogins::apply` fills `credentials` whether or not `authorization` is set.
-
-```rust
-enum ProxyLogin {
-    None,
-    Password(Credentials),
-    Header(HeaderValue),     // only over HTTP
-}
-```
-
-If it is built with the scheme, the wrong pairs cannot exist: `Socks4 { user }`, `Socks5 { user: BoundedUser, password: BoundedPassword }`, `Http { login, connect_headers }`. That also ends the second validation in `Socks5::receive` (`socks_lengths()?` in the middle of a handshake, for a value checked by `with_credentials`).
-
-## STR-277 - A refusal says where it was found, not what follows from it
-
-*Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`AuthenticationRejected { remembered: bool }` says that the answer came from memory. What a caller needs is whether the login is now blocked, and that cannot be told. A fresh `REFUSED` comes out of `Attempt::judge` with verdict `Refused` (blocked from now on). It also comes with verdict `Unknown` for a custom header, for an exchange that had disclosed nothing, and for a provider's `AuthenticationRejected` before disclosure (not blocked, and the next attempt sends again). Error and verdict are decided in separate arms and travel as a tuple, `(LoginVerdict, Result<Plan>)`.
-
-Make the judgement one value, with the error derived from it:
-
-```rust
-enum Judgement {
-    Continue(Plan),
-    Refused(Refusal),   // Password, CallerHeader, Exchange { disclosed: bool }
-    Exhausted,
-    NoAnswer,           // nothing that we have fits the offers
-}
-```
-
-`Error` then carries the `Refusal`, and a machine caller can branch between "ask the user for a new password" and "your header was not accepted".
-
-Related: `Sent::Credentials` stands for both Basic and a disclosed exchange. The comment in `LoginVerdict::judge` ("Basic failed at a proxy that accepts Basic") holds only because `Attempt::judge` returns early for exchanges.
-
 ## STR-278 - What is known of one attempt is six separate cells
 
 *Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
@@ -5031,23 +4994,11 @@ An implementer has to call `Lookup::asking` or `Dial::trying` before each try, `
 
 `Found::Addresses` and `Found::Endpoints` differ only in whether the port in the list counts, and that rule is resolved in `Attempt::lookup`, with an exception for SOCKS. Return `Vec<IpAddr>` in the one and `Vec<SocketAddr>` in the other, and the first can have no wrong port.
 
-## STR-282 - `Assessment` reports a fact that is not there
-
-*Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`Forwarded::response` returns `Assessment { dispatch, result }` for every status. For anything but 407 the dispatch is filled with `Sent(ForwardLogin::Anonymous)`, which is false for a request that had a login. `Prepared::response` keeps that out of the diagnostics by testing the status again, and tests it once more for `refusals`. `enum Heard { Passed, Challenged { dispatch, error } }` says it once.
-
 ## STR-283 - The scheduler works on parallel vectors of indexes
 
 *Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
 
 `ProxyConnector::open` builds `routes: &[Route]`, `choices: Vec<Choice>`, `Tunnels::through: Vec<bool>` and `order: Vec<usize>`, all joined by position. `Search` wraps the index in `Position` once inside, but `DownList::order` still returns bare `usize`. Build `struct Candidate<'a> { route: &'a Route, place: ProxyRoute, login: Choice, asked: Asked }` once and pass a `Vec<Candidate>`. `report::place`, which rebuilds the `ProxyRoute` with an `unwrap` at each use, goes away too.
-
-## STR-284 - Login state allows combinations that mean nothing
-
-*Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`logins::Login` is `state`, `doubts`, `not_before`, `holder`, `turns`. Doubts, a pause and a holder make sense only for `Unknown`. `enum State { Unknown { doubts, not_before, holder }, Proven, Refused }` makes a proven login with a backoff impossible, and would shorten `wait`, `Permit::drop` and `is_needed`. `Login::pass(Option<u64>)`, which compares two options so that `None == None` also clears, becomes a method on the holder.
 
 ## STR-285 - SOCKS numbers
 

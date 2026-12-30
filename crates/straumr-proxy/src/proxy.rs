@@ -1,6 +1,7 @@
 //! Proxy endpoints, scheme vocabularies.
 use crate::{
     Credentials, Error, Result,
+    auth::{HttpLogin, Login, SocksPassword},
     host::{HostName, parse_host, parse_port, split_port},
     secret::SecretBuf,
 };
@@ -184,10 +185,9 @@ impl fmt::Debug for ProxyAddress {
 /// and never holds credentials or header values. Neither does Debug.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Proxy {
-    pub(crate) address: ProxyAddress,
-    pub(crate) credentials: Option<Credentials>,
+    address: ProxyAddress,
+    login: Login,
     pub(crate) connect_headers: Vec<(http::HeaderName, http::HeaderValue)>,
-    pub(crate) authorization: Option<http::HeaderValue>,
 }
 impl Proxy {
     /// This proxy without its login and header fields.
@@ -204,9 +204,12 @@ impl Proxy {
                 host: parse_host(host).ok_or(Error::Invalid(crate::InvalidInput::ProxyHost))?,
                 port,
             },
-            credentials: None,
+            login: match scheme.protocol() {
+                Protocol::Http(_) => Login::Http(HttpLogin::Anonymous),
+                Protocol::Socks4(_) => Login::Socks4(None),
+                Protocol::Socks5(_) => Login::Socks5(None),
+            },
             connect_headers: Vec::new(),
-            authorization: None,
         })
     }
     /// Reads `[scheme://][user[:password]@]host[:port]`. The scheme defaults
@@ -298,11 +301,18 @@ impl Proxy {
         }
         Ok(proxy)
     }
-    /// Refuses a login the proxy's SOCKS version cannot carry. An HTTP login
+    /// Refuses credentials over a caller-supplied authorization header or
+    /// a login the proxy's SOCKS version cannot carry. An HTTP login
     /// is checked when the proxy's challenge picks how it is sent.
     pub fn with_credentials(mut self, credentials: Credentials) -> Result<Self> {
-        credentials.check(self.address.scheme)?;
-        self.credentials = Some(credentials);
+        self.login = match self.login {
+            Login::Http(HttpLogin::Header(_)) => {
+                return Err(Error::Invalid(crate::InvalidInput::ConflictingLogin));
+            }
+            Login::Http(_) => Login::Http(HttpLogin::Password(std::sync::Arc::new(credentials))),
+            Login::Socks4(_) => Login::Socks4(Some(crate::auth::SocksUser::new(credentials)?)),
+            Login::Socks5(_) => Login::Socks5(Some(SocksPassword::new(credentials)?)),
+        };
         Ok(self)
     }
     /// Only HTTP and HTTPS proxies accept header fields.
@@ -316,9 +326,9 @@ impl Proxy {
             fields::{ReservedHeader, validate_field},
         };
 
-        if self.scheme().is_socks() {
+        let Login::Http(login) = &mut self.login else {
             return Err(Error::Unsupported(crate::UnsupportedFeature::SocksHeaders));
-        }
+        };
         let value = value.as_ref();
         validate_field(name, value).map_err(Error::InvalidConnect)?;
         let name = http::HeaderName::from_bytes(name.as_bytes())
@@ -333,12 +343,12 @@ impl Proxy {
             .into_header()
             .map_err(|_| Error::InvalidConnect(UsageError::InvalidHeaderValue))?;
         if role == Some(ReservedHeader::ProxyCredential) {
-            if self.authorization.is_some() {
+            if matches!(login, HttpLogin::Header(_)) {
                 return Err(Error::Invalid(
                     crate::InvalidInput::DuplicateProxyAuthorization,
                 ));
             }
-            self.authorization = Some(value);
+            *login = HttpLogin::Header(value);
         } else {
             self.connect_headers.push((name, value));
         }
@@ -354,11 +364,28 @@ impl Proxy {
     pub fn port(&self) -> u16 {
         self.address.port()
     }
-    pub(crate) fn has_custom_authorization(&self) -> bool {
-        self.authorization.is_some()
+    pub(crate) fn login(&self) -> &Login {
+        &self.login
     }
+    pub(crate) fn fill_login(&mut self, default: &Self) {
+        if self.address == default.address
+            && matches!(
+                self.login,
+                Login::Http(HttpLogin::Anonymous) | Login::Socks4(None) | Login::Socks5(None)
+            )
+        {
+            self.login.clone_from(&default.login);
+        }
+    }
+    pub(crate) fn http_password(&self) -> Option<&Credentials> {
+        match &self.login {
+            Login::Http(HttpLogin::Password(c)) => Some(c),
+            _ => None,
+        }
+    }
+    /// Includes a SOCKS 4 username. A caller-supplied header is a separate login.
     pub fn has_credentials(&self) -> bool {
-        self.credentials.is_some()
+        matches!(self.login, Login::Socks4(Some(_))) || self.login.password().is_some()
     }
 }
 impl FromStr for Proxy {
@@ -375,7 +402,7 @@ impl fmt::Display for Proxy {
 impl fmt::Debug for Proxy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Proxy({:?}", self.address.scheme)?;
-        if self.credentials.is_some() {
+        if self.has_credentials() {
             f.write_str(", credentials ***")?;
         }
         f.write_str(")")
@@ -412,7 +439,7 @@ mod tests {
                 let proxy = Proxy::new(scheme, "p", 3128).unwrap();
                 let proxy = proxy.with_header(name, "Bearer token").unwrap();
                 assert_eq!(
-                    proxy.has_custom_authorization(),
+                    matches!(proxy.login(), Login::Http(HttpLogin::Header(_))),
                     name == "Proxy-Authorization"
                 );
                 assert_eq!(
@@ -537,7 +564,10 @@ mod tests {
         }
         let escaped = Proxy::parse("http://user:12%2F34@proxy:3128").unwrap();
         assert_eq!(escaped.to_string(), "http://proxy:3128");
-        assert_eq!(escaped.credentials, Some(Credentials::new("user", "12/34")));
+        assert_eq!(
+            escaped.http_password().cloned(),
+            Some(Credentials::new("user", "12/34"))
+        );
     }
 
     #[test]
@@ -594,21 +624,24 @@ mod tests {
             }
         }
         let proxy = Proxy::parse("u%25:%2f%25@proxy/path%").unwrap();
-        assert_eq!(proxy.credentials, Some(Credentials::new("u%", "/%")));
+        assert_eq!(
+            proxy.http_password().cloned(),
+            Some(Credentials::new("u%", "/%"))
+        );
     }
 
     #[test]
     fn credentials_decode_and_stay_hidden() {
         let p = Proxy::parse("http://d%5Cuser:p%40s%C3%B8%25@proxy:3128").unwrap();
         assert_eq!(
-            p.credentials,
+            p.http_password().cloned(),
             Some(Credentials::new("d\\user", "p@s\u{f8}%"))
         );
         let p = p.with_header("X-Token", "hunter2").unwrap();
         for shown in [
             format!("{p}"),
             format!("{p:?}"),
-            format!("{:?}", p.credentials),
+            format!("{:?}", p.http_password()),
         ] {
             for secret in ["user", "p@s", "hunter2"] {
                 assert!(!shown.contains(secret));
@@ -623,7 +656,7 @@ mod tests {
         assert!(!format!("{basic:?}").contains("QWxh"));
         let colon = Proxy::parse("http://a%3Ab:c@p").unwrap();
         assert!(colon.basic_authorization().is_err());
-        assert!(colon.preemptive_basic().is_none());
+        assert!(colon.http_password().unwrap().basic().is_err());
     }
     #[test]
     fn socks_logins_are_checked_when_named() {

@@ -507,8 +507,10 @@ A refused proxy login is remembered for the credentials it was made with. The pr
 answer counts only if it answers a proof of them. A provider that says the login was denied is
 remembered too, if it uses them, and one that fails otherwise is not. A Digest login is also
 over if the proxy calls a renewed nonce stale. That says less than a refusal, so a success
-that is under way lifts it. `AuthenticationRejected { remembered }` tells a new verdict from
-the memory of one, and not who gave it.
+that is under way lifts it. `AuthenticationRejected { remembered }` distinguishes a fresh
+password refusal from a remembered one. `HeaderRejected` and `ExchangeRejected` leave
+the password alone. For `LoginDenied`, the selected identity says whether the denial
+blocks that password.
 
 ## The server
 

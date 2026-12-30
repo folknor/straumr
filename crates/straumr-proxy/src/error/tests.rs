@@ -56,8 +56,16 @@ fn reachability_for_route_selection_and_pac_fetches() {
         (Error::OriginTlsSetup(broken()), false),
         (Error::LoginProvider(Error::Io(broken()).into()), false),
         (Error::AuthenticationRequired, false),
+        (Error::HeaderRejected, false),
+        (Error::ExchangeRejected, false),
         (Error::AuthenticationRejected { remembered: false }, false),
-        (Error::LoginDenied(broken().into()), false),
+        (
+            Error::LoginDenied {
+                identity: crate::LoginIdentity::INDEPENDENT,
+                cause: broken().into(),
+            },
+            false,
+        ),
         (Error::NotReady(broken()), false),
         (
             Error::Refused {
@@ -114,7 +122,10 @@ fn foreign_text_is_in_no_debug_and_no_display() {
             source: DialError::Local(foreign()),
         },
         Error::LoginProvider(foreign().into()),
-        Error::LoginDenied(foreign().into()),
+        Error::LoginDenied {
+            identity: crate::LoginIdentity::INDEPENDENT,
+            cause: foreign().into(),
+        },
         Error::NotReady(foreign()),
         Error::SystemRead(std::sync::Arc::new(Error::SettingsProgram {
             program: SettingsHelper::Nmcli,

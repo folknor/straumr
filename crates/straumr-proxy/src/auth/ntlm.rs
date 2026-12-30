@@ -70,7 +70,7 @@ impl LoginProvider for Ntlm {
         &[LoginScheme::Ntlm]
     }
     fn start(&self, scheme: LoginScheme, proxy: &Proxy) -> Result<Box<dyn Exchange>> {
-        match (scheme, &proxy.credentials) {
+        match (scheme, proxy.http_password()) {
             (LoginScheme::Ntlm, _) if !self.policy.allows(proxy) => {
                 Err(Error::AuthenticationRequired)
             }

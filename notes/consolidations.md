@@ -2485,45 +2485,6 @@ watcher would call the same.
   thing, and `Runtime` stores `dates` and `resolver` beside the `tuning.inputs` they
   came from. `probe` is read from the tuning instead.
 
-## CON-158 - Which login does this proxy get, and does it need a turn?
-
-*Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-Every one of these asks some form of it, by its own combination of `is_socks`, `has_custom_authorization`, `has_credentials` and `provider.is_some`:
-
-- `Proxy::has_custom_authorization` and `auth::provider_for`
-- `LoginIdentity::configured`, and the check after it in `provider_for`
-- `logins::remembered`: is anything remembered (no for a custom header, no for SOCKS 4)
-- `connector::needs_password_gate`, called in `via_proxy` (twice) and in `check`
-- `forward::Mode::tunnels`: a provider forces a tunnel
-- `Attempt::initial`: header, then provider, then known nonce, then Basic, then nothing
-- `Attempt::judge`: the same precedence on the way back
-- `Plan::identity`, `Plan::disclosed`, `Active::configured`, `Active::disclosed`
-- `Handshake::holds_secret`, `needs_credentials`, `sends_credentials`: per protocol
-- `Socks5::new`: offer a password or not
-
-They agree today as far as I can see, and comments keep them so ("Keep this guard before select()", "Admission and the handshake must agree"). `Choice`, a `OnceLock` around the provider's answer, is the right idea for one of the inputs. Extend it to the whole decision:
-
-```rust
-enum LoginRoute {
-    Nothing,
-    Socks4User,                       // private, never judged
-    Password(Turn),                   // Basic, Digest, SOCKS 5
-    CallerHeader,                     // private, never judged
-    Provider { selected, identity },
-}
-```
-
-It is resolved once per candidate and handed to the ordering, admission, the handshake and `check`. Owner: `auth`.
-
-## CON-159 - `check` predicts the search by a second implementation
-
-*Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*
-
-`ProxyConnector::check` computes the reader, the order, the rule that "a refusal leaves those that come before in the list", and the password gate. `Search` with `Policy::stop_at` implements the same rules. The comment "As in `open`" is the only link. It has drifted in scope at least: `check` always assumes tunnels (`|_, _| true`), while the same connector under `HttpConnector::forward_http` orders forwarding proxies differently, and it does not apply the connector's timeout to the lookup.
-
-Owner: `Policy`. It needs no clock or socket, so `check` can drive it with a stub that answers "would fail with a remembered refusal" or "could go on", and stop at the first that could.
-
 ## CON-161 - Is it too late for this step of a proxy route?
 
 *Hunter `proxy-connect`; paths relative to `crates/straumr-proxy/src/`, and `tests/` is that of the crate.*

@@ -170,6 +170,17 @@ impl HttpConnector {
     pub fn proxies(&self) -> &ProxyConnector {
         &self.routes
     }
+    /// Check remembered refusals for this dial, including forwarding eligibility,
+    /// the address override and the request deadline. Discovery runs again on dial.
+    pub async fn check_route(&self, request: &straumr_http::Target) -> Result<(), ConnectError> {
+        let target = Target::from_url(request.origin.url()).map_err(ConnectError::without_route)?;
+        let (end, limit) = self.routes.within(&request.deadline);
+        let mode = Mode::for_request(self.forward, request, &target);
+        self.routes
+            .check_routes(&target, request.address, mode, end, limit)
+            .await
+    }
+
     /// `given`: the routes, if they were looked up before, and the time that this left.
     async fn open(
         &self,
@@ -399,9 +410,10 @@ pub(crate) fn http_error(error: ConnectError) -> HttpError {
         }
         Error::DigestRenewalExhausted { .. } => ErrorKind::ProxyDigestRenewalExhausted,
         Error::AuthenticationRequired => ErrorKind::ProxyAuthenticationRequired,
-        Error::AuthenticationRejected { .. } | Error::LoginDenied(_) => {
-            ErrorKind::ProxyAuthenticationRejected
-        }
+        Error::AuthenticationRejected { .. }
+        | Error::HeaderRejected
+        | Error::ExchangeRejected
+        | Error::LoginDenied { .. } => ErrorKind::ProxyAuthenticationRejected,
         Error::Refused { status } => ErrorKind::ProxyRefused((*status).into()),
         Error::Socks(reply) => ErrorKind::Socks(*reply),
         Error::Dial { source, .. } => {

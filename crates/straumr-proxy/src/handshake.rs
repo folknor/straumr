@@ -197,12 +197,12 @@ impl Handshake {
         limits: Limits,
         provider: Option<Arc<dyn LoginProvider>>,
     ) -> Result<Self> {
-        let provider = crate::auth::provider_for(proxy, provider);
+        let login = crate::auth::RouteLogin::select(proxy, provider);
         Self::selected(
             proxy,
             target,
             limits,
-            provider,
+            login,
             Arc::new(straumr_crypto::rng::OsRng),
             Arc::default(),
         )
@@ -212,23 +212,23 @@ impl Handshake {
         proxy: &Proxy,
         target: &Target,
         limits: Limits,
-        provider: Option<crate::auth::Selected>,
+        login: crate::auth::RouteLogin,
         entropy: Arc<dyn EntropySource>,
         nonces: Arc<Nonces>,
     ) -> Result<Self> {
         let left = limits.total_bytes();
-        let (protocol, phase) = match proxy.scheme().protocol() {
-            crate::proxy::Protocol::Http(_) => {
+        let (protocol, phase) = match login {
+            crate::auth::Login::Http(http) => {
                 let (connect, phase) =
-                    connect::Connect::new(proxy, target, limits, provider, entropy, nonces)?;
+                    connect::Connect::new(proxy, target, limits, http, entropy, nonces)?;
                 (Protocol::Connect(Box::new(connect)), phase)
             }
-            crate::proxy::Protocol::Socks4(_) => {
-                let (socks, phase) = socks::Socks4::new(proxy, target)?;
+            crate::auth::Login::Socks4(login) => {
+                let (socks, phase) = socks::Socks4::new(proxy, target, login.as_ref())?;
                 (Protocol::Socks4(socks), phase)
             }
-            crate::proxy::Protocol::Socks5(_) => {
-                let (socks, phase) = socks::Socks5::new(proxy, target)?;
+            crate::auth::Login::Socks5(login) => {
+                let (socks, phase) = socks::Socks5::new(proxy, target, login)?;
                 (Protocol::Socks5(socks), phase)
             }
         };
@@ -376,14 +376,22 @@ impl Handshake {
         }
     }
 
+    fn disclosure(&self) -> crate::auth::Disclosure {
+        use crate::auth::Disclosure;
+        if !matches!(self.phase, Phase::Send { .. }) {
+            return Disclosure::Public;
+        }
+        match &self.protocol {
+            Protocol::Connect(h) => h.disclosure(),
+            Protocol::Socks4(h) if h.carries_user => Disclosure::Private,
+            Protocol::Socks5(h) if h.login() => Disclosure::Password,
+            Protocol::Socks4(_) | Protocol::Socks5(_) => Disclosure::Public,
+        }
+    }
+
     /// The bytes to send next hold a secret. Fields of your own count as one.
     pub fn holds_secret(&self) -> bool {
-        matches!(self.phase, Phase::Send { .. })
-            && match &self.protocol {
-                Protocol::Connect(h) => h.carries_secret(),
-                Protocol::Socks4(h) => h.carries_user,
-                Protocol::Socks5(h) => h.login(),
-            }
+        self.disclosure() != crate::auth::Disclosure::Public
     }
 
     /// The next step of the login is one with the proxy's credentials.
@@ -396,13 +404,7 @@ impl Handshake {
 
     /// The bytes to send next are made of the proxy's credentials.
     pub(crate) fn sends_credentials(&self) -> bool {
-        self.holds_secret()
-            && match &self.protocol {
-                Protocol::Connect(h) => h.login.sends_credentials(),
-                // A SOCKS 4 user ID is private but never a password proof.
-                Protocol::Socks4(_) => false,
-                Protocol::Socks5(_) => true,
-            }
+        self.disclosure() == crate::auth::Disclosure::Password
     }
 
     /// Asked right before a write. What is to be sent can have been made before

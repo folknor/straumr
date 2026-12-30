@@ -34,6 +34,34 @@ use straumr_time::{Alarm, Deadline};
 
 mod policy;
 use policy::{Allocation, Policy};
+/// Only remembered refusals are known before dialing. Stop at the first
+/// candidate whose outcome would depend on a peer.
+pub(super) fn check(
+    order: Vec<usize>,
+    routes: &[Route],
+    blocked: impl Fn(usize, &Proxy) -> Option<Error>,
+) -> Result<(), ConnectError> {
+    let mut policy = Policy::new(order);
+    while let Some((start, index)) = policy.next() {
+        let route = &routes[index.0];
+        let Route::Proxy(proxy) = route else {
+            return Ok(());
+        };
+        let Some(error) = blocked(index.0, proxy) else {
+            return Ok(());
+        };
+        policy.decide(index, start, &error);
+        policy.record(
+            start,
+            FailedRoute {
+                route: route.into(),
+                error,
+            },
+        );
+    }
+    policy.final_failure().map_or(Ok(()), Err)
+}
+
 enum Turn {
     /// `beyond` is the time that is left to the attempt after its turn.
     Within { alarm: Alarm, beyond: Duration },
@@ -255,7 +283,6 @@ impl<'a> Search<'a> {
         } else {
             Turn::Keeps
         };
-        let mode = plan.mode;
         let attempt = Arc::new(Attempt::new(plan));
         let current = Arc::clone(&attempt);
         // All that the work needs is its own: others can have it while nobody polls this.
@@ -287,7 +314,7 @@ impl<'a> Search<'a> {
                 let progress = Arc::clone(&seen);
                 let choice = self.choices[index.0].clone();
                 let work = job::Running::new(|own| async move {
-                    let work = connector.via_proxy(&means, mode, choice, &progress, own);
+                    let work = connector.via_proxy(&means, choice, &progress, own);
                     current.run(work).await
                 });
                 (Some(seen), work)

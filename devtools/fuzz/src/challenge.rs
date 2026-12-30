@@ -80,6 +80,7 @@ enum End {
     },
     Required,
     Rejected,
+    ExchangeRejected,
     Exhausted,
     /// Basic cannot say this login.
     Unsendable,
@@ -194,6 +195,7 @@ fn authorization(request: &[u8]) -> Option<String> {
 
 fn ended(error: Error) -> End {
     match error {
+        Error::ExchangeRejected => End::ExchangeRejected,
         Error::AuthenticationRequired => End::Required,
         Error::AuthenticationRejected { remembered: false } => End::Rejected,
         Error::DigestRenewalExhausted { remembered: false } => End::Exhausted,
@@ -581,7 +583,16 @@ fn expected(settings: Settings, replies: &[Vec<&[u8]>], marks: &mut Marks) -> Ve
             let token = match token {
                 Ok(Some(token)) => token,
                 Ok(None) => {
-                    log.push(Event::End(End::Rejected));
+                    log.push(Event::End(
+                        if login != Login::None
+                            && settings.configured
+                            && settings.proof != Proof::None
+                        {
+                            End::Rejected
+                        } else {
+                            End::ExchangeRejected
+                        },
+                    ));
                     return log;
                 }
                 Err(end) => {
@@ -708,7 +719,7 @@ fn proxy_challenge(data: &[u8], marks: &mut Marks) {
     match observed.last() {
         Some(Event::End(End::Open { accepted: true })) => marks.reached("accepted"),
         Some(Event::End(End::BadToken)) => marks.reached("bad token"),
-        Some(Event::End(End::Rejected)) => marks.reached("rejected"),
+        Some(Event::End(End::Rejected | End::ExchangeRejected)) => marks.reached("rejected"),
         Some(Event::End(End::Exhausted)) => marks.reached("exhausted"),
         Some(Event::End(End::Unsendable)) => marks.reached("unsendable"),
         _ => {}
@@ -771,6 +782,11 @@ pub const TARGETS: &[Target] = &[Target {
                 "a field that is broken in an exchange",
                 b"\x02NTLM\n\nNTLM YQ==\nBasic realm=\"x",
                 &["exchange", "bad token"],
+            ),
+            Seed::new(
+                "a refused configured proof",
+                b"\xcaNTLM\n\nNTLM YQ==",
+                &["exchange","rejected"],
             ),
             Seed::new(
                 "a refused exchange",

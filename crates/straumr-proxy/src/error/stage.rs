@@ -73,7 +73,9 @@ impl Error {
             Self::ProxyTlsSetup(_) => Route(R::ProxyTls(None)),
             Self::AuthenticationRequired
             | Self::AuthenticationRejected { .. }
-            | Self::LoginDenied(_)
+            | Self::HeaderRejected
+            | Self::ExchangeRejected
+            | Self::LoginDenied { .. }
             | Self::LoginProvider(_)
             | Self::DigestRenewalExhausted { .. }
             | Self::DigestCountExhausted => Route(R::Login),

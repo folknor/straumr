@@ -177,7 +177,7 @@ fn a_login_is_judged_only_by_answers_to_a_proof() {
     let c = through(&[&format!("http://u:p@{addr}")]).with_login(Arc::new(ntlm));
     for _ in 0..2 {
         let e = why(c.connect_blocking(&Target::new("x", "o.x", 1).unwrap()));
-        let fresh = matches!(e, Error::AuthenticationRejected { remembered: false });
+        let fresh = matches!(e, Error::ExchangeRejected);
         assert!(fresh, "{e:?}");
     }
     assert_eq!(count.load(SeqCst), 2);
@@ -235,7 +235,11 @@ fn an_exchange_without_an_answer_refuses_only_what_was_sent() {
             let e = why(c.connect_blocking(&Target::new("x", "o.x", 1).unwrap()));
             let expected = again && kept;
             assert!(
-                matches!(e, Error::AuthenticationRejected { remembered } if remembered == expected),
+                if kept {
+                    matches!(e, Error::AuthenticationRejected { remembered } if remembered == expected)
+                } else {
+                    matches!(e, Error::ExchangeRejected)
+                },
                 "{proof:?} {e:?}"
             );
         }
@@ -577,8 +581,11 @@ fn a_provider_that_fails_here_is_not_a_proxy_that_refuses() {
                 };
                 let c = through(&[&format!("http://u:p@{addr}")]).with_login(Arc::new(provider));
                 let fresh = |e: &Error| match e {
-                    Error::AuthenticationRejected { remembered: false } => at == Fails::Done,
-                    Error::LoginDenied(_) => denied && at != Fails::Done,
+                    Error::AuthenticationRejected { remembered: false } => own && at == Fails::Done,
+                    Error::ExchangeRejected => !own && at == Fails::Done,
+                    Error::LoginDenied { identity, .. } => {
+                        identity.is_configured() == own && denied && at != Fails::Done
+                    }
                     Error::LoginProvider(_) => !denied && at != Fails::Done,
                     _ => false,
                 };

@@ -699,7 +699,7 @@ org.gnome.system.proxy.socks port 0
     let http = s.proxies.http.expect_proxy().clone();
     assert_eq!(http.to_string(), "http://proxy.corp:3128");
     assert_eq!(
-        http.credentials,
+        http.http_password().cloned(),
         Some(crate::Credentials::new("al'ice", "sø?ret"))
     );
     assert!(!format!("{s:?}").contains("sø?ret"));

@@ -1,5 +1,6 @@
-use crate::{Error, Proxy, Result, Route, Scheme, proxy::ProxyAddress};
-use std::fmt;
+use super::{HttpLogin, Login};
+use crate::{Error, Proxy, Result, Route};
+use std::{fmt, sync::Arc};
 
 /// A user name and password as raw bytes. Debug shows neither. Both are overwritten
 /// with zeros when this is dropped, but not the copies that others made.
@@ -22,46 +23,69 @@ impl Credentials {
             password: straumr_crypto::Zeroizing::new(password.into()),
         }
     }
+}
 
-    /// Whether the wire format `scheme` fixes can carry this login. SOCKS
-    /// fixes it when the proxy is named, so a bad login is refused before any
-    /// dial. HTTP does not: the proxy's challenge picks Basic, Digest or a
-    /// Windows scheme, each with its own limits, so an HTTP login is checked
-    /// by the scheme that is chosen, when it is chosen.
-    pub(crate) fn check(&self, scheme: Scheme) -> Result<()> {
-        use crate::proxy::Protocol;
-        match scheme.protocol() {
-            Protocol::Http(_) => Ok(()),
-            // SOCKS 4 carries a NUL-terminated user and no password, so a
-            // configured password would never be sent.
-            Protocol::Socks4(_) if self.user.contains(&0) => {
-                Err(Error::Invalid(crate::InvalidInput::SocksCredentials))
-            }
-            Protocol::Socks4(_) if !self.password.is_empty() => Err(Error::Unsupported(
-                crate::UnsupportedFeature::Socks4Password,
-            )),
-            Protocol::Socks4(_) => Ok(()),
-            // RFC 1929 gives each field one length octet. It asks for a
-            // password of at least one byte, but curl sends an empty one for
-            // `socks5h://user@host` and servers take it, so that is allowed.
-            Protocol::Socks5(_) => self.socks_lengths().map(drop),
-        }
+#[derive(Clone)]
+pub(crate) struct SocksUser(straumr_crypto::Zeroizing<Vec<u8>>);
+impl PartialEq for SocksUser {
+    fn eq(&self, other: &Self) -> bool {
+        *self.0 == *other.0
     }
-
-    pub(crate) fn socks_lengths(&self) -> Result<SocksLengths> {
-        let invalid = || Error::Invalid(crate::InvalidInput::SocksCredentials);
-        let user = u8::try_from(self.user.len())
-            .ok()
-            .and_then(std::num::NonZeroU8::new)
-            .ok_or_else(invalid)?;
-        let password = u8::try_from(self.password.len()).map_err(|_| invalid())?;
-        Ok(SocksLengths { user, password })
+}
+impl Eq for SocksUser {}
+impl SocksUser {
+    pub fn new(credentials: Credentials) -> Result<Self> {
+        if credentials.user.contains(&0) {
+            return Err(Error::Invalid(crate::InvalidInput::SocksCredentials));
+        }
+        if !credentials.password.is_empty() {
+            return Err(Error::Unsupported(
+                crate::UnsupportedFeature::Socks4Password,
+            ));
+        }
+        Ok(Self(credentials.user))
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
     }
 }
 
-pub(crate) struct SocksLengths {
-    pub user: std::num::NonZeroU8,
-    pub password: u8,
+/// Only constructed together with the lengths used on the wire.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SocksPassword {
+    credentials: Arc<Credentials>,
+    user: std::num::NonZeroU8,
+    password: u8,
+}
+impl SocksPassword {
+    pub fn new(credentials: Credentials) -> Result<Self> {
+        // RFC 1929 has one length octet per field. Like curl we allow
+        // an empty password for socks5h://user@host.
+        let invalid = || Error::Invalid(crate::InvalidInput::SocksCredentials);
+        let user = u8::try_from(credentials.user.len())
+            .ok()
+            .and_then(std::num::NonZeroU8::new)
+            .ok_or_else(invalid)?;
+        let password = u8::try_from(credentials.password.len()).map_err(|_| invalid())?;
+        Ok(Self {
+            credentials: Arc::new(credentials),
+            user,
+            password,
+        })
+    }
+    pub fn credentials(&self) -> &Arc<Credentials> {
+        &self.credentials
+    }
+    pub fn encode(&self) -> crate::secret::SecretBuf {
+        let mut out = crate::secret::SecretBuf::with_capacity(
+            3 + usize::from(self.user.get()) + usize::from(self.password),
+        );
+        out.push(&[1, self.user.get()]);
+        out.push(&self.credentials.user);
+        out.push(&[self.password]);
+        out.push(&self.credentials.password);
+        out
+    }
 }
 impl fmt::Debug for Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -74,7 +98,7 @@ impl fmt::Debug for Credentials {
 /// always takes precedence over a default.
 #[derive(Default)]
 pub(crate) struct ConfiguredLogins {
-    entries: Vec<(ProxyAddress, Option<Credentials>)>,
+    entries: Vec<Proxy>,
     pub duplicates: usize,
 }
 
@@ -83,17 +107,19 @@ impl ConfiguredLogins {
         self.entries.len()
     }
     pub fn add(&mut self, proxy: Proxy) -> Result<()> {
-        if proxy.authorization.is_some() || !proxy.connect_headers.is_empty() {
+        if matches!(proxy.login(), Login::Http(HttpLogin::Header(_)))
+            || !proxy.connect_headers.is_empty()
+        {
             return Err(Error::Invalid(crate::InvalidInput::LoginHeaders));
         }
         if self
             .entries
             .iter()
-            .any(|(address, _)| address == proxy.address())
+            .any(|other| other.address() == proxy.address())
         {
             self.duplicates += 1;
         } else {
-            self.entries.push((proxy.address, proxy.credentials));
+            self.entries.push(proxy);
         }
         Ok(())
     }
@@ -101,13 +127,12 @@ impl ConfiguredLogins {
     pub fn apply(&self, routes: &mut [Route]) {
         for route in routes {
             if let Route::Proxy(proxy) = route
-                && proxy.credentials.is_none()
-                && let Some((_, login)) = self
+                && let Some(default) = self
                     .entries
                     .iter()
-                    .find(|(address, _)| address == proxy.address())
+                    .find(|other| other.address() == proxy.address())
             {
-                proxy.credentials.clone_from(login);
+                proxy.fill_login(default);
             }
         }
     }
@@ -116,6 +141,27 @@ impl ConfiguredLogins {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_header_replaces_credentials_and_prevents_a_default() {
+        let mut defaults = ConfiguredLogins::default();
+        let password = Proxy::parse("user:password@p").unwrap();
+        defaults.add(password.clone()).unwrap();
+        let header = password
+            .with_header("Proxy-Authorization", "Bearer chosen")
+            .unwrap();
+        assert!(!header.has_credentials());
+        assert!(header.basic_authorization().unwrap().is_none());
+        assert!(matches!(
+            header
+                .clone()
+                .with_credentials(Credentials::new("other", "login")),
+            Err(Error::Invalid(crate::InvalidInput::ConflictingLogin))
+        ));
+        let mut routes = [Route::Proxy(header.clone())];
+        defaults.apply(&mut routes);
+        assert_eq!(routes, [Route::Proxy(header)]);
+    }
 
     #[test]
     fn defaults_fill_only_missing_credentials_on_the_exact_peer() {

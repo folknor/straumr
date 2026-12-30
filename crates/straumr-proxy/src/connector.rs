@@ -1,12 +1,12 @@
 //! Takes a target through its routes to an open stream.
 use crate::{
     ConnectError, ConnectStep, DialStep, DialTarget, Error, Handshake, Limits, LoginProvider,
-    Network, Proxy, Resolver, Result, Route, RouteTaken, SystemNetwork, Target, TimeLimit,
-    TlsPolicy,
+    Network, Proxy, Resolver, Result, Route, SystemNetwork, Target, TimeLimit, TlsPolicy,
+    auth::{Decision, Gate},
     down::{DownList, Reader, Tunnels},
     drive::Progress,
     forward::{Forward, Mode},
-    logins::{Logins, Permit},
+    logins::{Key, Logins, Permit},
     socket::Driver,
     unclaimed::Unclaimed,
     work::grant::Helped,
@@ -43,18 +43,29 @@ use tunnel::Inner;
 pub use tunnel::{BlockingTunnel, Tunnel};
 use verdict::Reach;
 
-/// Ordering, admission and execution share the provider's first answer.
-#[derive(Clone, Default)]
-struct Choice(Arc<OnceLock<Option<crate::auth::Selected>>>);
-impl Choice {
-    fn select(&self, connector: &ProxyConnector, proxy: &Proxy) -> Option<crate::auth::Selected> {
-        self.0
-            .get_or_init(|| crate::auth::provider_for(proxy, connector.provider.clone()))
-            .clone()
-    }
+/// A provider can change its answer. Ordering and dialing see only
+/// its first answer for this candidate, even across SOCKS retries.
+#[derive(Clone)]
+struct Choice {
+    mode: Mode,
+    decision: Arc<OnceLock<Decision>>,
 }
-fn needs_password_gate(provider: Option<&crate::auth::Selected>) -> bool {
-    provider.is_none_or(|selected| selected.identity.is_configured())
+impl Choice {
+    fn new(mode: Mode) -> Self {
+        Self {
+            mode,
+            decision: Arc::default(),
+        }
+    }
+    fn select(&self, connector: &ProxyConnector, proxy: &Proxy) -> &Decision {
+        self.decision
+            .get_or_init(|| Decision::select(self.mode, proxy, connector.provider.clone()))
+    }
+    fn tunnels(&self, connector: &ProxyConnector, proxy: &Proxy) -> bool {
+        // Ordering alone need not consult a provider on a mandatory tunnel.
+        !self.mode.allows_forwarding(proxy)
+            || matches!(self.select(connector, proxy), Decision::Tunnel(_))
+    }
 }
 
 type Observer = dyn Fn(&Target, &ConnectError) + Send + Sync;
@@ -547,37 +558,56 @@ impl ProxyConnector {
     /// routes are looked up: a proxy can also fail before its login matters. A later connection
     /// looks its route up again and checks for itself. If a `LoginProvider` logs in
     /// as somebody else there, only the proxy can say whether they are needed, and
-    /// this does not fail. An HTTP client can have less time than this connector, and
-    /// then other proxies count as down for it. That the time is up is no failure here.
-    pub async fn check(&self, target: &Target) -> std::result::Result<(), ConnectError> {
-        let clock = self.clock.clone();
-        let clock = clock.unwrap_or_else(|| Driver::Blocking.clock());
+    /// this does not fail. The connector timeout bounds discovery.
+    pub async fn check(&self, target: &Target) -> Connected<()> {
+        let clock = self
+            .clock
+            .clone()
+            .unwrap_or_else(|| Driver::Blocking.clock());
         let end = Cutoff::after(clock, self.timeout);
-        let lookup = self.resolver.lookup_async(target).await;
-        let routes = lookup.map_err(ConnectError::without_route)?;
-        let reader = self.reader(end.left(), &routes);
-        let tunnels = Tunnels::new(target, &routes, |_, _| true);
-        let order = self.shared.down.order(&tunnels, reader);
-        let mut refused = None;
-        for i in order {
-            // As in `open`, a refusal leaves those that come before in the list.
-            if refused.as_ref().is_some_and(|(last, _)| i > *last) {
-                continue;
-            }
-            if let Route::Proxy(p) = &routes[i]
-                && let Some(error) = self.shared.logins.blocked(p)
-                && needs_password_gate(crate::auth::provider_for(p, self.provider.clone()).as_ref())
-            {
-                refused = Some((i, error));
-            } else {
-                return Ok(());
-            }
+        self.check_routes(target, None, Mode::Tunnel, end, TimeLimit::Connector)
+            .await
+    }
+
+    pub(crate) async fn check_routes(
+        &self,
+        target: &Target,
+        address: Option<SocketAddr>,
+        mode: Mode,
+        end: Cutoff,
+        limit: TimeLimit,
+    ) -> Connected<()> {
+        let routes = self.find(target, &end, limit, None).await?;
+        let asked = Self::asked(target, address).map_err(ConnectError::without_route)?;
+        let (_, order, choices) = self.ordered(&asked, &routes, mode, end.left());
+        search::check(order, &routes, |i, p| {
+            // With no block to explain, a tunnel check need not call a
+            // stateful provider that would otherwise see only the dial.
+            let error = self.shared.logins.blocked(&Key::configured(p)?)?;
+            choices[i].select(self, p).needs_turn().then_some(error)
+        })
+    }
+
+    fn asked(target: &Target, address: Option<SocketAddr>) -> Result<Target> {
+        match address {
+            Some(a) => target.at_address(a),
+            None => Ok(target.clone()),
         }
-        let Some((refused, error)) = refused else {
-            return Ok(());
-        };
-        let route = RouteTaken::from(&routes[refused]);
-        Err(ConnectError::new(error, Some(route), Arc::default()))
+    }
+
+    fn ordered(
+        &self,
+        asked: &Target,
+        routes: &[Route],
+        mode: Mode,
+        left: Duration,
+    ) -> (Reader, Vec<usize>, Vec<Choice>) {
+        let down = &self.shared.down;
+        let reader = self.reader(left, routes);
+        let ordered = down.has_winners(asked, reader);
+        let choices: Vec<_> = routes.iter().map(|_| Choice::new(mode)).collect();
+        let tunnels = Tunnels::new(asked, routes, |i, p| ordered && choices[i].tunnels(self, p));
+        (reader, down.order(&tunnels, reader), choices)
     }
 
     /// `left` is for all of `routes`.
@@ -754,23 +784,9 @@ impl ProxyConnector {
         means: Means,
         plan: Plan,
     ) -> Connected<Opened> {
-        let asked = match address {
-            Some(a) => target.at_address(a).map_err(|e| {
-                SelectionFailure::lookup(e).report(Some(means.context.connection()))
-            })?,
-            None => target.clone(),
-        };
-        let down = &self.shared.down;
-        let reader = self.reader(plan.end.left(), routes);
-        let ordered = down.has_winners(&asked, reader);
-        let choices: Vec<_> = routes.iter().map(|_| Choice::default()).collect();
-        let tunnels = Tunnels::new(&asked, routes, |i, proxy| {
-            ordered
-                && plan
-                    .mode
-                    .tunnels(proxy, || choices[i].select(self, proxy).is_some())
-        });
-        let order = down.order(&tunnels, reader);
+        let asked = Self::asked(target, address)
+            .map_err(|e| SelectionFailure::lookup(e).report(Some(means.context.connection())))?;
+        let (reader, order, choices) = self.ordered(&asked, routes, plan.mode, plan.end.left());
         let search = Search::new(
             self,
             &asked,
@@ -786,17 +802,15 @@ impl ProxyConnector {
     pub(crate) async fn admit(
         &self,
         route: straumr_diagnostics::ProxyRoute,
-        proxy: &Proxy,
+        key: &Key,
         attempt: Option<Weak<dyn Helped>>,
-    ) -> Result<Option<Permit>> {
+    ) -> Result<Permit> {
         let logins = &self.shared.logins;
-        logins
-            .admit(route, proxy, self.login_backoff, attempt)
-            .await
+        logins.admit(route, key, self.login_backoff, attempt).await
     }
     /// Until a login could have its turn, which it does not take.
-    pub(crate) async fn login_is_free(&self, proxy: &Proxy) -> Result<()> {
-        self.shared.logins.free(proxy).await
+    pub(crate) async fn login_is_free(&self, key: &Key) -> Result<()> {
+        self.shared.logins.free(key).await
     }
 }
 
@@ -906,6 +920,84 @@ mod tests {
     }
 
     #[test]
+    fn check_observes_the_lookup_deadline() {
+        let connector = ProxyConnector::new(Resolver::direct()).with_timeout(Duration::ZERO);
+        let target = Target::parse("http://o.example/").unwrap();
+        let error = future::block_on(connector.check(&target)).unwrap_err();
+        assert!(matches!(
+            error.error(),
+            Error::Timeout {
+                step: ConnectStep::Routes,
+                limit: TimeLimit::Connector,
+                shared_out: false
+            }
+        ));
+    }
+
+    #[cfg(feature = "http-connector")]
+    #[test]
+    fn check_and_dial_agree_on_which_refusals_count() {
+        use straumr_http::{OriginHost, Protocol, RouteRequirement};
+        let clock = straumr_test_support::HandClock::new();
+        let first = Proxy::parse("u:p@first.test").unwrap();
+        let winner = Proxy::parse("u:p@winner.test").unwrap();
+        let routes = vec![
+            Route::Proxy(first.clone()),
+            Route::Proxy(winner.clone()),
+            Route::Direct,
+        ];
+        let target = Target::parse("http://o.example/").unwrap();
+        let c = ProxyConnector::new_with_clock(Resolver::routes(routes.clone()), clock.handle());
+        let reader = c.reader(c.timeout, &routes);
+        c.shared
+            .down
+            .opened(&target, &winner, [(&first, ())].into_iter(), reader);
+        let http = crate::HttpConnector::new(c.clone()).forward_http();
+        let mut request = straumr_http::Target {
+            origin: OriginHost::from_url("http://o.example/".parse().unwrap()).unwrap(),
+            address: None,
+            preferred_protocol: Protocol::Http1,
+            context: DialContext::new(Default::default()),
+            driver: Driver::Blocking,
+            deadline: Cutoff::after(clock.handle(), Duration::MAX),
+            requirement: RouteRequirement::Any,
+        };
+        let refuse = |proxy: &Proxy| {
+            let key = Key::configured(proxy).unwrap();
+            let mut permit =
+                future::block_on(c.admit(crate::logins::test_route(), &key, None)).unwrap();
+            permit.record(crate::LoginVerdict::Refused);
+        };
+        refuse(&winner);
+        // The earlier candidate still has a chance, even after a winner failed.
+        future::block_on(c.check(&target)).unwrap();
+        refuse(&first);
+        let check = |error: ConnectError, other: bool| {
+            assert!(matches!(
+                error.error(),
+                Error::AuthenticationRejected { remembered: true }
+            ));
+            assert_eq!(error.route(), Some(&RouteTaken::from(&routes[0])));
+            assert_eq!(error.others().len(), usize::from(other));
+            if other {
+                assert_eq!(error.others()[0].route, RouteTaken::from(&routes[1]));
+            }
+        };
+        // Forwarding has no tunnel winner. The first refusal rules out both later routes.
+        check(
+            future::block_on(http.check_route(&request)).unwrap_err(),
+            false,
+        );
+        request.requirement = RouteRequirement::Tunnel;
+        check(
+            future::block_on(http.check_route(&request)).unwrap_err(),
+            true,
+        );
+        check(future::block_on(c.check(&target)).unwrap_err(), true);
+        check(future::block_on(c.connect(&target)).unwrap_err(), true);
+    }
+
+    #[test]
     fn ordering_and_admission_share_a_provider_decision() {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         struct Alternating(AtomicUsize);
@@ -929,16 +1021,22 @@ mod tests {
         let provider = Arc::new(Alternating(AtomicUsize::new(0)));
         let connector = ProxyConnector::new(Resolver::direct())
             .with_login(Arc::<Alternating>::clone(&provider));
-        let proxy = Proxy::parse("p.test").unwrap();
-        let choice = Choice::default();
-        assert!(Mode::Forward.tunnels(&proxy, || choice.select(&connector, &proxy).is_some()));
-        assert!(!needs_password_gate(
-            choice.clone().select(&connector, &proxy).as_ref()
-        ));
+        let proxy = Proxy::parse("u:p@p.test").unwrap();
+        let choice = Choice::new(Mode::Forward);
+        assert!(choice.tunnels(&connector, &proxy));
+        let copy = choice.clone();
+        let Decision::Tunnel(login) = copy.select(&connector, &proxy) else {
+            panic!("provider requires tunnel")
+        };
+        assert!(matches!(login.gate(), Gate::Deferred(_)));
         assert_eq!(provider.0.load(SeqCst), 1);
-        assert!(Choice::default().select(&connector, &proxy).is_none());
+        assert!(matches!(
+            Choice::new(Mode::Forward).select(&connector, &proxy),
+            Decision::Forward(Forward::Password(_))
+        ));
     }
     use super::*;
+    use crate::RouteTaken;
     use std::time::Instant;
 
     #[cfg(feature = "http-connector")]

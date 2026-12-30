@@ -306,8 +306,14 @@ mod tests {
             Box::pin(async move {
                 let proxy = Proxy::parse("http://u:p@p").unwrap();
                 logins
-                    .admit(crate::logins::test_route(), &proxy, LOGIN_BACKOFF, own)
+                    .admit(
+                        crate::logins::test_route(),
+                        &crate::logins::Key::configured(&proxy).unwrap(),
+                        LOGIN_BACKOFF,
+                        own,
+                    )
                     .await
+                    .map(Some)
             })
         }
     }

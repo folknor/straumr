@@ -283,7 +283,7 @@ mod tests {
         let s = read("http://user:pa=ss@proxy.corp:8080", "");
         assert_eq!(via(&s, "https://a.x/"), "http://proxy.corp:8080");
         assert_eq!(
-            s.proxies.fallback.expect_proxy().credentials,
+            s.proxies.fallback.expect_proxy().http_password().cloned(),
             Some(crate::Credentials::new("user", "pa=ss"))
         );
         let s = read("https=user:pa=ss@proxy.corp:8080", "");
@@ -292,7 +292,7 @@ mod tests {
         let s = read("us=er:pw@proxy.corp:8080", "");
         assert_eq!(via(&s, "https://a.x/"), "http://proxy.corp:8080");
         assert_eq!(
-            s.proxies.fallback.expect_proxy().credentials,
+            s.proxies.fallback.expect_proxy().http_password().cloned(),
             Some(crate::Credentials::new("us=er", "pw"))
         );
         let s = read("proxy:80=x", "");

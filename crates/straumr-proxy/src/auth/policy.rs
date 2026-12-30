@@ -68,7 +68,7 @@ impl LoginPolicy {
         if proxy.scheme().is_socks() {
             return false;
         }
-        let host = &proxy.address.host;
+        let host = &proxy.address().host;
         let listed = self.hosts.iter().any(|entry| entry.matches(host));
         listed
             && (self.plain

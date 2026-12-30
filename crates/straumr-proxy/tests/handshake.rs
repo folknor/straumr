@@ -77,10 +77,7 @@ fn caller_authorization_cannot_settle_the_stored_login() {
         if accepted {
             assert!(result.is_ok());
         } else {
-            assert!(matches!(
-                result,
-                Err(Error::AuthenticationRejected { remembered: false })
-            ));
+            assert!(matches!(result, Err(Error::HeaderRejected)));
         }
         assert!(!handshake.accepted());
         assert!(io.sent().contains("Basic YTp6"));
@@ -178,10 +175,7 @@ fn requests() {
     let target = Target::parse("https://o.x/").unwrap();
     let mut io = Script::new("HTTP/1.1 407 No\r\nContent-Length: 0\r\n\r\n");
     let result = drive(&mut io, &mut Handshake::new(&proxy, &target).unwrap());
-    assert!(matches!(
-        result,
-        Err(Error::AuthenticationRejected { remembered: false })
-    ));
+    assert!(matches!(result, Err(Error::HeaderRejected)));
     assert!(
         io.sent()
             .to_lowercase()
@@ -628,10 +622,7 @@ fn logins_that_fail() {
     };
     // The same bare challenge again means no.
     let (result, _) = go("http://p", format!("{first}{first}"));
-    assert!(matches!(
-        result,
-        Err(Error::AuthenticationRejected { remembered: false })
-    ));
+    assert!(matches!(result, Err(Error::ExchangeRejected)));
     let (result, _) = go(
         "http://p",
         format!("{first}{}", first.replace("NTLM", "NTLM !")),
@@ -915,10 +906,15 @@ fn active_schemes_do_not_fall_back_to_passwords_or_other_providers() {
     for (first, second) in [("NTLM", digest), (digest, "Basic, NTLM")] {
         let (mut handshake, seen) = ntlm("http://u:p@p");
         let mut io = Script::new(challenge(first) + &challenge(second));
-        assert!(matches!(
-            drive(&mut io, &mut handshake),
-            Err(Error::AuthenticationRejected { remembered: false })
-        ));
+        let result = drive(&mut io, &mut handshake);
+        if first == "NTLM" {
+            assert!(matches!(result, Err(Error::ExchangeRejected)));
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::AuthenticationRejected { remembered: false })
+            ));
+        }
         assert_eq!(io.sent().matches("CONNECT ").count(), 2);
         assert!(!io.sent().contains("Basic "));
         assert_eq!(seen.0.lock().unwrap().len(), usize::from(first == "NTLM"));

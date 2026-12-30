@@ -855,13 +855,17 @@ overrides, SOCKS proxies, connection-bound authentication (`Negotiate` /
 `NTLM`), and custom `CONNECT` headers (`Proxy::with_header`) still use tunnels.
 The WebSocket dialer requires a tunnel through a proxy for both `ws` and `wss`,
 even with `forward_http()`.
-`Proxy::with_header` rejects framing, hop-by-hop, `Host`, and `Expect` fields; a
-single `Proxy-Authorization` header overrides built-in logins for both `CONNECT`
-and forwarding. A SOCKS proxy has no place for header fields, so there it refuses each of them with
-`UnsupportedFeature::SocksHeaders`. The field goes out unchanged with every request that is forwarded, so its value has to be good for
-more than one: that of a Digest login is not. Call `HttpConnector::refusals_as_responses()` to receive a forwarded `407` as an HTTP
-response instead of an error (the login is still judged and `on_failure` is
-still called).
+`Proxy::with_header` rejects framing, hop-by-hop, `Host`, and `Expect` fields.
+A single `Proxy-Authorization` header replaces and discards any configured
+credentials for both `CONNECT` and forwarding. Defaults leave the header alone
+and providers are skipped. Adding credentials over that header fails with
+`InvalidInput::ConflictingLogin`. SOCKS proxies reject all header fields with
+`UnsupportedFeature::SocksHeaders`.
+
+The authorization field goes out unchanged with every forwarded request.
+Choose a value that can be reused. A Digest response is good for only one request.
+Call `HttpConnector::refusals_as_responses()` to receive a forwarded `407` as an
+HTTP response. The connector still judges the login and calls `on_failure`.
 
 ### One connector for the program
 
@@ -1165,12 +1169,15 @@ still be sent preemptively, over plain HTTP too).
 
 A provider selects an identity once per candidate. It can decline, use
 `LoginIdentity::INDEPENDENT`, or return `LoginIdentity::configured(proxy)` when
-that proxy has credentials. Each call to `Exchange::initial` or `Exchange::respond`
+that HTTP proxy has credentials. Selection is shared by route ordering, admission
+and the handshake. If none of the provider's schemes is offered, Basic or Digest
+can still use the configured password after admission. Once the exchange starts
+there is no fallback. Each call to `Exchange::initial` or `Exchange::respond`
 returns a `LoginOutput` with the token and its proof state. A final token in
 a success goes to `Exchange::finish`, which can still reject the exchange.
 
-`LoginError::Denied` becomes `Error::LoginDenied` and is remembered as a
-refusal if `LoginProvider::select` chose the configured credentials. `LoginError::Other`
+`LoginError::Denied` becomes `Error::LoginDenied { identity, cause }`. The connector
+blocks the configured password exactly when `identity.is_configured()` is true. `LoginError::Other`
 becomes `Error::LoginProvider` and is not remembered. Negotiate and NTLM prove
 the user to the proxy; only TLS proves the proxy.
 
@@ -1202,8 +1209,11 @@ connector lives, so [share one](#one-connector-for-the-program).
 - `clear_refusals()` resets the entire table, including active gates, backoff
   and Digest history. Both operations affect all clones. Attempts holding an
   old entry keep it and cannot change its replacement.
-- `Error::AuthenticationRejected { remembered }` distinguishes a fresh refusal
-  from the proxy (`false`) from a recalled one (`true`). Count fresh refusals
+- `Error::HeaderRejected` means the caller's header was refused.
+  `Error::ExchangeRejected` means the proxy rejected an exchange without
+  evidence against the configured password. Neither blocks a password.
+- `Error::AuthenticationRejected { remembered }` means the configured password is
+  blocked. The refusal is fresh (`false`) or recalled (`true`). Count fresh refusals
   in `ProxyConnector::on_failure`, which hears what a connection failed with. If a proxy
   that had been [passed over](#failover-between-routes) makes up for a refusal, the
   connection has not failed: the refusal is in `Tunnel::earlier`, and the diagnostic event
@@ -1212,10 +1222,11 @@ connector lives, so [share one](#one-connector-for-the-program).
   `connect` would end with a login blocked by refusal or exhausted Digest renewal (unless a
   `LoginProvider` logs in as someone else). It opens no connection to the
   target or its proxies. Route lookup can still run discovery, fetch a PAC
-  script and make DNS queries. The resolver's lookup timeout applies.
-  The connector uses the time left on its own timeout to decide which proxies
-  count as down. Expiry of that timeout alone does not fail the check.
-  An HTTP client can have less time and count different proxies as down.
+  script and make DNS queries. Both the resolver and connector timeouts bound
+  discovery. The remaining time determines which proxies count as down.
+  For HTTP use `HttpConnector::check_route(&request)` with a `straumr_http::Target`
+  to include its deadline, address override and eligibility for forwarding.
+  Both checks stop at the first route that could proceed. A later dial checks again.
 - Up to 1,024 logins are tracked (swept starting at 64 entries). Idle entries
   are evicted to make room, keeping Digest-preferring proxies longer; refused
   logins, logins in backoff, active logins, and logins with an exhausted Digest

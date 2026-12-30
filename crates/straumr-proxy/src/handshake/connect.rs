@@ -48,7 +48,7 @@ pub(super) enum Due {
 impl Due {
     pub fn needs_credentials(&self) -> bool {
         match self {
-            Self::Answer { plan, .. } => plan.identity(),
+            Self::Answer { plan, .. } => plan.needs_credentials(),
             Self::Finish { active, .. } => active.configured(),
         }
     }
@@ -65,7 +65,7 @@ impl Connect {
         proxy: &Proxy,
         target: &Target,
         limits: Limits,
-        provider: Option<Selected>,
+        http: crate::auth::HttpLogin<Selected>,
         entropy: Arc<dyn EntropySource>,
         nonces: Arc<Nonces>,
     ) -> Result<(Self, Phase)> {
@@ -80,8 +80,7 @@ impl Connect {
             authorization,
             seen,
         } = Attempt::initial(
-            proxy,
-            provider,
+            http,
             &nonces,
             "CONNECT",
             authority.view().as_str(),
@@ -123,8 +122,12 @@ impl Connect {
         Ok(out)
     }
 
-    pub fn carries_secret(&self) -> bool {
-        self.login.carries_secret() || !self.proxy.connect_headers.is_empty()
+    pub fn disclosure(&self) -> crate::auth::Disclosure {
+        use crate::auth::Disclosure;
+        match self.login.disclosure() {
+            Disclosure::Public if !self.proxy.connect_headers.is_empty() => Disclosure::Private,
+            other => other,
+        }
     }
 
     /// No request is made any more.
@@ -159,14 +162,10 @@ impl Connect {
                             let reusable = self.conn.reusable_after_drain();
                             let bound = self.login.connection_bound();
                             // First, so that no limit of ours hides a refusal.
-                            let (verdict, plan) = self.login.take().judge(
-                                &self.proxy,
-                                &offers,
-                                &self.nonces,
-                                &self.seen,
-                            );
-                            self.news.is(verdict);
-                            let plan = plan?;
+                            let judgement =
+                                self.login.take().judge(&offers, &self.nonces, &self.seen)?;
+                            self.news.is(judgement.verdict());
+                            let plan = judgement.answer()?;
                             let http = |v| Error::Protocol(ProxyViolation::Http(v));
                             self.requests_left = self
                                 .requests_left
@@ -206,12 +205,10 @@ impl Connect {
                         .response()
                         .ok_or(Error::Internal(Invariant::HttpEvent))?;
                     let offers = Challenges::new(head.header_all(PROXY_AUTHENTICATE));
-                    let (verdict, token) = self.login.take().success(
-                        head.status(),
-                        &offers,
-                        &self.nonces,
-                        &self.seen,
-                    )?;
+                    let (verdict, token) =
+                        self.login
+                            .take()
+                            .success(head.status(), &offers, &self.nonces)?;
                     let Some((active, token)) = token else {
                         self.news.is(verdict);
                         return Ok(Phase::Open);
@@ -240,6 +237,7 @@ impl Connect {
             self.authority.view().as_str(),
             &self.nonces,
             self.entropy.as_ref(),
+            &mut self.news,
         )?;
         let PreparedStep::Send(login, answer) = answer else {
             return Err(Error::Internal(Invariant::LoginPlan));
@@ -250,18 +248,17 @@ impl Connect {
     }
 
     pub fn log_in(&mut self, due: Due) -> Result<Phase> {
-        let configured = due.needs_credentials();
         match due {
             Due::Answer { plan, retry } => {
-                let sent = plan.disclosed();
                 self.seen = self.nonces.look();
                 let answer = plan.carry_out(
                     &self.proxy,
                     self.authority.view().as_str(),
                     &self.nonces,
                     self.entropy.as_ref(),
+                    &mut self.news,
                 );
-                match self.heed(sent, configured, answer)? {
+                match answer? {
                     PreparedStep::Started(active) => Ok(Phase::Login(Box::new(Due::Answer {
                         plan: Plan::Initial(active),
                         retry,
@@ -286,26 +283,10 @@ impl Connect {
                 token,
                 verdict,
             } => {
-                let sent = active.disclosed();
-                self.heed(sent, configured, active.finish(&token))?;
+                active.finish(&token, &mut self.news)?;
                 self.news.is(verdict);
                 Ok(Phase::Open)
             }
         }
-    }
-
-    /// A provider can refuse the credentials as well, or say that the proxy has.
-    /// `sent`: the proxy had something of them that it could refuse.
-    fn heed<T>(&mut self, sent: bool, configured: bool, result: Result<T>) -> Result<T> {
-        result.inspect_err(|error| {
-            let refused = match error {
-                Error::AuthenticationRejected { .. } => sent,
-                Error::LoginDenied(_) => configured,
-                _ => false,
-            };
-            if refused {
-                self.news.is(LoginVerdict::Refused);
-            }
-        })
     }
 }

@@ -159,21 +159,20 @@ impl ForwardExchange for Prepared {
         let Self { login, call } = *self;
         let login = login.ok_or_else(|| call.ended())?;
         // The turn is over before the observer is called.
-        let assessment = login.response(status, challenges, asked);
-        if status == straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED {
-            report!(Event::ProxyForward407 {
-                route: call.way.place,
-                dispatch: assessment.dispatch,
-            });
-        }
-        match call.report(assessment.result) {
-            Err(_)
-                if call.refusals
-                    && status == straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED =>
-            {
-                Ok(())
-            }
-            verdict => verdict.map_err(http_error),
+        let super::Assessment::Challenged { dispatch, error } =
+            login.response(status, challenges, asked)
+        else {
+            return Ok(());
+        };
+        report!(Event::ProxyForward407 {
+            route: call.way.place,
+            dispatch
+        });
+        let result = call.report(Err(error));
+        if call.refusals {
+            Ok(())
+        } else {
+            result.map_err(http_error)
         }
     }
 }
@@ -196,7 +195,7 @@ mod tests {
             others: Arc::default(),
         };
         let mut forwarding = Forwarding {
-            login: Forward { proxy },
+            login: Forward::Anonymous,
             taken: Arc::default(),
             call: Call {
                 routes,

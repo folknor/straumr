@@ -7,6 +7,7 @@ mod digest;
 mod nonces;
 mod ntlm;
 mod policy;
+mod route;
 #[cfg(windows)]
 mod sspi;
 mod verdict;
@@ -14,20 +15,21 @@ mod verdict;
 use crate::{
     InvalidInput, LoginToken, Proxy, ProxyViolation, UnsupportedFeature, secret::SecretBuf,
 };
-use std::{fmt, sync::Arc};
+use std::fmt;
 
-pub(crate) use attempt::{Active, Attempt, Plan, Prepared, PreparedStep};
+pub(crate) use attempt::{Active, Attempt, Disclosure, Plan, Prepared, PreparedStep};
 pub(crate) use challenge::Challenges;
-pub(crate) use credentials::ConfiguredLogins;
 pub use credentials::Credentials;
+pub(crate) use credentials::{ConfiguredLogins, SocksPassword, SocksUser};
 use digest::Session;
 pub(crate) use nonces::{Answer, Next, Nonces, Seen, Stale};
 pub use ntlm::Ntlm;
 pub use policy::LoginPolicy;
+pub(crate) use route::{Decision, Gate, HttpLogin, Login, RouteLogin, Selected};
 #[cfg(windows)]
 pub use sspi::{Sspi, SspiFailure, SspiOperation};
 pub use verdict::LoginVerdict;
-pub(crate) use verdict::{News, Sent};
+pub(crate) use verdict::{Judgement, News, Refusal, Sent};
 
 /// As they are sent. Those of a peer are compared without regard to case.
 const BASIC: &str = "Basic";
@@ -99,7 +101,7 @@ impl fmt::Display for LoginError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AuthenticationRequired => f.write_str("there is no login for the proxy"),
-            Self::AuthenticationRejected => fmt::Display::fmt(&crate::Error::REFUSED, f),
+            Self::AuthenticationRejected => fmt::Display::fmt(&crate::Error::ExchangeRejected, f),
             Self::Denied(_) => f.write_str(crate::Error::PROVIDER_DENIED),
             Self::Invalid(what) => write!(f, "invalid {what}"),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
@@ -147,18 +149,33 @@ impl From<std::io::Error> for LoginError {
         Self::other(error)
     }
 }
-/// As the failure of the connection that the provider was asked for.
-impl From<LoginError> for crate::Error {
-    fn from(error: LoginError) -> Self {
+impl News {
+    /// Interpret a provider failure with the identity and proof of this exchange.
+    fn provider(
+        &mut self,
+        identity: LoginIdentity,
+        proof: Proof,
+        error: LoginError,
+    ) -> crate::Error {
+        use crate::Error;
         match error {
-            LoginError::AuthenticationRequired => Self::AuthenticationRequired,
-            LoginError::AuthenticationRejected => Self::REFUSED,
-            LoginError::Denied(error) => Self::LoginDenied(error),
-            LoginError::Invalid(what) => Self::Invalid(what),
-            LoginError::Unsupported(what) => Self::Unsupported(what),
-            LoginError::Protocol(what) => Self::Protocol(what),
-            LoginError::Entropy(error) => Self::Entropy(error),
-            LoginError::Other(error) => Self::LoginProvider(error),
+            LoginError::AuthenticationRequired => Error::AuthenticationRequired,
+            LoginError::AuthenticationRejected => {
+                let reason = Refusal::exchange(identity.disclosed(proof));
+                self.is(reason.verdict());
+                reason.error()
+            }
+            LoginError::Denied(cause) => {
+                if identity.is_configured() {
+                    self.is(LoginVerdict::Refused);
+                }
+                Error::LoginDenied { identity, cause }
+            }
+            LoginError::Invalid(what) => Error::Invalid(what),
+            LoginError::Unsupported(what) => Error::Unsupported(what),
+            LoginError::Protocol(what) => Error::Protocol(what),
+            LoginError::Entropy(error) => Error::Entropy(error),
+            LoginError::Other(error) => Error::LoginProvider(error),
         }
     }
 }
@@ -191,10 +208,15 @@ impl LoginIdentity {
     pub const INDEPENDENT: Self = Self(Identity::Independent);
     pub fn configured(proxy: &Proxy) -> Option<Self> {
         proxy
-            .has_credentials()
+            .http_password()
+            .is_some()
             .then_some(Self(Identity::Configured))
     }
-    pub(crate) fn is_configured(self) -> bool {
+    fn disclosed(self, proof: Proof) -> bool {
+        self.is_configured() && proof != Proof::None
+    }
+    /// Whether a provider denial blocks the configured password.
+    pub fn is_configured(self) -> bool {
         self.0 == Identity::Configured
     }
 }
@@ -224,31 +246,6 @@ pub trait LoginProvider: Send + Sync {
         &[LoginScheme::Negotiate, LoginScheme::Ntlm]
     }
     fn start(&self, scheme: LoginScheme, proxy: &Proxy) -> Result<Box<dyn Exchange>, LoginError>;
-}
-
-/// One decision per route attempt. Admission and the handshake must agree
-/// even if a provider changes its policy while the connection is opening.
-#[derive(Clone)]
-pub(crate) struct Selected {
-    pub provider: Arc<dyn LoginProvider>,
-    pub identity: LoginIdentity,
-}
-
-pub(crate) fn provider_for(
-    proxy: &Proxy,
-    provider: Option<Arc<dyn LoginProvider>>,
-) -> Option<Selected> {
-    // SOCKS chooses its own wire login. Keep this guard before select()
-    // so a system-identity provider never evaluates a SOCKS endpoint.
-    if proxy.scheme().is_socks() || proxy.has_custom_authorization() {
-        return None;
-    }
-    let provider = provider?;
-    let identity = provider.select(proxy)?;
-    if identity.is_configured() && !proxy.has_credentials() {
-        return None;
-    }
-    Some(Selected { provider, identity })
 }
 
 /// Whether a token has the first message of NTLM in it, bare or inside of
@@ -286,7 +283,12 @@ mod tests {
         ] {
             let message = cause.to_string();
             assert!(!message.contains("private"));
-            assert_eq!(crate::Error::from(cause).to_string(), message);
+            assert_eq!(
+                News::none()
+                    .provider(LoginIdentity::INDEPENDENT, Proof::None, cause)
+                    .to_string(),
+                message
+            );
         }
     }
 

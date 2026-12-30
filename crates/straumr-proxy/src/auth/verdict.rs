@@ -1,11 +1,13 @@
+use super::Plan;
 use super::{Answer, Challenges, Next, Nonces, Seen, Session, Stale};
-use straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED;
+use crate::{Error, Result};
+use std::sync::Arc;
 
 /// Credentials on a completed request, excluding caller-provided headers.
 #[derive(Clone, Copy)]
 pub(crate) enum Sent<'a> {
     Anonymous,
-    Credentials,
+    Basic,
     Digest(&'a Answer),
 }
 
@@ -47,44 +49,93 @@ impl News {
     }
 }
 
-impl LoginVerdict {
-    /// Also how to answer with Digest, if that is asked for and worth it. `seen` is
-    /// what was known when the request was made.
-    pub(crate) fn judge(
-        status: straumr_http_core::Status,
-        sent: Sent<'_>,
+/// A refusal blocks the password only when it is evidence against it.
+pub(crate) enum Refusal {
+    Password,
+    Header,
+    Exchange,
+}
+impl Refusal {
+    pub fn exchange(disclosed: bool) -> Self {
+        if disclosed {
+            Self::Password
+        } else {
+            Self::Exchange
+        }
+    }
+    pub fn verdict(&self) -> LoginVerdict {
+        match self {
+            Self::Password => LoginVerdict::Refused,
+            Self::Header | Self::Exchange => LoginVerdict::Unknown,
+        }
+    }
+    pub fn error(self) -> Error {
+        match self {
+            Self::Password => Error::REFUSED,
+            Self::Header => Error::HeaderRejected,
+            Self::Exchange => Error::ExchangeRejected,
+        }
+    }
+}
+
+pub(crate) enum Judgement {
+    Continue(Plan),
+    Refused(Refusal),
+    Exhausted,
+    Required,
+}
+impl Judgement {
+    pub fn verdict(&self) -> LoginVerdict {
+        match self {
+            Self::Refused(reason) => reason.verdict(),
+            Self::Exhausted => LoginVerdict::Exhausted,
+            Self::Continue(_) | Self::Required => LoginVerdict::Unknown,
+        }
+    }
+    pub fn answer(self) -> Result<Plan> {
+        match self {
+            Self::Continue(plan) => Ok(plan),
+            Self::Refused(reason) => Err(reason.error()),
+            Self::Exhausted => Err(Error::DigestRenewalExhausted { remembered: false }),
+            Self::Required => Err(Error::AuthenticationRequired),
+        }
+    }
+}
+impl Sent<'_> {
+    pub fn response(self, status: straumr_http_core::Status, nonces: &Nonces) -> LoginVerdict {
+        if status.class() != straumr_http_core::StatusClass::Success
+            || matches!(self, Self::Anonymous)
+        {
+            return LoginVerdict::Unknown;
+        }
+        if let Self::Digest(answer) = self {
+            nonces.succeeded(answer);
+        }
+        LoginVerdict::Accepted
+    }
+    pub fn challenge(
+        self,
+        password: Arc<crate::Credentials>,
         offers: &Challenges,
         nonces: &Nonces,
         seen: &Seen,
-    ) -> (Self, Option<Next>) {
-        let disclosed = !matches!(sent, Sent::Anonymous);
-        let verdict = match status {
-            _ if disclosed && status.class() == straumr_http_core::StatusClass::Success => {
-                if let Sent::Digest(answer) = sent {
-                    nonces.succeeded(answer);
+    ) -> Judgement {
+        use Judgement::{Continue, Exhausted, Refused, Required};
+        match (Session::pick(offers), self) {
+            (Some((offer, stale)), Self::Digest(answer)) => {
+                match nonces.challenged(answer, offer, stale) {
+                    Stale::Refused => Refused(Refusal::Password),
+                    Stale::Exhausted => Exhausted,
+                    Stale::Again => Continue(Plan::Digest(password, Next::Current)),
                 }
-                Self::Accepted
             }
-            PROXY_AUTHENTICATION_REQUIRED => match (Session::pick(offers), sent) {
-                (Some((offer, stale)), Sent::Digest(answer)) => {
-                    match nonces.challenged(answer, offer, stale) {
-                        Stale::Refused => Self::Refused,
-                        Stale::Exhausted => Self::Exhausted,
-                        Stale::Again => return (Self::Unknown, Some(Next::Current)),
-                    }
-                }
-                // Basic failed at a proxy that accepts Basic. Switching
-                // schemes would send a rejected password again.
-                (Some(_), Sent::Credentials) if offers.basic() => Self::Refused,
-                (Some((offer, _)), _) => {
-                    return (Self::Unknown, Some(nonces.offered(offer, seen)));
-                }
-                (None, _) if disclosed => Self::Refused,
-                (None, _) => Self::Unknown,
-            },
-            _ => Self::Unknown,
-        };
-        (verdict, None)
+            // A rejected Basic password must never be tried again as Digest.
+            (Some(_), Self::Basic) if offers.basic() => Refused(Refusal::Password),
+            (Some((offer, _)), _) => Continue(Plan::Digest(password, nonces.offered(offer, seen))),
+            (None, Self::Anonymous) if offers.basic() => Continue(Plan::Basic(password)),
+            (None, Self::Anonymous) => Required,
+            (None, Self::Basic | Self::Digest(_)) => Refused(Refusal::Password),
+        }
     }
 }
 
@@ -103,27 +154,39 @@ mod tests {
         let nonces = Nonces::default();
         let judge = |status, sent, offers| {
             let status = straumr_http_core::Status::new(status).unwrap();
-            let (verdict, next) =
-                LoginVerdict::judge(status, sent, offers, &nonces, &nonces.look());
-            (verdict, next.is_some())
+            if status == straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED {
+                let judgement = Sent::challenge(
+                    sent,
+                    Arc::new(crate::Credentials::new("u", "p")),
+                    offers,
+                    &nonces,
+                    &nonces.look(),
+                );
+                (
+                    judgement.verdict(),
+                    matches!(judgement, Judgement::Continue(Plan::Digest(..))),
+                )
+            } else {
+                (sent.response(status, &nonces), false)
+            }
         };
         for (status, sent, offers, expected) in [
             (200, Sent::Anonymous, &empty, Unknown),
-            (200, Sent::Credentials, &empty, Accepted),
-            (299, Sent::Credentials, &empty, Accepted),
-            (300, Sent::Credentials, &empty, Unknown),
-            (403, Sent::Credentials, &empty, Unknown),
+            (200, Sent::Basic, &empty, Accepted),
+            (299, Sent::Basic, &empty, Accepted),
+            (300, Sent::Basic, &empty, Unknown),
+            (403, Sent::Basic, &empty, Unknown),
             (407, Sent::Anonymous, &basic, Unknown),
-            (407, Sent::Credentials, &basic, Refused),
-            (407, Sent::Credentials, &both, Refused),
-            (407, Sent::Credentials, &empty, Refused),
-            (502, Sent::Credentials, &empty, Unknown),
+            (407, Sent::Basic, &basic, Refused),
+            (407, Sent::Basic, &both, Refused),
+            (407, Sent::Basic, &empty, Refused),
+            (502, Sent::Basic, &empty, Unknown),
         ] {
             assert_eq!(judge(status, sent, offers), (expected, false), "{status}");
         }
         assert!(!nonces.wants_digest());
         // Digest alone can replace preemptive Basic.
-        assert_eq!(judge(407, Sent::Credentials, &digest), (Unknown, true));
+        assert_eq!(judge(407, Sent::Basic, &digest), (Unknown, true));
         let first = nonces.unasked().unwrap();
         // One stale nonce is renewed.
         assert_eq!(judge(407, Sent::Digest(&first), &stale), (Unknown, true));

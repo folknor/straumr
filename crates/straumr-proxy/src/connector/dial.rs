@@ -16,39 +16,48 @@ impl ProxyConnector {
     pub(super) async fn via_proxy(
         &self,
         means: &Means,
-        mode: Mode,
         choice: Choice,
         seen: &AttemptProgress,
         own: Weak<dyn Helped>,
     ) -> Result<Reached> {
         let attempt = Arc::clone(&seen.attempt);
         let proxy = &seen.proxy;
-        let admit = || self.admit(seen.place, proxy, Some(Weak::clone(&own)));
         attempt.start(ConnectStep::Login)?;
-        let provider = choice.select(self, proxy);
-        if let Some(forward) = mode.prepare(self, proxy, provider.as_ref()).await? {
-            let io = self.reach(means, seen).await?;
-            return Ok(Reached::Forward(io, forward));
-        }
+        let login = match choice.select(self, proxy) {
+            Decision::Tunnel(login) => login,
+            Decision::Forward(forward) => {
+                forward.prepare(self).await?;
+                let io = self.reach(means, seen).await?;
+                return Ok(Reached::Forward(io, forward.clone()));
+            }
+        };
         seen.tunnel.store(true, Relaxed);
         let mut destinations =
             super::destinations::Destinations::prepare(self, means, seen).await?;
-        // A provider that logs in as somebody else needs none, unless the proxy wants
-        // something that only the credentials can answer.
-        let mut permit = if !needs_password_gate(provider.as_ref()) {
-            None
-        } else {
-            admit().await?
+        let gate = login.gate();
+        let key = match gate {
+            Gate::None => None,
+            Gate::Immediate(c) | Gate::Deferred(c) => Some(Key::new(proxy.address(), c)),
         };
-        let nonces = match &permit {
-            Some(permit) => permit.nonces(),
-            None => match self.shared.logins.nonces(proxy) {
+        let admit = || async {
+            let key = key
+                .as_ref()
+                .ok_or(Error::Internal(crate::Invariant::LoginPlan))?;
+            self.admit(seen.place, key, Some(Weak::clone(&own))).await
+        };
+        let mut permit = if matches!(gate, Gate::Immediate(_)) {
+            Some(admit().await?)
+        } else {
+            None
+        };
+        let nonces = match (&permit, &key) {
+            (Some(permit), _) => permit.nonces(),
+            (None, None) => Arc::default(),
+            // An independent identity can proceed even at capacity. A
+            // password fallback must still acquire its turn before writing.
+            (None, Some(key)) => match self.shared.logins.nonces(key) {
                 Ok(history) => history,
-                // Only an independent provider can defer admission. A later
-                // request for the configured identity still needs a permit.
-                Err(Error::LoginCapacity) if !needs_password_gate(provider.as_ref()) => {
-                    Arc::default()
-                }
+                Err(Error::LoginCapacity) => Arc::default(),
                 Err(error) => return Err(error),
             },
         };
@@ -58,14 +67,14 @@ impl ProxyConnector {
             // The connection before gave up its turn, and the proxy can ask this one
             // for the password.
             if destinations.renew(permit.as_ref()) {
-                permit = admit().await?;
+                permit = Some(admit().await?);
                 attempt.start(ConnectStep::Login)?;
             }
             let mut handshake = Handshake::selected(
                 proxy,
                 &destinations.current,
                 self.limits,
-                provider.clone(),
+                login.clone(),
                 Arc::clone(&self.entropy),
                 Arc::clone(&nonces),
             )?;

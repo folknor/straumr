@@ -107,7 +107,11 @@ pub enum Error {
     AuthenticationRequired,
     /// Could not obtain entropy for proxy authentication.
     Entropy(straumr_crypto::rng::RngError),
-    /// The login was refused.
+    /// The caller's Proxy-Authorization header was refused. Never remembered.
+    HeaderRejected,
+    /// The exchange failed without evidence against a configured password.
+    ExchangeRejected,
+    /// The configured password was refused. Connectors block it.
     ///
     /// Fresh, it was the proxy that refused, and no route behind this one is tried. A
     /// fresh refusal that ends a connection is heard once by
@@ -128,7 +132,10 @@ pub enum Error {
     /// login. The proxy did not. It is remembered like a refusal by the proxy if the
     /// provider [uses](crate::LoginProvider::select) the credentials
     /// of the proxy.
-    LoginDenied(Box<dyn std::error::Error + Send + Sync>),
+    LoginDenied {
+        identity: crate::LoginIdentity,
+        cause: Box<dyn std::error::Error + Send + Sync>,
+    },
     /// A `LoginProvider` failed for a reason of its own, as `source()` has it. What
     /// that says of a proxy or of TLS is not about this connection.
     LoginProvider(Box<dyn std::error::Error + Send + Sync>),
@@ -225,7 +232,9 @@ impl Error {
             | Self::AuthenticationRequired
             | Self::Entropy(_)
             | Self::AuthenticationRejected { .. }
-            | Self::LoginDenied(_)
+            | Self::HeaderRejected
+            | Self::ExchangeRejected
+            | Self::LoginDenied { .. }
             | Self::DigestRenewalExhausted { .. }
             | Self::DigestCountExhausted
             | Self::LookupCapacity
@@ -282,7 +291,9 @@ impl Error {
             | Self::OriginTls(_)
             | Self::AuthenticationRequired
             | Self::AuthenticationRejected { .. }
-            | Self::LoginDenied(_)
+            | Self::HeaderRejected
+            | Self::ExchangeRejected
+            | Self::LoginDenied { .. }
             | Self::DigestRenewalExhausted { .. }
             | Self::Refused { .. }
             | Self::Socks(_)
@@ -444,6 +455,7 @@ reasons! {
         /// The request URI a Digest answer covers cannot go in a header.
         RequestUri => "request URI",
         EmptyRouteList => "empty route list",
+        ConflictingLogin => "credentials conflict with proxy authorization",
         DuplicateProxyAuthorization => "duplicate proxy authorization",
         TotalLimit => "proxy total limit",
         LoginLimit => "proxy login limit",
@@ -545,11 +557,13 @@ impl fmt::Debug for Error {
             Self::OriginTls(e) => one(f, "OriginTls", &SafeDebug(e)),
             Self::AuthenticationRequired => f.write_str("AuthenticationRequired"),
             Self::Entropy(e) => one(f, "Entropy", e),
+            Self::HeaderRejected => f.write_str("HeaderRejected"),
+            Self::ExchangeRejected => f.write_str("ExchangeRejected"),
             Self::AuthenticationRejected { remembered } => f
                 .debug_struct("AuthenticationRejected")
                 .field("remembered", remembered)
                 .finish(),
-            Self::LoginDenied(_) => f.write_str("LoginDenied(..)"),
+            Self::LoginDenied { .. } => f.write_str("LoginDenied(..)"),
             Self::LoginProvider(_) => f.write_str("LoginProvider(..)"),
             Self::DigestCountExhausted => f.write_str("DigestCountExhausted"),
             Self::LookupCapacity => f.write_str("LookupCapacity"),
@@ -638,13 +652,15 @@ impl fmt::Display for Error {
             Self::DigestCountExhausted => f.write_str("the Digest nonce count is exhausted"),
             Self::LookupCapacity => f.write_str("proxy lookup capacity exhausted"),
             Self::LoginCapacity => f.write_str("proxy login capacity exhausted"),
+            Self::HeaderRejected => f.write_str("the proxy refused the authorization header"),
+            Self::ExchangeRejected => f.write_str("the proxy refused the login exchange"),
             Self::AuthenticationRejected { remembered: false } => {
                 f.write_str("the proxy refused the login")
             }
             Self::AuthenticationRejected { remembered: true } => {
                 f.write_str("these credentials were refused before, and are not sent again")
             }
-            Self::LoginDenied(_) => f.write_str(Self::PROVIDER_DENIED),
+            Self::LoginDenied { .. } => f.write_str(Self::PROVIDER_DENIED),
             Self::Refused { status } => {
                 write!(f, "the proxy refused the tunnel with HTTP {status}")
             }
@@ -692,7 +708,7 @@ where
             Self::Protocol(ProxyViolation::HttpResponse(error)) => Some(error),
             Self::SystemRead(error) => Some(error.as_ref()),
             Self::Entropy(error) => Some(error),
-            Self::LoginProvider(error) | Self::LoginDenied(error) => Some(&**error),
+            Self::LoginProvider(error) | Self::LoginDenied { cause: error, .. } => Some(&**error),
             Self::PacLookup { cause, .. } => Some(cause.as_ref()),
             Self::SettingsProgram { cause, .. } => cause.source(),
             Self::KdeSettings { cause, .. } => cause.source(),
@@ -714,6 +730,8 @@ where
             | Self::Timeout { .. }
             | Self::AuthenticationRequired
             | Self::AuthenticationRejected { .. }
+            | Self::HeaderRejected
+            | Self::ExchangeRejected
             | Self::DigestRenewalExhausted { .. }
             | Self::DigestCountExhausted
             | Self::LookupCapacity
@@ -749,7 +767,9 @@ impl Error {
             Self::Protocol(_) => io::ErrorKind::InvalidData,
             Self::AuthenticationRequired
             | Self::AuthenticationRejected { .. }
-            | Self::LoginDenied(_) => io::ErrorKind::PermissionDenied,
+            | Self::HeaderRejected
+            | Self::ExchangeRejected
+            | Self::LoginDenied { .. } => io::ErrorKind::PermissionDenied,
             Self::Refused { .. } | Self::Socks(_) => io::ErrorKind::ConnectionRefused,
             Self::DigestRenewalExhausted { .. }
             | Self::DigestCountExhausted

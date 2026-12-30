@@ -33,6 +33,14 @@ impl Policy {
     pub fn stop_at(&self, limit: &Plan, now: Instant) -> Plan {
         limit.share(now, self.count)
     }
+    pub fn next(&mut self) -> Option<(Start, Position)> {
+        if !self.pending() {
+            return None;
+        }
+        let order = Start(self.begun);
+        self.begun += 1;
+        Some((order, self.waiting.remove(0)))
+    }
     pub fn allocate(&mut self, limit: &Plan, now: Instant) -> Option<Allocation> {
         let plan = match self.decided {
             Some(_) => self.stop_at(limit, now),
@@ -44,11 +52,10 @@ impl Policy {
         }
         let left = self.waiting.len();
         let share = (left > 1 && self.decided.is_none()).then(|| Share::at(end, now, left));
-        let order = Start(self.begun);
-        self.begun += 1;
+        let (order, index) = self.next()?;
         Some(Allocation {
             plan,
-            index: self.waiting.remove(0),
+            index,
             order,
             share,
         })

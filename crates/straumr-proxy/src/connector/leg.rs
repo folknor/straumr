@@ -18,7 +18,7 @@ use std::{
 
 /// Drive this leg until the tunnel opens or the proxy asks for a fresh connection.
 /// `admit` gets a permit if the login turns out to need one that is not there.
-pub(super) async fn negotiate<F: Future<Output = Result<Option<Permit>>>>(
+pub(super) async fn negotiate<F: Future<Output = Result<Permit>>>(
     io: &mut Inner,
     handshake: &mut Handshake,
     seen: &AttemptProgress,
@@ -27,7 +27,6 @@ pub(super) async fn negotiate<F: Future<Output = Result<Option<Permit>>>>(
 ) -> Result<Progress> {
     let mut started = false;
     let mut admission = std::pin::pin!(async { admit().await });
-    let mut asked = permit.is_some();
     std::future::poll_fn(|cx| {
         let mut leg = Leg {
             io: &mut *io,
@@ -36,7 +35,6 @@ pub(super) async fn negotiate<F: Future<Output = Result<Option<Permit>>>>(
             seen,
             permit: &mut *permit,
             admission: admission.as_mut(),
-            asked: &mut asked,
             started: &mut started,
         };
         poll_drive(handshake, &mut leg)
@@ -51,8 +49,6 @@ struct Leg<'a, 'c, F> {
     seen: &'a AttemptProgress,
     permit: &'a mut Option<Permit>,
     admission: Pin<&'a mut F>,
-    /// Whether that was waited for already, or is not needed.
-    asked: &'a mut bool,
     /// Whether the message to write was begun.
     started: &'a mut bool,
 }
@@ -69,7 +65,7 @@ fn broken(over_tls: bool) -> impl Fn(io::Error) -> Error {
         _ => Error::Io(error),
     }
 }
-impl<F: Future<Output = Result<Option<Permit>>>> Line for Leg<'_, '_, F> {
+impl<F: Future<Output = Result<Permit>>> Line for Leg<'_, '_, F> {
     fn write(&mut self, bytes: &[u8], credentials: bool) -> Poll<Result<usize>> {
         if std::mem::replace(self.started, true) {
             self.attempt.go_on()?;
@@ -79,9 +75,14 @@ impl<F: Future<Output = Result<Option<Permit>>>> Line for Leg<'_, '_, F> {
         let broken = broken(self.io.is_tls());
         let (io, cx) = (&mut *self.io, &mut *self.cx);
         let write = || Pin::new(io).poll_write(cx, bytes).map_err(broken);
-        match self.permit {
-            Some(permit) if credentials => permit.poll_send(write),
-            _ => write(),
+        if credentials {
+            let permit = self
+                .permit
+                .as_mut()
+                .ok_or(Error::Internal(crate::Invariant::LoginPlan))?;
+            permit.poll_send(write)
+        } else {
+            write()
         }
     }
     fn flush(&mut self) -> Poll<Result<()>> {
@@ -102,18 +103,16 @@ impl<F: Future<Output = Result<Option<Permit>>>> Line for Leg<'_, '_, F> {
     fn before_login(&mut self, handshake: &mut Handshake) -> Poll<Result<()>> {
         self.attempt.start(ConnectStep::Login)?;
         if handshake.needs_credentials() {
-            if !*self.asked {
-                *self.permit = std::task::ready!(self.admission.as_mut().poll(self.cx))?;
-                *self.asked = true;
-                if let Some(permit) = self.permit {
+            let permit = match &mut *self.permit {
+                Some(permit) => permit,
+                slot @ None => {
+                    let permit = std::task::ready!(self.admission.as_mut().poll(self.cx))?;
                     handshake.share(permit.nonces());
+                    self.attempt.start(ConnectStep::Login)?;
+                    slot.insert(permit)
                 }
-                // That can have taken a while.
-                self.attempt.start(ConnectStep::Login)?;
-            }
-            if let Some(permit) = self.permit {
-                permit.check()?;
-            }
+            };
+            permit.check()?;
         }
         Poll::Ready(Ok(()))
     }
