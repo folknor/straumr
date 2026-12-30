@@ -315,7 +315,9 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        decode::Json.read(self, cap, Declaration::Declared).await
+        decode::Json
+            .read(self, super::body::Cap::Bytes(cap), Declaration::Declared)
+            .await
     }
     /// [`json`](Self::json) for a synchronous handler.
     #[cfg(feature = "json")]
@@ -323,7 +325,7 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        decode::Json.blocking(self, cap, Declaration::Declared)
+        decode::Json.blocking(self, super::body::Cap::Bytes(cap), Declaration::Declared)
     }
     /// [`json`](Self::json) whatever the request says of its type, for senders that are known
     /// to leave it out or to call it `text/plain`. A page can have a browser send such
@@ -333,7 +335,9 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        decode::Json.read(self, cap, Declaration::Any).await
+        decode::Json
+            .read(self, super::body::Cap::Bytes(cap), Declaration::Any)
+            .await
     }
     /// [`json_any_type`](Self::json_any_type) for a synchronous handler.
     #[cfg(feature = "json")]
@@ -341,7 +345,7 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        decode::Json.blocking(self, cap, Declaration::Any)
+        decode::Json.blocking(self, super::body::Cap::Bytes(cap), Declaration::Any)
     }
     /// Read the body as a form in the encoding of a query, up to the limit of the route
     /// and this cap.
@@ -365,7 +369,9 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        decode::Form.read(self, cap, Declaration::Declared).await
+        decode::Form
+            .read(self, super::body::Cap::Bytes(cap), Declaration::Declared)
+            .await
     }
     /// [`form`](Self::form) for a synchronous handler.
     #[cfg(feature = "form")]
@@ -373,7 +379,7 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        decode::Form.blocking(self, cap, Declaration::Declared)
+        decode::Form.blocking(self, super::body::Cap::Bytes(cap), Declaration::Declared)
     }
     /// [`form`](Self::form) whatever the request says of its type.
     #[cfg(feature = "form")]
@@ -381,7 +387,9 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        decode::Form.read(self, cap, Declaration::Any).await
+        decode::Form
+            .read(self, super::body::Cap::Bytes(cap), Declaration::Any)
+            .await
     }
     /// [`form_any_type`](Self::form_any_type) for a synchronous handler.
     #[cfg(feature = "form")]
@@ -389,7 +397,7 @@ impl Request {
         &mut self,
         cap: crate::BodyLimit,
     ) -> Result<T, crate::BodyError> {
-        decode::Form.blocking(self, cap, Declaration::Any)
+        decode::Form.blocking(self, super::body::Cap::Bytes(cap), Declaration::Any)
     }
 }
 

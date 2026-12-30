@@ -476,16 +476,28 @@ pub struct Json<T>(pub T);
 #[cfg(feature = "form")]
 #[derive(Clone, Copy)]
 pub struct Form<T>(pub T);
+#[cfg(any(feature = "json", feature = "form"))]
+use super::decode::Decoder as _;
 #[cfg(feature = "json")]
 impl<S: Sync, T: serde::de::DeserializeOwned> FromRequest<S> for Json<T> {
     type Rejection = crate::BodyError;
     async fn from_request(mut req: Request, _: &S) -> Result<Self, crate::BodyError> {
-        req.json(crate::BodyLimit(req.body.collection().bytes))
+        super::decode::Json
+            .read(
+                &mut req,
+                super::body::Cap::Route,
+                super::decode::Declaration::Declared,
+            )
             .await
             .map(Self)
     }
     fn from_request_blocking(mut req: Request, _: &S) -> Result<Self, crate::BodyError> {
-        req.json_blocking(crate::BodyLimit(req.body.collection().bytes))
+        super::decode::Json
+            .blocking(
+                &mut req,
+                super::body::Cap::Route,
+                super::decode::Declaration::Declared,
+            )
             .map(Self)
     }
 }
@@ -502,12 +514,22 @@ impl<T: serde::Serialize> From<Json<T>> for Reply {
 impl<S: Sync, T: serde::de::DeserializeOwned> FromRequest<S> for Form<T> {
     type Rejection = crate::BodyError;
     async fn from_request(mut req: Request, _: &S) -> Result<Self, crate::BodyError> {
-        req.form(crate::BodyLimit(req.body.collection().bytes))
+        super::decode::Form
+            .read(
+                &mut req,
+                super::body::Cap::Route,
+                super::decode::Declaration::Declared,
+            )
             .await
             .map(Self)
     }
     fn from_request_blocking(mut req: Request, _: &S) -> Result<Self, crate::BodyError> {
-        req.form_blocking(crate::BodyLimit(req.body.collection().bytes))
+        super::decode::Form
+            .blocking(
+                &mut req,
+                super::body::Cap::Route,
+                super::decode::Declaration::Declared,
+            )
             .map(Self)
     }
 }
@@ -517,6 +539,6 @@ impl<S: Sync, T: serde::de::DeserializeOwned> FromRequest<S> for Form<T> {
 impl<S: Sync> FromRequest<S> for super::multipart::Multipart {
     type Rejection = crate::BodyError;
     async fn from_request(mut req: Request, _: &S) -> Result<Self, crate::BodyError> {
-        req.multipart(req.body.collection().multipart)
+        req.open_multipart(None)
     }
 }

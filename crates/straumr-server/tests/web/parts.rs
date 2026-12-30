@@ -98,7 +98,10 @@ fn a_part_is_read_whole_or_piece_by_piece_or_not_at_all() {
             matches!(error, BodyError::Content(of @ straumr_server::ContentError::Multipart{part:1, problem:straumr_server::MultipartProblem::Text}) if of.format() == Format::Multipart)
         );
     }
-    let small = multipart::Limits { part: 9, ..limits };
+    let small = multipart::Limits {
+        part: BodyLimit(9),
+        ..limits
+    };
     let mut reader = form(&(part("a", &"x".repeat(10)) + "--abc--"), small);
     drop(reader.next_blocking().unwrap().unwrap());
     assert!(matches!(
@@ -267,11 +270,25 @@ fn multipart_limits() {
     let sample = "--abc\r\nContent-Disposition: form-data; name=\"n\"; filename=\"../file;a\"\r\n\r\nfirst\r\n--abcXY\r\n--abc\r\nContent-Disposition: form-data; name=b\r\n\r\nlast\r\n--abc--\r\n";
     assert_eq!(parse(sample, limits).unwrap(), b"first\r\n--abcXYlast");
     for (l, expected, ordinal) in [
-        (Limits { parts: 1, ..limits }, Bound::Parts, 2),
-        (Limits { part: 3, ..limits }, Bound::Part, 1),
         (
             Limits {
-                header: 10,
+                parts: PartCount(1),
+                ..limits
+            },
+            Bound::Parts,
+            2,
+        ),
+        (
+            Limits {
+                part: BodyLimit(3),
+                ..limits
+            },
+            Bound::Part,
+            1,
+        ),
+        (
+            Limits {
+                header: HeaderBytes(10),
                 ..limits
             },
             Bound::Header,
@@ -279,7 +296,7 @@ fn multipart_limits() {
         ),
         (
             Limits {
-                total: 10,
+                total: BodyLimit(10),
                 ..limits
             },
             Bound::Total,
@@ -294,7 +311,15 @@ fn multipart_limits() {
         );
     }
     // What is within the limit is looked at first, however much comes in one read.
-    let within = |data: &str, total| parse(data, Limits { total, ..limits });
+    let within = |data: &str, total| {
+        parse(
+            data,
+            Limits {
+                total: BodyLimit(total),
+                ..limits
+            },
+        )
+    };
     let error = within("--abX and a lot more", 7).unwrap_err();
     assert!(matches!(error, straumr_server::BodyError::Content(_)));
     assert_eq!(within("--abc--\r\n", 9).unwrap(), b"");

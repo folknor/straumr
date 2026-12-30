@@ -1,6 +1,6 @@
 //! Declaration and coding checks precede both ways to collect a body.
 use super::{Body, Request, media};
-use crate::{BodyError, BodyFormat, BodyLimit, ContentError};
+use crate::{BodyError, BodyFormat, ContentError};
 use serde::de::DeserializeOwned;
 
 #[cfg(feature = "form")]
@@ -31,20 +31,20 @@ pub(super) trait Decoder: Sized + Send {
     async fn read<T: DeserializeOwned>(
         self,
         req: &mut Request,
-        cap: BodyLimit,
+        cap: super::body::Cap,
         declaration: Declaration,
     ) -> Result<T, BodyError> {
         let body = Self::take(req, declaration)?;
-        Ok(Self::parse(&body.collect(cap).await?)?)
+        Ok(Self::parse(&body.collect_with(cap).await?)?)
     }
     fn blocking<T: DeserializeOwned>(
         self,
         req: &mut Request,
-        cap: BodyLimit,
+        cap: super::body::Cap,
         declaration: Declaration,
     ) -> Result<T, BodyError> {
         let body = Self::take(req, declaration)?.blocking();
-        Ok(Self::parse(&body.collect(cap)?)?)
+        Ok(Self::parse(&body.collect_with(cap)?)?)
     }
 }
 #[cfg(feature = "json")]

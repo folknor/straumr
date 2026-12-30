@@ -55,7 +55,7 @@ pub(super) enum CodingPolicy {
 pub struct CollectionLimits {
     /// Remaining bytes for a collected route or the JSON and form extractors.
     /// Defaults to the callback server's collection limit (1 MiB).
-    pub bytes: u64,
+    pub bytes: crate::BodyLimit,
     /// The streaming multipart extractor has its own per-part and total bounds.
     #[cfg(feature = "multipart")]
     pub multipart: super::multipart::Limits,
@@ -63,7 +63,7 @@ pub struct CollectionLimits {
 impl Default for CollectionLimits {
     fn default() -> Self {
         Self {
-            bytes: crate::Limits::new().max_body().0,
+            bytes: crate::tuning::DEFAULT_COLLECTION,
             #[cfg(feature = "multipart")]
             multipart: Default::default(),
         }
@@ -71,15 +71,9 @@ impl Default for CollectionLimits {
 }
 impl CollectionLimits {
     pub(super) fn tighten(&mut self, other: &Self) {
-        self.bytes = self.bytes.min(other.bytes);
+        self.bytes.0 = self.bytes.0.min(other.bytes.0);
         #[cfg(feature = "multipart")]
-        {
-            let (a, b) = (&mut self.multipart, other.multipart);
-            a.parts = a.parts.min(b.parts);
-            a.header = a.header.min(b.header);
-            a.part = a.part.min(b.part);
-            a.total = a.total.min(b.total);
-        }
+        self.multipart.tighten(&other.multipart);
     }
 }
 

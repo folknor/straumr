@@ -29,14 +29,30 @@ pub(crate) fn phase_timeout(error: &io::Error) -> bool {
     crate::time::is_expired(error)
 }
 
-/// A handler answered with a 101, or a 2xx to CONNECT, that this driver
-/// cannot follow up. The client got a 500.
-#[derive(Clone, Copy, Debug)]
-pub struct HandoffRefused;
+/// Why the driver refused a connection handoff and answered with a 500.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HandoffRefused {
+    /// A switching response lacked a takeover.
+    Missing,
+    /// A takeover accompanied a response that keeps speaking HTTP.
+    Unexpected,
+    /// The takeover requires a different driver.
+    WrongDriver,
+    /// The request body was still open.
+    UnreadBody,
+    /// HTTP/2 does not hand off the connection.
+    Http2,
+}
 
 impl std::fmt::Display for HandoffRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("nobody can take the connection over from this driver")
+        f.write_str(match self {
+            Self::Missing => "switching response requires a connection takeover",
+            Self::Unexpected => "connection takeover requires a switching response",
+            Self::WrongDriver => "connection takeover requires another driver",
+            Self::UnreadBody => "connection takeover requires a fully read request",
+            Self::Http2 => "HTTP/2 does not support connection takeover",
+        })
     }
 }
 impl std::error::Error for HandoffRefused where Self: Send + Sync + 'static {}

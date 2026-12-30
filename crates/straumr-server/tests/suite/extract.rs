@@ -903,7 +903,7 @@ fn a_query_that_does_not_fit_is_a_reply() {
 fn automatic_collection_obeys_the_tighter_route_even_across_apps() {
     use straumr_server::web::CollectionLimits;
     let limits = CollectionLimits {
-        bytes: 2,
+        bytes: BodyLimit(2),
         ..Default::default()
     };
     let mut inner = App::default();
@@ -933,7 +933,7 @@ fn automatic_collection_obeys_the_tighter_route_even_across_apps() {
     })
     .collection_limits(limits);
     let mut multipart = limits;
-    multipart.multipart.part = 1;
+    multipart.multipart.part = BodyLimit(1);
     app.route(
         Method::POST,
         "/multipart",

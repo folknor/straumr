@@ -15,6 +15,8 @@ use std::time::Duration;
 #[cfg(any(feature = "web", feature = "tls"))]
 use straumr_time::MAX_WAIT;
 
+pub(crate) const DEFAULT_COLLECTION: crate::BodyLimit = crate::BodyLimit(1024 * 1024);
+
 /// Total budget for connecting and accepting a Windows wake socket.
 #[cfg(any(windows, test))]
 pub(crate) const WAKE_SETUP: Duration = Duration::from_secs(1);

@@ -203,7 +203,9 @@ async fn answer(
     // A stream is not a connection that anybody could take over.
     let switches = reply.response.status().as_status().hands_off(method);
     let ready = if switches || matches!(reply.body, ReplyBody::Upgrade(_)) {
-        Err(Unsent::Refused(Failed::application(HandoffRefused.into())))
+        Err(Unsent::Refused(Failed::application(
+            HandoffRefused::Http2.into(),
+        )))
     } else {
         match head(reply) {
             Err(error) => Err(Unsent::Refused(Failed::application(usage(error)))),

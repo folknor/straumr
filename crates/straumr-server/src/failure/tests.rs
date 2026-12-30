@@ -324,7 +324,7 @@ fn what_is_copied_is_the_payload_on_both_sides() {
     });
     check(Cancelled::Forced);
     check(CutShort);
-    check(crate::HandoffRefused);
+    check(crate::HandoffRefused::Missing);
     check(crate::InvalidSetting::NoListener);
     check(crate::blocking::BufferedFinalRequired);
     check(crate::time::Expired);

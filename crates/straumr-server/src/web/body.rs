@@ -409,7 +409,12 @@ impl Body {
         }
     }
 
-    pub(super) fn collection(&self) -> super::CollectionLimits {
+    #[cfg(feature = "multipart")]
+    pub(super) fn multipart_limits(&self) -> super::multipart::Limits {
+        self.collection().multipart
+    }
+
+    fn collection(&self) -> super::CollectionLimits {
         self.collection.as_deref().copied().unwrap_or_default()
     }
 
@@ -445,15 +450,26 @@ impl Body {
     /// Collect only up to the route limit and the caller's independent cap. The
     /// cap is on what this call reads, the route limit on the whole body. A body
     /// passed on to another app has the limits of all its routes.
-    pub async fn collect(mut self, cap: BodyLimit) -> Result<Vec<u8>, BodyError> {
-        self.budget.restrict_collection(cap);
+    pub async fn collect(self, cap: BodyLimit) -> Result<Vec<u8>, BodyError> {
+        self.collect_with(Cap::Bytes(cap)).await
+    }
+
+    fn restrict(&mut self, cap: Cap) {
+        let limit = match cap {
+            Cap::Route => self.collection().bytes,
+            Cap::Bytes(limit) => limit,
+        };
+        self.budget.restrict_collection(limit);
+    }
+
+    pub(super) async fn collect_with(mut self, cap: Cap) -> Result<Vec<u8>, BodyError> {
+        self.restrict(cap);
         self.rest().await
     }
     /// Receive all that is still to come, and keep the body, which has ended
     /// then. In blocking mode it is waited for on the calling thread.
     pub(super) async fn receive(&mut self, mode: ReadMode) -> Result<Vec<u8>, BodyError> {
-        self.budget
-            .restrict_collection(BodyLimit(self.collection().bytes));
+        self.restrict(Cap::Route);
         struct Restore<'a>(&'a mut Body, ReadMode);
         impl Drop for Restore<'_> {
             fn drop(&mut self) {
@@ -489,10 +505,21 @@ impl Read for BlockingBody {
         Ok(block_on(self.0.read(buf))?)
     }
 }
+#[derive(Clone, Copy)]
+pub(super) enum Cap {
+    Route,
+    Bytes(BodyLimit),
+}
+
 impl BlockingBody {
     /// The whole body, up to the route limit and this cap.
     pub fn collect(self, cap: BodyLimit) -> Result<Vec<u8>, BodyError> {
         block_on(self.0.collect(cap))
+    }
+
+    #[cfg(any(feature = "json", feature = "form"))]
+    pub(super) fn collect_with(self, cap: Cap) -> Result<Vec<u8>, BodyError> {
+        block_on(self.0.collect_with(cap))
     }
 }
 

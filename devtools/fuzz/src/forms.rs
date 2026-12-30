@@ -29,7 +29,7 @@ use straumr_server::{
     BodyError, BodyLimit, ContentError, EventSink, FinalStatus, Format, Method,
     web::{
         App, BodyWatch, Config, ContextInfo, OnDisconnect, Request,
-        multipart::{Limits, Multipart, Part},
+        multipart::{HeaderBytes, Limits, Multipart, Part, PartCount},
         runtime::serve_connection,
     },
 };
@@ -84,10 +84,10 @@ impl Setup {
     }
     fn limits(self) -> Limits {
         Limits {
-            parts: self.small(3, 1),
-            header: self.small(4, 1),
-            part: self.small(5, 1) as u64,
-            total: (self.small(6, 2) + usize::from(self.flag(4))) as u64,
+            parts: PartCount(self.small(3, 1)),
+            header: HeaderBytes(self.small(4, 1)),
+            part: BodyLimit(self.small(5, 1) as u64),
+            total: BodyLimit((self.small(6, 2) + usize::from(self.flag(4))) as u64),
         }
     }
     fn cap(self) -> usize {
@@ -192,7 +192,7 @@ mod plain {
 
     impl Form {
         fn fill(&mut self, body: &[u8], boundary: &str, limits: Limits, setup: Setup) -> End {
-            let total = usize::try_from(limits.total).expect("a small limit");
+            let total = usize::try_from(limits.total.0).expect("a small limit");
             let all = &body[..body.len().min(total)];
             // What becomes of a form that wants more than there is.
             let missing = if all.len() < body.len() {
@@ -218,13 +218,13 @@ mod plain {
                 // The headers of a part.
                 let rest = &all[at..];
                 let Some(len) = rest.windows(4).position(|four| four == b"\r\n\r\n") else {
-                    return if rest.len() > limits.header + 3 {
+                    return if rest.len() > limits.header.0 + 3 {
                         End::TooLarge
                     } else {
                         missing
                     };
                 };
-                if len > limits.header || self.parts.len() == limits.parts {
+                if len > limits.header.0 || self.parts.len() == limits.parts.0 {
                     return End::TooLarge;
                 }
                 let Some(head) = head(&rest[..len]) else {
@@ -246,7 +246,7 @@ mod plain {
                     |(len, _)| *len,
                 );
                 let wish = setup.wish(self.parts.len());
-                let most = usize::try_from(limits.part).expect("a small limit");
+                let most = usize::try_from(limits.part.0).expect("a small limit");
                 let most = match wish {
                     Wish::Collect | Wish::Text => most.min(setup.cap()),
                     _ => most,
@@ -537,7 +537,7 @@ impl Had {
     fn check(&self, part: &plain::Part, setup: Setup) {
         assert!(part.content.starts_with(&self.data), "other content");
         let len = self.data.len() as u64;
-        assert!(len <= setup.limits().part, "{len} bytes are too many");
+        assert!(len <= setup.limits().part.0, "{len} bytes are too many");
         if self.whole {
             assert_eq!(self.data, part.content);
         }

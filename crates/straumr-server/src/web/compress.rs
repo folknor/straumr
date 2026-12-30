@@ -47,7 +47,7 @@ impl Default for ZstdLevel {
 }
 
 /// How replies are compressed, and which are worth it.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Compression {
     /// On saturation send identity if acceptable, otherwise a 503.
     pub pool: EncoderPool,
@@ -74,12 +74,23 @@ pub struct Compression {
     /// use straumr_server::web::{Compression, worth_compressing};
     ///
     /// let compression = Compression {
-    ///     worth_compressing: |kind| kind != "application/x-tiles" && worth_compressing(kind),
+    ///     worth_compressing: std::sync::Arc::new(|kind| kind != "application/x-tiles" && worth_compressing(kind)),
     ///     ..Compression::default()
     /// };
     /// assert!((compression.worth_compressing)("application/json"));
     /// ```
-    pub worth_compressing: fn(&str) -> bool,
+    pub worth_compressing: std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>,
+}
+impl std::fmt::Debug for Compression {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Compression")
+            .field("pool", &self.pool)
+            .field("zstd_level", &self.zstd_level)
+            .field("gzip_mtime", &self.gzip_mtime)
+            .field("gzip_os", &self.gzip_os)
+            .field("min_length", &self.min_length)
+            .finish_non_exhaustive()
+    }
 }
 impl Default for Compression {
     fn default() -> Self {
@@ -89,7 +100,7 @@ impl Default for Compression {
             gzip_mtime: 0,
             gzip_os: 255,
             min_length: DEFAULT_MIN_LENGTH,
-            worth_compressing,
+            worth_compressing: std::sync::Arc::new(worth_compressing),
         }
     }
 }

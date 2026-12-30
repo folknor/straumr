@@ -1377,31 +1377,36 @@ async fn answer<W: Wire>(
     // be able to deliver the requested handoff before we send its head, and
     // what is left of an upload would be taken for the new protocol.
     let tunnel = c.would_hand_off(reply.response.status());
-    let taken = match std::mem::replace(&mut reply.body, ReplyBody::Buffered) {
+    use crate::HandoffRefused;
+    let refusal = match std::mem::replace(&mut reply.body, ReplyBody::Buffered) {
         ReplyBody::Upgrade(upgrade) if tunnel && !unread => match w.takes(*upgrade) {
             Ok(handoff) => {
                 outgoing.handoff = Some(handoff);
-                true
+                None
             }
             Err(upgrade) => {
                 reply.body = ReplyBody::Upgrade(Box::new(upgrade));
-                false
+                Some(HandoffRefused::WrongDriver)
             }
         },
         body => {
-            let ours = !tunnel && !matches!(body, ReplyBody::Upgrade(_));
+            let reason = match (&body, tunnel) {
+                (ReplyBody::Upgrade(_), false) => Some(HandoffRefused::Unexpected),
+                (ReplyBody::Upgrade(_), true) => Some(HandoffRefused::UnreadBody),
+                (_, true) => Some(HandoffRefused::Missing),
+                (_, false) => None,
+            };
             reply.body = body;
-            ours
+            reason
         }
     };
     let clocks = &cfg.transport.clocks;
     stock(&mut bufs.wire, &SPARE_WIRE);
     let out = &mut bufs.wire;
-    let sent = if taken {
-        commit(w, c, site, reply, &mut outgoing.stage, out).await
+    let sent = if let Some(reason) = refusal {
+        Err(Unsent::Refused(Failed::application(reason.into())))
     } else {
-        let refused = crate::HandoffRefused.into();
-        Err(Unsent::Refused(Failed::application(refused)))
+        commit(w, c, site, reply, &mut outgoing.stage, out).await
     };
     let plan = match sent {
         Ok(plan) => plan,

@@ -59,8 +59,8 @@ pub fn read_sync(req: Request) -> io::Result<Response> {
 
 async fn form(mut req: Request) -> Result<Response, BodyError> {
     let limits = Limits {
-        part: MAX_SIZE,
-        total: 2 * MAX_SIZE,
+        part: BodyLimit(MAX_SIZE),
+        total: BodyLimit(2 * MAX_SIZE),
         ..Limits::default()
     };
     let mut form = req.multipart(limits)?;

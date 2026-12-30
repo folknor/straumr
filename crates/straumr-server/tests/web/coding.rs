@@ -186,10 +186,10 @@ fn compression_leaves_what_does_not_gain() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     let counted = Compression {
-        worth_compressing: |_| {
+        worth_compressing: std::sync::Arc::new(|_| {
             CALLS.fetch_add(1, Ordering::Relaxed);
             false
-        },
+        }),
         ..Compression::default()
     };
     let json = || typed(b"application/json");
@@ -206,7 +206,7 @@ fn compression_leaves_what_does_not_gain() {
 
     let picky = Compression {
         min_length: u64::MAX,
-        worth_compressing: |_| false,
+        worth_compressing: std::sync::Arc::new(|_| false),
         ..Compression::default()
     };
     let mut out = Vec::new();

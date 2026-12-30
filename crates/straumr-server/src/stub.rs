@@ -229,7 +229,14 @@ impl Reply {
         let candidate = if self.hand_off == conn.would_hand_off(response.status()) {
             Ok(response)
         } else {
-            Err(Failed::application(crate::HandoffRefused.into()))
+            Err(Failed::application(
+                (if self.hand_off {
+                    crate::HandoffRefused::Unexpected
+                } else {
+                    crate::HandoffRefused::Missing
+                })
+                .into(),
+            ))
         };
         let date = driver.io.date();
         let mut out = Vec::new();

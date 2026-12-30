@@ -191,7 +191,7 @@ impl Default for Config {
             exchange: crate::ExchangeConfig::default(),
             admission: crate::Admission::default(),
             worker_idle_timeout: crate::tuning::DEFAULT_WORKER_IDLE_TIMEOUT,
-            collection_limit: crate::Limits::new().max_body(),
+            collection_limit: crate::tuning::DEFAULT_COLLECTION,
             body_timeout: crate::tuning::DEFAULT_BODY_TIMEOUT,
             cancel_on_disconnect: false,
             disconnect_poll_interval: const {
@@ -432,7 +432,7 @@ impl Driver {
         let mut out = Vec::new();
         let date = self.io.date();
         let candidate = if conn.would_hand_off(response.status()) {
-            Err(Failed::application(crate::HandoffRefused.into()))
+            Err(Failed::application(crate::HandoffRefused::Missing.into()))
         } else if response.body_bytes().is_none() {
             Err(Failed::application(io::Error::new(
                 io::ErrorKind::InvalidInput,

@@ -53,7 +53,7 @@ fn formats(seen: mpsc::Sender<Seen>) -> App {
         Ok::<_, BodyError>(ok().body(fields.len().to_string().into_bytes()))
     });
     let limits = Limits {
-        total: CAP,
+        total: BodyLimit(CAP),
         ..Limits::default()
     };
     app.route(

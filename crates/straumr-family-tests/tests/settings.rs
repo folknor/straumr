@@ -145,21 +145,21 @@ fn guide_http() {
         format!("`ClientLimits::buffered_body` ({buffered} default)"),
         format!(
             "may take {} on the client (`ClientLimits::h2_response_header_list_size`)",
-            bytes(limits.h2_response_header_list_size)
+            bytes(limits.get_h2_response_header_list_size().0)
         ),
         format!(
             "`ClientLimits::h2_streams` ({} by default)",
-            limits.h2_streams.0
+            limits.get_h2_streams().0
         ),
         // The security overview rounds to KiB. The client table gives exact bytes.
         format!(
             "The client starts with {} KiB and {} (`ClientLimits::h2_stream_window` and `h2_connection_window`)",
-            (u64::from(limits.h2_stream_window.0) + 512) / 1024,
-            bytes(limits.h2_connection_window.0)
+            (u64::from(limits.get_h2_stream_window().0) + 512) / 1024,
+            bytes(limits.get_h2_connection_window().0)
         ),
         format!(
             "Across {} live HTTP/2 connections (the default client limit)",
-            limits.connections.0
+            limits.connections.get()
         ),
     ] {
         contains_once(SECURITY, &claim);
@@ -512,10 +512,10 @@ fn guide_server() {
         http2,
     } = w;
     let web::multipart::Limits {
-        parts,
-        header,
-        part,
-        total,
+        parts: web::multipart::PartCount(parts),
+        header: web::multipart::HeaderBytes(header),
+        part: straumr_server::BodyLimit(part),
+        total: straumr_server::BodyLimit(total),
     } = web::multipart::Limits::default();
     let web::Compression {
         pool: _,

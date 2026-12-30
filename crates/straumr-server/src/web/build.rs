@@ -1,5 +1,5 @@
 //! Requests that no connection has brought.
-use super::{Config, Request};
+use super::Request;
 use crate::{Limits, Method, OwnedRequestHead, UsageError};
 
 /// A request in the making, from [`Request::build`].
@@ -60,7 +60,7 @@ impl Request {
             target: target.into(),
             fields: Vec::new(),
             info: super::ContextInfo::default(),
-            limits: Config::default().exchange.limits,
+            limits: crate::ExchangeConfig::streaming().limits,
         }
     }
 }
@@ -81,7 +81,7 @@ impl RequestBuilder {
         self
     }
     /// The limits a server for this request would have. By default they are
-    /// those of [`Config::default`], which leave the length of a body to the
+    /// those of [`crate::ExchangeConfig::streaming`], which leave the length of a body to the
     /// route.
     pub fn limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
