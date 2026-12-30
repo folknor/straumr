@@ -9,7 +9,6 @@
 
 use super::transport::{Adapter, Raw};
 use super::{Identity, Options, client_config, failed, server_config};
-use crate::alloc;
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
 use crate::process::{Process as Child, SpawnPeer as _};
 use std::cell::RefCell;
@@ -23,6 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
+use straumr_bench::alloc;
 use straumr_bench::procfs::{cpu_ticks, threads_with_prefix};
 use straumr_tls::TlsStream;
 use straumr_tls::tls::{ClientConfig, Connection, ProtocolVersion, ServerConfig};

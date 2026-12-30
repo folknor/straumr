@@ -495,7 +495,7 @@ impl Iteration {
             .canonicalize()
             .map_err(|e| format!("{}: {e}", root.display()))?;
         let child = root.join("instrument");
-        let mut builder = std::fs::DirBuilder::new();
+        let builder = &mut std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt as _;

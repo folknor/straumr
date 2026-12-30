@@ -29,7 +29,6 @@
 mod peer;
 use peer::peer;
 
-use crate::alloc;
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis};
 use crate::process::{Process as Child, SpawnPeer as _};
 use futures_lite::AsyncRead;
@@ -45,6 +44,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use straumr_bench::alloc;
 use straumr_bench::procfs::{cpu_ticks, resident_kib};
 use straumr_server::blocking::{self as callback, Decision, ReplySender, Wait};
 use straumr_server::web::blocking::{Event, Next};

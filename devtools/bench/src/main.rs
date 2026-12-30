@@ -15,7 +15,7 @@
 // Under its own name, see Cargo.toml.
 extern crate straumr_test_support_unobserved as straumr_test_support;
 
-use straumr_bench::{alloc, common, manifest};
+use straumr_bench::{common, manifest};
 mod crypto;
 mod hpack;
 mod http;
