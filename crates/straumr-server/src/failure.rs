@@ -935,8 +935,8 @@ pub(crate) fn is_gone(kind: io::ErrorKind) -> bool {
 
 /// What a look at the peer has found, where its end means that it has left. An
 /// error that says anything else keeps its cause.
-pub(crate) fn departed(error: io::Error) -> Failed {
-    let failed = Failed::wire(error);
+pub(crate) fn departed(halt: impl Into<Halt>) -> Failed {
+    let failed = Failed::from(halt.into());
     match failed.departure() {
         Some(kind) if failed.cause == FailureCause::Transport => {
             Cancelled::PeerDisconnected(kind).into()

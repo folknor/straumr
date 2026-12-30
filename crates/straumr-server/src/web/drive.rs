@@ -556,8 +556,7 @@ impl<S> Socket<S> {
                     self.ahead.keep(&block[..count]);
                 }
                 Ok(Attempt::Interrupted) => {}
-                Err(Halt::Lost(error)) => return Err(departed(error)),
-                Err(halt) => return Err(halt.into()),
+                Err(halt) => return Err(departed(halt)),
             }
         }
         Ok(Found::More)

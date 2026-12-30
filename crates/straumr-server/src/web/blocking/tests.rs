@@ -578,6 +578,68 @@ fn a_session_that_has_failed_says_so_whatever_ends_its_output() {
     }
 }
 
+/// The server shuts the socket between the look and the attempt, which then fails for that. The
+/// session hears of the abort and not of a peer that has left.
+#[cfg(feature = "tls")]
+#[test]
+fn an_upgraded_stream_is_told_of_the_abort_that_broke_its_output() {
+    use crate::blocking::{listener::Fate, transport::Conn};
+    let stream = || {
+        let (slot, _events, peer) = admitted();
+        let cfg = Config::default();
+        let stream = Stream {
+            link: Socket {
+                stream: Transport::Plain(slot.socket().clone()),
+                io: Conn::attached(cfg.transport.clone(), Instant::now(), &slot),
+                patience: crate::web::quiet::Patience::of(&cfg),
+                on_disconnect: cfg.on_disconnect,
+                ahead: Ahead::default(),
+            },
+            timeouts: crate::tuning::StreamTimeouts::upgraded(&cfg.transport),
+            told: false,
+            read_slice: Duration::from_millis(1),
+            waits: TransportWaits::default(),
+            outbox: None,
+        };
+        (slot, stream, peer)
+    };
+    let abort = |slot: &Slot| slot.meet(Fate::Forced);
+    let told = |error: io::Error| {
+        assert_eq!(
+            crate::time::cancelled(&error),
+            Some(Cancelled::Forced),
+            "{error:?}"
+        );
+    };
+
+    let (slot, some, _peer) = stream();
+    let wrote = some.call().write_some(
+        some.timeouts.write,
+        || Ok(some.link.io.end()?),
+        &mut &some.link,
+        |link| {
+            abort(&slot);
+            link.write_at_once(b"x")
+        },
+        |link| link.offer(),
+    );
+    told(wrote.unwrap_err());
+
+    let (slot, stream, _peer) = stream();
+    let put = stream.put_out(|| {
+        abort(&slot);
+        stream.link.write_at_once(b"x")
+    });
+    told(put.unwrap_err());
+    // What a look at the peer makes of it.
+    let halt = stream.link.write_at_once(b"x").unwrap_err();
+    let failed = departed(halt);
+    assert_eq!(
+        failed.cause,
+        crate::FailureCause::Cancelled(Cancelled::Forced)
+    );
+}
+
 /// The server is aborted, and ends before the connection could hear of it.
 #[cfg(feature = "tls")]
 #[test]

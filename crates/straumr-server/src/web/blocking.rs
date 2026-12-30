@@ -1026,7 +1026,7 @@ impl Wire for Direct<'_> {
                 },
                 session: None,
                 told: false,
-                room: link.io.settle(link.offer().map_err(Halt::Lost))?,
+                room: link.io.settle(link.offer())?,
             };
             self.cell.park(ask).await;
         }
@@ -1211,10 +1211,8 @@ impl h2::Stay for Line<'_> {
     }
 }
 impl Line<'_> {
-    fn output<T>(&mut self, result: io::Result<Option<T>>) -> h2::Operation<T> {
-        let Step::Done(done) =
-            crate::time::step(result).map_err(|e| self.wire.link.io.resolve(e))?
-        else {
+    fn output<T>(&mut self, result: Transfer<Option<T>>) -> h2::Operation<T> {
+        let Step::Done(done) = crate::time::step(result)? else {
             return Poll::Ready(Ok(Step::Interrupted));
         };
         self.room |= done.is_none();
@@ -1232,12 +1230,7 @@ impl<'d> h2::Link for Line<'d> {
         (self.input, self.room) = (false, false);
     }
     fn poll_read(&mut self, _: &mut Context<'_>, buf: &mut [u8]) -> h2::Operation<usize> {
-        let Step::Done((read, owes)) = self
-            .wire
-            .link
-            .read_at_once(buf)
-            .map_err(|e| self.wire.link.io.resolve(e))?
-        else {
+        let Step::Done((read, owes)) = self.wire.link.read_at_once(buf)? else {
             return Poll::Ready(Ok(Step::Interrupted));
         };
         if read == Some(0) {
@@ -1814,7 +1807,7 @@ impl Stream {
         }
     }
     /// Output that does not wait, for as long as it may take. `None` is for want of room.
-    fn put_out<T>(&self, mut op: impl FnMut() -> io::Result<Option<T>>) -> io::Result<T> {
+    fn put_out<T>(&self, mut op: impl FnMut() -> Transfer<Option<T>>) -> io::Result<T> {
         self.call().write(
             self.timeouts.write,
             || Ok(self.link.io.end()?),
@@ -1896,10 +1889,7 @@ impl Read for Stream {
                 }
                 Ok(outer)
             },
-            || match link
-                .arrived_at_once(buf)
-                .map_err(|e| link.io.resolve(e.into()))?
-            {
+            || match link.arrived_at_once(buf)? {
                 (None, owes) => Ok(Attempt::Later(input(owes))),
                 (Some(0), _) => {
                     // The server may have cut it off itself.

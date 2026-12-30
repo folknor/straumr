@@ -148,11 +148,11 @@ pub(crate) enum Step<T> {
 }
 
 #[cfg(feature = "web")]
-pub(crate) fn step<T>(result: io::Result<T>) -> Transfer<Step<T>> {
-    match result {
+pub(crate) fn step<T>(result: Result<T, impl Into<Halt>>) -> Transfer<Step<T>> {
+    match result.map_err(Into::into) {
         Ok(t) => Ok(Step::Done(t)),
-        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(Step::Interrupted),
-        Err(e) => Err(Halt::Lost(e)),
+        Err(Halt::Lost(e)) if e.kind() == io::ErrorKind::Interrupted => Ok(Step::Interrupted),
+        Err(halt) => Err(halt),
     }
 }
 

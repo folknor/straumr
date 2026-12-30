@@ -106,8 +106,8 @@ impl Taken<'_> {
         timeout: Duration,
         look: impl FnMut() -> Transfer<Deadline>,
         stream: &mut S,
-        write: impl Fn(&mut S) -> io::Result<Option<usize>>,
-        offer: impl Fn(&mut S) -> io::Result<bool>,
+        write: impl Fn(&mut S) -> Transfer<Option<usize>>,
+        offer: impl Fn(&mut S) -> Transfer<bool>,
     ) -> io::Result<usize> {
         let mut taken = None;
         let written = self.write(timeout, look, || {

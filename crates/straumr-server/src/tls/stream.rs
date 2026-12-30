@@ -654,8 +654,8 @@ impl Write for Stream {
             timeout,
             no_end,
             channel,
-            |channel| channel.write_at_once(buf),
-            Channel::offer,
+            |channel| Ok(channel.write_at_once(buf)?),
+            |channel| Ok(channel.offer()?),
         )
     }
     fn flush(&mut self) -> io::Result<()> {

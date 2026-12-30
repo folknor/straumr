@@ -759,8 +759,13 @@ impl Socket<Transport> {
     }
     /// Send what TLS owes the peer, as far as there is room. Whether to come back
     /// once there is more.
-    pub fn offer(&self) -> io::Result<bool> {
-        self.stream.offer()
+    pub fn offer(&self) -> Transfer<bool> {
+        self.at_once(Transport::offer)
+    }
+    /// The one way from here to a call of the stream that waits for nothing, so that no error of
+    /// one gets out before it is [resolved](Conn::resolve).
+    fn at_once<T>(&self, op: impl FnOnce(&Transport) -> io::Result<T>) -> Transfer<T> {
+        op(&self.stream).map_err(|error| self.io.resolve(Halt::Lost(error)))
     }
     /// Read without waiting, including any input held by the driver.
     pub fn read_at_once(
@@ -774,34 +779,34 @@ impl Socket<Transport> {
         crate::time::step(self.arrived_at_once(buf))
     }
     /// The same past what a look has found before.
-    pub fn arrived_at_once(&self, buf: &mut [u8]) -> io::Result<(Option<usize>, bool)> {
-        match &self.stream {
+    pub fn arrived_at_once(&self, buf: &mut [u8]) -> Transfer<(Option<usize>, bool)> {
+        self.at_once(|stream| match stream {
             Transport::Plain(socket) | Transport::Queued(socket, ..) => {
                 Ok((socket.try_read(buf)?, false))
             }
             #[cfg(feature = "tls")]
             Transport::Tls(stream, _) => stream.borrow_mut().read_at_once(buf),
-        }
+        })
     }
     /// Write what there is room for. `None` if there is none.
-    pub fn write_at_once(&self, data: &[u8]) -> io::Result<Option<usize>> {
-        match &self.stream {
+    pub fn write_at_once(&self, data: &[u8]) -> Transfer<Option<usize>> {
+        self.at_once(|stream| match stream {
             Transport::Plain(socket) | Transport::Queued(socket, ..) => socket.try_write(data),
             #[cfg(feature = "tls")]
             Transport::Tls(stream, _) => stream.borrow_mut().write_at_once(data),
-        }
+        })
     }
-    pub fn flush_at_once(&self) -> io::Result<Option<()>> {
-        match &self.stream {
+    pub fn flush_at_once(&self) -> Transfer<Option<()>> {
+        self.at_once(|stream| match stream {
             Transport::Plain(_) | Transport::Queued(..) => Ok(Some(())),
             #[cfg(feature = "tls")]
             Transport::Tls(stream, _) => stream.borrow_mut().flush_at_once(),
-        }
+        })
     }
     /// End the output behind all that is owed. `None` if that takes more room, and then another
     /// call goes on.
-    pub fn finish_at_once(&self) -> io::Result<Option<()>> {
-        match &self.stream {
+    pub fn finish_at_once(&self) -> Transfer<Option<()>> {
+        self.at_once(|stream| match stream {
             Transport::Plain(socket) => {
                 crate::goodbye::WriteEnd::send(|| socket.shutdown(Shutdown::Write)).map(Some)
             }
@@ -810,7 +815,7 @@ impl Socket<Transport> {
             }
             #[cfg(feature = "tls")]
             Transport::Tls(stream, _) => stream.borrow_mut().finish_at_once(),
-        }
+        })
     }
     pub fn read(&mut self, buf: &mut [u8], d: Wait) -> Transfer<usize> {
         if let Some(n) = self.held(buf, d)? {
