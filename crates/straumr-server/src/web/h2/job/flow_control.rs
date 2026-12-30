@@ -6,6 +6,21 @@ use std::{
     task::Waker,
 };
 
+fn get() -> straumr_http_core::h2::conn::ReplyTo {
+    use straumr_http_core::h2::conn::{AfterHeaders, ClientConn, ServerConn};
+    let mut client = ClientConn::new(Default::default());
+    let mut server = ServerConn::new(Default::default());
+    let id = client
+        .send_request(
+            &super::super::tests::parts(crate::Method::GET),
+            AfterHeaders::End,
+        )
+        .unwrap();
+    assert_eq!(server.feed(client.output()), client.output().len());
+    while server.poll().unwrap().is_some() {}
+    server.reply_to(id).unwrap()
+}
+
 #[test]
 fn a_reset_only_accounts_for_its_own_upload_error() {
     for failed_first in [false, true] {
@@ -33,7 +48,13 @@ fn sent(mut reply: Reply) -> (Result<(), Failed>, Vec<Part>) {
     let clock = crate::clock::system();
     let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, &clock);
     let pace = std::time::Duration::MAX;
-    let mail = Mail::new(1, Arc::default(), Arc::new(state), clock, pace);
+    let mail = Mail::new(
+        straumr_http_core::h2::frame::StreamId::new(1).unwrap(),
+        Arc::default(),
+        Arc::new(state),
+        clock,
+        pace,
+    );
     let mut page = Page {
         timed_sources: true,
         mail: &mail,
@@ -41,14 +62,7 @@ fn sent(mut reply: Reply) -> (Result<(), Failed>, Vec<Part>) {
     };
     let (app, whose) = (App::default(), Whose::default());
     let mut stage = Stage::default();
-    let send = answer(
-        &mut page,
-        &app,
-        &whose,
-        &Method::GET,
-        &mut reply,
-        &mut stage,
-    );
+    let send = answer(&mut page, &app, &whose, get(), &mut reply, &mut stage);
     let mut send = std::pin::pin!(send);
     let mut cx = Context::from_waker(Waker::noop());
     let mut parts = Vec::new();
@@ -72,7 +86,13 @@ fn a_source_in_the_middle_of_an_event_is_polled_again_and_keeps_nobody() {
     let clock = hand::clock();
     let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, &clock);
     let pace = std::time::Duration::MAX;
-    let mail = Mail::new(1, Arc::default(), Arc::new(state), clock, pace);
+    let mail = Mail::new(
+        straumr_http_core::h2::frame::StreamId::new(1).unwrap(),
+        Arc::default(),
+        Arc::new(state),
+        clock,
+        pace,
+    );
     let mut cfg = Config {
         silence: std::time::Duration::from_nanos(1),
         ..Config::default()
@@ -150,7 +170,7 @@ fn blocked_producer(disconnect: bool) {
     let clock = crate::clock::system();
     let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, &clock);
     let mail = Mail::new(
-        1,
+        straumr_http_core::h2::frame::StreamId::new(1).unwrap(),
         Arc::default(),
         Arc::new(state),
         clock,
@@ -163,9 +183,8 @@ fn blocked_producer(disconnect: bool) {
     };
     let app = App::default();
     let whose = Whose::default();
-    let method = Method::GET;
     let mut stage = Stage::default();
-    let send = answer(&mut page, &app, &whose, &method, &mut reply, &mut stage);
+    let send = answer(&mut page, &app, &whose, get(), &mut reply, &mut stage);
     let mut send = std::pin::pin!(send);
     let mut cx = Context::from_waker(Waker::noop());
     assert!(send.as_mut().poll(&mut cx).is_pending());
@@ -209,7 +228,13 @@ fn what_ends_a_joined_block_waits_for_flow_control() {
         let clock = crate::clock::system();
         let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, &clock);
         let pace = std::time::Duration::MAX;
-        let mail = Mail::new(1, Arc::default(), Arc::new(state), clock, pace);
+        let mail = Mail::new(
+            straumr_http_core::h2::frame::StreamId::new(1).unwrap(),
+            Arc::default(),
+            Arc::new(state),
+            clock,
+            pace,
+        );
         let mut page = Page {
             timed_sources: true,
             mail: &mail,
@@ -217,8 +242,7 @@ fn what_ends_a_joined_block_waits_for_flow_control() {
         };
         let (app, whose) = (App::default(), Whose::default());
         let mut stage = Stage::default();
-        let method = Method::GET;
-        let send = answer(&mut page, &app, &whose, &method, &mut reply, &mut stage);
+        let send = answer(&mut page, &app, &whose, get(), &mut reply, &mut stage);
         let mut send = std::pin::pin!(send);
         let mut cx = Context::from_waker(Waker::noop());
         assert!(send.as_mut().poll(&mut cx).is_pending());
@@ -249,7 +273,7 @@ fn trailers_of_a_buffered_reply_wait_for_flow_control() {
     let clock = crate::clock::system();
     let state = UploadState::duplex(BodyFraming::None, Deadline::NEVER, &clock);
     let mail = Mail::new(
-        1,
+        straumr_http_core::h2::frame::StreamId::new(1).unwrap(),
         Arc::default(),
         Arc::new(state),
         clock,
@@ -262,9 +286,8 @@ fn trailers_of_a_buffered_reply_wait_for_flow_control() {
     };
     let app = App::default();
     let whose = Whose::default();
-    let method = Method::GET;
     let mut stage = Stage::default();
-    let send = answer(&mut page, &app, &whose, &method, &mut reply, &mut stage);
+    let send = answer(&mut page, &app, &whose, get(), &mut reply, &mut stage);
     let mut send = std::pin::pin!(send);
     let mut cx = Context::from_waker(Waker::noop());
     assert!(send.as_mut().poll(&mut cx).is_pending());

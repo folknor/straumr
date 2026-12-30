@@ -49,7 +49,6 @@ const REFUSED: UsageError = UsageError::InvalidState(crate::InvalidState::Upload
 /// }
 /// assert_eq!(body, b"abc");
 /// ```
-#[non_exhaustive]
 pub enum ClientEvent<'a> {
     /// The final response head arrived. Its body follows as
     /// [`Body`](ClientEvent::Body) events, then

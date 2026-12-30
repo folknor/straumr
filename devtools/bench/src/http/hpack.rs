@@ -77,8 +77,9 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     } else {
         name
     };
-    if list.len() != count
-        || list
+    let section = list.complete().ok_or("the field list exceeds the budget")?;
+    if section.len() != count
+        || section
             .iter()
             .zip(&values)
             .any(|(field, value)| field.name != expected || field.value != value)

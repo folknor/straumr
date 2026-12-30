@@ -66,7 +66,6 @@ impl TryFrom<http::StatusCode> for Status {
 
 /// A wire field cannot be represented in an owned header map.
 #[derive(Debug)]
-#[non_exhaustive]
 pub enum HeaderMapError {
     Name {
         index: usize,
@@ -140,11 +139,17 @@ impl TryFrom<Headers<'_>> for HeaderMap {
 
 /// Copy regular fields only. The connection engine validates pseudo-fields
 /// separately and exposes their values on the corresponding event.
+impl TryFrom<crate::h2::hpack::CompleteSection<'_>> for HeaderMap {
+    type Error = HeaderMapError;
+    fn try_from(fields: crate::h2::hpack::CompleteSection<'_>) -> Result<Self, Self::Error> {
+        collect(fields.iter())
+    }
+}
 impl TryFrom<&HeaderList> for HeaderMap {
     type Error = HeaderMapError;
     fn try_from(fields: &HeaderList) -> Result<Self, Self::Error> {
         let fields = fields.complete().ok_or(HeaderMapError::Incomplete)?;
-        collect(fields.iter())
+        Self::try_from(fields)
     }
 }
 

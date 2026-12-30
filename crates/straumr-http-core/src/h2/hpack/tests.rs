@@ -2,7 +2,9 @@ use super::rfc_vectors::{C2, C3, C4, C5, C6, Example};
 use super::*;
 
 fn fields(list: &HeaderList) -> Vec<(Vec<u8>, Vec<u8>)> {
-    list.iter()
+    list.complete()
+        .unwrap()
+        .iter()
         .map(|f| (f.name.to_vec(), f.value.to_vec()))
         .collect()
 }
@@ -52,7 +54,7 @@ fn test_rfc_7541_c2_independent_examples() {
     Decoder::new(crate::h2::hpack::TableSize::INITIAL)
         .decode(C2[2].wire, &mut list)
         .unwrap();
-    assert!(list.iter().next().unwrap().sensitive);
+    assert!(list.complete().unwrap().iter().next().unwrap().sensitive);
 }
 
 #[test]
@@ -106,15 +108,13 @@ fn test_hpack_bomb_stops_at_the_budget() {
     assert!(list.is_oversized());
     // Stored at most the budget; counted all of it.
     assert!(list.complete().is_none());
-    assert_eq!(list.iter().len(), 0);
-    assert!(list.get("x").is_none());
     let stored: usize = list.stored_prefix().map(|f| f.size()).sum();
     assert!(stored <= 16 * 1024, "{stored}");
     assert_eq!(list.len(), 4);
     assert_eq!(list.size(), 1000 * (1 + 3960 + 32));
     // The table is still in step: the next block decodes.
     d.decode(b"\x82", &mut list).unwrap();
-    assert_eq!(list.get(":method"), Some(&b"GET"[..]));
+    assert_eq!(list.complete().unwrap().get(":method"), Some(&b"GET"[..]));
 }
 
 #[test]
@@ -286,7 +286,7 @@ fn test_encoder_never_indexes_credentials() {
     Decoder::new(crate::h2::hpack::TableSize::INITIAL)
         .decode(&block, &mut list)
         .unwrap();
-    assert!(list.iter().all(|f| f.sensitive));
+    assert!(list.complete().unwrap().iter().all(|f| f.sensitive));
     // Twice the same: still a literal, never an index.
     let mut again = vec![];
     enc.encode(
@@ -354,7 +354,7 @@ fn one(enc: &mut Encoder, dec: &mut Decoder, field: HeaderField<'_>) -> (Vec<u8>
     let mut list = HeaderList::new(4096);
     dec.decode(&block, &mut list).unwrap();
     assert_eq!(list.len(), 1);
-    let got = list.iter().next().unwrap();
+    let got = list.complete().unwrap().iter().next().unwrap();
     assert_eq!((got.name, got.value), (field.name, field.value));
     assert_eq!(enc.table_size(), dec.table_size());
     (block, got.sensitive)

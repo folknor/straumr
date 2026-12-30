@@ -5,7 +5,7 @@ use crate::h2::tests::sid;
 fn samples() -> Vec<Frame<'static>> {
     let prio = Priority {
         exclusive: true,
-        depends_on: sid(3),
+        depends_on: Some(sid(3)),
         weight: 15,
     };
     vec![
@@ -72,22 +72,22 @@ fn samples() -> Vec<Frame<'static>> {
             payload: [0; 8],
         },
         Frame::GoAway {
-            last_stream: sid(9),
+            last_stream: Some(sid(9)),
             code: ErrorCode::ENHANCE_YOUR_CALM,
             debug: b"rapid reset",
         },
         Frame::GoAway {
-            last_stream: StreamId::ZERO,
+            last_stream: None,
             code: ErrorCode::NO_ERROR,
             debug: b"",
         },
         Frame::WindowUpdate {
-            stream: StreamId::ZERO,
-            increment: MAX_WINDOW,
+            stream: FlowTarget::Connection,
+            increment: Increment::new(MAX_WINDOW).unwrap(),
         },
         Frame::WindowUpdate {
-            stream: sid(3),
-            increment: 1,
+            stream: FlowTarget::Stream(sid(3)),
+            increment: Increment::new(1).unwrap(),
         },
         Frame::Continuation {
             stream: sid(1),
@@ -106,7 +106,7 @@ fn samples() -> Vec<Frame<'static>> {
         Frame::Unknown {
             kind: FrameType::new(0xfa),
             flags: 0xff,
-            stream: sid(1),
+            stream: FlowTarget::Stream(sid(1)),
             payload: b"ignored",
         },
     ]
@@ -395,10 +395,7 @@ fn test_settings_rules() {
         assert_eq!(e.code(), code);
         let id = SettingId::new(id);
         assert_eq!(SettingValues::default().set(id, value), Err(e));
-        assert_eq!(
-            settings_frame(&[(id, value)], 16_384, &mut Vec::new()),
-            Err(e)
-        );
+        assert_eq!(Parameter::new(id, value), Err(e));
     }
     // The edges of each range are accepted.
     for (id, value) in [
@@ -442,14 +439,14 @@ fn test_setting_values_apply_in_order() {
         );
         assert_eq!(raw, framed);
     }
-    assert_eq!(v.max_frame_size, DEFAULT_MAX_FRAME_SIZE);
+    assert_eq!(v.max_frame_size.value(), DEFAULT_MAX_FRAME_SIZE);
 }
 
 #[test]
 fn test_settings_frame_writer() {
     let mut out = Vec::new();
-    assert!(settings_frame(&[(SettingId::ENABLE_PUSH, 2)], 16_384, &mut out).is_err());
-    let many = vec![(SettingId::new(0x99), 0); 3000];
+    assert!(Parameter::new(SettingId::ENABLE_PUSH, 2).is_err());
+    let many = vec![Parameter::new(SettingId::new(0x99), 0).unwrap(); 3000];
     assert!(matches!(
         settings_frame(&many, 16_384, &mut out),
         Err(FrameError::TooLarge { .. })
@@ -466,37 +463,27 @@ fn test_priority_update_for_stream_zero() {
 #[test]
 fn test_encode_refuses_what_decode_refuses() {
     let mut out = Vec::new();
+    assert!(StreamId::new(0).is_none());
+    assert_eq!(Increment::new(0), Err(FrameError::ZeroIncrement));
+    assert_eq!(
+        Increment::new(MAX_WINDOW + 1),
+        Err(FrameError::IncrementTooLarge {
+            increment: MAX_WINDOW + 1
+        })
+    );
     let refused = [
-        Frame::Data {
-            stream: StreamId::ZERO,
-            end_stream: false,
-            data: b"",
-            padding: None,
-        },
         Frame::Priority {
             stream: sid(1),
             priority: Priority {
                 exclusive: false,
-                depends_on: sid(1),
+                depends_on: Some(sid(1)),
                 weight: 0,
             },
-        },
-        Frame::WindowUpdate {
-            stream: sid(1),
-            increment: 0,
-        },
-        Frame::WindowUpdate {
-            stream: sid(1),
-            increment: MAX_WINDOW + 1,
-        },
-        Frame::PriorityUpdate {
-            prioritized: StreamId::ZERO,
-            field: b"",
         },
         Frame::Unknown {
             kind: FrameType::DATA,
             flags: 0,
-            stream: sid(1),
+            stream: FlowTarget::Stream(sid(1)),
             payload: b"",
         },
     ];
@@ -512,7 +499,7 @@ fn test_encode_refuses_what_decode_refuses() {
 #[test]
 fn test_stream_id_edges() {
     assert_eq!(StreamId::new(StreamId::MAX.value()), Some(StreamId::MAX));
-    assert_eq!(StreamId::masked(u32::MAX), StreamId::MAX);
+    assert_eq!(StreamId::masked(u32::MAX), Some(StreamId::MAX));
     assert!(!sid(2).is_client_initiated());
 }
 
@@ -579,10 +566,20 @@ fn test_push_promise_stream_ids() {
         let wire = frame(5, 0, parent, &promised.to_be_bytes());
         let error = connection_error(&wire);
         assert_eq!(error.code(), ErrorCode::PROTOCOL_ERROR);
+        let Some(promised) = StreamId::masked(promised) else {
+            assert_eq!(
+                error,
+                FrameError::InvalidPushStreams {
+                    stream: sid(parent),
+                    promised: None
+                }
+            );
+            continue;
+        };
         let push = Frame::PushPromise {
             stream: sid(parent),
             end_headers: false,
-            promised: StreamId::masked(promised),
+            promised,
             fragment: b"",
             padding: None,
         };

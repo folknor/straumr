@@ -521,11 +521,13 @@ fn test_respond_head_only_allocates_nothing() {
 fn test_an_http_2_head_has_two_blocks() {
     use straumr_http_core::{FinalStatus, h2::conn::ResponseHead};
     let date = HttpDate::from_unix_seconds(1_700_000_000);
+    let (server, [id, ..]) = requests();
+    let token = server.reply_to(id).unwrap();
     for count in [0, 1, 40] {
         let response = (0..count).fold(Response::text(FinalStatus::OK, "ok"), |head, n| {
             head.header(&format!("X-Field-{n}"), "a value of some length")
         });
-        let (head, m) = measure(|| ResponseHead::new(&Method::GET, &response, Some(&date)));
+        let (head, m) = measure(|| ResponseHead::new(token, &response, Some(&date)));
         assert!(head.is_ok());
         assert_eq!(m.allocations, 2, "{count}: {m:?}");
     }
@@ -534,7 +536,9 @@ fn test_an_http_2_head_has_two_blocks() {
 #[test]
 fn a_consumed_priority_leaves_no_allocation_after_idle_cleanup() {
     use straumr_http_core::h2::{
-        conn::{ClientConn, Config, RequestMarks, RequestParts, RequestTarget, ServerConn},
+        conn::{
+            AfterHeaders, ClientConn, Config, RequestMarks, RequestParts, RequestTarget, ServerConn,
+        },
         frame::{Frame, encode},
     };
     use straumr_http_core::{Authority, OriginForm, Scheme};
@@ -542,16 +546,17 @@ fn a_consumed_priority_leaves_no_allocation_after_idle_cleanup() {
     let preface = client.output().to_vec();
     client.consume_output(preface.len());
     let request = RequestParts {
-        method: Method::GET,
         target: RequestTarget::origin(
+            Method::GET,
             Scheme::Http,
             Authority::parse("example.com").unwrap(),
             OriginForm::parse("/").unwrap(),
-        ),
+        )
+        .unwrap(),
         fields: &[],
         marks: RequestMarks::default(),
     };
-    let stream = client.send_request(&request, true).unwrap();
+    let stream = client.send_request(&request, AfterHeaders::End).unwrap();
     let mut update = Vec::new();
     encode(
         &Frame::PriorityUpdate {
@@ -586,35 +591,45 @@ fn a_consumed_priority_leaves_no_allocation_after_idle_cleanup() {
 /// Nor does sending one take any, once the connection's own buffers are large enough.
 #[test]
 fn test_sending_an_http_2_head_allocates_nothing() {
+    use straumr_http_core::{FinalStatus, h2::conn::ResponseHead};
+    let (mut server, streams) = requests();
+    let response = Response::text(FinalStatus::OK, "ok").header("X-Mixed", "a value");
+    let [warm @ .., last] = streams;
+    for id in warm {
+        let head = ResponseHead::new(server.reply_to(id).unwrap(), &response, None).unwrap();
+        assert!(head.send(&mut server).is_ok());
+        server.consume_output(usize::MAX);
+    }
+    let head = ResponseHead::new(server.reply_to(last).unwrap(), &response, None).unwrap();
+    let (sent, m) = measure(|| head.send(&mut server));
+    assert!(sent.is_ok());
+    assert_eq!(m.allocations, 0, "{m:?}");
+}
+fn requests() -> (
+    straumr_http_core::h2::conn::ServerConn,
+    [straumr_http_core::h2::frame::StreamId; 4],
+) {
     use straumr_http_core::h2::conn::{
-        ClientConn, Config, RequestMarks, RequestParts, ResponseHead, ServerConn,
+        AfterHeaders, ClientConn, Config, RequestMarks, RequestParts, RequestTarget, ServerConn,
     };
-    use straumr_http_core::{Authority, FinalStatus, OriginForm, Scheme};
+    use straumr_http_core::{Authority, OriginForm, Scheme};
     let mut client = ClientConn::new(Config::default());
     let request = RequestParts {
-        method: Method::GET,
-        target: straumr_http_core::h2::conn::RequestTarget::origin(
+        target: RequestTarget::origin(
+            Method::GET,
             Scheme::Http,
             Authority::parse("example.com").unwrap(),
             OriginForm::parse("/").unwrap(),
-        ),
+        )
+        .unwrap(),
         fields: &[],
         marks: RequestMarks::default(),
     };
-    let streams = [0; 4].map(|_| client.send_request(&request, true).unwrap());
+    let streams = [0; 4].map(|_| client.send_request(&request, AfterHeaders::End).unwrap());
     let mut server = ServerConn::new(Config::default());
     assert_eq!(server.feed(client.output()), client.output().len());
     while server.poll().unwrap().is_some() {}
-    let response = Response::text(FinalStatus::OK, "ok").header("X-Mixed", "a value");
-    let head = ResponseHead::new(&Method::GET, &response, None).unwrap();
-    let [warm @ .., last] = streams;
-    for stream in warm {
-        assert!(head.send(&mut server, stream).is_ok());
-        server.consume_output(usize::MAX);
-    }
-    let (sent, m) = measure(|| head.send(&mut server, last));
-    assert!(sent.is_ok());
-    assert_eq!(m.allocations, 0, "{m:?}");
+    (server, streams)
 }
 
 /// Building a standalone `ChunkedDecoder` and decoding a body with

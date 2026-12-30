@@ -102,7 +102,12 @@ impl Ledger {
         if self.control.spend() {
             Ok(Paid(()))
         } else {
-            Err(ConnErrorKind::ControlFlood)
+            Err(ConnErrorKind::Budget(super::ConnectionBudget::Control(
+                super::ControlBudget {
+                    burst: self.control.burst,
+                    per_work: self.control.rate,
+                },
+            )))
         }
     }
 
@@ -184,7 +189,12 @@ mod tests {
         for _ in 0..2 + 3 {
             let _paid = ledger.update().unwrap();
         }
-        assert_eq!(ledger.update().unwrap_err(), ConnErrorKind::ControlFlood);
+        assert_eq!(
+            ledger.update().unwrap_err(),
+            ConnErrorKind::Budget(crate::h2::conn::ConnectionBudget::Control(
+                Config::new().control_budget(3, 0).get_control_budget()
+            ))
+        );
 
         ledger.sent(usize::MAX);
         assert_eq!(spendable(&mut ledger.updates), 32_768);

@@ -53,7 +53,6 @@ fn after(
             ServerEvent::AwaitingResponse => Next::AwaitingResponse,
             ServerEvent::Upgraded => Next::Upgraded,
             ServerEvent::Closed => Next::Closed,
-            _ => panic!("unhandled server event"),
         }),
     )
 }

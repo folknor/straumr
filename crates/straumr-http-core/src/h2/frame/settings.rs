@@ -4,7 +4,7 @@
 use std::fmt;
 
 use super::{
-    DEFAULT_MAX_FRAME_SIZE, FrameHeader, FrameType, MAX_FRAME_SIZE_LIMIT, MAX_WINDOW, StreamId,
+    DEFAULT_MAX_FRAME_SIZE, FlowTarget, FrameHeader, FrameType, MAX_FRAME_SIZE_LIMIT, MAX_WINDOW,
 };
 use crate::h2::error::FrameError;
 
@@ -44,6 +44,87 @@ codepoints! {
     }
 }
 
+/// A flow-control window setting in 0..=2^31 - 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WindowSize(u32);
+impl WindowSize {
+    #[must_use]
+    pub const fn new(n: u32) -> Option<Self> {
+        if n <= MAX_WINDOW { Some(Self(n)) } else { None }
+    }
+    #[must_use]
+    pub const fn value(self) -> u32 {
+        self.0
+    }
+}
+/// A peer or local maximum frame size in 2^14..=2^24 - 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FrameSize(u32);
+impl FrameSize {
+    pub const INITIAL: Self = Self(DEFAULT_MAX_FRAME_SIZE);
+    #[must_use]
+    pub const fn new(n: u32) -> Option<Self> {
+        if n >= DEFAULT_MAX_FRAME_SIZE && n <= MAX_FRAME_SIZE_LIMIT {
+            Some(Self(n))
+        } else {
+            None
+        }
+    }
+    #[must_use]
+    pub const fn value(self) -> u32 {
+        self.0
+    }
+}
+/// An extension parameter whose identifier the engine does not interpret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnknownSetting(SettingId, u32);
+/// A checked SETTINGS parameter, including unknown extensions in wire order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Parameter {
+    HeaderTableSize(u32),
+    EnablePush(bool),
+    MaxConcurrentStreams(u32),
+    InitialWindowSize(WindowSize),
+    MaxFrameSize(FrameSize),
+    MaxHeaderListSize(u32),
+    EnableConnectProtocol(bool),
+    NoRfc7540Priorities(bool),
+    Unknown(UnknownSetting),
+}
+impl Parameter {
+    /// Validate a wire identifier and its value together.
+    pub fn new(id: SettingId, value: u32) -> Result<Self, FrameError> {
+        id.check(value)?;
+        Ok(Self::validated(id, value))
+    }
+    fn validated(id: SettingId, value: u32) -> Self {
+        match id {
+            SettingId::HEADER_TABLE_SIZE => Self::HeaderTableSize(value),
+            SettingId::ENABLE_PUSH => Self::EnablePush(value == 1),
+            SettingId::MAX_CONCURRENT_STREAMS => Self::MaxConcurrentStreams(value),
+            SettingId::INITIAL_WINDOW_SIZE => Self::InitialWindowSize(WindowSize(value)),
+            SettingId::MAX_FRAME_SIZE => Self::MaxFrameSize(FrameSize(value)),
+            SettingId::MAX_HEADER_LIST_SIZE => Self::MaxHeaderListSize(value),
+            SettingId::ENABLE_CONNECT_PROTOCOL => Self::EnableConnectProtocol(value == 1),
+            SettingId::NO_RFC7540_PRIORITIES => Self::NoRfc7540Priorities(value == 1),
+            _ => Self::Unknown(UnknownSetting(id, value)),
+        }
+    }
+    #[must_use]
+    pub fn wire(self) -> (SettingId, u32) {
+        match self {
+            Self::HeaderTableSize(v) => (SettingId::HEADER_TABLE_SIZE, v),
+            Self::EnablePush(v) => (SettingId::ENABLE_PUSH, u32::from(v)),
+            Self::MaxConcurrentStreams(v) => (SettingId::MAX_CONCURRENT_STREAMS, v),
+            Self::InitialWindowSize(v) => (SettingId::INITIAL_WINDOW_SIZE, v.value()),
+            Self::MaxFrameSize(v) => (SettingId::MAX_FRAME_SIZE, v.value()),
+            Self::MaxHeaderListSize(v) => (SettingId::MAX_HEADER_LIST_SIZE, v),
+            Self::EnableConnectProtocol(v) => (SettingId::ENABLE_CONNECT_PROTOCOL, u32::from(v)),
+            Self::NoRfc7540Priorities(v) => (SettingId::NO_RFC7540_PRIORITIES, u32::from(v)),
+            Self::Unknown(UnknownSetting(id, value)) => (id, value),
+        }
+    }
+}
 impl SettingId {
     /// The identifier with this value.
     #[must_use]
@@ -79,10 +160,8 @@ impl SettingId {
             Self::ENABLE_PUSH | Self::ENABLE_CONNECT_PROTOCOL | Self::NO_RFC7540_PRIORITIES => {
                 value <= 1
             }
-            Self::INITIAL_WINDOW_SIZE => value <= MAX_WINDOW,
-            Self::MAX_FRAME_SIZE => {
-                value >= DEFAULT_MAX_FRAME_SIZE && value <= MAX_FRAME_SIZE_LIMIT
-            }
+            Self::INITIAL_WINDOW_SIZE => WindowSize::new(value).is_some(),
+            Self::MAX_FRAME_SIZE => FrameSize::new(value).is_some(),
             _ => true,
         };
         if ok {
@@ -111,7 +190,7 @@ impl fmt::Debug for SettingId {
 ///
 /// let payload = [0, 0x3, 0, 0, 0, 100, 0, 0x4, 0, 1, 0, 0];
 /// let s = Settings::from_payload(&payload)?;
-/// let all: Vec<_> = s.iter().collect();
+/// let all: Vec<_> = s.iter().map(|p| p.wire()).collect();
 /// assert_eq!(
 ///     all,
 ///     [(SettingId::MAX_CONCURRENT_STREAMS, 100), (SettingId::INITIAL_WINDOW_SIZE, 65_536)]
@@ -153,7 +232,8 @@ impl<'a> Settings<'a> {
             ack: false,
             payload,
         };
-        for (id, value) in settings.iter() {
+        for raw in payload.as_chunks::<PARAMETER_WIDTH>().0 {
+            let (id, value) = pair(raw);
             id.check(value)?;
         }
         Ok(settings)
@@ -198,7 +278,8 @@ impl fmt::Debug for Settings<'_> {
         }
         let mut map = f.debug_map();
         let mut omitted = self.len().saturating_sub(8);
-        for (id, value) in self.iter().take(8) {
+        for param in self.iter().take(8) {
+            let (id, value) = param.wire();
             if id.name().is_some() {
                 map.entry(&id, &value);
             } else {
@@ -228,17 +309,14 @@ impl fmt::Debug for SettingsIter<'_> {
 }
 
 impl Iterator for SettingsIter<'_> {
-    type Item = (SettingId, u32);
+    type Item = Parameter;
 
     fn next(&mut self) -> Option<Self::Item> {
         let (p, rest) = self.rest.split_first_chunk::<PARAMETER_WIDTH>()?;
         self.rest = rest;
-        Some((
-            SettingId(u16::from_be_bytes([p[0], p[1]])),
-            u32::from_be_bytes([p[2], p[3], p[4], p[5]]),
-        ))
+        let (id, value) = pair(p);
+        Some(Parameter::validated(id, value))
     }
-
     fn size_hint(&self) -> (usize, Option<usize>) {
         let n = self.rest.len() / PARAMETER_WIDTH;
         (n, Some(n))
@@ -251,41 +329,38 @@ impl ExactSizeIterator for SettingsIter<'_> {}
 ///
 /// # Errors
 ///
-/// [`FrameError::SettingValue`] for a value out of its range, or
 /// [`FrameError::TooLarge`] when the parameters do not fit in
 /// `max_frame_size`. Nothing is written.
 ///
 /// # Examples
 ///
 /// ```
-/// use straumr_http_core::h2::frame::{self, Decoded, Frame, SettingId};
+/// use straumr_http_core::h2::frame::{self, Decoded, Frame, Parameter};
 ///
 /// let mut out = Vec::new();
-/// frame::settings_frame(&[(SettingId::MAX_CONCURRENT_STREAMS, 100)], 16_384, &mut out)?;
+/// frame::settings_frame(&[Parameter::MaxConcurrentStreams(100)], 16_384, &mut out)?;
 /// let Decoded::Frame { frame: Frame::Settings(s), .. } = frame::decode(&out, 16_384)? else {
 ///     panic!()
 /// };
-/// assert_eq!(s.iter().next(), Some((SettingId::MAX_CONCURRENT_STREAMS, 100)));
+/// assert_eq!(s.iter().next(), Some(Parameter::MaxConcurrentStreams(100)));
 /// # Ok::<(), straumr_http_core::h2::FrameError>(())
 /// ```
 pub fn settings_frame(
-    params: &[(SettingId, u32)],
+    params: &[Parameter],
     max_frame_size: u32,
     out: &mut Vec<u8>,
 ) -> Result<(), FrameError> {
-    for (id, value) in params {
-        id.check(*value)?;
-    }
     let len = super::checked_len(params.len().saturating_mul(PARAMETER_WIDTH), max_frame_size)?;
     out.reserve(super::HEADER_LEN + len as usize);
     FrameHeader {
         len,
         kind: FrameType::SETTINGS,
         flags: 0,
-        stream: StreamId::ZERO,
+        stream: FlowTarget::Connection,
     }
     .write(out);
-    for (id, value) in params {
+    for param in params {
+        let (id, value) = param.wire();
         out.extend_from_slice(&id.0.to_be_bytes());
         out.extend_from_slice(&value.to_be_bytes());
     }
@@ -301,9 +376,9 @@ pub fn settings_frame(
 /// use straumr_http_core::h2::frame::{SettingValues, Settings};
 ///
 /// let mut peer = SettingValues::default();
-/// assert_eq!(peer.initial_window_size, 65_535);
+/// assert_eq!(peer.initial_window_size.value(), 65_535);
 /// peer.apply(&Settings::from_payload(&[0, 0x4, 0, 0, 0x10, 0])?);
-/// assert_eq!(peer.initial_window_size, 4096);
+/// assert_eq!(peer.initial_window_size.value(), 4096);
 /// # Ok::<(), straumr_http_core::h2::FrameError>(())
 /// ```
 #[non_exhaustive]
@@ -316,9 +391,9 @@ pub struct SettingValues {
     /// `SETTINGS_MAX_CONCURRENT_STREAMS` (initially unlimited, `None`).
     pub max_concurrent_streams: Option<u32>,
     /// `SETTINGS_INITIAL_WINDOW_SIZE` (initially 65,535).
-    pub initial_window_size: u32,
+    pub initial_window_size: WindowSize,
     /// `SETTINGS_MAX_FRAME_SIZE` (initially 16,384).
-    pub max_frame_size: u32,
+    pub max_frame_size: FrameSize,
     /// `SETTINGS_MAX_HEADER_LIST_SIZE` (initially unlimited, `None`).
     pub max_header_list_size: Option<u32>,
     /// `SETTINGS_ENABLE_CONNECT_PROTOCOL` (initially off).
@@ -333,8 +408,8 @@ impl Default for SettingValues {
             header_table_size: super::INITIAL_HEADER_TABLE_SIZE,
             enable_push: true,
             max_concurrent_streams: None,
-            initial_window_size: super::INITIAL_WINDOW_SIZE,
-            max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+            initial_window_size: WindowSize(super::INITIAL_WINDOW_SIZE),
+            max_frame_size: FrameSize::INITIAL,
             max_header_list_size: None,
             enable_connect_protocol: false,
             no_rfc7540_priorities: false,
@@ -348,8 +423,8 @@ impl SettingValues {
     /// A connection must process each setting separately so intermediate
     /// changes take effect even when a later entry overrides them.
     pub fn apply(&mut self, settings: &Settings<'_>) {
-        for (id, value) in settings.iter() {
-            self.apply_checked(id, value);
+        for param in settings.iter() {
+            self.apply_parameter(param);
         }
     }
 
@@ -359,24 +434,31 @@ impl SettingValues {
     /// Returns [FrameError::SettingValue] without changing the snapshot if
     /// the supplied value is outside the known parameter's range.
     pub fn set(&mut self, id: SettingId, value: u32) -> Result<(), FrameError> {
-        id.check(value)?;
-        self.apply_checked(id, value);
+        self.apply_parameter(Parameter::new(id, value)?);
         Ok(())
     }
 
-    pub(crate) fn apply_checked(&mut self, id: SettingId, value: u32) {
-        match id {
-            SettingId::HEADER_TABLE_SIZE => self.header_table_size = value,
-            SettingId::ENABLE_PUSH => self.enable_push = value == 1,
-            SettingId::MAX_CONCURRENT_STREAMS => self.max_concurrent_streams = Some(value),
-            SettingId::INITIAL_WINDOW_SIZE => self.initial_window_size = value,
-            SettingId::MAX_FRAME_SIZE => self.max_frame_size = value,
-            SettingId::MAX_HEADER_LIST_SIZE => self.max_header_list_size = Some(value),
-            SettingId::ENABLE_CONNECT_PROTOCOL => self.enable_connect_protocol = value == 1,
-            SettingId::NO_RFC7540_PRIORITIES => self.no_rfc7540_priorities = value == 1,
-            _ => {}
+    pub fn apply_parameter(&mut self, param: Parameter) {
+        match param {
+            Parameter::HeaderTableSize(v) => self.header_table_size = v,
+            Parameter::EnablePush(v) => self.enable_push = v,
+            Parameter::MaxConcurrentStreams(v) => self.max_concurrent_streams = Some(v),
+            Parameter::InitialWindowSize(v) => self.initial_window_size = v,
+            Parameter::MaxFrameSize(v) => self.max_frame_size = v,
+            Parameter::MaxHeaderListSize(v) => self.max_header_list_size = Some(v),
+            Parameter::EnableConnectProtocol(v) => self.enable_connect_protocol = v,
+            Parameter::NoRfc7540Priorities(v) => self.no_rfc7540_priorities = v,
+            Parameter::Unknown(_) => {}
         }
     }
 }
-
+fn pair(raw: &[u8]) -> (SettingId, u32) {
+    let [a, b, c, d, e, f] = *raw else {
+        unreachable!("one SETTINGS parameter")
+    };
+    (
+        SettingId(u16::from_be_bytes([a, b])),
+        u32::from_be_bytes([c, d, e, f]),
+    )
+}
 const PARAMETER_WIDTH: usize = size_of::<u16>() + size_of::<u32>();

@@ -2504,15 +2504,6 @@ If they stay as offers to others, fine. Pipelining and leniency I would remove.
 are unreachable today. In a parser whose worst bug is a wrong accept, they should panic or return an error. `Span::text`
 does.
 
-## STR-127 - `#[non_exhaustive]` on enums that callers must handle in full
-
-*Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
-
-**`#[non_exhaustive]` on enums that callers must handle in full.** `ServerEvent`, `ClientEvent`, `BodyFraming`, `Parsed`,
-`ChunkStep`, `OutgoingBody`. Callers end in `_ =>` that is an internal error at run time, or a silent choice:
-`forward_from` sends no body for an unknown framing, and `sections.rs` reads an unknown `Parsed` as incomplete. `BodyPlan`
-is exhaustive, with a comment saying why. The same reason holds for these.
-
 ## STR-128 - Names used twice and redundant checks in the HTTP core
 
 *Hunter `http1-core`; paths relative to `crates/straumr-http-core/src/`.*
@@ -2529,135 +2520,6 @@ is exhaustive, with a comment saying why. The same reason holds for these.
 
 **Trailers without `TE`.** `end_body_with_trailers` writes them whether or not the request said `TE: trailers`, and the
 engine does not expose the question. Allowed, but a driver cannot see that it is making the choice.
-
-## STR-130 - `Event::Reset { cause, unprocessed: bool }`
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-The engine has the right type internally. `ResetOutcome` is `Refused`, `Excluded { .. }` or `Other(cause)`,
-and only the first two can mean "unprocessed". `Queued::into_event` flattens it into a cause and a free
-`bool`. So `Local(..)` with `unprocessed: true` can be written, and the docs need "always false on a
-server". The client then rebuilds the enum as `ExchangeEvent::Unprocessed` or `ExchangeEvent::Reset`.
-Publish the enum. This bit decides whether a request may be sent again, so it is the one bool here where a
-wrong value costs most.
-
-## STR-131 - `ConnErrorKind` and `ConnectionBudget` say the same thing twice
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-`ConnErrorKind` has `ContinuationFlood`, `HeaderBlockTooLarge` and `ControlFlood` as bare variants and
-`OutputBacklog { queued, limit }` with its numbers. `ConnError` adds `budget: Option<ConnectionBudget>`
-with a variant for each. `ConnError::with_config` rebuilds the budget from the kind, the
-configuration, and whatever field block is still in `assembly.active` when `fail` runs.
-`is_abuse()` is `budget.is_some()`.
-
-Make it `ConnErrorKind::Budget(ConnectionBudget)`, built where the budget is crossed, where the limit and
-the stream are at hand. The `Option`, the reconstruction and the parallel list all go, and `Display` can
-print the limit for every one of them instead of only for the backlog.
-
-## STR-132 - Stream identifiers: the newtype is defeated
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-- `ClientId(u32)` exists, but implements `Borrow<u32>`, so every lookup is
-  `self.streams.get(&stream.value())` with a raw number, and any `u32` does.
-- `Ordered<T, K>` (`conn/ordered.rs`) is keyed by `u32`. `Late::id` is `u32`. `pending_priority` is a
-  `BTreeMap<u32, _>`. `State::Draining { last: Option<u32> }` is a raw number that has to be turned
-  back with `StreamId::new(last).expect("valid stream ID")` at two places, and `remember_late` has a third.
-- `StreamId::ZERO` stands for "the connection". `frame/mod.rs` has the right types privately
-  (`Destination`, `NonzeroStream`) and does not use them in `Frame`: `Frame::Data { stream: ZERO }` can be
-  built, is refused by `encode`, and `write_frame` then panics on it.
-
-Proposal: `StreamId` is nonzero. `WindowUpdate` carries `FlowTarget::{Connection, Stream(StreamId)}`.
-`ClientStreamId` is the only key of all five maps, and drops the `Borrow<u32>`. The wire form of a last
-stream is its own type, since `0` is meaningful in `GOAWAY`: `LastStream::{None, UpTo(StreamId)}`.
-
-The server driver repeats the pattern: `BTreeMap<u32, Box<Stream>>`, and `Queue { first: u32, last: u32 }`
-in which zero means none.
-
-## STR-133 - Window arithmetic is bare `i64` and `u32`
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-`recv_window`, `send_window`, `unreleased` and `excluded_window` on the connection, `recv_window`,
-`send_window` and `unreleased` on each stream, `Late::window`, and `Windows` with two more. The rules are
-spelled out at each use:
-
-- "Would this overflow 2^31 - 1?" in the connection `WINDOW_UPDATE` arm, in its stream arm, and in the
-  `SETTINGS` arm.
-- "How much is available?" as `> 0`, `.max(0)` or `usize::try_from(..).unwrap_or(0)` in `take_writable`,
-  `can_write_data`, `send_data`, `stream_send_window` and `connection_send_window`.
-- The length of one `DATA` frame goes `u32` to `i64` to `u32` twice within the arm, with
-  `unwrap_or(0)` on the way back.
-
-Two types cover it. `SendWindow`: `credit(n) -> Result<_, Overflow>`, `shift(delta)`, `debit(n)`,
-`available() -> usize`. `ReceiveWindow`: `receive(n) -> Result<_, Overrun>`, `release(n) -> Option<Increment>`,
-`grow(n)`. The connection and each stream hold one of each. `credit_is_due` becomes private to the second,
-and `Increment` (private in `frame/mod.rs` today) becomes what it returns, so a zero or oversized increment
-cannot reach `encode`.
-
-## STR-134 - A setting is checked, then forgotten
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-`Config` validates its table sizes, stores `u32`, and `Connection` turns them back with
-`TableSize::new(..).expect("valid HPACK table size")` at three production sites. The type exists. Store it.
-Windows and frame sizes deserve the same (`WindowSize`, `FrameSize`).
-
-On the peer's side, `Settings::iter` yields `(SettingId, u32)`. The `SETTINGS` arm compares `value == 1`
-and `value == 0`, and `apply_checked` does `value == 1` again. An iterator of a typed parameter
-(`InitialWindowSize(WindowSize)`, `EnablePush(bool)`, `Unknown(..)`) checks once at the frame.
-
-## STR-135 - Which method is being answered
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-What may be sent depends on the method, and four encodings of it meet on the server:
-
-- `Stream::method: Kind`, which is `Kind::Other` when the method is unknown.
-- `ServerStream::unknown_method()`, derived from `refusal.head.method().is_none()`.
-- `ResponseHead::kind: Option<ResponseKind>`, where `None` means unknown method.
-- `Option<&Method>` that the driver threads through `Conn::refuse` and `refusal_head` to choose between
-  `ResponseHead::new` and `ResponseHead::without_content`.
-
-The driver also supplies the method from the projected head, which says `GET` for an extended `CONNECT`.
-`ResponseHead::send` therefore re-checks against the stream and returns `SendError::Status` if the caller
-got it wrong. That is a value somebody can mint without saying where it came from.
-
-`Event::Request` could hand out an opaque `ReplyTo`, holding the stream and `Known(Kind)` or `Unknown`, for
-accepted and oversized requests alike. `ResponseHead::new(&reply_to, response, date)` can still run on any
-thread, the mismatch cannot be written, and `without_content` becomes a case of `new`.
-
-HTTP/1.1: `answer_method` falls back to `GET`, so the refusal has a body. HTTP/2: `without_content`, a head
-alone, with the reasoning written out. Both are safe (HTTP/1.1 closes afterwards), but this is one question
-with two answers, and only one of them is argued. this entry gives it one place.
-
-## STR-136 - Request target and method can contradict each other
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-`RequestParts { method, target }` accepts `CONNECT` with an origin target, or `GET` with
-`RequestTarget::connect`. `Section::request` finds out and answers `SendError::Field(Malformed::Path)`,
-which is not what is wrong. Make it an enum: `RequestParts::Connect { authority, .. }` and
-`RequestParts::Origin { method, scheme, authority, path, .. }`, the second with a method type that is not
-`CONNECT`. Received requests already have exactly this shape in `RequestForm`.
-
-## STR-137 - Bool pairs and tuples at the edge of the HTTP/2 API
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-- `SendProgress { accepted: usize, ended: bool, wait_writable: bool }`: `ended` implies everything was
-  taken, and `wait_writable` is "not everything was taken". Of eight combinations three exist:
-  `Partial(usize)`, `Taken`, `Ended`. Both production drivers discard both flags (`.map(|p| p.accepted)`)
-  and recompute them from lengths.
-- `end_stream: bool` in `send_headers` and `send_request`. `DataOffer::{More, End}` is the better pattern,
-  and is used for `send_data` only.
-- `Probe` is an enum where the call happens, but `awaiting_ping()` is a bool the client pairs with its own
-  `ping_end: Option<Deadline>` and `probe_bytes`.
-- `finish_trailers(.., request: Option<&Limits>, ..)`: the presence of the limits doubles as "this is a
-  request" and selects the field rule. That is a role hidden in an option.
-- `Probes::confirm` returns `bool`, after which the caller compares the payload with `SHUTDOWN_PING` again
-  to learn which probe it was. Return the kind.
 
 ## STR-138 - Errors of HTTP/2 that name a rule but not the place
 
@@ -2677,17 +2539,6 @@ Other lumps:
 - `SendError::OutOfOrder` covers "already sent", "still due" and "tunnels have no trailers".
 
 The client's `_ => invariant_from(e)` (BUG-049) is what a caller does with an enum like that.
-
-## STR-139 - A checked section is lent as an unchecked list
-
-*Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
-
-`hpack::CompleteSection` is "a section for which no fields were discarded". It is used internally and then
-dropped: `Event::Response`, `Event::Informational`, `Event::Trailers` and `ReceivedRequest::fields` lend
-`&HeaderList`. `HeaderList::iter` and `get` answer an oversized list with "no fields" instead of failing,
-which is a trap for whoever holds the wider type. Lend `CompleteSection`. Better still, a checked section
-that separates the pseudo-fields from the regular ones, so that consumers need no
-`!f.name.starts_with(b":")` (`ReceivedRequest::forward` does this by hand).
 
 ## STR-140 - `conn/mod.rs` is eight files
 
@@ -2884,7 +2735,7 @@ question "what can a peer make us do for free?" answerable by reading one file.
 *Hunter `http2-core`; paths relative to `crates/straumr-http-core/src/`, and `conn/` is `h2/conn/`.*
 
 **One `DATA` frame looks its stream up in the `BTreeMap` up to five times**: `get_mut`, `stream_released`,
-`release`, `end_peer` and `close_if_done`. With flow control as a value on the stream (STR-133), one borrow is
+`release`, `end_peer` and `close_if_done`. With the stream’s receive and send windows, one borrow is
 enough. Sending has the same shape (`send_data`, `mark_stream_output`, `end_local`, `close_if_done`).
 
 **`Encoder::encode`, the public one, collects all fields into a `Vec`** to check string lengths before it

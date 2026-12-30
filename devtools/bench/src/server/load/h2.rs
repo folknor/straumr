@@ -494,8 +494,9 @@ impl H2 {
                 if stream.status != 0 {
                     return Err("trailers".to_owned());
                 }
-                stream.status = number_of(self.fields.get(":status")).ok_or("no status")?;
-                let length = self.fields.get("content-length");
+                let fields = self.fields.complete().ok_or("incomplete field section")?;
+                stream.status = number_of(fields.get(":status")).ok_or("no status")?;
+                let length = fields.get("content-length");
                 if stream.status == 200 {
                     let length: Option<usize> = match length {
                         Some(length) => Some(number_of(Some(length)).ok_or("no length")?),
@@ -656,8 +657,14 @@ fn prepared_paths_decode_on_first_and_repeated_requests() {
         for _ in 0..2 {
             let block = h2.request_block(&what).unwrap();
             h2.decoder.decode(&block, &mut h2.fields).unwrap();
-            assert_eq!(h2.fields.get(":path"), Some(what.shape.path.as_bytes()));
-            assert_eq!(h2.fields.get(":authority"), Some(&b"localhost"[..]));
+            assert_eq!(
+                h2.fields.complete().unwrap().get(":path"),
+                Some(what.shape.path.as_bytes())
+            );
+            assert_eq!(
+                h2.fields.complete().unwrap().get(":authority"),
+                Some(&b"localhost"[..])
+            );
         }
     }
 }

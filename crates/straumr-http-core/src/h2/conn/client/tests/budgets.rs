@@ -29,20 +29,36 @@ fn a_request_and_its_body_pay_for_control_frames() {
     let mut c = client(Config::new().control_budget(1, 1));
     let ping = encoded(&PING);
     assert_eq!(error_of(&mut c, &ping), None);
-    let id = c.send_request(&get("/"), true).unwrap().value();
+    let id = c
+        .send_request(&get("/"), AfterHeaders::End)
+        .unwrap()
+        .value();
     assert_eq!(error_of(&mut c, &ping), None);
     let ok = [(&b":status"[..], &b"200"[..])];
     headers(&mut c, &mut initial_encoder(), id, &ok, false);
     feed_all(&mut c, &data(id, false));
     assert_eq!(drain_client(&mut c).len(), 1);
     assert_eq!(error_of(&mut c, &ping), None);
-    assert_eq!(error_of(&mut c, &ping), Some(ConnErrorKind::ControlFlood));
+    assert_eq!(
+        error_of(&mut c, &ping),
+        Some(ConnErrorKind::Budget(ConnectionBudget::Control(
+            Config::new().control_budget(1, 1).get_control_budget()
+        )))
+    );
 
     let mut c = client(Config::new().control_budget(1, 1));
-    let id = c.send_request(&get("/"), true).unwrap().value();
+    let id = c
+        .send_request(&get("/"), AfterHeaders::End)
+        .unwrap()
+        .value();
     assert_eq!(error_of(&mut c, &ping), None);
     headers(&mut c, &mut initial_encoder(), id, &ok, false);
-    assert_eq!(error_of(&mut c, &ping), Some(ConnErrorKind::ControlFlood));
+    assert_eq!(
+        error_of(&mut c, &ping),
+        Some(ConnErrorKind::Budget(ConnectionBudget::Control(
+            Config::new().control_budget(1, 1).get_control_budget()
+        )))
+    );
 }
 
 /// A page is left: all its requests are cancelled at once, and the server has
@@ -51,7 +67,11 @@ fn a_request_and_its_body_pay_for_control_frames() {
 fn answers_to_cancelled_requests_are_no_flood() {
     let mut c = client(Config::new());
     let ids: Vec<u32> = (0..1500)
-        .map(|_| c.send_request(&get("/"), true).unwrap().value())
+        .map(|_| {
+            c.send_request(&get("/"), AfterHeaders::End)
+                .unwrap()
+                .value()
+        })
         .collect();
     for &id in &ids {
         c.reset(sid(id), ErrorCode::CANCEL);
@@ -81,7 +101,10 @@ fn a_cancelled_request_has_only_so_many_sections_to_come() {
     // Interim heads, the final one, and the trailers, less what has come.
     for (come, due) in [(0, 4), (1, 3), (2, 2), (3, 1)] {
         let mut c = client(Config::new().max_interim(2).control_budget(0, 0));
-        let id = c.send_request(&get("/"), true).unwrap().value();
+        let id = c
+            .send_request(&get("/"), AfterHeaders::End)
+            .unwrap()
+            .value();
         let mut enc = initial_encoder();
         for i in 0..come {
             let status: &[u8] = if i == 2 { b"200" } else { b"103" };
@@ -95,7 +118,9 @@ fn a_cancelled_request_has_only_so_many_sections_to_come() {
         }
         assert_eq!(
             headers(&mut c, &mut enc, id, &[(b"x", b"1")], false),
-            [C::Error(ConnErrorKind::ControlFlood)]
+            [C::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
+                Config::new().control_budget(0, 0).get_control_budget()
+            )))]
         );
     }
 }
@@ -107,7 +132,10 @@ fn too_many_interim_heads_are_charged_as_a_reset() {
     let mut enc = initial_encoder();
     let early = [(&b":status"[..], &b"103"[..])];
     for last in [false, true] {
-        let id = c.send_request(&get("/"), true).unwrap().value();
+        let id = c
+            .send_request(&get("/"), AfterHeaders::End)
+            .unwrap()
+            .value();
         c.consume_output(usize::MAX);
         let events = headers(&mut c, &mut enc, id, &early, false);
         let rejected = C::Rejected {
@@ -131,7 +159,11 @@ fn a_client_without_reset_credit_finishes_what_it_has_begun() {
     let mut c = client(Config::new().reset_budget(0, 4));
     let mut enc = initial_encoder();
     let ids: Vec<u32> = (0..3)
-        .map(|_| c.send_request(&get("/"), true).unwrap().value())
+        .map(|_| {
+            c.send_request(&get("/"), AfterHeaders::End)
+                .unwrap()
+                .value()
+        })
         .collect();
     let bad = [(&b":status"[..], &b"20"[..])];
     let events = headers(&mut c, &mut enc, ids[0], &bad, true);
@@ -147,7 +179,10 @@ fn a_client_without_reset_credit_finishes_what_it_has_begun() {
         "{events:?}"
     );
     assert!(!c.can_open());
-    assert_eq!(c.send_request(&get("/"), true), Err(SendError::GoingAway));
+    assert_eq!(
+        c.send_request(&get("/"), AfterHeaders::End),
+        Err(SendError::GoingAway)
+    );
     // No other word of it, whatever else is wrong or right.
     let events = headers(&mut c, &mut enc, ids[1], &bad, true);
     assert!(
@@ -175,7 +210,10 @@ fn received_responses_pay_for_resets() {
     let mut c = client(Config::new().reset_budget(3, 2));
     let mut enc = initial_encoder();
     let mut respond = |status: &[u8]| {
-        let id = c.send_request(&get("/"), true).unwrap().value();
+        let id = c
+            .send_request(&get("/"), AfterHeaders::End)
+            .unwrap()
+            .value();
         let events = headers(&mut c, &mut enc, id, &[(b":status", status)], true);
         c.consume_output(usize::MAX);
         !events.contains(&C::ResetsSpent)
@@ -199,8 +237,8 @@ fn a_client_that_ends_sends_nothing_that_had_not_begun() {
             fields: &fields,
             ..get("/long")
         };
-        c.send_request(&parts, true).unwrap();
-        c.send_request(&get("/next"), true).unwrap();
+        c.send_request(&parts, AfterHeaders::End).unwrap();
+        c.send_request(&get("/next"), AfterHeaders::End).unwrap();
         c
     };
     let whole = build().output().to_vec();
@@ -239,7 +277,7 @@ fn a_client_that_ends_sends_nothing_that_had_not_begun() {
             let end = *ends.iter().find(|end| **end >= written).unwrap();
             let kept = c.output().strip_prefix(&whole[written..end]);
             let goaway = encoded(&Frame::GoAway {
-                last_stream: StreamId::ZERO,
+                last_stream: None,
                 code: ErrorCode::INTERNAL_ERROR,
                 debug: b"why",
             });
@@ -252,7 +290,7 @@ fn a_client_that_ends_sends_nothing_that_had_not_begun() {
 fn eviction_follows_reset_order_and_keeps_the_highest_forgotten_id() {
     let mut c = client(Config::new().control_budget(0, 0));
     for _ in 0..300 {
-        c.send_request(&get("/"), true).unwrap();
+        c.send_request(&get("/"), AfterHeaders::End).unwrap();
     }
     for id in (1..600).rev().step_by(2) {
         c.reset(sid(id), ErrorCode::CANCEL);
@@ -260,15 +298,15 @@ fn eviction_follows_reset_order_and_keeps_the_highest_forgotten_id() {
     c.consume_output(usize::MAX);
     c.shrink_idle_above(0);
     for _ in 0..302 {
-        let stream = c.send_request(&get("/"), true).unwrap();
+        let stream = c.send_request(&get("/"), AfterHeaders::End).unwrap();
         c.reset(stream, ErrorCode::CANCEL);
     }
     assert_eq!(c.recent_resets.len(), 600);
-    assert_eq!(c.forgotten, Some(ClientId(599)));
-    assert!(!c.recently_reset(599));
-    assert!(!c.recently_reset(597));
-    assert!(c.recently_reset(595));
+    assert_eq!(c.forgotten, Some(ClientId(sid(599))));
+    assert!(!c.recently_reset(sid(599)));
+    assert!(!c.recently_reset(sid(597)));
+    assert!(c.recently_reset(sid(595)));
     // A remembered stream below the watermark still has its own allowance.
     assert_eq!(error_of(&mut c, &data(595, true)), None);
-    assert!(c.recent_resets.get_mut(595).unwrap().ended);
+    assert!(c.recent_resets.get_mut(sid(595)).unwrap().ended);
 }

@@ -138,7 +138,7 @@ impl Streamed {
         match (&self.chain, response.outgoing_body()) {
             (Some(chain), _) => chain.source(),
             (None, OutgoingBody::Length(n)) => Some(n),
-            _ => None,
+            (None, OutgoingBody::Full(_) | OutgoingBody::Empty | OutgoingBody::Chunked) => None,
         }
     }
     /// The body as a whole. The head may say less of it than is known.

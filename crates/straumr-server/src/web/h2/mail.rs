@@ -4,6 +4,7 @@
 //!
 //! No code of anybody else's runs under a lock: wakers are cloned, dropped and
 //! called outside, and so is a body let go of.
+use super::StreamId;
 use crate::{
     BodyError, Phase, UploadLimit,
     exchange::{BLOCK, UploadState},
@@ -32,11 +33,11 @@ pub(super) struct Bell(BellLock<Rung>);
 #[derive(Default)]
 struct Rung {
     /// Each at most once, which its mail sees to.
-    streams: Vec<u32>,
+    streams: Vec<StreamId>,
     owner: Option<CallerWaker>,
 }
 impl Bell {
-    fn ring(&self, stream: u32) {
+    fn ring(&self, stream: StreamId) {
         let mut rung = self.0.lock();
         rung.streams.push(stream);
         let owner = rung.owner.take();
@@ -45,7 +46,7 @@ impl Bell {
     }
     /// The streams that have rung since. If there are none, `cx` is woken by
     /// the next.
-    pub fn answer(&self, cx: &Context<'_>) -> Vec<u32> {
+    pub fn answer(&self, cx: &Context<'_>) -> Vec<StreamId> {
         let waker = CallerWaker::new(cx.waker());
         let mut rung = self.0.lock();
         let old = if rung.streams.is_empty() {
@@ -95,7 +96,7 @@ pub(super) struct Look {
 }
 
 pub(super) struct Mail {
-    stream: u32,
+    stream: StreamId,
     bell: Arc<Bell>,
     pub state: Arc<UploadState>,
     clock: Arc<dyn Clock>,
@@ -159,7 +160,7 @@ impl Inner {
 
 impl Mail {
     pub fn new(
-        stream: u32,
+        stream: StreamId,
         bell: Arc<Bell>,
         state: Arc<UploadState>,
         clock: Arc<dyn Clock>,
@@ -643,7 +644,13 @@ mod tests {
                 Deadline::NEVER
             };
             let state = Arc::new(UploadState::duplex(BodyFraming::Chunked, total, &clock));
-            let mail = Mail::new(1, Arc::default(), Arc::clone(&state), clock, Duration::MAX);
+            let mail = Mail::new(
+                straumr_http_core::h2::frame::StreamId::new(1).unwrap(),
+                Arc::default(),
+                Arc::clone(&state),
+                clock,
+                Duration::MAX,
+            );
             let mut body = Body::new(Box::new(Incoming(Arc::clone(&mail))), state);
             body.enter(BodyLimit(0)).unwrap();
             assert!(mail.deliver(&[1; BLOCK], false));

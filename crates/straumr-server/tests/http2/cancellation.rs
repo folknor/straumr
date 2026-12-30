@@ -133,7 +133,7 @@ fn a_client_that_cancels_too_much_loses_no_other_request() {
                 panic!("{:?}", client.on(late));
             };
             assert_eq!(code, ErrorCode::NO_ERROR);
-            assert!(last_stream < late);
+            assert!(last_stream < Some(late));
             if let Some(call) = call {
                 client.send(call, b"two", true);
                 assert_eq!(client.wait(call).body, b"onetwo");

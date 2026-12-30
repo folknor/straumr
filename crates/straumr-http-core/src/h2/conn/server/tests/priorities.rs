@@ -8,8 +8,8 @@ fn priorities(conn: &mut ServerConn, wire: &[u8]) -> Vec<(u32, PriorityParams, b
     while let Some(e) = conn.poll().unwrap() {
         match e {
             Event::Request {
-                stream, priority, ..
-            } => got.push((stream.value(), priority, true)),
+                reply_to, priority, ..
+            } => got.push((reply_to.stream().value(), priority, true)),
             Event::Priority { stream, priority } => got.push((stream.value(), priority, false)),
             _ => {}
         }

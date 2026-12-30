@@ -21,7 +21,6 @@ use crate::{
 /// # Examples
 ///
 /// See [`ChunkedDecoder`].
-#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ChunkStep {
     /// Skip `skip` framing bytes, then `len` bytes are body data; consume

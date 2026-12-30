@@ -53,16 +53,17 @@ async fn cycle(stage: &mut &'static str) -> Outcome {
         let get = |c: &mut ClientConn, path: &'static str| {
             c.send_request(
                 &RequestParts {
-                    method: Method::GET,
                     target: RequestTarget::origin(
+                        Method::GET,
                         Scheme::Http,
                         Authority::parse("localhost").unwrap(),
                         OriginForm::parse(path).unwrap(),
-                    ),
+                    )
+                    .unwrap(),
                     fields: &[],
                     marks: RequestMarks::default(),
                 },
-                true,
+                straumr_http_core::h2::conn::AfterHeaders::End,
             )
             .map_err(|e| format!("request: {e:?}"))
         };

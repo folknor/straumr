@@ -1,13 +1,13 @@
 //! The head of a [`Response`] on HTTP/2, by the rules it has on HTTP/1.1.
 
+use super::ReplyTo;
 use super::{ResponsePlan, SendError, ServerConn};
-use crate::h2::frame::StreamId;
 use crate::headers::LowercaseFields;
 use crate::message::Announced;
 use crate::method::Kind;
 use crate::status::{ResponseKind, response_kind};
 use crate::wire::{Digits, decimal};
-use crate::{HttpDate, InvalidState, Method, Response, Status, UsageError};
+use crate::{HttpDate, InvalidState, Response, Status, UsageError};
 
 /// A [`Response`] that has been checked, as an HTTP/2 head.
 ///
@@ -22,32 +22,26 @@ use crate::{HttpDate, InvalidState, Method, Response, Status, UsageError};
 /// Nothing of a connection is needed to make one, so it can be done wherever
 /// the response is.
 ///
-/// # Examples
-///
-/// ```
-/// use straumr_http_core::h2::conn::ResponseHead;
-/// use straumr_http_core::{FinalStatus, HttpDate, Method, Response, UsageError};
-///
-/// let date = HttpDate::from_unix_seconds(784_111_777);
-/// let page = Response::text(FinalStatus::OK, "hello");
-/// assert!(ResponseHead::new(&Method::GET, &page, Some(&date))?.has_body());
-/// assert!(!ResponseHead::new(&Method::HEAD, &page, Some(&date))?.has_body());
-///
-/// let bad = Response::new(FinalStatus::NO_CONTENT).chunked();
-/// let refused = ResponseHead::new(&Method::GET, &bad, Some(&date)).unwrap_err();
-/// assert_eq!(refused, UsageError::BodyNotAllowed);
-/// # Ok::<(), UsageError>(())
-/// ```
+/// Use the reply token from [super::Event::Request]. If the wire method
+/// was lost to the field budget, neither content nor a length is sent.
+/// A length suitable for HEAD could promise content to GET.
 #[derive(Clone, Debug)]
 pub struct ResponseHead {
     status: Status,
     fields: LowercaseFields,
-    kind: Option<ResponseKind>,
-    has_body: bool,
+    reply_to: ReplyTo,
+    content: Content,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Content {
+    Suppressed,
+    Empty,
+    Body,
 }
 
 impl ResponseHead {
-    /// The head that answers a request with this `method`. The `date` is added
+    /// The head that answers the request identified by `reply_to`. The `date` is added
     /// unless the response has its own. Without one there is none, as is right for a server
     /// that does not know the time (RFC 9110, section 6.6.1).
     ///
@@ -58,39 +52,16 @@ impl ResponseHead {
     /// for a `2xx` to `CONNECT`. The tunnel that one opens is no response to
     /// send a body with: see [`ServerConn::send_headers`].
     pub fn new(
-        method: &Method,
+        reply_to: ReplyTo,
         response: &Response,
         date: Option<&HttpDate>,
     ) -> Result<Self, UsageError> {
-        Self::make(Some(method), response, date)
-    }
-
-    /// The head alone, for a request whose method is not known, as
-    /// [`OversizedHead::method`](super::OversizedHead::method) can say. It is right
-    /// for every method: content is not allowed in a response to `HEAD`, and a
-    /// `content-length` that is allowed there would promise content to `GET`. So
-    /// there is neither, whatever the response has.
-    ///
-    /// # Errors
-    ///
-    /// See [`new`](Self::new).
-    pub fn without_content(
-        response: &Response,
-        date: Option<&HttpDate>,
-    ) -> Result<Self, UsageError> {
-        Self::make(None, response, date)
-    }
-
-    fn make(
-        method: Option<&Method>,
-        response: &Response,
-        date: Option<&HttpDate>,
-    ) -> Result<Self, UsageError> {
+        let method = reply_to.method;
         if let Some(error) = response.error() {
             return Err(error);
         }
         let status = response.status().as_status();
-        let kind = response_kind(method.map_or(Kind::Head, Kind::from), status);
+        let kind = response_kind(method.unwrap_or(Kind::Head), status);
         if matches!(kind, ResponseKind::HandOff(_)) {
             return Err(UsageError::InvalidState(InvalidState::Http2HandOff));
         }
@@ -122,8 +93,14 @@ impl ResponseHead {
         Ok(Self {
             status,
             fields,
-            kind: method.map(|_| kind),
-            has_body: kind == ResponseKind::Body && announced != Announced::Length(0),
+            reply_to,
+            content: if kind != ResponseKind::Body {
+                Content::Suppressed
+            } else if announced == Announced::Length(0) {
+                Content::Empty
+            } else {
+                Content::Body
+            },
         })
     }
 
@@ -132,7 +109,7 @@ impl ResponseHead {
     /// as it does for `HEAD` and for a status without content.
     #[must_use]
     pub fn has_body(&self) -> bool {
-        self.has_body
+        self.content == Content::Body
     }
 
     /// Whether the body that the response declares is the one that goes out,
@@ -140,41 +117,43 @@ impl ResponseHead {
     /// whatever would produce it is not to run.
     #[must_use]
     pub fn takes_body(&self) -> bool {
-        self.kind == Some(ResponseKind::Body)
+        self.content != Content::Suppressed
     }
 
     /// Sends the head.
     ///
     /// # Errors
     ///
-    /// See [`ServerConn::send_headers`]; nothing is written. A plan for a different
-    /// response kind also fails with [`SendError::Status`]. A `2xx` is
-    /// [`SendError::Status`] if the request on the stream is a `CONNECT`, also
-    /// where [`new`](Self::new) was told otherwise: the head of an extended
-    /// `CONNECT` says `GET`, and the client would take the response for its
-    /// tunnel.
-    pub fn send(&self, conn: &mut ServerConn, stream: StreamId) -> Result<ResponsePlan, SendError> {
-        if let Some(s) = conn.streams.get(&stream.value())
-            && !s.answered()
+    /// See [ServerConn::send_headers]. A token from another connection
+    /// must never override the method of the receiving stream.
+    pub fn send(&self, conn: &mut ServerConn) -> Result<ResponsePlan, SendError> {
+        let stream = self.reply_to.stream;
+        if let Some(actual) = conn.reply_to(stream)
+            && self.reply_to != actual
         {
-            let actual = response_kind(s.method, self.status);
-            if matches!(actual, ResponseKind::HandOff(_))
-                || self
-                    .kind
-                    .is_some_and(|planned| planned != actual || s.role.unknown_method())
-            {
-                return Err(SendError::Status);
-            }
+            return Err(SendError::Status);
         }
         let fields = (&self.fields).into();
-        conn.send_head(stream, self.status.into(), fields, !self.has_body)
+        conn.send_head(stream, self.status.into(), fields, !self.has_body())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::FinalStatus;
+    use crate::{FinalStatus, Method};
+    fn token(method: &Method) -> ReplyTo {
+        ReplyTo {
+            stream: crate::h2::tests::sid(1),
+            method: Some(Kind::from(method)),
+        }
+    }
+    fn unknown() -> ReplyTo {
+        ReplyTo {
+            method: None,
+            ..token(&Method::GET)
+        }
+    }
 
     fn date() -> HttpDate {
         HttpDate::from_unix_seconds(784_111_777)
@@ -205,7 +184,7 @@ mod tests {
                 for body in bodies {
                     let response = body(Response::new(FinalStatus::new(code).unwrap()));
                     let undeclared = Response::new(FinalStatus::new(code).unwrap());
-                    let head = ResponseHead::new(&method, &response, Some(&date()));
+                    let head = ResponseHead::new(token(&method), &response, Some(&date()));
                     let mut one = crate::ServerConn::new();
                     let request = format!("{method} / HTTP/1.1\r\nHost: a\r\n\r\n");
                     assert_eq!(one.feed(request.as_bytes()), request.len());
@@ -279,12 +258,18 @@ mod tests {
         let mut conn = ServerConn::new(Config::new().connect_protocol(true));
         assert_eq!(conn.feed(&wire), wire.len());
         let mut method = None;
+        let mut wire_reply = None;
         while let Some(event) = conn.poll().unwrap() {
-            if let Event::Request { request, .. } = event {
+            if let Event::Request {
+                request, reply_to, ..
+            } = event
+            {
+                wire_reply = Some(reply_to);
                 method = Some(request.unwrap().projection().view().method());
             }
         }
         let method = method.unwrap();
+        let wire_reply = wire_reply.unwrap();
         assert_eq!(method, Method::GET);
 
         let before = conn.output().to_vec();
@@ -294,16 +279,17 @@ mod tests {
             Response::new(FinalStatus::OK).chunked(),
             Response::text(FinalStatus::OK, "page"),
         ] {
-            let head = ResponseHead::new(&method, &response, Some(&date())).unwrap();
-            assert_eq!(head.send(&mut conn, stream), Err(SendError::Status));
+            assert!(ResponseHead::new(wire_reply, &response, Some(&date())).is_err());
+            let head = ResponseHead::new(token(&method), &response, Some(&date())).unwrap();
+            assert_eq!(head.send(&mut conn), Err(SendError::Status));
             assert_eq!(conn.output(), before);
         }
         let refusal = Response::text(FinalStatus::new(403).unwrap(), "no");
-        let wrong = ResponseHead::new(&Method::HEAD, &refusal, None).unwrap();
-        assert_eq!(wrong.send(&mut conn, stream), Err(SendError::Status));
+        let wrong = ResponseHead::new(token(&Method::HEAD), &refusal, None).unwrap();
+        assert_eq!(wrong.send(&mut conn), Err(SendError::Status));
         assert_eq!(conn.output(), before);
-        let head = ResponseHead::new(&method, &refusal, Some(&date())).unwrap();
-        assert_eq!(head.send(&mut conn, stream), Ok(ResponsePlan::Body));
+        let head = ResponseHead::new(wire_reply, &refusal, Some(&date())).unwrap();
+        assert_eq!(head.send(&mut conn), Ok(ResponsePlan::Body));
     }
 
     /// Nothing in it says what the method was, and nothing depends on it.
@@ -317,7 +303,7 @@ mod tests {
             Response::new(too_large).chunked(),
         ] {
             let response = response.header("X-A", "1");
-            let head = ResponseHead::without_content(&response, Some(&date())).unwrap();
+            let head = ResponseHead::new(unknown(), &response, Some(&date())).unwrap();
             assert!(!head.has_body() && !head.takes_body());
             let names: Vec<_> = fields(&head).into_iter().map(|(name, _)| name).collect();
             assert!(
@@ -328,15 +314,15 @@ mod tests {
             assert!(names.iter().any(|name| name == "x-a"));
         }
         let bad = Response::new(too_large).header("a b", "1");
-        assert!(ResponseHead::without_content(&bad, Some(&date())).is_err());
+        assert!(ResponseHead::new(unknown(), &bad, Some(&date())).is_err());
         let switch = Response::switching_protocols("websocket");
-        assert!(ResponseHead::without_content(&switch, Some(&date())).is_err());
+        assert!(ResponseHead::new(unknown(), &switch, Some(&date())).is_err());
     }
 
     #[test]
     fn test_what_http_2_does_not_have_is_left_out_or_refused() {
         let head = Response::upgrade_required("websocket").header("X-A", "1");
-        let head = ResponseHead::new(&Method::GET, &head.close(), Some(&date())).unwrap();
+        let head = ResponseHead::new(token(&Method::GET), &head.close(), Some(&date())).unwrap();
         let names: Vec<_> = fields(&head).into_iter().map(|(name, _)| name).collect();
         assert_eq!(names, ["content-length", "date", "x-a"]);
         for (method, response) in [
@@ -344,7 +330,7 @@ mod tests {
             (Method::GET, Response::new(FinalStatus::SWITCHING_PROTOCOLS)),
             (Method::CONNECT, Response::new(FinalStatus::OK)),
         ] {
-            let refused = ResponseHead::new(&method, &response, Some(&date())).unwrap_err();
+            let refused = ResponseHead::new(token(&method), &response, Some(&date())).unwrap_err();
             assert_eq!(
                 refused,
                 UsageError::InvalidState(InvalidState::Http2HandOff)
@@ -352,7 +338,7 @@ mod tests {
         }
         let own = Response::new(FinalStatus::OK).header("Date", "x");
         for known in [Some(date()), None] {
-            let own = ResponseHead::new(&Method::GET, &own, known.as_ref()).unwrap();
+            let own = ResponseHead::new(token(&Method::GET), &own, known.as_ref()).unwrap();
             assert_eq!(
                 fields(&own),
                 [
@@ -370,7 +356,7 @@ mod tests {
             .header("x-low", b"\xffX")
             .header("SET-cookie", "")
             .content_length(u64::MAX);
-        let head = ResponseHead::new(&Method::GET, &response, None).unwrap();
+        let head = ResponseHead::new(token(&Method::GET), &response, None).unwrap();
         let all: Vec<_> = head.fields.iter().collect();
         let expected: [(&str, &[u8]); 4] = [
             ("content-length", b"18446744073709551615"),
@@ -386,8 +372,8 @@ mod tests {
     fn a_response_without_a_time_has_no_date() {
         let response = Response::new(FinalStatus::OK);
         for head in [
-            ResponseHead::new(&Method::GET, &response, None),
-            ResponseHead::without_content(&response, None),
+            ResponseHead::new(token(&Method::GET), &response, None),
+            ResponseHead::new(unknown(), &response, None),
         ] {
             let fields = fields(&head.unwrap());
             assert!(fields.iter().all(|(name, _)| name != "date"), "{fields:?}");

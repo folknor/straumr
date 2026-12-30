@@ -38,21 +38,22 @@ impl OutputQueue {
     // the bytes through SETTINGS.
     pub(super) fn preface<R: Role>(
         &mut self,
-        params: &[(SettingId, u32)],
-        window: u32,
+        params: &[Parameter],
+        window: WindowSize,
     ) -> OutputEnd {
         if R::CLIENT {
             self.bytes.extend_from_slice(crate::H2_PREFACE);
         }
         self.settings::<R>(params);
         let settings_end = self.end();
-        if window > frame::INITIAL_WINDOW_SIZE {
+        if window.value() > frame::INITIAL_WINDOW_SIZE {
             self.write_frame::<R>(
                 &Frame::WindowUpdate {
-                    stream: StreamId::ZERO,
-                    increment: window - frame::INITIAL_WINDOW_SIZE,
+                    stream: FlowTarget::Connection,
+                    increment: Increment::new(window.value() - frame::INITIAL_WINDOW_SIZE)
+                        .expect("window growth"),
                 },
-                frame::DEFAULT_MAX_FRAME_SIZE,
+                FrameSize::INITIAL,
             );
         }
         self.units.clear();
@@ -60,14 +61,14 @@ impl OutputQueue {
         settings_end
     }
 
-    pub(super) fn settings<R: Role>(&mut self, params: &[(SettingId, u32)]) {
+    pub(super) fn settings<R: Role>(&mut self, params: &[Parameter]) {
         self.append::<R>(true, |bytes| {
             frame::settings_frame(params, frame::DEFAULT_MAX_FRAME_SIZE, bytes)
                 .expect("internally constructed HTTP/2 frame must fit");
         });
     }
 
-    pub(super) fn write_frame<R: Role>(&mut self, f: &Frame<'_>, max_frame_size: u32) {
+    pub(super) fn write_frame<R: Role>(&mut self, f: &Frame<'_>, max_frame_size: FrameSize) {
         // Every frame written here is well formed and under the peer's
         // maximum (16,384 at least). Dropping a frame would desynchronize state.
         let complete = !matches!(
@@ -81,7 +82,7 @@ impl OutputQueue {
             }
         );
         self.append::<R>(complete, |bytes| {
-            frame::encode(f, max_frame_size, bytes)
+            frame::encode(f, max_frame_size.value(), bytes)
                 .expect("internally constructed HTTP/2 frame must fit");
         });
     }
@@ -152,7 +153,7 @@ impl Input {
     }
     pub(super) fn receiving(&self, block: BlockId) -> Option<Receiving> {
         let input = self.bytes.get(self.start + self.deferred..)?;
-        let stream = FrameHeader::parse(input).map(|header| header.stream);
+        let stream = FrameHeader::parse(input).and_then(|header| header.stream.stream());
         let kind = *input.get(FrameHeader::TYPE_OFFSET)?;
         if kind == FrameType::HEADERS.value() {
             Some(Receiving::Fields { block, stream })
@@ -191,7 +192,10 @@ impl Assembler {
             .as_mut()
             .ok_or(ConnErrorKind::Protocol(Violation::UnexpectedContinuation))?;
         if b.continuations >= limit {
-            return Err(ConnErrorKind::ContinuationFlood);
+            return Err(ConnErrorKind::Budget(ConnectionBudget::Continuations {
+                limit,
+                stream: b.stream,
+            }));
         }
         b.continuations += 1;
         Ok(())
@@ -203,7 +207,10 @@ impl Assembler {
         done: bool,
     ) -> Result<Option<Block>, Fail> {
         if self.bytes.len() + fragment.len() > limit as usize {
-            return Err(ConnErrorKind::HeaderBlockTooLarge);
+            return Err(ConnErrorKind::Budget(ConnectionBudget::BlockBytes {
+                limit,
+                stream: self.active.as_ref().expect("block begun").stream,
+            }));
         }
         self.bytes.extend_from_slice(fragment);
         if !done {

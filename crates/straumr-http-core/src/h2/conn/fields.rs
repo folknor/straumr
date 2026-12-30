@@ -147,7 +147,7 @@ pub(super) fn over_budget(list: &HeaderList, limits: &Limits, most: u32) -> Reje
 /// Holds request trailers to the limits of HTTP/1.1, as the lines they are
 /// there and in the order that the scanner has there. Those that are dropped later
 /// count as well.
-pub(super) fn check_trailer_limits(list: &HeaderList, limits: &Limits) -> Result<(), Rejection> {
+fn check_trailer_limits(list: CompleteSection<'_>, limits: &Limits) -> Result<(), Rejection> {
     let budget = crate::parse::scanner::SectionBudget::new(limits, true);
     let mut section = 0;
     for (n, field) in list.iter().enumerate() {
@@ -172,7 +172,7 @@ pub(super) fn receive_trailers(
     list: &mut HeaderList,
     check: impl Fn(&HeaderField<'_>) -> Result<(), Malformed>,
 ) -> Result<(), Malformed> {
-    for f in list.iter() {
+    for f in list.complete().expect("trailer budget checked").iter() {
         if f.name.first() == Some(&b':') {
             return Err(Malformed::PseudoInTrailers);
         }
@@ -217,14 +217,14 @@ pub(crate) fn map_request(
     extended: bool,
     limits: &Limits,
 ) -> Result<Mapped, Rejection> {
-    map(list.list(), end_stream, extended, limits).map_err(|reason| match reason {
+    map(list, end_stream, extended, limits).map_err(|reason| match reason {
         Malformed::Http(error) => refusal(error),
         reason => Rejection::Malformed(reason),
     })
 }
 
 fn map(
-    list: &HeaderList,
+    list: CompleteSection<'_>,
     end_stream: bool,
     extended: bool,
     limits: &Limits,
@@ -342,8 +342,8 @@ fn map(
         crate::wire::write_field(&mut bytes, "host", a);
     }
     let mut cookies = 0usize;
-    for f in list.iter() {
-        if f.name.first() == Some(&b':') || f.name == b"host" {
+    for f in list.regular() {
+        if f.name == b"host" {
             continue;
         }
         if f.name == b"cookie" {
@@ -527,28 +527,33 @@ pub(super) fn check_response(
 }
 
 // The missing stream end takes precedence, even if HPACK discarded fields.
+#[derive(Clone, Copy)]
+pub(super) enum Trailers<'a> {
+    Request(&'a Limits),
+    Response,
+}
 pub(super) fn finish_trailers(
     list: &mut HeaderList,
     end: bool,
     most: u32,
-    request: Option<&Limits>,
+    role: Trailers<'_>,
     remaining: Option<u64>,
 ) -> Result<(), Rejection> {
     if !end {
         return Err(Rejection::Malformed(Malformed::TrailersWithoutEnd));
     }
-    if list.is_oversized() {
-        return Err(Rejection::OverLimit(OverLimit::header_list(most)));
-    }
-    if let Some(limits) = request {
-        check_trailer_limits(list, limits)?;
+    let section = list
+        .complete()
+        .ok_or(Rejection::OverLimit(OverLimit::header_list(most)))?;
+    if let Trailers::Request(limits) = role {
+        check_trailer_limits(section, limits)?;
     }
     if remaining.is_some_and(|n| n != 0) {
         return Err(Rejection::Malformed(Malformed::ContentLength));
     }
     receive_trailers(
         list,
-        if request.is_some() {
+        if matches!(role, Trailers::Request(_)) {
             check_regular
         } else {
             check_response_field
@@ -581,7 +586,7 @@ mod tests {
         let mut list = HeaderList::new(0);
         initial_decoder().decode(&[0x82], &mut list).unwrap();
         assert!(list.is_oversized());
-        for request in [None, Some(&Limits::default())] {
+        for request in [Trailers::Response, Trailers::Request(&Limits::default())] {
             assert_eq!(
                 finish_trailers(&mut list, false, 0, request, Some(2)),
                 Err(Rejection::Malformed(Malformed::TrailersWithoutEnd))
@@ -603,7 +608,7 @@ mod tests {
     }
 
     fn map(fields: &[(&[u8], &[u8])], end: bool) -> Result<Mapped, Malformed> {
-        super::map(&list(fields), end, false, &Limits::new())
+        super::map(list(fields).complete().unwrap(), end, false, &Limits::new())
     }
 
     const BASE: [(&[u8], &[u8]); 4] = [
@@ -1005,13 +1010,13 @@ mod tests {
             (vec![huge], Some(limits.over_field_line())),
             (vec![short, short, long], Some(limits.over_field_line())),
         ] {
-            let read = check_trailer_limits(&list(&sent), &limits);
+            let read = check_trailer_limits(list(&sent).complete().unwrap(), &limits);
             assert_eq!(read.err(), over.map(Rejection::OverLimit), "{sent:?}");
         }
         // Where the section has less room left than a line, that is what is too small.
         let limits = limits.try_with_max_trailer_bytes(20).unwrap();
         assert_eq!(
-            check_trailer_limits(&list(&[long]), &limits),
+            check_trailer_limits(list(&[long]).complete().unwrap(), &limits),
             Err(Rejection::OverLimit(limits.over_trailer_bytes()))
         );
     }
@@ -1076,17 +1081,22 @@ mod tests {
             let mut l = l.clone();
             assert_eq!(receive_trailers(&mut l, check), Ok(()));
             assert_eq!(
-                l.iter().collect::<Vec<_>>(),
+                l.complete().unwrap().iter().collect::<Vec<_>>(),
                 [
                     HeaderField::new(b"x-sum", b"1"),
                     HeaderField::sensitive(b"x-sum", b"1"),
                     HeaderField::new(b"accept-ranges", b"bytes"),
                 ]
             );
-            assert_eq!(l.get("authorization"), None);
+            assert_eq!(l.complete().unwrap().get("authorization"), None);
             assert_eq!((l.size(), l.is_oversized()), (size, false));
             // Every one of them may be sent.
-            assert!(l.iter().all(|f| check_trailer(&f).is_ok()));
+            assert!(
+                l.complete()
+                    .unwrap()
+                    .iter()
+                    .all(|f| check_trailer(&f).is_ok())
+            );
         }
     }
 }

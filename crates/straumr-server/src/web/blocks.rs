@@ -37,7 +37,7 @@ impl Owed {
     pub fn of(response: &Response) -> Self {
         Self::new(match response.outgoing_body() {
             OutgoingBody::Length(n) => Some(n),
-            _ => None,
+            OutgoingBody::Full(_) | OutgoingBody::Empty | OutgoingBody::Chunked => None,
         })
     }
     pub fn is_known(self) -> bool {

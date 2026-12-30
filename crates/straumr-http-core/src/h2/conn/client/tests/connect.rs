@@ -4,7 +4,6 @@ use super::*;
 fn test_connect_success_keeps_data_open_in_both_directions() {
     let (mut c, mut s) = pair(Config::new());
     let request = RequestParts {
-        method: crate::Method::CONNECT,
         target: crate::h2::conn::RequestTarget::connect(
             crate::Authority::parse("example.com:443").unwrap(),
         )
@@ -16,20 +15,23 @@ fn test_connect_success_keeps_data_open_in_both_directions() {
         fields: &[HeaderField::new(b"content-length", b"1")],
         ..request.clone()
     };
-    assert_eq!(c.send_request(&bad, false), Err(SendError::Body));
-    let stream = c.send_request(&request, false).unwrap();
+    assert_eq!(
+        c.send_request(&bad, AfterHeaders::More),
+        Err(SendError::Body)
+    );
+    let stream = c.send_request(&request, AfterHeaders::More).unwrap();
     pump(&mut c, &mut s);
     assert_eq!(
         s.send_headers(
             stream,
             crate::status::OK,
             &[HeaderField::new(b"Content-Length", b"0")],
-            false
+            AfterHeaders::More
         ),
         Err(SendError::Field(Malformed::ContentLength))
     );
     assert_eq!(
-        s.send_headers(stream, crate::status::NO_CONTENT, &[], false),
+        s.send_headers(stream, crate::status::NO_CONTENT, &[], AfterHeaders::More),
         Ok(ResponsePlan::Tunnel)
     );
     assert_eq!(
@@ -42,12 +44,12 @@ fn test_connect_success_keeps_data_open_in_both_directions() {
     );
     assert_eq!(
         c.send_data(stream, DataOffer::End(b"in"))
-            .map(|progress| progress.accepted),
+            .map(SendProgress::accepted),
         Ok(2)
     );
     assert_eq!(
         s.send_data(stream, DataOffer::End(b"out"))
-            .map(|progress| progress.accepted),
+            .map(SendProgress::accepted),
         Ok(3)
     );
     let (ce, se) = pump(&mut c, &mut s);
@@ -71,7 +73,6 @@ fn test_connect_success_keeps_data_open_in_both_directions() {
 
 fn tunnel_request() -> RequestParts<'static> {
     RequestParts {
-        method: crate::Method::CONNECT,
         target: crate::h2::conn::RequestTarget::connect(
             crate::Authority::parse("example.com:443").unwrap(),
         )
@@ -84,12 +85,14 @@ fn tunnel_request() -> RequestParts<'static> {
 fn connect_payload_waits_for_success() {
     for final_status in [crate::status::OK, crate::status::FORBIDDEN] {
         let (mut c, mut s) = pair(Config::new());
-        let id = c.send_request(&tunnel_request(), false).unwrap();
+        let id = c
+            .send_request(&tunnel_request(), AfterHeaders::More)
+            .unwrap();
         pump(&mut c, &mut s);
         for status in [crate::status::EARLY_HINTS, final_status] {
             assert_eq!(
                 c.send_data(id, DataOffer::More(b"pending"))
-                    .map(|progress| progress.accepted),
+                    .map(SendProgress::accepted),
                 Err(SendError::Body)
             );
             assert!(c.output().is_empty());
@@ -100,19 +103,22 @@ fn connect_payload_waits_for_success() {
             } else {
                 ResponsePlan::Body
             };
-            assert_eq!(s.send_headers(id, status, &[], false), Ok(plan));
+            assert_eq!(
+                s.send_headers(id, status, &[], AfterHeaders::More),
+                Ok(plan)
+            );
             pump(&mut c, &mut s);
         }
         if final_status == crate::status::OK {
             assert_eq!(
                 c.send_data(id, DataOffer::End(b"in"))
-                    .map(|progress| progress.accepted),
+                    .map(SendProgress::accepted),
                 Ok(2)
             );
         } else {
             assert_eq!(
                 c.send_data(id, DataOffer::End(b"in"))
-                    .map(|progress| progress.accepted),
+                    .map(SendProgress::accepted),
                 Err(SendError::Body)
             );
             s.send_trailers(id, &[]).unwrap();
@@ -125,7 +131,7 @@ fn connect_payload_waits_for_success() {
             );
             assert_eq!(
                 c.send_data(id, DataOffer::End(b""))
-                    .map(|progress| progress.accepted),
+                    .map(SendProgress::accepted),
                 Ok(0)
             );
         }
@@ -137,14 +143,16 @@ fn connect_payload_waits_for_success() {
 #[test]
 fn a_pending_connect_takes_no_trailers() {
     let (mut c, mut s) = pair(Config::new());
-    let id = c.send_request(&tunnel_request(), false).unwrap();
+    let id = c
+        .send_request(&tunnel_request(), AfterHeaders::More)
+        .unwrap();
     pump(&mut c, &mut s);
     assert_eq!(c.send_trailers(id, &[]), Err(SendError::OutOfOrder));
     assert!(c.output().is_empty());
     // It can still give up its side with DATA.
     assert_eq!(
         c.send_data(id, DataOffer::End(b""))
-            .map(|progress| progress.accepted),
+            .map(SendProgress::accepted),
         Ok(0)
     );
 }
@@ -152,10 +160,12 @@ fn a_pending_connect_takes_no_trailers() {
 #[test]
 fn tunnels_end_with_data_and_never_trailers() {
     let (mut c, mut s) = pair(Config::new());
-    let id = c.send_request(&tunnel_request(), false).unwrap();
+    let id = c
+        .send_request(&tunnel_request(), AfterHeaders::More)
+        .unwrap();
     pump(&mut c, &mut s);
     assert_eq!(
-        s.send_headers(id, crate::status::OK, &[], false),
+        s.send_headers(id, crate::status::OK, &[], AfterHeaders::More),
         Ok(ResponsePlan::Tunnel)
     );
     pump(&mut c, &mut s);
@@ -182,8 +192,8 @@ fn tunnels_end_with_data_and_never_trailers() {
     assert!(matches!(
         drain_client(&mut c).last(),
         Some(C::Reset {
-            cause: ResetCause::Local(StreamError::Fields(Rejection::Malformed(
-                Malformed::TunnelHeaders
+            outcome: ResetOutcome::Other(ResetCause::Local(StreamError::Fields(
+                Rejection::Malformed(Malformed::TunnelHeaders)
             ))),
             ..
         })
@@ -196,10 +206,12 @@ fn tunnels_end_with_data_and_never_trailers() {
 #[test]
 fn headers_after_the_end_of_a_tunnel_are_on_a_closed_stream() {
     let (mut c, mut s) = pair(Config::new());
-    let id = c.send_request(&tunnel_request(), false).unwrap();
+    let id = c
+        .send_request(&tunnel_request(), AfterHeaders::More)
+        .unwrap();
     pump(&mut c, &mut s);
     assert_eq!(
-        s.send_headers(id, crate::status::OK, &[], true),
+        s.send_headers(id, crate::status::OK, &[], AfterHeaders::End),
         Ok(ResponsePlan::Ended)
     );
     pump(&mut c, &mut s);
@@ -214,8 +226,7 @@ fn headers_after_the_end_of_a_tunnel_are_on_a_closed_stream() {
         events,
         [C::Reset {
             stream: 1,
-            cause: ResetCause::Local(StreamError::StreamClosed),
-            unprocessed: false
+            outcome: ResetOutcome::Other(ResetCause::Local(StreamError::StreamClosed)),
         }]
     );
 }
@@ -223,21 +234,15 @@ fn headers_after_the_end_of_a_tunnel_are_on_a_closed_stream() {
 #[test]
 fn empty_offers_distinguish_a_noop_from_an_end() {
     let (mut c, _) = pair(Config::new());
-    let id = c.send_request(&tunnel_request(), false).unwrap();
+    let id = c
+        .send_request(&tunnel_request(), AfterHeaders::More)
+        .unwrap();
     assert_eq!(
         c.send_data(id, DataOffer::More(&[])),
-        Ok(SendProgress {
-            accepted: 0,
-            ended: false,
-            wait_writable: false
-        })
+        Ok(SendProgress::Taken(0))
     );
     assert_eq!(
         c.send_data(id, DataOffer::End(&[])),
-        Ok(SendProgress {
-            accepted: 0,
-            ended: true,
-            wait_writable: false
-        })
+        Ok(SendProgress::Ended(0))
     );
 }

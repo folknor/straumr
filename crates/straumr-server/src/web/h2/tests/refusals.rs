@@ -7,16 +7,17 @@ fn a_431_also_needs_confirmation() {
     let threads = Threads::shared();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     let parts = RequestParts {
-        method: Method::GET,
-        target: straumr_http_core::h2::conn::RequestTarget::origin(
+        target: RequestTarget::origin(
+            Method::GET,
             Scheme::Http,
             Authority::parse("example.com").unwrap(),
             OriginForm::parse("/").unwrap(),
-        ),
+        )
+        .unwrap(),
         fields: &[],
         marks: RequestMarks::default(),
     };
-    client.send_request(&parts, true).unwrap();
+    client.send_request(&parts, AfterHeaders::End).unwrap();
     let mut conn = Conn::new(Start {
         timed_sources: true,
         app: &app,
@@ -63,7 +64,9 @@ fn h2_a_431_before_a_stop_has_the_time_of_a_reply() {
     let mut link = crate::web::drive::memory_link();
     let mut cx = Context::from_waker(Waker::noop());
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
-    client.send_request(&parts(Method::GET), true).unwrap();
+    client
+        .send_request(&parts(Method::GET), AfterHeaders::End)
+        .unwrap();
     answer(&mut conn, &mut link, client.output());
     let now = hand::now();
     assert!(matches!(settle(&mut conn, &mut link), Turn::Wait(_)));
@@ -100,10 +103,14 @@ fn h2_an_oversized_request_that_comes_late_is_refused() {
             assert_eq!(conn.farewell, Some(linger));
             later(cfg.transport.linger_timeout / 2);
         } else {
-            client.send_request(&parts(Method::GET), true).unwrap();
+            client
+                .send_request(&parts(Method::GET), AfterHeaders::End)
+                .unwrap();
         }
         let before = conn.farewell;
-        let late = client.send_request(&parts(Method::GET), true).unwrap();
+        let late = client
+            .send_request(&parts(Method::GET), AfterHeaders::End)
+            .unwrap();
         answer(&mut conn, &mut link, client.output());
         client.consume_output(usize::MAX);
         assert_eq!(conn.farewell, before);
@@ -158,7 +165,7 @@ fn h2_an_oversized_request_without_a_place_is_refused() {
             fields: &[HeaderField::new(b"content-length", b"2")],
             ..parts(Method::POST)
         };
-        let stream = client.send_request(&request, false).unwrap();
+        let stream = client.send_request(&request, AfterHeaders::More).unwrap();
         conn.input = client.output().to_vec().into();
         client.consume_output(usize::MAX);
         // Synchronous work that goes on for a request that is gone.
@@ -208,8 +215,12 @@ fn h2_an_oversized_request_of_an_unknown_method_gets_a_head_alone() {
     let mut link = Quiet(crate::web::drive::memory_link(), Vec::new());
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     let method = Method::from_bytes(&[b'M'; 200]).unwrap();
-    client.send_request(&parts(method), true).unwrap();
-    client.send_request(&parts(Method::GET), true).unwrap();
+    client
+        .send_request(&parts(method), AfterHeaders::End)
+        .unwrap();
+    client
+        .send_request(&parts(Method::GET), AfterHeaders::End)
+        .unwrap();
     answer(&mut conn, &mut link, client.output());
     client.consume_output(usize::MAX);
     let mut wire = &link.1[..];
@@ -267,7 +278,7 @@ fn h2_a_refused_upload_takes_no_room_while_the_answer_waits() {
             let mut wire = client.output().to_vec();
             client.consume_output(usize::MAX);
             // The client's own SETTINGS, with a window of nothing.
-            let [high, low] = SettingId::INITIAL_WINDOW_SIZE.value().to_be_bytes();
+            let [high, low] = frame::SettingId::INITIAL_WINDOW_SIZE.value().to_be_bytes();
             let at = wire
                 .windows(4)
                 .position(|w| w == [high, low, 0, 4])
@@ -283,7 +294,7 @@ fn h2_a_refused_upload_takes_no_room_while_the_answer_waits() {
                 fields: &[field],
                 ..parts(Method::POST)
             };
-            let stream = client.send_request(&request, false).unwrap();
+            let stream = client.send_request(&request, AfterHeaders::More).unwrap();
             wire.extend_from_slice(client.output());
             client.consume_output(usize::MAX);
             answer(&mut conn, &mut link, &wire);
@@ -312,8 +323,8 @@ fn h2_a_refused_upload_takes_no_room_while_the_answer_waits() {
                     panic!("incomplete output");
                 };
                 if let Frame::WindowUpdate { stream, increment } = frame {
-                    assert_eq!(stream, StreamId::ZERO);
-                    given += increment;
+                    assert_eq!(stream, frame::FlowTarget::Connection);
+                    given += increment.value();
                 }
                 out = &out[len..];
             }
@@ -330,7 +341,10 @@ fn h2_a_refused_upload_takes_no_room_while_the_answer_waits() {
             } else {
                 for increment in [3, 1000] {
                     assert!(!conn.streams.is_empty());
-                    let update = Frame::WindowUpdate { stream, increment };
+                    let update = Frame::WindowUpdate {
+                        stream: frame::FlowTarget::Stream(stream),
+                        increment: frame::Increment::new(increment).unwrap(),
+                    };
                     answer(&mut conn, &mut link, &frame(&update));
                 }
                 let reset = (1, Err(ErrorCode::NO_ERROR));
@@ -352,16 +366,18 @@ fn refusal_head_failure_is_reported_before_reset() {
     let sink = crate::EventSink::new(tx);
     conn.whose.events = sink.weak();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
-    let id = client.send_request(&parts(Method::GET), true).unwrap();
+    let id = client
+        .send_request(&parts(Method::GET), AfterHeaders::End)
+        .unwrap();
     conn.engine = low_list_limit();
     conn.input = client.output().to_vec().into();
     digest(&mut conn, &mut crate::web::drive::memory_link());
-    let mut stream = conn.streams.remove(&id.value()).unwrap();
+    let mut stream = conn.streams.remove(&id).unwrap();
     stream.head = None;
     stream.block.clear();
     let invalid = Response::new(FinalStatus::BAD_REQUEST).header("bad name", "value");
-    conn.refusal_head(&mut stream, invalid, Some(&Method::GET));
-    conn.keep(id, stream);
+    conn.refusal_head(&mut stream, invalid);
+    conn.keep(stream);
     assert!(conn.fill());
     assert_eq!(
         read(&mut client, conn.engine.output()),
@@ -391,13 +407,21 @@ fn final_head_supersedes_a_pending_continue() {
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
-    let id = client.send_request(&parts(Method::POST), false).unwrap();
+    let id = client
+        .send_request(&parts(Method::POST), AfterHeaders::More)
+        .unwrap();
     conn.input = client.output().to_vec().into();
     digest(&mut conn, &mut crate::web::drive::memory_link());
-    let stream = conn.streams.get_mut(&id.value()).unwrap();
+    let stream = conn.streams.get_mut(&id).unwrap();
     stream.continue_due = true;
-    stream.head =
-        Some(ResponseHead::new(&Method::POST, &Response::new(FinalStatus::OK), None).unwrap());
+    stream.head = Some(
+        ResponseHead::new(
+            conn.engine.reply_to(id).unwrap(),
+            &Response::new(FinalStatus::OK),
+            None,
+        )
+        .unwrap(),
+    );
     assert!(conn.fill());
     assert_eq!(
         read(&mut client, conn.engine.output()),
@@ -417,11 +441,21 @@ fn interim_send_failure_retains_the_engine_error() {
     let sink = crate::EventSink::new(tx);
     conn.whose.events = sink.weak();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
-    let id = client.send_request(&parts(Method::POST), false).unwrap();
+    let id = client
+        .send_request(&parts(Method::POST), AfterHeaders::More)
+        .unwrap();
     // Inject a disagreement between the driver and engine about the open streams.
-    let mut stream = conn.track(id, BodyFraming::Chunked, PriorityParams::default(), false);
+    let mut peer = ServerConn::new(crate::h2::conn::Config::default());
+    assert_eq!(peer.feed(client.output()), client.output().len());
+    while peer.poll().unwrap().is_some() {}
+    let mut stream = conn.track(
+        peer.reply_to(id).unwrap(),
+        BodyFraming::Chunked,
+        PriorityParams::default(),
+        false,
+    );
     stream.continue_due = true;
-    conn.keep(id, stream);
+    conn.keep(stream);
     assert!(conn.fill());
     assert!(conn.streams.is_empty());
     let crate::ListenerEvent::Failure {
@@ -449,12 +483,14 @@ fn an_oversized_reply_is_an_application_failure() {
     let sink = crate::EventSink::new(tx);
     conn.whose.events = sink.weak();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
-    let id = client.send_request(&parts(Method::GET), true).unwrap();
+    let id = client
+        .send_request(&parts(Method::GET), AfterHeaders::End)
+        .unwrap();
     conn.input = client.output().to_vec().into();
     digest(&mut conn, &mut crate::web::drive::memory_link());
     let reply = Response::new(FinalStatus::OK).header("x", vec![b'a'; 300 * 1024]);
-    conn.streams.get_mut(&id.value()).unwrap().head =
-        Some(ResponseHead::new(&Method::GET, &reply, None).unwrap());
+    conn.streams.get_mut(&id).unwrap().head =
+        Some(ResponseHead::new(conn.engine.reply_to(id).unwrap(), &reply, None).unwrap());
     assert!(conn.fill());
     assert_eq!(
         read(&mut client, conn.engine.output()),
@@ -481,7 +517,9 @@ fn a_head_that_fills_the_output_leaves_its_trailers_for_the_next_turn() {
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
-    let id = client.send_request(&parts(Method::GET), true).unwrap();
+    let id = client
+        .send_request(&parts(Method::GET), AfterHeaders::End)
+        .unwrap();
     conn.input = client.output().to_vec().into();
     digest(&mut conn, &mut crate::web::drive::memory_link());
     let reply = Response::new(FinalStatus::OK)
@@ -491,12 +529,12 @@ fn a_head_that_fills_the_output_leaves_its_trailers_for_the_next_turn() {
         .field("x-end", "yes")
         .checked()
         .unwrap();
-    let stream = conn.streams.get_mut(&id.value()).unwrap();
-    stream.head = Some(ResponseHead::new(&Method::GET, &reply, None).unwrap());
+    let stream = conn.streams.get_mut(&id).unwrap();
+    stream.head = Some(ResponseHead::new(conn.engine.reply_to(id).unwrap(), &reply, None).unwrap());
     stream.end = Some(End::Whole(Some(trailers)));
     assert!(conn.fill());
     assert!(conn.engine.output().len() >= ENGINE_OUTPUT as usize);
-    let stream = conn.streams.get(&id.value()).unwrap();
+    let stream = conn.streams.get(&id).unwrap();
     assert!(stream.head.is_none() && matches!(stream.end, Some(End::Whole(Some(_)))));
     conn.engine.consume_output(usize::MAX);
     assert!(conn.fill());

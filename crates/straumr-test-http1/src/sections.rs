@@ -145,7 +145,7 @@ fn check_heads(data: &[u8], section: &Section, said: &[NameValue], limits: &Limi
         .map_err(fault)
         .map(|p| match p {
             Parsed::Complete { head, len } => Some((ranges(&head.view().raw()), len)),
-            _ => None,
+            Parsed::Partial => None,
         });
     assert_eq!(read, right, "response");
     check_upgrade("response", data, section, &right, |state, end| {
@@ -153,7 +153,7 @@ fn check_heads(data: &[u8], section: &Section, said: &[NameValue], limits: &Limi
             .response(&wire[..TUNNEL.len() + end], wire.len() + 1, Method::CONNECT)
             .map(|p| match p {
                 Parsed::Complete { head, len } => Some((ranges(&head.view().raw()), len)),
-                _ => None,
+                Parsed::Partial => None,
             })
     });
 
@@ -164,7 +164,7 @@ fn check_heads(data: &[u8], section: &Section, said: &[NameValue], limits: &Limi
         .map_err(fault)
         .map(|p| match p {
             Parsed::Complete { head, len } => Some((ranges(&head.view().raw()), len)),
-            _ => None,
+            Parsed::Partial => None,
         });
     if !request_may_say(said) && right.is_ok() {
         let Err(error) = read else {
@@ -182,7 +182,7 @@ fn check_heads(data: &[u8], section: &Section, said: &[NameValue], limits: &Limi
             .request(&wire[..REQUEST.len() + end], wire.len() + 1)
             .map(|p| match p {
                 Parsed::Complete { head, len } => Some((ranges(&head.view().raw()), len)),
-                _ => None,
+                Parsed::Partial => None,
             })
     });
 }

@@ -98,7 +98,6 @@ macro_rules! settings {
             }
         }
         /// What a peer can send too much of. Several reasons can refer to one setting.
-        #[non_exhaustive]
         #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
         pub enum LimitKind { $($($(#[$doc])* $kind,)*)* }
         impl LimitKind {

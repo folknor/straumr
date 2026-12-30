@@ -304,7 +304,7 @@ impl Request {
         match head.framing() {
             BodyFraming::Chunked => request.chunked(),
             BodyFraming::Length(n) => request.content_length(n),
-            _ => request,
+            BodyFraming::None | BodyFraming::UntilClose => request,
         }
     }
 

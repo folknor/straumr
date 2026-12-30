@@ -59,11 +59,11 @@ impl DecodedString<'_, '_> {
 /// let mut list = HeaderList::new(4096);
 /// // RFC 7541 C.2.1: a literal field with incremental indexing.
 /// decoder.decode(b"\x40\x0acustom-key\x0dcustom-header", &mut list)?;
-/// assert_eq!(list.get("custom-key"), Some(&b"custom-header"[..]));
+/// assert_eq!(list.complete().unwrap().get("custom-key"), Some(&b"custom-header"[..]));
 /// assert_eq!(decoder.table_size(), 55);
 /// // Index 62 is now that entry.
 /// decoder.decode(b"\xbe", &mut list)?;
-/// assert_eq!(list.get("custom-key"), Some(&b"custom-header"[..]));
+/// assert_eq!(list.complete().unwrap().get("custom-key"), Some(&b"custom-header"[..]));
 /// # Ok::<(), straumr_http_core::h2::HpackError>(())
 /// ```
 #[derive(Clone)]
@@ -334,7 +334,7 @@ mod tests {
         assert!(decoder.scratch.capacity() <= 128);
         list.set_budget(34);
         decoder.decode(b"\xbe", &mut list).unwrap();
-        assert_eq!(list.get("a"), Some(&b"a"[..]));
+        assert_eq!(list.complete().unwrap().get("a"), Some(&b"a"[..]));
     }
 
     #[test]
@@ -349,7 +349,7 @@ mod tests {
         decoder.shrink_idle_above(0);
         assert_eq!(decoder.scratch.capacity(), 0);
         decoder.decode(b"\xbe", &mut list).unwrap();
-        assert_eq!(list.get("a"), Some(&b"a"[..]));
+        assert_eq!(list.complete().unwrap().get("a"), Some(&b"a"[..]));
     }
 
     #[test]

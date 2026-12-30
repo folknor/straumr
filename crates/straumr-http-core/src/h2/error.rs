@@ -155,11 +155,11 @@ pub enum FrameError {
         /// The associated request stream.
         stream: StreamId,
         /// The promised stream.
-        promised: StreamId,
+        promised: Option<StreamId>,
     },
     /// A `PRIORITY_UPDATE` (RFC 9218) naming stream 0.
     PriorityUpdateForZero,
-    /// Only from [`encode`](crate::h2::frame::encode): a window increment over
+    /// Only from [`Increment::new`](crate::h2::frame::Increment::new), a window increment over
     /// 2^31 - 1.
     IncrementTooLarge {
         /// The increment.
@@ -236,7 +236,7 @@ impl fmt::Display for FrameError {
                 )
             }
             Self::InvalidPushStreams { stream, promised } => {
-                let (stream, promised) = (stream.value(), promised.value());
+                let (stream, promised) = (stream.value(), promised.map_or(0, StreamId::value));
                 write!(f, "PUSH_PROMISE on stream {stream} for stream {promised}")
             }
             Self::PriorityUpdateForZero => f.write_str("PRIORITY_UPDATE for stream 0"),

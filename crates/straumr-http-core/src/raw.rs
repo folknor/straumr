@@ -583,7 +583,6 @@ impl fmt::Debug for OwnedRequestHead {
 /// assert!(matches!(parsed, Parsed::Partial));
 /// # Ok::<(), std::io::Error>(())
 /// ```
-#[non_exhaustive]
 #[derive(Debug)]
 pub enum Parsed<T> {
     /// A whole head. It ends `len` bytes into the input, where the body (if

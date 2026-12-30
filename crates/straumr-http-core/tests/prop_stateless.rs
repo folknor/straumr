@@ -200,7 +200,6 @@ fn stateless_request(input: &[u8], limits: Limits) -> Result<Option<RequestFacts
             Ok(Some(request_facts(&head.view())))
         }
         Parsed::Partial => Ok(None),
-        _ => panic!("unknown outcome"),
     }
 }
 
@@ -252,7 +251,6 @@ proptest! {
             }
             Ok(Parsed::Complete { head, .. }) => Ok(Some(response_facts(&head.view()))),
             Ok(Parsed::Partial) => Ok(None),
-            Ok(_) => panic!("unknown outcome"),
             Err(e) => Err(fault(e)),
         };
         prop_assert_eq!(stateless, client);

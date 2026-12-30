@@ -12,8 +12,8 @@ use straumr_http_core::Scheme;
 use straumr_http_core::{
     Authority, OriginForm,
     h2::{
-        conn::{RequestMarks, RequestParts},
-        frame::{self, Frame, SettingId},
+        conn::{AfterHeaders, RequestMarks, RequestParts, RequestTarget, ResetOutcome},
+        frame::{self, Frame, Parameter, WindowSize},
     },
 };
 
@@ -40,16 +40,17 @@ fn an_exchange_in_memory_speaks_what_the_input_does() {
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     let mut ask = |path: &str| {
         let parts = RequestParts {
-            method: Method::GET,
-            target: straumr_http_core::h2::conn::RequestTarget::origin(
+            target: RequestTarget::origin(
+                Method::GET,
                 Scheme::Http,
                 Authority::parse("example.com").unwrap(),
                 OriginForm::parse(path).unwrap(),
-            ),
+            )
+            .unwrap(),
             fields: &[],
             marks: RequestMarks::default(),
         };
-        client.send_request(&parts, true).unwrap()
+        client.send_request(&parts, AfterHeaders::End).unwrap()
     };
     let streams = [ask("/a"), ask("/b")];
     let input = client.output().to_vec();
@@ -122,7 +123,9 @@ fn memory_sources_ignore_silence_on_both_protocols() {
         .unwrap();
     assert!(wire.ends_with(b"\r\n\r\nx"));
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
-    client.send_request(&parts(Method::GET), true).unwrap();
+    client
+        .send_request(&parts(Method::GET), AfterHeaders::End)
+        .unwrap();
     let wire = block_on(app.exchange(&said(&mut client), cfg)).unwrap();
     assert_eq!(client.feed(&wire), wire.len());
     let mut body = Vec::new();
@@ -153,14 +156,15 @@ fn conn<'a>(
         since,
     })
 }
-fn parts(method: Method) -> RequestParts<'static> {
+pub(super) fn parts(method: Method) -> RequestParts<'static> {
     RequestParts {
-        method,
-        target: straumr_http_core::h2::conn::RequestTarget::origin(
+        target: RequestTarget::origin(
+            method,
             Scheme::Http,
             Authority::parse("example.com").unwrap(),
             OriginForm::parse("/").unwrap(),
-        ),
+        )
+        .unwrap(),
         fields: &[],
         marks: RequestMarks::default(),
     }
@@ -188,7 +192,9 @@ fn a_window_opened_for_a_moment_does_not_renew_the_time() {
             .unwrap(),
     );
     for _ in 0..2 {
-        client.send_request(&parts(Method::GET), true).unwrap();
+        client
+            .send_request(&parts(Method::GET), AfterHeaders::End)
+            .unwrap();
     }
     let mut step = |conn: &mut Conn<'_>, input: &[u8]| {
         let mut cx = Context::from_waker(Waker::noop());
@@ -205,7 +211,7 @@ fn a_window_opened_for_a_moment_does_not_renew_the_time() {
     };
     let window = |size| {
         let mut wire = Vec::new();
-        let settings = [(SettingId::INITIAL_WINDOW_SIZE, size)];
+        let settings = [Parameter::InitialWindowSize(WindowSize::new(size).unwrap())];
         frame::settings_frame(&settings, 16_384, &mut wire).unwrap();
         wire
     };
@@ -215,8 +221,8 @@ fn a_window_opened_for_a_moment_does_not_renew_the_time() {
     hand::pass(Duration::from_secs(6));
     let mut opened = window(0);
     let update = Frame::WindowUpdate {
-        stream: StreamId::ZERO,
-        increment: 1,
+        stream: frame::FlowTarget::Connection,
+        increment: frame::Increment::new(1).unwrap(),
     };
     frame::encode(&update, 16_384, &mut opened).unwrap();
     assert!(matches!(step(&mut conn, &opened), Turn::Wait(_)));
@@ -249,7 +255,9 @@ fn a_window_that_comes_just_in_time_counts() {
             .try_stream_window(65_535)
             .unwrap();
         let mut client = ClientConn::new(window);
-        let stream = client.send_request(&parts(Method::GET), true).unwrap();
+        let stream = client
+            .send_request(&parts(Method::GET), AfterHeaders::End)
+            .unwrap();
         link.give(said(&mut client));
         assert!(run(&mut conn, &mut link).is_pending());
         let before = link.wrote.len();
@@ -258,8 +266,8 @@ fn a_window_that_comes_just_in_time_counts() {
         later(cfg.transport.write_timeout);
         let mut more = Vec::new();
         let update = Frame::WindowUpdate {
-            stream,
-            increment: 65_535,
+            stream: frame::FlowTarget::Stream(stream),
+            increment: frame::Increment::new(65_535).unwrap(),
         };
         frame::encode(&update, 16_384, &mut more).unwrap();
         link.give(more);
@@ -588,7 +596,9 @@ fn h2_reply_remains_busy_until_flushed() {
             );
         }
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
-        client.send_request(&parts(Method::GET), true).unwrap();
+        client
+            .send_request(&parts(Method::GET), AfterHeaders::End)
+            .unwrap();
         conn.input = client.output().to_vec().into();
         let mut link = Buffered(crate::web::drive::memory_link());
         digest(&mut conn, &mut link);
@@ -596,7 +606,7 @@ fn h2_reply_remains_busy_until_flushed() {
         while conn.hear(&cx) {
             conn.fill();
         }
-        assert!(conn.owed > 0);
+        assert!(conn.owed > OutputEnd::default());
         assert_eq!(conn.phase(), Phase::Response);
         conn.write(&mut link, &mut cx).unwrap();
         assert!(conn.engine.output().is_empty());
@@ -658,11 +668,11 @@ fn read(client: &mut ClientConn, mut wire: &[u8]) -> Vec<(u32, Result<u16, Error
                 Event::Response { stream, status, .. } => {
                     seen.push((stream.value(), Ok(status.status.as_u16())));
                 }
-                Event::Reset {
-                    stream,
-                    cause: ResetCause::Peer(code),
-                    ..
-                } => seen.push((stream.value(), Err(code))),
+                Event::Reset { stream, outcome } => {
+                    if let ResetCause::Peer(code) = outcome.cause() {
+                        seen.push((stream.value(), Err(code)));
+                    }
+                }
                 _ => {}
             }
         }
@@ -723,23 +733,24 @@ fn the_urgent_go_first_and_equals_take_turns() {
             fields,
             ..parts(Method::GET)
         };
-        client.send_request(&parts, true).unwrap();
+        client.send_request(&parts, AfterHeaders::End).unwrap();
     }
     answer(&mut conn, &mut link, &said(&mut client));
     assert!(served(&mut conn).is_empty());
     let give = |conn: &mut Conn<'_>, stream: u32, n| {
+        let stream = StreamId::new(stream).unwrap();
         let block = vec![1; n];
         conn.streams.get_mut(&stream).unwrap().block = block;
         conn.streams.get_mut(&stream).unwrap().at = 0;
     };
 
     // There is no room for more than four of them at a time.
-    conn.turns[3] = 3;
+    conn.turns[3] = StreamId::new(3);
     for stream in [1, 3, 5, 7, 9, 11] {
         give(&mut conn, stream, BLOCK);
     }
     assert!(conn.fill());
-    assert_eq!(conn.turns[3], 9);
+    assert_eq!(conn.turns[3], StreamId::new(9));
     // Nothing is looked at while there is none.
     assert!(!conn.fill());
     assert_eq!(served(&mut conn), [11, 5, 7, 9]);
@@ -757,7 +768,14 @@ fn the_urgent_go_first_and_equals_take_turns() {
             block: vec![2; 5],
             ..Part::default()
         };
-        assert!(block_on(conn.streams[&stream].mail.publish(part)).is_ok());
+        assert!(
+            block_on(
+                conn.streams[&StreamId::new(stream).unwrap()]
+                    .mail
+                    .publish(part)
+            )
+            .is_ok()
+        );
     }
     assert!(conn.fill());
     assert_eq!(served(&mut conn), [11, 11, 1, 3, 1, 3]);
@@ -776,7 +794,9 @@ fn a_connection_that_waits_has_no_block_for_input() {
     let mut link = Script::open();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
     let hello = said(&mut client);
-    client.send_request(&parts(Method::GET), true).unwrap();
+    client
+        .send_request(&parts(Method::GET), AfterHeaders::End)
+        .unwrap();
     let get = said(&mut client);
     let mut shared = None;
     for input in [&hello[..], &PING, &get, &PING, &[]] {

@@ -44,7 +44,6 @@ use crate::{
 /// }
 /// assert!(out.ends_with(b"\r\n\r\nhi"));
 /// ```
-#[non_exhaustive]
 pub enum ServerEvent<'a> {
     /// A request head arrived. Its body (if any) follows as
     /// [`Body`](ServerEvent::Body) events, then
@@ -227,7 +226,6 @@ enum ResponsePhase {
 /// assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
 /// assert_eq!(conn.progress(), Progress::Head);
 /// ```
-#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Progress {
     /// Between messages: no byte of the next one has been seen. Idle

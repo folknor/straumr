@@ -49,7 +49,7 @@ proptest! {
         let mut fields = hpack::HeaderList::new(512);
         let _decode_result = decoder.decode(&payload,&mut fields);
         prop_assert!(decoder.table_size() <= 256);
-        prop_assert!(fields.iter().map(|f|f.size()).sum::<usize>() <= 512);
+        prop_assert!(fields.stored_prefix().map(|f|f.size()).sum::<usize>() <= 512);
         let mut chunks = h1::ChunkedDecoder::new(&h1::Limits::new());
         let _decode_result = chunks.decode(&payload,true);
         let mut scratch = [h1::FieldSpan::default();64];

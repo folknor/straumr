@@ -83,7 +83,9 @@ fn h2_a_client_that_said_goodbye_may_leave_at_once() {
         let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
         let mut link = crate::web::drive::memory_link();
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
-        client.send_request(&parts(Method::GET), true).unwrap();
+        client
+            .send_request(&parts(Method::GET), AfterHeaders::End)
+            .unwrap();
         if says_so {
             client.shutdown();
         }
@@ -115,7 +117,9 @@ fn h2_a_client_that_has_ended_its_input_may_be_gone() {
                 let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
                 let mut link = crate::web::drive::memory_link();
                 let mut client = ClientConn::new(crate::h2::conn::Config::default());
-                client.send_request(&parts(Method::GET), true).unwrap();
+                client
+                    .send_request(&parts(Method::GET), AfterHeaders::End)
+                    .unwrap();
                 answer(&mut conn, &mut link, client.output());
                 conn.end_of_input();
                 if finished {
@@ -142,7 +146,9 @@ fn h2_a_client_that_has_ended_its_input_may_be_gone() {
     let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
     let mut link = crate::web::drive::memory_link();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
-    client.send_request(&parts(Method::GET), true).unwrap();
+    client
+        .send_request(&parts(Method::GET), AfterHeaders::End)
+        .unwrap();
     answer(&mut conn, &mut link, client.output());
     conn.end_of_input();
     assert!(!conn.reply_pending());
@@ -162,7 +168,9 @@ fn h2_the_end_of_reset_credit_needs_confirmation() {
     let mut link = Quiet(crate::web::drive::memory_link(), Vec::new());
     let mut cx = Context::from_waker(Waker::noop());
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
-    let stream = client.send_request(&parts(Method::GET), true).unwrap();
+    let stream = client
+        .send_request(&parts(Method::GET), AfterHeaders::End)
+        .unwrap();
     client.reset(stream, ErrorCode::CANCEL);
     conn.input = client.output().to_vec().into();
     client.consume_output(usize::MAX);
@@ -171,7 +179,7 @@ fn h2_the_end_of_reset_credit_needs_confirmation() {
     assert_eq!(read(&mut client, &link.1), []);
     let goaway = client.peer_goaway().unwrap();
     assert_eq!(goaway.code, ErrorCode::NO_ERROR);
-    assert_eq!(goaway.last_stream, stream);
+    assert_eq!(goaway.last_stream, Some(stream));
     // The ACK is in there.
     conn.input = client.output().to_vec().into();
     let over = conn.poll(&mut link, &mut cx, Conn::turn);
@@ -211,7 +219,9 @@ fn h2_a_stop_after_eof_sends_the_reply_without_a_probe() {
     let (info, threads) = (ContextInfo::default(), Threads::shared());
     let mut conn = conn(&app, Config::default(), &info, &threads, Instant::now());
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
-    let stream = client.send_request(&parts(Method::GET), true).unwrap();
+    let stream = client
+        .send_request(&parts(Method::GET), AfterHeaders::End)
+        .unwrap();
     conn.input = client.output().to_vec().into();
     client.consume_output(usize::MAX);
     digest(&mut conn, &mut crate::web::drive::memory_link());
@@ -257,7 +267,9 @@ fn h2_a_goodbye_that_nobody_takes_hides_no_failure() {
             ..Script::default()
         };
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
-        client.send_request(&parts(Method::GET), true).unwrap();
+        client
+            .send_request(&parts(Method::GET), AfterHeaders::End)
+            .unwrap();
         link.give(said(&mut client));
         assert!(run(&mut conn, &mut link).is_pending());
         link.give(BROKEN);
@@ -300,7 +312,9 @@ fn h2_what_was_read_comes_before_a_failed_write() {
             ..clocked()
         };
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
-        client.send_request(&parts(Method::GET), true).unwrap();
+        client
+            .send_request(&parts(Method::GET), AfterHeaders::End)
+            .unwrap();
         let ask = said(&mut client);
 
         // The reply waits for room.
@@ -346,7 +360,9 @@ fn h2_a_truncated_upload_leaves_no_open_stream_after_the_reply() {
     let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
     let mut link = crate::web::drive::memory_link();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
-    client.send_request(&parts(Method::POST), false).unwrap();
+    client
+        .send_request(&parts(Method::POST), AfterHeaders::More)
+        .unwrap();
     conn.input = client.output().to_vec().into();
     digest(&mut conn, &mut link);
     let mail = Arc::clone(&conn.streams.values().next().unwrap().mail);
@@ -356,7 +372,7 @@ fn h2_a_truncated_upload_leaves_no_open_stream_after_the_reply() {
         Some(BodyError::Peer(PeerError::UnexpectedEof))
     ));
     answer(&mut conn, &mut link, &[]);
-    assert!(conn.owed > 0 && !conn.reply_pending());
+    assert!(conn.owed > OutputEnd::default() && !conn.reply_pending());
     assert_eq!(conn.engine.open_streams(), 0);
     let gone = Failed::wire(io::ErrorKind::BrokenPipe.into());
     assert!(conn.cut_off(&mut link, gone).result.is_ok());
@@ -371,7 +387,9 @@ fn an_idle_socket_failure_is_excused_as_soon_as_its_place_is_taken() {
         let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
         let mut link = Script::open();
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
-        client.send_request(&parts(Method::GET), true).unwrap();
+        client
+            .send_request(&parts(Method::GET), AfterHeaders::End)
+            .unwrap();
         link.give(client.output());
         assert!(run(&mut conn, &mut link).is_pending());
         assert!(!conn.busy_now());
@@ -402,8 +420,12 @@ fn end_reply_preserves_a_buffered_answer_beside_a_waiting_source() {
     let mut conn = conn(&app, cfg, &info, &threads, hand::now());
     let mut link = Script::open();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
-    let ready = client.send_request(&parts(Method::GET), true).unwrap();
-    let quiet = client.send_request(&parts(Method::POST), true).unwrap();
+    let ready = client
+        .send_request(&parts(Method::GET), AfterHeaders::End)
+        .unwrap();
+    let quiet = client
+        .send_request(&parts(Method::POST), AfterHeaders::End)
+        .unwrap();
     conn.input = said(&mut client).into();
     digest(&mut conn, &mut link);
     let cx = Context::from_waker(Waker::noop());

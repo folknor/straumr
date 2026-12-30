@@ -269,19 +269,22 @@ mod drive {
                 all
             };
             let get = RequestParts {
-                method: Method::GET,
                 target: straumr_http_core::h2::conn::RequestTarget::origin(
+                    Method::GET,
                     Scheme::Http,
                     Authority::parse("a").unwrap(),
                     OriginForm::parse("/").unwrap(),
-                ),
+                )
+                .unwrap(),
                 fields: &[],
                 marks: RequestMarks::default(),
             };
             let mut held = Vec::new();
             for asks in [true, true, false, false, true] {
                 if asks {
-                    client.send_request(&get, true).unwrap();
+                    client
+                        .send_request(&get, straumr_http_core::h2::conn::AfterHeaders::End)
+                        .unwrap();
                 } else {
                     assert_eq!(client.ping(), Probe::Queued);
                 }
@@ -324,16 +327,19 @@ mod drive {
 
         fn get(client: &mut ClientConn) -> Vec<u8> {
             let get = RequestParts {
-                method: Method::GET,
                 target: straumr_http_core::h2::conn::RequestTarget::origin(
+                    Method::GET,
                     Scheme::Http,
                     Authority::parse("a").unwrap(),
                     OriginForm::parse("/").unwrap(),
-                ),
+                )
+                .unwrap(),
                 fields: &[],
                 marks: RequestMarks::default(),
             };
-            client.send_request(&get, true).unwrap();
+            client
+                .send_request(&get, straumr_http_core::h2::conn::AfterHeaders::End)
+                .unwrap();
             let wire = client.output().to_vec();
             client.consume_output(wire.len());
             wire

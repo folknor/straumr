@@ -1844,7 +1844,6 @@ Two crates decided that a peer should hear that the end was meant. The crate tha
 *Hunter `http-transport`; paths relative to `crates/straumr-http/src/`.*
 
 - **May this TLS policy be used?** `TlsPolicy::config` tests `Disabled` and `Conflict` at the top and has arms for both again below that cannot be reached. `check` says a disabled policy is fine, `check_required` says it is not, and callers choose.
-- **Which core limit is which client limit?** `http1.rs::peer_kind` ends in `_ => Protocol`, and `http2.rs` maps every other rejection limit to `ResponseHeaderList`. A new limit in the core is mislabelled without a compile error. The core should offer an exhaustive enum of response limits.
 
 **No Tokio runtime.** `Home::current`, `client/call.rs::send_until` and `straumr-ws/src/dial.rs::prepare` each turn that into `InvalidRequest::Runtime`. `Driver::try_clock` should return the typed failure.
 

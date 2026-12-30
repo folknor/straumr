@@ -5,7 +5,12 @@ use super::*;
 
 /// Nothing is taken any more, and whoever goes on all the same runs out of
 /// credit for frames that do nothing.
-const NO_MORE: [Ev; 2] = [Ev::ResetsSpent, Ev::Error(ConnErrorKind::ControlFlood)];
+const NO_MORE: [Ev; 2] = [
+    Ev::ResetsSpent,
+    Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
+        Config::new().get_control_budget(),
+    ))),
+];
 
 #[test]
 fn test_attack_rapid_reset() {
@@ -34,7 +39,7 @@ fn test_browser_cancels_stay_under_the_reset_budget() {
         );
         if i % 5 != 0 {
             assert_eq!(
-                conn.send_headers(sid(id), crate::status::NO_CONTENT, &[], true),
+                conn.send_headers(sid(id), crate::status::NO_CONTENT, &[], AfterHeaders::End),
                 Ok(ResponsePlan::Ended)
             );
         }
@@ -93,7 +98,12 @@ fn test_attack_continuation_flood() {
     };
     assert_eq!(
         attack(Config::new()),
-        [Ev::Error(ConnErrorKind::ContinuationFlood)]
+        [Ev::Error(ConnErrorKind::Budget(
+            ConnectionBudget::Continuations {
+                stream: sid(1),
+                limit: Config::new().get_max_continuations()
+            }
+        ))]
     );
     assert!(attack(Config::new().max_continuations(u32::MAX)).is_empty());
 }
@@ -125,7 +135,12 @@ fn test_attack_header_block_too_large() {
     };
     assert_eq!(
         attack(Config::new()),
-        [Ev::Error(ConnErrorKind::HeaderBlockTooLarge)]
+        [Ev::Error(ConnErrorKind::Budget(
+            ConnectionBudget::BlockBytes {
+                stream: sid(1),
+                limit: Config::new().get_max_header_block()
+            }
+        ))]
     );
     assert!(attack(Config::new().try_max_header_block(u32::MAX).unwrap()).is_empty());
 }
@@ -191,7 +206,9 @@ fn test_attack_ping_flood() {
     };
     assert_eq!(
         control_flood(Config::new(), &ping, 20_000),
-        [Ev::Error(ConnErrorKind::ControlFlood)]
+        [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
+            Config::new().get_control_budget()
+        )))]
     );
     assert!(
         control_flood(
@@ -208,7 +225,9 @@ fn test_attack_settings_flood() {
     let settings = Frame::Settings(Settings::from_payload(&[0, 3, 0, 0, 0, 100]).unwrap());
     assert_eq!(
         control_flood(Config::new(), &settings, 20_000),
-        [Ev::Error(ConnErrorKind::ControlFlood)]
+        [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
+            Config::new().get_control_budget()
+        )))]
     );
     assert!(
         control_flood(
@@ -235,7 +254,9 @@ fn test_attack_empty_data_flood() {
     };
     assert_eq!(
         attack(Config::new()),
-        [Ev::Error(ConnErrorKind::ControlFlood)]
+        [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
+            Config::new().get_control_budget()
+        )))]
     );
     assert!(attack(Config::new().control_budget(u32::MAX, u32::MAX)).is_empty());
 }
@@ -260,16 +281,20 @@ fn test_attack_ping_without_reading() {
     // unread answers are what stop it.
     assert_eq!(
         attack(Config::new()).0,
-        [Ev::Error(ConnErrorKind::ControlFlood)]
+        [Ev::Error(ConnErrorKind::Budget(ConnectionBudget::Control(
+            Config::new().get_control_budget()
+        )))]
     );
     let no_control = Config::new().control_budget(u32::MAX, u32::MAX);
     let (evs, out) = attack(no_control);
     assert_eq!(
         evs,
-        [Ev::Error(ConnErrorKind::OutputBacklog {
-            queued: 1001,
-            limit: 1000
-        })]
+        [Ev::Error(ConnErrorKind::Budget(
+            ConnectionBudget::UnreadAnswers {
+                queued: 1001,
+                limit: 1000
+            }
+        ))]
     );
     assert!(out < 1100 * 17 + 100, "{out}");
     let (evs, out) = attack(no_control.try_max_unread_answers(u32::MAX).unwrap());
@@ -307,7 +332,9 @@ fn test_attack_stream_exhaustion_is_refused_not_queued() {
 
 #[test]
 fn test_abuse_errors_are_marked() {
-    let e = ConnError::new(ConnErrorKind::ControlFlood);
+    let e = ConnError::new(ConnErrorKind::Budget(ConnectionBudget::Control(
+        Config::new().get_control_budget(),
+    )));
     assert!(e.is_abuse());
     assert_eq!(e.code(), ErrorCode::ENHANCE_YOUR_CALM);
     assert!(!ConnError::new(ConnErrorKind::FlowControl).is_abuse());
@@ -328,7 +355,7 @@ fn test_attack_requests_without_reading() {
             }
             if conn.open_streams() == 1 {
                 assert_eq!(
-                    conn.send_headers(sid(id), crate::status::NO_CONTENT, &[], true),
+                    conn.send_headers(sid(id), crate::status::NO_CONTENT, &[], AfterHeaders::End),
                     Ok(ResponsePlan::Ended)
                 );
             }
@@ -342,11 +369,16 @@ fn test_attack_requests_without_reading() {
         panic!("the output grew to {}", conn.output().len())
     };
     let (error, out) = attack(false);
-    assert_eq!(error, ConnErrorKind::ControlFlood);
+    assert_eq!(
+        error,
+        ConnErrorKind::Budget(ConnectionBudget::Control(
+            Config::new().get_control_budget()
+        ))
+    );
     assert!(out < 20_000, "{out}");
     let (error, out) = attack(true);
     assert!(
-        matches!(error, ConnErrorKind::OutputBacklog { queued, limit } if queued > limit as usize)
+        matches!(error, ConnErrorKind::Budget(ConnectionBudget::UnreadAnswers { queued, limit }) if queued > limit as usize)
     );
     assert!(out < 20_000, "{out}");
 }
@@ -401,7 +433,7 @@ fn test_attack_data_without_reading() {
     assert_eq!(upload(true), Ok(()));
     let (error, out) = upload(false).unwrap_err();
     assert!(
-        matches!(error, ConnErrorKind::OutputBacklog { queued, limit } if queued > limit as usize)
+        matches!(error, ConnErrorKind::Budget(ConnectionBudget::UnreadAnswers { queued, limit }) if queued > limit as usize)
     );
     // At most 12 updates of 13 bytes, and the GOAWAY.
     assert!(out <= 12 * 13 + 17, "{out}");

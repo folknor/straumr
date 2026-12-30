@@ -546,12 +546,34 @@ trait Engine: Send + 'static {
     }
 }
 
+fn response_limit(limit: straumr_http_core::LimitKind) -> ErrorKind {
+    use straumr_http_core::LimitKind as Core;
+    ErrorKind::Limit(match limit {
+        Core::Interim => LimitKind::InterimResponses,
+        Core::HeadBytes
+        | Core::EmptyCodings
+        | Core::HeaderBytes
+        | Core::TrailerBytes
+        | Core::ChunkExtensionBytes
+        | Core::InterimBytes => LimitKind::ResponseHeadBytes,
+        Core::Headers | Core::TrailerFields => LimitKind::ResponseFields,
+        Core::StartLine | Core::FieldLine | Core::ChunkLine | Core::ChunkDigits => {
+            LimitKind::ResponseLine
+        }
+        Core::HeaderListSize | Core::InterimListSize => LimitKind::ResponseHeaderList,
+        // The engines stream response bodies without a total byte limit.
+        Core::Body => return ErrorKind::Protocol,
+    })
+}
+
 fn header_error(error: straumr_http_core::HeaderMapError) -> Error {
     use straumr_http_core::HeaderMapError;
     let full = ErrorKind::Limit(LimitKind::HeaderMap);
     let kind = match &error {
         HeaderMapError::Value { .. } => ErrorKind::Protocol,
-        _ => full,
+        HeaderMapError::Name { .. }
+        | HeaderMapError::Capacity { .. }
+        | HeaderMapError::Incomplete => full,
     };
     Error::with_source(kind, error)
 }

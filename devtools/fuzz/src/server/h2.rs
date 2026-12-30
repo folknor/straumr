@@ -117,7 +117,7 @@ impl Sections {
         let (stream, flags, block) = self.open.take()?;
         self.list.clear();
         self.decoder.decode(&block, &mut self.list).ok()?;
-        let fields = self.list.iter().map(|field| {
+        let fields = self.list.complete()?.iter().map(|field| {
             let name = String::from_utf8_lossy(field.name).into_owned();
             (name, field.value.to_vec())
         });

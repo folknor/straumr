@@ -9,7 +9,13 @@ fn a_body_is_read_in_other_parts_than_it_comes() {
     let clock = system();
     let framing = BodyFraming::Length(1 << 20);
     let state = Arc::new(UploadState::duplex(framing, Deadline::NEVER, &clock));
-    let mail = Mail::new(1, Arc::default(), state, Arc::clone(&clock), Duration::MAX);
+    let mail = Mail::new(
+        StreamId::new(1).unwrap(),
+        Arc::default(),
+        state,
+        Arc::clone(&clock),
+        Duration::MAX,
+    );
     let mut body = Incoming(Arc::clone(&mail));
     let mut cx = Context::from_waker(Waker::noop());
     let (mut sent, mut got, mut taken) = (Vec::new(), Vec::new(), 0);
@@ -66,7 +72,13 @@ fn a_body_that_is_let_go_of_gives_back_the_rest() {
     let mut cx = Context::from_waker(Waker::noop());
     for over in [false, true] {
         let state = Arc::new(UploadState::duplex(framing, Deadline::NEVER, &clock));
-        let mail = Mail::new(1, Arc::default(), state, Arc::clone(&clock), Duration::MAX);
+        let mail = Mail::new(
+            StreamId::new(1).unwrap(),
+            Arc::default(),
+            state,
+            Arc::clone(&clock),
+            Duration::MAX,
+        );
         let mut body = Incoming(Arc::clone(&mail));
         let mut out = [0; 10];
         assert!(
@@ -119,7 +131,13 @@ fn a_failed_upload_cannot_park_a_new_reader() {
         Deadline::NEVER,
         &clock,
     ));
-    let mail = Mail::new(1, Arc::default(), state, Arc::clone(&clock), Duration::MAX);
+    let mail = Mail::new(
+        StreamId::new(1).unwrap(),
+        Arc::default(),
+        state,
+        Arc::clone(&clock),
+        Duration::MAX,
+    );
     let mut body = Incoming(Arc::clone(&mail));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(mail.state.open(true).unwrap());
@@ -144,7 +162,13 @@ fn an_upload_must_make_progress_before_its_deadline() {
             Deadline::NEVER,
             &clock,
         ));
-        let mail = Mail::new(1, Arc::default(), state, Arc::clone(&clock), pace);
+        let mail = Mail::new(
+            StreamId::new(1).unwrap(),
+            Arc::default(),
+            state,
+            Arc::clone(&clock),
+            pace,
+        );
         let mut body = Incoming(Arc::clone(&mail));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(
@@ -185,7 +209,7 @@ fn short_reads_return_shared_credit_without_another_poll() {
             &clock,
         ));
         let mail = Mail::new(
-            number,
+            straumr_http_core::h2::frame::StreamId::new(number).unwrap(),
             Arc::clone(&bell),
             state,
             Arc::clone(&clock),
@@ -198,7 +222,10 @@ fn short_reads_return_shared_credit_without_another_poll() {
         );
         bodies.push(body);
     }
-    assert_eq!(bell.answer(&cx), [1, 3, 5, 7, 9]);
+    assert_eq!(
+        bell.answer(&cx),
+        [1, 3, 5, 7, 9].map(|id| StreamId::new(id).unwrap())
+    );
     let taken: usize = bodies.iter().map(|body| body.0.look().taken).sum();
     assert_eq!(taken, 65_535);
 }
@@ -212,7 +239,13 @@ fn a_body_that_has_failed_holds_no_shared_credit() {
         Deadline::NEVER,
         &clock,
     ));
-    let mail = Mail::new(1, Arc::default(), state, Arc::clone(&clock), Duration::MAX);
+    let mail = Mail::new(
+        StreamId::new(1).unwrap(),
+        Arc::default(),
+        state,
+        Arc::clone(&clock),
+        Duration::MAX,
+    );
     let _kept = Incoming(Arc::clone(&mail));
     assert!(mail.deliver(&[0; 10], false));
     let error = BodyError::from(crate::BodyLimit(1).exceeded());
@@ -233,7 +266,9 @@ fn h2_a_reader_hears_of_a_failure_of_tls() {
     let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
     let mut link = crate::web::drive::memory_link();
     let mut client = ClientConn::new(crate::h2::conn::Config::default());
-    client.send_request(&parts(Method::POST), false).unwrap();
+    client
+        .send_request(&parts(Method::POST), AfterHeaders::More)
+        .unwrap();
     conn.input = client.output().to_vec().into();
     digest(&mut conn, &mut link);
     let mail = Arc::clone(&conn.streams.values().next().unwrap().mail);
@@ -261,7 +296,9 @@ fn h2_an_unread_upload_is_lost_with_its_connection() {
         let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
         let mut link = crate::web::drive::memory_link();
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
-        let stream = client.send_request(&parts(Method::POST), false).unwrap();
+        let stream = client
+            .send_request(&parts(Method::POST), AfterHeaders::More)
+            .unwrap();
         client
             .send_data(
                 stream,
@@ -271,7 +308,7 @@ fn h2_an_unread_upload_is_lost_with_its_connection() {
                     straumr_http_core::h2::conn::DataOffer::More(b"part")
                 },
             )
-            .map(|progress| progress.accepted)
+            .map(SendProgress::accepted)
             .unwrap();
         if cancelled {
             client.reset(stream, ErrorCode::CANCEL);
@@ -313,7 +350,7 @@ fn h2_what_is_left_of_a_whole_upload_stays_if_there_is_room() {
         let framing = BodyFraming::Length(100);
         let state = Arc::new(UploadState::duplex(framing, Deadline::NEVER, &clock));
         let mail = Mail::new(
-            1,
+            StreamId::new(1).unwrap(),
             Arc::default(),
             Arc::clone(&state),
             Arc::clone(&clock),
@@ -382,13 +419,15 @@ fn h2_an_adaptive_window_grows_with_an_upload() {
             while client.poll().unwrap().is_some() {}
         };
         trade(&mut conn, &mut client);
-        let stream = client.send_request(&parts(Method::POST), false).unwrap();
+        let stream = client
+            .send_request(&parts(Method::POST), AfterHeaders::More)
+            .unwrap();
         let sent = client
             .send_data(
                 stream,
                 straumr_http_core::h2::conn::DataOffer::More(&[0; 50_000]),
             )
-            .map(|progress| progress.accepted);
+            .map(SendProgress::accepted);
         assert_eq!(sent, Ok(50_000));
         trade(&mut conn, &mut client);
         hand::pass(Duration::from_millis(100));
@@ -418,7 +457,9 @@ fn a_disconnect_decides_the_reply_before_waking_the_handler() {
         let mut conn = conn(&app, clocked(), &info, &threads, hand::now());
         let mut link = crate::web::drive::memory_link();
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
-        client.send_request(&parts(Method::POST), false).unwrap();
+        client
+            .send_request(&parts(Method::POST), AfterHeaders::More)
+            .unwrap();
         conn.input = client.output().to_vec().into();
         digest(&mut conn, &mut link);
         let stream = conn.streams.values_mut().next().unwrap();

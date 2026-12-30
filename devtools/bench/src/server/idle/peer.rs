@@ -72,16 +72,17 @@ impl Connection {
             return self.send(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes());
         };
         let parts = RequestParts {
-            method: Method::GET,
             target: straumr_http_core::h2::conn::RequestTarget::origin(
+                Method::GET,
                 Scheme::Http,
                 Authority::parse("localhost").ok_or("no authority")?,
                 OriginForm::parse(path).ok_or("bad path")?,
-            ),
+            )
+            .map_err(|e| format!("a request target: {e}"))?,
             fields: &[],
             marks: RequestMarks::default(),
         };
-        let sent = conn.send_request(&parts, true);
+        let sent = conn.send_request(&parts, straumr_http_core::h2::conn::AfterHeaders::End);
         self.stream = Some(sent.map_err(|e| format!("a request: {e}"))?);
         self.flush()
     }

@@ -84,29 +84,23 @@ impl<'a> Section<'a> {
         request: &'a RequestParts<'a>,
         end_stream: bool,
     ) -> Result<(Self, Option<u64>), SendError> {
-        let kind = Kind::from(&request.method);
-        let connect =
-            fields::Form::of(request.method.as_str().as_bytes(), false) == fields::Form::Connect;
-        let target = match request.target.origin {
-            None if connect => None,
-            Some((scheme, path))
-                if !connect && crate::TargetForm::allows_path(kind, path.as_str().as_bytes()) =>
-            {
-                Some((scheme, path.as_str()))
-            }
-            _ => return Err(SendError::Field(Malformed::Path)),
-        };
+        let kind = Kind::from(request.target.method());
+        let connect = kind == Kind::Connect;
+        let target = request
+            .target
+            .scheme_path()
+            .map(|(scheme, path)| (scheme, path.as_str()));
         let marks = request.marks;
         let mut section = Self {
             pseudo: Pseudo::Request {
                 method: HeaderField {
                     name: b":method",
-                    value: request.method.as_str().as_bytes(),
+                    value: request.target.method().as_str().as_bytes(),
                     sensitive: marks.method,
                 },
                 authority: HeaderField {
                     name: b":authority",
-                    value: request.target.authority.as_str().as_bytes(),
+                    value: request.target.authority().as_str().as_bytes(),
                     sensitive: marks.authority,
                 },
                 target: target.map(|(scheme, path)| {

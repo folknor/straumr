@@ -339,7 +339,12 @@ impl Exchange {
             Ok(ServerEvent::RequestEnd) => Head::Again,
             Ok(ServerEvent::Closed) => Head::Close,
             Err(e) => Head::Failed(HeadFailure::Parse(e)),
-            _ => return Err(io::Error::other("unexpected HTTP head state")),
+            Ok(
+                ServerEvent::Body(_)
+                | ServerEvent::Trailers(_)
+                | ServerEvent::AwaitingResponse
+                | ServerEvent::Upgraded,
+            ) => return Err(io::Error::other("unexpected HTTP head state")),
         })
     }
 

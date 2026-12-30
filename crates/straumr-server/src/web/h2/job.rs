@@ -2,7 +2,7 @@
 //! I/O of its own: what it has goes into the [`Mail`], and so do its timers.
 use super::mail::{End, Mail, Over, Part};
 use crate::{
-    BodyError, Cancelled, HandoffRefused, Method,
+    BodyError, Cancelled, HandoffRefused,
     exchange::{BLOCK, UploadFailure, UploadState},
     failure::Failed,
     web::{
@@ -32,6 +32,7 @@ use straumr_time::Clock;
 
 /// `A` is however the app is held where this runs.
 pub(super) struct Job<A> {
+    pub reply_to: super::ReplyTo,
     pub app: A,
     pub timed_sources: bool,
     /// Until it runs.
@@ -74,6 +75,7 @@ impl<A: Deref<Target = App>> Job<A> {
     /// An error is still to be reported, if there is anything to say.
     async fn work(&mut self) -> Result<(), Option<Failed>> {
         let Self {
+            reply_to,
             timed_sources,
             app,
             req,
@@ -103,7 +105,7 @@ impl<A: Deref<Target = App>> Job<A> {
                 cfg,
                 timed_sources: *timed_sources,
             };
-            match answer(&mut page, app, whose, &method, &mut reply, &mut stage).await {
+            match answer(&mut page, app, whose, *reply_to, &mut reply, &mut stage).await {
                 // Nobody wants it, and why that is has been said, also to a worker
                 // that writes it. This is asked once: what is told to a worker is
                 // reported, whatever becomes of the stream since.
@@ -191,23 +193,25 @@ async fn answer(
     page: &mut Page<'_>,
     app: &App,
     whose: &Whose,
-    method: &Method,
+    reply_to: super::ReplyTo,
     reply: &mut Reply,
     stage: &mut Stage<Infallible>,
 ) -> Result<(), Failed> {
     let mail = page.mail;
     let clocks = &page.cfg.transport.clocks;
     let date = || clocks.date();
-    let head = |reply: &Reply| ResponseHead::new(method, &reply.response, date().as_ref());
+    let head = |reply: &Reply| ResponseHead::new(reply_to, &reply.response, date().as_ref());
     let usage = |error: UsageError| io::Error::new(io::ErrorKind::InvalidInput, error);
     // A stream is not a connection that anybody could take over.
-    let switches = reply.response.status().as_status().hands_off(method);
-    let ready = if switches || matches!(reply.body, ReplyBody::Upgrade(_)) {
+    let ready = if matches!(reply.body, ReplyBody::Upgrade(_)) {
         Err(Unsent::Refused(Failed::application(
             HandoffRefused::Http2.into(),
         )))
     } else {
         match head(reply) {
+            Err(UsageError::InvalidState(straumr_http_core::InvalidState::Http2HandOff)) => Err(
+                Unsent::Refused(Failed::application(HandoffRefused::Http2.into())),
+            ),
             Err(error) => Err(Unsent::Refused(Failed::application(usage(error)))),
             Ok(head) => match &mut reply.body {
                 ReplyBody::Stream(body) if head.takes_body() => {

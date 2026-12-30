@@ -21,7 +21,7 @@ use straumr_http_core::{
         ErrorCode,
         conn::{self, ClientConn, Event, RequestMarks, RequestParts, ResetCause},
         frame::StreamId,
-        hpack::HeaderList,
+        hpack::CompleteSection,
     },
 };
 use straumr_server::{
@@ -234,7 +234,7 @@ impl Served {
 }
 
 type Fields = Vec<(String, String)>;
-fn list(fields: &HeaderList) -> Fields {
+fn list(fields: CompleteSection<'_>) -> Fields {
     let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
     let fields = fields.iter();
     fields.map(|f| (text(f.name), text(f.value))).collect()
@@ -286,16 +286,27 @@ impl Client {
             .map(|(n, v)| HeaderField::new(n.as_bytes(), v.as_bytes()))
             .collect();
         let parts = RequestParts {
-            method,
-            target: straumr_http_core::h2::conn::RequestTarget::origin(
+            target: conn::RequestTarget::origin(
+                method,
                 self.scheme,
                 Authority::parse("localhost").unwrap(),
                 OriginForm::parse(path).unwrap(),
-            ),
+            )
+            .unwrap(),
             fields: &fields,
             marks: RequestMarks::default(),
         };
-        let stream = self.conn.send_request(&parts, end).unwrap();
+        let stream = self
+            .conn
+            .send_request(
+                &parts,
+                if end {
+                    conn::AfterHeaders::End
+                } else {
+                    conn::AfterHeaders::More
+                },
+            )
+            .unwrap();
         self.got.insert(stream.value(), Got::default());
         self.flush().unwrap();
         stream
@@ -321,12 +332,12 @@ impl Client {
                 .send_data(
                     stream,
                     if end {
-                        straumr_http_core::h2::conn::DataOffer::End(data)
+                        conn::DataOffer::End(data)
                     } else {
-                        straumr_http_core::h2::conn::DataOffer::More(data)
+                        conn::DataOffer::More(data)
                     },
                 )
-                .map(|progress| progress.accepted)
+                .map(conn::SendProgress::accepted)
                 .unwrap();
             data = &data[n..];
             self.flush().unwrap();
@@ -393,7 +404,8 @@ impl Client {
                         got.trailers = Some(list(fields));
                         got.ended = true;
                     }
-                    Event::Reset { stream, cause, .. } => {
+                    Event::Reset { stream, outcome } => {
+                        let cause = outcome.cause();
                         self.got.get_mut(&stream.value()).unwrap().reset = Some(cause);
                     }
                     Event::GoAway { code } => self.goaway = Some(code),
@@ -703,16 +715,20 @@ fn a_late_head_ends_no_other_request() {
         let call = client.post("/collect");
         client.send(call, b"he", false);
         let parts = RequestParts {
-            method: Method::GET,
-            target: straumr_http_core::h2::conn::RequestTarget::origin(
+            target: conn::RequestTarget::origin(
+                Method::GET,
                 client.scheme,
                 Authority::parse("localhost").unwrap(),
                 OriginForm::parse("/").unwrap(),
-            ),
+            )
+            .unwrap(),
             fields: &[],
             marks: RequestMarks::default(),
         };
-        let late = client.conn.send_request(&parts, true).unwrap();
+        let late = client
+            .conn
+            .send_request(&parts, conn::AfterHeaders::End)
+            .unwrap();
         client.got.insert(late.value(), Got::default());
         let head = client.conn.output().to_vec();
         client.conn.consume_output(head.len());
@@ -765,11 +781,8 @@ fn a_body_that_nobody_reads_is_not_waited_for() {
             // As much as a window has room for, or the answer comes first.
             let _sent = client
                 .conn
-                .send_data(
-                    post,
-                    straumr_http_core::h2::conn::DataOffer::More(&[0; 60_000]),
-                )
-                .map(|progress| progress.accepted);
+                .send_data(post, conn::DataOffer::More(&[0; 60_000]))
+                .map(conn::SendProgress::accepted);
             client.flush().unwrap();
             let got = client.wait(post);
             assert_eq!((got.status, &got.body[..]), (403, &b"no"[..]));

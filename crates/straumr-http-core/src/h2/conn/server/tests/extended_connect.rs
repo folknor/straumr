@@ -52,14 +52,16 @@ fn connect_data_requires_a_successful_response() {
             let events = run(&mut conn, &c.headers(1, fields, false).take());
             assert!(matches!(events.as_slice(), [Ev::Request { .. }]));
             if let Some(status) = status {
-                assert!(conn.send_headers(sid(1), status, &[], false).is_ok());
+                assert!(
+                    conn.send_headers(sid(1), status, &[], AfterHeaders::More)
+                        .is_ok()
+                );
             }
             assert_eq!(
                 run(&mut conn, &c.data(1, b"pending", true).take()),
                 [Ev::Reset {
                     stream: 1,
-                    cause: ResetCause::Local(StreamError::LengthExceeded),
-                    unprocessed: false,
+                    outcome: ResetOutcome::Other(ResetCause::Local(StreamError::LengthExceeded)),
                 }]
             );
         }
@@ -72,7 +74,7 @@ fn a_tunnel_can_end_in_just_the_sending_direction() {
     let plain: [(&[u8], &[u8]); 2] = [(b":method", b"CONNECT"), (b":authority", b"a.example:443")];
     run_ok(&mut conn, &Client::bare().headers(1, &plain, false).take());
     assert_eq!(
-        conn.send_headers(sid(1), crate::status::OK, &[], true),
+        conn.send_headers(sid(1), crate::status::OK, &[], AfterHeaders::End),
         Ok(ResponsePlan::Ended)
     );
     assert!(matches!(
@@ -81,7 +83,7 @@ fn a_tunnel_can_end_in_just_the_sending_direction() {
     ));
     assert_eq!(
         conn.send_data(sid(1), DataOffer::End(b"x"))
-            .map(|progress| progress.accepted),
+            .map(SendProgress::accepted),
         Err(SendError::Ended)
     );
     assert_eq!(
@@ -112,7 +114,7 @@ fn test_extended_connect_opens_a_tunnel() {
     feed_all(&mut conn, &c.take());
     while let Some(e) = conn.poll().unwrap() {
         if let Event::Request {
-            stream,
+            reply_to,
             request:
                 Ok(ReceivedRequest {
                     form:
@@ -136,7 +138,7 @@ fn test_extended_connect_opens_a_tunnel() {
             assert_eq!(*scheme, Scheme::Https);
             assert_eq!(protocol.bytes(), b"websocket");
             assert!(!end_stream);
-            assert_eq!(stream.value(), 1);
+            assert_eq!(reply_to.stream().value(), 1);
         }
         evs.push(own(e));
     }
@@ -149,18 +151,18 @@ fn test_extended_connect_opens_a_tunnel() {
             sid(1),
             crate::status::OK,
             &[HeaderField::new(b"content-length", b"0")],
-            false
+            AfterHeaders::More
         ),
         Err(SendError::Field(Malformed::ContentLength))
     );
     // The 2xx head, then DATA both ways until each side ends.
     assert_eq!(
-        conn.send_headers(sid(1), crate::status::OK, &[], false),
+        conn.send_headers(sid(1), crate::status::OK, &[], AfterHeaders::More),
         Ok(ResponsePlan::Tunnel)
     );
     assert_eq!(
         conn.send_data(sid(1), DataOffer::More(b"from server"))
-            .map(|progress| progress.accepted),
+            .map(SendProgress::accepted),
         Ok(11)
     );
     let evs = run(
@@ -187,7 +189,7 @@ fn test_extended_connect_opens_a_tunnel() {
     );
     assert_eq!(
         conn.send_data(sid(1), DataOffer::End(b"bye"))
-            .map(|progress| progress.accepted),
+            .map(SendProgress::accepted),
         Ok(3)
     );
     let out = reader.read(&mut conn);

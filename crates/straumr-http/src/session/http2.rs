@@ -13,7 +13,7 @@ pub(super) struct H2Engine {
     ping_interval: NonZeroDuration,
     /// Set while a probe is unanswered, even one that is given forever.
     ping_end: Option<Deadline>,
-    probe_bytes: usize,
+
     /// The peer raised the last stream ID. The core keeps the last valid
     /// `GOAWAY`. Stop forwarding it after the protocol error so it cannot
     /// appear as a fresh observation. The pipe keeps any it already saw.
@@ -30,7 +30,7 @@ impl H2Engine {
             ping_timeout: cfg.ping_timeout,
             ping_interval: cfg.ping_interval,
             ping_end: None,
-            probe_bytes: 0,
+
             raised: false,
             connection,
         }
@@ -81,8 +81,11 @@ impl Engine for H2Engine {
     }
     fn consume(&mut self, n: usize, now: Instant) {
         // A partial write toward a queued probe is still progress.
-        if self.probe_bytes != 0 && self.ping_end.is_some() {
-            self.probe_bytes = self.probe_bytes.saturating_sub(n);
+        if self
+            .conn
+            .pending_ping()
+            .is_some_and(|end| self.conn.consumed() < end)
+        {
             self.ping_end = Some(Deadline::after(now, self.ping_timeout.get()));
         }
         self.conn.consume_output(n);
@@ -134,12 +137,13 @@ impl Engine for H2Engine {
             .conn
             .send_request(
                 &conn::RequestParts {
-                    method: r.method.clone(),
                     target: straumr_http_core::h2::conn::RequestTarget::origin(
+                        r.method.clone(),
                         host.scheme(),
                         host.authority(),
                         host.target(),
-                    ),
+                    )
+                    .map_err(Error::invariant_from)?,
                     fields: &fields,
                     marks: conn::RequestMarks {
                         authority: r.never_index_target,
@@ -147,7 +151,11 @@ impl Engine for H2Engine {
                         ..conn::RequestMarks::default()
                     },
                 },
-                empty,
+                if empty {
+                    conn::AfterHeaders::End
+                } else {
+                    conn::AfterHeaders::More
+                },
             )
             .map_err(|e| {
                 let kind = match e {
@@ -159,7 +167,14 @@ impl Engine for H2Engine {
                     conn::SendError::SectionTooLarge { .. } => {
                         ErrorKind::Limit(LimitKind::RequestFieldBytes)
                     }
-                    _ => return Error::invariant_from(e),
+                    conn::SendError::OutputFull
+                    | conn::SendError::UnknownStream
+                    | conn::SendError::OutOfOrder
+                    | conn::SendError::Ended
+                    | conn::SendError::Status
+                    | conn::SendError::Body
+                    | conn::SendError::LengthExceeded
+                    | conn::SendError::PrematureEnd => return Error::invariant_from(e),
                 };
                 Error::with_source(kind, e)
             })?;
@@ -177,14 +192,24 @@ impl Engine for H2Engine {
                     straumr_http_core::h2::conn::DataOffer::More(bytes)
                 },
             )
-            .map(|progress| progress.accepted)
+            .map(conn::SendProgress::accepted)
             .map_err(|e| {
                 let kind = match e {
                     conn::SendError::Closed | conn::SendError::UnknownStream => {
                         ErrorKind::Transport
                     }
                     // The reader is held to the length.
-                    _ => return Error::invariant_from(e),
+                    conn::SendError::OutputFull
+                    | conn::SendError::GoingAway
+                    | conn::SendError::Busy
+                    | conn::SendError::SectionTooLarge { .. }
+                    | conn::SendError::Field(_)
+                    | conn::SendError::OutOfOrder
+                    | conn::SendError::Ended
+                    | conn::SendError::Status
+                    | conn::SendError::Body
+                    | conn::SendError::LengthExceeded
+                    | conn::SendError::PrematureEnd => return Error::invariant_from(e),
                 };
                 Error::with_source(kind, e)
             })
@@ -272,36 +297,31 @@ impl Engine for H2Engine {
                 // A refused section is a response too.
                 seen(stream);
                 let kind = match reason {
-                    conn::Rejection::OverLimit(over) => ErrorKind::Limit(match over.limit() {
-                        straumr_http_core::LimitKind::Interim => LimitKind::InterimResponses,
-                        // The one other limit of a response here, of one list or
-                        // of those of the informational ones.
-                        _ => LimitKind::ResponseHeaderList,
-                    }),
-                    _ => ErrorKind::Protocol,
+                    conn::Rejection::OverLimit(over) => response_limit(over.limit()),
+                    conn::Rejection::Malformed(_) | conn::Rejection::TooManyStreams => {
+                        ErrorKind::Protocol
+                    }
                 };
                 Step::Exchange(
                     stream,
                     ExchangeEvent::Rejected(Error::with_source(kind, reason)),
                 )
             }
-            Event::Reset {
-                stream,
-                cause,
-                unprocessed,
-            } => {
+            Event::Reset { stream, outcome } => {
+                let cause = outcome.cause();
                 let kind = match cause {
                     ResetCause::Peer(code) => ErrorKind::Reset(code),
                     ResetCause::GoAway { code, .. } => ErrorKind::GoAway(code),
-                    // This side resets a stream only for a fault of the peer.
-                    _ => ErrorKind::Protocol,
+                    ResetCause::Local(_) => ErrorKind::Protocol,
                 };
+                let error = Error::with_source(kind, cause);
                 Step::Exchange(
                     stream,
-                    if unprocessed {
-                        ExchangeEvent::Unprocessed(Error::with_source(kind, cause))
-                    } else {
-                        ExchangeEvent::Reset(Error::with_source(kind, cause))
+                    match outcome {
+                        conn::ResetOutcome::Refused | conn::ResetOutcome::Excluded { .. } => {
+                            ExchangeEvent::Unprocessed(error)
+                        }
+                        conn::ResetOutcome::Other(_) => ExchangeEvent::Reset(error),
                     },
                 )
             }
@@ -323,11 +343,11 @@ impl Engine for H2Engine {
 
     fn overdue(&self, now: Instant) -> bool {
         // An answer that was just read is known to the core only.
-        self.conn.awaiting_ping() && self.ping_end.is_some_and(|end| end.passed(now))
+        self.conn.pending_ping().is_some() && self.ping_end.is_some_and(|end| end.passed(now))
     }
 
     fn tick(&mut self, PollInterval { asked, now }: PollInterval) -> Result<Deadline> {
-        if !self.conn.awaiting_ping() {
+        if self.conn.pending_ping().is_none() {
             self.ping_end = None;
         }
         if let Some(end) = self.ping_end {
@@ -344,7 +364,6 @@ impl Engine for H2Engine {
         // timer ready every time it armed it.
         match self.conn.ping() {
             conn::Probe::Queued => {
-                self.probe_bytes = self.conn.output().len();
                 let end = Deadline::after(now, self.ping_timeout.get());
                 self.ping_end = Some(end);
                 Ok(end)
@@ -401,12 +420,12 @@ mod tests {
         assert!(
             settings
                 .iter()
-                .any(|pair| pair == (frame::SettingId::INITIAL_WINDOW_SIZE, 123_456))
+                .any(|pair| pair.wire() == (frame::SettingId::INITIAL_WINDOW_SIZE, 123_456))
         );
         assert!(
             matches!(frame::decode(&output[len..], DEFAULT_MAX_FRAME_SIZE).unwrap(),
-            Decoded::Frame {frame: Frame::WindowUpdate { stream: StreamId::ZERO, increment }, ..}
-                if increment == 654_321 - frame::INITIAL_WINDOW_SIZE)
+            Decoded::Frame {frame: Frame::WindowUpdate { stream: frame::FlowTarget::Connection, increment }, ..}
+                if increment.value() == 654_321 - frame::INITIAL_WINDOW_SIZE)
         );
     }
 
@@ -513,7 +532,7 @@ mod tests {
         )
         .decode(fragment, &mut list)
         .unwrap();
-        let fields: Vec<_> = list.iter().filter(|f| !f.name.starts_with(b":")).collect();
+        let fields: Vec<_> = list.complete().unwrap().regular().collect();
         assert_eq!(
             fields,
             [
@@ -881,7 +900,7 @@ mod tests {
                 sensitive: never,
             };
             assert_eq!(
-                list.iter().collect::<Vec<_>>(),
+                list.complete().unwrap().iter().collect::<Vec<_>>(),
                 [
                     HeaderField::new(b":method", b"GET"),
                     HeaderField::new(b":scheme", b"https"),

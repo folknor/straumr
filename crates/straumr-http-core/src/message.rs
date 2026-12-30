@@ -66,7 +66,6 @@ impl fmt::Debug for HeaderField<'_> {
 /// let full = OutgoingBody::Full(body.len() as u64);
 /// assert_ne!(full, OutgoingBody::Chunked);
 /// ```
-#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OutgoingBody {
     /// No body, and nothing said of one: `content-length: 0`, or no length

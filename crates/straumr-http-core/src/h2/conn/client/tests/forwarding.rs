@@ -15,7 +15,7 @@ fn never_indexed_marks_survive_forwarding() {
         fields: &private,
         ..get("/a")
     };
-    client.send_request(&sent, true).unwrap();
+    client.send_request(&sent, AfterHeaders::End).unwrap();
     assert_eq!(proxy.feed(client.output()), client.output().len());
     let Ok(Some(Event::Request { request, .. })) = proxy.poll() else {
         panic!("no request")
@@ -24,7 +24,7 @@ fn never_indexed_marks_survive_forwarding() {
     let mut regular = Vec::new();
     let forwarded = received.forward(&mut regular).unwrap();
     assert_eq!(forwarded.fields, private);
-    onward.send_request(&forwarded, true).unwrap();
+    onward.send_request(&forwarded, AfterHeaders::End).unwrap();
     assert_eq!(origin.feed(onward.output()), onward.output().len());
     let Ok(Some(Event::Request { request, .. })) = origin.poll() else {
         panic!("no forwarded request")
@@ -55,20 +55,21 @@ fn forward(wire: &[u8], proxy: &mut ServerConn) -> [RequestMarks; 2] {
     let connect = view.method() == crate::Method::CONNECT;
     let (mut onward, mut origin) = pair(Config::new());
     let request = RequestParts {
-        method: view.method(),
         target: if connect {
             RequestTarget::connect(view.authority().unwrap()).unwrap()
         } else {
             RequestTarget::origin(
+                view.method(),
                 Scheme::Https,
                 view.authority().unwrap(),
                 crate::OriginForm::parse(view.target()).unwrap(),
             )
+            .unwrap()
         },
         marks,
         ..get("/")
     };
-    onward.send_request(&request, true).unwrap();
+    onward.send_request(&request, AfterHeaders::End).unwrap();
     [marks, received(&mut origin, onward.output()).1]
 }
 
@@ -96,17 +97,15 @@ fn pseudo_field_marks_survive_forwarding() {
         for (method, path) in [("GET", "/"), ("PROPFIND", "/a?token=b")] {
             let (mut client, mut proxy) = pair(Config::new());
             let sent = RequestParts {
-                method: crate::Method::from_bytes(method.as_bytes()).unwrap(),
                 marks,
-                ..get(path)
+                ..with_method(crate::Method::from_bytes(method.as_bytes()).unwrap(), path)
             };
-            client.send_request(&sent, true).unwrap();
+            client.send_request(&sent, AfterHeaders::End).unwrap();
             assert_eq!(forward(client.output(), &mut proxy), [marks; 2]);
         }
         // A `CONNECT` has only two of them, and a mark adds no field.
         let (mut client, mut proxy) = pair(Config::new());
         let connect = RequestParts {
-            method: crate::Method::CONNECT,
             target: crate::h2::conn::RequestTarget::connect(
                 crate::Authority::parse("example.com:443").unwrap(),
             )
@@ -114,7 +113,7 @@ fn pseudo_field_marks_survive_forwarding() {
             marks,
             ..get("/")
         };
-        client.send_request(&connect, true).unwrap();
+        client.send_request(&connect, AfterHeaders::End).unwrap();
         let left = RequestMarks {
             scheme: false,
             path: false,
@@ -186,14 +185,25 @@ fn a_status_mark_survives_forwarding() {
     for sensitive in [false, true] {
         let (mut near, mut proxy) = pair(Config::new());
         let (mut onward, mut origin) = pair(Config::new());
-        let stream = near.send_request(&get("/"), true).unwrap();
-        onward.send_request(&get("/"), true).unwrap();
+        let stream = near.send_request(&get("/"), AfterHeaders::End).unwrap();
+        onward.send_request(&get("/"), AfterHeaders::End).unwrap();
         pump(&mut near, &mut proxy);
         pump(&mut onward, &mut origin);
         for status in [crate::status::EARLY_HINTS, crate::status::OK] {
             let head = StatusField { status, sensitive };
             let end = !status.is_informational();
-            let _plan = origin.send_headers(stream, head, &[], end).unwrap();
+            let _plan = origin
+                .send_headers(
+                    stream,
+                    head,
+                    &[],
+                    if end {
+                        AfterHeaders::End
+                    } else {
+                        AfterHeaders::More
+                    },
+                )
+                .unwrap();
             let wire = origin.output().to_vec();
             origin.consume_output(wire.len());
             assert_eq!(onward.feed(&wire), wire.len());
@@ -203,7 +213,18 @@ fn a_status_mark_survives_forwarding() {
                 other => panic!("{other:?}"),
             };
             assert_eq!(got, head);
-            let _plan = proxy.send_headers(stream, got, &[], end).unwrap();
+            let _plan = proxy
+                .send_headers(
+                    stream,
+                    got,
+                    &[],
+                    if end {
+                        AfterHeaders::End
+                    } else {
+                        AfterHeaders::More
+                    },
+                )
+                .unwrap();
             let wire = proxy.output().to_vec();
             proxy.consume_output(wire.len());
             assert_eq!(near.feed(&wire), wire.len());

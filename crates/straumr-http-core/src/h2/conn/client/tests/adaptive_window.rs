@@ -35,14 +35,14 @@ fn adaptive_window_keeps_growing_across_samples() {
     let mut s = ServerConn::new(Config::new().try_max_output(1 << 26).unwrap());
     let mut now = Instant::now();
     pump(&mut c, &mut s);
-    let stream = c.send_request(&get("/big"), true).unwrap();
+    let stream = c.send_request(&get("/big"), AfterHeaders::End).unwrap();
     to_server(&mut c, &mut s);
     assert_eq!(
-        s.send_headers(stream, crate::status::OK, &[], false),
+        s.send_headers(stream, crate::status::OK, &[], AfterHeaders::More),
         Ok(ResponsePlan::Body)
     );
     let chunk = vec![7u8; 1 << 20];
-    let mut windows = vec![c.windows.stream_window];
+    let mut windows = vec![c.windows.stream_window.value()];
     let mut per_trip = vec![];
     for _ in 0..12 {
         // One round trip: the server fills what window it has, the client
@@ -50,7 +50,7 @@ fn adaptive_window_keeps_growing_across_samples() {
         now += Duration::from_secs(11);
         while s
             .send_data(stream, DataOffer::More(&chunk))
-            .map(|progress| progress.accepted)
+            .map(SendProgress::accepted)
             .unwrap()
             > 0
         {}
@@ -59,10 +59,10 @@ fn adaptive_window_keeps_growing_across_samples() {
         now += Duration::from_millis(100);
         to_client(&mut s, &mut c, Some(now));
         to_server(&mut c, &mut s);
-        windows.push(c.windows.stream_window);
+        windows.push(c.windows.stream_window.value());
     }
     // Only adaptive probes went out. Their answers leave read confirmation alone.
-    assert_eq!(c.acknowledged(), 0);
+    assert_eq!(c.acknowledged(), OutputEnd::default());
     // Growth does not stop after the first sample, and it reaches the cap.
     let grown = windows.windows(2).filter(|w| w[1] > w[0]).count();
     assert!(grown >= 5, "{windows:?}");
@@ -71,7 +71,7 @@ fn adaptive_window_keeps_growing_across_samples() {
         Some(&crate::tuning::WIDEST_WINDOW),
         "{windows:?}"
     );
-    assert!(c.windows.connection_window >= crate::tuning::WIDEST_WINDOW);
+    assert!(c.windows.connection_window.value() >= crate::tuning::WIDEST_WINDOW);
     // And the server could use it: a round trip carries the window.
     assert!(
         per_trip.last().is_some_and(|n| *n > 8 << 20),
@@ -82,21 +82,21 @@ fn adaptive_window_keeps_growing_across_samples() {
     let mut c = ClientConn::new(Config::new().try_stream_window(65_535).unwrap());
     let mut s = ServerConn::new(Config::new());
     pump(&mut c, &mut s);
-    let stream = c.send_request(&get("/big"), true).unwrap();
+    let stream = c.send_request(&get("/big"), AfterHeaders::End).unwrap();
     to_server(&mut c, &mut s);
     assert_eq!(
-        s.send_headers(stream, crate::status::OK, &[], false),
+        s.send_headers(stream, crate::status::OK, &[], AfterHeaders::More),
         Ok(ResponsePlan::Body)
     );
     while s
         .send_data(stream, DataOffer::More(&chunk))
-        .map(|progress| progress.accepted)
+        .map(SendProgress::accepted)
         .unwrap()
         > 0
     {}
     to_client(&mut s, &mut c, None);
     assert!(!c.output().windows(8).any(|w| w == BDP_PING));
-    assert_eq!(c.windows.stream_window, 65_535);
+    assert_eq!(c.windows.stream_window.value(), 65_535);
 }
 
 #[test]
@@ -115,15 +115,15 @@ fn adaptive_window_grows_when_the_connection_limits_the_stream() {
         let mut s = ServerConn::new(Config::new());
         let now = Instant::now();
         pump(&mut c, &mut s);
-        let stream = c.send_request(&get("/big"), true).unwrap();
+        let stream = c.send_request(&get("/big"), AfterHeaders::End).unwrap();
         to_server(&mut c, &mut s);
         assert_eq!(
-            s.send_headers(stream, crate::status::OK, &[], false),
+            s.send_headers(stream, crate::status::OK, &[], AfterHeaders::More),
             Ok(ResponsePlan::Body)
         );
         assert_eq!(
             s.send_data(stream, DataOffer::More(&vec![7; 100_000]))
-                .map(|progress| progress.accepted),
+                .map(SendProgress::accepted),
             Ok(65_535)
         );
         assert_eq!(to_client(&mut s, &mut c, Some(now)), 65_535);
@@ -131,7 +131,7 @@ fn adaptive_window_grows_when_the_connection_limits_the_stream() {
         to_client(&mut s, &mut c, Some(now + Duration::from_millis(100)));
         to_server(&mut c, &mut s);
         assert_eq!(s.connection_send_window(), expected);
-        assert_eq!(c.config.connection_window, 65_535);
+        assert_eq!(c.config.connection_window.value(), 65_535);
         assert_eq!(s.stream_send_window(stream), 256 * 1024 - 65_535);
     }
 }
@@ -152,9 +152,9 @@ fn a_sample_whose_answer_has_no_time_is_dropped() {
     // From here on a control frame that is not paid for would end the connection.
     c.config = c.config.control_budget(0, 0);
     c.ledger = Ledger::new(&c.config);
-    let stream = c.send_request(&get("/big"), true).unwrap();
+    let stream = c.send_request(&get("/big"), AfterHeaders::End).unwrap();
     to_server(&mut c, &mut s);
-    let head = s.send_headers(stream, crate::status::OK, &[], false);
+    let head = s.send_headers(stream, crate::status::OK, &[], AfterHeaders::More);
     assert_eq!(head, Ok(ResponsePlan::Body));
     let pings = |c: &ClientConn| c.output().windows(8).filter(|w| *w == BDP_PING).count();
     // Two full frames are more than a third of a window, so the credit for them is all given back.
@@ -171,14 +171,14 @@ fn a_sample_whose_answer_has_no_time_is_dropped() {
     ] {
         assert_eq!(
             s.send_data(stream, DataOffer::More(&body[..sent]))
-                .map(|progress| progress.accepted),
+                .map(SendProgress::accepted),
             Ok(sent)
         );
         assert_eq!(to_client(&mut s, &mut c, pinged), sent);
         assert_eq!(pings(&c), usize::from(pinged.is_some()));
         to_server(&mut c, &mut s);
         to_client(&mut s, &mut c, answered);
-        assert_eq!(c.windows.stream_window, window);
+        assert_eq!(c.windows.stream_window.value(), window);
         to_server(&mut c, &mut s);
     }
 }
@@ -217,10 +217,15 @@ impl Link {
 
     /// A stream whose response has begun. Before the first [`run`](Self::run) only.
     fn open(&mut self) -> StreamId {
-        let stream = self.client.send_request(&get("/big"), true).unwrap();
+        let stream = self
+            .client
+            .send_request(&get("/big"), AfterHeaders::End)
+            .unwrap();
         pump(&mut self.client, &mut self.server);
         let ok = crate::status::OK;
-        let head = self.server.send_headers(stream, ok, &[], false);
+        let head = self
+            .server
+            .send_headers(stream, ok, &[], AfterHeaders::More);
         assert_eq!(head, Ok(ResponsePlan::Body));
         pump(&mut self.client, &mut self.server);
         stream
@@ -228,7 +233,7 @@ impl Link {
 
     fn window(&self) -> usize {
         let config = &self.client.windows;
-        config.stream_window.min(config.connection_window) as usize
+        config.stream_window.min(config.connection_window).value() as usize
     }
 
     /// So many milliseconds, in which the server sends what it may on `streams`, a frame of each
@@ -255,7 +260,7 @@ impl Link {
                     sent |= self
                         .server
                         .send_data(stream, DataOffer::More(&chunk))
-                        .map(|progress| progress.accepted)
+                        .map(SendProgress::accepted)
                         .unwrap()
                         > 0;
                 }
@@ -309,7 +314,7 @@ fn the_windows_grow_to_what_a_slow_link_carries() {
                     assert_eq!(
                         link.server
                             .send_data(first, DataOffer::End(&body))
-                            .map(|progress| progress.accepted),
+                            .map(SendProgress::accepted),
                         Ok(1000)
                     );
                     assert_eq!(link.run(150, &[]), 1000);

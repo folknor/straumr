@@ -35,8 +35,7 @@ enum C {
     },
     Reset {
         stream: u32,
-        cause: ResetCause,
-        unprocessed: bool,
+        outcome: ResetOutcome,
     },
     Rejected {
         stream: u32,
@@ -113,14 +112,9 @@ fn drain_client_at(c: &mut ClientConn, now: Option<Instant>) -> Vec<C> {
                     stream: stream.value(),
                     fields: fields.len(),
                 },
-                Event::Reset {
-                    stream,
-                    cause,
-                    unprocessed,
-                } => C::Reset {
+                Event::Reset { stream, outcome } => C::Reset {
                     stream: stream.value(),
-                    cause,
-                    unprocessed,
+                    outcome,
                 },
                 Event::Rejected { stream, reason } => C::Rejected {
                     stream: stream.value(),
@@ -145,12 +139,12 @@ fn drain_server(s: &mut ServerConn) -> Vec<S> {
     while let Some(e) = s.poll().unwrap() {
         out.push(match e {
             Event::Request {
-                stream,
+                reply_to,
                 request,
                 end_stream,
                 ..
             } => S::Request {
-                stream: stream.value(),
+                stream: reply_to.stream().value(),
                 target: request.unwrap().projection().view().target().to_string(),
                 end: end_stream,
             },
@@ -226,16 +220,16 @@ fn the_preface_needs_another_pass_for_the_clients_ack() {
 #[test]
 fn pump_delivers_a_body_larger_than_the_input_buffer() {
     let (mut c, mut s) = pair(Config::new());
-    let stream = c.send_request(&get("/"), true).unwrap();
+    let stream = c.send_request(&get("/"), AfterHeaders::End).unwrap();
     let _ = pump(&mut c, &mut s);
     assert_eq!(
-        s.send_headers(stream, crate::status::OK, &[], false),
+        s.send_headers(stream, crate::status::OK, &[], AfterHeaders::More),
         Ok(ResponsePlan::Body)
     );
-    let body = vec![7; 2 * (frame::HEADER_LEN + c.config.max_frame_size as usize) + 1];
+    let body = vec![7; 2 * (frame::HEADER_LEN + c.config.max_frame_size.value() as usize) + 1];
     assert_eq!(
         s.send_data(stream, DataOffer::End(&body))
-            .map(|progress| progress.accepted),
+            .map(SendProgress::accepted),
         Ok(body.len())
     );
     let (events, _) = pump(&mut c, &mut s);
@@ -260,13 +254,17 @@ fn pair(server: Config) -> (ClientConn, ServerConn) {
 }
 
 fn get(path: &str) -> RequestParts<'_> {
+    with_method(crate::Method::GET, path)
+}
+fn with_method(method: crate::Method, path: &str) -> RequestParts<'_> {
     RequestParts {
-        method: crate::Method::GET,
         target: crate::h2::conn::RequestTarget::origin(
+            method,
             Scheme::Https,
             crate::Authority::parse("example.com").unwrap(),
             crate::OriginForm::parse(path).unwrap(),
-        ),
+        )
+        .unwrap(),
         fields: &[],
         marks: RequestMarks::default(),
     }
@@ -285,16 +283,22 @@ fn client(config: Config) -> ClientConn {
 #[test]
 fn a_refused_request_wakes_without_reserving_a_stream() {
     let mut c = ClientConn::new(Config::new().try_max_output(10).unwrap());
-    assert_eq!(c.send_request(&get("/"), true), Err(SendError::OutputFull));
+    assert_eq!(
+        c.send_request(&get("/"), AfterHeaders::End),
+        Err(SendError::OutputFull)
+    );
     assert_eq!(c.open_streams(), 0);
     c.consume_output(usize::MAX);
     assert_eq!(drain_client(&mut c), [C::Writable(1)]);
     assert_eq!(c.open_streams(), 0);
-    assert_eq!(c.send_request(&get("/"), true), Ok(sid(1)));
-    assert_eq!(c.send_request(&get("/b"), true), Err(SendError::OutputFull));
+    assert_eq!(c.send_request(&get("/"), AfterHeaders::End), Ok(sid(1)));
+    assert_eq!(
+        c.send_request(&get("/b"), AfterHeaders::End),
+        Err(SendError::OutputFull)
+    );
     c.consume_output(usize::MAX);
     // Retrying before polling consumes the wake-up.
-    assert_eq!(c.send_request(&get("/b"), true), Ok(sid(3)));
+    assert_eq!(c.send_request(&get("/b"), AfterHeaders::End), Ok(sid(3)));
     c.consume_output(usize::MAX);
     assert!(drain_client(&mut c).is_empty());
 }
@@ -311,16 +315,15 @@ fn test_client_preface_refuses_push() {
     else {
         panic!()
     };
-    assert!(
-        s.iter()
-            .any(|(id, v)| id == SettingId::ENABLE_PUSH && v == 0)
-    );
+    assert!(s.iter().any(|p| p == Parameter::EnablePush(false)));
 }
 
 #[test]
 fn test_request_and_response_round_trip() {
     let (mut c, mut s) = pair(Config::new());
-    let stream = c.send_request(&get("/hello?x=1"), true).unwrap();
+    let stream = c
+        .send_request(&get("/hello?x=1"), AfterHeaders::End)
+        .unwrap();
     assert_eq!(stream.value(), 1);
     let (_, se) = pump(&mut c, &mut s);
     assert_eq!(
@@ -336,12 +339,12 @@ fn test_request_and_response_round_trip() {
             stream,
             crate::status::OK,
             &[HeaderField::new(b"content-type", b"text/plain")],
-            false,
+            AfterHeaders::More
         ),
         Ok(ResponsePlan::Body)
     );
     s.send_data(stream, DataOffer::End(b"hi"))
-        .map(|progress| progress.accepted)
+        .map(SendProgress::accepted)
         .unwrap();
     let (ce, _) = pump(&mut c, &mut s);
     assert_eq!(
@@ -361,37 +364,43 @@ fn test_request_and_response_round_trip() {
     );
     assert_eq!((c.open_streams(), s.open_streams()), (0, 0));
     // The next stream is 3.
-    assert_eq!(c.send_request(&get("/"), true).unwrap().value(), 3);
+    assert_eq!(
+        c.send_request(&get("/"), AfterHeaders::End)
+            .unwrap()
+            .value(),
+        3
+    );
 }
 
 #[test]
 fn test_request_body_informational_and_trailers() {
     let (mut c, mut s) = pair(Config::new());
     let head = RequestParts {
-        method: crate::Method::POST,
         target: crate::h2::conn::RequestTarget::origin(
+            crate::Method::POST,
             Scheme::Https,
             crate::Authority::parse("example.com").unwrap(),
             crate::OriginForm::parse("/upload").unwrap(),
-        ),
+        )
+        .unwrap(),
         fields: &[HeaderField::new(b"Content-Length", b"5")],
         marks: RequestMarks::default(),
     };
-    let stream = c.send_request(&head, false).unwrap();
+    let stream = c.send_request(&head, AfterHeaders::More).unwrap();
     assert_eq!(
         c.send_data(stream, DataOffer::More(b"hel"))
-            .map(|progress| progress.accepted),
+            .map(SendProgress::accepted),
         Ok(3)
     );
     // More than the content-length is refused.
     assert_eq!(
         c.send_data(stream, DataOffer::End(b"lo!"))
-            .map(|progress| progress.accepted),
+            .map(SendProgress::accepted),
         Err(SendError::LengthExceeded)
     );
     assert_eq!(
         c.send_data(stream, DataOffer::End(b"lo"))
-            .map(|progress| progress.accepted),
+            .map(SendProgress::accepted),
         Ok(2)
     );
     let (_, se) = pump(&mut c, &mut s);
@@ -420,16 +429,16 @@ fn test_request_body_informational_and_trailers() {
             stream,
             crate::status::EARLY_HINTS,
             &[HeaderField::new(b"link", b"</a.css>; rel=preload")],
-            false,
+            AfterHeaders::More
         ),
         Ok(ResponsePlan::Interim)
     );
     assert_eq!(
-        s.send_headers(stream, crate::status::OK, &[], false),
+        s.send_headers(stream, crate::status::OK, &[], AfterHeaders::More),
         Ok(ResponsePlan::Body)
     );
     s.send_data(stream, DataOffer::More(b"ok"))
-        .map(|progress| progress.accepted)
+        .map(SendProgress::accepted)
         .unwrap();
     let pending = s.output().len();
     for name in ["Content-Length", "HOST", "Proxy-Authorization"] {
@@ -471,17 +480,16 @@ fn test_request_body_informational_and_trailers() {
 fn test_head_response_carries_no_body() {
     let (mut c, mut s) = pair(Config::new());
     let head = RequestParts {
-        method: crate::Method::HEAD,
-        ..get("/")
+        ..with_method(crate::Method::HEAD, "/")
     };
-    let stream = c.send_request(&head, true).unwrap();
+    let stream = c.send_request(&head, AfterHeaders::End).unwrap();
     pump(&mut c, &mut s);
     assert_eq!(
         s.send_headers(
             stream,
             crate::status::OK,
             &[HeaderField::new(b"content-length", b"10")],
-            false,
+            AfterHeaders::More
         ),
         Ok(ResponsePlan::Ended)
     );
@@ -501,11 +509,10 @@ fn test_head_response_carries_no_body() {
 fn test_early_no_content_does_not_end_the_request_upload() {
     let (mut c, mut s) = pair(Config::new());
     let request = RequestParts {
-        method: crate::Method::POST,
         fields: &[HeaderField::new(b"content-length", b"1")],
-        ..get("/")
+        ..with_method(crate::Method::POST, "/")
     };
-    let stream = c.send_request(&request, false).unwrap();
+    let stream = c.send_request(&request, AfterHeaders::More).unwrap();
     pump(&mut c, &mut s);
     for status in [crate::status::EARLY_HINTS, crate::status::NO_CONTENT] {
         assert_eq!(
@@ -513,7 +520,7 @@ fn test_early_no_content_does_not_end_the_request_upload() {
                 stream,
                 status,
                 &[HeaderField::new(b"content-length", b"0")],
-                false
+                AfterHeaders::More
             ),
             Err(SendError::Field(Malformed::ContentLength))
         );
@@ -523,13 +530,13 @@ fn test_early_no_content_does_not_end_the_request_upload() {
             stream,
             crate::status::OK,
             &[HeaderField::new(b"content-length", b"1")],
-            true
+            AfterHeaders::End
         ),
         Err(SendError::Body)
     );
     assert!(s.output().is_empty());
     assert_eq!(
-        s.send_headers(stream, crate::status::NO_CONTENT, &[], false),
+        s.send_headers(stream, crate::status::NO_CONTENT, &[], AfterHeaders::More),
         Ok(ResponsePlan::Ended)
     );
     assert_eq!(
@@ -542,7 +549,7 @@ fn test_early_no_content_does_not_end_the_request_upload() {
     );
     assert_eq!(
         c.send_data(stream, DataOffer::End(b"x"))
-            .map(|progress| progress.accepted),
+            .map(SendProgress::accepted),
         Ok(1)
     );
     assert_eq!(
@@ -559,11 +566,11 @@ fn test_early_no_content_does_not_end_the_request_upload() {
 fn local_admission_survives_peer_settings() {
     let mut c = ClientConn::new(Config::new().client_stream_limit(1));
     assert_eq!(c.stream_limit(), 1);
-    let _ = c.send_request(&get("/"), true).unwrap();
+    let _ = c.send_request(&get("/"), AfterHeaders::End).unwrap();
     for remote in [9, 0, 2] {
         let mut wire = Vec::new();
         frame::settings_frame(
-            &[(frame::SettingId::MAX_CONCURRENT_STREAMS, remote)],
+            &[Parameter::MaxConcurrentStreams(remote)],
             16_384,
             &mut wire,
         )
@@ -571,22 +578,28 @@ fn local_admission_survives_peer_settings() {
         feed_all(&mut c, &wire);
         while c.poll().unwrap().is_some() {}
         assert_eq!(c.stream_limit(), remote.min(1));
-        assert_eq!(c.send_request(&get("/"), true), Err(SendError::Busy));
+        assert_eq!(
+            c.send_request(&get("/"), AfterHeaders::End),
+            Err(SendError::Busy)
+        );
     }
 }
 
 #[test]
 fn test_the_peer_stream_limit_makes_the_client_wait() {
     let (mut c, mut s) = pair(Config::new().try_max_concurrent_streams(1).unwrap());
-    let first = c.send_request(&get("/a"), true).unwrap();
-    assert_eq!(c.send_request(&get("/b"), true), Err(SendError::Busy));
+    let first = c.send_request(&get("/a"), AfterHeaders::End).unwrap();
+    assert_eq!(
+        c.send_request(&get("/b"), AfterHeaders::End),
+        Err(SendError::Busy)
+    );
     pump(&mut c, &mut s);
     assert_eq!(
-        s.send_headers(first, crate::status::NO_CONTENT, &[], true),
+        s.send_headers(first, crate::status::NO_CONTENT, &[], AfterHeaders::End),
         Ok(ResponsePlan::Ended)
     );
     pump(&mut c, &mut s);
-    assert!(c.send_request(&get("/b"), true).is_ok());
+    assert!(c.send_request(&get("/b"), AfterHeaders::End).is_ok());
 }
 
 #[test]
@@ -609,7 +622,6 @@ fn test_request_head_checks() {
             fields: &[HeaderField::new(b"Host", b"x")],
             ..get("/")
         },
-        RequestParts { ..get("*") },
         RequestParts {
             fields: &[HeaderField::new(b"a b", b"1")],
             ..get("/")
@@ -625,27 +637,32 @@ fn test_request_head_checks() {
     ];
     for head in bad {
         assert!(
-            matches!(c.send_request(&head, true), Err(SendError::Field(_))),
+            matches!(
+                c.send_request(&head, AfterHeaders::End),
+                Err(SendError::Field(_))
+            ),
             "{head:?}"
         );
     }
     assert_eq!(pending, c.output().len());
     // CONNECT carries no :scheme or :path.
     let connect = RequestParts {
-        method: crate::Method::CONNECT,
         target: crate::h2::conn::RequestTarget::connect(
             crate::Authority::parse("example.com:443").unwrap(),
         )
         .unwrap(),
         ..get("/")
     };
-    assert!(c.send_request(&connect, false).is_ok());
+    assert!(c.send_request(&connect, AfterHeaders::More).is_ok());
     // A body promised as empty with END_STREAM is fine; a non-empty one is not.
     let head = RequestParts {
         fields: &[HeaderField::new(b"content-length", b"3")],
         ..get("/")
     };
-    assert_eq!(c.send_request(&head, true), Err(SendError::Body));
+    assert_eq!(
+        c.send_request(&head, AfterHeaders::End),
+        Err(SendError::Body)
+    );
 }
 
 #[test]
@@ -662,7 +679,7 @@ fn test_request_content_length_requires_one_unsigned_decimal() {
     ] {
         let request = RequestParts { fields, ..get("/") };
         assert_eq!(
-            c.send_request(&request, false),
+            c.send_request(&request, AfterHeaders::More),
             Err(SendError::Field(Malformed::ContentLength))
         );
         assert_eq!(c.output().len(), pending);
@@ -671,21 +688,21 @@ fn test_request_content_length_requires_one_unsigned_decimal() {
         fields: &[HeaderField::new(b"content-length", b"5")],
         ..get("/")
     };
-    assert!(c.send_request(&request, false).is_ok());
+    assert!(c.send_request(&request, AfterHeaders::More).is_ok());
 }
 
 #[test]
 fn test_goaway_refuses_unprocessed_streams() {
     let (mut c, mut s) = pair(Config::new());
     for path in ["/a", "/b", "/c"] {
-        c.send_request(&get(path), true).unwrap();
+        c.send_request(&get(path), AfterHeaders::End).unwrap();
     }
     pump(&mut c, &mut s);
     // A server that processed stream 1 only.
     let mut wire = vec![];
     frame::encode(
         &Frame::GoAway {
-            last_stream: sid(1),
+            last_stream: Some(sid(1)),
             code: ErrorCode::NO_ERROR,
             debug: b"",
         },
@@ -701,30 +718,31 @@ fn test_goaway_refuses_unprocessed_streams() {
             C::GoAway(ErrorCode::NO_ERROR),
             C::Reset {
                 stream: 3,
-                cause: ResetCause::GoAway {
+                outcome: ResetOutcome::Excluded {
                     code: ErrorCode::NO_ERROR,
-                    last_stream: sid(1)
+                    last_stream: Some(sid(1))
                 },
-                unprocessed: true
             },
             C::Reset {
                 stream: 5,
-                cause: ResetCause::GoAway {
+                outcome: ResetOutcome::Excluded {
                     code: ErrorCode::NO_ERROR,
-                    last_stream: sid(1)
+                    last_stream: Some(sid(1))
                 },
-                unprocessed: true
             }
         ]
     );
     assert_eq!(c.open_streams(), 1);
-    assert_eq!(c.send_request(&get("/d"), true), Err(SendError::GoingAway));
+    assert_eq!(
+        c.send_request(&get("/d"), AfterHeaders::End),
+        Err(SendError::GoingAway)
+    );
 }
 
 fn goaway(last: u32, code: ErrorCode) -> Vec<u8> {
     let mut wire = vec![];
     let frame = Frame::GoAway {
-        last_stream: StreamId::new(last).expect("valid stream ID"),
+        last_stream: StreamId::new(last),
         code,
         debug: b"",
     };
@@ -738,7 +756,7 @@ fn goaway(last: u32, code: ErrorCode) -> Vec<u8> {
 fn a_later_goaway_leaves_out_more_streams_under_its_own_code() {
     let mut c = client_with_stream("GET");
     for _ in 0..3 {
-        c.send_request(&get("/"), true).unwrap();
+        c.send_request(&get("/"), AfterHeaders::End).unwrap();
     }
     let mut enc = initial_encoder();
     headers(&mut c, &mut enc, 3, &[(b":status", b"103")], false);
@@ -746,17 +764,14 @@ fn a_later_goaway_leaves_out_more_streams_under_its_own_code() {
     feed_all(&mut c, &goaway(7, ErrorCode::NO_ERROR));
     assert_eq!(drain_client(&mut c), [C::GoAway(ErrorCode::NO_ERROR)]);
     feed_all(&mut c, &goaway(1, ErrorCode::ENHANCE_YOUR_CALM));
-    let left_out = [(3, false), (5, true), (7, false)];
+    let code = ErrorCode::ENHANCE_YOUR_CALM;
+    let last_stream = Some(sid(1));
+    let answered = ResetOutcome::Other(ResetCause::GoAway { code, last_stream });
+    let excluded = ResetOutcome::Excluded { code, last_stream };
     assert_eq!(
         drain_client(&mut c),
-        left_out.map(|(stream, unprocessed)| C::Reset {
-            stream,
-            cause: ResetCause::GoAway {
-                code: ErrorCode::ENHANCE_YOUR_CALM,
-                last_stream: sid(1),
-            },
-            unprocessed,
-        })
+        [(3, answered), (5, excluded), (7, answered)]
+            .map(|(stream, outcome)| C::Reset { stream, outcome })
     );
     assert_eq!(c.open_streams(), 1);
 
@@ -768,11 +783,13 @@ fn a_later_goaway_leaves_out_more_streams_under_its_own_code() {
 
 #[test]
 fn only_a_refusal_without_any_head_says_that_nothing_was_done() {
-    for (head, code, unprocessed) in [
-        (None, ErrorCode::REFUSED_STREAM, true),
-        (None, ErrorCode::CANCEL, false),
-        (Some(&b"103"[..]), ErrorCode::REFUSED_STREAM, false),
-        (Some(b"200"), ErrorCode::REFUSED_STREAM, false),
+    let peer = |code| ResetOutcome::Other(ResetCause::Peer(code));
+    let refused = ErrorCode::REFUSED_STREAM;
+    for (head, code, outcome) in [
+        (None, refused, ResetOutcome::Refused),
+        (None, ErrorCode::CANCEL, peer(ErrorCode::CANCEL)),
+        (Some(&b"103"[..]), refused, peer(refused)),
+        (Some(b"200"), refused, peer(refused)),
     ] {
         let mut c = client_with_stream("GET");
         if let Some(status) = head {
@@ -804,11 +821,7 @@ fn only_a_refusal_without_any_head_says_that_nothing_was_done() {
         )
         .unwrap();
         feed_all(&mut c, &wire);
-        let reset = C::Reset {
-            stream: 1,
-            cause: ResetCause::Peer(code),
-            unprocessed,
-        };
+        let reset = C::Reset { stream: 1, outcome };
         assert_eq!(drain_client(&mut c), [reset], "{head:?} {code}");
         assert_eq!(c.open_streams(), 0);
         assert!(c.can_open());
@@ -843,13 +856,13 @@ fn an_error_that_holds_an_error_names_it_as_its_source() {
 #[test]
 fn test_server_graceful_shutdown_seen_by_a_client() {
     let (mut c, mut s) = pair(Config::new());
-    let stream = c.send_request(&get("/a"), true).unwrap();
+    let stream = c.send_request(&get("/a"), AfterHeaders::End).unwrap();
     pump(&mut c, &mut s);
     s.shutdown();
     let (ce, _) = pump(&mut c, &mut s);
     assert_eq!(ce, [C::GoAway(ErrorCode::NO_ERROR)]);
     assert_eq!(
-        s.send_headers(stream, crate::status::NO_CONTENT, &[], true),
+        s.send_headers(stream, crate::status::NO_CONTENT, &[], AfterHeaders::End),
         Ok(ResponsePlan::Ended)
     );
     let (ce, _) = pump(&mut c, &mut s);
@@ -868,14 +881,17 @@ fn test_server_graceful_shutdown_seen_by_a_client() {
 #[test]
 fn test_client_shutdown() {
     let (mut c, mut s) = pair(Config::new());
-    let stream = c.send_request(&get("/a"), true).unwrap();
+    let stream = c.send_request(&get("/a"), AfterHeaders::End).unwrap();
     c.shutdown();
-    assert_eq!(c.send_request(&get("/b"), true), Err(SendError::GoingAway));
+    assert_eq!(
+        c.send_request(&get("/b"), AfterHeaders::End),
+        Err(SendError::GoingAway)
+    );
     let (_, se) = pump(&mut c, &mut s);
     assert!(matches!(se.first(), Some(S::Request { .. })));
     assert!(!c.is_done());
     assert_eq!(
-        s.send_headers(stream, crate::status::NO_CONTENT, &[], true),
+        s.send_headers(stream, crate::status::NO_CONTENT, &[], AfterHeaders::End),
         Ok(ResponsePlan::Ended)
     );
     pump(&mut c, &mut s);
@@ -888,11 +904,14 @@ fn test_the_last_stream_identifier_is_used_and_then_no_other() {
     assert!(c.can_open(), "before the peer's settings");
     c.next_stream = Some(ClientId::checked(StreamId::MAX));
     assert!(c.can_open());
-    assert_eq!(c.send_request(&get("/last"), true), Ok(StreamId::MAX));
+    assert_eq!(
+        c.send_request(&get("/last"), AfterHeaders::End),
+        Ok(StreamId::MAX)
+    );
     assert!(!c.can_open());
     for _ in 0..2 {
         assert_eq!(
-            c.send_request(&get("/none"), true),
+            c.send_request(&get("/none"), AfterHeaders::End),
             Err(SendError::GoingAway)
         );
     }
@@ -915,12 +934,14 @@ fn client_with_stream(method: &str) -> ClientConn {
     feed_all(&mut c, &wire);
     assert!(drain_client(&mut c).is_empty());
     let mut request = get("/");
-    request.method = method.parse().unwrap();
-    if request.method == crate::Method::CONNECT {
+    let method = method.parse().unwrap();
+    if method == crate::Method::CONNECT {
         request.target =
             RequestTarget::connect(crate::Authority::parse("example.com:443").unwrap()).unwrap();
+    } else {
+        request = with_method(method, "/");
     }
-    c.send_request(&request, true).unwrap();
+    c.send_request(&request, AfterHeaders::End).unwrap();
     c
 }
 
@@ -963,8 +984,9 @@ fn rejected(reason: Malformed) -> Vec<C> {
         },
         C::Reset {
             stream: 1,
-            cause: ResetCause::Local(StreamError::Fields(Rejection::Malformed(reason))),
-            unprocessed: false,
+            outcome: ResetOutcome::Other(ResetCause::Local(StreamError::Fields(
+                Rejection::Malformed(reason),
+            ))),
         },
     ]
 }
@@ -1069,8 +1091,7 @@ fn test_response_body_rules() {
         assert_eq!(error.code(), ErrorCode::PROTOCOL_ERROR);
         C::Reset {
             stream: 1,
-            cause: ResetCause::Local(error),
-            unprocessed: false,
+            outcome: ResetOutcome::Other(ResetCause::Local(error)),
         }
     };
     // DATA before the response head.
@@ -1246,7 +1267,7 @@ fn test_server_only_frames_end_the_connection() {
 fn test_server_resets_do_not_count_against_the_client() {
     let (mut c, mut s) = pair(Config::new());
     for _ in 0..500 {
-        let stream = c.send_request(&get("/"), true).unwrap();
+        let stream = c.send_request(&get("/"), AfterHeaders::End).unwrap();
         pump(&mut c, &mut s);
         s.reset(stream, ErrorCode::CANCEL);
         let (ce, _) = pump(&mut c, &mut s);
@@ -1292,7 +1313,15 @@ fn test_continuation_flood_from_a_server_is_refused() {
             break;
         }
     }
-    assert_eq!(got, [C::Error(ConnErrorKind::ContinuationFlood)]);
+    assert_eq!(
+        got,
+        [C::Error(ConnErrorKind::Budget(
+            ConnectionBudget::Continuations {
+                stream: sid(1),
+                limit: Config::new().get_max_continuations()
+            }
+        ))]
+    );
 }
 
 #[test]
@@ -1308,7 +1337,7 @@ fn test_client_never_sends_the_connect_protocol_setting() {
     };
     assert!(
         s.iter()
-            .all(|(id, _)| id != SettingId::ENABLE_CONNECT_PROTOCOL)
+            .all(|p| !matches!(p, Parameter::EnableConnectProtocol(_)))
     );
 }
 
@@ -1318,7 +1347,7 @@ fn interleaved_outbound_headers_preserve_inbound_continuations() {
     let block = b"\x88\x40\x06x-test\x03abc";
     for split in 0..=block.len() {
         let (mut c, _) = pair(Config::new());
-        let first = c.send_request(&get("/"), true).unwrap();
+        let first = c.send_request(&get("/"), AfterHeaders::End).unwrap();
         let mut buf = Vec::new();
         frame::encode(
             &Frame::Headers {
@@ -1335,7 +1364,9 @@ fn interleaved_outbound_headers_preserve_inbound_continuations() {
         .unwrap();
         assert_eq!(c.feed(&buf), buf.len());
         assert!(c.poll().unwrap().is_none());
-        let second = c.send_request(&get("/private"), false).unwrap();
+        let second = c
+            .send_request(&get("/private"), AfterHeaders::More)
+            .unwrap();
         c.send_trailers(second, &[HeaderField::new(b"x-extra", b"value")])
             .unwrap();
         buf.clear();
@@ -1403,7 +1434,7 @@ fn matching_acks_are_exempt_once() {
         c.consume_output(c.output().len());
         feed_all(&mut c, &ack);
         assert!(c.poll().unwrap().is_none());
-        assert!(!c.awaiting_ping());
+        assert!(c.pending_ping().is_none());
     }
     let mut ack = Vec::new();
     frame::encode(
@@ -1435,9 +1466,13 @@ fn probe_payloads_stay_clear_of_the_reserved_ones() {
 
 #[test]
 fn window_credit_is_bounded_even_after_useful_work() {
-    for stream in [StreamId::ZERO, sid(1), sid(3)] {
+    for stream in [
+        FlowTarget::Connection,
+        FlowTarget::Stream(sid(1)),
+        FlowTarget::Stream(sid(3)),
+    ] {
         let mut c = client_with_stream("GET");
-        let other = c.send_request(&get("/"), true).unwrap();
+        let other = c.send_request(&get("/"), AfterHeaders::End).unwrap();
         c.reset(other, ErrorCode::CANCEL);
         for _ in 0..2000 {
             let _paid = c.ledger.work();
@@ -1446,14 +1481,18 @@ fn window_credit_is_bounded_even_after_useful_work() {
         frame::encode(
             &Frame::WindowUpdate {
                 stream,
-                increment: 1,
+                increment: Increment::new(1).unwrap(),
             },
             frame::DEFAULT_MAX_FRAME_SIZE,
             &mut wire,
         )
         .unwrap();
         feed_all(&mut c, &wire.repeat(1001));
-        assert!(drain_client(&mut c).contains(&C::Error(ConnErrorKind::ControlFlood)));
+        assert!(
+            drain_client(&mut c).contains(&C::Error(ConnErrorKind::Budget(
+                ConnectionBudget::Control(Config::new().get_control_budget())
+            )))
+        );
     }
 }
 
@@ -1465,7 +1504,7 @@ fn sensitive_fields_do_not_enter_the_dynamic_table() {
         ..get("/")
     };
     let size = c.encoder.table_size();
-    c.send_request(&req, true).unwrap();
+    c.send_request(&req, AfterHeaders::End).unwrap();
     assert_eq!(c.encoder.table_size(), size);
 }
 
@@ -1476,8 +1515,14 @@ fn informational_cap_is_per_stream() {
     frame::settings_frame(&[], frame::DEFAULT_MAX_FRAME_SIZE, &mut wire).unwrap();
     feed_all(&mut c, &wire);
     assert!(drain_client(&mut c).is_empty());
-    let first = c.send_request(&get("/"), true).unwrap().value();
-    let second = c.send_request(&get("/"), true).unwrap().value();
+    let first = c
+        .send_request(&get("/"), AfterHeaders::End)
+        .unwrap()
+        .value();
+    let second = c
+        .send_request(&get("/"), AfterHeaders::End)
+        .unwrap()
+        .value();
     let mut enc = initial_encoder();
     for stream in [first, second] {
         assert_eq!(
@@ -1514,7 +1559,10 @@ fn informational_heads_share_the_size_of_one() {
     for (limit, allowed) in [(2 * size, 2), (2 * size - 1, 1)] {
         let mut c = client(Config::new().try_max_header_list_size(limit).unwrap());
         let mut enc = initial_encoder();
-        let stream = c.send_request(&get("/"), true).unwrap().value();
+        let stream = c
+            .send_request(&get("/"), AfterHeaders::End)
+            .unwrap()
+            .value();
         for n in 0..=allowed {
             let events = headers(&mut c, &mut enc, stream, &early, false);
             if n < allowed {
@@ -1548,8 +1596,8 @@ fn repeated_settings_preserve_intermediate_limits() {
     let mut wire = vec![];
     frame::settings_frame(
         &[
-            (SettingId::HEADER_TABLE_SIZE, 0),
-            (SettingId::HEADER_TABLE_SIZE, 4096),
+            Parameter::HeaderTableSize(0),
+            Parameter::HeaderTableSize(4096),
         ],
         frame::DEFAULT_MAX_FRAME_SIZE,
         &mut wire,
@@ -1563,8 +1611,8 @@ fn repeated_settings_preserve_intermediate_limits() {
     wire.clear();
     frame::encode(
         &Frame::WindowUpdate {
-            stream: sid(1),
-            increment: 1,
+            stream: FlowTarget::Stream(sid(1)),
+            increment: Increment::new(1).unwrap(),
         },
         frame::DEFAULT_MAX_FRAME_SIZE,
         &mut wire,
@@ -1572,8 +1620,8 @@ fn repeated_settings_preserve_intermediate_limits() {
     .unwrap();
     frame::settings_frame(
         &[
-            (SettingId::INITIAL_WINDOW_SIZE, MAX_WINDOW),
-            (SettingId::INITIAL_WINDOW_SIZE, 65535),
+            Parameter::InitialWindowSize(WindowSize::new(MAX_WINDOW).unwrap()),
+            Parameter::InitialWindowSize(WindowSize::new(65535).unwrap()),
         ],
         frame::DEFAULT_MAX_FRAME_SIZE,
         &mut wire,
@@ -1585,7 +1633,7 @@ fn repeated_settings_preserve_intermediate_limits() {
 #[test]
 fn stream_errors_cannot_precede_initial_settings() {
     let mut c = ClientConn::new(Config::new());
-    c.send_request(&get("/"), true).unwrap();
+    c.send_request(&get("/"), AfterHeaders::End).unwrap();
     feed_all(&mut c, &[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
     assert_eq!(
         drain_client(&mut c),
@@ -1599,19 +1647,19 @@ fn stream_errors_cannot_precede_initial_settings() {
 #[test]
 fn a_no_error_reset_before_the_end_is_not_a_clean_end() {
     let (mut c, mut s) = pair(Config::new());
-    let stream = c.send_request(&get("/file"), true).unwrap();
+    let stream = c.send_request(&get("/file"), AfterHeaders::End).unwrap();
     pump(&mut c, &mut s);
     assert_eq!(
         s.send_headers(
             stream,
             crate::status::OK,
             &[HeaderField::new(b"content-length", b"10")],
-            false,
+            AfterHeaders::More
         ),
         Ok(ResponsePlan::Body)
     );
     s.send_data(stream, DataOffer::More(b"half"))
-        .map(|progress| progress.accepted)
+        .map(SendProgress::accepted)
         .unwrap();
     s.reset(stream, ErrorCode::NO_ERROR);
     let (ce, _) = pump(&mut c, &mut s);
@@ -1623,8 +1671,7 @@ fn a_no_error_reset_before_the_end_is_not_a_clean_end() {
         ce.last(),
         Some(&C::Reset {
             stream: 1,
-            cause: ResetCause::Peer(ErrorCode::NO_ERROR),
-            unprocessed: false
+            outcome: ResetOutcome::Other(ResetCause::Peer(ErrorCode::NO_ERROR)),
         }),
         "{ce:?}"
     );
@@ -1634,8 +1681,7 @@ fn a_no_error_reset_before_the_end_is_not_a_clean_end() {
 fn trace_never_sends_content_or_credentials() {
     let mut client = ClientConn::new(Config::new());
     let trace = RequestParts {
-        method: crate::Method::TRACE,
-        ..get("/")
+        ..with_method(crate::Method::TRACE, "/")
     };
     let before = client.output().len();
     for field in [
@@ -1650,7 +1696,7 @@ fn trace_never_sends_content_or_credentials() {
             ..trace.clone()
         };
         assert_eq!(
-            client.send_request(&request, true),
+            client.send_request(&request, AfterHeaders::End),
             Err(SendError::Field(Malformed::TraceCredential))
         );
     }
@@ -1658,19 +1704,22 @@ fn trace_never_sends_content_or_credentials() {
         fields: &[HeaderField::new(b"content-length", b"1")],
         ..trace.clone()
     };
-    assert_eq!(client.send_request(&request, false), Err(SendError::Body));
+    assert_eq!(
+        client.send_request(&request, AfterHeaders::More),
+        Err(SendError::Body)
+    );
     assert_eq!(client.output().len(), before);
-    let stream = client.send_request(&trace, false).unwrap();
+    let stream = client.send_request(&trace, AfterHeaders::More).unwrap();
     assert_eq!(
         client
             .send_data(stream, DataOffer::End(b"x"))
-            .map(|progress| progress.accepted),
+            .map(SendProgress::accepted),
         Err(SendError::Body)
     );
     assert_eq!(
         client
             .send_data(stream, DataOffer::End(b""))
-            .map(|progress| progress.accepted),
+            .map(SendProgress::accepted),
         Ok(0)
     );
 }
@@ -1679,10 +1728,9 @@ fn trace_never_sends_content_or_credentials() {
 fn trace_checks_credentials_in_request_trailers() {
     let (mut client, mut server) = pair(Config::new());
     let trace = RequestParts {
-        method: crate::Method::TRACE,
-        ..get("/")
+        ..with_method(crate::Method::TRACE, "/")
     };
-    let stream = client.send_request(&trace, false).unwrap();
+    let stream = client.send_request(&trace, AfterHeaders::More).unwrap();
     let before = client.output().to_vec();
     for field in [
         HeaderField::new(b"X-Api-Key", b"value"),
@@ -1705,7 +1753,7 @@ fn trace_checks_credentials_in_request_trailers() {
 
     // The restriction is on the request, even when the response has trailers too.
     assert_eq!(
-        server.send_headers(stream, crate::status::OK, &[], false),
+        server.send_headers(stream, crate::status::OK, &[], AfterHeaders::More),
         Ok(ResponsePlan::Body)
     );
     server
@@ -1734,10 +1782,16 @@ fn no_continue_expectation_for_an_empty_request() {
         ..get("/")
     };
     let before = client.output().len();
-    assert_eq!(client.send_request(&request, true), Err(SendError::Body));
-    assert_eq!(client.send_request(&empty, false), Err(SendError::Body));
+    assert_eq!(
+        client.send_request(&request, AfterHeaders::End),
+        Err(SendError::Body)
+    );
+    assert_eq!(
+        client.send_request(&empty, AfterHeaders::More),
+        Err(SendError::Body)
+    );
     assert_eq!(client.output().len(), before);
-    assert!(client.send_request(&request, false).is_ok());
+    assert!(client.send_request(&request, AfterHeaders::More).is_ok());
 }
 
 /// The server's limit counts here, not the client's own.
@@ -1746,7 +1800,11 @@ fn many_streams_given_up_at_once_are_all_remembered() {
     let mut c = client_with_stream("GET");
     let mut ids = vec![1];
     for _ in 1..300 {
-        ids.push(c.send_request(&get("/"), true).unwrap().value());
+        ids.push(
+            c.send_request(&get("/"), AfterHeaders::End)
+                .unwrap()
+                .value(),
+        );
     }
     for &id in &ids {
         c.reset(sid(id), ErrorCode::CANCEL);
@@ -1755,7 +1813,7 @@ fn many_streams_given_up_at_once_are_all_remembered() {
     for &id in &ids {
         wire.extend(data(id, true));
     }
-    assert!(ids.iter().all(|&id| c.recently_reset(id)));
+    assert!(ids.iter().all(|&id| c.recently_reset(sid(id))));
     assert_eq!(c.feed(&wire), wire.len());
     let events = drain_client(&mut c);
     assert!(events.is_empty(), "{events:?}");
@@ -1779,10 +1837,10 @@ fn late_frames_on_a_forgotten_stream_do_not_end_the_connection() {
     let mut c = client_with_stream("GET");
     c.reset(sid(1), ErrorCode::CANCEL);
     for _ in 0..300 {
-        let stream = c.send_request(&get("/"), true).unwrap();
+        let stream = c.send_request(&get("/"), AfterHeaders::End).unwrap();
         c.reset(stream, ErrorCode::CANCEL);
     }
-    assert!(!c.recently_reset(1) && !c.recently_reset(3));
+    assert!(!c.recently_reset(sid(1)) && !c.recently_reset(sid(3)));
     feed_all(&mut c, &data(1, false));
     let events = drain_client(&mut c);
     assert!(events.is_empty(), "{events:?}");
@@ -1791,7 +1849,10 @@ fn late_frames_on_a_forgotten_stream_do_not_end_the_connection() {
     let events = headers(&mut c, &mut enc, 3, &ok, false);
     assert!(events.is_empty(), "{events:?}");
 
-    let stream = c.send_request(&get("/"), true).unwrap().value();
+    let stream = c
+        .send_request(&get("/"), AfterHeaders::End)
+        .unwrap()
+        .value();
     let response = C::Response {
         stream,
         status: 200,
@@ -1804,7 +1865,7 @@ fn late_frames_on_a_forgotten_stream_do_not_end_the_connection() {
 #[test]
 fn late_data_on_a_stream_left_out_spares_the_others() {
     let mut c = client_with_stream("GET");
-    c.send_request(&get("/"), true).unwrap();
+    c.send_request(&get("/"), AfterHeaders::End).unwrap();
     let mut enc = initial_encoder();
     let ok = [(&b":status"[..], &b"200"[..])];
     headers(&mut c, &mut enc, 3, &ok, false);
@@ -1829,7 +1890,10 @@ fn bad_responses_weigh_against_the_good_ones() {
         let mut c = client_with_stream("GET");
         let mut enc = initial_encoder();
         for i in 0..1200u32 {
-            let stream = c.send_request(&get("/"), true).unwrap().value();
+            let stream = c
+                .send_request(&get("/"), AfterHeaders::End)
+                .unwrap()
+                .value();
             let status: &[u8] = if i % (good + 1) < good { b"204" } else { b"20" };
             let events = headers(&mut c, &mut enc, stream, &[(b":status", status)], true);
             if events.contains(&C::ResetsSpent) {
@@ -1846,7 +1910,7 @@ fn bad_responses_weigh_against_the_good_ones() {
 #[test]
 fn shutdown_still_requires_the_first_settings() {
     let mut c = ClientConn::new(Config::new());
-    c.send_request(&get("/"), true).unwrap();
+    c.send_request(&get("/"), AfterHeaders::End).unwrap();
     c.shutdown();
     let mut wire = vec![];
     frame::encode(
@@ -1875,7 +1939,10 @@ fn settings_must_be_legal_at_each_step() {
         let mut c = client_with_stream("GET");
         let mut wire = vec![];
         frame::settings_frame(
-            &[(id, 1), (id, 0)],
+            &[
+                Parameter::new(id, 1).unwrap(),
+                Parameter::new(id, 0).unwrap(),
+            ],
             frame::DEFAULT_MAX_FRAME_SIZE,
             &mut wire,
         )
@@ -1938,8 +2005,8 @@ fn what_is_arriving_is_told_with_its_stream() {
         ]
     };
     let mut c = ClientConn::new(Config::new());
-    c.send_request(&get("/"), true).unwrap();
-    c.send_request(&get("/"), true).unwrap();
+    c.send_request(&get("/"), AfterHeaders::End).unwrap();
+    c.send_request(&get("/"), AfterHeaders::End).unwrap();
     feed_all(&mut c, &[0, 0, 0, 4, 0, 0, 0, 0, 0]);
     let mut before = None;
     drain_client(&mut c);
@@ -1965,8 +2032,8 @@ fn what_is_arriving_is_told_with_its_stream() {
     // A block stays that of its stream, whatever the peer puts into it, and there is
     // nothing to wait for once the connection has failed over that.
     let mut c = ClientConn::new(Config::new());
-    c.send_request(&get("/"), true).unwrap();
-    c.send_request(&get("/"), true).unwrap();
+    c.send_request(&get("/"), AfterHeaders::End).unwrap();
+    c.send_request(&get("/"), AfterHeaders::End).unwrap();
     feed_all(&mut c, &[0, 0, 0, 4, 0, 0, 0, 0, 0]);
     feed_all(&mut c, &[0, 0, 1, 1, 0, 0, 0, 0, 1, 0x88]);
     feed_all(&mut c, &[0, 0, 1, 9, 4, 0, 0, 0, 3]);

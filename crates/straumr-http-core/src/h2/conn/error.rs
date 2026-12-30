@@ -10,19 +10,10 @@ use crate::h2::hpack::HpackError;
 /// The local budget exhausted by the peer, with the effective settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionBudget {
-    BlockBytes {
-        limit: u32,
-        stream: Option<StreamId>,
-    },
-    Continuations {
-        limit: u32,
-        stream: Option<StreamId>,
-    },
+    BlockBytes { limit: u32, stream: StreamId },
+    Continuations { limit: u32, stream: StreamId },
     Control(super::ControlBudget),
-    UnreadAnswers {
-        queued: usize,
-        limit: u32,
-    },
+    UnreadAnswers { queued: usize, limit: u32 },
 }
 
 /// The connection ended, through a fault of the peer or because this side
@@ -53,48 +44,19 @@ pub enum ConnectionBudget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConnError {
     kind: ConnErrorKind,
-    budget: Option<ConnectionBudget>,
 }
-
 impl ConnError {
-    #[cfg(test)]
-    pub(crate) fn new(kind: ConnErrorKind) -> Self {
-        Self::with_config(kind, &super::Config::new(), None)
-    }
-    pub(super) fn with_config(
-        kind: ConnErrorKind,
-        config: &super::Config,
-        stream: Option<StreamId>,
-    ) -> Self {
-        let budget = match kind {
-            ConnErrorKind::ContinuationFlood => Some(ConnectionBudget::Continuations {
-                limit: config.get_max_continuations(),
-                stream,
-            }),
-            ConnErrorKind::HeaderBlockTooLarge => Some(ConnectionBudget::BlockBytes {
-                limit: config.get_max_header_block(),
-                stream,
-            }),
-            ConnErrorKind::ControlFlood => {
-                Some(ConnectionBudget::Control(config.get_control_budget()))
-            }
-            ConnErrorKind::OutputBacklog { queued, limit } => {
-                Some(ConnectionBudget::UnreadAnswers { queued, limit })
-            }
-            ConnErrorKind::Frame(_)
-            | ConnErrorKind::Hpack(_)
-            | ConnErrorKind::Preface
-            | ConnErrorKind::Protocol(_)
-            | ConnErrorKind::FlowControl
-            | ConnErrorKind::StreamClosed { .. }
-            | ConnErrorKind::Closed { .. } => None,
-        };
-        Self { kind, budget }
+    pub(super) const fn new(kind: ConnErrorKind) -> Self {
+        Self { kind }
     }
     /// The exhausted budget, independent of the wire error code.
     #[must_use]
     pub const fn budget(&self) -> Option<ConnectionBudget> {
-        self.budget
+        if let ConnErrorKind::Budget(b) = self.kind {
+            Some(b)
+        } else {
+            None
+        }
     }
 
     /// What went wrong.
@@ -111,10 +73,7 @@ impl ConnError {
             ConnErrorKind::Hpack(e) => e.code(),
             ConnErrorKind::FlowControl => ErrorCode::FLOW_CONTROL_ERROR,
             ConnErrorKind::StreamClosed { .. } => ErrorCode::STREAM_CLOSED,
-            ConnErrorKind::ContinuationFlood
-            | ConnErrorKind::HeaderBlockTooLarge
-            | ConnErrorKind::ControlFlood
-            | ConnErrorKind::OutputBacklog { .. } => ErrorCode::ENHANCE_YOUR_CALM,
+            ConnErrorKind::Budget(_) => ErrorCode::ENHANCE_YOUR_CALM,
             ConnErrorKind::Closed { code } => *code,
             ConnErrorKind::Preface | ConnErrorKind::Protocol(_) => ErrorCode::PROTOCOL_ERROR,
         }
@@ -123,7 +82,7 @@ impl ConnError {
     /// Whether a budget was crossed.
     #[must_use]
     pub const fn is_abuse(&self) -> bool {
-        self.budget.is_some()
+        self.budget().is_some()
     }
 }
 
@@ -140,14 +99,26 @@ impl fmt::Display for ConnError {
             ConnErrorKind::StreamClosed { stream } => {
                 write!(f, "a frame on closed stream {}", stream.value())
             }
-            ConnErrorKind::ContinuationFlood => {
-                f.write_str("too many CONTINUATION frames in one block")
-            }
-            ConnErrorKind::HeaderBlockTooLarge => f.write_str("field block over its byte budget"),
-            ConnErrorKind::ControlFlood => f.write_str("too many control frames for the work done"),
-            ConnErrorKind::OutputBacklog { queued, limit } => {
-                write!(f, "{queued} answers pending in the output (limit {limit})")
-            }
+            ConnErrorKind::Budget(b) => match b {
+                ConnectionBudget::Continuations { limit, stream } => write!(
+                    f,
+                    "too many CONTINUATION frames on stream {} (limit {limit})",
+                    stream.value()
+                ),
+                ConnectionBudget::BlockBytes { limit, stream } => write!(
+                    f,
+                    "field block on stream {} exceeds {limit} bytes",
+                    stream.value()
+                ),
+                ConnectionBudget::Control(c) => write!(
+                    f,
+                    "too many control frames (burst {}, {} per unit of work)",
+                    c.burst, c.per_work
+                ),
+                ConnectionBudget::UnreadAnswers { queued, limit } => {
+                    write!(f, "{queued} answers pending in the output (limit {limit})")
+                }
+            },
             ConnErrorKind::Closed { code } => write!(f, "closed by the application ({code})"),
         }
     }
@@ -166,8 +137,7 @@ where
     }
 }
 
-/// Why the connection ended. `#[non_exhaustive]`.
-#[non_exhaustive]
+/// Why the connection ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnErrorKind {
     /// The first 24 bytes were not the client preface.
@@ -186,23 +156,8 @@ pub enum ConnErrorKind {
         /// The stream.
         stream: StreamId,
     },
-    /// Budget: more `CONTINUATION` frames in one field block than allowed.
-    ContinuationFlood,
-    /// Budget: a field block's bytes over the block budget.
-    HeaderBlockTooLarge,
-    /// Budget: a `SETTINGS`, `PING`, priority, empty `DATA`, unknown, or similar
-    /// frame with no credit for control frames left. See
-    /// [`Config::control_budget`](super::Config::control_budget).
-    ControlFlood,
-    /// Budget: answers to the peer's frames (`PING` and `SETTINGS`
-    /// acknowledgments, resets, window updates, and responses to requests it
-    /// has reset) piled up unread in the output.
-    OutputBacklog {
-        /// Answers still awaiting output consumption.
-        queued: usize,
-        /// Maximum configured pending answers.
-        limit: u32,
-    },
+    /// A local budget was exhausted.
+    Budget(ConnectionBudget),
     /// The application closed the connection with this code.
     Closed {
         /// The code sent.
@@ -283,7 +238,6 @@ impl fmt::Display for Violation {
 
 /// A field section the connection refused, without the application: see
 /// [`Event::Rejected`](super::Event::Rejected).
-#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejection {
     /// The message was malformed (RFC 9113 section 8.1.1): reset with
@@ -433,7 +387,7 @@ pub struct PeerGoAway {
     /// The code it sent.
     pub code: ErrorCode,
     /// The highest stream the peer may have acted on.
-    pub last_stream: StreamId,
+    pub last_stream: Option<StreamId>,
 }
 
 impl fmt::Display for PeerGoAway {
@@ -445,7 +399,6 @@ impl fmt::Display for PeerGoAway {
 impl std::error::Error for PeerGoAway where Self: Send + Sync + 'static {}
 
 /// Why this side reset an open stream for a fault of its peer.
-#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamError {
     /// A frame refused by the frame layer.

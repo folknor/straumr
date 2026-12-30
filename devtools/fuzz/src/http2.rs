@@ -111,17 +111,18 @@ fn h2_client(data: &[u8], marks: &mut Marks) {
         .unwrap();
     let mut c = ClientConn::new(small);
     let get = RequestParts {
-        method: straumr_http_core::Method::GET,
-        target: straumr_http_core::h2::conn::RequestTarget::origin(
+        target: conn::RequestTarget::origin(
+            straumr_http_core::Method::GET,
             Scheme::Https,
             straumr_http_core::Authority::parse("example.com").unwrap(),
             straumr_http_core::OriginForm::parse("/").unwrap(),
-        ),
+        )
+        .unwrap(),
         fields: &[],
         marks: RequestMarks::default(),
     };
-    let _outcome = c.send_request(&get, true);
-    let _outcome = c.send_request(&get, false);
+    let _outcome = c.send_request(&get, conn::AfterHeaders::End);
+    let _outcome = c.send_request(&get, conn::AfterHeaders::More);
     let expanded = expand_data(data);
     drive(&mut c, expanded.as_deref().unwrap_or(data), marks);
 }
@@ -156,27 +157,36 @@ fn h2_server(data: &[u8], marks: &mut Marks) {
             loop {
                 match s.poll() {
                     Ok(Some(Event::Request {
-                        stream,
+                        reply_to,
                         request: Err(oversized),
                         ..
                     })) => {
+                        let stream = reply_to.stream();
                         stream_to_reset = stream;
                         let status = oversized.error().status().as_status();
                         assert!(matches!(status.as_u16(), 414 | 431));
-                        let refused =
-                            s.send_headers(stream, straumr_http_core::status::OK, &[], false);
+                        let refused = s.send_headers(
+                            stream,
+                            straumr_http_core::status::OK,
+                            &[],
+                            conn::AfterHeaders::More,
+                        );
                         assert_eq!(refused, Err(conn::SendError::Status));
-                        assert!(s.send_headers(stream, status, &[], false).is_ok());
+                        assert!(
+                            s.send_headers(stream, status, &[], conn::AfterHeaders::More)
+                                .is_ok()
+                        );
                         let _outcome = s
-                            .send_data(stream, straumr_http_core::h2::conn::DataOffer::End(b"no"))
-                            .map(|progress| progress.accepted);
+                            .send_data(stream, conn::DataOffer::End(b"no"))
+                            .map(conn::SendProgress::accepted);
                         marks.reached("oversized");
                     }
                     Ok(Some(Event::Request {
-                        stream,
+                        reply_to,
                         request: Ok(received),
                         ..
                     })) => {
+                        let stream = reply_to.stream();
                         stream_to_reset = stream;
                         let fields = received.fields;
                         let head = received.into_projection();
@@ -187,8 +197,7 @@ fn h2_server(data: &[u8], marks: &mut Marks) {
                             matches!(name, b"host" | b"cookie" | b"transfer-encoding")
                         };
                         let lent = fields
-                            .iter()
-                            .skip_while(|f| f.name.starts_with(b":"))
+                            .regular()
                             .map(|f| (f.name, f.value))
                             .filter(|f| !rendered(f.0));
                         let view = head.view();
@@ -198,14 +207,15 @@ fn h2_server(data: &[u8], marks: &mut Marks) {
                             .filter(|f| !rendered(f.0));
                         assert!(lent.eq(read));
                         marks.reached("request");
-                        let plan =
-                            s.send_headers(stream, straumr_http_core::status::OK, &[], false);
+                        let plan = s.send_headers(
+                            stream,
+                            straumr_http_core::status::OK,
+                            &[],
+                            conn::AfterHeaders::More,
+                        );
                         let sent = s
-                            .send_data(
-                                stream,
-                                straumr_http_core::h2::conn::DataOffer::End(b"hello"),
-                            )
-                            .map(|progress| progress.accepted);
+                            .send_data(stream, conn::DataOffer::End(b"hello"))
+                            .map(conn::SendProgress::accepted);
                         if plan == Ok(conn::ResponsePlan::Ended) {
                             assert!(matches!(
                                 sent,

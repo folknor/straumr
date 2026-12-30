@@ -1,8 +1,7 @@
 use super::*;
 
 /// Why a stream was reset. What it says about the request is apart from that:
-/// see `unprocessed` in [`Event::Reset`].
-#[non_exhaustive]
+/// see [ResetOutcome].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResetCause {
     /// This connection found the peer at fault and sent [`StreamError::code`].
@@ -16,7 +15,7 @@ pub enum ResetCause {
         /// The code of the `GOAWAY`.
         code: ErrorCode,
         /// The highest stream the peer may have acted on.
-        last_stream: StreamId,
+        last_stream: Option<StreamId>,
     },
 }
 
@@ -32,7 +31,7 @@ impl std::fmt::Display for ResetCause {
             Self::GoAway { code, last_stream } => write!(
                 f,
                 "the peer goes away after stream {} ({code})",
-                last_stream.value()
+                last_stream.map_or(0, StreamId::value)
             ),
         }
     }
@@ -58,8 +57,8 @@ pub enum Event<'a> {
     /// or with [`Connection::reset`]. The connection does so only for a fault that
     /// follows, and tells of that with [`Event::Reset`].
     Request {
-        /// The stream to answer on.
-        stream: StreamId,
+        /// Identifies the stream and its wire method.
+        reply_to: ReplyTo,
         /// The request, or what is known of one whose head is over a limit. What
         /// follows on the stream comes as events in both cases.
         request: Result<ReceivedRequest<'a>, OversizedHead>,
@@ -98,20 +97,14 @@ pub enum Event<'a> {
         /// The stream.
         stream: StreamId,
         /// The fields.
-        fields: &'a HeaderList,
+        fields: CompleteSection<'a>,
     },
     /// A stream ended before its exchange completed. Stop working on it.
     Reset {
         /// The stream.
         stream: StreamId,
         /// Who ended it, and with which code.
-        cause: ResetCause,
-        /// Client: the peer promises that it did nothing with the request, by
-        /// `REFUSED_STREAM` or a `GOAWAY` that leaves the stream out (RFC 9113
-        /// section 8.7), and it sent no response head, not even an interim one,
-        /// that would contradict it. It rests on the peer's word. Always false
-        /// on a server.
-        unprocessed: bool,
+        outcome: ResetOutcome,
     },
     /// A field section that broke a rule or a limit. On a server it is that of
     /// a request, which the connection has reset before any [`Event::Request`].
@@ -163,7 +156,7 @@ pub enum Event<'a> {
         /// The status, to be forwarded as it is: it keeps its mark.
         status: StatusField,
         /// The fields, checked by RFC 9113 section 8.
-        fields: &'a HeaderList,
+        fields: CompleteSection<'a>,
         /// No body follows.
         end_stream: bool,
     },
@@ -174,7 +167,7 @@ pub enum Event<'a> {
         /// The status, `100` to `199` (never `101`), with its mark.
         status: StatusField,
         /// The fields, `:status` first.
-        fields: &'a HeaderList,
+        fields: CompleteSection<'a>,
     },
 }
 
@@ -183,13 +176,13 @@ impl std::fmt::Debug for Event<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Request {
-                stream,
+                reply_to,
                 request,
                 priority,
                 end_stream,
             } => f
                 .debug_struct("Request")
-                .field("stream", stream)
+                .field("reply_to", reply_to)
                 .field("request", request)
                 .field("priority", priority)
                 .field("end_stream", end_stream)
@@ -214,15 +207,10 @@ impl std::fmt::Debug for Event<'_> {
                 .field("stream", stream)
                 .field("fields", fields)
                 .finish(),
-            Self::Reset {
-                stream,
-                cause,
-                unprocessed,
-            } => f
+            Self::Reset { stream, outcome } => f
                 .debug_struct("Reset")
                 .field("stream", stream)
-                .field("cause", cause)
-                .field("unprocessed", unprocessed)
+                .field("outcome", outcome)
                 .finish(),
             Self::Rejected { stream, reason } => f
                 .debug_struct("Rejected")

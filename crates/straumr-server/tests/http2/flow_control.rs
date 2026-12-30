@@ -261,7 +261,7 @@ fn uploads_that_wait_for_a_place_leave_room_for_the_one_that_has_it() {
             let n = client
                 .conn
                 .send_data(*stream, straumr_http_core::h2::conn::DataOffer::More(&body))
-                .map(|progress| progress.accepted)
+                .map(straumr_http_core::h2::conn::SendProgress::accepted)
                 .unwrap();
             client.flush().unwrap();
             sent.insert(stream.value(), n);
@@ -279,7 +279,7 @@ fn uploads_that_wait_for_a_place_leave_room_for_the_one_that_has_it() {
                     *at += client
                         .conn
                         .send_data(*stream, straumr_http_core::h2::conn::DataOffer::End(rest))
-                        .map(|progress| progress.accepted)
+                        .map(straumr_http_core::h2::conn::SendProgress::accepted)
                         .unwrap();
                 }
                 !client.on(*stream).over()

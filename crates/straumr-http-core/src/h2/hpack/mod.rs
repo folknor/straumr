@@ -43,9 +43,9 @@
 //! let mut decoder = Decoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL);
 //! let mut list = HeaderList::new(8 * 1024);
 //! decoder.decode(&block, &mut list)?;
-//! assert_eq!(list.get(":status"), Some(&b"200"[..]));
-//! assert_eq!(list.get("x-token"), Some(&b"s3cret"[..]));
-//! assert!(list.iter().any(|f| f.name == b"x-token" && f.sensitive));
+//! assert_eq!(list.complete().unwrap().get(":status"), Some(&b"200"[..]));
+//! assert_eq!(list.complete().unwrap().get("x-token"), Some(&b"s3cret"[..]));
+//! assert!(list.complete().unwrap().iter().any(|f| f.name == b"x-token" && f.sensitive));
 //! # Ok::<(), straumr_http_core::h2::HpackError>(())
 //! ```
 
@@ -68,6 +68,14 @@ pub(crate) use int::MAX_TABLE_SIZE;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableSize(usize);
 impl TableSize {
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Every TableSize is bounded by MAX_TABLE_SIZE, a u32"
+    )]
+    pub const fn value(self) -> u32 {
+        self.0 as u32
+    }
     pub const INITIAL: Self = Self(crate::h2::frame::INITIAL_HEADER_TABLE_SIZE as usize);
     pub const ZERO: Self = Self(0);
     #[must_use]
@@ -199,7 +207,8 @@ impl Stored {
 /// Decoder::new(straumr_http_core::h2::hpack::TableSize::INITIAL).decode(b"\x82\x82", &mut list)?;
 /// assert!(list.is_oversized());
 /// assert_eq!(list.size(), 84);
-/// assert_eq!(list.len(), 1);
+/// assert!(list.complete().is_none());
+/// assert_eq!(list.stored_prefix().len(), 1);
 /// # Ok::<(), straumr_http_core::h2::HpackError>(())
 /// ```
 #[derive(Clone)]
@@ -222,13 +231,28 @@ impl<'a> CompleteSection<'a> {
     pub fn iter(self) -> impl ExactSizeIterator<Item = HeaderField<'a>> {
         self.0.stored_prefix()
     }
+    #[must_use]
+    pub fn len(self) -> usize {
+        self.0.len()
+    }
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self.0.is_empty()
+    }
+    /// Regular fields in wire order, preserving never-indexed marks.
+    pub fn regular(self) -> impl Iterator<Item = HeaderField<'a>> {
+        self.iter().filter(|f| !f.name.starts_with(b":"))
+    }
+    #[must_use]
+    pub fn get(self, name: &str) -> Option<&'a [u8]> {
+        self.iter()
+            .find(|f| f.name == name.as_bytes())
+            .map(|f| f.value)
+    }
     /// Size of the fields visible to the application, including per-field overhead.
     #[must_use]
     pub fn visible_size(self) -> usize {
         self.iter().map(|field| field.size()).sum()
-    }
-    pub(crate) fn list(self) -> &'a HeaderList {
-        self.0
     }
 }
 
@@ -314,18 +338,6 @@ impl HeaderList {
         self.oversized
     }
 
-    /// The complete fields in order, or no fields if oversized. Forwarders must keep
-    /// [`HeaderField::sensitive`] per occurrence. Even two fields with the
-    /// same name and value can have different never-indexed marks.
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = HeaderField<'_>> + '_ {
-        let fields = if self.oversized {
-            &[][..]
-        } else {
-            &self.fields[..]
-        };
-        fields.iter().map(|s| s.field(&self.bytes))
-    }
-
     /// Retained prefix for accounting. Never forward this as a complete section.
     pub fn stored_prefix(&self) -> impl ExactSizeIterator<Item = HeaderField<'_>> + '_ {
         self.fields.iter().map(|s| s.field(&self.bytes))
@@ -336,15 +348,6 @@ impl HeaderList {
     pub(crate) fn retain(&mut self, keep: impl Fn(&[u8]) -> bool) {
         let bytes = &self.bytes;
         self.fields.retain(|s| keep(s.field(bytes).name));
-    }
-
-    /// The value of the first field named `name` (compared exactly; HTTP/2
-    /// names are lowercase).
-    #[must_use]
-    pub fn get(&self, name: &str) -> Option<&[u8]> {
-        self.iter()
-            .find(|f| f.name == name.as_bytes())
-            .map(|f| f.value)
     }
 
     /// Count the full decoded size even when the bytes need not be retained.
@@ -390,7 +393,13 @@ struct DebugFields<'a>(&'a HeaderList);
 
 impl fmt::Debug for DebugFields<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        crate::redact::preview(f, self.0.iter())
+        crate::redact::preview(
+            f,
+            self.0
+                .complete()
+                .into_iter()
+                .flat_map(CompleteSection::iter),
+        )
     }
 }
 

@@ -192,7 +192,6 @@ fn run_server(pieces: &[&[u8]], limits: Limits, opts: Opts, shrink: bool) -> Vec
                 events.push(Ev::Closed);
                 return events;
             }
-            Ok(other) => panic!("unknown event {other:?}"),
             Err(e) => {
                 events.push(Ev::Err(e));
                 return events;
@@ -234,7 +233,9 @@ pub fn observe_server(input: &[u8]) -> Vec<Seen> {
                         BodyFraming::Length(n) if n > 0 => Framing::Length(n),
                         BodyFraming::Chunked => Framing::Chunked,
                         // Nothing runs until close, and no length is zero.
-                        other => panic!("a request framed as {other:?}"),
+                        other @ (BodyFraming::Length(_) | BodyFraming::UntilClose) => {
+                            panic!("a request framed as {other:?}")
+                        }
                     },
                     keep_alive: r.persistence().is_keep_alive(),
                     upgrade: r.is_upgrade(),
@@ -281,7 +282,7 @@ pub fn observe_server(input: &[u8]) -> Vec<Seen> {
                 };
             }
             Ok(ServerEvent::Closed) => break Stop::Closed,
-            Ok(other) => panic!("unexpected {other:?}"),
+            Ok(ServerEvent::AwaitingResponse) => panic!("unexpected wait for response"),
             Err(PeerError::UnexpectedEof) => break Stop::Incomplete,
             Err(_) => break Stop::Refused,
         }
@@ -393,7 +394,6 @@ pub fn drive_client_heads(
                 events.push(Ev::Closed);
                 return events;
             }
-            Ok(other) => panic!("unknown event {other:?}"),
             Err(e) => {
                 events.push(Ev::Err(e));
                 return events;

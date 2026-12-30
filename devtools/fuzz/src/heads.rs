@@ -97,7 +97,7 @@ fn assert_request(wire: &[u8], made: Option<&OwnedRequestHead>, max_body: u64) {
                 BodyFraming::None => Framing::Length(0),
                 BodyFraming::Length(n) => Framing::Length(n),
                 BodyFraming::Chunked => Framing::Chunked,
-                framing => panic!("a request with {framing:?}"),
+                framing @ BodyFraming::UntilClose => panic!("a request with {framing:?}"),
             },
             keep_alive: view.persistence().is_keep_alive(),
             upgrade: view.is_upgrade(),
@@ -141,7 +141,6 @@ impl Response {
                 BodyFraming::Length(n) => ResponseBody::Length(n),
                 BodyFraming::Chunked => ResponseBody::Chunked,
                 BodyFraming::UntilClose => ResponseBody::UntilClose,
-                framing => panic!("a response with {framing:?}"),
             },
             then: match self.persistence {
                 Persistence::KeepAlive => Then::KeepAlive,

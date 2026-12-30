@@ -304,7 +304,6 @@ fn by_decoder(chunked: &[u8], limits: Limits, cuts: &[usize]) -> Result<Decoded,
                 buf.extend_from_slice(pieces[next]);
                 next += 1;
             }
-            other => panic!("unexpected {other:?}"),
         }
     }
 }

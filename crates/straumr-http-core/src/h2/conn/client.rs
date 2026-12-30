@@ -1,9 +1,10 @@
 //! Client stream state and response processing.
 use super::*;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 // The public Sealed trait exposes this associated type through Role.
 pub struct ClientStream {
+    method: Kind,
     interim: u16,
     /// What those have taken, counted as `SETTINGS_MAX_HEADER_LIST_SIZE` does.
     interim_size: usize,
@@ -11,6 +12,12 @@ pub struct ClientStream {
 
 impl sealed::Sealed for Client {
     type StreamState = ClientStream;
+    fn forbids_request_content(state: &ClientStream) -> bool {
+        matches!(state.method, Kind::Trace | Kind::Connect)
+    }
+    fn sending_trace(state: &ClientStream) -> bool {
+        state.method == Kind::Trace
+    }
     fn untouched(state: &ClientStream) -> bool {
         state.interim == 0
     }
@@ -38,7 +45,7 @@ impl Connection<Client> {
     /// Client: a field block on one of this side's streams: a response
     /// head (informational or final) or trailers.
     fn response_block(&mut self, stream: StreamId, end_stream: bool) -> Handled {
-        let id = stream.value();
+        let id = stream;
         let Some(s) = self.streams.get_mut(&id) else {
             let identity = self.identity(stream);
             if identity == Identity::Idle {
@@ -64,7 +71,7 @@ impl Connection<Client> {
                 &mut self.list,
                 end_stream,
                 most,
-                None,
+                fields::Trailers::Response,
                 s.receive.remaining(),
             ) {
                 return reject(self, reason);
@@ -75,7 +82,7 @@ impl Connection<Client> {
         let Some(section) = self.list.complete() else {
             return reject(self, Rejection::OverLimit(OverLimit::header_list(most)));
         };
-        let (status, framing) = match fields::check_response(section, s.method) {
+        let (status, framing) = match fields::check_response(section, s.role.method) {
             Ok(v) => v,
             Err(m) => return reject(self, Rejection::Malformed(m)),
         };
@@ -140,7 +147,7 @@ impl Connection<Client> {
 
     /// Opens a stream with a request head; returns its identifier. Names
     /// are lowercased. Host and connection-specific fields are rejected.
-    /// `end_stream` means
+    /// [`AfterHeaders::End`] means
     /// no body follows; otherwise send it with
     /// [`send_data`](Connection::send_data), whose total must match a
     /// `content-length` given here. CONNECT and TRACE have no content.
@@ -158,8 +165,9 @@ impl Connection<Client> {
     pub fn send_request(
         &mut self,
         request: &RequestParts<'_>,
-        end_stream: bool,
+        after: AfterHeaders,
     ) -> Result<StreamId, SendError> {
+        let end_stream = after == AfterHeaders::End;
         let stream = self.next_open()?;
         let limit = self.stream_limit() as usize;
         if self.streams.len() >= limit {
@@ -168,10 +176,17 @@ impl Connection<Client> {
         let (section, request_length) = Section::request(request, end_stream)?;
         let end_stream = self.write_section(stream, section)?;
         self.next_stream = ClientId::checked(stream).next();
-        let mut s = self.opening_stream(ClientStream::default(), end_stream);
-        s.method = Kind::from(&request.method);
+        let method = Kind::from(request.target.method());
+        let mut s = self.opening_stream(
+            ClientStream {
+                method,
+                interim: 0,
+                interim_size: 0,
+            },
+            end_stream,
+        );
         if !end_stream {
-            s.send = Half::request(s.method, request_length);
+            s.send = Half::request(method, request_length);
         }
         let _ = self.streams.insert(ClientId::checked(stream), s);
         // It pays for the control frames that come of it, even if it is given up
@@ -182,22 +197,53 @@ impl Connection<Client> {
 }
 
 /// A checked target. Classic CONNECT has a port and no scheme or path.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct RequestTarget<'a> {
-    pub(super) authority: crate::Authority<'a>,
-    pub(super) origin: Option<(Scheme, crate::OriginForm<'a>)>,
+    method: Method,
+    authority: crate::Authority<'a>,
+    origin: Option<(Scheme, crate::OriginForm<'a>)>,
+}
+impl std::fmt::Debug for RequestTarget<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestTarget")
+            .field("method", &crate::redact::Method(&self.method))
+            .field("authority", &self.authority)
+            .field("origin", &self.origin)
+            .finish()
+    }
 }
 impl<'a> RequestTarget<'a> {
     #[must_use]
+    pub fn method(&self) -> &Method {
+        &self.method
+    }
+    pub(super) fn authority(&self) -> crate::Authority<'a> {
+        self.authority
+    }
+    pub(super) fn scheme_path(&self) -> Option<(Scheme, crate::OriginForm<'a>)> {
+        self.origin
+    }
+    /// An origin request. CONNECT requires an authority alone.
+    ///
+    /// # Errors
+    /// Rejects CONNECT and a path that the method does not allow.
     pub fn origin(
+        method: Method,
         scheme: Scheme,
         authority: crate::Authority<'a>,
         path: crate::OriginForm<'a>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, SendError> {
+        if method == Method::CONNECT {
+            return Err(SendError::Field(Malformed::MissingPseudo));
+        }
+        if !crate::TargetForm::allows_path(Kind::from(&method), path.as_str().as_bytes()) {
+            return Err(SendError::Field(Malformed::Path));
+        }
+        Ok(Self {
+            method,
             authority,
             origin: Some((scheme, path)),
-        }
+        })
     }
     /// # Errors
     /// An authority without a port cannot open a tunnel.
@@ -207,6 +253,7 @@ impl<'a> RequestTarget<'a> {
             .port()
             .ok_or(SendError::Field(Malformed::Authority))?;
         Ok(Self {
+            method: Method::CONNECT,
             authority,
             origin: None,
         })
@@ -218,20 +265,23 @@ impl<'a> RequestTarget<'a> {
 /// # Examples
 ///
 /// ```
-/// use straumr_http_core::{HeaderField,Scheme,h2::conn::{RequestMarks,RequestParts}};
+/// use straumr_http_core::{Authority, HeaderField, Method, OriginForm, Scheme};
+/// use straumr_http_core::h2::conn::{RequestMarks, RequestParts, RequestTarget};
 ///
+/// let target = RequestTarget::origin(
+///     Method::GET, Scheme::Https,
+///     Authority::parse("example.com").unwrap(),
+///     OriginForm::parse("/index.html").unwrap(),
+/// ).unwrap();
 /// let head = RequestParts {
-///     method: straumr_http_core::Method::GET,
-///     target:straumr_http_core::h2::conn::RequestTarget::origin(Scheme::Https,straumr_http_core::Authority::parse("example.com").unwrap(),straumr_http_core::OriginForm::parse("/index.html").unwrap()),
+///     target,
 ///     fields: &[HeaderField::new(b"accept", b"text/html")],
 ///     marks: RequestMarks::default(),
 /// };
-/// assert_eq!(head.method, straumr_http_core::Method::GET);
+/// assert_eq!(head.target.method(), &Method::GET);
 /// ```
 #[derive(Clone)]
 pub struct RequestParts<'a> {
-    /// The method (`CONNECT` sends no `:scheme` or `:path`).
-    pub method: crate::Method,
     /// The target with its authority and form.
     pub target: RequestTarget<'a>,
     /// Regular fields. [`HeaderField::sensitive`] forces never-indexed HPACK encoding.
@@ -245,13 +295,11 @@ pub struct RequestParts<'a> {
 impl std::fmt::Debug for RequestParts<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
-            method,
             target,
             fields,
             marks,
         } = self;
         f.debug_struct("RequestParts")
-            .field("method", &crate::redact::Method(method))
             .field("target", target)
             .field(
                 "fields",
@@ -293,7 +341,7 @@ impl RequestMarks {
     /// cannot send an extended `CONNECT`, so its `:protocol` mark lives only
     /// on the received field.
     #[must_use]
-    pub fn received(fields: &HeaderList) -> Self {
+    pub fn received(fields: CompleteSection<'_>) -> Self {
         let mut marks = Self::default();
         for field in fields.iter().filter(|field| field.sensitive) {
             match field.name {

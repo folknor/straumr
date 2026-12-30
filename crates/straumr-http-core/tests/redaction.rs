@@ -201,12 +201,13 @@ fn http2_connections_and_events_show_no_text() {
             HeaderField::new(b"cookie", mark.as_bytes()),
         ];
         let request = RequestParts {
-            method: Method::POST,
-            target: straumr_http_core::h2::conn::RequestTarget::origin(
+            target: conn::RequestTarget::origin(
+                Method::POST,
                 Scheme::Https,
                 straumr_http_core::Authority::parse(mark).unwrap(),
                 OriginForm::parse(&path).unwrap(),
-            ),
+            )
+            .unwrap(),
             fields: &fields,
             marks: RequestMarks::default(),
         };
@@ -216,13 +217,12 @@ fn http2_connections_and_events_show_no_text() {
         client.feed(server.output());
         server.consume_output(server.output().len());
         while client.poll().unwrap().is_some() {}
-        let id = client.send_request(&request, false).unwrap();
+        let id = client
+            .send_request(&request, conn::AfterHeaders::More)
+            .unwrap();
         client
-            .send_data(
-                id,
-                straumr_http_core::h2::conn::DataOffer::More(mark.as_bytes()),
-            )
-            .map(|progress| progress.accepted)
+            .send_data(id, conn::DataOffer::More(mark.as_bytes()))
+            .map(conn::SendProgress::accepted)
             .unwrap();
         client.send_trailers(id, &fields[..1]).unwrap();
         shown.extend(both(&client));
@@ -239,15 +239,17 @@ fn http2_connections_and_events_show_no_text() {
             shown.extend(both(&server));
         }
         assert_eq!(
-            server.send_headers(id, straumr_http_core::status::OK, &fields, false),
+            server.send_headers(
+                id,
+                straumr_http_core::status::OK,
+                &fields,
+                conn::AfterHeaders::More
+            ),
             Ok(conn::ResponsePlan::Body)
         );
         server
-            .send_data(
-                id,
-                straumr_http_core::h2::conn::DataOffer::End(mark.as_bytes()),
-            )
-            .map(|progress| progress.accepted)
+            .send_data(id, conn::DataOffer::End(mark.as_bytes()))
+            .map(conn::SendProgress::accepted)
             .unwrap();
         shown.extend(both(&server));
         assert_eq!(client.feed(server.output()), server.output().len());
@@ -284,7 +286,7 @@ fn hpack_shows_no_text() {
             let field = HeaderField::new(name.as_bytes(), mark.as_bytes());
             encoder.encode([field], &mut block).unwrap();
             decoder.decode(&block, &mut list).unwrap();
-            assert_eq!(list.get(&name), Some(mark.as_bytes()));
+            assert_eq!(list.complete().unwrap().get(&name), Some(mark.as_bytes()));
             shown.extend(both(&encoder));
             shown.extend(both(&decoder));
             shown.extend(both(&list));
@@ -336,7 +338,7 @@ fn frames_show_no_payload() {
                 payload: bytes[..8].try_into().unwrap(),
             },
             Frame::GoAway {
-                last_stream: stream,
+                last_stream: Some(stream),
                 code: ErrorCode::NO_ERROR,
                 debug: bytes,
             },
@@ -352,7 +354,7 @@ fn frames_show_no_payload() {
             Frame::Unknown {
                 kind: FrameType::new(0xfa),
                 flags: 0,
-                stream,
+                stream: straumr_http_core::h2::frame::FlowTarget::Stream(stream),
                 payload: bytes,
             },
         ];

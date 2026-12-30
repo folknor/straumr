@@ -96,7 +96,7 @@ impl BodyBudget {
 pub(crate) fn declared_length(framing: BodyFraming) -> Option<u64> {
     match framing {
         BodyFraming::Length(n) => Some(n),
-        _ => None,
+        BodyFraming::None | BodyFraming::Chunked | BodyFraming::UntilClose => None,
     }
 }
 
@@ -145,7 +145,11 @@ impl UploadPump {
             }
             ServerEvent::NeedInput => self.need(now).map(UploadStep::Need),
             ServerEvent::RequestEnd => Ok(UploadStep::End),
-            _ => Err(BodyError::Invariant),
+            ServerEvent::Trailers(_)
+            | ServerEvent::Request(_)
+            | ServerEvent::AwaitingResponse
+            | ServerEvent::Upgraded
+            | ServerEvent::Closed => Err(BodyError::Invariant),
         }
     }
     /// What to do for the parser once it has asked for input, with its time

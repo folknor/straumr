@@ -646,16 +646,19 @@ async fn no_http2_request_is_taken_once_the_stop_is_there() {
         let mut client = ClientConn::new(crate::h2::conn::Config::default());
         let mut ask = || {
             let parts = RequestParts {
-                method: Method::GET,
                 target: straumr_http_core::h2::conn::RequestTarget::origin(
+                    Method::GET,
                     Scheme::Http,
                     Authority::parse("a").unwrap(),
                     OriginForm::parse("/").unwrap(),
-                ),
+                )
+                .unwrap(),
                 fields: &[],
                 marks: RequestMarks::default(),
             };
-            client.send_request(&parts, true).unwrap()
+            client
+                .send_request(&parts, straumr_http_core::h2::conn::AfterHeaders::End)
+                .unwrap()
         };
         let both: [StreamId; 2] = [ask(), ask()];
         let input = client.output().to_vec();
@@ -673,7 +676,8 @@ async fn no_http2_request_is_taken_once_the_stop_is_there() {
             while let Some(event) = client.poll().unwrap() {
                 match event {
                     Event::Response { stream, .. } => answered.push(stream),
-                    Event::Reset { stream, cause, .. } => {
+                    Event::Reset { stream, outcome } => {
+                        let cause = outcome.cause();
                         let expected = ResetCause::Peer(ErrorCode::REFUSED_STREAM);
                         assert_eq!(cause, expected);
                         refused.push(stream);

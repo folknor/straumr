@@ -177,28 +177,13 @@ fn fixed_framing_limits_retain_the_bound() {
 }
 
 fn peer_kind(e: h1::PeerError) -> ErrorKind {
-    use h1::LimitKind as Core;
     let Some(limit) = e.limit() else {
         return match e {
             h1::PeerError::UnexpectedEof => ErrorKind::Truncated,
             _ => ErrorKind::Protocol,
         };
     };
-    ErrorKind::Limit(match limit {
-        Core::Interim => LimitKind::InterimResponses,
-        Core::HeadBytes
-        | Core::EmptyCodings
-        | Core::HeaderBytes
-        | Core::TrailerBytes
-        | Core::ChunkExtensionBytes
-        | Core::InterimBytes => LimitKind::ResponseHeadBytes,
-        Core::Headers | Core::TrailerFields => LimitKind::ResponseFields,
-        Core::StartLine | Core::FieldLine | Core::ChunkLine | Core::ChunkDigits => {
-            LimitKind::ResponseLine
-        }
-        // No body is too long for this core, and the others are of HTTP/2.
-        _ => return ErrorKind::Protocol,
-    })
+    response_limit(limit)
 }
 
 impl Engine for H1Engine {
@@ -472,7 +457,10 @@ impl Engine for H1Engine {
             }
             h1::ClientEvent::Body(bytes) => ExchangeEvent::Data { bytes, end: false },
             h1::ClientEvent::ResponseEnd => ExchangeEvent::End,
-            _ => return Err(Error::invariant()),
+            h1::ClientEvent::Idle
+            | h1::ClientEvent::Upgraded
+            | h1::ClientEvent::Closed
+            | h1::ClientEvent::Trailers(_) => return Err(Error::invariant()),
         };
         Ok(Step::Exchange((), event))
     }

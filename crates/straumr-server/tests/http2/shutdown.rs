@@ -11,16 +11,20 @@ fn a_stop_refuses_a_late_request_while_an_earlier_one_finishes() {
         client.send(call, b"before", false);
         client.until(|client| client.on(call).body.len() == 6);
         let parts = RequestParts {
-            method: Method::GET,
             target: straumr_http_core::h2::conn::RequestTarget::origin(
+                Method::GET,
                 client.scheme,
                 Authority::parse("localhost").unwrap(),
                 OriginForm::parse("/large").unwrap(),
-            ),
+            )
+            .unwrap(),
             fields: &[],
             marks: RequestMarks::default(),
         };
-        let late = client.conn.send_request(&parts, true).unwrap();
+        let late = client
+            .conn
+            .send_request(&parts, straumr_http_core::h2::conn::AfterHeaders::End)
+            .unwrap();
         client.got.insert(late.value(), Got::default());
         let head = client.conn.output().to_vec();
         client.conn.consume_output(head.len());

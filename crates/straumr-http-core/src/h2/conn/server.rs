@@ -38,8 +38,8 @@ pub struct ReceivedRequest<'a> {
     /// place there. [`RequestMarks::received`] takes over the marks on
     /// the pseudo-fields `RequestParts` can send.
     ///
-    /// Borrowed until the next call; clone the list to keep it.
-    pub fields: &'a HeaderList,
+    /// Borrowed until the next call; copy the fields to keep them.
+    pub fields: CompleteSection<'a>,
 }
 
 /// Wire identity, separate from the application projection. An extended
@@ -77,7 +77,7 @@ impl<'a> ReceivedRequest<'a> {
     pub(super) fn new(
         head: OwnedRequestHead,
         scheme: Option<Scheme>,
-        fields: &'a HeaderList,
+        fields: CompleteSection<'a>,
     ) -> Self {
         let form = match (scheme, fields.get(":protocol")) {
             (Some(scheme), Some(protocol)) => RequestForm::ExtendedConnect {
@@ -133,19 +133,19 @@ impl<'a> ReceivedRequest<'a> {
             }
             RequestForm::Connect { .. } => RequestTarget::connect(authority)?,
             RequestForm::Ordinary { scheme, .. } => RequestTarget::origin(
+                view.method(),
                 scheme,
                 authority,
                 crate::OriginForm::parse(view.target()).ok_or(SendError::Field(Malformed::Path))?,
-            ),
+            )?,
         };
         regular.clear();
         regular.extend(
             self.fields
-                .iter()
-                .filter(|f| !f.name.starts_with(b":") && !matches!(f.name, b"host" | b"te")),
+                .regular()
+                .filter(|f| !matches!(f.name, b"host" | b"te")),
         );
         Ok(RequestParts {
-            method: view.method(),
             target,
             fields: regular,
             marks: RequestMarks::received(self.fields),
@@ -202,37 +202,41 @@ impl OversizedHead {
         Rejection::OverLimit(self.over)
     }
 
-    /// The method on the wire, `CONNECT` also if it is an extended one. It is not
-    /// known if there was none, or no room for it: then use
-    /// [`ResponseHead::without_content`].
+    /// The method on the wire, when retained.
     #[must_use]
     pub const fn method(&self) -> Option<&Method> {
         self.method.as_ref()
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 // The public Sealed trait exposes this associated type through Role.
 pub struct ServerStream {
     priority: PriorityParams,
-    /// There is an [`OversizedHead`] in the place of its request.
-    refusal: Option<Refusal>,
-    /// An extended CONNECT's :protocol.
-    protocol: Option<Box<[u8]>>,
+    request: RequestState,
 }
 
 #[derive(Debug)]
-struct Refusal {
-    head: OversizedHead,
-    _debit: Paid,
+enum RequestState {
+    Accepted {
+        method: Kind,
+        protocol: Option<Box<[u8]>>,
+    },
+    Oversized {
+        method: Option<Kind>,
+        _paid: Paid,
+    },
 }
+
 impl ServerStream {
-    pub(super) fn unknown_method(&self) -> bool {
-        self.refusal
-            .as_ref()
-            .is_some_and(|r| r.head.method().is_none())
+    fn method(&self) -> Option<Kind> {
+        match self.request {
+            RequestState::Accepted { method, .. } => Some(method),
+            RequestState::Oversized { method, .. } => method,
+        }
     }
 }
+
 enum Admission {
     Accept(fields::Mapped),
     Answer(OversizedHead),
@@ -240,6 +244,12 @@ enum Admission {
 }
 impl sealed::Sealed for Server {
     type StreamState = ServerStream;
+    fn forbids_request_content(state: &ServerStream) -> bool {
+        matches!(state.method(), Some(Kind::Trace | Kind::Connect))
+    }
+    fn sending_trace(_: &ServerStream) -> bool {
+        false
+    }
     fn untouched(_: &ServerStream) -> bool {
         false
     }
@@ -248,7 +258,7 @@ impl sealed::Sealed for Server {
         1
     }
     fn charged(stream: &ServerStream) -> bool {
-        stream.refusal.is_some()
+        matches!(stream.request, RequestState::Oversized { .. })
     }
     fn headers(conn: &mut ServerConn, stream: StreamId, end: bool) -> Handled {
         conn.request_block(stream, end)
@@ -259,6 +269,15 @@ impl sealed::Sealed for Server {
 }
 
 impl Connection<Server> {
+    /// The identity needed to prepare a response while this stream is open.
+    #[must_use]
+    pub fn reply_to(&self, stream: StreamId) -> Option<ReplyTo> {
+        self.streams.get(&stream).map(|s| ReplyTo {
+            stream,
+            method: s.role.method(),
+        })
+    }
+
     fn update_priority(&mut self, prioritized: StreamId, field: &[u8]) -> Handled {
         if !prioritized.is_client_initiated() {
             // A server never pushes, so an even stream is wrong
@@ -275,7 +294,7 @@ impl Connection<Server> {
         let Some(priority) = PriorityParams::try_parse(field) else {
             return Ok((Step::Nothing, paid));
         };
-        let id = prioritized.value();
+        let id = ClientId::checked(prioritized);
         if let Some(s) = self.streams.get_mut(&id) {
             s.role.priority = priority;
             self.events
@@ -308,7 +327,7 @@ impl Connection<Server> {
     }
 
     fn request_block(&mut self, stream: StreamId, end_stream: bool) -> Handled {
-        let id = stream.value();
+        let id = stream;
         if let Some(s) = self.streams.get(&id) {
             let most = self.config.get_max_header_list_size();
             if let Err(error) =
@@ -335,16 +354,15 @@ impl Connection<Server> {
         if self
             .pending_priority
             .first_key_value()
-            .is_some_and(|(k, _)| *k <= id)
+            .is_some_and(|(k, _)| k.wire() <= id)
         {
             // Updates for streams that can no longer open.
-            self.pending_priority = self.pending_priority.split_off(&(id + 1));
+            self.pending_priority = self.pending_priority.split_off(&id);
         }
         let held = self.streams.len() + self.closing.len();
         if held >= self.config.max_concurrent_streams as usize {
             return self.refuse(stream, Rejection::TooManyStreams, end_stream);
         }
-        let mut s = self.opening_stream(ServerStream::default(), end_stream);
         let mapped = match self.list.complete() {
             None => {
                 let most = self.config.get_max_header_list_size();
@@ -364,36 +382,45 @@ impl Connection<Server> {
                 Err(reason) => Admission::Reject(reason),
             },
         };
-        let (request, paid) = match mapped {
-            Admission::Accept(mapped) => {
-                s.method = mapped.method;
-                if !end_stream {
-                    s.receive = Half::request(s.method, mapped.request_length);
-                }
-                s.role.protocol = mapped.protocol;
-                (Ok((mapped.head, mapped.scheme)), self.ledger.work())
-            }
-            Admission::Answer(head) => {
-                if !end_stream {
-                    s.receive = Half::Content(None);
-                }
-                let paid = self.pay_for_reset();
-                s.method = head.method.as_ref().map_or(Kind::Other, Kind::from);
-                s.role.refusal = Some(Refusal {
-                    head: head.clone(),
-                    _debit: paid,
-                });
-                (Err(head), Paid::by(Bound::Stream))
-            }
-            Admission::Reject(reason) => {
-                return self.refuse(stream, reason, end_stream);
-            }
+        let (state, receive, request, paid) = match mapped {
+            Admission::Accept(mapped) => (
+                RequestState::Accepted {
+                    method: mapped.method,
+                    protocol: mapped.protocol,
+                },
+                Half::request(mapped.method, mapped.request_length),
+                Ok((mapped.head, mapped.scheme)),
+                self.ledger.work(),
+            ),
+            Admission::Answer(head) => (
+                RequestState::Oversized {
+                    method: head.method.as_ref().map(Kind::from),
+                    _paid: self.pay_for_reset(),
+                },
+                Half::Content(None),
+                Err(head),
+                Paid::by(Bound::Stream),
+            ),
+            Admission::Reject(reason) => return self.refuse(stream, reason, end_stream),
         };
-        s.role.priority = pending.unwrap_or_else(|| self.field_priority());
-        let priority = s.role.priority;
+        let priority = pending.unwrap_or_else(|| self.field_priority());
+        let mut s = self.opening_stream(
+            ServerStream {
+                priority,
+                request: state,
+            },
+            end_stream,
+        );
+        if !end_stream {
+            s.receive = receive;
+        }
+        let reply_to = ReplyTo {
+            stream,
+            method: s.role.method(),
+        };
         let _ = self.streams.insert(ClientId::checked(stream), s);
         let step = Step::Request {
-            stream,
+            reply_to,
             request,
             priority,
             end_stream,
@@ -436,8 +463,14 @@ impl Connection<Server> {
         if s.receive == Half::Ended {
             return Err(StreamError::StreamClosed);
         }
-        fields::finish_trailers(list, end_stream, most, Some(limits), s.receive.remaining())
-            .map_err(StreamError::Fields)
+        fields::finish_trailers(
+            list,
+            end_stream,
+            most,
+            fields::Trailers::Request(limits),
+            s.receive.remaining(),
+        )
+        .map_err(StreamError::Fields)
     }
 
     pub(super) fn send_head(
@@ -450,28 +483,31 @@ impl Connection<Server> {
         if self.state == State::Closed {
             return Err(SendError::Closed);
         }
-        let s = self
-            .streams
-            .get(&stream.value())
-            .ok_or(SendError::UnknownStream)?;
+        let s = self.streams.get(&stream).ok_or(SendError::UnknownStream)?;
         if s.answered() {
             return Err(SendError::OutOfOrder);
         }
         // Nobody knows what was asked for, so it is not granted either: no 2xx
         // opens a tunnel, and no 100 asks for the body.
-        if s.role.refusal.is_some() && status.status.as_u16() < 400 {
+        if matches!(s.role.request, RequestState::Oversized { .. }) && status.status.as_u16() < 400
+        {
             return Err(SendError::Status);
         }
-        if s.role.unknown_method() && !end_stream {
+        if s.role.method().is_none() && !end_stream {
             return Err(SendError::Body);
         }
-        let (section, framing) = Section::response(s.method, status, fields, end_stream)?;
+        let (section, framing) = Section::response(
+            s.role.method().unwrap_or(Kind::Other),
+            status,
+            fields,
+            end_stream,
+        )?;
         // The section may end the stream where the caller did not ask to.
         let end_stream = self.write_section(stream, section)?;
         if status.status.is_informational() {
             return Ok(ResponsePlan::Interim);
         }
-        if let Some(s) = self.streams.get_mut(&stream.value()) {
+        if let Some(s) = self.streams.get_mut(&stream) {
             s.answer(framing);
         }
         if end_stream {
@@ -495,14 +531,17 @@ impl Connection<Server> {
     /// The current priority of an open stream.
     #[must_use]
     pub fn priority(&self, stream: StreamId) -> Option<PriorityParams> {
-        self.streams.get(&stream.value()).map(|s| s.role.priority)
+        self.streams.get(&stream).map(|s| s.role.priority)
     }
 
     /// An open stream's `:protocol`, when its request was an extended
     /// `CONNECT` (RFC 8441; [`Config::connect_protocol`]).
     #[must_use]
     pub fn protocol(&self, stream: StreamId) -> Option<&[u8]> {
-        self.streams.get(&stream.value())?.role.protocol.as_deref()
+        match &self.streams.get(&stream)?.role.request {
+            RequestState::Accepted { protocol, .. } => protocol.as_deref(),
+            RequestState::Oversized { .. } => None,
+        }
     }
 
     /// Sends a response head (or an informational `1xx` head, which may
@@ -512,7 +551,7 @@ impl Connection<Server> {
     /// does [`StatusField::sensitive`] for the status.
     ///
     /// Use the returned [`ResponsePlan`] to decide whether to start a body
-    /// producer. Setting `end_stream` always gives [`ResponsePlan::Ended`]
+    /// producer. Choosing [`AfterHeaders::End`] always gives [`ResponsePlan::Ended`]
     /// on success, even for a tunnel. Final responses to `HEAD` and responses
     /// with status `204`, `205` or `304` end the sending side automatically,
     /// except that every successful `CONNECT` opens a tunnel. A tunnel
@@ -528,9 +567,14 @@ impl Connection<Server> {
         stream: StreamId,
         status: impl Into<StatusField>,
         fields: &[HeaderField<'_>],
-        end_stream: bool,
+        after: AfterHeaders,
     ) -> Result<ResponsePlan, SendError> {
-        self.send_head(stream, status.into(), fields.into(), end_stream)
+        self.send_head(
+            stream,
+            status.into(),
+            fields.into(),
+            after == AfterHeaders::End,
+        )
     }
 }
 

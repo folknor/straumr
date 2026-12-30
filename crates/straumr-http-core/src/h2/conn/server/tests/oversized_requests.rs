@@ -99,9 +99,9 @@ fn an_answered_431_keeps_the_tables_in_step() {
         let (mut conn, mut reader) = open(Config::new().try_max_header_list_size(250).unwrap());
         let mut c = Client::bare();
         let mut wire = vec![];
-        let size = SettingId::HEADER_TABLE_SIZE;
+        let size = Parameter::HeaderTableSize;
         frame::settings_frame(
-            &[(size, 0), (size, 100)],
+            &[size(0), size(100)],
             frame::DEFAULT_MAX_FRAME_SIZE,
             &mut wire,
         )
@@ -164,7 +164,7 @@ fn an_answered_431_keeps_the_tables_in_step() {
                 sid(5),
                 crate::status::OK,
                 &[HeaderField::new(b"x-a", b"1")],
-                true,
+                AfterHeaders::End
             ),
             Ok(ResponsePlan::Ended)
         );
@@ -262,7 +262,7 @@ fn a_request_over_a_limit_of_http1_has_the_error_that_it_has_there() {
         // The connection goes on, also where that one is too large as well.
         assert!(matches!(
             conn.poll(),
-            Ok(Some(Event::Request { stream, .. })) if stream == sid(3)
+            Ok(Some(Event::Request { reply_to, .. })) if reply_to.stream() == sid(3)
         ));
     }
 }
@@ -483,17 +483,26 @@ fn an_oversized_request_is_granted_nothing() {
         for status in [100, 103, 200, 204, 302, 399] {
             let status = crate::Status::new(status).unwrap();
             for end in [true, false] {
-                let sent = conn.send_headers(sid(1), status, &[], end);
+                let sent = conn.send_headers(
+                    sid(1),
+                    status,
+                    &[],
+                    if end {
+                        AfterHeaders::End
+                    } else {
+                        AfterHeaders::More
+                    },
+                );
                 assert_eq!(sent, Err(SendError::Status), "{status:?}");
             }
         }
         assert!(conn.output().is_empty());
         let too_large = crate::Status::new(431).unwrap();
-        let sent = conn.send_headers(sid(1), too_large, &[], false);
+        let sent = conn.send_headers(sid(1), too_large, &[], AfterHeaders::More);
         if method.is_empty() {
             assert_eq!(sent, Err(SendError::Body));
             assert_eq!(
-                conn.send_headers(sid(1), too_large, &[], true),
+                conn.send_headers(sid(1), too_large, &[], AfterHeaders::End),
                 Ok(ResponsePlan::Ended)
             );
             assert_eq!(reader.read(&mut conn).len(), 1);
@@ -502,7 +511,7 @@ fn an_oversized_request_is_granted_nothing() {
         assert_eq!(sent, Ok(ResponsePlan::Body));
         assert_eq!(
             conn.send_data(sid(1), DataOffer::End(b"no"))
-                .map(|progress| progress.accepted),
+                .map(SendProgress::accepted),
             Ok(2)
         );
         assert_eq!(reader.read(&mut conn).len(), 2);
