@@ -148,16 +148,17 @@ def guide_errors():
                 limits[limit] = value
     guides = {name: " ".join((ROOT / name).read_text(encoding="utf-8").split())
               for name in {path for _, path, _ in WORDING}}
-    # Check units as well as the numbers. The prose fractions have no digits.
+    # Check units as well as the numbers. The comment on the pause has no digits in its fraction.
     for name, unit in [("SIGNER_FIRST_PAUSE", "micros"), ("SIGNER_LONGEST_PAUSE", "millis")]:
         if not limits[name].startswith(f"Duration::from_{unit}("):
             yield f"{name} must be expressed in {unit}"
     first = number(limits["SIGNER_FIRST_PAUSE"])
     last = number(limits["SIGNER_LONGEST_PAUSE"])
-    if number(limits["SIGNER_PAUSE_PART"]) != 8:
+    part = number(limits["SIGNER_PAUSE_PART"])
+    if part != 8:
         yield "signer polling prose assumes an eighth"
     row = (f"| Signer polling | {first} µs to {last} ms | Without a descriptor the driver "
-           f"waits {first} µs before asking again. Each pause grows by an eighth up to {last} ms. |")
+           f"waits {first} µs before asking again. Each pause grows by 1/{part} up to {last} ms. |")
     if guides[TIMEOUTS].count(row) != 1:
         yield f"{TIMEOUTS}: expected once: {row!r}"
     signing = (TLS / "src/stream/signing.rs").read_text(encoding="utf-8")
