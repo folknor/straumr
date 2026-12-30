@@ -241,7 +241,8 @@ fn a_proxy_reached_too_late_is_not_blamed() {
     assert!(seen.lock().unwrap().iter().any(|l| !l.is_empty()));
 }
 /// The same with time left: the share of the proxy ran out on this side. So it is not
-/// silent, and has the rest of the time. The direct route is not dialled.
+/// silent, and has the rest of the time. After that none is left for the direct route,
+/// which is not dialled.
 #[test]
 fn a_share_spent_before_the_dial_leaves_the_rest() {
     let clock = HandClock::new();
@@ -266,16 +267,43 @@ fn a_share_spent_before_the_dial_leaves_the_rest() {
     let mut attempt = Attempt::new(c.connect(&target));
     let [proxy, origin] = quiet;
     let asked = std::cell::RefCell::new(None);
+    // Not just the connection: the system takes that before the client knows, and what the
+    // time runs out on would be the one or the other.
     attempt.waits_after(|| {
         let mut asked = asked.borrow_mut();
         if asked.is_none() {
-            *asked = proxy.accept().ok();
+            *asked = proxy.accept().ok().map(|(socket, _)| {
+                socket.set_nonblocking(true).unwrap();
+                socket
+            });
         }
-        asked.is_some()
+        asked
+            .as_ref()
+            .is_some_and(|socket| socket.peek(&mut [0]).is_ok_and(|n| n == 1))
     });
     clock.advance(CONNECT_TIME);
-    let e = why(attempt.end());
-    assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
+    let e = attempt.end().unwrap_err();
+    assert!(
+        matches!(
+            e.error(),
+            straumr_proxy::ConnectFailure::BeforeNextRoute(TimeLimit::Connector)
+        ),
+        "{e:?}"
+    );
+    let [first] = e.others() else {
+        panic!("{:?}", e.others())
+    };
+    assert!(
+        matches!(
+            first.error,
+            Error::Timeout {
+                step: RouteStep::ProxyTls,
+                limit: TimeLimit::Connector,
+                ..
+            }
+        ),
+        "{first:?}"
+    );
     let dialled = origin.accept().map(|(_, from)| from);
     assert!(dialled.is_err(), "{dialled:?}");
 }
